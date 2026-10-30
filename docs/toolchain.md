@@ -5,7 +5,7 @@
 | Databricks CLI | 1.23.0 | `brew upgrade databricks`; skills verbs (`ai-gateway create-skill`, `finalize-skill`, `list-skills`) need ≥ 1.23 |
 | Terraform | 1.17.1 | `brew install hashicorp/tap/terraform`; call `/opt/homebrew/bin/terraform` if another `terraform` shadows it on `PATH` |
 | Terraform provider `databricks/databricks` | 1.140.0 | pinned in `infra/terraform/**/versions.tf` |
-| Unity Gateway CLI (`ug`) | 0.2.1 | `uv tool install git+https://github.com/databricks/unity-gateway` |
+| Unity Gateway CLI (`ug`) | 0.2.1 | `uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"`. Pin the tag: an untagged install builds from the default branch and reports `0.1.0+<sha>` (on 2026-10-30 that build was 44 commits behind v0.2.1) |
 | Agent Bricks CLI (`agentbricks`) | 0.7.1 | `uv tool install databricks-agentbricks` (Beta) |
 | MLflow | 3.17.2 (latest at writing) | eval APIs verified in 3.14.0 |
 | uv | 0.9.16 | Python packaging and tool installs |

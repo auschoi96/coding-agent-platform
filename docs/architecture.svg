@@ -1,66 +1,78 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1450" viewBox="0 0 2400 1450" font-family="Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1650" viewBox="0 0 2400 1650" font-family="Helvetica, Arial, sans-serif">
 <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#5A6F77"/></marker></defs>
-<rect width="2400" height="1450" fill="#FFFFFF"/>
+<rect width="2400" height="1650" fill="#FFFFFF"/>
 <text x="30" y="46" font-size="30" font-weight="700" fill="#1B3139">Coding-Agent Platform Kit — an "Isaac-in-a-box" for enterprises on Databricks</text>
-<text x="30" y="78" font-size="18" fill="#5A6F77">Roll out Claude Code, Codex, Pi or other harnesses org-wide · governed by Unity Gateway + Unity Catalog · deployed by DABs + Terraform · evaluated with MLflow · observable end to end</text>
-<rect x="30" y="140" width="360" height="700" rx="14" fill="#FBFAF8" stroke="#BDCDD3" stroke-width="2"/>
+<text x="30" y="78" font-size="18" fill="#5A6F77">Any harness ug launches · governed by Unity Gateway + Unity Catalog · deployed by Terraform, DABs + MDM · cloud sessions on Omnigent + Sandbox · evaluated with managed MLflow + Harbor · OpenTelemetry · no custom code</text>
+<rect x="30" y="140" width="360" height="870" rx="14" fill="#FBFAF8" stroke="#BDCDD3" stroke-width="2"/>
 <text x="46" y="170" font-size="19" font-weight="700" fill="#1B3139">① Source of truth — Git repo</text>
 <rect x="50" y="190" width="320" height="110" rx="10" fill="#EEF3F5" stroke="#1B3139" stroke-width="2"/>
 <text x="210.0" y="227.33333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">config/&lt;env&gt;/</text>
 <text x="210.0" y="250.33333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">coding-agent-config.json</text>
-<text x="210.0" y="273.33333333333337" text-anchor="middle" font-size="16" fill="#5A6F77">API-native · one per home workspace</text>
+<text x="210.0" y="273.33333333333337" text-anchor="middle" font-size="16" fill="#5A6F77">ug export format · one per workspace</text>
 <rect x="50" y="315" width="320" height="130" rx="10" fill="#EEF3F5" stroke="#1B3139" stroke-width="2"/>
 <text x="210.0" y="350.8333333333333" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">policies/&lt;harness&gt;/</text>
-<text x="210.0" y="373.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">Claude managed-settings.d drop-ins</text>
-<text x="210.0" y="396.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">Codex requirements.toml</text>
+<text x="210.0" y="373.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">Claude MDM profile + drop-ins</text>
+<text x="210.0" y="396.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">Codex requirements (MDM)</text>
 <text x="210.0" y="419.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">Gemini settings · Pi models</text>
 <rect x="50" y="460" width="320" height="100" rx="10" fill="#EEF3F5" stroke="#1B3139" stroke-width="2"/>
 <text x="210.0" y="503.8333333333333" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">bundles/ · infra/terraform/</text>
-<text x="210.0" y="526.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">workspace (DABs) + account IaC</text>
+<text x="210.0" y="526.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">DABs + Terraform (incl. restful)</text>
 <rect x="50" y="575" width="320" height="130" rx="10" fill="#EEF3F5" stroke="#1B3139" stroke-width="2"/>
-<text x="210.0" y="610.8333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">marketplace/</text>
-<text x="210.0" y="633.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">plugins + skills · OWNERS</text>
-<text x="210.0" y="656.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">beta / stable · validators</text>
-<text x="210.0" y="679.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">routing evals · kill list</text>
+<text x="210.0" y="599.3333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">marketplace/</text>
+<text x="210.0" y="622.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">plugins + skills · OWNERS</text>
+<text x="210.0" y="645.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">beta / stable · validators</text>
+<text x="210.0" y="668.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">routing evals · kill list</text>
+<text x="210.0" y="691.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">eval-creation skill (VibeScaler)</text>
 <rect x="50" y="720" width="320" height="100" rx="10" fill="#EEF3F5" stroke="#1B3139" stroke-width="2"/>
 <text x="210.0" y="763.8333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">evals/</text>
-<text x="210.0" y="786.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">task suites · judges · rubrics</text>
-<rect x="430" y="140" width="340" height="700" rx="14" fill="#FBFAF8" stroke="#BDCDD3" stroke-width="2"/>
+<text x="210.0" y="786.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">plugin eval cases · Harbor · judges</text>
+<rect x="50" y="835" width="320" height="115" rx="10" fill="#EEF3F5" stroke="#1B3139" stroke-width="2"/>
+<text x="210.0" y="874.8333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">docs/</text>
+<text x="210.0" y="897.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">Isaac parity · gap register</text>
+<text x="210.0" y="920.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">runbooks · evidence</text>
+<rect x="430" y="140" width="340" height="870" rx="14" fill="#FBFAF8" stroke="#BDCDD3" stroke-width="2"/>
 <text x="446" y="170" font-size="19" font-weight="700" fill="#1B3139">② Deploy &amp; distribute</text>
 <rect x="450" y="190" width="300" height="200" rx="10" fill="#1B3139" stroke="#FFFFFF" stroke-width="2"/>
 <text x="600.0" y="249.33333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#FFFFFF">GitHub Actions</text>
-<text x="600.0" y="272.33333333333337" text-anchor="middle" font-size="16" fill="#D7E1E5">validate → plan (PR comment)</text>
-<text x="600.0" y="295.33333333333337" text-anchor="middle" font-size="16" fill="#D7E1E5">→ deploy dev → eval gate</text>
+<text x="600.0" y="272.33333333333337" text-anchor="middle" font-size="16" fill="#D7E1E5">validate → terraform plan (PR)</text>
+<text x="600.0" y="295.33333333333337" text-anchor="middle" font-size="16" fill="#D7E1E5">→ apply / deploy dev → eval gate</text>
 <text x="600.0" y="318.33333333333337" text-anchor="middle" font-size="16" fill="#D7E1E5">→ promote staging / prod</text>
-<text x="600.0" y="341.33333333333337" text-anchor="middle" font-size="16" fill="#D7E1E5">drift detect · kill switch</text>
+<text x="600.0" y="341.33333333333337" text-anchor="middle" font-size="16" fill="#D7E1E5">AI PR review · probes · drift</text>
 <rect x="450" y="430" width="300" height="150" rx="10" fill="#1B3139" stroke="#FFFFFF" stroke-width="2"/>
-<text x="600.0" y="475.8333333333333" text-anchor="middle" font-size="18" font-weight="700" fill="#FFFFFF">capctl</text>
-<text x="600.0" y="498.8333333333333" text-anchor="middle" font-size="16" fill="#D7E1E5">render · apply gateway</text>
-<text x="600.0" y="521.8333333333333" text-anchor="middle" font-size="16" fill="#D7E1E5">doctor · debug-bundle</text>
-<text x="600.0" y="544.8333333333333" text-anchor="middle" font-size="16" fill="#D7E1E5">append-only change log</text>
+<text x="600.0" y="475.8333333333333" text-anchor="middle" font-size="18" font-weight="700" fill="#FFFFFF">terraform · databricks · ug</text>
+<text x="600.0" y="498.8333333333333" text-anchor="middle" font-size="16" fill="#D7E1E5">restful: coding-agent config</text>
+<text x="600.0" y="521.8333333333333" text-anchor="middle" font-size="16" fill="#D7E1E5">bundle deploy · skills sync jobs</text>
+<text x="600.0" y="544.8333333333333" text-anchor="middle" font-size="16" fill="#D7E1E5">ug doctor · status · export</text>
 <rect x="450" y="620" width="300" height="200" rx="10" fill="#1B3139" stroke="#FFFFFF" stroke-width="2"/>
 <text x="600.0" y="679.3333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#FFFFFF">MDM bootstrap</text>
-<text x="600.0" y="702.3333333333334" text-anchor="middle" font-size="16" fill="#D7E1E5">root · every 4h · pinned CLIs</text>
-<text x="600.0" y="725.3333333333334" text-anchor="middle" font-size="16" fill="#D7E1E5">kit drop-ins, then ug configure</text>
-<text x="600.0" y="748.3333333333334" text-anchor="middle" font-size="16" fill="#D7E1E5">(pulls the published config)</text>
-<text x="600.0" y="771.3333333333334" text-anchor="middle" font-size="16" fill="#D7E1E5">verify · device heartbeat</text>
-<rect x="810" y="140" width="340" height="700" rx="14" fill="#FBFAF8" stroke="#BDCDD3" stroke-width="2"/>
+<text x="600.0" y="702.3333333333334" text-anchor="middle" font-size="16" fill="#D7E1E5">official ug mdm-bootstrap.sh</text>
+<text x="600.0" y="725.3333333333334" text-anchor="middle" font-size="16" fill="#D7E1E5">MDM profiles carry kit policy</text>
+<text x="600.0" y="748.3333333333334" text-anchor="middle" font-size="16" fill="#D7E1E5">pinned harness packages</text>
+<text x="600.0" y="771.3333333333334" text-anchor="middle" font-size="16" fill="#D7E1E5">ug configure · built-in probes</text>
+<rect x="450" y="875" width="300" height="115" rx="10" fill="#1B3139" stroke="#FFFFFF" stroke-width="2"/>
+<text x="600.0" y="914.8333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#FFFFFF">agentbricks CLI</text>
+<text x="600.0" y="937.8333333333334" text-anchor="middle" font-size="16" fill="#D7E1E5">deploy customer agents to Apps</text>
+<text x="600.0" y="960.8333333333334" text-anchor="middle" font-size="16" fill="#D7E1E5">tools · stores · tracing bind</text>
+<rect x="810" y="140" width="340" height="870" rx="14" fill="#FBFAF8" stroke="#BDCDD3" stroke-width="2"/>
 <text x="826" y="170" font-size="19" font-weight="700" fill="#1B3139">③ Developer &amp; automation surfaces</text>
 <rect x="830" y="190" width="300" height="170" rx="10" fill="#F1F7EE" stroke="#3C7A2A" stroke-width="2"/>
-<text x="980.0" y="257.3333333333333" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Bots &amp; background agents</text>
-<text x="980.0" y="280.3333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">Agent Bricks runtime</text>
-<text x="980.0" y="303.3333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">bot service principals</text>
-<rect x="830" y="390" width="300" height="170" rx="10" fill="#F1F7EE" stroke="#3C7A2A" stroke-width="2"/>
-<text x="980.0" y="445.8333333333333" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">CI &amp; synthetic probes</text>
-<text x="980.0" y="468.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">claude -p · codex exec · pi -p</text>
-<text x="980.0" y="491.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">service principals</text>
-<text x="980.0" y="514.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">traces → MLflow</text>
-<rect x="830" y="590" width="300" height="190" rx="10" fill="#F1F7EE" stroke="#3C7A2A" stroke-width="2"/>
-<text x="980.0" y="655.8333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Developer laptops</text>
-<text x="980.0" y="678.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">ug claude · codex · pi</text>
-<text x="980.0" y="701.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">gemini · opencode</text>
-<text x="980.0" y="724.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">per-user OAuth</text>
-<rect x="1190" y="140" width="1180" height="1000" rx="14" fill="#FFFBF9" stroke="#FF3621" stroke-width="2"/>
+<text x="980.0" y="245.83333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">CI &amp; synthetic probes</text>
+<text x="980.0" y="268.83333333333337" text-anchor="middle" font-size="16" fill="#5A6F77">claude -p · codex exec · pi -p</text>
+<text x="980.0" y="291.83333333333337" text-anchor="middle" font-size="16" fill="#5A6F77">service principals</text>
+<text x="980.0" y="314.83333333333337" text-anchor="middle" font-size="16" fill="#5A6F77">probes · Harbor evals</text>
+<rect x="830" y="390" width="300" height="390" rx="10" fill="#F1F7EE" stroke="#3C7A2A" stroke-width="2"/>
+<text x="980.0" y="521.3333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Developer laptops</text>
+<text x="980.0" y="544.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">any harness via ug:</text>
+<text x="980.0" y="567.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">claude · codex · copilot</text>
+<text x="980.0" y="590.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">cursor · gemini · opencode</text>
+<text x="980.0" y="613.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">kilo · pi</text>
+<text x="980.0" y="636.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">per-user OAuth</text>
+<text x="980.0" y="659.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">OTel via ug · MLflow plugin</text>
+<rect x="830" y="875" width="300" height="115" rx="10" fill="#F1F7EE" stroke="#3C7A2A" stroke-width="2"/>
+<text x="980.0" y="914.8333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Slack · web · mobile</text>
+<text x="980.0" y="937.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">Omnigent UI · Slack bot</text>
+<text x="980.0" y="960.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">schedulers (SP)</text>
+<rect x="1190" y="140" width="1180" height="1180" rx="14" fill="#FFFBF9" stroke="#FF3621" stroke-width="2"/>
 <text x="1206" y="170" font-size="19" font-weight="700" fill="#1B3139">④ Databricks — gateway home workspace (one per env / region)</text>
 <rect x="1210" y="190" width="1140" height="290" rx="14" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
 <text x="1226" y="220" font-size="17" font-weight="700" fill="#1B3139">Governance &amp; access</text>
@@ -73,8 +85,8 @@
 <rect x="1770" y="230" width="270" height="230" rx="10" fill="#FFF4F0" stroke="#FF3621" stroke-width="2"/>
 <text x="1905.0" y="315.8333333333333" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Coding-agent config</text>
 <text x="1905.0" y="338.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">models · MCP · skills</text>
-<text x="1905.0" y="361.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">tracing · headers</text>
-<text x="1905.0" y="384.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">Beta · REST</text>
+<text x="1905.0" y="361.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">tracing · native settings</text>
+<text x="1905.0" y="384.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">Beta · Terraform restful</text>
 <rect x="2060" y="230" width="270" height="230" rx="10" fill="#FFF4F0" stroke="#FF3621" stroke-width="2"/>
 <text x="2195.0" y="315.8333333333333" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Unity Catalog</text>
 <text x="2195.0" y="338.8333333333333" text-anchor="middle" font-size="16" fill="#5A6F77">UC skills · connections</text>
@@ -83,106 +95,122 @@
 <rect x="1210" y="510" width="1140" height="330" rx="14" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
 <text x="1226" y="540" font-size="17" font-weight="700" fill="#1B3139">Telemetry · evaluation · observability</text>
 <rect x="1230" y="550" width="260" height="130" rx="10" fill="#FFF4F0" stroke="#FF3621" stroke-width="2"/>
-<text x="1360.0" y="597.3333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Trace ingest App</text>
-<text x="1360.0" y="620.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">OTLP · user OAuth</text>
-<text x="1360.0" y="643.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">identity stamp · redaction</text>
+<text x="1360.0" y="585.8333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Gateway OTLP ingest</text>
+<text x="1360.0" y="608.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">/ai-gateway/otel/v1/traces</text>
+<text x="1360.0" y="631.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">ug writes harness trace keys</text>
+<text x="1360.0" y="654.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">→ workspace trace destination</text>
 <rect x="1510" y="550" width="260" height="130" rx="10" fill="#FFF4F0" stroke="#FF3621" stroke-width="2"/>
-<text x="1640.0" y="608.8333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">MLflow experiments</text>
-<text x="1640.0" y="631.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">UC trace storage</text>
+<text x="1640.0" y="585.8333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">MLflow experiments</text>
+<text x="1640.0" y="608.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">OTel tables in UC:</text>
+<text x="1640.0" y="631.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">otel_spans · logs</text>
+<text x="1640.0" y="654.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">metrics · annotations</text>
 <rect x="1790" y="550" width="540" height="130" rx="10" fill="#FFF4F0" stroke="#FF3621" stroke-width="2"/>
 <text x="2060.0" y="597.3333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">system.ai_gateway.usage</text>
 <text x="2060.0" y="620.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">sessions · subagents · agent + version · status</text>
 <text x="2060.0" y="643.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">billing · audit</text>
 <rect x="1230" y="700" width="540" height="120" rx="10" fill="#FFF4F0" stroke="#FF3621" stroke-width="2"/>
-<text x="1500.0" y="742.3333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">MLflow evals</text>
-<text x="1500.0" y="765.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">L1 routing · L2 task suites</text>
-<text x="1500.0" y="788.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">L3 session judges · L4 judge alignment</text>
+<text x="1500.0" y="742.3333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">MLflow evals (managed)</text>
+<text x="1500.0" y="765.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">Judge Builder · Review App · MemAlign (agent-run)</text>
+<text x="1500.0" y="788.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">registered scorers · Harbor · plugin eval · CI gate</text>
 <rect x="1790" y="700" width="540" height="120" rx="10" fill="#FFF4F0" stroke="#FF3621" stroke-width="2"/>
 <text x="2060.0" y="742.3333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Observability &amp; debugging</text>
 <text x="2060.0" y="765.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">SLIs/SLOs · dashboards · alerts · probes</text>
-<text x="2060.0" y="788.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">drift · heartbeat · Genie 'debug a session'</text>
-<rect x="1210" y="880" width="1140" height="240" rx="14" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
-<text x="1226" y="910" font-size="17" font-weight="700" fill="#1B3139">Optional modules — point at existing, or create  (registered as MCP services / tools)</text>
-<rect x="1230" y="925" width="266" height="80" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
-<text x="1363.0" y="959.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Lakebase</text>
-<text x="1363.0" y="981.0" text-anchor="middle" font-size="15" fill="#5A6F77">agent state / memory</text>
-<rect x="1508" y="925" width="266" height="80" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
-<text x="1641.0" y="959.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">AI Search MCP</text>
-<text x="1641.0" y="981.0" text-anchor="middle" font-size="15" fill="#5A6F77">code + doc retrieval</text>
-<rect x="1786" y="925" width="266" height="80" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
-<text x="1919.0" y="959.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Custom MCP on Apps</text>
-<text x="1919.0" y="981.0" text-anchor="middle" font-size="15" fill="#5A6F77">UC connection + grants</text>
-<rect x="2064" y="925" width="266" height="80" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
-<text x="2197.0" y="959.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">UC functions · Genie</text>
-<text x="2197.0" y="981.0" text-anchor="middle" font-size="15" fill="#5A6F77">governed tools</text>
-<rect x="1230" y="1017" width="266" height="80" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
-<text x="1363.0" y="1051.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Agent Bricks</text>
-<text x="1363.0" y="1073.0" text-anchor="middle" font-size="15" fill="#5A6F77">agents + managed memory</text>
-<rect x="1508" y="1017" width="266" height="80" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
-<text x="1641.0" y="1051.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Omnigent + Sandbox</text>
-<text x="1641.0" y="1073.0" text-anchor="middle" font-size="15" fill="#5A6F77">hosted sessions (AWS/Azure)</text>
-<rect x="1786" y="1017" width="266" height="80" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
-<text x="1919.0" y="1051.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">VibeScaler</text>
-<text x="1919.0" y="1073.0" text-anchor="middle" font-size="15" fill="#5A6F77">SME judge workshops</text>
-<rect x="2064" y="1017" width="266" height="80" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
-<text x="2197.0" y="1051.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">ail (optional)</text>
-<text x="2197.0" y="1073.0" text-anchor="middle" font-size="15" fill="#5A6F77">improvement loop</text>
-<rect x="30" y="1170" width="2340" height="210" rx="14" fill="#F7F9FA" stroke="#BDCDD3" stroke-width="2"/>
-<text x="46" y="1200" font-size="19" font-weight="700" fill="#1B3139">Cross-cutting controls</text>
-<rect x="50" y="1212" width="563" height="150" rx="10" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
-<text x="331.5" y="1259.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Identity</text>
-<text x="331.5" y="1281.0" text-anchor="middle" font-size="15" fill="#5A6F77">IdP-synced groups: developers, pilot, admins, skill authors</text>
-<text x="331.5" y="1303.0" text-anchor="middle" font-size="15" fill="#5A6F77">SPs: provisioning (MDM) · CI (OIDC) · probe · bots</text>
-<text x="331.5" y="1325.0" text-anchor="middle" font-size="15" fill="#5A6F77">per-user OAuth after handoff · SCIM offboarding</text>
-<rect x="625" y="1212" width="563" height="150" rx="10" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
-<text x="906.5" y="1248.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Security &amp; supply chain</text>
-<text x="906.5" y="1270.0" text-anchor="middle" font-size="15" fill="#5A6F77">pinned harness versions · auto-update off</text>
-<text x="906.5" y="1292.0" text-anchor="middle" font-size="15" fill="#5A6F77">MCP allowlist by URL / command</text>
-<text x="906.5" y="1314.0" text-anchor="middle" font-size="15" fill="#5A6F77">egress block on direct vendor APIs</text>
-<text x="906.5" y="1336.0" text-anchor="middle" font-size="15" fill="#5A6F77">redaction · retention · data residency</text>
-<rect x="1200" y="1212" width="563" height="150" rx="10" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
-<text x="1481.5" y="1248.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">DevOps &amp; change management</text>
-<text x="1481.5" y="1270.0" text-anchor="middle" font-size="15" fill="#5A6F77">one owner per resource: DAB · Terraform</text>
-<text x="1481.5" y="1292.0" text-anchor="middle" font-size="15" fill="#5A6F77">capctl · marketplace workflow · MDM</text>
-<text x="1481.5" y="1314.0" text-anchor="middle" font-size="15" fill="#5A6F77">PR plan → approvals → staged promotion</text>
-<text x="1481.5" y="1336.0" text-anchor="middle" font-size="15" fill="#5A6F77">rollback = re-apply previous revision</text>
-<rect x="1775" y="1212" width="563" height="150" rx="10" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
-<text x="2056.5" y="1248.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Rollout levers (cohorts)</text>
-<text x="2056.5" y="1270.0" text-anchor="middle" font-size="15" fill="#5A6F77">models → group grants on model services</text>
-<text x="2056.5" y="1292.0" text-anchor="middle" font-size="15" fill="#5A6F77">harness + kit files → MDM cohorts</text>
-<text x="2056.5" y="1314.0" text-anchor="middle" font-size="15" fill="#5A6F77">plugins → beta / stable channels</text>
-<text x="2056.5" y="1336.0" text-anchor="middle" font-size="15" fill="#5A6F77">config → staging → prod workspace</text>
+<text x="2060.0" y="788.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">drift · SQL absence alerts · Genie 'debug a session'</text>
+<rect x="1210" y="870" width="1140" height="200" rx="14" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
+<text x="1226" y="900" font-size="17" font-weight="700" fill="#1B3139">Cloud sessions &amp; automations — managed Omnigent + Databricks Sandbox</text>
+<rect x="1230" y="910" width="360" height="140" rx="10" fill="#FFF4F0" stroke="#FF3621" stroke-width="2"/>
+<text x="1410.0" y="962.3333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Omnigent sessions</text>
+<text x="1410.0" y="985.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">web · CLI · mobile · share · fork</text>
+<text x="1410.0" y="1008.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">sub-agents · cross-harness routing</text>
+<rect x="1600" y="910" width="360" height="140" rx="10" fill="#FFF4F0" stroke="#FF3621" stroke-width="2"/>
+<text x="1780.0" y="962.3333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Automations &amp; Slack</text>
+<text x="1780.0" y="985.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">RRULE · per-run sandbox · cost cap</text>
+<text x="1780.0" y="1008.3333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">Slack bot (OSS) · Isaac Lite-like</text>
+<rect x="1970" y="910" width="360" height="140" rx="10" fill="#FFF4F0" stroke="#FF3621" stroke-width="2"/>
+<text x="2150.0" y="950.8333333333334" text-anchor="middle" font-size="18" font-weight="700" fill="#1B3139">Databricks Sandbox</text>
+<text x="2150.0" y="973.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">microVM session hosts</text>
+<text x="2150.0" y="996.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">100 GB persistent home</text>
+<text x="2150.0" y="1019.8333333333334" text-anchor="middle" font-size="16" fill="#5A6F77">Arca-like dev boxes (CLI)</text>
+<rect x="1210" y="1090" width="1140" height="210" rx="14" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
+<text x="1226" y="1120" font-size="17" font-weight="700" fill="#1B3139">Optional modules — point at existing, or create  (registered as MCP services / tools)</text>
+<rect x="1230" y="1132" width="362" height="75" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
+<text x="1411.0" y="1163.5" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Lakebase</text>
+<text x="1411.0" y="1185.5" text-anchor="middle" font-size="15" fill="#5A6F77">Postgres for custom tools + apps</text>
+<rect x="1604" y="1132" width="362" height="75" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
+<text x="1785.0" y="1163.5" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">AI Search MCP</text>
+<text x="1785.0" y="1185.5" text-anchor="middle" font-size="15" fill="#5A6F77">code + doc retrieval</text>
+<rect x="1978" y="1132" width="362" height="75" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
+<text x="2159.0" y="1163.5" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Customer MCP apps</text>
+<text x="2159.0" y="1185.5" text-anchor="middle" font-size="15" fill="#5A6F77">UC connection + MCP service</text>
+<rect x="1230" y="1219" width="362" height="75" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
+<text x="1411.0" y="1250.5" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">UC functions · Genie</text>
+<text x="1411.0" y="1272.5" text-anchor="middle" font-size="15" fill="#5A6F77">governed tools</text>
+<rect x="1604" y="1219" width="362" height="75" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
+<text x="1785.0" y="1250.5" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Agent Bricks agents</text>
+<text x="1785.0" y="1272.5" text-anchor="middle" font-size="15" fill="#5A6F77">customer code · agentbricks deploy</text>
+<rect x="1978" y="1219" width="362" height="75" rx="10" fill="#FFFFFF" stroke="#FF3621" stroke-width="2"/>
+<text x="2159.0" y="1250.5" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Self-hosted Omnigent</text>
+<text x="2159.0" y="1272.5" text-anchor="middle" font-size="15" fill="#5A6F77">fallback: Apps + Lakebase</text>
+<rect x="30" y="1360" width="2340" height="220" rx="14" fill="#F7F9FA" stroke="#BDCDD3" stroke-width="2"/>
+<text x="46" y="1390" font-size="19" font-weight="700" fill="#1B3139">Cross-cutting controls</text>
+<rect x="50" y="1402" width="563" height="160" rx="10" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
+<text x="331.5" y="1443.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Identity</text>
+<text x="331.5" y="1465.0" text-anchor="middle" font-size="15" fill="#5A6F77">IdP groups: developers, pilot, admins, SMEs, skill authors</text>
+<text x="331.5" y="1487.0" text-anchor="middle" font-size="15" fill="#5A6F77">SPs: provisioning (MDM) · CI (OIDC) · probe · bot</text>
+<text x="331.5" y="1509.0" text-anchor="middle" font-size="15" fill="#5A6F77">user OAuth (ug) · on-behalf-of-user for agents</text>
+<text x="331.5" y="1531.0" text-anchor="middle" font-size="15" fill="#5A6F77">agent → agent hops re-authorize (no A2A chain)</text>
+<rect x="625" y="1402" width="563" height="160" rx="10" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
+<text x="906.5" y="1432.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Security &amp; supply chain</text>
+<text x="906.5" y="1454.0" text-anchor="middle" font-size="15" fill="#5A6F77">pinned versions via MDM · auto-update off</text>
+<text x="906.5" y="1476.0" text-anchor="middle" font-size="15" fill="#5A6F77">MCP allowlist · strict tier blocks bypasses</text>
+<text x="906.5" y="1498.0" text-anchor="middle" font-size="15" fill="#5A6F77">egress block on direct vendor APIs</text>
+<text x="906.5" y="1520.0" text-anchor="middle" font-size="15" fill="#5A6F77">server-side DENY kill switch (UC policy)</text>
+<text x="906.5" y="1542.0" text-anchor="middle" font-size="15" fill="#5A6F77">gitleaks · SBOM · redaction · retention</text>
+<rect x="1200" y="1402" width="563" height="160" rx="10" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
+<text x="1481.5" y="1432.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">DevOps &amp; change management</text>
+<text x="1481.5" y="1454.0" text-anchor="middle" font-size="15" fill="#5A6F77">one owner per resource: DAB · Terraform</text>
+<text x="1481.5" y="1476.0" text-anchor="middle" font-size="15" fill="#5A6F77">terraform · databricks · ug · agentbricks · MDM</text>
+<text x="1481.5" y="1498.0" text-anchor="middle" font-size="15" fill="#5A6F77">no custom code (UI only) · gap register</text>
+<text x="1481.5" y="1520.0" text-anchor="middle" font-size="15" fill="#5A6F77">PR plan → approvals → staged promotion</text>
+<text x="1481.5" y="1542.0" text-anchor="middle" font-size="15" fill="#5A6F77">rollback = revert PR (empty plan after)</text>
+<rect x="1775" y="1402" width="563" height="160" rx="10" fill="#FFFFFF" stroke="#BDCDD3" stroke-width="2"/>
+<text x="2056.5" y="1443.0" text-anchor="middle" font-size="17" font-weight="700" fill="#1B3139">Rollout levers (cohorts)</text>
+<text x="2056.5" y="1465.0" text-anchor="middle" font-size="15" fill="#5A6F77">models → group grants on model services</text>
+<text x="2056.5" y="1487.0" text-anchor="middle" font-size="15" fill="#5A6F77">harness + kit files → MDM cohorts</text>
+<text x="2056.5" y="1509.0" text-anchor="middle" font-size="15" fill="#5A6F77">plugins → beta / stable channels</text>
+<text x="2056.5" y="1531.0" text-anchor="middle" font-size="15" fill="#5A6F77">config → staging → prod workspace</text>
 <path d="M 390 250 L 450 250" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
 <text x="420" y="240" text-anchor="middle" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">PR</text>
 <path d="M 600 390 L 600 430" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
-<path d="M 600 580 L 600 620" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
-<text x="640" y="607" text-anchor="start" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">render</text>
+<path d="M 450 365 L 440 365 L 440 720 L 450 720" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
+<text x="462" y="607" font-size="15" font-style="italic" fill="#1B3139">release files → MDM</text>
 <path d="M 600 190 L 600 108 L 1500 108 L 1500 140" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
-<text x="1050" y="100" text-anchor="middle" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">terraform · databricks bundle deploy</text>
+<text x="1050" y="100" text-anchor="middle" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">terraform apply · databricks bundle deploy</text>
 <path d="M 750 505 L 790 505 L 790 124 L 1905 124 L 1905 230" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
-<text x="1640" y="118" text-anchor="middle" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">capctl apply gateway config (published)</text>
+<text x="1640" y="118" text-anchor="middle" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">terraform restful: coding-agent config</text>
 <path d="M 750 700 L 830 700" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
 <text x="790" y="690" text-anchor="middle" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">install</text>
 <path d="M 1130 275 L 1162 275" fill="none" stroke="#5A6F77" stroke-width="2.4"/>
 <path d="M 1130 475 L 1162 475" fill="none" stroke="#5A6F77" stroke-width="2.4"/>
-<path d="M 1130 640 L 1162 640" fill="none" stroke="#5A6F77" stroke-width="2.4"/>
-<path d="M 1162 275 L 1162 640" fill="none" stroke="#5A6F77" stroke-width="2.4"/>
+<path d="M 1162 275 L 1162 475" fill="none" stroke="#5A6F77" stroke-width="2.4"/>
 <path d="M 1162 300 L 1230 300" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
 <text x="1196" y="288" text-anchor="middle" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">models · MCP · skills</text>
 <path d="M 1130 710 L 1178 710 L 1178 615 L 1230 615" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
-<text x="1205" y="700" text-anchor="start" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">client spans</text>
+<text x="1205" y="700" text-anchor="start" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">OTLP spans</text>
 <path d="M 1490 615 L 1510 615" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
 <path d="M 1700 460 L 1700 500 L 2060 500 L 2060 550" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
 <path d="M 1640 680 L 1640 700" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
 <path d="M 2060 680 L 2060 700" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
 <path d="M 1770 760 L 1790 760" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
-<path d="M 1500 820 L 1500 860" fill="none" stroke="#5A6F77" stroke-width="2.4" stroke-dasharray="9 7"/>
-<path d="M 2060 820 L 2060 860 L 410 860 L 410 330 L 450 330" fill="none" stroke="#5A6F77" stroke-width="2.4" stroke-dasharray="9 7" marker-end="url(#arrow)"/>
-<text x="800" y="853" text-anchor="middle" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">eval gate · promotion report · alerts · rollback · kill switch</text>
-<path d="M 1220 1000 L 1200 1000 L 1200 430 L 1230 430" fill="none" stroke="#5A6F77" stroke-width="2.4" stroke-dasharray="9 7" marker-end="url(#arrow)"/>
-<path d="M 40 1412 L 110 1412" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
-<text x="122" y="1418" font-size="16" fill="#1B3139">deploy / request path</text>
-<path d="M 330 1412 L 400 1412" stroke="#5A6F77" stroke-width="2.4" stroke-dasharray="9 7" marker-end="url(#arrow)"/>
-<text x="412" y="1418" font-size="16" fill="#1B3139">feedback loop / registration</text>
-<text x="2370" y="1418" text-anchor="end" font-size="15" fill="#5A6F77">Isaac practices mapped: usage limits → budgets · plugin marketplace → marketplace/ · kill switch · bots → SPs · isaac rage → debug-bundle</text>
+<path d="M 1130 965 L 1230 965" fill="none" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
+<text x="1172" y="953" text-anchor="middle" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">sessions</text>
+<path d="M 1500 820 L 1500 855" fill="none" stroke="#5A6F77" stroke-width="2.4" stroke-dasharray="9 7"/>
+<path d="M 2060 820 L 2060 855 L 410 855 L 410 330 L 450 330" fill="none" stroke="#5A6F77" stroke-width="2.4" stroke-dasharray="9 7" marker-end="url(#arrow)"/>
+<text x="800" y="848" text-anchor="middle" font-size="15" font-style="italic" fill="#1B3139" paint-order="stroke" stroke="#FFFFFF" stroke-width="6">eval gate · promotion report · alerts · rollback · kill switch</text>
+<path d="M 1220 1200 L 1200 1200 L 1200 430 L 1230 430" fill="none" stroke="#5A6F77" stroke-width="2.4" stroke-dasharray="9 7" marker-end="url(#arrow)"/>
+<path d="M 40 1612 L 110 1612" stroke="#5A6F77" stroke-width="2.4" marker-end="url(#arrow)"/>
+<text x="122" y="1618" font-size="16" fill="#1B3139">deploy / request path</text>
+<path d="M 330 1612 L 400 1612" stroke="#5A6F77" stroke-width="2.4" stroke-dasharray="9 7" marker-end="url(#arrow)"/>
+<text x="412" y="1618" font-size="16" fill="#1B3139">feedback loop / registration</text>
+<text x="2370" y="1618" text-anchor="end" font-size="15" fill="#5A6F77">Acceptance rubric: Isaac's 14-item new-agent checklist, per harness · parity matrix + gap register in docs/</text>
 </svg>

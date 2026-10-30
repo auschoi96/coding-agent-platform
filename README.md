@@ -1,15 +1,33 @@
 # Coding-Agent Platform Kit
 
-A reusable template for rolling out coding harnesses (Claude Code, Codex, Pi, and others) across an enterprise, governed end to end on Databricks. The design is modeled on Databricks' internal Isaac platform.
+A reusable template that gives an enterprise the coding-agent experience Databricks gives its own engineers through Isaac, for any harness, governed end to end on Databricks.
 
 ![Architecture](docs/architecture.png)
 
-- **Fleet control plane:** Unity Gateway (models, MCP services, skills, grants, rate limits, budgets) plus the managed coding-agent config, distributed to machines by an MDM bootstrap that runs `ug configure`.
-- **Policy:** each harness's native managed files (Claude Code `managed-settings.d/` drop-ins, Codex `requirements.toml`, Gemini system settings), written by the kit alongside the files `ug` owns.
-- **Infrastructure as code:** DABs for workspace resources, Terraform for account resources, `capctl` for the REST-only coding-agent config.
-- **Evaluation:** MLflow (routing evals, task suites, session judges, judge alignment) with a CI eval gate.
-- **Observability:** usage system tables, trace ingestion, SLOs and alerts, synthetic probes, and debugging tools.
+- **Harnesses:** any harness `ug` launches (Claude Code, Codex, Copilot CLI, Cursor Agent, Gemini CLI, OpenCode, Kilo, Pi), governed to the depth each one supports. A harness counts as Isaac-grade when it passes Isaac's 14-item new-agent checklist.
+- **Fleet control plane:** Unity Gateway (models, MCP services, skills, grants, rate limits, budgets, smart routing) plus the managed coding-agent config, rolled out with `ug`'s official MDM bootstrap.
+- **Policy:** each harness's native managed settings, delivered as MDM configuration profiles on macOS and managed files on Linux. The kit never edits the keys `ug` owns.
+- **Infrastructure as code:**
+  - Terraform: SPs, grants, policies, and the coding-agent config (through the open-source `restful` provider).
+  - DABs: UC, gateway, observability and skills-sync resources.
+- **Cloud sessions and automations:** managed Omnigent on Databricks Sandbox hosts, the equivalent of Isaac Web, scheduled tasks and the Slack bot.
+- **Evaluation:**
+  - managed MLflow (Judge Builder, Review App labeling, MemAlign alignment, registered scorers);
+  - Harbor and `claude plugin eval` as runners;
+  - an eval-creation skill that follows the VibeScaler method.
+- **Observability:**
+  - usage system tables;
+  - OpenTelemetry traces through the Unity Gateway OTLP endpoint into Unity Catalog;
+  - SQL alerts and dashboards;
+  - scheduled probes;
+  - `ug doctor` / `ug status` for debugging.
+- **No custom code:** the kit is configuration, IaC, CI workflows, SQL, skills and docs on managed Databricks services and open-source projects. The one code exception is `evals/harbor/`, which runs Harbor evals on Databricks: a serverless Job orchestrates, and each trial runs in its own Databricks Sandbox. Gaps are tracked in a gap register.
 
 Status: under construction. See `docs/` for the architecture, toolchain, and verification evidence.
 
-Regenerate the diagram with `python3 scripts/render_architecture.py`.
+The diagram source is `docs/architecture.svg` (edit it directly). Re-export the PNG with headless Chrome:
+
+```
+chrome-headless-shell --headless --hide-scrollbars --window-size=2400,1650 --force-device-scale-factor=2 \
+  --screenshot=docs/architecture.png "file://$PWD/docs/architecture.svg"
+```

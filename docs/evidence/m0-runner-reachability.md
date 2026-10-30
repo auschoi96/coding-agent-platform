@@ -1,6 +1,6 @@
 # M0 evidence — GitHub-hosted runner reachability (2026-10-30)
 
-Workflow: `.github/workflows/reachability.yml`, run `41093306589` (https://github.com/auschoi96/coding-agent-platform/actions/runs/41093306589).
+Workflow: `.github/workflows/reachability.yml` (removed in plan v3 because it contained shell logic; the file is preserved in commit `8b24214`), run `41093306589` (https://github.com/auschoi96/coding-agent-platform/actions/runs/41093306589).
 
 ```
 runner egress IP: 104.209.5.162
