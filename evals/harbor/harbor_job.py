@@ -1,0 +1,82 @@
+"""Run a Harbor job from a Databricks Job: the orchestrator runs here, each trial in its own Databricks Sandbox."""
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from databricks.sdk import WorkspaceClient
+
+
+def main() -> int:
+    p = argparse.ArgumentParser()
+    p.add_argument("--task", default="hello-world/hello-world")
+    p.add_argument("--agent", default="claude-code")
+    p.add_argument("--model", default="anthropic/system.ai.claude-haiku-5-5")
+    p.add_argument("--agent-version", default="2.1.312")
+    p.add_argument("--attempts", type=int, default=3)
+    p.add_argument("--n-concurrent", type=int, default=3)
+    p.add_argument("--code-dir", required=True, help="Workspace directory holding the cap_harbor package")
+    p.add_argument("--volume", default="/Volumes/austin_choi_coding_agent_sandbox/cap_evals/harbor_runs")
+    p.add_argument("--spans-table", default="austin_choi_coding_agent_sandbox.cap_traces.harbor_otel_spans")
+    a = p.parse_args()
+
+    w = WorkspaceClient()
+    host = w.config.host.rstrip("/")
+    token = w.config.authenticate()["Authorization"].split(" ", 1)[1]
+    run_id = f"job-{int(time.time())}"
+    local_out = Path("/tmp/harbor-jobs") / run_id
+
+    otel = {
+        "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+        "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
+        "OTEL_TRACES_EXPORTER": "otlp",
+        "OTEL_METRICS_EXPORTER": "none",
+        "OTEL_LOGS_EXPORTER": "none",
+        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": f"{host}/api/2.0/otel/v1/traces",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS": f"Authorization=Bearer {token},X-Databricks-UC-Table-Name={a.spans_table}",
+        "OTEL_LOG_USER_PROMPTS": "1",
+        "OTEL_LOG_TOOL_DETAILS": "1",
+        "OTEL_TRACES_EXPORT_INTERVAL": "1000",
+        "OTEL_RESOURCE_ATTRIBUTES": f"harbor.task={a.task.split('/')[-1]},harbor.run={run_id},cap.env=dev",
+    }
+    cmd = [
+        sys.executable, "-c", "from harbor.cli.main import app; app()",
+        "run", "-y", "-t", a.task, "-a", a.agent, "-m", a.model, "--ak", f"version={a.agent_version}",
+        "-k", str(a.attempts), "-n", str(a.n_concurrent),
+        "-e", "cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment", "-o", str(local_out),
+    ]
+    for key, value in otel.items():
+        cmd += ["--ae", f"{key}={value}"]
+    env = {
+        **os.environ,
+        # The subprocess has no notebook context, so the runtime credential provider can't work there.
+        "DATABRICKS_HOST": host,
+        "DATABRICKS_TOKEN": token,
+        "DATABRICKS_AUTH_TYPE": "pat",
+        "ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic",
+        "ANTHROPIC_AUTH_TOKEN": token,
+        "PYTHONPATH": os.pathsep.join([a.code_dir, os.environ.get("PYTHONPATH", "")]),
+    }
+    started = time.time()
+    proc = subprocess.run(cmd, env=env)
+    print(f"harbor exit {proc.returncode} after {time.time() - started:.0f}s")
+
+    dest = Path(a.volume) / run_id
+    shutil.copytree(local_out, dest)
+    for result in sorted(dest.glob("*/result.json")):
+        summary = json.loads(result.read_text())
+        print("result", result.relative_to(dest), json.dumps(summary.get("stats", summary), default=str)[:1500])
+    print("outputs", dest, "run", run_id)
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    # Databricks Python tasks treat any SystemExit, even 0, as a failure (and then retry), so only raise on error.
+    if main() != 0:
+        raise RuntimeError("Harbor job failed; see the run output above")

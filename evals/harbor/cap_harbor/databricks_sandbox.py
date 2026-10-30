@@ -1,0 +1,316 @@
+"""Harbor environment backed by Databricks Sandbox: one fresh sandbox per trial.
+
+Sandboxes are microVMs that can't run nested containers, so the task's
+``environment/Dockerfile`` is replayed on the sandbox's Ubuntu 24.04 image with
+Harbor's own Dockerfile replay. Run with ``-e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import re
+import shlex
+import shutil
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import override
+
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.service import sandbox as sb
+from google.protobuf.duration_pb2 import Duration
+
+from harbor.environments.base import BaseEnvironment, ExecResult, SandboxBuildFailedError
+from harbor.environments.capabilities import EnvironmentCapabilities
+from harbor.environments.snowflake.dockerfile_replay import CopyStep, RunStep, plan_from_dockerfile
+from harbor.environments.tar_transfer import (
+    extract_dir_from_bytes,
+    pack_dir_to_bytes,
+    remote_pack_command,
+    remote_unpack_command,
+    tar_pack_succeeded,
+)
+from harbor.models.environment_type import EnvironmentType
+
+# Linux caps one argv string at 128 KiB; exec-sync returns at most 512 KiB of stdout.
+_ARG_CHUNK = 96 * 1024
+_OUT_CHUNK = 384 * 1024
+# The SDK's HTTP read timeout is 60 s and it retries on timeout, so longer commands
+# run in the background and are polled instead of holding the request open.
+_SYNC_LIMIT_SEC = 40
+_POLL_SEC = 2
+_SCRATCH = "/tmp/.harbor"
+_SANDBOX_IMAGE = "ubuntu:24.04"
+
+
+class DatabricksSandboxEnvironment(BaseEnvironment):
+    def __init__(
+        self,
+        environment_dir: Path,
+        environment_name: str,
+        session_id: str,
+        trial_paths,
+        task_env_config,
+        *args,
+        profile: str | None = None,
+        inactivity_timeout_min: int = 60,
+        keep_sandbox: bool = False,
+        **kwargs,
+    ):
+        self._client = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
+        self._inactivity_timeout_min = int(inactivity_timeout_min)
+        self._keep_sandbox = str(keep_sandbox).lower() in ("1", "true", "yes")
+        self._sandbox_name: str | None = None
+        self._image_env: dict[str, str] = {}
+        self._workdir: str | None = None
+        super().__init__(
+            environment_dir=environment_dir,
+            environment_name=environment_name,
+            session_id=session_id,
+            trial_paths=trial_paths,
+            task_env_config=task_env_config,
+            *args,
+            **kwargs,
+        )
+
+    @staticmethod
+    @override
+    def type() -> EnvironmentType:
+        # Harbor's enum has no Databricks entry; SNOWFLAKE is the other
+        # replay-based, non-container provider and is only used in messages.
+        return EnvironmentType.SNOWFLAKE
+
+    @property
+    @override
+    def capabilities(self) -> EnvironmentCapabilities:
+        return EnvironmentCapabilities()
+
+    @override
+    def _validate_definition(self) -> None:
+        if not (self.environment_dir / "Dockerfile").exists():
+            raise ValueError(
+                "Databricks Sandbox replays environment/Dockerfile; custom sandbox "
+                "images aren't available, so docker_image-only tasks are unsupported."
+            )
+
+    # ---- lifecycle -------------------------------------------------------------
+
+    @override
+    async def start(self, force_build: bool) -> None:
+        # Sandbox IDs follow AIP-122: lowercase letters, digits and hyphens, starting with a letter.
+        slug = re.sub(r"[^a-z0-9]+", "-", self.session_id.lower()).strip("-")[:40].rstrip("-")
+        sandbox_id = f"harbor-{slug}-{uuid.uuid4().hex[:6]}"
+        spec = sb.SandboxSpec(compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=self._inactivity_timeout_min * 60)))
+        created = await asyncio.to_thread(
+            self._client.sandbox.create_sandbox,
+            sandbox=sb.Sandbox(display_name=sandbox_id, spec=spec),
+            sandbox_id=sandbox_id,
+        )
+        self._sandbox_name = created.name
+        await self._wait_running()
+        try:
+            await self._raw(f"mkdir -p {_SCRATCH}")
+            plan = self._plan()
+            if plan.base_image != _SANDBOX_IMAGE:
+                self.logger.warning(f"Replaying a {plan.base_image} Dockerfile onto the sandbox's {_SANDBOX_IMAGE}; results may differ")
+            await self._replay(plan)
+            if workdir := (self.task_env_config.workdir or self._workdir):
+                await self.exec(f"mkdir -p {shlex.quote(workdir)}", user="root")
+            await self.ensure_dirs(self._mount_targets(writable_only=True))
+            await self._upload_environment_dir_after_start()
+        except Exception:
+            await self.stop(delete=True)
+            raise
+
+    def _plan(self):
+        # Harbor's replay rejects comments before FROM (Terminal-Bench puts a canary line there), so plan
+        # from a comment-free copy of the build context; COPY steps still read the original environment_dir.
+        with tempfile.TemporaryDirectory(prefix="harbor-dbx-") as tmp:
+            context = Path(tmp) / "env"
+            shutil.copytree(self.environment_dir, context)
+            dockerfile = context / "Dockerfile"
+            lines = dockerfile.read_text().splitlines()
+            dockerfile.write_text("\n".join(line for line in lines if not line.lstrip().startswith("#")) + "\n")
+            return plan_from_dockerfile(dockerfile)
+
+    async def _wait_running(self, timeout_s: int = 600) -> None:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            s = await asyncio.to_thread(self._client.sandbox.get_sandbox, self._sandbox_name)
+            state = str(s.status.state if s.status else "")
+            if state.endswith("RUNNING"):
+                return
+            if "FAIL" in state or "ERROR" in state or time.monotonic() > deadline:
+                raise SandboxBuildFailedError(f"Sandbox {self._sandbox_name} did not start: {state}")
+            await asyncio.sleep(3)
+
+    @override
+    async def stop(self, delete: bool) -> None:
+        if self._sandbox_name is None:
+            return
+        name, self._sandbox_name = self._sandbox_name, None
+        if delete and not self._keep_sandbox:
+            try:
+                await asyncio.to_thread(self._client.sandbox.delete_sandbox, name)
+            except Exception as exc:  # noqa: BLE001 - cleanup must not mask the trial result
+                self.logger.error(f"Failed to delete sandbox {name}: {exc}")
+
+    async def _replay(self, plan) -> None:
+        self._image_env = dict(plan.env)
+        for step in plan.steps:
+            if isinstance(step, RunStep):
+                result = await self.exec(step.command, cwd=step.workdir, env=step.env, user=step.user or "root")
+                if result.return_code != 0:
+                    raise SandboxBuildFailedError(
+                        f"Dockerfile RUN failed ({result.return_code}): {step.command[:200]}\n"
+                        f"{(result.stderr or result.stdout or '')[-2000:]}"
+                    )
+            elif isinstance(step, CopyStep):
+                await self._replay_copy(step)
+        self._workdir = plan.workdir if plan.workdir != "/" else None
+
+    async def _replay_copy(self, step: CopyStep) -> None:
+        context = self.environment_dir.resolve()
+        for raw in step.sources:
+            src = (context / (raw.lstrip("/") or ".")).resolve()
+            if not src.is_relative_to(context) or not src.exists():
+                raise SandboxBuildFailedError(f"COPY source not found in build context: {raw}")
+            if src.is_dir():
+                await self.upload_dir(src, step.dest)
+            else:
+                dest = f"{step.dest.rstrip('/')}/{src.name}" if (step.dest_is_dir or step.dest.endswith("/")) else step.dest
+                await self.upload_file(src, dest)
+            if step.chown:
+                await self.exec(f"chown -R {shlex.quote(step.chown)} {shlex.quote(step.dest)}", user="root")
+            if step.chmod:
+                await self.exec(f"chmod -R {shlex.quote(step.chmod)} {shlex.quote(step.dest)}", user="root")
+
+    # ---- command execution -------------------------------------------------------
+
+    async def _raw(self, script: str, *, timeout_s: int = _SYNC_LIMIT_SEC, envs: dict[str, str] | None = None):
+        """Run a short bash script as the sandbox user and return (exit_code, stdout, stderr)."""
+        if self._sandbox_name is None:
+            raise RuntimeError("Databricks Sandbox is not running (start failed or the trial already stopped)")
+        r = await asyncio.to_thread(
+            self._client.sandbox.execute_command_sync,
+            self._sandbox_name,
+            "/bin/bash",
+            args=["-c", script],
+            envs=envs,
+            execution_timeout=Duration(seconds=timeout_s),
+        )
+        code = r.exit_code if r.exit_code is not None else -1
+        return code, r.stdout or "", r.stderr or ""
+
+    def _wrap(self, command: str, cwd: str | None, env: dict[str, str] | None, user) -> tuple[str, str]:
+        exports = "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in {**self._image_env, **(env or {})}.items())
+        workdir = cwd or self.task_env_config.workdir or self._workdir
+        body = f"{exports}{'cd ' + shlex.quote(workdir) + ' || exit 1' + chr(10) if workdir else ''}{command}\n"
+        if user is None or str(user) in ("root", "0"):
+            # Look like a container's root: installers such as Claude Code's refuse to run when SUDO_USER is set.
+            runner = "sudo -n -H env -u SUDO_USER -u SUDO_UID -u SUDO_GID -u SUDO_COMMAND bash"
+        else:
+            runner = f"sudo -n -H -u {shlex.quote(str(user))} bash"
+        return body, runner
+
+    @override
+    async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None) -> ExecResult:
+        user = self._resolve_user(user)
+        env = self._merge_env(env)
+        body, runner = self._wrap(command, cwd, env, user)
+        job = uuid.uuid4().hex[:12]
+        script = f"{_SCRATCH}/{job}.sh"
+        await self._write_text(script, body)
+        if timeout_sec is not None and timeout_sec <= _SYNC_LIMIT_SEC:
+            code, out, err = await self._raw(f"{runner} {script}", timeout_s=int(timeout_sec) + 5)
+            await self._raw(f"rm -f {script}")
+            return ExecResult(stdout=out, stderr=err, return_code=code)
+        base = f"{_SCRATCH}/{job}"
+        await self._raw(
+            f"setsid nohup bash -c '{runner} {script} > {base}.out 2> {base}.err; echo $? > {base}.rc' "
+            f">/dev/null 2>&1 & echo $! > {base}.pid"
+        )
+        deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
+        while True:
+            code, out, _ = await self._raw(f"cat {base}.rc 2>/dev/null")
+            if out.strip():
+                return_code = int(out.strip())
+                break
+            if deadline is not None and time.monotonic() > deadline:
+                await self._raw(f"kill -- -$(cat {base}.pid) 2>/dev/null; sudo -n pkill -f {script}")
+                return_code = 124
+                break
+            await asyncio.sleep(_POLL_SEC)
+        stdout = (await self._read_bytes(f"{base}.out")).decode(errors="replace")
+        stderr = (await self._read_bytes(f"{base}.err")).decode(errors="replace")
+        await self._raw(f"rm -f {base}.* {script}")
+        return ExecResult(stdout=stdout, stderr=stderr, return_code=return_code)
+
+    # ---- file transfer -------------------------------------------------------------
+
+    async def _write_bytes(self, remote_path: str, data: bytes) -> None:
+        encoded = base64.b64encode(data).decode()
+        staged = f"{remote_path}.b64"
+        await self._raw(f": > {shlex.quote(staged)}")
+        for i in range(0, len(encoded), _ARG_CHUNK):
+            code, _, err = await self._raw(f'printf %s "$CHUNK" >> {shlex.quote(staged)}', envs={"CHUNK": encoded[i : i + _ARG_CHUNK]})
+            if code != 0:
+                raise RuntimeError(f"Upload chunk failed for {remote_path}: {err}")
+        code, _, err = await self._raw(f"base64 -d {shlex.quote(staged)} > {shlex.quote(remote_path)} && rm -f {shlex.quote(staged)}")
+        if code != 0:
+            raise RuntimeError(f"Upload decode failed for {remote_path}: {err}")
+
+    async def _write_text(self, remote_path: str, text: str) -> None:
+        await self._write_bytes(remote_path, text.encode())
+
+    async def _read_bytes(self, remote_path: str) -> bytes:
+        staged = f"{_SCRATCH}/{uuid.uuid4().hex[:12]}.b64"
+        code, _, err = await self._raw(f"sudo -n base64 -w0 {shlex.quote(remote_path)} > {staged} && stat -c %s {staged}")
+        if code != 0:
+            raise RuntimeError(f"Download failed for {remote_path}: {err}")
+        _, size_out, _ = await self._raw(f"stat -c %s {staged}")
+        size = int(size_out.strip() or 0)
+        parts = []
+        for off in range(0, size, _OUT_CHUNK):
+            _, out, _ = await self._raw(f"tail -c +{off + 1} {staged} | head -c {_OUT_CHUNK}")
+            parts.append(out)
+        await self._raw(f"rm -f {staged}")
+        return base64.b64decode("".join(parts))
+
+    @override
+    async def upload_file(self, source_path, target_path: str) -> None:
+        staged = f"{_SCRATCH}/{uuid.uuid4().hex[:12]}.bin"
+        await self._write_bytes(staged, Path(source_path).read_bytes())
+        code, _, err = await self._raw(
+            f"sudo -n mkdir -p {shlex.quote(str(Path(target_path).parent))} && sudo -n mv {staged} {shlex.quote(target_path)}"
+        )
+        if code != 0:
+            raise RuntimeError(f"Failed to place {target_path}: {err}")
+
+    @override
+    async def upload_dir(self, source_dir, target_dir: str) -> None:
+        staged = f"{_SCRATCH}/{uuid.uuid4().hex[:12]}.tgz"
+        buffer = await asyncio.to_thread(pack_dir_to_bytes, source_dir, compress=True)
+        await self._write_bytes(staged, buffer.getvalue())
+        result = await self.exec(f"{remote_unpack_command(staged, target_dir, no_same_owner=True)} && rm -f {staged}", user="root", timeout_sec=_SYNC_LIMIT_SEC)
+        if result.return_code != 0:
+            raise RuntimeError(f"Failed to extract upload into {target_dir!r}: {result.stderr or result.stdout}")
+
+    @override
+    async def download_file(self, source_path: str, target_path) -> None:
+        data = await self._read_bytes(source_path)
+        target = Path(target_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    @override
+    async def download_dir(self, source_dir: str, target_dir) -> None:
+        staged = f"{_SCRATCH}/{uuid.uuid4().hex[:12]}.tgz"
+        result = await self.exec(remote_pack_command(source_dir, staged), user="root", timeout_sec=_SYNC_LIMIT_SEC)
+        if not tar_pack_succeeded(result.return_code, stdout=result.stdout, stderr=result.stderr, logger=self.logger):
+            raise RuntimeError(f"Failed to pack {source_dir!r}: {result.stderr or result.stdout}")
+        data = await self._read_bytes(staged)
+        await asyncio.to_thread(extract_dir_from_bytes, data, target_dir)
+        await self.exec(f"rm -f {staged}", user="root", timeout_sec=_SYNC_LIMIT_SEC)
