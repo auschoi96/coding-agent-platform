@@ -22,6 +22,18 @@ variable "workspace_id" {
   default     = "7474652013941669"
 }
 
+variable "account_id" {
+  description = "Account ID of the workspace; names the service principal rule sets."
+  type        = string
+  default     = "0d26daa6-5e44-4c97-a497-ef015f91254a"
+}
+
+variable "eval_job_deployers" {
+  description = "Principals that deploy bundles/evals besides cap-ci, as ACL principal IDs (users/<email>, groups/<name>, servicePrincipals/<application id>). They get servicePrincipal.user on cap-eval."
+  type        = list(string)
+  default     = ["users/austin.choi@databricks.com"]
+}
+
 variable "warehouse_id" {
   description = "SQL warehouse that creates the T0 views."
   type        = string
