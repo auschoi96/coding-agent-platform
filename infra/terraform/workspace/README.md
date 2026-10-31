@@ -76,4 +76,9 @@ unset ACTIONS_RUNNER_INPUT_TOKEN
 
 Behind TLS inspection that breaks Docker Hub pulls inside Colima, pre-load dflook's base image (`FROM danielflook/terraform-github-actions-base:latest`) from the host:
 `crane pull --platform linux/arm64 danielflook/terraform-github-actions-base:latest base.tar && docker load -i base.tar`.
+Where policy blocks `pypi.org` (Databricks laptops map it to 127.0.0.1 and use `pypi-proxy.dev.databricks.com`), dflook's image build fails at
+`pip install`. Layer the mirror onto the pre-loaded base, which the build then uses as its `FROM`:
+`docker tag danielflook/terraform-github-actions-base:latest cap/dflook-base-upstream:latest`, then build
+`FROM cap/dflook-base-upstream:latest` + `RUN printf "[global]\nindex-url = <mirror>/simple\n" > /etc/pip.conf` and tag it
+`danielflook/terraform-github-actions-base:latest`.
 Remove the runner with `docker rm -f cap-gh-runner`, then delete `cap-dev-laptop` under the repo's Settings → Actions → Runners.
