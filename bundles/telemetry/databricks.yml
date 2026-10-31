@@ -22,8 +22,9 @@ variables:
 targets:
   dev:
     default: true
+    # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile coding-agent-platform-sandbox.
     workspace:
-      profile: coding-agent-platform-sandbox
+      host: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
     variables:
       catalog: austin_choi_coding_agent_sandbox
       warehouse_id: ade5140aff651f9c

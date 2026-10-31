@@ -14,6 +14,8 @@ sync:
 variables:
   catalog:
     description: Catalog that holds the kit's cap_* schemas.
+  ci_application_id:
+    description: Application ID of SP cap-ci, which deploys this bundle (output service_principals.ci of infra/terraform/workspace).
   eval_application_id:
     description: Application ID of SP cap-eval (output service_principals.eval of infra/terraform/workspace).
   eval_warehouse_id:
@@ -25,16 +27,18 @@ variables:
 # cap-eval reads the deployed code from the bundle folder; it needs no other permission on this bundle's resources.
 permissions:
   - level: CAN_MANAGE
-    user_name: ${workspace.current_user.userName}
+    service_principal_name: ${var.ci_application_id}
   - level: CAN_VIEW
     service_principal_name: ${var.eval_application_id}
 
 targets:
   dev:
     default: true
+    # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile coding-agent-platform-sandbox.
     workspace:
-      profile: coding-agent-platform-sandbox
+      host: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
     variables:
       catalog: austin_choi_coding_agent_sandbox
+      ci_application_id: a2040092-1d23-4dde-aa65-a4bfeb37f30b
       eval_application_id: 552bb474-ac77-4cce-a5bb-8b9055ccc016
       eval_warehouse_id: 7e5a4cc646905c1b
