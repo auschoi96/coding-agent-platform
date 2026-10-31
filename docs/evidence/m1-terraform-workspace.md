@@ -40,6 +40,12 @@ Terraform 1.17.1, `databricks/databricks` 1.140.0. Applied from the laptop as `a
 3. Second run: `Principal 'cap-ci' does not have USE CATALOG`. Workspace admin carries no UC privileges. Fixed with `databricks_grant.catalog_ci` (`USE_CATALOG`, `USE_SCHEMA`, `MANAGE`; Austin approved).
 4. Third run: `No changes`, exit 0. The developer's plan is also still exit 0.
 
+## First GitHub run (PR #1): blocked by the workspace IP access list
+- Run `41180641711` (`ubuntu-latest`) failed fast at `databricks current-user me`, as designed: `Source IP address: 172.183.133.246 is blocked by Databricks IP ACL for workspace: 7474652013941669`.
+- The workspace's only list is `fevm-managed-allowlist-DoNotModify` (ALLOW, 381 entries, FE-managed; not modified). GitHub-hosted runner IPs aren't static. M0's single dais-demo sample happened to be admitted.
+- Austin chose a self-hosted runner on the laptop (2026-10-31). From a Colima container, the workspace (401, auth required, not IP-blocked), `api.github.com` and `registry.terraform.io` are all reachable; only Docker Hub is TLS-inspected. `ghcr.io/actions/actions-runner:2.338.2` pulls and has docker, jq, sudo and curl. dflook's base image, pre-loaded with crane, is used by `docker build` without a pull.
+- The workflow now uses `runs-on: [self-hosted, cap-dev]`. Setup is in the README.
+
 ## Open
-- The CI workflow `.github/workflows/terraform-workspace.yml` is written but not yet run on GitHub. It needs the repo secret (README) and a PR.
+- The CI workflow needs a successful run on the self-hosted runner: a PR plan comment, then an apply on merge.
 - The probe SP's own calls (positive, 403 when ungranted, 429 at 1 QPM) are step 5.

@@ -34,7 +34,9 @@ env:
 
 jobs:
   dev:
-    runs-on: ubuntu-latest
+    # The dev workspace's IP access list (FE-managed) blocks GitHub-hosted runners, so this runs on a self-hosted runner
+    # inside an allowed network (infra/terraform/workspace/README.md). Use ubuntu-latest where the workspace admits runner IPs.
+    runs-on: [self-hosted, cap-dev]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: databricks/setup-cli@9625fdde9ba2607df0087e0d3ec7449198bf2180 # v1.23.0

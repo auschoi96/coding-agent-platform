@@ -52,3 +52,28 @@ databricks api get "/api/2.1/unity-catalog/secrets/austin_choi_coding_agent_sand
 ```
 
 The secret expires 30 days after minting (2026-11-30). Rotate it by minting a new one into the same UC secret and re-running the copy.
+
+### Runner
+
+The dev workspace's only IP access list (`fevm-managed-allowlist-DoNotModify`, FE-managed) blocks GitHub-hosted runners
+(`Source IP address: … is blocked by Databricks IP ACL`). The workflow therefore runs on a self-hosted runner (labels `self-hosted`, `cap-dev`)
+inside an allowed network. Customers with IP access lists or Private Link need the same thing in their own network.
+
+For dev, the official `actions/runner` image runs in Colima, using Colima's Docker for dflook's container actions. The work directory has the
+same path in the VM and the runner, so action containers mount the workspace correctly:
+
+```bash
+IMG=ghcr.io/actions/actions-runner:2.338.2
+SOCKGID=$(docker run --rm -v /var/run/docker.sock:/s --entrypoint stat $IMG -c %g /s)
+docker run --rm --user 0 -v /tmp/cap-runner:/tmp/cap-runner --entrypoint bash $IMG -c "mkdir -p /tmp/cap-runner/work && chown -R 1001:1001 /tmp/cap-runner"
+export ACTIONS_RUNNER_INPUT_TOKEN=$(gh api -X POST repos/auschoi96/coding-agent-platform/actions/runners/registration-token --jq .token)
+docker run -d --name cap-gh-runner --group-add "$SOCKGID" -v /var/run/docker.sock:/var/run/docker.sock -v /tmp/cap-runner:/tmp/cap-runner \
+  -e ACTIONS_RUNNER_INPUT_TOKEN --entrypoint bash $IMG -c './config.sh --url https://github.com/auschoi96/coding-agent-platform \
+  --name cap-dev-laptop --labels cap-dev --work /tmp/cap-runner/work --unattended --disableupdate --replace \
+  && unset ACTIONS_RUNNER_INPUT_TOKEN && exec ./run.sh'
+unset ACTIONS_RUNNER_INPUT_TOKEN
+```
+
+Behind TLS inspection that breaks Docker Hub pulls inside Colima, pre-load dflook's base image (`FROM danielflook/terraform-github-actions-base:latest`) from the host:
+`crane pull --platform linux/arm64 danielflook/terraform-github-actions-base:latest base.tar && docker load -i base.tar`.
+Remove the runner with `docker rm -f cap-gh-runner`, then delete `cap-dev-laptop` under the repo's Settings → Actions → Runners.
