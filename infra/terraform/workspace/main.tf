@@ -38,6 +38,20 @@ resource "databricks_service_principal" "eval" {
   workspace_access = true
 }
 
+# Deploying a Job with run_as cap-eval needs the servicePrincipal.user role on it; workspace admin isn't enough. This rule
+# set is authoritative, so it also keeps cap-ci (which creates the SP) as its manager.
+resource "databricks_access_control_rule_set" "eval" {
+  name = "accounts/${var.account_id}/servicePrincipals/${databricks_service_principal.eval.application_id}/ruleSets/default"
+  grant_rules {
+    principals = [databricks_service_principal.ci.acl_principal_id]
+    role       = "roles/servicePrincipal.manager"
+  }
+  grant_rules {
+    principals = concat([databricks_service_principal.ci.acl_principal_id], var.eval_job_deployers)
+    role       = "roles/servicePrincipal.user"
+  }
+}
+
 # ---- Catalog and schema access ----------------------------------------------------
 
 # CI applies this configuration, which reads and changes grants across the kit catalog (including catalog-level grants).
