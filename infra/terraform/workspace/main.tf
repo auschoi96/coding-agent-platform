@@ -5,6 +5,9 @@ provider "databricks" {
 locals {
   gateway_schema = "${var.catalog}.cap_gateway"
   model_services = ["coding_default", "coding_fast"]
+  # Trace location of MLflow experiment cap-harbor-evals (bundles/evals), table prefix "harbor".
+  harbor_trace_tables = ["harbor_otel_spans", "harbor_otel_logs", "harbor_otel_metrics", "harbor_otel_annotations"]
+  harbor_trace_views  = ["harbor_trace_unified", "harbor_trace_metadata"]
 }
 
 # ---- Service principals ----------------------------------------------------------
@@ -27,6 +30,12 @@ import {
 
 resource "databricks_service_principal" "image_publisher" {
   display_name = "cap-image-publisher"
+}
+
+# Runs the Harbor regression eval Job (bundles/evals): creates the trial sandboxes, calls the gateway, writes traces and results.
+resource "databricks_service_principal" "eval" {
+  display_name     = "cap-eval"
+  workspace_access = true
 }
 
 # ---- Catalog and schema access ----------------------------------------------------
@@ -87,11 +96,70 @@ resource "databricks_grant" "gateway_probe" {
   privileges = ["USE_SCHEMA"]
 }
 
+resource "databricks_grant" "catalog_eval" {
+  catalog    = var.catalog
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["USE_CATALOG"]
+}
+
+resource "databricks_grant" "gateway_eval" {
+  schema     = local.gateway_schema
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["USE_SCHEMA"]
+}
+
+# Trials start from the -sandbox task images.
+resource "databricks_grant" "images_eval" {
+  schema     = "${var.catalog}.cap_images"
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["USE_SCHEMA", "READ_VOLUME"]
+}
+
+resource "databricks_grant" "evals_eval" {
+  schema     = "${var.catalog}.cap_evals"
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["USE_SCHEMA"]
+}
+
+resource "databricks_grant" "harbor_runs_eval" {
+  volume     = "${var.catalog}.cap_evals.harbor_runs"
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["READ_VOLUME", "WRITE_VOLUME"]
+}
+
+resource "databricks_grant" "traces_eval" {
+  schema     = "${var.catalog}.cap_traces"
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["USE_SCHEMA"]
+}
+
+# Only the Harbor experiment's trace location: OTel spans in, reward feedback into the annotations table.
+resource "databricks_grant" "harbor_traces_eval" {
+  for_each   = toset(local.harbor_trace_tables)
+  table      = "${var.catalog}.cap_traces.${each.key}"
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+resource "databricks_grant" "harbor_trace_views_eval" {
+  for_each   = toset(local.harbor_trace_views)
+  table      = "${var.catalog}.cap_traces.${each.key}"
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
 # ---- Gateway services ---------------------------------------------------------------
 
 resource "databricks_grant" "model_service_probe" {
   for_each      = toset(local.model_services)
   model_service = "${local.gateway_schema}.${each.key}"
   principal     = databricks_service_principal.probe.application_id
+  privileges    = ["EXECUTE"]
+}
+
+resource "databricks_grant" "model_service_eval" {
+  for_each      = toset(local.model_services)
+  model_service = "${local.gateway_schema}.${each.key}"
+  principal     = databricks_service_principal.eval.application_id
   privileges    = ["EXECUTE"]
 }
