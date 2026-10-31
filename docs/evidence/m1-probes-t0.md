@@ -57,10 +57,12 @@ its UC secret into memory only and used `urllib`, because the SDK's client retri
 - **Ad-hoc check:** each view's SQL, rendered for dev, ran on the Serverless Starter Warehouse. The requests and daily views showed today's `cap-probe` and developer rows. The cost view attributes `MODEL_SERVING` DBUs to `cap_gateway.coding_default` / `coding_fast` through `usage_metadata.ai_gateway.endpoint_name`, plus separate small `AI_GATEWAY` rows per service.
 - **Provider behavior (scratch config, local state, view `cap_obs.zz_tf_view_test`, since destroyed):** after the apply, `plan -detailed-exitcode` exits 0. A changed definition plans as `update in-place`, adds the new column, and the next plan exits 0 again. Views aren't dropped and recreated, so grants on them survive.
 - **CI identity:** `cap-ci` had only `MANAGE` / `USE_SCHEMA` on `cap_obs`, inherited from the catalog, and no `CREATE_TABLE`. The module now grants it `USE_SCHEMA` + `CREATE_TABLE` on `cap_obs` (`databricks_grant.obs_ci`), and the views depend on that grant. The local plan as `cap-ci` shows `4 to add, 0 to change, 0 to destroy`.
+- **Applied by CI (PR #6, run `41243263004`):** `Apply complete! Resources: 4 added, 0 changed, 0 destroyed`. The views are owned by `cap-ci`, and the next local plan exits 0.
+- **Readers need an explicit grant.** As the catalog owner, the developer got `INSUFFICIENT_PERMISSIONS … does not have SELECT on Table '…cap_obs.gateway_requests'`. Owning a parent lets you grant on the objects beneath it, but doesn't let you read objects someone else owns. The module now grants `USE_SCHEMA` + `SELECT` on `cap_obs` to `var.obs_readers` (dev: the developer; production: a platform-admin account group). The dashboard (viewer's rights) and the alert (owner's rights) both depend on it.
 - **Shared FE metastore:** every principal checked (`cap-ci`, `cap-probe`, the developer) has `SELECT` on catalog `system`, inherited. A customer metastore normally restricts system tables, which is why the views (owner's rights) exist.
 
 ## Not done yet
-- **Terraform apply of the views:** through the PR (dflook), as `cap-ci`.
+- **Reader grant:** goes through a PR.
 - **`bundles/telemetry` deploy** (dashboard and absence alert) waits on the views.
 - **The first CI probe run:** repo secret `CAP_PROBE_CLIENT_SECRET` and variables `NPM_REGISTRY` / `UV_DEFAULT_INDEX` were set at 21:16 UTC.
 - **The absence alert firing check** comes after that.

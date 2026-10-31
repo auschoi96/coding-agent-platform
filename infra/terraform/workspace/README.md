@@ -29,11 +29,12 @@ Run with a clean environment: developer shells export `DATABRICKS_*`, which reta
 
 ## Identities
 
-| SP | Purpose | Access |
+| Principal | Purpose | Access |
 |---|---|---|
 | `cap-ci` | Runs Terraform and bundle deploys from GitHub Actions; owns the T0 views in `cap_obs` | Lakebase role on `cap-tfstate` (`bundles/core`). Its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`. |
 | `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default` and `coding_fast` |
 | `cap-image-publisher` | Pushes `-sandbox` images to Artifact Registry | `USE_CATALOG`; `USE_SCHEMA`, `CREATE_VOLUME`, `WRITE_VOLUME`, `READ_VOLUME` on `cap_images`. Its OAuth secret is UC secret `cap_secrets.cap_image_publisher_oauth`. Imported from the image spike. |
+| `var.obs_readers` (dev: the developer) | Read the T0 views: dashboard viewers and alert owners | `USE_SCHEMA`, `SELECT` on `cap_obs` (`databricks_grant.obs_readers`). In production, use a platform-admin account group. |
 
 ## CI (`.github/workflows/terraform-workspace.yml`)
 

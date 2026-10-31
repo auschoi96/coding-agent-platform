@@ -45,6 +45,14 @@ resource "databricks_grant" "obs_ci" {
   privileges = ["USE_SCHEMA", "CREATE_TABLE"]
 }
 
+# The T0 dashboard queries with each viewer's rights and an alert with its owner's; owning the catalog doesn't grant reads.
+resource "databricks_grant" "obs_readers" {
+  for_each   = toset(var.obs_readers)
+  schema     = "${var.catalog}.cap_obs"
+  principal  = each.key
+  privileges = ["USE_SCHEMA", "SELECT"]
+}
+
 resource "databricks_grant" "catalog_probe" {
   catalog    = var.catalog
   principal  = databricks_service_principal.probe.application_id
