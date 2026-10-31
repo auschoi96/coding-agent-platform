@@ -1,0 +1,47 @@
+# The workspace's published coding-agent config (singleton, Beta). There is no Databricks provider resource for it (gap 1),
+# so magodo/restful manages it over REST as cap-ci. Publishing requires a workspace admin.
+
+data "databricks_group" "admins" {
+  display_name = "admins"
+}
+
+resource "databricks_group_member" "ci_admin" {
+  group_id  = data.databricks_group.admins.id
+  member_id = databricks_service_principal.ci.id
+}
+
+provider "restful" {
+  base_url = var.workspace_host
+  security = {
+    oauth2 = {
+      client_credentials = {
+        client_id     = var.ci_client_id
+        client_secret = var.ci_client_secret
+        token_url     = "${var.workspace_host}/oidc/v1/token"
+        scopes        = ["all-apis"]
+      }
+    }
+  }
+}
+
+resource "restful_resource" "coding_agent_config" {
+  path = "/api/ai-gateway/v2/coding-agent-configs"
+  # base() keeps the last segment, so this works whether `name` is "<id>" or "coding-agent-configs/<id>".
+  read_path     = "$(path)/$base(body.name)"
+  update_method = "PATCH"
+  update_query  = { update_mask = ["*"] }
+  # update_mask=* replaces every field, so send the full body rather than a JSON merge patch.
+  merge_patch_disabled = true
+  body                 = jsondecode(file("${path.module}/../../../config/${var.environment}/coding-agent-config.json"))
+
+  depends_on = [
+    databricks_group_member.ci_admin,
+    databricks_ai_gateway_mcp_service.deepwiki,
+    databricks_grant.model_service_probe,
+  ]
+
+  lifecycle {
+    # No documented DELETE; roll back with a revert PR instead of a destroy.
+    prevent_destroy = true
+  }
+}

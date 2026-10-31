@@ -31,6 +31,13 @@ resource "databricks_service_principal" "image_publisher" {
 
 # ---- Catalog and schema access ----------------------------------------------------
 
+# CI applies this configuration, which reads and changes grants across the kit catalog (including catalog-level grants).
+resource "databricks_grant" "catalog_ci" {
+  catalog    = var.catalog
+  principal  = databricks_service_principal.ci.application_id
+  privileges = ["USE_CATALOG", "USE_SCHEMA", "MANAGE"]
+}
+
 resource "databricks_grant" "catalog_probe" {
   catalog    = var.catalog
   principal  = databricks_service_principal.probe.application_id

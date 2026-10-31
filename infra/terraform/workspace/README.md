@@ -20,6 +20,9 @@ export TF_VAR_databricks_profile=coding-agent-platform-sandbox
 terraform init && terraform plan
 ```
 
+**One-time bootstrap** after the first `terraform init`: run `state-owner.sql` as the developer who initialized the state. It makes a shared
+NOLOGIN role own the state schema and table, with every applier a member. Without it, any other identity fails with `pq: must be owner of table states`.
+
 Use `sslmode=verify-full`. With `require`, lib/pq sends no TLS SNI, and Lakebase rejects the connection (`pq: Connection does not have SNI`).
 Don't put the credential on a command line (for example `env -i PGPASSWORD=...`); export it so it stays out of argv and logs.
 Run with a clean environment: developer shells export `DATABRICKS_*`, which retargets the provider.
@@ -31,3 +34,21 @@ Run with a clean environment: developer shells export `DATABRICKS_*`, which reta
 | `cap-ci` | Runs Terraform and bundle deploys from GitHub Actions | Lakebase role on `cap-tfstate` (`bundles/core`). Its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`. |
 | `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default`, `coding_fast` and `deepwiki` |
 | `cap-image-publisher` | Pushes `-sandbox` images to Artifact Registry | `USE_CATALOG`; `USE_SCHEMA`, `CREATE_VOLUME`, `WRITE_VOLUME`, `READ_VOLUME` on `cap_images`. Its OAuth secret is UC secret `cap_secrets.cap_image_publisher_oauth`. Imported from the image spike. |
+
+## CI (`.github/workflows/terraform-workspace.yml`)
+
+PRs get a plan comment (`dflook/terraform-plan`). A merge to `main` applies the plan approved in the PR (`dflook/terraform-apply`), so changes
+must go through a PR. Direct pushes to `main` that touch these paths fail at apply. CI runs as `cap-ci`, which needs:
+- workspace admin (`databricks_group_member.ci_admin`), to manage SPs and publish the coding-agent config;
+- `USE_CATALOG`, `USE_SCHEMA`, `MANAGE` on the kit catalog (`databricks_grant.catalog_ci`);
+- its Lakebase role (`bundles/core`) and membership in `cap_tfstate_owner` (`state-owner.sql`).
+
+Copy its secret from UC to the repo secret without printing it (a repo admin runs this):
+
+```bash
+databricks api get "/api/2.1/unity-catalog/secrets/austin_choi_coding_agent_sandbox.cap_secrets.cap_ci_oauth?include_value=true" \
+  --profile coding-agent-platform-sandbox -o json | jq -r .effective_value \
+  | gh secret set DATABRICKS_CLIENT_SECRET --repo auschoi96/coding-agent-platform
+```
+
+The secret expires 30 days after minting (2026-11-30). Rotate it by minting a new one into the same UC secret and re-running the copy.

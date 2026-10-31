@@ -1,10 +1,14 @@
 terraform {
-  required_version = ">= 1.17.0"
+  required_version = "~> 1.17.1"
 
   required_providers {
     databricks = {
       source  = "databricks/databricks"
       version = "1.140.0"
+    }
+    restful = {
+      source  = "magodo/restful"
+      version = "0.25.2"
     }
   }
 
