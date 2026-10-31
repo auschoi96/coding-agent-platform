@@ -46,6 +46,12 @@ Terraform 1.17.1, `databricks/databricks` 1.140.0. Applied from the laptop as `a
 - Austin chose a self-hosted runner on the laptop (2026-10-31). From a Colima container, the workspace (401, auth required, not IP-blocked), `api.github.com` and `registry.terraform.io` are all reachable; only Docker Hub is TLS-inspected. `ghcr.io/actions/actions-runner:2.338.2` pulls and has docker, jq, sudo and curl. dflook's base image, pre-loaded with crane, is used by `docker build` without a pull.
 - The workflow now uses `runs-on: [self-hosted, cap-dev]`. Setup is in the README.
 
+## PR plan comment and apply on merge (PR #1, self-hosted runner)
+- Runner `cap-dev-laptop` (`ghcr.io/actions/actions-runner:2.338.2` in Colima; labels `self-hosted, Linux, ARM64, cap-dev`).
+- Run `41181180399`, attempt 1: dflook's image build failed at `pip install`, because laptop policy maps `pypi.org` to `127.0.0.1`. Austin layered the corporate mirror (`pypi-proxy.dev.databricks.com`) onto the pre-loaded dflook base as `/etc/pip.conf` (README).
+- Attempt 2: every step green. dflook posted the plan comment on PR #1: "No changes. Your infrastructure matches the configuration." Run `41181759126` (commit `30e2eb6`) gave the same.
+- Merged as `7e6dabc`. Push run `41181834052`: "Apply the approved plan" ran `Apply complete! Resources: 0 added, 0 changed, 0 destroyed.` A local plan afterwards exits 0.
+
 ## Open
-- The CI workflow needs a successful run on the self-hosted runner: a PR plan comment, then an apply on merge.
+- M1 exit checks still open: a model-change PR whose merge applies a real change, then a revert PR whose next plan is empty.
 - The probe SP's own calls (positive, 403 when ungranted, 429 at 1 QPM) are step 5.
