@@ -33,9 +33,11 @@ resource "databricks_service_principal" "image_publisher" {
 }
 
 # Runs the Harbor regression eval Job (bundles/evals): creates the trial sandboxes, calls the gateway, writes traces and results.
+# SQL access: MLflow reads and annotates UC-stored traces through a SQL warehouse, and the warehouse APIs need it.
 resource "databricks_service_principal" "eval" {
-  display_name     = "cap-eval"
-  workspace_access = true
+  display_name          = "cap-eval"
+  workspace_access      = true
+  databricks_sql_access = true
 }
 
 # Deploying a Job with run_as cap-eval needs the servicePrincipal.user role on it; workspace admin isn't enough. This rule
