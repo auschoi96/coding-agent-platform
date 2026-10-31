@@ -28,6 +28,12 @@ variable "warehouse_id" {
   default     = "ade5140aff651f9c"
 }
 
+variable "obs_readers" {
+  description = "Principals that read the T0 views in cap_obs (dashboard viewers, alert owners): account groups, users or SP application IDs."
+  type        = list(string)
+  default     = ["austin.choi@databricks.com"]
+}
+
 variable "workspace_host" {
   description = "Workspace URL, used by the restful provider for the coding-agent config."
   type        = string
