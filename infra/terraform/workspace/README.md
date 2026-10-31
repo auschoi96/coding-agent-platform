@@ -1,8 +1,8 @@
 # infra/terraform/workspace
 
 Workspace-level identities and access for the kit: service principals, per-principal Unity Catalog grants
-(`databricks_grant`, which is authoritative only for its one principal), and the DeepWiki MCP service with its schema-level
-UC connection. The objects it grants on (`cap_*` schemas, org model services) come from `bundles/core`, so deploy that first.
+(`databricks_grant`, which is authoritative only for its one principal), and the published coding-agent config. The MCP server in the config is
+the Databricks-managed `system.ai.genie_one_mcp`, so no UC connection is needed. A public no-auth server can't sit behind a UC connection (gap 27). The objects it grants on (`cap_*` schemas, org model services) come from `bundles/core`, so deploy that first.
 
 ## State
 
@@ -32,7 +32,7 @@ Run with a clean environment: developer shells export `DATABRICKS_*`, which reta
 | SP | Purpose | Access |
 |---|---|---|
 | `cap-ci` | Runs Terraform and bundle deploys from GitHub Actions | Lakebase role on `cap-tfstate` (`bundles/core`). Its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`. |
-| `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default`, `coding_fast` and `deepwiki` |
+| `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default` and `coding_fast` |
 | `cap-image-publisher` | Pushes `-sandbox` images to Artifact Registry | `USE_CATALOG`; `USE_SCHEMA`, `CREATE_VOLUME`, `WRITE_VOLUME`, `READ_VOLUME` on `cap_images`. Its OAuth secret is UC secret `cap_secrets.cap_image_publisher_oauth`. Imported from the image spike. |
 
 ## CI (`.github/workflows/terraform-workspace.yml`)

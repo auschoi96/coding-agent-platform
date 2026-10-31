@@ -40,7 +40,6 @@ resource "restful_resource" "coding_agent_config" {
 
   depends_on = [
     databricks_group_member.ci_admin,
-    databricks_ai_gateway_mcp_service.deepwiki,
     databricks_grant.model_service_probe,
   ]
 
