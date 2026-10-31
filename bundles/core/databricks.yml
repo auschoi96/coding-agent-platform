@@ -8,17 +8,11 @@ include:
 variables:
   catalog:
     description: Catalog that holds the kit's cap_* schemas.
+  ci_application_id:
+    description: Application ID of SP cap-ci (output service_principals.ci of infra/terraform/workspace).
   user_requests_per_minute:
     description: Per-user request limit on each org model service.
     default: 120
-  model_service_grants:
-    description: Grants on the org model services (EXECUTE for callers).
-    type: complex
-    default: []
-  gateway_schema_grants:
-    description: Grants on cap_gateway (USE_SCHEMA for callers of its services).
-    type: complex
-    default: []
 
 targets:
   dev:
@@ -27,3 +21,4 @@ targets:
       profile: coding-agent-platform-sandbox
     variables:
       catalog: austin_choi_coding_agent_sandbox
+      ci_application_id: a2040092-1d23-4dde-aa65-a4bfeb37f30b

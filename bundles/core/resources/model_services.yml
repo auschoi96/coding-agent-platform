@@ -1,4 +1,5 @@
 # Org model services: stable names that the coding-agent config points at, so the backing model can change without client changes.
+# Grants live in infra/terraform/workspace (databricks_grant per principal), not here.
 resources:
   model_services:
     coding_default:
@@ -22,7 +23,6 @@ resources:
           - key: RATE_LIMIT_KEY_USER_DEFAULT
             renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
             requests: ${var.user_requests_per_minute}
-      grants: ${var.model_service_grants}
     coding_fast:
       parent: schemas/${resources.schemas.cap_gateway.id}
       model_service_id: coding_fast
@@ -44,4 +44,3 @@ resources:
           - key: RATE_LIMIT_KEY_USER_DEFAULT
             renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
             requests: ${var.user_requests_per_minute}
-      grants: ${var.model_service_grants}

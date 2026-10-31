@@ -4,7 +4,6 @@ resources:
       catalog_name: ${var.catalog}
       name: cap_gateway
       comment: Coding-agent platform kit - org model services and MCP services.
-      grants: ${var.gateway_schema_grants}
     cap_obs:
       catalog_name: ${var.catalog}
       name: cap_obs
