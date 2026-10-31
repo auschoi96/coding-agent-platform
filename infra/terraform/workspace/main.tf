@@ -5,9 +5,9 @@ provider "databricks" {
 locals {
   gateway_schema = "${var.catalog}.cap_gateway"
   model_services = ["coding_default", "coding_fast"]
-  # Trace location of MLflow experiment cap-harbor-evals (bundles/evals), table prefix "harbor".
-  harbor_trace_tables = ["harbor_otel_spans", "harbor_otel_logs", "harbor_otel_metrics", "harbor_otel_annotations"]
-  harbor_trace_views  = ["harbor_trace_unified", "harbor_trace_metadata"]
+  # Trace location of MLflow experiment cap-evals (bundles/core), table prefix "cap_evals".
+  eval_trace_tables = ["cap_evals_otel_spans", "cap_evals_otel_logs", "cap_evals_otel_metrics", "cap_evals_otel_annotations"]
+  eval_trace_views  = ["cap_evals_trace_unified", "cap_evals_trace_metadata"]
 }
 
 # ---- Service principals ----------------------------------------------------------
@@ -133,16 +133,16 @@ resource "databricks_grant" "traces_eval" {
   privileges = ["USE_SCHEMA"]
 }
 
-# Only the Harbor experiment's trace location: OTel spans in, reward feedback into the annotations table.
-resource "databricks_grant" "harbor_traces_eval" {
-  for_each   = toset(local.harbor_trace_tables)
+# Only the eval experiment's trace location: OTel spans in, reward feedback into the annotations table.
+resource "databricks_grant" "eval_traces_eval" {
+  for_each   = toset(local.eval_trace_tables)
   table      = "${var.catalog}.cap_traces.${each.key}"
   principal  = databricks_service_principal.eval.application_id
   privileges = ["SELECT", "MODIFY"]
 }
 
-resource "databricks_grant" "harbor_trace_views_eval" {
-  for_each   = toset(local.harbor_trace_views)
+resource "databricks_grant" "eval_trace_views_eval" {
+  for_each   = toset(local.eval_trace_views)
   table      = "${var.catalog}.cap_traces.${each.key}"
   principal  = databricks_service_principal.eval.application_id
   privileges = ["SELECT"]
