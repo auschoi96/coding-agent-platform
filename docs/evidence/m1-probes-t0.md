@@ -27,6 +27,8 @@ its UC secret into memory only and used `urllib`, because the SDK's client retri
 | `cap-ci` (Austin approved this call) | Workspace admin; on `coding_fast` only `MANAGE` inherited from the catalog (UC effective permissions), no `EXECUTE` | `403 {"error_code":"PERMISSION_DENIED","message":"User does not have permission to use model service 'austin_choi_coding_agent_sandbox.cap_gateway.coding_fast'"}`. This is the **UC grant check**. Catalog `MANAGE` doesn't imply use of a service. |
 | `cap-probe` (control) | `EXECUTE` on both services | 200 |
 
+**Neither 403 is in `system.ai_gateway.usage` (gap 32).** At 21:35 UTC the table has no `status_code = 403` row for this workspace on 2026-10-31. That covers `cap-ci`'s UC denial (19:57), `cap-image-publisher`'s entitlement 403 (19:46) and step 4's legacy-model 403s. The 429s from 19:47 were present by about 20:32. So the dashboard's KPI shows 429s only, and denials have to come from `system.access.audit`.
+
 ## Probes workflow (`.github/workflows/probes.yml`)
 - **Schedule:** every 30 minutes, plus `workflow_dispatch`, plus PRs that touch `clients/`, `policies/` or the workflow.
 - **Runner:** the self-hosted `cap-dev` runner.

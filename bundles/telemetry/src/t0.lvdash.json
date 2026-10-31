@@ -17,11 +17,6 @@
           "displayName": "Success rate",
           "description": "2xx share of requests, excluding 403 and 429 (policy outcomes, not failures)",
           "expression": "SUM(`succeeded`) / NULLIF(SUM(`requests`) - SUM(`denied`) - SUM(`throttled`), 0)"
-        },
-        {
-          "displayName": "Rejected",
-          "description": "403 and 429 responses",
-          "expression": "SUM(`denied`) + SUM(`throttled`)"
         }
       ]
     },
@@ -187,7 +182,7 @@
         },
         {
           "widget": {
-            "name": "kpi-rejected",
+            "name": "kpi-throttled",
             "queries": [
               {
                 "name": "main_query",
@@ -195,8 +190,8 @@
                   "datasetName": "daily",
                   "fields": [
                     {
-                      "name": "measure(Rejected)",
-                      "expression": "MEASURE(`Rejected`)"
+                      "name": "sum(throttled)",
+                      "expression": "SUM(`throttled`)"
                     },
                     {
                       "name": "daily(event_date)",
@@ -212,8 +207,8 @@
               "widgetType": "counter",
               "encodings": {
                 "value": {
-                  "fieldName": "measure(Rejected)",
-                  "displayName": "403 + 429"
+                  "fieldName": "sum(throttled)",
+                  "displayName": "429s"
                 },
                 "period": {
                   "fieldName": "daily(event_date)"
@@ -221,8 +216,8 @@
               },
               "frame": {
                 "showTitle": true,
-                "title": "Denied or throttled",
-                "description": "Policy outcomes: missing grant (403) or rate limit (429)",
+                "title": "Rate-limited (429)",
+                "description": "403s aren't written to system.ai_gateway.usage",
                 "showDescription": true
               }
             }
@@ -679,10 +674,6 @@
                       "expression": "`succeeded`"
                     },
                     {
-                      "name": "denied",
-                      "expression": "`denied`"
-                    },
-                    {
                       "name": "throttled",
                       "expression": "`throttled`"
                     },
@@ -739,10 +730,6 @@
                   {
                     "fieldName": "succeeded",
                     "displayName": "2xx"
-                  },
-                  {
-                    "fieldName": "denied",
-                    "displayName": "403"
                   },
                   {
                     "fieldName": "throttled",
