@@ -80,38 +80,3 @@ resource "databricks_grant" "model_service_probe" {
   principal     = databricks_service_principal.probe.application_id
   privileges    = ["EXECUTE"]
 }
-
-# DeepWiki: public, unauthenticated MCP server for repository docs. Shows the customer pattern
-# (schema-level UC connection -> MCP service -> EXECUTE grant) without a credential.
-resource "databricks_connection" "deepwiki" {
-  name            = "deepwiki"
-  parent          = "schemas/${local.gateway_schema}"
-  connection_type = "HTTP"
-  comment         = "Coding-agent platform kit - DeepWiki MCP server (public, no auth)."
-  # An HTTP connection with no auth option attempts OAuth dynamic client registration, which DeepWiki doesn't serve.
-  # DeepWiki ignores the Authorization header, so a placeholder bearer token selects static auth. It is not a secret.
-  options = {
-    host         = "https://mcp.deepwiki.com"
-    port         = "443"
-    base_path    = "/mcp"
-    auth_scheme  = "bearer"
-    bearer_token = "unused"
-  }
-}
-
-resource "databricks_ai_gateway_mcp_service" "deepwiki" {
-  parent         = "schemas/${local.gateway_schema}"
-  mcp_service_id = "deepwiki"
-  comment        = "Coding-agent platform kit - DeepWiki repository docs Q&A."
-  config = {
-    source_connection = {
-      name = "connections/${databricks_connection.deepwiki.full_name}"
-    }
-  }
-}
-
-resource "databricks_grant" "mcp_deepwiki_probe" {
-  mcp_service = "${local.gateway_schema}.${databricks_ai_gateway_mcp_service.deepwiki.mcp_service_id}"
-  principal   = databricks_service_principal.probe.application_id
-  privileges  = ["EXECUTE"]
-}

@@ -21,7 +21,7 @@ Terraform 1.17.1, `databricks/databricks` 1.140.0. Applied from the laptop as `a
 `terraform plan -detailed-exitcode` after apply: `No changes` (exit 0).
 
 ## Findings
-- **No-auth MCP servers.** An HTTP connection with no auth option fails: `DCR registration failed … Failed to discover metadata from https://mcp.deepwiki.com` (it tries OAuth dynamic client registration through `/.well-known/oauth-authorization-server` and `openid-configuration`, which return 404). The workaround is a placeholder `bearer_token`; DeepWiki returns 200 with or without an `Authorization` header.
+- **No-auth MCP servers.** An HTTP connection with no auth option fails: `DCR registration failed … Failed to discover metadata from https://mcp.deepwiki.com` (it tries OAuth dynamic client registration through `/.well-known/oauth-authorization-server` and `openid-configuration`, which return 404). The workaround was a placeholder `bearer_token`. DeepWiki returns 200 to `initialize` with or without an `Authorization` header. **Correction (2026-10-31):** `tools/call` with any `Authorization` header is rejected ("Authentication is not allowed on the public DeepWiki endpoint"), so the workaround fails for real tool calls; see `m1-client-e2e.md`.
   - The server stores `auth_scheme = "bearer"` and never returns `bearer_token`. Declaring `auth_scheme` removes the resulting perpetual diff.
   - FR: an explicit no-auth option for public MCP servers.
 - **MCP through the gateway works.** `POST /ai-gateway/mcp-services/austin_choi_coding_agent_sandbox.cap_gateway.deepwiki` (SDK `api_client`, `Accept: application/json, text/event-stream`): `initialize` returns `DeepWiki 2.14.3`; `tools/list` returns `ask_wiki_question`, `read_wiki_contents`, `read_wiki_structure`. Without the `Accept` header, the gateway passes through DeepWiki's `406` (`upstream_status: 406`).
@@ -52,6 +52,22 @@ Terraform 1.17.1, `databricks/databricks` 1.140.0. Applied from the laptop as `a
 - Attempt 2: every step green. dflook posted the plan comment on PR #1: "No changes. Your infrastructure matches the configuration." Run `41181759126` (commit `30e2eb6`) gave the same.
 - Merged as `7e6dabc`. Push run `41181834052`: "Apply the approved plan" ran `Apply complete! Resources: 0 added, 0 changed, 0 destroyed.` A local plan afterwards exits 0.
 
+## Exit checks: model-change PR and revert PR (2026-10-31)
+- **PR #2** changed `default_model` from `coding_default` to `coding_fast`. Its plan comment showed the single in-place update. Merged as `758ff82`, but dflook **refused to apply** (run `41228826107`, "Plan differences"). Two problems surfaced:
+  1. The API stamps every read with `retrieved_time`, so the resource's computed `output` changed between the PR plan and the apply plan. Fix: `output_attrs = ["name", "spec_version"]`.
+  2. `update_mask=*`, from the original design, is rejected: `INVALID_PARAMETER_VALUE: update_mask contains unsupported paths (*); use only these fields: default_agent, enabled_agents, mcp_servers, skills, smart_defaults`. Fix: list all five, which keeps full-replace semantics.
+- **Transition.** The old state still held the volatile `output`, so no PR plan could match its apply plan. PR #2's merged change plus both fixes were applied once from the laptop as `cap-ci` (`0 added, 1 changed`). Afterwards two plans a minute apart were identical, and `plan -detailed-exitcode` exited 0.
+- **PR #3** (the fixes): the plan comment showed "No changes". Merged; apply run `41229367394` was 0/0/0.
+- **PR #4** (revert to `coding_default`): the plan comment showed one in-place update. Merged; apply run `41229569307` gave `Modifications complete … Apply complete! Resources: 0 added, 1 changed, 0 destroyed`. That was the first real change applied by CI through dflook's approved-plan check.
+  - The published config read back `default_model = coding_default`, `updated_user_id = 72240050684137` (`cap-ci`), at 18:29:06Z.
+  - The next plan was empty (exit 0).
+
+## Audit (`system.access.audit`)
+- Around the config create (06:44:45Z), the only events are `cap-ci`'s auth events (`workspaceInHouseOAuthClientAuthentication`, `mintOAuthToken`, `oidcTokenAuthorization`) and the server's checks of the referenced services: `unityCatalog getModelService` ×2 and `getMcpService`, all **403**, because `cap-ci` had no catalog privileges yet. **There is no coding-agent-config action of its own.**
+- The publish succeeded despite those 403s, so the server doesn't require the publisher to see the services it references.
+- The GitHub-hosted runner's rejection shows as `accounts IpAccessDenied`.
+- The audit table lagged about 3 hours (newest event 15:36Z at 18:30Z). The 18:24Z and 18:29Z updates need a recheck. Until then, Git history (PRs #1–#4) plus Terraform state is the change audit trail.
+
 ## Open
-- M1 exit checks still open: a model-change PR whose merge applies a real change, then a revert PR whose next plan is empty.
+- Recheck `system.access.audit` for the 18:24Z and 18:29Z config updates once audit delivery catches up.
 - The probe SP's own calls (positive, 403 when ungranted, 429 at 1 QPM) are step 5.

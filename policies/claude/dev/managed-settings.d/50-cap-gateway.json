@@ -1,0 +1,33 @@
+{
+  "apiKeyHelper": "ug auth-token --host https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com",
+  "model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com/ai-gateway/anthropic",
+    "ANTHROPIC_CUSTOM_HEADERS": "x-databricks-use-coding-agent-mode: true\nUser-Agent: ucode/managed claude/managed",
+    "CLAUDE_CODE_USE_GATEWAY": "1",
+    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "900000",
+    "ENABLE_PROMPT_CACHING_1H": "1",
+    "ENABLE_TOOL_SEARCH": "true",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "austin_choi_coding_agent_sandbox.cap_gateway.coding_fast"
+  },
+  "availableModels": [
+    "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
+    "austin_choi_coding_agent_sandbox.cap_gateway.coding_fast"
+  ],
+  "enforceAvailableModels": true,
+  "modelPicker": {
+    "replaceBuiltInOptions": true,
+    "options": [
+      {
+        "model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
+        "label": "Coding default (Claude Sonnet 5.5)"
+      },
+      {
+        "model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_fast",
+        "label": "Coding fast (Claude Haiku 5.5)"
+      }
+    ]
+  }
+}
