@@ -29,10 +29,14 @@ resource "restful_resource" "coding_agent_config" {
   # base() keeps the last segment, so this works whether `name` is "<id>" or "coding-agent-configs/<id>".
   read_path     = "$(path)/$base(body.name)"
   update_method = "PATCH"
-  update_query  = { update_mask = ["*"] }
-  # update_mask=* replaces every field, so send the full body rather than a JSON merge patch.
+  # The API rejects update_mask=* and accepts only these fields. Listing all of them replaces the whole config, so fields
+  # the file omits (e.g. skills) are cleared, and the file stays the source of truth. Send the full body, not a merge patch.
+  update_query         = { update_mask = ["default_agent,enabled_agents,mcp_servers,skills,smart_defaults"] }
   merge_patch_disabled = true
   body                 = jsondecode(file("${path.module}/../../../config/${var.environment}/coding-agent-config.json"))
+  # The API stamps each read with retrieved_time, which would change every plan and break dflook's
+  # "apply exactly the approved plan" check. Export only stable attributes.
+  output_attrs = ["name", "spec_version"]
 
   depends_on = [
     databricks_group_member.ci_admin,
