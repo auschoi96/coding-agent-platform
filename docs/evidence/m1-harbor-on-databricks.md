@@ -19,7 +19,7 @@ Code: `evals/harbor/` (the kit's approved custom-code exception).
 
 **No nested containers.** Docker (`mount ... operation not permitted`, `unshare: operation not permitted`), rootful and rootless Podman (`newuidmap ... Operation not permitted`), and bubblewrap (`Can't mount proc`) all fail. Sudo-root runs inside a user namespace.
 
-**Custom images:** `image_uri` returns `Custom sandbox images are not enabled in this region`.
+**Custom images:** at first, `image_uri` returned `Custom sandbox images are not enabled in this region`. Once Artifact Registry (DAR) and Databricks Container Services were enabled, custom images work; see [Custom images](#custom-images-artifact-registry) below.
 
 **`execute_command_sync` limits:**
 - One argument is capped at about 128 KiB (Linux `MAX_ARG_STRLEN`).
@@ -56,20 +56,59 @@ So every Harbor trial's harness traffic goes through Unity Gateway as the creati
 | `hello-world` ×3, claude-code | Serverless Job run `1075767470900992` | SUCCESS: 3 trials, **3 concurrent sandboxes**, mean 1.0, pass@2 1.0, Harbor 49 s, job 108 s, $0.0013. Output in `/Volumes/austin_choi_coding_agent_sandbox/cap_evals/harbor_runs/job-1793394828` |
 | Terminal-Bench 2 subset (5 tasks), oracle | Laptop → 5 concurrent sandboxes | 1/5 pass (see compatibility below) |
 | `hello-world` ×3, claude-code, on the committed code (with the Terminal-Bench fixes) | Serverless Job run `335437350262061` | SUCCESS: 3 trials, 3 concurrent sandboxes, mean 1.0, pass@2 1.0, Harbor 66 s, $0.0085. Output in `/Volumes/austin_choi_coding_agent_sandbox/cap_evals/harbor_runs/job-1793403008` |
+| Terminal-Bench 2 subset (5 tasks), oracle, **custom images** | Laptop → 5 concurrent sandboxes | **4/5 pass**, 3 m 26 s. The one failure is a reserved port (see compatibility below). |
+| `fix-git` + `large-scale-text-editing`, claude-code (`system.ai.claude-haiku-5-5`), **custom images** | Serverless Job run `740167806616454` | SUCCESS: 2/2, reward 1.0, 2 concurrent sandboxes, Harbor 6 m 33 s. 43 Claude Code spans in 2 traces in `cap_traces.harbor_otel_spans`. Output in `/Volumes/austin_choi_coding_agent_sandbox/cap_evals/harbor_runs/job-1793405249` |
 
 Gateway attribution: `system.ai_gateway.usage` shows the trial's calls with requester `austin.choi@databricks.com`, endpoint `system.ai.claude-haiku-5-5` and status 200, about 25 minutes after the run.
 
 ## Terminal-Bench compatibility (oracle = reference solution, so failures are environment fidelity)
 
-| Task | Base | Result | Cause |
-|---|---|---|---|
-| large-scale-text-editing | python:3.13-slim-bookworm | pass | — |
-| code-from-image | python:3.13-slim-bookworm | reward 0 | Reference solution wrote empty output; replayed on Python 3.12 / Ubuntu |
-| git-multibranch | ubuntu:24.04 | reward 0 | The test's nginx deployment never served; no init system, CMD/ENTRYPOINT not run |
-| financial-document-processor | multi-stage (`COPY --from`) | unsupported | Replay needs a single stage; custom images are off in-region |
-| fix-git | python:3.13-slim-bookworm | build failed | Upstream repo `TheMikeMerrill/personal-site` returns 404; broken everywhere |
+| Task | Base | Dockerfile replay | Custom image | Cause of remaining failure |
+|---|---|---|---|---|
+| large-scale-text-editing | python:3.13-slim-bookworm | pass | pass | — |
+| code-from-image | python:3.13-slim-bookworm | reward 0 (replayed on Python 3.12 / Ubuntu) | pass | — |
+| git-multibranch | ubuntu:24.04 | reward 0 | reward 0 | The task binds nginx to port 8443, which the sandbox runtime already holds (`bind() to 0.0.0.0:8443 failed (98: Address already in use)`) |
+| financial-document-processor | multi-stage (`COPY --from`) | unsupported | pass | — |
+| fix-git | python:3.13-slim-bookworm | build failed (upstream repo deleted) | pass (the prebuilt image already contains the repo) | — |
 
-**Conclusion.** Harbor on Databricks is proven for single-stage tasks that don't need long-running services, which is what kit-authored regression tasks should target (base `ubuntu:24.04`). Public benchmarks are only partly compatible until custom sandbox images are enabled.
+**Conclusion.** With custom images, public Terminal-Bench tasks run at their real fidelity: 4/5 oracle passes, versus 1/5 with replay. The remaining failure is a port the platform reserves. Tasks without a prebuilt `docker_image` still use replay.
+
+## Custom images (Artifact Registry)
+
+**Setup used:**
+- Schema `austin_choi_coding_agent_sandbox.cap_images`.
+- Registry `7474652013941669.container.us-east-2.cloud.databricks.com`.
+- `databricks auth docker configure --profile coding-agent-platform-sandbox` (CLI ≥ 1.18; U2M OAuth profiles only).
+
+**What a custom-image sandbox does (measured):**
+- **Startup:** RUNNING 24–27 s after create, versus about 2 s for the default image.
+- **Acceleration:** reached `SUCCESS` 1–2 minutes after push (the docs say 15+).
+- **User:** commands run as the platform's non-root `sandbox-agent` (uid 10086). The image's `USER` is ignored and there's no root path. Neither the SDK (v0.158.0, the latest) nor the API has a run-as option.
+- **Environment:** the image's `WORKDIR` and `ENV` values are kept, except `PATH`, which the platform replaces with a non-root `PATH` that has no `/usr/sbin`.
+- **Platform files:**
+  - the platform still mounts `/run/lakebox/` (`databrickscfg`, `claude-settings.json`, `codex-config.toml`, `omnigent-config.yaml`);
+  - it doesn't install `claude`, `codex`, `ug` or the Databricks CLI;
+  - Harbor installs the harness inside the trial.
+- **Reserved ports:** the sandbox runtime holds 7782, 7802, 7945, 8443, 9090, 9091, 9444 and 18767 in another namespace. Tasks can't bind them.
+
+**How each task image is derived.** `evals/harbor/sandbox-image/Dockerfile` builds `FROM` the task's prebuilt `docker_image`. It adds `sudo` with a passwordless rule for `sandbox-agent`, and writes the image ENV to `/etc/sandbox-image.env`, which the provider sources. Images are named `<schema>.<owner>-<name>:<tag>-sandbox`.
+
+The provider uses the image when `image_schema` is set and Harbor would use the prebuilt image (`should_use_prebuilt_docker_image`). Otherwise it replays the Dockerfile.
+
+**Registry auth (measured):**
+- The documented host flow works: the laptop's U2M credential helper, username `oauthtoken`.
+- A sandbox's own token (36-character `dke…`, from `/run/lakebox/databrickscfg` and `ug auth-token`) is rejected (`401 Malformed token`). A sandbox can't push images as itself.
+- Not tested yet: an M2M service principal (needed to refresh images from CI).
+
+**Laptop note.** The Databricks Forward Trust TLS inspection blocks Docker Hub pulls inside Colima (`x509: certificate signed by unknown authority`). The spike worked around it without changing any trust store:
+1. `crane` (go-containerregistry v0.22.1, checksum-verified) pulls the base image on the macOS host, which trusts the CA.
+2. `docker load` loads it into Colima.
+3. `docker build --platform linux/amd64` builds the derived image (apt uses HTTP).
+4. `crane push` pushes it to the registry.
+
+CI runners don't have this problem.
+
+**Immutability.** Artifact Registry versions can't be deleted. Only public Terminal-Bench images, plus their derived `-sandbox` copies, were pushed (10 versions across 5 artifacts).
 
 ## Problems found and fixed during the spike
 - Sandbox IDs must match AIP-122 (`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`). Harbor session IDs contain `_`.
@@ -78,6 +117,7 @@ Gateway attribution: `system.ai_gateway.usage` shows the trial's calls with requ
 - A serverless Python task treats `SystemExit(0)` as a failure and retries. That ran Harbor twice and duplicated traces. The task now sets `max_retries: 0` and raises only on error.
 
 ## Open items
+- Image refresh isn't automated. The kit needs a CI workflow that builds `-sandbox` images per task and pushes them with service-principal auth, which is untested. Today it's a manual laptop procedure.
 - The provider's token is the job identity's roughly 1-hour token. Runs over an hour, and run-as service principal (sandboxes aren't documented for SPs), are untested.
 - `session_metadata.agent_version` in `system.ai_gateway.usage` reports 2.1.309, while Claude Code 2.1.312 actually ran. The sandbox image's managed settings stamp a static `User-Agent: ucode/… claude/2.1.309`.
 - Attaching Harbor rewards to traces is a spike script for now; it isn't yet part of the job.

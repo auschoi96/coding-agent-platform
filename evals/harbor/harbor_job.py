@@ -15,6 +15,9 @@ from databricks.sdk import WorkspaceClient
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--task", default="hello-world/hello-world")
+    p.add_argument("--dataset", help="Harbor dataset name@version, used with --include instead of --task")
+    p.add_argument("--include", action="append", default=[], help="Task name from --dataset (repeatable)")
+    p.add_argument("--image-schema", help="UC schema with sandbox-ready task images (see evals/harbor/sandbox-image)")
     p.add_argument("--agent", default="claude-code")
     p.add_argument("--model", default="anthropic/system.ai.claude-haiku-5-5")
     p.add_argument("--agent-version", default="2.1.312")
@@ -43,14 +46,17 @@ def main() -> int:
         "OTEL_LOG_USER_PROMPTS": "1",
         "OTEL_LOG_TOOL_DETAILS": "1",
         "OTEL_TRACES_EXPORT_INTERVAL": "1000",
-        "OTEL_RESOURCE_ATTRIBUTES": f"harbor.task={a.task.split('/')[-1]},harbor.run={run_id},cap.env=dev",
+        "OTEL_RESOURCE_ATTRIBUTES": f"harbor.task={a.dataset or a.task.split('/')[-1]},harbor.run={run_id},cap.env=dev",
     }
+    source = ["-d", a.dataset, *[arg for name in a.include for arg in ("-i", name)]] if a.dataset else ["-t", a.task]
     cmd = [
         sys.executable, "-c", "from harbor.cli.main import app; app()",
-        "run", "-y", "-t", a.task, "-a", a.agent, "-m", a.model, "--ak", f"version={a.agent_version}",
+        "run", "-y", *source, "-a", a.agent, "-m", a.model, "--ak", f"version={a.agent_version}",
         "-k", str(a.attempts), "-n", str(a.n_concurrent),
         "-e", "cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment", "-o", str(local_out),
     ]
+    if a.image_schema:
+        cmd += ["--ek", f"image_schema={a.image_schema}"]
     for key, value in otel.items():
         cmd += ["--ae", f"{key}={value}"]
     env = {

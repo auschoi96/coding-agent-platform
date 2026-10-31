@@ -1,8 +1,10 @@
 """Harbor environment backed by Databricks Sandbox: one fresh sandbox per trial.
 
-Sandboxes are microVMs that can't run nested containers, so the task's
-``environment/Dockerfile`` is replayed on the sandbox's Ubuntu 24.04 image with
-Harbor's own Dockerfile replay. Run with ``-e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment``.
+Sandboxes are microVMs that can't run nested containers. When ``image_schema`` is set and the task
+has a prebuilt ``docker_image``, the trial starts from that image's Artifact Registry copy (derived
+with ``evals/harbor/sandbox-image/Dockerfile``). Otherwise the task's ``environment/Dockerfile`` is
+replayed on the sandbox's Ubuntu 24.04 image with Harbor's own Dockerfile replay.
+Run with ``-e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment``.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from google.protobuf.duration_pb2 import Duration
 
 from harbor.environments.base import BaseEnvironment, ExecResult, SandboxBuildFailedError
 from harbor.environments.capabilities import EnvironmentCapabilities
+from harbor.environments.definition import should_use_prebuilt_docker_image
 from harbor.environments.snowflake.dockerfile_replay import CopyStep, RunStep, plan_from_dockerfile
 from harbor.environments.tar_transfer import (
     extract_dir_from_bytes,
@@ -43,6 +46,8 @@ _SYNC_LIMIT_SEC = 40
 _POLL_SEC = 2
 _SCRATCH = "/tmp/.harbor"
 _SANDBOX_IMAGE = "ubuntu:24.04"
+# Written by evals/harbor/sandbox-image/Dockerfile: the image's ENV, which sandboxes don't apply to commands.
+_IMAGE_ENV_FILE = "/etc/sandbox-image.env"
 
 
 class DatabricksSandboxEnvironment(BaseEnvironment):
@@ -57,9 +62,14 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         profile: str | None = None,
         inactivity_timeout_min: int = 60,
         keep_sandbox: bool = False,
+        image_schema: str | None = None,
+        image_tag_suffix: str = "-sandbox",
         **kwargs,
     ):
         self._client = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
+        self._image_schema = image_schema
+        self._image_tag_suffix = image_tag_suffix
+        self._from_image = False
         self._inactivity_timeout_min = int(inactivity_timeout_min)
         self._keep_sandbox = str(keep_sandbox).lower() in ("1", "true", "yes")
         self._sandbox_name: str | None = None
@@ -89,11 +99,17 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
 
     @override
     def _validate_definition(self) -> None:
-        if not (self.environment_dir / "Dockerfile").exists():
-            raise ValueError(
-                "Databricks Sandbox replays environment/Dockerfile; custom sandbox "
-                "images aren't available, so docker_image-only tasks are unsupported."
-            )
+        if not (self.environment_dir / "Dockerfile").exists() and not (self._image_schema and self.task_env_config.docker_image):
+            raise ValueError("The task needs environment/Dockerfile to replay, or a docker_image with image_schema set.")
+
+    def _image_uri(self, force_build: bool) -> str | None:
+        """Map docker_image ``owner/name:tag`` to its Artifact Registry copy ``<schema>.owner-name:tag<suffix>``."""
+        image = self.task_env_config.docker_image
+        if not self._image_schema or not should_use_prebuilt_docker_image(self.environment_dir, docker_image=image, force_build=force_build):
+            return None
+        repo, _, tag = image.rpartition(":") if ":" in image.rsplit("/", 1)[-1] else (image, ":", "latest")
+        artifact = re.sub(r"[^a-z0-9-]+", "-", repo.lower()).strip("-")
+        return f"{self._image_schema}.{artifact}:{tag}{self._image_tag_suffix}"
 
     # ---- lifecycle -------------------------------------------------------------
 
@@ -102,7 +118,12 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         # Sandbox IDs follow AIP-122: lowercase letters, digits and hyphens, starting with a letter.
         slug = re.sub(r"[^a-z0-9]+", "-", self.session_id.lower()).strip("-")[:40].rstrip("-")
         sandbox_id = f"harbor-{slug}-{uuid.uuid4().hex[:6]}"
-        spec = sb.SandboxSpec(compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=self._inactivity_timeout_min * 60)))
+        image_uri = self._image_uri(force_build)
+        self._from_image = image_uri is not None
+        spec = sb.SandboxSpec(
+            compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=self._inactivity_timeout_min * 60)),
+            environment=sb.EnvironmentSpec(image_uri=image_uri) if image_uri else None,
+        )
         created = await asyncio.to_thread(
             self._client.sandbox.create_sandbox,
             sandbox=sb.Sandbox(display_name=sandbox_id, spec=spec),
@@ -112,10 +133,16 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         await self._wait_running()
         try:
             await self._raw(f"mkdir -p {_SCRATCH}")
-            plan = self._plan()
-            if plan.base_image != _SANDBOX_IMAGE:
-                self.logger.warning(f"Replaying a {plan.base_image} Dockerfile onto the sandbox's {_SANDBOX_IMAGE}; results may differ")
-            await self._replay(plan)
+            if image_uri:
+                self.logger.info(f"Started {self._sandbox_name} from {image_uri}")
+                # Commands start in the image's WORKDIR, so keep it for scripts that cd elsewhere.
+                _, pwd, _ = await self._raw("pwd")
+                self._workdir = pwd.strip() if pwd.strip() not in ("", "/") else None
+            else:
+                plan = self._plan()
+                if plan.base_image != _SANDBOX_IMAGE:
+                    self.logger.warning(f"Replaying a {plan.base_image} Dockerfile onto the sandbox's {_SANDBOX_IMAGE}; results may differ")
+                await self._replay(plan)
             if workdir := (self.task_env_config.workdir or self._workdir):
                 await self.exec(f"mkdir -p {shlex.quote(workdir)}", user="root")
             await self.ensure_dirs(self._mount_targets(writable_only=True))
@@ -205,7 +232,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         return code, r.stdout or "", r.stderr or ""
 
     def _wrap(self, command: str, cwd: str | None, env: dict[str, str] | None, user) -> tuple[str, str]:
-        exports = "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in {**self._image_env, **(env or {})}.items())
+        image_env = f"[ -r {_IMAGE_ENV_FILE} ] && . {_IMAGE_ENV_FILE}\n" if self._from_image else ""
+        exports = image_env + "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in {**self._image_env, **(env or {})}.items())
         workdir = cwd or self.task_env_config.workdir or self._workdir
         body = f"{exports}{'cd ' + shlex.quote(workdir) + ' || exit 1' + chr(10) if workdir else ''}{command}\n"
         if user is None or str(user) in ("root", "0"):
