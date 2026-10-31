@@ -63,8 +63,43 @@ its UC secret into memory only and used `urllib`, because the SDK's client retri
 - **Readers need an explicit grant.** As the catalog owner, the developer got `INSUFFICIENT_PERMISSIONS … does not have SELECT on Table '…cap_obs.gateway_requests'`. Owning a parent lets you grant on the objects beneath it, but doesn't let you read objects someone else owns. The module now grants `USE_SCHEMA` + `SELECT` on `cap_obs` to `var.obs_readers` (dev: the developer; production: a platform-admin account group). The dashboard (viewer's rights) and the alert (owner's rights) both depend on it.
 - **Shared FE metastore:** every principal checked (`cap-ci`, `cap-probe`, the developer) has `SELECT` on catalog `system`, inherited. A customer metastore normally restricts system tables, which is why the views (owner's rights) exist.
 
+- **Reader grant applied by CI (PR #7, run `41243819592`):** 1 added. The developer then read all three views (223 requests; list cost 0.1965 for the day so far).
+
+## First CI probe run (PR #6, run `41243097061`)
+The repo secret `CAP_PROBE_CLIENT_SECRET` and the variables `NPM_REGISTRY` / `UV_DEFAULT_INDEX` were set at 21:16 UTC, and the PR's run passed on the self-hosted runner. Genie answered "611 catalogs". Its last gateway success (21:23:47) is the latest `cap-probe` 2xx in `cap_obs.gateway_requests`.
+
+## T0 dashboard and absence alert (`bundles/telemetry`)
+- **Dashboard** `01f1d57278dc11cb8d2cfbb84d5df881` "Coding-agent gateway (T0)": deployed and published by the bundle, `embed_credentials: false` (viewers query with their own rights). Every dataset ran. PR #8 dropped the 403 tile (gap 32); the redeploy at 21:47:34 published that revision. The developer checked the published dashboard in a browser.
+- **Alert** `2773025456565831` "[cap] No successful cap-probe gateway request in 120 min":
+  - `count(*)` of `cap-probe` 2xx rows in `cap_obs.gateway_requests` over the window, `LESS_THAN 1`, `notify_on_ok`;
+  - email to the developer;
+  - quartz `0 15/30 * * * ?` UTC, i.e. offset 15 minutes from the probe cron;
+  - it runs as its owner, which is why the owner is in `obs_readers`.
+
+### Alert fault injection
+| Time (UTC) | Event |
+|---|---|
+| 21:23:47 | Last `cap-probe` 2xx (PR probe run) |
+| 21:33 | `bundle deploy --var probe_absence_minutes=5` |
+| 21:45:27 | First scheduled evaluation: **TRIGGERED** (`evaluation.state`, `last_evaluated_at` from `alerts-v2 get-alert`). The developer received the email. |
+| 21:47:34 | Redeployed from `main` without `--var`: window back to 120 min; the next `bundle plan` shows 0 changes |
+| 22:15:31 | Next evaluation: **OK** (the 21:23 success is inside 120 min) |
+
+- **Detection latency in a real outage:** the query filters on `event_time`, the request time, so the usage table's ingestion lag doesn't delay detection. It narrows the window instead. A probe outage starting at T fires at the first evaluation after T + 120 min, so 120–150 min.
+- **False-alarm margin:** with a 30-min probe cadence and about 45 min of usage lag, a healthy window still holds about two landed probe rows. If GitHub skips or delays scheduled runs, the margin shrinks.
+- **Evaluation history:** by 22:18, `system.alert.alert_evaluation_history` had the 21:45 row (`evaluated_state` TRIGGERED, source value 0, 21:45:06–21:45:27, `notified_subscriptions` = the developer, `failed_subscriptions` empty). The 22:15 row hadn't landed yet.
+
+## Audit recheck (`system.access.audit`, high-water mark 21:33 at 21:48)
+The audit lag was about 15 min, not hours.
+- **Gateway model calls aren't audited at all (gap 32, widened).** At 19:57:05 `cap-ci` minted its token (`mintOAuthToken`, `oidcTokenAuthorization`) and then has no row for its denied `coding_fast` call. `cap-probe`'s successful 21:23 run has no row for its Claude calls either. What it does have:
+  - `unityCatalog.listModelServices` (ug);
+  - `mcpService.mcpCall` per JSON-RPC method, with `tool_name` and `is_write`;
+  - `genieChat.createGenieChatResponse`.
+
+  So a model-service denial is in neither the usage table nor audit. MCP denials are in audit.
+- **Coding-agent config publishes leave no action (gap 29 holds).** Around the 06:44 publish, `cap-ci`'s rows are tokens, Lakebase credentials, and `getModelService` / `getMcpService` (403, then 200 at 06:52). There's no coding-agent-config or gateway action in audit for 2026-10-30/31.
+- **MCP 403 noise:** every Genie One session starts with `server/discover`, which returns `403 DisabledMcp20260728Method` (the 2026-07-28 MCP spec's discovery method is disabled). The client (`python-httpx2/2.16.0`) then falls back to `initialize`. That's 32 of `cap-probe`'s `mcpCall` 403s on 2026-10-31. An audit-based MCP-denial alert has to exclude this error.
+
 ## Not done yet
-- **Reader grant:** goes through a PR.
-- **`bundles/telemetry` deploy** (dashboard and absence alert) waits on the views.
-- **The first CI probe run:** repo secret `CAP_PROBE_CLIENT_SECRET` and variables `NPM_REGISTRY` / `UV_DEFAULT_INDEX` were set at 21:16 UTC.
-- **The absence alert firing check** comes after that.
+- **Scheduled probe runs:** none by 23:10. The workflow reached `main` with PR #6 (merged 21:22) and is `active`, but GitHub created no run for the 21:30, 22:00, 22:30 or 23:00 slots. A manual dispatch on `main` (run `41251297372`, 23:09) passed every step: `{"is_error":false,"num_turns":8,"result":"Genie reports that you can see **611 catalogs** in this workspace."}`. So the workflow works on `main`; only GitHub's scheduler hasn't fired.
+- **The 22:15 OK row** in `alert_evaluation_history` (with `notify_on_ok`, its `notified_subscriptions` should list the developer).

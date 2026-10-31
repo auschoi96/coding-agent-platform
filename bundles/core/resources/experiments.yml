@@ -7,3 +7,14 @@ resources:
           catalog: ${var.catalog}
           schema: ${resources.schemas.cap_traces.name}
           table_prefix: cap_agents
+    # Harbor regression eval traces (bundles/evals); the eval Job attaches verifier rewards to them as feedback.
+    cap_evals:
+      name: /Workspace/Users/${workspace.current_user.userName}/cap-evals
+      trace_location:
+        uc_trace_location:
+          catalog: ${var.catalog}
+          schema: ${resources.schemas.cap_traces.name}
+          table_prefix: cap_evals
+      permissions:
+        - level: CAN_EDIT
+          service_principal_name: ${var.eval_application_id}

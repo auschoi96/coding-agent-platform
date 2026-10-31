@@ -1,0 +1,8 @@
+resources:
+  volumes:
+    harbor_runs:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.cap_evals.name}
+      name: harbor_runs
+      volume_type: MANAGED
+      comment: Harbor job outputs, one directory per Job run.

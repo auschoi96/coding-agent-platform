@@ -1,0 +1,6 @@
+resources:
+  schemas:
+    cap_evals:
+      catalog_name: ${var.catalog}
+      name: cap_evals
+      comment: Coding-agent platform kit - eval runs.
