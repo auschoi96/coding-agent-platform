@@ -11,7 +11,7 @@
           ]
         },
         "default_models": {
-          "default_model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
+          "default_model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_fast",
           "default_sonnet_model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_default",
           "default_haiku_model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_fast"
         }
