@@ -1,0 +1,82 @@
+# Scheduled probes, as SP cap-probe in a fresh clients/ container (no job code):
+#   1. ug's official MDM bootstrap, whose probe runs a real inference per enabled agent;
+#   2. a Genie One MCP call through the gateway with `ug claude -p` on the fast org model, asserted from its stream-json with jq.
+# Each successful run leaves 2xx cap-probe rows in system.ai_gateway.usage; the probe-absence alert in bundles/telemetry
+# fires when they stop. Repo secret CAP_PROBE_CLIENT_SECRET holds cap-probe's OAuth secret (UC secret cap_secrets.cap_probe_oauth).
+# Optional repo variables NPM_REGISTRY and UV_DEFAULT_INDEX point at package mirrors where the public registries are blocked.
+#
+# `claude plugin eval` cases can't be the MCP probe: the eval runner gives each case a temporary HOME and passes only EVAL_*
+# variables, so the managed apiKeyHelper (`ug auth-token`) has no credential (docs/plan.md gap register).
+name: probes
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - clients/**
+      - policies/**
+      - .github/workflows/probes.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probes-dev
+  cancel-in-progress: false
+
+env:
+  UG_WORKSPACE_HOST: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+  UG_CLIENT_ID: 69f7ecab-d637-490c-b52c-090d4070ef12
+  UG_CLIENT_SECRET: ${{ secrets.CAP_PROBE_CLIENT_SECRET }}
+  NPM_REGISTRY: ${{ vars.NPM_REGISTRY }}
+  UV_DEFAULT_INDEX: ${{ vars.UV_DEFAULT_INDEX }}
+  # The bootstrap probe uses the default org model; the MCP call uses the fast one, so each run covers both.
+  MCP_PROBE_MODEL: austin_choi_coding_agent_sandbox.cap_gateway.coding_fast
+
+jobs:
+  dev:
+    # Same self-hosted runner as terraform-workspace.yml (the dev workspace's IP access list blocks GitHub-hosted runners).
+    runs-on: [self-hosted, cap-dev]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the client image
+        run: docker build -f clients/Dockerfile -t cap/client-e2e:probe ${NPM_REGISTRY:+--build-arg NPM_REGISTRY=$NPM_REGISTRY} .
+
+      # ug takes an SP credential only as a bearer (DATABRICKS_BEARER); the Databricks CLI's `auth token` is U2M-only.
+      - name: Probe bearer for ug (cap-probe M2M, 1h)
+        run: |
+          token=$(printf 'user = "%s:%s"\n' "$UG_CLIENT_ID" "$UG_CLIENT_SECRET" \
+            | curl -sSf --max-time 15 -K - -d grant_type=client_credentials -d scope=all-apis "$UG_WORKSPACE_HOST/oidc/v1/token" \
+            | jq -r .access_token)
+          echo "::add-mask::$token"
+          echo "PROBE_BEARER=$token" >> "$GITHUB_ENV"
+
+      # The bootstrap gets its own ephemeral token from UG_CLIENT_*; PROBE_BEARER is used only by the claude call after it.
+      - name: Bootstrap probe, then a Genie One MCP call
+        run: |
+          docker run -i --rm -e UG_WORKSPACE_HOST -e UG_CLIENT_ID -e UG_CLIENT_SECRET -e PROBE_BEARER -e MCP_PROBE_MODEL \
+            ${UV_DEFAULT_INDEX:+-e UV_DEFAULT_INDEX} ${NPM_REGISTRY:+-e npm_config_registry=$NPM_REGISTRY} \
+            cap/client-e2e:probe bash -s > probe.jsonl <<'EOF'
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          mdm-bootstrap.sh >&2 </dev/null
+          cd /tmp
+          DATABRICKS_BEARER="$PROBE_BEARER" timeout 300 ug claude --model "$MCP_PROBE_MODEL" -p \
+            'Use the Genie tool once to ask: "How many catalogs can you see?" Then reply with one sentence that states the answer.' \
+            --output-format stream-json --verbose \
+            --allowedTools mcp__system-ai-genie_one_mcp__genie_ask mcp__system-ai-genie_one_mcp__genie_poll_response </dev/null
+          EOF
+
+      - name: Assert genie_ask ran without tool errors
+        run: |
+          jq -c 'select(.type == "result") | {is_error, num_turns, result}' probe.jsonl
+          jq -e -s '
+            ([.[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | .name]
+              | index("mcp__system-ai-genie_one_mcp__genie_ask") != null)
+            and ([.[] | select(.type == "user") | .message.content[]? | select(.type == "tool_result")]
+              | length > 0 and all(.is_error != true))
+            and ([.[] | select(.type == "result")] | length == 1 and .[0].is_error == false)' probe.jsonl

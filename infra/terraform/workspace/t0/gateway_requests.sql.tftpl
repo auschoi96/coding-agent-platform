@@ -1,0 +1,28 @@
+SELECT
+  event_time,
+  CAST(event_time AS DATE) AS event_date,
+  request_id,
+  service_type,
+  coalesce(service_name, endpoint_name) AS service_name,
+  api_type,
+  destination_model,
+  requester,
+  requester_type,
+  auth_mode,
+  status_code,
+  latency_ms,
+  time_to_first_byte_ms,
+  input_tokens,
+  output_tokens,
+  total_tokens,
+  token_details.cache_read_input_tokens AS cache_read_input_tokens,
+  token_details.cache_creation_input_tokens AS cache_creation_input_tokens,
+  session_metadata.coding_agent AS coding_agent,
+  session_metadata.agent_version AS agent_version,
+  session_metadata.client_session_id AS client_session_id,
+  mcp_metadata.tool_name AS mcp_tool_name,
+  mcp_metadata.json_rpc_method AS mcp_method,
+  request_tags,
+  user_agent
+FROM system.ai_gateway.usage
+WHERE workspace_id = '${workspace_id}'

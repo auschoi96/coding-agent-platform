@@ -38,6 +38,13 @@ resource "databricks_grant" "catalog_ci" {
   privileges = ["USE_CATALOG", "USE_SCHEMA", "MANAGE"]
 }
 
+# CI creates and owns the T0 views (t0_views.tf); catalog MANAGE doesn't include CREATE TABLE.
+resource "databricks_grant" "obs_ci" {
+  schema     = "${var.catalog}.cap_obs"
+  principal  = databricks_service_principal.ci.application_id
+  privileges = ["USE_SCHEMA", "CREATE_TABLE"]
+}
+
 resource "databricks_grant" "catalog_probe" {
   catalog    = var.catalog
   principal  = databricks_service_principal.probe.application_id

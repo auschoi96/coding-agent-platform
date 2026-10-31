@@ -16,6 +16,18 @@ variable "environment" {
   default     = "dev"
 }
 
+variable "workspace_id" {
+  description = "Workspace ID; the T0 views keep only this workspace's rows of the account-wide system tables."
+  type        = string
+  default     = "7474652013941669"
+}
+
+variable "warehouse_id" {
+  description = "SQL warehouse that creates the T0 views."
+  type        = string
+  default     = "ade5140aff651f9c"
+}
+
 variable "workspace_host" {
   description = "Workspace URL, used by the restful provider for the coding-agent config."
   type        = string

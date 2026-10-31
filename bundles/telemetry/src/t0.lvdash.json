@@ -1,0 +1,892 @@
+{
+  "datasets": [
+    {
+      "name": "daily",
+      "displayName": "Gateway daily",
+      "queryLines": [
+        "SELECT event_date, service_type, element_at(split(service_name, '\\\\.'), -1) AS service, service_name, ",
+        "requester, requester_type, coalesce(nullif(coding_agent, ''), '(none)') AS coding_agent, ",
+        "requests, succeeded, denied, throttled, server_errors, input_tokens, output_tokens, cache_read_input_tokens, ",
+        "p50_latency_ms, p95_latency_ms, p50_ttfb_ms ",
+        "FROM gateway_daily ",
+        "WHERE event_date >= date_sub(current_date(), 30) ",
+        "ORDER BY event_date"
+      ],
+      "columns": [
+        {
+          "displayName": "Success rate",
+          "description": "2xx share of requests, excluding 403 and 429 (policy outcomes, not failures)",
+          "expression": "SUM(`succeeded`) / NULLIF(SUM(`requests`) - SUM(`denied`) - SUM(`throttled`), 0)"
+        },
+        {
+          "displayName": "Rejected",
+          "description": "403 and 429 responses",
+          "expression": "SUM(`denied`) + SUM(`throttled`)"
+        }
+      ]
+    },
+    {
+      "name": "cost",
+      "displayName": "Gateway cost daily",
+      "queryLines": [
+        "SELECT usage_date AS event_date, element_at(split(service_name, '\\\\.'), -1) AS service, service_name, ",
+        "billing_origin_product, sku_name, requester, dbus, list_cost ",
+        "FROM gateway_cost_daily ",
+        "WHERE usage_date >= date_sub(current_date(), 30) ",
+        "ORDER BY event_date"
+      ]
+    },
+    {
+      "name": "freshness",
+      "displayName": "Last request per requester",
+      "queryLines": [
+        "SELECT requester, requester_type, max(event_time) AS last_request, ",
+        "max(event_time) FILTER (WHERE status_code BETWEEN 200 AND 299) AS last_success, ",
+        "count_if(event_time >= current_timestamp() - INTERVAL 24 HOURS) AS requests_24h ",
+        "FROM gateway_requests ",
+        "WHERE event_date >= date_sub(current_date(), 30) ",
+        "GROUP BY ALL ORDER BY last_request DESC"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "overview",
+      "displayName": "Overview",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Coding-agent gateway (T0)\n",
+                "\n",
+                "Unity Gateway traffic in this workspace, last 30 days, from the `cap_obs` views. Usage rows lag about 25 minutes; billing lags hours."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-requests",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "sum(requests)",
+                      "expression": "SUM(`requests`)"
+                    },
+                    {
+                      "name": "daily(event_date)",
+                      "expression": "DATE_TRUNC(\"DAY\", `event_date`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(requests)",
+                  "displayName": "Requests",
+                  "format": {
+                    "type": "number",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(event_date)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Requests"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-success",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "measure(Success rate)",
+                      "expression": "MEASURE(`Success rate`)"
+                    },
+                    {
+                      "name": "daily(event_date)",
+                      "expression": "DATE_TRUNC(\"DAY\", `event_date`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "measure(Success rate)",
+                  "displayName": "Success rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(event_date)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Success rate",
+                "description": "2xx share, excluding 403 and 429",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-rejected",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "measure(Rejected)",
+                      "expression": "MEASURE(`Rejected`)"
+                    },
+                    {
+                      "name": "daily(event_date)",
+                      "expression": "DATE_TRUNC(\"DAY\", `event_date`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "measure(Rejected)",
+                  "displayName": "403 + 429"
+                },
+                "period": {
+                  "fieldName": "daily(event_date)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Denied or throttled",
+                "description": "Policy outcomes: missing grant (403) or rate limit (429)",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-cost",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "cost",
+                  "fields": [
+                    {
+                      "name": "sum(list_cost)",
+                      "expression": "SUM(`list_cost`)"
+                    },
+                    {
+                      "name": "daily(event_date)",
+                      "expression": "DATE_TRUNC(\"DAY\", `event_date`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(list_cost)",
+                  "displayName": "List cost",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(event_date)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "List cost",
+                "description": "Gateway DBUs at list price",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "requests-by-service",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "daily(event_date)",
+                      "expression": "DATE_TRUNC(\"DAY\", `event_date`)"
+                    },
+                    {
+                      "name": "sum(requests)",
+                      "expression": "SUM(`requests`)"
+                    },
+                    {
+                      "name": "service",
+                      "expression": "`service`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(event_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "sum(requests)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Requests"
+                },
+                "color": {
+                  "fieldName": "service",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Requests per day by service"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "p95-latency-by-service",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "daily(event_date)",
+                      "expression": "DATE_TRUNC(\"DAY\", `event_date`)"
+                    },
+                    {
+                      "name": "max(p95_latency_ms)",
+                      "expression": "MAX(`p95_latency_ms`)"
+                    },
+                    {
+                      "name": "service",
+                      "expression": "`service`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(event_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "max(p95_latency_ms)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "p95 latency (ms)"
+                },
+                "color": {
+                  "fieldName": "service",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "p95 latency per day by service",
+                "description": "2xx requests only; the highest requester's p95 per day",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "tokens-by-agent",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "daily(event_date)",
+                      "expression": "DATE_TRUNC(\"DAY\", `event_date`)"
+                    },
+                    {
+                      "name": "sum(input_tokens)",
+                      "expression": "SUM(`input_tokens`)"
+                    },
+                    {
+                      "name": "coding_agent",
+                      "expression": "`coding_agent`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(event_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "sum(input_tokens)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Input tokens",
+                  "format": {
+                    "type": "number",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "coding_agent",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Coding agent"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Input tokens per day by coding agent"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "cost-by-service",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "cost",
+                  "fields": [
+                    {
+                      "name": "daily(event_date)",
+                      "expression": "DATE_TRUNC(\"DAY\", `event_date`)"
+                    },
+                    {
+                      "name": "sum(list_cost)",
+                      "expression": "SUM(`list_cost`)"
+                    },
+                    {
+                      "name": "service",
+                      "expression": "`service`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(event_date)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "sum(list_cost)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "List cost (USD)",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "service",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "List cost per day by service"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 11,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "freshness",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "freshness",
+                  "fields": [
+                    {
+                      "name": "requester",
+                      "expression": "`requester`"
+                    },
+                    {
+                      "name": "requester_type",
+                      "expression": "`requester_type`"
+                    },
+                    {
+                      "name": "last_request",
+                      "expression": "`last_request`"
+                    },
+                    {
+                      "name": "last_success",
+                      "expression": "`last_success`"
+                    },
+                    {
+                      "name": "requests_24h",
+                      "expression": "`requests_24h`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "requester",
+                    "displayName": "Requester"
+                  },
+                  {
+                    "fieldName": "requester_type",
+                    "displayName": "Type"
+                  },
+                  {
+                    "fieldName": "last_request",
+                    "displayName": "Last request"
+                  },
+                  {
+                    "fieldName": "last_success",
+                    "displayName": "Last 2xx"
+                  },
+                  {
+                    "fieldName": "requests_24h",
+                    "displayName": "Requests, 24h"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Last request per requester",
+                "description": "Probe SPs should show a 2xx within the absence-alert window",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 17,
+            "width": 12,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "daily-detail",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "event_date",
+                      "expression": "`event_date`"
+                    },
+                    {
+                      "name": "service_name",
+                      "expression": "`service_name`"
+                    },
+                    {
+                      "name": "requester",
+                      "expression": "`requester`"
+                    },
+                    {
+                      "name": "coding_agent",
+                      "expression": "`coding_agent`"
+                    },
+                    {
+                      "name": "requests",
+                      "expression": "`requests`"
+                    },
+                    {
+                      "name": "succeeded",
+                      "expression": "`succeeded`"
+                    },
+                    {
+                      "name": "denied",
+                      "expression": "`denied`"
+                    },
+                    {
+                      "name": "throttled",
+                      "expression": "`throttled`"
+                    },
+                    {
+                      "name": "server_errors",
+                      "expression": "`server_errors`"
+                    },
+                    {
+                      "name": "input_tokens",
+                      "expression": "`input_tokens`"
+                    },
+                    {
+                      "name": "output_tokens",
+                      "expression": "`output_tokens`"
+                    },
+                    {
+                      "name": "p50_latency_ms",
+                      "expression": "`p50_latency_ms`"
+                    },
+                    {
+                      "name": "p95_latency_ms",
+                      "expression": "`p95_latency_ms`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "event_date",
+                    "displayName": "Day"
+                  },
+                  {
+                    "fieldName": "service_name",
+                    "displayName": "Service"
+                  },
+                  {
+                    "fieldName": "requester",
+                    "displayName": "Requester"
+                  },
+                  {
+                    "fieldName": "coding_agent",
+                    "displayName": "Coding agent"
+                  },
+                  {
+                    "fieldName": "requests",
+                    "displayName": "Requests"
+                  },
+                  {
+                    "fieldName": "succeeded",
+                    "displayName": "2xx"
+                  },
+                  {
+                    "fieldName": "denied",
+                    "displayName": "403"
+                  },
+                  {
+                    "fieldName": "throttled",
+                    "displayName": "429"
+                  },
+                  {
+                    "fieldName": "server_errors",
+                    "displayName": "5xx"
+                  },
+                  {
+                    "fieldName": "input_tokens",
+                    "displayName": "Input tokens"
+                  },
+                  {
+                    "fieldName": "output_tokens",
+                    "displayName": "Output tokens"
+                  },
+                  {
+                    "fieldName": "p50_latency_ms",
+                    "displayName": "p50 ms"
+                  },
+                  {
+                    "fieldName": "p95_latency_ms",
+                    "displayName": "p95 ms"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Daily detail"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 22,
+            "width": 12,
+            "height": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "filters",
+      "displayName": "Filters",
+      "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "filter-date",
+            "queries": [
+              {
+                "name": "daily_event_date",
+                "query": {
+                  "datasetName": "daily",
+                  "fields": [
+                    {
+                      "name": "event_date",
+                      "expression": "`event_date`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "cost_event_date",
+                "query": {
+                  "datasetName": "cost",
+                  "fields": [
+                    {
+                      "name": "event_date",
+                      "expression": "`event_date`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-date-range-picker",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "event_date",
+                    "displayName": "Day",
+                    "queryName": "daily_event_date"
+                  },
+                  {
+                    "fieldName": "event_date",
+                    "displayName": "Day",
+                    "queryName": "cost_event_date"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Day"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        }
+      ]
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "canvasBackgroundColor": {
+        "light": "#FCFCFC",
+        "dark": "#1F272D"
+      },
+      "widgetBackgroundColor": {
+        "light": "#FFFFFF",
+        "dark": "#11171C"
+      },
+      "widgetBorderColor": {
+        "light": "#FFFFFF",
+        "dark": "#11171C"
+      },
+      "fontColor": {
+        "light": "#11171C",
+        "dark": "#E8ECF0"
+      },
+      "selectionColor": {
+        "light": "#2272B4",
+        "dark": "#8ACAFF"
+      },
+      "visualizationColors": [
+        "#0072B2",
+        "#E69F00",
+        "#009E73",
+        "#CC79A7",
+        "#D55E00",
+        "#56B4E9",
+        "#F0E442"
+      ],
+      "widgetHeaderAlignment": "LEFT"
+    }
+  }
+}

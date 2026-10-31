@@ -23,6 +23,10 @@ resources:
           - key: RATE_LIMIT_KEY_USER_DEFAULT
             renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
             requests: ${var.user_requests_per_minute}
+          - key: RATE_LIMIT_KEY_SERVICE_PRINCIPAL
+            principal: ${var.probe_application_id}
+            renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
+            requests: ${var.probe_requests_per_minute}
     coding_fast:
       parent: schemas/${resources.schemas.cap_gateway.id}
       model_service_id: coding_fast
@@ -44,3 +48,7 @@ resources:
           - key: RATE_LIMIT_KEY_USER_DEFAULT
             renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
             requests: ${var.user_requests_per_minute}
+          - key: RATE_LIMIT_KEY_SERVICE_PRINCIPAL
+            principal: ${var.probe_application_id}
+            renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
+            requests: ${var.probe_requests_per_minute}
