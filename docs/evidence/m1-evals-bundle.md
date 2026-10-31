@@ -64,6 +64,7 @@ spike in `m1-harbor-on-databricks.md` (same Harbor pin `c23909f`, `databricks-sd
 - **Naming:** each image is built from `evals/harbor/sandbox-image` with `BASE=<image>` and tagged `<registry>/<catalog>.cap_images.<owner>-<name>:<tag>-sandbox`. That's the provider's `_image_uri` mapping; the bash and Python mappings agree on the two suite images, and bad references are rejected.
 - **Push:** with `push=true`, it mints a `cap-image-publisher` token (secret on stdin, token masked) and logs in with `-u oauthtoken` under a temporary `DOCKER_CONFIG`.
 - **On the laptop runner:** Docker Hub is blocked inside Colima, so it can only build from task images already loaded there (`alexgshaw/*:20251031` are). Runners with normal egress pull as usual.
+- **Build-only dispatch** (run `41252895711`, `images=alexgshaw/fix-git:20251031`, `push=false`): it built and tagged `7474652013941669.container.us-east-2.cloud.databricks.com/austin_choi_coding_agent_sandbox.cap_images.alexgshaw-fix-git:20251031-sandbox` from the Colima copy, and the push step was skipped. No registry version was created. A `push=true` dispatch needs the repo secret and Austin's OK.
 
 ## Runs (Job `245528746290177`, as `cap-eval`)
 | Run | Agent | Result |

@@ -1,0 +1,80 @@
+# Bundles (bundles/core, bundles/telemetry, bundles/evals) as SP cap-ci, the only deployer of the dev target:
+# validate and plan on every PR (plans in the job summary), deploy on merge to main, then require an empty plan.
+# Repo secret DATABRICKS_CLIENT_SECRET holds cap-ci's OAuth secret (UC secret cap_secrets.cap_ci_oauth).
+# Order matters: core (schemas, model services, experiments, warehouse) before telemetry and evals. Terraform
+# (infra/terraform/workspace) has its own workflow; a change that needs both lands as two PRs in dependency order.
+name: bundles
+
+on:
+  pull_request:
+    paths:
+      - bundles/**
+      - evals/harbor/**
+      - .github/workflows/bundles.yml
+  push:
+    branches: [main]
+    paths:
+      - bundles/**
+      - evals/harbor/**
+      - .github/workflows/bundles.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bundles-dev
+  cancel-in-progress: false
+
+env:
+  DATABRICKS_HOST: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+  DATABRICKS_CLIENT_ID: a2040092-1d23-4dde-aa65-a4bfeb37f30b
+  DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
+  BUNDLES: core telemetry evals
+
+jobs:
+  dev:
+    # Self-hosted for the same reason as terraform-workspace.yml: the workspace IP access list blocks GitHub-hosted runners.
+    runs-on: [self-hosted, cap-dev]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: databricks/setup-cli@9625fdde9ba2607df0087e0d3ec7449198bf2180 # v1.23.0
+
+      # Fails fast with a clear error if the runner's IP is blocked or the secret is wrong.
+      - name: Check workspace access
+        run: databricks current-user me
+
+      - name: Validate
+        run: |
+          set -euo pipefail
+          for b in $BUNDLES; do (cd "bundles/$b" && databricks bundle validate --strict); done
+
+      - name: Plan
+        run: |
+          set -euo pipefail
+          for b in $BUNDLES; do
+            (cd "bundles/$b" && databricks bundle plan) | tee "$RUNNER_TEMP/plan-$b.txt"
+            { echo "### bundles/$b"; echo '```'; cat "$RUNNER_TEMP/plan-$b.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            if grep -E '^(delete|recreate) ' "$RUNNER_TEMP/plan-$b.txt"; then
+              echo "::warning title=bundles/$b::The plan deletes or recreates resources; review it before merging."
+            fi
+          done
+
+      # The PR showed this plan; destructive changes need --auto-approve to run unattended.
+      - name: Deploy
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          for b in $BUNDLES; do (cd "bundles/$b" && databricks bundle deploy --auto-approve); done
+
+      - name: Require an empty plan after deploy
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          for b in $BUNDLES; do
+            out=$(cd "bundles/$b" && databricks bundle plan)
+            echo "bundles/$b: $(echo "$out" | tail -1)"
+            echo "$out" | grep -qE '^Plan: 0 to add, 0 to change, 0 to delete' \
+              || { echo "::error title=bundles/$b::Not converged after deploy"; echo "$out"; exit 1; }
+          done

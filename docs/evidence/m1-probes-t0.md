@@ -87,7 +87,7 @@ The repo secret `CAP_PROBE_CLIENT_SECRET` and the variables `NPM_REGISTRY` / `UV
 
 - **Detection latency in a real outage:** the query filters on `event_time`, the request time, so the usage table's ingestion lag doesn't delay detection. It narrows the window instead. A probe outage starting at T fires at the first evaluation after T + 120 min, so 120–150 min.
 - **False-alarm margin:** with a 30-min probe cadence and about 45 min of usage lag, a healthy window still holds about two landed probe rows. If GitHub skips or delays scheduled runs, the margin shrinks.
-- **Evaluation history:** by 22:18, `system.alert.alert_evaluation_history` had the 21:45 row (`evaluated_state` TRIGGERED, source value 0, 21:45:06–21:45:27, `notified_subscriptions` = the developer, `failed_subscriptions` empty). The 22:15 row hadn't landed yet.
+- **Evaluation history:** by 22:18, `system.alert.alert_evaluation_history` had the 21:45 row (`evaluated_state` TRIGGERED, source value 0, 21:45:06–21:45:27, `notified_subscriptions` = the developer, `failed_subscriptions` empty). Later rows: 22:15 OK (source value 52) notified the developer (`notify_on_ok`); 22:45 OK (13) notified no one, because the state didn't change.
 
 ## Audit recheck (`system.access.audit`, high-water mark 21:33 at 21:48)
 The audit lag was about 15 min, not hours.
@@ -102,4 +102,3 @@ The audit lag was about 15 min, not hours.
 
 ## Not done yet
 - **Scheduled probe runs:** none by 23:10. The workflow reached `main` with PR #6 (merged 21:22) and is `active`, but GitHub created no run for the 21:30, 22:00, 22:30 or 23:00 slots. A manual dispatch on `main` (run `41251297372`, 23:09) passed every step: `{"is_error":false,"num_turns":8,"result":"Genie reports that you can see **611 catalogs** in this workspace."}`. So the workflow works on `main`; only GitHub's scheduler hasn't fired.
-- **The 22:15 OK row** in `alert_evaluation_history` (with `notify_on_ok`, its `notified_subscriptions` should list the developer).
