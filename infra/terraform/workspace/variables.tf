@@ -9,3 +9,27 @@ variable "catalog" {
   type        = string
   default     = "austin_choi_coding_agent_sandbox"
 }
+
+variable "environment" {
+  description = "Selects config/<environment>/coding-agent-config.json."
+  type        = string
+  default     = "dev"
+}
+
+variable "workspace_host" {
+  description = "Workspace URL, used by the restful provider for the coding-agent config."
+  type        = string
+  default     = "https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com"
+}
+
+variable "ci_client_id" {
+  description = "Application ID of cap-ci, which publishes the coding-agent config."
+  type        = string
+  default     = "a2040092-1d23-4dde-aa65-a4bfeb37f30b"
+}
+
+variable "ci_client_secret" {
+  description = "OAuth secret of cap-ci: GitHub secret DATABRICKS_CLIENT_SECRET in CI, UC secret cap_secrets.cap_ci_oauth locally."
+  type        = string
+  sensitive   = true
+}
