@@ -1,0 +1,23 @@
+resources:
+  schemas:
+    cap_gateway:
+      catalog_name: ${var.catalog}
+      name: cap_gateway
+      comment: Coding-agent platform kit - org model services and MCP services.
+      grants: ${var.gateway_schema_grants}
+    cap_obs:
+      catalog_name: ${var.catalog}
+      name: cap_obs
+      comment: Coding-agent platform kit - usage views, SLIs and alert sources.
+    cap_traces:
+      catalog_name: ${var.catalog}
+      name: cap_traces
+      comment: Coding-agent platform kit - MLflow UC trace locations.
+    cap_skills_beta:
+      catalog_name: ${var.catalog}
+      name: cap_skills_beta
+      comment: Coding-agent platform kit - UC skills, beta channel.
+    cap_skills_stable:
+      catalog_name: ${var.catalog}
+      name: cap_skills_stable
+      comment: Coding-agent platform kit - UC skills, stable channel.

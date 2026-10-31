@@ -1,0 +1,9 @@
+resources:
+  experiments:
+    cap_coding_agents:
+      name: /Workspace/Users/${workspace.current_user.userName}/cap-coding-agents
+      trace_location:
+        uc_trace_location:
+          catalog: ${var.catalog}
+          schema: ${resources.schemas.cap_traces.name}
+          table_prefix: cap_agents

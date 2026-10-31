@@ -98,7 +98,18 @@ The provider uses the image when `image_schema` is set and Harbor would use the 
 **Registry auth (measured):**
 - The documented host flow works: the laptop's U2M credential helper, username `oauthtoken`.
 - A sandbox's own token (36-character `dke…`, from `/run/lakebox/databrickscfg` and `ug auth-token`) is rejected (`401 Malformed token`). A sandbox can't push images as itself.
-- Not tested yet: an M2M service principal (needed to refresh images from CI).
+- **A service principal can push with M2M OAuth.** The CLI credential helper and `databricks air images push` only accept `databricks auth login` profiles (`databricks/cli@343ae60` `libs/dockercredentials/profile.go` rejects any other `auth_type`), but the registry itself accepts an SP token. Test setup:
+  - SP `cap-image-publisher` (app id `355ef0a0-4070-460f-8757-99bb9117a275`), with no workspace entitlements;
+  - grants: `USE CATALOG` on the catalog, and `USE SCHEMA`, `CREATE VOLUME`, `WRITE VOLUME`, `READ VOLUME` on `cap_images`;
+  - a 30-day OAuth secret, minted straight into UC secret `cap_secrets.cap_image_publisher_oauth` (expires 2026-11-30);
+  - the test read the UC secret with `include_value`, got a client-credentials token (a 1016-character JWT), then ran `crane auth login -u oauthtoken` in an isolated `DOCKER_CONFIG`.
+
+  Results:
+  - Manifest GET worked.
+  - A PUT of the identical manifest bytes (`crane edit manifest` with stdin, which always PUTs; `internal/cmd/edit.go@v0.22.1`) returned 200 for `alexgshaw-code-from-image:20251031-sandbox`. The artifact still had 3 versions afterwards.
+  - Negative control: with `WRITE VOLUME` and `CREATE VOLUME` revoked, the same PUT returned `DENIED: Access denied to artifact … Check your Unity Catalog permissions`. Grants were restored afterwards.
+  - Plain `crane push` of an existing digest isn't a write test: crane sees `existing manifest` and skips the PUT.
+- **UC secrets** suit Databricks-side readers (a Job's `dbutils.secrets.get`, REST `include_value=true`). An external CI runner still needs its own Databricks credential to read one, so the secret can't bootstrap GitHub Actions. For GitHub, the secret-free option is a federation policy on the SP, which account admins create (`databricks account service-principal-federation-policy create`).
 
 **Laptop note.** The Databricks Forward Trust TLS inspection blocks Docker Hub pulls inside Colima (`x509: certificate signed by unknown authority`). The spike worked around it without changing any trust store:
 1. `crane` (go-containerregistry v0.22.1, checksum-verified) pulls the base image on the macOS host, which trusts the CA.
@@ -117,7 +128,7 @@ CI runners don't have this problem.
 - A serverless Python task treats `SystemExit(0)` as a failure and retries. That ran Harbor twice and duplicated traces. The task now sets `max_retries: 0` and raises only on error.
 
 ## Open items
-- Image refresh isn't automated. The kit needs a CI workflow that builds `-sandbox` images per task and pushes them with service-principal auth, which is untested. Today it's a manual laptop procedure.
+- Image refresh isn't automated. SP push auth is proven (see Registry auth). The CI workflow, and how GitHub gets the SP credential (a federation policy or a repo secret), aren't built yet. Today it's a manual laptop procedure.
 - The provider's token is the job identity's roughly 1-hour token. Runs over an hour, and run-as service principal (sandboxes aren't documented for SPs), are untested.
 - `session_metadata.agent_version` in `system.ai_gateway.usage` reports 2.1.309, while Claude Code 2.1.312 actually ran. The sandbox image's managed settings stamp a static `User-Agent: ucode/… claude/2.1.309`.
 - Attaching Harbor rewards to traces is a spike script for now; it isn't yet part of the job.

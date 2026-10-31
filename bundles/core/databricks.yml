@@ -1,0 +1,29 @@
+# Core kit objects in Unity Catalog: schemas, org model services, and the kit experiment.
+bundle:
+  name: cap-core
+
+include:
+  - resources/*.yml
+
+variables:
+  catalog:
+    description: Catalog that holds the kit's cap_* schemas.
+  user_requests_per_minute:
+    description: Per-user request limit on each org model service.
+    default: 120
+  model_service_grants:
+    description: Grants on the org model services (EXECUTE for callers).
+    type: complex
+    default: []
+  gateway_schema_grants:
+    description: Grants on cap_gateway (USE_SCHEMA for callers of its services).
+    type: complex
+    default: []
+
+targets:
+  dev:
+    default: true
+    workspace:
+      profile: coding-agent-platform-sandbox
+    variables:
+      catalog: austin_choi_coding_agent_sandbox
