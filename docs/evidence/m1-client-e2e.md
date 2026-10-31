@@ -13,8 +13,16 @@ Identity: SP `cap-probe` (app `69f7ecab-d637-490c-b52c-090d4070ef12`). Its 30-da
 |---|---|
 | ug's official bootstrap, unchanged | Exit 0. It installed `unity-gateway==0.2.1` from the pinned commit and verified the ephemeral SP token. `ug configure` read the published config ("Coding Agents: Claude Code · MCPs: 1 · Skills: none"), and the probe answered (`claude responded: Hi there, …`). |
 | Bare `claude`, routed only by the kit drop-in (no `ug` wrapper) | `claude -p "Reply with exactly: ok"` returned `ok`, with `modelUsage` = `austin_choi_coding_agent_sandbox.cap_gateway.coding_default`. In an image without `ug`, Claude Code runs the drop-in's `apiKeyHelper` (`ug auth-token …`; "ug: not found"), which proves it reads `/etc/claude-code/managed-settings.d/`. |
-| `ug claude` with the gateway MCP service | Claude Code on `coding_default` called `mcp__austin_choi_coding_agent_sandbox-cap_gateway-deepwiki__read_wiki_structure` through `ug mcp-proxy` → `/ai-gateway/mcp-services/…deepwiki` → DeepWiki. **DeepWiki rejected the call** (see gap 27 below). |
+| `ug claude` with the gateway MCP service | Claude Code on `coding_default` called `mcp__austin_choi_coding_agent_sandbox-cap_gateway-deepwiki__read_wiki_structure` through `ug mcp-proxy` → `/ai-gateway/mcp-services/…deepwiki` → DeepWiki. **DeepWiki rejected the call** (see gap 27 below).  Replaced by Genie One in PR #5 (below). |
 | Usage attribution (`system.ai_gateway.usage`, ~20 min later) | `requester = 69f7ecab-…`, `requester_type = SERVICE_PRINCIPAL`. `MODEL_SERVICE` `cap_gateway.coding_default` (×2) and `coding_fast` (×1), with `coding_agent = claude-code`, `auth_mode = OAUTH`, status 200. `MCP_SERVICE` `cap_gateway.deepwiki`: 200 ×7, 202 ×3. `request_tags` is still empty (gap 3). |
+
+## After PR #5: Genie One managed MCP instead of DeepWiki
+- PR #5's plan comment showed `0 to add, 1 to change, 3 to destroy`. Merge apply run `41233910366`: `Apply complete! Resources: 0 added, 1 changed, 3 destroyed`, and the next plan is empty. Terraform destroyed the DeepWiki service about 2 s before it updated the config that still referenced it; the API didn't block that.
+- Fresh container as `cap-probe`, against the new config:
+  - bootstrap exit 0, "MCPs: 1 (system-ai-genie_one_mcp)", probe answered;
+  - `claude mcp list` shows `system-ai-genie_one_mcp ✔ Connected` (plus ug's `web_search`);
+  - `ug claude -p` on `coding_default` called `mcp__system-ai-genie_one_mcp__genie_ask` ×1 and `genie_poll_response` ×4, and Genie answered: 613 catalogs visible to `cap-probe`. Those are names visible through the shared FE metastore's grants, not data.
+- No grant on `system.ai` was needed or made.
 
 ## Findings
 - **Gap 27 corrected: the placeholder bearer doesn't work for DeepWiki.** The gateway forwards the connection's bearer upstream. DeepWiki serves `initialize`/`tools/list` either way, but `tools/call` with any `Authorization` header returns `"Authentication is not allowed on the public DeepWiki endpoint (mcp.deepwiki.com) … use the Devin MCP endpoint (mcp.devin.ai)"` (`isError: true`); without the header it works. The earlier evidence only tested `initialize`. So a public, unauthenticated MCP server can't be served through a UC MCP service today.

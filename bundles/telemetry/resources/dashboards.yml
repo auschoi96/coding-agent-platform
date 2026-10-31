@@ -1,0 +1,10 @@
+resources:
+  dashboards:
+    t0:
+      display_name: Coding-agent gateway (T0)
+      file_path: ../src/t0.lvdash.json
+      warehouse_id: ${var.warehouse_id}
+      dataset_catalog: ${var.catalog}
+      dataset_schema: cap_obs
+      # Viewers query with their own rights: grant SELECT on the cap_obs views, not on the system tables.
+      embed_credentials: false

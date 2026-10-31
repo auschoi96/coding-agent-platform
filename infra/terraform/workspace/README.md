@@ -31,7 +31,7 @@ Run with a clean environment: developer shells export `DATABRICKS_*`, which reta
 
 | SP | Purpose | Access |
 |---|---|---|
-| `cap-ci` | Runs Terraform and bundle deploys from GitHub Actions | Lakebase role on `cap-tfstate` (`bundles/core`). Its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`. |
+| `cap-ci` | Runs Terraform and bundle deploys from GitHub Actions; owns the T0 views in `cap_obs` | Lakebase role on `cap-tfstate` (`bundles/core`). Its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`. |
 | `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default` and `coding_fast` |
 | `cap-image-publisher` | Pushes `-sandbox` images to Artifact Registry | `USE_CATALOG`; `USE_SCHEMA`, `CREATE_VOLUME`, `WRITE_VOLUME`, `READ_VOLUME` on `cap_images`. Its OAuth secret is UC secret `cap_secrets.cap_image_publisher_oauth`. Imported from the image spike. |
 
@@ -41,6 +41,7 @@ PRs get a plan comment (`dflook/terraform-plan`). A merge to `main` applies the 
 must go through a PR. Direct pushes to `main` that touch these paths fail at apply. CI runs as `cap-ci`, which needs:
 - workspace admin (`databricks_group_member.ci_admin`), to manage SPs and publish the coding-agent config;
 - `USE_CATALOG`, `USE_SCHEMA`, `MANAGE` on the kit catalog (`databricks_grant.catalog_ci`);
+- `USE_SCHEMA`, `CREATE_TABLE` on `cap_obs`, to create and own the T0 views (`databricks_grant.obs_ci`). It reads the system tables they select from (`SELECT` on `system.ai_gateway` and `system.billing`), which a metastore admin grants.
 - its Lakebase role (`bundles/core`) and membership in `cap_tfstate_owner` (`state-owner.sql`).
 
 Copy its secret from UC to the repo secret without printing it (a repo admin runs this):

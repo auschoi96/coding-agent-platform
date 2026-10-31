@@ -1,0 +1,20 @@
+SELECT
+  event_date,
+  service_type,
+  service_name,
+  requester,
+  requester_type,
+  coding_agent,
+  count(*) AS requests,
+  count_if(status_code BETWEEN 200 AND 299) AS succeeded,
+  count_if(status_code = 403) AS denied,
+  count_if(status_code = 429) AS throttled,
+  count_if(status_code >= 500) AS server_errors,
+  sum(input_tokens) AS input_tokens,
+  sum(output_tokens) AS output_tokens,
+  sum(cache_read_input_tokens) AS cache_read_input_tokens,
+  percentile_approx(latency_ms, 0.5) FILTER (WHERE status_code BETWEEN 200 AND 299) AS p50_latency_ms,
+  percentile_approx(latency_ms, 0.95) FILTER (WHERE status_code BETWEEN 200 AND 299) AS p95_latency_ms,
+  percentile_approx(time_to_first_byte_ms, 0.5) FILTER (WHERE status_code BETWEEN 200 AND 299) AS p50_ttfb_ms
+FROM ${catalog}.cap_obs.gateway_requests
+GROUP BY ALL
