@@ -33,6 +33,9 @@ resource "restful_resource" "coding_agent_config" {
   # update_mask=* replaces every field, so send the full body rather than a JSON merge patch.
   merge_patch_disabled = true
   body                 = jsondecode(file("${path.module}/../../../config/${var.environment}/coding-agent-config.json"))
+  # The API stamps each read with retrieved_time, which would change every plan and break dflook's
+  # "apply exactly the approved plan" check. Export only stable attributes.
+  output_attrs = ["name", "spec_version"]
 
   depends_on = [
     databricks_group_member.ci_admin,
