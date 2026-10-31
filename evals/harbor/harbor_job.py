@@ -14,25 +14,29 @@ from databricks.sdk import WorkspaceClient
 
 def main() -> int:
     p = argparse.ArgumentParser()
+    p.add_argument("--suite", help="Harbor job config with datasets and tasks, relative to --code-dir (evals/harbor/suites)")
     p.add_argument("--task", default="hello-world/hello-world")
     p.add_argument("--dataset", help="Harbor dataset name@version, used with --include instead of --task")
     p.add_argument("--include", action="append", default=[], help="Task name from --dataset (repeatable)")
     p.add_argument("--image-schema", help="UC schema with sandbox-ready task images (see evals/harbor/sandbox-image)")
     p.add_argument("--agent", default="claude-code")
-    p.add_argument("--model", default="anthropic/system.ai.claude-haiku-5-5")
+    # Sandboxes enforce the kit config's availableModels, so this must be an org model service.
+    p.add_argument("--model", default="anthropic/austin_choi_coding_agent_sandbox.cap_gateway.coding_default")
     p.add_argument("--agent-version", default="2.1.312")
     p.add_argument("--attempts", type=int, default=3)
     p.add_argument("--n-concurrent", type=int, default=3)
     p.add_argument("--code-dir", required=True, help="Workspace directory holding the cap_harbor package")
     p.add_argument("--volume", default="/Volumes/austin_choi_coding_agent_sandbox/cap_evals/harbor_runs")
-    p.add_argument("--spans-table", default="austin_choi_coding_agent_sandbox.cap_traces.harbor_otel_spans")
+    p.add_argument("--spans-table", default="austin_choi_coding_agent_sandbox.cap_traces.cap_evals_otel_spans")
+    p.add_argument("--run-id", default=f"job-{int(time.time())}", help="Output directory name and harbor.run trace attribute")
     a = p.parse_args()
 
     w = WorkspaceClient()
     host = w.config.host.rstrip("/")
     token = w.config.authenticate()["Authorization"].split(" ", 1)[1]
-    run_id = f"job-{int(time.time())}"
+    run_id = a.run_id
     local_out = Path("/tmp/harbor-jobs") / run_id
+    label = Path(a.suite).stem if a.suite else a.dataset or a.task.split("/")[-1]
 
     otel = {
         "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
@@ -46,9 +50,14 @@ def main() -> int:
         "OTEL_LOG_USER_PROMPTS": "1",
         "OTEL_LOG_TOOL_DETAILS": "1",
         "OTEL_TRACES_EXPORT_INTERVAL": "1000",
-        "OTEL_RESOURCE_ATTRIBUTES": f"harbor.task={a.dataset or a.task.split('/')[-1]},harbor.run={run_id},cap.env=dev",
+        "OTEL_RESOURCE_ATTRIBUTES": f"harbor.task={label},harbor.run={run_id},cap.env=dev",
     }
-    source = ["-d", a.dataset, *[arg for name in a.include for arg in ("-i", name)]] if a.dataset else ["-t", a.task]
+    if a.suite:
+        source = ["-c", a.suite]
+    elif a.dataset:
+        source = ["-d", a.dataset, *[arg for name in a.include for arg in ("-i", name)]]
+    else:
+        source = ["-t", a.task]
     cmd = [
         sys.executable, "-c", "from harbor.cli.main import app; app()",
         "run", "-y", *source, "-a", a.agent, "-m", a.model, "--ak", f"version={a.agent_version}",
@@ -70,7 +79,8 @@ def main() -> int:
         "PYTHONPATH": os.pathsep.join([a.code_dir, os.environ.get("PYTHONPATH", "")]),
     }
     started = time.time()
-    proc = subprocess.run(cmd, env=env)
+    # Suite task paths are relative to the code directory.
+    proc = subprocess.run(cmd, env=env, cwd=a.code_dir)
     print(f"harbor exit {proc.returncode} after {time.time() - started:.0f}s")
 
     dest = Path(a.volume) / run_id

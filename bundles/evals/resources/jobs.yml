@@ -1,0 +1,84 @@
+resources:
+  jobs:
+    cap_harbor_regression:
+      name: cap-harbor-regression
+      description: >-
+        Advisory regression eval: Harbor runs a suite of coding tasks with Claude Code through the kit gateway, one
+        Databricks Sandbox per trial, then attaches each trial's verifier reward to its trace as MLflow feedback.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      parameters:
+        - name: suite
+          default: suites/regression.yaml
+        - name: agent
+          default: claude-code
+        - name: model
+          default: anthropic/${var.catalog}.cap_gateway.coding_default
+        - name: attempts
+          default: "1"
+        - name: n_concurrent
+          default: "4"
+      environments:
+        - environment_key: harbor
+          spec:
+            environment_version: "4"
+            dependencies:
+              # The Dockerfile replay module isn't in a Harbor release yet.
+              - harbor @ git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d
+              - databricks-sdk==0.158.0
+              - dockerfile-parse
+        - environment_key: rewards
+          spec:
+            environment_version: "4"
+            dependencies:
+              - mlflow==3.17.2
+      tasks:
+        - task_key: harbor
+          environment_key: harbor
+          max_retries: 0
+          timeout_seconds: 3600
+          spark_python_task:
+            python_file: ../../../evals/harbor/harbor_job.py
+            parameters:
+              - --code-dir
+              - ${workspace.file_path}/evals/harbor
+              - --suite
+              - "{{job.parameters.suite}}"
+              - --agent
+              - "{{job.parameters.agent}}"
+              - --model
+              - "{{job.parameters.model}}"
+              - --agent-version
+              - ${var.claude_code_version}
+              - --attempts
+              - "{{job.parameters.attempts}}"
+              - --n-concurrent
+              - "{{job.parameters.n_concurrent}}"
+              - --image-schema
+              - ${var.catalog}.cap_images
+              - --run-id
+              - job-{{job.run_id}}
+              - --volume
+              - ${resources.volumes.harbor_runs.volume_path}
+              - --spans-table
+              - ${var.catalog}.cap_traces.cap_evals_otel_spans
+        - task_key: rewards
+          depends_on:
+            - task_key: harbor
+          # Attach whatever finished, even when some trials errored.
+          run_if: ALL_DONE
+          environment_key: rewards
+          max_retries: 0
+          timeout_seconds: 1800
+          spark_python_task:
+            python_file: ../../../evals/harbor/log_rewards.py
+            parameters:
+              - --run-id
+              - job-{{job.run_id}}
+              - --volume
+              - ${resources.volumes.harbor_runs.volume_path}
+              - --trace-location
+              - ${var.catalog}.cap_traces.cap_evals
+              - --warehouse-id
+              - ${var.eval_warehouse_id}

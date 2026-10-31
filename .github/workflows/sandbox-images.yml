@@ -1,0 +1,76 @@
+# Builds the Databricks Sandbox copy of prebuilt Harbor task images (evals/harbor/sandbox-image) and pushes it to
+# Artifact Registry as SP cap-image-publisher. The eval Job's trials start from these images (--image-schema).
+# Manual dispatch only, and push=false by default: every pushed build is a registry version that can't be deleted.
+#
+# Image names follow the provider's mapping (cap_harbor.databricks_sandbox._image_uri): task docker_image
+# owner/name:tag becomes <catalog>.cap_images.owner-name:tag-sandbox. Repo secret CAP_IMAGE_PUBLISHER_CLIENT_SECRET
+# holds cap-image-publisher's OAuth secret (UC secret cap_secrets.cap_image_publisher_oauth). The runner must be able
+# to pull the task images; where Docker Hub is blocked, load them into the runner's Docker first.
+name: sandbox-images
+
+on:
+  workflow_dispatch:
+    inputs:
+      images:
+        description: Task docker_image references from task.toml, space-separated (e.g. alexgshaw/fix-git:20251031)
+        required: true
+        type: string
+      push:
+        description: Push to Artifact Registry (creates undeletable versions); otherwise build only
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-images
+
+env:
+  WORKSPACE_HOST: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+  PUBLISHER_CLIENT_ID: 355ef0a0-4070-460f-8757-99bb9117a275
+  REGISTRY: 7474652013941669.container.us-east-2.cloud.databricks.com
+  IMAGE_SCHEMA: austin_choi_coding_agent_sandbox.cap_images
+
+jobs:
+  build:
+    runs-on: [self-hosted, cap-dev]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the -sandbox images
+        env:
+          IMAGES: ${{ inputs.images }}
+        run: |
+          set -euo pipefail
+          : > targets.txt
+          for image in $IMAGES; do
+            [[ "$image" =~ ^[a-z0-9._/-]+:[A-Za-z0-9._-]+$ ]] || { echo "::error::Not owner/name:tag: $image"; exit 1; }
+            artifact=$(printf '%s' "${image%:*}" | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//')
+            target="$REGISTRY/$IMAGE_SCHEMA.$artifact:${image##*:}-sandbox"
+            docker build --platform linux/amd64 --build-arg BASE="$image" -t "$target" evals/harbor/sandbox-image
+            echo "$target" >> targets.txt
+          done
+          cat targets.txt
+
+      - name: Push as cap-image-publisher
+        if: ${{ inputs.push }}
+        env:
+          PUBLISHER_CLIENT_SECRET: ${{ secrets.CAP_IMAGE_PUBLISHER_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          # Keep the registry credential out of the runner's persistent Docker config.
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
+          mkdir -p "$DOCKER_CONFIG"
+          token=$(printf 'user = "%s:%s"\n' "$PUBLISHER_CLIENT_ID" "$PUBLISHER_CLIENT_SECRET" \
+            | curl -sSf -K - -d grant_type=client_credentials -d scope=all-apis "$WORKSPACE_HOST/oidc/v1/token" \
+            | jq -r .access_token)
+          echo "::add-mask::$token"
+          printf '%s' "$token" | docker login "$REGISTRY" -u oauthtoken --password-stdin
+          while read -r target; do
+            docker push "$target"
+          done < targets.txt
+          docker logout "$REGISTRY"
+          rm -rf "$DOCKER_CONFIG"
