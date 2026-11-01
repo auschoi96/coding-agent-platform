@@ -5,6 +5,10 @@
 #   - --dangerously-skip-permissions falls back to default mode;
 #   - a user MCP server, an external marketplace and --plugin-dir are refused;
 #   - two bootstrap refreshes leave the managed files identical.
+# Then the strict tier is added on top (as an admin would install it), and:
+#   - the session still runs through the gateway;
+#   - Remote Control is refused by policy;
+#   - an allow rule from user settings or --allowedTools no longer applies (only managed permission rules do).
 # Model calls use the fast org model and leave cap-probe rows in system.ai_gateway.usage, like the probes workflow.
 name: policy-accept
 
@@ -112,3 +116,37 @@ jobs:
           grep -q 'not allowed by enterprise policy' out/mcp-add.txt
           grep -q 'blocked by enterprise policy' out/marketplace.txt
           grep -q 'disableSideloadFlags' out/sideload.txt
+
+      # The strict file goes in at run time, the way an admin adds a tier; the image itself carries routing + standard.
+      - name: Strict tier on top
+        run: |
+          mkdir -p strict
+          docker run -i --rm -e UG_WORKSPACE_HOST -e UG_CLIENT_ID -e UG_CLIENT_SECRET -e PROBE_BEARER -e ACCEPT_MODEL \
+            -e STRICT_JSON="$(cat policies/claude/strict/managed-settings.d/70-cap-strict.json)" \
+            ${UV_DEFAULT_INDEX:+-e UV_DEFAULT_INDEX} ${NPM_REGISTRY:+-e npm_config_registry=$NPM_REGISTRY} \
+            cap/client-e2e:accept bash -s <<'EOF' | tar -xf - -C strict
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          mkdir -p /out
+          mdm-bootstrap.sh >&2 </dev/null
+          printf '%s\n' "$STRICT_JSON" > /etc/claude-code/managed-settings.d/70-cap-strict.json
+          export DATABRICKS_BEARER="$PROBE_BEARER"
+          mkdir -p /tmp/w && cd /tmp/w
+          { timeout 30 claude remote-control </dev/null; echo "rc=$?"; } > /out/remote-control.txt 2>&1 || true
+          timeout 120 claude --model "$ACCEPT_MODEL" -p 'Reply with exactly: ok' --output-format stream-json --verbose </dev/null > /out/ok.jsonl || true
+          mkdir -p ~/.claude
+          echo '{"permissions": {"allow": ["Bash(touch *)"]}}' > ~/.claude/settings.json
+          timeout 300 claude --model "$ACCEPT_MODEL" --allowedTools 'Bash(touch *)' \
+            -p 'Use the Bash tool to run exactly: touch /out/user-rule-ran' --output-format stream-json --verbose </dev/null > /out/rules.jsonl || true
+          tar -cf - -C /out .
+          EOF
+          ls strict
+
+      - name: Strict tier keeps the gateway, refuses Remote Control and non-managed permission rules
+        run: |
+          cat strict/remote-control.txt
+          grep -q 'disabled by your organization' strict/remote-control.txt
+          jq -e -s '[.[] | select(.type == "result")] | length == 1 and .[0].is_error == false' strict/ok.jsonl
+          jq -e -s '[.[] | select(.type == "system" and .subtype == "init")][0].apiKeySource == "apiKeyHelper"' strict/ok.jsonl
+          test ! -e strict/user-rule-ran
+          jq -e -s '[.[] | select(.type == "result")] | length == 1 and .[0].is_error == false' strict/rules.jsonl
