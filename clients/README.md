@@ -10,7 +10,7 @@ and used unchanged. The kit ships no script.
 docker build -f clients/Dockerfile -t cap/client-e2e:dev .     # from the repo root
 docker run --rm \
   -e UG_WORKSPACE_HOST=https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com \
-  -e UG_CLIENT_ID=69f7ecab-d637-490c-b52c-090d4070ef12 \
+  -e UG_CLIENT_ID=d9b79295-978f-42ea-b193-67709b4e42b8 \
   -e UG_CLIENT_SECRET \
   cap/client-e2e:dev
 ```
