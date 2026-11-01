@@ -69,6 +69,14 @@ resource "databricks_grant" "obs_ci" {
   privileges = ["USE_SCHEMA", "CREATE_TABLE"]
 }
 
+# CI deploys the org model services (bundles/core). Catalog MANAGE doesn't include CREATE SERVICE; until coding_codex, every service
+# had been created by the developer and bound into CI's bundle state.
+resource "databricks_grant" "gateway_ci" {
+  schema     = local.gateway_schema
+  principal  = databricks_service_principal.ci.application_id
+  privileges = ["CREATE_SERVICE"]
+}
+
 # The T0 dashboard queries with each viewer's rights and an alert with its owner's; owning the catalog doesn't grant reads.
 resource "databricks_grant" "obs_readers" {
   for_each   = toset(var.obs_readers)

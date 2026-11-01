@@ -63,6 +63,7 @@ PRs get a plan comment (`dflook/terraform-plan`). A merge to `main` applies the 
 must go through a PR. Direct pushes to `main` that touch these paths fail at apply. CI runs as `cap-ci`, which needs:
 - workspace admin (`databricks_group_member.ci_admin`), to manage SPs and publish the coding-agent config;
 - `USE_CATALOG`, `USE_SCHEMA`, `MANAGE` on the kit catalog (`databricks_grant.catalog_ci`);
+- `CREATE_SERVICE` on `cap_gateway`, to create the org model services that `bundles/core` declares (`databricks_grant.gateway_ci`);
 - `USE_SCHEMA`, `CREATE_TABLE` on `cap_obs`, to create and own the T0 views (`databricks_grant.obs_ci`). It reads the system tables they select from (`SELECT` on `system.ai_gateway` and `system.billing`), which a metastore admin grants.
 - its Lakebase role (`bundles/core`) and membership in `cap_tfstate_owner` (`state-owner.sql`).
 
