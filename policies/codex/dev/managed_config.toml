@@ -1,0 +1,8 @@
+# Codex managed config for the dev workspace. On Linux it goes to /etc/codex/managed_config.toml; on macOS it goes in the
+# com.openai.codex profile as config_toml_base64. Codex applies it over user config and -c flags (verified with Codex 0.166.0).
+#
+# ug gives an org model service such as cap_gateway.coding_codex default catalog metadata: a 32k context window and reasoning
+# effort "none". GPT-6.1 Sol rejects "none" with a 400, so Codex can't run without these overrides. The context window is
+# GPT-6.1 Sol's (Codex 0.166's bundled catalog). Because this file outranks -c, users can't change the effort while it's set here.
+model_reasoning_effort = "medium"
+model_context_window = 272000
