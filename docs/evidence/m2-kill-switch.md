@@ -43,3 +43,20 @@
 Only `cap-probe` calls `coding_fast`; `cap-eval` trials use `coding_default` for every model alias. Polled with
 `~/.cap-dev/scripts/gateway_as_sp.py probe …coding_fast,…coding_default 120 10` (one call to each service every 10 s; `coding_default`
 is the control).
+
+### Kill (PR #20, merged 04:10:20 UTC)
+- CI run `41272029217` applied the approved plan as `cap-ci`: step "Apply the approved plan" ran 04:10:46–04:11:08 and destroyed the two
+  `coding_fast` grants. Afterwards `databricks grants get model_service …coding_fast` returned `{}`.
+- **What the caller sees is `404`, not `403`:** `NOT_FOUND … 'austin_choi_coding_agent_sandbox.cap_gateway.coding_fast' does not exist.`
+  Without `EXECUTE`, the service is invisible to the caller.
+- **Timing** (polls every ~11 s):
+
+  | Round | Time (UTC) | `coding_fast` | `coding_default` (control) |
+  |---|---|---|---|
+  | 1–6 | 04:10:04–04:11:07 | 200 | 200 |
+  | 7 | 04:11:19 | 404 | 200 |
+  | 8 | 04:11:31 | 200 | 200 |
+  | 9–19 | 04:11:43–04:13:37 | 404 | 200 |
+
+  The first refusal came 11 s after the apply step ended and every call was refused from 35 s on. The one `200` in round 8 fits
+  Databricks' "can take a few minutes to propagate". The control service answered all 19 rounds.
