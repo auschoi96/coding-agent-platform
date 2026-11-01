@@ -10,6 +10,8 @@ include:
 sync:
   paths:
     - ../../evals/harbor
+    # Claude Code policy tiers, installed in each trial's sandbox.
+    - ../../policies/claude
 
 variables:
   catalog:

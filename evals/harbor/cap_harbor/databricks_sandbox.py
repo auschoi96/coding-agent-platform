@@ -48,6 +48,7 @@ _SCRATCH = "/tmp/.harbor"
 _SANDBOX_IMAGE = "ubuntu:24.04"
 # Written by evals/harbor/sandbox-image/Dockerfile: the image's ENV, which sandboxes don't apply to commands.
 _IMAGE_ENV_FILE = "/etc/sandbox-image.env"
+_CLAUDE_DROPIN_DIR = "/etc/claude-code/managed-settings.d"
 
 
 class DatabricksSandboxEnvironment(BaseEnvironment):
@@ -64,11 +65,14 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         keep_sandbox: bool = False,
         image_schema: str | None = None,
         image_tag_suffix: str = "-sandbox",
+        claude_settings_dirs: str | None = None,
         **kwargs,
     ):
         self._client = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
         self._image_schema = image_schema
         self._image_tag_suffix = image_tag_suffix
+        # Colon-separated directories of Claude Code managed-settings drop-ins (the kit's policy tiers).
+        self._claude_settings = [f for d in (claude_settings_dirs or "").split(":") if d for f in sorted(Path(d).glob("*.json"))]
         self._from_image = False
         self._inactivity_timeout_min = int(inactivity_timeout_min)
         self._keep_sandbox = str(keep_sandbox).lower() in ("1", "true", "yes")
@@ -147,9 +151,24 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 await self.exec(f"mkdir -p {shlex.quote(workdir)}", user="root")
             await self.ensure_dirs(self._mount_targets(writable_only=True))
             await self._upload_environment_dir_after_start()
+            await self._install_claude_settings()
         except Exception:
             await self.stop(delete=True)
             raise
+
+    async def _install_claude_settings(self) -> None:
+        """Install the kit's drop-ins as on a client machine, so trials run under the policy users get.
+
+        They sit next to the managed-settings.json the platform writes on default-image sandboxes, which they extend."""
+        if not self._claude_settings:
+            return
+        for f in self._claude_settings:
+            await self.upload_file(f, f"{_CLAUDE_DROPIN_DIR}/{f.name}")
+        d = shlex.quote(_CLAUDE_DROPIN_DIR)
+        result = await self.exec(f"chown -R root:root {d} && chmod 0755 {d} && chmod 0644 {d}/*.json && ls -l {d}", user="root")
+        if result.return_code != 0:
+            raise RuntimeError(f"Failed to install Claude Code drop-ins: {result.stderr or result.stdout}")
+        self.logger.info(f"Installed Claude Code drop-ins: {result.stdout.strip()}")
 
     def _plan(self):
         # Harbor's replay rejects comments before FROM (Terminal-Bench puts a canary line there), so plan

@@ -10,12 +10,14 @@ on:
     paths:
       - bundles/**
       - evals/harbor/**
+      - policies/claude/**
       - .github/workflows/bundles.yml
   push:
     branches: [main]
     paths:
       - bundles/**
       - evals/harbor/**
+      - policies/claude/**
       - .github/workflows/bundles.yml
   workflow_dispatch:
 

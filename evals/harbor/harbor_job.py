@@ -19,10 +19,12 @@ def main() -> int:
     p.add_argument("--dataset", help="Harbor dataset name@version, used with --include instead of --task")
     p.add_argument("--include", action="append", default=[], help="Task name from --dataset (repeatable)")
     p.add_argument("--image-schema", help="UC schema with sandbox-ready task images (see evals/harbor/sandbox-image)")
+    p.add_argument("--claude-settings", action="append", default=[], help="Directory of Claude Code managed-settings drop-ins to install in each sandbox (repeatable)")
     p.add_argument("--agent", default="claude-code")
     # Sandboxes enforce the kit config's availableModels, so this must be an org model service.
     p.add_argument("--model", default="anthropic/austin_choi_coding_agent_sandbox.cap_gateway.coding_default")
     p.add_argument("--agent-version", default="2.1.312")
+    p.add_argument("--agent-kwarg", action="append", default=[], help="Extra Harbor agent kwarg key=value (repeatable)")
     p.add_argument("--attempts", type=int, default=3)
     p.add_argument("--n-concurrent", type=int, default=3)
     p.add_argument("--code-dir", required=True, help="Workspace directory holding the cap_harbor package")
@@ -61,11 +63,14 @@ def main() -> int:
     cmd = [
         sys.executable, "-c", "from harbor.cli.main import app; app()",
         "run", "-y", *source, "-a", a.agent, "-m", a.model, "--ak", f"version={a.agent_version}",
+        *[arg for kv in a.agent_kwarg for arg in ("--ak", kv)],
         "-k", str(a.attempts), "-n", str(a.n_concurrent),
         "-e", "cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment", "-o", str(local_out),
     ]
     if a.image_schema:
         cmd += ["--ek", f"image_schema={a.image_schema}"]
+    if a.claude_settings:
+        cmd += ["--ek", f"claude_settings_dirs={':'.join(a.claude_settings)}"]
     for key, value in otel.items():
         cmd += ["--ae", f"{key}={value}"]
     env = {
