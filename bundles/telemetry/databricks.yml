@@ -7,6 +7,10 @@ include:
   - resources/*.yml
 
 variables:
+  kit_folder:
+    description: >-
+      Workspace folder for the kit's bundle state and files (see bundles/core). Pinned so replacing the deploying SP doesn't move
+      kit objects.
   catalog:
     description: Catalog that holds the kit's cap_* schemas.
   warehouse_id:
@@ -25,8 +29,11 @@ targets:
     # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile coding-agent-platform-sandbox.
     workspace:
       host: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+      root_path: ${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}
     variables:
+      # The first cap-ci's home (see bundles/core).
+      kit_folder: /Workspace/Users/a2040092-1d23-4dde-aa65-a4bfeb37f30b
       catalog: austin_choi_coding_agent_sandbox
       warehouse_id: ade5140aff651f9c
-      probe_application_id: 69f7ecab-d637-490c-b52c-090d4070ef12
+      probe_application_id: d9b79295-978f-42ea-b193-67709b4e42b8
       alert_email: austin.choi@databricks.com

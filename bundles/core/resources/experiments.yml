@@ -1,7 +1,7 @@
 resources:
   experiments:
     cap_coding_agents:
-      name: /Workspace/Users/${workspace.current_user.userName}/cap-coding-agents
+      name: ${var.kit_folder}/cap-coding-agents
       trace_location:
         uc_trace_location:
           catalog: ${var.catalog}
@@ -9,7 +9,7 @@ resources:
           table_prefix: cap_agents
     # Harbor regression eval traces (bundles/evals); the eval Job attaches verifier rewards to them as feedback.
     cap_evals:
-      name: /Workspace/Users/${workspace.current_user.userName}/cap-evals
+      name: ${var.kit_folder}/cap-evals
       trace_location:
         uc_trace_location:
           catalog: ${var.catalog}
