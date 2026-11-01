@@ -4,7 +4,7 @@ provider "databricks" {
 
 locals {
   gateway_schema = "${var.catalog}.cap_gateway"
-  model_services = ["coding_default", "coding_fast"]
+  model_services = ["coding_default", "coding_fast", "coding_codex"]
   # Kill switch: every EXECUTE grant below is dropped for the services listed in config/<environment>/kill-switch.json.
   # UC DENY policies can't deny EXECUTE (only MANAGE ACCESS CONTROL), so revoking is the server-side kill.
   killed_model_services = jsondecode(file("${path.module}/../../../config/${var.environment}/kill-switch.json")).killed_model_services

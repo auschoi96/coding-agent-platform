@@ -16,6 +16,19 @@
           "default_haiku_model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_fast"
         }
       }
+    },
+    {
+      "agent": "CODING_AGENT_CODEX",
+      "config": {
+        "models": {
+          "model_services": [
+            "austin_choi_coding_agent_sandbox.cap_gateway.coding_codex"
+          ]
+        },
+        "default_models": {
+          "default_model": "austin_choi_coding_agent_sandbox.cap_gateway.coding_codex"
+        }
+      }
     }
   ],
   "mcp_servers": {
