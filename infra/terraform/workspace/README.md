@@ -51,8 +51,8 @@ A name that isn't one of the module's services fails the plan, so a typo can't l
 - **Why revoke, not DENY:** Unity Catalog DENY policies can deny only `MANAGE ACCESS CONTROL`, not `EXECUTE`.
 - **Who keeps access:** the service owner and metastore admins. So do grants made outside this module, since `databricks_grant` is
   authoritative only for its own principal. `databricks grants get model_service <catalog>.cap_gateway.<service>` lists them.
-- **Timing:** Databricks says privilege changes "can take a few minutes to propagate"; the kit's measurement is in
-  `docs/evidence/m2-kill-switch.md`.
+- **Timing:** Databricks says privilege changes "can take a few minutes to propagate". In the kit's test, calls were refused from
+  35 s after the apply finished. Callers get `404 NOT_FOUND` ("does not exist"), not `403`. Details: `docs/evidence/m2-kill-switch.md`.
 - **MCP servers:** `system.ai.genie_one_mcp` lives in `system.ai`, which the kit doesn't grant on. To kill it, remove it from
   `mcp_servers` in `config/<environment>/coding-agent-config.json`. `ug` removes servers the config no longer lists the next time it
   reconciles (`unity-gateway@5f72236` `agents/claude.py` L1048–1067, L1118–1130). How soon that happens on real clients is an M3 check.
