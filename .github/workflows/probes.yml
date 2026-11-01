@@ -1,5 +1,5 @@
 # Scheduled probes, as SP cap-probe in a fresh clients/ container (no job code):
-#   1. ug's official MDM bootstrap, whose probe runs a real inference per enabled agent;
+#   1. ug's official MDM bootstrap, whose probe runs a real inference per enabled agent (Claude Code and Codex) and fails if one doesn't respond;
 #   2. a Genie One MCP call through the gateway with `ug claude -p` on the fast org model, asserted from its stream-json with jq.
 # Each successful run leaves 2xx cap-probe rows in system.ai_gateway.usage; the probe-absence alert in bundles/telemetry
 # fires when they stop. Repo secret CAP_PROBE_CLIENT_SECRET holds cap-probe's OAuth secret (UC secret cap_secrets.cap_probe_oauth).

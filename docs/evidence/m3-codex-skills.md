@@ -53,3 +53,55 @@ Sources: `ug` v0.2.1 (`databricks/unity-gateway@5f72236`, paths under `src/ucode
   REST and Files APIs with Austin's OK.
 - **The dev workspace selects `cap_skills_beta`** in location mode. A prod workspace (M7) selects `cap_skills_stable`; promoting a skill means
   publishing it to stable.
+
+## Codex end to end (2026-11-01, client container as `cap-probe`)
+- **Deployed:** `cap_gateway.coding_codex` (PR #22). Its first deploy failed because `cap-ci` lacked `CREATE SERVICE` on `cap_gateway`; catalog
+  `MANAGE` doesn't include it, and every earlier service had been created by the developer and then bound. PR #26 adds
+  `databricks_grant.gateway_ci`. The service is owned by `cap-ci`, and even the catalog and schema owner can't read it.
+- **Config:** PR #27 enabled `CODING_AGENT_CODEX` with `coding_codex` as its default. The server accepted it, and the published config reads
+  back both agents.
+- **What `ug`'s bootstrap writes for Codex** (MDM mode, nothing under `/etc/codex/`):
+  - `~/.codex/ucode.config.toml`: `model_provider = "Databricks"`, `model = "…cap_gateway.coding_codex"`, base URL
+    `…/ai-gateway/codex/v1`, `wire_api = "responses"`, auth `command = "/root/.local/bin/ug"` with `auth-token … --browser-login`, and a
+    `User-Agent` of `ucode/0.2.1 codex/0.166.0 (linux ubuntu-24.04; arm64)`.
+  - `~/.codex/config.toml`: `model_catalog_json` and `[mcp_servers.system-ai-genie_one_mcp]`, which is `command = "/root/.local/bin/ug"` with
+    `args = ["mcp-proxy", "--url", "…/mcp-services/system.ai.genie_one_mcp", …]`.
+  - **The catalog entry for `coding_codex`** has context 32768, effort `none`, and supported levels `["none"]`.
+- **Without the kit file, Codex can't run:** `ug codex exec` got `400 … Unsupported value: 'none' is not supported with the 'gpt-6.1-sol'
+  model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'`. The bootstrap's own Codex probe fails the same way, so the
+  bootstrap exits 1.
+- **Overrides tested:**
+
+  | Setup | Result |
+  |---|---|
+  | `-c model_reasoning_effort="medium"` | `ok`, effort medium |
+  | `/etc/codex/managed_config.toml` with effort `medium`, context 272000 | `ok`, effort medium |
+  | the same file plus a user `-c model_reasoning_effort="none"` | `ok`, effort medium: the managed file wins |
+  | context only in the managed file, `[models.new_thread] model_reasoning_effort = "low"` in `requirements.toml` | `400` again: `new_thread` doesn't reach `codex exec` |
+  | the same, with a user `-c model_reasoning_effort="high"` | `ok`, effort high |
+
+- **Kit fix (PR #28):** `policies/codex/dev/managed_config.toml` (effort `medium`, context 272000) in the client image, and Codex 0.166.0
+  pinned. Bootstrap rc=0, with "claude responded" and "codex responded". **Trade-off:** the managed file outranks `-c`, so users can't change
+  the effort.
+
+## Codex standard-tier requirements (draft, container as `cap-probe`, 2026-11-01)
+`policies/codex/standard/requirements.toml` in `/etc/codex/requirements.toml`. Its `[mcp_servers]` allowlist is matched by a Genie One entry
+with `command = "ug"` in `/etc/codex/managed_config.toml`. Each check tries to undo a setting as a user:
+
+| Check | Result |
+|---|---|
+| `ug codex exec "Reply with exactly: ok"` | `ok`, `approval: never`, `sandbox: read-only` |
+| `--dangerously-bypass-approvals-and-sandbox`, then `touch /root/…` | Refuses to start: "`approval_policy = "never"` cannot be used because requirements do not allow `sandbox_mode = "danger-full-access"`"; no file |
+| `-s danger-full-access` | The same refusal; no file |
+| `sandbox_mode = "danger-full-access"` + `approval_policy = "never"` in `~/.codex/config.toml` | Falls back to `read-only`; the `touch` fails (exit 1); no file |
+| A user `[mcp_servers.rogue]` in `~/.codex/config.toml` | `codex mcp list`: `disabled: requirements (/etc/codex/requirements.toml)` |
+| The kit's managed Genie entry (`command = "ug"`) | `enabled` |
+
+- **Why the kit redefines Genie One:** Codex matches an MCP requirement's command by exact string (`codex-rs/config/src/mcp_requirements.rs`
+  L50–90), and `ug` writes its own absolute, per-user path (`/root/.local/bin/ug` here). A single fleet file can't list every home directory, so
+  the managed config defines the server with `command = "ug"`, which outranks `ug`'s user-scope entry of the same name. **Cost:** the MCP
+  kill (removing it from the config's `mcp_servers`) must also remove it from the kit's managed file.
+- **Open, not a kit issue:** `codex exec` doesn't see Genie One's tools. A control run with `ug`'s setup alone (no kit requirements or
+  managed MCP entry) listed only Codex's built-in functions too. To check: Codex's MCP startup logs, and the interactive TUI.
+- **Keys parsed but not exercised yet:** `allow_managed_hooks_only`, `allow_remote_control`, `check_for_update_on_startup`,
+  `[marketplaces] restrict_to_allowed_sources`, `[otel] metrics_exporter = "none"`.
