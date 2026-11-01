@@ -29,7 +29,7 @@ concurrency:
 
 env:
   WORKSPACE_HOST: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
-  PUBLISHER_CLIENT_ID: 355ef0a0-4070-460f-8757-99bb9117a275
+  PUBLISHER_CLIENT_ID: e27f1726-03bc-4a34-8e37-72436628a07f
   REGISTRY: 7474652013941669.container.us-east-2.cloud.databricks.com
   IMAGE_SCHEMA: austin_choi_coding_agent_sandbox.cap_images
 

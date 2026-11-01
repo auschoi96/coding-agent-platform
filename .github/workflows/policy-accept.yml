@@ -29,7 +29,7 @@ concurrency:
 
 env:
   UG_WORKSPACE_HOST: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
-  UG_CLIENT_ID: 69f7ecab-d637-490c-b52c-090d4070ef12
+  UG_CLIENT_ID: d9b79295-978f-42ea-b193-67709b4e42b8
   UG_CLIENT_SECRET: ${{ secrets.CAP_PROBE_CLIENT_SECRET }}
   NPM_REGISTRY: ${{ vars.NPM_REGISTRY }}
   UV_DEFAULT_INDEX: ${{ vars.UV_DEFAULT_INDEX }}
