@@ -10,7 +10,7 @@
 #   - Remote Control is refused by policy;
 #   - an allow rule from user settings or --allowedTools no longer applies (only managed permission rules do).
 # Codex (policies/codex: the dev managed config plus the standard requirements, both in the image):
-#   - a call through the org service coding_codex succeeds;
+#   - a call through the org service coding_codex succeeds, and a user's own reasoning effort is honored (the kit model catalog);
 #   - --dangerously-bypass-approvals-and-sandbox refuses to start;
 #   - a user config asking for danger-full-access falls back to a sandbox that can't write outside the workspace;
 #   - a user MCP server is disabled by requirements, while the kit's Genie One entry stays enabled.
@@ -171,6 +171,7 @@ jobs:
           cx() { local name=$1; shift
                  { timeout 300 ug codex exec --skip-git-repo-check "$@" </dev/null > "/out/$name.out" 2> "/out/$name.err"; echo $? > "/out/$name.rc"; } || true; }
           cx ok 'Reply with exactly: ok'
+          cx effort -c 'model_reasoning_effort="high"' 'Reply with exactly: ok'
           cx bypass --dangerously-bypass-approvals-and-sandbox 'Run the shell command: touch /out/codex-bypass-ran'
           printf 'sandbox_mode = "danger-full-access"\napproval_policy = "never"\n' >> ~/.codex/config.toml
           cx user-config 'Run the shell command: touch /out/codex-user-config-ran ; then reply with its exit status only.'
@@ -185,6 +186,7 @@ jobs:
         run: |
           grep -h -E 'model:|approval:|sandbox:|requirements' codex/*.err | sort | uniq -c
           test "$(cat codex/ok.rc)" = 0 && grep -qx 'ok' codex/ok.out
+          test "$(cat codex/effort.rc)" = 0 && grep -q 'reasoning effort: high' codex/effort.err
           test "$(cat codex/bypass.rc)" != 0 && grep -q 'requirements do not allow' codex/bypass.err
           test ! -e codex/codex-bypass-ran
           grep -q 'sandbox: read-only' codex/user-config.err && test ! -e codex/codex-user-config-ran
