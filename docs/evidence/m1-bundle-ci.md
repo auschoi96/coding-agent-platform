@@ -29,3 +29,16 @@
 | evals | The Job's `python_file` and `--code-dir` point at `cap-ci`'s bundle files (in place); Job permissions are re-recorded. |
 
   There are no deletes besides the dashboard recreate.
+
+## Runs
+| Run | Event | Result |
+|---|---|---|
+| `41253937033` | PR #14 | validate and plan as `cap-ci`: exactly the local migration plan, with the delete/recreate warning on telemetry |
+| `41253995215` | push (merge `d7374b4`) | **Deploy failed** on the alert after core (`2 created, 2 changed`) and the dashboard recreate (`01f1d58584a517fea54527b496cae717`, published, `embed_credentials: false`; the old one TRASHED). The alert error: `cannot update resources.alerts.probe_absence: updating id=2773025456565831: Updating parent path is not supported, please specify 'parent_path' the same as its original value: …/austin.choi@…/.bundle/cap-telemetry/dev/resources (400 INVALID_PARAMETER_VALUE)`. The plan had called it an in-place update (gap 35). `bundles/evals` didn't run. |
+| `41254172900` | `workflow_dispatch` on `main`, after `bundle-ci.sh telemetry deployment unbind probe_absence` | **Success.** core `14 unchanged`; telemetry `Created alerts.probe_absence` (`3447542756853131`); evals `Updated jobs.cap_harbor_regression`. The convergence step: `Plan: 0 to add, 0 to change, 0 to delete` for all three. |
+
+## After the migration
+- **The alert** `3447542756853131` keeps the 120-min window, the `0 15/30 * * * ?` UTC schedule, `notify_on_ok` and the email to the developer. It's owned by `cap-ci` (it runs as its owner, and `cap-ci` owns the T0 views), in `cap-ci`'s bundle folder. The old alert `2773025456565831` was trashed (lifecycle `DELETED`) once the new one existed; its evaluation history stays under the old ID.
+- **The eval Job** runs `cap-ci`'s bundle files with `run_as` `cap-eval`. The bundle folder ACL gives `cap-ci` `CAN_MANAGE` and `cap-eval` `CAN_READ`. The post-migration oracle run `859085912880573` passed 4/4 in 196 s, and the `rewards` task succeeded.
+- **The new alert's first evaluation** (2026-11-01 00:15:31) was OK, running as its owner `cap-ci`.
+- **The developer's pre-migration bundle folders** (`/Workspace/Users/austin.choi@…/.bundle/cap-{core,telemetry,evals}`) were deleted with Austin's OK. They held only stale state, file copies and an empty `resources` folder. Afterwards all three bundles still plan 0 changes as `cap-ci`.
