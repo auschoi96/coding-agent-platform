@@ -2,6 +2,9 @@
 # Codex 0.166.0. A disallowed user, project or -c value falls back to an allowed one, and a combination that can't fall back
 # refuses to start: `--dangerously-bypass-approvals-and-sandbox` and `-s danger-full-access` both stop with "approval_policy =
 # "never" cannot be used because requirements do not allow sandbox_mode = "danger-full-access"" (container check, 2026-11-01).
+# The model catalog for the workspace's Codex model services (each environment ships its own <env>/model-catalog.json there).
+# ug writes a catalog that gives an org service name a 32k window and reasoning effort "none", which GPT models reject (gap 39).
+model_catalog_json = "/etc/codex/model-catalog.json"
 allowed_approval_policies = ["untrusted", "on-request", "never"]
 allowed_sandbox_modes = ["read-only", "workspace-write"]
 allow_managed_hooks_only = true

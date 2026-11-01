@@ -1,6 +1,8 @@
 # Scheduled probes, as SP cap-probe in a fresh clients/ container (no job code):
 #   1. ug's official MDM bootstrap, whose probe runs a real inference per enabled agent (Claude Code and Codex) and fails if one doesn't respond;
 #   2. a Genie One MCP call through the gateway with `ug claude -p` on the fast org model, asserted from its stream-json with jq.
+#   3. a Genie One MCP call with `ug codex exec` on coding_codex. Codex asks before every MCP tool call, so the probe approves Genie's
+#      tools for that call only (-c default_tools_approval_mode), the way the Claude call passes --allowedTools.
 # Each successful run leaves 2xx cap-probe rows in system.ai_gateway.usage; the probe-absence alert in bundles/telemetry
 # fires when they stop. Repo secret CAP_PROBE_CLIENT_SECRET holds cap-probe's OAuth secret (UC secret cap_secrets.cap_probe_oauth).
 # Optional repo variables NPM_REGISTRY and UV_DEFAULT_INDEX point at package mirrors where the public registries are blocked.
@@ -82,3 +84,25 @@ jobs:
             and ([.[] | select(.type == "user") | .message.content[]? | select(.type == "tool_result")]
               | length > 0 and all(.is_error != true))
             and ([.[] | select(.type == "result")] | length == 1 and .[0].is_error == false)' probe.jsonl
+
+      - name: Codex calls Genie One
+        run: |
+          mkdir -p codex
+          docker run -i --rm -e UG_WORKSPACE_HOST -e UG_CLIENT_ID -e UG_CLIENT_SECRET -e PROBE_BEARER \
+            ${UV_DEFAULT_INDEX:+-e UV_DEFAULT_INDEX} ${NPM_REGISTRY:+-e npm_config_registry=$NPM_REGISTRY} \
+            cap/client-e2e:probe bash -s <<'EOF' | tar -xf - -C codex
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          mkdir -p /out
+          mdm-bootstrap.sh >&2 </dev/null
+          mkdir -p /tmp/w && cd /tmp/w
+          { DATABRICKS_BEARER="$PROBE_BEARER" timeout 300 ug codex exec --skip-git-repo-check \
+              -c 'mcp_servers.system-ai-genie_one_mcp.default_tools_approval_mode="approve"' \
+              'Use the Genie tool once to ask: "How many catalogs can you see?" Then reply with one sentence that states the answer.' \
+              </dev/null > /out/codex.out 2> /out/codex.err; echo $? > /out/codex.rc; } || true
+          tar -cf - -C /out .
+          EOF
+          grep -E 'model:|mcp: ' codex/codex.err || true
+          cat codex/codex.out
+          test "$(cat codex/codex.rc)" = 0
+          grep -q 'mcp: system-ai-genie_one_mcp/genie_ask (completed)' codex/codex.err

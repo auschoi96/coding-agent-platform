@@ -105,3 +105,41 @@ with `command = "ug"` in `/etc/codex/managed_config.toml`. Each check tries to u
   managed MCP entry) listed only Codex's built-in functions too. To check: Codex's MCP startup logs, and the interactive TUI.
 - **Keys parsed but not exercised yet:** `allow_managed_hooks_only`, `allow_remote_control`, `check_for_update_on_startup`,
   `[marketplaces] restrict_to_allowed_sources`, `[otel] metrics_exporter = "none"`.
+
+## UC skills on this workspace: blocked by default storage (2026-11-01)
+- **Publishing the demo skill** `marketplace/skills/cap-kit-check` to `cap_skills_beta` as the developer: the create call succeeded, but the
+  Files API upload of `SKILL.md` failed with `501 NotImplemented: The requested operation is not supported for this skill's storage location.`
+  The empty skill was deleted afterwards.
+- **Cause, a known product limitation:** skill files don't support Databricks-managed default storage, which uses DMK encryption. The kit
+  catalog's storage root is the Databricks-managed `s3://dbstorage-prod-01zhx/…` (`m1-preflight.md`). The schemas have no storage root of their
+  own, and skills take the first managed root they find (schema, then catalog, then metastore).
+  - AWS returns this 501 (`FILES_API_OPERATION_NOT_SUPPORTED_FOR_STORAGE`); AIGOV-619 made Azure and GCP return the same (merged 2026-10-16).
+  - DMK support for skills is tracked in AIGOV-421 and XTA-18623. On 2026-10-15 an engineer said it "should be coming in a few weeks" (internal
+    Slack).
+- **Correction to M1:** the pre-flight check "skills schema managed storage: OK" covered `create-skill` only, which provisions storage. Uploading
+  and downloading files is what fails.
+- **Possible workaround here:** this workspace has its own external location, `serverless-sandbox-q5b80g-ext-role-…-el-qruqn0`
+  (`s3://serverless-sandbox-q5b80g-ext-s3-…/`). It's owned by the FE vending-machine SP, and the developer has `ALL_PRIVILEGES` on it. Skills
+  schemas with a managed location there would use customer storage instead of default storage.
+
+## Codex model catalog instead of a pinned effort (gap 39, 2026-11-01)
+- `policies/codex/dev/model-catalog.json` is Codex 0.166.0's bundled `gpt-6.1-sol` entry (`codex debug models --bundled`). Only `slug`
+  (the org service), display name, description, visibility and priority changed. The `ultra` level is removed, since the gateway accepts
+  only `low` through `max`. The source entry: context 272000, default effort `low`, base instructions 21769 characters.
+- The standard tier's `model_catalog_json = "/etc/codex/model-catalog.json"` makes Codex use it, over the catalog `ug` writes. The managed
+  config no longer sets the effort or the context window.
+- **Container check** (as `cap-probe`): bootstrap rc=0, with "codex responded".
+  - With no effort set, `exec` returned `ok`. Earlier, the same unset effort went out as `none` and got the 400.
+  - With a user `-c model_reasoning_effort="high"`, `exec` returned `ok` with effort `high`, so users choose the effort again.
+
+## Genie One through Codex (resolved, 2026-11-01)
+- **The earlier "no Genie tools" result came from the test harness.** Codex starts MCP servers with only the listed `env_vars`
+  (`DATABRICKS_BEARER`, `DATABRICKS_BEARER_COMMAND`, `DATABRICKS_CONFIG_FILE`). The test's bearer command needed `UG_WORKSPACE_HOST` and the
+  client credentials, so `ug mcp-proxy` failed ("curl: (3) URL rejected: No host part in the URL", from Codex's debug log). Developers use
+  `ug`'s token cache, and CI uses a static `DATABRICKS_BEARER`, so neither hits this.
+- **With a static bearer**, Codex loads Genie One's tools and calls `genie_ask`. Codex then asks before every MCP tool call, and under
+  `approval: never` (`exec`) the call fails: "MCP tool call requires approval, but approval policy is never".
+- **A per-call opt-in works:** with `-c 'mcp_servers.system-ai-genie_one_mcp.default_tools_approval_mode="approve"'` (values `auto`, `prompt`,
+  `writes`, `approve`; `codex-rs/config/src/mcp_types.rs`), `mcp: system-ai-genie_one_mcp/genie_ask (completed)`. The kit's managed entry
+  doesn't pre-approve Genie, matching Claude Code, where the probe passes `--allowedTools`.
+- `probes.yml` gained this Codex Genie call. A local rehearsal passed every step.
