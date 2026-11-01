@@ -56,6 +56,12 @@ A name that isn't one of the module's services fails the plan, so a typo can't l
 - **MCP servers:** `system.ai.genie_one_mcp` lives in `system.ai`, which the kit doesn't grant on. To kill it, remove it from
   `mcp_servers` in `config/<environment>/coding-agent-config.json`. `ug` removes servers the config no longer lists the next time it
   reconciles (`unity-gateway@5f72236` `agents/claude.py` L1048–1067, L1118–1130). How soon that happens on real clients is an M3 check.
+- **Not covered: direct `system.ai` models.** By default, all account users have `EXECUTE` on `system.ai`
+  ([Govern model services](https://docs.databricks.com/aws/en/ai-gateway/govern-model-services)). So anyone can call those models past
+  the org services; in dev, `cap-probe` got 200 from `system.ai.claude-haiku-5-5` (`docs/evidence/m4-omnigent.md`).
+  - To close that path, a metastore admin removes `account users`' schema-level `EXECUTE` on `system.ai`.
+  - Model services run with their owner's rights, so the services' owner (`cap-ci`) then needs `EXECUTE` on each backing model.
+  - The kit doesn't change `system.ai` grants.
 
 ## CI (`.github/workflows/terraform-workspace.yml`)
 

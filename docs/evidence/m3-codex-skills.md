@@ -143,3 +143,20 @@ with `command = "ug"` in `/etc/codex/managed_config.toml`. Each check tries to u
   `writes`, `approve`; `codex-rs/config/src/mcp_types.rs`), `mcp: system-ai-genie_one_mcp/genie_ask (completed)`. The kit's managed entry
   doesn't pre-approve Genie, matching Claude Code, where the probe passes `--allowedTools`.
 - `probes.yml` gained this Codex Genie call. A local rehearsal passed every step.
+
+## UC skills parked (Austin, 2026-11-01)
+- **The workspace's external location doesn't work either.** Both empty skills schemas were re-created with managed locations under
+  `s3://serverless-sandbox-q5b80g-ext-s3-…/cap-skills/`. The skill create then succeeded, but the upload failed: "Failed to get credentials:
+  the AWS IAM role in the Unity Catalog credential is not configured correctly".
+  - A read-only `validate-storage-credentials` on that external location fails `ASSUME_ROLE` and `READ` (403).
+  - File events fail because the role lacks `s3:GetBucketNotification`.
+  - The location and its credential were provisioned by the FE vending-machine SP.
+- **Reverted:** both schemas were re-created on the catalog's default storage, matching `bundles/core`, and the empty test skill was deleted.
+- **Docs vs. internal sources:**
+  - The public docs ("Skills support in Unity Gateway", "Govern skills", "Create and share Unity Gateway Skills") require only that a schema
+    "resolve to a managed storage location". They don't say that skill files fail on Databricks-managed default storage.
+  - Internal sources do: AIGOV-421, AIGOV-619 and XTA-18623.
+  - The docs' publish flow matches what was tried here: create, Files API upload, finalize.
+- **To resume**, either Databricks ships DMK support for skill files (then the current schemas work as they are), or FE infra fixes the
+  external location's IAM role (then use the `skills_storage_root` bundle variable, stashed as `m3-skills-bundles`). The demo skill is
+  `marketplace/skills/cap-kit-check` (untracked), and the publisher is `~/.cap-dev/scripts/publish_skill.py`.
