@@ -32,10 +32,30 @@ Run with a clean environment: developer shells export `DATABRICKS_*`, which reta
 | Principal | Purpose | Access |
 |---|---|---|
 | `cap-ci` | Runs Terraform and bundle deploys from GitHub Actions; owns the T0 views in `cap_obs` | Lakebase role on `cap-tfstate` (`bundles/core`). Its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`. |
-| `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default` and `coding_fast` |
+| `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default` and `coding_fast` (unless killed, see Kill switch) |
 | `cap-image-publisher` | Pushes `-sandbox` images to Artifact Registry | `USE_CATALOG`; `USE_SCHEMA`, `CREATE_VOLUME`, `WRITE_VOLUME`, `READ_VOLUME` on `cap_images`. Its OAuth secret is UC secret `cap_secrets.cap_image_publisher_oauth`. Imported from the image spike. |
 | `cap-eval` | Runs the Harbor regression eval Job (`bundles/evals`) | Workspace access and SQL access (MLflow annotates UC-stored traces through a warehouse); `USE_CATALOG`; `USE_SCHEMA` + `EXECUTE` on the gateway services; `USE_SCHEMA`, `READ_VOLUME` on `cap_images`; `READ_VOLUME`, `WRITE_VOLUME` on volume `cap_evals.harbor_runs`; `SELECT`/`MODIFY` on the `cap_traces.cap_evals_*` trace tables (experiment `cap-evals`, `bundles/core`) and `SELECT` on their views. No OAuth secret: the Job uses its runtime token. Its rule set keeps `cap-ci` as manager and gives `servicePrincipal.user` (needed to deploy a Job with `run_as` cap-eval) to `cap-ci` and `var.eval_job_deployers`. |
 | `var.obs_readers` (dev: the developer) | Read the T0 views: dashboard viewers and alert owners | `USE_SCHEMA`, `SELECT` on `cap_obs` (`databricks_grant.obs_readers`). In production, use a platform-admin account group. |
+
+## Kill switch
+
+To cut every consumer off an org model service, add its name to `config/<environment>/kill-switch.json` in a PR:
+
+```json
+{ "killed_model_services": ["coding_fast"] }
+```
+
+When the PR merges, CI removes every `EXECUTE` grant this module manages on that service. Remove the name in another PR to restore them.
+A name that isn't one of the module's services fails the plan, so a typo can't leave the service live.
+
+- **Why revoke, not DENY:** Unity Catalog DENY policies can deny only `MANAGE ACCESS CONTROL`, not `EXECUTE`.
+- **Who keeps access:** the service owner and metastore admins. So do grants made outside this module, since `databricks_grant` is
+  authoritative only for its own principal. `databricks grants get model_service <catalog>.cap_gateway.<service>` lists them.
+- **Timing:** Databricks says privilege changes "can take a few minutes to propagate"; the kit's measurement is in
+  `docs/evidence/m2-kill-switch.md`.
+- **MCP servers:** `system.ai.genie_one_mcp` lives in `system.ai`, which the kit doesn't grant on. To kill it, remove it from
+  `mcp_servers` in `config/<environment>/coding-agent-config.json`. `ug` removes servers the config no longer lists the next time it
+  reconciles (`unity-gateway@5f72236` `agents/claude.py` L1048–1067, L1118–1130). How soon that happens on real clients is an M3 check.
 
 ## CI (`.github/workflows/terraform-workspace.yml`)
 

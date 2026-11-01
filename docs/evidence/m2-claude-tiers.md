@@ -115,6 +115,10 @@ Rehearsed locally with `.github/workflows/policy-accept.yml` (all steps passed),
 - **Fix for evals (next):** send `x-databricks-use-coding-agent-mode: true` from eval sandboxes too.
   - It has to be a drop-in, not a Harbor env var: on default-image sandboxes the platform's `managed-settings.json` sets `ANTHROPIC_CUSTOM_HEADERS` (with its static `User-Agent`), and managed `env` beats process env.
   - A drop-in overrides that key on both image types, which also removes the platform's static `User-Agent` there (gap 22).
+- **After the fix (PR #17, run `155902081922764`, 4/4; both drop-ins installed in every trial):**
+  - **`agent_version` is right in sandboxes now.** All 17 `cap-eval` rows carry `claude-cli/2.1.312 (external, sdk-cli)` and `agent_version 2.1.312`, including default-image trials, where the platform's static `User-Agent` used to apply (gap 22).
+  - **The `400`s went from 4 to 2.** Both remaining ones are on the replay trials, `hello-world` (session `9cca697c…`) and `cap-fix-median` (`e9e6f9e1…`), from destination `claude-sonnet-5-5`. These trials use the default image with the platform's `managed-settings.json`. The custom-image trials (`fix-git`, `large-scale-text-editing`) had none.
+  - **Open (time-box used up):** which key in the platform's file causes the remaining `400`. The likely candidate, unverified, is the `thinking.type.enabled` 400 from reproduction D, which showed up whenever `CLAUDE_CODE_USE_GATEWAY=1` was set and Harbor mapped every alias to `coding_default`. To check: read the platform file in a default-image sandbox.
 - **Also seen:** on the default image, the platform's own `apiKeyHelper` (`ug auth-token … --use-pat --profile DEFAULT`) fails in every trial (`--use-pat: no personal access token available for profile 'DEFAULT'`). Claude Code then uses Harbor's `ANTHROPIC_AUTH_TOKEN`.
 
 ## Strict tier (step 2, 2026-11-01)
