@@ -60,3 +60,28 @@ is the control).
 
   The first refusal came 11 s after the apply step ended and every call was refused from 35 s on. The one `200` in round 8 fits
   Databricks' "can take a few minutes to propagate". The control service answered all 19 rounds.
+
+### Restore (PR #21, merged 04:15:49 UTC)
+- CI run `41272399381`: "Apply the approved plan" ran 04:16:15–04:16:36 and recreated both grants. The next plan as `cap-ci` showed
+  "No changes", and `coding_fast` lists `cap-probe` and `cap-eval` again.
+- **Timing:**
+
+  | Round | Time (UTC) | `coding_fast` | `coding_default` (control) |
+  |---|---|---|---|
+  | 1–9 | 04:15:23–04:16:54 | 404 | 200 |
+  | 10–13 | 04:17:06–04:17:43 | 200 | 200 |
+  | 14 | 04:17:58 | 404 | 200 |
+  | 15–32 | 04:18:10–04:21:38 | 200 | 200 |
+
+  The first `200` came 30 s after the apply ended. The last refusal was at 82 s, and every call after that succeeded. Both directions settle
+  within about 1.5 minutes; for that window, some calls still see the old grants.
+
+## Result
+- **The server-side kill works through grant revoke.** Calls were refused within 35 s of the apply. The restore settled within 82 s.
+  Both are well inside Databricks' "a few minutes", and the other service was unaffected.
+- **Callers see `404 NOT_FOUND`, not `403`.** Runbooks and probes should treat a sudden 404 on a kit service as a possible kill, not a typo.
+- **The refusals aren't in `system.ai_gateway.usage`.** At 04:36 the table had every `cap-probe` `coding_fast` `200` from 04:10:05 to
+  04:18:47, including the stray one at 04:11:31, but none of the `404`s in between. A kill therefore shows up there only as missing `2xx`
+  rows, like the `403`s in gap 32.
+- **Not tested:** killing every service at once, and how the `ug claude` client reports the 404 to a user. Owners and metastore admins
+  aren't affected by design.
