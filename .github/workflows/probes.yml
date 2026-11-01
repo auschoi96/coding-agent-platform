@@ -11,7 +11,9 @@ name: probes
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    # Every 30 min, off the hour: GitHub delays scheduled runs at high load, "High load times include the start of every hour",
+    # and "some queued jobs may be dropped" (docs: events-that-trigger-workflows#schedule). :00/:30 slots were dropped on 2026-11-01.
+    - cron: "13,43 * * * *"
   workflow_dispatch:
   pull_request:
     paths:
