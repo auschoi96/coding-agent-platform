@@ -1,0 +1,83 @@
+# Evidence: M2, Claude Code policy tiers (2026-11-01)
+
+## Scope (Austin, 2026-11-01)
+- Claude standard tier first (drop-in + container acceptance tests), then the strict tier. Carry-overs fold in where they fit.
+- Codex requirements move to M3.
+- Eval sandboxes get kit policy from the Harbor provider, which installs the kit drop-ins at trial start.
+- The eval-start `400` gets about 30 minutes once the drop-ins are in sandboxes.
+- No `ug` smart routing, so the standard tier sets `allowManagedHooksOnly` (see below for why the two conflict).
+
+## What `ug` v0.2.1 already does to Claude Code settings
+All paths are in `databricks/unity-gateway@5f72236`.
+- **`User-Agent`.**
+  - Outside MDM mode, `ug` writes `User-Agent: ucode/<ug version> claude/<claude version>` into `ANTHROPIC_CUSTOM_HEADERS`. The gateway's parser keys on the leading `ucode/<v> <agent>/<v>` (`src/ucode/telemetry.py`, `agents/claude.py` L554–561).
+  - Its MDM template hard-codes `User-Agent: ucode/managed claude/managed` (`scripts/mdm/claude-code.mobileconfig` L69). The kit's drop-in copied that line.
+  - Effect: all 72 `cap-probe` Claude Code rows in `system.ai_gateway.usage` (2026-10-31/11-01) have `agent_version = ""` and surface `ucode/managed claude-code`.
+  - Eval rows from Claude Code's own `User-Agent` carried the real version (surface `claude-code sdk-cli`, 2.1.312).
+- **Built-in `WebSearch` is denied.** The gateway rejects Claude Code's hosted `web_search_20250305` server tool with HTTP 400, so `ug` adds a bare `permissions.deny: ["WebSearch"]`, which removes the tool from the model's context (`agents/claude.py` L639–652).
+  - It registers its own stdio MCP server `web_search` instead (`ug mcp web-search`). That server calls the workspace gateway's Responses endpoint (`/ai-gateway/codex/v1/responses`) with a GPT model's native web search (`mcp_web_search.py` L1–10, L145).
+- **Managed-only hooks turn off smart routing.** Smart routing installs its hooks in a per-launch `--settings` file. `ug` warns when managed settings set `allowManagedHooksOnly` or `disableAllHooks`: "smart-routed launches will run unrouted" (`agents/claude.py` L262–264, L2114–2129). The kit's coding-agent config doesn't enable smart routing today.
+- **`allowedMcpServers` merge.** When `ug` writes the managed file itself (root mode, not MDM), it appends a `serverName` entry for each server it delivers to the administrator's `allowedMcpServers` (`agents/claude.py` L1960–1966). In MDM mode the kit's drop-in has to list them. Today those are `system-ai-genie_one_mcp` (`ug mcp-proxy`) and `web_search`.
+- **The context window for org model IDs.** `ug` appends Claude Code's `[1m]` hint only to model IDs it recognizes as Opus or Sonnet 4.6+ (`agents/claude.py` L706–720). An org service name like `cap_gateway.coding_default` doesn't match, so Claude Code assumes 200k (`m1-client-e2e.md`).
+- **MDM mode writes no OS-managed file.** The bootstrap runs `ug configure` without root and writes only local settings. OS-managed enforcement is the administrator's profile or drop-in (`scripts/mdm-bootstrap.sh` L72–80).
+
+## Claude Code 2.1.312 behavior the tiers rely on
+Read from the shipped binary (`@anthropic-ai/claude-code@2.1.312`; numbers are byte offsets into it), then confirmed in the container where marked.
+- **Drop-in merge.** `managed-settings.json` is read first, then `managed-settings.d/*.json` sorted by name, skipping dotfiles. Merging is a deep merge (≈239891596, 239894238): objects such as `env` merge per key, later files win on scalars, and arrays concatenate (customizer at 239939679). Sources merge the same way (user, project, local, flag, policy), so a managed `permissions.deny` adds to user rules rather than replacing them; deny beats allow (container).
+- **Managed `env` beats the shell.** Each settings source's `env` is assigned onto `process.env`, policy last (≈243532290). Container: a shell `ANTHROPIC_BASE_URL=http://127.0.0.1:9` and the same value in user settings were both ignored.
+- **A user `ANTHROPIC_AUTH_TOKEN` outranks `apiKeyHelper`** (242433883). Container: with the token exported, the call failed with gateway 401 (fails closed). A user `ANTHROPIC_API_KEY` is used in `-p` mode (`apiKeySource: ANTHROPIC_API_KEY`). The routing file therefore sets both to `""` in managed `env`; after that, both were ignored (`apiKeySource: apiKeyHelper`, call succeeded).
+- **Bypass.** `permissions.disableBypassPermissionsMode: "disable"` (239660756). At startup a requested `bypassPermissions` mode (`--dangerously-skip-permissions` or `--permission-mode bypassPermissions`) is skipped and the session falls back to `default` (243423186). Container: both flags gave `permissionMode: default`, and the Bash write was refused.
+- **Managed-only switches.**
+  - `allowManagedHooksOnly` (239705971): only managed hooks and hooks of managed-enabled plugins run.
+  - `allowManagedMcpServersOnly` (239708778): `allowedMcpServers` comes from managed settings only. Entries are exactly one of `serverName`, `serverCommand` or `serverUrl` (239664280).
+  - `strictKnownMarketplaces` and `blockedMarketplaces` are read from policy settings only (243277460); an empty allowlist matches nothing.
+  - `disableSideloadFlags` (239716687) rejects `--plugin-dir`, `--plugin-url`, `--agents` and non-SDK `--mcp-config`.
+- **`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`** (239042581) turns off error reporting, `/bug` and `/feedback`, feature-flag fetches, the MCP directory and the updater. None of the code paths found gates model API calls.
+- **Content flags.** `OTEL_LOG_USER_PROMPTS` and `OTEL_LOG_TOOL_DETAILS` are off unless set to `1`/`true`/`yes`/`on` (238740085). The tier leaves them unset: a managed value would also override the eval Job's `1`.
+- **Unknown model IDs.** `CLAUDE_CODE_MAX_CONTEXT_TOKENS` sets one window for every unrecognized model ID (242395823). The kit leaves Claude Code's 200k assumption in place.
+  - Only Sonnet 5.5's endpoint states its window (1M).
+  - The Sonnet 5 fallback and both Haiku models don't, and one global value can't fit both org services.
+- **Strict-tier candidates** (not in the standard tier):
+  - `disableRemoteControl` (239702120), `remoteControlAtStartup`, `autoUploadSessions`;
+  - `enableArtifact: false` (239703181);
+  - `disableWorkflows` (239702339; it doesn't stop cloud Code Review or `/ultrareview`);
+  - `allowManagedPermissionRulesOnly` (239707036);
+  - `forceLoginMethod` (`claudeai`/`console`/`gateway`, 239718166);
+  - `CLAUDE_CODE_DISABLE_WEB_FETCH`.
+
+  No settings key was found for `--teleport`, `--cloud`, routines or Claude Tag; they need a claude.ai login, which `forceLoginMethod` may close. To be tested.
+
+## Standard tier and routing changes
+- **New `policies/claude/standard/managed-settings.d/60-cap-standard.json`:**
+  - bypass mode off;
+  - deny `WebSearch`, `Read`/`Edit` of `~/.databrickscfg` and `~/.databricks/**`, and `Bash(databricks auth token *)` / `Bash(ug auth-token *)`;
+  - `allowManagedHooksOnly`, `allowManagedMcpServersOnly`;
+  - `strictKnownMarketplaces: []`, `disableSideloadFlags`, `disableClaudeAiConnectors`;
+  - `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_AUTOUPDATER=1`.
+- **`policies/claude/dev/managed-settings.d/50-cap-gateway.json`:**
+  - no `User-Agent` override;
+  - `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` set to `""`;
+  - `allowedMcpServers`: `system-ai-genie_one_mcp` and `web_search`.
+- **`clients/Dockerfile`** installs both directories.
+- **`agent_version` is fixed on clients.** The first container run with the new routing file (2026-11-01 01:33 UTC) left `cap-probe` Claude Code rows with surface `claude-code sdk-cli` and `agent_version = 2.1.312`. The day before, every such row had `""`. The trade-off: rows no longer carry `ug`'s `ucode/` marker.
+
+## Acceptance in a fresh client container (as `cap-probe`, 2026-11-01)
+Rehearsed locally with `.github/workflows/policy-accept.yml` (all steps passed), plus the exploratory runs behind it:
+
+| Check | Result |
+|---|---|
+| User `permissions.allow` + `--allowedTools 'Read(~/.databrickscfg)' 'Bash(cat *)'` vs the managed deny | `Read` refused ("File is in a directory that is denied by your permission settings"); `cat ~/.databrickscfg` refused ("Permission to use Bash with command cat ~/.databrickscfg has been denied"). The canary never appeared. |
+| Shell and user-settings `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` | Ignored: `apiKeySource: apiKeyHelper`, and the session succeeded through the gateway |
+| User `SessionStart` hook | Didn't run. The control run, with `60-cap-standard.json` removed, did run it. |
+| `--dangerously-skip-permissions`, `--permission-mode bypassPermissions` | `permissionMode: default`; the Bash write was refused |
+| `claude mcp add --scope user rogue` | `Cannot add MCP server "rogue": not allowed by enterprise policy`. Genie One and `web_search` still connected. |
+| `claude plugin marketplace add anthropics/claude-plugins-official` | `blocked by enterprise policy. No external marketplaces are allowed.` |
+| `claude --plugin-dir /tmp` | `--plugin-dir is disabled by your organization's managed settings (disableSideloadFlags)` |
+| Two bootstrap refreshes | Managed files (`/etc/claude-code/**`, `/etc/unitygateway/managed-settings.json`, the `mcpServers` `ug` registers) identical. `~/.ucode/state.json` differs only in a `discovered_at` timestamp. |
+| `probes.yml` rehearsed under the tier | Passed: `ug claude` called Genie One without tool errors ("612 catalogs") |
+
+## Eval sandboxes
+- `cap_harbor/databricks_sandbox.py` takes `claude_settings_dirs` and installs those `*.json` files root-owned in `/etc/claude-code/managed-settings.d/` at trial start. `harbor_job.py --claude-settings`; the Job passes the standard tier, which `bundles/evals` syncs from `policies/claude`.
+- **Harbor's `claude-code` agent defaults to `--permission-mode=bypassPermissions`** (`harbor@c23909f` `agents/installed/claude_code.py` L97–108), which the tier refuses. The Job now passes `permission_mode=dontAsk` and `allowed_tools=Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,Agent,WebFetch` (`harbor_job.py --agent-kwarg`).
+  - Container check with that exact flag set: `permissionMode: dontAsk`, the Bash write ran, and `cat ~/.databrickscfg` was still refused.
+  - The trial agent runs as root with sudo in the sandbox, so the tier shapes its behavior but can't stop a determined agent. That's acceptable for an eval.

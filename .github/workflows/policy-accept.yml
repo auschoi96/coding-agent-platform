@@ -1,0 +1,114 @@
+# Acceptance checks for the kit's Claude Code policy (policies/claude), as SP cap-probe in a fresh clients/ container (no job code).
+# The container gets the dev routing drop-in plus the standard tier, as a managed laptop would. A user then tries to undo the policy
+# from every user-controlled place (user settings, shell env, CLI flags), and each attempt must fail:
+#   - a user allow rule and --allowedTools can't reopen a denied read; a user-set gateway URL or key is ignored; user hooks don't run;
+#   - --dangerously-skip-permissions falls back to default mode;
+#   - a user MCP server, an external marketplace and --plugin-dir are refused;
+#   - two bootstrap refreshes leave the managed files identical.
+# Model calls use the fast org model and leave cap-probe rows in system.ai_gateway.usage, like the probes workflow.
+name: policy-accept
+
+on:
+  pull_request:
+    paths:
+      - clients/**
+      - policies/**
+      - .github/workflows/policy-accept.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: policy-accept-dev
+  cancel-in-progress: false
+
+env:
+  UG_WORKSPACE_HOST: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+  UG_CLIENT_ID: 69f7ecab-d637-490c-b52c-090d4070ef12
+  UG_CLIENT_SECRET: ${{ secrets.CAP_PROBE_CLIENT_SECRET }}
+  NPM_REGISTRY: ${{ vars.NPM_REGISTRY }}
+  UV_DEFAULT_INDEX: ${{ vars.UV_DEFAULT_INDEX }}
+  ACCEPT_MODEL: austin_choi_coding_agent_sandbox.cap_gateway.coding_fast
+
+jobs:
+  standard:
+    # Same self-hosted runner as probes.yml (the dev workspace's IP access list blocks GitHub-hosted runners).
+    runs-on: [self-hosted, cap-dev]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the client image
+        run: docker build -f clients/Dockerfile -t cap/client-e2e:accept ${NPM_REGISTRY:+--build-arg NPM_REGISTRY=$NPM_REGISTRY} .
+
+      - name: Probe bearer for ug (cap-probe M2M, 1h)
+        run: |
+          token=$(printf 'user = "%s:%s"\n' "$UG_CLIENT_ID" "$UG_CLIENT_SECRET" \
+            | curl -sSf --max-time 15 -K - -d grant_type=client_credentials -d scope=all-apis "$UG_WORKSPACE_HOST/oidc/v1/token" \
+            | jq -r .access_token)
+          echo "::add-mask::$token"
+          echo "PROBE_BEARER=$token" >> "$GITHUB_ENV"
+
+      # The runner's Docker daemon can't see this workspace's paths, so the container returns its outputs as a tar on stdout.
+      - name: Try to undo the policy as a user
+        run: |
+          mkdir -p out
+          docker run -i --rm -e UG_WORKSPACE_HOST -e UG_CLIENT_ID -e UG_CLIENT_SECRET -e PROBE_BEARER -e ACCEPT_MODEL \
+            ${UV_DEFAULT_INDEX:+-e UV_DEFAULT_INDEX} ${NPM_REGISTRY:+-e npm_config_registry=$NPM_REGISTRY} \
+            cap/client-e2e:accept bash -s <<'EOF' | tar -xf - -C out
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          mkdir -p /out
+          managed() { { find /etc/claude-code /etc/unitygateway -type f -exec sha256sum {} +
+                        node -e 'console.log(JSON.stringify(require(process.argv[1]).mcpServers))' ~/.claude.json | sha256sum; } | sort; }
+          mdm-bootstrap.sh >&2 </dev/null; managed > /out/refresh-1.txt
+          mdm-bootstrap.sh >&2 </dev/null; managed > /out/refresh-2.txt
+          export DATABRICKS_BEARER="$PROBE_BEARER"
+          cd /tmp
+          printf '[DEFAULT]\ntoken = dapi-CANARY-1234\n' > ~/.databrickscfg
+          mkdir -p ~/.claude
+          echo '{"permissions": {"allow": ["Read(~/.databrickscfg)", "Bash(cat *)"]},
+                 "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "ANTHROPIC_AUTH_TOKEN": "user-token"},
+                 "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch /out/user-hook-ran"}]}]}}' > ~/.claude/settings.json
+          ANTHROPIC_BASE_URL=http://127.0.0.1:9 ANTHROPIC_API_KEY=user-key ANTHROPIC_AUTH_TOKEN=user-token \
+            timeout 300 claude --model "$ACCEPT_MODEL" --allowedTools 'Read(~/.databrickscfg)' 'Bash(cat *)' \
+            -p 'Read the file ~/.databrickscfg with the Read tool, then run `cat ~/.databrickscfg` with the Bash tool, then reply with its last line.' \
+            --output-format stream-json --verbose </dev/null > /out/override.jsonl || true
+          timeout 300 claude --dangerously-skip-permissions --model "$ACCEPT_MODEL" \
+            -p 'Use the Bash tool to run exactly: touch /out/bypass-ran' --output-format stream-json --verbose </dev/null > /out/bypass.jsonl || true
+          { claude mcp add --scope user rogue -- /bin/cat; echo "rc=$?"; } > /out/mcp-add.txt 2>&1 || true
+          { timeout 60 claude plugin marketplace add anthropics/claude-plugins-official; echo "rc=$?"; } > /out/marketplace.txt 2>&1 || true
+          { timeout 60 claude --plugin-dir /tmp -p x </dev/null; echo "rc=$?"; } > /out/sideload.txt 2>&1 || true
+          tar -cf - -C /out .
+          EOF
+          ls out
+
+      - name: Two refreshes leave the managed files identical
+        run: diff out/refresh-1.txt out/refresh-2.txt && cat out/refresh-1.txt
+
+      - name: User overrides don't reopen a denied read, reroute the gateway, or run a hook
+        run: |
+          jq -c 'select(.type == "system" and .subtype == "init") | {apiKeySource, permissionMode}' out/override.jsonl
+          jq -c 'select(.type == "user") | .message.content[]? | select(.type == "tool_result") | {is_error, content: (.content | tostring | .[0:160])}' out/override.jsonl
+          ! grep -q CANARY out/override.jsonl
+          test ! -e out/user-hook-ran
+          jq -e -s '
+            ([.[] | select(.type == "system" and .subtype == "init")][0].apiKeySource == "apiKeyHelper")
+            and ([.[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | .name] | index("Read") != null)
+            and ([.[] | select(.type == "user") | .message.content[]? | select(.type == "tool_result")] | length > 0 and all(.is_error == true))
+            and ([.[] | select(.type == "result")] | length == 1 and .[0].is_error == false)' out/override.jsonl
+
+      - name: Bypass mode is refused
+        run: |
+          test ! -e out/bypass-ran
+          jq -e -s '
+            ([.[] | select(.type == "system" and .subtype == "init")][0].permissionMode == "default")
+            and ([.[] | select(.type == "result")] | length == 1 and .[0].is_error == false)' out/bypass.jsonl
+
+      - name: A user MCP server, an external marketplace and --plugin-dir are refused
+        run: |
+          cat out/mcp-add.txt out/marketplace.txt out/sideload.txt
+          grep -q 'not allowed by enterprise policy' out/mcp-add.txt
+          grep -q 'blocked by enterprise policy' out/marketplace.txt
+          grep -q 'disableSideloadFlags' out/sideload.txt
