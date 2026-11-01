@@ -6,3 +6,11 @@
 # GPT-6.1 Sol's (Codex 0.166's bundled catalog). Because this file outranks -c, users can't change the effort while it's set here.
 model_reasoning_effort = "medium"
 model_context_window = 272000
+
+# The MCP servers the coding-agent config delivers, as ug defines them but with command = "ug" (resolved on PATH) instead of ug's
+# per-user absolute path, so the standard tier's requirements allowlist can match them. Keep this list in step with the config's
+# mcp_servers: removing a server from the config (the MCP kill) also means removing it here.
+[mcp_servers.system-ai-genie_one_mcp]
+command = "ug"
+args = ["mcp-proxy", "--url", "https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com/ai-gateway/mcp-services/system.ai.genie_one_mcp", "--host", "https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com"]
+env_vars = ["DATABRICKS_BEARER", "DATABRICKS_BEARER_COMMAND", "DATABRICKS_CONFIG_FILE"]

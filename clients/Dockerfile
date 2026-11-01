@@ -40,6 +40,7 @@ RUN curl -fsSL -o /usr/local/bin/mdm-bootstrap.sh \
 COPY policies/claude/dev/managed-settings.d/ /etc/claude-code/managed-settings.d/
 COPY policies/claude/standard/managed-settings.d/ /etc/claude-code/managed-settings.d/
 COPY policies/codex/dev/managed_config.toml /etc/codex/managed_config.toml
+COPY policies/codex/standard/requirements.toml /etc/codex/requirements.toml
 ENV UG_INSTALL_SPEC=git+https://github.com/databricks/unity-gateway@v0.2.1
 
 # Inputs come from the environment at run time: UG_WORKSPACE_HOST, UG_CLIENT_ID, UG_CLIENT_SECRET (see clients/README.md).
