@@ -58,6 +58,8 @@ resources:
               - --image-schema
               - ${var.catalog}.cap_images
               - --claude-settings
+              - ${workspace.file_path}/policies/claude/eval/managed-settings.d
+              - --claude-settings
               - ${workspace.file_path}/policies/claude/standard/managed-settings.d
               # The standard tier disables bypass mode, Harbor's default, so trials pre-approve the built-in tools
               # the way a user approves prompts; the tier's deny rules still win.

@@ -81,3 +81,38 @@ Rehearsed locally with `.github/workflows/policy-accept.yml` (all steps passed),
 - **Harbor's `claude-code` agent defaults to `--permission-mode=bypassPermissions`** (`harbor@c23909f` `agents/installed/claude_code.py` L97–108), which the tier refuses. The Job now passes `permission_mode=dontAsk` and `allowed_tools=Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,Agent,WebFetch` (`harbor_job.py --agent-kwarg`).
   - Container check with that exact flag set: `permissionMode: dontAsk`, the Bash write ran, and `cat ~/.databrickscfg` was still refused.
   - The trial agent runs as root with sudo in the sandbox, so the tier shapes its behavior but can't stop a determined agent. That's acceptable for an eval.
+
+## After merge (PR #16, `main` `82bcbd4`)
+- **Deploy:** run `41265231396` updated `jobs.cap_harbor_regression`; the convergence plan showed 0 changes for all three bundles. The Job passes `--claude-settings …/policies/claude/standard/managed-settings.d`, `permission_mode=dontAsk` and the tool allowlist, and the bundle folder holds `policies/claude/standard/managed-settings.d/60-cap-standard.json`.
+- **Oracle run `262561501544134`:** 4/4 (reward 1.0 for hello-world, cap-fix-median, fix-git and large-scale-text-editing), `rewards` task succeeded. Each of the 4 trials logged `Installed Claude Code drop-ins … -rw-r--r-- 1 root root 583 … 60-cap-standard.json`, on replay and custom images alike.
+- **Claude Code run `774881698855069`** (`coding_default`): 4/4 in 346 s; M1's run `414952700495004` was 3/4. That's one run per side, so it isn't a measured change. `rewards` logged 4 feedback values.
+  - Every trial's `init` shows `permissionMode: dontAsk`, and no tool call was refused.
+  - `apiKeySource` is `apiKeyHelper` on replay trials (the platform's file) and `none` on custom-image trials (Harbor's bearer token).
+
+## The eval-start `400` (time-boxed, 2026-11-01)
+- **Where it shows up.** In `system.ai_gateway.usage`, every 400 since 2026-10-30 comes from Harbor-driven sessions:
+  - 4 from `cap-eval` on 2026-10-31, on both image types;
+  - 2 from the spike's developer runs.
+
+  None of the roughly 200 `cap-probe` client sessions produced one. The M1 rows show the 400 coming from the destination (`routing_information` attempt 1 `claude-sonnet-5-5`, status 400), on `POST /ai-gateway/anthropic/v1/messages?beta=true`.
+- **Cause, reproduced** in the client container with the kit drop-ins removed and Harbor's environment set by hand (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, every model alias set to `coding_default`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `IS_SANDBOX`), `--debug`:
+  - `API error (attempt 1/11): 400 … Unexpected value(s) advanced-tool-use-2025-11-20 for the anthropic-beta header`
+  - then `[ToolSearch] HTTP 400 refusing the tool search beta (advanced-tool-use-2025-11-20); sending the request again without deferred tools. ENABLE_TOOL_SEARCH=false avoids the refused request`.
+
+  Setting the Haiku alias to `coding_fast` didn't change this.
+- **What avoids it:**
+
+  | Added to Harbor's environment | API errors |
+  |---|---|
+  | `ANTHROPIC_CUSTOM_HEADERS: x-databricks-use-coding-agent-mode: true` only | none |
+  | `CLAUDE_CODE_USE_GATEWAY=1` (with or without `ENABLE_TOOL_SEARCH=true`) | one 400, a different one: `"thinking.type.enabled" is not supported for this model. Use "thinking.type.adaptive" and "output_config.effort"` (Claude Code doesn't recognize the org model ID) |
+  | Header + `CLAUDE_CODE_USE_GATEWAY=1` + `ENABLE_TOOL_SEARCH=true` (the client drop-in's values) | the same thinking 400, once |
+
+- **Usage rows (2026-11-01 01:30–03:00):**
+  - **Claude Code run `774881698855069`:** 4 sessions, 4 `400`s (2 on replay trials, 2 on custom-image trials), the same as M1. The header isn't in evals yet.
+  - **The reproductions are logged.** The 5 `cap-probe` `400`s at 02:36:12–02:37:23 are runs A, B, C, D and F; run E left none.
+  - **Real client sessions with the kit drop-ins** (01:33–02:37) had 64 Claude Code `200`s and no `400`. So F's thinking 400 comes from the hand-built environment. The likely cause is Harbor mapping the Haiku alias to `coding_default` under gateway mode, which is inferred, not verified.
+- **Fix for evals (next):** send `x-databricks-use-coding-agent-mode: true` from eval sandboxes too.
+  - It has to be a drop-in, not a Harbor env var: on default-image sandboxes the platform's `managed-settings.json` sets `ANTHROPIC_CUSTOM_HEADERS` (with its static `User-Agent`), and managed `env` beats process env.
+  - A drop-in overrides that key on both image types, which also removes the platform's static `User-Agent` there (gap 22).
+- **Also seen:** on the default image, the platform's own `apiKeyHelper` (`ug auth-token … --use-pat --profile DEFAULT`) fails in every trial (`--use-pat: no personal access token available for profile 'DEFAULT'`). Claude Code then uses Harbor's `ANTHROPIC_AUTH_TOKEN`.
