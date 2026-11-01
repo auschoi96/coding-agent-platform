@@ -5,6 +5,10 @@ provider "databricks" {
 locals {
   gateway_schema = "${var.catalog}.cap_gateway"
   model_services = ["coding_default", "coding_fast"]
+  # Kill switch: every EXECUTE grant below is dropped for the services listed in config/<environment>/kill-switch.json.
+  # UC DENY policies can't deny EXECUTE (only MANAGE ACCESS CONTROL), so revoking is the server-side kill.
+  killed_model_services = jsondecode(file("${path.module}/../../../config/${var.environment}/kill-switch.json")).killed_model_services
+  live_model_services   = setsubtract(local.model_services, local.killed_model_services)
   # Trace location of MLflow experiment cap-evals (bundles/core), table prefix "cap_evals".
   eval_trace_tables = ["cap_evals_otel_spans", "cap_evals_otel_logs", "cap_evals_otel_metrics", "cap_evals_otel_annotations"]
   eval_trace_views  = ["cap_evals_trace_unified", "cap_evals_trace_metadata"]
@@ -167,14 +171,14 @@ resource "databricks_grant" "eval_trace_views_eval" {
 # ---- Gateway services ---------------------------------------------------------------
 
 resource "databricks_grant" "model_service_probe" {
-  for_each      = toset(local.model_services)
+  for_each      = local.live_model_services
   model_service = "${local.gateway_schema}.${each.key}"
   principal     = databricks_service_principal.probe.application_id
   privileges    = ["EXECUTE"]
 }
 
 resource "databricks_grant" "model_service_eval" {
-  for_each      = toset(local.model_services)
+  for_each      = local.live_model_services
   model_service = "${local.gateway_schema}.${each.key}"
   principal     = databricks_service_principal.eval.application_id
   privileges    = ["EXECUTE"]
