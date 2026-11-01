@@ -116,3 +116,27 @@ Rehearsed locally with `.github/workflows/policy-accept.yml` (all steps passed),
   - It has to be a drop-in, not a Harbor env var: on default-image sandboxes the platform's `managed-settings.json` sets `ANTHROPIC_CUSTOM_HEADERS` (with its static `User-Agent`), and managed `env` beats process env.
   - A drop-in overrides that key on both image types, which also removes the platform's static `User-Agent` there (gap 22).
 - **Also seen:** on the default image, the platform's own `apiKeyHelper` (`ug auth-token … --use-pat --profile DEFAULT`) fails in every trial (`--use-pat: no personal access token available for profile 'DEFAULT'`). Claude Code then uses Harbor's `ANTHROPIC_AUTH_TOKEN`.
+
+## Strict tier (step 2, 2026-11-01)
+- **Baseline under the standard tier, with no claude.ai sign-in on the machine:**
+  - `claude remote-control`: "You must be logged in to use Remote Control … only available with claude.ai subscriptions".
+  - `--cloud x`: refused ("not a cloud session ID or URL"; starting a new one needs a TTY and a claude.ai session).
+  - `--teleport`: exited 1.
+  - The session's tool list has no Artifact tool.
+
+  These features need a claude.ai account; nothing reaches them through the gateway.
+- **Claude Code's login pins can't be combined with gateway auth.**
+  - `forceLoginMethod` takes `claudeai`, `console` or `gateway`, where `gateway` is Anthropic's "Cloud gateway OIDC device flow" (239718166).
+  - With `"gateway"` set, every session refuses to start, `-p` included: "Administrator policy requires a Cloud gateway sign-in on this machine, but this session is configured with an API key from the apiKeyHelper … a helper key cannot satisfy it".
+  - With only `forceLoginOrgUUID` set, `-p` fails too: "forceLoginOrgUUID / forceLoginMethod target first-party OAuth and should be removed from this machine's managed settings".
+  - Without either pin, `claude auth login` starts a claude.ai OAuth flow (`claude.com/cai/oauth/authorize…`). So no managed setting keeps a user from signing in to a personal claude.ai account, which `--teleport`, `--cloud` and `ultrareview` need (gap 38).
+- **`policies/claude/strict/managed-settings.d/70-cap-strict.json`:**
+  - `allowManagedPermissionRulesOnly`;
+  - `disableRemoteControl`, `remoteControlAtStartup: false`;
+  - `autoUploadSessions: false`;
+  - `enableArtifact: false`.
+- **Container checks** (dev routing + standard + strict, as `cap-probe`; rehearsed with `policy-accept.yml`, all steps passed):
+  - `-p` still runs through the gateway (`apiKeySource: apiKeyHelper`).
+  - `claude remote-control`: "Remote Control is disabled by your organization's policy (managed setting `disableRemoteControl`)".
+  - `ultrareview --trust-workspace`: "Ultrareview is currently unavailable".
+  - A `Bash(touch *)` allow rule from user settings and from `--allowedTools` was ignored ("needs approval"), and the file wasn't created. Headless use under the strict tier therefore needs managed allow rules. The probes, which pass `--allowedTools`, stay on the standard tier.
