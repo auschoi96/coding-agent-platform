@@ -6,6 +6,10 @@ include:
   - resources/*.yml
 
 variables:
+  kit_folder:
+    description: >-
+      Workspace folder for the kit's bundle state, files and experiments. It's pinned rather than taken from the deployer, so
+      replacing the deploying SP doesn't move (or re-create) kit objects.
   catalog:
     description: Catalog that holds the kit's cap_* schemas.
   ci_application_id:
@@ -27,8 +31,11 @@ targets:
     # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile coding-agent-platform-sandbox.
     workspace:
       host: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+      root_path: ${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}
     variables:
+      # The first cap-ci's home. That SP was deleted by an account-wide SP sweep on 2026-11-01; its folder and everything in it remain.
+      kit_folder: /Workspace/Users/a2040092-1d23-4dde-aa65-a4bfeb37f30b
       catalog: austin_choi_coding_agent_sandbox
-      ci_application_id: a2040092-1d23-4dde-aa65-a4bfeb37f30b
-      probe_application_id: 69f7ecab-d637-490c-b52c-090d4070ef12
-      eval_application_id: 552bb474-ac77-4cce-a5bb-8b9055ccc016
+      ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
+      probe_application_id: d9b79295-978f-42ea-b193-67709b4e42b8
+      eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7

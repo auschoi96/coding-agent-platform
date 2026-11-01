@@ -26,12 +26,7 @@ resource "databricks_service_principal" "probe" {
   workspace_consume = true
 }
 
-# Pushes -sandbox images to Artifact Registry (evals/harbor/sandbox-image). Created by hand during the image spike.
-import {
-  to = databricks_service_principal.image_publisher
-  id = "76543068115285"
-}
-
+# Pushes -sandbox images to Artifact Registry (evals/harbor/sandbox-image).
 resource "databricks_service_principal" "image_publisher" {
   display_name = "cap-image-publisher"
 }
@@ -88,20 +83,10 @@ resource "databricks_grant" "catalog_probe" {
   privileges = ["USE_CATALOG"]
 }
 
-import {
-  to = databricks_grant.catalog_image_publisher
-  id = "catalog/${var.catalog}/355ef0a0-4070-460f-8757-99bb9117a275"
-}
-
 resource "databricks_grant" "catalog_image_publisher" {
   catalog    = var.catalog
   principal  = databricks_service_principal.image_publisher.application_id
   privileges = ["USE_CATALOG"]
-}
-
-import {
-  to = databricks_grant.images_image_publisher
-  id = "schema/${var.catalog}.cap_images/355ef0a0-4070-460f-8757-99bb9117a275"
 }
 
 resource "databricks_grant" "images_image_publisher" {

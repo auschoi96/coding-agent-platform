@@ -55,7 +55,7 @@ variable "workspace_host" {
 variable "ci_client_id" {
   description = "Application ID of cap-ci, which publishes the coding-agent config."
   type        = string
-  default     = "a2040092-1d23-4dde-aa65-a4bfeb37f30b"
+  default     = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
 }
 
 variable "ci_client_secret" {
