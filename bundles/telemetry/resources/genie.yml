@@ -1,0 +1,213 @@
+# Genie space for admins and on-call: ask what happened in a gateway session. It reads only cap_obs.gateway_requests (no prompts).
+# The success definition is the kit's: 2xx succeeds; 403 and 429 are left out; other non-2xx is a failure (bundles/telemetry/README.md).
+# permissions: the alert recipient may run it; add your admins' group.
+resources:
+  genie_spaces:
+    gateway_debug:
+      title: '[cap] Gateway: debug a session'
+      description: 'Ask about the coding-agent gateway in this workspace: which sessions failed, what happened in one session, failure rate by
+        agent version, latency, and the busiest callers. One row per gateway request, about 25 minutes behind real time. No prompt text.'
+      warehouse_id: ${var.warehouse_id}
+      parent_path: ${workspace.resource_path}
+      permissions:
+      - level: CAN_RUN
+        user_name: ${var.alert_email}
+      serialized_space:
+        version: 2
+        config:
+          sample_questions:
+          - id: 1e10ebb215ed5a55818b47c324ed906a
+            question:
+            - Which agent versions have the highest failure rate this week?
+          - id: 9f6decba82b4548a8f76350ccb1c25bf
+            question:
+            - Which sessions had failed requests in the last day, and on which agent version?
+          - id: ab0761eec9bb5fc281764970242dee93
+            question:
+            - What happened in session 294f90d0-8b0a-4bbb-8f36-3fbd2d987a89?
+          - id: abc08e97abfb5009b1537f59e330e0e7
+            question:
+            - Which requesters sent the most requests in the last hour?
+          - id: cbfc624373a853a59ad2cd8c1ac1659d
+            question:
+            - What was the p95 time to first byte by service yesterday?
+        data_sources:
+          tables:
+          - identifier: ${var.catalog}.cap_obs.gateway_requests
+            column_configs:
+            - column_name: agent_version
+              description:
+              - Version of the coding agent that sent the request, for example 2.1.312. Empty when the request carried no agent metadata.
+              enable_entity_matching: true
+            - column_name: api_type
+              description:
+              - Which API the request used, for example anthropic/v1/messages or openai/v1/responses. Null for MCP calls.
+            - column_name: auth_mode
+              exclude: true
+            - column_name: cache_creation_input_tokens
+              exclude: true
+            - column_name: cache_read_input_tokens
+              exclude: true
+            - column_name: client_session_id
+              synonyms:
+              - session
+              - session id
+              description:
+              - 'The coding agent''s own session id. Empty for about half of all rows: direct API calls and many MCP calls do not belong to a
+                session. Always filter out empty values when asking about sessions.'
+            - column_name: coding_agent
+              synonyms:
+              - harness
+              - agent
+              enable_format_assistance: true
+              enable_entity_matching: true
+              description:
+              - The harness that sent the request, for example claude-code or codex. Empty when the request carried no agent metadata, such as
+                a direct API call.
+            - column_name: destination_model
+              description:
+              - The model that actually served the request behind the service, for example claude-sonnet-5-5.
+            - column_name: event_date
+              description:
+              - Date of the request (UTC).
+            - column_name: event_time
+              synonyms:
+              - time
+              - timestamp
+              description:
+              - When the request happened (UTC). Rows arrive about 25 to 27 minutes late.
+            - column_name: input_tokens
+              description:
+              - Input tokens. Null for MCP calls and for failed requests.
+            - column_name: latency_ms
+              synonyms:
+              - latency
+              - duration
+              description:
+              - Total request time in milliseconds. Meaningful for 2xx requests only.
+            - column_name: mcp_method
+              description:
+              - JSON-RPC method of an MCP call, for example tools/call. Null for model requests.
+            - column_name: mcp_tool_name
+              description:
+              - Tool called on an MCP service. Null for model requests.
+            - column_name: output_tokens
+              description:
+              - Output tokens. Null for MCP calls and for failed requests.
+            - column_name: request_id
+              description:
+              - Unique id of the gateway request.
+            - column_name: request_tags
+              exclude: true
+            - column_name: requester
+              synonyms:
+              - user
+              - caller
+              - principal
+              description:
+              - 'Who made the request: a user''s email address or a service principal''s application id.'
+            - column_name: requester_type
+              enable_format_assistance: true
+              enable_entity_matching: true
+              description:
+              - USER or SERVICE_PRINCIPAL.
+            - column_name: service_name
+              synonyms:
+              - service
+              - model service
+              enable_entity_matching: true
+              description:
+              - Full Unity Catalog name of the model or MCP service. The last segment is the short name, for example coding_fast.
+            - column_name: service_type
+              enable_format_assistance: true
+              enable_entity_matching: true
+              description:
+              - MODEL_SERVICE or MCP_SERVICE.
+            - column_name: status_code
+              synonyms:
+              - status
+              - http status
+              - error code
+              description:
+              - HTTP status of the request. A request succeeded if the status is 2xx. 403 (not permitted) and 429 (rate limited) are policy outcomes
+                and are left out of success and failure rates. Every other non-2xx status counts as a failure.
+            - column_name: time_to_first_byte_ms
+              synonyms:
+              - ttfb
+              - time to first byte
+              description:
+              - Milliseconds until the first response byte. Meaningful for 2xx model requests only.
+            - column_name: total_tokens
+              description:
+              - Input plus output tokens.
+            - column_name: user_agent
+              exclude: true
+        instructions:
+          example_question_sqls:
+          - id: 3740b73a4a795377952d7193948ac4f8
+            question:
+            - What was the p95 time to first byte by service yesterday?
+            sql:
+            - SELECT element_at(split(gateway_requests.service_name, '\\.'), -1) AS service, count(*) AS requests, percentile_approx(gateway_requests.time_to_first_byte_ms,
+              0.95) AS p95_time_to_first_byte_ms FROM ${var.catalog}.cap_obs.gateway_requests AS gateway_requests WHERE gateway_requests.event_date
+              = date_sub(current_date(), 1) AND gateway_requests.service_type = 'MODEL_SERVICE' AND gateway_requests.status_code BETWEEN 200 AND
+              299 GROUP BY ALL ORDER BY p95_time_to_first_byte_ms DESC
+            usage_guidance:
+            - Latency is meaningful only for successful (2xx) model requests.
+          - id: 6444a77f656654228812b9f4af3bf491
+            question:
+            - Which agent versions have the highest failure rate this week?
+            sql:
+            - SELECT coalesce(nullif(gateway_requests.coding_agent, ''), '(none)') AS coding_agent, coalesce(nullif(gateway_requests.agent_version,
+              ''), '(none)') AS agent_version, count(*) AS requests, count_if(NOT (gateway_requests.status_code BETWEEN 200 AND 299) AND gateway_requests.status_code
+              NOT IN (403, 429)) AS failed_requests, round(count_if(NOT (gateway_requests.status_code BETWEEN 200 AND 299) AND gateway_requests.status_code
+              NOT IN (403, 429)) / count(*), 3) AS failure_rate FROM ${var.catalog}.cap_obs.gateway_requests AS gateway_requests WHERE gateway_requests.event_time
+              >= current_timestamp() - INTERVAL 7 DAYS AND gateway_requests.service_type = 'MODEL_SERVICE' AND gateway_requests.status_code NOT
+              IN (403, 429) GROUP BY ALL ORDER BY failure_rate DESC, requests DESC
+            usage_guidance:
+            - Failure rate per harness and version on model services. 403 and 429 are left out of the denominator as well.
+          - id: 8f7b0f37bf7b5f168b989e734b34e3ed
+            question:
+            - Which sessions had failed requests in the last day, and on which agent version?
+            sql:
+            - SELECT gateway_requests.client_session_id, coalesce(nullif(gateway_requests.coding_agent, ''), '(none)') AS coding_agent, coalesce(nullif(gateway_requests.agent_version,
+              ''), '(none)') AS agent_version, count(*) AS requests, count_if(NOT (gateway_requests.status_code BETWEEN 200 AND 299) AND gateway_requests.status_code
+              NOT IN (403, 429)) AS failed_requests FROM ${var.catalog}.cap_obs.gateway_requests AS gateway_requests WHERE gateway_requests.event_time
+              >= current_timestamp() - INTERVAL 1 DAY AND gateway_requests.client_session_id <> '' GROUP BY ALL HAVING failed_requests > 0 ORDER
+              BY failed_requests DESC, requests DESC LIMIT 20
+            usage_guidance:
+            - Sessions with at least one failed request. Failed means not 2xx, leaving out 403 and 429.
+          - id: 95d025b873055eedac8e6c11a5dbb754
+            question:
+            - Which requesters sent the most requests in the last hour?
+            sql:
+            - SELECT gateway_requests.requester, gateway_requests.requester_type, count(*) AS requests FROM ${var.catalog}.cap_obs.gateway_requests
+              AS gateway_requests WHERE gateway_requests.event_time >= current_timestamp() - INTERVAL 1 HOUR GROUP BY ALL ORDER BY requests DESC
+              LIMIT 10
+            usage_guidance:
+            - Busiest callers. A requester is a user's email or a service principal's application id.
+          - id: b353c7506595534f9b3211a75ce1de42
+            question:
+            - What happened in session 294f90d0-8b0a-4bbb-8f36-3fbd2d987a89?
+            sql:
+            - SELECT gateway_requests.event_time, element_at(split(gateway_requests.service_name, '\\.'), -1) AS service, gateway_requests.destination_model,
+              gateway_requests.status_code, gateway_requests.latency_ms, gateway_requests.time_to_first_byte_ms, gateway_requests.input_tokens,
+              gateway_requests.output_tokens FROM ${var.catalog}.cap_obs.gateway_requests AS gateway_requests WHERE gateway_requests.client_session_id
+              = '294f90d0-8b0a-4bbb-8f36-3fbd2d987a89' ORDER BY gateway_requests.event_time
+            usage_guidance:
+            - One session's requests in order. Replace the session id with the one asked about.
+          text_instructions:
+          - id: 50e55c7930ae553386225ef091b7efc6
+            content:
+            - '## DISAMBIGUATION
+
+              - ''This week'' and ''past week'' mean the last 7 days, not the calendar week.
+
+
+              ## Instructions you must follow when providing summaries
+
+              - State the time window the answer covers.
+
+              - Say that gateway rows arrive about 25 to 27 minutes after the request when the question is about now or the last hour.
+
+              '

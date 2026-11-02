@@ -1,7 +1,16 @@
-# Telemetry: dashboard and alerts
+# Telemetry: dashboard, alerts and a Genie space
 
-The T0 dashboard and the SQL alerts, all reading the `cap_obs` views that `infra/terraform/workspace` creates. Deploy it after those views
-exist. The alerts run on the kit's SQL warehouse and email `alert_email`.
+The T0 dashboard, the SQL alerts and a Genie space, all reading the `cap_obs` views that `infra/terraform/workspace` creates. Deploy it
+after those views exist. The alerts run on the kit's SQL warehouse and email `alert_email`.
+
+## Asking what happened in a session (Genie)
+The space "[cap] Gateway: debug a session" (`resources/genie.yml`) answers questions about `cap_obs.gateway_requests`: which sessions
+failed, what one session did, failure rate by agent version, time to first byte by service, the busiest callers. It has **no prompt text**;
+the trace tables are deliberately not attached. Rows are 25 to 27 minutes behind real time, and the space says so.
+- Only `alert_email` can run it. Add your admins' group to `permissions` in `genie.yml`; the `requester` column holds user emails.
+- It uses the success definition below. If you change that definition, change the `status_code` description and the example queries in
+  `genie.yml` too.
+- Genie is not deterministic: a saved example query is guidance, not a guarantee (`docs/evidence/m5-genie-debug-space.md`).
 
 ## SLIs, targets and alerts
 | SLI | Definition | Default | Alert |
