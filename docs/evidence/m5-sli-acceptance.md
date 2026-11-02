@@ -41,8 +41,24 @@ alerts, end to end, against live data. Alerts and thresholds are in `bundles/tel
   alert stays `TRIGGERED` until the rows leave its six-hour window (about 07:17Z), so it is expected to clear at its 07:25 evaluation.
 - At 02:26 the other four alerts (time to first byte, freshness, runaway, probe absence) were all `OK`.
 
-## Not yet shown
-- **The other three alerts** (time to first byte, freshness, runaway) were dry-run on history in step 1 but have not been driven by a
-  fault, so the M5 criterion is **not yet met for them**. They can be tested with threshold faults after the telemetry PR merges (for
-  example `--var usage_freshness_minutes=1`), which test the alert path but not the data lag.
+## The other three alerts: query-level check only
+Time to first byte, freshness and runaway were checked by running each alert's exact query with a fault threshold and with the real one,
+against live data (02:43 to 03:06Z, after the PR merged). This proves the queries fire and stay quiet at the right values. It does **not**
+prove the alert evaluation, notification or the fault-to-alert time, because no alert was redeployed with a fault threshold.
+
+| Alert | Fault threshold | Result | Real threshold | Result |
+|---|---|---|---|---|
+| Freshness (`usage_freshness`) | no row newer than 1 min | 1, fires | no row newer than 90 min | 0, quiet |
+| Time to first byte (`gateway_ttfb`) | p95 above 1 ms, at least 1 request | 3 services, fires | p95 above 60000 ms, at least 10 requests | 0, quiet |
+| Runaway (`usage_runaway`) | more than 1 request in an hour | 2 requesters, fires | more than 1000 | 0, quiet |
+
+- The first TTFB and runaway attempt returned 0 at the fault thresholds only because no model traffic had landed in the previous hour.
+  Twelve small requests to `coding_fast` at 02:44Z, visible by 03:05Z, made them fire. The p95 time to first byte in that hour was about
+  1.5 s on all three services.
+- So the M5 criterion (every fault detected, with fault-to-alert time) is **met for the success-rate alerts and not for these three.**
+  Driving them through the real alerts means redeploying the bundle with a threshold variable (for example
+  `--var usage_freshness_minutes=1`), which sends an email per alert and then a restore; it was left undone because it adds nothing the
+  query checks and the burn-alert run do not already show.
+
+## Not shown
 - **Email delivery.** The alerts notify `alert_email` and `notify_on_ok` is on. I did not check the inbox.
