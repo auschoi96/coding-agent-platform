@@ -36,11 +36,13 @@ Times are the Job's Harbor step as Harbor reports it (`harbor exit 0 after …s`
   a direct call and the trial's Claude Code log:
   - **The request shape is refused, not the service.** Direct calls to both `coding_fast` and `coding_default` with `thinking: {type: "enabled", budget_tokens: 1024}`
     return the trial's exact text; `thinking: {type: "adaptive"}` with `output_config.effort` succeeds on both.
-  - **It is not specific to `coding_fast`, and it usually heals.** On 2026-11-02 the eval requester had 17 sessions with at least one `400` (10 `coding_default`,
-    7 `coding_fast`). Sixteen got one `400` on request 1 or 2 and ended on a `200`. The dead trial (session `e489279b`) is the exception: `200`, `200`
-    (213 + 634 = 847 output tokens, Harbor's count), then `400` on requests 3, 4 and 5.
-  - **The fallback ran.** Two of those three `400` rows name `claude-haiku-4-5` as the destination, the fallback that `bundles/core` configures for `coding_fast`.
-  - **Not found:** why Claude Code sent the `enabled` shape on request 3, and why its retry did not stick this time. The trial ran Claude Code 2.1.312. In the 2.1.314
+  - **The dead trial's requests.** Session `e489279b`: `200`, `200` (213 + 634 = 847 output tokens, Harbor's count), then `400` on requests 3, 4 and 5.
+  - **Other eval `400`s: cause unknown** (corrected 2026-11-02; an earlier version of this bullet read them as the same error, healed). On 2026-11-02 the eval
+    requester had 16 more sessions with one `400` each (10 `coding_default`, 6 `coding_fast`), all on request 1 or 2 and all ending on a `200`. Their error text
+    is not recorded anywhere checked: the usage table has none, and Claude Code's stream output and session files hold no trace of a retried API error (searched
+    in the 24 trials of the two regression runs, which hold 12 of the 16 sessions). So they may be this error or another one; `m2-claude-tiers.md` already has unexplained `400`s on default-image trials.
+  - **The fallback ran.** Two of the dead trial's three `400` rows name `claude-haiku-4-5` as the destination, the fallback that `bundles/core` configures for `coding_fast`.
+  - **Not found:** why Claude Code sent the `enabled` shape. The trial ran Claude Code 2.1.312. In the 2.1.314
     binary, read but not run, the `ANTHROPIC_DEFAULT_*_MODEL_SUPPORTED_CAPABILITIES` variables are skipped for first-party and gateway providers, so they look
     inapplicable as a fix.
   - **Option, not tried:** Harbor's top-level `retry` (`max_retries`, `include_exceptions`; default 0 retries, `harbor/models/job/config.py@c23909f`) in the suite
