@@ -60,9 +60,32 @@ A name that isn't one of the module's services fails the plan, so a typo can't l
 - **Not covered: direct `system.ai` models.** By default, all account users have `EXECUTE` on `system.ai`
   ([Govern model services](https://docs.databricks.com/aws/en/ai-gateway/govern-model-services)). So anyone can call those models past
   the org services; in dev, `cap-probe` got 200 from `system.ai.claude-haiku-5-5` (`docs/evidence/m4-omnigent.md`).
-  - To close that path, a metastore admin removes `account users`' schema-level `EXECUTE` on `system.ai`.
+  - To close that path, a metastore admin removes `account users`' schema-level `EXECUTE` on `system.ai`, after tag-keyed GRANT policies (below) allow what users may still call.
   - Model services run with their owner's rights, so the services' owner (`cap-ci`) then needs `EXECUTE` on each backing model.
   - The kit doesn't change `system.ai` grants.
+
+## ABAC GRANT policies (off by default)
+
+`var.grant_policies` is a map of tag-keyed `EXECUTE` policies (`databricks_policy_info`, `POLICY_TYPE_GRANT`). It is empty, so the plan
+creates nothing. Example (values are yours):
+
+```hcl
+grant_policies = {
+  grant_approved_mcp_services = {
+    schema             = "system.ai"
+    for_securable_type = "MCP_SERVICE"
+    to_principals      = ["account users"]
+    when_condition     = "has_tag_value('access_status', 'approved')"
+  }
+}
+```
+
+- **Tried on a kit-owned schema, not on `system.ai`.** On 2026-11-02 a policy on `cap_gateway` gave a service principal a tagged model service
+  after 56 to 83 s, and removing the tag refused it on the next call (`docs/evidence/m2-abac-grant-policy.md`). The Terraform resource was planned, not applied.
+- **The tag must already exist.** The module never creates a governed tag, because the account has a hard limit on tag policies (a create failed at 1121 in dev).
+  A tag created seconds earlier may not be visible to the policy yet; retry.
+- **Policies add access, never remove it,** so a policy does not undo the kill switch: remove the tag as well.
+- **Before pointing one at `system.ai`,** read `docs/admin-playbook.md` section 3. Removing the default `EXECUTE` there affects every account user. Defining a policy on `system.ai` needs `MANAGE` on that schema or its ownership (docs); the kit's identities were never checked for it.
 
 ## CI (`.github/workflows/terraform-workspace.yml`)
 

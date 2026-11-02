@@ -43,14 +43,16 @@ in the coding-agent config instead.
 
 **Limit models to the org services (`system.ai`).** By default every account user can run every model in `system.ai`, past the org
 services and the kill switch (seen: a probe got 200 from `system.ai.claude-haiku-5-5`). The documented fix is a metastore-admin job. **Not
-done or tested in the dev workspace** (the kit does not change `system.ai` grants), so treat this order as a plan to rehearse, not a
+done or tested on `system.ai`** (the kit does not change its grants; step 3 was tried only on a kit-owned schema), so treat this order as a plan to rehearse, not a
 verified runbook:
 1. Grant `EXECUTE` on every backing model of the org services (primaries and fallbacks) to the org services' **owner**. A model service
    runs with its owner's rights.
 2. Grant `EXECUTE` to your user group on any `system.ai` service you want to keep, for example `system.ai.genie_one_mcp`, which the kit's
    Genie One MCP server uses. GRANT policies do not cover UC functions, so AI Functions need direct grants.
-3. Create ABAC `GRANT` policies matched on governed tags for the models users may call (SQL on Runtime 18 LTS or above; the Terraform
-   provider supports `databricks_policy_info` with `POLICY_TYPE_GRANT`).
+3. Create ABAC `GRANT` policies matched on governed tags for the models users may call: the kit's `grant_policies` Terraform variable, SQL on
+   Runtime 18 LTS or above, or the policies API (no compute needed). Create or choose the governed tag first; the account has a hard limit on tag
+   policies, and a brand-new tag may take a few seconds to become visible to the policy. The mechanism was tried on a kit-owned schema
+   (grant after 56 to 83 s, removal on the next call); a policy adds access, so it does not undo the kill switch (`m2-abac-grant-policy.md`).
 4. Only then remove the default schema-level `EXECUTE` for account users on `system.ai`. Databricks warns that this affects every account user
    and every executable asset in the schema.
 5. Check as an ordinary user: an unlisted model is refused, an org service answers, the probes still pass.
