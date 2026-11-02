@@ -1,0 +1,133 @@
+# Admin playbook (draft: covers what milestones M1 to M5 built)
+
+For the people who run the kit: what to set up once, what to do when something breaks, and what the kit cannot do. It states only what
+was built and tested; anything untested is marked. Each section names the evidence file. Pilot and rollout planning, the per-harness
+tier table and the quickstart come with the last milestone and are not here.
+
+Everything the kit deploys runs on managed Databricks objects (bundles, Terraform, alerts) or on your own CI. Nothing it deploys should run
+on an admin's laptop; local machines run only the developer clients and one-off admin commands.
+
+## 1. Who does what, once
+| Role | One-time work | Why |
+|---|---|---|
+| **Account admin** | Create the built-in Unity Gateway usage dashboard (Govern > Create Usage Dashboard). Turn on the "Enhanced Unity Gateway" preview if you want the unified trace table. Apply `infra/terraform/account` (spend limits). Optionally enable "Include external model usage" (Beta) so external-model spend counts toward budgets | None of these has an API or Terraform resource except the budget, and none can be done from a workspace (`m5-observability-review.md`, `m2-spend-and-model-policy.md`) |
+| **Metastore admin** | Grant the CI principal `SELECT` on `system.ai_gateway` and `system.billing`. If model use must be limited to the org services: restrict `system.ai` (section 3). If you use the unified trace table: set it up in Govern > Traces, and add a row filter and a retention policy | The T0 views read the system tables with their owner's rights; `system.ai` is open to all account users by default |
+| **Workspace admin** | Run the first Terraform apply of `infra/terraform/workspace`: it creates the service principals and makes the CI principal a workspace admin | CI needs workspace admin to manage service principals and to publish the coding-agent config (`m1-terraform-workspace.md`) |
+| **Repository admin** | Set the CI and probe secrets in the repo, and register a runner that can reach the workspace | A workspace with an IP access list blocks GitHub-hosted runners (`m0-runner-reachability.md`) |
+
+
+## 2. Deploying and the order that works
+- **CI deploys.** `bundles/core`, `bundles/telemetry` and `bundles/evals` deploy as the CI principal on merge to `main`, then a second plan must
+  be empty. Terraform (`infra/terraform/workspace`) has its own workflow and applies only the plan a PR approved. A change that needs both
+  lands as two PRs in dependency order (`.github/workflows/bundles.yml`, `infra/terraform/workspace/README.md`).
+- **Dependencies.** Terraform grants on objects the bundles create (schemas, model services), the telemetry bundle reads views Terraform
+  creates, and the CI principal's own rights come from Terraform. So the first run is done by a human admin in a fixed order. The only complete order the kit has tested is the recovery in section 7; a first install has the same dependencies, but its order was not separately rehearsed.
+- **Never deploy from a person's profile.** Bundle state is per deployer. Pin `kit_folder` so replacing the deploying principal does not move
+  or recreate kit objects (the variable's comment in `bundles/core/databricks.yml`; `m1-bundle-ci.md` for the CI design).
+- **Read every plan for `delete` or `recreate`** before merging. A dashboard is recreated when its folder changes (`m1-bundle-ci.md`).
+
+## 3. Governing models
+| Control | How | Enforced | Evidence |
+|---|---|---|---|
+| Who may call an org model service | `EXECUTE` grants in Terraform | Server | `m1-terraform-workspace.md` |
+| Rate limits (per user, per service principal, per group) | `rate_limits` on each model service in `bundles/core`. Over the limit returns 429. A change took 80 to 115 seconds to take effect in the test | Server | `m1-probes-t0.md` |
+| Spend limits per user, with group overrides | `infra/terraform/account` (one budget). Monthly, USD at list price; blocking is approximate | Server | `infra/terraform/account/README.md` |
+| Which models appear in a client | The coding-agent config's `models` and `default_models` | **Client only**; it restricts nothing | `m2-spend-and-model-policy.md` |
+| **Kill an org service** | Add its name to `config/<env>/kill-switch.json` in a PR; remove it in another to restore | Server | `m2-kill-switch.md` |
+
+**Kill switch.** The merge removes every `EXECUTE` grant Terraform manages on the service. Callers then get `404 NOT_FOUND` ("does not exist"),
+not a 403, so treat a sudden 404 on a kit service as a possible kill. In the test, the first refusal came 11 seconds after the apply and
+every call was refused from 35 seconds; a restore settled within 82 seconds. It does not stop the service's owner, metastore admins, or
+grants made outside Terraform, and the refused calls do not appear in the usage table. To kill an MCP server, remove it from `mcp_servers`
+in the coding-agent config instead.
+
+**Limit models to the org services (`system.ai`).** By default every account user can run every model in `system.ai`, past the org
+services and the kill switch (seen: a probe got 200 from `system.ai.claude-haiku-5-5`). The documented fix is a metastore-admin job. **Not
+done or tested in the dev workspace** (the kit does not change `system.ai` grants), so treat this order as a plan to rehearse, not a
+verified runbook:
+1. Grant `EXECUTE` on every backing model of the org services (primaries and fallbacks) to the org services' **owner**. A model service
+   runs with its owner's rights.
+2. Grant `EXECUTE` to your user group on any `system.ai` service you want to keep, for example `system.ai.genie_one_mcp`, which the kit's
+   Genie One MCP server uses. GRANT policies do not cover UC functions, so AI Functions need direct grants.
+3. Create ABAC `GRANT` policies matched on governed tags for the models users may call (SQL on Runtime 18 LTS or above; the Terraform
+   provider supports `databricks_policy_info` with `POLICY_TYPE_GRANT`).
+4. Only then remove the default schema-level `EXECUTE` for account users on `system.ai`. Databricks warns that this affects every account user
+   and every executable asset in the schema.
+5. Check as an ordinary user: an unlisted model is refused, an org service answers, the probes still pass.
+A deny policy cannot do this: UC deny policies can only deny `MANAGE ACCESS CONTROL`, not `EXECUTE` (`m2-kill-switch.md`).
+
+**Who owns the org services.** A service runs with its owner's rights and the owner can never be changed. Create each org service as a
+principal that will outlive the project. Changing it later means delete, recreate, re-apply the Terraform grants; the bundle state still
+matches because it identifies the service by name (`m2-model-service-owner.md`).
+
+## 4. Watching health
+| What | Where | Notes |
+|---|---|---|
+| Success-rate burn (1 hour and 6 hours), time to first byte, usage-table freshness, runaway requester | SQL alerts in `bundles/telemetry` | Thresholds are bundle variables. Fault-to-alert in the test: 34 minutes (1 hour burn) and 69 minutes (6 hour burn). The usage table's 25 to 27 minute lag is the floor; the rest is waiting for the next evaluation (`m5-sli-acceptance.md`) |
+| The same signals as charts, failures by status code, agent and version mix | "Gateway health" page of the T0 dashboard | Fixed 3 and 7 day windows |
+| Usage, spend, adoption, performance | The **built-in** Unity Gateway usage dashboard | Needs an account admin to create it. The T0 dashboard's usage and cost pages stand in until then (`m5-observability-review.md`) |
+| End-to-end check per harness | Scheduled probes (`.github/workflows/probes.yml`) | Rejected requests (403, 404, 429) are not reliably logged, so the usage table alone cannot show them |
+
+**When the success-rate alert fires:** open the Gateway health page. Failures by status code show the cause; the version table shows
+whether one agent version is the source. In dev, apart from the faults injected for testing, every `400` that counted against the budget was a client or config defect (a
+reasoning-effort error, a missing coding-agent-mode header), not an outage. Alerts are late by the usage lag, so a recovery shows up about half an hour after the fix.
+
+**Known blind spots:** no alert sees the kill switch's 404s, a policy denial that returns 200 (reported, not verified here: the usage table
+has no error-code column), or the budget block (its response is undocumented). The usage table keeps no 403, 404 or 429 rows reliably (`m2-kill-switch.md`, `m1-probes-t0.md`).
+
+## 5. The client fleet
+- **Install the managed files with your MDM** (macOS profile) or file management (Linux): the routing file, the standard tier, optionally the
+  strict tier and the tracing tier (`policies/claude/README.md`, `policies/codex/README.md`). Pin the harness and `ug` versions.
+- **Tiers.** Standard: no bypass mode, managed hooks and MCP allowlist only, no external marketplaces, and the model cannot read Databricks credential files. Strict adds
+  managed-only permission rules and no Remote Control. `policy-accept.yml` tries to undo each setting as a user on every PR.
+- **Optional MLflow tracing tier** (Claude Code): a managed, force-enabled plugin writes finished sessions, **prompts and responses in
+  full**, to the `cap-coding-agents` experiment's Unity Catalog trace tables. Before turning it on for people:
+  - the writer needs the `workspace-access` entitlement, `CAN_EDIT` on the experiment and `SELECT` plus `MODIFY` on the four `cap_agents_*`
+    tables (Terraform `trace_writers`, empty by default);
+  - **`SELECT` lets a writer read every row.** A row filter limiting a writer to their own sessions and a retention policy are not built;
+    the spans table has no user column, only the trace metadata view does;
+  - the plugin is fetched once per machine by an admin or bootstrap step; a headless session does not fetch it.
+  Evidence: `m5-client-tracing.md`.
+- **Auth.** People use `ug login`; headless use needs a service principal and a bearer.
+
+## 6. Routine work
+- **Rotate service-principal secrets before they expire.** The CI and probe secrets last 30 days. Mint a new one into the same Unity Catalog
+  secret and copy it to the repo secret without printing it (command in `infra/terraform/workspace/README.md`).
+- **Probes and the runner.** The scheduled probes need a runner that can reach the workspace, in your network if the workspace has an IP
+  access list. In a quiet workspace the probes may be the only traffic, so a runner outage can trip the freshness alert. In the dev
+  workspace the runner is a container on a laptop because hosted runners are blocked; that is a dev exception, not the design. GitHub
+  also skipped most scheduled probe runs there (one in four hours was seen), which is GitHub's scheduler, not the kit's.
+- **Test an alert end to end.** Send 20 or more malformed requests to a live service as the probe principal (the gateway logs 400s). To test
+  only the alert path, deploy with a threshold variable such as `--var usage_freshness_minutes=1` and restore afterwards (`bundles/telemetry/README.md`).
+
+## 7. When things go wrong
+**All kit service principals were deleted** (an automated account-wide sweep did this once, on 2026-11-01; recovery took about an hour).
+The order that worked, with a human admin doing the first steps:
+1. Remove stale Terraform state for rule sets whose principal is gone, then apply, targeted, the principals, the CI principal's admin
+   membership and the eval principal's rule set.
+2. Mint new 30-day secrets into the CI and probe Unity Catalog secrets and copy them to the repo secrets.
+3. Put the new principal IDs into the repo (bundle variables, the Terraform CI client ID, the workflows). Leave `kit_folder` alone.
+4. Apply Terraform in full as the human admin. The bundles' plan cannot run until the CI principal has catalog `MANAGE`.
+5. Merge a bundles PR so CI deploys as the new principal, which recreates its database role. Then grant the new role membership in the
+   state-owner role and re-assign the owner of the T0 views (a deleted owner shows as unknown and breaks the dashboard and alerts).
+6. Merge a Terraform PR with the new CI client ID; its plan must be empty. Then merge a PR that updates the client IDs in the probe, policy
+   and image workflows.
+Services created by the deleted principal are affected too: see "Who owns the org services" in section 3. The image publisher's secret is
+re-minted only before the first image push.
+
+**An alert will not clear.** The usage lag is about half an hour, a burn alert clears when the bad rows leave its window, and the 6 hour
+alert only re-evaluates hourly.
+
+**A model service answers 404.** Check `config/<env>/kill-switch.json` before anything else.
+
+**A client refuses a model, or the gateway says `403 … is no longer available`.** Claude Code refuses a model that is not in the managed
+`availableModels`. The 403 means the request used a retired bare name; use the service's full Unity Catalog name
+(`<catalog>.<schema>.<service>`).
+
+## 8. What the kit cannot do yet
+- Limit models server-side without the `system.ai` change (section 3): the coding-agent config's model list is applied by the client.
+- Show refused requests in the usage table, or alert on them.
+- Create the built-in usage dashboard or the unified trace table from code.
+- Isolate one developer's traces from another's in the trace tables (row filter not built).
+- Change a model service's owner in place.
+- Give a daily spend limit, expiring overrides or self-service raises (monthly limits only).

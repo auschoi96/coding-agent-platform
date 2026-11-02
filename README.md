@@ -23,7 +23,7 @@ A reusable template that gives an enterprise the coding-agent experience Databri
   - `ug doctor` / `ug status` for debugging.
 - **No custom code:** the kit is configuration, IaC, CI workflows, SQL, skills and docs on managed Databricks services and open-source projects. The one code exception is `evals/harbor/`, which runs Harbor evals on Databricks: a serverless Job orchestrates, and each trial runs in its own Databricks Sandbox. Gaps are tracked in a gap register.
 
-Status: under construction. See `docs/` for the architecture, toolchain, and verification evidence.
+Status: under construction. See `docs/` for the architecture, toolchain, and verification evidence, and `docs/admin-playbook.md` for running the kit (a draft covering what is built so far).
 
 The diagram source is `docs/architecture.svg` (edit it directly). Re-export the PNG with headless Chrome:
 
