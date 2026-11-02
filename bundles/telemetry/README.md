@@ -1,0 +1,40 @@
+# Telemetry: dashboard and alerts
+
+The T0 dashboard and the SQL alerts, all reading the `cap_obs` views that `infra/terraform/workspace` creates. Deploy it after those views
+exist. The alerts run on the kit's SQL warehouse and email `alert_email`.
+
+## SLIs, targets and alerts
+| SLI | Definition | Default | Alert |
+|---|---|---|---|
+| Success rate | 2xx over all requests except 403 and 429, per service type (model, MCP) | 99% (`success_slo`) | `gateway_success_fast_burn`: last hour, error rate above 14.4 times the error budget (`fast_burn_factor`), at least 10 requests. `gateway_success_slow_burn`: last 6 hours, above 6 times (`slow_burn_factor`), at least 30 requests |
+| Time to first byte | p95 over 2xx model requests, last hour, per service | 60 s (`ttfb_p95_ms`), at least 10 requests | `gateway_ttfb` |
+| Freshness | Age of the newest usage row | 90 min (`usage_freshness_minutes`) | `usage_freshness` |
+| Probes | A 2xx request from `cap-probe` in the window | 120 min (`probe_absence_minutes`) | `probe_absence` |
+| Runaway | Requests from one requester in an hour | 1000 (`runaway_requests_per_hour`) | `usage_runaway` |
+
+Each alert's query returns a count and the alert fires above 0, so every threshold is a bundle variable.
+
+Why these choices:
+- **403 and 429 are left out** of the success rate: they are the platform doing its job (a killed service, a rate limit). Other 4xx count
+  as failures, because in dev every 400 was a real kit defect (the Codex reasoning-effort error, the missing coding-agent-mode header).
+- **A burn rate, not a raw error rate.** An error rate of 14.4 times the budget over an hour uses about 2% of a 30-day budget; 6 times
+  over six hours uses about 5%. The minimum request counts keep a quiet hour from paging.
+- **The time-to-first-byte default is loose on purpose.** Over 3 days of dev traffic the worst hourly p95 was 48 s on `coding_default`
+  (long generations) and 2.6 s on `coding_fast`. A tight shared threshold would page constantly; set yours from your own baseline.
+- **Checked against history.** Replaying the success query over the dev data, the fast-burn alert would have fired three times in three
+  days. Each was a real defect window, and the quiet hours stayed quiet.
+
+Limits:
+- **Every alert is late by the data lag.** Usage rows land about 25 minutes after the request, so no alert here beats that.
+- **A killed service isn't visible.** Refusals after the kill switch (`404`) aren't logged in the usage table
+  (`docs/evidence/m2-kill-switch.md`), so only the probe-absence alert sees them.
+- **Cost, version mix and config drift** aren't alerts here. Spend limits are in `infra/terraform/account`.
+
+## Injecting a fault
+- **Real fault (end to end, includes the data lag).** Send malformed requests to a live model service as `cap-probe`. The gateway logs
+  them as 400s. Twenty or more in an hour pushes the fast-burn alert over its floor.
+- **Threshold fault (tests the alert path only).** Deploy as `cap-ci` with a variable that makes today's data a breach, for example
+  `~/.cap-dev/scripts/bundle-ci.sh telemetry deploy --var usage_freshness_minutes=1`. Restore by dispatching the `bundles` workflow
+  on `main`.
+- **Fault-to-alert time** is the gap between the fault and the first `TRIGGERED` row for the alert in
+  `system.alert.alert_evaluation_history`.

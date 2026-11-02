@@ -22,6 +22,32 @@ variables:
     default: 120
   alert_email:
     description: Who the alerts notify.
+  success_slo:
+    description: Target share of gateway requests that succeed (2xx), counting 4xx as failures but not 403 or 429. Must be below 1.
+    default: 0.99
+  fast_burn_factor:
+    description: The 1 hour alert fires when the error rate is more than this many times the error budget (1 - success_slo).
+    default: 14.4
+  slow_burn_factor:
+    description: The 6 hour alert fires when the error rate is more than this many times the error budget.
+    default: 6
+  min_requests_fast:
+    description: A service type needs at least this many requests in the hour to be judged, so a quiet hour can't page.
+    default: 10
+  min_requests_slow:
+    description: The same floor for the 6 hour window.
+    default: 30
+  ttfb_p95_ms:
+    description: >-
+      The time-to-first-byte alert fires when a model service's p95 in the last hour is above this. Deliberately loose: in dev the worst
+      hourly p95 was 48 s on coding_default (long generations) and 2.6 s on coding_fast. Set it from your own baseline.
+    default: 60000
+  usage_freshness_minutes:
+    description: The freshness alert fires when no gateway usage row is newer than this. Rows lag about 25 minutes.
+    default: 90
+  runaway_requests_per_hour:
+    description: The runaway alert fires when one requester sends more than this many gateway requests in an hour.
+    default: 1000
 
 targets:
   dev:
