@@ -47,7 +47,24 @@ variable "obs_readers" {
 }
 
 variable "trace_writers" {
-  description = "Principals whose Claude Code sessions the MLflow tracing plugin (policies/claude/tracing) writes to the cap-coding-agents trace tables: account groups, users or SP application IDs. They get SELECT and MODIFY on the tables, because the ingest path needs both; that lets each writer read every row, prompts and responses included, until a row filter limits it, so apply the filter before adding real developers. They need USE_CATALOG on the kit catalog already, the workspace-access entitlement, and CAN_EDIT on the experiment (bundles/core). cap-probe is always a writer, for the policy-accept check."
+  description = "Principals whose Claude Code sessions the MLflow tracing plugin (policies/claude/tracing) writes to the cap-coding-agents trace tables: account groups, users or SP application IDs. They get SELECT and MODIFY on the tables, because the ingest path needs both; without a row filter that lets each writer read every row, prompts and responses included, so a non-empty list requires trace_row_filter_function. They need USE_CATALOG on the kit catalog already, the workspace-access entitlement, and CAN_EDIT on the experiment (bundles/core). cap-probe is always a writer, for the policy-accept check."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.trace_writers) == 0 || var.trace_row_filter_function != null
+    error_message = "trace_writers can read every trace row unless a row filter hides them: set trace_row_filter_function (see the README, 'Trace row filter')."
+  }
+}
+
+variable "trace_row_filter_function" {
+  description = "Full name of a Unity Catalog SQL function with no arguments that returns FALSE (create it once: CREATE FUNCTION <catalog>.cap_traces.cap_trace_hide_rows() RETURNS BOOLEAN RETURN FALSE). When set, an ABAC row filter policy on schema cap_traces hides every row of every table in it from cap-probe and trace_writers, except trace_readers: writers can still write, which the ingest needs, but cannot read anyone's prompts. Owners and workspace admins are not exempt, so list who must read in trace_readers. Null means no policy."
+  type        = string
+  default     = null
+}
+
+variable "trace_readers" {
+  description = "Principals exempt from the trace row filter (account groups, users or SP application IDs): the people or service that analyse traces. Only used when trace_row_filter_function is set."
   type        = list(string)
   default     = []
 }

@@ -33,7 +33,7 @@ Run with a clean environment: developer shells export `DATABRICKS_*`, which reta
 |---|---|---|
 | `cap-ci` | Runs Terraform and bundle deploys from GitHub Actions; owns the T0 views in `cap_obs` | Lakebase role on `cap-tfstate` (`bundles/core`). Its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`. |
 | `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default`, `coding_fast` and `coding_codex` (unless killed, see Kill switch); `USE_SCHEMA` on `cap_traces` and `SELECT` plus `MODIFY` on the four `cap_agents_*` tables, as the writer for the optional MLflow tracing plugin's policy check (`policies/claude/README.md`) |
-| `var.trace_writers` (default none) | Developers whose sessions the optional MLflow tracing plugin writes | `USE_SCHEMA` on `cap_traces`, `SELECT` and `MODIFY` on the `cap_agents_*` tables. The ingest path needs both, so each writer can read every row (everyone's prompts) until a row filter limits it. They also need `USE_CATALOG`, the `workspace-access` entitlement and `CAN_EDIT` on the experiment (`bundles/core`) |
+| `var.trace_writers` (default none) | Developers whose sessions the optional MLflow tracing plugin writes | `USE_SCHEMA` on `cap_traces`, `SELECT` and `MODIFY` on the `cap_agents_*` tables. The ingest path needs both, so each writer can read every row (everyone's prompts) unless the trace row filter below hides them; a non-empty list requires it. They also need `USE_CATALOG`, the `workspace-access` entitlement and `CAN_EDIT` on the experiment (`bundles/core`) |
 | `cap-image-publisher` | Pushes `-sandbox` images to Artifact Registry | `USE_CATALOG`; `USE_SCHEMA`, `CREATE_VOLUME`, `WRITE_VOLUME`, `READ_VOLUME` on `cap_images`. Its OAuth secret is UC secret `cap_secrets.cap_image_publisher_oauth`. Created by hand in the image spike; created by Terraform since an account SP sweep deleted it (2026-11-01). |
 | `cap-eval` | Runs the Harbor regression eval Job (`bundles/evals`) | Workspace access and SQL access (MLflow annotates UC-stored traces through a warehouse); `USE_CATALOG`; `USE_SCHEMA` + `EXECUTE` on the gateway services; `USE_SCHEMA`, `READ_VOLUME` on `cap_images`; `READ_VOLUME`, `WRITE_VOLUME` on volume `cap_evals.harbor_runs`; `SELECT`/`MODIFY` on the `cap_traces.cap_evals_*` trace tables (experiment `cap-evals`, `bundles/core`) and `SELECT` on their views. No OAuth secret: the Job uses its runtime token. Its rule set keeps `cap-ci` as manager and gives `servicePrincipal.user` (needed to deploy a Job with `run_as` cap-eval) to `cap-ci` and `var.eval_job_deployers`. |
 | `var.obs_readers` (dev: the developer) | Read the T0 views: dashboard viewers and alert owners | `USE_SCHEMA`, `SELECT` on `cap_obs` (`databricks_grant.obs_readers`). In production, use a platform-admin account group. |
@@ -86,6 +86,29 @@ grant_policies = {
   A tag created seconds earlier may not be visible to the policy yet; retry.
 - **Policies add access, never remove it,** so a policy does not undo the kill switch: remove the tag as well.
 - **Before pointing one at `system.ai`,** read `docs/admin-playbook.md` section 3. Removing the default `EXECUTE` there affects every account user. Defining a policy on `system.ai` needs `MANAGE` on that schema or its ownership (docs); the kit's identities were never checked for it.
+
+## Trace row filter (off by default)
+
+The MLflow tracing plugin's writers need `SELECT` and `MODIFY` on the `cap_agents_*` tables, so they could read everyone's prompts.
+`var.trace_row_filter_function` turns on an ABAC row filter policy (`databricks_policy_info`, `POLICY_TYPE_ROW_FILTER`) on schema `cap_traces`
+that hides every row from `cap-probe` and `var.trace_writers`, except `var.trace_readers`. Writers still write.
+
+```hcl
+trace_row_filter_function = "<catalog>.cap_traces.cap_trace_hide_rows"
+trace_readers             = ["<your trace analysts group>"]
+trace_writers             = ["<your developers group>"]   # a non-empty list fails the plan without the function
+```
+
+Create the function once, as a user who can create functions in the schema (Terraform has no resource for a SQL function):
+`CREATE FUNCTION <catalog>.cap_traces.cap_trace_hide_rows() RETURNS BOOLEAN RETURN FALSE`.
+
+- **Tried on 2026-11-02, with a differently named policy and function** (`docs/evidence/m5-trace-row-filter.md`). The policy API took it with no governed tag; the filter
+  hid the rows from the developer within 2 s; a Claude Code session exported by `cap-probe` still landed (table version 1 to 2, two spans) while
+  `cap-probe` was in the filter's list. This Terraform resource was planned, not applied.
+- **Owners and workspace admins are not exempt.** The developer owns the tables and was filtered too. List everyone who must read in `trace_readers`, or nobody can.
+- **Writers cannot read their own traces either.** The spans carry no trusted per-user column, so the filter hides by principal, not by row owner.
+- **`MODIFY` still lets a writer change or delete rows,** including other people's. This policy does not address integrity.
+- **The policy covers every table in `cap_traces`** for those principals, including the eval and harbor tables, which they have no grants on anyway.
 
 ## CI (`.github/workflows/terraform-workspace.yml`)
 
