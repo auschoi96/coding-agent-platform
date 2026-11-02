@@ -46,7 +46,8 @@ Limits:
   them as 400s. Twenty or more in an hour pushes the fast-burn alert over its floor.
 - **Threshold fault (tests the alert path only).** Deploy as `cap-ci` with a variable that makes today's data a breach, for example
   `~/.cap-dev/scripts/bundle-ci.sh telemetry deploy --var usage_freshness_minutes=1`. Restore by dispatching the `bundles` workflow
-  on `main`.
+  on `main`. To fault the time-to-first-byte alert in a quiet hour, also set `--var min_requests_fast=1`: it shares that request floor with the
+  fast-burn alert (in the 2026-11-02 test the hour's model traffic was 8, 5 and 5 requests per service, below the default 10).
 - **Fault-to-alert time** is the gap between the fault and the alert's first `TRIGGERED` evaluation. Read it live from the alert
   (`databricks alerts-v2 get-alert <id>`, fields `state` and `last_evaluated_at`). `system.alert.alert_evaluation_history` records the
   same evaluations, but it lagged by an hour or more in dev, so use it for the record rather than for timing.
