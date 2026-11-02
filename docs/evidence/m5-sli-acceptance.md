@@ -55,10 +55,28 @@ prove the alert evaluation, notification or the fault-to-alert time, because no 
 - The first TTFB and runaway attempt returned 0 at the fault thresholds only because no model traffic had landed in the previous hour.
   Twelve small requests to `coding_fast` at 02:44Z, visible by 03:05Z, made them fire. The p95 time to first byte in that hour was about
   1.5 s on all three services.
-- So the M5 criterion (every fault detected, with fault-to-alert time) is **met for the success-rate alerts and not for these three.**
-  Driving them through the real alerts means redeploying the bundle with a threshold variable (for example
-  `--var usage_freshness_minutes=1`), which sends an email per alert and then a restore; it was left undone because it adds nothing the
-  query checks and the burn-alert run do not already show.
+- That check proved the queries, not the alerts. The three alerts were then driven through the real alert objects (next section).
+
+## The other three alerts through the real alerts (threshold faults, 2026-11-02)
+`cap-ci` deployed the telemetry bundle with four variables changed, finishing at **06:55:47Z**: `usage_freshness_minutes=1`, `ttfb_p95_ms=1`,
+`runaway_requests_per_hour=1`, and `min_requests_fast=1`. The last one was needed because the time-to-first-byte alert shares the floor of
+10 requests with the burn alerts, and the hour's model traffic was 8, 5 and 5 requests per service. The plan before the deploy was 4 updates, no
+recreates. Time was read from each alert object (`state`, `last_evaluated_at`), polled every minute.
+
+| Alert | Schedule | First `TRIGGERED` evaluation | After the deploy | Back to `OK` after the restore |
+|---|---|---|---|---|
+| Runaway requester | :00 and :30 | 07:00:27Z | 4 min 40 s | 07:30:27Z |
+| Time to first byte | :05 and :35 | 07:05:27Z | 9 min 40 s | 07:35:20Z |
+| Usage freshness | :10 and :40 | 07:10:27Z | 14 min 40 s | 07:40:27Z |
+
+- The restore was the `bundles` workflow dispatched on `main` (finished 07:13:12Z). The telemetry plan was then empty (0 changes, 8 unchanged) and the four
+  alerts had their default names again. Each alert went back to `OK` at its first evaluation after the restore.
+- **The fast-burn alert did not evaluate while its floor was 1.** It evaluated at 06:50:22Z and again at 07:20:28Z, after the restore, and read `OK` both times.
+- **What the times mean.** They are set by the alert schedule (every 30 minutes) and by when the deploy finished, not by the usage-table lag, because the
+  thresholds were the fault. The real-fault time for freshness would add the 25 to 27 minute lag. Real faults for time to first byte (slow responses) and
+  runaway (over 1000 requests in an hour) were not produced.
+- **The M5 criterion** (every fault detected, with fault-to-alert time) is now met for all five alerts: two by real faults (fast and slow burn) and
+  three by threshold faults.
 
 ## Not shown
-- **Email delivery.** The alerts notify `alert_email` and `notify_on_ok` is on. I did not check the inbox. The project owner later confirmed the fast-burn alert's email arrived; the other alerts' emails were not checked.
+- **Email delivery** is confirmed by the project owner, who read their inbox: the fast-burn alert's email, and all six emails of the threshold-fault run (three alerts and three recoveries). The slow-burn alert's email and the burn alerts' recoveries were not reported on. I did not read the inbox myself.
