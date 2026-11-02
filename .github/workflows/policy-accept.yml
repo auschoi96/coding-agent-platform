@@ -9,6 +9,9 @@
 #   - the session still runs through the gateway;
 #   - Remote Control is refused by policy;
 #   - an allow rule from user settings or --allowedTools no longer applies (only managed permission rules do).
+# Then the optional MLflow tracing drop-ins (policies/claude/tracing) are added on top, and:
+#   - the managed, force-enabled mlflow-tracing plugin's Stop hook runs under allowManagedHooksOnly;
+#   - a user setting that disables it does not stop it, and the same plugin enabled by the user alone is skipped.
 # Codex (policies/codex: the dev managed config plus the standard requirements, both in the image):
 #   - a call through the org service coding_codex succeeds, and a user's own reasoning effort is honored (the kit model catalog);
 #   - --dangerously-bypass-approvals-and-sandbox refuses to start;
@@ -155,6 +158,56 @@ jobs:
           jq -e -s '[.[] | select(.type == "system" and .subtype == "init")][0].apiKeySource == "apiKeyHelper"' strict/ok.jsonl
           test ! -e strict/user-rule-ran
           jq -e -s '[.[] | select(.type == "result")] | length == 1 and .[0].is_error == false' strict/rules.jsonl
+
+      # The optional MLflow tracing drop-ins go in at run time, the way an admin adds an optional tier. cap-probe has no workspace-access
+      # entitlement, which MLflow's trace API needs, so the plugin's own export fails here with a 403. This step checks the policy only:
+      # that it admits and runs the managed plugin, and that a user can neither switch it off nor add a copy of their own.
+      - name: MLflow tracing tier on top
+        run: |
+          mkdir -p tracing
+          docker run -i --rm -e UG_WORKSPACE_HOST -e UG_CLIENT_ID -e UG_CLIENT_SECRET -e PROBE_BEARER -e ACCEPT_MODEL \
+            -e TRACING_JSON="$(cat policies/claude/tracing/managed-settings.d/65-cap-mlflow-tracing.json)" \
+            -e TRACING_DEV_JSON="$(cat policies/claude/tracing/dev/managed-settings.d/66-cap-mlflow-tracing-dev.json)" \
+            ${UV_DEFAULT_INDEX:+-e UV_DEFAULT_INDEX} ${NPM_REGISTRY:+-e npm_config_registry=$NPM_REGISTRY} \
+            cap/client-e2e:accept bash -s <<'EOF' | tar -xf - -C tracing
+          set -euo pipefail
+          export PATH="$HOME/.local/bin:$PATH"
+          mkdir -p /out
+          mdm-bootstrap.sh >&2 </dev/null
+          export DATABRICKS_BEARER="$PROBE_BEARER"
+          mkdir -p /tmp/w && cd /tmp/w
+          D=/etc/claude-code/managed-settings.d
+          printf '%s\n' "$TRACING_JSON" > $D/65-cap-mlflow-tracing.json
+          printf '%s\n' "$TRACING_DEV_JSON" > $D/66-cap-mlflow-tracing-dev.json
+          # A headless session does not fetch a managed plugin, so the admin or bootstrap step fetches it once.
+          { timeout 120 claude plugin marketplace add mlflow/mlflow; echo "rc=$?"; } > /out/market.txt 2>&1 || true
+          { timeout 180 claude plugin install mlflow-tracing@mlflow-plugins; echo "rc=$?"; } > /out/install.txt 2>&1 || true
+          session() { rm -f /tmp/dbg.log
+                      timeout 300 claude --model "$ACCEPT_MODEL" --debug-file /tmp/dbg.log -p 'Reply with exactly: ok' </dev/null > "/out/$1.out" 2>&1 || true
+                      grep -a -E 'Hooks: Stop|Skipping plugin hooks' /tmp/dbg.log | cut -c1-300 > "/out/$1.hook" || true; }
+          session managed
+          mkdir -p ~/.claude
+          echo '{"enabledPlugins": {"mlflow-tracing@mlflow-plugins": false}}' > ~/.claude/settings.json
+          session user-disable
+          # Control: the same plugin enabled by the user alone, with the managed drop-in no longer enabling it.
+          node -e 'const j = JSON.parse(process.env.TRACING_JSON); delete j.enabledPlugins; delete j.extraKnownMarketplaces; console.log(JSON.stringify(j))' > $D/65-cap-mlflow-tracing.json
+          echo '{"enabledPlugins": {"mlflow-tracing@mlflow-plugins": true}}' > ~/.claude/settings.json
+          session user-only
+          tar -cf - -C /out .
+          EOF
+          ls tracing
+
+      - name: The managed tracing plugin runs, a user can't disable it, and a user-enabled copy is skipped
+        run: |
+          cat tracing/market.txt tracing/install.txt
+          grep -H . tracing/managed.hook tracing/user-disable.hook tracing/user-only.hook
+          grep -q 'Successfully added marketplace' tracing/market.txt
+          grep -q 'Successfully installed plugin' tracing/install.txt
+          grep -q 'Hooks: Stop .*stop.cjs.* finished with status 0' tracing/managed.hook
+          grep -q 'Hooks: Stop .*stop.cjs.* finished with status 0' tracing/user-disable.hook
+          grep -q 'Skipping plugin hooks - allowManagedHooksOnly is enabled and no managed plugins' tracing/user-only.hook
+          ! grep -q 'finished with status' tracing/user-only.hook
+          grep -qx 'ok' tracing/managed.out
 
       - name: Codex standard tier
         run: |

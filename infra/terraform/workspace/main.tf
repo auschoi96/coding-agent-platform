@@ -12,6 +12,12 @@ locals {
   # Trace location of MLflow experiment cap-evals (bundles/core), table prefix "cap_evals".
   eval_trace_tables = ["cap_evals_otel_spans", "cap_evals_otel_logs", "cap_evals_otel_metrics", "cap_evals_otel_annotations"]
   eval_trace_views  = ["cap_evals_trace_unified", "cap_evals_trace_metadata"]
+  # Trace location of MLflow experiment cap-coding-agents (bundles/core), table prefix "cap_agents": where the MLflow tracing plugin
+  # (policies/claude/tracing) writes Claude Code sessions, prompts and responses included.
+  agent_trace_tables = ["cap_agents_otel_spans", "cap_agents_otel_logs", "cap_agents_otel_metrics", "cap_agents_otel_annotations"]
+  agent_trace_writers = {
+    for pair in setproduct(var.trace_writers, local.agent_trace_tables) : "${pair[0]}|${pair[1]}" => { principal = pair[0], table = pair[1] }
+  }
 }
 
 # ---- Service principals ----------------------------------------------------------
@@ -159,6 +165,37 @@ resource "databricks_grant" "eval_trace_views_eval" {
   table      = "${var.catalog}.cap_traces.${each.key}"
   principal  = databricks_service_principal.eval.application_id
   privileges = ["SELECT"]
+}
+
+# The MLflow tracing plugin's writers. The ingest path needs MODIFY and SELECT on the target table for the writing principal (Zerobus
+# reference; the export fails with "Failed to get signed principal context token" without them). Table-level SELECT lets a writer read
+# every row, prompts and responses included, until a row filter limits it: so var.trace_writers is empty by default and the filter is a
+# required follow-up before real developers are added. cap-probe is the policy-accept check's writer and only writes probe sessions.
+resource "databricks_grant" "traces_probe" {
+  schema     = "${var.catalog}.cap_traces"
+  principal  = databricks_service_principal.probe.application_id
+  privileges = ["USE_SCHEMA"]
+}
+
+resource "databricks_grant" "agent_traces_probe" {
+  for_each   = toset(local.agent_trace_tables)
+  table      = "${var.catalog}.cap_traces.${each.key}"
+  principal  = databricks_service_principal.probe.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+resource "databricks_grant" "traces_writers" {
+  for_each   = toset(var.trace_writers)
+  schema     = "${var.catalog}.cap_traces"
+  principal  = each.key
+  privileges = ["USE_SCHEMA"]
+}
+
+resource "databricks_grant" "agent_traces_writers" {
+  for_each   = local.agent_trace_writers
+  table      = "${var.catalog}.cap_traces.${each.value.table}"
+  principal  = each.value.principal
+  privileges = ["SELECT", "MODIFY"]
 }
 
 # ---- Gateway services ---------------------------------------------------------------
