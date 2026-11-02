@@ -40,7 +40,8 @@ def main() -> int:
     local_out = Path("/tmp/harbor-jobs") / run_id
     label = Path(a.suite).stem if a.suite else a.dataset or a.task.split("/")[-1]
 
-    otel = {
+    # Claude Code's trace settings. Codex trials get none: Codex's own trace export (otel.trace_exporter) isn't set up, so they leave no traces.
+    otel = {} if a.agent == "codex" else {
         "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
         "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
         "OTEL_TRACES_EXPORTER": "otlp",
@@ -73,14 +74,17 @@ def main() -> int:
         cmd += ["--ek", f"claude_settings_dirs={':'.join(a.claude_settings)}"]
     for key, value in otel.items():
         cmd += ["--ae", f"{key}={value}"]
+    if a.agent == "codex":
+        gateway = {"OPENAI_BASE_URL": f"{host}/ai-gateway/codex/v1", "OPENAI_API_KEY": token}
+    else:
+        gateway = {"ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic", "ANTHROPIC_AUTH_TOKEN": token}
     env = {
         **os.environ,
         # The subprocess has no notebook context, so the runtime credential provider can't work there.
         "DATABRICKS_HOST": host,
         "DATABRICKS_TOKEN": token,
         "DATABRICKS_AUTH_TYPE": "pat",
-        "ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic",
-        "ANTHROPIC_AUTH_TOKEN": token,
+        **gateway,
         "PYTHONPATH": os.pathsep.join([a.code_dir, os.environ.get("PYTHONPATH", "")]),
     }
     started = time.time()

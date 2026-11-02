@@ -34,6 +34,9 @@ variables:
   claude_code_version:
     description: Claude Code version Harbor installs in each trial.
     default: "2.1.312"
+  codex_version:
+    description: Codex version Harbor installs in each trial. Same pin as the client image (clients/Dockerfile) and the kit's Codex model catalog.
+    default: "0.166.0"
 
 # cap-eval reads the deployed code from the bundle folder; it needs no other permission on this bundle's resources.
 permissions:
