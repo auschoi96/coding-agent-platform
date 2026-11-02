@@ -42,6 +42,63 @@
         "WHERE event_date >= date_sub(current_date(), 30) ",
         "GROUP BY ALL ORDER BY last_request DESC"
       ]
+    },
+    {
+      "name": "health_now",
+      "displayName": "Health now",
+      "queryLines": [
+        "SELECT count_if(event_time >= current_timestamp() - INTERVAL 1 HOUR AND status_code NOT IN (403, 429) AND NOT (status_code BETWEEN 200 AND 299)) AS failures_1h, ",
+        "count_if(event_time >= current_timestamp() - INTERVAL 6 HOURS AND status_code NOT IN (403, 429) AND NOT (status_code BETWEEN 200 AND 299)) AS failures_6h, ",
+        "CAST(round((unix_timestamp(current_timestamp()) - unix_timestamp(max(event_time))) / 60) AS INT) AS minutes_since_last_row ",
+        "FROM gateway_requests ",
+        "WHERE event_time >= current_timestamp() - INTERVAL 7 DAYS"
+      ]
+    },
+    {
+      "name": "sli_hourly",
+      "displayName": "Success rate per hour",
+      "queryLines": [
+        "SELECT date_trunc('HOUR', event_time) AS hour, service_type, count(*) AS requests, ",
+        "count_if(status_code BETWEEN 200 AND 299) AS succeeded ",
+        "FROM gateway_requests ",
+        "WHERE event_time >= current_timestamp() - INTERVAL 3 DAYS AND status_code NOT IN (403, 429) ",
+        "GROUP BY ALL ORDER BY hour"
+      ]
+    },
+    {
+      "name": "failures_hourly",
+      "displayName": "Failed requests per hour",
+      "queryLines": [
+        "SELECT date_trunc('HOUR', event_time) AS hour, CAST(status_code AS STRING) AS status_code, count(*) AS failures ",
+        "FROM gateway_requests ",
+        "WHERE event_time >= current_timestamp() - INTERVAL 3 DAYS AND status_code NOT IN (403, 429) ",
+        "AND NOT (status_code BETWEEN 200 AND 299) ",
+        "GROUP BY ALL ORDER BY hour"
+      ]
+    },
+    {
+      "name": "ttfb_hourly",
+      "displayName": "Time to first byte per hour",
+      "queryLines": [
+        "SELECT date_trunc('HOUR', event_time) AS hour, element_at(split(service_name, '\\\\.'), -1) AS service, ",
+        "percentile_approx(time_to_first_byte_ms, 0.95) AS p95_ttfb_ms ",
+        "FROM gateway_requests ",
+        "WHERE event_time >= current_timestamp() - INTERVAL 3 DAYS AND service_type = 'MODEL_SERVICE' ",
+        "AND status_code BETWEEN 200 AND 299 ",
+        "GROUP BY ALL ORDER BY hour"
+      ]
+    },
+    {
+      "name": "versions",
+      "displayName": "Agent and version mix",
+      "queryLines": [
+        "SELECT coalesce(nullif(coding_agent, ''), '(none)') AS coding_agent, coalesce(nullif(agent_version, ''), '(none)') AS agent_version, ",
+        "count(*) AS requests, count_if(status_code NOT IN (403, 429) AND NOT (status_code BETWEEN 200 AND 299)) AS failed, ",
+        "count(DISTINCT requester) AS requesters, max(event_time) AS last_seen ",
+        "FROM gateway_requests ",
+        "WHERE event_time >= current_timestamp() - INTERVAL 7 DAYS AND service_type = 'MODEL_SERVICE' ",
+        "GROUP BY ALL ORDER BY requests DESC"
+      ]
     }
   ],
   "pages": [
@@ -628,7 +685,7 @@
               "frame": {
                 "showTitle": true,
                 "title": "Last request per requester",
-                "description": "Probe SPs should show a 2xx within the absence-alert window",
+                "description": "Newest request and newest 2xx per requester. A probe SP with no recent 2xx means the probes aren't running.",
                 "showDescription": true
               }
             }
@@ -771,6 +828,443 @@
           }
         }
       ]
+    },
+    {
+      "name": "health",
+      "displayName": "Gateway health",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "health-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Gateway health\n",
+                "\n",
+                "The same signals the alerts watch, over a fixed 3-day window (7 days for the version table). A request counts as a failure unless it is a 2xx, a 403 or a 429. Usage rows lag about 25 minutes."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-failures-1h",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "health_now",
+                  "fields": [
+                    {
+                      "name": "failures_1h",
+                      "expression": "`failures_1h`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "failures_1h",
+                  "displayName": "Failed requests, last hour"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failed requests, last hour",
+                "description": "Non-2xx, excluding 403 and 429. The fast-burn alert watches this hour.",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 4,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-failures-6h",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "health_now",
+                  "fields": [
+                    {
+                      "name": "failures_6h",
+                      "expression": "`failures_6h`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "failures_6h",
+                  "displayName": "Failed requests, last 6 hours"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failed requests, last 6 hours",
+                "description": "The slow-burn alert watches this window.",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 4,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-minutes-since",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "health_now",
+                  "fields": [
+                    {
+                      "name": "minutes_since_last_row",
+                      "expression": "`minutes_since_last_row`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "minutes_since_last_row",
+                  "displayName": "Minutes since the newest usage row"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Minutes since the newest usage row",
+                "description": "The freshness alert fires past its threshold. Normal lag is about 25 minutes.",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 2,
+            "width": 4,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "success-rate-hourly",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sli_hourly",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "name": "hourly(hour)",
+                      "expression": "DATE_TRUNC(\"HOUR\", `hour`)"
+                    },
+                    {
+                      "name": "success_rate",
+                      "expression": "SUM(`succeeded`) / SUM(`requests`)"
+                    },
+                    {
+                      "name": "service_type",
+                      "expression": "`service_type`"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "hourly(hour)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Hour (UTC)"
+                },
+                "y": {
+                  "fieldName": "success_rate",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Success rate"
+                },
+                "color": {
+                  "fieldName": "service_type",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service type"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Success rate per hour",
+                "description": "2xx share, excluding 403 and 429. The alerts judge this against the SLO.",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "failures-by-status",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "failures_hourly",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "name": "hourly(hour)",
+                      "expression": "DATE_TRUNC(\"HOUR\", `hour`)"
+                    },
+                    {
+                      "name": "sum(failures)",
+                      "expression": "SUM(`failures`)"
+                    },
+                    {
+                      "name": "status_code",
+                      "expression": "`status_code`"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "hourly(hour)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Hour (UTC)"
+                },
+                "y": {
+                  "fieldName": "sum(failures)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Failed requests"
+                },
+                "color": {
+                  "fieldName": "status_code",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Status"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failed requests per hour by status",
+                "description": "What counts against the SLO. Look here for the cause when a burn alert fires.",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "ttfb-hourly",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ttfb_hourly",
+                  "disaggregated": false,
+                  "fields": [
+                    {
+                      "name": "hourly(hour)",
+                      "expression": "DATE_TRUNC(\"HOUR\", `hour`)"
+                    },
+                    {
+                      "name": "max(p95_ttfb_ms)",
+                      "expression": "MAX(`p95_ttfb_ms`)"
+                    },
+                    {
+                      "name": "service",
+                      "expression": "`service`"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "hourly(hour)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Hour (UTC)"
+                },
+                "y": {
+                  "fieldName": "max(p95_ttfb_ms)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "p95 time to first byte (ms)"
+                },
+                "color": {
+                  "fieldName": "service",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Service"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "p95 time to first byte per hour",
+                "description": "2xx requests to model services. The latency alert watches the last hour.",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "version-mix",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "versions",
+                  "disaggregated": true,
+                  "fields": [
+                    {
+                      "name": "coding_agent",
+                      "expression": "`coding_agent`"
+                    },
+                    {
+                      "name": "agent_version",
+                      "expression": "`agent_version`"
+                    },
+                    {
+                      "name": "requests",
+                      "expression": "`requests`"
+                    },
+                    {
+                      "name": "failed",
+                      "expression": "`failed`"
+                    },
+                    {
+                      "name": "requesters",
+                      "expression": "`requesters`"
+                    },
+                    {
+                      "name": "last_seen",
+                      "expression": "`last_seen`"
+                    }
+                  ]
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "coding_agent",
+                    "displayName": "Agent"
+                  },
+                  {
+                    "fieldName": "agent_version",
+                    "displayName": "Version"
+                  },
+                  {
+                    "fieldName": "requests",
+                    "displayName": "Requests, 7d"
+                  },
+                  {
+                    "fieldName": "failed",
+                    "displayName": "Failed"
+                  },
+                  {
+                    "fieldName": "requesters",
+                    "displayName": "Requesters"
+                  },
+                  {
+                    "fieldName": "last_seen",
+                    "displayName": "Last seen"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Agent and version mix",
+                "showDescription": true,
+                "description": "Model-service requests by harness and version. A version with failures and few requesters is a client defect, not an outage."
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 11,
+            "width": 6,
+            "height": 6
+          }
+        }
+      ],
+      "layoutVersion": "GRID_V1"
     },
     {
       "name": "filters",

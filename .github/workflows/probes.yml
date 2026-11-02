@@ -3,8 +3,8 @@
 #   2. a Genie One MCP call through the gateway with `ug claude -p` on the fast org model, asserted from its stream-json with jq.
 #   3. a Genie One MCP call with `ug codex exec` on coding_codex. Codex asks before every MCP tool call, so the probe approves Genie's
 #      tools for that call only (-c default_tools_approval_mode), the way the Claude call passes --allowedTools.
-# Each successful run leaves 2xx cap-probe rows in system.ai_gateway.usage; the probe-absence alert in bundles/telemetry
-# fires when they stop. Repo secret CAP_PROBE_CLIENT_SECRET holds cap-probe's OAuth secret (UC secret cap_secrets.cap_probe_oauth).
+# Each successful run leaves 2xx cap-probe rows in system.ai_gateway.usage, which feed the success and freshness alerts in
+# bundles/telemetry. Repo secret CAP_PROBE_CLIENT_SECRET holds cap-probe's OAuth secret (UC secret cap_secrets.cap_probe_oauth).
 # Optional repo variables NPM_REGISTRY and UV_DEFAULT_INDEX point at package mirrors where the public registries are blocked.
 #
 # `claude plugin eval` cases can't be the MCP probe: the eval runner gives each case a temporary HOME and passes only EVAL_*

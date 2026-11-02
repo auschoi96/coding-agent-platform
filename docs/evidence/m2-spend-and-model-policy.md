@@ -15,6 +15,7 @@ Read-only. Sources:
 |---|---|---|---|---|
 | **Access:** `EXECUTE` on a model service | Who may call the service. A UC grant on the `model_service` securable; the UI Permissions tab, the UC permissions API, `databricks grants`, Terraform and a DAB `grants` block set the same thing. | Server | `databricks_grant` per service (`infra/terraform/workspace`) | Done; the kill switch revokes it (`m2-kill-switch.md`) |
 | **Rate limits** | QPM and TPM per service, a default per-user limit, per-user or per-SP limits, and group limits. At most 20 per service, 5 of them group limits. Over the limit returns 429. | Server | `rate_limits` on the service in `bundles/core` | Done: `coding_fast` has a per-user default and a per-SP limit |
+| **Policies:** ABAC `GRANT` policies on `system.ai` | A policy grants `EXECUTE` on models, model services, provider services or MCP services whose governed tags match a condition (for example `access_status = approved`). Used together with removing the default schema-level `EXECUTE`. Doesn't cover UC functions such as AI Functions; those need direct grants. | Server | `databricks_policy_info` with `policy_type = POLICY_TYPE_GRANT` (provider 1.140.0, the kit's pin) plus tag assignments | Not built. Adopter step, needs `MANAGE` on `system.ai` and a metastore or account admin; can't be tried on the shared dev metastore |
 | **Spend:** Unity Gateway budget | Monthly. Up to 4 shared thresholds, a per-user threshold, and up to 100 user or group overrides. Each threshold can send an alert, block usage, or both. Blocking is approximate: requests in flight finish. | Server (`managed_budget.py`: "Enforcement is entirely server-side — the gateway rejects over-budget requests") | `databricks_budget` with `resource_type = BUDGET_RESOURCE_TYPE_UNITY_AI_GATEWAY` and `principal_overrides`; **account-level provider only**; Public Preview | Not built. Account layer: plan/validate only |
 | **Smart defaults:** `smart_defaults` tiers | Pick a cheaper agent or model for a new launch as spend grows. | Client only. `ug` replaces the default model with a server recommendation (`managed_resolve.py`); it restricts nothing. | `smart_defaults` is already in the config PATCH mask | Not set |
 | **Service policies** | Guardrails, logging and similar on a service | Server | Not looked at | Not set |
@@ -25,10 +26,14 @@ Read-only. Sources:
 - A user whose budget is exhausted sees that, and access resumes at the reset or when an admin raises the threshold.
 
 ## What is not there
-- **No server-side model allow-list for the coding-agent config.** The config's `model_services` and `default_models` are applied by
-  `ug` on the client. The server limits models only through `EXECUTE`, and on `system.ai` that is open by default
-  ("all account users have `EXECUTE` on `system.ai`", Govern model services). Seen in dev: `cap-probe` called
-  `system.ai.claude-haiku-5-5` and got 200 (`m4-omnigent.md`).
+- **The coding-agent config itself doesn't enforce models.** Its `model_services` and `default_models` are applied by `ug` on the client.
+  The server limits models through `EXECUTE`, and on `system.ai` that is open by default ("all account users have `EXECUTE` on
+  `system.ai`", Govern model services). Seen in dev: `cap-probe` called `system.ai.claude-haiku-5-5` and got 200 (`m4-omnigent.md`).
+- **The documented server-side fix is ABAC `GRANT` policies** ([Govern models and MCPs with GRANT policies](https://docs.databricks.com/aws/en/ai-gateway/govern-access-to-models-with-grant-policies)):
+  create one policy per securable type, matched on governed tags, then "remove the default schema-level `EXECUTE` grant". The page warns
+  that removal "affects every account user and every executable asset in `system.ai`" and that a direct or inherited grant can still
+  allow an untagged service. It gives SQL only (`CREATE POLICY … GRANT EXECUTE`, on Runtime 18 LTS or above), no API or Terraform
+  example, and states no preview status. The kit's Terraform provider pin does support it (`databricks_policy_info`).
 - **The system-provided services can't be tuned in the gateway as far as visible.** `system.ai.claude-haiku-5-5` has only a `routing`
   block (no `rate_limits`), a Databricks-internal owner and no direct grants; its access comes from the schema. The rate-limits and
   model-services pages don't say whether system services can be edited.
@@ -52,5 +57,5 @@ Read-only. Sources:
 
 ## Not checked
 - The HTTP code and body for a blocked user (undocumented).
-- Daily per-user budgets and expiring overrides: reported as roadmap, not shipped.
+- Daily per-user budgets and expiring overrides: reported as roadmap, not shipped. The `ug usage` docs say each limit is "daily or monthly", which conflicts; the budgets page and the Terraform resource list only `MONTH`.
 - Whether a budget can be applied and read in the dev workspace: it needs an account admin, which Austin isn't.
