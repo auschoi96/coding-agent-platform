@@ -64,7 +64,7 @@ A first re-run of the script (with `SELECT`) used empty drop-ins, because it rea
 ## What is not shown
 - **The row filter.** Table-level `SELECT` lets a writer read every row. A filter limiting a writer to its own sessions has to key on a
   user: the spans table has none, only the trace metadata view has `mlflow.trace.user`, so a filter would need a join on `trace_id`.
-  Untested. A retention policy is not built either. `trace_writers` stays empty in the kit.
+  Untested at the time. A principal-scoped filter was tried afterwards (`m5-trace-row-filter.md`). A retention policy is not built either. `trace_writers` stays empty in the kit.
 - **Credentials for the hook.** The hook is a Node process that authenticates through the MLflow SDK's unified Databricks auth
   (`DATABRICKS_HOST`/`DATABRICKS_TOKEN`, a CLI profile, `DATABRICKS_CLI_PATH`). It was tested with a bearer in its environment. How it works
   for a developer signed in with `ug login` is untested. The tier denies the model from reading Databricks credential files, which does

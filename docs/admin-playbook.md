@@ -11,7 +11,7 @@ on an admin's laptop; local machines run only the developer clients and one-off 
 | Role | One-time work | Why |
 |---|---|---|
 | **Account admin** | Create the built-in Unity Gateway usage dashboard (Govern > Create Usage Dashboard). Turn on the "Enhanced Unity Gateway" preview if you want the unified trace table. Apply `infra/terraform/account` (spend limits). Optionally enable "Include external model usage" (Beta) so external-model spend counts toward budgets | None of these has an API or Terraform resource except the budget, and none can be done from a workspace (`m5-observability-review.md`, `m2-spend-and-model-policy.md`) |
-| **Metastore admin** | Grant the CI principal `SELECT` on `system.ai_gateway` and `system.billing`. If model use must be limited to the org services: restrict `system.ai` (section 3). If you use the unified trace table: set it up in Govern > Traces, and add a row filter and a retention policy | The T0 views read the system tables with their owner's rights; `system.ai` is open to all account users by default |
+| **Metastore admin** | Grant the CI principal `SELECT` on `system.ai_gateway` and `system.billing`. If model use must be limited to the org services: restrict `system.ai` (section 3). If you use the unified trace table: set it up in Govern > Traces, and add a row filter and a retention policy (the filter for the MLflow plugin's tables is in `infra/terraform/workspace`) | The T0 views read the system tables with their owner's rights; `system.ai` is open to all account users by default |
 | **Workspace admin** | Run the first Terraform apply of `infra/terraform/workspace`: it creates the service principals and makes the CI principal a workspace admin | CI needs workspace admin to manage service principals and to publish the coding-agent config (`m1-terraform-workspace.md`) |
 | **Repository admin** | Set the CI and probe secrets in the repo, and register a runner that can reach the workspace | A workspace with an IP access list blocks GitHub-hosted runners (`m0-runner-reachability.md`) |
 
@@ -87,8 +87,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   full**, to the `cap-coding-agents` experiment's Unity Catalog trace tables. Before turning it on for people:
   - the writer needs the `workspace-access` entitlement, `CAN_EDIT` on the experiment and `SELECT` plus `MODIFY` on the four `cap_agents_*`
     tables (Terraform `trace_writers`, empty by default);
-  - **`SELECT` lets a writer read every row.** A row filter limiting a writer to their own sessions and a retention policy are not built;
-    the spans table has no user column, only the trace metadata view does;
+  - **`SELECT` lets a writer read every row** unless the trace row filter hides them: set `trace_row_filter_function` and list the people who
+    analyse traces in `trace_readers` (Terraform; a non-empty `trace_writers` fails the plan without it). The filter hides by principal: writers
+    write but read nothing, not even their own sessions, because the spans table has no trusted user column. Owners and admins are not exempt.
+    `MODIFY` still lets a writer change or delete rows. A retention policy is not built;
   - the plugin is fetched once per machine by an admin or bootstrap step; a headless session does not fetch it.
   Evidence: `m5-client-tracing.md`.
 - **Auth.** People use `ug login`; headless use needs a service principal and a bearer.
@@ -131,6 +133,6 @@ alert only re-evaluates hourly.
 - Limit models server-side without the `system.ai` change (section 3): the coding-agent config's model list is applied by the client.
 - Show refused requests in the usage table, or alert on them.
 - Create the built-in usage dashboard or the unified trace table from code.
-- Isolate one developer's traces from another's in the trace tables (row filter not built).
+- Let a developer read only their own traces in the plugin's tables (the spans carry no trusted user column; the filter hides all rows from writers instead).
 - Change a model service's owner in place.
 - Give a daily spend limit, expiring overrides or self-service raises (monthly limits only).

@@ -169,8 +169,8 @@ resource "databricks_grant" "eval_trace_views_eval" {
 
 # The MLflow tracing plugin's writers. The ingest path needs MODIFY and SELECT on the target table for the writing principal (Zerobus
 # reference; the export fails with "Failed to get signed principal context token" without them). Table-level SELECT lets a writer read
-# every row, prompts and responses included, until a row filter limits it: so var.trace_writers is empty by default and the filter is a
-# required follow-up before real developers are added. cap-probe is the policy-accept check's writer and only writes probe sessions.
+# every row, prompts and responses included, unless the row filter below hides them: so var.trace_writers is empty by default and
+# a non-empty list requires the filter. cap-probe is the policy-accept check's writer and only writes probe sessions.
 resource "databricks_grant" "traces_probe" {
   schema     = "${var.catalog}.cap_traces"
   principal  = databricks_service_principal.probe.application_id
@@ -212,6 +212,24 @@ resource "databricks_grant" "model_service_eval" {
   model_service = "${local.gateway_schema}.${each.key}"
   principal     = databricks_service_principal.eval.application_id
   privileges    = ["EXECUTE"]
+}
+
+# Row filter on the trace tables (off by default). Hides every row from the writers while their ingest keeps working: tried 2026-11-02
+# (docs/evidence/m5-trace-row-filter.md). The spans carry no trusted user column, so this hides by principal, not by owner of the row.
+resource "databricks_policy_info" "trace_row_filter" {
+  count                 = var.trace_row_filter_function == null ? 0 : 1
+  name                  = "cap_hide_trace_rows"
+  policy_type           = "POLICY_TYPE_ROW_FILTER"
+  on_securable_type     = "SCHEMA"
+  on_securable_fullname = "${var.catalog}.cap_traces"
+  for_securable_type    = "TABLE"
+  to_principals         = concat([databricks_service_principal.probe.application_id], var.trace_writers)
+  except_principals     = length(var.trace_readers) == 0 ? null : var.trace_readers
+  comment               = "Writers of trace rows cannot read them. Kit: infra/terraform/workspace."
+
+  row_filter = {
+    function_name = var.trace_row_filter_function
+  }
 }
 
 # ---- ABAC GRANT policies (off by default) -----------------------------------------------
