@@ -104,6 +104,11 @@ has no error-code column), or the budget block (its response is undocumented). T
   also skipped most scheduled probe runs there (one in four hours was seen), which is GitHub's scheduler, not the kit's.
 - **Test an alert end to end.** Send 20 or more malformed requests to a live service as the probe principal (the gateway logs 400s). To test
   only the alert path, deploy with a threshold variable such as `--var usage_freshness_minutes=1` and restore afterwards (`bundles/telemetry/README.md`).
+- **Judge eval sessions automatically.** After the first deploy of `bundles/evals`, run the Job `cap-register-scorers` (`databricks bundle run cap_register_scorers`).
+  It registers `task_correctness`, a yes/no judge that reads each eval trace and says whether the agent did what was asked, on the `cap-evals` experiment; verdicts appear as
+  feedback on new traces after about 10 to 15 minutes. Re-run it after changing the judge text or `scorer_judge_model`. Databricks runs the monitoring job as the identity that
+  registered the scorer (`cap-eval`), so re-run it after re-creating that principal. The judge model is a Databricks-hosted endpoint, outside the kit's org services and their limits
+  (`docs/evidence/m6-l3-default-scorer.md`).
 
 ## 7. When things go wrong
 **All kit service principals were deleted** (an automated account-wide sweep did this once, on 2026-11-01; recovery took about an hour).
