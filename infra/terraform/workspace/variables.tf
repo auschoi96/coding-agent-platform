@@ -52,6 +52,23 @@ variable "trace_writers" {
   default     = []
 }
 
+variable "grant_policies" {
+  description = "ABAC GRANT policies that give EXECUTE on AI assets by governed tag (docs: Govern models and MCPs with GRANT policies). Off by default; nothing is created while the map is empty. The key is the policy name. schema is where the policy is defined (for example system.ai, which needs MANAGE on that schema, or <catalog>.cap_gateway); for_securable_type is MODEL, MODEL_SERVICE, MODEL_PROVIDER_SERVICE or MCP_SERVICE; to_principals are account groups, users or SP application IDs (account users is every account user). The governed tag in when_condition must already exist: the account has a hard limit on tag policies, so this module never creates one. Read docs/admin-playbook.md section 3 before pointing a policy at system.ai."
+  type = map(object({
+    schema             = string
+    for_securable_type = string
+    to_principals      = list(string)
+    when_condition     = string
+    comment            = optional(string)
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for p in values(var.grant_policies) : contains(["MODEL", "MODEL_SERVICE", "MODEL_PROVIDER_SERVICE", "MCP_SERVICE"], p.for_securable_type)])
+    error_message = "for_securable_type must be MODEL, MODEL_SERVICE, MODEL_PROVIDER_SERVICE or MCP_SERVICE."
+  }
+}
+
 variable "workspace_host" {
   description = "Workspace URL, used by the restful provider for the coding-agent config."
   type        = string

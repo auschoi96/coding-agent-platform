@@ -61,4 +61,4 @@ prove the alert evaluation, notification or the fault-to-alert time, because no 
   query checks and the burn-alert run do not already show.
 
 ## Not shown
-- **Email delivery.** The alerts notify `alert_email` and `notify_on_ok` is on. I did not check the inbox.
+- **Email delivery.** The alerts notify `alert_email` and `notify_on_ok` is on. I did not check the inbox. The project owner later confirmed the fast-burn alert's email arrived; the other alerts' emails were not checked.

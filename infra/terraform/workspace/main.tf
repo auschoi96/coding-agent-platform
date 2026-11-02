@@ -213,3 +213,23 @@ resource "databricks_grant" "model_service_eval" {
   principal     = databricks_service_principal.eval.application_id
   privileges    = ["EXECUTE"]
 }
+
+# ---- ABAC GRANT policies (off by default) -----------------------------------------------
+# Tag-keyed EXECUTE for model, model service, model provider service and MCP service. They only add access (a union with direct
+# grants), so they do not undo the kill switch. docs/evidence/m2-abac-grant-policy.md
+
+resource "databricks_policy_info" "grant" {
+  for_each              = var.grant_policies
+  name                  = each.key
+  policy_type           = "POLICY_TYPE_GRANT"
+  on_securable_type     = "SCHEMA"
+  on_securable_fullname = each.value.schema
+  for_securable_type    = each.value.for_securable_type
+  to_principals         = each.value.to_principals
+  when_condition        = each.value.when_condition
+  comment               = each.value.comment
+
+  grant = {
+    privileges = ["EXECUTE"]
+  }
+}
