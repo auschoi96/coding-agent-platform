@@ -109,6 +109,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   feedback on new traces after about 10 to 15 minutes. Re-run it after changing the judge text or `scorer_judge_model`. Databricks runs the monitoring job as the identity that
   registered the scorer (`cap-eval`), so re-run it after re-creating that principal. The judge model is a Databricks-hosted endpoint, outside the kit's org services and their limits
   (`docs/evidence/m6-l3-default-scorer.md`).
+- **Run Codex through the eval harness.** Job `cap-harbor-codex` (`databricks bundle run cap_harbor_codex`, or `databricks jobs run-now` with `suite`, `model`,
+  `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex`. It works on tasks with a prebuilt `-sandbox` image only
+  (the default suite is `suites/ablation.yaml`), and it leaves no traces, so the online scorer does not see these runs. Read results from `result.json` and the
+  gateway usage rows (`docs/evidence/m6-codex-harbor.md`).
 
 ## 7. When things go wrong
 **All kit service principals were deleted** (an automated account-wide sweep did this once, on 2026-11-01; recovery took about an hour).

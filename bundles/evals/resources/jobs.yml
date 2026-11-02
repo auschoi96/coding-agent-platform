@@ -92,3 +92,68 @@ resources:
               - ${var.catalog}.cap_traces.cap_evals
               - --warehouse-id
               - ${var.eval_warehouse_id}
+
+    cap_harbor_codex:
+      name: cap-harbor-codex
+      description: >-
+        Codex counterpart of cap-harbor-regression: Harbor runs a suite with Codex through the kit gateway's Codex route and the org service
+        coding_codex, one Databricks Sandbox per trial. Codex's own trace export (otel.trace_exporter) is not set up, so trials leave no
+        traces: there is no rewards task and the online scorer does not see these runs. The kit's Codex policy tier is not installed,
+        because Harbor always starts Codex in bypass mode, which the tier refuses (gap 47). Only tasks with a prebuilt -sandbox image work, so the default suite is suites/ablation.yaml: on a default-image
+        sandbox the platform's own Codex config sets a provider that authenticates with a ug personal access token the trial does not have.
+        Results are in the harbor_runs volume (result.json per trial) and in the gateway usage rows.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      parameters:
+        - name: suite
+          default: suites/ablation.yaml
+        - name: model
+          default: openai/${var.catalog}.cap_gateway.coding_codex
+        - name: reasoning_effort
+          default: medium
+        - name: attempts
+          default: "1"
+        - name: n_concurrent
+          default: "4"
+      environments:
+        - environment_key: harbor
+          spec:
+            environment_version: "4"
+            # Same pins as cap_harbor_regression's harbor environment; change both together.
+            dependencies:
+              - harbor @ git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d
+              - databricks-sdk==0.158.0
+              - dockerfile-parse
+      tasks:
+        - task_key: harbor
+          environment_key: harbor
+          max_retries: 0
+          timeout_seconds: 3600
+          spark_python_task:
+            python_file: ../../../evals/harbor/harbor_job.py
+            parameters:
+              - --code-dir
+              - ${workspace.file_path}/evals/harbor
+              - --suite
+              - "{{job.parameters.suite}}"
+              - --agent
+              - codex
+              - --model
+              - "{{job.parameters.model}}"
+              - --agent-version
+              - ${var.codex_version}
+              - --agent-kwarg
+              - reasoning_effort={{job.parameters.reasoning_effort}}
+              - --agent-kwarg
+              - config=${workspace.file_path}/evals/harbor/codex/config.toml
+              - --attempts
+              - "{{job.parameters.attempts}}"
+              - --n-concurrent
+              - "{{job.parameters.n_concurrent}}"
+              - --image-schema
+              - ${var.catalog}.cap_images
+              - --run-id
+              - job-{{job.run_id}}
+              - --volume
+              - ${resources.volumes.harbor_runs.volume_path}
