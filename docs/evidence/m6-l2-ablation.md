@@ -32,8 +32,19 @@ Times are the Job's Harbor step as Harbor reports it (`harbor exit 0 after …s`
 ## What it does not show
 - **Sample size.** Three attempts per task, one run per cell, no intervals. `coding_default` against `coding_fast` on
   `financial-document-processor` (3 of 3 against 1 of 3, or 1 of 2) is a lead, not a measurement.
-- **Why the `400` happened** (one in 18 `coding_fast` trials over the two suites) is not known. The error text names a thinking setting, not the model. The
-  gateway's usage row for it (status and destination model) had not reached the usage table when this was written.
+- **Why the `400` happened** (one in 18 `coding_fast` trials over the two suites) is only partly known. Checked later the same day from the usage rows,
+  a direct call and the trial's Claude Code log:
+  - **The request shape is refused, not the service.** Direct calls to both `coding_fast` and `coding_default` with `thinking: {type: "enabled", budget_tokens: 1024}`
+    return the trial's exact text; `thinking: {type: "adaptive"}` with `output_config.effort` succeeds on both.
+  - **It is not specific to `coding_fast`, and it usually heals.** On 2026-11-02 the eval requester had 17 sessions with at least one `400` (10 `coding_default`,
+    7 `coding_fast`). Sixteen got one `400` on request 1 or 2 and ended on a `200`. The dead trial (session `e489279b`) is the exception: `200`, `200`
+    (213 + 634 = 847 output tokens, Harbor's count), then `400` on requests 3, 4 and 5.
+  - **The fallback ran.** Two of those three `400` rows name `claude-haiku-4-5` as the destination, the fallback that `bundles/core` configures for `coding_fast`.
+  - **Not found:** why Claude Code sent the `enabled` shape on request 3, and why its retry did not stick this time. The trial ran Claude Code 2.1.312. In the 2.1.314
+    binary, read but not run, the `ANTHROPIC_DEFAULT_*_MODEL_SUPPORTED_CAPABILITIES` variables are skipped for first-party and gateway providers, so they look
+    inapplicable as a fix.
+  - **Option, not tried:** Harbor's top-level `retry` (`max_retries`, `include_exceptions`; default 0 retries, `harbor/models/job/config.py@c23909f`) in the suite
+    file. It matches exception class names (`UnknownApiError` here), not messages, so it would retry every API error, not only this one.
 - **One harness.** Only Claude Code ran. `harbor_job.py` sets Anthropic and Claude OpenTelemetry settings only, so Codex needs a code change.
 - **Harbor's `cost_usd`** (1.54, 2.94, 2.30 and 2.00 USD for the four runs, in table order) comes from Claude Code's own cost and is wrong for org model IDs;
   use `cap_obs.gateway_cost_daily` for spend. It was not read for these runs.
