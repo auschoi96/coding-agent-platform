@@ -1,31 +1,5 @@
 resources:
   alerts:
-    probe_absence:
-      display_name: "[cap] No successful cap-probe gateway request in ${var.probe_absence_minutes} min"
-      warehouse_id: ${var.warehouse_id}
-      query_text: |
-        SELECT count(*) AS probe_successes
-        FROM ${var.catalog}.cap_obs.gateway_requests
-        WHERE requester = '${var.probe_application_id}'
-          AND status_code BETWEEN 200 AND 299
-          AND event_time >= current_timestamp() - INTERVAL ${var.probe_absence_minutes} MINUTES
-      evaluation:
-        comparison_operator: LESS_THAN
-        source:
-          name: probe_successes
-          display: probe_successes
-        threshold:
-          value:
-            double_value: 1
-        notification:
-          notify_on_ok: true
-          subscriptions:
-            - user_email: ${var.alert_email}
-      schedule:
-        pause_status: UNPAUSED
-        quartz_cron_schedule: "0 15/30 * * * ?"
-        timezone_id: UTC
-
     gateway_success_fast_burn:
       display_name: "[cap] Gateway success rate is burning the error budget fast (1 h)"
       warehouse_id: ${var.warehouse_id}
