@@ -25,3 +25,159 @@ resources:
         pause_status: UNPAUSED
         quartz_cron_schedule: "0 15/30 * * * ?"
         timezone_id: UTC
+
+    gateway_success_fast_burn:
+      display_name: "[cap] Gateway success rate is burning the error budget fast (1 h)"
+      warehouse_id: ${var.warehouse_id}
+      query_text: |
+        SELECT count(*) AS burning_service_types
+        FROM (
+          SELECT service_type,
+                 count(*) AS requests,
+                 count_if(status_code BETWEEN 200 AND 299) AS ok
+          FROM ${var.catalog}.cap_obs.gateway_requests
+          WHERE event_time >= current_timestamp() - INTERVAL 60 MINUTES
+            AND status_code NOT IN (403, 429)
+          GROUP BY service_type
+        )
+        WHERE requests >= ${var.min_requests_fast}
+          AND (1 - ok / requests) / (1 - ${var.success_slo}) > ${var.fast_burn_factor}
+      evaluation:
+        comparison_operator: GREATER_THAN
+        source:
+          name: burning_service_types
+          display: burning_service_types
+        threshold:
+          value:
+            double_value: 0
+        notification:
+          notify_on_ok: true
+          subscriptions:
+            - user_email: ${var.alert_email}
+      schedule:
+        pause_status: UNPAUSED
+        quartz_cron_schedule: "0 20/30 * * * ?"
+        timezone_id: UTC
+
+    gateway_success_slow_burn:
+      display_name: "[cap] Gateway success rate is burning the error budget (6 h)"
+      warehouse_id: ${var.warehouse_id}
+      query_text: |
+        SELECT count(*) AS burning_service_types
+        FROM (
+          SELECT service_type,
+                 count(*) AS requests,
+                 count_if(status_code BETWEEN 200 AND 299) AS ok
+          FROM ${var.catalog}.cap_obs.gateway_requests
+          WHERE event_time >= current_timestamp() - INTERVAL 6 HOURS
+            AND status_code NOT IN (403, 429)
+          GROUP BY service_type
+        )
+        WHERE requests >= ${var.min_requests_slow}
+          AND (1 - ok / requests) / (1 - ${var.success_slo}) > ${var.slow_burn_factor}
+      evaluation:
+        comparison_operator: GREATER_THAN
+        source:
+          name: burning_service_types
+          display: burning_service_types
+        threshold:
+          value:
+            double_value: 0
+        notification:
+          notify_on_ok: true
+          subscriptions:
+            - user_email: ${var.alert_email}
+      schedule:
+        pause_status: UNPAUSED
+        quartz_cron_schedule: "0 25 * * * ?"
+        timezone_id: UTC
+
+    gateway_ttfb:
+      display_name: "[cap] Gateway time to first byte p95 above ${var.ttfb_p95_ms} ms (1 h)"
+      warehouse_id: ${var.warehouse_id}
+      query_text: |
+        SELECT count(*) AS slow_services
+        FROM (
+          SELECT service_name,
+                 count(*) AS requests,
+                 percentile_approx(time_to_first_byte_ms, 0.95) AS p95
+          FROM ${var.catalog}.cap_obs.gateway_requests
+          WHERE event_time >= current_timestamp() - INTERVAL 60 MINUTES
+            AND service_type = 'MODEL_SERVICE'
+            AND status_code BETWEEN 200 AND 299
+          GROUP BY service_name
+        )
+        WHERE requests >= ${var.min_requests_fast}
+          AND p95 > ${var.ttfb_p95_ms}
+      evaluation:
+        comparison_operator: GREATER_THAN
+        source:
+          name: slow_services
+          display: slow_services
+        threshold:
+          value:
+            double_value: 0
+        notification:
+          notify_on_ok: true
+          subscriptions:
+            - user_email: ${var.alert_email}
+      schedule:
+        pause_status: UNPAUSED
+        quartz_cron_schedule: "0 5/30 * * * ?"
+        timezone_id: UTC
+
+    usage_freshness:
+      display_name: "[cap] No gateway usage rows newer than ${var.usage_freshness_minutes} min"
+      warehouse_id: ${var.warehouse_id}
+      query_text: |
+        SELECT count(*) AS stale
+        FROM (
+          SELECT coalesce(max(event_time), timestamp'1970-01-01') AS latest
+          FROM ${var.catalog}.cap_obs.gateway_requests
+        )
+        WHERE latest < current_timestamp() - INTERVAL ${var.usage_freshness_minutes} MINUTES
+      evaluation:
+        comparison_operator: GREATER_THAN
+        source:
+          name: stale
+          display: stale
+        threshold:
+          value:
+            double_value: 0
+        notification:
+          notify_on_ok: true
+          subscriptions:
+            - user_email: ${var.alert_email}
+      schedule:
+        pause_status: UNPAUSED
+        quartz_cron_schedule: "0 10/30 * * * ?"
+        timezone_id: UTC
+
+    usage_runaway:
+      display_name: "[cap] A requester sent more than ${var.runaway_requests_per_hour} gateway requests in an hour"
+      warehouse_id: ${var.warehouse_id}
+      query_text: |
+        SELECT count(*) AS runaway_requesters
+        FROM (
+          SELECT requester, count(*) AS requests
+          FROM ${var.catalog}.cap_obs.gateway_requests
+          WHERE event_time >= current_timestamp() - INTERVAL 60 MINUTES
+          GROUP BY requester
+        )
+        WHERE requests > ${var.runaway_requests_per_hour}
+      evaluation:
+        comparison_operator: GREATER_THAN
+        source:
+          name: runaway_requesters
+          display: runaway_requesters
+        threshold:
+          value:
+            double_value: 0
+        notification:
+          notify_on_ok: true
+          subscriptions:
+            - user_email: ${var.alert_email}
+      schedule:
+        pause_status: UNPAUSED
+        quartz_cron_schedule: "0 0/30 * * * ?"
+        timezone_id: UTC
