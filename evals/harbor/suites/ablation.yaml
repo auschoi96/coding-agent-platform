@@ -1,0 +1,11 @@
+# M6 ablation suite: the Job parameter "suite" of bundles/evals, for comparing models (and, later, harnesses) on tasks that are not
+# saturated. suites/regression.yaml is a smoke suite: both org models passed all of its tasks (12 of 12 each, 2026-11-02), so it cannot
+# separate them. These two Terminal-Bench 2.0 tasks have prebuilt -sandbox images in cap_images (docs/evidence/m1-harbor-on-databricks.md).
+# fix-git and large-scale-text-editing are left out because both models already pass them; git-multibranch binds a port the sandbox
+# runtime holds.
+datasets:
+  - name: terminal-bench
+    version: "2.0"
+    task_names:
+      - code-from-image
+      - financial-document-processor
