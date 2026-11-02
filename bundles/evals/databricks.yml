@@ -26,6 +26,11 @@ variables:
     description: Application ID of SP cap-eval (output service_principals.eval of infra/terraform/workspace).
   eval_warehouse_id:
     description: SQL warehouse cap-evals (bundles/core), which MLflow uses to annotate the trial traces.
+  scorer_judge_model:
+    description: >-
+      Judge model of the default online scorer, a Databricks-hosted serving endpoint. The managed default (no model) failed to parse its own
+      replies on 26 of 33 traces; this one matched Harbor's verifier on 51 of 51 (docs/evidence/m6-l3-default-scorer.md).
+    default: databricks:/databricks-gpt-5-4
   claude_code_version:
     description: Claude Code version Harbor installs in each trial.
     default: "2.1.312"
