@@ -11,6 +11,19 @@ import tomllib
 from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
+from harbor.models.trial.error_policy import policy_for
+
+HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
+
+
+def to_rerun(job_dir: Path) -> list[tuple[Path, str]]:
+    """Trials whose failure Harbor would retry and whose reward it treats as invalid: sandbox, transient provider and unclassified errors."""
+    found = []
+    for result in sorted(job_dir.glob("*/result.json")):
+        exc = (json.loads(result.read_text()).get("exception_info") or {}).get("exception_type")
+        if exc and (policy := policy_for(exc)).retry and not policy.reward_valid:
+            found.append((result.parent, exc))
+    return found
 
 
 def scrub(root: Path, secret: str) -> int:
@@ -44,6 +57,8 @@ def main() -> int:
     p.add_argument("--run-id", default=f"job-{int(time.time())}", help="Output directory name and harbor.run trace attribute")
     p.add_argument("--results-table", help="UC table that gets one row per trial (cap_evals.harbor_trials)")
     p.add_argument("--kit-commit", help="Git commit of the deployed bundle, recorded with each trial")
+    p.add_argument("--rerun-excluded", action=argparse.BooleanOptionalAction, default=True,
+                   help="Re-run excluded trials once with `harbor job resume`, keeping the excluded attempts under <run>/excluded/")
     a = p.parse_args()
 
     w = WorkspaceClient()
@@ -77,8 +92,7 @@ def main() -> int:
     else:
         source = ["-t", a.task]
     cmd = [
-        sys.executable, "-c", "from harbor.cli.main import app; app()",
-        "run", "-y", *source, "-a", a.agent, "-m", a.model, "--ak", f"version={a.agent_version}",
+        *HARBOR, "run", "-y", *source, "-a", a.agent, "-m", a.model, "--ak", f"version={a.agent_version}",
         *[arg for kv in a.agent_kwarg for arg in ("--ak", kv)],
         "-k", str(a.attempts), "-n", str(a.n_concurrent),
         "-e", "cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment", "-o", str(local_out),
@@ -128,6 +142,18 @@ def main() -> int:
     # Suite task paths are relative to the code directory.
     proc = subprocess.run(cmd, env=env, cwd=a.code_dir)
     print(f"harbor exit {proc.returncode} after {time.time() - started:.0f}s")
+    resumed = 0
+    job_dir = next((d for d in sorted(local_out.glob("*")) if (d / "config.json").exists()), None)
+    if a.rerun_excluded and job_dir and (rerun := to_rerun(job_dir)):
+        # Resume deletes the trial directories it re-runs (like --max-retries), so keep the excluded attempts: results.py records them
+        # too, and the infrastructure-error rate stays measurable. Resume also needs config.json as written, so the scrub comes after it.
+        for trial_dir, _ in rerun:
+            shutil.copytree(trial_dir, local_out / "excluded" / trial_dir.name)
+        types = sorted({t for _, t in rerun})
+        print(f"re-running {len(rerun)} excluded trials ({', '.join(types)})")
+        resumed = subprocess.run([*HARBOR, "job", "resume", "-p", str(job_dir), *[arg for t in types for arg in ("-f", t)]],
+                                 env=env, cwd=a.code_dir).returncode
+        print(f"harbor resume exit {resumed}")
     # Codex's trace header can only be a literal in the config kwarg, which Harbor saves in config.json, lock.json and result.json.
     print(f"removed the run's token from {scrub(local_out, token)} output files")
 
@@ -147,7 +173,7 @@ def main() -> int:
         policy = [Path(a.code_dir) / "codex" / "config.toml"] if a.agent == "codex" else [Path(d) for d in a.claude_settings]
         rows = trial_rows(dest, run_id, a.suite or a.dataset or a.task, a.kit_commit, digest(policy))
         print(f"recorded {append(SparkSession.builder.getOrCreate(), a.results_table, rows)} of {len(rows)} trials in {a.results_table}")
-    return proc.returncode
+    return proc.returncode or resumed
 
 
 if __name__ == "__main__":

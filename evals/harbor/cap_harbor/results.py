@@ -7,11 +7,11 @@ digest, and their suite comes from the Job run's parameters.
 
 import argparse
 import hashlib
-import json
 from datetime import datetime, timezone
 from pathlib import Path
 
 from harbor.models.trial.error_policy import policy_for
+from harbor.models.trial.result import TimingInfo, TrialResult
 
 
 def digest(roots: list[Path]) -> str | None:
@@ -32,60 +32,57 @@ def session_ids(trial_dir: Path) -> list[str]:
     return sorted(claude + codex)
 
 
-def _ts(value: str | None) -> datetime | None:
-    return datetime.fromisoformat(value) if value else None
-
-
-def _seconds(phase: dict | None) -> float | None:
-    if not phase or not phase.get("started_at") or not phase.get("finished_at"):
+def _seconds(phase: TimingInfo | None) -> float | None:
+    if not phase or not phase.started_at or not phase.finished_at:
         return None
-    return (_ts(phase["finished_at"]) - _ts(phase["started_at"])).total_seconds()
+    return (phase.finished_at - phase.started_at).total_seconds()
 
 
 def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | None, policy_digest: str | None) -> list[dict]:
-    found = [(p.parent, json.loads(p.read_text())) for p in sorted(run_dir.glob("*/*/result.json"))]
-    checksums = sorted({r["task_checksum"] for _, r in found if r.get("task_checksum")})
+    # <run>/<job>/<trial>/result.json; harbor_job.py keeps trials that a resume replaced under <run>/excluded/<trial>/, which this glob also finds.
+    # Harbor's own model, so a field that changes in a Harbor upgrade fails here instead of landing as NULL.
+    found = [(p.parent, TrialResult.model_validate_json(p.read_text())) for p in sorted(run_dir.glob("*/*/result.json"))]
+    checksums = sorted({r.task_checksum for _, r in found})
     # Equal digests mean the same tasks at the same content, whatever the suite file is called.
     suite_digest = hashlib.sha256("\n".join(checksums).encode()).hexdigest() if checksums else None
     recorded_at = datetime.now(timezone.utc)
     rows = []
     for trial_dir, r in found:
-        agent = r.get("agent_info") or {}
-        usage = r.get("agent_result") or {}
-        exc = r.get("exception_info")
-        policy = policy_for(exc["exception_type"]) if exc else None
-        rewards = {k: float(v) for k, v in ((r.get("verifier_result") or {}).get("rewards") or {}).items()}
+        usage = r.agent_result
+        exc = r.exception_info
+        policy = policy_for(exc.exception_type) if exc else None
+        rewards = {k: float(v) for k, v in ((r.verifier_result.rewards if r.verifier_result else None) or {}).items()}
         rows.append({
             "run_id": run_id,
             "kit_commit": kit_commit,
             "suite": suite,
             "suite_digest": suite_digest,
-            "harness": agent.get("name") or r["config"]["agent"]["name"],
-            "harness_version": agent.get("version"),
-            "model": (agent.get("model_info") or {}).get("name"),
-            "reasoning_effort": r["config"]["agent"].get("kwargs", {}).get("reasoning_effort"),
+            "harness": r.agent_info.name,
+            "harness_version": r.agent_info.version,
+            "model": r.agent_info.model_info.name if r.agent_info.model_info else None,
+            "reasoning_effort": r.config.agent.kwargs.get("reasoning_effort"),
             "policy_digest": policy_digest,
-            "trial_id": r["id"],
-            "trial_name": r["trial_name"],
-            "task_name": r.get("task_name"),
-            "task_checksum": r.get("task_checksum"),
+            "trial_id": str(r.id),
+            "trial_name": r.trial_name,
+            "task_name": r.task_name,
+            "task_checksum": r.task_checksum,
             "session_ids": session_ids(trial_dir),
             "reward": rewards.get("reward"),
             "rewards": rewards,
-            "exception_type": exc["exception_type"] if exc else None,
-            "exception_message": exc["exception_message"][:2000] if exc else None,
+            "exception_type": exc.exception_type if exc else None,
+            "exception_message": exc.exception_message[:2000] if exc else None,
             "failure_cause": policy.cause.value if policy else None,
             "retryable": policy.retry if policy else None,
             "reward_valid": policy is None or policy.reward_valid,
-            "input_tokens": usage.get("n_input_tokens"),
-            "cache_tokens": usage.get("n_cache_tokens"),
-            "output_tokens": usage.get("n_output_tokens"),
-            "started_at": _ts(r.get("started_at")),
-            "finished_at": _ts(r.get("finished_at")),
-            "environment_setup_sec": _seconds(r.get("environment_setup")),
-            "agent_setup_sec": _seconds(r.get("agent_setup")),
-            "agent_sec": _seconds(r.get("agent_execution")),
-            "verifier_sec": _seconds(r.get("verifier")),
+            "input_tokens": usage.n_input_tokens if usage else None,
+            "cache_tokens": usage.n_cache_tokens if usage else None,
+            "output_tokens": usage.n_output_tokens if usage else None,
+            "started_at": r.started_at,
+            "finished_at": r.finished_at,
+            "environment_setup_sec": _seconds(r.environment_setup),
+            "agent_setup_sec": _seconds(r.agent_setup),
+            "agent_sec": _seconds(r.agent_execution),
+            "verifier_sec": _seconds(r.verifier),
             "recorded_at": recorded_at,
         })
     return rows

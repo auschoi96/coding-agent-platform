@@ -5,7 +5,9 @@ resources:
       description: >-
         Advisory regression eval: Harbor runs a suite of coding tasks with Claude Code through the kit gateway, one
         Databricks Sandbox per trial, then attaches each trial's verifier reward to its trace as MLflow feedback. Each trial is a row in
-        cap_evals.harbor_trials, and the run is an MLflow run in the eval experiment; Harbor's own telemetry is off.
+        cap_evals.harbor_trials, and the run is an MLflow run in the eval experiment; Harbor's own telemetry is off. Excluded trials
+        (sandbox, transient provider, crashed CLI) are re-run once. The gate task compares the run with the last 3 earlier runs of the same
+        suite, harness, model and effort (or baseline_run_ids) and tags the MLflow run with its verdict (gate.verdict); advisory.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
@@ -20,6 +22,9 @@ resources:
           default: "1"
         - name: n_concurrent
           default: "4"
+        # Empty: the gate compares with the last 3 unflagged earlier runs of the same suite, harness, model and effort.
+        - name: baseline_run_ids
+          default: ""
       environments:
         - environment_key: harbor
           # The other Jobs reuse this spec (*harbor_env), so the Harbor and SDK pins live here only.
@@ -98,6 +103,27 @@ resources:
               - ${var.catalog}.cap_evals.harbor_trials
               - --experiment
               - ${var.kit_folder}/cap-evals
+        # Advisory: compares the run with its baseline task by task and logs the verdict to the run's MLflow run; a regression verdict doesn't fail the Job.
+        - task_key: gate
+          depends_on:
+            - task_key: mlflow_run
+          environment_key: mlflow
+          max_retries: 0
+          # It waits up to 45 minutes after the last trial for the gateway usage rows.
+          timeout_seconds: 3600
+          spark_python_task:
+            python_file: ../../../evals/harbor/gate.py
+            parameters: &gate_params
+              - --run-id
+              - job-{{job.run_id}}
+              - --trials-table
+              - ${var.catalog}.cap_evals.harbor_trials
+              - --usage-view
+              - ${var.catalog}.cap_evals.harbor_trial_usage
+              - --experiment
+              - ${var.kit_folder}/cap-evals
+              - --baseline-run-ids
+              - "{{job.parameters.baseline_run_ids}}"
         - task_key: rewards
           depends_on:
             - task_key: harbor
@@ -127,7 +153,8 @@ resources:
         because Harbor always starts Codex in bypass mode, which the tier refuses (gap 47). On default-image sandboxes Codex uses the
         platform's own provider, whose fixed User-Agent misreports the Codex version in the usage rows, and gets its Genie MCP server.
         Results are rows in cap_evals.harbor_trials (gateway usage joined in cap_evals.harbor_trial_usage) and an MLflow run in the eval
-        experiment; Harbor's own telemetry and Codex's analytics are off.
+        experiment; Harbor's own telemetry and Codex's analytics are off. Excluded trials are re-run once, and the gate task tags the MLflow
+        run with its verdict against the baseline (see cap-harbor-regression).
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
@@ -142,6 +169,8 @@ resources:
           default: "1"
         - name: n_concurrent
           default: "4"
+        - name: baseline_run_ids
+          default: ""
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -202,6 +231,15 @@ resources:
               - ${var.catalog}.cap_evals.harbor_trials
               - --experiment
               - ${var.kit_folder}/cap-evals
+        - task_key: gate
+          depends_on:
+            - task_key: mlflow_run
+          environment_key: mlflow
+          max_retries: 0
+          timeout_seconds: 3600
+          spark_python_task:
+            python_file: ../../../evals/harbor/gate.py
+            parameters: *gate_params
 
     cap_record_trials:
       name: cap-record-trials

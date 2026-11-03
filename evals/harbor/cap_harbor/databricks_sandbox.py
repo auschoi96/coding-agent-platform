@@ -21,10 +21,11 @@ from pathlib import Path
 from typing import override
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.errors import DatabricksError
 from databricks.sdk.service import sandbox as sb
 from google.protobuf.duration_pb2 import Duration
 
-from harbor.environments.base import BaseEnvironment, ExecResult, SandboxBuildFailedError
+from harbor.environments.base import BaseEnvironment, ExecResult, HealthcheckError, SandboxBuildFailedError
 from harbor.environments.capabilities import EnvironmentCapabilities
 from harbor.environments.definition import should_use_prebuilt_docker_image
 from harbor.environments.snowflake.dockerfile_replay import CopyStep, RunStep, plan_from_dockerfile
@@ -128,14 +129,14 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=self._inactivity_timeout_min * 60)),
             environment=sb.EnvironmentSpec(image_uri=image_uri) if image_uri else None,
         )
-        created = await asyncio.to_thread(
-            self._client.sandbox.create_sandbox,
-            sandbox=sb.Sandbox(display_name=sandbox_id, spec=spec),
-            sandbox_id=sandbox_id,
-        )
-        self._sandbox_name = created.name
-        await self._wait_running()
         try:
+            created = await asyncio.to_thread(
+                self._client.sandbox.create_sandbox,
+                sandbox=sb.Sandbox(display_name=sandbox_id, spec=spec),
+                sandbox_id=sandbox_id,
+            )
+            self._sandbox_name = created.name
+            await self._wait_running()
             await self._raw(f"mkdir -p {_SCRATCH}")
             if image_uri:
                 self.logger.info(f"Started {self._sandbox_name} from {image_uri}")
@@ -152,9 +153,13 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             await self.ensure_dirs(self._mount_targets(writable_only=True))
             await self._upload_environment_dir_after_start()
             await self._install_claude_settings()
-        except Exception:
+        except Exception as exc:
             await self.stop(delete=True)
-            raise
+            if isinstance(exc, SandboxBuildFailedError):
+                raise
+            # Harbor classifies a failure by its exception class name. Anything that keeps the sandbox from getting ready is
+            # sandbox_failed (excluded and re-run), not unclassified; a 504 from create_sandbox was recorded as DeadlineExceeded.
+            raise SandboxBuildFailedError(f"Sandbox {sandbox_id} did not get ready: {type(exc).__name__}: {exc}") from exc
 
     async def _install_claude_settings(self) -> None:
         """Install the kit's drop-ins as on a client machine, so trials run under the policy users get.
@@ -238,15 +243,19 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
     async def _raw(self, script: str, *, timeout_s: int = _SYNC_LIMIT_SEC, envs: dict[str, str] | None = None):
         """Run a short bash script as the sandbox user and return (exit_code, stdout, stderr)."""
         if self._sandbox_name is None:
-            raise RuntimeError("Databricks Sandbox is not running (start failed or the trial already stopped)")
-        r = await asyncio.to_thread(
-            self._client.sandbox.execute_command_sync,
-            self._sandbox_name,
-            "/bin/bash",
-            args=["-c", script],
-            envs=envs,
-            execution_timeout=Duration(seconds=timeout_s),
-        )
+            raise HealthcheckError("Databricks Sandbox is not running (start failed or the trial already stopped)")
+        try:
+            r = await asyncio.to_thread(
+                self._client.sandbox.execute_command_sync,
+                self._sandbox_name,
+                "/bin/bash",
+                args=["-c", script],
+                envs=envs,
+                execution_timeout=Duration(seconds=timeout_s),
+            )
+        except (DatabricksError, OSError) as exc:
+            # A failed Sandbox API call is the sandbox's failure, not the agent's; HealthcheckError is one of Harbor's sandbox_failed names.
+            raise HealthcheckError(f"Databricks Sandbox request failed: {type(exc).__name__}: {exc}") from exc
         code = r.exit_code if r.exit_code is not None else -1
         return code, r.stdout or "", r.stderr or ""
 

@@ -120,6 +120,16 @@ has no error-code column), or the budget block (its response is undocumented). T
   unclassified errors) is not an agent failure: re-run it. Readers come from Terraform `var.eval_readers`. Job `cap-record-trials` records runs that are
   already in the volume (empty `run_ids` records them all; recorded trials are skipped). Each Harbor job is also one MLflow run in the
   `cap-evals` experiment: the variant as params, outcome counts, Harbor's pass@k and tokens as metrics, Harbor's job files as artifacts.
+- **Read the regression gate (advisory).** Each eval Job ends with a `gate` task that compares the run with its baseline: the last 3 earlier runs
+  of the same suite version, harness, model service and effort, skipping runs it flagged (set `baseline_run_ids` to choose others). It counts
+  only valid trials, compares pass rates task by task with a 95% interval and the minimum detectable effect (MDE), and flags a task that passed
+  every baseline trial (at least 3) and now fails. Fallbacks to another model, 400s, 429s and 5xxs are reported separately, along with tokens
+  and estimated cost per successful task. The cost is a lower bound until the day's billing has landed; re-run (repair) the `gate` task later
+  for the settled figure. It waits for the gateway usage rows first (about 25 minutes after the last trial, at most 45), so a Job run takes that much longer. The verdict is
+  the MLflow run's `gate.verdict` tag (`regression`, `improvement`, `no_detectable_change`, `no_baseline`), with `gate/report.json` beside it. A
+  regression verdict doesn't fail the Job yet. With a handful of tasks the MDE is large: the gate can only see big drops until the suite has
+  20 or more tasks. Trials excluded for sandbox, transient provider or CLI-crash errors are re-run once; the first attempts stay in the
+  table and under `<run>/excluded/` in the volume (`docs/evidence/m6-regression-gate.md`).
 - **Vendor telemetry is off in eval runs.** Harbor sends job events, model names included, to PostHog unless `HARBOR_TELEMETRY=0`, and Codex
   sends OpenAI analytics unless `analytics.enabled = false`. The eval Jobs turn both off and keep the record in MLflow instead
   (`docs/evidence/m6-harbor-review.md`). Do the same for any Harbor command you run by hand.
