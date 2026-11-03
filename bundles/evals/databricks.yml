@@ -1,6 +1,7 @@
 # Eval layer: the Harbor regression eval Job (evals/harbor) and its run volume. Each trial runs in its own Databricks
 # Sandbox; the Job runs as SP cap-eval, whose UC grants live in infra/terraform/workspace. The experiment cap-evals
-# (trace location) and the warehouse MLflow needs to annotate its traces are in bundles/core.
+# (trace location) and the warehouse MLflow needs to annotate its traces are in bundles/core. The eval dashboard and drift alerts read
+# cap_evals; its tables are in infra/terraform/workspace.
 bundle:
   name: cap-evals
 
@@ -43,8 +44,31 @@ variables:
       night with the nights before. The two Jobs use different model services, so they run side by side.
     default: "0 0 7 * * ?"
   canary_pause_status:
-    description: UNPAUSED runs the nightly canary; PAUSED keeps the schedule without running it.
+    description: UNPAUSED runs the nightly canary; PAUSED keeps the schedule without running it (and pauses the canary-missing alert).
     default: UNPAUSED
+  alert_email:
+    description: Who the eval drift alerts notify.
+  eval_alert_cron:
+    description: >-
+      Quartz cron (UTC) of the eval drift alerts. Once a day, after the nightly canary has finished at the latest: its tasks time out after
+      90 + 15 + 60 minutes. Move it with canary_cron.
+    default: "0 0 11 * * ?"
+  eval_alert_window_hours:
+    description: The regression and infra-error alerts look at runs from this many hours back.
+    default: 24
+  canary_missing_hours:
+    description: >-
+      The canary-missing alert fires when a harness's newest gated nightly run is older than this. Below 24 + the time from the canary's start
+      to the alert check would let one missed night through.
+    default: 24
+  infra_error_rate_max:
+    description: >-
+      The infra-error alert fires when more than this share of a harness's trials were excluded (sandbox, provider, crashed CLI; re-runs
+      included). The Phase 2 target is 2-3%, but at 10-20 trials a night one error is already 5-10%; on 2026-11-03 the rate was 14%.
+    default: 0.1
+  infra_error_min_trials:
+    description: A harness needs at least this many trials in the window to be judged by the infra-error alert.
+    default: 10
 
 # cap-eval reads the deployed code from the bundle folder; it needs no other permission on this bundle's resources.
 permissions:
@@ -67,3 +91,4 @@ targets:
       ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
       eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
       eval_warehouse_id: 7e5a4cc646905c1b
+      alert_email: austin.choi@databricks.com

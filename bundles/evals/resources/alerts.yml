@@ -1,0 +1,93 @@
+# Drift alerts over the eval results. They run once a day after the nightly canary (eval_alert_cron), on the eval warehouse, and email
+# alert_email. Each query returns a count and the alert fires above 0, as in bundles/telemetry.
+resources:
+  alerts:
+    eval_regression:
+      display_name: "[cap] Eval regression: the gate flagged a run in the last ${var.eval_alert_window_hours} h"
+      warehouse_id: ${var.eval_warehouse_id}
+      query_text: |
+        SELECT count(*) AS regressions
+        FROM (
+          SELECT verdict
+          FROM ${var.catalog}.cap_evals.harbor_gate_results
+          WHERE gated_at >= current_timestamp() - INTERVAL ${var.eval_alert_window_hours} HOURS
+          QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
+        )
+        WHERE verdict = 'regression'
+      evaluation:
+        comparison_operator: GREATER_THAN
+        source:
+          name: regressions
+          display: regressions
+        threshold:
+          value:
+            double_value: 0
+        notification:
+          notify_on_ok: true
+          subscriptions:
+            - user_email: ${var.alert_email}
+      schedule:
+        pause_status: UNPAUSED
+        quartz_cron_schedule: ${var.eval_alert_cron}
+        timezone_id: UTC
+
+    eval_canary_missing:
+      display_name: "[cap] Eval canary missing: a harness has no gated nightly run in ${var.canary_missing_hours} h"
+      warehouse_id: ${var.eval_warehouse_id}
+      # A harness counts once it has had a nightly run in the last 7 days, so a retired Job stops alerting after a week.
+      query_text: |
+        SELECT count(*) AS missing_harnesses
+        FROM (
+          SELECT harness, max(gated_at) AS last_gated
+          FROM ${var.catalog}.cap_evals.harbor_gate_results
+          WHERE lower(trigger) = 'periodic' AND gated_at >= current_timestamp() - INTERVAL 7 DAYS
+          GROUP BY harness
+        )
+        WHERE last_gated < current_timestamp() - INTERVAL ${var.canary_missing_hours} HOURS
+      evaluation:
+        comparison_operator: GREATER_THAN
+        source:
+          name: missing_harnesses
+          display: missing_harnesses
+        threshold:
+          value:
+            double_value: 0
+        notification:
+          notify_on_ok: true
+          subscriptions:
+            - user_email: ${var.alert_email}
+      schedule:
+        # Paused with the canary.
+        pause_status: ${var.canary_pause_status}
+        quartz_cron_schedule: ${var.eval_alert_cron}
+        timezone_id: UTC
+
+    eval_infra_errors:
+      display_name: "[cap] Eval infra errors: more than ${var.infra_error_rate_max} of a harness's trials excluded in ${var.eval_alert_window_hours} h"
+      warehouse_id: ${var.eval_warehouse_id}
+      query_text: |
+        SELECT count(*) AS harnesses_over
+        FROM (
+          SELECT harness, count(*) AS trials, count_if(NOT reward_valid) AS excluded
+          FROM ${var.catalog}.cap_evals.harbor_trials
+          WHERE started_at >= current_timestamp() - INTERVAL ${var.eval_alert_window_hours} HOURS
+            AND harness NOT IN ('oracle', 'nop')
+          GROUP BY harness
+        )
+        WHERE trials >= ${var.infra_error_min_trials} AND excluded / trials > ${var.infra_error_rate_max}
+      evaluation:
+        comparison_operator: GREATER_THAN
+        source:
+          name: harnesses_over
+          display: harnesses_over
+        threshold:
+          value:
+            double_value: 0
+        notification:
+          notify_on_ok: true
+          subscriptions:
+            - user_email: ${var.alert_email}
+      schedule:
+        pause_status: UNPAUSED
+        quartz_cron_schedule: ${var.eval_alert_cron}
+        timezone_id: UTC

@@ -1,0 +1,2204 @@
+{
+  "datasets": [
+    {
+      "name": "gate",
+      "displayName": "Gate results (latest per run)",
+      "queryLines": [
+        "SELECT run_id, gated_at, CAST(gated_at AS DATE) AS day, coalesce(trigger, '(unknown)') AS trigger, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot,\n",
+        "  verdict, array_join(reasons, '; ') AS reasons, array_join(stable_tasks_broken, ', ') AS stable_tasks_broken,\n",
+        "  size(baseline_run_ids) AS baseline_runs, tasks, valid_trials, excluded_trials, fallback_trials, model_400s, model_429s, model_5xxs,\n",
+        "  trials_without_gateway_rows, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, mde, k, pass_hat_k, tokens_per_success,\n",
+        "  est_list_cost_per_success, primary_model,\n",
+        "  CASE WHEN verdict = 'regression' THEN 1 ELSE 0 END AS is_regression\n",
+        "FROM harbor_gate_results\n",
+        "WHERE gated_at >= current_date() - INTERVAL 90 DAYS\n",
+        "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1\n"
+      ]
+    },
+    {
+      "name": "latest",
+      "displayName": "Latest gate result per slot",
+      "queryLines": [
+        "SELECT concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot, run_id, gated_at, coalesce(trigger, '(unknown)') AS trigger, verdict, array_join(reasons, '; ') AS reasons,\n",
+        "  pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, mde, valid_trials, excluded_trials, size(baseline_run_ids) AS baseline_runs\n",
+        "FROM harbor_gate_results\n",
+        "QUALIFY row_number() OVER (PARTITION BY slot ORDER BY gated_at DESC) = 1\n"
+      ]
+    },
+    {
+      "name": "runs",
+      "displayName": "Runs",
+      "queryLines": [
+        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot FROM harbor_trial_usage)\n",
+        "SELECT run_id, min(started_at) AS run_started, CAST(min(started_at) AS DATE) AS day, harness, slot,\n",
+        "  count(*) AS trials,\n",
+        "  count_if(reward_valid AND reward IS NOT NULL) AS valid,\n",
+        "  count_if(reward_valid AND reward >= 1) AS passed,\n",
+        "  count_if(NOT reward_valid) AS excluded,\n",
+        "  sum(est_list_cost) AS est_list_cost,\n",
+        "  sum(coalesce(input_tokens, 0) + coalesce(output_tokens, 0)) AS tokens,\n",
+        "  sum(model_400s) AS model_400s, sum(model_429s) AS model_429s, sum(model_5xxs) AS model_5xxs\n",
+        "FROM t\n",
+        "WHERE started_at >= current_date() - INTERVAL 90 DAYS\n",
+        "GROUP BY run_id, harness, slot\n"
+      ],
+      "columns": [
+        {
+          "displayName": "Pass rate",
+          "description": "Passed share of valid trials (valid: Harbor's reward measures the agent)",
+          "expression": "SUM(`passed`) / NULLIF(SUM(`valid`), 0)"
+        },
+        {
+          "displayName": "Excluded share",
+          "description": "Share of trials whose reward doesn't measure the agent (sandbox, provider, crashed CLI), re-run attempts included",
+          "expression": "SUM(`excluded`) / NULLIF(SUM(`trials`), 0)"
+        },
+        {
+          "displayName": "Cost per success",
+          "description": "Estimated list cost per passed trial; a lower bound while billing lands",
+          "expression": "SUM(`est_list_cost`) / NULLIF(SUM(`passed`), 0)"
+        },
+        {
+          "displayName": "Tokens per success",
+          "description": "Harbor's input (cached included) plus output tokens per passed trial",
+          "expression": "SUM(`tokens`) / NULLIF(SUM(`passed`), 0)"
+        }
+      ]
+    },
+    {
+      "name": "tasks",
+      "displayName": "Task results per run",
+      "queryLines": [
+        "-- nop is the null agent: it fails by design.\n",
+        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot FROM harbor_trials WHERE harness <> 'nop')\n",
+        "SELECT run_id, min(started_at) OVER (PARTITION BY run_id) AS run_started, CAST(min(started_at) OVER (PARTITION BY run_id) AS DATE) AS day,\n",
+        "  slot, task_name, CAST(reward_valid AND reward IS NOT NULL AS INT) AS valid, CAST(coalesce(reward_valid AND reward >= 1, false) AS INT) AS passed,\n",
+        "  started_at\n",
+        "FROM t\n",
+        "WHERE started_at >= current_date() - INTERVAL 90 DAYS\n"
+      ],
+      "columns": [
+        {
+          "displayName": "Pass rate",
+          "description": "Passed share of valid trials",
+          "expression": "SUM(`passed`) / NULLIF(SUM(`valid`), 0)"
+        }
+      ]
+    },
+    {
+      "name": "task_summary",
+      "displayName": "Tasks below 100%",
+      "queryLines": [
+        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot FROM harbor_trials\n",
+        "  WHERE harness <> 'nop' AND reward_valid AND reward IS NOT NULL AND started_at >= current_date() - INTERVAL 30 DAYS)\n",
+        "SELECT slot, task_name, count(DISTINCT run_id) AS runs, count(*) AS valid, count_if(reward >= 1) AS passed,\n",
+        "  count_if(reward >= 1) / count(*) AS pass_rate, max(CASE WHEN reward < 1 THEN started_at END) AS last_failed\n",
+        "FROM t\n",
+        "GROUP BY slot, task_name\n",
+        "HAVING count_if(reward >= 1) < count(*)\n"
+      ]
+    },
+    {
+      "name": "excluded",
+      "displayName": "Excluded trials",
+      "queryLines": [
+        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot, task_name, trial_name, failure_cause, exception_type,\n",
+        "  left(exception_message, 300) AS exception_message\n",
+        "FROM harbor_trials\n",
+        "WHERE NOT reward_valid AND started_at >= current_date() - INTERVAL 90 DAYS\n"
+      ]
+    },
+    {
+      "name": "phases",
+      "displayName": "Phase times",
+      "queryLines": [
+        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot FROM harbor_trials WHERE started_at >= current_date() - INTERVAL 90 DAYS)\n",
+        "SELECT CAST(started_at AS DATE) AS day, slot, phase, seconds\n",
+        "FROM t\n",
+        "LATERAL VIEW stack(4, '1 environment setup', environment_setup_sec, '2 agent setup', agent_setup_sec, '3 agent', agent_sec,\n",
+        "  '4 verifier', verifier_sec) p AS phase, seconds\n",
+        "WHERE seconds IS NOT NULL\n"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "overview",
+      "displayName": "Canary overview",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Coding-agent evals\n",
+                "\n",
+                "Harbor eval runs from `cap_evals`, last 90 days: the regression gate's verdicts (`harbor_gate_results`), the trials (`harbor_trials`) and their gateway usage (`harbor_trial_usage`). A slot is harness · model service · suite · effort; the gate compares each run with the last 3 earlier runs of its slot. **Advisory**: with few tasks the gate can only see large drops (the MDE below)."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-gated",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gate",
+                  "fields": [
+                    {
+                      "name": "count(run_id)",
+                      "expression": "COUNT(`run_id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "count(run_id)",
+                  "displayName": "Gated runs"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Gated runs",
+                "description": "Runs the regression gate judged",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-regressions",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gate",
+                  "fields": [
+                    {
+                      "name": "sum(is_regression)",
+                      "expression": "SUM(`is_regression`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_regression)",
+                  "displayName": "Regression verdicts"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Regression verdicts",
+                "description": "Runs whose latest verdict is regression",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-pass",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "measure(Pass rate)",
+                      "expression": "MEASURE(`Pass rate`)"
+                    },
+                    {
+                      "name": "daily(run_started)",
+                      "expression": "DATE_TRUNC(\"DAY\", `run_started`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "measure(Pass rate)",
+                  "displayName": "Pass rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(run_started)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Pass rate",
+                "description": "Passed share of valid trials",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-excluded",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "measure(Excluded share)",
+                      "expression": "MEASURE(`Excluded share`)"
+                    },
+                    {
+                      "name": "daily(run_started)",
+                      "expression": "DATE_TRUNC(\"DAY\", `run_started`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "measure(Excluded share)",
+                  "displayName": "Excluded trials",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(run_started)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Excluded trials",
+                "description": "Share of trials whose reward doesn't measure the agent",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "latest",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "latest",
+                  "fields": [
+                    {
+                      "name": "gated_at",
+                      "expression": "`gated_at`"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    },
+                    {
+                      "name": "trigger",
+                      "expression": "`trigger`"
+                    },
+                    {
+                      "name": "verdict",
+                      "expression": "`verdict`"
+                    },
+                    {
+                      "name": "reasons",
+                      "expression": "`reasons`"
+                    },
+                    {
+                      "name": "pass_at_1",
+                      "expression": "`pass_at_1`"
+                    },
+                    {
+                      "name": "baseline_pass_at_1",
+                      "expression": "`baseline_pass_at_1`"
+                    },
+                    {
+                      "name": "delta",
+                      "expression": "`delta`"
+                    },
+                    {
+                      "name": "ci_low",
+                      "expression": "`ci_low`"
+                    },
+                    {
+                      "name": "ci_high",
+                      "expression": "`ci_high`"
+                    },
+                    {
+                      "name": "mde",
+                      "expression": "`mde`"
+                    },
+                    {
+                      "name": "valid_trials",
+                      "expression": "`valid_trials`"
+                    },
+                    {
+                      "name": "excluded_trials",
+                      "expression": "`excluded_trials`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "gated_at",
+                    "displayName": "Gated"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot"
+                  },
+                  {
+                    "fieldName": "trigger",
+                    "displayName": "Trigger"
+                  },
+                  {
+                    "fieldName": "verdict",
+                    "displayName": "Verdict"
+                  },
+                  {
+                    "fieldName": "reasons",
+                    "displayName": "Reasons"
+                  },
+                  {
+                    "fieldName": "pass_at_1",
+                    "displayName": "pass@1",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "baseline_pass_at_1",
+                    "displayName": "Baseline pass@1",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "delta",
+                    "displayName": "Change",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "ci_low",
+                    "displayName": "95% low",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "ci_high",
+                    "displayName": "95% high",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "mde",
+                    "displayName": "MDE",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "valid_trials",
+                    "displayName": "Valid"
+                  },
+                  {
+                    "fieldName": "excluded_trials",
+                    "displayName": "Excluded"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Latest verdict per slot",
+                "description": "The newest gate result in each slot, whatever the date filter",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 12,
+            "height": 4
+          }
+        },
+        {
+          "widget": {
+            "name": "pass-rate",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "daily(run_started)",
+                      "expression": "DATE_TRUNC(\"DAY\", `run_started`)"
+                    },
+                    {
+                      "name": "measure(Pass rate)",
+                      "expression": "MEASURE(`Pass rate`)"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(run_started)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "measure(Pass rate)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Pass rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "slot",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Slot"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Pass rate per day by slot",
+                "description": "All runs, gated or not; fallbacks to another model count here but not in the gate",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 9,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "mde",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gate",
+                  "fields": [
+                    {
+                      "name": "daily(gated_at)",
+                      "expression": "DATE_TRUNC(\"DAY\", `gated_at`)"
+                    },
+                    {
+                      "name": "avg(mde)",
+                      "expression": "AVG(`mde`)"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(gated_at)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "avg(mde)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "MDE",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "slot",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Slot"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Smallest drop the gate can detect (MDE)",
+                "description": "80% power, two-sided 5% test; it shrinks with more tasks and attempts",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 9,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "gate-results",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "gate",
+                  "fields": [
+                    {
+                      "name": "gated_at",
+                      "expression": "`gated_at`"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    },
+                    {
+                      "name": "trigger",
+                      "expression": "`trigger`"
+                    },
+                    {
+                      "name": "verdict",
+                      "expression": "`verdict`"
+                    },
+                    {
+                      "name": "reasons",
+                      "expression": "`reasons`"
+                    },
+                    {
+                      "name": "pass_at_1",
+                      "expression": "`pass_at_1`"
+                    },
+                    {
+                      "name": "baseline_pass_at_1",
+                      "expression": "`baseline_pass_at_1`"
+                    },
+                    {
+                      "name": "delta",
+                      "expression": "`delta`"
+                    },
+                    {
+                      "name": "ci_low",
+                      "expression": "`ci_low`"
+                    },
+                    {
+                      "name": "ci_high",
+                      "expression": "`ci_high`"
+                    },
+                    {
+                      "name": "mde",
+                      "expression": "`mde`"
+                    },
+                    {
+                      "name": "valid_trials",
+                      "expression": "`valid_trials`"
+                    },
+                    {
+                      "name": "excluded_trials",
+                      "expression": "`excluded_trials`"
+                    },
+                    {
+                      "name": "baseline_runs",
+                      "expression": "`baseline_runs`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "gated_at",
+                    "displayName": "Gated"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot"
+                  },
+                  {
+                    "fieldName": "trigger",
+                    "displayName": "Trigger"
+                  },
+                  {
+                    "fieldName": "verdict",
+                    "displayName": "Verdict"
+                  },
+                  {
+                    "fieldName": "reasons",
+                    "displayName": "Reasons"
+                  },
+                  {
+                    "fieldName": "pass_at_1",
+                    "displayName": "pass@1",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "baseline_pass_at_1",
+                    "displayName": "Baseline pass@1",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "delta",
+                    "displayName": "Change",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "ci_low",
+                    "displayName": "95% low",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "ci_high",
+                    "displayName": "95% high",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "mde",
+                    "displayName": "MDE",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "valid_trials",
+                    "displayName": "Valid"
+                  },
+                  {
+                    "fieldName": "excluded_trials",
+                    "displayName": "Excluded"
+                  },
+                  {
+                    "fieldName": "baseline_runs",
+                    "displayName": "Baseline runs"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Gate results",
+                "description": "One row per gated run (the latest gate run, if it was repaired)",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 15,
+            "width": 12,
+            "height": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "tasks",
+      "displayName": "Tasks",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "tasks-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Tasks\n",
+                "\n",
+                "Pass rate per task, valid trials only. A stable task (every valid baseline trial passed, at least 3) that fails 2 or more trials of a run makes the gate say regression."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "task-grid",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "tasks",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    },
+                    {
+                      "name": "task_name",
+                      "expression": "`task_name`"
+                    },
+                    {
+                      "name": "daily(run_started)",
+                      "expression": "DATE_TRUNC(\"DAY\", `run_started`)"
+                    },
+                    {
+                      "name": "measure(Pass rate)",
+                      "expression": "MEASURE(`Pass rate`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "pivot",
+              "encodings": {
+                "rows": [
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot"
+                  },
+                  {
+                    "fieldName": "task_name",
+                    "displayName": "Task"
+                  }
+                ],
+                "columns": [
+                  {
+                    "fieldName": "daily(run_started)",
+                    "displayName": "Day"
+                  }
+                ],
+                "cell": {
+                  "type": "multi-cell",
+                  "fields": [
+                    {
+                      "fieldName": "measure(Pass rate)",
+                      "cellType": "color-scale",
+                      "format": {
+                        "type": "number-percent",
+                        "decimalPlaces": {
+                          "type": "max",
+                          "places": 1
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Pass rate by task and day",
+                "description": "Valid trials of every run that day; the null agent (nop) is left out",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 12,
+            "height": 9
+          }
+        },
+        {
+          "widget": {
+            "name": "tasks-below",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "task_summary",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    },
+                    {
+                      "name": "task_name",
+                      "expression": "`task_name`"
+                    },
+                    {
+                      "name": "pass_rate",
+                      "expression": "`pass_rate`"
+                    },
+                    {
+                      "name": "passed",
+                      "expression": "`passed`"
+                    },
+                    {
+                      "name": "valid",
+                      "expression": "`valid`"
+                    },
+                    {
+                      "name": "runs",
+                      "expression": "`runs`"
+                    },
+                    {
+                      "name": "last_failed",
+                      "expression": "`last_failed`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot"
+                  },
+                  {
+                    "fieldName": "task_name",
+                    "displayName": "Task"
+                  },
+                  {
+                    "fieldName": "pass_rate",
+                    "displayName": "Pass rate",
+                    "format": {
+                      "type": "number-percent",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "passed",
+                    "displayName": "Passed"
+                  },
+                  {
+                    "fieldName": "valid",
+                    "displayName": "Valid"
+                  },
+                  {
+                    "fieldName": "runs",
+                    "displayName": "Runs"
+                  },
+                  {
+                    "fieldName": "last_failed",
+                    "displayName": "Last failure"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Tasks below 100%, last 30 days",
+                "description": "Flaky or failing tasks; read their transcripts before trusting a verdict",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 12,
+            "height": 6
+          }
+        }
+      ]
+    },
+    {
+      "name": "reliability",
+      "displayName": "Reliability",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "reliability-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Reliability\n",
+                "\n",
+                "Trials excluded because their reward doesn't measure the agent (Harbor's error policy: sandbox, transient provider, crashed CLI). Each excluded trial is re-run once, so the first attempt and its re-run are both rows. Gateway status counts come from the usage rows."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-excluded-rel",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "measure(Excluded share)",
+                      "expression": "MEASURE(`Excluded share`)"
+                    },
+                    {
+                      "name": "daily(run_started)",
+                      "expression": "DATE_TRUNC(\"DAY\", `run_started`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "measure(Excluded share)",
+                  "displayName": "Excluded trials",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(run_started)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Excluded trials",
+                "description": "Share of all trials",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-400",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "sum(model_400s)",
+                      "expression": "SUM(`model_400s`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(model_400s)",
+                  "displayName": "Gateway 400s"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Gateway 400s",
+                "description": "Model requests from trials",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-429",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "sum(model_429s)",
+                      "expression": "SUM(`model_429s`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(model_429s)",
+                  "displayName": "Gateway 429s"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Gateway 429s",
+                "description": "Rate-limited model requests",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-5xx",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "sum(model_5xxs)",
+                      "expression": "SUM(`model_5xxs`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(model_5xxs)",
+                  "displayName": "Gateway 5xx"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Gateway 5xx",
+                "description": "Model requests with a server error",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "excluded-by-exception",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "excluded",
+                  "fields": [
+                    {
+                      "name": "daily(started_at)",
+                      "expression": "DATE_TRUNC(\"DAY\", `started_at`)"
+                    },
+                    {
+                      "name": "count(trial_name)",
+                      "expression": "COUNT(`trial_name`)"
+                    },
+                    {
+                      "name": "exception_type",
+                      "expression": "`exception_type`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(started_at)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "count(trial_name)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Trials"
+                },
+                "color": {
+                  "fieldName": "exception_type",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Exception"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Excluded trials per day by exception"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "excluded-share",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "daily(run_started)",
+                      "expression": "DATE_TRUNC(\"DAY\", `run_started`)"
+                    },
+                    {
+                      "name": "measure(Excluded share)",
+                      "expression": "MEASURE(`Excluded share`)"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(run_started)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "measure(Excluded share)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Excluded share",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "slot",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Slot"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Excluded share per day by slot"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "excluded-trials",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "excluded",
+                  "fields": [
+                    {
+                      "name": "started_at",
+                      "expression": "`started_at`"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    },
+                    {
+                      "name": "task_name",
+                      "expression": "`task_name`"
+                    },
+                    {
+                      "name": "failure_cause",
+                      "expression": "`failure_cause`"
+                    },
+                    {
+                      "name": "exception_type",
+                      "expression": "`exception_type`"
+                    },
+                    {
+                      "name": "exception_message",
+                      "expression": "`exception_message`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    },
+                    {
+                      "name": "trial_name",
+                      "expression": "`trial_name`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "started_at",
+                    "displayName": "Started"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot"
+                  },
+                  {
+                    "fieldName": "task_name",
+                    "displayName": "Task"
+                  },
+                  {
+                    "fieldName": "failure_cause",
+                    "displayName": "Cause"
+                  },
+                  {
+                    "fieldName": "exception_type",
+                    "displayName": "Exception"
+                  },
+                  {
+                    "fieldName": "exception_message",
+                    "displayName": "Message"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run"
+                  },
+                  {
+                    "fieldName": "trial_name",
+                    "displayName": "Trial"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Excluded trials",
+                "description": "Harbor's failure cause and exception per trial",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 12,
+            "height": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "cost",
+      "displayName": "Cost and time",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "cost-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Cost and time\n",
+                "\n",
+                "Cost is an estimate at list price: each trial's share of its requester's gateway tokens per day, service and model, priced from `cap_obs.gateway_cost_daily`. Billing lands hours late, so recent days are a lower bound."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "cost-per-success",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "daily(run_started)",
+                      "expression": "DATE_TRUNC(\"DAY\", `run_started`)"
+                    },
+                    {
+                      "name": "measure(Cost per success)",
+                      "expression": "MEASURE(`Cost per success`)"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(run_started)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "measure(Cost per success)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Cost per passed trial",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 3
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "slot",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Slot"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "List cost per passed trial, per day by slot"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "tokens-per-success",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "daily(run_started)",
+                      "expression": "DATE_TRUNC(\"DAY\", `run_started`)"
+                    },
+                    {
+                      "name": "measure(Tokens per success)",
+                      "expression": "MEASURE(`Tokens per success`)"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(run_started)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "measure(Tokens per success)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Tokens per passed trial",
+                  "format": {
+                    "type": "number",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "slot",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Slot"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Tokens per passed trial, per day by slot",
+                "description": "Harbor's input (cached included) plus output tokens",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "phase-times",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "phases",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    },
+                    {
+                      "name": "avg(seconds)",
+                      "expression": "AVG(`seconds`)"
+                    },
+                    {
+                      "name": "phase",
+                      "expression": "`phase`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "slot",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Slot"
+                },
+                "y": {
+                  "fieldName": "avg(seconds)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Seconds"
+                },
+                "color": {
+                  "fieldName": "phase",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Phase"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Mean time per trial by phase and slot",
+                "description": "Sandbox start, agent install (times out at 360 s), the agent's work, and the verifier",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 8,
+            "width": 12,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "run-costs",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "run_started",
+                      "expression": "`run_started`"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    },
+                    {
+                      "name": "trials",
+                      "expression": "`trials`"
+                    },
+                    {
+                      "name": "valid",
+                      "expression": "`valid`"
+                    },
+                    {
+                      "name": "passed",
+                      "expression": "`passed`"
+                    },
+                    {
+                      "name": "excluded",
+                      "expression": "`excluded`"
+                    },
+                    {
+                      "name": "est_list_cost",
+                      "expression": "`est_list_cost`"
+                    },
+                    {
+                      "name": "tokens",
+                      "expression": "`tokens`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "run_started",
+                    "displayName": "Started"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot"
+                  },
+                  {
+                    "fieldName": "trials",
+                    "displayName": "Trials"
+                  },
+                  {
+                    "fieldName": "valid",
+                    "displayName": "Valid"
+                  },
+                  {
+                    "fieldName": "passed",
+                    "displayName": "Passed"
+                  },
+                  {
+                    "fieldName": "excluded",
+                    "displayName": "Excluded"
+                  },
+                  {
+                    "fieldName": "est_list_cost",
+                    "displayName": "Est. list cost",
+                    "format": {
+                      "type": "number-currency",
+                      "currencyCode": "USD",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 3
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "tokens",
+                    "displayName": "Tokens",
+                    "format": {
+                      "type": "number",
+                      "abbreviation": "compact",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Runs",
+                "description": "One row per Harbor run",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 14,
+            "width": 12,
+            "height": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "filters",
+      "displayName": "Filters",
+      "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+      "layout": [
+        {
+          "widget": {
+            "name": "filter-day",
+            "queries": [
+              {
+                "name": "gate_day",
+                "query": {
+                  "datasetName": "gate",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "runs_day",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "tasks_day",
+                "query": {
+                  "datasetName": "tasks",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "excluded_day",
+                "query": {
+                  "datasetName": "excluded",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "phases_day",
+                "query": {
+                  "datasetName": "phases",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-date-range-picker",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "day",
+                    "displayName": "Day",
+                    "queryName": "gate_day"
+                  },
+                  {
+                    "fieldName": "day",
+                    "displayName": "Day",
+                    "queryName": "runs_day"
+                  },
+                  {
+                    "fieldName": "day",
+                    "displayName": "Day",
+                    "queryName": "tasks_day"
+                  },
+                  {
+                    "fieldName": "day",
+                    "displayName": "Day",
+                    "queryName": "excluded_day"
+                  },
+                  {
+                    "fieldName": "day",
+                    "displayName": "Day",
+                    "queryName": "phases_day"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Day"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 4,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "filter-slot",
+            "queries": [
+              {
+                "name": "gate_slot",
+                "query": {
+                  "datasetName": "gate",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "latest_slot",
+                "query": {
+                  "datasetName": "latest",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "runs_slot",
+                "query": {
+                  "datasetName": "runs",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "tasks_slot",
+                "query": {
+                  "datasetName": "tasks",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "task_summary_slot",
+                "query": {
+                  "datasetName": "task_summary",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "excluded_slot",
+                "query": {
+                  "datasetName": "excluded",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "phases_slot",
+                "query": {
+                  "datasetName": "phases",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot",
+                    "queryName": "gate_slot"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot",
+                    "queryName": "latest_slot"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot",
+                    "queryName": "runs_slot"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot",
+                    "queryName": "tasks_slot"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot",
+                    "queryName": "task_summary_slot"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot",
+                    "queryName": "excluded_slot"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot",
+                    "queryName": "phases_slot"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Slot"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 0,
+            "width": 8,
+            "height": 2
+          }
+        }
+      ]
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "canvasBackgroundColor": {
+        "light": "#FCFCFC",
+        "dark": "#1F272D"
+      },
+      "widgetBackgroundColor": {
+        "light": "#FFFFFF",
+        "dark": "#11171C"
+      },
+      "widgetBorderColor": {
+        "light": "#FFFFFF",
+        "dark": "#11171C"
+      },
+      "fontColor": {
+        "light": "#11171C",
+        "dark": "#E8ECF0"
+      },
+      "selectionColor": {
+        "light": "#2272B4",
+        "dark": "#8ACAFF"
+      },
+      "visualizationColors": [
+        "#0072B2",
+        "#E69F00",
+        "#009E73",
+        "#CC79A7",
+        "#D55E00",
+        "#56B4E9",
+        "#F0E442"
+      ],
+      "widgetHeaderAlignment": "LEFT"
+    }
+  }
+}

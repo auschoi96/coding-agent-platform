@@ -1,4 +1,5 @@
-"""Advisory regression gate (the eval Jobs' last task): compare a Harbor run with its baseline, task by task, and log the verdict to the run's MLflow run.
+"""Advisory regression gate (the eval Jobs' last task): compare a Harbor run with its baseline, task by task, log the verdict to the run's MLflow run
+and append it to cap_evals.harbor_gate_results, which the eval dashboard and drift alerts read.
 
 The slot is suite digest + harness + model service + reasoning effort; what differs between runs in a slot (CLI version, policy, kit commit) is what
 is under test. The baseline pools the valid trials of the last 3 earlier runs in the slot that the gate didn't flag (or --baseline-run-ids). Only
@@ -6,7 +7,8 @@ valid trials count: Harbor's reward_valid, a reward, and no fallback to another 
 waits until the trials' gateway usage rows have landed (about 25 minutes), so those are known before the verdict.
 
 Verdict: a regression when the 95% interval of the paired per-task difference in pass@1 lies below zero, or when a stable task (every valid baseline
-trial passed, at least 3) fails a valid trial. Advisory: the Job never fails on it.
+trial passed, at least 3) fails at least 2 valid trials (1 if the run has only 1). One failure of 5 isn't enough: at the canary's ~99% pass rate it
+would flag roughly one night in four by chance across its 6 tasks. Advisory: the Job never fails on it.
 """
 
 import argparse
@@ -20,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 from math import comb
 
 STABLE_MIN = 3
+STABLE_FAILS = 2
 Z_95, Z_80 = 1.959964, 0.841621
 
 
@@ -63,8 +66,10 @@ def paired(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], s
 
 
 def decide(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], stats: dict) -> tuple[str, list[str], list[str]]:
-    """The verdict, its reasons, and the stable tasks that failed (every valid baseline trial passed, at least STABLE_MIN of them)."""
-    stable_broken = sorted(t for t in set(cand) & set(base) if base[t][1] >= STABLE_MIN and base[t][0] == base[t][1] and cand[t][0] < cand[t][1])
+    """The verdict, its reasons, and the stable tasks that broke: every valid baseline trial passed (at least STABLE_MIN of them), and at least
+    STABLE_FAILS valid trials of the run failed (all of them, if it has fewer)."""
+    stable_broken = sorted(t for t in set(cand) & set(base) if base[t][1] >= STABLE_MIN and base[t][0] == base[t][1]
+                           and cand[t][1] - cand[t][0] >= min(STABLE_FAILS, cand[t][1]))
     if not base:
         return "no_baseline", [], []
     reasons = []
@@ -102,6 +107,8 @@ def main() -> None:
     p.add_argument("--run-id", required=True)
     p.add_argument("--trials-table", required=True, help="cap_evals.harbor_trials")
     p.add_argument("--usage-view", required=True, help="cap_evals.harbor_trial_usage")
+    p.add_argument("--results-table", required=True, help="cap_evals.harbor_gate_results")
+    p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot")
     p.add_argument("--wait-minutes", type=int, default=45, help="How long after the last trial to wait for its gateway usage rows")
@@ -193,7 +200,8 @@ def main() -> None:
     if base:
         metrics["gate/baseline_pass_at_1"] = statistics.fmean(c / n for c, n in base.values())
     if passes:
-        metrics["gate/tokens_per_success"] = sum((r.input_tokens or 0) + (r.cache_tokens or 0) + (r.output_tokens or 0) for r in rows) / passes
+        # Harbor's input count already includes the cached tokens (AgentContext.n_input_tokens).
+        metrics["gate/tokens_per_success"] = sum((r.input_tokens or 0) + (r.output_tokens or 0) for r in rows) / passes
         if costs and None not in costs:
             metrics["gate/est_list_cost_per_success"] = sum(costs) / passes
     metrics.update({f"gate/{name}": value for name, value in stats.items()})
@@ -220,6 +228,17 @@ def main() -> None:
         mlflow.set_tags({"gate.verdict": verdict, "gate.reason": "; ".join(reasons)[:5000], "gate.baseline_runs": " ".join(baseline_ids)})
         mlflow.log_dict(report, "gate/report.json")
     print(json.dumps(report, indent=2, default=str))
+
+    row = {name.removeprefix("gate/"): value for name, value in metrics.items() if not name.startswith("gate/pass_hat_")}
+    row.update({
+        "run_id": a.run_id, "gated_at": datetime.now(timezone.utc), "trigger": a.trigger or None, "mlflow_run_id": logged[0].info.run_id,
+        "suite": rows[0].suite, **report["slot"], "primary_model": primary.get(a.run_id), "verdict": verdict, "reasons": reasons,
+        "baseline_run_ids": baseline_ids, "stable_tasks_broken": stable_broken, "k": k if cand else None, "pass_hat_k": metrics.get(f"gate/pass_hat_{k}"),
+    })
+    schema = spark.table(a.results_table).schema
+    if missing := set(row) - set(schema.fieldNames()):
+        raise RuntimeError(f"{a.results_table} has no column for {sorted(missing)}; add it in infra/terraform/workspace/eval_results.tf first")
+    spark.createDataFrame([tuple(row.get(name) for name in schema.fieldNames())], schema).write.mode("append").saveAsTable(a.results_table)
 
 
 if __name__ == "__main__":
