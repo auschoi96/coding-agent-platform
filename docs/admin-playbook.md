@@ -118,7 +118,11 @@ has no error-code column), or the budget block (its response is undocumented). T
   times. `cap_evals.harbor_trial_usage` adds an `outcome` and each trial's gateway rows: requests by status, destination models (a fallback shows as a
   second model) and an estimated list cost; usage rows lag about 25 minutes and billing longer. A trial whose reward isn't valid (sandbox, provider or
   unclassified errors) is not an agent failure: re-run it. Readers come from Terraform `var.eval_readers`. Job `cap-record-trials` records runs that are
-  already in the volume (empty `run_ids` records them all; recorded trials are skipped).
+  already in the volume (empty `run_ids` records them all; recorded trials are skipped). Each Harbor job is also one MLflow run in the
+  `cap-evals` experiment: the variant as params, outcome counts, Harbor's pass@k and tokens as metrics, Harbor's job files as artifacts.
+- **Vendor telemetry is off in eval runs.** Harbor sends job events, model names included, to PostHog unless `HARBOR_TELEMETRY=0`, and Codex
+  sends OpenAI analytics unless `analytics.enabled = false`. The eval Jobs turn both off and keep the record in MLflow instead
+  (`docs/evidence/m6-harbor-review.md`). Do the same for any Harbor command you run by hand.
 - **Give eval agents credentials as references.** Harbor saves each run's agent settings in `config.json`, `lock.json` and `result.json` in the
   `harbor_runs` volume, and it redacts an environment value only when its name looks secret (`KEY`, `TOKEN`, `AUTH` and the like). Pass any
   credential you add to a trial as `--ae NAME=${HOST_VAR}`, with the value in the orchestrator's environment: Harbor saves the reference. The

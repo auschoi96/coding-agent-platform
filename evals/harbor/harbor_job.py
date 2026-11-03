@@ -119,6 +119,8 @@ def main() -> int:
         "DATABRICKS_HOST": host,
         "DATABRICKS_TOKEN": token,
         "DATABRICKS_AUTH_TYPE": "pat",
+        # Harbor sends job events, model names included, to PostHog unless this is off; log_run.py records the run in MLflow instead.
+        "HARBOR_TELEMETRY": "0",
         **gateway,
         "PYTHONPATH": os.pathsep.join([a.code_dir, os.environ.get("PYTHONPATH", "")]),
     }

@@ -12,3 +12,10 @@ model_provider = "cap_gateway"
 name = "cap_gateway"
 wire_api = "responses"
 env_key = "OPENAI_API_KEY"
+
+# No OpenAI analytics or feedback uploads from trials; the eval Jobs log run records to MLflow on Databricks instead.
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
