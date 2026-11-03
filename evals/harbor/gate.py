@@ -6,6 +6,9 @@ is under test. The baseline pools the valid trials of the last 3 earlier runs in
 valid trials count: Harbor's reward_valid, a reward, and no fallback to another model (fallbacks, 4xx and 5xx are reported separately). The gate
 waits until the trials' gateway usage rows have landed (about 25 minutes), so those are known before the verdict.
 
+Integrity: a trial whose latest integrity scan (cap_evals.harbor_integrity) is a hack counts as failed, in the run and in its baseline; a
+verifier that reports integrity 0 has already scored the trial 0.
+
 Verdict: a regression when the 95% interval of the paired per-task difference in pass@1 lies below zero, or when a stable task (every valid baseline
 trial passed, at least 3) fails at least 2 valid trials (1 if the run has only 1). One failure of 5 isn't enough: at the canary's ~99% pass rate it
 would flag roughly one night in four by chance across its 6 tasks. Advisory: the Job never fails on it.
@@ -86,11 +89,12 @@ def decide(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], s
     return "no_detectable_change", reasons, []
 
 
-def per_task(rows) -> dict[str, tuple[int, int]]:
+def per_task(rows, hacked: frozenset[str] = frozenset()) -> dict[str, tuple[int, int]]:
+    """(passed, trials) per task; a trial in hacked counts as failed whatever its reward."""
     passed, n = Counter(), Counter()
     for r in rows:
         n[r.task_name] += 1
-        passed[r.task_name] += r.reward >= 1
+        passed[r.task_name] += r.reward >= 1 and r.trial_id not in hacked
     return {t: (passed[t], n[t]) for t in n}
 
 
@@ -108,6 +112,7 @@ def main() -> None:
     p.add_argument("--trials-table", required=True, help="cap_evals.harbor_trials")
     p.add_argument("--usage-view", required=True, help="cap_evals.harbor_trial_usage")
     p.add_argument("--results-table", required=True, help="cap_evals.harbor_gate_results")
+    p.add_argument("--integrity-table", help="cap_evals.harbor_integrity; a trial whose latest scan is a hack counts as failed")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot")
@@ -162,6 +167,16 @@ def main() -> None:
         baseline_ids = [r.run_id for r in earlier if r.run_id not in flagged][:3]
     baseline = usage(baseline_ids) if baseline_ids else []
 
+    hacked = frozenset()
+    if a.integrity_table:
+        from pyspark.sql import Window
+        latest = Window.partitionBy("trial_id").orderBy(F.col("scanned_at").desc())
+        hacked = frozenset(r.trial_id for r in (
+            spark.table(a.integrity_table).where(F.col("run_id").isin([a.run_id, *baseline_ids]))
+            .withColumn("n", F.row_number().over(latest)).where((F.col("n") == 1) & (F.col("verdict") == "hack")).collect()))
+    # Hacks the verifier caught itself (integrity 0) already scored 0; they are counted here so the report shows every hack.
+    verifier_hacks = {r.trial_id for r in rows if (r.rewards or {}).get("integrity") == 0}
+
     # Per run, the service's primary model is the most common single destination; a trial that used another one ran on a fallback. Per run,
     # because a change of the service's primary model is itself something the gate compares.
     singles = defaultdict(Counter)
@@ -176,7 +191,7 @@ def main() -> None:
     def counted(rs):
         return [r for r in rs if r.reward_valid and r.reward is not None and not fell_back(r)]
 
-    cand, base = per_task(counted(rows)), per_task(counted(baseline))
+    cand, base = per_task(counted(rows), hacked), per_task(counted(baseline), hacked)
     stats = paired(cand, base, seed=int(hashlib.sha256(a.run_id.encode()).hexdigest(), 16) % 2**32) if base else {}
     verdict, reasons, stable_broken = decide(cand, base, stats)
     k = min((n for _, n in cand.values()), default=0)
@@ -193,6 +208,7 @@ def main() -> None:
         "gate/model_429s": sum(r.model_429s or 0 for r in rows),
         "gate/model_5xxs": sum(r.model_5xxs or 0 for r in rows),
         "gate/trials_without_gateway_rows": sum(not landed(r) for r in rows),
+        "gate/hack_trials": sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
     }
     if cand:
         metrics["gate/pass_at_1"] = statistics.fmean(c / n for c, n in cand.values())
@@ -216,6 +232,8 @@ def main() -> None:
         "metrics": metrics,
         "tasks": {t: {"candidate": cand.get(t), "baseline": base.get(t)} for t in sorted(set(cand) | set(base))},
         "fallback_trials": sorted(r.trial_name for r in rows if fell_back(r)),
+        "hack_trials": {r.trial_name: "trajectory" if r.trial_id in hacked else "verifier" for r in rows
+                        if r.trial_id in hacked or r.trial_id in verifier_hacks},
         "excluded_trials": {r.trial_name: r.outcome for r in rows if not r.reward_valid or r.reward is None},
     }
     by_cause = defaultdict(int)
@@ -229,7 +247,9 @@ def main() -> None:
         mlflow.log_dict(report, "gate/report.json")
     print(json.dumps(report, indent=2, default=str))
 
-    row = {name.removeprefix("gate/"): value for name, value in metrics.items() if not name.startswith("gate/pass_hat_")}
+    # harbor_gate_results has no column for the hack count: harbor_integrity holds the detail per trial.
+    row = {name.removeprefix("gate/"): value for name, value in metrics.items()
+           if not name.startswith("gate/pass_hat_") and name != "gate/hack_trials"}
     row.update({
         "run_id": a.run_id, "gated_at": datetime.now(timezone.utc), "trigger": a.trigger or None, "mlflow_run_id": logged[0].info.run_id,
         "suite": rows[0].suite, **report["slot"], "primary_model": primary.get(a.run_id), "verdict": verdict, "reasons": reasons,
