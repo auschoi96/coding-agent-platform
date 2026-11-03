@@ -7,9 +7,10 @@ resources:
         Databricks Sandbox per trial, then attaches each trial's verifier reward to its trace as MLflow feedback. Each trial is a row in
         cap_evals.harbor_trials, and the run is an MLflow run in the eval experiment; Harbor's own telemetry is off. Excluded trials
         (sandbox, transient provider, crashed CLI) are re-run once. The gate task compares the run with the last 3 earlier runs of the same
-        suite, harness, model and effort (or baseline_run_ids) and tags the MLflow run with its verdict (gate.verdict); advisory. Runs
-        nightly as the canary (bundle variables canary_cron, canary_pause_status); after a change to model services, policies, config or
-        harness pins, run it by hand (databricks bundle run cap_harbor_regression).
+        suite, harness, model and effort (or baseline_run_ids), tags the MLflow run with its verdict (gate.verdict) and appends it to
+        cap_evals.harbor_gate_results, which the eval dashboard and drift alerts read; advisory. Runs nightly as the canary (bundle
+        variables canary_cron, canary_pause_status); after a change to model services, policies, config or harness pins, run it by hand
+        (databricks bundle run cap_harbor_regression).
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
@@ -129,6 +130,10 @@ resources:
               - ${var.catalog}.cap_evals.harbor_trials
               - --usage-view
               - ${var.catalog}.cap_evals.harbor_trial_usage
+              - --results-table
+              - ${var.catalog}.cap_evals.harbor_gate_results
+              - --trigger
+              - "{{job.trigger.type}}"
               - --experiment
               - ${var.kit_folder}/cap-evals
               - --baseline-run-ids
@@ -163,7 +168,8 @@ resources:
         platform's own provider, whose fixed User-Agent misreports the Codex version in the usage rows, and gets its Genie MCP server.
         Results are rows in cap_evals.harbor_trials (gateway usage joined in cap_evals.harbor_trial_usage) and an MLflow run in the eval
         experiment; Harbor's own telemetry and Codex's analytics are off. Excluded trials are re-run once, and the gate task tags the MLflow
-        run with its verdict against the baseline (see cap-harbor-regression). Runs nightly with it.
+        run with its verdict against the baseline and records it in cap_evals.harbor_gate_results (see cap-harbor-regression). Runs
+        nightly with it.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1

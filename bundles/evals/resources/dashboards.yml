@@ -1,0 +1,10 @@
+resources:
+  dashboards:
+    evals:
+      display_name: Coding-agent evals
+      file_path: ../src/evals.lvdash.json
+      warehouse_id: ${var.eval_warehouse_id}
+      dataset_catalog: ${var.catalog}
+      dataset_schema: cap_evals
+      # Viewers query with their own rights: they need SELECT on the cap_evals tables (Terraform var.eval_readers) and CAN_USE on the warehouse.
+      embed_credentials: false
