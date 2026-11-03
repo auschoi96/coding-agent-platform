@@ -120,6 +120,16 @@ has no error-code column), or the budget block (its response is undocumented). T
   unclassified errors) is not an agent failure: re-run it. Readers come from Terraform `var.eval_readers`. Job `cap-record-trials` records runs that are
   already in the volume (empty `run_ids` records them all; recorded trials are skipped). Each Harbor job is also one MLflow run in the
   `cap-evals` experiment: the variant as params, outcome counts, Harbor's pass@k and tokens as metrics, Harbor's job files as artifacts.
+- **Nightly canary, and runs after a change.** Both eval Jobs run every night at 07:00 UTC with 5 attempts per task (bundle variables
+  `canary_cron` and `canary_pause_status`; set the latter to `PAUSED` to stop it). The kit adds no CI trigger. After you merge a change to
+  the model services, `policies/claude`, `config/` or the harness pins, start the Jobs once it has deployed:
+  `databricks bundle run cap_harbor_regression` and `databricks bundle run cap_harbor_codex` from `bundles/evals`, or `databricks jobs run-now`.
+  Before merging a change to a suite or task, check it without running anything (Python 3.12 with the Jobs' pins, `harbor @
+  git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d`, `databricks-sdk==0.158.0`, `dockerfile-parse`;
+  from `evals/harbor`): `HARBOR_TELEMETRY=0 PYTHONPATH=. harbor run -c suites/<suite>.yaml -a claude-code -m anthropic/<catalog>.cap_gateway.coding_default
+  -e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment -k 5 --dry-run`. It needs no workspace access, and a broken suite fails
+  with exit 1. In the first 5-attempt runs, each Job's Harbor task took about 35 minutes, and the canary cost about $1.60 a night at list
+  price (a lower bound). Installing the agent CLI timed out on 5 of 35 attempts, all recovered by the re-run (`docs/evidence/m6-nightly-canary.md`).
 - **Read the regression gate (advisory).** Each eval Job ends with a `gate` task that compares the run with its baseline: the last 3 earlier runs
   of the same suite version, harness, model service and effort, skipping runs it flagged (set `baseline_run_ids` to choose others). It counts
   only valid trials, compares pass rates task by task with a 95% interval and the minimum detectable effect (MDE), and flags a task that passed

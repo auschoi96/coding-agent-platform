@@ -37,6 +37,14 @@ variables:
   codex_version:
     description: Codex version Harbor installs in each trial. Same pin as the client image (clients/Dockerfile) and the kit's Codex model catalog.
     default: "0.166.0"
+  canary_cron:
+    description: >-
+      Quartz cron (UTC) of the nightly canary: both eval Jobs run their default suite with 5 attempts per task, and the gate compares each
+      night with the nights before. The two Jobs use different model services, so they run side by side.
+    default: "0 0 7 * * ?"
+  canary_pause_status:
+    description: UNPAUSED runs the nightly canary; PAUSED keeps the schedule without running it.
+    default: UNPAUSED
 
 # cap-eval reads the deployed code from the bundle folder; it needs no other permission on this bundle's resources.
 permissions:
