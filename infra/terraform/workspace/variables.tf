@@ -46,6 +46,12 @@ variable "obs_readers" {
   default     = ["austin.choi@databricks.com"]
 }
 
+variable "eval_readers" {
+  description = "Principals that read the eval results in cap_evals (harbor_trials and harbor_trial_usage): account groups, users or SP application IDs. They get USE_SCHEMA and SELECT on those two objects only, not the harbor_runs volume."
+  type        = list(string)
+  default     = ["austin.choi@databricks.com"]
+}
+
 variable "trace_writers" {
   description = "Principals whose Claude Code sessions the MLflow tracing plugin (policies/claude/tracing) writes to the cap-coding-agents trace tables: account groups, users or SP application IDs. They get SELECT and MODIFY on the tables, because the ingest path needs both; without a row filter that lets each writer read every row, prompts and responses included, so a non-empty list requires trace_row_filter_function. They need USE_CATALOG on the kit catalog already, the workspace-access entitlement, and CAN_EDIT on the experiment (bundles/core). cap-probe is always a writer, for the policy-accept check."
   type        = list(string)

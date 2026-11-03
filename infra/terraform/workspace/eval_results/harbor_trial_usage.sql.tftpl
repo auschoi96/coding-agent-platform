@@ -1,0 +1,67 @@
+WITH trial_sessions AS (
+  SELECT trial_id, explode(session_ids) AS session_id
+  FROM ${catalog}.cap_evals.harbor_trials
+),
+trial_requests AS (
+  SELECT s.trial_id, r.*
+  FROM trial_sessions s
+  JOIN ${catalog}.cap_obs.gateway_requests r ON r.client_session_id = s.session_id
+),
+trial_usage AS (
+  SELECT
+    trial_id,
+    count_if(service_type = 'MODEL_SERVICE') AS model_requests,
+    count_if(service_type = 'MODEL_SERVICE' AND status_code = 400) AS model_400s,
+    count_if(service_type = 'MODEL_SERVICE' AND status_code = 429) AS model_429s,
+    count_if(service_type = 'MODEL_SERVICE' AND status_code >= 500) AS model_5xxs,
+    count_if(service_type = 'MCP_SERVICE') AS mcp_requests,
+    array_sort(collect_set(CASE WHEN service_type = 'MODEL_SERVICE' THEN destination_model END)) AS destination_models,
+    sum(CASE WHEN service_type = 'MODEL_SERVICE' THEN input_tokens END) AS gateway_input_tokens,
+    sum(CASE WHEN service_type = 'MODEL_SERVICE' THEN output_tokens END) AS gateway_output_tokens
+  FROM trial_requests
+  GROUP BY trial_id
+),
+trial_model_tokens AS (
+  SELECT trial_id, event_date, service_name, destination_model, requester, sum(total_tokens) AS tokens
+  FROM trial_requests
+  WHERE service_type = 'MODEL_SERVICE'
+  GROUP BY ALL
+),
+requester_model_tokens AS (
+  SELECT event_date, service_name, destination_model, requester, sum(total_tokens) AS tokens
+  FROM ${catalog}.cap_obs.gateway_requests
+  WHERE service_type = 'MODEL_SERVICE'
+    AND requester IN (SELECT requester FROM trial_model_tokens)
+    AND event_date IN (SELECT event_date FROM trial_model_tokens)
+  GROUP BY ALL
+),
+-- Billing has no per-request cost: each trial gets its share of its requester's tokens on that day, service and destination model.
+cost AS (
+  SELECT t.trial_id, sum(c.list_cost * t.tokens / nullif(d.tokens, 0)) AS est_list_cost
+  FROM trial_model_tokens t
+  JOIN requester_model_tokens d USING (event_date, service_name, destination_model, requester)
+  JOIN ${catalog}.cap_obs.gateway_cost_daily c
+    ON c.usage_date = t.event_date AND c.service_name = t.service_name
+    AND c.destination_model = t.destination_model AND c.requester = t.requester
+  GROUP BY t.trial_id
+)
+SELECT
+  t.*,
+  CASE
+    WHEN NOT t.reward_valid THEN t.failure_cause
+    WHEN t.reward IS NULL THEN 'no_reward'
+    WHEN t.reward >= 1 THEN 'passed'
+    ELSE 'failed'
+  END AS outcome,
+  u.model_requests,
+  u.model_400s,
+  u.model_429s,
+  u.model_5xxs,
+  u.mcp_requests,
+  u.destination_models,
+  u.gateway_input_tokens,
+  u.gateway_output_tokens,
+  c.est_list_cost
+FROM ${catalog}.cap_evals.harbor_trials t
+LEFT JOIN trial_usage u USING (trial_id)
+LEFT JOIN cost c USING (trial_id)
