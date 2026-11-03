@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
@@ -40,7 +41,7 @@ def main() -> int:
     local_out = Path("/tmp/harbor-jobs") / run_id
     label = Path(a.suite).stem if a.suite else a.dataset or a.task.split("/")[-1]
 
-    # Claude Code's trace settings. Codex trials get none: Codex's own trace export (otel.trace_exporter) isn't set up, so they leave no traces.
+    # Claude Code's trace settings. Codex reads its own from config.toml (below).
     otel = {} if a.agent == "codex" else {
         "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
         "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
@@ -76,6 +77,22 @@ def main() -> int:
         cmd += ["--ae", f"{key}={value}"]
     if a.agent == "codex":
         gateway = {"OPENAI_BASE_URL": f"{host}/ai-gateway/codex/v1", "OPENAI_API_KEY": token}
+        # Codex takes trace export from config.toml only, so this run's token and labels go into an otel table on the kit's base file.
+        # The metrics exporter would otherwise follow Codex's analytics setting.
+        codex_config = tomllib.loads((Path(a.code_dir) / "codex" / "config.toml").read_text())
+        codex_config["otel"] = {
+            "log_user_prompt": True,
+            "metrics_exporter": "none",
+            "trace_exporter": {"otlp-http": {
+                "endpoint": f"{host}/api/2.0/otel/v1/traces",
+                "protocol": "binary",
+                "headers": {"Authorization": f"Bearer {token}", "X-Databricks-UC-Table-Name": a.spans_table},
+            }},
+            "span_attributes": {"harbor.task": label, "harbor.run": run_id, "cap.env": "dev"},
+        }
+        cmd += ["--ak", f"config={json.dumps(codex_config)}"]
+        # On default-image sandboxes the platform's Codex config wins and authenticates with `ug auth-token`, which takes this variable.
+        cmd += ["--ae", f"DATABRICKS_BEARER={token}"]
     else:
         gateway = {"ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic", "ANTHROPIC_AUTH_TOKEN": token}
     env = {

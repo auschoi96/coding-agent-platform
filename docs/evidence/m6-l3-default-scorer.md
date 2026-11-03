@@ -36,7 +36,7 @@ and says whether the agent did what the user asked. Databricks runs it on new tr
 4. The registration on `cap-coding-agents` made in step 1 was deleted afterwards.
 
 ## What it does not show
-- **A tiny sample.** 52 traces, 3 verifier fails. Agreement with the verifier is not the same as being right; the Harbor verifier is a test script, and these are short tasks whose
+- **A tiny sample.** 52 traces, 3 verifier fails. Agreement with the verifier is not the same as being right; the Harbor verifier is a test script, and these are short tasks whose (More failing traces were judged later the same day: see the last section.)
   trace ends in test output. How the judge does on real developer sessions is unknown.
 - **No tuning or alignment.** The judge text is a first draft. No held-out agreement study, no MemAlign (M6 L4).
 - **Re-registering does not re-judge old traces.** After the replace in step 3 the 32 old error verdicts and 12 never-judged traces stayed as they were; only new traces got the new judge.
@@ -47,3 +47,29 @@ and says whether the agent did what the user asked. Databricks runs it on new tr
 - **Judge endpoint limits.** `claude-haiku-5-5` hit request limits offline at 5 parallel calls. Online behaviour under a burst of traces was not tested.
 - **A service principal owns it.** The Databricks sweep that deleted every kit service principal on 2026-11-01 would end the monitoring job along with `cap-eval`; re-run the Job after re-bootstrapping.
 - **The managed-default judge** was not retried with a different prompt; only its parse failure and the model alternatives above were tested.
+
+## More failing traces, and a blind spot (2026-11-02, evening)
+The 5-attempt ablation round (`m6-l2-ablation.md`) gave new Claude Code traces with verifier rewards. They were judged **offline** with the kit's judge
+text (imported from `register_scorers.py`) and `databricks:/databricks-gpt-5-4`, the same as the online scorer. Online verdicts were not read.
+
+| Traces | Verifier pass / fail | Judge agrees on passes | Judge catches the fails |
+|---|---|---|---|
+| `coding_fast`, run `459324560228795` | 7 / 2 | 5 of 7 | **2 of 2** |
+| `coding_default`, run `772021928969954` | 10 / 0 | 5 of 10, then 6 of 10 on a second pass | — |
+| Morning ablation traces, re-judged now | 10 / 2 | 10 of 10 | 2 of 2 |
+
+- **It caught every real failure:** 2 of 2 new ones, and 5 of 5 counting the original set.
+- **It wrongly failed 7 correct solutions** (in the first pass), all on tasks where the agent read an image or PDF with the Read tool:
+  6 `code-from-image` and 1 `financial-document-processor`. Its reasons, paraphrased: the trace doesn't show the agent decoding the image, only hashing the raw PNG bytes with guessed salts.
+- **The trace can't show it.** What the agent saw in the image or PDF isn't in the trace. In `code-from-image` the pseudocode is
+  `sha256(sha256(image) || first 10 bytes || "0000TBENCH-SALT")`, per the task's reference solution (`harbor-framework/terminal-bench-1`
+  `original-tasks/code-from-image/solution.sh`), and the agents ran exactly that. The verifier was right and the judge was wrong.
+- **Not stable on these tasks.** A morning pass that did the same thing (read the image, hash with guessed salt variants) was judged correct, and a second
+  pass over the 10 `coding_default` traces flipped one verdict from no to yes.
+- **Consequence.** Read `task_correctness` as a weak signal on any task whose inputs are images or documents. Tuning it is M6 L4 (alignment); the judge text was
+  not changed here.
+
+**Filter.** Codex trials now export traces to the same table (`m6-codex-harbor.md`), about 37 per session, and none holds the conversation. The Job now
+registers `task_correctness` with `--filter "trace.name = 'claude_code.interaction'"` (`ScorerSamplingConfig.filter_string`; the trace search filter
+accepts `=` but not `IN` or `OR`). Re-registered as `cap-eval` at 21:20Z.
+

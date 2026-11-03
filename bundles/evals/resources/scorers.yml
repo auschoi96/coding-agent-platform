@@ -34,3 +34,7 @@ resources:
               - "1.0"
               - --model
               - ${var.scorer_judge_model}
+              # Claude Code sessions only. Codex exports about 37 traces per session, mostly bookkeeping, and none carries the
+              # conversation, so there is nothing for this judge to read (docs/evidence/m6-codex-harbor.md).
+              - --filter
+              - "trace.name = 'claude_code.interaction'"
