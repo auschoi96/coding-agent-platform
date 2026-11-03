@@ -13,6 +13,16 @@ from pathlib import Path
 from databricks.sdk import WorkspaceClient
 
 
+def scrub(root: Path, secret: str) -> int:
+    needle = secret.encode()
+    changed = 0
+    for path in root.rglob("*"):
+        if path.is_file() and not path.is_symlink() and needle in (data := path.read_bytes()):
+            path.write_bytes(data.replace(needle, b"<redacted>"))
+            changed += 1
+    return changed
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--suite", help="Harbor job config with datasets and tasks, relative to --code-dir (evals/harbor/suites)")
@@ -50,7 +60,9 @@ def main() -> int:
         "OTEL_LOGS_EXPORTER": "none",
         "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": f"{host}/api/2.0/otel/v1/traces",
-        "OTEL_EXPORTER_OTLP_TRACES_HEADERS": f"Authorization=Bearer {token},X-Databricks-UC-Table-Name={a.spans_table}",
+        # Harbor saves agent env verbatim in its run files unless the name looks secret. A ${VAR} reference is resolved from
+        # Harbor's own environment (set below) and saved as the reference.
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "${CAP_OTEL_TRACES_HEADERS}",
         "OTEL_LOG_USER_PROMPTS": "1",
         "OTEL_LOG_TOOL_DETAILS": "1",
         "OTEL_TRACES_EXPORT_INTERVAL": "1000",
@@ -92,9 +104,13 @@ def main() -> int:
         }
         cmd += ["--ak", f"config={json.dumps(codex_config)}"]
         # On default-image sandboxes the platform's Codex config wins and authenticates with `ug auth-token`, which takes this variable.
-        cmd += ["--ae", f"DATABRICKS_BEARER={token}"]
+        cmd += ["--ae", "DATABRICKS_BEARER=${DATABRICKS_TOKEN}"]
     else:
-        gateway = {"ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic", "ANTHROPIC_AUTH_TOKEN": token}
+        gateway = {
+            "ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic",
+            "ANTHROPIC_AUTH_TOKEN": token,
+            "CAP_OTEL_TRACES_HEADERS": f"Authorization=Bearer {token},X-Databricks-UC-Table-Name={a.spans_table}",
+        }
     env = {
         **os.environ,
         # The subprocess has no notebook context, so the runtime credential provider can't work there.
@@ -108,6 +124,8 @@ def main() -> int:
     # Suite task paths are relative to the code directory.
     proc = subprocess.run(cmd, env=env, cwd=a.code_dir)
     print(f"harbor exit {proc.returncode} after {time.time() - started:.0f}s")
+    # Codex's trace header can only be a literal in the config kwarg, which Harbor saves in config.json, lock.json and result.json.
+    print(f"removed the run's token from {scrub(local_out, token)} output files")
 
     dest = Path(a.volume) / run_id
     shutil.copytree(local_out, dest)

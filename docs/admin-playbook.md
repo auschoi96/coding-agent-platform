@@ -113,6 +113,11 @@ has no error-code column), or the budget block (its response is undocumented). T
   `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/ablation.yaml`). Its traces
   hold structure and timing but not the conversation, so the online scorer skips them and there are no reward feedback values: read results from `result.json`
   and the gateway usage rows (`docs/evidence/m6-codex-harbor.md`).
+- **Give eval agents credentials as references.** Harbor saves each run's agent settings in `config.json`, `lock.json` and `result.json` in the
+  `harbor_runs` volume, and it redacts an environment value only when its name looks secret (`KEY`, `TOKEN`, `AUTH` and the like). Pass any
+  credential you add to a trial as `--ae NAME=${HOST_VAR}`, with the value in the orchestrator's environment: Harbor saves the reference. The
+  orchestrator also removes the run's own token from every output file before the copy. Credentials you put in agent kwargs (such as Codex's
+  `config`) are saved as given (`docs/evidence/m6-harbor-run-secrets.md`).
 
 ## 7. When things go wrong
 **All kit service principals were deleted** (an automated account-wide sweep did this once, on 2026-11-01; recovery took about an hour).
