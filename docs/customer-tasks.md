@@ -4,7 +4,8 @@ The kit's default suites are smoke tests: public Terminal-Bench tasks plus one k
 harnesses, models and policies on work that looks like yours, build tasks from your own repository's history. Each merged pull request
 that fixed a bug, and came with tests, becomes one task:
 - **the agent** gets your repository just before the pull request (no history) and an issue-style description of the problem;
-- **the grader** is the pull request's own tests, run in a separate sandbox the agent can't touch;
+- **the grader** is the pull request's own tests, run in a separate sandbox the agent can't touch. It scores 0 if the agent changed the
+  test setup around them (test helpers, data, `conftest.py` and other Python start-up hooks), and records that as `integrity` 0;
 - **the check that the task measures something:** the pull request's own diff must score 1 (the oracle) and doing nothing must score 0
   (the null agent), on Databricks, before the task counts.
 
@@ -36,8 +37,9 @@ repository, don't put credentials in a task. Use one of these instead:
 - **A snapshot in the task.** Put `git archive <base sha>` output under `environment/repo/` and replace the download with `COPY repo/ /app/`.
   The task carries your source code, so keep the eval repository as private as the source.
 - **A prebuilt image per base commit.** Push it to Artifact Registry, set `[environment] docker_image` in `task.toml`, and derive its
-  `-sandbox` copy with `evals/harbor/sandbox-image/Dockerfile` (`.github/workflows/sandbox-images.yml`). Versions can't be deleted, so push
-  only reviewed images.
+  `-sandbox` copy with `evals/harbor/sandbox-image/Dockerfile` (`.github/workflows/sandbox-images.yml`). Build `/opt/cap-base.sha256` into
+  it the way the template's Dockerfile does, because the verifier's integrity check needs it. Versions can't be deleted, so push only
+  reviewed images.
 
 ## Prove each task, then use it
 Add the tasks to a suite file, merge, and run the eval Job twice from `bundles/evals`:
@@ -54,3 +56,5 @@ only within the same set of tasks (the suite digest), so adding or changing a ta
   Your own private history doesn't have this problem.
 - Sandboxes don't restrict network egress (gap 48), so an agent could look up a public project's fix online. The integrity checks
   (M6 Phase 2) are meant to catch that.
+- The verifier's integrity check covers test setup files only. Code under test that patches the test framework when it is imported
+  isn't caught by it.
