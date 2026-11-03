@@ -1,7 +1,8 @@
 # Evidence: the eval Job's token in Harbor's run files, and the fix (2026-11-03)
 
-Found while designing the M6 results table: every run in the `harbor_runs` volume held the eval Job's runtime token (cap-eval's, a
-`dkea…` token) in plain text. Values were never printed; checks report paths, lengths and counts only.
+Found while designing the M6 results table: 24 of the 28 runs from before the fix held the eval Job's runtime token (cap-eval's, a
+`dkea…` token) in plain text in the `harbor_runs` volume. The other four are the first Codex runs, from before trace export and
+`DATABRICKS_BEARER` were added. Values were never printed; checks report paths, lengths and counts only.
 
 ## What was found
 - **Where:** `config.json`, `lock.json` and `result.json`, at job and trial level, for both Jobs. Logs, trajectories and session files of the
@@ -38,6 +39,6 @@ because only the saved copies change, not what the sandbox receives.
   task's local disk during the run.
 
 ## Runs before the fix
-A read-only scan of the whole volume (1,908 files, 445 MB) found the token in 410 files, all `config.json`, `lock.json` or `result.json`, and
-nothing JWT-shaped. A one-off local script (not kit code) rewrites those files with the token replaced and changes nothing else, so the
+A read-only scan of the whole volume (1,908 files, 445 MB) found the token in 410 files in 24 runs, all `config.json`, `lock.json` or
+`result.json`, and nothing JWT-shaped. A rescan after the verification runs (2,126 files) found the same 410 files and none in runs after the fix. A one-off local script (not kit code) rewrites those files with the token replaced and changes nothing else, so the
 trial records the other evidence files cite stay in place.
