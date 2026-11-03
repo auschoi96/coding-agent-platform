@@ -67,7 +67,8 @@ variable "trace_row_filter_function" {
 variable "trace_readers" {
   description = "Principals exempt from the trace row filter (account groups, users or SP application IDs): the people or service that analyse traces. Only used when trace_row_filter_function is set."
   type        = list(string)
-  default     = []
+  # Trial 2026-11-02, step 2: the developer is both a writer and a reader, to test that the exemption wins. Reverted after the trial.
+  default = ["austin.choi@databricks.com"]
 }
 
 variable "grant_policies" {
