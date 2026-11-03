@@ -1,0 +1,134 @@
+"""Rows for the eval results table, one per Harbor trial (cap_evals.harbor_trials, infra/terraform/workspace/eval_results.tf).
+
+harbor_job.py records each run after copying it to the volume. Run as a script, this records runs that are already in the volume (the
+backfill, or a run whose recording failed); trials already in the table are skipped. Runs recorded this way have no kit commit or policy
+digest, and their suite comes from the Job run's parameters.
+"""
+
+import argparse
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+from harbor.models.trial.error_policy import policy_for
+
+
+def digest(roots: list[Path]) -> str | None:
+    """SHA-256 over the files under each root (a file or a directory), by path and content."""
+    h = hashlib.sha256()
+    found = False
+    for root in roots:
+        for f in sorted([root] if root.is_file() else (x for x in root.rglob("*") if x.is_file())):
+            h.update(str(f.relative_to(root.parent)).encode() + b"\0" + f.read_bytes() + b"\0")
+            found = True
+    return h.hexdigest() if found else None
+
+
+def session_ids(trial_dir: Path) -> list[str]:
+    # Claude Code keeps <session id>.jsonl per project, Codex rollout-<time>-<session id>.jsonl; both IDs are the usage rows' client_session_id.
+    claude = [f.stem for f in trial_dir.glob("agent/sessions/projects/*/*.jsonl")]
+    codex = [f.stem[-36:] for f in trial_dir.glob("agent/sessions/*/*/*/rollout-*.jsonl")]
+    return sorted(claude + codex)
+
+
+def _ts(value: str | None) -> datetime | None:
+    return datetime.fromisoformat(value) if value else None
+
+
+def _seconds(phase: dict | None) -> float | None:
+    if not phase or not phase.get("started_at") or not phase.get("finished_at"):
+        return None
+    return (_ts(phase["finished_at"]) - _ts(phase["started_at"])).total_seconds()
+
+
+def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | None, policy_digest: str | None) -> list[dict]:
+    found = [(p.parent, json.loads(p.read_text())) for p in sorted(run_dir.glob("*/*/result.json"))]
+    checksums = sorted({r["task_checksum"] for _, r in found if r.get("task_checksum")})
+    # Equal digests mean the same tasks at the same content, whatever the suite file is called.
+    suite_digest = hashlib.sha256("\n".join(checksums).encode()).hexdigest() if checksums else None
+    recorded_at = datetime.now(timezone.utc)
+    rows = []
+    for trial_dir, r in found:
+        agent = r.get("agent_info") or {}
+        usage = r.get("agent_result") or {}
+        exc = r.get("exception_info")
+        policy = policy_for(exc["exception_type"]) if exc else None
+        rewards = {k: float(v) for k, v in ((r.get("verifier_result") or {}).get("rewards") or {}).items()}
+        rows.append({
+            "run_id": run_id,
+            "kit_commit": kit_commit,
+            "suite": suite,
+            "suite_digest": suite_digest,
+            "harness": agent.get("name") or r["config"]["agent"]["name"],
+            "harness_version": agent.get("version"),
+            "model": (agent.get("model_info") or {}).get("name"),
+            "reasoning_effort": r["config"]["agent"].get("kwargs", {}).get("reasoning_effort"),
+            "policy_digest": policy_digest,
+            "trial_id": r["id"],
+            "trial_name": r["trial_name"],
+            "task_name": r.get("task_name"),
+            "task_checksum": r.get("task_checksum"),
+            "session_ids": session_ids(trial_dir),
+            "reward": rewards.get("reward"),
+            "rewards": rewards,
+            "exception_type": exc["exception_type"] if exc else None,
+            "exception_message": exc["exception_message"][:2000] if exc else None,
+            "failure_cause": policy.cause.value if policy else None,
+            "retryable": policy.retry if policy else None,
+            "reward_valid": policy is None or policy.reward_valid,
+            "input_tokens": usage.get("n_input_tokens"),
+            "cache_tokens": usage.get("n_cache_tokens"),
+            "output_tokens": usage.get("n_output_tokens"),
+            "started_at": _ts(r.get("started_at")),
+            "finished_at": _ts(r.get("finished_at")),
+            "environment_setup_sec": _seconds(r.get("environment_setup")),
+            "agent_setup_sec": _seconds(r.get("agent_setup")),
+            "agent_sec": _seconds(r.get("agent_execution")),
+            "verifier_sec": _seconds(r.get("verifier")),
+            "recorded_at": recorded_at,
+        })
+    return rows
+
+
+def append(spark, table: str, rows: list[dict]) -> int:
+    """Append the rows whose trial isn't in the table yet; returns how many were written."""
+    existing = set()
+    for run_id in sorted({r["run_id"] for r in rows}):
+        existing |= {x.trial_id for x in spark.sql(f"SELECT trial_id FROM {table} WHERE run_id = :run", args={"run": run_id}).collect()}
+    new = [r for r in rows if r["trial_id"] not in existing]
+    if not new:
+        return 0
+    schema = spark.table(table).schema
+    if missing := set(new[0]) - set(schema.fieldNames()):
+        raise RuntimeError(f"{table} has no column for {sorted(missing)}; add it in infra/terraform/workspace/eval_results.tf first")
+    spark.createDataFrame([tuple(r.get(name) for name in schema.fieldNames()) for r in new], schema).write.mode("append").saveAsTable(table)
+    return len(new)
+
+
+def main() -> None:
+    from databricks.sdk import WorkspaceClient
+    from pyspark.sql import SparkSession
+
+    p = argparse.ArgumentParser()
+    p.add_argument("--run-ids", default="", help="Space-separated job-<id> run directories; empty records every run in the volume")
+    p.add_argument("--volume", required=True)
+    p.add_argument("--table", required=True)
+    a = p.parse_args()
+
+    w = WorkspaceClient()
+    spark = SparkSession.builder.getOrCreate()
+    run_ids = a.run_ids.split() or sorted(d.name for d in Path(a.volume).iterdir() if d.is_dir() and d.name.startswith("job-"))
+    for run_id in run_ids:
+        try:
+            run = w.jobs.get_run(int(run_id.removeprefix("job-")))
+            params = {x.name: x.value if x.value is not None else x.default for x in run.job_parameters or []}
+        except Exception as e:  # noqa: BLE001 - a run outside the Jobs' history (local, expired) keeps its trials, without a suite
+            print(run_id, f"no Job run parameters ({type(e).__name__})")
+            params = {}
+        rows = trial_rows(Path(a.volume) / run_id, run_id, suite=params.get("suite"), kit_commit=None, policy_digest=None)
+        print(run_id, f"recorded {append(spark, a.table, rows)} of {len(rows)} trials")
+
+
+if __name__ == "__main__":
+    main()

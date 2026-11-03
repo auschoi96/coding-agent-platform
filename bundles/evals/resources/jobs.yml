@@ -21,7 +21,8 @@ resources:
           default: "4"
       environments:
         - environment_key: harbor
-          spec:
+          # The other Jobs reuse this spec (*harbor_env), so the Harbor and SDK pins live here only.
+          spec: &harbor_env
             environment_version: "4"
             dependencies:
               # The Dockerfile replay module isn't in a Harbor release yet.
@@ -73,6 +74,10 @@ resources:
               - ${resources.volumes.harbor_runs.volume_path}
               - --spans-table
               - ${var.catalog}.cap_traces.cap_evals_otel_spans
+              - --results-table
+              - ${var.catalog}.cap_evals.harbor_trials
+              - --kit-commit
+              - ${bundle.git.commit}
         - task_key: rewards
           depends_on:
             - task_key: harbor
@@ -118,13 +123,7 @@ resources:
           default: "4"
       environments:
         - environment_key: harbor
-          spec:
-            environment_version: "4"
-            # Same pins as cap_harbor_regression's harbor environment; change both together.
-            dependencies:
-              - harbor @ git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d
-              - databricks-sdk==0.158.0
-              - dockerfile-parse
+          spec: *harbor_env
       tasks:
         - task_key: harbor
           environment_key: harbor
@@ -157,3 +156,38 @@ resources:
               - ${resources.volumes.harbor_runs.volume_path}
               - --spans-table
               - ${var.catalog}.cap_traces.cap_evals_otel_spans
+              - --results-table
+              - ${var.catalog}.cap_evals.harbor_trials
+              - --kit-commit
+              - ${bundle.git.commit}
+
+    cap_record_trials:
+      name: cap-record-trials
+      description: >-
+        Records Harbor runs that are already in the harbor_runs volume in the results table cap_evals.harbor_trials, one row per trial
+        (evals/harbor/cap_harbor/results.py). The eval Jobs record their own runs; use this for runs from before the table existed or a run
+        whose recording failed. Trials already in the table are skipped. Leave run_ids empty to record every run in the volume. These rows
+        have no kit commit or policy digest.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      parameters:
+        - name: run_ids
+          default: ""
+      environments:
+        - environment_key: harbor
+          spec: *harbor_env
+      tasks:
+        - task_key: record
+          environment_key: harbor
+          max_retries: 0
+          timeout_seconds: 1800
+          spark_python_task:
+            python_file: ../../../evals/harbor/cap_harbor/results.py
+            parameters:
+              - --run-ids
+              - "{{job.parameters.run_ids}}"
+              - --volume
+              - ${resources.volumes.harbor_runs.volume_path}
+              - --table
+              - ${var.catalog}.cap_evals.harbor_trials

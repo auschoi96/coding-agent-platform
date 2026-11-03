@@ -111,8 +111,14 @@ has no error-code column), or the budget block (its response is undocumented). T
   (`docs/evidence/m6-l3-default-scorer.md`).
 - **Run Codex through the eval harness.** Job `cap-harbor-codex` (`databricks bundle run cap_harbor_codex`, or `databricks jobs run-now` with `suite`, `model`,
   `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/ablation.yaml`). Its traces
-  hold structure and timing but not the conversation, so the online scorer skips them and there are no reward feedback values: read results from `result.json`
-  and the gateway usage rows (`docs/evidence/m6-codex-harbor.md`).
+  hold structure and timing but not the conversation, so the online scorer skips them and there are no reward feedback values: read results from the results
+  table below (`docs/evidence/m6-codex-harbor.md`).
+- **Read eval results.** Both eval Jobs append one row per trial to `cap_evals.harbor_trials`: the variant (harness and version, model, effort, policy
+  digest, kit commit), the suite and a digest of its tasks, the reward, Harbor's failure cause with its retry and reward-valid flags, tokens and phase
+  times. `cap_evals.harbor_trial_usage` adds an `outcome` and each trial's gateway rows: requests by status, destination models (a fallback shows as a
+  second model) and an estimated list cost; usage rows lag about 25 minutes and billing longer. A trial whose reward isn't valid (sandbox, provider or
+  unclassified errors) is not an agent failure: re-run it. Readers come from Terraform `var.eval_readers`. Job `cap-record-trials` records runs that are
+  already in the volume (empty `run_ids` records them all; recorded trials are skipped).
 - **Give eval agents credentials as references.** Harbor saves each run's agent settings in `config.json`, `lock.json` and `result.json` in the
   `harbor_runs` volume, and it redacts an environment value only when its name looks secret (`KEY`, `TOKEN`, `AUTH` and the like). Pass any
   credential you add to a trial as `--ae NAME=${HOST_VAR}`, with the value in the orchestrator's environment: Harbor saves the reference. The
