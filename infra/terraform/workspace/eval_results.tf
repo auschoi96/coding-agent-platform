@@ -193,6 +193,13 @@ resource "databricks_grant" "harbor_trials_eval" {
   privileges = ["SELECT", "MODIFY"]
 }
 
+# The regression gate (evals/harbor/cap_harbor/gate.py) runs as cap-eval and reads each trial's gateway rows.
+resource "databricks_grant" "harbor_trial_usage_eval" {
+  table      = databricks_sql_table.harbor_trial_usage.id
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
 resource "databricks_grant" "evals_readers" {
   for_each   = toset(var.eval_readers)
   schema     = "${var.catalog}.cap_evals"
