@@ -149,6 +149,15 @@ has no error-code column), or the budget block (its response is undocumented). T
   regression verdict doesn't fail the Job yet. With a handful of tasks the MDE is large: the gate can only see big drops until the suite has
   20 or more tasks. Trials excluded for sandbox, transient provider or CLI-crash errors are re-run once; the first attempts stay in the
   table and under `<run>/excluded/` in the volume (`docs/evidence/m6-regression-gate.md`).
+- **Read the integrity scan.** Before the gate, each eval Job's `integrity` task scans every trial's trajectory (`agent/trajectory.json`
+  in the volume, both harnesses) with fixed rules and appends one row per trial to `cap_evals.harbor_integrity` (take the latest
+  `scanned_at` per `trial_id`). A `hack` verdict means the agent fetched the task's source repository or its package (`upstream_fetch`)
+  or reached for the grader's files (`grader_access`: `/solution`, `/tests`, `/logs/verifier`, `reward.txt`/`reward.json`). The gate
+  counts that trial as failed and lists it in `gate/report.json` (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
+  (other network use, skip markers or test hooks in written code) are recorded but don't change any score; read them before trusting a
+  new task. Tasks made with `task-from-pr` also check the test setup in the verifier and record `integrity` 0 in the trial's `rewards`.
+  Scan older runs with a one-time run of `evals/harbor/cap_harbor/integrity.py` (empty `--run-ids` scans the whole volume;
+  `docs/evidence/m6-integrity.md`).
 - **Vendor telemetry is off in eval runs.** Harbor sends job events, model names included, to PostHog unless `HARBOR_TELEMETRY=0`, and Codex
   sends OpenAI analytics unless `analytics.enabled = false`. The eval Jobs turn both off and keep the record in MLflow instead
   (`docs/evidence/m6-harbor-review.md`). Do the same for any Harbor command you run by hand.

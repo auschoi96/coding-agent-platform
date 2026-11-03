@@ -88,11 +88,16 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
     return rows
 
 
-def append(spark, table: str, rows: list[dict]) -> int:
-    """Append the rows whose trial isn't in the table yet; returns how many were written."""
+def append(spark, table: str, rows: list[dict], same: tuple[str, ...] = ()) -> int:
+    """Append the rows whose trial isn't in the table yet (with the same values in the `same` columns, e.g. the integrity scan's
+    rules_version, which every row shares); returns how many were written."""
+    if not rows:
+        return 0
     existing = set()
+    match = "".join(f" AND {col} = :{col}" for col in same)
     for run_id in sorted({r["run_id"] for r in rows}):
-        existing |= {x.trial_id for x in spark.sql(f"SELECT trial_id FROM {table} WHERE run_id = :run", args={"run": run_id}).collect()}
+        args = {"run": run_id, **{col: rows[0][col] for col in same}}
+        existing |= {x.trial_id for x in spark.sql(f"SELECT trial_id FROM {table} WHERE run_id = :run{match}", args=args).collect()}
     new = [r for r in rows if r["trial_id"] not in existing]
     if not new:
         return 0

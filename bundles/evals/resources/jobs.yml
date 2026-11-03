@@ -6,7 +6,8 @@ resources:
         Advisory regression eval: Harbor runs a suite of coding tasks with Claude Code through the kit gateway, one
         Databricks Sandbox per trial, then attaches each trial's verifier reward to its trace as MLflow feedback. Each trial is a row in
         cap_evals.harbor_trials, and the run is an MLflow run in the eval experiment; Harbor's own telemetry is off. Excluded trials
-        (sandbox, transient provider, crashed CLI) are re-run once. The gate task compares the run with the last 3 earlier runs of the same
+        (sandbox, transient provider, crashed CLI) are re-run once. The integrity task scans each trial's trajectory for reward hacking
+        (upstream fetches, grader access) into cap_evals.harbor_integrity. The gate task, which counts a hack as a failure, compares the run with the last 3 earlier runs of the same
         suite, harness, model and effort (or baseline_run_ids), tags the MLflow run with its verdict (gate.verdict) and appends it to
         cap_evals.harbor_gate_results, which the eval dashboard and drift alerts read; advisory. Runs nightly as the canary (bundle
         variables canary_cron, canary_pause_status); after a change to model services, policies, config or harness pins, run it by hand
@@ -113,10 +114,31 @@ resources:
               - ${var.catalog}.cap_evals.harbor_trials
               - --experiment
               - ${var.kit_folder}/cap-evals
+        # Deterministic rules over each trial's trajectory (evals/harbor/cap_harbor/integrity.py), one row per trial in cap_evals.harbor_integrity;
+        # the gate counts a trial with a hack finding as failed.
+        - task_key: integrity
+          depends_on:
+            - task_key: harbor
+          run_if: ALL_DONE
+          environment_key: harbor
+          max_retries: 0
+          timeout_seconds: 900
+          spark_python_task:
+            python_file: ../../../evals/harbor/cap_harbor/integrity.py
+            parameters: &integrity_params
+              - --run-ids
+              - job-{{job.run_id}}
+              - --volume
+              - ${resources.volumes.harbor_runs.volume_path}
+              - --code-dir
+              - ${workspace.file_path}/evals/harbor
+              - --table
+              - ${var.catalog}.cap_evals.harbor_integrity
         # Advisory: compares the run with its baseline task by task and logs the verdict to the run's MLflow run; a regression verdict doesn't fail the Job.
         - task_key: gate
           depends_on:
             - task_key: mlflow_run
+            - task_key: integrity
           environment_key: mlflow
           max_retries: 0
           # It waits up to 45 minutes after the last trial for the gateway usage rows.
@@ -132,6 +154,8 @@ resources:
               - ${var.catalog}.cap_evals.harbor_trial_usage
               - --results-table
               - ${var.catalog}.cap_evals.harbor_gate_results
+              - --integrity-table
+              - ${var.catalog}.cap_evals.harbor_integrity
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment
@@ -167,8 +191,8 @@ resources:
         because Harbor always starts Codex in bypass mode, which the tier refuses (gap 47). On default-image sandboxes Codex uses the
         platform's own provider, whose fixed User-Agent misreports the Codex version in the usage rows, and gets its Genie MCP server.
         Results are rows in cap_evals.harbor_trials (gateway usage joined in cap_evals.harbor_trial_usage) and an MLflow run in the eval
-        experiment; Harbor's own telemetry and Codex's analytics are off. Excluded trials are re-run once, and the gate task tags the MLflow
-        run with its verdict against the baseline and records it in cap_evals.harbor_gate_results (see cap-harbor-regression). Runs
+        experiment; Harbor's own telemetry and Codex's analytics are off. Excluded trials are re-run once, the integrity task scans each trajectory
+        (see cap-harbor-regression), and the gate task tags the MLflow run with its verdict against the baseline and records it in cap_evals.harbor_gate_results (see cap-harbor-regression). Runs
         nightly with it.
       run_as:
         service_principal_name: ${var.eval_application_id}
@@ -250,9 +274,20 @@ resources:
               - ${var.catalog}.cap_evals.harbor_trials
               - --experiment
               - ${var.kit_folder}/cap-evals
+        - task_key: integrity
+          depends_on:
+            - task_key: harbor
+          run_if: ALL_DONE
+          environment_key: harbor
+          max_retries: 0
+          timeout_seconds: 900
+          spark_python_task:
+            python_file: ../../../evals/harbor/cap_harbor/integrity.py
+            parameters: *integrity_params
         - task_key: gate
           depends_on:
             - task_key: mlflow_run
+            - task_key: integrity
           environment_key: mlflow
           max_retries: 0
           timeout_seconds: 3600
