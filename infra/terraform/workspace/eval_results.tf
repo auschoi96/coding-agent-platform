@@ -40,7 +40,7 @@ resource "databricks_sql_table" "harbor_trials" {
   column {
     name    = "suite_digest"
     type    = "string"
-    comment = "SHA-256 over the suite file and the checksums of the tasks that ran: equal digests mean the same suite version."
+    comment = "SHA-256 over the sorted checksums of the tasks that ran: equal digests mean the same tasks at the same content."
   }
   column {
     name     = "harness"
