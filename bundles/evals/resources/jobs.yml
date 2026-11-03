@@ -4,7 +4,8 @@ resources:
       name: cap-harbor-regression
       description: >-
         Advisory regression eval: Harbor runs a suite of coding tasks with Claude Code through the kit gateway, one
-        Databricks Sandbox per trial, then attaches each trial's verifier reward to its trace as MLflow feedback.
+        Databricks Sandbox per trial, then attaches each trial's verifier reward to its trace as MLflow feedback. Each trial is a row in
+        cap_evals.harbor_trials, and the run is an MLflow run in the eval experiment; Harbor's own telemetry is off.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
@@ -29,8 +30,8 @@ resources:
               - harbor @ git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d
               - databricks-sdk==0.158.0
               - dockerfile-parse
-        - environment_key: rewards
-          spec:
+        - environment_key: mlflow
+          spec: &mlflow_env
             environment_version: "4"
             dependencies:
               - mlflow==3.17.2
@@ -78,12 +79,31 @@ resources:
               - ${var.catalog}.cap_evals.harbor_trials
               - --kit-commit
               - ${bundle.git.commit}
+        # The run record that Harbor would otherwise send to PostHog (HARBOR_TELEMETRY=0), as an MLflow run in the eval experiment.
+        - task_key: mlflow_run
+          depends_on:
+            - task_key: harbor
+          run_if: ALL_DONE
+          environment_key: mlflow
+          max_retries: 0
+          timeout_seconds: 900
+          spark_python_task:
+            python_file: ../../../evals/harbor/log_run.py
+            parameters:
+              - --run-id
+              - job-{{job.run_id}}
+              - --volume
+              - ${resources.volumes.harbor_runs.volume_path}
+              - --table
+              - ${var.catalog}.cap_evals.harbor_trials
+              - --experiment
+              - ${var.kit_folder}/cap-evals
         - task_key: rewards
           depends_on:
             - task_key: harbor
           # Attach whatever finished, even when some trials errored.
           run_if: ALL_DONE
-          environment_key: rewards
+          environment_key: mlflow
           max_retries: 0
           timeout_seconds: 1800
           spark_python_task:
@@ -106,7 +126,8 @@ resources:
         not the conversation, so there is no rewards task and the online scorer skips them. The kit's Codex policy tier is not installed,
         because Harbor always starts Codex in bypass mode, which the tier refuses (gap 47). On default-image sandboxes Codex uses the
         platform's own provider, whose fixed User-Agent misreports the Codex version in the usage rows, and gets its Genie MCP server.
-        Results are in the harbor_runs volume (result.json per trial) and in the gateway usage rows.
+        Results are rows in cap_evals.harbor_trials (gateway usage joined in cap_evals.harbor_trial_usage) and an MLflow run in the eval
+        experiment; Harbor's own telemetry and Codex's analytics are off.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
@@ -124,6 +145,8 @@ resources:
       environments:
         - environment_key: harbor
           spec: *harbor_env
+        - environment_key: mlflow
+          spec: *mlflow_env
       tasks:
         - task_key: harbor
           environment_key: harbor
@@ -160,6 +183,25 @@ resources:
               - ${var.catalog}.cap_evals.harbor_trials
               - --kit-commit
               - ${bundle.git.commit}
+        # The run record that Harbor would otherwise send to PostHog (HARBOR_TELEMETRY=0), as an MLflow run in the eval experiment.
+        - task_key: mlflow_run
+          depends_on:
+            - task_key: harbor
+          run_if: ALL_DONE
+          environment_key: mlflow
+          max_retries: 0
+          timeout_seconds: 900
+          spark_python_task:
+            python_file: ../../../evals/harbor/log_run.py
+            parameters:
+              - --run-id
+              - job-{{job.run_id}}
+              - --volume
+              - ${resources.volumes.harbor_runs.volume_path}
+              - --table
+              - ${var.catalog}.cap_evals.harbor_trials
+              - --experiment
+              - ${var.kit_folder}/cap-evals
 
     cap_record_trials:
       name: cap-record-trials

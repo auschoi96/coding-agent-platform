@@ -1,0 +1,94 @@
+"""Log a Harbor job as one MLflow run in the eval experiment (the eval Jobs' last task).
+
+Harbor's own job telemetry goes to PostHog, so the Jobs turn it off (HARBOR_TELEMETRY=0) and keep the record on Databricks instead: the
+variant as params, outcome counts, rewards, Harbor's pass@k and tokens as metrics, and Harbor's job config, lock and result files as
+artifacts. Counts come from cap_evals.harbor_trials, so they match the results table. One run per Harbor job: a Job repair doesn't log twice.
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import mlflow
+from pyspark.sql import SparkSession
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--volume", required=True)
+    p.add_argument("--table", required=True)
+    p.add_argument("--experiment", required=True)
+    a = p.parse_args()
+
+    spark = SparkSession.builder.getOrCreate()
+    rows = spark.sql(f"SELECT * FROM {a.table} WHERE run_id = :run", args={"run": a.run_id}).collect()
+    if not rows:
+        raise RuntimeError(f"No rows for {a.run_id} in {a.table}: the harbor task recorded nothing (see its output)")
+
+    mlflow.set_tracking_uri("databricks")
+    experiment = mlflow.set_experiment(a.experiment)
+    if done := mlflow.search_runs([experiment.experiment_id], filter_string=f"tags.`harbor.run` = '{a.run_id}'", output_format="list"):
+        print(a.run_id, "already logged as MLflow run", done[0].info.run_id)
+        return
+
+    first = rows[0]
+    valid = [r for r in rows if r.reward_valid]
+    passed = [r for r in valid if (r.reward or 0) >= 1]
+    tasks = {r.task_name for r in rows}
+    job_dir = next((d for d in sorted((Path(a.volume) / a.run_id).iterdir()) if d.is_dir()), None)
+    lock = json.loads((job_dir / "lock.json").read_text()) if job_dir and (job_dir / "lock.json").exists() else {}
+    stats = json.loads((job_dir / "result.json").read_text()).get("stats", {}) if job_dir and (job_dir / "result.json").exists() else {}
+
+    metrics = {
+        "trials": len(rows),
+        "tasks": len(tasks),
+        "passed": len(passed),
+        "failed": len(valid) - len(passed),
+        # Sandbox, provider and unclassified errors: re-run, never an agent failure (Harbor's reward_valid).
+        "excluded": len(rows) - len(valid),
+        "errored": sum(r.exception_type is not None for r in rows),
+        "pass_rate": len(passed) / len(valid) if valid else 0.0,
+        "mean_reward": sum(r.reward or 0 for r in valid) / len(valid) if valid else 0.0,
+        "input_tokens": sum(r.input_tokens or 0 for r in rows),
+        "cache_tokens": sum(r.cache_tokens or 0 for r in rows),
+        "output_tokens": sum(r.output_tokens or 0 for r in rows),
+        "n_retries": stats.get("n_retries", 0),
+    }
+    starts = [r.started_at for r in rows if r.started_at]
+    ends = [r.finished_at for r in rows if r.finished_at]
+    if starts and ends:
+        metrics["duration_sec"] = (max(ends) - min(starts)).total_seconds()
+    # Harbor's unbiased pass@k per eval group (agent__model__dataset); it reports k in {2, 4, 5, 8, 10, ...} up to the attempts per task.
+    for group, ev in (stats.get("evals") or {}).items():
+        for k, value in (ev.get("pass_at_k") or {}).items():
+            metrics[f"pass_at_{k}/{group.rsplit('__', 1)[-1]}"] = value
+
+    params = {
+        "harness": first.harness,
+        "harness_version": first.harness_version,
+        "model": first.model,
+        "reasoning_effort": first.reasoning_effort,
+        "suite": first.suite,
+        "suite_digest": first.suite_digest,
+        "policy_digest": first.policy_digest,
+        "kit_commit": first.kit_commit,
+        "attempts_per_task": max(sum(r.task_name == t for r in rows) for t in tasks),
+    }
+    tags = {
+        "harbor.run": a.run_id,
+        "harbor.version": (lock.get("harbor") or {}).get("version"),
+        "harbor.commit": (lock.get("harbor") or {}).get("git_commit_hash"),
+        "exception_types": ",".join(sorted({r.exception_type for r in rows if r.exception_type})),
+    }
+    with mlflow.start_run(run_name=a.run_id, tags={k: v for k, v in tags.items() if v}) as run:
+        mlflow.log_params({k: v for k, v in params.items() if v is not None})
+        mlflow.log_metrics(metrics)
+        for name in ("config.json", "lock.json", "result.json"):
+            if job_dir and (job_dir / name).exists():
+                mlflow.log_artifact(str(job_dir / name), "harbor")
+    print(a.run_id, "logged as MLflow run", run.info.run_id, json.dumps(metrics))
+
+
+if __name__ == "__main__":
+    main()
