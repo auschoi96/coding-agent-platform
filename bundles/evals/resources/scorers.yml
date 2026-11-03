@@ -6,7 +6,8 @@ resources:
         Registers and starts the kit's default online scorer, task_correctness (evals/harbor/register_scorers.py), on the eval
         experiment, so Databricks judges new traces automatically. Idempotent. Run it after the first deploy and whenever the judge text
         changes: databricks bundle run cap_register_scorers. Databricks runs the experiment's monitoring job as the identity that first
-        registered a scorer on it, here cap-eval.
+        registered a scorer on it, here cap-eval. Experimental: it repeats the Harbor verifier where one exists and wrongly fails correct
+        solutions when the evidence is an image or document the trace doesn't hold, so never gate on it (docs/evidence/m6-l3-default-scorer.md).
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
