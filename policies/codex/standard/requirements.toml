@@ -22,3 +22,9 @@ restrict_to_allowed_sources = true
 
 [otel]
 metrics_exporter = "none"
+
+# No feedback uploads to OpenAI (/feedback and background review retention); the kit's record is in MLflow on Databricks. Requirements
+# override the user's value and mark it managed. Analytics has no requirements key in Codex 0.166.0, so <env>/managed_config.toml
+# turns it off.
+[feedback]
+enabled = false

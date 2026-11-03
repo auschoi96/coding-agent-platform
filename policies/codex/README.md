@@ -26,6 +26,13 @@ renamed to the org service, and the standard tier's `model_catalog_json` makes C
 - An MCP allowlist: servers not listed are disabled. Codex matches the command string exactly, and `ug` writes a per-user absolute path,
   so `dev/managed_config.toml` re-defines the `ug`-delivered servers with `command = "ug"`, and the allowlist matches that. Removing a
   server from the coding-agent config therefore also means removing it there.
-- Managed hooks only, remote control off, no update check at startup, marketplaces restricted, no OTel metrics export.
+- Managed hooks only, remote control off, no update check at startup, marketplaces restricted, no OTel metrics export, no feedback
+  uploads to OpenAI (`[feedback] enabled = false`).
+
+**Vendor telemetry.** The kit keeps its record in MLflow on Databricks, so Codex's OpenAI analytics and feedback uploads are off. Codex
+0.166.0 can pin `feedback` from requirements (the standard tier) but has no requirements key for `analytics`, so each environment's
+`managed_config.toml` sets `[analytics] enabled = false`; copy that table into any new environment's file. Checked with Codex's own
+`config/read` (app-server): with the kit files both stay `false` after a user sets them to `true` in `~/.codex/config.toml` and with
+`-c`; without the kit files the user's `true` wins.
 
 `.github/workflows/policy-accept.yml` checks the tier as a user in a fresh client container.

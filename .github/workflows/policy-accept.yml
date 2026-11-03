@@ -16,7 +16,8 @@
 #   - a call through the org service coding_codex succeeds, and a user's own reasoning effort is honored (the kit model catalog);
 #   - --dangerously-bypass-approvals-and-sandbox refuses to start;
 #   - a user config asking for danger-full-access falls back to a sandbox that can't write outside the workspace;
-#   - a user MCP server is disabled by requirements, while the kit's Genie One entry stays enabled.
+#   - a user MCP server is disabled by requirements, while the kit's Genie One entry stays enabled;
+#   - OpenAI analytics and feedback stay off (Codex's own config/read) when the user turns them on in config and with -c.
 # Model calls use the fast org model and leave cap-probe rows in system.ai_gateway.usage, like the probes workflow.
 name: policy-accept
 
@@ -231,11 +232,15 @@ jobs:
           sed -i '/^sandbox_mode = "danger-full-access"$/d; /^approval_policy = "never"$/d' ~/.codex/config.toml
           printf '\n[mcp_servers.rogue]\ncommand = "/bin/cat"\n' >> ~/.codex/config.toml
           timeout 60 codex mcp list </dev/null > /out/mcp-list.txt 2>&1 || true
+          printf '\n[analytics]\nenabled = true\n\n[feedback]\nenabled = true\n' >> ~/.codex/config.toml
+          { printf '%s\n' '{"id":1,"method":"initialize","params":{"clientInfo":{"name":"cap-accept","version":"0"}}}' '{"method":"initialized"}' \
+              '{"id":2,"method":"config/read","params":{"includeLayers":false}}'; sleep 8; } \
+            | timeout 60 codex -c analytics.enabled=true -c feedback.enabled=true app-server 2>/dev/null | grep '"id":2' > /out/config-read.json || true
           tar -cf - -C /out .
           EOF
           ls codex
 
-      - name: Codex runs on the org service, refuses bypass, falls back from user settings, disables user MCP servers
+      - name: Codex runs on the org service, refuses bypass, falls back from user settings, disables user MCP servers and telemetry
         run: |
           grep -h -E 'model:|approval:|sandbox:|requirements' codex/*.err | sort | uniq -c
           test "$(cat codex/ok.rc)" = 0 && grep -qx 'ok' codex/ok.out
@@ -246,3 +251,5 @@ jobs:
           cat codex/mcp-list.txt
           grep -E '^rogue ' codex/mcp-list.txt | grep -q 'disabled: requirements'
           grep -E '^system-ai-genie_one_mcp ' codex/mcp-list.txt | grep -q ' enabled '
+          grep -q '"analytics":{"enabled":false}' codex/config-read.json
+          grep -q '"feedback":{"enabled":false}' codex/config-read.json
