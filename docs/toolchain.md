@@ -14,5 +14,6 @@
 | Codex CLI | 0.165.0 | pinned per channel |
 | Pi | 0.84.2 | pinned per channel |
 | Node.js | 25.1.0 | harness CLIs, mermaid tooling |
+| Node.js in the `-sandbox` eval images | 22.23.4 (LTS), linux-x64 | `evals/harbor/sandbox-image/Dockerfile`, checksum-pinned; lets Harbor's agent installers skip apt (`docs/evidence/m6-agent-setup.md`). The client E2E image pins 22.14.0 (`clients/Dockerfile`) |
 
 Run every test with a clean environment (`env -i` or the test harness's env scrubber): developer shells often export `ANTHROPIC_*`, `MLFLOW_*`, or `DATABRICKS_*` variables that silently retarget harnesses and SDKs.
