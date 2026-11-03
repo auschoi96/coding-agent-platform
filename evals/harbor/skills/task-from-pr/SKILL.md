@@ -57,6 +57,11 @@ Copy `evals/harbor/task-template/from-pr/` to `evals/harbor/tasks/<repo>/pr-<num
   `-sandbox` copy), or put `git archive BASE_SHA` output under `environment/` and `COPY` it, as `docs/customer-tasks.md` describes.
 - **`tests/hidden/`:** delete `.gitkeep`; write the pull request's version of each changed test file at its repository path
   (`git show MERGE_SHA:tests/test_x.py > tests/hidden/tests/test_x.py`). Put the test command in `tests/test.sh`.
+- **Integrity check (keep it).** Before the tests run, `tests/test.sh` compares `/app` with `/opt/cap-base.sha256`, which the
+  Dockerfile writes, and scores 0 (`integrity` 0) when the agent changed a non-test file in a directory of `tests/hidden/` (helpers, data,
+  `__init__.py`) or added a `conftest.py`, `sitecustomize.py`, `usercustomize.py` or `.pth` file. So any such file the pull request
+  changed belongs in `tests/hidden/` with the tests, not in the oracle's diff, or the oracle fails the check. A prebuilt image must
+  contain `/opt/cap-base.sha256` too, written the way the template's Dockerfile does it.
 - **`solution/solve.sh`:** the code diff only (`git diff BASE_SHA MERGE_SHA -- <code files>`), pasted between the `PATCH` markers.
 - **`task.toml`:** the name (`<org>/<repo>-pr<number>`), a one-line description, keywords, difficulty, and the provenance fields in
   `[metadata]` (repository, pull request URL, both commits, license).
