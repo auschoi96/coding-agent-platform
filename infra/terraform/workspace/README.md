@@ -35,9 +35,9 @@ Run with a clean environment: developer shells export `DATABRICKS_*`, which reta
 | `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default`, `coding_fast` and `coding_codex` (unless killed, see Kill switch); `USE_SCHEMA` on `cap_traces` and `SELECT` plus `MODIFY` on the four `cap_agents_*` tables, as the writer for the optional MLflow tracing plugin's policy check (`policies/claude/README.md`) |
 | `var.trace_writers` (default none) | Developers whose sessions the optional MLflow tracing plugin writes | `USE_SCHEMA` on `cap_traces`, `SELECT` and `MODIFY` on the `cap_agents_*` tables. The ingest path needs both, so each writer can read every row (everyone's prompts) unless the trace row filter below hides them; a non-empty list requires it. They also need `USE_CATALOG`, the `workspace-access` entitlement and `CAN_EDIT` on the experiment (`bundles/core`) |
 | `cap-image-publisher` | Pushes `-sandbox` images to Artifact Registry | `USE_CATALOG`; `USE_SCHEMA`, `CREATE_VOLUME`, `WRITE_VOLUME`, `READ_VOLUME` on `cap_images`. Its OAuth secret is UC secret `cap_secrets.cap_image_publisher_oauth`. Created by hand in the image spike; created by Terraform since an account SP sweep deleted it (2026-11-01). |
-| `cap-eval` | Runs the Harbor regression eval Job (`bundles/evals`) | Workspace access and SQL access (MLflow annotates UC-stored traces through a warehouse); `USE_CATALOG`; `USE_SCHEMA` + `EXECUTE` on the gateway services; `USE_SCHEMA`, `READ_VOLUME` on `cap_images`; `READ_VOLUME`, `WRITE_VOLUME` on volume `cap_evals.harbor_runs`; `SELECT`/`MODIFY` on the results table `cap_evals.harbor_trials` and `SELECT` on the view `harbor_trial_usage` (the regression gate reads it); `SELECT`/`MODIFY` on the `cap_traces.cap_evals_*` trace tables (experiment `cap-evals`, `bundles/core`) and `SELECT` on their views. No OAuth secret: the Job uses its runtime token. Its rule set keeps `cap-ci` as manager and gives `servicePrincipal.user` (needed to deploy a Job with `run_as` cap-eval) to `cap-ci` and `var.eval_job_deployers`. |
+| `cap-eval` | Runs the Harbor regression eval Job (`bundles/evals`) | Workspace access and SQL access (MLflow annotates UC-stored traces through a warehouse); `USE_CATALOG`; `USE_SCHEMA` + `EXECUTE` on the gateway services; `USE_SCHEMA`, `READ_VOLUME` on `cap_images`; `READ_VOLUME`, `WRITE_VOLUME` on volume `cap_evals.harbor_runs`; `SELECT`/`MODIFY` on the results table `cap_evals.harbor_trials`, `SELECT` on the view `harbor_trial_usage` (the regression gate reads it) and `SELECT`/`MODIFY` on the gate's table `harbor_gate_results`; `SELECT`/`MODIFY` on the `cap_traces.cap_evals_*` trace tables (experiment `cap-evals`, `bundles/core`) and `SELECT` on their views. No OAuth secret: the Job uses its runtime token. Its rule set keeps `cap-ci` as manager and gives `servicePrincipal.user` (needed to deploy a Job with `run_as` cap-eval) to `cap-ci` and `var.eval_job_deployers`. |
 | `var.obs_readers` (dev: the developer) | Read the T0 views: dashboard viewers and alert owners | `USE_SCHEMA`, `SELECT` on `cap_obs` (`databricks_grant.obs_readers`). In production, use a platform-admin account group. |
-| `var.eval_readers` (dev: the developer) | Read the eval results | `USE_SCHEMA` on `cap_evals`; `SELECT` on `harbor_trials` and `harbor_trial_usage` only, not the `harbor_runs` volume (trajectories hold prompts and code). |
+| `var.eval_readers` (dev: the developer) | Read the eval results: the eval dashboard's viewers | `USE_SCHEMA` on `cap_evals`; `SELECT` on `harbor_trials`, `harbor_trial_usage` and `harbor_gate_results` only, not the `harbor_runs` volume (trajectories hold prompts and code). |
 
 ## Eval results (`eval_results.tf`)
 
@@ -46,10 +46,15 @@ Run with a clean environment: developer shells export `DATABRICKS_*`, which reta
 the reward doesn't measure the agent, otherwise `passed`/`failed`), request counts by status, the destination models (fallbacks show up as a
 second model) and an estimated list cost: the trial's share of its requester's tokens per day, service and destination model.
 
+`cap_evals.harbor_gate_results` (append-only too) has one row per run of the regression gate: the verdict, the baseline runs and the run's pass
+rates, the same values the gate logs to the run's MLflow run. The eval dashboard and the drift alerts (`bundles/evals`) read it instead of
+`system.mlflow`, which lags by up to an hour and needs an account-wide grant. A repaired gate task appends a second row for the same run, so
+readers take the latest `gated_at` per `run_id`.
+
 Adding a column alters the table in place, and the provider refuses a column type change at plan time. The provider creates managed Delta
-tables with `CREATE OR REPLACE`, so the table has `prevent_destroy`: a plan that would replace it fails. **If Terraform state is lost, import
-the table before any apply** (`terraform import databricks_sql_table.harbor_trials <catalog>.cap_evals.harbor_trials`). An apply without
-the import would replace the history with an empty table.
+tables with `CREATE OR REPLACE`, so both tables have `prevent_destroy`: a plan that would replace one fails. **If Terraform state is lost,
+import the tables before any apply** (`terraform import databricks_sql_table.harbor_trials <catalog>.cap_evals.harbor_trials`, and the same for
+`harbor_gate_results`). An apply without the import would replace the history with an empty table.
 
 ## Kill switch
 
