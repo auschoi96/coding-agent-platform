@@ -36,11 +36,30 @@ Three scripts run by the project owner (auto mode blocks changes to the shared m
 
 ## What this does not show
 - **`cap-probe`'s own reads were not observed.** It has no SQL access here, so the "writer reads nothing" claim for it rests on the developer being filtered by the same policy.
-- **`except_principals` was not tried,** so the kit's exemption for readers is untested. Neither were group principals, many writers, or a long session.
+- **`except_principals`** was not tried in this trial; it was on 2026-11-03 (below). Group principals, many writers and a long session still were not.
 - **The MLflow UI or API as a filtered user,** and the `cap_agents_trace_*` views (they were not granted to writers), were not checked.
 - **Only the spans table was counted.** The logs, metrics and annotations tables got the same policy; whether ingest wrote to them was not checked.
 - **A writer can still change or delete rows.** `MODIFY` is not narrowed, so integrity is open; the filter only protects confidentiality.
 - **Writers lose their own traces.** Nobody who writes can read; that is the price of no trusted user column.
-- **The Terraform resource** (`databricks_policy_info.trace_row_filter`, variable `trace_row_filter_function`) was planned as `cap-ci`, not applied. The trial used the API.
+- **The Terraform resource** (`databricks_policy_info.trace_row_filter`) was only planned in this trial; it was applied and reverted on 2026-11-03 (below).
 - **The policy covers every table in `cap_traces`** for the listed principals, including the eval and harbor tables. During the trial that included the developer for minutes.
 - **A retention policy** is still not built.
+
+## Applied through Terraform (2026-11-03)
+The kit's own resource, applied by CI as `cap-ci` and reverted, in three PRs. Each merge was approved by the project owner.
+- **Setup, outside Terraform** (script run by the project owner): `CREATE FUNCTION <catalog>.cap_traces.cap_trace_hide_rows() RETURNS BOOLEAN RETURN FALSE`,
+  as the workspace README says, and `EXECUTE` on it for `cap-ci`, which holds catalog `MANAGE` but not `EXECUTE`. Whether the policy needs that grant was not
+  tested without it.
+
+| Step | PR | Variables | Plan | Observed |
+|---|---|---|---|---|
+| 1 | #47 | function set, `trace_writers` = the developer | 6 to add (policy, the developer's `USE_SCHEMA` and four table grants) | Policy read back with the declared fields, `created_by` `cap-ci`. The developer saw 0 rows in `cap_agents_otel_spans` (4 before) and `cap_evals_otel_spans` (44,632 before) at the first poll, about 20 s after the apply finished |
+| 2 | #48 | `trace_readers` = the developer too | 1 in-place update | `except_principals` = the developer, who is also in `to_principals`. Rows back (4 and 44,632) at the first poll, about 5 s after the apply |
+| — | — | landing test, filter on | — | A `cap-probe` session exported (Stop hook exit 0); spans table version 2 → 3; 6 rows, 2 with the marker `captrace-1793666410`, visible to the exempt developer |
+| 3 | #49 | back to the defaults | 6 to destroy | No policy on `cap_traces`; schema and table grants as before the trial. A second plan as `cap-ci`: no changes |
+
+- **The exemption wins over `to_principals`.** A principal in both lists reads everything, so `trace_readers` works for writers who are also analysts.
+- **The Terraform path matches the API trial:** same fields, same effect, within seconds.
+- **Still not shown:** groups in either list, `cap-probe`'s own reads, the MLflow UI or API as a filtered user, the logs, metrics and annotations tables'
+  ingest, and how long a policy change takes under load.
+

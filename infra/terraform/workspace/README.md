@@ -104,7 +104,11 @@ Create the function once, as a user who can create functions in the schema (Terr
 
 - **Tried on 2026-11-02, with a differently named policy and function** (`docs/evidence/m5-trace-row-filter.md`). The policy API took it with no governed tag; the filter
   hid the rows from the developer within 2 s; a Claude Code session exported by `cap-probe` still landed (table version 1 to 2, two spans) while
-  `cap-probe` was in the filter's list. This Terraform resource was planned, not applied.
+  `cap-probe` was in the filter's list.
+- **Applied through CI and reverted on 2026-11-03** (#47 to #49, same evidence file). The policy came back with the declared fields; a writer saw 0 rows about 20 s
+  after the apply; a principal in both `trace_writers` and `trace_readers` reads everything (the exemption wins); `cap-probe`'s ingest kept working.
+- **Give the deployer `EXECUTE` on the function** when you create it. Catalog `MANAGE` doesn't include it; the trial granted it to `cap-ci`, and whether the
+  policy apply fails without it was not tried.
 - **Owners and workspace admins are not exempt.** The developer owns the tables and was filtered too. List everyone who must read in `trace_readers`, or nobody can.
 - **Writers cannot read their own traces either.** The spans carry no trusted per-user column, so the filter hides by principal, not by row owner.
 - **`MODIFY` still lets a writer change or delete rows,** including other people's. This policy does not address integrity.
