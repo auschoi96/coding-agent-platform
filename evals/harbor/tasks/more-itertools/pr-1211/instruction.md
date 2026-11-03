@@ -1,0 +1,3 @@
+`more_itertools.running_min` and `running_max` (with or without `maxlen`) aren't stable for equal values. The built-in `min(x, y)` and `max(x, y)` return `x` when `x == y`, so the earliest of several equal values wins, but these functions return the latest one. For example, with `data = [0, 0.0, Fraction(0)]` and `maxlen=2`, the types of the values `running_min(data, maxlen=2)` yields should be the types of `min(data[0:1])`, `min(data[0:2])` and `min(data[1:3])`: `int`, `int` and `float`. Make both functions return the earliest of equal values in the window, as `min()` and `max()` do.
+
+The repository is in /app.

@@ -1,0 +1,3 @@
+`more_itertools.bucket(iterable, key, validator=...)` ignores a validator that is falsy and replaces it with the default that accepts every key. For example, with `class AllowedKeys(set)` defining `__call__(self, key)` as `return key in self`, the validator `allowed = AllowedKeys()` is an empty set, so it rejects every key, but `bucket(iter([10, 20, 11, 21]), key=lambda x: x, validator=allowed)` treats the keys as valid. With that validator, `list(D[10])` should be `[]`, `10 in D` should be false, and iterating `D` should yield no keys. Only a missing validator (`None`) should mean "accept every key".
+
+The repository is in /app.
