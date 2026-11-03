@@ -7,6 +7,7 @@ artifacts. Counts come from cap_evals.harbor_trials, so they match the results t
 
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 
 import mlflow
@@ -36,7 +37,8 @@ def main() -> None:
     valid = [r for r in rows if r.reward_valid]
     passed = [r for r in valid if (r.reward or 0) >= 1]
     tasks = {r.task_name for r in rows}
-    job_dir = next((d for d in sorted((Path(a.volume) / a.run_id).iterdir()) if d.is_dir()), None)
+    # The run directory also holds excluded/ (trials a resume replaced).
+    job_dir = next((d for d in sorted((Path(a.volume) / a.run_id).iterdir()) if (d / "config.json").exists()), None)
     lock = json.loads((job_dir / "lock.json").read_text()) if job_dir and (job_dir / "lock.json").exists() else {}
     stats = json.loads((job_dir / "result.json").read_text()).get("stats", {}) if job_dir and (job_dir / "result.json").exists() else {}
 
@@ -73,7 +75,8 @@ def main() -> None:
         "suite_digest": first.suite_digest,
         "policy_digest": first.policy_digest,
         "kit_commit": first.kit_commit,
-        "attempts_per_task": max(sum(r.task_name == t for r in rows) for t in tasks),
+        # The lock lists the planned trials; table rows also count excluded attempts.
+        "attempts_per_task": max(Counter(t["task"]["name"] for t in lock["trials"]).values()) if lock.get("trials") else None,
     }
     tags = {
         "harbor.run": a.run_id,
