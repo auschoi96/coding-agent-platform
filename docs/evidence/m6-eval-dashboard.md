@@ -71,6 +71,25 @@
 - **Bundle:** `bundle-ci.sh evals validate --strict` passed. The plan as `cap-ci` was 8 to add (3 alerts and the dashboard, each with permissions), 2 to change (the two Jobs), 0 to delete.
 - **Dashboard JSON:** it parsed. A throwaway draft was created through the Lakeview API in the developer's home: `01f1d7be512f1bf694c9a2726c1a0deb`.
 
+## After merge (#62, `9f1f766`, 2026-11-03)
+- **Deploy.** The merge deploy's post-deploy plan was empty for all three bundles. Read back:
+  - three alerts `ACTIVE`, `0 0 11 * * ?` UTC, owner `cap-ci`;
+  - both Jobs' `gate` task with `--results-table` and `--trigger {{job.trigger.type}}`;
+  - dashboard `01f1d7c080a51ed9afe7ec3269786c5c` published, `embed_credentials: false`, on the `cap-evals` warehouse.
+- **Alert faults on the deployed objects.** Temporary deploy as `cap-ci` from `main` with `--var 'eval_alert_cron=0 0/10 * * * ?'` at 19:59:18Z.
+
+  | Alert | Fault | Result |
+  |---|---|---|
+  | `eval_regression` | One-time gate run as `cap-eval` with the deployed `gate.py` on the null-agent run `job-809691011485920`, the oracle runs `job-1092509192831695`, `job-98970741493644`, `job-711321086543702` and `job-262561501544134` as baseline (submit `308937960178998`). It wrote a `regression` row at 19:58:28Z: "pass@1 down 100.0% (95% interval -100.0% to -48.5%)", all 4 stable tasks failed. | `TRIGGERED` at its first evaluation, 20:00:32Z. Re-gated with the automatic baseline (submit `1049166980747821`): a `no_baseline` row at 20:02:51Z for the same run, and the alert was `OK` at 20:10:33Z, because readers take the latest row per run. The test row stays in the table's history, superseded. |
+  | `eval_infra_errors` | None needed: real data (Codex 12 of 56 trials excluded in 24 h, agent-setup timeouts). | `TRIGGERED` at 20:00:32Z and 20:10:33Z. |
+  | `eval_canary_missing` | Not yet: there are no nightly rows before the first scheduled canary. | `OK` at both evaluations, as expected. |
+
+  Restored by dispatching the `bundles` workflow on `main` (run `41710231464`); all three are back on `0 0 11 * * ?`. Notification emails go to `alert_email` and weren't checked here.
+- **Cleanup.** The scratch draft dashboard was trashed and `/Workspace/Shared/cap-scratch-item5/` deleted.
+
 ## Open
-- **After merge:** fault-test each alert on the deployed objects, read the dashboard as deployed, check the first scheduled canary's `trigger`, and clean up the scratch draft and `/Workspace/Shared/cap-scratch-item5/`.
+- **Canary missing:** test it after the first scheduled canary (2026-11-04 07:00 UTC) with `--var canary_missing_hours=1` and a 10-minute `eval_alert_cron`, then restore.
+- **Trigger value:** check that the canary's gate rows have `trigger = periodic`.
+- **Dashboard:** Austin reads it as deployed. The browser here isn't signed in to the workspace.
+- **Infra-error alert:** the agent-setup timeouts behind it were fixed in #63 (`docs/evidence/m6-agent-setup.md`). It should clear once its 24-hour window no longer holds trials from before the fix.
 - **Warehouse access:** dashboard viewers need `CAN_USE` on the `cap-evals` warehouse. The kit grants it only to `cap-eval`; the dev viewer is a workspace admin (`docs/prerequisites-scratch.md`).

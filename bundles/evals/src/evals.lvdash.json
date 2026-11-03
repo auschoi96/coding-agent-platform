@@ -217,7 +217,7 @@
               "frame": {
                 "showTitle": true,
                 "title": "Regression verdicts",
-                "description": "Runs whose latest verdict is regression",
+                "description": "Latest verdict: regression",
                 "showDescription": true
               }
             }
@@ -329,7 +329,7 @@
               "frame": {
                 "showTitle": true,
                 "title": "Excluded trials",
-                "description": "Share of trials whose reward doesn't measure the agent",
+                "description": "Reward doesn't measure the agent",
                 "showDescription": true
               }
             }
@@ -1194,7 +1194,7 @@
               "frame": {
                 "showTitle": true,
                 "title": "Gateway 400s",
-                "description": "Model requests from trials",
+                "description": "Model requests",
                 "showDescription": true
               }
             }
@@ -1236,7 +1236,7 @@
               "frame": {
                 "showTitle": true,
                 "title": "Gateway 429s",
-                "description": "Rate-limited model requests",
+                "description": "Rate-limited requests",
                 "showDescription": true
               }
             }
@@ -1278,7 +1278,7 @@
               "frame": {
                 "showTitle": true,
                 "title": "Gateway 5xx",
-                "description": "Model requests with a server error",
+                "description": "Server errors",
                 "showDescription": true
               }
             }
