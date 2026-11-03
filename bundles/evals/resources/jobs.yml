@@ -7,10 +7,17 @@ resources:
         Databricks Sandbox per trial, then attaches each trial's verifier reward to its trace as MLflow feedback. Each trial is a row in
         cap_evals.harbor_trials, and the run is an MLflow run in the eval experiment; Harbor's own telemetry is off. Excluded trials
         (sandbox, transient provider, crashed CLI) are re-run once. The gate task compares the run with the last 3 earlier runs of the same
-        suite, harness, model and effort (or baseline_run_ids) and tags the MLflow run with its verdict (gate.verdict); advisory.
+        suite, harness, model and effort (or baseline_run_ids) and tags the MLflow run with its verdict (gate.verdict); advisory. Runs
+        nightly as the canary (bundle variables canary_cron, canary_pause_status); after a change to model services, policies, config or
+        harness pins, run it by hand (databricks bundle run cap_harbor_regression).
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
+      # The nightly canary (bundle variables canary_cron, canary_pause_status).
+      schedule:
+        quartz_cron_expression: ${var.canary_cron}
+        timezone_id: UTC
+        pause_status: ${var.canary_pause_status}
       parameters:
         - name: suite
           default: suites/regression.yaml
@@ -18,8 +25,9 @@ resources:
           default: claude-code
         - name: model
           default: anthropic/${var.catalog}.cap_gateway.coding_default
+        # Harbor reports pass@k for k in {2, 4, 5, ...} up to the attempts, and the gate's pass^k and stable-task flag need repeats.
         - name: attempts
-          default: "1"
+          default: "5"
         - name: n_concurrent
           default: "4"
         # Empty: the gate compares with the last 3 unflagged earlier runs of the same suite, harness, model and effort.
@@ -44,7 +52,8 @@ resources:
         - task_key: harbor
           environment_key: harbor
           max_retries: 0
-          timeout_seconds: 3600
+          # 5 attempts per task took 34 to 37 minutes on 2026-11-03, including one re-run round after 360-second agent-setup timeouts.
+          timeout_seconds: 5400
           spark_python_task:
             python_file: ../../../evals/harbor/harbor_job.py
             parameters:
@@ -154,10 +163,14 @@ resources:
         platform's own provider, whose fixed User-Agent misreports the Codex version in the usage rows, and gets its Genie MCP server.
         Results are rows in cap_evals.harbor_trials (gateway usage joined in cap_evals.harbor_trial_usage) and an MLflow run in the eval
         experiment; Harbor's own telemetry and Codex's analytics are off. Excluded trials are re-run once, and the gate task tags the MLflow
-        run with its verdict against the baseline (see cap-harbor-regression).
+        run with its verdict against the baseline (see cap-harbor-regression). Runs nightly with it.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: ${var.canary_cron}
+        timezone_id: UTC
+        pause_status: ${var.canary_pause_status}
       parameters:
         - name: suite
           default: suites/ablation.yaml
@@ -166,7 +179,7 @@ resources:
         - name: reasoning_effort
           default: medium
         - name: attempts
-          default: "1"
+          default: "5"
         - name: n_concurrent
           default: "4"
         - name: baseline_run_ids
@@ -180,7 +193,7 @@ resources:
         - task_key: harbor
           environment_key: harbor
           max_retries: 0
-          timeout_seconds: 3600
+          timeout_seconds: 5400
           spark_python_task:
             python_file: ../../../evals/harbor/harbor_job.py
             parameters:
