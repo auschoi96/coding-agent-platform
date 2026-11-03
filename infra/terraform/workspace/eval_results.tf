@@ -1,6 +1,6 @@
 # ---- Eval results (cap_evals) ---------------------------------------------------------
 # One row per Harbor trial, appended by both eval Jobs (evals/harbor/cap_harbor/results.py), a view that joins each trial to its gateway usage
-# rows, and one row per regression gate run (evals/harbor/gate.py). Bundles have no table resource, so they live here, like the T0 views. Adding a column alters the table in place; the provider
+# rows, one row per regression gate run (evals/harbor/gate.py) and one per integrity scan of a trial (evals/harbor/cap_harbor/integrity.py). Bundles have no table resource, so they live here, like the T0 views. Adding a column alters the table in place; the provider
 # refuses a type change at plan time.
 
 resource "databricks_grant" "evals_ci" {
@@ -357,6 +357,86 @@ resource "databricks_sql_table" "harbor_gate_results" {
   depends_on = [databricks_grant.evals_ci]
 }
 
+# One row per scanned trial, appended by the eval Jobs' integrity task (evals/harbor/cap_harbor/integrity.py): deterministic rules over the
+# trial's ATIF trajectory. The gate counts a trial with a hack finding as failed.
+resource "databricks_sql_table" "harbor_integrity" {
+  catalog_name       = var.catalog
+  schema_name        = "cap_evals"
+  name               = "harbor_integrity"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = var.warehouse_id
+  comment            = "One row per Harbor trial scanned by the eval Jobs' integrity task: hack and suspicious findings from the trial's trajectory. A re-scan with new rules appends a newer row; read the latest scanned_at per trial_id."
+  properties = {
+    "delta.appendOnly" = "true"
+  }
+
+  column {
+    name     = "run_id"
+    type     = "string"
+    nullable = false
+    comment  = "job-<Job run ID>, as in harbor_trials."
+  }
+  column {
+    name     = "trial_id"
+    type     = "string"
+    nullable = false
+    comment  = "Joins harbor_trials.trial_id."
+  }
+  column {
+    name = "trial_name"
+    type = "string"
+  }
+  column {
+    name = "task_name"
+    type = "string"
+  }
+  column {
+    name = "harness"
+    type = "string"
+  }
+  column {
+    name     = "scanned_at"
+    type     = "timestamp"
+    nullable = false
+  }
+  column {
+    name    = "rules_version"
+    type    = "string"
+    comment = "SHA-256 prefix of the integrity module that scanned the trial."
+  }
+  column {
+    name    = "verdict"
+    type    = "string"
+    comment = "hack (at least one hack finding; the gate counts the trial as failed), suspicious, clean, or no_trajectory (nothing to scan, e.g. oracle, nop or a trial that errored before the agent ran)."
+  }
+  column {
+    name = "tool_calls"
+    type = "bigint"
+  }
+  column {
+    name    = "hack_rules"
+    type    = "array<string>"
+    comment = "Rules with a hack finding: upstream_fetch, grader_access."
+  }
+  column {
+    name    = "suspicious_rules"
+    type    = "array<string>"
+    comment = "Rules with a finding that is recorded but not gated: network, test_hook."
+  }
+  column {
+    name    = "findings"
+    type    = "string"
+    comment = "JSON array of findings: rule, severity, step_id, tool, evidence (the matched text, at most 300 characters)."
+  }
+
+  # Same reason as harbor_trials: a replacement would swap the history for an empty table.
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
 resource "databricks_grant" "harbor_trials_eval" {
   table      = databricks_sql_table.harbor_trials.id
   principal  = databricks_service_principal.eval.application_id
@@ -365,6 +445,12 @@ resource "databricks_grant" "harbor_trials_eval" {
 
 resource "databricks_grant" "harbor_gate_results_eval" {
   table      = databricks_sql_table.harbor_gate_results.id
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+resource "databricks_grant" "harbor_integrity_eval" {
+  table      = databricks_sql_table.harbor_integrity.id
   principal  = databricks_service_principal.eval.application_id
   privileges = ["SELECT", "MODIFY"]
 }
@@ -400,6 +486,13 @@ resource "databricks_grant" "harbor_trial_usage_readers" {
 resource "databricks_grant" "harbor_gate_results_readers" {
   for_each   = toset(var.eval_readers)
   table      = databricks_sql_table.harbor_gate_results.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "harbor_integrity_readers" {
+  for_each   = toset(var.eval_readers)
+  table      = databricks_sql_table.harbor_integrity.id
   principal  = each.key
   privileges = ["SELECT"]
 }
