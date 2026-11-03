@@ -28,6 +28,10 @@ def main() -> int:
     p.add_argument("--sample-rate", type=float, default=1.0, help="Fraction of new traces to judge, 0 to 1")
     p.add_argument("--name", default="task_correctness")
     p.add_argument(
+        "--filter",
+        help="Trace search filter: judge only matching traces, for example trace.name = 'claude_code.interaction' (no OR or IN)",
+    )
+    p.add_argument(
         "--model",
         help="Judge model URI, for example databricks:/<serving endpoint>. Unset uses the managed default, whose replies often fail to parse",
     )
@@ -46,9 +50,9 @@ def main() -> int:
         if any(s.name == a.name for s in list_scorers(experiment_id=exp.experiment_id)):
             delete_scorer(name=a.name, experiment_id=exp.experiment_id)
         started = judge.register(experiment_id=exp.experiment_id).start(
-            experiment_id=exp.experiment_id, sampling_config=ScorerSamplingConfig(sample_rate=a.sample_rate)
+            experiment_id=exp.experiment_id, sampling_config=ScorerSamplingConfig(sample_rate=a.sample_rate, filter_string=a.filter)
         )
-        print(f"{path} (experiment {exp.experiment_id}): {started.name} {started.status} sample_rate={started.sample_rate}")
+        print(f"{path} (experiment {exp.experiment_id}): {started.name} {started.status} sample_rate={started.sample_rate} filter={a.filter}")
     return failed
 
 

@@ -47,7 +47,28 @@ Times are the Job's Harbor step as Harbor reports it (`harbor exit 0 after …s`
     inapplicable as a fix.
   - **Option, not tried:** Harbor's top-level `retry` (`max_retries`, `include_exceptions`; default 0 retries, `harbor/models/job/config.py@c23909f`) in the suite
     file. It matches exception class names (`UnknownApiError` here), not messages, so it would retry every API error, not only this one.
-- **One harness.** Only Claude Code ran. `harbor_job.py` sets Anthropic and Claude OpenTelemetry settings only, so Codex needs a code change.
+- **One harness.** Only Claude Code ran in this round. Codex was added later the same day (`m6-codex-harbor.md`; second round below).
 - **Harbor's `cost_usd`** (1.54, 2.94, 2.30 and 2.00 USD for the four runs, in table order) comes from Claude Code's own cost and is wrong for org model IDs;
   use `cap_obs.gateway_cost_daily` for spend. It was not read for these runs.
 - **Judges and traces.** The reward feedback was attached by the Job's `rewards` task; no MLflow judge was run on these traces.
+
+## Second round: 5 attempts per task (2026-11-02, evening)
+Same suite, three cells, one run each. `cap-harbor-regression` for the two Claude cells, `cap-harbor-codex` for Codex (`reasoning_effort` medium).
+
+| Model service (harness) | Run | `code-from-image` | `financial-document-processor` | Errors | Input tokens (cached) | Output tokens |
+|---|---|---|---|---|---|---|
+| `coding_default` (Claude Code) | `772021928969954` | **5 of 5** | **5 of 5** | 0 | 2,248,034 (1,765,447) | 24,995 |
+| `coding_fast` (Claude Code) | `459324560228795` | **4 of 4** | **3 of 5** | 1: `DeadlineExceeded` on a `code-from-image` trial, no reward | 1,604,357 (1,218,577) | 47,961 |
+| `coding_codex` (Codex) | `918683935475747` | **5 of 5** | **5 of 5** | 0 | 2,305,286 (2,060,191) | 15,988 |
+
+**Both rounds together**, counting only trials that ran:
+- `coding_default`: 16 of 16.
+- `coding_fast`: `code-from-image` 7 of 7, `financial-document-processor` 4 of 7. Two more trials errored: the `thinking.type` 400 and the `DeadlineExceeded`.
+- `coding_codex`: 12 of 12 (the first Codex run had one attempt per task).
+
+**What changes.**
+- **`financial-document-processor` still separates `coding_fast`** from the other two: 4 of 7 against 8 of 8 (default) and 6 of 6 (Codex).
+- **The suite is now saturated for `coding_default` and `coding_codex`.** It can't rank those two against each other; that needs harder tasks.
+- **The `DeadlineExceeded` error was not looked into.** Unlike the 400 (scored 0), that trial got no reward at all; read `n_errors` either way.
+- **Still small.** One run per cell, no intervals, one harness per model. Cost was not read (`cap_obs.gateway_cost_daily`).
+

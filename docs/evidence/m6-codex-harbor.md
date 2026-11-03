@@ -42,15 +42,39 @@ Harbor's agent-phase time for the four passing trials in runs 2 and 3: 38 s, 90 
 - **Kit policy.** Harbor always launches `codex exec --dangerously-bypass-approvals-and-sandbox` (`src/harbor/agents/installed/codex.py` L2051, at the pin
   `c23909f` and at `main` `a81b92d`), and the kit's Codex standard tier refuses that flag. So the tier is not installed (gap 47). Claude trials do run under
   the standard tier, so the two Jobs do not measure the same thing.
-- **Default-image tasks** (`hello-world`, `cap-fix-median`). On those sandboxes Codex uses a provider from the platform's own Codex config, whose auth
-  runs `ug … --use-pat`, and the trial has no such token. Renaming the kit's provider did not change that. That fits the platform file pinning
-  `model_provider` (managed config outranks user config), but the file was not read. Only tasks with a prebuilt `-sandbox` image run, so the Job defaults
-  to `suites/ablation.yaml`.
+- **Default-image tasks** (`hello-world`, `cap-fix-median`), at first. On those sandboxes Codex used the platform's provider, whose auth runs
+  `ug … --use-pat`, and the trial had no such token; renaming the kit's provider did not change that. **Fixed later the same day** (below).
 - **Model metadata.** No model catalog is installed, so Codex treats the org service as an unknown model. Passing `reasoning_effort` avoids the effort
   `none` 400 (gap 39). The context window Codex assumes was not checked; long tasks could compact early.
-- **Traces.** Codex's own trace export (`otel.trace_exporter`, which `ug` sets on clients) is not set up, so these runs get no reward feedback on traces
-  and no online scoring.
-- **A comparison with the Claude runs.** The harness and the model both differ, and each task had one attempt.
+- **Traces**, at first: Codex's trace export was not set up. **Set up later the same day** (below), but the traces don't carry the conversation.
+- **A comparison with the Claude runs.** The harness and the model both differ. (A 5-attempt round on the ablation suite is in `m6-l2-ablation.md`.)
 - **Cost.** Harbor reports `cost_usd` as null for Codex. `cap_obs.gateway_cost_daily` was not read.
 - **One Job or two.** The proposal had been one Job plus a `log_rewards.py` that tolerates traceless trials. A separate Job has no rewards task with
   nothing to do, but it repeats the Harbor and SDK pins; a comment in `jobs.yml` says to change both.
+
+## Follow-ups the same evening (2026-11-02)
+**Why default-image tasks failed.** Read in a default-image sandbox started for the purpose (and deleted afterwards): the platform writes
+`/etc/codex/managed_config.toml` with `model_provider = "Databricks"`, `model = "<catalog>.cap_gateway.coding_codex"`, a provider with the gateway's Codex
+route, a fixed `User-Agent` of `ucode/0.1.0+77638b6 codex/0.162.1`, auth `ug auth-token --host … --profile DEFAULT --use-pat`, and a Genie MCP server
+through `ug mcp-proxy … --use-pat`. Managed config outranks user config, so the kit's provider never applies there. In the same kind of sandbox,
+`ug auth-token … --use-pat` printed the value of `DATABRICKS_BEARER` when it was set (tested with a fake value).
+
+**Fix.** `harbor_job.py` passes the Job's token to Codex trials as `DATABRICKS_BEARER`. Run `819691960307869` (regression suite, one attempt): **4 of 4**,
+both default-image tasks included, no errors.
+- **Side effects on default-image trials.** Their usage rows say `codex 0.162.1`, from the platform's fixed `User-Agent`, while Harbor installed and recorded
+  0.166.0 (the same kind of misattribution as gap 22 for Claude Code). They also start the platform's Genie MCP server: 6 `genie_one_mcp` requests in that run.
+  Prebuilt-image trials use the kit's provider and have neither.
+
+**Trace export.** `harbor_job.py` adds an `otel` table to the kit's Codex config at run time: `trace_exporter` OTLP/HTTP to the workspace endpoint with the
+run's token and the eval spans table, `span_attributes` `harbor.run`/`harbor.task`/`cap.env`, `log_user_prompt = true`, and `metrics_exporter = "none"`
+(the default follows Codex's analytics setting). Codex 0.166.0 reads all of these from `config.toml` only (`codex-rs/config/src/types.rs` `OtelConfigToml` at
+tag `rust-v0.166.0`).
+- **What landed** for the 4 trials of run `819691960307869`: 147 traces, service `codex_exec`. Four have the root span `turn/start` and carry the session's
+  work (528 to 2,998 spans, 0.2 to 1.0 MB of attributes); the other 143 are small bookkeeping traces (`auth` 55, `fs.read_file` 13, `persist_rollout_items` 16, …).
+- **No conversation in them.** The hello-world prompt text appears in none of the four `turn/start` traces. `log_user_prompt` did not put prompts into spans.
+- **So the online scorer skips Codex.** Without a filter it would have judged all 147 traces. `register_scorers.py` takes `--filter`, and the Job registers
+  `task_correctness` with `trace.name = 'claude_code.interaction'`. The trace search filter accepts `=`, but not `IN` or `OR`, so one scorer covers one
+  trace name.
+- **No reward feedback** for Codex either: `log_rewards.py` matches Claude Code session files. Matching Codex traces to trials was not built, and
+  whether Codex spans carry a per-session ID was not checked.
+

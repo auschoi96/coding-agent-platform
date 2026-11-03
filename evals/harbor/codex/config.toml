@@ -1,11 +1,11 @@
-# Codex config for Harbor trials (cap-harbor-codex). Harbor merges it with the gateway base URL (OPENAI_BASE_URL) and the key
-# (OPENAI_API_KEY) and uploads the result as $CODEX_HOME/config.toml.
+# Codex config for Harbor trials (cap-harbor-codex). harbor_job.py adds an otel table (trace export with the run's token) and passes it
+# as Harbor's config agent kwarg; Harbor merges in the gateway base URL (OPENAI_BASE_URL) and uploads it as $CODEX_HOME/config.toml.
 #
 # A custom provider, not the built-in "openai" one: with the built-in provider Codex tried a Responses WebSocket and the trial died
 # with BAD_REQUEST "Protocol violation" (docs/evidence/m6-codex-harbor.md). ug's own config (docs/evidence/m3-codex-skills.md) uses a
 # custom provider too. Not named "Databricks": the platform's Codex config on default-image sandboxes defines a provider of that name
-# with ug auth, and Codex refuses a provider that has both auth and env_key. Default-image sandboxes still fail after the rename:
-# Codex uses the platform's provider there, whose ug auth needs a token the trial doesn't have.
+# with ug auth, and Codex refuses a provider that has both auth and env_key. On those sandboxes the platform's managed config pins its
+# own provider, so Codex uses it; harbor_job.py passes DATABRICKS_BEARER so its `ug auth-token` works.
 model_provider = "cap_gateway"
 
 [model_providers.cap_gateway]
