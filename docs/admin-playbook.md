@@ -152,6 +152,9 @@ has no error-code column), or the budget block (its response is undocumented). T
 - **Vendor telemetry is off in eval runs.** Harbor sends job events, model names included, to PostHog unless `HARBOR_TELEMETRY=0`, and Codex
   sends OpenAI analytics unless `analytics.enabled = false`. The eval Jobs turn both off and keep the record in MLflow instead
   (`docs/evidence/m6-harbor-review.md`). Do the same for any Harbor command you run by hand.
+  On developer machines the kit's Codex files do the same: the standard tier's requirements pin `feedback` off, and each environment's
+  managed config turns `analytics` off (Codex has no requirements key for it). Copy that `[analytics]` table into every environment's
+  `managed_config.toml` (`docs/evidence/m6-codex-client-telemetry.md`).
 - **Check a task before it counts.** Give your own tasks a separate verifier (`[verifier] environment_mode = "separate"` in `task.toml`, with
   the paths the tests read listed in `artifacts`) so the agent can't edit what grades it, and run `HARBOR_TELEMETRY=0 harbor lint <task>`.
   Then run the suite once with `agent=oracle` and once with `agent=nop` (`cap-harbor-regression` parameters; neither calls a model): every

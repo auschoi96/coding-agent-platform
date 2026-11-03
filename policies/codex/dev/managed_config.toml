@@ -4,6 +4,11 @@
 # Model metadata for the org model services comes from model-catalog.json in this folder (installed at /etc/codex/model-catalog.json
 # and selected by the standard tier's requirements), not from settings here, so users can still choose the reasoning effort.
 
+# No OpenAI analytics. Codex 0.166.0 has no requirements key for it, so every environment's managed config carries this line; feedback
+# uploads are off in the standard tier's requirements.
+[analytics]
+enabled = false
+
 # The MCP servers the coding-agent config delivers, as ug defines them but with command = "ug" (resolved on PATH) instead of ug's
 # per-user absolute path, so the standard tier's requirements allowlist can match them. Keep this list in step with the config's
 # mcp_servers: removing a server from the config (the MCP kill) also means removing it here.
