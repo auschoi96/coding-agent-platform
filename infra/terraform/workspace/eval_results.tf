@@ -1,6 +1,6 @@
 # ---- Eval results (cap_evals) ---------------------------------------------------------
-# One row per Harbor trial, appended by both eval Jobs (evals/harbor/cap_harbor/results.py), and a view that joins each trial to its gateway
-# usage rows. Bundles have no table resource, so both live here, like the T0 views. Adding a column alters the table in place; the provider
+# One row per Harbor trial, appended by both eval Jobs (evals/harbor/cap_harbor/results.py), a view that joins each trial to its gateway usage
+# rows, and one row per regression gate run (evals/harbor/gate.py). Bundles have no table resource, so they live here, like the T0 views. Adding a column alters the table in place; the provider
 # refuses a type change at plan time.
 
 resource "databricks_grant" "evals_ci" {
@@ -187,13 +187,189 @@ resource "databricks_sql_table" "harbor_trial_usage" {
   depends_on      = [databricks_sql_table.harbor_trials, databricks_sql_table.gateway_requests, databricks_sql_table.gateway_cost_daily]
 }
 
+# One row per run of the regression gate (evals/harbor/gate.py): the verdict and the run summary it also logs to the run's MLflow run. The eval
+# dashboard and the drift alerts (bundles/evals) read it, so they need neither the MLflow system tables nor their lag.
+resource "databricks_sql_table" "harbor_gate_results" {
+  catalog_name       = var.catalog
+  schema_name        = "cap_evals"
+  name               = "harbor_gate_results"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = var.warehouse_id
+  comment            = "One row per regression gate run, appended by the eval Jobs' gate task: verdict, baseline and the run's pass rates. A repaired gate task appends a newer row for the same run; read the latest gated_at per run_id."
+  properties = {
+    "delta.appendOnly" = "true"
+  }
+
+  column {
+    name     = "run_id"
+    type     = "string"
+    nullable = false
+    comment  = "job-<Job run ID>, as in harbor_trials."
+  }
+  column {
+    name     = "gated_at"
+    type     = "timestamp"
+    nullable = false
+  }
+  column {
+    name    = "trigger"
+    type    = "string"
+    comment = "The Job run's trigger type: periodic for the nightly canary, one_time for a manual run."
+  }
+  column {
+    name = "mlflow_run_id"
+    type = "string"
+  }
+  column {
+    name = "suite"
+    type = "string"
+  }
+  column {
+    name = "suite_digest"
+    type = "string"
+  }
+  column {
+    name = "harness"
+    type = "string"
+  }
+  column {
+    name = "model"
+    type = "string"
+  }
+  column {
+    name = "reasoning_effort"
+    type = "string"
+  }
+  column {
+    name    = "primary_model"
+    type    = "string"
+    comment = "The destination model most single-model trials used; a trial that used another one ran on a fallback and isn't counted."
+  }
+  column {
+    name    = "verdict"
+    type    = "string"
+    comment = "regression, improvement, no_detectable_change or no_baseline. Advisory."
+  }
+  column {
+    name = "reasons"
+    type = "array<string>"
+  }
+  column {
+    name = "baseline_run_ids"
+    type = "array<string>"
+  }
+  column {
+    name    = "stable_tasks_broken"
+    type    = "array<string>"
+    comment = "Tasks that passed every valid baseline trial (at least 3) and failed at least 2 valid trials of this run (1 if it had only 1)."
+  }
+  column {
+    name    = "tasks"
+    type    = "bigint"
+    comment = "Tasks with at least one counted trial: valid, with a reward, and no fallback."
+  }
+  column {
+    name = "valid_trials"
+    type = "bigint"
+  }
+  column {
+    name    = "excluded_trials"
+    type    = "bigint"
+    comment = "Trials whose reward doesn't measure the agent, first attempts of re-run trials included."
+  }
+  column {
+    name = "fallback_trials"
+    type = "bigint"
+  }
+  column {
+    name = "model_400s"
+    type = "bigint"
+  }
+  column {
+    name = "model_429s"
+    type = "bigint"
+  }
+  column {
+    name = "model_5xxs"
+    type = "bigint"
+  }
+  column {
+    name    = "trials_without_gateway_rows"
+    type    = "bigint"
+    comment = "Trials with a session whose gateway rows hadn't landed by the gate's deadline."
+  }
+  column {
+    name    = "pass_at_1"
+    type    = "double"
+    comment = "Mean over tasks of the task's pass rate."
+  }
+  column {
+    name = "baseline_pass_at_1"
+    type = "double"
+  }
+  column {
+    name    = "k"
+    type    = "bigint"
+    comment = "The fewest counted trials of any task."
+  }
+  column {
+    name    = "pass_hat_k"
+    type    = "double"
+    comment = "pass^k at this k: the chance that k trials of a task all pass, averaged over tasks."
+  }
+  column {
+    name    = "delta"
+    type    = "double"
+    comment = "Mean per-task difference in pass rate against the baseline."
+  }
+  column {
+    name = "ci_low"
+    type = "double"
+  }
+  column {
+    name = "ci_high"
+    type = "double"
+  }
+  column {
+    name = "se"
+    type = "double"
+  }
+  column {
+    name    = "mde"
+    type    = "double"
+    comment = "Minimum detectable effect: the drop a two-sided 5% test detects with 80% power at this standard error."
+  }
+  column {
+    name = "tokens_per_success"
+    type = "double"
+  }
+  column {
+    name    = "est_list_cost_per_success"
+    type    = "double"
+    comment = "Null unless every trial with a session had a cost; a lower bound while billing is still landing."
+  }
+
+  # Same reason as harbor_trials: a replacement would swap the history for an empty table.
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
 resource "databricks_grant" "harbor_trials_eval" {
   table      = databricks_sql_table.harbor_trials.id
   principal  = databricks_service_principal.eval.application_id
   privileges = ["SELECT", "MODIFY"]
 }
 
-# The regression gate (evals/harbor/cap_harbor/gate.py) runs as cap-eval and reads each trial's gateway rows.
+resource "databricks_grant" "harbor_gate_results_eval" {
+  table      = databricks_sql_table.harbor_gate_results.id
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+# The regression gate (evals/harbor/gate.py) runs as cap-eval and reads each trial's gateway rows.
 resource "databricks_grant" "harbor_trial_usage_eval" {
   table      = databricks_sql_table.harbor_trial_usage.id
   principal  = databricks_service_principal.eval.application_id
@@ -217,6 +393,13 @@ resource "databricks_grant" "harbor_trials_readers" {
 resource "databricks_grant" "harbor_trial_usage_readers" {
   for_each   = toset(var.eval_readers)
   table      = databricks_sql_table.harbor_trial_usage.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "harbor_gate_results_readers" {
+  for_each   = toset(var.eval_readers)
+  table      = databricks_sql_table.harbor_gate_results.id
   principal  = each.key
   privileges = ["SELECT"]
 }

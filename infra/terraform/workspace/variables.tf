@@ -47,7 +47,7 @@ variable "obs_readers" {
 }
 
 variable "eval_readers" {
-  description = "Principals that read the eval results in cap_evals (harbor_trials and harbor_trial_usage): account groups, users or SP application IDs. They get USE_SCHEMA and SELECT on those two objects only, not the harbor_runs volume."
+  description = "Principals that read the eval results in cap_evals (harbor_trials, harbor_trial_usage and harbor_gate_results; the eval dashboard's viewers): account groups, users or SP application IDs. They get USE_SCHEMA and SELECT on those three objects only, not the harbor_runs volume."
   type        = list(string)
   default     = ["austin.choi@databricks.com"]
 }
