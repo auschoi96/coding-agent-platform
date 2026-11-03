@@ -42,6 +42,8 @@ def main() -> int:
     p.add_argument("--volume", default="/Volumes/austin_choi_coding_agent_sandbox/cap_evals/harbor_runs")
     p.add_argument("--spans-table", default="austin_choi_coding_agent_sandbox.cap_traces.cap_evals_otel_spans")
     p.add_argument("--run-id", default=f"job-{int(time.time())}", help="Output directory name and harbor.run trace attribute")
+    p.add_argument("--results-table", help="UC table that gets one row per trial (cap_evals.harbor_trials)")
+    p.add_argument("--kit-commit", help="Git commit of the deployed bundle, recorded with each trial")
     a = p.parse_args()
 
     w = WorkspaceClient()
@@ -133,6 +135,16 @@ def main() -> int:
         summary = json.loads(result.read_text())
         print("result", result.relative_to(dest), json.dumps(summary.get("stats", summary), default=str)[:1500])
     print("outputs", dest, "run", run_id)
+
+    if a.results_table:
+        # The Harbor subprocess gets the code directory through PYTHONPATH; this process needs it for cap_harbor too.
+        sys.path.insert(0, a.code_dir)
+        from cap_harbor.results import append, digest, trial_rows
+        from pyspark.sql import SparkSession
+
+        policy = [Path(a.code_dir) / "codex" / "config.toml"] if a.agent == "codex" else [Path(d) for d in a.claude_settings]
+        rows = trial_rows(dest, run_id, a.suite or a.dataset or a.task, a.kit_commit, digest(policy))
+        print(f"recorded {append(SparkSession.builder.getOrCreate(), a.results_table, rows)} of {len(rows)} trials in {a.results_table}")
     return proc.returncode
 
 
