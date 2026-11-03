@@ -1,8 +1,10 @@
 schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
 
 [task]
 name = "cap/fix-median"
-version = "1.0.0"
+version = "1.1.0"
 authors = []
 keywords = ["python", "debugging"]
 
@@ -13,6 +15,7 @@ tags = ["kit"]
 
 [verifier]
 timeout_sec = 120.0
+environment_mode = "separate"
 
 [agent]
 timeout_sec = 600.0

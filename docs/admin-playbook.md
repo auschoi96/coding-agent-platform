@@ -123,6 +123,10 @@ has no error-code column), or the budget block (its response is undocumented). T
 - **Vendor telemetry is off in eval runs.** Harbor sends job events, model names included, to PostHog unless `HARBOR_TELEMETRY=0`, and Codex
   sends OpenAI analytics unless `analytics.enabled = false`. The eval Jobs turn both off and keep the record in MLflow instead
   (`docs/evidence/m6-harbor-review.md`). Do the same for any Harbor command you run by hand.
+- **Check a task before it counts.** Give your own tasks a separate verifier (`[verifier] environment_mode = "separate"` in `task.toml`, with
+  the paths the tests read listed in `artifacts`) so the agent can't edit what grades it, and run `HARBOR_TELEMETRY=0 harbor lint <task>`.
+  Then run the suite once with `agent=oracle` and once with `agent=nop` (`cap-harbor-regression` parameters; neither calls a model): every
+  task should pass with the oracle and fail with nop. A task that fails this measures nothing (`docs/evidence/m6-task-validity.md`).
 - **Give eval agents credentials as references.** Harbor saves each run's agent settings in `config.json`, `lock.json` and `result.json` in the
   `harbor_runs` volume, and it redacts an environment value only when its name looks secret (`KEY`, `TOKEN`, `AUTH` and the like). Pass any
   credential you add to a trial as `--ae NAME=${HOST_VAR}`, with the value in the orchestrator's environment: Harbor saves the reference. The
