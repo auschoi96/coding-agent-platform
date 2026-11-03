@@ -4,6 +4,9 @@ The scorer is `task_correctness`: a yes/no judge that reads the whole trace of a
 the user asked. It needs no expected answer, which live traces do not have (the built-in Correctness judge does). Idempotent: a scorer with
 the same name is replaced. Databricks runs one monitoring job per experiment, as the identity that first registered a scorer on it, so run
 this as the identity that should own it: the Job `cap-register-scorers` runs it as cap-eval; a person can run it while developing.
+
+Experimental: it is never a gate. Harbor's verifier rewards are the pass/fail signal; this judge misses evidence that isn't in the trace
+(images, documents the agent read), so it wrongly fails some correct solutions (docs/evidence/m6-l3-default-scorer.md).
 """
 
 import argparse

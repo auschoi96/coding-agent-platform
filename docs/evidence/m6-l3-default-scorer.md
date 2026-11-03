@@ -1,5 +1,8 @@
 # Evidence: a default online scorer that the kit deploys (2026-11-02)
 
+**Status (2026-11-03): experimental, never a gate** (project owner). Harbor's verifier rewards are the pass/fail signal. Later the same day the judge
+wrongly failed 7 of 17 correct solutions on tasks whose evidence is an image or PDF (last section).
+
 M6 L3. The project owner asked for "a default one that deploys like correctness". MLflow's built-in `Correctness` judge needs an expected
 answer, which live traces do not have, so the default is `task_correctness`: a yes/no judge that reads the whole trace of a coding-agent session
 and says whether the agent did what the user asked. Databricks runs it on new traces of the experiment and attaches the verdict as feedback.
