@@ -49,7 +49,8 @@ variable "obs_readers" {
 variable "trace_writers" {
   description = "Principals whose Claude Code sessions the MLflow tracing plugin (policies/claude/tracing) writes to the cap-coding-agents trace tables: account groups, users or SP application IDs. They get SELECT and MODIFY on the tables, because the ingest path needs both; without a row filter that lets each writer read every row, prompts and responses included, so a non-empty list requires trace_row_filter_function. They need USE_CATALOG on the kit catalog already, the workspace-access entitlement, and CAN_EDIT on the experiment (bundles/core). cap-probe is always a writer, for the policy-accept check."
   type        = list(string)
-  default     = []
+  # Trial 2026-11-02 (docs/evidence/m5-trace-row-filter.md): the developer as a writer, so the filter can be observed. Reverted after the trial.
+  default = ["austin.choi@databricks.com"]
 
   validation {
     condition     = length(var.trace_writers) == 0 || var.trace_row_filter_function != null
@@ -60,7 +61,7 @@ variable "trace_writers" {
 variable "trace_row_filter_function" {
   description = "Full name of a Unity Catalog SQL function with no arguments that returns FALSE (create it once: CREATE FUNCTION <catalog>.cap_traces.cap_trace_hide_rows() RETURNS BOOLEAN RETURN FALSE). When set, an ABAC row filter policy on schema cap_traces hides every row of every table in it from cap-probe and trace_writers, except trace_readers: writers can still write, which the ingest needs, but cannot read anyone's prompts. Owners and workspace admins are not exempt, so list who must read in trace_readers. Null means no policy."
   type        = string
-  default     = null
+  default     = "austin_choi_coding_agent_sandbox.cap_traces.cap_trace_hide_rows"
 }
 
 variable "trace_readers" {
