@@ -1,0 +1,3 @@
+The `maxlen` window size of `more_itertools.running_min`, `running_max`, `running_mean` and `running_statistics` isn't checked to be an integer. With `maxlen=2.5`, for example, `running_min` and `running_max` never drop old values, and `running_mean` silently uses a different window. `maxlen` should go through the index protocol (`operator.index`): a float such as `2.5`, `2.0`, `nan` or `inf` raises `TypeError`; an object whose `__index__` returns 2 works exactly like `maxlen=2` (and `running_statistics` then reports `int` sizes); and an object whose `__index__` returns a negative number raises `ValueError`.
+
+The repository is in /app.

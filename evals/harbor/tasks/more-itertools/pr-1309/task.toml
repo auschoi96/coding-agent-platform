@@ -1,0 +1,40 @@
+# Made from a merged pull request with evals/harbor/skills/task-from-pr.
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the hidden tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "more-itertools/more-itertools-pr1309"
+version = "1.0.0"
+description = "bucket() must use a falsy validator instead of replacing it with the accept-all default"
+authors = []
+keywords = ["from-pr", "python", "more-itertools"]
+
+[metadata]
+difficulty = "easy"
+category = "programming"
+tags = ["customer-task"]
+source_repo = "https://github.com/more-itertools/more-itertools"
+source_pr = "https://github.com/more-itertools/more-itertools/pull/1309"
+base_sha = "1ea82a711c69f590054987b5cb194157f8ce8ac4"
+merge_sha = "67fcf640477c78605580f5ee703a54c73c1e7a8a"
+license = "MIT"
+
+[verifier]
+timeout_sec = 300.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

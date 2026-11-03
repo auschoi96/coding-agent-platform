@@ -1,0 +1,9 @@
+# more-itertools/more-itertools-pr1342
+
+Made from https://github.com/more-itertools/more-itertools/pull/1342 (merged as 08dca284ba5446a026afdc34067b658f9da989eb), MIT.
+
+- **Agent:** gets `instruction.md` and the repository at 20c4ee5c63f8f8c35a37aee3b69d95cd2450c09a in `/app` (no history; one fresh commit).
+- **Verifier** (separate sandbox): `tests/hidden/` holds the pull request's versions of `tests/test_more.py`; `tests/test.sh` copies them
+  over the agent's `/app` and runs `python3 -m unittest -q tests.test_more`. Reward 1 if they all pass.
+- **Oracle:** `solution/solve.sh` applies the pull request's non-test diff.
+- **Checked:** oracle 1.0, nop 0.0 (Databricks, 2026-11-03: oracle run `642788993155467`, nop run `867095538951662`; pilot oracle and nop in run `184742922689969`).

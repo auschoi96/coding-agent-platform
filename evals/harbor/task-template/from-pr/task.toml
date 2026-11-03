@@ -1,0 +1,40 @@
+# A Harbor task made from one merged pull request (see SKILL.md in evals/harbor/skills/task-from-pr). Replace every {{...}}.
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the hidden tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "{{ORG}}/{{REPO_NAME}}-pr{{PR}}"
+version = "1.0.0"
+description = "{{ONE_LINE_SUMMARY}}"
+authors = []
+keywords = ["from-pr", "{{LANGUAGE}}", "{{REPO_NAME}}"]
+
+[metadata]
+difficulty = "{{easy|medium|hard}}"
+category = "programming"
+tags = ["customer-task"]
+source_repo = "{{REPO_URL}}"
+source_pr = "{{PR_URL}}"
+base_sha = "{{BASE_SHA}}"
+merge_sha = "{{MERGE_SHA}}"
+license = "{{SPDX_ID}}"
+
+[verifier]
+timeout_sec = 300.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

@@ -1,0 +1,54 @@
+#!/bin/bash
+# The pull request's own change, without its test files.
+set -euo pipefail
+cd /app
+git apply --whitespace=nowarn <<'PATCH'
+diff --git a/more_itertools/more.py b/more_itertools/more.py
+index fb0b678..c49cc94 100755
+--- a/more_itertools/more.py
++++ b/more_itertools/more.py
+@@ -4517,34 +4517,20 @@ def combination_with_replacement_index(element, iterable):
+     """
+     element = tuple(element)
+     l = len(element)
+-    element = enumerate(element)
+-
+-    k, y = next(element, (None, None))
+-    if k is None:
+-        return 0
+-
+-    indexes = []
+     pool = tuple(iterable)
+-    for n, x in enumerate(pool):
+-        while x == y:
+-            indexes.append(n)
+-            tmp, y = next(element, (None, None))
+-            if tmp is None:
+-                break
+-            else:
+-                k = tmp
+-        if y is None:
+-            break
+-    else:
++    n = len(pool)
++
++    occupations = [0] * n
++    try:
++        i = 0
++        for e in element:
++            i = pool.index(e, i)
++            occupations[i] += 1
++    except ValueError:
+         raise ValueError(
+             'element is not a combination with replacement of iterable'
+         )
+ 
+-    n = len(pool)
+-    occupations = [0] * n
+-    for p in indexes:
+-        occupations[p] += 1
+-
+     index = 0
+     cumulative_sum = 0
+     for k in range(1, n):
+PATCH

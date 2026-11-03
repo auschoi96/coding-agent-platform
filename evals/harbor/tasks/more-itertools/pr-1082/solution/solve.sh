@@ -1,0 +1,25 @@
+#!/bin/bash
+# The pull request's own change, without its test files.
+set -euo pipefail
+cd /app
+git apply --whitespace=nowarn <<'PATCH'
+diff --git a/more_itertools/more.py b/more_itertools/more.py
+index 3f07141..85c1828 100755
+--- a/more_itertools/more.py
++++ b/more_itertools/more.py
+@@ -4331,13 +4331,12 @@ def product_index(element, *args):
+     """
+     elements = tuple(element)
+     pools = tuple(map(tuple, args))
+-    if len(element) != len(args):
++    if len(elements) != len(pools):
+         raise ValueError('element is not a product of args')
+ 
+     index = 0
+     for elem, pool in zip(elements, pools):
+         index = index * len(pool) + pool.index(elem)
+-
+     return index
+ 
+ 
+PATCH

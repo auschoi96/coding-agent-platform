@@ -1,0 +1,40 @@
+# Made from a merged pull request with evals/harbor/skills/task-from-pr.
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the hidden tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "more-itertools/more-itertools-pr1251"
+version = "1.0.0"
+description = "value_chain() must not swallow a TypeError raised while iterating an argument"
+authors = []
+keywords = ["from-pr", "python", "more-itertools"]
+
+[metadata]
+difficulty = "easy"
+category = "programming"
+tags = ["customer-task"]
+source_repo = "https://github.com/more-itertools/more-itertools"
+source_pr = "https://github.com/more-itertools/more-itertools/pull/1251"
+base_sha = "a826a4e09e3f2782822c71da6670e9275735ad3e"
+merge_sha = "d92f081a089714e0aa92434c797fdd1a06da1290"
+license = "MIT"
+
+[verifier]
+timeout_sec = 300.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]
