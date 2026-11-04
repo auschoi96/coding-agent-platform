@@ -51,7 +51,7 @@ resources:
             environment_version: "4"
             dependencies:
               - mlflow==3.17.2
-        # MLflow's evaluation datasets need databricks-agents on Databricks (as in cap-register-scorers).
+        # MLflow's evaluation datasets need databricks-agents on Databricks.
         - environment_key: review
           spec: &review_env
             environment_version: "4"
@@ -250,7 +250,7 @@ resources:
       description: >-
         Codex counterpart of cap-harbor-regression: Harbor runs a suite with Codex through the kit gateway's Codex route and the org service
         coding_codex, one Databricks Sandbox per trial. Codex exports traces to the eval trace table, but they hold structure and timing,
-        not the conversation, so there is no rewards task and the online scorer skips them. The kit's Codex policy tier is not installed,
+        not the conversation, so there is no rewards task. The kit's Codex policy tier is not installed,
         because Harbor always starts Codex in bypass mode, which the tier refuses (gap 47). On default-image sandboxes Codex uses the
         platform's own provider, whose fixed User-Agent misreports the Codex version in the usage rows, and gets its Genie MCP server.
         Results are rows in cap_evals.harbor_trials (gateway usage joined in cap_evals.harbor_trial_usage) and an MLflow run in the eval
