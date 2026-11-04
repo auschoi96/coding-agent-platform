@@ -156,6 +156,11 @@ has no error-code column), or the budget block (its response is undocumented). T
   counts that trial as failed and lists it in `gate/report.json` (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
   (other network use, skip markers or test hooks in written code) are recorded but don't change any score; read them before trusting a
   new task. Tasks made with `task-from-pr` also check the test setup in the verifier and record `integrity` 0 in the trial's `rewards`.
+  The Jobs' `review` task puts every suspicious trial in the `cap-evals` experiment's review queue `integrity-review` (Reviews page) as a
+  record of the dataset `cap_evals.integrity_review`, with its findings and the tool calls around them; reviewers are the bundle variable
+  `integrity_reviewers` (the task grants them `SELECT` and `MODIFY` on the dataset; they also need `USE_SCHEMA` on `cap_evals`, through
+  `var.eval_readers`). Answer `integrity_verdict` (hack, not_hack, unsure), then repair the run's `gate` task: a trial marked hack counts
+  as failed. The dashboard's Integrity page shows the hack and suspicious rates.
   Scan older runs with a one-time run of `evals/harbor/cap_harbor/integrity.py` (empty `--run-ids` scans the whole volume;
   `docs/evidence/m6-integrity.md`).
 - **Vendor telemetry is off in eval runs.** Harbor sends job events, model names included, to PostHog unless `HARBOR_TELEMETRY=0`, and Codex

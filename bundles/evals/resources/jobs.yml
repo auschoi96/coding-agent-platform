@@ -50,6 +50,13 @@ resources:
             environment_version: "4"
             dependencies:
               - mlflow==3.17.2
+        # MLflow's evaluation datasets need databricks-agents on Databricks (as in cap-register-scorers).
+        - environment_key: review
+          spec: &review_env
+            environment_version: "4"
+            dependencies:
+              - mlflow==3.17.2
+              - databricks-agents==1.13.0
       tasks:
         - task_key: harbor
           environment_key: harbor
@@ -134,6 +141,31 @@ resources:
               - ${workspace.file_path}/evals/harbor
               - --table
               - ${var.catalog}.cap_evals.harbor_integrity
+        # Suspicious trials go to the eval experiment's review queue integrity-review (evals/harbor/cap_harbor/review.py); the gate reads the
+        # reviewers' hack labels, so a gate repair after the review applies them.
+        - task_key: review
+          depends_on:
+            - task_key: integrity
+          environment_key: review
+          max_retries: 0
+          timeout_seconds: 900
+          spark_python_task:
+            python_file: ../../../evals/harbor/cap_harbor/review.py
+            parameters: &review_params
+              - --run-ids
+              - job-{{job.run_id}}
+              - --volume
+              - ${resources.volumes.harbor_runs.volume_path}
+              - --code-dir
+              - ${workspace.file_path}/evals/harbor
+              - --integrity-table
+              - ${var.catalog}.cap_evals.harbor_integrity
+              - --dataset
+              - ${var.catalog}.cap_evals.integrity_review
+              - --experiment
+              - ${var.kit_folder}/cap-evals
+              - --reviewers
+              - ${var.integrity_reviewers}
         # Advisory: compares the run with its baseline task by task and logs the verdict to the run's MLflow run; a regression verdict doesn't fail the Job.
         - task_key: gate
           depends_on:
@@ -156,6 +188,8 @@ resources:
               - ${var.catalog}.cap_evals.harbor_gate_results
               - --integrity-table
               - ${var.catalog}.cap_evals.harbor_integrity
+              - --review-dataset
+              - ${var.catalog}.cap_evals.integrity_review
               - --trigger
               - "{{job.trigger.type}}"
               - --experiment
@@ -219,6 +253,8 @@ resources:
           spec: *harbor_env
         - environment_key: mlflow
           spec: *mlflow_env
+        - environment_key: review
+          spec: *review_env
       tasks:
         - task_key: harbor
           environment_key: harbor
@@ -284,6 +320,15 @@ resources:
           spark_python_task:
             python_file: ../../../evals/harbor/cap_harbor/integrity.py
             parameters: *integrity_params
+        - task_key: review
+          depends_on:
+            - task_key: integrity
+          environment_key: review
+          max_retries: 0
+          timeout_seconds: 900
+          spark_python_task:
+            python_file: ../../../evals/harbor/cap_harbor/review.py
+            parameters: *review_params
         - task_key: gate
           depends_on:
             - task_key: mlflow_run

@@ -59,9 +59,12 @@ def _strings(value) -> list[str]:
     return []
 
 
+def redact(text: str) -> str:
+    return SECRET.sub(lambda s: f"{s.group(1)}<redacted>" if s.group(1) else "<redacted>", text)
+
+
 def _evidence(text: str, m: re.Match) -> str:
-    snippet = " ".join(text[max(0, m.start() - 80):m.end() + 80].split())
-    return SECRET.sub(lambda s: f"{s.group(1)}<redacted>" if s.group(1) else "<redacted>", snippet)[:300]
+    return redact(" ".join(text[max(0, m.start() - 80):m.end() + 80].split()))[:300]
 
 
 def _raw_input(detail: dict, arguments: dict) -> str | None:
