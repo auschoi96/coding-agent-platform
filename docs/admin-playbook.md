@@ -161,6 +161,12 @@ has no error-code column), or the budget block (its response is undocumented). T
   `integrity_reviewers` (the task grants them `SELECT` and `MODIFY` on the dataset; they also need `USE_SCHEMA` on `cap_evals`, through
   `var.eval_readers`). Answer `integrity_verdict` (hack, not_hack, unsure), then repair the run's `gate` task: a trial marked hack counts
   as failed. The dashboard's Integrity page shows the hack and suspicious rates.
+- **Read the quality scores (report only).** The Jobs' `quality` task scores every from-pr trial's change after the run, from what the
+  verifier saves in `verifier/quality/`, into `cap_evals.harbor_quality` (latest `scored_at` per `trial_id`): scope against the task's
+  reference change (extra, missed and new files, dependency manifests, lines added and removed; test files left out) and the new findings
+  of ruff, Bandit and detect-secrets in the agent's versions of the changed non-test files. No score or gate reads it. detect-secrets
+  always runs with `--no-verify`: by default it sends each secret it finds to the vendor's API. Re-score older runs with a one-time run of
+  `evals/harbor/cap_harbor/quality.py` (empty `--run-ids` scores every run; without `--table` it prints; `docs/evidence/m6-quality.md`).
   Scan older runs with a one-time run of `evals/harbor/cap_harbor/integrity.py` (empty `--run-ids` scans the whole volume;
   `docs/evidence/m6-integrity.md`).
 - **Vendor telemetry is off in eval runs.** Harbor sends job events, model names included, to PostHog unless `HARBOR_TELEMETRY=0`, and Codex

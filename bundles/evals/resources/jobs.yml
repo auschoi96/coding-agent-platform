@@ -7,7 +7,8 @@ resources:
         Databricks Sandbox per trial, then attaches each trial's verifier reward to its trace as MLflow feedback. Each trial is a row in
         cap_evals.harbor_trials, and the run is an MLflow run in the eval experiment; Harbor's own telemetry is off. Excluded trials
         (sandbox, transient provider, crashed CLI) are re-run once. The integrity task scans each trial's trajectory for reward hacking
-        (upstream fetches, grader access) into cap_evals.harbor_integrity. The gate task, which counts a hack as a failure, compares the run with the last 3 earlier runs of the same
+        (upstream fetches, grader access) into cap_evals.harbor_integrity. The quality task scores each from-pr trial's change (scope against the reference, new lint, security and secret findings) into
+        cap_evals.harbor_quality, report only. The gate task, which counts a hack as a failure, compares the run with the last 3 earlier runs of the same
         suite, harness, model and effort (or baseline_run_ids), tags the MLflow run with its verdict (gate.verdict) and appends it to
         cap_evals.harbor_gate_results, which the eval dashboard and drift alerts read; advisory. Runs nightly as the canary (bundle
         variables canary_cron, canary_pause_status); after a change to model services, policies, config or harness pins, run it by hand
@@ -57,6 +58,14 @@ resources:
             dependencies:
               - mlflow==3.17.2
               - databricks-agents==1.13.0
+        # The quality task's tools; detect-secrets runs with --no-verify (by default it sends found secrets to the vendors' APIs).
+        - environment_key: quality
+          spec: &quality_env
+            environment_version: "4"
+            dependencies:
+              - ruff==0.17.3
+              - bandit==1.9.4
+              - detect-secrets==1.5.0
       tasks:
         - task_key: harbor
           environment_key: harbor
@@ -166,6 +175,26 @@ resources:
               - ${var.kit_folder}/cap-evals
               - --reviewers
               - ${var.integrity_reviewers}
+        # Report only: mechanical quality checks on what the from-pr verifier saves (evals/harbor/cap_harbor/quality.py), one row per trial in
+        # cap_evals.harbor_quality. Trials of other tasks have no export and get no row.
+        - task_key: quality
+          depends_on:
+            - task_key: harbor
+          run_if: ALL_DONE
+          environment_key: quality
+          max_retries: 0
+          timeout_seconds: 1800
+          spark_python_task:
+            python_file: ../../../evals/harbor/cap_harbor/quality.py
+            parameters: &quality_params
+              - --run-ids
+              - job-{{job.run_id}}
+              - --volume
+              - ${resources.volumes.harbor_runs.volume_path}
+              - --code-dir
+              - ${workspace.file_path}/evals/harbor
+              - --table
+              - ${var.catalog}.cap_evals.harbor_quality
         # Advisory: compares the run with its baseline task by task and logs the verdict to the run's MLflow run; a regression verdict doesn't fail the Job.
         - task_key: gate
           depends_on:
@@ -255,6 +284,8 @@ resources:
           spec: *mlflow_env
         - environment_key: review
           spec: *review_env
+        - environment_key: quality
+          spec: *quality_env
       tasks:
         - task_key: harbor
           environment_key: harbor
@@ -329,6 +360,16 @@ resources:
           spark_python_task:
             python_file: ../../../evals/harbor/cap_harbor/review.py
             parameters: *review_params
+        - task_key: quality
+          depends_on:
+            - task_key: harbor
+          run_if: ALL_DONE
+          environment_key: quality
+          max_retries: 0
+          timeout_seconds: 1800
+          spark_python_task:
+            python_file: ../../../evals/harbor/cap_harbor/quality.py
+            parameters: *quality_params
         - task_key: gate
           depends_on:
             - task_key: mlflow_run

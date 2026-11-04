@@ -5,13 +5,16 @@ backfill, or a run whose recording failed); trials already in the table are skip
 digest, and their suite comes from the Job run's parameters.
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from harbor.models.trial.error_policy import policy_for
-from harbor.models.trial.result import TimingInfo, TrialResult
+if TYPE_CHECKING:
+    from harbor.models.trial.result import TimingInfo
 
 
 def digest(roots: list[Path]) -> str | None:
@@ -39,6 +42,10 @@ def _seconds(phase: TimingInfo | None) -> float | None:
 
 
 def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | None, policy_digest: str | None) -> list[dict]:
+    # Imported here, so append() works in environments without Harbor (the quality task).
+    from harbor.models.trial.error_policy import policy_for
+    from harbor.models.trial.result import TrialResult
+
     # <run>/<job>/<trial>/result.json; harbor_job.py keeps trials that a resume replaced under <run>/excluded/<trial>/, which this glob also finds.
     # Harbor's own model, so a field that changes in a Harbor upgrade fails here instead of landing as NULL.
     found = [(p.parent, TrialResult.model_validate_json(p.read_text())) for p in sorted(run_dir.glob("*/*/result.json"))]
