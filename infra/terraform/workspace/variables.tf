@@ -7,49 +7,41 @@ variable "databricks_profile" {
 variable "catalog" {
   description = "Catalog that holds the kit's cap_* schemas (created by bundles/core)."
   type        = string
-  default     = "austin_choi_coding_agent_sandbox"
 }
 
 variable "environment" {
   description = "Selects config/<environment>/coding-agent-config.json."
   type        = string
-  default     = "dev"
 }
 
 variable "workspace_id" {
   description = "Workspace ID; the T0 views keep only this workspace's rows of the account-wide system tables."
   type        = string
-  default     = "7474652013941669"
 }
 
 variable "account_id" {
   description = "Account ID of the workspace; names the service principal rule sets."
   type        = string
-  default     = "0d26daa6-5e44-4c97-a497-ef015f91254a"
 }
 
 variable "eval_job_deployers" {
   description = "Principals that deploy bundles/evals besides cap-ci, as ACL principal IDs (users/<email>, groups/<name>, servicePrincipals/<application id>). They get servicePrincipal.user on cap-eval."
   type        = list(string)
-  default     = ["users/austin.choi@databricks.com"]
 }
 
 variable "warehouse_id" {
   description = "SQL warehouse that creates the T0 views."
   type        = string
-  default     = "ade5140aff651f9c"
 }
 
 variable "obs_readers" {
   description = "Principals that read the T0 views in cap_obs (dashboard viewers, alert owners): account groups, users or SP application IDs."
   type        = list(string)
-  default     = ["austin.choi@databricks.com"]
 }
 
 variable "eval_readers" {
   description = "Principals that read the eval results in cap_evals (harbor_trials, harbor_trial_usage, harbor_gate_results, harbor_integrity and harbor_quality; the eval dashboard's viewers): account groups, users or SP application IDs. They get USE_SCHEMA and SELECT on those five objects only, not the harbor_runs volume."
   type        = list(string)
-  default     = ["austin.choi@databricks.com"]
 }
 
 variable "trace_writers" {
@@ -95,13 +87,27 @@ variable "grant_policies" {
 variable "workspace_host" {
   description = "Workspace URL, used by the restful provider for the coding-agent config."
   type        = string
-  default     = "https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com"
 }
 
 variable "ci_client_id" {
-  description = "Application ID of cap-ci, which publishes the coding-agent config."
+  description = "Application ID of cap-ci, the deployer service principal the admin creates before the first deploy (README, Bootstrap). Terraform looks it up and grants it access; it also publishes the coding-agent config."
   type        = string
-  default     = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+}
+
+variable "probe_client_id" {
+  description = "Application ID of cap-probe, which calls the gateway like a developer (probes, policy checks). Created by the admin before the first deploy."
+  type        = string
+}
+
+variable "eval_client_id" {
+  description = "Application ID of cap-eval, which runs the Harbor eval Jobs. Created by the admin before the first deploy."
+  type        = string
+}
+
+variable "image_publisher_client_id" {
+  description = "Application ID of cap-image-publisher, which pushes -sandbox task images to Artifact Registry. Optional: null skips its grants (eval tasks then use default-image sandboxes only)."
+  type        = string
+  default     = null
 }
 
 variable "ci_client_secret" {
