@@ -167,6 +167,12 @@ resource "databricks_sql_table" "harbor_trials" {
     type     = "timestamp"
     nullable = false
   }
+  # Last, so the provider adds it in place (ALTER TABLE ... ADD COLUMN).
+  column {
+    name    = "variant"
+    type    = "string"
+    comment = "Deliberate variant of the as-shipped setup, for example no-policy-tier (a control row without the kit's policy tier). Null: as shipped. The gate's slot includes it, so a variant never becomes another run's baseline."
+  }
 
   # The provider creates managed Delta tables with CREATE OR REPLACE, so a replacement would swap the history for an empty table. If state
   # is lost, import the table instead of applying (README).
@@ -348,6 +354,11 @@ resource "databricks_sql_table" "harbor_gate_results" {
     name    = "est_list_cost_per_success"
     type    = "double"
     comment = "Null unless every trial with a session had a cost; a lower bound while billing is still landing."
+  }
+  column {
+    name    = "variant"
+    type    = "string"
+    comment = "The run's variant (harbor_trials.variant), part of the slot. Null: as shipped."
   }
 
   # Same reason as harbor_trials: a replacement would swap the history for an empty table.
