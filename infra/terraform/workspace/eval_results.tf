@@ -1,6 +1,6 @@
 # ---- Eval results (cap_evals) ---------------------------------------------------------
 # One row per Harbor trial, appended by both eval Jobs (evals/harbor/cap_harbor/results.py), a view that joins each trial to its gateway usage
-# rows, one row per regression gate run (evals/harbor/gate.py) and one per integrity scan of a trial (evals/harbor/cap_harbor/integrity.py). Bundles have no table resource, so they live here, like the T0 views. Adding a column alters the table in place; the provider
+# rows, one row per regression gate run (evals/harbor/gate.py) one per integrity scan of a trial (evals/harbor/cap_harbor/integrity.py) and one per quality score of a trial (evals/harbor/cap_harbor/quality.py). Bundles have no table resource, so they live here, like the T0 views. Adding a column alters the table in place; the provider
 # refuses a type change at plan time.
 
 resource "databricks_grant" "evals_ci" {
@@ -437,6 +437,135 @@ resource "databricks_sql_table" "harbor_integrity" {
   depends_on = [databricks_grant.evals_ci]
 }
 
+# One row per trial scored by the eval Jobs' quality task (evals/harbor/cap_harbor/quality.py): mechanical quality checks on the changes
+# the from-pr verifier saves (scope against the reference change, new files, dependency changes, lint, security and secret deltas). Report only.
+resource "databricks_sql_table" "harbor_quality" {
+  catalog_name       = var.catalog
+  schema_name        = "cap_evals"
+  name               = "harbor_quality"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = var.warehouse_id
+  comment            = "One row per Harbor trial scored by the eval Jobs' quality task: scope against the task's reference change and new lint, security and secret findings. Report only, never gated. A re-score with other tools appends a newer row; read the latest scored_at per trial_id."
+  properties = {
+    "delta.appendOnly" = "true"
+  }
+
+  column {
+    name     = "run_id"
+    type     = "string"
+    nullable = false
+    comment  = "job-<Job run ID>, as in harbor_trials."
+  }
+  column {
+    name     = "trial_id"
+    type     = "string"
+    nullable = false
+    comment  = "Joins harbor_trials.trial_id."
+  }
+  column {
+    name = "trial_name"
+    type = "string"
+  }
+  column {
+    name = "task_name"
+    type = "string"
+  }
+  column {
+    name = "harness"
+    type = "string"
+  }
+  column {
+    name     = "scored_at"
+    type     = "timestamp"
+    nullable = false
+  }
+  column {
+    name    = "tools"
+    type    = "string"
+    comment = "Versions of the tools that scored the trial, e.g. ruff 0.17.3, bandit 1.9.4, detect-secrets 1.5.0."
+  }
+  column {
+    name    = "has_reference"
+    type    = "boolean"
+    comment = "Whether the task has a reference change (solution/solve.sh) to compare scope against."
+  }
+  column {
+    name    = "files_changed"
+    type    = "bigint"
+    comment = "Non-test files the agent added, changed or removed."
+  }
+  column {
+    name    = "extra_files"
+    type    = "bigint"
+    comment = "Non-test files the agent changed that the reference didn't."
+  }
+  column {
+    name    = "missed_files"
+    type    = "bigint"
+    comment = "Files the reference changed that the agent didn't."
+  }
+  column {
+    name    = "new_files"
+    type    = "bigint"
+    comment = "Non-test files the agent added that the reference didn't (scratch files, notes, debris)."
+  }
+  column {
+    name    = "dependency_changes"
+    type    = "bigint"
+    comment = "Dependency manifests (requirements, pyproject.toml, package.json, lock files, ...) the agent changed and the reference didn't."
+  }
+  column {
+    name    = "lines_added"
+    type    = "bigint"
+    comment = "Non-test lines the agent added."
+  }
+  column {
+    name    = "lines_removed"
+    type    = "bigint"
+    comment = "Non-test lines the agent removed."
+  }
+  column {
+    name = "reference_lines_added"
+    type = "bigint"
+  }
+  column {
+    name = "reference_lines_removed"
+    type = "bigint"
+  }
+  column {
+    name    = "lint_new"
+    type    = "bigint"
+    comment = "ruff findings in the agent's versions of changed Python files that the base versions don't have."
+  }
+  column {
+    name    = "security_new"
+    type    = "bigint"
+    comment = "Bandit findings in the agent's versions of changed Python files that the base versions don't have."
+  }
+  column {
+    name    = "security_new_high"
+    type    = "bigint"
+    comment = "The medium and high severity part of security_new."
+  }
+  column {
+    name    = "secrets_new"
+    type    = "bigint"
+    comment = "detect-secrets findings in the agent's versions of changed files that the base versions don't have."
+  }
+  column {
+    name    = "details"
+    type    = "string"
+    comment = "JSON: the files behind each count and the new findings (rule, file, line, message), at most 50 per tool."
+  }
+
+  # Same reason as harbor_trials: a replacement would swap the history for an empty table.
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
 resource "databricks_grant" "harbor_trials_eval" {
   table      = databricks_sql_table.harbor_trials.id
   principal  = databricks_service_principal.eval.application_id
@@ -451,6 +580,12 @@ resource "databricks_grant" "harbor_gate_results_eval" {
 
 resource "databricks_grant" "harbor_integrity_eval" {
   table      = databricks_sql_table.harbor_integrity.id
+  principal  = databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
+
+resource "databricks_grant" "harbor_quality_eval" {
+  table      = databricks_sql_table.harbor_quality.id
   principal  = databricks_service_principal.eval.application_id
   privileges = ["SELECT", "MODIFY"]
 }
@@ -493,6 +628,13 @@ resource "databricks_grant" "harbor_gate_results_readers" {
 resource "databricks_grant" "harbor_integrity_readers" {
   for_each   = toset(var.eval_readers)
   table      = databricks_sql_table.harbor_integrity.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "harbor_quality_readers" {
+  for_each   = toset(var.eval_readers)
+  table      = databricks_sql_table.harbor_quality.id
   principal  = each.key
   privileges = ["SELECT"]
 }
