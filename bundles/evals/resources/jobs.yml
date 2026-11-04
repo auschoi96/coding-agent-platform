@@ -46,6 +46,11 @@ resources:
               - harbor @ git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d
               - databricks-sdk==0.158.0
               - dockerfile-parse
+              # Harbor requires litellm>=1.92.0, but the Claude Code and Codex runs never import it (only Harbor's terminus_2 agent and
+              # its optional cost estimates do). It's still installed, so it's pinned: an unreviewed new release can't arrive with the next
+              # environment build. litellm's PyPI releases 1.82.7 and 1.82.8 (2026-03-24) and 1.107.0 (2026-10-21) were compromised and
+              # ran code at every Python start from a .pth file, whether or not anything imported litellm (docs/toolchain.md).
+              - litellm==1.106.6
         - environment_key: mlflow
           spec: &mlflow_env
             environment_version: "4"
