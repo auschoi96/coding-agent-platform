@@ -44,6 +44,8 @@ def main() -> None:
     p.add_argument("--trace-location", required=True, help="catalog.schema.prefix of the experiment's UC trace location")
     p.add_argument("--warehouse-id", required=True, help="SQL warehouse MLflow uses for UC-stored traces")
     p.add_argument("--wait-min", type=int, default=15, help="How long to wait for the trials' spans to be ingested")
+    p.add_argument("--max-missing", type=float, default=0.1,
+                   help="Fail when more than this share of the sessions has no trace after the wait (all missing always fails)")
     a = p.parse_args()
     os.environ["MLFLOW_TRACING_SQL_WAREHOUSE_ID"] = a.warehouse_id
 
@@ -84,7 +86,12 @@ def main() -> None:
         print("trial", trial, "task", task, "rewards", json.dumps(rewards), "traces", trace_ids)
     print(f"logged {logged} feedback values")
     if missing:
-        raise RuntimeError(f"No trace after {a.wait_min} min for sessions {sorted(missing)}")
+        # Claude Code can exit before its exporter flushes (1 of 131 sessions on 2026-11-04, a 4-second session): that trial only loses its
+        # feedback, and its rewards are in harbor_trials anyway. Many missing, or all, means tracing is broken.
+        message = f"No trace after {a.wait_min} min for {len(missing)} of {len(wanted)} sessions: {sorted(missing)}"
+        if len(missing) == len(wanted) or len(missing) > a.max_missing * len(wanted):
+            raise RuntimeError(message)
+        print(f"WARNING: {message}")
 
 
 if __name__ == "__main__":
