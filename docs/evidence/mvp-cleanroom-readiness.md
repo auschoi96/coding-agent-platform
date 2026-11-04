@@ -27,6 +27,11 @@ The quickstart also used `P="--profile …"` and then `$P`, which zsh (the macOS
   to add, 1 to change, 0 to destroy (`CREATE_SCHEMA` for `cap-ci`; the developer's catalog, schema and three service grants). Moving the
   three objects into `bundles/core` needs the kit workspace's bundle state moved with them (unbind from `bundles/evals`, bind into
   `bundles/core`) before the change deploys; without it, `bundles/evals` would plan to delete the schema and the volume.
+- **Applying #84 in the kit's workspace** (run `41932624336`): `CREATE_SCHEMA` for `cap-ci` and the developer's catalog and schema grants
+  applied; the three `EXECUTE` grants on the services failed with `Principal 'cap-ci' does not have MANAGE on MODEL_SERVICE`. There the
+  developer owns the services (gap 46's development exception), and catalog `MANAGE` doesn't extend to them. So the kit workspace's
+  `model_service_users` is empty (the owner needs no grant); in a fresh install `cap-ci` owns the services and can grant on them. The same
+  limit would stop a kill-switch apply from revoking `cap-probe`'s and `cap-eval`'s grants there (not tried).
 - **Pre-flight checks** (`docs/prerequisites.md`): every command ran read-only against the kit's workspace in zsh and bash; a model
   that doesn't exist reports `MISSING`.
 - **Value swap** (quickstart step 2): run on scratch copies of `config/dev` and the three `policies/*/dev` folders in zsh and bash; no
