@@ -1,0 +1,206 @@
+"""Mechanical quality checks after the trial (the eval Jobs' quality task), on what the from-pr verifier saves in
+<trial>/verifier/quality/ (changed.txt, and the base and agent versions of each changed file). One row per trial in cap_evals.harbor_quality
+(infra/terraform/workspace/eval_results.tf). Report only: no score or gate reads it.
+
+- Scope against the task's reference change, the files solution/solve.sh's patch touches: extra files (changed outside the reference),
+  missed files, new files (added outside the reference), dependency manifests changed outside the reference, and lines added and removed.
+  Test files are left out: test modules, the hidden test files and the files beside them.
+- New findings, the agent's version of each changed non-test file against its base version: ruff (lint, default rules, no project config), Bandit
+  (security; medium and high severity counted apart too) and detect-secrets (secrets; always --no-verify, because by default it sends each
+  secret it finds to the vendor's API to check it). A finding counts as new when the agent's version has more of it than the base version,
+  by file, rule and message (line numbers move).
+
+Run as a script, it scores runs in the volume (--run-ids, or all of them) and appends rows for trials not yet scored with these tool
+versions; without --table it prints the rows.
+"""
+
+import argparse
+import difflib
+import fnmatch
+import json
+import re
+import subprocess
+import sys
+from collections import Counter
+from datetime import datetime, timezone
+from importlib.metadata import version
+from pathlib import Path, PurePosixPath
+
+TOOLS = ("ruff", "bandit", "detect-secrets")
+DEPENDENCY_FILES = ("requirements*.txt", "requirements*.in", "constraints*.txt", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile",
+                    "Pipfile.lock", "poetry.lock", "uv.lock", "package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+                    "go.mod", "go.sum", "Cargo.toml", "Cargo.lock", "Gemfile", "Gemfile.lock", "pom.xml", "build.gradle",
+                    "build.gradle.kts", "environment.yml", "conda.yml")
+CAP = 50
+
+
+def tools_version() -> str:
+    return ", ".join(f"{t} {version(t)}" for t in TOOLS)
+
+
+def reference(solve_sh: Path) -> dict[str, tuple[int, int]] | None:
+    """{path: (lines added, lines removed)} of the patch in solution/solve.sh, or None without one."""
+    if not solve_sh.is_file():
+        return None
+    files, current = {}, None
+    for line in solve_sh.read_text(errors="replace").splitlines():
+        if m := re.match(r"diff --git a/(\S+) b/(\S+)", line):
+            current = m.group(2)
+            files[current] = [0, 0]
+        elif current and line.startswith("+") and not line.startswith("+++"):
+            files[current][0] += 1
+        elif current and line.startswith("-") and not line.startswith("---"):
+            files[current][1] += 1
+    return {f: (a, r) for f, (a, r) in files.items()} or None
+
+
+def is_test(path: str, hidden: set[str]) -> bool:
+    """A test module, a hidden test file, or a file in a directory of one (the verifier's own rule)."""
+    p = PurePosixPath(path)
+    if path in hidden or fnmatch.fnmatch(p.name, "test_*.py") or fnmatch.fnmatch(p.name, "*_test.py"):
+        return True
+    dirs = {str(PurePosixPath(h).parent) for h in hidden} - {"."}
+    return any(path.startswith(d + "/") for d in dirs)
+
+
+def _lines(path: Path) -> list[str] | None:
+    if not path.is_file():
+        return []
+    try:
+        return path.read_text().splitlines()
+    except UnicodeDecodeError:
+        return None
+
+
+def _run(args: list[str], cwd: Path) -> str:
+    return subprocess.run([sys.executable, "-m", *args], cwd=cwd, capture_output=True, text=True).stdout
+
+
+def findings(root: Path) -> list[dict]:
+    """ruff, Bandit and detect-secrets findings under root: tool, rule, file, line, message, severity."""
+    if not root.is_dir() or not any(root.rglob("*")):
+        return []
+    out = []
+    ruff = json.loads(_run(["ruff", "check", "--isolated", "--no-cache", "--exit-zero", "--output-format", "json", "."], root) or "[]")
+    for f in ruff:
+        out.append({"tool": "ruff", "rule": f.get("code") or "syntax", "file": str(Path(f["filename"]).resolve().relative_to(root.resolve())),
+                    "line": (f.get("location") or {}).get("row"), "message": f.get("message", ""), "severity": None})
+    bandit = json.loads(_run(["bandit", "-r", ".", "-f", "json", "-q"], root) or "{}")
+    for f in bandit.get("results", []):
+        out.append({"tool": "bandit", "rule": f["test_id"], "file": str(PurePosixPath(f["filename"]).relative_to(".")), "line": f.get("line_number"),
+                    "message": f.get("issue_text", ""), "severity": f.get("issue_severity")})
+    secrets = json.loads(_run(["detect_secrets", "scan", "--all-files", "--no-verify", "."], root) or "{}")
+    for file, found in (secrets.get("results") or {}).items():
+        for f in found:
+            # The hash identifies the secret without storing it.
+            out.append({"tool": "detect-secrets", "rule": f["type"], "file": file, "line": f.get("line_number"),
+                        "message": f.get("hashed_secret", ""), "severity": None})
+    return out
+
+
+def new_findings(base: list[dict], agent: list[dict]) -> list[dict]:
+    key = lambda f: (f["tool"], f["file"], f["rule"], f["message"])  # noqa: E731
+    extra = Counter(map(key, agent)) - Counter(map(key, base))
+    new = []
+    for f in agent:
+        if extra[key(f)] > 0:
+            extra[key(f)] -= 1
+            new.append(f)
+    return new
+
+
+def score(export: Path, task_dir: Path | None) -> dict:
+    """The quality columns of one trial's row from its export and its task."""
+    changed = [line.split(" ", 1) for line in (export / "changed.txt").read_text().splitlines() if " " in line]
+    hidden = {str(p.relative_to(task_dir / "tests" / "hidden")) for p in (task_dir / "tests" / "hidden").rglob("*") if p.is_file()} \
+        if task_dir and (task_dir / "tests" / "hidden").is_dir() else set()
+    ref = reference(task_dir / "solution" / "solve.sh") if task_dir else None
+    code = [(s, p) for s, p in changed if not is_test(p, hidden)]
+    ref_files = set(ref or {})
+    added = removed = 0
+    for status, path in code:
+        old, new = _lines(export / "base" / path), _lines(export / "agent" / path)
+        if old is None or new is None:
+            continue
+        for line in difflib.unified_diff(old, new, lineterm="", n=0):
+            if line.startswith("+") and not line.startswith("+++"):
+                added += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                removed += 1
+    # Test files are left out here too: an agent that adds tests would otherwise add Bandit's assert warnings, for example.
+    new = [f for f in new_findings(findings(export / "base"), findings(export / "agent")) if not is_test(f["file"], hidden)]
+    extra = sorted(p for _, p in code if p not in ref_files) if ref is not None else []
+    details = {
+        "extra_files": extra[:CAP],
+        "missed_files": sorted(ref_files - {p for _, p in changed})[:CAP] if ref is not None else [],
+        "new_files": sorted(p for s, p in code if s == "A" and p not in ref_files)[:CAP],
+        "dependency_changes": sorted(p for _, p in changed if p not in ref_files
+                                     and any(fnmatch.fnmatch(PurePosixPath(p).name, g) for g in DEPENDENCY_FILES))[:CAP],
+        "new_findings": {t: [f for f in new if f["tool"] == t][:CAP] for t in TOOLS},
+    }
+    count = lambda tool, sev=None: sum(f["tool"] == tool and (sev is None or f["severity"] in sev) for f in new)  # noqa: E731
+    return {
+        "has_reference": ref is not None,
+        "files_changed": len(code),
+        "extra_files": len(extra) if ref is not None else None,
+        "missed_files": len(ref_files - {p for _, p in changed}) if ref is not None else None,
+        "new_files": sum(s == "A" and p not in ref_files for s, p in code),
+        "dependency_changes": len(details["dependency_changes"]),
+        "lines_added": added,
+        "lines_removed": removed,
+        "reference_lines_added": sum(a for a, _ in ref.values()) if ref else None,
+        "reference_lines_removed": sum(r for _, r in ref.values()) if ref else None,
+        "lint_new": count("ruff"),
+        "security_new": count("bandit"),
+        "security_new_high": count("bandit", {"MEDIUM", "HIGH"}),
+        "secrets_new": count("detect-secrets"),
+        "details": json.dumps(details),
+    }
+
+
+def trial_rows(run_dir: Path, run_id: str, code_dir: Path) -> list[dict]:
+    scored_at, tools = datetime.now(timezone.utc), tools_version()
+    rows = []
+    # Same layout as results.py: <run>/<job>/<trial>/result.json, plus <run>/excluded/<trial>/.
+    for result in sorted(run_dir.glob("*/*/result.json")):
+        export = result.parent / "verifier" / "quality"
+        if not (export / "changed.txt").is_file():
+            continue
+        r = json.loads(result.read_text())
+        task = (r["config"]["task"] or {}).get("path")
+        task_dir = (code_dir / task if not Path(task).is_absolute() else Path(task)) if task else None
+        rows.append({
+            "run_id": run_id, "trial_id": str(r["id"]), "trial_name": r["trial_name"], "task_name": r["task_name"],
+            "harness": r["agent_info"]["name"], "scored_at": scored_at, "tools": tools,
+            **score(export, task_dir if task_dir and task_dir.is_dir() else None),
+        })
+    return rows
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--run-ids", default="", help="Space-separated job-<id> run directories; empty scores every run in the volume")
+    p.add_argument("--volume", required=True)
+    p.add_argument("--code-dir", required=True, help="evals/harbor: the tasks' reference changes, and the cap_harbor package")
+    p.add_argument("--table", help="cap_evals.harbor_quality; without it the rows are printed")
+    a = p.parse_args()
+    sys.path.insert(0, a.code_dir)
+    from cap_harbor.results import append
+
+    spark = None
+    if a.table:
+        from pyspark.sql import SparkSession
+        spark = SparkSession.builder.getOrCreate()
+    run_ids = a.run_ids.split() or sorted(d.name for d in Path(a.volume).iterdir() if d.is_dir() and d.name.startswith("job-"))
+    for run_id in run_ids:
+        rows = trial_rows(Path(a.volume) / run_id, run_id, Path(a.code_dir))
+        print(run_id, f"{len(rows)} trials with a quality export")
+        for r in rows:
+            print("  ", r["trial_name"], {k: v for k, v in r.items() if k not in ("details", "run_id", "trial_id", "trial_name", "task_name",
+                                                                                 "scored_at", "tools")})
+        if spark is not None:
+            print(run_id, f"recorded {append(spark, a.table, rows, same=('tools',))} of {len(rows)} trials")
+
+
+if __name__ == "__main__":
+    main()
