@@ -425,7 +425,9 @@ resources:
         calls the model through litellm on the kit gateway's OpenAI-compatible route (/ai-gateway/mlflow/v1), the same route for every
         model; it installs tmux in each sandbox. Compare its rows with the product rows (cap-harbor-regression, cap-harbor-codex) on the
         same suite. It has no traces (terminus-2 exports none), so there is no rewards task; the trajectory is in the harbor_runs volume.
-        Results, integrity, quality and the gate work as in cap-harbor-regression. Runs on demand only.
+        Results, integrity, quality and the gate work as in cap-harbor-regression. Runs on demand only. Claude services fail on this route
+        whenever the model reasons (the gateway returns the reasoning inside message.content, which litellm rejects; gap 58), so the
+        default is the GPT service.
       run_as:
         service_principal_name: ${var.eval_application_id}
       # Up to 3 runs at once, so a manual run doesn't make the canary queue (queue time counts against the harbor task's timeout)
@@ -435,7 +437,7 @@ resources:
         - name: suite
           default: suites/customer.yaml
         - name: model
-          default: openai/${var.catalog}.cap_gateway.coding_default
+          default: openai/${var.catalog}.cap_gateway.coding_codex
         - name: attempts
           default: "5"
         - name: n_concurrent
