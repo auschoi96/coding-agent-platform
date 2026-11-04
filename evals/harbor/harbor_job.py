@@ -74,20 +74,22 @@ def main() -> int:
                    help="Deliberate variant of the as-shipped setup, recorded with each trial; no-policy-tier is the control row without --policy-tier")
     p.add_argument("--agent", default="claude-code")
     # Sandboxes enforce the kit config's availableModels, so this must be an org model service.
-    p.add_argument("--model", default="anthropic/austin_choi_coding_agent_sandbox.cap_gateway.coding_default")
+    p.add_argument("--model", required=True, help="provider/<catalog>.<schema>.<model service>")
     p.add_argument("--agent-version", default="2.1.312")
     p.add_argument("--agent-kwarg", action="append", default=[], help="Extra Harbor agent kwarg key=value (repeatable)")
     p.add_argument("--attempts", type=int, default=3)
     p.add_argument("--n-concurrent", type=int, default=3)
     p.add_argument("--code-dir", required=True, help="Workspace directory holding the cap_harbor package")
-    p.add_argument("--volume", default="/Volumes/austin_choi_coding_agent_sandbox/cap_evals/harbor_runs")
-    p.add_argument("--spans-table", default="austin_choi_coding_agent_sandbox.cap_traces.cap_evals_otel_spans")
+    p.add_argument("--volume", required=True, help="Volume path that gets each run directory (cap_evals/harbor_runs)")
+    p.add_argument("--spans-table", help="UC spans table of the eval experiment's traces; required except for terminus-2, which exports none")
     p.add_argument("--run-id", default=f"job-{int(time.time())}", help="Output directory name and harbor.run trace attribute")
     p.add_argument("--results-table", help="UC table that gets one row per trial (cap_evals.harbor_trials)")
     p.add_argument("--kit-commit", help="Git commit of the deployed bundle, recorded with each trial")
     p.add_argument("--rerun-excluded", action=argparse.BooleanOptionalAction, default=True,
                    help="Re-run excluded trials once with `harbor job resume`, keeping the excluded attempts under <run>/excluded/")
     a = p.parse_args()
+    if a.agent != "terminus-2" and not a.spans_table:
+        p.error("--spans-table is required for this agent")
     with_tier = a.policy_tier is not None and a.variant != "no-policy-tier"
     settings_dirs = [*a.claude_settings, *([a.policy_tier] if with_tier else [])]
     agent_kwargs = [*a.agent_kwarg, *(a.policy_tier_kwarg if with_tier else [])]
