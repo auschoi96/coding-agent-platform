@@ -15,7 +15,9 @@ resources:
         (databricks bundle run cap_harbor_regression).
       run_as:
         service_principal_name: ${var.eval_application_id}
-      max_concurrent_runs: 1
+      # Up to 3 runs at once, so a manual run doesn't make the canary queue (queue time counts against the harbor task's timeout)
+      # and comparison rounds don't wait on each other.
+      max_concurrent_runs: 3
       # The nightly canary (bundle variables canary_cron, canary_pause_status).
       schedule:
         quartz_cron_expression: ${var.canary_cron}
@@ -83,8 +85,11 @@ resources:
           # Serverless auto-optimization retries a failed task even with max_retries 0 (the rewards task ran twice on
           # 2026-11-04); a second harbor attempt would re-run every agent trial. Every task here turns it off.
           disable_auto_optimization: true
-          # 5 attempts per task took 34 to 37 minutes on 2026-11-03, including one re-run round after 360-second agent-setup timeouts.
-          timeout_seconds: 5400
+          # The regression suite at 5 attempts per task took 34 to 37 minutes on 2026-11-03, including one re-run round after 360-second
+          # agent-setup timeouts. The 21-task customer suite at 3 attempts took 37 to 47 minutes, plus about 14 minutes to copy the run
+          # to the volume (2026-11-04); at 5 attempts that is about 85 minutes. Time in the queue counts against this timeout
+          # (2026-11-04: a run queued behind max_concurrent_runs timed out unstarted). eval_alert_cron assumes this value.
+          timeout_seconds: 7200
           spark_python_task:
             python_file: ../../../evals/harbor/harbor_job.py
             parameters:
@@ -281,7 +286,9 @@ resources:
         nightly with it.
       run_as:
         service_principal_name: ${var.eval_application_id}
-      max_concurrent_runs: 1
+      # Up to 3 runs at once, so a manual run doesn't make the canary queue (queue time counts against the harbor task's timeout)
+      # and comparison rounds don't wait on each other.
+      max_concurrent_runs: 3
       schedule:
         quartz_cron_expression: ${var.canary_cron}
         timezone_id: UTC
@@ -313,7 +320,8 @@ resources:
           environment_key: harbor
           max_retries: 0
           disable_auto_optimization: true
-          timeout_seconds: 5400
+          # As in cap-harbor-regression.
+          timeout_seconds: 7200
           spark_python_task:
             python_file: ../../../evals/harbor/harbor_job.py
             parameters:
@@ -420,7 +428,9 @@ resources:
         Results, integrity, quality and the gate work as in cap-harbor-regression. Runs on demand only.
       run_as:
         service_principal_name: ${var.eval_application_id}
-      max_concurrent_runs: 1
+      # Up to 3 runs at once, so a manual run doesn't make the canary queue (queue time counts against the harbor task's timeout)
+      # and comparison rounds don't wait on each other.
+      max_concurrent_runs: 3
       parameters:
         - name: suite
           default: suites/customer.yaml
@@ -446,7 +456,8 @@ resources:
           environment_key: harbor
           max_retries: 0
           disable_auto_optimization: true
-          timeout_seconds: 5400
+          # As in cap-harbor-regression.
+          timeout_seconds: 7200
           spark_python_task:
             python_file: ../../../evals/harbor/harbor_job.py
             parameters:
@@ -462,8 +473,8 @@ resources:
               # Costs come from the gateway's usage rows, not from litellm.
               - --agent-kwarg
               - 'model_info={"max_input_tokens": 200000, "max_output_tokens": 32000, "input_cost_per_token": 0, "output_cost_per_token": 0}'
-              # The one session header the gateway records as client_session_id (checked 2026-11-04: X-Session-ID, terminus-2's
-              # own, isn't), so harbor_trial_usage can join each trial's usage rows.
+              # The one session header the gateway records as client_session_id on this route (checked 2026-11-04: X-Session-ID,
+              # terminus-2's own, isn't), so harbor_trial_usage can join each trial's usage rows.
               - --agent-kwarg
               - 'session_id_headers=["X-Claude-Code-Session-Id"]'
               - --attempts
@@ -552,6 +563,7 @@ resources:
         have no kit commit or policy digest.
       run_as:
         service_principal_name: ${var.eval_application_id}
+      # One at a time: two recorders could both find a trial missing and append it twice.
       max_concurrent_runs: 1
       parameters:
         - name: run_ids

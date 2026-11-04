@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
@@ -28,6 +29,25 @@ def to_rerun(job_dir: Path) -> list[tuple[Path, str]]:
         if exc and (policy := policy_for(exc)).retry and not policy.reward_valid:
             found.append((result.parent, exc))
     return found
+
+
+def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
+    """Copy a run directory to the volume in parallel, directories level by level and then the files; dest must not exist yet.
+
+    Each write to a volume is a round trip to cloud storage. One at a time (shutil.copytree, 3.5 files a second), a customer-suite
+    run of 63 trials (126 files and 88 directories each, mostly the /app copy a separate verifier gets) took most of the 49 minutes
+    between Harbor's exit and the end of the task on 2026-11-04, and two runs hit the task timeout during it. With 32 workers the
+    same tree took 823 s (10 files a second; the volume served about 16 operations a second).
+    """
+    paths = sorted(src.rglob("*"))
+    dirs = [path for path in paths if path.is_dir()]
+    files = [path for path in paths if path.is_file()]
+    dest.mkdir(parents=True)
+    with ThreadPoolExecutor(workers) as pool:
+        for depth in sorted({len(d.parts) for d in dirs}):
+            list(pool.map(lambda d: (dest / d.relative_to(src)).mkdir(), [d for d in dirs if len(d.parts) == depth]))
+        list(pool.map(lambda path: shutil.copyfile(path, dest / path.relative_to(src)), files))
+    return len(files)
 
 
 def scrub(root: Path, secret: str) -> int:
@@ -178,7 +198,8 @@ def main() -> int:
     print(f"removed the run's token from {scrub(local_out, token)} output files")
 
     dest = Path(a.volume) / run_id
-    shutil.copytree(local_out, dest)
+    copy_started = time.time()
+    print(f"copied {copy_out(local_out, dest)} files to the volume in {time.time() - copy_started:.0f}s")
     for result in sorted(dest.glob("*/result.json")):
         summary = json.loads(result.read_text())
         print("result", result.relative_to(dest), json.dumps(summary.get("stats", summary), default=str)[:1500])

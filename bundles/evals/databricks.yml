@@ -50,7 +50,7 @@ variables:
   eval_alert_cron:
     description: >-
       Quartz cron (UTC) of the eval drift alerts. Once a day, after the nightly canary has finished at the latest: its tasks time out after
-      90 + 15 + 60 minutes. Move it with canary_cron.
+      120 + 15 + 60 minutes. Move it with canary_cron.
     default: "0 0 11 * * ?"
   eval_alert_window_hours:
     description: The regression and infra-error alerts look at runs from this many hours back.

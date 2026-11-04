@@ -24,8 +24,9 @@
   own Job, `cap-harbor-terminus`, like Codex.
 - **tmux:** none of the four `-sandbox` images has tmux or asciinema. terminus-2 installs both as root (our provider runs root commands through
   `sudo`), within its own install budget. Background processes survive between commands, which tmux needs.
-- **Per-trial attribution.** The gateway records only one session header as `client_session_id`. Four tagged calls on `coding_fast`, each with a
-  different candidate header, got:
+- **Per-trial attribution.** On the OpenAI-compatible route (`/ai-gateway/mlflow/v1`), the gateway recorded only one of four session headers as
+  `client_session_id` (gap 55). Other routes weren't tested: Codex rows join on its own route, `/ai-gateway/codex/v1`. Four tagged calls on
+  `coding_fast`, each with a different candidate header, got:
 
   | Header | `client_session_id` in `system.ai_gateway.usage` |
   |---|---|

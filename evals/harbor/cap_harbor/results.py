@@ -145,7 +145,9 @@ def main() -> None:
         except Exception as e:  # noqa: BLE001 - a run outside the Jobs' history (local, expired) keeps its trials, without a suite
             print(run_id, f"no Job run parameters ({type(e).__name__})")
             params = {}
-        rows = trial_rows(Path(a.volume) / run_id, run_id, suite=params.get("suite"), kit_commit=None, policy_digest=None)
+        # A control run recorded as shipped would become a later product run's baseline.
+        rows = trial_rows(Path(a.volume) / run_id, run_id, suite=params.get("suite"), kit_commit=None, policy_digest=None,
+                          variant=params.get("variant") or None)
         print(run_id, f"recorded {append(spark, a.table, rows)} of {len(rows)} trials")
 
 
