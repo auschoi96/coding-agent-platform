@@ -12,9 +12,9 @@ A reusable template that gives an enterprise the coding-agent experience Databri
   - DABs: UC, gateway, observability and skills-sync resources.
 - **Cloud sessions and automations:** managed Omnigent on Databricks Sandbox hosts, the equivalent of Isaac Web, scheduled tasks and the Slack bot.
 - **Evaluation:**
-  - managed MLflow (Judge Builder, Review App labeling, MemAlign alignment, registered scorers);
-  - Harbor and `claude plugin eval` as runners;
-  - an eval-creation skill that follows the VibeScaler method.
+  - Harbor and `claude plugin eval` as runners, graded by the tasks' own tests, with fixed-rule integrity scans and mechanical quality checks (no LLM judges);
+  - managed MLflow: a run per eval job, verifier rewards on the traces, and an evaluation dataset with a Review Queue for human review of suspicious trials;
+  - a skill that turns merged pull requests into Harbor tasks (`evals/harbor/skills/task-from-pr`).
 - **Observability:**
   - usage system tables;
   - OpenTelemetry traces through the Unity Gateway OTLP endpoint into Unity Catalog;

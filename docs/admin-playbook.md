@@ -111,14 +111,13 @@ has no error-code column), or the budget block (its response is undocumented). T
   also skipped most scheduled probe runs there (one in four hours was seen), which is GitHub's scheduler, not the kit's.
 - **Test an alert end to end.** Send 20 or more malformed requests to a live service as the probe principal (the gateway logs 400s). To test
   only the alert path, deploy with a threshold variable such as `--var usage_freshness_minutes=1` and restore afterwards (`bundles/telemetry/README.md`).
-- **Judge eval sessions automatically (experimental; never gate on it).** After the first deploy of `bundles/evals`, run the Job `cap-register-scorers` (`databricks bundle run cap_register_scorers`).
-  It registers `task_correctness`, a yes/no judge that reads each eval trace and says whether the agent did what was asked, on the `cap-evals` experiment; verdicts appear as
-  feedback on new traces after about 10 to 15 minutes. Re-run it after changing the judge text or `scorer_judge_model`. Databricks runs the monitoring job as the identity that
-  registered the scorer (`cap-eval`), so re-run it after re-creating that principal. The judge model is a Databricks-hosted endpoint, outside the kit's org services and their limits
-  (`docs/evidence/m6-l3-default-scorer.md`).
+- **No LLM judges.** The kit grades with Harbor's verifier tests and checks trials with fixed rules (integrity) and tools (quality); nothing
+  it deploys asks a model to judge a trial. An earlier experimental online judge, `task_correctness`, was removed on 2026-11-04: it repeated
+  the verifier and wrongly failed correct solutions whose evidence was an image or document (`docs/evidence/m6-l3-default-scorer.md`). If you
+  registered it before, delete it: `mlflow.genai.scorers.delete_scorer(name="task_correctness", experiment_id=<cap-evals experiment ID>)`.
 - **Run Codex through the eval harness.** Job `cap-harbor-codex` (`databricks bundle run cap_harbor_codex`, or `databricks jobs run-now` with `suite`, `model`,
   `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/ablation.yaml`). Its traces
-  hold structure and timing but not the conversation, so the online scorer skips them and there are no reward feedback values: read results from the results
+  hold structure and timing but not the conversation, so there are no reward feedback values: read results from the results
   table below (`docs/evidence/m6-codex-harbor.md`).
 - **Read eval results.** Both eval Jobs append one row per trial to `cap_evals.harbor_trials`: the variant (harness and version, model, effort, policy
   digest, kit commit), the suite and a digest of its tasks, the reward, Harbor's failure cause with its retry and reward-valid flags, tokens and phase

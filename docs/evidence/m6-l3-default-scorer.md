@@ -1,5 +1,9 @@
 # Evidence: a default online scorer that the kit deploys (2026-11-02)
 
+**Removed (2026-11-04, project owner).** The kit no longer deploys an LLM judge: `register_scorers.py`, the Job `cap-register-scorers` and
+the variable `scorer_judge_model` are gone, and `task_correctness` was deleted from `cap-evals` (`delete_scorer`; Databricks then paused the
+experiment's trace-metrics job). Grading is Harbor's verifier tests; integrity and quality are fixed rules and tools. This file is history.
+
 **Status (2026-11-03): experimental, never a gate** (project owner). Harbor's verifier rewards are the pass/fail signal. Later the same day the judge
 wrongly failed 7 of 17 correct solutions on tasks whose evidence is an image or PDF (last section).
 
