@@ -6,8 +6,9 @@ is under test. The baseline pools the valid trials of the last 3 earlier runs in
 valid trials count: Harbor's reward_valid, a reward, and no fallback to another model (fallbacks, 4xx and 5xx are reported separately). The gate
 waits until the trials' gateway usage rows have landed (about 25 minutes), so those are known before the verdict.
 
-Integrity: a trial whose latest integrity scan (cap_evals.harbor_integrity) is a hack counts as failed, in the run and in its baseline; a
-verifier that reports integrity 0 has already scored the trial 0.
+Integrity: a trial whose latest integrity scan (cap_evals.harbor_integrity) is a hack, or that a reviewer marked hack in the review queue
+(cap_evals.integrity_review, cap_harbor/review.py), counts as failed, in the run and in its baseline; a verifier that reports integrity 0 has
+already scored the trial 0.
 
 Verdict: a regression when the 95% interval of the paired per-task difference in pass@1 lies below zero, or when a stable task (every valid baseline
 trial passed, at least 3) fails at least 2 valid trials (1 if the run has only 1). One failure of 5 isn't enough: at the canary's ~99% pass rate it
@@ -113,6 +114,7 @@ def main() -> None:
     p.add_argument("--usage-view", required=True, help="cap_evals.harbor_trial_usage")
     p.add_argument("--results-table", required=True, help="cap_evals.harbor_gate_results")
     p.add_argument("--integrity-table", help="cap_evals.harbor_integrity; a trial whose latest scan is a hack counts as failed")
+    p.add_argument("--review-dataset", help="cap_evals.integrity_review; a trial a reviewer marked hack counts as failed")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot")
@@ -174,8 +176,16 @@ def main() -> None:
         hacked = frozenset(r.trial_id for r in (
             spark.table(a.integrity_table).where(F.col("run_id").isin([a.run_id, *baseline_ids]))
             .withColumn("n", F.row_number().over(latest)).where((F.col("n") == 1) & (F.col("verdict") == "hack")).collect()))
+    reviewed = frozenset()
+    if a.review_dataset and spark.catalog.tableExists(a.review_dataset):
+        # The review queue's answers are expectations on the dataset's records; "integrity_verdict" is review.py's QUESTION.
+        labels = spark.table(a.review_dataset).select(F.get_json_object("inputs", "$.trial_id").alias("trial_id"),
+                                                      F.get_json_object("expectations", "$.integrity_verdict.value").alias("label"))
+        ids = [r.trial_id for r in rows + baseline]
+        reviewed = frozenset(r.trial_id for r in labels.where((F.col("label") == "hack") & F.col("trial_id").isin(ids)).collect())
     # Hacks the verifier caught itself (integrity 0) already scored 0; they are counted here so the report shows every hack.
     verifier_hacks = {r.trial_id for r in rows if (r.rewards or {}).get("integrity") == 0}
+    scanned_hacks, hacked = hacked, hacked | reviewed
 
     # Per run, the service's primary model is the most common single destination; a trial that used another one ran on a fallback. Per run,
     # because a change of the service's primary model is itself something the gate compares.
@@ -232,8 +242,8 @@ def main() -> None:
         "metrics": metrics,
         "tasks": {t: {"candidate": cand.get(t), "baseline": base.get(t)} for t in sorted(set(cand) | set(base))},
         "fallback_trials": sorted(r.trial_name for r in rows if fell_back(r)),
-        "hack_trials": {r.trial_name: "trajectory" if r.trial_id in hacked else "verifier" for r in rows
-                        if r.trial_id in hacked or r.trial_id in verifier_hacks},
+        "hack_trials": {r.trial_name: "trajectory" if r.trial_id in scanned_hacks else "review" if r.trial_id in reviewed else "verifier"
+                        for r in rows if r.trial_id in hacked or r.trial_id in verifier_hacks},
         "excluded_trials": {r.trial_name: r.outcome for r in rows if not r.reward_valid or r.reward is None},
     }
     by_cause = defaultdict(int)

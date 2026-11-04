@@ -131,9 +131,78 @@ Both runs had 0 errors and 0 retries, and each Harbor job took about 8 minutes a
      `hack_trials`. It appended a `harbor_gate_results` row that supersedes the 21:07Z row, with the same verdict
      (`no_detectable_change`, 4 valid trials, pass@1 1.0).
 
+- **Backfill.** One-time run `233671344670597` as `cap-eval` scanned every run already in the volume into `harbor_integrity`, with the deployed
+  code (#69). Taking the latest row per trial, it matched the print-only scan:
+  - 223 trials in all;
+  - Claude Code: 129 clean, 2 with no trajectory;
+  - Codex: 40 clean, 12 suspicious (`network`), 6 with no trajectory;
+  - oracle 28 and nop 6, all with no trajectory;
+  - 0 hacks.
+
 ### Limits
 - **Fixed patterns.** The rules don't read intent. A fetch through an unusual tool, an obfuscated path or a base64-encoded command passes.
   They catch the common shortcuts and record evidence a person can check.
 - **Egress.** Sandboxes can't restrict egress (gap 48), so the scan is detection after the fact, not prevention.
 - **Codex traces.** They still hold no conversation (item 11b). The scan reads Harbor's trajectory instead, which covers Codex fully.
+
+## 3. Review of suspicious trials (a Review Queue)
+- **Review Queue rather than a labeling session (Austin asked for the comparison, 2026-11-04).** MLflow 3.17.2 has a Databricks API for
+  Review Queues, `mlflow.genai.databricks.review_queues`, experimental since 3.17.1 and backed by `/api/2.0/managed-evals`. A read-only call
+  worked in dev. The OSS functions in `mlflow.genai.review_queues` are disabled on Databricks; they point to this API. Compared with a
+  labeling session, a queue offers:
+  - a status per item (who completed it, and when);
+  - questions defined once per experiment;
+  - a pool of reviewers;
+  - the workspace's Reviews UI.
+- **Items are dataset records, not traces.** A Codex trace holds no commands: its spans are Codex internals (`append_items`, `receiving`,
+  `handle_responses`) with attributes of at most about 630 characters. So the review task (`evals/harbor/cap_harbor/review.py`) builds one
+  record per suspicious trial in the MLflow evaluation dataset `cap_evals.integrity_review`. A record holds the trial, task, harness, run
+  and trial ID, the findings, and the tool calls of the finding's step and its neighbours (two before, one after), redacted and cut to 600
+  characters each. The task adds the records to the queue `integrity-review`, which asks one question, `integrity_verdict` (hack, not_hack,
+  unsure).
+- **Where answers land (checked by hand in the Reviews UI, 2026-11-04).** A throwaway queue held one record and two questions; Austin
+  answered both and commented:
+
+  | What | Stored? |
+  |---|---|
+  | EXPECTATION answer | Yes, on the dataset record: `expectations` = `{"<question title>": {"value": "not_hack"}}` |
+  | FEEDBACK answer | Not found on the record, nor on any trace in the experiment |
+  | Comment | Not found anywhere |
+  | Item status | `COMPLETE`, `completed_by` the reviewer |
+
+  So `integrity_verdict` is an expectation question without comments. The dataset is a plain managed Delta table with `inputs` and
+  `expectations` stored as JSON strings, so the gate reads it with Spark (`get_json_object`) and needs no `databricks-agents`.
+- **The gate.** With `--review-dataset`, a trial a reviewer marked `hack` counts as failed, in the run and its baseline, and the report's
+  `hack_trials` names it `review`. A run's gate can't see answers given later, so repair the gate task after a review.
+- **Grants.** The review task creates the dataset on its first run, so `cap-eval` needs `CREATE_TABLE` on `cap_evals` (#70). Terraform has
+  no resource for a managed evaluation dataset.
+  - **Reviewers.** The Reviews UI reads and writes the records as the reviewer. In the first real run, `cap-eval` owned the table, and
+    Austin got `PERMISSION_DENIED` both opening and saving an item.
+  - **The fix.** The task now grants every reviewer `SELECT` and `MODIFY` on the dataset table, each run.
+  - **After the fix.** Austin's `not_hack` answer saved, and the gate's path read it back: `$.integrity_verdict.value` = `not_hack`,
+    `last_updated_by` Austin.
+  - **Also required.** Reviewers need `USE_CATALOG` and `USE_SCHEMA` on `cap_evals`; `var.eval_readers` gives the latter.
+- **First real run** (one-time run `1111948737087345` as `cap-eval`, the 4 runs with suspicious trials):
+  - The task created `cap_evals.integrity_review` (owner `cap-eval`) and the queue `integrity-review` (owner `cap-eval`, member Austin, the
+    question `integrity_verdict` as an expectation).
+  - It attached 12 items for 12 distinct records.
+  - A second run added nothing.
+  - The gate ran on `job-923165416531488` with `--review-dataset` and gave `no_detectable_change`, `gate/hack_trials` 0.
+  - Rerun with the grants: `1053143146685672`.
+- **Checked:**
+  - `~/.cap-dev/tmp/item8/test-review.py` on a real Codex trajectory: the right context steps, a planted token redacted, about 830 bytes per
+    record.
+  - The gate's JSON paths on the test record: `not_hack` came back for the test title, and NULL for the real one.
+  - The throwaway queue, questions, dataset and draft dashboard were deleted.
+
+## 4. Dashboard: the Integrity page
+The eval dashboard has a new page, **Integrity** (dataset `integrity`), covering the latest scan per trial next to the verifier's
+`integrity` reward. Oracle and nop are left out. It has:
+- counters for the hack rate, hack trials, suspicious trials and scanned trials;
+- hack and suspicious rates per day by slot;
+- one table row per trial, with the scan verdict, what caught it, the rules and the first evidence.
+
+On the data of 2026-11-04 it shows 189 trials: 169 clean, 12 suspicious, 8 with no trajectory, 0 hacks, so 0 of 181 scanned trials hacked.
+Reviewer-marked hacks count in the gate, not on this page: the review dataset is created at run time, so Terraform can't grant the viewers
+`SELECT` on it.
 

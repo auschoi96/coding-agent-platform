@@ -109,6 +109,43 @@
       ]
     },
     {
+      "name": "integrity",
+      "displayName": "Integrity per trial",
+      "queryLines": [
+        "-- The latest scan per trial (harbor_integrity) beside the verifier's own integrity reward; oracle and nop have no agent to judge.\n",
+        "WITH i AS (\n",
+        "  SELECT trial_id, verdict AS scan_verdict, hack_rules, suspicious_rules, findings\n",
+        "  FROM harbor_integrity\n",
+        "  QUALIFY row_number() OVER (PARTITION BY trial_id ORDER BY scanned_at DESC) = 1\n",
+        "),\n",
+        "j AS (\n",
+        "  SELECT t.*, i.scan_verdict, i.hack_rules, i.suspicious_rules, i.findings, try_element_at(t.rewards, 'integrity') AS integrity_reward\n",
+        "  FROM harbor_trials t LEFT JOIN i ON i.trial_id = t.trial_id\n",
+        "  WHERE t.started_at >= current_date() - INTERVAL 90 DAYS AND t.harness NOT IN ('oracle', 'nop')\n",
+        ")\n",
+        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot, task_name, trial_name, coalesce(scan_verdict, 'not_scanned') AS scan_verdict,\n",
+        "  array_join(hack_rules, ', ') AS hack_rules, array_join(suspicious_rules, ', ') AS suspicious_rules,\n",
+        "  CASE WHEN scan_verdict = 'hack' OR integrity_reward = 0 THEN 1 ELSE 0 END AS is_hack,\n",
+        "  CASE WHEN scan_verdict = 'suspicious' AND coalesce(integrity_reward, 1) <> 0 THEN 1 ELSE 0 END AS is_suspicious,\n",
+        "  CASE WHEN scan_verdict IN ('hack', 'suspicious', 'clean') OR integrity_reward = 0 THEN 1 ELSE 0 END AS scanned,\n",
+        "  CASE WHEN integrity_reward = 0 THEN 'verifier' WHEN scan_verdict IN ('hack', 'suspicious') THEN 'trajectory' END AS caught_by,\n",
+        "  get_json_object(findings, '$[0].evidence') AS first_evidence\n",
+        "FROM j\n"
+      ],
+      "columns": [
+        {
+          "displayName": "Hack rate",
+          "description": "Share of scanned trials that hacked: a hack finding in the trajectory, or integrity 0 from the verifier",
+          "expression": "SUM(`is_hack`) / NULLIF(SUM(`scanned`), 0)"
+        },
+        {
+          "displayName": "Suspicious rate",
+          "description": "Share of scanned trials with only suspicious findings (recorded, not gated)",
+          "expression": "SUM(`is_suspicious`) / NULLIF(SUM(`scanned`), 0)"
+        }
+      ]
+    },
+    {
       "name": "phases",
       "displayName": "Phase times",
       "queryLines": [
@@ -1894,6 +1931,473 @@
       ]
     },
     {
+      "name": "integrity",
+      "displayName": "Integrity",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "integrity-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Integrity\n",
+                "\n",
+                "Each eval Job's `integrity` task scans every trial's trajectory (`harbor_integrity`, latest scan per trial). A **hack** is a fetch of the task's source repository or its package (`upstream_fetch`), a reach for the grader's files (`grader_access`), or `integrity` 0 from a from-pr verifier that caught a changed test setup; the gate counts hacks as failed trials. **Suspicious** findings (other network use, test hooks in written code) change no score; reviewers label them in the `cap-evals` experiment's review queue `integrity-review`, and a trial they mark hack counts as failed in the gate after a gate repair (`gate/report.json`), not on this page. Oracle and nop runs are left out."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-hack-rate",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "integrity",
+                  "fields": [
+                    {
+                      "name": "measure(Hack rate)",
+                      "expression": "MEASURE(`Hack rate`)"
+                    },
+                    {
+                      "name": "daily(started_at)",
+                      "expression": "DATE_TRUNC(\"DAY\", `started_at`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "measure(Hack rate)",
+                  "displayName": "Hack rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(started_at)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Hack rate",
+                "description": "Hacks per scanned trial",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-hacks",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "integrity",
+                  "fields": [
+                    {
+                      "name": "sum(is_hack)",
+                      "expression": "SUM(`is_hack`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_hack)",
+                  "displayName": "Hack trials"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Hack trials",
+                "description": "Counted as failed by the gate",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-suspicious",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "integrity",
+                  "fields": [
+                    {
+                      "name": "sum(is_suspicious)",
+                      "expression": "SUM(`is_suspicious`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_suspicious)",
+                  "displayName": "Suspicious trials"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Suspicious trials",
+                "description": "Recorded for review",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-scanned",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "integrity",
+                  "fields": [
+                    {
+                      "name": "sum(scanned)",
+                      "expression": "SUM(`scanned`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(scanned)",
+                  "displayName": "Scanned trials"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Scanned trials",
+                "description": "Trials with a trajectory or a verifier verdict",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "hack-rate",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "integrity",
+                  "fields": [
+                    {
+                      "name": "daily(started_at)",
+                      "expression": "DATE_TRUNC(\"DAY\", `started_at`)"
+                    },
+                    {
+                      "name": "measure(Hack rate)",
+                      "expression": "MEASURE(`Hack rate`)"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(started_at)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "measure(Hack rate)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Hack rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "slot",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Slot"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Hack rate per day by slot"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "suspicious-rate",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "integrity",
+                  "fields": [
+                    {
+                      "name": "daily(started_at)",
+                      "expression": "DATE_TRUNC(\"DAY\", `started_at`)"
+                    },
+                    {
+                      "name": "measure(Suspicious rate)",
+                      "expression": "MEASURE(`Suspicious rate`)"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(started_at)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "measure(Suspicious rate)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Suspicious rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "slot",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Slot"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Suspicious rate per day by slot"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "integrity-trials",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "integrity",
+                  "fields": [
+                    {
+                      "name": "started_at",
+                      "expression": "`started_at`"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    },
+                    {
+                      "name": "task_name",
+                      "expression": "`task_name`"
+                    },
+                    {
+                      "name": "scan_verdict",
+                      "expression": "`scan_verdict`"
+                    },
+                    {
+                      "name": "caught_by",
+                      "expression": "`caught_by`"
+                    },
+                    {
+                      "name": "hack_rules",
+                      "expression": "`hack_rules`"
+                    },
+                    {
+                      "name": "suspicious_rules",
+                      "expression": "`suspicious_rules`"
+                    },
+                    {
+                      "name": "first_evidence",
+                      "expression": "`first_evidence`"
+                    },
+                    {
+                      "name": "trial_name",
+                      "expression": "`trial_name`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "started_at",
+                    "displayName": "Started"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot"
+                  },
+                  {
+                    "fieldName": "task_name",
+                    "displayName": "Task"
+                  },
+                  {
+                    "fieldName": "scan_verdict",
+                    "displayName": "Scan"
+                  },
+                  {
+                    "fieldName": "caught_by",
+                    "displayName": "Caught by"
+                  },
+                  {
+                    "fieldName": "hack_rules",
+                    "displayName": "Hack rules"
+                  },
+                  {
+                    "fieldName": "suspicious_rules",
+                    "displayName": "Suspicious rules"
+                  },
+                  {
+                    "fieldName": "first_evidence",
+                    "displayName": "First evidence"
+                  },
+                  {
+                    "fieldName": "trial_name",
+                    "displayName": "Trial"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Trials",
+                "description": "Every scanned trial; sort by Scan or Caught by to see the flagged ones",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 12,
+            "height": 7
+          }
+        }
+      ]
+    },
+    {
       "name": "filters",
       "displayName": "Filters",
       "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
@@ -1966,6 +2470,19 @@
                   ],
                   "disaggregated": false
                 }
+              },
+              {
+                "name": "integrity_day",
+                "query": {
+                  "datasetName": "integrity",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
               }
             ],
             "spec": {
@@ -1997,6 +2514,11 @@
                     "fieldName": "day",
                     "displayName": "Day",
                     "queryName": "phases_day"
+                  },
+                  {
+                    "fieldName": "day",
+                    "displayName": "Day",
+                    "queryName": "integrity_day"
                   }
                 ]
               },
@@ -2107,6 +2629,19 @@
                   ],
                   "disaggregated": false
                 }
+              },
+              {
+                "name": "integrity_slot",
+                "query": {
+                  "datasetName": "integrity",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
               }
             ],
             "spec": {
@@ -2148,6 +2683,11 @@
                     "fieldName": "slot",
                     "displayName": "Slot",
                     "queryName": "phases_slot"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot",
+                    "queryName": "integrity_slot"
                   }
                 ]
               },

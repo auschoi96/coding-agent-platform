@@ -48,6 +48,10 @@ variables:
     default: UNPAUSED
   alert_email:
     description: Who the eval drift alerts notify.
+  integrity_reviewers:
+    description: >-
+      Comma-separated users assigned to the review queue integrity-review in the eval experiment, which holds every trial with a suspicious
+      integrity finding (evals/harbor/cap_harbor/review.py).
   eval_alert_cron:
     description: >-
       Quartz cron (UTC) of the eval drift alerts. Once a day, after the nightly canary has finished at the latest: its tasks time out after
@@ -92,3 +96,4 @@ targets:
       eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
       eval_warehouse_id: 7e5a4cc646905c1b
       alert_email: austin.choi@databricks.com
+      integrity_reviewers: austin.choi@databricks.com
