@@ -71,7 +71,70 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 | Budget for the nightly canary | Evals | Both product eval Jobs run nightly with 5 attempts per task: about $1.60 a night at list price on the default suites (2026-11-03, a lower bound), plus about an hour of serverless compute per Job (`m6-nightly-canary.md`). |
 | For tasks from your own pull requests: images with a base copy `/opt/cap-base` and its manifest `/opt/cap-base.sha256` | Evals, with from-pr tasks | The verifier's integrity check and quality export need them; they double the repository's size in the image (`docs/customer-tasks.md`). |
 
+## Pre-flight checks
+Read-only checks to run as the workspace admin before `docs/quickstart.md` step 1. They work in bash and zsh, and need the Databricks CLI
+and `jq`. Each line says what a good answer looks like.
+
+```bash
+export DATABRICKS_CONFIG_PROFILE=<your admin profile>
+CATALOG=<kit catalog>
+
+# 1. You're a workspace admin: true
+databricks current-user me -o json | jq '[.groups[]?.display] | index("admins") != null'
+
+# 2. Previews: each prints true
+for k in unity_gateway_managed_config ai_gateway_ga_ws unity_ai_gateway_service_policies governed_vibe_coding agent_monitoring genie_uc_skills; do
+  echo "$k $(databricks workspace-settings-v2 get-public-workspace-setting $k -o json | jq .effective_boolean_val.value)"
+done
+
+# 3. The kit catalog: its owner, and managed storage (storage_root or storage_location set)
+databricks catalogs get $CATALOG -o json | jq '{owner, storage_root, storage_location}'
+
+# 4. The org services' backing models: each ok
+for m in claude-sonnet-5-5 claude-sonnet-5 claude-haiku-5-5 claude-haiku-4-5 gpt-6-1-sol gpt-6-sol; do
+  databricks registered-models get system.ai.databricks-$m -o json >/dev/null 2>&1 && echo "ok      $m" || echo "MISSING $m"
+done
+
+# 5. Whether account users may still call system.ai models directly (true is the default)
+databricks grants get-effective schema system.ai --principal 'account users' -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("EXECUTE") != null'
+
+# 6. Unity Gateway APIs answer: a number, then whether a coding-agent config is already published
+databricks ai-gateway list-model-services --parent schemas/$CATALOG.information_schema -o json | jq -c length
+databricks api get /api/ai-gateway/v2/coding-agent-configs -o json | jq -c 'if ((.coding_agent_configs // []) | length) == 0 then "none published" else "published: step 4 replaces it" end'
+
+# 7. Lakebase answers: a list
+databricks postgres list-projects -o json | jq -c '[.[]?.name]'
+
+# 8. System tables the T0 views read: true for both
+for s in system.ai_gateway system.billing; do
+  echo "$s $(databricks grants get-effective schema $s --principal 'account users' -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null')"
+done
+
+# 9. Network: an enabled ALLOW list means hosted CI runners can't reach the workspace
+databricks ip-access-lists list -o json | jq -c '[.[]? | {name: .label, type: .list_type, enabled}]'
+
+# 10. Evals only: Databricks Sandboxes answer (null or a list; an error means none here)
+databricks sandbox list -o json | head -c 200; echo
+```
+
+| Check | If the answer is wrong |
+|---|---|
+| 1 | Find a workspace admin for steps 1 and 3 to 5. |
+| 2 | Turn the preview on in the workspace's Previews page (or ask your account team). |
+| 3 | An error: create the catalog, or choose another. Step 1 makes `cap-ci` its owner or gives it `CREATE SCHEMA` and `MANAGE`, so use a catalog that holds nothing else. Without managed storage, `bundles/core` can't create the schemas. |
+| 4 | `MISSING`: your region doesn't serve that model. Change the destination or fallback in `bundles/core/resources/model_services.yml` (and the names in `config/<env>/`) to one it does. |
+| 5 | Informational. `true` means anyone can bypass the org services by calling `system.ai` directly; `docs/admin-playbook.md` section 3 covers removing it. |
+| 6 | An error: the Unity Gateway previews (check 2) aren't on. `published`: step 4 replaces the workspace's coding-agent config with the kit's, so save the current one first (`databricks api get /api/ai-gateway/v2/coding-agent-configs -o json > coding-agent-config-before.json`). |
+| 7 | An error: no Lakebase here. The quickstart keeps Terraform state in Lakebase; another backend means editing `infra/terraform/workspace/versions.tf`. |
+| 8 | `false`: a metastore admin grants `cap-ci` `SELECT` on both before step 4 (quickstart step 1). |
+| 9 | An `ALLOW` list: hosted runners are blocked. Use a runner inside your network, or run steps 3 to 5 from an admin machine (quickstart step 3). |
+| 10 | An error: skip `bundles/evals` (step 5); the eval layer needs Sandboxes. |
+
+After step 1 you can repeat checks 3 and 8 for `cap-ci` itself: `databricks grants get-effective catalog $CATALOG --principal <cap-ci application id>`
+and the same for the two system schemas.
+
 ## Not yet confirmed
 - Which of the previews each layer actually needs.
 - The maximum lifetime of an SP OAuth secret, and whether federation is the realistic default.
-- The bootstrap order in `docs/quickstart.md` in a fresh workspace (the first clean-room install will check it).
+- The bootstrap order in `docs/quickstart.md` in a fresh workspace (the first clean-room install will check it). Until then the kit's
+  own workspace hadn't exercised it: its schemas and state project were created by a person before `cap-ci` existed.

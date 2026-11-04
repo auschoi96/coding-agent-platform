@@ -39,6 +39,11 @@ variable "obs_readers" {
   type        = list(string)
 }
 
+variable "model_service_users" {
+  description = "Who may call the org model services through the gateway: your developers' account group, or users. They get USE_SCHEMA on cap_gateway and EXECUTE on each service the kill switch doesn't list (plus USE_CATALOG, see catalog_users). The kit's SPs have their own grants; don't list them."
+  type        = list(string)
+}
+
 variable "eval_readers" {
   description = "Principals that read the eval results in cap_evals (harbor_trials, harbor_trial_usage, harbor_gate_results, harbor_integrity and harbor_quality; the eval dashboard's viewers): account groups, users or SP application IDs. They get USE_SCHEMA and SELECT on those five objects only, not the harbor_runs volume."
   type        = list(string)
