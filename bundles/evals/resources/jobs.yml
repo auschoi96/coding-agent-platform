@@ -75,6 +75,9 @@ resources:
         - task_key: harbor
           environment_key: harbor
           max_retries: 0
+          # Serverless auto-optimization retries a failed task even with max_retries 0 (the rewards task ran twice on
+          # 2026-11-04); a second harbor attempt would re-run every agent trial. Every task here turns it off.
+          disable_auto_optimization: true
           # 5 attempts per task took 34 to 37 minutes on 2026-11-03, including one re-run round after 360-second agent-setup timeouts.
           timeout_seconds: 5400
           spark_python_task:
@@ -123,6 +126,7 @@ resources:
           run_if: ALL_DONE
           environment_key: mlflow
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 900
           spark_python_task:
             python_file: ../../../evals/harbor/log_run.py
@@ -143,6 +147,7 @@ resources:
           run_if: ALL_DONE
           environment_key: harbor
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 900
           spark_python_task:
             python_file: ../../../evals/harbor/cap_harbor/integrity.py
@@ -162,6 +167,7 @@ resources:
             - task_key: integrity
           environment_key: review
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 900
           spark_python_task:
             python_file: ../../../evals/harbor/cap_harbor/review.py
@@ -188,6 +194,7 @@ resources:
           run_if: ALL_DONE
           environment_key: quality
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 1800
           spark_python_task:
             python_file: ../../../evals/harbor/cap_harbor/quality.py
@@ -207,6 +214,7 @@ resources:
             - task_key: integrity
           environment_key: mlflow
           max_retries: 0
+          disable_auto_optimization: true
           # It waits up to 45 minutes after the last trial for the gateway usage rows.
           timeout_seconds: 3600
           spark_python_task:
@@ -237,6 +245,7 @@ resources:
           run_if: ALL_DONE
           environment_key: mlflow
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 1800
           spark_python_task:
             python_file: ../../../evals/harbor/log_rewards.py
@@ -295,6 +304,7 @@ resources:
         - task_key: harbor
           environment_key: harbor
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 5400
           spark_python_task:
             python_file: ../../../evals/harbor/harbor_job.py
@@ -334,6 +344,7 @@ resources:
           run_if: ALL_DONE
           environment_key: mlflow
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 900
           spark_python_task:
             python_file: ../../../evals/harbor/log_run.py
@@ -352,6 +363,7 @@ resources:
           run_if: ALL_DONE
           environment_key: harbor
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 900
           spark_python_task:
             python_file: ../../../evals/harbor/cap_harbor/integrity.py
@@ -361,6 +373,7 @@ resources:
             - task_key: integrity
           environment_key: review
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 900
           spark_python_task:
             python_file: ../../../evals/harbor/cap_harbor/review.py
@@ -371,6 +384,7 @@ resources:
           run_if: ALL_DONE
           environment_key: quality
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 1800
           spark_python_task:
             python_file: ../../../evals/harbor/cap_harbor/quality.py
@@ -381,6 +395,7 @@ resources:
             - task_key: integrity
           environment_key: mlflow
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 3600
           spark_python_task:
             python_file: ../../../evals/harbor/gate.py
@@ -406,6 +421,7 @@ resources:
         - task_key: record
           environment_key: harbor
           max_retries: 0
+          disable_auto_optimization: true
           timeout_seconds: 1800
           spark_python_task:
             python_file: ../../../evals/harbor/cap_harbor/results.py
