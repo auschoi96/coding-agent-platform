@@ -119,6 +119,14 @@ has no error-code column), or the budget block (its response is undocumented). T
   `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/ablation.yaml`). Its traces
   hold structure and timing but not the conversation, so there are no reward feedback values: read results from the results
   table below (`docs/evidence/m6-codex-harbor.md`).
+- **Compare models apart from their harnesses (neutral-harness rows).** Job `cap-harbor-terminus` (on demand; `suite`, `model`, `attempts`,
+  `n_concurrent`) runs a suite with Harbor's `terminus-2`, a minimal tmux harness, on any org model service (`openai/<catalog>.cap_gateway.<service>`).
+  It calls the model from the Job through the gateway's OpenAI-compatible route, the same route for every model, so two of its runs differ only in
+  the model. Run the product Jobs on the same suite and compare the slots (`docs/evidence/m6-comparison.md`). terminus-2 uses litellm, which Harbor
+  requires anyway; it's pinned in the Jobs' environment.
+- **Measure what the policy tier costs (control rows).** Run `cap-harbor-regression` with `variant=no-policy-tier`: Claude Code without the kit's
+  standard tier and the permission settings it needs (Harbor's default bypass mode instead). The run gets its own gate slot, so it never becomes a
+  product run's baseline. Trials have no skills or MCP servers to remove, and Codex has no kit tier in trials (gap 47).
 - **Read eval results.** Both eval Jobs append one row per trial to `cap_evals.harbor_trials`: the variant (harness and version, model, effort, policy
   digest, kit commit), the suite and a digest of its tasks, the reward, Harbor's failure cause with its retry and reward-valid flags, tokens and phase
   times. `cap_evals.harbor_trial_usage` adds an `outcome` and each trial's gateway rows: requests by status, destination models (a fallback shows as a
@@ -137,7 +145,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   with exit 1. In the first 5-attempt runs, each Job's Harbor task took about 35 minutes, and the canary cost about $1.60 a night at list
   price (a lower bound). Installing the agent CLI timed out on 5 of 35 attempts, all recovered by the re-run (`docs/evidence/m6-nightly-canary.md`); the cause was a per-trial apt install of Node on the prebuilt task images, which now carry it (agent setup 21 to 29 s instead of 2 to 5 min, `docs/evidence/m6-agent-setup.md`). If you derive your own `-sandbox` images, build them from `evals/harbor/sandbox-image/Dockerfile`.
 - **Read the regression gate (advisory).** Each eval Job ends with a `gate` task that compares the run with its baseline: the last 3 earlier runs
-  of the same suite version, harness, model service and effort, skipping runs it flagged (set `baseline_run_ids` to choose others). It counts
+  of the same suite version, harness, model service, effort and variant, skipping runs it flagged (set `baseline_run_ids` to choose others). It counts
   only valid trials, compares pass rates task by task with a 95% interval and the minimum detectable effect (MDE), and flags a task that passed
   every baseline trial (at least 3) and now fails at least 2 trials (1 if the run made only one attempt; a single failure in 5 would flag
   about one night in four by chance across the canary's 6 tasks at a 99% pass rate). Fallbacks to another model, 400s, 429s and 5xxs are reported separately, along with tokens

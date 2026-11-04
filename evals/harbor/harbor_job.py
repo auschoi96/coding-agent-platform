@@ -16,6 +16,10 @@ from harbor.models.trial.error_policy import policy_for
 HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
 
 
+# "" is the setup as shipped. The gate's slot includes the variant, so a control run never becomes a product run's baseline.
+VARIANTS = ("", "no-policy-tier")
+
+
 def to_rerun(job_dir: Path) -> list[tuple[Path, str]]:
     """Trials whose failure Harbor would retry and whose reward it treats as invalid: sandbox, transient provider and unclassified errors."""
     found = []
@@ -44,6 +48,10 @@ def main() -> int:
     p.add_argument("--include", action="append", default=[], help="Task name from --dataset (repeatable)")
     p.add_argument("--image-schema", help="UC schema with sandbox-ready task images (see evals/harbor/sandbox-image)")
     p.add_argument("--claude-settings", action="append", default=[], help="Directory of Claude Code managed-settings drop-ins to install in each sandbox (repeatable)")
+    p.add_argument("--policy-tier", help="Directory of the kit policy tier's Claude Code drop-ins, installed like --claude-settings unless the variant drops it")
+    p.add_argument("--policy-tier-kwarg", action="append", default=[], help="Agent kwarg key=value that the policy tier needs (repeatable; dropped with it)")
+    p.add_argument("--variant", default="", choices=VARIANTS,
+                   help="Deliberate variant of the as-shipped setup, recorded with each trial; no-policy-tier is the control row without --policy-tier")
     p.add_argument("--agent", default="claude-code")
     # Sandboxes enforce the kit config's availableModels, so this must be an org model service.
     p.add_argument("--model", default="anthropic/austin_choi_coding_agent_sandbox.cap_gateway.coding_default")
@@ -60,6 +68,9 @@ def main() -> int:
     p.add_argument("--rerun-excluded", action=argparse.BooleanOptionalAction, default=True,
                    help="Re-run excluded trials once with `harbor job resume`, keeping the excluded attempts under <run>/excluded/")
     a = p.parse_args()
+    with_tier = a.policy_tier is not None and a.variant != "no-policy-tier"
+    settings_dirs = [*a.claude_settings, *([a.policy_tier] if with_tier else [])]
+    agent_kwargs = [*a.agent_kwarg, *(a.policy_tier_kwarg if with_tier else [])]
 
     w = WorkspaceClient()
     host = w.config.host.rstrip("/")
@@ -68,8 +79,8 @@ def main() -> int:
     local_out = Path("/tmp/harbor-jobs") / run_id
     label = Path(a.suite).stem if a.suite else a.dataset or a.task.split("/")[-1]
 
-    # Claude Code's trace settings. Codex reads its own from config.toml (below).
-    otel = {} if a.agent == "codex" else {
+    # Claude Code's trace settings. Codex reads its own from config.toml (below); terminus-2 runs here, not in the sandbox, and exports none.
+    otel = {} if a.agent in ("codex", "terminus-2") else {
         "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
         "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
         "OTEL_TRACES_EXPORTER": "otlp",
@@ -92,15 +103,17 @@ def main() -> int:
     else:
         source = ["-t", a.task]
     cmd = [
-        *HARBOR, "run", "-y", *source, "-a", a.agent, "-m", a.model, "--ak", f"version={a.agent_version}",
-        *[arg for kv in a.agent_kwarg for arg in ("--ak", kv)],
+        *HARBOR, "run", "-y", *source, "-a", a.agent, "-m", a.model,
+        # terminus-2 installs nothing in the sandbox and refuses a version kwarg.
+        *([] if a.agent == "terminus-2" else ["--ak", f"version={a.agent_version}"]),
+        *[arg for kv in agent_kwargs for arg in ("--ak", kv)],
         "-k", str(a.attempts), "-n", str(a.n_concurrent),
         "-e", "cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment", "-o", str(local_out),
     ]
     if a.image_schema:
         cmd += ["--ek", f"image_schema={a.image_schema}"]
-    if a.claude_settings:
-        cmd += ["--ek", f"claude_settings_dirs={':'.join(a.claude_settings)}"]
+    if settings_dirs:
+        cmd += ["--ek", f"claude_settings_dirs={':'.join(settings_dirs)}"]
     for key, value in otel.items():
         cmd += ["--ae", f"{key}={value}"]
     if a.agent == "codex":
@@ -121,6 +134,10 @@ def main() -> int:
         cmd += ["--ak", f"config={json.dumps(codex_config)}"]
         # On default-image sandboxes the platform's Codex config wins and authenticates with `ug auth-token`, which takes this variable.
         cmd += ["--ae", "DATABRICKS_BEARER=${DATABRICKS_TOKEN}"]
+    elif a.agent == "terminus-2":
+        # terminus-2 calls models from this process through litellm (Harbor's only general client for it), on the gateway's
+        # OpenAI-compatible route, which serves every model service the same way. Harbor resolves both from its own environment.
+        gateway = {"OPENAI_BASE_URL": f"{host}/ai-gateway/mlflow/v1", "OPENAI_API_KEY": token}
     else:
         gateway = {
             "ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic",
@@ -173,8 +190,8 @@ def main() -> int:
         from cap_harbor.results import append, digest, trial_rows
         from pyspark.sql import SparkSession
 
-        policy = [Path(a.code_dir) / "codex" / "config.toml"] if a.agent == "codex" else [Path(d) for d in a.claude_settings]
-        rows = trial_rows(dest, run_id, a.suite or a.dataset or a.task, a.kit_commit, digest(policy))
+        policy = [Path(a.code_dir) / "codex" / "config.toml"] if a.agent == "codex" else [Path(d) for d in settings_dirs]
+        rows = trial_rows(dest, run_id, a.suite or a.dataset or a.task, a.kit_commit, digest(policy), variant=a.variant or None)
         print(f"recorded {append(SparkSession.builder.getOrCreate(), a.results_table, rows)} of {len(rows)} trials in {a.results_table}")
     return proc.returncode or resumed
 

@@ -1,8 +1,9 @@
 """Advisory regression gate (the eval Jobs' last task): compare a Harbor run with its baseline, task by task, log the verdict to the run's MLflow run
 and append it to cap_evals.harbor_gate_results, which the eval dashboard and drift alerts read.
 
-The slot is suite digest + harness + model service + reasoning effort; what differs between runs in a slot (CLI version, policy, kit commit) is what
-is under test. The baseline pools the valid trials of the last 3 earlier runs in the slot that the gate didn't flag (or --baseline-run-ids). Only
+The slot is suite digest + harness + model service + reasoning effort + variant (harbor_trials.variant: null as shipped, or a deliberate variant
+such as the control row without the kit's policy tier); what differs between runs in a slot (CLI version, policy files, kit commit) is what is
+under test. The baseline pools the valid trials of the last 3 earlier runs in the slot that the gate didn't flag (or --baseline-run-ids). Only
 valid trials count: Harbor's reward_valid, a reward, and no fallback to another model (fallbacks, 4xx and 5xx are reported separately). The gate
 waits until the trials' gateway usage rows have landed (about 25 minutes), so those are known before the verdict.
 
@@ -142,10 +143,12 @@ def main() -> None:
         time.sleep(120)
         rows = usage([a.run_id])
 
-    slots = {(r.suite_digest, r.harness, r.model, r.reasoning_effort) for r in rows}
+    # The usage view was created before harbor_trials had a variant column and doesn't show it, so read it from the table.
+    variants = {r.variant for r in spark.table(a.trials_table).where(F.col("run_id") == a.run_id).select("variant").distinct().collect()}
+    slots = {(r.suite_digest, r.harness, r.model, r.reasoning_effort, v) for r in rows for v in variants}
     if len(slots) != 1:
-        raise RuntimeError(f"{a.run_id} spans {len(slots)} slots (suite digest, harness, model, effort); the gate compares one")
-    (suite_digest, harness, model, effort) = slot = slots.pop()
+        raise RuntimeError(f"{a.run_id} spans {len(slots)} slots (suite digest, harness, model, effort, variant); the gate compares one")
+    (suite_digest, harness, model, effort, variant) = slot = slots.pop()
 
     mlflow.set_tracking_uri("databricks")
     experiment = mlflow.set_experiment(a.experiment)
@@ -159,7 +162,7 @@ def main() -> None:
         baseline_ids = a.baseline_run_ids.split()
     else:
         in_slot = (F.col("suite_digest").eqNullSafe(suite_digest) & F.col("harness").eqNullSafe(harness) & F.col("model").eqNullSafe(model)
-                   & F.col("reasoning_effort").eqNullSafe(effort) & (F.col("run_id") != a.run_id))
+                   & F.col("reasoning_effort").eqNullSafe(effort) & F.col("variant").eqNullSafe(variant) & (F.col("run_id") != a.run_id))
         earlier = (
             spark.table(a.trials_table).where(in_slot)
             .groupBy("run_id").agg(F.min("started_at").alias("start"), F.sum(F.col("reward_valid").cast("int")).alias("valid"))
@@ -233,7 +236,7 @@ def main() -> None:
     metrics.update({f"gate/{name}": value for name, value in stats.items()})
     report = {
         "run_id": a.run_id,
-        "slot": dict(zip(("suite_digest", "harness", "model", "reasoning_effort"), slot)),
+        "slot": dict(zip(("suite_digest", "harness", "model", "reasoning_effort", "variant"), slot)),
         "verdict": verdict,
         "reasons": reasons,
         "baseline_run_ids": baseline_ids,
