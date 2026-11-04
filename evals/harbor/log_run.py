@@ -74,6 +74,7 @@ def main() -> None:
         "suite": first.suite,
         "suite_digest": first.suite_digest,
         "policy_digest": first.policy_digest,
+        "variant": first.variant,
         "kit_commit": first.kit_commit,
         # The lock lists the planned trials; table rows also count excluded attempts.
         "attempts_per_task": max(Counter(t["task"]["name"] for t in lock["trials"]).values()) if lock.get("trials") else None,

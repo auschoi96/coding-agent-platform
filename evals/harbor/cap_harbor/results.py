@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -32,7 +33,14 @@ def session_ids(trial_dir: Path) -> list[str]:
     # Claude Code keeps <session id>.jsonl per project, Codex rollout-<time>-<session id>.jsonl; both IDs are the usage rows' client_session_id.
     claude = [f.stem for f in trial_dir.glob("agent/sessions/projects/*/*.jsonl")]
     codex = [f.stem[-36:] for f in trial_dir.glob("agent/sessions/*/*/*/rollout-*.jsonl")]
-    return sorted(claude + codex)
+    # terminus-2 keeps its session ID in its trajectory and sends it on every model call in the header the gateway records
+    # (cap-harbor-terminus's session_id_headers).
+    terminus = []
+    if not claude and not codex and (path := trial_dir / "agent" / "trajectory.json").is_file():
+        trajectory = json.loads(path.read_text())
+        if (trajectory.get("agent") or {}).get("name") == "terminus-2" and trajectory.get("session_id"):
+            terminus = [trajectory["session_id"]]
+    return sorted(claude + codex + terminus)
 
 
 def _seconds(phase: TimingInfo | None) -> float | None:
@@ -41,7 +49,8 @@ def _seconds(phase: TimingInfo | None) -> float | None:
     return (phase.finished_at - phase.started_at).total_seconds()
 
 
-def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | None, policy_digest: str | None) -> list[dict]:
+def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | None, policy_digest: str | None,
+               variant: str | None = None) -> list[dict]:
     # Imported here, so append() works in environments without Harbor (the quality task).
     from harbor.models.trial.error_policy import policy_for
     from harbor.models.trial.result import TrialResult
@@ -91,6 +100,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "agent_sec": _seconds(r.agent_execution),
             "verifier_sec": _seconds(r.verifier),
             "recorded_at": recorded_at,
+            "variant": variant,
         })
     return rows
 

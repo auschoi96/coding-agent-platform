@@ -9,7 +9,7 @@ resources:
         (sandbox, transient provider, crashed CLI) are re-run once. The integrity task scans each trial's trajectory for reward hacking
         (upstream fetches, grader access) into cap_evals.harbor_integrity. The quality task scores each from-pr trial's change (scope against the reference, new lint, security and secret findings) into
         cap_evals.harbor_quality, report only. The gate task, which counts a hack as a failure, compares the run with the last 3 earlier runs of the same
-        suite, harness, model and effort (or baseline_run_ids), tags the MLflow run with its verdict (gate.verdict) and appends it to
+        suite, harness, model, effort and variant (or baseline_run_ids), tags the MLflow run with its verdict (gate.verdict) and appends it to
         cap_evals.harbor_gate_results, which the eval dashboard and drift alerts read; advisory. Runs nightly as the canary (bundle
         variables canary_cron, canary_pause_status); after a change to model services, policies, config or harness pins, run it by hand
         (databricks bundle run cap_harbor_regression).
@@ -33,8 +33,12 @@ resources:
           default: "5"
         - name: n_concurrent
           default: "4"
-        # Empty: the gate compares with the last 3 unflagged earlier runs of the same suite, harness, model and effort.
+        # Empty: the gate compares with the last 3 unflagged earlier runs of the same suite, harness, model, effort and variant.
         - name: baseline_run_ids
+          default: ""
+        # Empty: as shipped. no-policy-tier is the control row without the kit's policy tier (and the permission settings it needs),
+        # in its own gate slot.
+        - name: variant
           default: ""
       environments:
         - environment_key: harbor
@@ -102,14 +106,17 @@ resources:
               - ${var.catalog}.cap_images
               - --claude-settings
               - ${workspace.file_path}/policies/claude/eval/managed-settings.d
-              - --claude-settings
+              - --policy-tier
               - ${workspace.file_path}/policies/claude/standard/managed-settings.d
               # The standard tier disables bypass mode, Harbor's default, so trials pre-approve the built-in tools
-              # the way a user approves prompts; the tier's deny rules still win.
-              - --agent-kwarg
+              # the way a user approves prompts; the tier's deny rules still win. Without the tier (variant no-policy-tier) Harbor's
+              # default, bypass mode, applies.
+              - --policy-tier-kwarg
               - permission_mode=dontAsk
-              - --agent-kwarg
+              - --policy-tier-kwarg
               - allowed_tools=Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,Agent,WebFetch
+              - --variant
+              - "{{job.parameters.variant}}"
               - --run-id
               - job-{{job.run_id}}
               - --volume
@@ -339,6 +346,140 @@ resources:
               - --kit-commit
               - ${bundle.git.commit}
         # The run record that Harbor would otherwise send to PostHog (HARBOR_TELEMETRY=0), as an MLflow run in the eval experiment.
+        - task_key: mlflow_run
+          depends_on:
+            - task_key: harbor
+          run_if: ALL_DONE
+          environment_key: mlflow
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 900
+          spark_python_task:
+            python_file: ../../../evals/harbor/log_run.py
+            parameters:
+              - --run-id
+              - job-{{job.run_id}}
+              - --volume
+              - ${resources.volumes.harbor_runs.volume_path}
+              - --table
+              - ${var.catalog}.cap_evals.harbor_trials
+              - --experiment
+              - ${var.kit_folder}/cap-evals
+        - task_key: integrity
+          depends_on:
+            - task_key: harbor
+          run_if: ALL_DONE
+          environment_key: harbor
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 900
+          spark_python_task:
+            python_file: ../../../evals/harbor/cap_harbor/integrity.py
+            parameters: *integrity_params
+        - task_key: review
+          depends_on:
+            - task_key: integrity
+          environment_key: review
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 900
+          spark_python_task:
+            python_file: ../../../evals/harbor/cap_harbor/review.py
+            parameters: *review_params
+        - task_key: quality
+          depends_on:
+            - task_key: harbor
+          run_if: ALL_DONE
+          environment_key: quality
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 1800
+          spark_python_task:
+            python_file: ../../../evals/harbor/cap_harbor/quality.py
+            parameters: *quality_params
+        - task_key: gate
+          depends_on:
+            - task_key: mlflow_run
+            - task_key: integrity
+          environment_key: mlflow
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 3600
+          spark_python_task:
+            python_file: ../../../evals/harbor/gate.py
+            parameters: *gate_params
+
+    cap_harbor_terminus:
+      name: cap-harbor-terminus
+      description: >-
+        Neutral-harness rows for comparing models apart from their harnesses: Harbor's terminus-2 agent (a minimal tmux harness that ships
+        with Harbor) runs a suite with any org model service, one Databricks Sandbox per trial. terminus-2 runs in this Job's process and
+        calls the model through litellm on the kit gateway's OpenAI-compatible route (/ai-gateway/mlflow/v1), the same route for every
+        model; it installs tmux in each sandbox. Compare its rows with the product rows (cap-harbor-regression, cap-harbor-codex) on the
+        same suite. It has no traces (terminus-2 exports none), so there is no rewards task; the trajectory is in the harbor_runs volume.
+        Results, integrity, quality and the gate work as in cap-harbor-regression. Runs on demand only.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      parameters:
+        - name: suite
+          default: suites/customer.yaml
+        - name: model
+          default: openai/${var.catalog}.cap_gateway.coding_default
+        - name: attempts
+          default: "5"
+        - name: n_concurrent
+          default: "4"
+        - name: baseline_run_ids
+          default: ""
+      environments:
+        - environment_key: harbor
+          spec: *harbor_env
+        - environment_key: mlflow
+          spec: *mlflow_env
+        - environment_key: review
+          spec: *review_env
+        - environment_key: quality
+          spec: *quality_env
+      tasks:
+        - task_key: harbor
+          environment_key: harbor
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 5400
+          spark_python_task:
+            python_file: ../../../evals/harbor/harbor_job.py
+            parameters:
+              - --code-dir
+              - ${workspace.file_path}/evals/harbor
+              - --suite
+              - "{{job.parameters.suite}}"
+              - --agent
+              - terminus-2
+              - --model
+              - "{{job.parameters.model}}"
+              # litellm doesn't know the org services, so terminus-2 gets their limits here (it summarizes before the context fills).
+              # Costs come from the gateway's usage rows, not from litellm.
+              - --agent-kwarg
+              - 'model_info={"max_input_tokens": 200000, "max_output_tokens": 32000, "input_cost_per_token": 0, "output_cost_per_token": 0}'
+              # The one session header the gateway records as client_session_id (checked 2026-11-04: X-Session-ID, terminus-2's
+              # own, isn't), so harbor_trial_usage can join each trial's usage rows.
+              - --agent-kwarg
+              - 'session_id_headers=["X-Claude-Code-Session-Id"]'
+              - --attempts
+              - "{{job.parameters.attempts}}"
+              - --n-concurrent
+              - "{{job.parameters.n_concurrent}}"
+              - --image-schema
+              - ${var.catalog}.cap_images
+              - --run-id
+              - job-{{job.run_id}}
+              - --volume
+              - ${resources.volumes.harbor_runs.volume_path}
+              - --results-table
+              - ${var.catalog}.cap_evals.harbor_trials
+              - --kit-commit
+              - ${bundle.git.commit}
         - task_key: mlflow_run
           depends_on:
             - task_key: harbor
