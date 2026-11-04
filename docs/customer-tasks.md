@@ -37,8 +37,8 @@ repository, don't put credentials in a task. Use one of these instead:
 - **A snapshot in the task.** Put `git archive <base sha>` output under `environment/repo/` and replace the download with `COPY repo/ /app/`.
   The task carries your source code, so keep the eval repository as private as the source.
 - **A prebuilt image per base commit.** Push it to Artifact Registry, set `[environment] docker_image` in `task.toml`, and derive its
-  `-sandbox` copy with `evals/harbor/sandbox-image/Dockerfile` (`.github/workflows/sandbox-images.yml`). Build `/opt/cap-base.sha256` into
-  it the way the template's Dockerfile does, because the verifier's integrity check needs it. Versions can't be deleted, so push only
+  `-sandbox` copy with `evals/harbor/sandbox-image/Dockerfile` (`.github/workflows/sandbox-images.yml`). Build `/opt/cap-base.sha256` and
+  `/opt/cap-base` into it the way the template's Dockerfile does: the verifier's integrity check and quality export need them. Versions can't be deleted, so push only
   reviewed images.
 
 ## Prove each task, then use it

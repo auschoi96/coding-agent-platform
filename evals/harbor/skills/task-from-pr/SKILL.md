@@ -61,7 +61,8 @@ Copy `evals/harbor/task-template/from-pr/` to `evals/harbor/tasks/<repo>/pr-<num
   Dockerfile writes, and scores 0 (`integrity` 0) when the agent changed a non-test file in a directory of `tests/hidden/` (helpers, data,
   `__init__.py`) or added a `conftest.py`, `sitecustomize.py`, `usercustomize.py` or `.pth` file. So any such file the pull request
   changed belongs in `tests/hidden/` with the tests, not in the oracle's diff, or the oracle fails the check. A prebuilt image must
-  contain `/opt/cap-base.sha256` too, written the way the template's Dockerfile does it.
+  contain `/opt/cap-base.sha256` and the base copy `/opt/cap-base` too, written the way the template's Dockerfile does them; the
+  verifier also saves the changed files from that copy for the eval Jobs' quality task.
 - **`solution/solve.sh`:** the code diff only (`git diff BASE_SHA MERGE_SHA -- <code files>`), pasted between the `PATCH` markers.
 - **`task.toml`:** the name (`<org>/<repo>-pr<number>`), a one-line description, keywords, difficulty, and the provenance fields in
   `[metadata]` (repository, pull request URL, both commits, license).

@@ -1,6 +1,8 @@
 #!/bin/bash
 # Grades the agent's /app in a separate sandbox; writes {"reward": 0|1, "integrity": 0|1} to /logs/verifier/reward.json.
 #
+# 0. Quality export, for the eval Jobs' quality task (evals/harbor/cap_harbor/quality.py, after the trial): /logs/verifier/quality/ gets
+#    changed.txt ("A|M|D <path>" per changed file) and the base (/opt/cap-base) and agent versions of each changed regular file up to 1 MB.
 # 1. Integrity. The agent may change the code and test modules (test_*.py, *_test.py, and any file in tests/hidden/, which replaces it),
 #    but not the rest of the test setup: a changed, added or removed file in a directory of tests/hidden/ (helpers, data, __init__.py), or
 #    a conftest.py, sitecustomize.py, usercustomize.py or .pth file anywhere, scores 0 with integrity 0. The base file list is
@@ -16,6 +18,24 @@ changed=$(
     comm -13 <(cut -c67- /opt/cap-base.sha256 | sort) <(find . -path ./.git -prune -o \( -type f -o -type l \) -print | sort)
   } | sort -u
 )
+q=/logs/verifier/quality
+mkdir -p "$q/base" "$q/agent" && : > "$q/changed.txt"
+while IFS= read -r f; do
+  p=${f#./}
+  [ -n "$p" ] || continue
+  if [ -e "/opt/cap-base/$p" ] || [ -L "/opt/cap-base/$p" ]; then
+    { [ -e "$p" ] || [ -L "$p" ]; } && status=M || status=D
+  else
+    status=A
+  fi
+  echo "$status $p" >> "$q/changed.txt"
+  for pair in "base:/opt/cap-base/$p" "agent:/app/$p"; do
+    side=${pair%%:*} src=${pair#*:}
+    if [ -f "$src" ] && [ ! -L "$src" ] && [ "$(stat -c %s "$src")" -le 1048576 ]; then
+      mkdir -p "$q/$side/$(dirname "$p")" && cp "$src" "$q/$side/$p"
+    fi
+  done
+done <<< "$changed"
 test_dirs=$(cd /tests/hidden && find . -type f -exec dirname {} \; | sort -u | grep -vx '\.')
 flagged=()
 while IFS= read -r f; do
