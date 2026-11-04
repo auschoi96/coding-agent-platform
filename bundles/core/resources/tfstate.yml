@@ -1,5 +1,9 @@
 # Lakebase Postgres project holding Terraform state for infra/terraform/workspace (Terraform's built-in pg backend,
 # one schema per state in the default databricks_postgres database).
+# The identity that creates the project gets a Postgres role (DATABRICKS_SUPERUSER) automatically, so cap-ci, deploying this bundle,
+# can read and write the state with a Lakebase OAuth credential. Declaring a role for it as well fails with "role with that name
+# already exists" (2026-11-04). Another identity that runs Terraform needs its own role (docs/quickstart.md, section 9); the dev target
+# declares one because a developer created dev's project (databricks.yml).
 resources:
   postgres_projects:
     cap_tfstate_project:
@@ -12,13 +16,3 @@ resources:
         suspend_timeout_duration: 300s
       lifecycle:
         prevent_destroy: true
-  postgres_roles:
-    # CI (SP cap-ci, created by infra/terraform/workspace) reads and writes Terraform state with a Lakebase OAuth credential.
-    cap_tfstate_ci:
-      parent: projects/${resources.postgres_projects.cap_tfstate_project.project_id}/branches/production
-      role_id: cap-ci
-      postgres_role: ${var.ci_application_id}
-      identity_type: SERVICE_PRINCIPAL
-      auth_method: LAKEBASE_OAUTH_V1
-      membership_roles:
-        - DATABRICKS_SUPERUSER

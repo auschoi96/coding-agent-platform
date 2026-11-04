@@ -45,7 +45,7 @@ All four SPs are the admin's (Bootstrap, above): this module looks them up and g
 
 | Principal | Purpose | Access |
 |---|---|---|
-| `cap-ci` | Deploys everything: `bundles/core` (so it owns the schemas, model services and the state project), Terraform and the other bundles, from CI | The access listed under CI, below. Lakebase role on `cap-tfstate` (`bundles/core`). Its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`. |
+| `cap-ci` | Deploys everything: `bundles/core` (so it owns the schemas, model services and the state project), Terraform and the other bundles, from CI | The access listed under CI, below. Lakebase role on `cap-tfstate` (it creates the project in `bundles/core`; see CI, below). Its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`. |
 | `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default`, `coding_fast` and `coding_codex` (unless killed, see Kill switch); `USE_SCHEMA` on `cap_traces` and `SELECT` plus `MODIFY` on the four `cap_agents_*` tables, as the writer for the optional MLflow tracing plugin's policy check (`policies/claude/README.md`) |
 | `var.trace_writers` (default none) | Developers whose sessions the optional MLflow tracing plugin writes | `USE_SCHEMA` on `cap_traces`, `SELECT` and `MODIFY` on the `cap_agents_*` tables. The ingest path needs both, so each writer can read every row (everyone's prompts) unless the trace row filter below hides them; a non-empty list requires it. They also need `USE_CATALOG`, the `workspace-access` entitlement and `CAN_EDIT` on the experiment (`bundles/core`) |
 | `cap-image-publisher` | Pushes `-sandbox` images to Artifact Registry | `USE_CATALOG`; `USE_SCHEMA`, `CREATE_VOLUME`, `WRITE_VOLUME`, `READ_VOLUME` on `cap_images`. Its OAuth secret is UC secret `cap_secrets.cap_image_publisher_oauth`. Created by hand in the image spike; created by Terraform since an account SP sweep deleted it (2026-11-01). |
@@ -159,11 +159,11 @@ Create the function once, as a user who can create functions in the schema (Terr
 PRs get a plan comment (`dflook/terraform-plan`). A merge to `main` applies the plan approved in the PR (`dflook/terraform-apply`), so changes
 must go through a PR. Direct pushes to `main` that touch these paths fail at apply. CI runs as `cap-ci`, which needs:
 - workspace admin (`databricks_group_member.ci_admin`), to manage SPs and publish the coding-agent config;
-- `USE_CATALOG`, `USE_SCHEMA`, `MANAGE` on the kit catalog (`databricks_grant.catalog_ci`);
+- `USE_CATALOG`, `USE_SCHEMA`, `CREATE_SCHEMA`, `MANAGE` on the kit catalog (`databricks_grant.catalog_ci`; `bundles/core` creates the schemas);
 - `CREATE_SERVICE` on `cap_gateway`, to create the org model services that `bundles/core` declares (`databricks_grant.gateway_ci`);
 - `USE_SCHEMA`, `CREATE_TABLE` on `cap_obs`, to create and own the T0 views (`databricks_grant.obs_ci`). It reads the system tables they select from (`SELECT` on `system.ai_gateway` and `system.billing`), which a metastore admin grants.
 - `USE_SCHEMA`, `CREATE_TABLE` on `cap_evals`, to create and own the eval results table and view (`databricks_grant.evals_ci`).
-- its Lakebase role (`bundles/core`) and membership in `cap_tfstate_owner` (`state-owner.sql`).
+- a Lakebase role on `cap-tfstate`: the one it gets for creating the project (`bundles/core`), or in dev, where a developer created it, the dev target's `postgres_roles.cap_tfstate_ci` plus membership in `cap_tfstate_owner` (`state-owner.sql`).
 
 Copy its secret from UC to the repo secret without printing it (a repo admin runs this):
 

@@ -18,6 +18,13 @@ locals {
   agent_trace_writers = {
     for pair in setproduct(var.trace_writers, local.agent_trace_tables) : "${pair[0]}|${pair[1]}" => { principal = pair[0], table = pair[1] }
   }
+  model_service_user_grants = {
+    for pair in setproduct(var.model_service_users, local.live_model_services) : "${pair[0]}|${pair[1]}" => { principal = pair[0], service = pair[1] }
+  }
+  catalog_users = setsubtract(
+    setunion(var.model_service_users, var.obs_readers, var.eval_readers, var.trace_writers),
+    compact([var.ci_client_id, var.probe_client_id, var.eval_client_id, var.image_publisher_client_id]),
+  )
 }
 
 # ---- Service principals ----------------------------------------------------------
@@ -113,11 +120,13 @@ resource "databricks_access_control_rule_set" "eval" {
 
 # ---- Catalog and schema access ----------------------------------------------------
 
-# CI applies this configuration, which reads and changes grants across the kit catalog (including catalog-level grants).
+# CI applies this configuration, which reads and changes grants across the kit catalog (including catalog-level grants), and
+# bundles/core creates the cap_* schemas as CI. This resource holds all of cap-ci's privileges on the catalog, so it has to list
+# CREATE_SCHEMA as well, or the first apply would revoke the grant the admin made in docs/quickstart.md step 1.
 resource "databricks_grant" "catalog_ci" {
   catalog    = var.catalog
   principal  = data.databricks_service_principal.ci.application_id
-  privileges = ["USE_CATALOG", "USE_SCHEMA", "MANAGE"]
+  privileges = ["USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"]
 }
 
 # CI creates and owns the T0 views (t0_views.tf); catalog MANAGE doesn't include CREATE TABLE.
@@ -268,6 +277,30 @@ resource "databricks_grant" "model_service_eval" {
   model_service = "${local.gateway_schema}.${each.key}"
   principal     = data.databricks_service_principal.eval.application_id
   privileges    = ["EXECUTE"]
+}
+
+# Developers. The services' owner (cap-ci) can always call them; everyone else needs these grants, and the kill switch drops them.
+resource "databricks_grant" "gateway_users" {
+  for_each   = toset(var.model_service_users)
+  schema     = local.gateway_schema
+  principal  = each.key
+  privileges = ["USE_SCHEMA"]
+}
+
+resource "databricks_grant" "model_service_users" {
+  for_each      = local.model_service_user_grants
+  model_service = "${local.gateway_schema}.${each.value.service}"
+  principal     = each.value.principal
+  privileges    = ["EXECUTE"]
+}
+
+# Every person or group the kit grants something in the catalog needs USE_CATALOG on it. One resource per principal: databricks_grant
+# holds all of a principal's privileges on the catalog, so the kit's SPs (their own catalog_* resources) are left out.
+resource "databricks_grant" "catalog_users" {
+  for_each   = local.catalog_users
+  catalog    = var.catalog
+  principal  = each.key
+  privileges = ["USE_CATALOG"]
 }
 
 # Row filter on the trace tables (off by default). Hides every row from the writers while their ingest keeps working: tried 2026-11-02

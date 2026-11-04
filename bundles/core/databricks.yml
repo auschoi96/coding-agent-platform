@@ -39,3 +39,15 @@ targets:
       ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
       probe_application_id: d9b79295-978f-42ea-b193-67709b4e42b8
       eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
+    # Dev only, don't copy into your target: a developer created dev's cap-tfstate project, so cap-ci isn't its creator and needs a
+    # role of its own (resources/tfstate.yml).
+    resources:
+      postgres_roles:
+        cap_tfstate_ci:
+          parent: projects/${resources.postgres_projects.cap_tfstate_project.project_id}/branches/production
+          role_id: cap-ci
+          postgres_role: ${var.ci_application_id}
+          identity_type: SERVICE_PRINCIPAL
+          auth_method: LAKEBASE_OAUTH_V1
+          membership_roles:
+            - DATABRICKS_SUPERUSER

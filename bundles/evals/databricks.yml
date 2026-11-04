@@ -1,7 +1,7 @@
-# Eval layer: the Harbor regression eval Job (evals/harbor) and its run volume. Each trial runs in its own Databricks
-# Sandbox; the Job runs as SP cap-eval, whose UC grants live in infra/terraform/workspace. The experiment cap-evals
-# (trace location) and the warehouse MLflow needs to annotate its traces are in bundles/core. The eval dashboard and drift alerts read
-# cap_evals; its tables are in infra/terraform/workspace.
+# Eval layer: the Harbor eval Jobs (evals/harbor). Each trial runs in its own Databricks Sandbox; the Jobs run as SP cap-eval, whose
+# UC grants live in infra/terraform/workspace. The schema cap_evals, its run volume harbor_runs, the image schema cap_images, the
+# experiment cap-evals (trace location) and the warehouse MLflow needs to annotate its traces are in bundles/core, because
+# infra/terraform/workspace, deployed before this bundle, creates the eval tables in cap_evals. The eval dashboard and drift alerts read them.
 bundle:
   name: cap-evals
 

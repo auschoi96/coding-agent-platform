@@ -20,3 +20,14 @@ resources:
       catalog_name: ${var.catalog}
       name: cap_skills_stable
       comment: Coding-agent platform kit - UC skills, stable channel.
+    # The eval layer's schemas are here, not in bundles/evals, because infra/terraform/workspace creates the eval results tables and
+    # grants on these objects before bundles/evals is deployed (docs/quickstart.md, steps 3 to 5). Key cap_evals_schema:
+    # the experiment cap_evals has the key cap_evals.
+    cap_evals_schema:
+      catalog_name: ${var.catalog}
+      name: cap_evals
+      comment: Coding-agent platform kit - eval runs.
+    cap_images:
+      catalog_name: ${var.catalog}
+      name: cap_images
+      comment: "Coding-agent platform kit: container images for Databricks Sandbox (Harbor eval task environments)"
