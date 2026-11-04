@@ -2,7 +2,7 @@
 
 For the people who run the kit: what to set up once, what to do when something breaks, and what the kit cannot do. It states only what
 was built and tested; anything untested is marked. Each section names the evidence file. Pilot and rollout planning, the per-harness
-tier table and the quickstart come with the last milestone and are not here.
+tier table and the quickstart are separate documents now (`docs/harness-tiers.md`, `docs/quickstart.md`, `docs/prerequisites.md`, `docs/gaps.md`).
 
 Everything the kit deploys runs on managed Databricks objects (bundles, Terraform, alerts) or on your own CI. Nothing it deploys should run
 on an admin's laptop; local machines run only the developer clients and one-off admin commands.
@@ -12,7 +12,7 @@ on an admin's laptop; local machines run only the developer clients and one-off 
 |---|---|---|
 | **Account admin** | Create the built-in Unity Gateway usage dashboard (Govern > Create Usage Dashboard). Turn on the "Enhanced Unity Gateway" preview if you want the unified trace table. Apply `infra/terraform/account` (spend limits). Optionally enable "Include external model usage" (Beta) so external-model spend counts toward budgets | None of these has an API or Terraform resource except the budget, and none can be done from a workspace (`m5-observability-review.md`, `m2-spend-and-model-policy.md`) |
 | **Metastore admin** | Grant the CI principal `SELECT` on `system.ai_gateway` and `system.billing`. If model use must be limited to the org services: restrict `system.ai` (section 3). If you use the unified trace table: set it up in Govern > Traces, and add a row filter and a retention policy (the filter for the MLflow plugin's tables is in `infra/terraform/workspace`) | The T0 views read the system tables with their owner's rights; `system.ai` is open to all account users by default |
-| **Workspace admin** | Run the first Terraform apply of `infra/terraform/workspace`: it creates the service principals and makes the CI principal a workspace admin | CI needs workspace admin to manage service principals and to publish the coding-agent config (`m1-terraform-workspace.md`) |
+| **Workspace admin** | Create the kit's service principals, make `cap-ci` a workspace admin and the kit catalog's owner (`docs/quickstart.md` step 1); Terraform then manages their entitlements and access | `cap-ci` deploys everything, so it exists first; it needs workspace admin to manage the other service principals and to publish the coding-agent config (`m1-terraform-workspace.md`) |
 | **Repository admin** | Set the CI and probe secrets in the repo, and register a runner that can reach the workspace | A workspace with an IP access list blocks GitHub-hosted runners (`m0-runner-reachability.md`) |
 
 
@@ -21,7 +21,7 @@ on an admin's laptop; local machines run only the developer clients and one-off 
   be empty. Terraform (`infra/terraform/workspace`) has its own workflow and applies only the plan a PR approved. A change that needs both
   lands as two PRs in dependency order (`.github/workflows/bundles.yml`, `infra/terraform/workspace/README.md`).
 - **Dependencies.** Terraform grants on objects the bundles create (schemas, model services), the telemetry bundle reads views Terraform
-  creates, and the CI principal's own rights come from Terraform. So the first run is done by a human admin in a fixed order. The only complete order the kit has tested is the recovery in section 7; a first install has the same dependencies, but its order was not separately rehearsed.
+  creates, and the CI principal's own rights come from Terraform. So a first install goes in a fixed order: the service principals (an admin), then `bundles/core`, Terraform and the other bundles, all as `cap-ci` (`docs/quickstart.md`). The only complete order the kit has tested is the recovery in section 7; the quickstart's order hasn't been rehearsed in a fresh workspace yet.
 - **Never deploy from a person's profile.** Bundle state is per deployer. Pin `kit_folder` so replacing the deploying principal does not move
   or recreate kit objects (the variable's comment in `bundles/core/databricks.yml`; `m1-bundle-ci.md` for the CI design).
 - **Read every plan for `delete` or `recreate`** before merging. A dashboard is recreated when its folder changes (`m1-bundle-ci.md`).
@@ -199,7 +199,8 @@ has no error-code column), or the budget block (its response is undocumented). T
 
 ## 7. When things go wrong
 **All kit service principals were deleted** (an automated account-wide sweep did this once, on 2026-11-01; recovery took about an hour).
-The order that worked, with a human admin doing the first steps:
+The order that worked then, with a human admin doing the first steps. Since 2026-11-04 Terraform no longer creates the principals: step 1
+is now the admin re-creating them as in `docs/quickstart.md` step 1, and the rest follows with the new IDs.
 1. Remove stale Terraform state for rule sets whose principal is gone, then apply, targeted, the principals, the CI principal's admin
    membership and the eval principal's rule set.
 2. Mint new 30-day secrets into the CI and probe Unity Catalog secrets and copy them to the repo secrets.

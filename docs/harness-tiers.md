@@ -1,0 +1,25 @@
+# Harnesses and how far the kit governs each
+
+The kit governs every harness `ug` launches as far as that harness allows, and says how far that is. Server-side controls (Unity
+Gateway, grants, rate limits, the kill switch) apply to any harness whose traffic goes through the org model services; client-side
+controls need the harness's own managed settings. "Tested" means the kit's own checks exercised it (evidence under `docs/evidence/`).
+
+## Controls by harness
+| Control | Where it's enforced | Claude Code | Codex | Copilot CLI, Cursor Agent, Gemini CLI, OpenCode, Kilo, Pi |
+|---|---|---|---|---|
+| Models through the gateway's org services, launched and signed in by `ug` | Client (`ug`) and gateway | Tested (`m1-client-e2e.md`) | Tested (`m3-codex-skills.md`) | `ug` launches them; not tested by the kit |
+| Per-user rate limits, usage rows, kill switch (`EXECUTE` revoked) | Gateway, server-side | Tested (`m2-kill-switch.md`) | Usage rows tested; same grants | Applies to their gateway traffic; not tested |
+| Model allowlist from the coding-agent config | Client (`ug`), plus `EXECUTE` grants on the org services | Tested | Configured; enforcement not separately tested | Not tested |
+| Kit standard policy tier (no bypass mode, managed hooks and MCP servers only, credential files unreadable) | Managed settings | Tested on every policy PR (`policy-accept.yml`, `m2-claude-tiers.md`) | Tested (`policies/codex/standard/requirements.toml`, `policy-accept.yml`) | None: no kit tier yet |
+| Kit strict tier | Managed settings | Tested (`m2-claude-tiers.md`) | None | None |
+| Traces: T0 usage rows / T1 gateway OTLP traces / T2 content-rich traces | System tables / gateway OTLP / MLflow | T0 tested; T2 tested with the opt-in MLflow tracing tier (`m5-client-tracing.md`); T1 not tested (the workspace tracing setting has never been on in the kit's tests) | T0 tested; T1 not tested (Codex's own eval traces carry structure and timing, no conversation) | T0 only where routed; Pi has no OpenTelemetry (gap 4) |
+| Regression evals (Harbor, nightly canary) | `bundles/evals` | `cap-harbor-regression`, with the standard tier in each trial | `cap-harbor-codex`, without the kit tier (Harbor forces bypass mode, gap 47) | None |
+
+terminus-2 (Harbor's minimal harness) appears only in evals, as a neutral harness for comparing models apart from their harnesses
+(`cap-harbor-terminus`, `m6-comparison.md`); it isn't a developer tool.
+
+## What "not tested" means for the other harnesses
+`ug` installs and launches them and points them at the gateway, so the server-side rows apply to whatever traffic they send through the
+org services. The kit hasn't checked which settings each one honors, has no managed tier for them, and has no eval rows for them. Before
+rolling one out, check its managed-settings support and add a tier the way `policies/claude/` and `policies/codex/` do; until then, treat
+it as governed at the gateway only.
