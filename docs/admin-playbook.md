@@ -115,6 +115,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   it deploys asks a model to judge a trial. An earlier experimental online judge, `task_correctness`, was removed on 2026-11-04: it repeated
   the verifier and wrongly failed correct solutions whose evidence was an image or document (`docs/evidence/m6-l3-default-scorer.md`). If you
   registered it before, delete it: `mlflow.genai.scorers.delete_scorer(name="task_correctness", experiment_id=<cap-evals experiment ID>)`.
+- **How many eval runs at once.** Each Harbor Job (`cap-harbor-regression`, `cap-harbor-codex`, `cap-harbor-terminus`) runs up to 3 runs at
+  once; a 4th queues. Time in the queue counts against the harbor task's 2-hour timeout, so a run queued behind long ones can time out
+  without starting (gap 57). A manual run never makes the nightly canary queue unless 3 are already running. Each run's sandboxes add to
+  the gateway's load on the model service it uses.
 - **Run Codex through the eval harness.** Job `cap-harbor-codex` (`databricks bundle run cap_harbor_codex`, or `databricks jobs run-now` with `suite`, `model`,
   `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/ablation.yaml`). Its traces
   hold structure and timing but not the conversation, so there are no reward feedback values: read results from the results
