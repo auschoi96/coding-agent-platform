@@ -16,9 +16,14 @@ HOST=$(databricks postgres get-endpoint $EP --profile coding-agent-platform-sand
 export PGPASSWORD=$(databricks postgres generate-database-credential $EP --profile coding-agent-platform-sandbox -o json | jq -r .token)
 # The role is your Databricks user name (URL-encode @ as %40), or the SP's application ID in CI.
 export PG_CONN_STR="postgres://<role>@$HOST:5432/databricks_postgres?sslmode=verify-full"
-export TF_VAR_databricks_profile=coding-agent-platform-sandbox
-terraform init && terraform plan
+export TF_VAR_databricks_profile=<your CLI profile>
+terraform init && terraform plan -var-file=env/<environment>.tfvars
 ```
+
+**Per-environment values** (catalog, workspace and account IDs, warehouse, host, `cap-ci`'s application ID, deployers and readers) have no
+defaults: each environment has a file `env/<environment>.tfvars`, passed with `-var-file` to every `plan` and `apply` (CI passes
+`env/dev.tfvars`). Copy `env/dev.tfvars`, the kit's own dev workspace, and replace every value; `environment` also selects
+`config/<environment>/`.
 
 **One-time bootstrap** after the first `terraform init`: run `state-owner.sql` as the developer who initialized the state. It makes a shared
 NOLOGIN role own the state schema and table, with every applier a member. Without it, any other identity fails with `pq: must be owner of table states`.

@@ -64,6 +64,7 @@ jobs:
         uses: dflook/terraform-github-actions/terraform-plan@dd5fb128af310eaa8050c9a19e908aa349a404cc # v3.1.2
         with:
           path: infra/terraform/workspace
+          var_file: infra/terraform/workspace/env/dev.tfvars
           label: dev
 
       - name: Apply the approved plan
@@ -71,4 +72,5 @@ jobs:
         uses: dflook/terraform-github-actions/terraform-apply@dd5fb128af310eaa8050c9a19e908aa349a404cc # v3.1.2
         with:
           path: infra/terraform/workspace
+          var_file: infra/terraform/workspace/env/dev.tfvars
           label: dev
