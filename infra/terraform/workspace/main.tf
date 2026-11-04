@@ -134,10 +134,12 @@ resource "databricks_grant" "images_eval" {
   privileges = ["USE_SCHEMA", "READ_VOLUME"]
 }
 
+# CREATE_TABLE: the review task (evals/harbor/cap_harbor/review.py) creates the MLflow evaluation dataset cap_evals.integrity_review on its
+# first run, through MLflow's dataset API; Terraform has no resource for a managed evaluation dataset.
 resource "databricks_grant" "evals_eval" {
   schema     = "${var.catalog}.cap_evals"
   principal  = databricks_service_principal.eval.application_id
-  privileges = ["USE_SCHEMA"]
+  privileges = ["USE_SCHEMA", "CREATE_TABLE"]
 }
 
 resource "databricks_grant" "harbor_runs_eval" {
