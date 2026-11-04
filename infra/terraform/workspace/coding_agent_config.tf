@@ -7,7 +7,7 @@ data "databricks_group" "admins" {
 
 resource "databricks_group_member" "ci_admin" {
   group_id  = data.databricks_group.admins.id
-  member_id = databricks_service_principal.ci.id
+  member_id = data.databricks_service_principal.ci.id
 }
 
 provider "restful" {

@@ -5,7 +5,7 @@
 
 resource "databricks_grant" "evals_ci" {
   schema     = "${var.catalog}.cap_evals"
-  principal  = databricks_service_principal.ci.application_id
+  principal  = data.databricks_service_principal.ci.application_id
   privileges = ["USE_SCHEMA", "CREATE_TABLE"]
 }
 
@@ -579,32 +579,32 @@ resource "databricks_sql_table" "harbor_quality" {
 
 resource "databricks_grant" "harbor_trials_eval" {
   table      = databricks_sql_table.harbor_trials.id
-  principal  = databricks_service_principal.eval.application_id
+  principal  = data.databricks_service_principal.eval.application_id
   privileges = ["SELECT", "MODIFY"]
 }
 
 resource "databricks_grant" "harbor_gate_results_eval" {
   table      = databricks_sql_table.harbor_gate_results.id
-  principal  = databricks_service_principal.eval.application_id
+  principal  = data.databricks_service_principal.eval.application_id
   privileges = ["SELECT", "MODIFY"]
 }
 
 resource "databricks_grant" "harbor_integrity_eval" {
   table      = databricks_sql_table.harbor_integrity.id
-  principal  = databricks_service_principal.eval.application_id
+  principal  = data.databricks_service_principal.eval.application_id
   privileges = ["SELECT", "MODIFY"]
 }
 
 resource "databricks_grant" "harbor_quality_eval" {
   table      = databricks_sql_table.harbor_quality.id
-  principal  = databricks_service_principal.eval.application_id
+  principal  = data.databricks_service_principal.eval.application_id
   privileges = ["SELECT", "MODIFY"]
 }
 
 # The regression gate (evals/harbor/gate.py) runs as cap-eval and reads each trial's gateway rows.
 resource "databricks_grant" "harbor_trial_usage_eval" {
   table      = databricks_sql_table.harbor_trial_usage.id
-  principal  = databricks_service_principal.eval.application_id
+  principal  = data.databricks_service_principal.eval.application_id
   privileges = ["SELECT"]
 }
 

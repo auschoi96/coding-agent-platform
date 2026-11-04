@@ -25,7 +25,14 @@ defaults: each environment has a file `env/<environment>.tfvars`, passed with `-
 `env/dev.tfvars`). Copy `env/dev.tfvars`, the kit's own dev workspace, and replace every value; `environment` also selects
 `config/<environment>/`.
 
-**One-time bootstrap** after the first `terraform init`: run `state-owner.sql` as the developer who initialized the state. It makes a shared
+**Bootstrap.** The kit's service principals come first, from the admin (`cap-ci`, `cap-probe`, `cap-eval`, and `cap-image-publisher` if
+eval tasks use custom images). `cap-ci` deploys `bundles/core`, which creates the schemas this module grants on, the org model services
+(owned by their creator for good, gap 46) and the Lakebase project that holds this state, and core refers to `cap-probe` and `cap-eval`
+(rate limits, experiment and warehouse access), so all of them exist before any of it. The steps are in `docs/quickstart.md`. This module
+looks the SPs up by application ID (`*_client_id` variables), sets their entitlements (`databricks_entitlements`) and grants their
+access. Until 2026-11-04 it created them; `removed` blocks keep the dev workspace's SPs when those resources leave the state.
+
+**One-time state bootstrap** after the first `terraform init`: run `state-owner.sql` as the developer who initialized the state. It makes a shared
 NOLOGIN role own the state schema and table, with every applier a member. Without it, any other identity fails with `pq: must be owner of table states`.
 
 Use `sslmode=verify-full`. With `require`, lib/pq sends no TLS SNI, and Lakebase rejects the connection (`pq: Connection does not have SNI`).
@@ -34,9 +41,11 @@ Run with a clean environment: developer shells export `DATABRICKS_*`, which reta
 
 ## Identities
 
+All four SPs are the admin's (Bootstrap, above): this module looks them up and grants the access below.
+
 | Principal | Purpose | Access |
 |---|---|---|
-| `cap-ci` | Runs Terraform and bundle deploys from GitHub Actions; owns the T0 views in `cap_obs` | Lakebase role on `cap-tfstate` (`bundles/core`). Its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`. |
+| `cap-ci` | Deploys everything: `bundles/core` (so it owns the schemas, model services and the state project), Terraform and the other bundles, from CI | The access listed under CI, below. Lakebase role on `cap-tfstate` (`bundles/core`). Its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`. |
 | `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default`, `coding_fast` and `coding_codex` (unless killed, see Kill switch); `USE_SCHEMA` on `cap_traces` and `SELECT` plus `MODIFY` on the four `cap_agents_*` tables, as the writer for the optional MLflow tracing plugin's policy check (`policies/claude/README.md`) |
 | `var.trace_writers` (default none) | Developers whose sessions the optional MLflow tracing plugin writes | `USE_SCHEMA` on `cap_traces`, `SELECT` and `MODIFY` on the `cap_agents_*` tables. The ingest path needs both, so each writer can read every row (everyone's prompts) unless the trace row filter below hides them; a non-empty list requires it. They also need `USE_CATALOG`, the `workspace-access` entitlement and `CAN_EDIT` on the experiment (`bundles/core`) |
 | `cap-image-publisher` | Pushes `-sandbox` images to Artifact Registry | `USE_CATALOG`; `USE_SCHEMA`, `CREATE_VOLUME`, `WRITE_VOLUME`, `READ_VOLUME` on `cap_images`. Its OAuth secret is UC secret `cap_secrets.cap_image_publisher_oauth`. Created by hand in the image spike; created by Terraform since an account SP sweep deleted it (2026-11-01). |

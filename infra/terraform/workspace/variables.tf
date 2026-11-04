@@ -90,8 +90,24 @@ variable "workspace_host" {
 }
 
 variable "ci_client_id" {
-  description = "Application ID of cap-ci, which publishes the coding-agent config."
+  description = "Application ID of cap-ci, the deployer service principal the admin creates before the first deploy (README, Bootstrap). Terraform looks it up and grants it access; it also publishes the coding-agent config."
   type        = string
+}
+
+variable "probe_client_id" {
+  description = "Application ID of cap-probe, which calls the gateway like a developer (probes, policy checks). Created by the admin before the first deploy."
+  type        = string
+}
+
+variable "eval_client_id" {
+  description = "Application ID of cap-eval, which runs the Harbor eval Jobs. Created by the admin before the first deploy."
+  type        = string
+}
+
+variable "image_publisher_client_id" {
+  description = "Application ID of cap-image-publisher, which pushes -sandbox task images to Artifact Registry. Optional: null skips its grants (eval tasks then use default-image sandboxes only)."
+  type        = string
+  default     = null
 }
 
 variable "ci_client_secret" {

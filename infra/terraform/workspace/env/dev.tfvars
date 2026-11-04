@@ -11,3 +11,7 @@ obs_readers        = ["austin.choi@databricks.com"]
 eval_readers       = ["austin.choi@databricks.com"]
 workspace_host     = "https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com"
 ci_client_id       = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+probe_client_id    = "d9b79295-978f-42ea-b193-67709b4e42b8"
+eval_client_id     = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
+
+image_publisher_client_id = "e27f1726-03bc-4a34-8e37-72436628a07f"
