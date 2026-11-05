@@ -39,12 +39,13 @@ machines (step 8).
   - two MLflow experiments, each with its own trace tables.
 - A SQL warehouse `cap-evals` (2X-Small serverless).
 - A Lakebase project `cap-tfstate`, which holds Terraform's state.
-- Two dashboards, eight SQL alerts, one Genie space, and four eval Jobs. The two with a nightly schedule start paused.
+- Two dashboards, eight SQL alerts, one Genie space, and four eval Jobs. The five usage alerts and the two Jobs with a nightly schedule
+  start paused; the three eval alerts run once a day.
 
 `bundles/core` and Terraform create the eval objects even if you skip the eval layer; skipping it only skips step 5's second command.
 
 **What it changes workspace-wide:**
-- **The coding-agent config.** Step 4 publishes it, replacing any existing one. It's what `ug` gives every developer in the workspace: Claude Code (the default) and Codex on the org services, plus the MCP server `system.ai.genie_one_mcp`.
+- **The coding-agent config.** Step 4 publishes it; if the workspace already has one, you import it first and Terraform overwrites it. It's what `ug` gives every developer in the workspace: Claude Code (the default) and Codex on the org services, plus the MCP server `system.ai.genie_one_mcp`.
 - **`admins` membership** for `cap-ci`.
 - **Nothing else**, apart from step 1's grant on the two system schemas if `cap-ci` needs one: no previews, IP access lists, network
   settings, metastore settings or `system.ai` grants.
@@ -52,7 +53,10 @@ machines (step 8).
 `cap-ci`'s OAuth secret reaches two Terraform providers: Databricks', and `magodo/restful` 0.25.2, which publishes the coding-agent config because the Databricks provider has no resource for it (gap 1).
 
 **What it costs while installed:**
-- **The warehouse you choose for `KIT_WAREHOUSE_ID`.** Five usage alerts query it 216 times a day, every 5 to 10 minutes, so it rarely gets to stop. In the kit's own workspace, a Small serverless warehouse with a 10-minute auto-stop used about 146 DBU a day, almost all of it from these alerts. Use a 2X-Small serverless warehouse with the shortest auto-stop.
+- **The warehouse you choose for `KIT_WAREHOUSE_ID`:** only the dashboard's queries while the usage alerts are paused. Turned on, the five
+  alerts query it 216 times a day, every 5 to 10 minutes, so it rarely stops: in the kit's own workspace a Small serverless warehouse with
+  a 10-minute auto-stop used about 146 DBU a day, almost all of it from them. If you turn them on (step 6), use a 2X-Small serverless
+  warehouse with the shortest auto-stop.
 - **`cap-evals`:** auto-stop after 5 minutes. It runs for eval runs and their alerts; in the kit's own workspace, with the nightly runs on, it used about 17 DBU a day.
 - **`cap-tfstate`:** 0.5 to 1 CU, suspends after 5 idle minutes; about 0.1 DBU a day.
 - **Model tokens:** pay per token, for everything developers send through the org services.
@@ -74,7 +78,7 @@ export KIT_FOLDER=/Workspace/Shared/cap-kit               # bundle state, files 
 export KIT_WAREHOUSE_ID=<SQL warehouse ID>                # for the usage views, dashboard and alerts; see the costs above
 export KIT_WORKSPACE_ID=<workspace ID>                    # lookup below
 export KIT_ACCOUNT_ID=<account ID>                        # lookup below
-export KIT_ADMIN_EMAIL=<you@example.com>                  # gets the alerts, reads the dashboards, reviews flagged eval trials
+export KIT_ADMIN_EMAIL=<you@example.com>                  # an existing workspace user (not a group): alerts, dashboards, eval reviews
 export KIT_DEVELOPERS=<account group or user email>       # may call the org services; include yourself to test them
 ```
 
@@ -118,6 +122,9 @@ their lines from the file. Then:
   ```
   Terraform keeps exactly these four afterwards (`databricks_grant.catalog_ci`). Transferring ownership of the catalog to `cap-ci` also
   works, but then you lose the owner's rights.
+- **Make `cap-ci` a manager of `cap-eval`**: the service principal's Permissions tab, Service Principal: Manager. You created `cap-eval`, so
+  you hold that role. Terraform takes the rule set over in step 4 and needs to be allowed to; if step 4 fails with a permission error on
+  `databricks_access_control_rule_set.eval`, this grant is missing.
 - **System tables.** If pre-flight check 8 printed `true` for both schemas, skip this. Otherwise a metastore admin runs this, and again
   with `system.billing`:
   ```bash
@@ -224,10 +231,12 @@ workflows under `.github/workflows/` carry the kit's own workspace values in the
 - replace the host, `cap-ci`'s and `cap-probe`'s client IDs, and the catalog in the probe model names (`MCP_PROBE_MODEL`, `ACCEPT_MODEL`);
 - set the Terraform state connection (`PG_CONN_STR`, available after step 3) and the var file in `terraform-workspace.yml`
   (`env/<env>.tfvars`);
-- replace the registry and image schema in `sandbox-images.yml`;
-- pass `-t <env>` to the bundle commands;
-- if your workspace has an IP access list, hosted runners can't reach it: register a runner inside your network
-  (`infra/terraform/workspace/README.md`).
+- replace the registry, the image schema and `PUBLISHER_CLIENT_ID` in `sandbox-images.yml`;
+- pass `-t <env>` to the bundle commands in `bundles.yml` before its first run: without it, the workflow plans and deploys the `dev` target;
+- point the client image (`clients/Dockerfile`) and `policy-accept.yml` at your `policies/*/<env>/` folders: they copy the `dev` ones;
+- the workflows run on `runs-on: [self-hosted, cap-dev]`: register a runner with those labels, or change them. With an IP access list,
+  hosted runners can't reach the workspace, so the runner has to be inside your network, and it needs port 5432 to the Lakebase endpoint;
+- `probes.yml` runs on a schedule as soon as it's on the default branch: disable it until its runner and `CAP_PROBE_CLIENT_SECRET` exist.
 
 ## 3. Deploy `bundles/core` as `cap-ci`
 Deploy core as `cap-ci` so that `cap-ci` owns the model services: a model service's owner can't be changed later (gap 46), and the
@@ -248,8 +257,12 @@ again.
 
 ## 4. Apply `infra/terraform/workspace` as `cap-ci`
 Terraform grants the access in the table above, sets the SPs' entitlements, publishes the coding-agent config, and creates the usage
-views and the eval tables. If pre-flight check 6 found a published config, save it before you run this:
-`databricks api get /api/ai-gateway/v2/coding-agent-configs -o json > ~/coding-agent-config-before.json`, from your own terminal.
+views and the eval tables.
+
+**If pre-flight check 6 found a published config,** import it, so the apply overwrites it with the kit's instead of trying to create a
+second one (the API has no delete). The import and the plan that follows were checked; the overwrite itself hasn't been applied yet. Save it first, from your own terminal:
+`databricks api get /api/ai-gateway/v2/coding-agent-configs -o json > ~/coding-agent-config-before.json`, and run the two commented
+lines below.
 
 The state lives in the `cap-tfstate` project from step 3, in schema `cap_workspace_dev` whatever `KIT_ENV` is (`versions.tf`).
 `cap-ci` created the project, so it can already sign in. In the `cap-ci` terminal:
@@ -261,8 +274,11 @@ export PGPASSWORD=$(databricks postgres generate-database-credential $EP -o json
 export PG_CONN_STR="postgres://$CAP_CI_APP_ID@$PG_HOST:5432/databricks_postgres?sslmode=verify-full"
 export TF_VAR_ci_client_secret="$DATABRICKS_CLIENT_SECRET"
 terraform -chdir=infra/terraform/workspace init
-terraform -chdir=infra/terraform/workspace plan -var-file=env/$KIT_ENV.tfvars -out=tfplan
-terraform -chdir=infra/terraform/workspace apply tfplan
+# Only if a config was already published (above):
+# CONFIG_ID=$(jq -r '.coding_agent_configs[0].name | split("/") | last' ~/coding-agent-config-before.json)
+# terraform -chdir=infra/terraform/workspace import -var-file=env/$KIT_ENV.tfvars restful_resource.coding_agent_config "{\"id\": \"/api/ai-gateway/v2/coding-agent-configs/$CONFIG_ID\", \"path\": \"/api/ai-gateway/v2/coding-agent-configs\"}"
+terraform -chdir=infra/terraform/workspace plan -var-file=env/$KIT_ENV.tfvars -out=$HOME/cap-tfplan     # outside the repository
+terraform -chdir=infra/terraform/workspace apply $HOME/cap-tfplan
 terraform -chdir=infra/terraform/workspace plan -var-file=env/$KIT_ENV.tfvars -detailed-exitcode   # "No changes", exit code 0
 ```
 
@@ -293,9 +309,14 @@ Sandboxes. In the same terminal:
   ```
   The suite's 21 tasks come from a public repository (more-itertools, MIT), which each trial downloads from GitHub, so Sandboxes need
   outbound access. The run should succeed with reward 1 on every trial in `$KIT_CATALOG.cap_evals.harbor_trials` and on the dashboard
-  "Coding-agent evals". To test a real agent, drop `agent=oracle`; that costs tokens. The default suites need the task images from step 7.
+  "Coding-agent evals". A trial whose Sandbox couldn't start or download (`sandbox_failed`) is excluded, not failed, so check the
+  dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens. The default suites need the task images from step 7.
 - **Sharing:** admins see both dashboards. Other readers need the dashboards shared with them, plus `CAN USE` on the warehouse each one
   queries with the reader's own rights: `KIT_WAREHOUSE_ID` for the usage dashboard, `cap-evals` for the eval dashboard.
+- **Usage alerts** (optional, see the costs above): add `alert_pause_status: UNPAUSED` under `variables:` in your telemetry target and
+  deploy `bundles/telemetry` again. They email `KIT_ADMIN_EMAIL` when the gateway's success rate burns its error budget, time to first
+  byte is high, usage rows stop arriving, or one requester sends more than 1,000 requests in an hour (`bundles/telemetry/README.md`).
+  Turn them on after the gateway call above has reached the usage table, or the freshness alert fires once on the empty table.
 - **Probes and policy checks** (once CI is set up): run `.github/workflows/probes.yml` and, on a pull request touching `policies/**`,
   `policy-accept.yml`.
 

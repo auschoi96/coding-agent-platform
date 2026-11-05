@@ -32,8 +32,10 @@ eval tasks use custom images). `cap-ci` deploys `bundles/core`, which creates th
 looks the SPs up by application ID (`*_client_id` variables), sets their entitlements (`databricks_entitlements`) and grants their
 access. Until 2026-11-04 it created them; `removed` blocks keep the dev workspace's SPs when those resources leave the state.
 
-**One-time state bootstrap** after the first `terraform init`: run `state-owner.sql` as the developer who initialized the state. It makes a shared
-NOLOGIN role own the state schema and table, with every applier a member. Without it, any other identity fails with `pq: must be owner of table states`.
+**Only if more than one identity runs Terraform:** after the first `terraform init`, run `state-owner.sql` (with your own names in it) as
+the identity that initialized the state. It makes a shared NOLOGIN role own the state schema and table, with every applier a member.
+Without it, any other identity fails with `pq: must be owner of table states`. An install where only `cap-ci` runs Terraform doesn't need it
+(`docs/quickstart.md`); the kit's own workspace does, because a developer initialized its state.
 
 Use `sslmode=verify-full`. With `require`, lib/pq sends no TLS SNI, and Lakebase rejects the connection (`pq: Connection does not have SNI`).
 Don't put the credential on a command line (for example `env -i PGPASSWORD=...`); export it so it stays out of argv and logs.

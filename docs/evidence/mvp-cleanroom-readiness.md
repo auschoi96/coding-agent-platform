@@ -96,6 +96,57 @@ An independent read of the docs as a Databricks admin new to the kit (read-only,
     checkout was unchanged;
   - all four JSON bodies parse.
 
+## Kit-wide sweep (2026-11-05)
+Two more independent reviews, one of the bundles and eval code, one of Terraform, config, policies, clients and CI. Their findings were
+checked before anything changed.
+- **Fixed in code:**
+  - The five usage alerts ship paused (`alert_pause_status`, Austin: "Ship them paused"); dev's plan changes only their `pause_status`.
+  - The image publisher grants take their `count` from the variable, not from the data source. `terraform import` doesn't read data
+    sources, so the import below failed with "count value depends on resource attributes that cannot be determined until apply". The
+    change plans no changes in the kit's workspace.
+- **Checked and documented:**
+  - **Importing an already published coding-agent config:** `terraform import` with
+    `{"id": "/api/ai-gateway/v2/coding-agent-configs/<id>", "path": "/api/ai-gateway/v2/coding-agent-configs"}`. Run in a scratch copy
+    with a local state against the kit's workspace (reads only), it succeeded, and the targeted plan updated the body in place, dropping
+    only server-set fields. The overwrite wasn't applied.
+  - **New pre-flight checks:** 11 (the admin email is a workspace user; the alert subscriptions, the Genie space and the review queue
+    need one), 12 (the Genie MCP service), 13 (the alerts and Genie APIs). All three ran against the kit's workspace, and a nonexistent
+    user returns 0.
+  - **Toolchain:** the Codex pin in `docs/toolchain.md` was 0.165.0 while every file uses 0.166.0; it also cited a nonexistent
+    `policies/claude/version.json`. Both corrected.
+  - **Quickstart:**
+    - the plan file now goes to `$HOME`, not into the repository;
+    - `cap-ci` becomes manager of `cap-eval` in step 1;
+    - excluded `sandbox_failed` trials are called out in step 6;
+    - the CI bullets name the runner label, `PUBLISHER_CLIENT_ID`, `bundles.yml`'s missing `-t`, the client image's `dev` policy
+      copies, the probes schedule and Lakebase port 5432;
+    - the freshness alert's first firing on an empty table is noted.
+  - **Other docs:** the egress rows add the Ubuntu archive. `state-owner.sql` and the README say it's needed only with more than one
+    Terraform identity.
+- **Confirmed fine:**
+  - The kit workspace's `cap-evals` experiment was created by the bundle (`m1-evals-bundle.md`), and its trace tables and views appeared in
+    the same second, so a fresh install's step 3 creates what step 4 grants on.
+  - Lakebase creates a project with a `production` branch and a `primary` endpoint.
+  - Terraform 1.17.1 is what CI runs.
+- **After the changes:**
+  - all 36 `databricks` commands and flags in the docs exist in CLI 1.23;
+  - the documented pre-flight block runs in zsh;
+  - step 2 in a scratch copy covers every required variable;
+  - all three generated targets pass `validate --strict` as `cap-ci`, with the five usage alerts paused, `eval_warehouse_id` resolved
+    and the canary paused;
+  - the JSON bodies parse.
+- **Left as they are (not quickstart blockers):**
+  - `cap-eval` shares the per-user rate limit across concurrent runs;
+  - one runtime token per Harbor run (long customer-suite runs completed in the kit's workspace);
+  - `cap.env=dev` in trace attributes;
+  - a dev session ID in the Genie space's sample question;
+  - `/tmp/harbor-jobs`;
+  - silent fallbacks in `integrity.py` and `quality.py`;
+  - `kit_commit` naming HEAD rather than the working tree.
+- **During these tests the step-2 commands twice wrote into the real checkout as well as the scratch copy** (cause not found; the stray
+  files were removed each time and never committed). Step 2 is now tested only through a script that refuses to run outside a scratch
+  folder.
+
 ## Not checked
 The teardown (quickstart section 10) and the new-`cap-ci` path in section 9 are written from the APIs' behaviour, not run: running them
 in the kit's own workspace would remove it.

@@ -43,6 +43,7 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 | A runner that can reach the workspace | If your workspace has an IP access list or Private Link | Hosted runners are then blocked (gap 28, `m0-runner-reachability.md`). |
 | Docker on the runner, plus `jq` and `curl` | Required | The Terraform actions are container actions; the probes build `clients/Dockerfile` (`m1-probes-t0.md`). |
 | Outbound access from the runner to npm, PyPI, nodejs.org, GitHub and raw.githubusercontent.com, or mirrors (`NPM_REGISTRY`, `UV_DEFAULT_INDEX`) | If your network restricts egress | The client image build and `ug`'s bootstrap fetch packages. |
+| The runner reaches the workspace's Lakebase endpoint on port 5432 | If CI runs Terraform | Terraform's state is in Lakebase (`terraform-workspace.yml`'s `PG_CONN_STR`). |
 | A runner that can pull the public task images and reach the workspace's Artifact Registry | Evals, with custom task images | `.github/workflows/sandbox-images.yml`. |
 
 ## Admin workstation
@@ -65,7 +66,7 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 |---|---|---|
 | A region with Databricks Sandboxes | Evals | Each Harbor trial runs in its own sandbox (`m1-harbor-on-databricks.md`). |
 | Artifact Registry and Databricks Container Services enabled | Evals, with custom task images | Custom sandbox images failed with "not enabled in this region" until both were on (`m1-harbor-on-databricks.md`). |
-| Serverless Jobs that can install from PyPI and GitHub (`harbor` installs from a git commit on github.com; `litellm`, `ruff`, `bandit`, `detect-secrets`, `databricks-agents`, `mlflow` from PyPI), and Sandboxes that reach github.com and codeload.github.com (the customer-style tasks download their repository when a trial starts) | Evals (a proxy or mirror if egress is restricted; a PyPI mirror can't serve the git install) | The eval Jobs' environments (`m6-quality.md`, `m6-integrity.md`). |
+| Serverless Jobs that can install from PyPI and GitHub (`harbor` installs from a git commit on github.com; `litellm`, `ruff`, `bandit`, `detect-secrets`, `databricks-agents`, `mlflow` from PyPI), and Sandboxes that reach github.com, codeload.github.com and the Ubuntu package archive (the customer-style tasks download their repository and install packages when a trial starts; a blocked download makes the trial `sandbox_failed`, excluded rather than failed) | Evals (a proxy or mirror if egress is restricted; a PyPI mirror can't serve the git install) | The eval Jobs' environments (`m6-quality.md`, `m6-integrity.md`). |
 | MLflow Review Queues (`/api/2.0/managed-evals`, the Reviews page) | Evals | The `review` task's queue `integrity-review`; the MLflow API is experimental (`m6-integrity.md`). |
 | Reviewers (`integrity_reviewers`) also listed in Terraform `eval_readers` | Evals | They need `USE_CATALOG` and `USE_SCHEMA` on `cap_evals`; without the dataset grant the Reviews page shows PERMISSION_DENIED (gap 53). |
 | Budget for the nightly canary | Evals | Both product eval Jobs run nightly with 5 attempts per task: about $1.60 a night at list price on the default suites (2026-11-03, a lower bound), plus about an hour of serverless compute per Job (`m6-nightly-canary.md`). |
@@ -114,6 +115,16 @@ databricks ip-access-lists list -o json | jq -c '[.[]? | {name: .label, type: .l
 
 # 10. Evals only: Databricks Sandboxes answer (null or a list; an error means none here)
 databricks sandbox list -o json | head -c 200; echo
+
+# 11. KIT_ADMIN_EMAIL is a user of this workspace: 1
+databricks users list --filter "userName eq \"$KIT_ADMIN_EMAIL\"" -o json | jq length
+
+# 12. The Genie MCP server the coding-agent config hands developers exists: its name
+databricks ai-gateway get-mcp-service mcp-services/system.ai.genie_one_mcp -o json | jq -r .name
+
+# 13. The SQL alerts and Genie spaces APIs answer: two numbers
+databricks alerts-v2 list-alerts -o json | jq length
+databricks genie list-spaces -o json | jq '(.spaces // []) | length'
 ```
 
 | Check | If the answer is wrong |
@@ -128,6 +139,9 @@ databricks sandbox list -o json | head -c 200; echo
 | 8 | `false`: a metastore admin grants `cap-ci` `SELECT` on both before step 4 (quickstart step 1). |
 | 9 | An `ALLOW` list: hosted runners are blocked. Use a runner inside your network, or run steps 3 to 5 from an admin machine (quickstart step 3). |
 | 10 | An error: skip `bundles/evals` (step 5); the eval layer needs Sandboxes. |
+| 11 | `0`: use an existing workspace user. Alert subscriptions, the Genie space's permission and the eval review queue all name a user; a group or mailing list fails at step 5 or in the eval Jobs. |
+| 12 | An error: remove `system.ai.genie_one_mcp` from `config/<env>/coding-agent-config.json` after step 2 (and from `policies/codex/<env>/managed_config.toml`), or developers' sessions list a server that isn't there. |
+| 13 | An error: step 5's deploy fails on the alerts or the Genie space; ask your account team about the feature. |
 
 After step 1 you can repeat checks 3 and 8 for `cap-ci` itself: `databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID`
 and the same for the two system schemas.

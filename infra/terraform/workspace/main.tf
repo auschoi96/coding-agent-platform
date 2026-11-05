@@ -159,14 +159,14 @@ resource "databricks_grant" "catalog_probe" {
 }
 
 resource "databricks_grant" "catalog_image_publisher" {
-  count      = length(data.databricks_service_principal.image_publisher)
+  count      = var.image_publisher_client_id == null ? 0 : 1
   catalog    = var.catalog
   principal  = data.databricks_service_principal.image_publisher[0].application_id
   privileges = ["USE_CATALOG"]
 }
 
 resource "databricks_grant" "images_image_publisher" {
-  count      = length(data.databricks_service_principal.image_publisher)
+  count      = var.image_publisher_client_id == null ? 0 : 1
   schema     = "${var.catalog}.cap_images"
   principal  = data.databricks_service_principal.image_publisher[0].application_id
   privileges = ["USE_SCHEMA", "CREATE_VOLUME", "WRITE_VOLUME", "READ_VOLUME"]
