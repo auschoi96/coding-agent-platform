@@ -37,6 +37,35 @@ The quickstart also used `P="--profile …"` and then `$P`, which zsh (the macOS
 - **Value swap** (quickstart step 2): run on scratch copies of `config/dev` and the three `policies/*/dev` folders in zsh and bash; no
   dev value is left, and the JSON and TOML files still parse.
 
+## A newcomer's pass through the quickstart
+Reading the merged quickstart as someone new to the kit turned up two commands that would have failed and several steps that needed
+knowledge the page didn't give:
+- **Two commands would have failed.** Step 3 left the shell in `bundles/core`, so step 4's `cd infra/terraform/workspace` would fail,
+  and step 5 would then run from the Terraform folder. Every command now runs from the repository root (subshells,
+  `terraform -chdir=`). Step 6's eval check ran the default suite, whose tasks start from images that exist only in the kit's own
+  registry; it is now the oracle on `suites/customer.yaml` (no custom images, no model tokens).
+- **What a newcomer had to work out alone:**
+  - the account ID, workspace ID and warehouse ID (now lookup commands);
+  - carrying the values into the second terminal of step 3 (now one values file, `~/cap-values.sh`, sourced in both);
+  - hand-editing the tfvars and three YAML targets (now generated from the values file);
+  - `eval_warehouse_id` (now a `lookup` by name);
+  - pausing the canary, mentioned only after the deploy (now set in the target);
+  - minting `cap-ci`'s secret without CI.
+
+The new commands were checked against the kit's workspace (2026-11-04), with a throwaway target `cleanroomcheck` carrying its own values:
+- **Lookups:** step 0's workspace and account ID lookups return `7474652013941669` and the account's ID. Step 1's line writes one
+  `export CAP_<NAME>_APP_ID=… CAP_<NAME>_ID=…` per SP.
+- **Pre-flight block:** taken verbatim from `docs/prerequisites.md`, it gives the expected answers.
+- **Lakebase host:** step 4's query returns the state project's host.
+- **Generated targets:** step 2's commands in zsh and bash give the same files. All three targets pass `bundle validate --strict` as
+  `cap-ci`. The rendered core target declares no Lakebase role and all seven schemas plus the volume; the evals target resolves
+  `eval_warehouse_id` to the `cap-evals` warehouse and pauses the canary.
+- **Generated tfvars:** Terraform (local backend, in a scratch copy) loads it with the swapped `config/cleanroomcheck/` files, three live
+  services and `catalog_users` = the one developer.
+- **JSON bodies:** all four parse.
+
+`bundle validate` created empty `files` folders for the throwaway target, which were deleted.
+
 ## Not checked
 The teardown (quickstart section 10) and the new-`cap-ci` path in section 9 are written from the APIs' behaviour, not run: running them
 in the kit's own workspace would remove it.

@@ -48,7 +48,7 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 ## Admin workstation
 | Prerequisite | Scope | Why |
 |---|---|---|
-| Databricks CLI 1.23 or later, Terraform 1.17.x | Required | Bundle resources `model_services`, `mcp_services` and `postgres_*` need CLI 1.23 (`docs/toolchain.md`). |
+| Databricks CLI 1.23 or later, Terraform 1.17.x, `jq`, `perl`, bash or zsh | Required | Bundle resources `model_services`, `mcp_services` and `postgres_*` need CLI 1.23 (`docs/toolchain.md`). |
 | Docker | If you run the client container tests | `clients/`. |
 
 ## Developers' machines
@@ -72,12 +72,11 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 | For tasks from your own pull requests: images with a base copy `/opt/cap-base` and its manifest `/opt/cap-base.sha256` | Evals, with from-pr tasks | The verifier's integrity check and quality export need them; they double the repository's size in the image (`docs/customer-tasks.md`). |
 
 ## Pre-flight checks
-Read-only checks to run as the workspace admin before `docs/quickstart.md` step 1. They work in bash and zsh, and need the Databricks CLI
-and `jq`. Each line says what a good answer looks like.
+Read-only checks to run as the workspace admin after `docs/quickstart.md` step 0 (your values file) and before step 1. They work in bash
+and zsh, and need the Databricks CLI and `jq`. Each line says what a good answer looks like.
 
 ```bash
-export DATABRICKS_CONFIG_PROFILE=<your admin profile>
-CATALOG=<kit catalog>
+source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
 
 # 1. You're a workspace admin: true
 databricks current-user me -o json | jq '[.groups[]?.display] | index("admins") != null'
@@ -88,7 +87,7 @@ for k in unity_gateway_managed_config ai_gateway_ga_ws unity_ai_gateway_service_
 done
 
 # 3. The kit catalog: its owner, and managed storage (storage_root or storage_location set)
-databricks catalogs get $CATALOG -o json | jq '{owner, storage_root, storage_location}'
+databricks catalogs get $KIT_CATALOG -o json | jq '{owner, storage_root, storage_location}'
 
 # 4. The org services' backing models: each ok
 for m in claude-sonnet-5-5 claude-sonnet-5 claude-haiku-5-5 claude-haiku-4-5 gpt-6-1-sol gpt-6-sol; do
@@ -99,7 +98,7 @@ done
 databricks grants get-effective schema system.ai --principal 'account users' -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("EXECUTE") != null'
 
 # 6. Unity Gateway APIs answer: a number, then whether a coding-agent config is already published
-databricks ai-gateway list-model-services --parent schemas/$CATALOG.information_schema -o json | jq -c length
+databricks ai-gateway list-model-services --parent schemas/$KIT_CATALOG.information_schema -o json | jq -c length
 databricks api get /api/ai-gateway/v2/coding-agent-configs -o json | jq -c 'if ((.coding_agent_configs // []) | length) == 0 then "none published" else "published: step 4 replaces it" end'
 
 # 7. Lakebase answers: a list
@@ -130,7 +129,7 @@ databricks sandbox list -o json | head -c 200; echo
 | 9 | An `ALLOW` list: hosted runners are blocked. Use a runner inside your network, or run steps 3 to 5 from an admin machine (quickstart step 3). |
 | 10 | An error: skip `bundles/evals` (step 5); the eval layer needs Sandboxes. |
 
-After step 1 you can repeat checks 3 and 8 for `cap-ci` itself: `databricks grants get-effective catalog $CATALOG --principal <cap-ci application id>`
+After step 1 you can repeat checks 3 and 8 for `cap-ci` itself: `databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID`
 and the same for the two system schemas.
 
 ## Not yet confirmed
