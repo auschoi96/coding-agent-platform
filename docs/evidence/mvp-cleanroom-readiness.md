@@ -66,6 +66,36 @@ The new commands were checked against the kit's workspace (2026-11-04), with a t
 
 `bundle validate` created empty `files` folders for the throwaway target, which were deleted.
 
+## An experienced admin's review (2026-11-05)
+An independent read of the docs as a Databricks admin new to the kit (read-only, checking claims against the code):
+- **Teardown would have failed:** `terraform destroy` removed `cap-ci`'s own catalog and schema grants (`catalog_ci`, `obs_ci`,
+  `gateway_ci`, `evals_ci`) before the core destroy needed them. They now leave Terraform's state with the protected resources, and the
+  admin removes them last.
+- **Unclear or missing:**
+  - the docs disagreed on catalog ownership versus grants;
+  - nothing said who may make step 1's grant;
+  - `KIT_ENV=dev` collided with the kit's own folders, and re-running a copy nested folders;
+  - the kit's `dev` target is each bundle's default;
+  - there was no list of who gets which privileges or what changes workspace-wide;
+  - there was no word on running costs;
+  - the eval objects are created even when evals are skipped;
+  - the state schema name doesn't follow `KIT_ENV`;
+  - secret expiry and deletion weren't covered;
+  - dashboard viewers need `CAN USE` on the warehouses;
+  - egress to GitHub and the Terraform registry was missing;
+  - step 8 didn't say which files go where, and the `ug` install was missing.
+
+  All are addressed in the quickstart and prerequisites.
+- **Running cost found while answering it:** the five usage alerts query their warehouse 216 times a day (four every 30 minutes and one
+  hourly, staggered 5 to 10 minutes apart). In the last day they were 215 of about 230 queries on the kit workspace's Small serverless
+  warehouse (10-minute auto-stop), which averaged 146.5 DBU a day over the past week. `cap-evals` averaged 16.6 and `cap-tfstate` 0.1 DBU a
+  day (`system.billing.usage`, 7 days to 2026-11-05).
+- **Checks after the rewrite:**
+  - all 32 `databricks` subcommands and flags in the docs exist in CLI 1.23 (`-h`);
+  - step 2 run in zsh and bash on scratch copies gives identical files, every required bundle and Terraform variable is set, and the real
+    checkout was unchanged;
+  - all four JSON bodies parse.
+
 ## Not checked
 The teardown (quickstart section 10) and the new-`cap-ci` path in section 9 are written from the APIs' behaviour, not run: running them
 in the kit's own workspace would remove it.

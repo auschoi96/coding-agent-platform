@@ -17,8 +17,8 @@ each one came up.
 ## People and their rights
 | Prerequisite | Scope | Why |
 |---|---|---|
-| A workspace admin for the bootstrap | Required | Creates the kit's service principals, makes `cap-ci` a workspace admin and the kit catalog's owner (quickstart step 1). |
-| A metastore admin grants `cap-ci` `SELECT` on `system.ai_gateway` and `system.billing` | Required | The T0 views run with their owner's rights, and a metastore normally restricts `system` (`m1-probes-t0.md`). |
+| A workspace admin for the bootstrap, who owns the kit catalog or holds `MANAGE` on it | Required | Creates the kit's service principals, adds `cap-ci` to `admins` and grants it `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog (quickstart step 1). A metastore admin can make the catalog grant instead. |
+| `SELECT` for `cap-ci` on `system.ai_gateway` and `system.billing` (a metastore admin's grant, unless account users already have it: pre-flight check 8) | Required | The T0 views run with their owner's rights, and a metastore normally restricts `system` (`m1-probes-t0.md`). |
 | Readers listed explicitly (Terraform `obs_readers`, `eval_readers`) | Required | Owning the catalog doesn't give read access to objects other principals own: dashboard viewers and alert owners need `SELECT` (`m1-probes-t0.md`). |
 | A metastore admin removes `account users`' default `EXECUTE` on `system.ai` and grants `EXECUTE` on each backing model to the services' owner (`cap-ci`) | If model use must be limited to the org services | All account users have `EXECUTE` on `system.ai` by default; the client-side model list doesn't stop direct calls (`docs/admin-playbook.md` section 3, `m2-spend-and-model-policy.md`). |
 | An account admin creates the built-in Unity Gateway usage dashboard and enables the "Enhanced Unity Gateway" preview | If you want the managed dashboard or the unified trace table | Neither has an API or Terraform resource (`m5-observability-review.md`). |
@@ -30,7 +30,7 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 
 | Prerequisite | Scope | Why |
 |---|---|---|
-| SP `cap-ci`: workspace admin, owner of the kit catalog, `SELECT` on `system.ai_gateway` and `system.billing` | Required | Deploys every bundle and Terraform, so it owns the schemas, the model services and the state project. A model service's owner can never be changed and the service runs with its owner's rights (gap 46): create `cap-ci` as an identity your account policy won't delete. |
+| SP `cap-ci`: workspace admin; `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA`, `MANAGE` on the kit catalog; `SELECT` on `system.ai_gateway` and `system.billing` | Required | Deploys every bundle and Terraform, so it owns the schemas, the model services and the state project. A model service's owner can never be changed and the service runs with its owner's rights (gap 46): create `cap-ci` as an identity your account policy won't delete. |
 | SP `cap-probe` | Required | Calls the gateway like a developer for the scheduled probes and policy checks (consumer entitlement and `EXECUTE` from Terraform). |
 | SP `cap-eval` | Evals | Runs the Harbor eval Jobs. Terraform gives it workspace and SQL access (MLflow's UC trace path uses the Warehouses API) and its grants. |
 | SP `cap-image-publisher` | Evals, with custom task images | Pushes `-sandbox` images to Artifact Registry (`m1-harbor-on-databricks.md`). |
@@ -48,7 +48,7 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 ## Admin workstation
 | Prerequisite | Scope | Why |
 |---|---|---|
-| Databricks CLI 1.23 or later, Terraform 1.17.x, `jq`, `perl`, bash or zsh | Required | Bundle resources `model_services`, `mcp_services` and `postgres_*` need CLI 1.23 (`docs/toolchain.md`). |
+| Databricks CLI 1.23 or later, Terraform 1.17.x (`terraform init` downloads its providers from registry.terraform.io), `jq`, `perl`, bash or zsh | Required | Bundle resources `model_services`, `mcp_services` and `postgres_*` need CLI 1.23 (`docs/toolchain.md`). |
 | Docker | If you run the client container tests | `clients/`. |
 
 ## Developers' machines
@@ -65,7 +65,7 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 |---|---|---|
 | A region with Databricks Sandboxes | Evals | Each Harbor trial runs in its own sandbox (`m1-harbor-on-databricks.md`). |
 | Artifact Registry and Databricks Container Services enabled | Evals, with custom task images | Custom sandbox images failed with "not enabled in this region" until both were on (`m1-harbor-on-databricks.md`). |
-| Serverless Jobs that can install from PyPI (`harbor` from its git commit, `litellm`, `ruff`, `bandit`, `detect-secrets`, `databricks-agents`, `mlflow`) | Evals (a proxy or mirror if PyPI is restricted) | The eval Jobs' environments (`m6-quality.md`, `m6-integrity.md`). |
+| Serverless Jobs that can install from PyPI and GitHub (`harbor` installs from a git commit on github.com; `litellm`, `ruff`, `bandit`, `detect-secrets`, `databricks-agents`, `mlflow` from PyPI), and Sandboxes that reach github.com and codeload.github.com (the customer-style tasks download their repository when a trial starts) | Evals (a proxy or mirror if egress is restricted; a PyPI mirror can't serve the git install) | The eval Jobs' environments (`m6-quality.md`, `m6-integrity.md`). |
 | MLflow Review Queues (`/api/2.0/managed-evals`, the Reviews page) | Evals | The `review` task's queue `integrity-review`; the MLflow API is experimental (`m6-integrity.md`). |
 | Reviewers (`integrity_reviewers`) also listed in Terraform `eval_readers` | Evals | They need `USE_CATALOG` and `USE_SCHEMA` on `cap_evals`; without the dataset grant the Reviews page shows PERMISSION_DENIED (gap 53). |
 | Budget for the nightly canary | Evals | Both product eval Jobs run nightly with 5 attempts per task: about $1.60 a night at list price on the default suites (2026-11-03, a lower bound), plus about an hour of serverless compute per Job (`m6-nightly-canary.md`). |
@@ -120,7 +120,7 @@ databricks sandbox list -o json | head -c 200; echo
 |---|---|
 | 1 | Find a workspace admin for steps 1 and 3 to 5. |
 | 2 | Turn the preview on in the workspace's Previews page (or ask your account team). |
-| 3 | An error: create the catalog, or choose another. Step 1 makes `cap-ci` its owner or gives it `CREATE SCHEMA` and `MANAGE`, so use a catalog that holds nothing else. Without managed storage, `bundles/core` can't create the schemas. |
+| 3 | An error: create the catalog, or choose another. Step 1 gives `cap-ci` `MANAGE` on it, which lets it change any grant in the catalog, so use one that holds nothing else. The owner shown (or a metastore admin) makes step 1's grant. Without managed storage, `bundles/core` can't create the schemas. |
 | 4 | `MISSING`: your region doesn't serve that model. Change the destination or fallback in `bundles/core/resources/model_services.yml` (and the names in `config/<env>/`) to one it does. |
 | 5 | Informational. `true` means anyone can bypass the org services by calling `system.ai` directly; `docs/admin-playbook.md` section 3 covers removing it. |
 | 6 | An error: the Unity Gateway previews (check 2) aren't on. `published`: step 4 replaces the workspace's coding-agent config with the kit's, so save the current one first (`databricks api get /api/ai-gateway/v2/coding-agent-configs -o json > coding-agent-config-before.json`). |

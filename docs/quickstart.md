@@ -1,34 +1,84 @@
 # Quickstart: install the kit in your workspace
 
-**Draft (2026-11-04): this order follows the kit's dependencies, but no one has run it end to end in a fresh workspace yet.** The first
-clean-room install will correct it; until then, report anything that doesn't match.
+**Draft (2026-11-04): no one has run this end to end in a fresh workspace yet.** The first clean-room install will correct it; until
+then, report anything that doesn't match.
 
-This takes a workspace admin, a metastore admin for one grant (often not needed, see step 1), and whoever owns your CI. You end with: the
-org model services behind Unity Gateway, the coding-agent config published, the policy tiers ready for your device management, usage
-dashboards and alerts, and (optionally) the eval Jobs. Developers then install `ug` and the managed files on their machines (step 8).
+You end with the org model services behind Unity Gateway, the workspace's coding-agent config published, usage dashboards and alerts,
+the policy files for your device management, and (optionally) the eval Jobs. Developers then install `ug` and the managed files on their
+machines (step 8).
 
-**You need** on the machine you install from: a clone of this repository, the Databricks CLI 1.23 or later (`databricks version`),
-Terraform 1.17.x, `jq`, `perl` and bash or zsh; and a CLI profile that signs you in to the workspace as an admin
-(`databricks auth login --host <workspace URL> --profile <name>`). `docs/prerequisites.md` lists what the account, workspace and network
-need. Run every command below from the repository's root folder.
+## Before you start
+**You need:**
+- Workspace admin rights, plus ownership of (or `MANAGE` on) the catalog the kit will use.
+- On the machine you install from:
+  - a clone of this repository;
+  - Databricks CLI 1.23 or later (`databricks version`);
+  - Terraform 1.17.x;
+  - `jq`, `perl`, and bash or zsh;
+  - a CLI profile that signs you in as that admin (`databricks auth login --host <workspace URL> --profile <name>`).
+
+`docs/prerequisites.md` lists what the account, workspace and network need. Run every command below from the repository's root folder.
+
+**Who gets what.** `infra/terraform/workspace/README.md`, "Identities", has the full list.
+
+| Principal | Access |
+|---|---|
+| `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway` and `system.billing`. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
+| `cap-probe` | Consumer entitlement. `USE CATALOG`. `EXECUTE` on the three org services. Read and write on the opt-in tracing tables. |
+| `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Runs the eval Jobs. |
+| Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, and `EXECUTE` on the three services. The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
+| Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG`, plus `SELECT` on the usage views and the eval tables. |
+
+**What it creates:**
+- In the kit catalog:
+  - seven `cap_*` schemas;
+  - three model services (`coding_default`, `coding_fast`, `coding_codex`), with 120 requests per user per minute each (`user_requests_per_minute` in `bundles/core`);
+  - usage views;
+  - four append-only eval tables;
+  - the run volume `cap_evals.harbor_runs`;
+  - two MLflow experiments, each with its own trace tables.
+- A SQL warehouse `cap-evals` (2X-Small serverless).
+- A Lakebase project `cap-tfstate`, which holds Terraform's state.
+- Two dashboards, eight SQL alerts, one Genie space, and four eval Jobs. The two with a nightly schedule start paused.
+
+`bundles/core` and Terraform create the eval objects even if you skip the eval layer; skipping it only skips step 5's second command.
+
+**What it changes workspace-wide:**
+- **The coding-agent config.** Step 4 publishes it, replacing any existing one. It's what `ug` gives every developer in the workspace: Claude Code (the default) and Codex on the org services, plus the MCP server `system.ai.genie_one_mcp`.
+- **`admins` membership** for `cap-ci`.
+- **Nothing else**, apart from step 1's grant on the two system schemas if `cap-ci` needs one: no previews, IP access lists, network
+  settings, metastore settings or `system.ai` grants.
+
+`cap-ci`'s OAuth secret reaches two Terraform providers: Databricks', and `magodo/restful` 0.25.2, which publishes the coding-agent config because the Databricks provider has no resource for it (gap 1).
+
+**What it costs while installed:**
+- **The warehouse you choose for `KIT_WAREHOUSE_ID`.** Five usage alerts query it 216 times a day, every 5 to 10 minutes, so it rarely gets to stop. In the kit's own workspace, a Small serverless warehouse with a 10-minute auto-stop used about 146 DBU a day, almost all of it from these alerts. Use a 2X-Small serverless warehouse with the shortest auto-stop.
+- **`cap-evals`:** auto-stop after 5 minutes. It runs for eval runs and their alerts; in the kit's own workspace, with the nightly runs on, it used about 17 DBU a day.
+- **`cap-tfstate`:** 0.5 to 1 CU, suspends after 5 idle minutes; about 0.1 DBU a day.
+- **Model tokens:** pay per token, for everything developers send through the org services.
+- **The nightly eval run,** once you unpause it (step 7): about $1.60 a night at list price on the default suites, plus about an hour of serverless compute per Job.
+
+**How long it takes:** not measured yet; the first clean-room install will record it.
+
+**How to undo it:** section 10. It deletes the eval history and the Terraform state.
 
 ## 0. Write down your values
-Every later step reads them from one file, outside the repository (it holds no secrets). Create `~/cap-values.sh`:
+Every later step reads them from one file outside the repository. It holds no secrets. Create `~/cap-values.sh`:
 
 ```bash
-export KIT_ENV=prod                                       # a name for this installation (lowercase, no spaces)
+export KIT_ENV=prod                                       # a name for this installation: lowercase, no spaces, not "dev" (the kit's own)
 export KIT_HOST=https://<workspace>.cloud.databricks.com   # your workspace URL, no trailing slash
 export KIT_PROFILE=<your admin CLI profile>
 export KIT_CATALOG=<kit catalog>                          # existing, with managed storage, ideally holding nothing else
 export KIT_FOLDER=/Workspace/Shared/cap-kit               # bundle state, files and experiments; never change it later
-export KIT_WAREHOUSE_ID=<SQL warehouse ID>                # runs the usage views, dashboard and alerts (lookup below)
+export KIT_WAREHOUSE_ID=<SQL warehouse ID>                # for the usage views, dashboard and alerts; see the costs above
 export KIT_WORKSPACE_ID=<workspace ID>                    # lookup below
 export KIT_ACCOUNT_ID=<account ID>                        # lookup below
 export KIT_ADMIN_EMAIL=<you@example.com>                  # gets the alerts, reads the dashboards, reviews flagged eval trials
-export KIT_DEVELOPERS=<an account group or a user's email> # may call the org model services; include yourself to test them
+export KIT_DEVELOPERS=<account group or user email>       # may call the org services; include yourself to test them
 ```
 
-Then load it and look up the three IDs:
+Load it and look up the IDs:
 
 ```bash
 source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
@@ -37,56 +87,56 @@ databricks warehouses list -o json | jq -c '.[] | {id, name}'               # pi
 databricks api post /api/2.0/sql/statements -o json --json "{\"warehouse_id\": \"$KIT_WAREHOUSE_ID\", \"statement\": \"SELECT account_id FROM system.billing.usage LIMIT 1\", \"wait_timeout\": \"30s\"}" | jq -r '.result.data_array[0][0]'   # account ID
 ```
 
-The account ID query needs the warehouse ID filled in first, and read access to `system.billing` (pre-flight check 8). If it prints
-`null`, the account console shows the ID under your user menu. Edit the file, then `source ~/cap-values.sh` again.
+The account ID query uses the warehouse ID, so fill that in and `source` the file first. If the query prints `null`, the account console
+shows the account ID in your user menu. Edit the file and `source ~/cap-values.sh` again.
 
-**Then run the pre-flight checks** in `docs/prerequisites.md` in the same terminal. They are read-only and find a missing preview,
-model, Lakebase or Sandboxes before anything is created.
+`KIT_DEVELOPERS` must be an account-level group or a user, not a workspace-local group: Unity Catalog grants go to account principals.
+
+**Run the pre-flight checks** in `docs/prerequisites.md` in the same terminal. They're read-only and find a missing preview, model,
+Lakebase or Sandboxes before anything is created.
 
 ## 1. Create the kit's service principals (workspace admin)
-The kit doesn't create its own identities: `cap-ci` deploys everything, so it has to exist first, and the first deploy refers to the
-others (`infra/terraform/workspace/README.md`, "Bootstrap"). In the terminal from step 0:
+`cap-ci` deploys everything, so it has to exist before the first deploy, which also refers to the other two
+(`infra/terraform/workspace/README.md`, "Bootstrap"). In the terminal from step 0:
 
 ```bash
 for name in cap-ci cap-probe cap-eval; do databricks service-principals create --display-name $name; done
-```
-
-Run it once: a second run creates a second SP of each name. Add `cap-image-publisher` the same way only if you will build your own eval
-task images (step 7). Then append their IDs to your values file and load it again:
-
-```bash
+# Only if you'll build your own eval task images (step 7):
+# databricks service-principals create --display-name cap-image-publisher
 databricks service-principals list --filter 'displayName sw "cap-"' -o json \
   | jq -r '.[] | (.displayName | ascii_upcase | gsub("-"; "_")) as $n | "export \($n)_APP_ID=\(.applicationId) \($n)_ID=\(.id)"' >> ~/cap-values.sh
-source ~/cap-values.sh && tail -4 ~/cap-values.sh     # one line each for cap-ci, cap-probe, cap-eval
+source ~/cap-values.sh && grep CAP_ ~/cap-values.sh     # one line per SP
 ```
 
-Still as an admin:
-- **Add `cap-ci` to the workspace `admins` group** (Settings > Identity and access > Groups > `admins` > Add members). It manages the other
-  SPs' entitlements and publishes the coding-agent config. Terraform keeps that membership afterwards (`databricks_group_member.ci_admin`).
-- **Give `cap-ci` the kit catalog.** It creates the `cap_*` schemas and grants on the catalog:
+Run the `create` loop once; a second run makes a second SP of each name. If the list shows other SPs whose names start with `cap-`, delete
+their lines from the file. Then:
+- **Add `cap-ci` to the workspace `admins` group**: Settings > Identity and access > Groups > `admins` > Add members. It manages the other
+  SPs' entitlements and publishes the coding-agent config. From then on, Terraform keeps the membership (`databricks_group_member.ci_admin`).
+- **Grant `cap-ci` the kit catalog.** The catalog's owner, someone with `MANAGE` on it, or a metastore admin runs:
   ```bash
   databricks grants update catalog $KIT_CATALOG --json "{\"changes\": [{\"principal\": \"$CAP_CI_APP_ID\", \"add\": [\"USE_CATALOG\", \"USE_SCHEMA\", \"CREATE_SCHEMA\", \"MANAGE\"]}]}"
   ```
-  Terraform keeps exactly these four afterwards (`databricks_grant.catalog_ci`). `MANAGE` lets `cap-ci` change any grant in the catalog,
-  which is why the catalog should hold nothing else. Making `cap-ci` the catalog's owner works too, but you lose the owner's rights.
-- **`cap-ci` reads `system.ai_gateway` and `system.billing`.** If pre-flight check 8 printed `true` for both, account users can already
-  read them and there is nothing to do. Otherwise a metastore admin runs, for each of the two schemas:
+  Terraform keeps exactly these four afterwards (`databricks_grant.catalog_ci`). Transferring ownership of the catalog to `cap-ci` also
+  works, but then you lose the owner's rights.
+- **System tables.** If pre-flight check 8 printed `true` for both schemas, skip this. Otherwise a metastore admin runs this, and again
+  with `system.billing`:
   ```bash
   databricks grants update schema system.ai_gateway --json "{\"changes\": [{\"principal\": \"$CAP_CI_APP_ID\", \"add\": [\"USE_SCHEMA\", \"SELECT\"]}]}"
   ```
-- **Mint an OAuth secret for `cap-ci`.** It deploys everything in steps 3 to 5. The secret is shown only once and expires; keep it in your
-  password manager or your CI's secret store, never in the repository:
+- **Mint `cap-ci`'s OAuth secret** for steps 3 to 5. `cap-ci` is a workspace admin, so treat this as an admin credential. It's shown once
+  and expires; keep it in your password manager or CI secret store, never in the repository:
   ```bash
-  databricks service-principal-secrets-proxy create $CAP_CI_ID -o json | jq -r .secret | pbcopy    # macOS: now on the clipboard
+  databricks service-principal-secrets-proxy create $CAP_CI_ID -o json | jq -r .secret | pbcopy    # macOS clipboard; Linux: xclip -selection clipboard
+  databricks service-principal-secrets-proxy list $CAP_CI_ID -o json | jq -c '.[] | {id, expire_time}'
   ```
-  On Linux, pipe to `xclip -selection clipboard` instead. With GitHub Actions, pipe to `gh secret set DATABRICKS_CLIENT_SECRET`; do the same
-  for `cap-probe` (`$CAP_PROBE_ID`, `gh secret set CAP_PROBE_CLIENT_SECRET`) when you set up the scheduled probes. Section 9 covers rotation.
+  With GitHub Actions, pipe the secret to `gh secret set DATABRICKS_CLIENT_SECRET` instead. When you set up the scheduled probes, do the
+  same for `cap-probe` (`$CAP_PROBE_ID`, `CAP_PROBE_CLIENT_SECRET`). Section 9 covers rotation.
 
 ## 2. Put your values in the repository
-Work on a branch of your clone. In the terminal from step 0 (it has your values loaded):
+On a branch of your clone, in the same terminal. Run each block once; to redo one, first delete what it made (the `$KIT_ENV` file or
+folders, or the target it appended).
 
 ```bash
-# Terraform's values for this installation.
 cat > infra/terraform/workspace/env/$KIT_ENV.tfvars <<EOF
 catalog             = "$KIT_CATALOG"
 environment         = "$KIT_ENV"
@@ -104,8 +154,11 @@ model_service_users = ["$KIT_DEVELOPERS"]
 EOF
 ```
 
-If you created `cap-image-publisher`, add `image_publisher_client_id = "<its application ID>"` to that file. Then the coding-agent config
-and the developers' managed files: copy the kit's `dev` folders and swap in your catalog, host and kit folder.
+If you created `cap-image-publisher`, also run
+`echo "image_publisher_client_id = \"$CAP_IMAGE_PUBLISHER_APP_ID\"" >> infra/terraform/workspace/env/$KIT_ENV.tfvars`. If you add eval
+reviewers later, add each one to both `eval_readers` and the evals target's `integrity_reviewers`.
+
+The coding-agent config and the developers' managed files: copy the kit's `dev` folders and swap in your catalog, host and kit folder.
 
 ```bash
 for d in config policies/claude policies/claude/tracing policies/codex; do
@@ -115,9 +168,9 @@ done
 grep -rnE 'austin_choi|fe-sandbox|a2040092' config/$KIT_ENV policies/claude/$KIT_ENV policies/claude/tracing/$KIT_ENV policies/codex/$KIT_ENV   # prints nothing
 ```
 
-`config/$KIT_ENV/kill-switch.json` starts with an empty list; leave it. The `policies/*/$KIT_ENV/` files are what step 8 ships to
-developers' machines. Last, a bundle target for this installation in each of the three bundles (the `dev` target in each file is the
-kit's own workspace; leave it alone):
+Leave `config/$KIT_ENV/kill-switch.json` with its empty list. Next, one bundle target per bundle. Each `databricks.yml` also has a `dev`
+target, marked default, that points at the kit's own workspace. Leave it alone, and **always pass `-t $KIT_ENV`** as every command below
+does.
 
 ```bash
 cat >> bundles/core/databricks.yml <<EOF
@@ -158,25 +211,27 @@ cat >> bundles/evals/databricks.yml <<EOF
           warehouse: cap-evals
       alert_email: $KIT_ADMIN_EMAIL
       integrity_reviewers: $KIT_ADMIN_EMAIL
-      # The default eval suites start from task images in the kit's own registry; keep the nightly run off until yours exist (step 7).
+      # The default eval suites start from task images in the kit's own registry: keep the nightly run off until yours exist (step 7).
       canary_pause_status: PAUSED
 EOF
 ```
 
-`cap-evals` is the SQL warehouse `bundles/core` creates in step 3; the evals bundle looks its ID up by name. Commit the branch: it is your
+`cap-evals` is the warehouse `bundles/core` creates in step 3; the evals target looks up its ID by name. Commit the branch: it's your
 installation's configuration.
 
-**CI** (your git provider's, so yours to adapt; you can skip it for a first install and run steps 3 to 5 from your machine): the workflows
-under `.github/workflows/` carry the kit's own workspace values in their `env:` blocks. Replace the host, `cap-ci`'s and `cap-probe`'s
-client IDs, the catalog in the probe model names (`MCP_PROBE_MODEL`, `ACCEPT_MODEL`), the Terraform state connection (`PG_CONN_STR`, after
-step 3), the registry and image schema (`sandbox-images.yml`), the var file in `terraform-workspace.yml` (`env/<env>.tfvars`), and pass
-`-t <env>` to the bundle commands. If your workspace has an IP access list, hosted runners can't reach it: register a runner inside your
-network (`infra/terraform/workspace/README.md`).
+**CI** is your git provider's, so adapting it is up to you; for a first install, skip it and run steps 3 to 5 from your machine. The
+workflows under `.github/workflows/` carry the kit's own workspace values in their `env:` blocks. To adapt them:
+- replace the host, `cap-ci`'s and `cap-probe`'s client IDs, and the catalog in the probe model names (`MCP_PROBE_MODEL`, `ACCEPT_MODEL`);
+- set the Terraform state connection (`PG_CONN_STR`, available after step 3) and the var file in `terraform-workspace.yml`
+  (`env/<env>.tfvars`);
+- replace the registry and image schema in `sandbox-images.yml`;
+- pass `-t <env>` to the bundle commands;
+- if your workspace has an IP access list, hosted runners can't reach it: register a runner inside your network
+  (`infra/terraform/workspace/README.md`).
 
 ## 3. Deploy `bundles/core` as `cap-ci`
-Core creates the `cap_*` schemas, the three org model services (`coding_default`, `coding_fast`, `coding_codex`) with per-user rate limits,
-the experiments, the `cap-evals` warehouse and the Lakebase project `cap-tfstate` that holds Terraform's state. Deploy it as `cap-ci`, so
-`cap-ci` owns the services: a model service's owner can't be changed later (gap 46), and the service runs with its owner's rights.
+Deploy core as `cap-ci` so that `cap-ci` owns the model services: a model service's owner can't be changed later (gap 46), and the
+service runs with its owner's rights.
 
 **Open a new terminal** for steps 3 to 5, so your own credentials stay out of it, and go to the repository's root folder:
 
@@ -188,14 +243,16 @@ databricks current-user me -o json | jq -r .displayName                  # print
 (cd bundles/core && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV)
 ```
 
-Never deploy a bundle from a person's profile: bundle state is per deployer, and a later deploy as `cap-ci` would try to create
-everything again. Later, CI can do this on merge (`.github/workflows/bundles.yml`).
+Never deploy a bundle from a person's profile. Bundle state is per deployer, so a later deploy as `cap-ci` would try to create everything
+again.
 
 ## 4. Apply `infra/terraform/workspace` as `cap-ci`
-It grants every kit principal its access (developers' `EXECUTE` on the org services from `model_service_users`), sets the SPs'
-entitlements, publishes the coding-agent config and creates the usage views and the eval results tables. Publishing replaces any
-coding-agent config the workspace already has (pre-flight check 6). State goes to the `cap-tfstate` project from step 3; `cap-ci` created
-it, so it can already sign in to it. In the same terminal:
+Terraform grants the access in the table above, sets the SPs' entitlements, publishes the coding-agent config, and creates the usage
+views and the eval tables. If pre-flight check 6 found a published config, save it before you run this:
+`databricks api get /api/ai-gateway/v2/coding-agent-configs -o json > ~/coding-agent-config-before.json`, from your own terminal.
+
+The state lives in the `cap-tfstate` project from step 3, in schema `cap_workspace_dev` whatever `KIT_ENV` is (`versions.tf`).
+`cap-ci` created the project, so it can already sign in. In the `cap-ci` terminal:
 
 ```bash
 EP=projects/cap-tfstate/branches/production/endpoints/primary
@@ -209,13 +266,13 @@ terraform -chdir=infra/terraform/workspace apply tfplan
 terraform -chdir=infra/terraform/workspace plan -var-file=env/$KIT_ENV.tfvars -detailed-exitcode   # "No changes", exit code 0
 ```
 
-If an hour has passed since the `PGPASSWORD` line, run it again before the next command. `state-owner.sql` is only needed if people
-besides `cap-ci` will run Terraform (README, "State"). Once CI is set up, Terraform changes go through it (`terraform-workspace.yml`
-applies only the plan a pull request approved).
+If more than an hour passes, run the `PGPASSWORD` line again. Read the plan before you apply it. You'll need
+`infra/terraform/workspace/state-owner.sql` only if people other than `cap-ci` will run Terraform (README, "State"). Once CI is set up,
+Terraform changes go through it: `terraform-workspace.yml` applies only the plan a pull request approved.
 
 ## 5. Deploy `bundles/telemetry` and `bundles/evals` as `cap-ci`
-Telemetry reads the usage views from step 4. The eval layer is optional: skip the second line if you don't want it, or if pre-flight
-check 10 found no Sandboxes. Same terminal:
+Telemetry reads the usage views from step 4. Skip the second command if you don't want the eval Jobs, or if pre-flight check 10 found no
+Sandboxes. In the same terminal:
 
 ```bash
 (cd bundles/telemetry && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV)
@@ -223,76 +280,93 @@ check 10 found no Sandboxes. Same terminal:
 ```
 
 ## 6. Check it works
-- **Gateway**, in your own terminal from step 0, if `KIT_DEVELOPERS` includes you:
+- **Gateway:** in your own terminal from step 0, if `KIT_DEVELOPERS` includes you:
   ```bash
   databricks api post /ai-gateway/anthropic/v1/messages --json "{\"model\": \"$KIT_CATALOG.cap_gateway.coding_fast\", \"max_tokens\": 16, \"messages\": [{\"role\": \"user\", \"content\": \"ping\"}]}"
   ```
-  It answers with a short message. The call shows in `system.ai_gateway.usage`, and on the dashboard "Coding-agent gateway (T0)"
-  (the workspace's Dashboards page), about 25 minutes later.
-- **Evals**, in the `cap-ci` terminal, if you deployed them. The oracle applies each task's reference solution, so this checks Sandboxes,
-  verifiers and the results tables without spending model tokens (about 15 minutes, 21 tasks that need no custom images):
+  It answers with a short message. About 25 minutes later the call shows in `system.ai_gateway.usage` and on the dashboard "Coding-agent
+  gateway (T0)" (on the Dashboards page).
+- **Evals,** if you deployed them: in the `cap-ci` terminal, run the oracle, which applies each task's reference solution. It checks
+  Sandboxes, verifiers and the eval tables without spending model tokens:
   ```bash
   (cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/customer.yaml,agent=oracle,attempts=1)
   ```
-  The run succeeds, and every trial has reward 1 in `$KIT_CATALOG.cap_evals.harbor_trials` and on the "Coding-agent evals" dashboard.
-  A run with a real agent drops `agent=oracle` (it costs tokens). The default suites (`suites/regression.yaml`, `suites/ablation.yaml`)
-  need the task images from step 7.
+  The suite's 21 tasks come from a public repository (more-itertools, MIT), which each trial downloads from GitHub, so Sandboxes need
+  outbound access. The run should succeed with reward 1 on every trial in `$KIT_CATALOG.cap_evals.harbor_trials` and on the dashboard
+  "Coding-agent evals". To test a real agent, drop `agent=oracle`; that costs tokens. The default suites need the task images from step 7.
+- **Sharing:** admins see both dashboards. Other readers need the dashboards shared with them, plus `CAN USE` on the warehouse each one
+  queries with the reader's own rights: `KIT_WAREHOUSE_ID` for the usage dashboard, `cap-evals` for the eval dashboard.
 - **Probes and policy checks** (once CI is set up): run `.github/workflows/probes.yml` and, on a pull request touching `policies/**`,
   `policy-accept.yml`.
 
 ## 7. Optional: task images for the evals
-`.github/workflows/sandbox-images.yml` builds the `-sandbox` images from the task images and pushes them as `cap-image-publisher`
-(manual dispatch; `push=true` publishes). Registry versions can't be deleted, so push only images you've checked. Once the default
-suites' images exist, set `canary_pause_status` to `UNPAUSED` in the evals target and deploy again to start the nightly run.
+`.github/workflows/sandbox-images.yml` builds `-sandbox` images from the public task images and pushes them to your workspace's
+Artifact Registry as `cap-image-publisher` (manual dispatch; `push=true` publishes). It needs:
+- `cap-image-publisher` and its secret (step 1), and its application ID in your tfvars;
+- your registry and image schema in the workflow;
+- a runner that matches the workflow's `runs-on` label and can pull from Docker Hub.
+
+Registry versions can't be deleted, so push only images you've checked. Once the default suites' images exist, set
+`canary_pause_status: UNPAUSED` in the evals target and deploy again to start the nightly run.
 
 ## 8. Developers' machines
-- **Install the managed files with your device management** (macOS profile, or file management on Linux): the `policies/claude/$KIT_ENV/`
-  and `policies/codex/$KIT_ENV/` folders from step 2, with the standard tier (`policies/claude/standard/`, `policies/codex/standard/`); the
-  strict and tracing tiers are opt-in. `policies/claude/README.md` and `policies/codex/README.md` say where each file goes. They are
-  system-wide settings: try them on a test machine or container first, not on a laptop that already runs another coding-agent setup.
-- **Pin versions:** `ug`, Claude Code and Codex at the versions in `docs/toolchain.md`.
-- **Sign in:** people run `ug login`. Headless use needs a service principal and a bearer.
-- `docs/admin-playbook.md` covers the rest: models, health, routine work and incidents.
+Install with your device management (a macOS profile, or file management on Linux). The files are system-wide, so try them on a test
+machine or container first, not on a laptop that already runs another coding-agent setup.
+
+| Tool | Files from this repository | Where they go |
+|---|---|---|
+| Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json` (routing) and `policies/claude/standard/managed-settings.d/60-cap-standard.json` (the standard tier) | `managed-settings.d/` in `/etc/claude-code/` (Linux) or `/Library/Application Support/ClaudeCode/` (macOS), or the same keys in an MDM profile (`policies/claude/README.md`) |
+| Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/standard/requirements.toml` | `/etc/codex/` (`policies/codex/README.md`) |
+| `ug` | `uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"` | each user; then `ug login` |
+
+The strict and tracing tiers are opt-in (the two READMEs). Pin Claude Code and Codex at the versions in `docs/toolchain.md`. Headless use
+needs a service principal and a bearer token. `docs/admin-playbook.md` covers the rest: models, health, routine work and incidents.
 
 ## 9. Secrets and rotation
-- SP OAuth secrets expire. Rotate each by minting a new one for the same SP (step 1's command) and replacing it wherever you keep it,
-  then delete the old one (`databricks service-principal-secrets-proxy list/delete`).
-- Nothing else the kit deploys holds a long-lived credential: Jobs mint their own runtime tokens, and developers' `ug` sessions use OAuth.
-- If an SP is deleted, create it again (step 1), put the new application ID in `env/<env>.tfvars` and the bundle targets, and redeploy in
-  the order above. A deleted `cap-ci` also takes the model services' owner with it: re-create the services as the new `cap-ci` (gap 46).
-  The new `cap-ci` didn't create `cap-tfstate`, so it has no Lakebase role there: an admin creates one (`databricks postgres create-role
-  projects/cap-tfstate/branches/production --role-id cap-ci-2 --json '{"spec": {"identity_type": "SERVICE_PRINCIPAL", "postgres_role":
-  "<new application id>", "auth_method": "LAKEBASE_OAUTH_V1", "membership_roles": ["DATABRICKS_SUPERUSER"]}}'`) and gives it ownership of
-  the state tables the old one owned (`infra/terraform/workspace/state-owner.sql` shows how). Not yet tested outside the kit's own workspace.
+- **Rotate** each SP's secret before its `expire_time` (step 1's `list` command). Mint a new secret (step 1's command), replace it wherever
+  you keep it, then delete the old one: `databricks service-principal-secrets-proxy delete <SP id> <secret id>`.
+- **No other long-lived credentials:** Jobs mint their own runtime tokens, and developers' `ug` sessions use OAuth.
+- **If an SP is deleted:** create it again (step 1), put the new application ID in `env/<env>.tfvars` and the bundle targets, and
+  redeploy in the order above. A deleted `cap-ci` takes the model services' owner with it, so re-create the services as the new `cap-ci`
+  (gap 46). The new `cap-ci` also needs a Lakebase role on `cap-tfstate` and ownership of the state tables
+  (`databricks postgres create-role`, then `infra/terraform/workspace/state-owner.sql`). This path hasn't been tested outside the kit's
+  own workspace.
 
 ## 10. Remove the kit
-**Untested: the first clean-room install will check it.** Work backwards through the install, in the `cap-ci` terminal from step 3 (for
-step 2 below, also with `PGPASSWORD`, `PG_CONN_STR` and `TF_VAR_ci_client_secret` set as in step 4). A plain destroy doesn't remove
-everything: Terraform protects the coding-agent config (there's no delete API, gap 1) and the four append-only eval tables, and
-`bundles/core` protects the Terraform state project.
+**Untested; the first clean-room install will check it.** This deletes:
+- the eval history: the tables in `cap_evals` and every run in the `harbor_runs` volume;
+- both MLflow experiments, and their traces with the `cap_traces` schema;
+- the Terraform state, when the Lakebase project is deleted, which can't be reversed.
+
+Export anything you want to keep first.
+
+Work backwards through the install, in the `cap-ci` terminal from step 3. For step 2 below, also set `PGPASSWORD`, `PG_CONN_STR` and
+`TF_VAR_ci_client_secret` as in step 4. A plain destroy doesn't remove everything: Terraform protects the coding-agent config (it has no
+delete API, gap 1) and the four eval tables, and `bundles/core` protects the state project.
 
 1. **Evals and telemetry:**
    ```bash
    for b in evals telemetry; do (cd bundles/$b && databricks bundle destroy -t $KIT_ENV --auto-approve); done
    ```
-2. **Terraform.** Take the protected resources and `cap-ci`'s admin membership out of its state first: Terraform would otherwise refuse,
-   or remove `cap-ci` from `admins` before it's done.
+2. **Terraform.** Take out of its state the protected resources, plus `cap-ci`'s own admin membership and catalog grants: `cap-ci`
+   still needs those for step 3, and step 4 removes them.
    ```bash
    terraform -chdir=infra/terraform/workspace state rm restful_resource.coding_agent_config databricks_group_member.ci_admin \
+     databricks_grant.catalog_ci databricks_grant.obs_ci databricks_grant.gateway_ci databricks_grant.evals_ci \
      databricks_sql_table.harbor_trials databricks_sql_table.harbor_gate_results databricks_sql_table.harbor_integrity databricks_sql_table.harbor_quality
    terraform -chdir=infra/terraform/workspace destroy -var-file=env/$KIT_ENV.tfvars
    ```
-   The coding-agent config stays published and points at services the next step deletes. Publish your previous one in its place, if you
-   had one (pre-flight check 6).
-3. **Core.** The state project is protected, so unbind it, destroy the rest, then delete the project (Terraform's state goes with it):
+   The coding-agent config stays published and points at services that step 3 deletes. If you saved one in step 4, restore it by
+   PATCHing it back with the API (`infra/terraform/workspace/coding_agent_config.tf` shows the request; not tested).
+3. **Core.** Unbind the protected state project, destroy the rest, then delete the project:
    ```bash
    (cd bundles/core && databricks bundle deployment unbind cap_tfstate_project -t $KIT_ENV && databricks bundle destroy -t $KIT_ENV --auto-approve)
    databricks postgres delete-project projects/cap-tfstate
    ```
-   If a schema isn't empty (the eval tables from step 2 are still in `cap_evals`), the destroy stops there: delete that schema with
-   `databricks schemas delete $KIT_CATALOG.<schema> --force` and run the destroy again. The destroy also deletes the `harbor_runs` volume
-   and every eval run in it.
-4. **Admin**, in your own terminal: remove `cap-ci` from the `admins` group, take back its catalog privileges (step 1's `grants update`
-   with `"remove"` in place of `"add"`) and any system-schema grant, delete the kit folder (`databricks workspace delete $KIT_FOLDER
-   --recursive`), delete the SPs (`databricks service-principals delete <id>`, the `CAP_*_ID` values) and their secrets wherever you
-   kept them.
+   If the destroy stops on a schema that isn't empty (the eval tables from step 2 are still in `cap_evals`), delete it with
+   `databricks schemas delete $KIT_CATALOG.<schema> --force`, then run the destroy again.
+4. **Admin,** in your own terminal:
+   - remove `cap-ci` from `admins`;
+   - take back its catalog privileges: step 1's `grants update` with `"remove"` instead of `"add"`, and the same for any system-schema grant;
+   - delete the kit folder: `databricks workspace delete $KIT_FOLDER --recursive`;
+   - delete the SPs (`databricks service-principals delete <id>`, using the `CAP_*_ID` values) and their secrets wherever you kept them.
