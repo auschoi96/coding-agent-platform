@@ -10,8 +10,8 @@
 | MLflow | 3.17.2 (latest at writing) | eval APIs verified in 3.14.0 |
 | uv | 0.9.16 | Python packaging and tool installs |
 | Docker runtime | Colima, Docker 29.5.2 (Ubuntu 24.04 aarch64 VM) | E2E "developer machine" container |
-| Claude Code | 2.1.312 | pinned per channel in `policies/claude/version.json` |
-| Codex CLI | 0.165.0 | pinned per channel |
+| Claude Code | 2.1.312 | pinned in `clients/Dockerfile` (`CLAUDE_CODE_VERSION`) and the evals bundle (`claude_code_version`) |
+| Codex CLI | 0.166.0 | pinned in `clients/Dockerfile` (`CODEX_VERSION`) and the evals bundle (`codex_version`); the Codex policy files were checked against it |
 | Pi | 0.84.2 | pinned per channel |
 | Node.js | 25.1.0 | harness CLIs, mermaid tooling |
 | litellm in the eval Jobs' `harbor` environment | 1.106.6 | `bundles/evals/resources/jobs.yml` (`&harbor_env`). A required dependency of Harbor (`litellm>=1.92.0`) that Harbor loads in every run: each agent parses its provider/model name with `litellm.get_llm_provider`, the Claude Code and Codex adapters estimate cost with it, and `terminus_2` calls models through it. Pinned so a new release can't arrive unreviewed: releases 1.82.7 and 1.82.8 (2026-03-24) and 1.107.0 (2026-10-21) were compromised on PyPI and ran code at Python start from a `.pth` file (litellm's security advisories). By default litellm downloads its model map from its GitHub main branch at import; `harbor_job.py` sets `LITELLM_LOCAL_MODEL_COST_MAP=True` to use the copy in the release. Don't add litellm anywhere else |

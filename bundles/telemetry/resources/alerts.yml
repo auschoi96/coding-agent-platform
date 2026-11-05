@@ -29,7 +29,7 @@ resources:
           subscriptions:
             - user_email: ${var.alert_email}
       schedule:
-        pause_status: UNPAUSED
+        pause_status: ${var.alert_pause_status}
         quartz_cron_schedule: "0 20/30 * * * ?"
         timezone_id: UTC
 
@@ -62,7 +62,7 @@ resources:
           subscriptions:
             - user_email: ${var.alert_email}
       schedule:
-        pause_status: UNPAUSED
+        pause_status: ${var.alert_pause_status}
         quartz_cron_schedule: "0 25 * * * ?"
         timezone_id: UTC
 
@@ -96,7 +96,7 @@ resources:
           subscriptions:
             - user_email: ${var.alert_email}
       schedule:
-        pause_status: UNPAUSED
+        pause_status: ${var.alert_pause_status}
         quartz_cron_schedule: "0 5/30 * * * ?"
         timezone_id: UTC
 
@@ -123,7 +123,7 @@ resources:
           subscriptions:
             - user_email: ${var.alert_email}
       schedule:
-        pause_status: UNPAUSED
+        pause_status: ${var.alert_pause_status}
         quartz_cron_schedule: "0 10/30 * * * ?"
         timezone_id: UTC
 
@@ -152,6 +152,6 @@ resources:
           subscriptions:
             - user_email: ${var.alert_email}
       schedule:
-        pause_status: UNPAUSED
+        pause_status: ${var.alert_pause_status}
         quartz_cron_schedule: "0 0/30 * * * ?"
         timezone_id: UTC

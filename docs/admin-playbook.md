@@ -65,7 +65,7 @@ matches because it identifies the service by name (`m2-model-service-owner.md`).
 ## 4. Watching health
 | What | Where | Notes |
 |---|---|---|
-| Success-rate burn (1 hour and 6 hours), time to first byte, usage-table freshness, runaway requester | SQL alerts in `bundles/telemetry` | Thresholds are bundle variables. Fault-to-alert in the test: 34 minutes (1 hour burn) and 69 minutes (6 hour burn). The usage table's 25 to 27 minute lag is the floor; the rest is waiting for the next evaluation. The other three alerts were tested with threshold faults (they fired at their next 30-minute evaluation, 5 to 15 minutes after the deploy, and cleared at the first evaluation after the restore; `m5-sli-acceptance.md`) |
+| Success-rate burn (1 hour and 6 hours), time to first byte, usage-table freshness, runaway requester | SQL alerts in `bundles/telemetry` | Shipped paused because of their warehouse cost (`alert_pause_status`; `bundles/telemetry/README.md`). Thresholds are bundle variables. Fault-to-alert in the test: 34 minutes (1 hour burn) and 69 minutes (6 hour burn). The usage table's 25 to 27 minute lag is the floor; the rest is waiting for the next evaluation. The other three alerts were tested with threshold faults (they fired at their next 30-minute evaluation, 5 to 15 minutes after the deploy, and cleared at the first evaluation after the restore; `m5-sli-acceptance.md`) |
 | The same signals as charts, failures by status code, agent and version mix | "Gateway health" page of the T0 dashboard | Fixed 3 and 7 day windows |
 | What happened in one session or on one agent version | Genie space "[cap] Gateway: debug a session" (`bundles/telemetry/resources/genie.yml`) | Reads `cap_obs.gateway_requests` only, so it has no prompt text. `CAN_RUN` is limited to the alert recipient because `requester` holds emails; add your admin group. Spot-checked, not benchmarked: Genie does not always use the saved example queries (`m5-genie-debug-space.md`) |
 | Usage, spend, adoption, performance | The **built-in** Unity Gateway usage dashboard | Needs an account admin to create it. The T0 dashboard's usage and cost pages stand in until then (`m5-observability-review.md`) |
@@ -106,11 +106,12 @@ has no error-code column), or the budget block (its response is undocumented). T
 - **Rotate service-principal secrets before they expire.** The CI and probe secrets last 30 days. Mint a new one into the same Unity Catalog
   secret and copy it to the repo secret without printing it (command in `infra/terraform/workspace/README.md`).
 - **Probes and the runner.** The scheduled probes need a runner that can reach the workspace, in your network if the workspace has an IP
-  access list. In a quiet workspace the probes may be the only traffic, so a runner outage can trip the freshness alert. In the dev
+  access list. In a quiet workspace the probes may be the only traffic, so a runner outage can trip the freshness alert, if it's running. In the dev
   workspace the runner is a container on a laptop because hosted runners are blocked; that is a dev exception, not the design. GitHub
   also skipped most scheduled probe runs there (one in four hours was seen), which is GitHub's scheduler, not the kit's.
 - **Test an alert end to end.** Send 20 or more malformed requests to a live service as the probe principal (the gateway logs 400s). To test
-  only the alert path, deploy with a threshold variable such as `--var usage_freshness_minutes=1` and restore afterwards (`bundles/telemetry/README.md`).
+  only the alert path, deploy with `--var alert_pause_status=UNPAUSED` and a threshold variable such as `--var usage_freshness_minutes=1`,
+  then restore (`bundles/telemetry/README.md`).
 - **No LLM judges.** The kit grades with Harbor's verifier tests and checks trials with fixed rules (integrity) and tools (quality); nothing
   it deploys asks a model to judge a trial. An earlier experimental online judge, `task_correctness`, was removed on 2026-11-04: it repeated
   the verifier and wrongly failed correct solutions whose evidence was an image or document (`docs/evidence/m6-l3-default-scorer.md`). If you

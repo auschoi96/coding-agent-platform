@@ -43,6 +43,12 @@ variables:
   runaway_requests_per_hour:
     description: The runaway alert fires when one requester sends more than this many gateway requests in an hour.
     default: 1000
+  alert_pause_status:
+    description: >-
+      PAUSED keeps the five alerts deployed without running them; UNPAUSED runs them on their schedules. Running, they query warehouse_id
+      216 times a day, every 5 to 10 minutes, so the warehouse rarely stops: in the kit's own workspace a Small serverless warehouse with a
+      10-minute auto-stop used about 146 DBU a day, almost all of it from these alerts. Shipped paused for that reason (2026-11-05).
+    default: PAUSED
 
 targets:
   dev:
