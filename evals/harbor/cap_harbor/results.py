@@ -43,6 +43,31 @@ def session_ids(trial_dir: Path) -> list[str]:
     return sorted(claude + codex + terminus)
 
 
+def run_skills(run_dir: Path) -> list[str]:
+    """<name>@<digest> of every skill Harbor installed in the run (its lock.json); the Job gives all trials of a run the same skills."""
+    found = set()
+    for lock in run_dir.glob("*/lock.json"):
+        for trial in json.loads(lock.read_text()).get("trials") or []:
+            found |= {f"{s['name']}@{s['digest']}" for s in trial.get("skills") or []}
+    return sorted(found)
+
+
+def mcp_servers(agent) -> list[str]:
+    """<name>=<url> of the MCP servers the Job gave the agent: Harbor's own list, and for Codex the servers in its config kwarg
+    (harbor_job.py puts them there, with an approval mode Harbor doesn't set)."""
+    found = {f"{m.name}={m.url or m.command}" for m in agent.mcp_servers}
+    config = agent.kwargs.get("config")
+    if isinstance(config, str):
+        try:
+            config = json.loads(config)
+        except ValueError:
+            config = None
+    if isinstance(config, dict):
+        found |= {f"{name}={entry.get('url') or entry.get('command')}" for name, entry in (config.get("mcp_servers") or {}).items()
+                  if isinstance(entry, dict)}
+    return sorted(found)
+
+
 def _seconds(phase: TimingInfo | None) -> float | None:
     if not phase or not phase.started_at or not phase.finished_at:
         return None
@@ -62,6 +87,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
     # Equal digests mean the same tasks at the same content, whatever the suite file is called.
     suite_digest = hashlib.sha256("\n".join(checksums).encode()).hexdigest() if checksums else None
     recorded_at = datetime.now(timezone.utc)
+    skills = run_skills(run_dir)
     rows = []
     for trial_dir, r in found:
         usage = r.agent_result
@@ -101,6 +127,8 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "verifier_sec": _seconds(r.verifier),
             "recorded_at": recorded_at,
             "variant": variant,
+            "skills": skills,
+            "mcp_servers": mcp_servers(r.config.agent),
         })
     return rows
 

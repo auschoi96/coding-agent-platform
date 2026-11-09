@@ -13,6 +13,8 @@ sync:
     - ../../evals/harbor
     # Claude Code policy tiers, installed in each trial's sandbox.
     - ../../policies/claude
+    # Skill versions a run can give its agent (Job parameter skills).
+    - ../../skills
 
 variables:
   kit_folder:

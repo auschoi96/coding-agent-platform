@@ -95,7 +95,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   and each developer installs `ug` (v0.2.1) and runs `ug login`. Model changes mean redeploying the routing file too.
 - **Either way:** pin the harness versions (`docs/toolchain.md`); `policies/claude/README.md` and `policies/codex/README.md` list the
   files.
-- **Tiers.** Standard: no bypass mode, managed hooks and MCP allowlist only, no external marketplaces, and the model cannot read Databricks credential files. Strict adds
+- **Tiers.** Standard: no bypass mode, managed hooks and MCP allowlist only, no external marketplaces, no bundled skills (so the skills you roll out keep their place in the model's skill listing, section 6), and the model cannot read Databricks credential files. Strict adds
   managed-only permission rules and no Remote Control. `policy-accept.yml` tries to undo each setting as a user on every PR.
 - **Optional MLflow tracing tier** (Claude Code): a managed, force-enabled plugin writes finished sessions, **prompts and responses in
   full**, to the `cap-coding-agents` experiment's Unity Catalog trace tables. Before turning it on for people:
@@ -109,7 +109,50 @@ has no error-code column), or the budget block (its response is undocumented). T
   Evidence: `m5-client-tracing.md`.
 - **Auth.** People use `ug login`; headless use needs a service principal and a bearer.
 
-## 6. Routine work
+## 6. Rolling out a change: staging, evals, production
+- **One installation per environment.** Install the kit once per workspace from the same repository (`docs/quickstart.md` with
+  `KIT_ENV=staging` in the staging workspace, then `KIT_ENV=prod`). Each has its own `config/<env>/`, `policies/*/<env>/`,
+  `env/<env>.tfvars` and bundle targets. A change lands in staging first, by pull request, and reaches production in a second pull
+  request that makes the same change in the `prod` files. Roll back by reverting the pull request. The coding-agent config is one per
+  workspace, so there are no cohorts inside a workspace: the staging workspace is the canary.
+- **What a change touches:**
+
+  | Component | Version | Where it's defined | What ships it |
+  |---|---|---|---|
+  | Model | the model service and its routing | `bundles/core` (`model_services`) and `config/<env>/coding-agent-config.json` (`enabled_agents[].config.models`); without MDM also `policies/claude/<env>/.../50-cap-gateway.json` and `policies/codex/<env>/model-catalog.json` | bundles and Terraform CI |
+  | MCP server | its Unity Catalog name (gap 63) | the MCP service (a `system.ai` one, or yours in `bundles/core` `mcp_services`); `mcp_servers.names` in the config; the allowlists `policies/claude/<env>/.../55-cap-mcp.json`, `policies/codex/<env>/managed_config.toml` and `policies/codex/standard/requirements.toml` | Terraform CI; MDM or file management for the allowlists |
+  | Skill | a folder, `skills/<name>/v<N>`, published as the Unity Catalog skill `<name>-v<N>` (`skills/README.md`) | `skills/`; `skills.names` in the config | Terraform CI (publishing to Unity Catalog is blocked in the kit's own workspace, gap 41) |
+  | Policy tier | the files | `policies/claude/<tier>`, `policies/codex/standard` | MDM or file management; `policy-accept.yml` checks it |
+  | Harness or `ug` version | the pin | `docs/toolchain.md`, the eval bundle's `claude_code_version` and `codex_version`, the client image | MDM packages; the eval Jobs |
+
+  `.github/workflows/config-check.yml` fails a pull request whose config names an MCP server that an allowlist misses, or a skill
+  version that has no folder.
+- **Roll out a new skill or MCP server version.** The eval Jobs give a run's agent the candidate (Job parameters `skills`, a version
+  folder relative to the repository root, and `mcp_servers`, Unity Catalog names) and record it with each trial (`harbor_trials.skills`,
+  `harbor_trials.mcp_servers`). A run with either needs a `variant` that names the candidate, so it never becomes the as-shipped
+  baseline. In the `cap-ci` terminal from the quickstart, from the repository root:
+  1. **Make the version:** copy `skills/<name>/v<N>` to `v<N+1>` and edit the copy; for an MCP server, create the new service under a
+     new name.
+  2. **Measure the current version** on the component's suite (`evals/harbor/suites/components/`; write one if it has none: tasks whose
+     verifier needs the component, so that a run without it fails):
+     `(cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/components/<name>.yaml,skills=skills/<name>/v<N>,variant=skill:<name>@v<N>)`.
+  3. **Measure the candidate against it:** the same with `v<N+1>` and `baseline_run_ids=job-<run ID of step 2>`. Its `gate` task
+     writes the verdict to `cap_evals.harbor_gate_results`: `improvement` or `no_detectable_change` lets the version go on;
+     `regression` stops it. Repeat both runs with `cap_harbor_codex` for Codex. Then run the as-shipped suite
+     (`suite=suites/regression.yaml`) with the candidate and `baseline_run_ids` set to the last canary, so a skill that helps its own tasks
+     doesn't hurt the rest.
+  4. **Stage it:** a pull request that puts the new name in `config/staging/` (and, for an MCP server, the allowlists in the staging
+     files). CI publishes the config; staging developers get the change at their next `ug configure`, or the next daily MDM run (where
+     Claude Code takes connection-backed MCP services only and no skills reach the machine, gaps 59 and 62).
+  5. **Promote it:** after the staging canary and the pilot, the same change in the `prod` files, in a second pull request.
+
+  For an MCP server, use `suites/components/mcp-sql.yaml` with `mcp_servers=system.ai.dbsql` as the model: its tasks need data that only
+  a data server can read, and the integrity scan marks a trial that writes through a SQL MCP tool as a hack. Codex trials on Databricks
+  Sandboxes also get Genie One from the platform, so for Codex the comparison is the current set against the set plus the candidate
+  (gap 64). The kit's example, and the
+  evidence that the gate tells a good version from a broken one, is the `release-notes` skill (`docs/evidence/m7-component-evals.md`).
+
+## 7. Routine work
 - **Rotate service-principal secrets before they expire.** The CI and probe secrets last 30 days. Mint a new one into the same Unity Catalog
   secret and copy it to the repo secret without printing it (command in `infra/terraform/workspace/README.md`).
 - **Probes and the runner.** The scheduled probes need a runner that can reach the workspace, in your network if the workspace has an IP
@@ -205,7 +248,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   orchestrator also removes the run's own token from every output file before the copy. Credentials you put in agent kwargs (such as Codex's
   `config`) are saved as given (`docs/evidence/m6-harbor-run-secrets.md`).
 
-## 7. When things go wrong
+## 8. When things go wrong
 **All kit service principals were deleted** (an automated account-wide sweep did this once, on 2026-11-01; recovery took about an hour).
 The order that worked then, with a human admin doing the first steps. Since 2026-11-04 Terraform no longer creates the principals: step 1
 is now the admin re-creating them as in `docs/quickstart.md` step 1, and the rest follows with the new IDs.
@@ -230,7 +273,7 @@ alert only re-evaluates hourly.
 `availableModels`. The 403 means the request used a retired bare name; use the service's full Unity Catalog name
 (`<catalog>.<schema>.<service>`).
 
-## 8. What the kit cannot do yet
+## 9. What the kit cannot do yet
 - Limit models server-side without the `system.ai` change (section 3): the coding-agent config's model list is applied by the client.
 - Show refused requests in the usage table, or alert on them.
 - Create the built-in usage dashboard or the unified trace table from code.

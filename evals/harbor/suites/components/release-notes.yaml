@@ -1,0 +1,7 @@
+# Component suite for the release-notes skill (skills/release-notes): three small changes whose verifier checks the code and the team's
+# changelog convention separately (rewards "code" and "convention"). Without the skill the convention fails; a good version passes it.
+# Run it with the Job parameters skills=<version root> and variant=skill:release-notes@<version> (docs/admin-playbook.md).
+tasks:
+  - path: tasks/components/release-notes/fix-rounding
+  - path: tasks/components/release-notes/fix-slug
+  - path: tasks/components/release-notes/add-precision

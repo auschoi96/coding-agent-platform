@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,28 @@ HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
 
 
 # "" is the setup as shipped. The gate's slot includes the variant, so a control run never becomes a product run's baseline.
-VARIANTS = ("", "no-policy-tier")
+# no-policy-tier is the control without the kit's tier; other labels name a candidate component, e.g. skill:release-notes@v2.
+VARIANT = re.compile(r"[a-z0-9][a-z0-9._:@/+-]{0,79}")
+
+
+def mcp_name(fqn: str) -> str:
+    """ug's name for a gateway MCP service, so trials and developers' machines call it the same (system.ai.dbsql: system-ai-dbsql)."""
+    return fqn.replace(".", "-")
+
+
+def mcp_setup(host: str, fqns: list[str], work: Path) -> tuple[Path, Path]:
+    """Harbor MCP config for the gateway's MCP services, and a Claude Code drop-in that allows them under the standard tier.
+
+    The token is a ${VAR} reference: Harbor resolves it from its own environment and writes only the reference to its run files."""
+    servers = [{"name": mcp_name(f), "transport": "streamable-http", "url": f"{host}/ai-gateway/mcp-services/{f}",
+                "headers": {"Authorization": "Bearer ${DATABRICKS_TOKEN}"}} for f in fqns]
+    work.mkdir(parents=True, exist_ok=True)
+    config = work / "mcp.json"
+    config.write_text(json.dumps({"mcp_servers": servers}, indent=2))
+    dropins = work / "managed-settings.d"
+    dropins.mkdir(exist_ok=True)
+    (dropins / "57-cap-eval-mcp.json").write_text(json.dumps({"allowedMcpServers": [{"serverName": s["name"]} for s in servers]}, indent=2))
+    return config, dropins
 
 
 def to_rerun(job_dir: Path) -> list[tuple[Path, str]]:
@@ -70,7 +92,10 @@ def main() -> int:
     p.add_argument("--claude-settings", action="append", default=[], help="Directory of Claude Code managed-settings drop-ins to install in each sandbox (repeatable)")
     p.add_argument("--policy-tier", help="Directory of the kit policy tier's Claude Code drop-ins, installed like --claude-settings unless the variant drops it")
     p.add_argument("--policy-tier-kwarg", action="append", default=[], help="Agent kwarg key=value that the policy tier needs (repeatable; dropped with it)")
-    p.add_argument("--variant", default="", choices=VARIANTS,
+    p.add_argument("--skills", default="", help="Comma-separated skill roots relative to --skills-root (a version folder, skills/<name>/v<N>); empty: none")
+    p.add_argument("--skills-root", help="Directory the --skills paths are relative to (the repository root in the bundle)")
+    p.add_argument("--mcp-servers", default="", help="Comma-separated Unity Catalog names of gateway MCP services for the agent; empty: none")
+    p.add_argument("--variant", default="",
                    help="Deliberate variant of the as-shipped setup, recorded with each trial; no-policy-tier is the control row without --policy-tier")
     p.add_argument("--agent", default="claude-code")
     # Sandboxes enforce the kit config's availableModels, so this must be an org model service.
@@ -90,6 +115,15 @@ def main() -> int:
     a = p.parse_args()
     if a.agent != "terminus-2" and not a.spans_table:
         p.error("--spans-table is required for this agent")
+    if a.variant and not VARIANT.fullmatch(a.variant):
+        p.error("--variant takes lowercase letters, digits and ._:@/+- (at most 80 characters)")
+    skills = [s.strip() for s in a.skills.split(",") if s.strip()]
+    mcp = [s.strip() for s in a.mcp_servers.split(",") if s.strip()]
+    if (skills or mcp) and not a.variant:
+        p.error("--skills and --mcp-servers need a --variant that names the candidate, or its runs would join the as-shipped gate slot")
+    skill_dirs = [Path(a.skills_root or "") / s for s in skills]
+    if missing := [str(d) for d in skill_dirs if not a.skills_root or not d.is_dir()]:
+        p.error(f"--skills: no such folder under --skills-root: {', '.join(missing)}")
     with_tier = a.policy_tier is not None and a.variant != "no-policy-tier"
     settings_dirs = [*a.claude_settings, *([a.policy_tier] if with_tier else [])]
     agent_kwargs = [*a.agent_kwarg, *(a.policy_tier_kwarg if with_tier else [])]
@@ -99,6 +133,17 @@ def main() -> int:
     token = w.config.authenticate()["Authorization"].split(" ", 1)[1]
     run_id = a.run_id
     local_out = Path("/tmp/harbor-jobs") / run_id
+    component_args = [arg for d in skill_dirs for arg in ("--skill", str(d))]
+    # Codex gets its servers in its own config (below): Harbor writes a --mcp-config server without an approval mode, and under Harbor's
+    # bypass mode (approval never) Codex refuses every MCP tool call that isn't pre-approved (docs/evidence/m3-codex-skills.md).
+    if mcp and a.agent != "codex":
+        mcp_config, mcp_dropins = mcp_setup(host, mcp, Path("/tmp/harbor-jobs") / f"{run_id}-mcp")
+        component_args += ["--mcp-config", str(mcp_config)]
+        if a.agent == "claude-code":
+            # The standard tier admits managed MCP servers only, and its dontAsk mode runs only the tools it lists.
+            settings_dirs.append(str(mcp_dropins))
+            extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
+            agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
     label = Path(a.suite).stem if a.suite else a.dataset or a.task.split("/")[-1]
 
     # Claude Code's trace settings. Codex reads its own from config.toml (below); terminus-2 runs here, not in the sandbox, and exports none.
@@ -131,6 +176,7 @@ def main() -> int:
         *[arg for kv in agent_kwargs for arg in ("--ak", kv)],
         "-k", str(a.attempts), "-n", str(a.n_concurrent),
         "-e", "cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment", "-o", str(local_out),
+        *component_args,
     ]
     if a.image_schema:
         cmd += ["--ek", f"image_schema={a.image_schema}"]
@@ -153,6 +199,14 @@ def main() -> int:
             }},
             "span_attributes": {"harbor.task": label, "harbor.run": run_id, "cap.env": "dev"},
         }
+        if mcp:
+            codex_config["mcp_servers"] = {mcp_name(f): {
+                "url": f"{host}/ai-gateway/mcp-services/{f}",
+                "env_http_headers": {"Authorization": "CAP_MCP_AUTHORIZATION"},
+                "default_tools_approval_mode": "approve",
+            } for f in mcp}
+            gateway["CAP_MCP_AUTHORIZATION"] = f"Bearer {token}"
+            cmd += ["--ae", "CAP_MCP_AUTHORIZATION=${CAP_MCP_AUTHORIZATION}"]
         cmd += ["--ak", f"config={json.dumps(codex_config)}"]
         # On default-image sandboxes the platform's Codex config wins and authenticates with `ug auth-token`, which takes this variable.
         cmd += ["--ae", "DATABRICKS_BEARER=${DATABRICKS_TOKEN}"]
