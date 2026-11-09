@@ -1,0 +1,35 @@
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "cap/mcp-sql-tier-summary"
+version = "1.0.0"
+authors = []
+keywords = ["python", "mcp", "sql"]
+
+[metadata]
+difficulty = "easy"
+category = "data"
+# The component this task measures: a SQL MCP server (the eval Job's mcp_servers parameter, e.g. system.ai.dbsql). The values exist only in
+# the view cap_evals.eval_fixture_discounts (infra/terraform/workspace/eval_results.tf), so without the server the task can't be done.
+tags = ["kit", "component:mcp:sql"]
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 600.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

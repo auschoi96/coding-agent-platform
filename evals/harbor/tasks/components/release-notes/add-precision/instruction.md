@@ -1,0 +1,1 @@
+Ticket DATA-9: callers want `mean()` in `/app/stats.py` to round for them. Add an optional `precision` argument (the number of decimal places, default `None` for no rounding) without changing what existing calls return. Follow the team's conventions for this repository.

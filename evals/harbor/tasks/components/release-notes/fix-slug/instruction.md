@@ -1,0 +1,1 @@
+Ticket WEB-77: `slugify()` in `/app/text.py` leaves repeated and trailing hyphens ('Hello,  World!' gives 'hello---world-' instead of 'hello-world'). Fix it, and follow the team's conventions for this repository.

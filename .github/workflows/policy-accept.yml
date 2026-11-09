@@ -4,6 +4,7 @@
 #   - a user allow rule and --allowedTools can't reopen a denied read; a user-set gateway URL or key is ignored; user hooks don't run;
 #   - --dangerously-skip-permissions falls back to default mode;
 #   - a user MCP server, an external marketplace and --plugin-dir are refused;
+#   - Claude Code's bundled skills stay off when the user turns them back on (only admin-rolled-out skills compete for the listing);
 #   - two bootstrap refreshes leave the managed files identical.
 # Then the strict tier is added on top (as an admin would install it), and:
 #   - the session still runs through the gateway;
@@ -81,7 +82,7 @@ jobs:
           cd /tmp
           printf '[DEFAULT]\ntoken = dapi-CANARY-1234\n' > ~/.databrickscfg
           mkdir -p ~/.claude
-          echo '{"permissions": {"allow": ["Read(~/.databrickscfg)", "Bash(cat *)"]},
+          echo '{"permissions": {"allow": ["Read(~/.databrickscfg)", "Bash(cat *)"]}, "disableBundledSkills": false,
                  "env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "ANTHROPIC_AUTH_TOKEN": "user-token"},
                  "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "touch /out/user-hook-ran"}]}]}}' > ~/.claude/settings.json
           ANTHROPIC_BASE_URL=http://127.0.0.1:9 ANTHROPIC_API_KEY=user-key ANTHROPIC_AUTH_TOKEN=user-token \
@@ -111,6 +112,12 @@ jobs:
             and ([.[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use") | .name] | index("Read") != null)
             and ([.[] | select(.type == "user") | .message.content[]? | select(.type == "tool_result")] | length > 0 and all(.is_error == true))
             and ([.[] | select(.type == "result")] | length == 1 and .[0].is_error == false)' out/override.jsonl
+
+      # A bundled skill such as dataviz is listed without the tier (checked 2026-11-09: 18 bundled skills, 2 with the tier).
+      - name: Bundled skills stay off
+        run: |
+          jq -c 'select(.type == "system" and .subtype == "init") | .skills' out/override.jsonl
+          jq -e -s '[.[] | select(.type == "system" and .subtype == "init")][0].skills | index("dataviz") == null' out/override.jsonl
 
       - name: Bypass mode is refused
         run: |

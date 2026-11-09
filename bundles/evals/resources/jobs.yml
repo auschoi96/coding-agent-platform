@@ -39,8 +39,15 @@ resources:
         - name: baseline_run_ids
           default: ""
         # Empty: as shipped. no-policy-tier is the control row without the kit's policy tier (and the permission settings it needs),
-        # in its own gate slot.
+        # in its own gate slot. A candidate component's runs name it here, e.g. skill:release-notes@v2.
         - name: variant
+          default: ""
+        # A candidate component for this run (docs/admin-playbook.md, "Roll out a new skill or MCP server version"), comma-separated:
+        # skill version folders relative to the repository root (skills/<name>/v<N>) and gateway MCP services by Unity Catalog name.
+        # Either needs a variant. Empty: none.
+        - name: skills
+          default: ""
+        - name: mcp_servers
           default: ""
       environments:
         - environment_key: harbor
@@ -119,9 +126,15 @@ resources:
               - --policy-tier-kwarg
               - permission_mode=dontAsk
               - --policy-tier-kwarg
-              - allowed_tools=Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,Agent,WebFetch
+              - allowed_tools=Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,Agent,WebFetch,Skill
               - --variant
               - "{{job.parameters.variant}}"
+              - --skills
+              - "{{job.parameters.skills}}"
+              - --skills-root
+              - ${workspace.file_path}
+              - --mcp-servers
+              - "{{job.parameters.mcp_servers}}"
               - --run-id
               - job-{{job.run_id}}
               - --volume
@@ -306,6 +319,13 @@ resources:
           default: "4"
         - name: baseline_run_ids
           default: ""
+        # As in cap-harbor-regression.
+        - name: variant
+          default: ""
+        - name: skills
+          default: ""
+        - name: mcp_servers
+          default: ""
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -337,6 +357,14 @@ resources:
               - ${var.codex_version}
               - --agent-kwarg
               - reasoning_effort={{job.parameters.reasoning_effort}}
+              - --variant
+              - "{{job.parameters.variant}}"
+              - --skills
+              - "{{job.parameters.skills}}"
+              - --skills-root
+              - ${workspace.file_path}
+              - --mcp-servers
+              - "{{job.parameters.mcp_servers}}"
               - --attempts
               - "{{job.parameters.attempts}}"
               - --n-concurrent

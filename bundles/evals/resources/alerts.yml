@@ -10,7 +10,9 @@ resources:
         FROM (
           SELECT verdict
           FROM ${var.catalog}.cap_evals.harbor_gate_results
-          WHERE gated_at >= current_timestamp() - INTERVAL ${var.eval_alert_window_hours} HOURS
+          -- As-shipped runs only: a candidate component's verdict (docs/admin-playbook.md section 6) or a control row's is read by whoever
+          -- ran it, and a rejected candidate isn't drift.
+          WHERE gated_at >= current_timestamp() - INTERVAL ${var.eval_alert_window_hours} HOURS AND variant IS NULL
           QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
         )
         WHERE verdict = 'regression'

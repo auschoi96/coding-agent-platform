@@ -1,0 +1,1 @@
+Ticket PAY-142: invoice totals are sometimes a cent short. `total()` in `/app/billing.py` must round halves up: a sum of 2.675 has to give 2.68. Fix it, and follow the team's conventions for this repository.

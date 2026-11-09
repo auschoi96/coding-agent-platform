@@ -19,6 +19,10 @@ machines (step 8).
 
 `docs/prerequisites.md` lists what the account, workspace and network need. Run every command below from the repository's root folder.
 
+**Staging and production.** Install the kit once per workspace from the same repository: this guide with `KIT_ENV=staging` in a staging
+workspace, then again with `KIT_ENV=prod` in production. A new model, MCP server, skill or policy then goes to staging first and reaches
+production in a second pull request, after its evals (`docs/admin-playbook.md` section 6). One workspace is enough to start.
+
 **Who gets what.** `infra/terraform/workspace/README.md`, "Identities", has the full list.
 
 | Principal | Access |
