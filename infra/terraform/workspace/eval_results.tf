@@ -173,6 +173,17 @@ resource "databricks_sql_table" "harbor_trials" {
     type    = "string"
     comment = "Deliberate variant of the as-shipped setup, for example no-policy-tier (a control row without the kit's policy tier). Null: as shipped. The gate's slot includes it, so a variant never becomes another run's baseline."
   }
+  # Also last, for the same reason: what the trial's agent was given, so a component version's runs can be told apart (docs/admin-playbook.md).
+  column {
+    name    = "skills"
+    type    = "array<string>"
+    comment = "Skills installed for the agent, as <name>@<Harbor's sha256 digest of the skill folder> from the run's lock.json. Empty: none."
+  }
+  column {
+    name    = "mcp_servers"
+    type    = "array<string>"
+    comment = "MCP servers configured for the agent, as <name>=<url>. Empty: none from the eval Job (a task can still declare its own)."
+  }
 
   # The provider creates managed Delta tables with CREATE OR REPLACE, so a replacement would swap the history for an empty table. If state
   # is lost, import the table instead of applying (README).
@@ -180,6 +191,19 @@ resource "databricks_sql_table" "harbor_trials" {
     prevent_destroy = true
   }
   depends_on = [databricks_grant.evals_ci]
+}
+
+# Fixed data for the MCP component suite (evals/harbor/suites/components/mcp-sql.yaml): a trial's agent can read these values only through
+# a SQL MCP server, and its verifier knows them. A view over literals, so nothing writes to it.
+resource "databricks_sql_table" "eval_fixture_discounts" {
+  catalog_name    = var.catalog
+  schema_name     = "cap_evals"
+  name            = "eval_fixture_discounts"
+  table_type      = "VIEW"
+  warehouse_id    = var.warehouse_id
+  comment         = "Discount rates per customer tier for the MCP component eval. Changing a value breaks that suite's verifier."
+  view_definition = "SELECT tier, CAST(discount_pct AS DOUBLE) AS discount_pct FROM VALUES ('bronze', 3.25), ('silver', 6.5), ('gold', 9.75), ('platinum', 14.0), ('staff', 22.5) AS t(tier, discount_pct)"
+  depends_on      = [databricks_grant.evals_ci]
 }
 
 resource "databricks_sql_table" "harbor_trial_usage" {
@@ -599,6 +623,13 @@ resource "databricks_grant" "harbor_quality_eval" {
   table      = databricks_sql_table.harbor_quality.id
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["SELECT", "MODIFY"]
+}
+
+# Trials of the MCP component suite query it as cap-eval through the dbsql MCP server.
+resource "databricks_grant" "eval_fixture_discounts_eval" {
+  table      = databricks_sql_table.eval_fixture_discounts.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
 }
 
 # The regression gate (evals/harbor/gate.py) runs as cap-eval and reads each trial's gateway rows.
