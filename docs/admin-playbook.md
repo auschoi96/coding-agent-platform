@@ -86,8 +86,15 @@ missing canary, look at the Jobs' run history: a failed task, or a `gate` task t
 has no error-code column), or the budget block (its response is undocumented). The usage table keeps no 403, 404 or 429 rows reliably (`m2-kill-switch.md`, `m1-probes-t0.md`).
 
 ## 5. The client fleet
-- **Install the managed files with your MDM** (macOS profile) or file management (Linux): the routing file, the standard tier, optionally the
-  strict tier and the tracing tier (`policies/claude/README.md`, `policies/codex/README.md`). Pin the harness and `ug` versions.
+- **Roll out with MDM where you have one** (macOS; `docs/quickstart.md` step 8): a daily MDM policy runs `ug`'s provisioning script
+  (pinned) as root with `cap-provisioning`'s read-only secret, and `ug configure --global` writes each agent's routing and models from the
+  published config. A config change you publish reaches devices at the next daily run; policy files still go out as MDM packages: the MCP
+  allowlist, the standard tier, optionally the strict and tracing tiers. Rotate `cap-provisioning`'s secret often: it sits in every
+  device's policy. On this path Claude Code gets only connection-backed MCP services (gap 59) and no workspace skills (gap 62).
+- **Without MDM** (Linux, Windows, or no MDM): install the routing file, the MCP allowlist and the tiers with file management or by hand,
+  and each developer installs `ug` (v0.2.1) and runs `ug login`. Model changes mean redeploying the routing file too.
+- **Either way:** pin the harness versions (`docs/toolchain.md`); `policies/claude/README.md` and `policies/codex/README.md` list the
+  files.
 - **Tiers.** Standard: no bypass mode, managed hooks and MCP allowlist only, no external marketplaces, and the model cannot read Databricks credential files. Strict adds
   managed-only permission rules and no Remote Control. `policy-accept.yml` tries to undo each setting as a user on every PR.
 - **Optional MLflow tracing tier** (Claude Code): a managed, force-enabled plugin writes finished sessions, **prompts and responses in

@@ -26,6 +26,7 @@ machines (step 8).
 | `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway` and `system.billing`. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
 | `cap-probe` | Consumer entitlement. `USE CATALOG`. `EXECUTE` on the three org services. Read and write on the opt-in tracing tables. |
 | `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Runs the eval Jobs. |
+| `cap-provisioning` (optional, for rollout with MDM, step 8) | Workspace access only. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services. Its secret is limited to the `ai-gateway:read` and `unity-catalog:read` scopes, which can read the config and list models but can't call a model (checked: inference requests fail with 403). |
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, and `EXECUTE` on the three services. The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
 | Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG`, plus `SELECT` on the usage views and the eval tables. |
 
@@ -107,6 +108,8 @@ Lakebase or Sandboxes before anything is created.
 for name in cap-ci cap-probe cap-eval; do databricks service-principals create --display-name $name; done
 # Only if you'll build your own eval task images (step 7):
 # databricks service-principals create --display-name cap-image-publisher
+# Only if you'll roll out to developer machines with MDM (step 8):
+# databricks service-principals create --display-name cap-provisioning
 databricks service-principals list --filter 'displayName sw "cap-"' -o json \
   | jq -r '.[] | (.displayName | ascii_upcase | gsub("-"; "_")) as $n | "export \($n)_APP_ID=\(.applicationId) \($n)_ID=\(.id)"' >> ~/cap-values.sh
 source ~/cap-values.sh && grep CAP_ ~/cap-values.sh     # one line per SP
@@ -162,7 +165,8 @@ EOF
 ```
 
 If you created `cap-image-publisher`, also run
-`echo "image_publisher_client_id = \"$CAP_IMAGE_PUBLISHER_APP_ID\"" >> infra/terraform/workspace/env/$KIT_ENV.tfvars`. If you add eval
+`echo "image_publisher_client_id = \"$CAP_IMAGE_PUBLISHER_APP_ID\"" >> infra/terraform/workspace/env/$KIT_ENV.tfvars`, and for
+`cap-provisioning`, `echo "provisioning_client_id = \"$CAP_PROVISIONING_APP_ID\"" >> infra/terraform/workspace/env/$KIT_ENV.tfvars`. If you add eval
 reviewers later, add each one to both `eval_readers` and the evals target's `integrity_reviewers`.
 
 The coding-agent config and the developers' managed files: copy the kit's `dev` folders and swap in your catalog, host and kit folder.
@@ -331,17 +335,63 @@ Registry versions can't be deleted, so push only images you've checked. Once the
 `canary_pause_status: UNPAUSED` in the evals target and deploy again to start the nightly run.
 
 ## 8. Developers' machines
-Install with your device management (a macOS profile, or file management on Linux). The files are system-wide, so try them on a test
-machine or container first, not on a laptop that already runs another coding-agent setup.
+Two ways to get there, with the same policy files. Both write system-wide files, so try them on a test machine or container first, not
+on a laptop that already runs another coding-agent setup. The strict and tracing tiers are opt-in in both (the two READMEs under
+`policies/`). `docs/admin-playbook.md` covers the rest: models, health, routine work and incidents.
+
+### With MDM (macOS; the easiest way if you have one)
+Databricks' [MDM rollout](https://docs.databricks.com/aws/en/ai-gateway/coding-agent-rollout): an MDM policy runs `ug`'s provisioning
+script as root once a day. It installs `ug`, the Databricks CLI, Claude Code and Codex under `/usr/local`, then runs
+`ug configure --global` with a short-lived `cap-provisioning` token. That writes each agent's machine-wide settings (gateway, models,
+the auth helper) and the workspace policy `/etc/unitygateway/managed-settings.json` from the config you published in step 4, so a
+change you publish reaches every device at its next daily run. Developers launch without sudo and sign in as themselves.
+
+1. **Mint `cap-provisioning`'s secret** with only the two read scopes and a short lifetime. It goes into the MDM policy, where local
+   users can read it with `ps` while the script runs, so it can read the config and list models but not call a model:
+   ```bash
+   databricks service-principal-secrets-proxy create $CAP_PROVISIONING_ID -o json \
+     --json '{"lifetime": "2592000s", "scopes": ["ai-gateway:read", "unity-catalog:read"]}' | jq -r .secret | pbcopy
+   ```
+2. **Pin the script.** `ug`'s `scripts/mdm/macos-provision.sh` reinstalls `ug` from its default branch on every run; the kit pins it to the
+   tested commit with a one-line edit:
+   ```bash
+   UG=83d9e3b5938506ed06474a26d299c5783cf0cb68
+   curl -fsSL -o macos-provision.sh "https://raw.githubusercontent.com/databricks/unity-gateway/$UG/scripts/mdm/macos-provision.sh"
+   echo "cb611d9dcb1977a46fbb15724ad30272ad757971b3191f48a1b721ee2635f592  macos-provision.sh" | shasum -a 256 -c -
+   perl -pi -e 's#uv tool install --force "git\+\$UG_REPO"#uv tool install --force "git+\$UG_REPO\@'"$UG"'"#' macos-provision.sh
+   echo "8e67dc6994fb63b88041f2b4de40fb7395614ddb24604ae4a9796d286e5ce489  macos-provision.sh" | shasum -a 256 -c -
+   pbcopy < macos-provision.sh
+   ```
+   Paste it into your MDM and set up the daily policy as the Databricks page describes (in Jamf Pro: parameters 4 to 6 are the
+   workspace URL, `$CAP_PROVISIONING_APP_ID` and the secret). Scope it to a few pilot machines first.
+3. **Install the kit's policy files with the same MDM** (a package, before the policy's first run):
+
+   | Tool | Files from this repository | Where they go |
+   |---|---|---|
+   | Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/55-cap-mcp.json` (the MCP allowlist) and `policies/claude/standard/managed-settings.d/60-cap-standard.json` (the standard tier). Not `50-cap-gateway.json`: `ug` writes the routing itself. | `/Library/Application Support/ClaudeCode/managed-settings.d/` |
+   | Codex | `policies/codex/$KIT_ENV/managed_config.toml` (`ug` keeps its analytics-off line and adds its own keys), `policies/codex/$KIT_ENV/model-catalog.json`, and the standard tier with its MCP allowlist pointed at the shared `ug`: `perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#' policies/codex/standard/requirements.toml` | `/etc/codex/` |
+
+   Also install Claude Code and Codex at the versions in `docs/toolchain.md` into `/usr/local/bin`: the script installs the latest only
+   when they're missing, and never updates them.
+4. **Developers** run `UG_SKIP_OS_SETTINGS=1 ug claude` or `UG_SKIP_OS_SETTINGS=1 ug codex` (or export the variable in their shell
+   profile); a bare `claude` works too. The first launch opens a browser to sign in to Databricks.
+
+Limits (`docs/gaps.md` 59 to 62): macOS only, because `ug` has no Linux or Windows script yet; on this path Claude Code gets only MCP
+services backed by a connection, not internal ones such as Genie One (Codex gets them all), and no workspace skills reach the machine;
+`ug` is pinned to a commit after v0.2.1, so it differs from the path below. The kit tested these
+steps on Linux in the client container and the macOS script only with `bash -n` (`docs/evidence/m7-mdm-rollout.md`).
+
+### Without MDM
+Whoever manages each machine installs the files (file management on Linux, or by hand), and each developer installs `ug`:
 
 | Tool | Files from this repository | Where they go |
 |---|---|---|
-| Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json` (routing) and `policies/claude/standard/managed-settings.d/60-cap-standard.json` (the standard tier) | `managed-settings.d/` in `/etc/claude-code/` (Linux) or `/Library/Application Support/ClaudeCode/` (macOS), or the same keys in an MDM profile (`policies/claude/README.md`) |
+| Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json` (routing), `55-cap-mcp.json` beside it (the MCP allowlist) and `policies/claude/standard/managed-settings.d/60-cap-standard.json` (the standard tier) | `managed-settings.d/` in `/etc/claude-code/` (Linux) or `/Library/Application Support/ClaudeCode/` (macOS) |
 | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/standard/requirements.toml` | `/etc/codex/` (`policies/codex/README.md`) |
 | `ug` | `uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"` | each user; then `ug login` |
 
-The strict and tracing tiers are opt-in (the two READMEs). Pin Claude Code and Codex at the versions in `docs/toolchain.md`. Headless use
-needs a service principal and a bearer token. `docs/admin-playbook.md` covers the rest: models, health, routine work and incidents.
+Pin Claude Code and Codex at the versions in `docs/toolchain.md`. Model changes need the routing file updated and redeployed here, because
+it carries the model list. Headless use needs a service principal and a bearer token.
 
 ## 9. Secrets and rotation
 - **Rotate** each SP's secret before its `expire_time` (step 1's `list` command). Mint a new secret (step 1's command), replace it wherever

@@ -5,6 +5,7 @@ output "service_principals" {
     probe           = data.databricks_service_principal.probe.application_id
     image_publisher = try(data.databricks_service_principal.image_publisher[0].application_id, null)
     eval            = data.databricks_service_principal.eval.application_id
+    provisioning    = try(data.databricks_service_principal.provisioning[0].application_id, null)
   }
 }
 

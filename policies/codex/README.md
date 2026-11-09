@@ -2,14 +2,23 @@
 
 Codex CLI managed files. Codex reads one system config and one requirements file, so they don't merge like Claude Code's drop-ins:
 
-| File | Linux path | macOS (`com.openai.codex` profile) |
-|---|---|---|
-| `<env>/managed_config.toml` | `/etc/codex/managed_config.toml` | `config_toml_base64` |
-| `standard/requirements.toml` | `/etc/codex/requirements.toml` | `requirements_toml_base64` |
-| `<env>/model-catalog.json` | `/etc/codex/model-catalog.json` | the same path, installed by the MDM package |
+| File | Path (Linux and macOS) |
+|---|---|
+| `<env>/managed_config.toml` | `/etc/codex/managed_config.toml` |
+| `standard/requirements.toml` | `/etc/codex/requirements.toml` |
+| `<env>/model-catalog.json` | `/etc/codex/model-catalog.json` |
 
-`managed_config.toml` outranks user config and `-c` flags. `ug` writes the routing (provider, base URL, auth command, model, model
-catalog) to the user's `~/.codex/`. In MDM mode it writes nothing under `/etc/codex/`, so these files are the administrator's.
+A macOS `com.openai.codex` configuration profile (`config_toml_base64`, `requirements_toml_base64`) outranks these files, but `ug` no longer
+ships profile templates and writes the files itself on the MDM path, so the kit uses the files.
+
+`managed_config.toml` outranks user config and `-c` flags. Without MDM, `ug` writes the routing (provider, base URL, auth command, model,
+model catalog) to the user's `~/.codex/` and nothing under `/etc/codex/`, so these files are the administrator's.
+
+**With MDM** (`docs/quickstart.md` step 8), `ug configure --global` runs as root and writes the routing and the MCP servers into
+`/etc/codex/managed_config.toml` itself. It keeps the keys it doesn't own, so install the kit's file first: its
+`[analytics] enabled = false` survives, and `ug` replaces its MCP entries with ones that run the shared `/usr/local/bin/ug`. Install the
+standard tier with that command in its allowlist (`perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#'`), or Codex disables
+the servers. Checked in the client container with `ug` at `83d9e3b` (`docs/evidence/m7-mdm-rollout.md`).
 
 **Model catalog.** `ug` gives Codex default metadata for a UC service name (a 32k window and reasoning effort `none`), and GPT models
 reject `none` with a `400` (gap 39). `<env>/model-catalog.json` holds the backing model's entry from Codex's own bundled catalog,

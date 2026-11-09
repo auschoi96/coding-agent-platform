@@ -5,8 +5,8 @@ A reusable template that gives an enterprise the coding-agent experience Databri
 ![Architecture](docs/architecture.png)
 
 - **Harnesses:** any harness `ug` launches (Claude Code, Codex, Copilot CLI, Cursor Agent, Gemini CLI, OpenCode, Kilo, Pi), governed to the depth each one supports (`docs/harness-tiers.md`). A harness counts as Isaac-grade when it passes Isaac's 14-item new-agent checklist.
-- **Fleet control plane:** Unity Gateway (models, MCP services, skills, grants, rate limits, budgets, smart routing) plus the managed coding-agent config, rolled out with `ug`'s official MDM bootstrap.
-- **Policy:** each harness's native managed settings, delivered as MDM configuration profiles on macOS and managed files on Linux. The kit never edits the keys `ug` owns.
+- **Fleet control plane:** Unity Gateway (models, MCP services, skills, grants, rate limits, budgets, smart routing) plus the managed coding-agent config. Two ways onto developer machines (`docs/quickstart.md` step 8): with MDM, Databricks' rollout, where a daily MDM policy runs `ug configure --global` as root with a read-only provisioning SP, so a published config change reaches every device the next day; without MDM, the kit's managed files plus a per-user `ug`.
+- **Policy:** each harness's native managed settings, installed as managed files (`policies/claude`, `policies/codex`). The kit never edits the keys `ug` owns.
 - **Infrastructure as code:**
   - Terraform: SPs, grants, policies, and the coding-agent config (through the open-source `restful` provider).
   - DABs: UC, gateway, observability and skills-sync resources.

@@ -31,13 +31,5 @@
         "label": "Coding fast (Claude Haiku 5.5)"
       }
     ]
-  },
-  "allowedMcpServers": [
-    {
-      "serverName": "system-ai-genie_one_mcp"
-    },
-    {
-      "serverName": "web_search"
-    }
-  ]
+  }
 }
