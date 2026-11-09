@@ -23,8 +23,9 @@ locals {
   }
   catalog_users = setsubtract(
     setunion(var.model_service_users, var.obs_readers, var.eval_readers, var.trace_writers),
-    compact([var.ci_client_id, var.probe_client_id, var.eval_client_id, var.image_publisher_client_id]),
+    compact([var.ci_client_id, var.probe_client_id, var.eval_client_id, var.image_publisher_client_id, var.provisioning_client_id]),
   )
+  provisioning_services = var.provisioning_client_id == null ? toset([]) : local.live_model_services
 }
 
 # ---- Service principals ----------------------------------------------------------
@@ -63,6 +64,19 @@ resource "databricks_entitlements" "eval" {
   service_principal_id  = data.databricks_service_principal.eval.id
   workspace_access      = true
   databricks_sql_access = true
+}
+
+# Reads the coding-agent config and lists models while an MDM policy runs `ug configure --global` on a developer machine. Developers
+# then sign in as themselves. Its secret sits in every device's MDM policy, so nothing beyond what that read needs. Optional.
+data "databricks_service_principal" "provisioning" {
+  count          = var.provisioning_client_id == null ? 0 : 1
+  application_id = var.provisioning_client_id
+}
+
+resource "databricks_entitlements" "provisioning" {
+  count                = var.provisioning_client_id == null ? 0 : 1
+  service_principal_id = data.databricks_service_principal.provisioning[0].id
+  workspace_access     = true
 }
 
 # Until 2026-11-04 this configuration created the SPs. Forget those resources without deleting the SPs.
@@ -178,6 +192,20 @@ resource "databricks_grant" "gateway_probe" {
   privileges = ["USE_SCHEMA"]
 }
 
+resource "databricks_grant" "catalog_provisioning" {
+  count      = var.provisioning_client_id == null ? 0 : 1
+  catalog    = var.catalog
+  principal  = data.databricks_service_principal.provisioning[0].application_id
+  privileges = ["USE_CATALOG"]
+}
+
+resource "databricks_grant" "gateway_provisioning" {
+  count      = var.provisioning_client_id == null ? 0 : 1
+  schema     = local.gateway_schema
+  principal  = data.databricks_service_principal.provisioning[0].application_id
+  privileges = ["USE_SCHEMA"]
+}
+
 resource "databricks_grant" "catalog_eval" {
   catalog    = var.catalog
   principal  = data.databricks_service_principal.eval.application_id
@@ -276,6 +304,14 @@ resource "databricks_grant" "model_service_eval" {
   for_each      = local.live_model_services
   model_service = "${local.gateway_schema}.${each.key}"
   principal     = data.databricks_service_principal.eval.application_id
+  privileges    = ["EXECUTE"]
+}
+
+# ug configure lists only the services the caller can use. A killed service drops out of the next MDM run's configuration too.
+resource "databricks_grant" "model_service_provisioning" {
+  for_each      = local.provisioning_services
+  model_service = "${local.gateway_schema}.${each.key}"
+  principal     = data.databricks_service_principal.provisioning[0].application_id
   privileges    = ["EXECUTE"]
 }
 

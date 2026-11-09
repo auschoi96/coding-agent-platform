@@ -55,11 +55,14 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 ## Developers' machines
 | Prerequisite | Scope | Why |
 |---|---|---|
-| Device management or config management that installs the managed settings (`/etc/claude-code/managed-settings.d/` on Linux, a profile on macOS; Codex's managed files) | Required | The managed files are what enforce the policy tiers on a bare `claude` or `codex` (`m1-client-e2e.md`). |
+| Device management or config management that installs the managed settings (`managed-settings.d/` drop-ins for Claude Code, Codex's files in `/etc/codex/`), or someone who installs them on each machine | Required | The managed files are what enforce the policy tiers on a bare `claude` or `codex` (`m1-client-e2e.md`). |
 | Claude Code, Codex and the Databricks CLI pre-installed at the pinned versions | Required | `ug configure` otherwise installs the latest, and installs the Databricks CLI with `sudo` (`m1-client-e2e.md`, `docs/toolchain.md`). |
 | PyPI and GitHub reachable for `ug`'s install, or a mirror | If your network restricts egress | `ug` installs from its git tag (`UG_INSTALL_SPEC`). |
 | `~/.local/bin` on `PATH` | Required | The managed `apiKeyHelper` runs `ug auth-token`; without it every call fails with `ug: not found` (`m1-probes-t0.md`). |
 | Per-user OAuth (`ug login`) for people; an SP and a bearer (`DATABRICKS_BEARER`) for headless use | Required | The CLI's `auth token` is U2M only. |
+| **With MDM** (`docs/quickstart.md` step 8): macOS 12 or later in an MDM that runs a root script on a schedule (the Databricks page uses Jamf Pro) | If you roll out with MDM | `ug`'s provisioning script is macOS-only (gap 60). |
+| **With MDM:** devices reach the workspace URL, PyPI (`pypi.org`, `files.pythonhosted.org`), GitHub (`github.com`, `raw.githubusercontent.com`), `astral.sh` and `downloads.claude.ai`, and have the Command Line Tools (or may install them, about 1 GB) | If you roll out with MDM | The script installs `uv`, a Python and `ug` from git, and Claude Code and Codex when missing (`ug` `scripts/mdm/macos-setup.md`). |
+| **With MDM:** the `cap-provisioning` SP (step 1) with a secret limited to `ai-gateway:read` and `unity-catalog:read` | If you roll out with MDM | `ug configure` reads the config and lists models with it; the read scopes can't call a model (403, `m7-mdm-rollout.md`). |
 
 ## Eval layer
 | Prerequisite | Scope | Why |

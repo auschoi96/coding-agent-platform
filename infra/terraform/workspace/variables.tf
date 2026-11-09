@@ -115,6 +115,12 @@ variable "image_publisher_client_id" {
   default     = null
 }
 
+variable "provisioning_client_id" {
+  description = "Application ID of cap-provisioning, the service principal an MDM policy uses to run `ug configure --global` on developer machines (docs/quickstart.md step 8, with MDM). Its secret is in every device's MDM policy, so it gets only the workspace-access entitlement and what ug configure reads: USE_CATALOG, USE_SCHEMA on cap_gateway and EXECUTE on the org services (without EXECUTE, ug finds no models and configures no agent). Mint its secret with only the ai-gateway:read and unity-catalog:read scopes. Optional: null skips it."
+  type        = string
+  default     = null
+}
+
 variable "ci_client_secret" {
   description = "OAuth secret of cap-ci: GitHub secret DATABRICKS_CLIENT_SECRET in CI, UC secret cap_secrets.cap_ci_oauth locally."
   type        = string
