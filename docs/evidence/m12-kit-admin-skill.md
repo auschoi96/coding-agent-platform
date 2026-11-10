@@ -115,3 +115,12 @@ A reviewing session read the merged skill and found five problems; four are fixe
 | The eval grades only step 2's file edits: not asking before each step, stopping before workspace-wide changes, the handoff blocks, or the resume checks against a live workspace | Open: needs a decision on how much of the rest to eval |
 
 After the fixes: oracle 1, null agent 0, all five config-check steps pass, `ruff` clean.
+
+**The fixture check's first CI run found a real bug** (PR #93, job `130204107387`): `diff: …/environment/app/infra/terraform/workspace/env/dev.tfvars:
+No such file or directory`. The repository's `.gitignore` has `*.tfvars` and exempts only the top-level `infra/terraform/workspace/env/`,
+so #91 committed 35 of the fixture's 36 files, without `dev.tfvars`. On Databricks every run would have scored 0, the oracle included:
+`main`'s committed fixture (from `git archive origin/main`) has no `infra/terraform/workspace/env/` folder at all, so step 2's
+`prod.tfvars` write fails, and the model step inside the trial finds no `env/dev.tfvars` (oracle there: `{"reward": 0, "files": 0,
+"choices": 0, "scope": 0}`). Every local run had the file in the working tree, so none saw it. On this branch's `git archive HEAD`, all
+five config-check steps pass and the oracle scores 1. Fixed by tracking the file with `git add -f` (tracked files ignore `.gitignore`); `.gitignore` itself is unchanged, and the
+fixture's `README.md` says to do the same for any new `.tfvars`.

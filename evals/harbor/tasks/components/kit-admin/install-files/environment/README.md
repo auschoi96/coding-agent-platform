@@ -14,5 +14,9 @@ while read -r p; do
 done < "$T/fixture-paths.txt"
 ```
 
+The copy of `infra/terraform/workspace/env/dev.tfvars` matches the repository's `*.tfvars` ignore rule, which exempts only the
+top-level `env/` folder. It's tracked with `git add -f`, so a refresh updates it like any other file; a new `.tfvars` in the list needs
+`git add -f` too, or CI's checkout won't have it (the fixture check then fails with "No such file or directory").
+
 Then check the task again: the oracle (`solution/solve.sh`) must score 1 and the null agent 0. If step 2 changed, update `solve.sh` and
 `tests/check_install.py` to match.
