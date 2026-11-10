@@ -1,6 +1,8 @@
 # Static check, no workspace access: each environment's coding-agent config and the files that must agree with it
 # (docs/admin-playbook.md section 6). Every MCP server the config names is in that environment's Claude Code allowlist, its Codex managed
-# config and the standard tier's allowlist, and nothing else is; every skill it names is <name>-v<N> with a folder skills/<name>/v<N>.
+# config and the standard tier's allowlist, and nothing else is; every skill it names is <name>-v<N> with a folder skills/<name>/v<N>;
+# every agent's default models are in its static model list, and Claude Code's list equals the routing drop-in's availableModels and
+# model picker (the path without MDM), whose defaults are in it too.
 # It reads only the repository, so it runs on GitHub's hosted runners.
 name: config-check
 
@@ -55,5 +57,33 @@ jobs:
               fi
             done
             echo "$env: checked $(jq -r '[.mcp_servers.names[]?] | length' "$cfg") MCP servers and $(jq -r '[.skills.names[]?] | length' "$cfg") skills"
+          done
+          exit $status
+      - name: Model lists and defaults agree with the routing drop-in
+        # While the config file is what Terraform publishes. Once an admin app publishes the config instead, this compares stale files.
+        shell: bash
+        run: |
+          status=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          for cfg in config/*/coding-agent-config.json; do
+            env=$(basename "$(dirname "$cfg")")
+            bad=$(jq -r '.enabled_agents[] | select(.config.models.model_services) | .agent as $a | .config.models.model_services as $l
+              | (.config.default_models // {}) | to_entries[] | select(.value as $v | ($l | index($v)) == null) | "\($a) \(.key)=\(.value)"' "$cfg")
+            [ -z "$bad" ] || fail "$cfg" "$env: defaults not in the agent's model_services: $bad"
+            drop="policies/claude/$env/managed-settings.d/50-cap-gateway.json"
+            [ -f "$drop" ] || continue
+            # Only a static list can be compared; a unity_catalog_location or model_provider_service is resolved per developer.
+            jq -e 'any(.enabled_agents[]; .agent == "CODING_AGENT_CLAUDE_CODE" and .config.models.model_services != null)' "$cfg" > /dev/null || continue
+            want=$(jq -c '[.enabled_agents[] | select(.agent == "CODING_AGENT_CLAUDE_CODE") | .config.models.model_services[]] | sort' "$cfg")
+            # ug and admins may add Claude Code's 1M-context suffix to an ID; it names the same service.
+            avail=$(jq -c '[.availableModels[]? | sub("[[]1m[]]$"; "")] | sort' "$drop")
+            picker=$(jq -c '[.modelPicker.options[]?.model | sub("[[]1m[]]$"; "")] | sort' "$drop")
+            [ "$avail" = "$want" ] || fail "$drop" "$env: availableModels $avail differs from Claude Code's model_services in $cfg $want"
+            [ "$picker" = "$want" ] || fail "$drop" "$env: modelPicker models $picker differ from Claude Code's model_services in $cfg $want"
+            bad=$(jq -r --argjson l "$want" '[.model, (.env // {} | to_entries[]
+                | select(.key | test("^(ANTHROPIC_DEFAULT_[A-Z]+_MODEL|ANTHROPIC_MODEL|CLAUDE_CODE_SUBAGENT_MODEL)$")) | .value)]
+              | map(select(. != null) | sub("[[]1m[]]$"; "") | select(. as $v | ($l | index($v)) == null)) | .[]' "$drop")
+            [ -z "$bad" ] || fail "$drop" "$env: defaults not in Claude Code's model_services: $bad"
+            echo "$env: Claude Code lists $(jq -r 'length' <<< "$want") models in the config and the drop-in"
           done
           exit $status
