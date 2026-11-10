@@ -1,0 +1,53 @@
+# Core kit objects in Unity Catalog: schemas, org model services, and the kit experiment.
+bundle:
+  name: cap-core
+
+include:
+  - resources/*.yml
+
+variables:
+  kit_folder:
+    description: >-
+      Workspace folder for the kit's bundle state, files and experiments. It's pinned rather than taken from the deployer, so
+      replacing the deploying SP doesn't move (or re-create) kit objects.
+  catalog:
+    description: Catalog that holds the kit's cap_* schemas.
+  ci_application_id:
+    description: Application ID of SP cap-ci (output service_principals.ci of infra/terraform/workspace).
+  user_requests_per_minute:
+    description: Per-user request limit on each org model service.
+    default: 120
+  probe_application_id:
+    description: Application ID of SP cap-probe (output service_principals.probe of infra/terraform/workspace).
+  eval_application_id:
+    description: Application ID of SP cap-eval (output service_principals.eval of infra/terraform/workspace).
+  probe_requests_per_minute:
+    description: Request limit for cap-probe on each org model service. A runaway guard; set it to 1 to inject the 429 fault.
+    default: 30
+
+targets:
+  dev:
+    default: true
+    # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile coding-agent-platform-sandbox.
+    workspace:
+      host: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+      root_path: ${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      # The first cap-ci's home. That SP was deleted by an account-wide SP sweep on 2026-11-01; its folder and everything in it remain.
+      kit_folder: /Workspace/Users/a2040092-1d23-4dde-aa65-a4bfeb37f30b
+      catalog: austin_choi_coding_agent_sandbox
+      ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
+      probe_application_id: d9b79295-978f-42ea-b193-67709b4e42b8
+      eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
+    # Dev only, don't copy into your target: a developer created dev's cap-tfstate project, so cap-ci isn't its creator and needs a
+    # role of its own (resources/tfstate.yml).
+    resources:
+      postgres_roles:
+        cap_tfstate_ci:
+          parent: projects/${resources.postgres_projects.cap_tfstate_project.project_id}/branches/production
+          role_id: cap-ci
+          postgres_role: ${var.ci_application_id}
+          identity_type: SERVICE_PRINCIPAL
+          auth_method: LAKEBASE_OAUTH_V1
+          membership_roles:
+            - DATABRICKS_SUPERUSER

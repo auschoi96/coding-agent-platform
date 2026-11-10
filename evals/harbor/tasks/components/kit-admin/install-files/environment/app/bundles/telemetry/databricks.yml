@@ -1,0 +1,65 @@
+# T0 telemetry in cap_obs: the gateway dashboard and the SQL alerts. They read the T0 views, which
+# infra/terraform/workspace creates (bundles have no view resource).
+bundle:
+  name: cap-telemetry
+
+include:
+  - resources/*.yml
+
+variables:
+  kit_folder:
+    description: >-
+      Workspace folder for the kit's bundle state and files (see bundles/core). Pinned so replacing the deploying SP doesn't move
+      kit objects.
+  catalog:
+    description: Catalog that holds the kit's cap_* schemas.
+  warehouse_id:
+    description: SQL warehouse that runs the dashboard and the alerts.
+  alert_email:
+    description: Who the alerts notify.
+  success_slo:
+    description: Target share of gateway requests that succeed (2xx), counting 4xx as failures but not 403 or 429. Must be below 1.
+    default: 0.99
+  fast_burn_factor:
+    description: The 1 hour alert fires when the error rate is more than this many times the error budget (1 - success_slo).
+    default: 14.4
+  slow_burn_factor:
+    description: The 6 hour alert fires when the error rate is more than this many times the error budget.
+    default: 6
+  min_requests_fast:
+    description: A service type needs at least this many requests in the hour to be judged, so a quiet hour can't page.
+    default: 10
+  min_requests_slow:
+    description: The same floor for the 6 hour window.
+    default: 30
+  ttfb_p95_ms:
+    description: >-
+      The time-to-first-byte alert fires when a model service's p95 in the last hour is above this. Deliberately loose: in dev the worst
+      hourly p95 was 48 s on coding_default (long generations) and 2.6 s on coding_fast. Set it from your own baseline.
+    default: 60000
+  usage_freshness_minutes:
+    description: The freshness alert fires when no gateway usage row is newer than this. Rows lag about 25 minutes.
+    default: 90
+  runaway_requests_per_hour:
+    description: The runaway alert fires when one requester sends more than this many gateway requests in an hour.
+    default: 1000
+  alert_pause_status:
+    description: >-
+      PAUSED keeps the five alerts deployed without running them; UNPAUSED runs them on their schedules. Running, they query warehouse_id
+      216 times a day, every 5 to 10 minutes, so the warehouse rarely stops: in the kit's own workspace a Small serverless warehouse with a
+      10-minute auto-stop used about 146 DBU a day, almost all of it from these alerts. Shipped paused for that reason (2026-11-05).
+    default: PAUSED
+
+targets:
+  dev:
+    default: true
+    # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile coding-agent-platform-sandbox.
+    workspace:
+      host: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+      root_path: ${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      # The first cap-ci's home (see bundles/core).
+      kit_folder: /Workspace/Users/a2040092-1d23-4dde-aa65-a4bfeb37f30b
+      catalog: austin_choi_coding_agent_sandbox
+      warehouse_id: ade5140aff651f9c
+      alert_email: austin.choi@databricks.com

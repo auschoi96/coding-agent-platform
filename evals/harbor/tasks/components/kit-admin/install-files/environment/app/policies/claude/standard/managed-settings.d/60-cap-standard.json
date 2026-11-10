@@ -1,0 +1,24 @@
+{
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "deny": [
+      "WebSearch",
+      "Read(~/.databrickscfg)",
+      "Read(~/.databricks/**)",
+      "Edit(~/.databrickscfg)",
+      "Edit(~/.databricks/**)",
+      "Bash(databricks auth token *)",
+      "Bash(ug auth-token *)"
+    ]
+  },
+  "allowManagedHooksOnly": true,
+  "allowManagedMcpServersOnly": true,
+  "strictKnownMarketplaces": [],
+  "disableSideloadFlags": true,
+  "disableClaudeAiConnectors": true,
+  "env": {
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "DISABLE_AUTOUPDATER": "1"
+  },
+  "disableBundledSkills": true
+}

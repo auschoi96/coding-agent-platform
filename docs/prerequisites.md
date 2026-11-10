@@ -51,6 +51,8 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 |---|---|---|
 | Databricks CLI 1.23 or later, Terraform 1.17.x (`terraform init` downloads its providers from registry.terraform.io), `jq`, `perl`, bash or zsh | Required | Bundle resources `model_services`, `mcp_services` and `postgres_*` need CLI 1.23 (`docs/toolchain.md`). |
 | Docker | If you run the client container tests | `clients/`. |
+| `yq` (v4) | If you run the static checks locally, or let an agent make changes (`.agents/skills/kit-admin`) | `.github/workflows/config-check.yml` parses the bundle files with it; GitHub's hosted runners have it. |
+| Claude Code or Codex | If an agent installs and runs the kit with you | The admin skill (`.agents/skills/kit-admin`); it runs as you, so it can do only what your profile can. |
 
 ## Developers' machines
 | Prerequisite | Scope | Why |

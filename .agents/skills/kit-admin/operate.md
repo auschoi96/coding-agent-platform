@@ -1,0 +1,110 @@
+# Run an installed kit
+
+Read-only reports you run yourself, and the operations behind them. `docs/admin-playbook.md` sections 3, 4, 7 and 8 are the reference.
+Load the values file in each command (`source ~/cap-values.sh && ...`).
+
+**SQL.** Run queries through the statements API on `KIT_WAREHOUSE_ID`, as the admin:
+
+```bash
+sql() { databricks api post /api/2.0/sql/statements -p P -o json --json "$(jq -nc --arg w "$KIT_WAREHOUSE_ID" --arg s "$1" \
+  '{warehouse_id: $w, statement: $s, wait_timeout: "30s"}')" | jq -c '.status.state, (.result.data_array // []), (.status.error.message // empty)'; }
+```
+
+The usage views and eval tables are readable by the principals in the tfvars' `obs_readers` and `eval_readers` (the installing admin by
+default). A permission error means the person running this skill isn't in them: say so rather than working around it.
+
+## Status report
+When the admin asks how things are, run these and summarize in a few lines; flag anything that needs action.
+
+| What | How | Look for |
+|---|---|---|
+| Gateway traffic, last 2 days | `sql "SELECT event_date, coding_agent, service_name, sum(requests), sum(succeeded), sum(denied), sum(throttled), sum(server_errors) FROM $KIT_CATALOG.cap_obs.gateway_daily WHERE event_date >= current_date() - 2 GROUP BY ALL ORDER BY 1 DESC"` | failures, 403s (denied), 429s (throttled), 5xx. Rows lag about 25 minutes, and 403, 404 and 429 aren't reliably logged (playbook section 4) |
+| Cost, last 7 days | `sql "SELECT service_name, destination_model, round(sum(list_cost), 2) FROM $KIT_CATALOG.cap_obs.gateway_cost_daily WHERE usage_date >= current_date() - 7 GROUP BY ALL ORDER BY 3 DESC"` | a second `destination_model` for a service means fallbacks; billing lags longer than usage |
+| Alerts | `databricks alerts-v2 list-alerts -p P -o json \| jq -c '.[] \| select(.display_name \| startswith("[cap]")) \| {name: .display_name, state: .evaluation.state, paused: .schedule.pause_status}'` | any state other than `OK`; which are paused |
+| Nightly evals | `sql "SELECT harness, model, verdict, max(gated_at) FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE trigger = 'periodic' AND variant IS NULL AND gated_at > current_timestamp() - INTERVAL 3 DAYS GROUP BY ALL ORDER BY 4 DESC"` | `regression`; a harness with no row in 24 hours (canary missing, unless paused) |
+| Expiring secrets | for each `CAP_*_ID` in the values file: `databricks service-principal-secrets-proxy list <id> -p P -o json \| jq -c '.[] \| {id, expire_time}'` | anything expiring within 7 days |
+| Drift | below | any difference |
+| Kill switch | `jq -c .killed_model_services config/$KIT_ENV/kill-switch.json` | a service still killed that the admin thinks is live |
+
+## Drift check
+Compare the published config with the file that was last applied (with `KIT_CI=github`, the one on `main`):
+
+```bash
+keys='{default_agent, enabled_agents, mcp_servers, skills, smart_defaults} | with_entries(select(.value != null))'
+pub=$(databricks api get /api/ai-gateway/v2/coding-agent-configs -p P -o json | jq -S ".coding_agent_configs[0] | $keys")
+repo=$(git show main:config/$KIT_ENV/coding-agent-config.json | jq -S "$keys")
+[ "$pub" = "$repo" ] && echo "no drift" || diff <(echo "$pub") <(echo "$repo")
+```
+
+A difference means someone changed the config outside the repository (the UI's JSON editor, or the API). The next Terraform apply
+replaces it with the file, so ask the admin which is right: either copy the published change into the file, or let the next apply restore
+the file. The config's `update_time` and `updated_user_id` (same API call) say when and by whom.
+
+## Kill or restore a model
+1. Add the service's short name (`coding_fast`, not the full name) to `killed_model_services` in `config/$KIT_ENV/kill-switch.json`; the
+   static checks reject a name that isn't one of the environment's org services. To restore, remove it.
+2. Ship Terraform. The fastest path, with `KIT_CI=github` too, is the admin applying from their `cap-ci` terminal (prepare it). Then the
+   same change must reach `main` by pull request, or CI's next apply reverts it.
+3. Tell the admin what to expect (playbook section 3): callers get `404 NOT_FOUND`, not 403; in the kit's test the first refusal came 11
+   seconds after the apply and all calls were refused from 35 seconds; a restore settled within 82 seconds. The kill doesn't stop the
+   service's owner (`cap-ci`), metastore admins, or grants made outside Terraform, and refused calls don't reach the usage table.
+
+To kill an MCP server, take it out of the config and the allowlists (`change.md`, "MCP servers").
+
+## Run an eval
+| Job | Harness | Parameters |
+|---|---|---|
+| `cap-harbor-regression` | Claude Code | `suite`, `agent` (`oracle` or `nop` spend no tokens), `model` (`anthropic/<catalog>.cap_gateway.<service>`), `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers` |
+| `cap-harbor-codex` | Codex | `suite`, `model` (`openai/<catalog>.cap_gateway.<service>`), `reasoning_effort`, `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers` |
+
+Start one as the admin after a yes; the Job runs as `cap-eval`. Find the ID with `databricks jobs list --name <job> -p P -o json | jq -r
+'.[0].job_id'`, then:
+
+```bash
+databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "suites/regression.yaml", "attempts": "1"}}' --no-wait -p P
+```
+
+- **Cost and time:** a full run (5 attempts) of either Job is about $0.80 at list price and about 35 minutes, plus 25 to 45 minutes
+  while the gate waits for usage rows; `attempts=1` is a quick check. Each Job runs 3 at a time; a 4th queues, and queue time counts against the
+  2-hour timeout (gap 57).
+- **A candidate against the current default:** set `baseline_run_ids` to the last nightly run of the same harness:
+  `sql "SELECT run_id FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE trigger = 'periodic' AND variant IS NULL AND harness = 'claude-code' ORDER BY gated_at DESC LIMIT 1"`.
+- **A skill or MCP server candidate:** the playbook's section 6 recipe (`skills=skills/<name>/v<N>` or `mcp_servers=<full name>`,
+  always with a `variant` naming it, so it never becomes the as-shipped baseline).
+- **The verdict:** follow the run with `databricks jobs get-run <run id> -p P`, then
+  `sql "SELECT verdict, gated_at FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE run_id = 'job-<run id>' ORDER BY gated_at DESC LIMIT 1"`.
+  `improvement` or `no_detectable_change` lets a change go on; `regression` stops it; `no_baseline` means there was nothing to compare.
+  The gate is advisory, and with few tasks it sees only big drops (playbook section 7).
+
+## Rotate secrets
+For each secret near its expiry, prepare quickstart section 9's steps for the admin: mint a new secret (quickstart step 1's command;
+`cap-provisioning`'s has the scopes and lifetime from step 8), put it where the old one lives (password manager, `gh secret set
+DATABRICKS_CLIENT_SECRET` or `CAP_PROBE_CLIENT_SECRET`, the MDM policy), check that the thing using it still works (a CI run, a probe, an
+MDM run), and only then delete the old secret (`databricks service-principal-secrets-proxy delete <SP id> <secret id>`). You can run the
+expiry listing and the check; the rest is the admin's.
+
+## When something breaks
+Playbook section 8, plus what to check first:
+
+| Symptom | First check |
+|---|---|
+| A model service answers 404 | the kill switch |
+| A client refuses a model | it isn't in the managed `availableModels` (the Claude drop-in, or `ug configure` not run since the change) |
+| `403 … is no longer available` | the request used a bare model name; clients need the full `<catalog>.<schema>.<service>` |
+| The success-rate alert fired | the "Gateway health" page of the "Coding-agent gateway (T0)" dashboard: failures by status code and the agent-version table |
+| An eval alert fired | the "Coding-agent evals" dashboard (Canary overview, Tasks, Reliability); read the failing task's transcripts before believing it |
+| An alert won't clear | the usage lag (about half an hour); the 6-hour burn alert re-evaluates hourly |
+| Every kit principal is gone | playbook section 8's recovery, starting with quickstart step 1; most steps are handoffs, and services the old `cap-ci` created must be recreated (gap 46) |
+
+## History
+- **Repository:** `git log --date=short --format='%h %ad %an %s' -- config/$KIT_ENV policies/claude/$KIT_ENV policies/codex/$KIT_ENV
+  infra/terraform/workspace/env/$KIT_ENV.tfvars bundles/core/resources`, and `git log -p -- config/$KIT_ENV/kill-switch.json` for kills.
+- **Workspace:** the published config's `update_time`, `updated_user_id` and `spec_version` (drift check's API call).
+
+## Remove the kit
+Quickstart section 10, which is untested and deletes the eval history, both experiments with their traces, and the Terraform state
+(irreversible). Before anything: list what will be deleted, offer to export the eval tables and the published config
+(`databricks api get /api/ai-gateway/v2/coding-agent-configs ...`), and get a yes for the removal as a whole. Steps 1 to 3 are handoffs for
+the `cap-ci` terminal; read the destroy plan with the admin. Step 4 runs as the admin's profile: you can do it, one command at a time,
+each after a yes. The coding-agent config stays published after the removal and points at deleted services: offer to restore the saved one
+(step 2's note; untested).

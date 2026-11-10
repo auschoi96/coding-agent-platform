@@ -1,0 +1,152 @@
+# Static check, no workspace access: each environment's coding-agent config and the files that must agree with it
+# (docs/admin-playbook.md section 6). Every MCP server the config names is in that environment's Claude Code allowlist, its Codex managed
+# config and the standard tier's allowlist, and nothing else is; every skill it names is <name>-v<N> with a folder skills/<name>/v<N>;
+# every agent's default models are in its static model list, and Claude Code's list equals the routing drop-in's availableModels and
+# model picker (the path without MDM), whose defaults are in it too.
+# It reads only the repository, so it runs on GitHub's hosted runners.
+name: config-check
+
+on:
+  pull_request:
+    paths:
+      - "config/**"
+      - "policies/**"
+      - "skills/**"
+      - "bundles/core/**"
+      - "infra/terraform/workspace/env/**"
+      - ".agents/skills/**"
+      - ".claude/skills/**"
+      - ".github/workflows/config-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Every org service (<catalog>.cap_gateway.<name>) the config names is in the environment's catalog, is created by bundles/core
+      # for that target, and gets Terraform's EXECUTE grants (the kit's three, or extra_model_services in env/<env>.tfvars); every
+      # extra service exists; the kill switch names only org services, so a typo can't kill nothing; and the Codex catalog lists exactly
+      # Codex's models. Direct system.ai entries are skipped: the kit neither creates nor grants them. Uses jq, yq (v4) and perl, which
+      # GitHub's ubuntu-latest image has.
+      - name: Model services exist, get grants, and match the Codex catalog
+        shell: bash
+        run: |
+          status=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          kit="coding_default coding_fast coding_codex"
+          for cfg in config/*/coding-agent-config.json; do
+            env=$(basename "$(dirname "$cfg")")
+            tfvars="infra/terraform/workspace/env/$env.tfvars"
+            if [ ! -f "$tfvars" ]; then fail "$cfg" "$env: no $tfvars, so nothing grants EXECUTE on its services"; continue; fi
+            catalog=$(perl -ne 'print $1 if /^\s*catalog\s*=\s*"([^"]+)"/' "$tfvars")
+            extra=$(perl -0777 -ne 'if (/^\s*extra_model_services\s*=\s*\[(.*?)\]/ms) { my $l = $1; print "$1\n" while $l =~ /"([^"]+)"/g }' "$tfvars")
+            granted=" $kit $(echo $extra) "
+            defined=$(for f in bundles/core/databricks.yml bundles/core/resources/*.yml; do
+              E="$env" yq -r '((.resources.model_services // {}), (.targets[env(E)].resources.model_services // {})) | to_entries | .[] | (.value.model_service_id // .key)' "$f"
+            done | sort -u)
+            for svc in $(jq -r '[(.enabled_agents[].config | (.models.model_services[]?, (.default_models // {} | .[]))), (.smart_defaults.tiers[]?.recommended_model // empty)] | unique | .[]' "$cfg"); do
+              case "$svc" in *.cap_gateway.*) ;; *) continue ;; esac
+              [ "${svc%%.cap_gateway.*}" = "$catalog" ] || fail "$cfg" "$env: $svc isn't in this environment's catalog $catalog ($tfvars)"
+              short=${svc##*.}
+              grep -qxF "$short" <<< "$defined" || fail "$cfg" "$env: $svc isn't a model service bundles/core creates for target $env"
+              case "$granted" in *" $short "*) ;; *) fail "$cfg" "$env: $svc gets no EXECUTE grants: add \"$short\" to extra_model_services in $tfvars" ;; esac
+            done
+            for short in $extra; do
+              grep -qxF "$short" <<< "$defined" || fail "$tfvars" "$env: extra_model_services lists $short, which bundles/core doesn't create for target $env"
+            done
+            ks="config/$env/kill-switch.json"
+            for short in $(jq -r '.killed_model_services[]?' "$ks" 2>/dev/null); do
+              case "$granted" in *" $short "*) ;; *) fail "$ks" "$env: the kill switch lists $short, which isn't one of this environment's org services, so it kills nothing" ;; esac
+            done
+            cat_file="policies/codex/$env/model-catalog.json"
+            if [ -f "$cat_file" ] && jq -e 'any(.enabled_agents[]; .agent == "CODING_AGENT_CODEX" and (.config.models.model_services | type) == "array")' "$cfg" > /dev/null; then
+              want=$(jq -c '[.enabled_agents[] | select(.agent == "CODING_AGENT_CODEX") | .config.models.model_services[]] | sort' "$cfg")
+              have=$(jq -c '[.models[]?.slug] | sort' "$cat_file")
+              [ "$have" = "$want" ] || fail "$cat_file" "$env: the Codex catalog's models $have differ from Codex's model_services in $cfg $want"
+            fi
+            echo "$env: checked $(wc -w <<< "$granted" | tr -d ' ') org services against bundles/core, $tfvars and the kill switch"
+          done
+          exit $status
+      # Admin skills live in .agents/skills (Codex and others); Claude Code reads .claude/skills, where each has a short entry point that
+      # points at the shared copy. The two must keep the same name and description, or Claude Code loads it for different requests.
+      - name: Claude Code skill entry points match their shared skills
+        shell: bash
+        run: |
+          status=0
+          for stub in .claude/skills/*/SKILL.md; do
+            [ -f "$stub" ] || continue
+            shared=".agents/skills/$(basename "$(dirname "$stub")")/SKILL.md"
+            if [ ! -f "$shared" ]; then echo "::error file=$stub::$stub has no $shared"; status=1; continue; fi
+            a=$(yq --front-matter=extract '.name + " " + .description' "$stub")
+            b=$(yq --front-matter=extract '.name + " " + .description' "$shared")
+            if [ "$a" = "$b" ]; then echo "$stub matches $shared"; else echo "::error file=$stub::name or description differs from $shared"; status=1; fi
+          done
+          exit $status
+      - name: MCP servers and skills agree with the allowlists and skills/
+        shell: bash
+        run: |
+          status=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          for cfg in config/*/coding-agent-config.json; do
+            env=$(basename "$(dirname "$cfg")")
+            claude="policies/claude/$env/managed-settings.d/55-cap-mcp.json"
+            codex="policies/codex/$env/managed_config.toml"
+            wanted=""
+            for fqn in $(jq -r '.mcp_servers.names[]?' "$cfg"); do
+              name=${fqn//./-}
+              wanted="$wanted $name"
+              jq -e --arg n "$name" 'any(.allowedMcpServers[]?; .serverName == $n)' "$claude" > /dev/null || fail "$cfg" "$env: MCP server $fqn is missing from $claude"
+              grep -qxF "[mcp_servers.$name]" "$codex" || fail "$cfg" "$env: MCP server $fqn is missing from $codex"
+              grep -qxF "[mcp_servers.$name.identity]" policies/codex/standard/requirements.toml || fail "$cfg" "$env: MCP server $fqn is missing from policies/codex/standard/requirements.toml"
+            done
+            # The other way round: a server taken out of the config (the MCP kill) must leave the allowlists too, or Codex keeps running it.
+            for name in $(jq -r '.allowedMcpServers[]?.serverName' "$claude"); do
+              [ "$name" = web_search ] || case " $wanted " in *" $name "*) ;; *) fail "$claude" "$env: $name is allowed but not in $cfg" ;; esac
+            done
+            for name in $(sed -n 's/^\[mcp_servers\.\([^].]*\)\]$/\1/p' "$codex"); do
+              case " $wanted " in *" $name "*) ;; *) fail "$codex" "$env: $name is defined but not in $cfg" ;; esac
+            done
+            for fqn in $(jq -r '.skills.names[]?' "$cfg"); do
+              id=${fqn##*.}
+              if [[ $id =~ ^(.+)-v([0-9]+)$ ]]; then
+                dir="skills/${BASH_REMATCH[1]}/v${BASH_REMATCH[2]}/${BASH_REMATCH[1]}/SKILL.md"
+                [ -f "$dir" ] || fail "$cfg" "$env: skill $fqn has no $dir"
+              else
+                fail "$cfg" "$env: skill $fqn isn't named <name>-v<N> (skills/README.md)"
+              fi
+            done
+            echo "$env: checked $(jq -r '[.mcp_servers.names[]?] | length' "$cfg") MCP servers and $(jq -r '[.skills.names[]?] | length' "$cfg") skills"
+          done
+          exit $status
+      - name: Model lists and defaults agree with the routing drop-in
+        # While the config file is what Terraform publishes. Once an admin app publishes the config instead, this compares stale files.
+        shell: bash
+        run: |
+          status=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          for cfg in config/*/coding-agent-config.json; do
+            env=$(basename "$(dirname "$cfg")")
+            bad=$(jq -r '.enabled_agents[] | select(.config.models.model_services) | .agent as $a | .config.models.model_services as $l
+              | (.config.default_models // {}) | to_entries[] | select(.value as $v | ($l | index($v)) == null) | "\($a) \(.key)=\(.value)"' "$cfg")
+            [ -z "$bad" ] || fail "$cfg" "$env: defaults not in the agent's model_services: $bad"
+            drop="policies/claude/$env/managed-settings.d/50-cap-gateway.json"
+            [ -f "$drop" ] || continue
+            # Only a static list can be compared; a unity_catalog_location or model_provider_service is resolved per developer.
+            jq -e 'any(.enabled_agents[]; .agent == "CODING_AGENT_CLAUDE_CODE" and .config.models.model_services != null)' "$cfg" > /dev/null || continue
+            want=$(jq -c '[.enabled_agents[] | select(.agent == "CODING_AGENT_CLAUDE_CODE") | .config.models.model_services[]] | sort' "$cfg")
+            # ug and admins may add Claude Code's 1M-context suffix to an ID; it names the same service.
+            avail=$(jq -c '[.availableModels[]? | sub("[[]1m[]]$"; "")] | sort' "$drop")
+            picker=$(jq -c '[.modelPicker.options[]?.model | sub("[[]1m[]]$"; "")] | sort' "$drop")
+            [ "$avail" = "$want" ] || fail "$drop" "$env: availableModels $avail differs from Claude Code's model_services in $cfg $want"
+            [ "$picker" = "$want" ] || fail "$drop" "$env: modelPicker models $picker differ from Claude Code's model_services in $cfg $want"
+            bad=$(jq -r --argjson l "$want" '[.model, (.env // {} | to_entries[]
+                | select(.key | test("^(ANTHROPIC_DEFAULT_[A-Z]+_MODEL|ANTHROPIC_MODEL|CLAUDE_CODE_SUBAGENT_MODEL)$")) | .value)]
+              | map(select(. != null) | sub("[[]1m[]]$"; "") | select(. as $v | ($l | index($v)) == null)) | .[]' "$drop")
+            [ -z "$bad" ] || fail "$drop" "$env: defaults not in Claude Code's model_services: $bad"
+            echo "$env: Claude Code lists $(jq -r 'length' <<< "$want") models in the config and the drop-in"
+          done
+          exit $status

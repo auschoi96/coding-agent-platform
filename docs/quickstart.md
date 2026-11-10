@@ -19,6 +19,10 @@ machines (step 8).
 
 `docs/prerequisites.md` lists what the account, workspace and network need. Run every command below from the repository's root folder.
 
+**With an agent instead.** Open this repository in Claude Code or Codex and ask it to install the kit. Its admin skill
+(`.agents/skills/kit-admin`) follows this guide: it asks for your values and decisions, runs the pre-flight checks and the steps an agent
+may run, and prepares the others for you, ready to paste. Every secret, and every step that runs as `cap-ci`, stays yours.
+
 **Staging and production.** Install the kit once per workspace from the same repository: this guide with `KIT_ENV=staging` in a staging
 workspace, then again with `KIT_ENV=prod` in production. A new model, MCP server, skill or policy then goes to staging first and reaches
 production in a second pull request, after its evals (`docs/admin-playbook.md` section 6). One workspace is enough to start.

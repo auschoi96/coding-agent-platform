@@ -7,6 +7,9 @@ tier table and the quickstart are separate documents now (`docs/harness-tiers.md
 Everything the kit deploys runs on managed Databricks objects (bundles, Terraform, alerts) or on your own CI. Nothing it deploys should run
 on an admin's laptop; local machines run only the developer clients and one-off admin commands.
 
+An agent can do most of this with you: the admin skill (`.agents/skills/kit-admin`, in Claude Code or Codex) follows this playbook for
+every change below, runs the checks and the repository edits, and prepares the secret-bearing and `cap-ci` steps for you to run.
+
 ## 1. Who does what, once
 | Role | One-time work | Why |
 |---|---|---|
@@ -125,8 +128,11 @@ has no error-code column), or the budget block (its response is undocumented). T
   | Policy tier | the files | `policies/claude/<tier>`, `policies/codex/standard` | MDM or file management; `policy-accept.yml` checks it |
   | Harness or `ug` version | the pin | `docs/toolchain.md`, the eval bundle's `claude_code_version` and `codex_version`, the client image | MDM packages; the eval Jobs |
 
-  `.github/workflows/config-check.yml` fails a pull request whose config names an MCP server that an allowlist misses, or a skill
-  version that has no folder.
+  `.github/workflows/config-check.yml` fails a pull request whose config names an MCP server that an allowlist misses, a skill
+  version that has no folder, or an org service that `bundles/core` doesn't create for that environment or that Terraform doesn't grant
+  (the kit's three, or `extra_model_services`); it also fails a kill switch that names no org service, a Codex catalog whose models
+  differ from Codex's list in the config, and a Claude Code routing drop-in whose `availableModels`, picker or defaults differ from
+  Claude Code's list in the config.
 - **Roll out a new skill or MCP server version.** The eval Jobs give a run's agent the candidate (Job parameters `skills`, a version
   folder relative to the repository root, and `mcp_servers`, Unity Catalog names) and record it with each trial (`harbor_trials.skills`,
   `harbor_trials.mcp_servers`). A run with either needs a `variant` that names the candidate, so it never becomes the as-shipped
