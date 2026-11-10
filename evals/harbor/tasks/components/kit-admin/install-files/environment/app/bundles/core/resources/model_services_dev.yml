@@ -1,0 +1,28 @@
+# Extra org model services for the dev workspace only. They aren't kit defaults: an adopter lists their own under their target, and
+# adds the names to extra_model_services in infra/terraform/workspace/env/<env>.tfvars so the EXECUTE grants follow. They're created
+# by the deployer (cap-ci), which then owns them for good (gap 46).
+targets:
+  dev:
+    resources:
+      model_services:
+        coding_opus:
+          parent: schemas/${resources.schemas.cap_gateway.id}
+          model_service_id: coding_opus
+          comment: >-
+            Largest Claude model, opt-in through /model (the default stays coding_default). Claude Opus 5.5, the latest Opus in
+            system.ai; no fallback, so it never answers with an older model. Move it to the next Opus when one ships.
+          config:
+            routing:
+              destinations:
+                - name: claude-opus-5-5
+                  destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+                  pay_per_token_config:
+                    model: models/system.ai.databricks-claude-opus-5-5
+            rate_limits:
+              - key: RATE_LIMIT_KEY_USER_DEFAULT
+                renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
+                requests: ${var.user_requests_per_minute}
+              - key: RATE_LIMIT_KEY_SERVICE_PRINCIPAL
+                principal: ${var.probe_application_id}
+                renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
+                requests: ${var.probe_requests_per_minute}

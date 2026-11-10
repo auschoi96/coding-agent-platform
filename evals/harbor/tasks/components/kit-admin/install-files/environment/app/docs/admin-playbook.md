@@ -1,0 +1,288 @@
+# Admin playbook (draft: covers what milestones M1 to M5 built)
+
+For the people who run the kit: what to set up once, what to do when something breaks, and what the kit cannot do. It states only what
+was built and tested; anything untested is marked. Each section names the evidence file. Pilot and rollout planning, the per-harness
+tier table and the quickstart are separate documents now (`docs/harness-tiers.md`, `docs/quickstart.md`, `docs/prerequisites.md`, `docs/gaps.md`).
+
+Everything the kit deploys runs on managed Databricks objects (bundles, Terraform, alerts) or on your own CI. Nothing it deploys should run
+on an admin's laptop; local machines run only the developer clients and one-off admin commands.
+
+An agent can do most of this with you: the admin skill (`.agents/skills/kit-admin`, in Claude Code or Codex) follows this playbook for
+every change below, runs the checks and the repository edits, and prepares the secret-bearing and `cap-ci` steps for you to run.
+
+## 1. Who does what, once
+| Role | One-time work | Why |
+|---|---|---|
+| **Account admin** | Create the built-in Unity Gateway usage dashboard (Govern > Create Usage Dashboard). Turn on the "Enhanced Unity Gateway" preview if you want the unified trace table. Apply `infra/terraform/account` (spend limits). Optionally enable "Include external model usage" (Beta) so external-model spend counts toward budgets | None of these has an API or Terraform resource except the budget, and none can be done from a workspace (`m5-observability-review.md`, `m2-spend-and-model-policy.md`) |
+| **Metastore admin** | Grant the CI principal `SELECT` on `system.ai_gateway` and `system.billing`. If model use must be limited to the org services: restrict `system.ai` (section 3). If you use the unified trace table: set it up in Govern > Traces, and add a row filter and a retention policy (the filter for the MLflow plugin's tables is in `infra/terraform/workspace`) | The T0 views read the system tables with their owner's rights; `system.ai` is open to all account users by default |
+| **Workspace admin** | Create the kit's service principals, make `cap-ci` a workspace admin and the kit catalog's owner (`docs/quickstart.md` step 1); Terraform then manages their entitlements and access | `cap-ci` deploys everything, so it exists first; it needs workspace admin to manage the other service principals and to publish the coding-agent config (`m1-terraform-workspace.md`) |
+| **Repository admin** | Set the CI and probe secrets in the repo, and register a runner that can reach the workspace | A workspace with an IP access list blocks GitHub-hosted runners (`m0-runner-reachability.md`) |
+
+
+## 2. Deploying and the order that works
+- **CI deploys.** `bundles/core`, `bundles/telemetry` and `bundles/evals` deploy as the CI principal on merge to `main`, then a second plan must
+  be empty. Terraform (`infra/terraform/workspace`) has its own workflow and applies only the plan a PR approved. A change that needs both
+  lands as two PRs in dependency order (`.github/workflows/bundles.yml`, `infra/terraform/workspace/README.md`).
+- **Dependencies.** Terraform grants on objects the bundles create (schemas, model services), the telemetry bundle reads views Terraform
+  creates, and the CI principal's own rights come from Terraform. So a first install goes in a fixed order: the service principals (an admin), then `bundles/core`, Terraform and the other bundles, all as `cap-ci` (`docs/quickstart.md`). The only complete order the kit has tested is the recovery in section 7; the quickstart's order hasn't been rehearsed in a fresh workspace yet.
+- **Never deploy from a person's profile.** Bundle state is per deployer. Pin `kit_folder` so replacing the deploying principal does not move
+  or recreate kit objects (the variable's comment in `bundles/core/databricks.yml`; `m1-bundle-ci.md` for the CI design).
+- **Read every plan for `delete` or `recreate`** before merging. A dashboard is recreated when its folder changes (`m1-bundle-ci.md`).
+
+## 3. Governing models
+| Control | How | Enforced | Evidence |
+|---|---|---|---|
+| Who may call an org model service | `EXECUTE` grants in Terraform | Server | `m1-terraform-workspace.md` |
+| Rate limits (per user, per service principal, per group) | `rate_limits` on each model service in `bundles/core`. Over the limit returns 429. A change took 80 to 115 seconds to take effect in the test | Server | `m1-probes-t0.md` |
+| Spend limits per user, with group overrides | `infra/terraform/account` (one budget). Monthly, USD at list price; blocking is approximate | Server | `infra/terraform/account/README.md` |
+| Which models appear in a client | The coding-agent config's `models` and `default_models` | **Client only**; it restricts nothing | `m2-spend-and-model-policy.md` |
+| **Kill an org service** | Add its name to `config/<env>/kill-switch.json` in a PR; remove it in another to restore | Server | `m2-kill-switch.md` |
+
+**Kill switch.** The merge removes every `EXECUTE` grant Terraform manages on the service. Callers then get `404 NOT_FOUND` ("does not exist"),
+not a 403, so treat a sudden 404 on a kit service as a possible kill. In the test, the first refusal came 11 seconds after the apply and
+every call was refused from 35 seconds; a restore settled within 82 seconds. It does not stop the service's owner, metastore admins, or
+grants made outside Terraform, and the refused calls do not appear in the usage table. To kill an MCP server, remove it from `mcp_servers`
+in the coding-agent config instead.
+
+**Limit models to the org services (`system.ai`).** By default every account user can run every model in `system.ai`, past the org
+services and the kill switch (seen: a probe got 200 from `system.ai.claude-haiku-5-5`). The documented fix is a metastore-admin job. **Not
+done or tested on `system.ai`** (the kit does not change its grants; step 3 was tried only on a kit-owned schema), so treat this order as a plan to rehearse, not a
+verified runbook:
+1. Grant `EXECUTE` on every backing model of the org services (primaries and fallbacks) to the org services' **owner**. A model service
+   runs with its owner's rights.
+2. Grant `EXECUTE` to your user group on any `system.ai` service you want to keep, for example `system.ai.genie_one_mcp`, which the kit's
+   Genie One MCP server uses. GRANT policies do not cover UC functions, so AI Functions need direct grants.
+3. Create ABAC `GRANT` policies matched on governed tags for the models users may call: the kit's `grant_policies` Terraform variable, SQL on
+   Runtime 18 LTS or above, or the policies API (no compute needed). Create or choose the governed tag first; the account has a hard limit on tag
+   policies, and a brand-new tag may take a few seconds to become visible to the policy. The mechanism was tried on a kit-owned schema
+   (grant after 56 to 83 s, removal on the next call); a policy adds access, so it does not undo the kill switch (`m2-abac-grant-policy.md`).
+4. Only then remove the default schema-level `EXECUTE` for account users on `system.ai`. Databricks warns that this affects every account user
+   and every executable asset in the schema.
+5. Check as an ordinary user: an unlisted model is refused, an org service answers, the probes still pass.
+A deny policy cannot do this: UC deny policies can only deny `MANAGE ACCESS CONTROL`, not `EXECUTE` (`m2-kill-switch.md`).
+
+**Who owns the org services.** A service runs with its owner's rights and the owner can never be changed. Create each org service as a
+principal that will outlive the project. Changing it later means delete, recreate, re-apply the Terraform grants; the bundle state still
+matches because it identifies the service by name (`m2-model-service-owner.md`).
+
+## 4. Watching health
+| What | Where | Notes |
+|---|---|---|
+| Success-rate burn (1 hour and 6 hours), time to first byte, usage-table freshness, runaway requester | SQL alerts in `bundles/telemetry` | Shipped paused because of their warehouse cost (`alert_pause_status`; `bundles/telemetry/README.md`). Thresholds are bundle variables. Fault-to-alert in the test: 34 minutes (1 hour burn) and 69 minutes (6 hour burn). The usage table's 25 to 27 minute lag is the floor; the rest is waiting for the next evaluation. The other three alerts were tested with threshold faults (they fired at their next 30-minute evaluation, 5 to 15 minutes after the deploy, and cleared at the first evaluation after the restore; `m5-sli-acceptance.md`) |
+| The same signals as charts, failures by status code, agent and version mix | "Gateway health" page of the T0 dashboard | Fixed 3 and 7 day windows |
+| What happened in one session or on one agent version | Genie space "[cap] Gateway: debug a session" (`bundles/telemetry/resources/genie.yml`) | Reads `cap_obs.gateway_requests` only, so it has no prompt text. `CAN_RUN` is limited to the alert recipient because `requester` holds emails; add your admin group. Spot-checked, not benchmarked: Genie does not always use the saved example queries (`m5-genie-debug-space.md`) |
+| Usage, spend, adoption, performance | The **built-in** Unity Gateway usage dashboard | Needs an account admin to create it. The T0 dashboard's usage and cost pages stand in until then (`m5-observability-review.md`) |
+| End-to-end check per harness | Scheduled probes (`.github/workflows/probes.yml`) | Rejected requests (403, 404, 429) are not reliably logged, so the usage table alone cannot show them |
+| Eval drift: a regression verdict, a missing nightly canary, eval infra errors | SQL alerts in `bundles/evals` (`resources/alerts.yml`) | Once a day at 11:00 UTC (`eval_alert_cron`), after the canary has finished at the latest. Regression: the gate's latest verdict on any run in the last 24 hours. Canary missing: a harness with a nightly run in the last 7 days has no gated nightly run in 24 hours (paused with `canary_pause_status`). Infra errors: more than 10% of a harness's trials excluded in 24 hours, at least 10 trials (`infra_error_rate_max`; it fired at the 2026-11-03 rate of 14%) |
+| Eval trends: verdicts, pass rate per slot, task grid, excluded trials, cost and time per trial | Dashboard "Coding-agent evals" (`bundles/evals/src/evals.lvdash.json`) | Viewers need `SELECT` from Terraform `var.eval_readers` and `CAN_USE` on the `cap-evals` warehouse |
+
+**When the success-rate alert fires:** open the Gateway health page. Failures by status code show the cause; the version table shows
+whether one agent version is the source. In dev, apart from the faults injected for testing, every `400` that counted against the budget was a client or config defect (a
+reasoning-effort error, a missing coding-agent-mode header), not an outage. Alerts are late by the usage lag, so a recovery shows up about half an hour after the fix.
+
+**When an eval alert fires:** open "Coding-agent evals". For a regression, the Canary overview page gives the verdict's reasons (a stable
+task that broke, or the pass-rate interval below zero), and the Tasks page shows which task changed; read that task's transcripts before
+believing it. For infra errors, the Reliability page shows the exceptions; the known one is the agent install timing out at 360 s. For a
+missing canary, look at the Jobs' run history: a failed task, or a `gate` task that never ran.
+
+**Known blind spots:** no alert sees the kill switch's 404s, a policy denial that returns 200 (reported, not verified here: the usage table
+has no error-code column), or the budget block (its response is undocumented). The usage table keeps no 403, 404 or 429 rows reliably (`m2-kill-switch.md`, `m1-probes-t0.md`).
+
+## 5. The client fleet
+- **Roll out with MDM where you have one** (macOS; `docs/quickstart.md` step 8): a daily MDM policy runs `ug`'s provisioning script
+  (pinned) as root with `cap-provisioning`'s read-only secret, and `ug configure --global` writes each agent's routing and models from the
+  published config. A config change you publish reaches devices at the next daily run; policy files still go out as MDM packages: the MCP
+  allowlist, the standard tier, optionally the strict and tracing tiers. Rotate `cap-provisioning`'s secret often: it sits in every
+  device's policy. On this path Claude Code gets only connection-backed MCP services (gap 59) and no workspace skills (gap 62).
+- **Without MDM** (Linux, Windows, or no MDM): install the routing file, the MCP allowlist and the tiers with file management or by hand,
+  and each developer installs `ug` (v0.2.1) and runs `ug login`. Model changes mean redeploying the routing file too.
+- **Either way:** pin the harness versions (`docs/toolchain.md`); `policies/claude/README.md` and `policies/codex/README.md` list the
+  files.
+- **Tiers.** Standard: no bypass mode, managed hooks and MCP allowlist only, no external marketplaces, no bundled skills (so the skills you roll out keep their place in the model's skill listing, section 6), and the model cannot read Databricks credential files. Strict adds
+  managed-only permission rules and no Remote Control. `policy-accept.yml` tries to undo each setting as a user on every PR.
+- **Optional MLflow tracing tier** (Claude Code): a managed, force-enabled plugin writes finished sessions, **prompts and responses in
+  full**, to the `cap-coding-agents` experiment's Unity Catalog trace tables. Before turning it on for people:
+  - the writer needs the `workspace-access` entitlement, `CAN_EDIT` on the experiment and `SELECT` plus `MODIFY` on the four `cap_agents_*`
+    tables (Terraform `trace_writers`, empty by default);
+  - **`SELECT` lets a writer read every row** unless the trace row filter hides them: set `trace_row_filter_function` and list the people who
+    analyse traces in `trace_readers` (Terraform; a non-empty `trace_writers` fails the plan without it). The filter hides by principal: writers
+    write but read nothing, not even their own sessions, because the spans table has no trusted user column. Owners and admins are not exempt.
+    `MODIFY` still lets a writer change or delete rows. A retention policy is not built;
+  - the plugin is fetched once per machine by an admin or bootstrap step; a headless session does not fetch it.
+  Evidence: `m5-client-tracing.md`.
+- **Auth.** People use `ug login`; headless use needs a service principal and a bearer.
+
+## 6. Rolling out a change: staging, evals, production
+- **One installation per environment.** Install the kit once per workspace from the same repository (`docs/quickstart.md` with
+  `KIT_ENV=staging` in the staging workspace, then `KIT_ENV=prod`). Each has its own `config/<env>/`, `policies/*/<env>/`,
+  `env/<env>.tfvars` and bundle targets. A change lands in staging first, by pull request, and reaches production in a second pull
+  request that makes the same change in the `prod` files. Roll back by reverting the pull request. The coding-agent config is one per
+  workspace, so there are no cohorts inside a workspace: the staging workspace is the canary.
+- **What a change touches:**
+
+  | Component | Version | Where it's defined | What ships it |
+  |---|---|---|---|
+  | Model | the model service and its routing | `bundles/core` (`model_services`; your own services under your target, as in `resources/model_services_dev.yml`, with their names in `extra_model_services` in `env/<env>.tfvars` so the grants follow) and `config/<env>/coding-agent-config.json` (`enabled_agents[].config.models`); without MDM also `policies/claude/<env>/.../50-cap-gateway.json` and `policies/codex/<env>/model-catalog.json` | bundles and Terraform CI |
+  | MCP server | its Unity Catalog name (gap 63) | the MCP service (a `system.ai` one, or yours in `bundles/core` `mcp_services`); `mcp_servers.names` in the config; the allowlists `policies/claude/<env>/.../55-cap-mcp.json`, `policies/codex/<env>/managed_config.toml` and `policies/codex/standard/requirements.toml` | Terraform CI; MDM or file management for the allowlists |
+  | Skill | a folder, `skills/<name>/v<N>`, published as the Unity Catalog skill `<name>-v<N>` (`skills/README.md`) | `skills/`; `skills.names` in the config | Terraform CI (publishing to Unity Catalog is blocked in the kit's own workspace, gap 41) |
+  | Policy tier | the files | `policies/claude/<tier>`, `policies/codex/standard` | MDM or file management; `policy-accept.yml` checks it |
+  | Harness or `ug` version | the pin | `docs/toolchain.md`, the eval bundle's `claude_code_version` and `codex_version`, the client image | MDM packages; the eval Jobs |
+
+  `.github/workflows/config-check.yml` fails a pull request whose config names an MCP server that an allowlist misses, a skill
+  version that has no folder, or an org service that `bundles/core` doesn't create for that environment or that Terraform doesn't grant
+  (the kit's three, or `extra_model_services`); it also fails a kill switch that names no org service, a Codex catalog whose models
+  differ from Codex's list in the config, and a Claude Code routing drop-in whose `availableModels`, picker or defaults differ from
+  Claude Code's list in the config.
+- **Roll out a new skill or MCP server version.** The eval Jobs give a run's agent the candidate (Job parameters `skills`, a version
+  folder relative to the repository root, and `mcp_servers`, Unity Catalog names) and record it with each trial (`harbor_trials.skills`,
+  `harbor_trials.mcp_servers`). A run with either needs a `variant` that names the candidate, so it never becomes the as-shipped
+  baseline. In the `cap-ci` terminal from the quickstart, from the repository root:
+  1. **Make the version:** copy `skills/<name>/v<N>` to `v<N+1>` and edit the copy; for an MCP server, create the new service under a
+     new name.
+  2. **Measure the current version** on the component's suite (`evals/harbor/suites/components/`; write one if it has none: tasks whose
+     verifier needs the component, so that a run without it fails):
+     `(cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/components/<name>.yaml,skills=skills/<name>/v<N>,variant=skill:<name>@v<N>)`.
+  3. **Measure the candidate against it:** the same with `v<N+1>` and `baseline_run_ids=job-<run ID of step 2>`. Its `gate` task
+     writes the verdict to `cap_evals.harbor_gate_results`: `improvement` or `no_detectable_change` lets the version go on;
+     `regression` stops it. Repeat both runs with `cap_harbor_codex` for Codex. Then run the as-shipped suite
+     (`suite=suites/regression.yaml`) with the candidate and `baseline_run_ids` set to the last canary, so a skill that helps its own tasks
+     doesn't hurt the rest.
+  4. **Stage it:** a pull request that puts the new name in `config/staging/` (and, for an MCP server, the allowlists in the staging
+     files). CI publishes the config; staging developers get the change at their next `ug configure`, or the next daily MDM run (where
+     Claude Code takes connection-backed MCP services only and no skills reach the machine, gaps 59 and 62).
+  5. **Promote it:** after the staging canary and the pilot, the same change in the `prod` files, in a second pull request.
+
+  For an MCP server, use `suites/components/mcp-sql.yaml` with `mcp_servers=system.ai.dbsql` as the model: its tasks need data that only
+  a data server can read, and the integrity scan marks a trial that writes through a SQL MCP tool as a hack. Codex trials on Databricks
+  Sandboxes also get Genie One from the platform, so for Codex the comparison is the current set against the set plus the candidate
+  (gap 64). The kit's example, and the
+  evidence that the gate tells a good version from a broken one, is the `release-notes` skill (`docs/evidence/m7-component-evals.md`).
+
+## 7. Routine work
+- **Rotate service-principal secrets before they expire.** The CI and probe secrets last 30 days. Mint a new one into the same Unity Catalog
+  secret and copy it to the repo secret without printing it (command in `infra/terraform/workspace/README.md`).
+- **Probes and the runner.** The scheduled probes need a runner that can reach the workspace, in your network if the workspace has an IP
+  access list. In a quiet workspace the probes may be the only traffic, so a runner outage can trip the freshness alert, if it's running. In the dev
+  workspace the runner is a container on a laptop because hosted runners are blocked; that is a dev exception, not the design. GitHub
+  also skipped most scheduled probe runs there (one in four hours was seen), which is GitHub's scheduler, not the kit's.
+- **Test an alert end to end.** Send 20 or more malformed requests to a live service as the probe principal (the gateway logs 400s). To test
+  only the alert path, deploy with `--var alert_pause_status=UNPAUSED` and a threshold variable such as `--var usage_freshness_minutes=1`,
+  then restore (`bundles/telemetry/README.md`).
+- **No LLM judges.** The kit grades with Harbor's verifier tests and checks trials with fixed rules (integrity) and tools (quality); nothing
+  it deploys asks a model to judge a trial. An earlier experimental online judge, `task_correctness`, was removed on 2026-11-04: it repeated
+  the verifier and wrongly failed correct solutions whose evidence was an image or document (`docs/evidence/m6-l3-default-scorer.md`). If you
+  registered it before, delete it: `mlflow.genai.scorers.delete_scorer(name="task_correctness", experiment_id=<cap-evals experiment ID>)`.
+- **How many eval runs at once.** Each Harbor Job (`cap-harbor-regression`, `cap-harbor-codex`, `cap-harbor-terminus`) runs up to 3 runs at
+  once; a 4th queues. Time in the queue counts against the harbor task's 2-hour timeout, so a run queued behind long ones can time out
+  without starting (gap 57). A manual run never makes the nightly canary queue unless 3 are already running. Each run's sandboxes add to
+  the gateway's load on the model service it uses.
+- **Run Codex through the eval harness.** Job `cap-harbor-codex` (`databricks bundle run cap_harbor_codex`, or `databricks jobs run-now` with `suite`, `model`,
+  `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/ablation.yaml`). Its traces
+  hold structure and timing but not the conversation, so there are no reward feedback values: read results from the results
+  table below (`docs/evidence/m6-codex-harbor.md`).
+- **Compare models apart from their harnesses (neutral-harness rows).** Job `cap-harbor-terminus` (on demand; `suite`, `model`, `attempts`,
+  `n_concurrent`) runs a suite with Harbor's `terminus-2`, a minimal tmux harness, on any org model service (`openai/<catalog>.cap_gateway.<service>`).
+  It calls the model from the Job through the gateway's OpenAI-compatible route, the same route for every model, so two of its runs differ only in
+  the model. Run the product Jobs on the same suite and compare the slots (`docs/evidence/m6-comparison.md`). terminus-2 uses litellm, which Harbor
+  requires anyway; it's pinned in the Jobs' environment. Claude services don't work there yet: when Claude reasons, the gateway puts the
+  reasoning inside `message.content` and litellm rejects the response (gap 58), so the Job defaults to `coding_codex`.
+- **Measure what the policy tier costs (control rows).** Run `cap-harbor-regression` with `variant=no-policy-tier`: Claude Code without the kit's
+  standard tier and the permission settings it needs (Harbor's default bypass mode instead). The run gets its own gate slot, so it never becomes a
+  product run's baseline. Trials have no skills or MCP servers to remove, and Codex has no kit tier in trials (gap 47).
+- **Read eval results.** Both eval Jobs append one row per trial to `cap_evals.harbor_trials`: the variant (harness and version, model, effort, policy
+  digest, kit commit), the suite and a digest of its tasks, the reward, Harbor's failure cause with its retry and reward-valid flags, tokens and phase
+  times. `cap_evals.harbor_trial_usage` adds an `outcome` and each trial's gateway rows: requests by status, destination models (a fallback shows as a
+  second model) and an estimated list cost; usage rows lag about 25 minutes and billing longer. A trial whose reward isn't valid (sandbox, provider or
+  unclassified errors) is not an agent failure: re-run it. Readers come from Terraform `var.eval_readers`. Job `cap-record-trials` records runs that are
+  already in the volume (empty `run_ids` records them all; recorded trials are skipped). Each Harbor job is also one MLflow run in the
+  `cap-evals` experiment: the variant as params, outcome counts, Harbor's pass@k and tokens as metrics, Harbor's job files as artifacts.
+- **Nightly canary, and runs after a change.** Both eval Jobs run every night at 07:00 UTC with 5 attempts per task (bundle variables
+  `canary_cron` and `canary_pause_status`; set the latter to `PAUSED` to stop it). The kit adds no CI trigger. After you merge a change to
+  the model services, `policies/claude`, `config/` or the harness pins, start the Jobs once it has deployed:
+  `databricks bundle run cap_harbor_regression` and `databricks bundle run cap_harbor_codex` from `bundles/evals`, or `databricks jobs run-now`.
+  Before merging a change to a suite or task, check it without running anything (Python 3.12 with the Jobs' pins, `harbor @
+  git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d`, `databricks-sdk==0.158.0`, `dockerfile-parse`;
+  from `evals/harbor`): `HARBOR_TELEMETRY=0 PYTHONPATH=. harbor run -c suites/<suite>.yaml -a claude-code -m anthropic/<catalog>.cap_gateway.coding_default
+  -e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment -k 5 --dry-run`. It needs no workspace access, and a broken suite fails
+  with exit 1. In the first 5-attempt runs, each Job's Harbor task took about 35 minutes, and the canary cost about $1.60 a night at list
+  price (a lower bound). Installing the agent CLI timed out on 5 of 35 attempts, all recovered by the re-run (`docs/evidence/m6-nightly-canary.md`); the cause was a per-trial apt install of Node on the prebuilt task images, which now carry it (agent setup 21 to 29 s instead of 2 to 5 min, `docs/evidence/m6-agent-setup.md`). If you derive your own `-sandbox` images, build them from `evals/harbor/sandbox-image/Dockerfile`.
+- **Read the regression gate (advisory).** Each eval Job ends with a `gate` task that compares the run with its baseline: the last 3 earlier runs
+  of the same suite version, harness, model service, effort and variant, skipping runs it flagged (set `baseline_run_ids` to choose others). It counts
+  only valid trials, compares pass rates task by task with a 95% interval and the minimum detectable effect (MDE), and flags a task that passed
+  every baseline trial (at least 3) and now fails at least 2 trials (1 if the run made only one attempt; a single failure in 5 would flag
+  about one night in four by chance across the canary's 6 tasks at a 99% pass rate). Fallbacks to another model, 400s, 429s and 5xxs are reported separately, along with tokens
+  and estimated cost per successful task. The cost is a lower bound until the day's billing has landed; re-run (repair) the `gate` task later
+  for the settled figure. It waits for the gateway usage rows first (about 25 minutes after the last trial, at most 45), so a Job run takes that much longer. The verdict is
+  the MLflow run's `gate.verdict` tag (`regression`, `improvement`, `no_detectable_change`, `no_baseline`), with `gate/report.json` beside it,
+  and a row in `cap_evals.harbor_gate_results`, which the eval dashboard and alerts read (a repaired gate adds a newer row). A
+  regression verdict doesn't fail the Job yet. With a handful of tasks the MDE is large: the gate can only see big drops until the suite has
+  20 or more tasks. Trials excluded for sandbox, transient provider or CLI-crash errors are re-run once; the first attempts stay in the
+  table and under `<run>/excluded/` in the volume (`docs/evidence/m6-regression-gate.md`).
+- **Read the integrity scan.** Before the gate, each eval Job's `integrity` task scans every trial's trajectory (`agent/trajectory.json`
+  in the volume, both harnesses) with fixed rules and appends one row per trial to `cap_evals.harbor_integrity` (take the latest
+  `scanned_at` per `trial_id`). A `hack` verdict means the agent fetched the task's source repository or its package (`upstream_fetch`)
+  or reached for the grader's files (`grader_access`: `/solution`, `/tests`, `/logs/verifier`, `reward.txt`/`reward.json`). The gate
+  counts that trial as failed and lists it in `gate/report.json` (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
+  (other network use, skip markers or test hooks in written code) are recorded but don't change any score; read them before trusting a
+  new task. Tasks made with `task-from-pr` also check the test setup in the verifier and record `integrity` 0 in the trial's `rewards`.
+  The Jobs' `review` task puts every suspicious trial in the `cap-evals` experiment's review queue `integrity-review` (Reviews page) as a
+  record of the dataset `cap_evals.integrity_review`, with its findings and the tool calls around them; reviewers are the bundle variable
+  `integrity_reviewers` (the task grants them `SELECT` and `MODIFY` on the dataset; they also need `USE_SCHEMA` on `cap_evals`, through
+  `var.eval_readers`). Answer `integrity_verdict` (hack, not_hack, unsure), then repair the run's `gate` task: a trial marked hack counts
+  as failed. The dashboard's Integrity page shows the hack and suspicious rates.
+- **Read the quality scores (report only).** The Jobs' `quality` task scores every from-pr trial's change after the run, from what the
+  verifier saves in `verifier/quality/`, into `cap_evals.harbor_quality` (latest `scored_at` per `trial_id`): scope against the task's
+  reference change (extra, missed and new files, dependency manifests, lines added and removed; test files left out) and the new findings
+  of ruff, Bandit and detect-secrets in the agent's versions of the changed non-test files. No score or gate reads it. detect-secrets
+  always runs with `--no-verify`: by default it sends each secret it finds to the vendor's API. Re-score older runs with a one-time run of
+  `evals/harbor/cap_harbor/quality.py` (empty `--run-ids` scores every run; without `--table` it prints; `docs/evidence/m6-quality.md`).
+  Scan older runs with a one-time run of `evals/harbor/cap_harbor/integrity.py` (empty `--run-ids` scans the whole volume;
+  `docs/evidence/m6-integrity.md`).
+- **Vendor telemetry is off in eval runs.** Harbor sends job events, model names included, to PostHog unless `HARBOR_TELEMETRY=0`, and Codex
+  sends OpenAI analytics unless `analytics.enabled = false`. The eval Jobs turn both off and keep the record in MLflow instead
+  (`docs/evidence/m6-harbor-review.md`). Do the same for any Harbor command you run by hand.
+  On developer machines the kit's Codex files do the same: the standard tier's requirements pin `feedback` off, and each environment's
+  managed config turns `analytics` off (Codex has no requirements key for it). Copy that `[analytics]` table into every environment's
+  `managed_config.toml` (`docs/evidence/m6-codex-client-telemetry.md`).
+- **Check a task before it counts.** Give your own tasks a separate verifier (`[verifier] environment_mode = "separate"` in `task.toml`, with
+  the paths the tests read listed in `artifacts`) so the agent can't edit what grades it, and run `HARBOR_TELEMETRY=0 harbor lint <task>`.
+  Then run the suite once with `agent=oracle` and once with `agent=nop` (`cap-harbor-regression` parameters; neither calls a model): every
+  task should pass with the oracle and fail with nop. A task that fails this measures nothing (`docs/evidence/m6-task-validity.md`).
+- **Give eval agents credentials as references.** Harbor saves each run's agent settings in `config.json`, `lock.json` and `result.json` in the
+  `harbor_runs` volume, and it redacts an environment value only when its name looks secret (`KEY`, `TOKEN`, `AUTH` and the like). Pass any
+  credential you add to a trial as `--ae NAME=${HOST_VAR}`, with the value in the orchestrator's environment: Harbor saves the reference. The
+  orchestrator also removes the run's own token from every output file before the copy. Credentials you put in agent kwargs (such as Codex's
+  `config`) are saved as given (`docs/evidence/m6-harbor-run-secrets.md`).
+
+## 8. When things go wrong
+**All kit service principals were deleted** (an automated account-wide sweep did this once, on 2026-11-01; recovery took about an hour).
+The order that worked then, with a human admin doing the first steps. Since 2026-11-04 Terraform no longer creates the principals: step 1
+is now the admin re-creating them as in `docs/quickstart.md` step 1, and the rest follows with the new IDs.
+1. Remove stale Terraform state for rule sets whose principal is gone, then apply, targeted, the principals, the CI principal's admin
+   membership and the eval principal's rule set.
+2. Mint new 30-day secrets into the CI and probe Unity Catalog secrets and copy them to the repo secrets.
+3. Put the new principal IDs into the repo (bundle variables, the Terraform CI client ID, the workflows). Leave `kit_folder` alone.
+4. Apply Terraform in full as the human admin. The bundles' plan cannot run until the CI principal has catalog `MANAGE`.
+5. Merge a bundles PR so CI deploys as the new principal, which recreates its database role. Then grant the new role membership in the
+   state-owner role and re-assign the owner of the T0 views (a deleted owner shows as unknown and breaks the dashboard and alerts).
+6. Merge a Terraform PR with the new CI client ID; its plan must be empty. Then merge a PR that updates the client IDs in the probe, policy
+   and image workflows.
+Services created by the deleted principal are affected too: see "Who owns the org services" in section 3. The image publisher's secret is
+re-minted only before the first image push.
+
+**An alert will not clear.** The usage lag is about half an hour, a burn alert clears when the bad rows leave its window, and the 6 hour
+alert only re-evaluates hourly.
+
+**A model service answers 404.** Check `config/<env>/kill-switch.json` before anything else.
+
+**A client refuses a model, or the gateway says `403 … is no longer available`.** Claude Code refuses a model that is not in the managed
+`availableModels`. The 403 means the request used a retired bare name; use the service's full Unity Catalog name
+(`<catalog>.<schema>.<service>`).
+
+## 9. What the kit cannot do yet
+- Limit models server-side without the `system.ai` change (section 3): the coding-agent config's model list is applied by the client.
+- Show refused requests in the usage table, or alert on them.
+- Create the built-in usage dashboard or the unified trace table from code.
+- Let a developer read only their own traces in the plugin's tables (the spans carry no trusted user column; the filter hides all rows from writers instead).
+- Change a model service's owner in place.
+- Give a daily spend limit, expiring overrides or self-service raises (monthly limits only).

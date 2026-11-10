@@ -1,0 +1,79 @@
+# Org model services: stable names that the coding-agent config points at, so the backing model can change without client changes.
+# Grants live in infra/terraform/workspace (databricks_grant per principal), not here.
+resources:
+  model_services:
+    coding_default:
+      parent: schemas/${resources.schemas.cap_gateway.id}
+      model_service_id: coding_default
+      comment: Default coding model. Primary Claude Sonnet 5.5, fallback Claude Sonnet 5.
+      config:
+        routing:
+          destinations:
+            - name: claude-sonnet-5-5
+              destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+              pay_per_token_config:
+                model: models/system.ai.databricks-claude-sonnet-5-5
+          fallback:
+            destinations:
+              - name: claude-sonnet-5
+                destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+                pay_per_token_config:
+                  model: models/system.ai.databricks-claude-sonnet-5
+        rate_limits:
+          - key: RATE_LIMIT_KEY_USER_DEFAULT
+            renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
+            requests: ${var.user_requests_per_minute}
+          - key: RATE_LIMIT_KEY_SERVICE_PRINCIPAL
+            principal: ${var.probe_application_id}
+            renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
+            requests: ${var.probe_requests_per_minute}
+    coding_fast:
+      parent: schemas/${resources.schemas.cap_gateway.id}
+      model_service_id: coding_fast
+      comment: Small, fast model for background tasks. Primary Claude Haiku 5.5, fallback Claude Haiku 4.5.
+      config:
+        routing:
+          destinations:
+            - name: claude-haiku-5-5
+              destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+              pay_per_token_config:
+                model: models/system.ai.databricks-claude-haiku-5-5
+          fallback:
+            destinations:
+              - name: claude-haiku-4-5
+                destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+                pay_per_token_config:
+                  model: models/system.ai.databricks-claude-haiku-4-5
+        rate_limits:
+          - key: RATE_LIMIT_KEY_USER_DEFAULT
+            renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
+            requests: ${var.user_requests_per_minute}
+          - key: RATE_LIMIT_KEY_SERVICE_PRINCIPAL
+            principal: ${var.probe_application_id}
+            renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
+            requests: ${var.probe_requests_per_minute}
+    coding_codex:
+      parent: schemas/${resources.schemas.cap_gateway.id}
+      model_service_id: coding_codex
+      comment: Codex's coding model (OpenAI Responses API). Primary GPT-6.1 Sol (first in Codex 0.166's bundled catalog), fallback GPT-6 Sol.
+      config:
+        routing:
+          destinations:
+            - name: gpt-6-1-sol
+              destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+              pay_per_token_config:
+                model: models/system.ai.databricks-gpt-6-1-sol
+          fallback:
+            destinations:
+              - name: gpt-6-sol
+                destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
+                pay_per_token_config:
+                  model: models/system.ai.databricks-gpt-6-sol
+        rate_limits:
+          - key: RATE_LIMIT_KEY_USER_DEFAULT
+            renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
+            requests: ${var.user_requests_per_minute}
+          - key: RATE_LIMIT_KEY_SERVICE_PRINCIPAL
+            principal: ${var.probe_application_id}
+            renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
+            requests: ${var.probe_requests_per_minute}

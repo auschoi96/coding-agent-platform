@@ -1,0 +1,30 @@
+# Codex standard tier: /etc/codex/requirements.toml on Linux; requirements_toml_base64 in the com.openai.codex profile on macOS.
+# Codex 0.166.0. A disallowed user, project or -c value falls back to an allowed one, and a combination that can't fall back
+# refuses to start: `--dangerously-bypass-approvals-and-sandbox` and `-s danger-full-access` both stop with "approval_policy =
+# "never" cannot be used because requirements do not allow sandbox_mode = "danger-full-access"" (container check, 2026-11-01).
+# The model catalog for the workspace's Codex model services (each environment ships its own <env>/model-catalog.json there).
+# ug writes a catalog that gives an org service name a 32k window and reasoning effort "none", which GPT models reject (gap 39).
+model_catalog_json = "/etc/codex/model-catalog.json"
+allowed_approval_policies = ["untrusted", "on-request", "never"]
+allowed_sandbox_modes = ["read-only", "workspace-write"]
+allow_managed_hooks_only = true
+allow_remote_control = false
+check_for_update_on_startup = false
+
+# MCP allowlist: any server not listed is disabled ("disabled: requirements"). Codex matches the command string exactly, and ug
+# writes a per-user absolute path to itself, so the workspace file (<env>/managed_config.toml) defines the ug-delivered servers
+# with command = "ug" and this list matches that.
+[mcp_servers.system-ai-genie_one_mcp.identity]
+command = "ug"
+
+[marketplaces]
+restrict_to_allowed_sources = true
+
+[otel]
+metrics_exporter = "none"
+
+# No feedback uploads to OpenAI (/feedback and background review retention); the kit's record is in MLflow on Databricks. Requirements
+# override the user's value and mark it managed. Analytics has no requirements key in Codex 0.166.0, so <env>/managed_config.toml
+# turns it off.
+[feedback]
+enabled = false

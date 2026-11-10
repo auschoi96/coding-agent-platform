@@ -1,0 +1,140 @@
+variable "databricks_profile" {
+  description = "Databricks CLI profile for local runs. Leave null in CI, which authenticates with DATABRICKS_HOST/CLIENT_ID/CLIENT_SECRET."
+  type        = string
+  default     = null
+}
+
+variable "catalog" {
+  description = "Catalog that holds the kit's cap_* schemas (created by bundles/core)."
+  type        = string
+}
+
+variable "environment" {
+  description = "Selects config/<environment>/coding-agent-config.json."
+  type        = string
+}
+
+variable "workspace_id" {
+  description = "Workspace ID; the T0 views keep only this workspace's rows of the account-wide system tables."
+  type        = string
+}
+
+variable "account_id" {
+  description = "Account ID of the workspace; names the service principal rule sets."
+  type        = string
+}
+
+variable "eval_job_deployers" {
+  description = "Principals that deploy bundles/evals besides cap-ci, as ACL principal IDs (users/<email>, groups/<name>, servicePrincipals/<application id>). They get servicePrincipal.user on cap-eval."
+  type        = list(string)
+}
+
+variable "warehouse_id" {
+  description = "SQL warehouse that creates the T0 views."
+  type        = string
+}
+
+variable "obs_readers" {
+  description = "Principals that read the T0 views in cap_obs (dashboard viewers, alert owners): account groups, users or SP application IDs."
+  type        = list(string)
+}
+
+variable "model_service_users" {
+  description = "Who may call the org model services through the gateway: your developers' account group, or users. They get USE_SCHEMA on cap_gateway and EXECUTE on each service the kill switch doesn't list, except developer_owned_model_services (plus USE_CATALOG, see catalog_users). The kit's SPs have their own grants; don't list them."
+  type        = list(string)
+}
+
+variable "extra_model_services" {
+  description = "Your own org model services in cap_gateway, beyond the kit's coding_default, coding_fast and coding_codex: short names of services your bundles/core target creates. They get the same EXECUTE grants (cap-probe, cap-eval, cap-provisioning, model_service_users) and the kill switch can list them. Add a name only after the bundle has deployed the service."
+  type        = list(string)
+  default     = []
+}
+
+variable "developer_owned_model_services" {
+  description = "Org services owned by a person rather than cap-ci (gap 46: a service's owner can't be changed). cap-ci can't grant on them, and their owner needs no grant, so model_service_users gets no EXECUTE on them. The kit SPs' grants on them are still in this configuration, but cap-ci can't create them: the owner applies those (README, cap-provisioning row). Leave empty in a fresh install, where cap-ci creates and owns every service."
+  type        = list(string)
+  default     = []
+}
+
+variable "eval_readers" {
+  description = "Principals that read the eval results in cap_evals (harbor_trials, harbor_trial_usage, harbor_gate_results, harbor_integrity and harbor_quality; the eval dashboard's viewers): account groups, users or SP application IDs. They get USE_SCHEMA and SELECT on those five objects only, not the harbor_runs volume."
+  type        = list(string)
+}
+
+variable "trace_writers" {
+  description = "Principals whose Claude Code sessions the MLflow tracing plugin (policies/claude/tracing) writes to the cap-coding-agents trace tables: account groups, users or SP application IDs. They get SELECT and MODIFY on the tables, because the ingest path needs both; without a row filter that lets each writer read every row, prompts and responses included, so a non-empty list requires trace_row_filter_function. They need USE_CATALOG on the kit catalog already, the workspace-access entitlement, and CAN_EDIT on the experiment (bundles/core). cap-probe is always a writer, for the policy-accept check."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.trace_writers) == 0 || var.trace_row_filter_function != null
+    error_message = "trace_writers can read every trace row unless a row filter hides them: set trace_row_filter_function (see the README, 'Trace row filter')."
+  }
+}
+
+variable "trace_row_filter_function" {
+  description = "Full name of a Unity Catalog SQL function with no arguments that returns FALSE (create it once: CREATE FUNCTION <catalog>.cap_traces.cap_trace_hide_rows() RETURNS BOOLEAN RETURN FALSE). When set, an ABAC row filter policy on schema cap_traces hides every row of every table in it from cap-probe and trace_writers, except trace_readers: writers can still write, which the ingest needs, but cannot read anyone's prompts. Owners and workspace admins are not exempt, so list who must read in trace_readers. Null means no policy."
+  type        = string
+  default     = null
+}
+
+variable "trace_readers" {
+  description = "Principals exempt from the trace row filter (account groups, users or SP application IDs): the people or service that analyse traces. Only used when trace_row_filter_function is set."
+  type        = list(string)
+  default     = []
+}
+
+variable "grant_policies" {
+  description = "ABAC GRANT policies that give EXECUTE on AI assets by governed tag (docs: Govern models and MCPs with GRANT policies). Off by default; nothing is created while the map is empty. The key is the policy name. schema is where the policy is defined (for example system.ai, which needs MANAGE on that schema, or <catalog>.cap_gateway); for_securable_type is MODEL, MODEL_SERVICE, MODEL_PROVIDER_SERVICE or MCP_SERVICE; to_principals are account groups, users or SP application IDs (account users is every account user). The governed tag in when_condition must already exist: the account has a hard limit on tag policies, so this module never creates one. Read docs/admin-playbook.md section 3 before pointing a policy at system.ai."
+  type = map(object({
+    schema             = string
+    for_securable_type = string
+    to_principals      = list(string)
+    when_condition     = string
+    comment            = optional(string)
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for p in values(var.grant_policies) : contains(["MODEL", "MODEL_SERVICE", "MODEL_PROVIDER_SERVICE", "MCP_SERVICE"], p.for_securable_type)])
+    error_message = "for_securable_type must be MODEL, MODEL_SERVICE, MODEL_PROVIDER_SERVICE or MCP_SERVICE."
+  }
+}
+
+variable "workspace_host" {
+  description = "Workspace URL, used by the restful provider for the coding-agent config."
+  type        = string
+}
+
+variable "ci_client_id" {
+  description = "Application ID of cap-ci, the deployer service principal the admin creates before the first deploy (README, Bootstrap). Terraform looks it up and grants it access; it also publishes the coding-agent config."
+  type        = string
+}
+
+variable "probe_client_id" {
+  description = "Application ID of cap-probe, which calls the gateway like a developer (probes, policy checks). Created by the admin before the first deploy."
+  type        = string
+}
+
+variable "eval_client_id" {
+  description = "Application ID of cap-eval, which runs the Harbor eval Jobs. Created by the admin before the first deploy."
+  type        = string
+}
+
+variable "image_publisher_client_id" {
+  description = "Application ID of cap-image-publisher, which pushes -sandbox task images to Artifact Registry. Optional: null skips its grants (eval tasks then use default-image sandboxes only)."
+  type        = string
+  default     = null
+}
+
+variable "provisioning_client_id" {
+  description = "Application ID of cap-provisioning, the service principal an MDM policy uses to run `ug configure --global` on developer machines (docs/quickstart.md step 8, with MDM). Its secret is in every device's MDM policy, so it gets only the workspace-access entitlement and what ug configure reads: USE_CATALOG, USE_SCHEMA on cap_gateway and EXECUTE on the org services (without EXECUTE, ug finds no models and configures no agent). Mint its secret with only the ai-gateway:read and unity-catalog:read scopes. Optional: null skips it."
+  type        = string
+  default     = null
+}
+
+variable "ci_client_secret" {
+  description = "OAuth secret of cap-ci: GitHub secret DATABRICKS_CLIENT_SECRET in CI, UC secret cap_secrets.cap_ci_oauth locally."
+  type        = string
+  sensitive   = true
+}

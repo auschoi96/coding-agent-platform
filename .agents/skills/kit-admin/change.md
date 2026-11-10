@@ -1,0 +1,161 @@
+# Change an installed kit
+
+Everything an admin can change after the install, as repository edits that ship through bundles and Terraform (SKILL.md, "How a
+change ships"). `docs/admin-playbook.md` section 6 is the procedure behind most of this file; read it before the first change.
+
+## Before any change
+1. Read `~/cap-values.sh` for `KIT_ENV`, `KIT_CI` and `KIT_ROLLOUT`. If there's more than one environment (`config/*/`), ask which. A
+   change goes to staging first and reaches production in a second pull request (playbook section 6); offer that order.
+2. Make sure the branch starts from an up-to-date main, and that the published config matches the repository (drift check in
+   `operate.md`). If it doesn't, stop: someone changed the workspace by hand, and shipping now would overwrite it. Show the difference
+   and let the admin decide.
+3. Afterwards: static checks (SKILL.md), a short diff summary, the commit after an OK, then shipping and the machines.
+
+Files by environment `<env>`:
+- `config/<env>/coding-agent-config.json`: what `ug` gives developers (agents, models, defaults, MCP servers, skills, smart defaults).
+- `config/<env>/kill-switch.json`: org services whose grants are cut.
+- `infra/terraform/workspace/env/<env>.tfvars`: who gets access, extra org services, tracing.
+- `bundles/core/resources/model_services.yml`: the kit's three org services, shared by every environment.
+  `bundles/core/resources/model_services_<env>.yml`: an environment's own services.
+- `policies/claude/<env>/managed-settings.d/50-cap-gateway.json` (routing and the model list without MDM) and `55-cap-mcp.json` (MCP
+  allowlist); `policies/codex/<env>/managed_config.toml` (MCP servers) and `model-catalog.json` (Codex's model list and metadata);
+  `policies/codex/standard/requirements.toml` (Codex's MCP allowlist, shared by every environment).
+
+## Models
+
+### See what's available
+- **Models a harness can use:** `databricks api get /api/2.1/unity-catalog/model-services -p P -o json` lists every model service with
+  `supported_api_types`. Claude Code needs `anthropic/v1/messages` (offer `system.ai.claude-*`), Codex `codex/v1/responses` (offer
+  `system.ai.gpt-*`). The kit's own services show `null` there; they're the ones under `<catalog>.cap_gateway`.
+- **What each environment offers now:** the `models.model_services` list and `default_models` of each agent in the config.
+- **How they're used:** requests, failures and tokens per service and agent from `$KIT_CATALOG.cap_obs.gateway_daily`, list cost from
+  `cap_obs.gateway_cost_daily` (by `service_name` and `destination_model`; a fallback shows as a second model), and the latest eval verdict
+  per model from `cap_evals.harbor_gate_results` (`operate.md` has the queries).
+
+### Add a governed model (a new org service)
+An org service wraps a backing model with a fallback, the kit's rate limits, the kill switch and Terraform's grants. First check that the
+repository supports environment services: `grep -q 'variable "extra_model_services"' infra/terraform/workspace/variables.tf`. If it
+doesn't, stop and say the repository needs the change that added `extra_model_services` first.
+
+Ask: the harness (Claude Code or Codex); the primary backing model and, if they want one, a fallback (offer them as above, and check
+each with `databricks registered-models get system.ai.databricks-<model> -p P`). Without a fallback, requests fail when the primary is
+unavailable; the kit's own `coding_opus` in dev has none, by choice, to stay on the latest model. Then a short name (`coding_<something>`: lowercase letters, digits and
+underscores); a one-line description; and whether it becomes a default (Claude Code has `default_model` and the per-family slots
+`default_opus_model`, `default_sonnet_model`, `default_haiku_model`).
+
+Ship it in two changes, in this order:
+1. **The service.** Add it to `bundles/core/resources/model_services_<env>.yml` (create the file if needed), under
+   `targets: <env>: resources: model_services:`. `model_services_dev.yml` is the worked example (the kit workspace's `coding_opus`, no
+   fallback); `model_services.yml` has the kit's three with fallbacks. Keep the same `parent` and `rate_limits` block, set
+   `model_service_id` to the short name, and put your destinations in `routing` (leave out `fallback` if there's none). Ship
+   `bundles/core`; read the bundle plan (it should add one service and change nothing else). It's created by `cap-ci`, which owns it for
+   good (gap 46). Check: `databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.<name> -p P`.
+2. **Access and the client lists.** Add the short name to `extra_model_services` in the tfvars (the variable's own description says to
+   do this only after the service exists). Add the full name `$KIT_CATALOG.cap_gateway.<name>` to the harness's `models.model_services` in
+   the config, and to its defaults if chosen. For Claude Code, also add it to `availableModels` and `modelPicker.options` (with a label
+   that names the backing model) in `50-cap-gateway.json`, and change `model` or the `ANTHROPIC_DEFAULT_*_MODEL` values if a default
+   changed. For Codex, add an entry to `model-catalog.json` by copying the existing one and changing `slug` and `display_name`; tell the
+   admin to check the reasoning levels against the backing model. Ship Terraform (config and grants), then the machines.
+
+Offer an eval before step 2 (`operate.md`, "Run an eval"): the regression suite with `model` set to the new service and
+`baseline_run_ids` set to the last nightly run of the current default, so the gate compares the two.
+
+### Offer a `system.ai` model directly
+Put `system.ai.<model>` in the harness's lists (the config, and for Claude Code the drop-in, for Codex the catalog) without a wrapper.
+Warn first: the kill switch can't stop it, it has no kit rate limit, every account user with `system.ai` access can call it anyway, and
+the kit hasn't tested a direct entry in a client list. The static checks skip direct entries.
+
+### Change an org service's backing model
+Edit the service's destinations (and `comment`) where it's defined, and the labels that name the model (the picker `label`, the Codex
+`display_name`). The kit's three are in `model_services.yml`, so the change reaches every environment at its next `bundles/core` deploy;
+to stage it, add a new service for staging instead, or ship it when every environment should change. Read the bundle plan: the service
+must be updated in place, not deleted and recreated (a recreated service loses its grants until Terraform runs again). Clients keep
+using the same name, so only the labels need a file push.
+
+### Change what a harness shows, or its defaults
+Edit the agent's `models.model_services` and `default_models` in the config; for Claude Code keep `50-cap-gateway.json`'s
+`availableModels`, picker and defaults in step (the static checks compare them); for Codex the catalog. Ship Terraform, then the
+machines. The list is applied by the client only; it limits nothing on the server (playbook section 3, gap 45).
+
+### Remove a model
+Reverse order of adding: first take it out of the config, the drop-in and the catalog, and out of `extra_model_services` (Terraform
+stops granting and advertising it); then, if the service should go too, delete it from `model_services_<env>.yml` and ship `bundles/core`.
+Deleting a service can't be undone in place: a new one under the same name is a new object that needs every grant again. To stop a model
+now without deleting anything, use the kill switch (`operate.md`).
+
+### Rate limits
+`user_requests_per_minute` (default 120) under `variables:` in the environment's `bundles/core` target applies to every org service there.
+Ship `bundles/core`; a change took 80 to 115 seconds to take effect in the kit's test. Spend limits are an account admin's
+(`infra/terraform/account`, below).
+
+## Who may use the models
+- **Developers:** `model_service_users` in the tfvars (account groups or users). Each one gets `EXECUTE` on every org service the kill
+  switch doesn't list. Ship Terraform.
+- **Different models for different groups:** the kit's Terraform grants every listed principal every service, so it can't yet; say so,
+  and don't grant by hand (rule 4). A second workspace with its own config is the way today.
+- **Stop direct calls to `system.ai`:** playbook section 3's five steps, a metastore admin's job, untested on `system.ai` itself. Prepare
+  the steps for the admin to rehearse; the kit's `grant_policies` Terraform variable covers step 3.
+
+## Harnesses and their settings
+- **Enable or disable a harness, or change the default:** `enabled_agents` and `default_agent` in the config (only
+  `CODING_AGENT_CLAUDE_CODE` and `CODING_AGENT_CODEX`). Keep the disabled harness's folders under `policies/` (the static checks read
+  them); its files stay on machines until they're removed with MDM or file management.
+- **Per-harness settings** in that agent's `config`: `http_headers` (a map sent with every request), `smart_routing` (`{"enabled":
+  true}`), `tracing` (`{"enabled": true}`: the gateway's own trace export, which the kit has never turned on in its tests and which needs
+  the workspace's tracing configuration, a metastore admin's), and `agent_native_settings`. Say that the kit hasn't tested any of these
+  before adding one. Ship Terraform.
+
+## MCP servers
+**Add one.**
+1. Find it: `databricks ai-gateway list-mcp-services --parent schemas/system.ai -p P -o json | jq -r '.[].name'`, or a schema of the
+   admin's own; confirm with `databricks ai-gateway get-mcp-service mcp-services/<full name> -p P`.
+2. Offer to measure it first (playbook section 6: the eval Jobs' `mcp_servers` parameter with a `variant` naming it, on a component
+   suite whose tasks need the server; `operate.md`, "Run an eval").
+3. Edit, with `<dashed>` being the full name with dots replaced by dashes (`system.ai.genie_one_mcp` → `system-ai-genie_one_mcp`):
+   - the config: the full name in `mcp_servers.names`;
+   - `55-cap-mcp.json`: `{"serverName": "<dashed>"}` in `allowedMcpServers`; leave `web_search` there (`ug`'s own server, which the
+     static checks exempt);
+   - `policies/codex/<env>/managed_config.toml`: a `[mcp_servers.<dashed>]` table like the existing one, with this server's name in
+     the `--url` (`<host>/ai-gateway/mcp-services/<full name>`);
+   - `policies/codex/standard/requirements.toml`: `[mcp_servers.<dashed>.identity]` with `command = "ug"`, like the existing one (this file
+     is shared, so it allows the server in every environment).
+4. Ship Terraform, then the machines (all three policy files). On the MDM path Claude Code gets only servers backed by a connection
+   (gap 59). A `system.ai` server is open to every account user unless `system.ai` was locked down; the kit's Terraform makes no grants
+   on MCP services, so a server of the admin's own needs its grants where it's defined.
+
+**Remove one (the MCP kill).** Take it out of the config, `55-cap-mcp.json` and `managed_config.toml`; the static checks fail until all
+three agree. Ship Terraform and the files.
+
+## Skills
+Follow `skills/README.md` and playbook section 6: a skill version is a folder `skills/<name>/v<N>/<name>/SKILL.md`; a new version is a copy
+of the latest, edited; measure the current and the candidate version on the skill's component suite before shipping (`operate.md`, "Run
+an eval"); then list `<catalog>.<schema>.<name>-v<N>` in the config's `skills.names`. Say up front: the kit hasn't built publishing a
+skill to Unity Catalog, which also needs customer storage behind an external location (gap 41), and skills don't reach MDM machines
+(gap 62). Without MDM, developers get them with `ug configure`.
+
+## Smart defaults and spend limits
+- **Smart defaults** (the config's `smart_defaults`): a `budget_id` and `tiers`, each with `spending_percentage` (a fraction from 0 to 1,
+  not a percent), `recommended_agent` and `recommended_model`. They need a budget, which an account admin creates. Untested in the kit.
+- **Spend limits:** `infra/terraform/account` (one Unity Gateway budget, monthly, USD at list price). The kit only plans and validates it;
+  prepare the values and the plan for an account admin to apply.
+
+## Policy tiers and tracing
+- **Standard tier:** every machine (quickstart step 8's tables list the files).
+- **Strict tier:** `policies/claude/strict/managed-settings.d/70-cap-strict.json` on the machines the admin names; scope it in the MDM.
+- **MLflow tracing of Claude Code sessions** (prompts and responses in full; playbook section 5 lists what to settle first):
+  1. Create the row filter's function once, as the admin, after a yes (`infra/terraform/workspace/README.md`, "Trace row filter"):
+     `CREATE FUNCTION $KIT_CATALOG.cap_traces.cap_trace_hide_rows() RETURNS BOOLEAN RETURN FALSE` through the SQL statements API, then
+     give `cap-ci` `EXECUTE` on it (the README asks for that grant; catalog `MANAGE` doesn't include it).
+  2. In the tfvars: `trace_row_filter_function`, `trace_readers` (who may read every session; owners and admins aren't exempt), and
+     `trace_writers` (whose sessions are traced). A non-empty `trace_writers` fails the plan without the function.
+  3. Ship Terraform, then the tracing drop-ins from `policies/claude/tracing/` to those people's machines (its README covers the plugin
+     fetch). Writers can't read their own traces, and nothing deletes old ones yet.
+
+## Alerts, the eval schedule and harness versions
+- **Usage alerts:** `alert_pause_status` and the thresholds (`success_slo`, `ttfb_p95_ms`, `usage_freshness_minutes`,
+  `runaway_requests_per_hour`, …) under `variables:` in the `bundles/telemetry` target; turning them on costs warehouse time (quickstart).
+  Ship `bundles/telemetry`.
+- **Nightly canary:** `canary_pause_status` and `canary_cron` in the `bundles/evals` target; reviewers in `integrity_reviewers` there and
+  in the tfvars' `eval_readers`. Ship `bundles/evals` (and Terraform for readers).
+- **Harness versions:** `docs/toolchain.md`, the evals target's `claude_code_version` and `codex_version`, and `clients/Dockerfile`, all
+  together; then the MDM packages or file management. Run both eval Jobs after the deploy (playbook section 7).

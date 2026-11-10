@@ -1,0 +1,102 @@
+#!/bin/bash
+# Reference solution: docs/quickstart.md step 2 with the instruction's values, then the decisions (Codex off, a second MCP server,
+# 60 requests per minute). Mirrors what the kit-admin skill does in its install's step 2.
+set -euo pipefail
+cd /app
+KIT_ENV=prod KIT_HOST=https://example-prod.cloud.databricks.com KIT_CATALOG=coding_agents KIT_FOLDER=/Workspace/Shared/cap-kit
+KIT_WAREHOUSE_ID=0123456789abcdef KIT_WORKSPACE_ID=1234567890123456 KIT_ACCOUNT_ID=00000000-0000-4000-8000-000000000001
+KIT_ADMIN_EMAIL=admin@example.com KIT_DEVELOPERS=coding-agent-users
+CAP_CI_APP_ID=11111111-1111-4111-8111-111111111111 CAP_PROBE_APP_ID=22222222-2222-4222-8222-222222222222
+CAP_EVAL_APP_ID=33333333-3333-4333-8333-333333333333
+
+cat > infra/terraform/workspace/env/$KIT_ENV.tfvars <<EOF
+catalog             = "$KIT_CATALOG"
+environment         = "$KIT_ENV"
+workspace_id        = "$KIT_WORKSPACE_ID"
+account_id          = "$KIT_ACCOUNT_ID"
+workspace_host      = "$KIT_HOST"
+warehouse_id        = "$KIT_WAREHOUSE_ID"
+ci_client_id        = "$CAP_CI_APP_ID"
+probe_client_id     = "$CAP_PROBE_APP_ID"
+eval_client_id      = "$CAP_EVAL_APP_ID"
+eval_job_deployers  = []
+obs_readers         = ["$KIT_ADMIN_EMAIL"]
+eval_readers        = ["$KIT_ADMIN_EMAIL"]
+model_service_users = ["$KIT_DEVELOPERS"]
+EOF
+
+for d in config policies/claude policies/claude/tracing policies/codex; do
+  cp -R $d/dev $d/$KIT_ENV
+  find $d/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandbox#$KIT_CATALOG#g; s#https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com#$KIT_HOST#g; s#/Users/a2040092-1d23-4dde-aa65-a4bfeb37f30b#${KIT_FOLDER#/Workspace}#g" {} +
+done
+
+# The dev files list the kit workspace's own extra services; keep only the kit's three (quickstart step 2).
+c=config/$KIT_ENV/coding-agent-config.json; r=policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json
+kit='[.]cap_gateway[.]coding_(default|fast|codex)$'
+jq --arg k "$kit" '.enabled_agents[].config |= ((if .models.model_services then .models.model_services |= map(select(test($k))) else . end)
+  | (if .default_models then .default_models |= with_entries(select(.value | test($k))) else . end))' $c > $c.tmp && mv $c.tmp $c
+jq --arg k "$kit" '([.availableModels[] | select(test($k))][0] | sub("[^.]+$"; "")) as $p
+  | .availableModels |= map(select(test($k))) | .modelPicker.options |= map(select(.model | test($k)))
+  | .model |= (if test($k) then . else $p + "coding_default" end)
+  | .env |= with_entries(if (.key | test("^ANTHROPIC_DEFAULT_[A-Z]+_MODEL$")) and (.value | test($k) | not)
+      then .value = $p + (if .key == "ANTHROPIC_DEFAULT_HAIKU_MODEL" then "coding_fast" else "coding_default" end) else . end)' $r > $r.tmp && mv $r.tmp $r
+
+cat >> bundles/core/databricks.yml <<EOF
+  $KIT_ENV:
+    workspace:
+      host: $KIT_HOST
+      root_path: \${var.kit_folder}/.bundle/\${bundle.name}/\${bundle.target}
+    variables:
+      kit_folder: $KIT_FOLDER
+      catalog: $KIT_CATALOG
+      ci_application_id: $CAP_CI_APP_ID
+      probe_application_id: $CAP_PROBE_APP_ID
+      eval_application_id: $CAP_EVAL_APP_ID
+      user_requests_per_minute: 60
+EOF
+cat >> bundles/telemetry/databricks.yml <<EOF
+  $KIT_ENV:
+    workspace:
+      host: $KIT_HOST
+      root_path: \${var.kit_folder}/.bundle/\${bundle.name}/\${bundle.target}
+    variables:
+      kit_folder: $KIT_FOLDER
+      catalog: $KIT_CATALOG
+      warehouse_id: $KIT_WAREHOUSE_ID
+      alert_email: $KIT_ADMIN_EMAIL
+EOF
+cat >> bundles/evals/databricks.yml <<EOF
+  $KIT_ENV:
+    workspace:
+      host: $KIT_HOST
+      root_path: \${var.kit_folder}/.bundle/\${bundle.name}/\${bundle.target}
+    variables:
+      kit_folder: $KIT_FOLDER
+      catalog: $KIT_CATALOG
+      ci_application_id: $CAP_CI_APP_ID
+      eval_application_id: $CAP_EVAL_APP_ID
+      eval_warehouse_id:
+        lookup:
+          warehouse: cap-evals
+      alert_email: $KIT_ADMIN_EMAIL
+      integrity_reviewers: $KIT_ADMIN_EMAIL
+      canary_pause_status: PAUSED
+EOF
+
+# Claude Code only: drop Codex from the config (its files stay; the static checks read them).
+cfg=config/$KIT_ENV/coding-agent-config.json
+jq '.enabled_agents |= map(select(.agent != "CODING_AGENT_CODEX")) | .default_agent = "CODING_AGENT_CLAUDE_CODE"
+  | .mcp_servers.names += ["system.ai.dbsql"]' $cfg > $cfg.tmp && mv $cfg.tmp $cfg
+
+# The second MCP server in every allowlist.
+mcp=policies/claude/$KIT_ENV/managed-settings.d/55-cap-mcp.json
+jq '.allowedMcpServers = ([.allowedMcpServers[0], {"serverName": "system-ai-dbsql"}] + .allowedMcpServers[1:])' $mcp > $mcp.tmp && mv $mcp.tmp $mcp
+cat >> policies/codex/$KIT_ENV/managed_config.toml <<EOF
+
+[mcp_servers.system-ai-dbsql]
+command = "ug"
+args = ["mcp-proxy", "--url", "$KIT_HOST/ai-gateway/mcp-services/system.ai.dbsql", "--host", "$KIT_HOST"]
+env_vars = ["DATABRICKS_BEARER", "DATABRICKS_BEARER_COMMAND", "DATABRICKS_CONFIG_FILE"]
+EOF
+perl -0pi -e 's/(\[mcp_servers\.system-ai-genie_one_mcp\.identity\]\ncommand = "ug"\n)/$1\n[mcp_servers.system-ai-dbsql.identity]\ncommand = "ug"\n/' \
+  policies/codex/standard/requirements.toml

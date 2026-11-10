@@ -1,0 +1,35 @@
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the tests; the agent's /app (a git clone, tagged base) is copied there.
+artifacts = ["/app"]
+
+[task]
+name = "cap/kit-admin-install-files"
+version = "1.0.0"
+authors = []
+keywords = ["kit", "install", "configuration"]
+
+[metadata]
+difficulty = "medium"
+category = "configuration"
+# The component this task measures: the kit-admin skill (.agents/skills/kit-admin), install step 2 with answers given up front.
+# environment/app is a frozen copy of the kit's files (environment/README.md says how to refresh it).
+tags = ["kit", "component:skill:kit-admin"]
+
+[verifier]
+timeout_sec = 180.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 1200.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]
