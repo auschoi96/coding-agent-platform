@@ -1,6 +1,6 @@
-# Extra org model services for the dev workspace only (Austin's picks, 2026-11-10: M11 Phase 0). They aren't kit defaults: an adopter
-# lists their own under their target, and adds the names to extra_model_services in infra/terraform/workspace/env/<env>.tfvars so the
-# EXECUTE grants follow. They're created by the deployer (cap-ci), which then owns them for good (gap 46).
+# Extra org model services for the dev workspace only. They aren't kit defaults: an adopter lists their own under their target, and
+# adds the names to extra_model_services in infra/terraform/workspace/env/<env>.tfvars so the EXECUTE grants follow. They're created
+# by the deployer (cap-ci), which then owns them for good (gap 46).
 targets:
   dev:
     resources:
@@ -8,7 +8,9 @@ targets:
         coding_opus:
           parent: schemas/${resources.schemas.cap_gateway.id}
           model_service_id: coding_opus
-          comment: Largest Claude model, opt-in through /model (the default stays coding_default). Primary Claude Opus 5.5, fallback Claude Opus 5.
+          comment: >-
+            Largest Claude model, opt-in through /model (the default stays coding_default). Claude Opus 5.5, the latest Opus in
+            system.ai; no fallback, so it never answers with an older model. Move it to the next Opus when one ships.
           config:
             routing:
               destinations:
@@ -16,81 +18,6 @@ targets:
                   destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
                   pay_per_token_config:
                     model: models/system.ai.databricks-claude-opus-5-5
-              fallback:
-                destinations:
-                  - name: claude-opus-5
-                    destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
-                    pay_per_token_config:
-                      model: models/system.ai.databricks-claude-opus-5
-            rate_limits:
-              - key: RATE_LIMIT_KEY_USER_DEFAULT
-                renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
-                requests: ${var.user_requests_per_minute}
-              - key: RATE_LIMIT_KEY_SERVICE_PRINCIPAL
-                principal: ${var.probe_application_id}
-                renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
-                requests: ${var.probe_requests_per_minute}
-        coding_opus_4_8:
-          parent: schemas/${resources.schemas.cap_gateway.id}
-          model_service_id: coding_opus_4_8
-          comment: Pinned older Opus, for comparison or cost. Primary Claude Opus 4.8, fallback Claude Opus 4.7.
-          config:
-            routing:
-              destinations:
-                - name: claude-opus-4-8
-                  destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
-                  pay_per_token_config:
-                    model: models/system.ai.databricks-claude-opus-4-8
-              fallback:
-                destinations:
-                  - name: claude-opus-4-7
-                    destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
-                    pay_per_token_config:
-                      model: models/system.ai.databricks-claude-opus-4-7
-            rate_limits:
-              - key: RATE_LIMIT_KEY_USER_DEFAULT
-                renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
-                requests: ${var.user_requests_per_minute}
-              - key: RATE_LIMIT_KEY_SERVICE_PRINCIPAL
-                principal: ${var.probe_application_id}
-                renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
-                requests: ${var.probe_requests_per_minute}
-        coding_sonnet_5:
-          parent: schemas/${resources.schemas.cap_gateway.id}
-          model_service_id: coding_sonnet_5
-          comment: Pinned Claude Sonnet 5 (coding_default's fallback), selectable on its own. Fallback Claude Sonnet 4.6.
-          config:
-            routing:
-              destinations:
-                - name: claude-sonnet-5
-                  destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
-                  pay_per_token_config:
-                    model: models/system.ai.databricks-claude-sonnet-5
-              fallback:
-                destinations:
-                  - name: claude-sonnet-4-6
-                    destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
-                    pay_per_token_config:
-                      model: models/system.ai.databricks-claude-sonnet-4-6
-            rate_limits:
-              - key: RATE_LIMIT_KEY_USER_DEFAULT
-                renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
-                requests: ${var.user_requests_per_minute}
-              - key: RATE_LIMIT_KEY_SERVICE_PRINCIPAL
-                principal: ${var.probe_application_id}
-                renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
-                requests: ${var.probe_requests_per_minute}
-        coding_haiku_4_5:
-          parent: schemas/${resources.schemas.cap_gateway.id}
-          model_service_id: coding_haiku_4_5
-          comment: Pinned Claude Haiku 4.5 (coding_fast's fallback), selectable on its own. No fallback (no older Haiku in system.ai).
-          config:
-            routing:
-              destinations:
-                - name: claude-haiku-4-5
-                  destination_type: DESTINATION_TYPE_PAY_PER_TOKEN_FOUNDATION_MODEL
-                  pay_per_token_config:
-                    model: models/system.ai.databricks-claude-haiku-4-5
             rate_limits:
               - key: RATE_LIMIT_KEY_USER_DEFAULT
                 renewal_period: RATE_LIMIT_RENEWAL_PERIOD_MINUTE
