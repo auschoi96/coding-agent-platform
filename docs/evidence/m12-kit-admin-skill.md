@@ -75,8 +75,12 @@ Locally, with the fixture as a git repository tagged `base` (the Dockerfile's st
 "scope": 0}` (Claude Code's defaults changed; the model step rejects `coding_opus` for `prod`).
 
 `harbor lint` exit 0 (no findings, like `release-notes/fix-rounding`); `harbor run -c suites/components/kit-admin.yaml … --dry-run`:
-"Dry run OK — 1 trial(s)". `ruff check evals/`: clean. Not run on Databricks yet: it needs `bundles/evals` deployed with the new sync path,
-then `skills=.agents/skills` and a `variant` (`docs/admin-playbook.md` section 6).
+"Dry run OK — 1 trial(s)". `ruff check evals/`: clean. Not run on Databricks yet (`skills=.agents/skills` and a `variant`,
+`docs/admin-playbook.md` section 6). The deploy it needs is done: after #91 merged (`37da0e3`), bundles run `42921565528` succeeded with
+converged post-deploy plans (core 20, telemetry 8, evals 16 unchanged), and `databricks workspace list` shows
+`.agents/skills/kit-admin/{SKILL,install,change,operate}.md` in the deployed `cap-evals` bundle files, so bundle sync does upload a
+dot-folder. On the PR, the bundles plan was core and telemetry unchanged and evals 3 in-place Job updates (the three Harbor Jobs embed
+`${bundle.git.commit}`), 0 deletes.
 
 **A trial by hand (2026-11-10).** A fresh agent (Claude, general-purpose, no other context) got only the skill's four files, the task's
 instruction and a fresh fixture clone, with its home pointed at a scratch folder and no `databricks`, `terraform` or network commands. It
@@ -98,3 +102,25 @@ and `SKILL.md` says what to do with no one to confirm: the written request is th
 Building the task found a bug in the first draft of the skill: it told the agent to delete a disabled harness's policy folder, but the
 MCP step of `config-check.yml` reads `policies/codex/<env>/` for every environment. Fixed in `install.md` and `change.md`: keep the folders,
 don't install them on machines.
+
+## Review after merge (2026-11-10)
+A reviewing session read the merged skill and found five problems; four are fixed here, one needs Austin's decision.
+
+| Problem | Fix |
+|---|---|
+| Rule 4 (never create a grant in place) contradicted step 1's catalog grant, so a strict agent would refuse step 1 | Rule 4 now allows exactly the setup grants the documents tell the admin to make before Terraform can: quickstart step 1's catalog grant (Terraform keeps it, `databricks_grant.catalog_ci`) and system-schema grants, and `cap-ci`'s `EXECUTE` on the trace row filter's function |
+| "The documents win" while `install.md` starts the oracle run with `jobs run-now` as the admin, not quickstart step 6's `bundle run` as `cap-ci` | `SKILL.md` lists its deliberate differences from the documents (that run; step 8's files for the enabled harnesses only; its additions), and the documents win everywhere else |
+| The fixture would drift unnoticed | `fixture-paths.txt` lists the copied paths; a new config-check step fails when a copy differs from the repository or a fixture file isn't under a listed path, and the README's refresh loop reads the same list. Checked: clean pass (18 paths); an appended line in the copy of `docs/quickstart.md` and a stray file each fail with exit 1. The trigger paths now include everything the fixture copies |
+| A shadowing `terraform` on `PATH` (an Anaconda shim on the kit's own laptop) would make the tool check report Terraform missing and the handed-over commands fail | `install.md`'s tool check finds the 1.17.x copy with `which -a terraform` and writes every handed-over Terraform command with its full path (`docs/toolchain.md`) |
+| The eval grades only step 2's file edits: not asking before each step, stopping before workspace-wide changes, the handoff blocks, or the resume checks against a live workspace | Open: needs a decision on how much of the rest to eval |
+
+After the fixes: oracle 1, null agent 0, all five config-check steps pass, `ruff` clean.
+
+**The fixture check's first CI run found a real bug** (PR #93, job `130204107387`): `diff: …/environment/app/infra/terraform/workspace/env/dev.tfvars:
+No such file or directory`. The repository's `.gitignore` has `*.tfvars` and exempts only the top-level `infra/terraform/workspace/env/`,
+so #91 committed 35 of the fixture's 36 files, without `dev.tfvars`. On Databricks every run would have scored 0, the oracle included:
+`main`'s committed fixture (from `git archive origin/main`) has no `infra/terraform/workspace/env/` folder at all, so step 2's
+`prod.tfvars` write fails, and the model step inside the trial finds no `env/dev.tfvars` (oracle there: `{"reward": 0, "files": 0,
+"choices": 0, "scope": 0}`). Every local run had the file in the working tree, so none saw it. On this branch's `git archive HEAD`, all
+five config-check steps pass and the oracle scores 1. Fixed by tracking the file with `git add -f` (tracked files ignore `.gitignore`); `.gitignore` itself is unchanged, and the
+fixture's `README.md` says to do the same for any new `.tfvars`.

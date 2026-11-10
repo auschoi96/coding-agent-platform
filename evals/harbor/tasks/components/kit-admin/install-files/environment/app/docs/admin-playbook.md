@@ -132,7 +132,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   version that has no folder, or an org service that `bundles/core` doesn't create for that environment or that Terraform doesn't grant
   (the kit's three, or `extra_model_services`); it also fails a kill switch that names no org service, a Codex catalog whose models
   differ from Codex's list in the config, and a Claude Code routing drop-in whose `availableModels`, picker or defaults differ from
-  Claude Code's list in the config.
+  Claude Code's list in the config. It also keeps the admin skill's eval fixture equal to the files it copies, so a change to the
+  quickstart, the `dev` folders or the bundle targets refreshes it in the same pull request (the fixture's `README.md` has the loop).
 - **Roll out a new skill or MCP server version.** The eval Jobs give a run's agent the candidate (Job parameters `skills`, a version
   folder relative to the repository root, and `mcp_servers`, Unity Catalog names) and record it with each trial (`harbor_trials.skills`,
   `harbor_trials.mcp_servers`). A run with either needs a `variant` that names the candidate, so it never becomes the as-shipped

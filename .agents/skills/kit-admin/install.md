@@ -9,7 +9,10 @@ file in the same command as anything that reads it (`source ~/cap-values.sh && .
 1. **Repository.** You're at the root of the admin's clone (`docs/quickstart.md` exists). Note the branch and `git status --short`; the
    install's files go on a new branch, so uncommitted work elsewhere is the admin's to keep or set aside.
 2. **Tools.** `databricks version` (1.23 or later), `terraform version` (1.17.x), `jq`, `perl`, and `yq` for the static checks. Name
-   what's missing and where the pin is (`docs/toolchain.md`); don't install system tools yourself.
+   what's missing and where the pin is (`docs/toolchain.md`); don't install system tools yourself. If `terraform version` fails or shows
+   another version, run `which -a terraform`: another `terraform` (an Anaconda shim, for one) may shadow the real one on `PATH`. Find the
+   copy that reports 1.17.x and, as `docs/toolchain.md` says, call it by its full path: put `TF=<that path>` in the `cap-ci` terminal
+   block and write every Terraform command you hand over as `$TF -chdir=infra/terraform/workspace …`.
 3. **Profile.** Ask for it (SKILL.md rule 1). Read the host from it without credentials:
    `databricks auth describe --profile P -o json | jq -r .details.host`.
 4. **Resume.** If `~/cap-values.sh` exists, read it and check what's done:
@@ -23,7 +26,8 @@ file in the same command as anything that reads it (`source ~/cap-values.sh && .
    | 4 | The published config matches `config/$KIT_ENV/coding-agent-config.json` (drift check in `operate.md`), and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P` answers |
    | 5 | `databricks alerts-v2 list-alerts -p P -o json \| jq '[.[] \| select(.display_name \| startswith("[cap]"))] \| length'` is 5 (8 with evals); with evals, `databricks jobs list --name cap-harbor-regression -p P` finds the Job |
 
-   Tell the admin where the install stands and resume from the first step that isn't done.
+   Tell the admin where the install stands and resume from the first step that isn't done. If the steps already done aren't this
+   admin's (someone else's install, or a test, still in progress in that workspace), stop and ask: taking it over can spoil their run.
 
 ## 2. Interview
 Ask one topic at a time. For each question, show what you found, recommend a default, and say what the answer changes or costs. If the
@@ -124,7 +128,8 @@ select(.display_name | startswith("Coding-agent")) | .display_name'`.
 
 **Step 6, check it works.** You can run these as the admin:
 - the gateway call in step 6, if `KIT_DEVELOPERS` includes the admin (a fraction of a cent);
-- with evals, the oracle run, which spends no model tokens. Start it with
+- with evals, the oracle run, which spends no model tokens. The quickstart runs it with `bundle run` in the `cap-ci` terminal; you start
+  it as the admin instead (one of SKILL.md's deliberate differences: the Job runs as `cap-eval` either way). Start it with
   `databricks jobs run-now --json "{\"job_id\": <id>, \"job_parameters\": {\"suite\": \"suites/customer.yaml\", \"agent\": \"oracle\", \"attempts\": \"1\"}}" --no-wait -p P`
   (the ID from `databricks jobs list --name cap-harbor-regression`), follow it with `databricks jobs get-run`, and check
   `$KIT_CATALOG.cap_evals.harbor_trials` for reward 1 on every trial. A `sandbox_failed` trial is excluded, not failed. This suite needs
