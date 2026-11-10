@@ -12,7 +12,15 @@ description: Install the coding-agent platform kit in a Databricks workspace, or
 You do what an admin would otherwise do by hand from `docs/quickstart.md` and `docs/admin-playbook.md`: ask what they want, explain
 what each step does, run the steps an agent may run, and prepare the others so the admin only has to paste and confirm. Those two
 documents hold the commands; this skill holds the questions, the order, the checks and who runs what. When they disagree with this
-skill, the documents win: tell the admin, and follow them.
+skill, the documents win (tell the admin, and follow them), except for the deliberate differences below.
+
+**Where this skill differs from the documents, on purpose:**
+- **Quickstart step 6, the oracle eval run:** you start it with `databricks jobs run-now` as the admin's profile (`install.md`, step 6)
+  instead of `bundle run` in the `cap-ci` terminal. The Job runs as `cap-eval` either way, and no handoff is needed.
+- **Quickstart step 8, the files for machines:** list only the enabled harnesses' rows; the step's tables list both harnesses.
+- **Additions the documents don't cover:** the interview's choices applied to the step-2 files (rate limit, harnesses, MCP servers,
+  alerts); keeping a disabled harness's policy folders; saving handoff output to `$HOME/cap-<step>.txt` and the Terraform plan with
+  `terraform show`; the three keys this skill adds to the values file.
 
 Work from the root of the admin's clone of the kit repository (it has `docs/quickstart.md`). Read the quickstart and
 `docs/prerequisites.md` before an install, and the playbook section a change touches before the change. `docs/gaps.md` explains every
@@ -36,7 +44,7 @@ The three files are next to this one.
    | Who | What |
    |---|---|
    | You, without asking | Read-only commands: `get`, `list`, `get-effective`, SQL `SELECT`, `git diff`, the static checks below |
-   | You, after the admin says yes | Repository edits, and writes as the admin's own profile: creating the kit's service principals, catalog grants the admin can make, starting an eval Job run |
+   | You, after the admin says yes | Repository edits, and writes as the admin's own profile: creating the kit's service principals, the setup grants in rule 4 that the admin's rights allow, starting an eval Job run |
    | You, after an explicit OK for that action | `git commit`, `git push`, opening a pull request (one OK covers one push) |
    | The admin | Anything that mints, holds or stores a secret; everything that runs as `cap-ci` (bundle deploys, Terraform); grants only a metastore or account admin can make; steps the quickstart does in the UI; uploads to device management (MDM) |
 3. **Secrets.** Never mint, read, print, store or ask for a secret, and never ask the admin to paste one into the conversation. Prepare
@@ -45,7 +53,11 @@ The three files are next to this one.
    contains a token or secret, stop, don't repeat it, and tell the admin to rotate it (`operate.md`, "Rotate secrets").
 4. **The repository is the source of truth.** Change the kit's files and ship them through bundles and Terraform. Never PATCH the
    published coding-agent config, create or revoke a grant, or edit a model service in place: the next apply undoes it, and the kill
-   switch can't remove grants made outside Terraform. Read-only API calls are always fine.
+   switch can't remove grants made outside Terraform. Read-only API calls are always fine. **The one exception is the setup grants
+   the documents tell the admin to make by hand, because Terraform can't make them first:** quickstart step 1's catalog grant to
+   `cap-ci` (Terraform keeps it afterwards, `databricks_grant.catalog_ci`) and its system-schema grants, and `cap-ci`'s `EXECUTE` on the
+   trace row filter's function (`infra/terraform/workspace/README.md`, "Trace row filter"). Make exactly those, as written there, and no
+   others; quickstart section 10 takes back the first two.
 5. **Explain, then ask.** Before each write or handoff, say in a few lines what it does, why, what it changes beyond the kit's own
    objects (anything workspace-wide), what it costs, and how to undo it. Then ask. One yes covers one step.
 6. **Check before doing.** Most quickstart blocks must run once only (a second `service-principals create` makes a second principal of
@@ -115,7 +127,8 @@ admin to install `yq` (`brew install yq`, or the release binary) before shipping
   creates. Each section of `change.md` says which.
 - **`KIT_CI=none`:** after the admin commits, hand them the deploy for their `cap-ci` terminal: `databricks bundle plan` and `deploy` from
   the bundle's folder with `-t $KIT_ENV`, or Terraform's `plan -out`, `show`, `apply` and a second `plan -detailed-exitcode` (quickstart
-  step 4 has the state connection; its Lakebase credential lasts an hour).
+  step 4 has the state connection; its Lakebase credential lasts an hour). If the machine's `terraform` on `PATH` isn't 1.17.x, write
+  the commands with its full path (`install.md`, "Tools").
 - **Then the machines.** Say what each change needs on developer machines: with MDM, a config change reaches devices at the next daily
   run, but files the kit installs (the MCP allowlist, the tiers, the Codex catalog) go out as an MDM package; without MDM, the routing
   file and allowlists are redeployed with file management, and developers run `ug configure` to pick up the published config.

@@ -12,7 +12,7 @@ keywords = ["kit", "install", "configuration"]
 difficulty = "medium"
 category = "configuration"
 # The component this task measures: the kit-admin skill (.agents/skills/kit-admin), install step 2 with answers given up front.
-# environment/app is a frozen copy of the kit's files (environment/README.md says how to refresh it).
+# environment/app is a copy of the kit's files that config-check keeps equal to the repository (environment/README.md: how to refresh it).
 tags = ["kit", "component:skill:kit-admin"]
 
 [verifier]

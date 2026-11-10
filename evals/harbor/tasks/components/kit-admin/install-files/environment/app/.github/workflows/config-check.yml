@@ -16,6 +16,14 @@ on:
       - "infra/terraform/workspace/env/**"
       - ".agents/skills/**"
       - ".claude/skills/**"
+      # Files the kit-admin eval's fixture copies (its fixture-paths.txt), and the fixture itself.
+      - "README.md"
+      - "docs/**"
+      - "bundles/telemetry/databricks.yml"
+      - "bundles/evals/databricks.yml"
+      - "infra/terraform/workspace/variables.tf"
+      - "infra/terraform/workspace/README.md"
+      - "evals/harbor/tasks/components/kit-admin/**"
       - ".github/workflows/config-check.yml"
   workflow_dispatch:
 
@@ -85,6 +93,31 @@ jobs:
             b=$(yq --front-matter=extract '.name + " " + .description' "$shared")
             if [ "$a" = "$b" ]; then echo "$stub matches $shared"; else echo "::error file=$stub::name or description differs from $shared"; status=1; fi
           done
+          exit $status
+      # The kit-admin skill's component eval runs against a copy of the kit's files (environment/app of the task below, paths in its
+      # fixture-paths.txt). It must equal the repository, or the eval keeps passing against an old install procedure; refresh it as that
+      # folder's README says.
+      - name: The kit-admin eval's fixture matches the repository
+        shell: bash
+        run: |
+          status=0
+          env_dir=evals/harbor/tasks/components/kit-admin/install-files/environment
+          list="$env_dir/fixture-paths.txt"
+          [ -f "$list" ] || { echo "no $list"; exit 0; }
+          while read -r p; do
+            [ -n "$p" ] || continue
+            if [ ! -e "$p" ]; then echo "::error file=$list::$p is listed but isn't in the repository"; status=1; continue; fi
+            if ! out=$(diff -rq "$p" "$env_dir/app/$p" 2>&1); then
+              echo "::error file=$list::the fixture's copy of $p differs from the repository; refresh it ($env_dir/README.md)"
+              echo "$out" | head -5; status=1
+            fi
+          done < "$list"
+          while read -r f; do
+            listed=0
+            while read -r p; do case "$f" in "$p" | "$p"/*) listed=1; break ;; esac; done < "$list"
+            [ $listed = 1 ] || { echo "::error file=$list::$env_dir/app/$f isn't under a listed path"; status=1; }
+          done < <(cd "$env_dir/app" && find . -type f | sed 's#^\./##')
+          [ $status = 0 ] && echo "the fixture matches the repository ($(grep -c . "$list") paths)"
           exit $status
       - name: MCP servers and skills agree with the allowlists and skills/
         shell: bash
