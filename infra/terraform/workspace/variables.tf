@@ -40,8 +40,20 @@ variable "obs_readers" {
 }
 
 variable "model_service_users" {
-  description = "Who may call the org model services through the gateway: your developers' account group, or users. They get USE_SCHEMA on cap_gateway and EXECUTE on each service the kill switch doesn't list (plus USE_CATALOG, see catalog_users). The kit's SPs have their own grants; don't list them."
+  description = "Who may call the org model services through the gateway: your developers' account group, or users. They get USE_SCHEMA on cap_gateway and EXECUTE on each service the kill switch doesn't list, except developer_owned_model_services (plus USE_CATALOG, see catalog_users). The kit's SPs have their own grants; don't list them."
   type        = list(string)
+}
+
+variable "extra_model_services" {
+  description = "Your own org model services in cap_gateway, beyond the kit's coding_default, coding_fast and coding_codex: short names of services your bundles/core target creates. They get the same EXECUTE grants (cap-probe, cap-eval, cap-provisioning, model_service_users) and the kill switch can list them. Add a name only after the bundle has deployed the service."
+  type        = list(string)
+  default     = []
+}
+
+variable "developer_owned_model_services" {
+  description = "Org services owned by a person rather than cap-ci (gap 46: a service's owner can't be changed). cap-ci can't grant on them, and their owner needs no grant, so model_service_users gets no EXECUTE on them. The kit SPs' grants on them are still in this configuration, but cap-ci can't create them: the owner applies those (README, cap-provisioning row). Leave empty in a fresh install, where cap-ci creates and owns every service."
+  type        = list(string)
+  default     = []
 }
 
 variable "eval_readers" {

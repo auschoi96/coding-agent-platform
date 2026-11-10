@@ -4,7 +4,8 @@ provider "databricks" {
 
 locals {
   gateway_schema = "${var.catalog}.cap_gateway"
-  model_services = ["coding_default", "coding_fast", "coding_codex"]
+  # The kit's three org services (bundles/core) plus the environment's own (bundles/core target resources, var.extra_model_services).
+  model_services = concat(["coding_default", "coding_fast", "coding_codex"], var.extra_model_services)
   # Kill switch: every EXECUTE grant below is dropped for the services listed in config/<environment>/kill-switch.json.
   # UC DENY policies can't deny EXECUTE (only MANAGE ACCESS CONTROL), so revoking is the server-side kill.
   killed_model_services = jsondecode(file("${path.module}/../../../config/${var.environment}/kill-switch.json")).killed_model_services
@@ -19,7 +20,8 @@ locals {
     for pair in setproduct(var.trace_writers, local.agent_trace_tables) : "${pair[0]}|${pair[1]}" => { principal = pair[0], table = pair[1] }
   }
   model_service_user_grants = {
-    for pair in setproduct(var.model_service_users, local.live_model_services) : "${pair[0]}|${pair[1]}" => { principal = pair[0], service = pair[1] }
+    for pair in setproduct(var.model_service_users, setsubtract(local.live_model_services, var.developer_owned_model_services)) :
+    "${pair[0]}|${pair[1]}" => { principal = pair[0], service = pair[1] }
   }
   catalog_users = setsubtract(
     setunion(var.model_service_users, var.obs_readers, var.eval_readers, var.trace_writers),

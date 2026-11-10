@@ -183,6 +183,23 @@ done
 grep -rnE 'austin_choi|fe-sandbox|a2040092' config/$KIT_ENV policies/claude/$KIT_ENV policies/claude/tracing/$KIT_ENV policies/codex/$KIT_ENV   # prints nothing
 ```
 
+The `dev` files also list the kit workspace's own extra services (`bundles/core/resources/model_services_dev.yml`), which your target
+doesn't create. Keep only the kit's three. In the config, a default that names another model is removed; in the drop-in it goes back to the kit's
+(`coding_fast` for Haiku, `coding_default` otherwise). Add your own services later as in `docs/admin-playbook.md` section 6 ("Model"):
+
+```bash
+c=config/$KIT_ENV/coding-agent-config.json; r=policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json
+kit='[.]cap_gateway[.]coding_(default|fast|codex)$'
+jq --arg k "$kit" '.enabled_agents[].config |= ((if .models.model_services then .models.model_services |= map(select(test($k))) else . end)
+  | (if .default_models then .default_models |= with_entries(select(.value | test($k))) else . end))' $c > $c.tmp && mv $c.tmp $c
+jq --arg k "$kit" '([.availableModels[] | select(test($k))][0] | sub("[^.]+$"; "")) as $p
+  | .availableModels |= map(select(test($k))) | .modelPicker.options |= map(select(.model | test($k)))
+  | .model |= (if test($k) then . else $p + "coding_default" end)
+  | .env |= with_entries(if (.key | test("^ANTHROPIC_DEFAULT_[A-Z]+_MODEL$")) and (.value | test($k) | not)
+      then .value = $p + (if .key == "ANTHROPIC_DEFAULT_HAIKU_MODEL" then "coding_fast" else "coding_default" end) else . end)' $r > $r.tmp && mv $r.tmp $r
+grep -rhoE '(cap_gateway|system[.]ai)[.][a-z0-9_-]+' config/$KIT_ENV policies/claude/$KIT_ENV | sort -u   # prints the three cap_gateway.coding_* names, and system.ai.genie_one_mcp
+```
+
 Leave `config/$KIT_ENV/kill-switch.json` with its empty list. Next, one bundle target per bundle. Each `databricks.yml` also has a `dev`
 target, marked default, that points at the kit's own workspace. Leave it alone, and **always pass `-t $KIT_ENV`** as every command below
 does.
