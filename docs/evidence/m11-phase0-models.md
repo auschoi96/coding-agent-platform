@@ -29,7 +29,7 @@ Sources: the coding-agent config schema ([docs](https://docs.databricks.com/aws/
 | PR | What | Plan as `cap-ci` |
 |---|---|---|
 | #89 | `bundles/core/resources/model_services_dev.yml`: `coding_opus` (Claude Opus 5.5, no fallback) under `targets.dev` (a dev choice, not a kit default), with the existing rate limits. The first version added three older pinned versions too; they were dropped before merge | 1 to add (`coding_opus`), 0 to change, 0 to delete, 19 unchanged (CI run `42894809670`; merged as `1aa33c5`) |
-| PR 2 | Terraform `extra_model_services` (grants follow, and the kill switch can list them) and `developer_owned_model_services` (dev's three developer-owned services get no `model_service_users` grant, because `cap-ci` can't grant on them, gap 46); dev `model_service_users` names the developer again; the config's Claude Code list plus `default_opus_model = coding_opus`; the same list in the dev drop-in; a `config-check.yml` step that keeps them equal; a quickstart step that strips the dev extras from an adopter's copy | expected 5 to add (4 `EXECUTE`, 1 `USE_SCHEMA`), 1 to change (the config), 0 to destroy (dflook plan: to fill in) |
+| PR 2 | Terraform `extra_model_services` (grants follow, and the kill switch can list them) and `developer_owned_model_services` (dev's three developer-owned services get no `model_service_users` grant, because `cap-ci` can't grant on them, gap 46); dev `model_service_users` names the developer again; the config's Claude Code list plus `default_opus_model = coding_opus`; the same list in the dev drop-in; a `config-check.yml` step that keeps them equal; a quickstart step that strips the dev extras from an adopter's copy | 5 to add (4 `EXECUTE`, 1 `USE_SCHEMA`), 1 to change (the config), 0 to destroy (dflook plan on #90; merged as `7aecaca`) |
 
 ## Checks before merge
 - `terraform validate` and `fmt -check -recursive`: clean on PR 2's files. #89's `bundle validate --strict` and plan ran in its CI
@@ -43,8 +43,22 @@ Sources: the coding-agent config schema ([docs](https://docs.databricks.com/aws/
 - The quickstart's strip step, run on copies of PR 2's dev files, gives back `main`'s config and drop-in byte for byte, and runs
   without error on a config in location mode.
 
-## After merge
-Not run yet: the deploy and the apply (each followed by an empty plan), the published config read back, one gateway call to
-`coding_opus` as the developer (`EXECUTE` through `model_service_users`), whether Claude Code resolves the `opus` alias to it when
-`availableModels` lists only full IDs, and a 1-attempt `cap-harbor-regression` on Databricks with `model=coding_opus` (a Sandbox
-enforces the published `availableModels`, so this also checks the published list).
+## After merge (2026-11-10)
+- **#89 deploy** (run `42895109756`): `coding_opus` created; the post-deploy plans are empty (core 20, telemetry 8, evals 16 unchanged).
+- **#90 apply** (run `42911287409`): "Apply complete! Resources: 5 added, 1 changed, 0 destroyed." Bundles deploy `42911287353`: the
+  post-deploy plans are empty. A second Terraform plan as `cap-ci` on `main` (`7aecaca`): "No changes", exit 0.
+- **Published config, read back** (`update_time` 2026-11-10T22:06:36Z): Claude Code `coding_default`, `coding_fast`, `coding_opus`;
+  defaults `default_model` and `default_sonnet_model` = `coding_default`, `default_haiku_model` = `coding_fast`, `default_opus_model` =
+  `coding_opus`; Codex unchanged (`coding_codex`).
+- **Gateway call** to `coding_opus` as the developer (`EXECUTE` through `model_service_users`): 200, the reply "ok".
+- **CI on #90:** probes and policy-accept failed on the first run because the self-hosted runner's laptop went to sleep mid-job (the
+  runner lost contact, and the corporate PyPI mirror timed out while `ug` installed). Both passed on re-run; config-check, bundles and
+  terraform-workspace passed the first time.
+- **Eval:** a 1-attempt `cap-harbor-regression` with `model=anthropic/<catalog>.cap_gateway.coding_opus`, run `851611675939602`, still
+  running when this was written. It's a new gate slot, so the expected verdict is `no_baseline` (`gate.py` returns it without a
+  baseline); read the outcome in `cap_evals.harbor_trials` and `harbor_gate_results`. Run `975663483944649` was started without the
+  `anthropic/` prefix and cancelled after 34 s: its harbor task ended `USER_CANCELED` and every later task was skipped. It recorded no
+  trials, because `harbor_job.py` appends to the results table only after the volume copy, and the run has no `job-975663483944649`
+  folder in `harbor_runs`.
+- **Not tested:** whether Claude Code resolves the `opus` alias to `coding_opus` when `availableModels` lists only full IDs (needs a
+  client session), and a non-MDM machine picking up the new routing file.
