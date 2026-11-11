@@ -54,9 +54,12 @@ Sources: the coding-agent config schema ([docs](https://docs.databricks.com/aws/
 - **CI on #90:** probes and policy-accept failed on the first run because the self-hosted runner's laptop went to sleep mid-job (the
   runner lost contact, and the corporate PyPI mirror timed out while `ug` installed). Both passed on re-run; config-check, bundles and
   terraform-workspace passed the first time.
-- **Eval:** a 1-attempt `cap-harbor-regression` with `model=anthropic/<catalog>.cap_gateway.coding_opus`, run `851611675939602`, still
-  running when this was written. It's a new gate slot, so the expected verdict is `no_baseline` (`gate.py` returns it without a
-  baseline); read the outcome in `cap_evals.harbor_trials` and `harbor_gate_results`. Run `975663483944649` was started without the
+- **Eval:** a 1-attempt `cap-harbor-regression` with `model=anthropic/<catalog>.cap_gateway.coding_opus`, run `851611675939602`:
+  SUCCESS, every task. 4 of 4 trials reward 1.0 (`hello-world`, `cap-fix-median`, `fix-git`, `large-scale-text-editing`), all valid,
+  0 excluded. Gate `no_baseline` (a new slot), pass@1 1.0; primary model `claude-opus-5-5` on every trial. The gateway rows show 2
+  model 400s (the known one-per-session `apiKeyHelper` 400 on default-image Sandboxes), 0 429s, 0 5xx; 188k tokens per success.
+  Integrity: 4 clean. The suite is a smoke suite that the other models pass too, so this shows the service works in a Sandbox, not
+  that it ranks above them. Run `975663483944649` was started without the
   `anthropic/` prefix and cancelled after 34 s: its harbor task ended `USER_CANCELED` and every later task was skipped. It recorded no
   trials, because `harbor_job.py` appends to the results table only after the volume copy, and the run has no `job-975663483944649`
   folder in `harbor_runs`.
