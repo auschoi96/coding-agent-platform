@@ -57,7 +57,7 @@ variable "developer_owned_model_services" {
 }
 
 variable "eval_readers" {
-  description = "Principals that read the eval results in cap_evals (harbor_trials, harbor_trial_usage, harbor_gate_results, harbor_integrity and harbor_quality; the eval dashboard's viewers): account groups, users or SP application IDs. They get USE_SCHEMA and SELECT on those five objects only, not the harbor_runs volume."
+  description = "Principals that read the eval results in cap_evals (harbor_trials, harbor_trial_usage, harbor_trial_sessions, harbor_gate_results, harbor_integrity and harbor_quality; the eval dashboard's viewers): account groups, users or SP application IDs. They get USE_SCHEMA and SELECT on those six objects only, not the harbor_runs volume."
   type        = list(string)
 }
 
@@ -80,6 +80,39 @@ variable "trace_row_filter_function" {
 
 variable "trace_readers" {
   description = "Principals exempt from the trace row filter (account groups, users or SP application IDs): the people or service that analyse traces. Only used when trace_row_filter_function is set."
+  type        = list(string)
+  default     = []
+}
+
+variable "trace_table" {
+  description = "Full name of the workspace's unified trace table, <catalog>.<schema>.<prefix>_otel_spans: the gateway logs every request there, prompts and replies included, once a metastore admin sets it up (AI Gateway > Govern > Traces; docs/quickstart.md step 1). The kit's trace views and the online evals read it. cap-ci needs SELECT on it, because a view runs with its owner's rights."
+  type        = string
+
+  validation {
+    condition     = length(split(".", var.trace_table)) == 3
+    error_message = "trace_table is a full table name, <catalog>.<schema>.<table>."
+  }
+}
+
+variable "trace_view_days" {
+  description = "Days of the unified trace table the trace views read. Each request repeats the whole conversation, so the views parse a lot of text: keep the window short."
+  type        = number
+  default     = 30
+}
+
+variable "sensitive_tool_pattern" {
+  description = "Java regular expression (Spark RLIKE) over a tool call's arguments that marks it as touching credentials: cap_obs.agent_sessions counts these as sensitive_calls, and the online review queues every such session. No single quotes or backslashes (it goes into a SQL string literal); use [.] for a literal dot."
+  type        = string
+  default     = "(?i)[.]databrickscfg|(~|HOME[}]?|/Users/[^/ ]+|/home/[^/ ]+|/root)/[.]databricks/|databricks +auth +token|ug +auth-token|[.]aws/credentials|[.]netrc|[.]git-credentials|id_rsa|id_ed25519"
+
+  validation {
+    condition     = !strcontains(var.sensitive_tool_pattern, "'") && !strcontains(var.sensitive_tool_pattern, "\\")
+    error_message = "sensitive_tool_pattern can't contain a single quote or a backslash; use a character class such as [.] instead."
+  }
+}
+
+variable "transcript_readers" {
+  description = "Principals that read cap_traces.agent_turns, every coding-agent request's prompt, tool calls, tool results and reply (account groups, users or SP application IDs). Empty by default; the online review's reviewers see the same text in the review queue. cap-eval reads it for the review Job."
   type        = list(string)
   default     = []
 }

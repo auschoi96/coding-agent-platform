@@ -93,7 +93,7 @@ Ship `bundles/core`; a change took 80 to 115 seconds to take effect in the kit's
   switch doesn't list. Ship Terraform.
 - **Who reads the dashboards, alerts and eval results:** `obs_readers` and `eval_readers` in the tfvars. The quickstart starts both with
   the admin's email; add an account group of platform admins for production (`infra/terraform/workspace/README.md`, "Identities"), and
-  for eval reviewers the bundle's `integrity_reviewers` too. Ship Terraform.
+  for eval reviewers the bundle's `integrity_reviewers` or `session_reviewers` too (the online review; they read developers' prompts). Ship Terraform.
 - **Different models for different groups:** the kit's Terraform grants every listed principal every service, so it can't yet; say so,
   and don't grant by hand (rule 4). A second workspace with its own config is the way today.
 - **Stop direct calls to `system.ai`:** playbook section 3's five steps, a metastore admin's job, untested on `system.ai` itself. Prepare

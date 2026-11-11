@@ -23,6 +23,66 @@ HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
 VARIANT = re.compile(r"[a-z0-9][a-z0-9._:@/+-]{0,79}")
 
 
+AGENT_IDS = {"claude-code": "CODING_AGENT_CLAUDE_CODE", "codex": "CODING_AGENT_CODEX"}
+# A skill version in Unity Catalog is <catalog>.<schema>.<name>-v<N>, and its folder in the repository skills/<name>/v<N> (skills/README.md).
+SKILL_VERSION = re.compile(r"(.+)-v([0-9]+)")
+
+
+def listed(w: WorkspaceClient, path: str, schema: str, key: str) -> list[str]:
+    """Full names of the UC objects in a schema from a paginated list API (MCP services or skills)."""
+    names, token = [], None
+    while True:
+        page = w.api_client.do("GET", path, query={"parent": f"schemas/{schema}", **({"page_token": token} if token else {})})
+        if key not in page and set(page) - {"next_page_token"}:
+            raise RuntimeError(f"{path} returned {sorted(page)}, not {key}")
+        # Items are named <kind>/<full name>, e.g. mcp-services/system.ai.dbsql.
+        names += [item["name"].split("/", 1)[-1] for item in page.get(key) or []]
+        if not (token := page.get("next_page_token")):
+            return names
+
+
+def selected(w: WorkspaceClient, selector: dict | None, path: str, key: str) -> list[str]:
+    """A config selector's full names: its names list, or everything in its unity_catalog_location schema."""
+    selector = selector or {}
+    if selector.get("names"):
+        return list(selector["names"])
+    if selector.get("unity_catalog_location"):
+        return listed(w, path, selector["unity_catalog_location"], key)
+    return []
+
+
+def published_components(w: WorkspaceClient, agent: str) -> tuple[list[str], list[str]]:
+    """The MCP servers and skills of the workspace's published coding-agent config, which `ug configure` installs on developers' machines."""
+    configs = w.api_client.do("GET", "/api/ai-gateway/v2/coding-agent-configs").get("coding_agent_configs") or []
+    if not configs:
+        print("no published coding-agent config: no shipped MCP servers or skills")
+        return [], []
+    config = configs[0]
+    if AGENT_IDS.get(agent) not in {e.get("agent") for e in config.get("enabled_agents") or []}:
+        print(f"warning: the published config doesn't enable {agent}; testing it with the config's MCP servers and skills anyway")
+    mcp = selected(w, config.get("mcp_servers"), "/api/2.1/unity-catalog/mcp-services", "mcp_services")
+    skills = selected(w, config.get("skills"), "/api/2.1/unity-catalog/skills", "skills")
+    return mcp, skills
+
+
+def skill_folder(fqn: str) -> str:
+    """The repository folder of a published skill version: <catalog>.<schema>.<name>-v<N> is skills/<name>/v<N>."""
+    if not (m := SKILL_VERSION.fullmatch(fqn.rsplit(".", 1)[-1])):
+        raise ValueError(f"published skill {fqn} isn't named <name>-v<N> (skills/README.md)")
+    return f"skills/{m[1]}/v{m[2]}"
+
+
+def skill_names(root: Path) -> tuple[str, ...]:
+    """The skills a skill root installs: the folders under it that hold a SKILL.md (skills/release-notes/v2 holds release-notes)."""
+    return tuple(sorted(p.parent.name for p in root.glob("*/SKILL.md")))
+
+
+def with_candidates(shipped: list[str], candidates: list[str], key) -> list[str]:
+    """The shipped components plus the candidates, a candidate replacing the shipped one with the same key (another version of a skill)."""
+    replaced = {key(c) for c in candidates}
+    return [s for s in shipped if key(s) not in replaced] + list(dict.fromkeys(candidates))
+
+
 def mcp_name(fqn: str) -> str:
     """ug's name for a gateway MCP service, so trials and developers' machines call it the same (system.ai.dbsql: system-ai-dbsql)."""
     return fqn.replace(".", "-")
@@ -95,6 +155,9 @@ def main() -> int:
     p.add_argument("--skills", default="", help="Comma-separated skill roots relative to --skills-root (a version folder, skills/<name>/v<N>); empty: none")
     p.add_argument("--skills-root", help="Directory the --skills paths are relative to (the repository root in the bundle)")
     p.add_argument("--mcp-servers", default="", help="Comma-separated Unity Catalog names of gateway MCP services for the agent; empty: none")
+    p.add_argument("--shipped-components", choices=["config", "none"], default="none",
+                   help="config: give the agent the MCP servers and skills of the published coding-agent config, as developers get them "
+                        "(--skills and --mcp-servers add candidates on top, a candidate skill replacing the shipped version); none: only those flags")
     p.add_argument("--variant", default="",
                    help="Deliberate variant of the as-shipped setup, recorded with each trial; no-policy-tier is the control row without --policy-tier")
     p.add_argument("--agent", default="claude-code")
@@ -121,6 +184,22 @@ def main() -> int:
     mcp = [s.strip() for s in a.mcp_servers.split(",") if s.strip()]
     if (skills or mcp) and not a.variant:
         p.error("--skills and --mcp-servers need a --variant that names the candidate, or its runs would join the as-shipped gate slot")
+
+    w = WorkspaceClient()
+    if a.shipped_components == "config" and a.agent not in AGENT_IDS:
+        # Harbor refuses MCP servers and skills for an agent without the capability (oracle, nop; trial.py _validate_agent_capabilities).
+        print(f"{a.agent} gets no shipped components: only harnesses developers run do")
+    elif a.shipped_components == "config":
+        # A change to the published components isn't a variant: like a policy change, the gate judges it against the slot's earlier runs.
+        shipped_mcp, shipped_skills = published_components(w, a.agent)
+        try:
+            shipped_skills = [skill_folder(s) for s in shipped_skills]
+        except ValueError as e:
+            p.error(str(e))
+        print(f"published config: MCP servers {shipped_mcp or 'none'}, skills {shipped_skills or 'none'}")
+        mcp = with_candidates(shipped_mcp, mcp, key=lambda f: f)
+        # A skill root holds <name>/SKILL.md, and <name> is what the agent sees, so a candidate replaces the shipped skill of that name.
+        skills = with_candidates(shipped_skills, skills, key=lambda s: skill_names(Path(a.skills_root or "") / s) or s)
     skill_dirs = [Path(a.skills_root or "") / s for s in skills]
     if missing := [str(d) for d in skill_dirs if not a.skills_root or not d.is_dir()]:
         p.error(f"--skills: no such folder under --skills-root: {', '.join(missing)}")
@@ -128,7 +207,6 @@ def main() -> int:
     settings_dirs = [*a.claude_settings, *([a.policy_tier] if with_tier else [])]
     agent_kwargs = [*a.agent_kwarg, *(a.policy_tier_kwarg if with_tier else [])]
 
-    w = WorkspaceClient()
     host = w.config.host.rstrip("/")
     token = w.config.authenticate()["Authorization"].split(" ", 1)[1]
     run_id = a.run_id

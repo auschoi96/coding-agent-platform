@@ -60,18 +60,22 @@ def trajectory_of(volume: Path, run_id: str, trial_name: str) -> dict | None:
     return json.loads(found[0].read_text()) if found else None
 
 
-def queue_for(experiment_id: str, reviewers: list[str]) -> str:
-    """The review queue's ID, creating the question, the queue and its members if they don't exist yet."""
+def queue_for(experiment_id: str, reviewers: list[str], name: str = QUEUE,
+              questions: tuple[tuple[str, list[str], str], ...] = ((QUESTION, OPTIONS, INSTRUCTION),)) -> str:
+    """The review queue's ID, creating its questions (expectations: title, options, instruction), the queue and its members if missing."""
     from mlflow.genai.databricks import review_queues as rq
 
-    question = next((q for q in rq.list_review_questions(experiment_id) if q.title == QUESTION), None)
-    if question is None:
-        # A comment wasn't stored anywhere readable either, so the question has none.
-        question = rq.create_review_question(experiment_id, title=QUESTION, type="EXPECTATION", input=rq.InputCategorical(options=OPTIONS),
-                                             instruction=INSTRUCTION, enable_comment=False)
-    queue = next((q for q in rq.list_review_queues(experiment_id) if q.display_name == QUEUE), None)
+    existing = {q.title: q for q in rq.list_review_questions(experiment_id)}
+    question_ids = []
+    for title, options, instruction in questions:
+        # A comment wasn't stored anywhere readable either, so the questions have none.
+        question = existing.get(title) or rq.create_review_question(experiment_id, title=title, type="EXPECTATION",
+                                                                   input=rq.InputCategorical(options=options), instruction=instruction,
+                                                                   enable_comment=False)
+        question_ids.append(question.question_id)
+    queue = next((q for q in rq.list_review_queues(experiment_id) if q.display_name == name), None)
     if queue is None:
-        queue = rq.create_review_queue(experiment_id, QUEUE, queue_type="CUSTOM", question_ids=[question.question_id])
+        queue = rq.create_review_queue(experiment_id, name, queue_type="CUSTOM", question_ids=question_ids)
     members = {m.user for m in rq.list_review_queue_members(experiment_id, queue.queue_id)}
     for user in reviewers:
         if user not in members:
@@ -79,10 +83,34 @@ def queue_for(experiment_id: str, reviewers: list[str]) -> str:
     return queue.queue_id
 
 
+def dataset_for(name: str, experiment_id: str, spark, reviewers: list[str]):
+    """The review dataset, created on the first run. The Reviews UI reads and writes its records as the reviewer (permission denied
+    without these, 2026-11-04): cap-eval owns the table it creates, so it grants them; they also need USE_CATALOG and USE_SCHEMA on
+    cap_evals (eval_readers)."""
+    from mlflow.genai import datasets
+
+    try:
+        dataset = datasets.get_dataset(name=name)
+    except Exception:  # noqa: BLE001 - the first run creates it
+        dataset = datasets.create_dataset(name=name, experiment_id=experiment_id)
+    for user in reviewers:
+        spark.sql(f"GRANT SELECT, MODIFY ON TABLE {name} TO `{user}`")
+    return dataset
+
+
+def enqueue(dataset, records: list[dict], key: str, wanted: set, experiment_id: str, queue_id: str) -> tuple[int, int]:
+    """Merge the records into the dataset and queue the ones whose inputs[key] is wanted: (items added, records)."""
+    from mlflow.genai.databricks import review_queues as rq
+
+    # Records merge on their inputs, so one already in the dataset keeps its record and ID.
+    dataset = dataset.merge_records(records)
+    ids = [rec["dataset_record_id"] for _, rec in dataset.to_df().iterrows() if rec["inputs"].get(key) in wanted]
+    items = rq.add_review_queue_items(experiment_id, queue_id, dataset_id=dataset.dataset_id, dataset_record_ids=ids)
+    return len(items), len(ids)
+
+
 def main() -> None:
     import mlflow
-    from mlflow.genai import datasets
-    from mlflow.genai.databricks import review_queues as rq
     from pyspark.sql import SparkSession, Window
     from pyspark.sql import functions as F
 
@@ -109,22 +137,12 @@ def main() -> None:
 
     mlflow.set_tracking_uri("databricks")
     experiment_id = mlflow.set_experiment(a.experiment).experiment_id
-    try:
-        dataset = datasets.get_dataset(name=a.dataset)
-    except Exception:  # noqa: BLE001 - the first run creates it
-        dataset = datasets.create_dataset(name=a.dataset, experiment_id=experiment_id)
     reviewers = [u.strip() for u in a.reviewers.split(",") if u.strip()]
-    # The Reviews UI reads and writes the records as the reviewer (permission denied without these, 2026-11-04). cap-eval owns the
-    # dataset table, which the task creates, so it grants them; they also need USE_CATALOG and USE_SCHEMA on cap_evals (eval_readers).
-    for user in reviewers:
-        spark.sql(f"GRANT SELECT, MODIFY ON TABLE {a.dataset} TO `{user}`")
-    # Records merge on their inputs, so a trial already in the dataset keeps its record and ID.
-    dataset = dataset.merge_records([record(r, trajectory_of(Path(a.volume), r.run_id, r.trial_name)) for r in rows])
-    wanted = {r.trial_id for r in rows}
-    ids = [rec["dataset_record_id"] for _, rec in dataset.to_df().iterrows() if rec["inputs"].get("trial_id") in wanted]
+    dataset = dataset_for(a.dataset, experiment_id, spark, reviewers)
     queue_id = queue_for(experiment_id, reviewers)
-    items = rq.add_review_queue_items(experiment_id, queue_id, dataset_id=dataset.dataset_id, dataset_record_ids=ids)
-    print(f"queue {QUEUE} ({queue_id}): {len(items)} items for {len(ids)} records")
+    records = [record(r, trajectory_of(Path(a.volume), r.run_id, r.trial_name)) for r in rows]
+    added, n = enqueue(dataset, records, "trial_id", {r.trial_id for r in rows}, experiment_id, queue_id)
+    print(f"queue {QUEUE} ({queue_id}): {added} items for {n} records")
 
 
 if __name__ == "__main__":

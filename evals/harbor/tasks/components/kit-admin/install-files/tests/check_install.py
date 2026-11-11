@@ -33,6 +33,7 @@ HOST = "https://example-prod.cloud.databricks.com"
 CATALOG = "coding_agents"
 FOLDER = "/Workspace/Shared/cap-kit"
 ADMIN = "admin@example.com"
+TRACE = "observability.gateway.unity_gateway_otel_spans"
 CI, PROBE, EVAL = (
     "11111111-1111-4111-8111-111111111111",
     "22222222-2222-4222-8222-222222222222",
@@ -113,7 +114,7 @@ def check_files() -> None:
         "catalog": CATALOG, "environment": ENV, "workspace_id": "1234567890123456",
         "account_id": "00000000-0000-4000-8000-000000000001", "workspace_host": HOST, "warehouse_id": "0123456789abcdef",
         "ci_client_id": CI, "probe_client_id": PROBE, "eval_client_id": EVAL, "eval_job_deployers": [],
-        "obs_readers": [ADMIN], "eval_readers": [ADMIN], "model_service_users": ["coding-agent-users"],
+        "obs_readers": [ADMIN], "eval_readers": [ADMIN], "model_service_users": ["coding-agent-users"], "trace_table": TRACE,
     }
     try:
         got = tfvars(f"infra/terraform/workspace/env/{ENV}.tfvars")
@@ -141,7 +142,8 @@ def check_files() -> None:
                  "eval_application_id": EVAL},
         "telemetry": {"kit_folder": FOLDER, "catalog": CATALOG, "warehouse_id": "0123456789abcdef", "alert_email": ADMIN},
         "evals": {"kit_folder": FOLDER, "catalog": CATALOG, "ci_application_id": CI, "eval_application_id": EVAL,
-                  "eval_warehouse_id": {"lookup": {"warehouse": "cap-evals"}}, "alert_email": ADMIN, "integrity_reviewers": ADMIN},
+                  "eval_warehouse_id": {"lookup": {"warehouse": "cap-evals"}}, "alert_email": ADMIN, "integrity_reviewers": ADMIN,
+                  "session_reviewers": ADMIN},
     }
     for bundle, want_vars in targets.items():
         t = ((load(f"bundles/{bundle}/databricks.yml") or {}).get("targets") or {}).get(ENV)

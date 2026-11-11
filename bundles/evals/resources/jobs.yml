@@ -4,7 +4,8 @@ resources:
       name: cap-harbor-regression
       description: >-
         Advisory regression eval: Harbor runs a suite of coding tasks with Claude Code through the kit gateway, one
-        Databricks Sandbox per trial, then attaches each trial's verifier reward to its trace as MLflow feedback. Each trial is a row in
+        Databricks Sandbox per trial with the published coding-agent config's MCP servers and skills (parameter shipped_components),
+        then attaches each trial's verifier reward to its trace as MLflow feedback. Each trial is a row in
         cap_evals.harbor_trials, and the run is an MLflow run in the eval experiment; Harbor's own telemetry is off. Excluded trials
         (sandbox, transient provider, crashed CLI) are re-run once. The integrity task scans each trial's trajectory for reward hacking
         (upstream fetches, grader access) into cap_evals.harbor_integrity. The quality task scores each from-pr trial's change (scope against the reference, new lint, security and secret findings) into
@@ -49,6 +50,10 @@ resources:
           default: ""
         - name: mcp_servers
           default: ""
+        # config: the agent also gets the MCP servers and skills of the published coding-agent config, as developers do (a candidate skill
+        # replaces its shipped version); none: only the candidates above. A change to the published set is judged like a policy change.
+        - name: shipped_components
+          default: config
       environments:
         - environment_key: harbor
           # The other Jobs reuse this spec (*harbor_env), so the Harbor and SDK pins live here only.
@@ -135,6 +140,8 @@ resources:
               - ${workspace.file_path}
               - --mcp-servers
               - "{{job.parameters.mcp_servers}}"
+              - --shipped-components
+              - "{{job.parameters.shipped_components}}"
               - --run-id
               - job-{{job.run_id}}
               - --volume
@@ -289,7 +296,7 @@ resources:
       name: cap-harbor-codex
       description: >-
         Codex counterpart of cap-harbor-regression: Harbor runs a suite with Codex through the kit gateway's Codex route and the org service
-        coding_codex, one Databricks Sandbox per trial. Codex exports traces to the eval trace table, but they hold structure and timing,
+        coding_codex, one Databricks Sandbox per trial, with the published config's MCP servers and skills. Codex exports traces to the eval trace table, but they hold structure and timing,
         not the conversation, so there is no rewards task. The kit's Codex policy tier is not installed,
         because Harbor always starts Codex in bypass mode, which the tier refuses (gap 47). On default-image sandboxes Codex uses the
         platform's own provider, whose fixed User-Agent misreports the Codex version in the usage rows, and gets its Genie MCP server.
@@ -326,6 +333,8 @@ resources:
           default: ""
         - name: mcp_servers
           default: ""
+        - name: shipped_components
+          default: config
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -365,6 +374,8 @@ resources:
               - ${workspace.file_path}
               - --mcp-servers
               - "{{job.parameters.mcp_servers}}"
+              - --shipped-components
+              - "{{job.parameters.shipped_components}}"
               - --attempts
               - "{{job.parameters.attempts}}"
               - --n-concurrent
@@ -616,3 +627,54 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --table
               - ${var.catalog}.cap_evals.harbor_trials
+
+    cap_session_review:
+      name: cap-session-review
+      description: >-
+        Online evals: once a day, the developer sessions of the last 3 days not reviewed yet (cap_obs.agent_sessions, over the unified
+        trace table) are checked against the rules, and every flagged session (a credential touch, a loop, a permission denial, a high tool-error
+        rate) plus a random sample of the rest goes to the eval experiment's review queue session-review, with its signals and its redacted
+        transcript, as a record of the MLflow evaluation dataset cap_evals.session_review (evals/harbor/cap_harbor/session_review.py). The
+        reviewers' answers (session_outcome, session_issue) are stored on the records; no LLM judge scores them yet.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: ${var.session_review_cron}
+        timezone_id: UTC
+        pause_status: ${var.session_review_pause_status}
+      parameters:
+        - name: hours
+          default: "72"
+        - name: sample
+          default: ${var.session_review_sample}
+      environments:
+        - environment_key: review
+          spec: *review_env
+      tasks:
+        - task_key: review
+          environment_key: review
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 1800
+          spark_python_task:
+            python_file: ../../../evals/harbor/cap_harbor/session_review.py
+            parameters:
+              - --code-dir
+              - ${workspace.file_path}/evals/harbor
+              - --sessions-view
+              - ${var.catalog}.cap_obs.agent_sessions
+              - --turns-view
+              - ${var.catalog}.cap_traces.agent_turns
+              - --dataset
+              - ${var.catalog}.cap_evals.session_review
+              - --experiment
+              - ${var.kit_folder}/cap-evals
+              - --reviewers
+              - ${var.session_reviewers}
+              - --hours
+              - "{{job.parameters.hours}}"
+              - --sample
+              - "{{job.parameters.sample}}"
+              - --seed
+              - job-{{job.run_id}}

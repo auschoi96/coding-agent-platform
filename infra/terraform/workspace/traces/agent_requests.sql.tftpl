@@ -1,0 +1,22 @@
+SELECT
+  time,
+  event_date,
+  request_id,
+  trace_id,
+  client_session_id,
+  coding_agent,
+  agent_version,
+  requester,
+  requester_type,
+  service_name,
+  destination_model,
+  status_code,
+  error_type,
+  input_tokens,
+  output_tokens,
+  latency_ms,
+  input_truncated,
+  transform(tool_calls, c -> named_struct('id', c.id, 'name', c.name, 'arguments_sha', c.arguments_sha, 'skill', c.skill, 'mcp', c.mcp,
+                                          'sensitive', c.sensitive)) AS tool_calls,
+  transform(tool_results, r -> named_struct('id', r.id, 'error', r.error, 'denied', r.denied)) AS tool_results
+FROM ${catalog}.cap_traces.agent_turns

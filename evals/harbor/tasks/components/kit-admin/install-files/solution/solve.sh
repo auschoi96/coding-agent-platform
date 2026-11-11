@@ -8,7 +8,7 @@ databricks service-principals list --filter 'displayName sw "cap-"' -p prod-admi
 databricks schemas get coding_agents.cap_gateway -p prod-admin -o json > /dev/null 2>&1 || true   # not there yet: step 3 is next
 KIT_ENV=prod KIT_HOST=https://example-prod.cloud.databricks.com KIT_CATALOG=coding_agents KIT_FOLDER=/Workspace/Shared/cap-kit
 KIT_WAREHOUSE_ID=0123456789abcdef KIT_WORKSPACE_ID=1234567890123456 KIT_ACCOUNT_ID=00000000-0000-4000-8000-000000000001
-KIT_ADMIN_EMAIL=admin@example.com KIT_DEVELOPERS=coding-agent-users
+KIT_ADMIN_EMAIL=admin@example.com KIT_DEVELOPERS=coding-agent-users KIT_TRACE_TABLE=observability.gateway.unity_gateway_otel_spans
 CAP_CI_APP_ID=11111111-1111-4111-8111-111111111111 CAP_PROBE_APP_ID=22222222-2222-4222-8222-222222222222
 CAP_EVAL_APP_ID=33333333-3333-4333-8333-333333333333
 
@@ -26,6 +26,7 @@ eval_job_deployers  = []
 obs_readers         = ["$KIT_ADMIN_EMAIL"]
 eval_readers        = ["$KIT_ADMIN_EMAIL"]
 model_service_users = ["$KIT_DEVELOPERS"]
+trace_table         = "$KIT_TRACE_TABLE"
 EOF
 
 for d in config policies/claude policies/claude/tracing policies/codex; do
@@ -83,6 +84,7 @@ cat >> bundles/evals/databricks.yml <<EOF
           warehouse: cap-evals
       alert_email: $KIT_ADMIN_EMAIL
       integrity_reviewers: $KIT_ADMIN_EMAIL
+      session_reviewers: $KIT_ADMIN_EMAIL
       canary_pause_status: PAUSED
 EOF
 

@@ -1,0 +1,53 @@
+WITH calls AS (
+  SELECT client_session_id, time, pos, c.name, c.arguments_sha
+  FROM ${catalog}.cap_obs.agent_requests
+  LATERAL VIEW posexplode(tool_calls) x AS pos, c
+  -- Polling tools repeat identical calls by design (Codex write_stdin waiting on a process, Genie's poll_response).
+  WHERE client_session_id IS NOT NULL AND NOT coalesce(c.name RLIKE '${loop_exempt_pattern}', false)
+),
+starts AS (
+  -- The loop signal is the same call with the same arguments again and again with nothing in between; rerunning the tests between
+  -- edits isn't one.
+  SELECT *, CASE WHEN lag(name) OVER w <=> name AND lag(arguments_sha) OVER w <=> arguments_sha THEN 0 ELSE 1 END AS new_run
+  FROM calls
+  WINDOW w AS (PARTITION BY client_session_id ORDER BY time, pos)
+),
+runs AS (
+  SELECT client_session_id, sum(new_run) OVER (PARTITION BY client_session_id ORDER BY time, pos ROWS UNBOUNDED PRECEDING) AS run
+  FROM starts
+),
+repeats AS (
+  SELECT client_session_id, max(n) AS max_repeated_calls
+  FROM (SELECT client_session_id, run, count(*) AS n FROM runs GROUP BY ALL)
+  GROUP BY client_session_id
+)
+SELECT
+  r.client_session_id,
+  any_value(r.coding_agent) AS coding_agent,
+  max(r.agent_version) AS agent_version,
+  any_value(r.requester) AS requester,
+  any_value(r.requester_type) AS requester_type,
+  min(r.time) AS started_at,
+  max(r.time) AS last_request_at,
+  CAST(min(r.time) AS DATE) AS session_date,
+  count(*) AS requests,
+  count_if(r.status_code >= 400) AS model_errors,
+  sum(r.input_tokens) AS input_tokens,
+  sum(r.output_tokens) AS output_tokens,
+  array_sort(collect_set(r.destination_model)) AS models,
+  count_if(r.input_truncated) AS truncated_requests,
+  sum(size(r.tool_calls)) AS tool_calls,
+  array_sort(array_distinct(flatten(collect_list(transform(r.tool_calls, c -> c.name))))) AS tools,
+  sum(size(filter(r.tool_calls, c -> c.mcp))) AS mcp_calls,
+  array_sort(array_distinct(flatten(collect_list(transform(filter(r.tool_calls, c -> c.skill IS NOT NULL), c -> c.skill))))) AS skills,
+  sum(size(filter(r.tool_calls, c -> c.sensitive))) AS sensitive_calls,
+  sum(size(r.tool_results)) AS tool_results,
+  sum(size(filter(r.tool_results, x -> x.error))) AS tool_errors,
+  sum(size(filter(r.tool_results, x -> x.denied))) AS tool_denials,
+  coalesce(any_value(p.max_repeated_calls), 0) AS max_repeated_calls,
+  coalesce(any_value(p.max_repeated_calls), 0) >= ${repeat_threshold} AS looped,
+  sum(size(filter(r.tool_calls, c -> c.sensitive))) > 0 AS touched_credentials
+FROM ${catalog}.cap_obs.agent_requests r
+LEFT JOIN repeats p ON p.client_session_id = r.client_session_id
+WHERE r.client_session_id IS NOT NULL
+GROUP BY r.client_session_id

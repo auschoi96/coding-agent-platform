@@ -217,6 +217,19 @@ resource "databricks_sql_table" "harbor_trial_usage" {
   depends_on      = [databricks_sql_table.harbor_trials, databricks_sql_table.gateway_requests, databricks_sql_table.gateway_cost_daily]
 }
 
+# Each trial's sessions in the unified trace table (trace_views.tf), matched on the session IDs Harbor recorded: the same tool, error,
+# loop and credential signals the online evals compute for developers, for both harnesses (Codex's own traces carry no tool calls).
+resource "databricks_sql_table" "harbor_trial_sessions" {
+  catalog_name    = var.catalog
+  schema_name     = "cap_evals"
+  name            = "harbor_trial_sessions"
+  table_type      = "VIEW"
+  warehouse_id    = var.warehouse_id
+  comment         = "harbor_trials joined to cap_obs.agent_sessions on the trial's session IDs: one row per trial session with its tool calls, MCP calls, skills, tool errors and denials, credential touches and loop signal. Covers the last trace_view_days days."
+  view_definition = templatefile("${path.module}/eval_results/harbor_trial_sessions.sql.tftpl", { catalog = var.catalog })
+  depends_on      = [databricks_sql_table.harbor_trials, databricks_sql_table.agent_sessions]
+}
+
 # One row per run of the regression gate (evals/harbor/gate.py): the verdict and the run summary it also logs to the run's MLflow run. The eval
 # dashboard and the drift alerts (bundles/evals) read it, so they need neither the MLflow system tables nor their lag.
 resource "databricks_sql_table" "harbor_gate_results" {
@@ -677,6 +690,19 @@ resource "databricks_grant" "harbor_integrity_readers" {
 resource "databricks_grant" "harbor_quality_readers" {
   for_each   = toset(var.eval_readers)
   table      = databricks_sql_table.harbor_quality.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "harbor_trial_sessions_eval" {
+  table      = databricks_sql_table.harbor_trial_sessions.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "harbor_trial_sessions_readers" {
+  for_each   = toset(var.eval_readers)
+  table      = databricks_sql_table.harbor_trial_sessions.id
   principal  = each.key
   privileges = ["SELECT"]
 }

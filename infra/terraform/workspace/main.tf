@@ -24,7 +24,7 @@ locals {
     "${pair[0]}|${pair[1]}" => { principal = pair[0], service = pair[1] }
   }
   catalog_users = setsubtract(
-    setunion(var.model_service_users, var.obs_readers, var.eval_readers, var.trace_writers),
+    setunion(var.model_service_users, var.obs_readers, var.eval_readers, var.trace_writers, var.transcript_readers),
     compact([var.ci_client_id, var.probe_client_id, var.eval_client_id, var.image_publisher_client_id, var.provisioning_client_id]),
   )
   provisioning_services = var.provisioning_client_id == null ? toset([]) : local.live_model_services

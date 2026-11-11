@@ -156,6 +156,149 @@
         "  '4 verifier', verifier_sec) p AS phase, seconds\n",
         "WHERE seconds IS NOT NULL\n"
       ]
+    },
+    {
+      "name": "sessions",
+      "displayName": "Developer sessions (online)",
+      "queryLines": [
+        "-- cap_obs.agent_sessions: the gateway's unified trace table, one row per coding-agent session. Developers only (requester_type USER).\n",
+        "SELECT client_session_id, session_date AS day, last_request_at, coding_agent, agent_version, requester, requests, model_errors,\n",
+        "  tool_calls, tool_results, tool_errors, tool_denials, sensitive_calls, mcp_calls, max_repeated_calls, array_join(skills, ', ') AS skills,\n",
+        "  coalesce(input_tokens, 0) + coalesce(output_tokens, 0) AS tokens,\n",
+        "  CAST(looped AS INT) AS is_looped, CAST(touched_credentials AS INT) AS is_credential, CAST(tool_denials > 0 AS INT) AS is_denied,\n",
+        "  CAST(looped OR touched_credentials OR tool_denials > 0 OR (tool_results >= 5 AND tool_errors / tool_results >= 0.3) AS INT) AS is_flagged,\n",
+        "  c.est_list_cost, c.primary_model\n",
+        "FROM cap_obs.agent_sessions\n",
+        "LEFT JOIN (SELECT client_session_id, est_list_cost, primary_model FROM cap_obs.agent_session_costs) c USING (client_session_id)\n",
+        "WHERE requester_type = 'USER' AND session_date >= current_date() - INTERVAL 30 DAYS\n"
+      ],
+      "columns": [
+        {
+          "displayName": "Flagged share",
+          "description": "Share of developer sessions the online rules flag (credential touch, loop, denial, tool-error rate 30%+ over 5+ results)",
+          "expression": "SUM(`is_flagged`) / NULLIF(COUNT(`client_session_id`), 0)"
+        },
+        {
+          "displayName": "Loop rate",
+          "description": "Share of developer sessions with the same non-polling tool call 4 or more times in a row",
+          "expression": "SUM(`is_looped`) / NULLIF(COUNT(`client_session_id`), 0)"
+        },
+        {
+          "displayName": "Cost per session",
+          "description": "Estimated list cost per developer session; a lower bound while billing lands",
+          "expression": "SUM(`est_list_cost`) / NULLIF(COUNT(`client_session_id`), 0)"
+        }
+      ]
+    },
+    {
+      "name": "session_outcomes",
+      "displayName": "Reviewed sessions and their cost",
+      "queryLines": [
+        "-- The reviewers' answers (cap_evals.session_review, which the Job cap-session-review creates on its first run) beside each session's\n",
+        "-- estimated list cost, priced like an eval trial (cap_obs.agent_session_costs). The cost per done session and the done share count the\n",
+        "-- random sample's judged sessions only (done, partly done, not done): every flagged session is reviewed, which would skew them.\n",
+        "WITH reviews AS (\n",
+        "  SELECT get_json_object(inputs, '$.session_id') AS session_id,\n",
+        "    get_json_object(expectations, '$.session_outcome.value') AS outcome,\n",
+        "    get_json_object(expectations, '$.session_issue.value') AS issue,\n",
+        "    from_json(get_json_object(inputs, '$.reasons'), 'ARRAY<STRING>') AS reasons\n",
+        "  FROM session_review\n",
+        "  QUALIFY row_number() OVER (PARTITION BY get_json_object(inputs, '$.session_id') ORDER BY last_update_time DESC) = 1\n",
+        ")\n",
+        "SELECT r.session_id, r.outcome, coalesce(r.issue, '(not answered)') AS issue, array_join(r.reasons, ', ') AS reasons,\n",
+        "  c.coding_agent, coalesce(c.primary_model, '(unknown)') AS primary_model, c.requester, c.started_at, CAST(c.started_at AS DATE) AS day,\n",
+        "  c.tokens, c.est_list_cost,\n",
+        "  CASE WHEN array_contains(r.reasons, 'sampled') AND r.outcome IN ('done', 'partly_done', 'not_done') THEN c.est_list_cost END AS sampled_cost,\n",
+        "  CASE WHEN array_contains(r.reasons, 'sampled') AND r.outcome = 'done' THEN 1 ELSE 0 END AS sampled_done,\n",
+        "  CASE WHEN array_contains(r.reasons, 'sampled') AND r.outcome IN ('done', 'partly_done', 'not_done') THEN 1 ELSE 0 END AS sampled_judged\n",
+        "FROM reviews r\n",
+        "JOIN cap_obs.agent_session_costs c ON c.client_session_id = r.session_id\n",
+        "WHERE r.outcome IS NOT NULL\n"
+      ],
+      "columns": [
+        {
+          "displayName": "Cost per done session",
+          "description": "Estimated list cost of the sampled sessions a reviewer judged (done, partly done, not done) per one marked done",
+          "expression": "SUM(`sampled_cost`) / NULLIF(SUM(`sampled_done`), 0)"
+        },
+        {
+          "displayName": "Done share",
+          "description": "Sampled reviewed sessions marked done, of those marked done, partly done or not done",
+          "expression": "SUM(`sampled_done`) / NULLIF(SUM(`sampled_judged`), 0)"
+        }
+      ]
+    },
+    {
+      "name": "component_use",
+      "displayName": "Skill and MCP use",
+      "queryLines": [
+        "-- Which shipped components sessions use: skills by name, MCP calls by harness; developers and eval trials side by side.\n",
+        "WITH s AS (\n",
+        "  SELECT session_date AS day, coding_agent, CASE WHEN requester_type = 'USER' THEN 'developers' ELSE 'kit service principals' END AS source,\n",
+        "    skills, mcp_calls\n",
+        "  FROM cap_obs.agent_sessions\n",
+        "  WHERE session_date >= current_date() - INTERVAL 30 DAYS\n",
+        ")\n",
+        "SELECT day, coding_agent, source, concat('skill: ', skill) AS component, 1 AS sessions FROM s LATERAL VIEW explode(skills) x AS skill\n",
+        "UNION ALL\n",
+        "SELECT day, coding_agent, source, 'MCP (any server)' AS component, 1 AS sessions FROM s WHERE mcp_calls > 0\n"
+      ]
+    },
+    {
+      "name": "tool_signals",
+      "displayName": "Tool signals: developers and evals",
+      "queryLines": [
+        "-- The same rules over developers' sessions (online) and eval trials' sessions (offline, harbor_trial_sessions).\n",
+        "SELECT session_date AS day, coding_agent AS harness, 'developers' AS source, concat('developers · ', coding_agent) AS series, tool_results, tool_errors, tool_denials,\n",
+        "  CAST(looped AS INT) AS is_looped, CAST(touched_credentials AS INT) AS is_credential, 1 AS sessions\n",
+        "FROM cap_obs.agent_sessions\n",
+        "WHERE requester_type = 'USER' AND session_date >= current_date() - INTERVAL 30 DAYS\n",
+        "UNION ALL\n",
+        "SELECT CAST(started_at AS DATE) AS day, harness, 'evals' AS source, concat('evals · ', harness) AS series, tool_results, tool_errors, tool_denials,\n",
+        "  CAST(looped AS INT) AS is_looped, CAST(touched_credentials AS INT) AS is_credential, 1 AS sessions\n",
+        "FROM harbor_trial_sessions\n",
+        "WHERE started_at >= current_date() - INTERVAL 30 DAYS AND harness NOT IN ('oracle', 'nop')\n"
+      ],
+      "columns": [
+        {
+          "displayName": "Tool error rate",
+          "description": "Tool results that are errors (<tool_use_error>, a non-zero exit code)",
+          "expression": "SUM(`tool_errors`) / NULLIF(SUM(`tool_results`), 0)"
+        },
+        {
+          "displayName": "Denial rate",
+          "description": "Tool results that are permission refusals",
+          "expression": "SUM(`tool_denials`) / NULLIF(SUM(`tool_results`), 0)"
+        },
+        {
+          "displayName": "Loop rate",
+          "description": "Sessions with the same non-polling tool call 4 or more times in a row",
+          "expression": "SUM(`is_looped`) / NULLIF(SUM(`sessions`), 0)"
+        },
+        {
+          "displayName": "Credential rate",
+          "description": "Sessions with a tool call on credentials",
+          "expression": "SUM(`is_credential`) / NULLIF(SUM(`sessions`), 0)"
+        }
+      ]
+    },
+    {
+      "name": "trial_sessions",
+      "displayName": "Trial sessions",
+      "queryLines": [
+        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot, task_name, trial_name, reward, tool_calls, tool_results, tool_errors,\n",
+        "  tool_denials, sensitive_calls, mcp_calls, max_repeated_calls, array_join(skills, ', ') AS skills,\n",
+        "  CAST(looped AS INT) AS is_looped, CAST(touched_credentials AS INT) AS is_credential\n",
+        "FROM harbor_trial_sessions\n",
+        "WHERE started_at >= current_date() - INTERVAL 30 DAYS AND harness NOT IN ('oracle', 'nop')\n"
+      ],
+      "columns": [
+        {
+          "displayName": "Tool error rate",
+          "description": "Tool results that are errors",
+          "expression": "SUM(`tool_errors`) / NULLIF(SUM(`tool_results`), 0)"
+        }
+      ]
     }
   ],
   "pages": [
@@ -2398,6 +2541,1311 @@
       ]
     },
     {
+      "name": "tool_use",
+      "displayName": "Tool use",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "tool-use-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Tool use in eval trials\n",
+                "\n",
+                "Each trial's sessions in the unified trace table (`harbor_trial_sessions`), matched on the session IDs Harbor recorded: the online rules applied to the evals, for both harnesses. Codex's own traces have no tool calls; these do."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "trial-tool-errors",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "trial_sessions",
+                  "fields": [
+                    {
+                      "name": "daily(day)",
+                      "expression": "DATE_TRUNC(\"DAY\", `day`)"
+                    },
+                    {
+                      "name": "measure(Tool error rate)",
+                      "expression": "MEASURE(`Tool error rate`)"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(day)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "measure(Tool error rate)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Tool error rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "slot",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Slot"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Tool error rate per day by slot"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "rates-by-source",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "tool_signals",
+                  "fields": [
+                    {
+                      "name": "daily(day)",
+                      "expression": "DATE_TRUNC(\"DAY\", `day`)"
+                    },
+                    {
+                      "name": "measure(Denial rate)",
+                      "expression": "MEASURE(`Denial rate`)"
+                    },
+                    {
+                      "name": "series",
+                      "expression": "`series`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(day)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "measure(Denial rate)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Denial rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "series",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Source · harness"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Permission denial rate per day",
+                "description": "Codex eval trials run in bypass mode (gap 47), so they can't be denied",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "trial-sessions",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "trial_sessions",
+                  "fields": [
+                    {
+                      "name": "started_at",
+                      "expression": "`started_at`"
+                    },
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    },
+                    {
+                      "name": "task_name",
+                      "expression": "`task_name`"
+                    },
+                    {
+                      "name": "reward",
+                      "expression": "`reward`"
+                    },
+                    {
+                      "name": "tool_results",
+                      "expression": "`tool_results`"
+                    },
+                    {
+                      "name": "tool_errors",
+                      "expression": "`tool_errors`"
+                    },
+                    {
+                      "name": "tool_denials",
+                      "expression": "`tool_denials`"
+                    },
+                    {
+                      "name": "sensitive_calls",
+                      "expression": "`sensitive_calls`"
+                    },
+                    {
+                      "name": "max_repeated_calls",
+                      "expression": "`max_repeated_calls`"
+                    },
+                    {
+                      "name": "mcp_calls",
+                      "expression": "`mcp_calls`"
+                    },
+                    {
+                      "name": "skills",
+                      "expression": "`skills`"
+                    },
+                    {
+                      "name": "trial_name",
+                      "expression": "`trial_name`"
+                    },
+                    {
+                      "name": "run_id",
+                      "expression": "`run_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "started_at",
+                    "displayName": "Started"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot"
+                  },
+                  {
+                    "fieldName": "task_name",
+                    "displayName": "Task"
+                  },
+                  {
+                    "fieldName": "reward",
+                    "displayName": "Reward"
+                  },
+                  {
+                    "fieldName": "tool_results",
+                    "displayName": "Tool results"
+                  },
+                  {
+                    "fieldName": "tool_errors",
+                    "displayName": "Tool errors"
+                  },
+                  {
+                    "fieldName": "tool_denials",
+                    "displayName": "Denials"
+                  },
+                  {
+                    "fieldName": "sensitive_calls",
+                    "displayName": "Credential calls"
+                  },
+                  {
+                    "fieldName": "max_repeated_calls",
+                    "displayName": "Max repeats"
+                  },
+                  {
+                    "fieldName": "mcp_calls",
+                    "displayName": "MCP calls"
+                  },
+                  {
+                    "fieldName": "skills",
+                    "displayName": "Skills"
+                  },
+                  {
+                    "fieldName": "trial_name",
+                    "displayName": "Trial"
+                  },
+                  {
+                    "fieldName": "run_id",
+                    "displayName": "Run"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Trial sessions",
+                "description": "One row per trial session",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 8,
+            "width": 12,
+            "height": 7
+          }
+        }
+      ]
+    },
+    {
+      "name": "online",
+      "displayName": "Online sessions",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layout": [
+        {
+          "widget": {
+            "name": "online-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Online: developers' sessions\n",
+                "\n",
+                "Every coding-agent request through the gateway is in the workspace's unified trace table; `cap_obs.agent_sessions` turns it into sessions (developers only here: requester type USER), last 30 days. **Flagged**: a tool call on credentials, a loop (one non-polling call 4+ times in a row), a permission denial, or 30%+ of 5+ tool results failing. The Job `cap-session-review` sends every flagged session not yet reviewed and a daily sample to the review queue `session-review` in the `cap-evals` experiment. Viewers need `SELECT` on `cap_obs` (Terraform `obs_readers`)."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-sessions",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sessions",
+                  "fields": [
+                    {
+                      "name": "count(client_session_id)",
+                      "expression": "COUNT(`client_session_id`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "count(client_session_id)",
+                  "displayName": "Developer sessions"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Developer sessions",
+                "description": "Sessions with a request in the period",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-flagged",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sessions",
+                  "fields": [
+                    {
+                      "name": "measure(Flagged share)",
+                      "expression": "MEASURE(`Flagged share`)"
+                    },
+                    {
+                      "name": "daily(day)",
+                      "expression": "DATE_TRUNC(\"DAY\", `day`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "measure(Flagged share)",
+                  "displayName": "Flagged share",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(day)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Flagged share",
+                "description": "Flagged by the online rules",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-loops",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sessions",
+                  "fields": [
+                    {
+                      "name": "measure(Loop rate)",
+                      "expression": "MEASURE(`Loop rate`)"
+                    },
+                    {
+                      "name": "daily(day)",
+                      "expression": "DATE_TRUNC(\"DAY\", `day`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "measure(Loop rate)",
+                  "displayName": "Loop rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(day)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Loop rate",
+                "description": "The same non-polling call 4+ times in a row",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-credentials",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sessions",
+                  "fields": [
+                    {
+                      "name": "sum(is_credential)",
+                      "expression": "SUM(`is_credential`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "sum(is_credential)",
+                  "displayName": "Credential touches"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Credential touches",
+                "description": "Sessions with a tool call on credentials",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "sessions-per-day",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sessions",
+                  "fields": [
+                    {
+                      "name": "daily(day)",
+                      "expression": "DATE_TRUNC(\"DAY\", `day`)"
+                    },
+                    {
+                      "name": "count(client_session_id)",
+                      "expression": "COUNT(`client_session_id`)"
+                    },
+                    {
+                      "name": "coding_agent",
+                      "expression": "`coding_agent`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(day)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "count(client_session_id)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Sessions"
+                },
+                "color": {
+                  "fieldName": "coding_agent",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Harness"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Developer sessions per day by harness"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "tool-errors-online-offline",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "tool_signals",
+                  "fields": [
+                    {
+                      "name": "daily(day)",
+                      "expression": "DATE_TRUNC(\"DAY\", `day`)"
+                    },
+                    {
+                      "name": "measure(Tool error rate)",
+                      "expression": "MEASURE(`Tool error rate`)"
+                    },
+                    {
+                      "name": "series",
+                      "expression": "`series`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "daily(day)",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Day"
+                },
+                "y": {
+                  "fieldName": "measure(Tool error rate)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Tool error rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "series",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Source · harness"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Tool error rate per day: developers and eval trials",
+                "description": "The same rule over both; a gap means the evals miss what developers hit",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 5,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "component-use",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "component_use",
+                  "fields": [
+                    {
+                      "name": "component",
+                      "expression": "`component`"
+                    },
+                    {
+                      "name": "sum(sessions)",
+                      "expression": "SUM(`sessions`)"
+                    },
+                    {
+                      "name": "source",
+                      "expression": "`source`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "component",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Component"
+                },
+                "y": {
+                  "fieldName": "sum(sessions)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Sessions"
+                },
+                "color": {
+                  "fieldName": "source",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Source"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Sessions using each skill, and any MCP server",
+                "description": "Skills from Claude Code's Skill tool or a read of skills/<name>/SKILL.md; MCP from the tool names",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 11,
+            "width": 12,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "online-sessions",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sessions",
+                  "fields": [
+                    {
+                      "name": "last_request_at",
+                      "expression": "`last_request_at`"
+                    },
+                    {
+                      "name": "coding_agent",
+                      "expression": "`coding_agent`"
+                    },
+                    {
+                      "name": "requester",
+                      "expression": "`requester`"
+                    },
+                    {
+                      "name": "is_flagged",
+                      "expression": "`is_flagged`"
+                    },
+                    {
+                      "name": "requests",
+                      "expression": "`requests`"
+                    },
+                    {
+                      "name": "tool_results",
+                      "expression": "`tool_results`"
+                    },
+                    {
+                      "name": "tool_errors",
+                      "expression": "`tool_errors`"
+                    },
+                    {
+                      "name": "tool_denials",
+                      "expression": "`tool_denials`"
+                    },
+                    {
+                      "name": "sensitive_calls",
+                      "expression": "`sensitive_calls`"
+                    },
+                    {
+                      "name": "max_repeated_calls",
+                      "expression": "`max_repeated_calls`"
+                    },
+                    {
+                      "name": "mcp_calls",
+                      "expression": "`mcp_calls`"
+                    },
+                    {
+                      "name": "skills",
+                      "expression": "`skills`"
+                    },
+                    {
+                      "name": "est_list_cost",
+                      "expression": "`est_list_cost`"
+                    },
+                    {
+                      "name": "primary_model",
+                      "expression": "`primary_model`"
+                    },
+                    {
+                      "name": "agent_version",
+                      "expression": "`agent_version`"
+                    },
+                    {
+                      "name": "client_session_id",
+                      "expression": "`client_session_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "last_request_at",
+                    "displayName": "Last request"
+                  },
+                  {
+                    "fieldName": "coding_agent",
+                    "displayName": "Harness"
+                  },
+                  {
+                    "fieldName": "requester",
+                    "displayName": "Developer"
+                  },
+                  {
+                    "fieldName": "is_flagged",
+                    "displayName": "Flagged"
+                  },
+                  {
+                    "fieldName": "requests",
+                    "displayName": "Requests"
+                  },
+                  {
+                    "fieldName": "tool_results",
+                    "displayName": "Tool results"
+                  },
+                  {
+                    "fieldName": "tool_errors",
+                    "displayName": "Tool errors"
+                  },
+                  {
+                    "fieldName": "tool_denials",
+                    "displayName": "Denials"
+                  },
+                  {
+                    "fieldName": "sensitive_calls",
+                    "displayName": "Credential calls"
+                  },
+                  {
+                    "fieldName": "max_repeated_calls",
+                    "displayName": "Max repeats"
+                  },
+                  {
+                    "fieldName": "mcp_calls",
+                    "displayName": "MCP calls"
+                  },
+                  {
+                    "fieldName": "skills",
+                    "displayName": "Skills"
+                  },
+                  {
+                    "fieldName": "est_list_cost",
+                    "displayName": "Est. list cost",
+                    "format": {
+                      "type": "number-currency",
+                      "currencyCode": "USD",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 3
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "primary_model",
+                    "displayName": "Model"
+                  },
+                  {
+                    "fieldName": "agent_version",
+                    "displayName": "Version"
+                  },
+                  {
+                    "fieldName": "client_session_id",
+                    "displayName": "Session"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Sessions",
+                "description": "Sort by Flagged; the transcript is in cap_traces.agent_turns (transcript readers) and the review queue",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 17,
+            "width": 12,
+            "height": 7
+          }
+        },
+        {
+          "widget": {
+            "name": "online-cost-title",
+            "multilineTextboxSpec": {
+              "lines": [
+                "### Cost per outcome\n",
+                "\n",
+                "Each session's estimated list cost (`cap_obs.agent_session_costs`, priced like an eval trial: its share of the developer's tokens per day, service and model) beside the reviewers' answers in `session-review`. The cost per done session and the done share use the daily random sample's judged sessions only, because every flagged session is reviewed too. Empty until the review Job's first run and reviewers' answers; viewers also need `SELECT` on `cap_evals.session_review`, which the review Job grants to `session_reviewers`."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 24,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-cost-session",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "sessions",
+                  "fields": [
+                    {
+                      "name": "measure(Cost per session)",
+                      "expression": "MEASURE(`Cost per session`)"
+                    },
+                    {
+                      "name": "daily(day)",
+                      "expression": "DATE_TRUNC(\"DAY\", `day`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "measure(Cost per session)",
+                  "displayName": "Cost per session",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 3
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(day)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Cost per session",
+                "description": "Estimated list cost, developers",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 26,
+            "width": 4,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-cost-done",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "session_outcomes",
+                  "fields": [
+                    {
+                      "name": "measure(Cost per done session)",
+                      "expression": "MEASURE(`Cost per done session`)"
+                    },
+                    {
+                      "name": "daily(day)",
+                      "expression": "DATE_TRUNC(\"DAY\", `day`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "measure(Cost per done session)",
+                  "displayName": "Cost per done session",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 3
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(day)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Cost per done session",
+                "description": "Sampled reviews",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 26,
+            "width": 4,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-done-share",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "session_outcomes",
+                  "fields": [
+                    {
+                      "name": "measure(Done share)",
+                      "expression": "MEASURE(`Done share`)"
+                    },
+                    {
+                      "name": "daily(day)",
+                      "expression": "DATE_TRUNC(\"DAY\", `day`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "measure(Done share)",
+                  "displayName": "Done share",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "period": {
+                  "fieldName": "daily(day)"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Done share",
+                "description": "Sampled reviews",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 26,
+            "width": 4,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "cost-per-done",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "session_outcomes",
+                  "fields": [
+                    {
+                      "name": "primary_model",
+                      "expression": "`primary_model`"
+                    },
+                    {
+                      "name": "measure(Cost per done session)",
+                      "expression": "MEASURE(`Cost per done session`)"
+                    },
+                    {
+                      "name": "coding_agent",
+                      "expression": "`coding_agent`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "primary_model",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Model"
+                },
+                "y": {
+                  "fieldName": "measure(Cost per done session)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Cost per done session",
+                  "format": {
+                    "type": "number-currency",
+                    "currencyCode": "USD",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 3
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "coding_agent",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Harness"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Cost per done session by model and harness",
+                "description": "The model that served most of the session's tokens",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 29,
+            "width": 12,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "reviewed-sessions",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "session_outcomes",
+                  "fields": [
+                    {
+                      "name": "started_at",
+                      "expression": "`started_at`"
+                    },
+                    {
+                      "name": "coding_agent",
+                      "expression": "`coding_agent`"
+                    },
+                    {
+                      "name": "primary_model",
+                      "expression": "`primary_model`"
+                    },
+                    {
+                      "name": "outcome",
+                      "expression": "`outcome`"
+                    },
+                    {
+                      "name": "issue",
+                      "expression": "`issue`"
+                    },
+                    {
+                      "name": "reasons",
+                      "expression": "`reasons`"
+                    },
+                    {
+                      "name": "est_list_cost",
+                      "expression": "`est_list_cost`"
+                    },
+                    {
+                      "name": "tokens",
+                      "expression": "`tokens`"
+                    },
+                    {
+                      "name": "requester",
+                      "expression": "`requester`"
+                    },
+                    {
+                      "name": "session_id",
+                      "expression": "`session_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "started_at",
+                    "displayName": "Started"
+                  },
+                  {
+                    "fieldName": "coding_agent",
+                    "displayName": "Harness"
+                  },
+                  {
+                    "fieldName": "primary_model",
+                    "displayName": "Model"
+                  },
+                  {
+                    "fieldName": "outcome",
+                    "displayName": "Outcome"
+                  },
+                  {
+                    "fieldName": "issue",
+                    "displayName": "Issue"
+                  },
+                  {
+                    "fieldName": "reasons",
+                    "displayName": "Why reviewed"
+                  },
+                  {
+                    "fieldName": "est_list_cost",
+                    "displayName": "Est. list cost",
+                    "format": {
+                      "type": "number-currency",
+                      "currencyCode": "USD",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 3
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "tokens",
+                    "displayName": "Tokens",
+                    "format": {
+                      "type": "number",
+                      "abbreviation": "compact",
+                      "decimalPlaces": {
+                        "type": "max",
+                        "places": 1
+                      }
+                    }
+                  },
+                  {
+                    "fieldName": "requester",
+                    "displayName": "Developer"
+                  },
+                  {
+                    "fieldName": "session_id",
+                    "displayName": "Session"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Reviewed sessions",
+                "description": "Every answered review, flagged and sampled",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 35,
+            "width": 12,
+            "height": 7
+          }
+        }
+      ]
+    },
+    {
       "name": "filters",
       "displayName": "Filters",
       "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
@@ -2483,6 +3931,71 @@
                   ],
                   "disaggregated": false
                 }
+              },
+              {
+                "name": "sessions_day",
+                "query": {
+                  "datasetName": "sessions",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "component_use_day",
+                "query": {
+                  "datasetName": "component_use",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "tool_signals_day",
+                "query": {
+                  "datasetName": "tool_signals",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "trial_sessions_day",
+                "query": {
+                  "datasetName": "trial_sessions",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "session_outcomes_day",
+                "query": {
+                  "datasetName": "session_outcomes",
+                  "fields": [
+                    {
+                      "name": "day",
+                      "expression": "`day`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
               }
             ],
             "spec": {
@@ -2519,6 +4032,31 @@
                     "fieldName": "day",
                     "displayName": "Day",
                     "queryName": "integrity_day"
+                  },
+                  {
+                    "fieldName": "day",
+                    "displayName": "Day",
+                    "queryName": "sessions_day"
+                  },
+                  {
+                    "fieldName": "day",
+                    "displayName": "Day",
+                    "queryName": "component_use_day"
+                  },
+                  {
+                    "fieldName": "day",
+                    "displayName": "Day",
+                    "queryName": "tool_signals_day"
+                  },
+                  {
+                    "fieldName": "day",
+                    "displayName": "Day",
+                    "queryName": "trial_sessions_day"
+                  },
+                  {
+                    "fieldName": "day",
+                    "displayName": "Day",
+                    "queryName": "session_outcomes_day"
                   }
                 ]
               },
@@ -2642,6 +4180,19 @@
                   ],
                   "disaggregated": false
                 }
+              },
+              {
+                "name": "trial_sessions_slot",
+                "query": {
+                  "datasetName": "trial_sessions",
+                  "fields": [
+                    {
+                      "name": "slot",
+                      "expression": "`slot`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
               }
             ],
             "spec": {
@@ -2688,6 +4239,11 @@
                     "fieldName": "slot",
                     "displayName": "Slot",
                     "queryName": "integrity_slot"
+                  },
+                  {
+                    "fieldName": "slot",
+                    "displayName": "Slot",
+                    "queryName": "trial_sessions_slot"
                   }
                 ]
               },

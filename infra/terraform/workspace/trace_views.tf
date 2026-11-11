@@ -1,0 +1,117 @@
+# ---- Trace views (unified trace table) ---------------------------------------------------
+# The gateway logs every request to the workspace's unified trace table, prompts and replies included, for any harness. These views
+# keep the coding-agent requests (joined to their usage rows for the session ID and harness, which the spans don't carry) and turn
+# each one into its new turn: the prompt or tool results it sends and the tool calls or reply it gets back. agent_turns holds the
+# text, so it lives in cap_traces with its own readers; agent_requests and agent_sessions keep only names, hashes and flags, so the
+# cap_obs readers (dashboards, alerts) get them. docs/evidence/m13-trace-table-evals.md
+
+locals {
+  trace_vars = {
+    catalog     = var.catalog
+    trace_table = var.trace_table
+    days        = var.trace_view_days
+    # The gateway cuts an attribute at 3 MiB; a request that long no longer parses.
+    truncated_at = 3140000
+    text_limit   = 4000
+    # The OpenTelemetry GenAI message format the gateway writes (gen_ai.input.messages, gen_ai.output.messages).
+    messages_schema   = "ARRAY<STRUCT<role: STRING, parts: ARRAY<STRUCT<type: STRING, id: STRING, name: STRING, content: STRING, arguments: STRING, response: STRING>>>>"
+    sensitive_pattern = var.sensitive_tool_pattern
+    # Claude Code: <tool_use_error> and Bash's "Exit code N"; Codex: "Process exited with code N" (measured 2026-11-10).
+    error_pattern = "<tool_use_error>|^Exit code [1-9]|Process exited with code [1-9]"
+    # Claude Code's permission refusals. Codex's weren't seen: its eval trials run in bypass mode (gap 47).
+    denied_pattern = "(?i)permission to use .* has been denied|haven.t granted it yet|doesn.t want to proceed"
+    # Polling tools repeat identical calls by design, so they don't count toward a loop.
+    loop_exempt_pattern = "(?i)^(write_stdin|.*poll.*)$"
+    # Eval trials never ran one non-polling call more than twice in a row (2026-11-10).
+    repeat_threshold = 4
+  }
+}
+
+# CI creates and owns the views; on a schema the developer created (the kit's dev workspace), owning the catalog isn't enough.
+resource "databricks_grant" "traces_ci" {
+  schema     = "${var.catalog}.cap_traces"
+  principal  = data.databricks_service_principal.ci.application_id
+  privileges = ["USE_SCHEMA", "CREATE_TABLE"]
+}
+
+resource "databricks_sql_table" "agent_turns" {
+  catalog_name    = var.catalog
+  schema_name     = "cap_traces"
+  name            = "agent_turns"
+  table_type      = "VIEW"
+  warehouse_id    = var.warehouse_id
+  comment         = "One row per coding-agent request in the unified trace table (last trace_view_days days): its session, harness and outcome, the new prompt or tool results it sent and the tool calls or reply it got, each cut to 4,000 characters. Holds prompts and replies."
+  view_definition = templatefile("${path.module}/traces/agent_turns.sql.tftpl", local.trace_vars)
+  depends_on      = [databricks_grant.traces_ci, databricks_sql_table.gateway_requests]
+}
+
+resource "databricks_sql_table" "agent_requests" {
+  catalog_name    = var.catalog
+  schema_name     = "cap_obs"
+  name            = "agent_requests"
+  table_type      = "VIEW"
+  warehouse_id    = var.warehouse_id
+  comment         = "agent_turns without the text: per request, the tool calls (name, argument hash, skill, MCP, credential flag) and tool results (error, denied flags)."
+  view_definition = templatefile("${path.module}/traces/agent_requests.sql.tftpl", local.trace_vars)
+  depends_on      = [databricks_grant.obs_ci, databricks_sql_table.agent_turns]
+}
+
+resource "databricks_sql_table" "agent_sessions" {
+  catalog_name    = var.catalog
+  schema_name     = "cap_obs"
+  name            = "agent_sessions"
+  table_type      = "VIEW"
+  warehouse_id    = var.warehouse_id
+  comment         = "One row per coding-agent session (client_session_id): requests, model errors, tokens, tools, MCP calls, skills used, tool errors and denials, credential touches, and the loop signal (the same non-polling call 4 or more times in a row). Developers and kit service principals alike: filter on requester_type."
+  view_definition = templatefile("${path.module}/traces/agent_sessions.sql.tftpl", local.trace_vars)
+  depends_on      = [databricks_sql_table.agent_requests]
+}
+
+# What each coding-agent session cost, from the usage rows alone (no trace text), priced like a Harbor trial
+# (cap_evals.harbor_trial_usage). The eval dashboard joins it to the reviewers' answers for the cost per done session.
+resource "databricks_sql_table" "agent_session_costs" {
+  catalog_name    = var.catalog
+  schema_name     = "cap_obs"
+  name            = "agent_session_costs"
+  table_type      = "VIEW"
+  warehouse_id    = var.warehouse_id
+  comment         = "One row per coding-agent session in the usage rows (last trace_view_days days): harness, requester, tokens, the model that served most tokens, and an estimated list cost (its share of the requester's tokens per day, service and model, priced from gateway_cost_daily; a lower bound while billing lands)."
+  view_definition = templatefile("${path.module}/traces/agent_session_costs.sql.tftpl", local.trace_vars)
+  depends_on      = [databricks_grant.obs_ci, databricks_sql_table.gateway_requests, databricks_sql_table.gateway_cost_daily]
+}
+
+# The online review Job (bundles/evals) picks sessions from agent_sessions and reads their turns, as cap-eval. One grant resource per
+# principal and securable: cap-eval listed in obs_readers already has USE_SCHEMA on cap_obs (main.tf).
+resource "databricks_grant" "obs_eval" {
+  count      = contains(var.obs_readers, var.eval_client_id) ? 0 : 1
+  schema     = "${var.catalog}.cap_obs"
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["USE_SCHEMA"]
+}
+
+resource "databricks_grant" "agent_sessions_eval" {
+  table      = databricks_sql_table.agent_sessions.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
+resource "databricks_grant" "agent_turns_eval" {
+  table      = databricks_sql_table.agent_turns.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT"]
+}
+
+# A trace writer, cap-eval and cap-probe already have USE_SCHEMA here (main.tf); one grant resource per principal and securable.
+resource "databricks_grant" "traces_transcript_readers" {
+  for_each   = setsubtract(var.transcript_readers, concat(var.trace_writers, [var.eval_client_id, var.probe_client_id]))
+  schema     = "${var.catalog}.cap_traces"
+  principal  = each.key
+  privileges = ["USE_SCHEMA"]
+}
+
+resource "databricks_grant" "agent_turns_readers" {
+  for_each   = setsubtract(var.transcript_readers, [var.eval_client_id])
+  table      = databricks_sql_table.agent_turns.id
+  principal  = each.key
+  privileges = ["SELECT"]
+}
