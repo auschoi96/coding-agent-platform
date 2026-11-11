@@ -138,3 +138,9 @@ variable "ci_client_secret" {
   type        = string
   sensitive   = true
 }
+
+variable "admin_app_name" {
+  description = "Name of the command center app (bundles/admin), whose service principal gets USE_CATALOG on the catalog and USE_SCHEMA plus READ_METADATA on cap_gateway, so it can list the org model services and read their grants. null (the default) skips the lookup and the grants, so a plan never depends on the app existing; set it after the app's first deploy. A recreated app gets a new service principal, granted at the next apply."
+  type        = string
+  default     = null
+}
