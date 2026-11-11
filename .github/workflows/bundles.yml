@@ -12,6 +12,7 @@ on:
       - evals/harbor/**
       - policies/claude/**
       - .github/workflows/bundles.yml
+      - .github/actions/record-ci-run/**
   push:
     branches: [main]
     paths:
@@ -19,6 +20,7 @@ on:
       - evals/harbor/**
       - policies/claude/**
       - .github/workflows/bundles.yml
+      - .github/actions/record-ci-run/**
   workflow_dispatch:
 
 permissions:
@@ -33,6 +35,9 @@ env:
   DATABRICKS_CLIENT_ID: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
   DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
   BUNDLES: core telemetry evals
+  # The admin command center's deploy history (cap_obs.ci_runs, infra/terraform/workspace/command_center.tf).
+  CAP_CATALOG: austin_choi_coding_agent_sandbox
+  CAP_WAREHOUSE_ID: 7e5a4cc646905c1b
 
 jobs:
   dev:
@@ -80,3 +85,34 @@ jobs:
             echo "$out" | grep -qE '^Plan: 0 to add, 0 to change, 0 to delete' \
               || { echo "::error title=bundles/$b::Not converged after deploy"; echo "$out"; exit 1; }
           done
+
+      # One cap_obs.ci_runs row per bundle with this run's plan counts (the Plan step's file), for the admin command center. Best effort.
+      - name: Record bundles/core for the command center
+        if: always()
+        uses: ./.github/actions/record-ci-run
+        with:
+          catalog: ${{ env.CAP_CATALOG }}
+          warehouse_id: ${{ env.CAP_WAREHOUSE_ID }}
+          conclusion: ${{ job.status }}
+          target: bundles/core
+          plan_file: ${{ runner.temp }}/plan-core.txt
+
+      - name: Record bundles/telemetry for the command center
+        if: always()
+        uses: ./.github/actions/record-ci-run
+        with:
+          catalog: ${{ env.CAP_CATALOG }}
+          warehouse_id: ${{ env.CAP_WAREHOUSE_ID }}
+          conclusion: ${{ job.status }}
+          target: bundles/telemetry
+          plan_file: ${{ runner.temp }}/plan-telemetry.txt
+
+      - name: Record bundles/evals for the command center
+        if: always()
+        uses: ./.github/actions/record-ci-run
+        with:
+          catalog: ${{ env.CAP_CATALOG }}
+          warehouse_id: ${{ env.CAP_WAREHOUSE_ID }}
+          conclusion: ${{ job.status }}
+          target: bundles/evals
+          plan_file: ${{ runner.temp }}/plan-evals.txt

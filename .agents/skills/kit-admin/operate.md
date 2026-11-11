@@ -83,8 +83,9 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
 For each secret near its expiry, prepare quickstart section 9's steps for the admin: mint a new secret (quickstart step 1's command;
 `cap-provisioning`'s has the scopes and lifetime from step 8), put it where the old one lives (password manager, `gh secret set
 DATABRICKS_CLIENT_SECRET` or `CAP_PROBE_CLIENT_SECRET`, the MDM policy), check that the thing using it still works (a CI run, a probe, an
-MDM run), and only then delete the old secret (`databricks service-principal-secrets-proxy delete <SP id> <secret id>`). You can run the
-expiry listing and the check; the rest is the admin's.
+MDM run), and only then delete the old secret (`databricks service-principal-secrets-proxy delete <SP id> <secret id>`). After the mint,
+prepare the new secret's expiry record (quickstart section 9's `INSERT`) for the admin's own terminal, so the command center shows it. You
+can run the expiry listing and the check; the rest is the admin's.
 
 ## When something breaks
 Playbook section 8, plus what to check first:

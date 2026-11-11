@@ -115,6 +115,7 @@ def check_files() -> None:
         "account_id": "00000000-0000-4000-8000-000000000001", "workspace_host": HOST, "warehouse_id": "0123456789abcdef",
         "ci_client_id": CI, "probe_client_id": PROBE, "eval_client_id": EVAL, "eval_job_deployers": [],
         "obs_readers": [ADMIN], "eval_readers": [ADMIN], "model_service_users": ["coding-agent-users"], "trace_table": TRACE,
+        "secret_recorders": [ADMIN],
     }
     try:
         got = tfvars(f"infra/terraform/workspace/env/{ENV}.tfvars")

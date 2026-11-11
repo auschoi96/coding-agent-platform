@@ -136,7 +136,10 @@ application ID: an owner can't be changed later, gap 46), the warehouse `cap-eva
 block for the `cap-ci` terminal, with the import lines uncommented if needed, ending at `plan -out` plus the `show` into
 `$HOME/cap-tfplan.txt`. Read the plan: list what it creates, the coding-agent config it publishes (and, after an import, what it
 replaces), and every delete or replacement; say that the config overwrite after an import is untested. After the admin applies and the
-second plan exits 0, run the drift check (`operate.md`) and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P`.
+second plan exits 0, run the drift check (`operate.md`) and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P`. Then prepare
+quickstart section 9's expiry record for the admin's own terminal (only an SP's manager can list its secrets): one `INSERT` per secret, from
+the `id` and `expire_time` of step 1's `list` output (no secret values involved). Confirm with a read: `SELECT principal_name, expire_time
+FROM $KIT_CATALOG.cap_obs.secret_expiry`.
 
 **Step 5, telemetry and evals.** A handoff: step 5's two deploys (the second only with `KIT_EVALS=yes`), saved to `$HOME/cap-step5.txt`.
 Check the alerts and Jobs as in the resume table, and the dashboards with `databricks lakeview list -p P -o json | jq -r '.[] |

@@ -1,8 +1,8 @@
-# The admin command center's data that no Databricks service records by itself (M11 Phase 1): CI runs, drift checks and kit
-# service-principal secret expiry, appended by the kit's workflows as cap-ci (it creates and so owns these tables). Readers get them
-# through obs_readers' schema-level SELECT on cap_obs. Plus the read-only grants the command center app's own service principal needs to
-# list the org model services and read their grants (USE + READ_METADATA: metadata only, no EXECUTE, no MANAGE). The variable
-# admin_app_name is in variables.tf.
+# The admin command center's data that no Databricks service records by itself (M11 Phase 1): CI runs, appended by the kit's workflows
+# as cap-ci (it creates and so owns these tables), and kit service-principal secret expiry, recorded by the admins who mint secrets
+# (var.secret_recorders). Readers get them through obs_readers' schema-level SELECT on cap_obs. Plus the read-only grants the command
+# center app's own service principal needs to list the org model services and read their grants (USE + READ_METADATA: metadata only,
+# no EXECUTE, no MANAGE). The variable admin_app_name is in variables.tf.
 
 data "databricks_app" "admin" {
   count = var.admin_app_name == null ? 0 : 1
@@ -107,61 +107,6 @@ resource "databricks_sql_table" "ci_runs" {
   depends_on = [databricks_grant.obs_ci]
 }
 
-resource "databricks_sql_table" "drift_checks" {
-  catalog_name       = var.catalog
-  schema_name        = "cap_obs"
-  name               = "drift_checks"
-  table_type         = "MANAGED"
-  data_source_format = "DELTA"
-  warehouse_id       = var.warehouse_id
-  comment            = "One row per target per scheduled drift check, appended as cap-ci: what a plan of the deployed commit would change. Zero adds, changes and deletes means the workspace matches the repository."
-  properties = {
-    "delta.appendOnly" = "true"
-  }
-
-  column {
-    name     = "checked_at"
-    type     = "timestamp"
-    nullable = false
-  }
-  column {
-    name     = "target"
-    type     = "string"
-    nullable = false
-    comment  = "bundles/core, bundles/telemetry, bundles/evals, bundles/admin or infra/terraform/workspace."
-  }
-  column {
-    name = "commit_sha"
-    type = "string"
-  }
-  column {
-    name = "plan_add"
-    type = "int"
-  }
-  column {
-    name = "plan_change"
-    type = "int"
-  }
-  column {
-    name = "plan_delete"
-    type = "int"
-  }
-  column {
-    name    = "ok"
-    type    = "boolean"
-    comment = "False when the plan itself failed; the counts are then null."
-  }
-  column {
-    name = "url"
-    type = "string"
-  }
-
-  lifecycle {
-    prevent_destroy = true
-  }
-  depends_on = [databricks_grant.obs_ci]
-}
-
 resource "databricks_sql_table" "secret_expiry" {
   catalog_name       = var.catalog
   schema_name        = "cap_obs"
@@ -169,7 +114,7 @@ resource "databricks_sql_table" "secret_expiry" {
   table_type         = "MANAGED"
   data_source_format = "DELTA"
   warehouse_id       = var.warehouse_id
-  comment            = "One row per kit service-principal OAuth secret per scheduled check, appended as cap-ci (a workspace admin, so it can list secret metadata): when each secret expires. Never holds a secret value."
+  comment            = "One row per kit service-principal OAuth secret, appended by the admin who mints it (the SP's manager), from the mint response: when it expires. Never holds a secret value. cap-ci can't list secrets: that needs the SP manager role, which only the admin holds."
   properties = {
     "delta.appendOnly" = "true"
   }
@@ -178,6 +123,7 @@ resource "databricks_sql_table" "secret_expiry" {
     name     = "checked_at"
     type     = "timestamp"
     nullable = false
+    comment  = "When the admin recorded the row (after a mint or rotation)."
   }
   column {
     name     = "principal_name"
@@ -202,4 +148,13 @@ resource "databricks_sql_table" "secret_expiry" {
     prevent_destroy = true
   }
   depends_on = [databricks_grant.obs_ci]
+}
+
+# The admins who mint the kit SPs' secrets record their expiry here (docs/quickstart.md section 9, the kit-admin skill's rotation step).
+resource "databricks_grant" "secret_expiry_recorders" {
+  for_each   = toset(var.secret_recorders)
+  table      = "${var.catalog}.cap_obs.secret_expiry"
+  principal  = each.key
+  privileges = ["MODIFY"]
+  depends_on = [databricks_sql_table.secret_expiry]
 }

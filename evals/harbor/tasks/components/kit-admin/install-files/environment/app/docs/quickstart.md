@@ -186,6 +186,7 @@ obs_readers         = ["$KIT_ADMIN_EMAIL"]
 eval_readers        = ["$KIT_ADMIN_EMAIL"]
 model_service_users = ["$KIT_DEVELOPERS"]
 trace_table         = "$KIT_TRACE_TABLE"
+secret_recorders    = ["$KIT_ADMIN_EMAIL"]
 EOF
 ```
 
@@ -334,6 +335,9 @@ If more than an hour passes, run the `PGPASSWORD` line again. Read the plan befo
 `infra/terraform/workspace/state-owner.sql` only if people other than `cap-ci` will run Terraform (README, "State"). Once CI is set up,
 Terraform changes go through it: `terraform-workspace.yml` applies only the plan a pull request approved.
 
+Then, in your own terminal, record the expiry of the secrets you minted in step 1 for the admin command center (section 9): only an
+SP's manager can list its secrets, so `cap-ci` and CI can't.
+
 ## 5. Deploy `bundles/telemetry` and `bundles/evals` as `cap-ci`
 Telemetry reads the usage views from step 4. Skip the second command if you don't want the eval Jobs, or if pre-flight check 10 found no
 Sandboxes. In the same terminal:
@@ -449,6 +453,13 @@ it carries the model list. Headless use needs a service principal and a bearer t
 ## 9. Secrets and rotation
 - **Rotate** each SP's secret before its `expire_time` (step 1's `list` command). Mint a new secret (step 1's command), replace it wherever
   you keep it, then delete the old one: `databricks service-principal-secrets-proxy delete <SP id> <secret id>`.
+- **Record each secret's expiry** for the admin command center, in your own terminal (step 2 put you in `secret_recorders`, which
+  gives `MODIFY` on this one table): after step 4 for the secrets from step 1, and after every mint or rotation. Step 1's `list` command prints each secret's `id`
+  and `expire_time`; for each one, with the SP's name and application ID:
+  ```bash
+  databricks api post /api/2.0/sql/statements -o json --json "{\"warehouse_id\": \"$KIT_WAREHOUSE_ID\", \"wait_timeout\": \"30s\", \"statement\": \"INSERT INTO $KIT_CATALOG.cap_obs.secret_expiry (checked_at, principal_name, application_id, secret_id, expire_time) VALUES (current_timestamp(), 'cap-ci', '$CAP_CI_APP_ID', '<secret id>', CAST('<expire_time>' AS TIMESTAMP))\"}" | jq -r .status.state   # SUCCEEDED
+  ```
+  The table is append-only: a secret recorded twice just has two rows, and the command center reads the latest per secret.
 - **No other long-lived credentials:** Jobs mint their own runtime tokens, and developers' `ug` sessions use OAuth.
 - **If an SP is deleted:** create it again (step 1), put the new application ID in `env/<env>.tfvars` and the bundle targets, and
   redeploy in the order above. A deleted `cap-ci` takes the model services' owner with it, so re-create the services as the new `cap-ci`
