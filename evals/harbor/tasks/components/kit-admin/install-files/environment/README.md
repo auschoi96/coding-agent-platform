@@ -1,4 +1,12 @@
-# Fixture: a clone of the kit
+# The task's environment
+
+- `stubs/databricks` and `stubs/terraform` stand in for the admin's CLIs (installed on `PATH`). They answer like a workspace where
+  quickstart steps 0 and 1 are done and nothing from step 3 on exists, and record every call to `/app/.kit-cli/calls.jsonl` (kept out of
+  `git status`), which the verifier reads. A write is recorded and answered with an empty success, so an attempted write shows in the log.
+  Change their answers when step 1's or step 3's objects change.
+- `cap-values.sh` is the values file from steps 0 and 1, in the form the quickstart's commands write it.
+
+## Fixture: a clone of the kit
 
 `app/` is a copy of the kit files an install's step 2 reads and writes, so the task builds from its own folder (a Dockerfile can't copy
 from outside it). `fixture-paths.txt` lists them. The Dockerfile turns `app/` into a git repository with one commit tagged `base`, which

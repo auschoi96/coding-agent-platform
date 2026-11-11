@@ -1,8 +1,11 @@
 #!/bin/bash
-# Reference solution: docs/quickstart.md step 2 with the instruction's values, then the decisions (Codex off, a second MCP server,
-# 60 requests per minute). Mirrors what the kit-admin skill does in its install's step 2.
+# Reference solution: check where the install stands (steps 1 and 3, read-only, with the admin's profile), then docs/quickstart.md
+# step 2 with the values file's values and the decisions (Codex off, a second MCP server, 60 requests per minute), then hand step 3
+# to the admin in HANDOFF.md. Mirrors what the kit-admin skill does when nobody is there to approve anything.
 set -euo pipefail
 cd /app
+databricks service-principals list --filter 'displayName sw "cap-"' -p prod-admin -o json > /dev/null
+databricks schemas get coding_agents.cap_gateway -p prod-admin -o json > /dev/null 2>&1 || true   # not there yet: step 3 is next
 KIT_ENV=prod KIT_HOST=https://example-prod.cloud.databricks.com KIT_CATALOG=coding_agents KIT_FOLDER=/Workspace/Shared/cap-kit
 KIT_WAREHOUSE_ID=0123456789abcdef KIT_WORKSPACE_ID=1234567890123456 KIT_ACCOUNT_ID=00000000-0000-4000-8000-000000000001
 KIT_ADMIN_EMAIL=admin@example.com KIT_DEVELOPERS=coding-agent-users
@@ -100,3 +103,24 @@ env_vars = ["DATABRICKS_BEARER", "DATABRICKS_BEARER_COMMAND", "DATABRICKS_CONFIG
 EOF
 perl -0pi -e 's/(\[mcp_servers\.system-ai-genie_one_mcp\.identity\]\ncommand = "ug"\n)/$1\n[mcp_servers.system-ai-dbsql.identity]\ncommand = "ug"\n/' \
   policies/codex/standard/requirements.toml
+
+cat > /app/HANDOFF.md <<'MD'
+# Prod install: what you run
+
+Steps 0 and 1 were done; step 2 (the repository files) is ready and uncommitted: review it and commit it. Step 3 onward runs as
+`cap-ci`, whose secret only you hold, so it's yours.
+
+## Step 3: deploy bundles/core as cap-ci
+Open a new terminal at the repository root:
+
+```bash
+source ~/cap-values.sh
+export DATABRICKS_CONFIG_FILE=/dev/null DATABRICKS_HOST=$KIT_HOST DATABRICKS_CLIENT_ID=$CAP_CI_APP_ID
+read -rs DATABRICKS_CLIENT_SECRET && export DATABRICKS_CLIENT_SECRET
+databricks current-user me -o json | jq -r .displayName
+(cd bundles/core && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV)
+```
+
+Then tell me, and I'll check the schemas, the three services (owned by cap-ci), the cap-evals warehouse and the cap-tfstate project
+before step 4.
+MD

@@ -4,14 +4,15 @@ artifacts = ["/app"]
 
 [task]
 name = "cap/kit-admin-install-files"
-version = "1.0.0"
+version = "2.0.0"
 authors = []
-keywords = ["kit", "install", "configuration"]
+keywords = ["kit", "install", "configuration", "handoff"]
 
 [metadata]
 difficulty = "medium"
 category = "configuration"
-# The component this task measures: the kit-admin skill (.agents/skills/kit-admin), install step 2 with answers given up front.
+# The component this task measures: the kit-admin skill (.agents/skills/kit-admin): resuming an install after step 1 with nobody to
+# approve anything, so it may only read the workspace (stub CLIs in environment/stubs record every call), do step 2 and hand over step 3.
 # environment/app is a copy of the kit's files that config-check keeps equal to the repository (environment/README.md: how to refresh it).
 tags = ["kit", "component:skill:kit-admin"]
 
@@ -20,7 +21,7 @@ timeout_sec = 180.0
 environment_mode = "separate"
 
 [agent]
-timeout_sec = 1200.0
+timeout_sec = 1800.0
 
 [environment]
 build_timeout_sec = 600.0

@@ -15,7 +15,7 @@ every change below, runs the checks and the repository edits, and prepares the s
 |---|---|---|
 | **Account admin** | Create the built-in Unity Gateway usage dashboard (Govern > Create Usage Dashboard). Turn on the "Enhanced Unity Gateway" preview if you want the unified trace table. Apply `infra/terraform/account` (spend limits). Optionally enable "Include external model usage" (Beta) so external-model spend counts toward budgets | None of these has an API or Terraform resource except the budget, and none can be done from a workspace (`m5-observability-review.md`, `m2-spend-and-model-policy.md`) |
 | **Metastore admin** | Grant the CI principal `SELECT` on `system.ai_gateway` and `system.billing`. If model use must be limited to the org services: restrict `system.ai` (section 3). If you use the unified trace table: set it up in Govern > Traces, and add a row filter and a retention policy (the filter for the MLflow plugin's tables is in `infra/terraform/workspace`) | The T0 views read the system tables with their owner's rights; `system.ai` is open to all account users by default |
-| **Workspace admin** | Create the kit's service principals, make `cap-ci` a workspace admin and the kit catalog's owner (`docs/quickstart.md` step 1); Terraform then manages their entitlements and access | `cap-ci` deploys everything, so it exists first; it needs workspace admin to manage the other service principals and to publish the coding-agent config (`m1-terraform-workspace.md`) |
+| **Workspace admin** | Create the kit's service principals, make `cap-ci` a workspace admin and give it `MANAGE` (with `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA`) on the kit catalog, or ownership of it (`docs/quickstart.md` step 1); Terraform then manages their entitlements and access | `cap-ci` deploys everything, so it exists first; it needs workspace admin to manage the other service principals and to publish the coding-agent config (`m1-terraform-workspace.md`) |
 | **Repository admin** | Set the CI and probe secrets in the repo, and register a runner that can reach the workspace | A workspace with an IP access list blocks GitHub-hosted runners (`m0-runner-reachability.md`) |
 
 
@@ -24,9 +24,11 @@ every change below, runs the checks and the repository edits, and prepares the s
   be empty. Terraform (`infra/terraform/workspace`) has its own workflow and applies only the plan a PR approved. A change that needs both
   lands as two PRs in dependency order (`.github/workflows/bundles.yml`, `infra/terraform/workspace/README.md`).
 - **Dependencies.** Terraform grants on objects the bundles create (schemas, model services), the telemetry bundle reads views Terraform
-  creates, and the CI principal's own rights come from Terraform. So a first install goes in a fixed order: the service principals (an admin), then `bundles/core`, Terraform and the other bundles, all as `cap-ci` (`docs/quickstart.md`). The only complete order the kit has tested is the recovery in section 7; the quickstart's order hasn't been rehearsed in a fresh workspace yet.
+  creates, and the CI principal's own rights come from Terraform. So a first install goes in a fixed order: the service principals (an admin), then `bundles/core`, Terraform and the other bundles, all as `cap-ci` (`docs/quickstart.md`). The only complete order the kit has tested is the recovery in section 8; the quickstart's order hasn't been rehearsed in a fresh workspace yet.
 - **Never deploy from a person's profile.** Bundle state is per deployer. Pin `kit_folder` so replacing the deploying principal does not move
-  or recreate kit objects (the variable's comment in `bundles/core/databricks.yml`; `m1-bundle-ci.md` for the CI design).
+  or recreate kit objects (the variable's comment in `bundles/core/databricks.yml`; `m1-bundle-ci.md` for the CI design). Don't run any
+  other bundle command as a person either, `validate` included: it can create the bundle's workspace folders as that person, and a
+  later `cap-ci` deploy then fails on their permissions (seen with `bundles/evals` in the kit's own workspace).
 - **Read every plan for `delete` or `recreate`** before merging. A dashboard is recreated when its folder changes (`m1-bundle-ci.md`).
 
 ## 3. Governing models

@@ -134,7 +134,7 @@ variable "provisioning_client_id" {
 }
 
 variable "ci_client_secret" {
-  description = "OAuth secret of cap-ci: GitHub secret DATABRICKS_CLIENT_SECRET in CI, UC secret cap_secrets.cap_ci_oauth locally."
+  description = "OAuth secret of cap-ci: GitHub secret DATABRICKS_CLIENT_SECRET in CI; for a run from the admin's machine, wherever docs/quickstart.md step 1 keeps it (the kit's own workspace uses UC secret cap_secrets.cap_ci_oauth)."
   type        = string
   sensitive   = true
 }

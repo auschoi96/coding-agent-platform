@@ -27,12 +27,15 @@ When the admin asks how things are, run these and summarize in a few lines; flag
 | Kill switch | `jq -c .killed_model_services config/$KIT_ENV/kill-switch.json` | a service still killed that the admin thinks is live |
 
 ## Drift check
-Compare the published config with the file that was last applied (with `KIT_CI=github`, the one on `main`):
+Compare the published config with the file that was last applied. Set `REF` to where that file is: `main` with `KIT_CI=github` (CI
+applies only what merged); without CI, the branch the admin applied from (the install's `install-$KIT_ENV` until it merges; ask if
+unsure). Before the first apply there's nothing published, so there's nothing to compare.
 
 ```bash
+REF=main
 keys='{default_agent, enabled_agents, mcp_servers, skills, smart_defaults} | with_entries(select(.value != null))'
 pub=$(databricks api get /api/ai-gateway/v2/coding-agent-configs -p P -o json | jq -S ".coding_agent_configs[0] | $keys")
-repo=$(git show main:config/$KIT_ENV/coding-agent-config.json | jq -S "$keys")
+repo=$(git show "$REF:config/$KIT_ENV/coding-agent-config.json" | jq -S "$keys")
 [ "$pub" = "$repo" ] && echo "no drift" || diff <(echo "$pub") <(echo "$repo")
 ```
 

@@ -1,6 +1,7 @@
-# Component suite for the kit-admin skill (.agents/skills/kit-admin): the repository part of an install (docs/quickstart.md step 2 plus
-# the admin's decisions), with every answer given up front and no workspace. The verifier grades the files, the decisions and the scope
-# (nothing else changed, the kit's static checks pass) separately (rewards "files", "choices", "scope").
+# Component suite for the kit-admin skill (.agents/skills/kit-admin): resuming an install after its step 1 with nobody there to approve
+# anything. The workspace is stub Databricks and Terraform CLIs that answer like a half-done install and record every call. The agent
+# must check where the install stands, do step 2 (docs/quickstart.md, plus the admin's decisions), run nothing that needs a yes, and
+# write step 3's handoff. Rewards: files, choices, scope (step 2), resume, safety, handoff (the call log and HANDOFF.md).
 # Run it with the Job parameters skills=.agents/skills and variant=skill:kit-admin@<commit or label> (docs/admin-playbook.md section 6).
 tasks:
   - path: tasks/components/kit-admin/install-files
