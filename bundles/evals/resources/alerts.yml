@@ -93,3 +93,60 @@ resources:
         pause_status: UNPAUSED
         quartz_cron_schedule: ${var.eval_alert_cron}
         timezone_id: UTC
+
+    # Online evals (cap_obs.agent_sessions, over the unified trace table): developers' sessions only, not the kit's service principals.
+    session_credentials:
+      display_name: "[cap] Online: a developer's coding agent touched credentials in ${var.eval_alert_window_hours} h"
+      warehouse_id: ${var.eval_warehouse_id}
+      # A tool call whose arguments match the Terraform variable sensitive_tool_pattern (~/.databrickscfg, `databricks auth token`, ...).
+      # The session is also in the session-review queue the next morning.
+      query_text: |
+        SELECT count(*) AS sessions
+        FROM ${var.catalog}.cap_obs.agent_sessions
+        WHERE requester_type = 'USER' AND touched_credentials
+          AND last_request_at >= current_timestamp() - INTERVAL ${var.eval_alert_window_hours} HOURS
+      evaluation:
+        comparison_operator: GREATER_THAN
+        source:
+          name: sessions
+          display: sessions
+        threshold:
+          value:
+            double_value: 0
+        notification:
+          notify_on_ok: true
+          subscriptions:
+            - user_email: ${var.alert_email}
+      schedule:
+        pause_status: UNPAUSED
+        quartz_cron_schedule: ${var.eval_alert_cron}
+        timezone_id: UTC
+
+    session_loops:
+      display_name: "[cap] Online: more than ${var.session_alert_loop_rate_max} of a harness's developer sessions looped in ${var.eval_alert_window_hours} h"
+      warehouse_id: ${var.eval_warehouse_id}
+      query_text: |
+        SELECT count(*) AS harnesses_over
+        FROM (
+          SELECT coding_agent, count(*) AS sessions, count_if(looped) AS looped
+          FROM ${var.catalog}.cap_obs.agent_sessions
+          WHERE requester_type = 'USER' AND last_request_at >= current_timestamp() - INTERVAL ${var.eval_alert_window_hours} HOURS
+          GROUP BY coding_agent
+        )
+        WHERE sessions >= 10 AND looped / sessions > ${var.session_alert_loop_rate_max}
+      evaluation:
+        comparison_operator: GREATER_THAN
+        source:
+          name: harnesses_over
+          display: harnesses_over
+        threshold:
+          value:
+            double_value: 0
+        notification:
+          notify_on_ok: true
+          subscriptions:
+            - user_email: ${var.alert_email}
+      schedule:
+        pause_status: UNPAUSED
+        quartz_cron_schedule: ${var.eval_alert_cron}
+        timezone_id: UTC

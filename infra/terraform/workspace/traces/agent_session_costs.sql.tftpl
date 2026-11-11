@@ -1,0 +1,54 @@
+WITH session_requests AS (
+  SELECT *
+  FROM ${catalog}.cap_obs.gateway_requests
+  -- Whole days only: a day's billed cost is shared out over all of that day's tokens.
+  WHERE service_type = 'MODEL_SERVICE' AND client_session_id IS NOT NULL AND coding_agent IS NOT NULL
+    AND event_date >= date_sub(current_date(), ${days})
+),
+session_model_tokens AS (
+  SELECT client_session_id, event_date, service_name, destination_model, requester, sum(total_tokens) AS tokens
+  FROM session_requests
+  GROUP BY ALL
+),
+requester_model_tokens AS (
+  SELECT event_date, service_name, destination_model, requester, sum(total_tokens) AS tokens
+  FROM ${catalog}.cap_obs.gateway_requests
+  WHERE service_type = 'MODEL_SERVICE' AND event_date >= date_sub(current_date(), ${days})
+    AND requester IN (SELECT requester FROM session_model_tokens)
+  GROUP BY ALL
+),
+-- Priced the way cap_evals.harbor_trial_usage prices a trial: billing has no per-request cost, so each session gets its share of its
+-- requester's tokens on that day, service and destination model.
+cost AS (
+  SELECT t.client_session_id, sum(c.list_cost * t.tokens / nullif(d.tokens, 0)) AS est_list_cost
+  FROM session_model_tokens t
+  JOIN requester_model_tokens d USING (event_date, service_name, destination_model, requester)
+  JOIN ${catalog}.cap_obs.gateway_cost_daily c
+    ON c.usage_date = t.event_date AND c.service_name = t.service_name
+    AND c.destination_model = t.destination_model AND c.requester = t.requester
+  GROUP BY t.client_session_id
+),
+-- The model that served most of the session's tokens (Claude Code also sends small requests to its fast model).
+main_model AS (
+  SELECT client_session_id, max_by(destination_model, tokens) AS primary_model, max_by(service_name, tokens) AS primary_service
+  FROM (SELECT client_session_id, service_name, destination_model, sum(tokens) AS tokens FROM session_model_tokens GROUP BY ALL)
+  GROUP BY client_session_id
+)
+SELECT
+  s.client_session_id,
+  any_value(s.coding_agent) AS coding_agent,
+  any_value(s.requester) AS requester,
+  any_value(s.requester_type) AS requester_type,
+  min(s.event_time) AS started_at,
+  max(s.event_time) AS last_request_at,
+  count(*) AS model_requests,
+  sum(s.input_tokens) AS input_tokens,
+  sum(s.output_tokens) AS output_tokens,
+  sum(s.total_tokens) AS tokens,
+  any_value(m.primary_model) AS primary_model,
+  any_value(m.primary_service) AS primary_service,
+  any_value(c.est_list_cost) AS est_list_cost
+FROM session_requests s
+LEFT JOIN main_model m ON m.client_session_id = s.client_session_id
+LEFT JOIN cost c ON c.client_session_id = s.client_session_id
+GROUP BY s.client_session_id

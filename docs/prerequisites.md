@@ -21,8 +21,9 @@ each one came up.
 | `SELECT` for `cap-ci` on `system.ai_gateway` and `system.billing` (a metastore admin's grant, unless account users already have it: pre-flight check 8) | Required | The T0 views run with their owner's rights, and a metastore normally restricts `system` (`m1-probes-t0.md`). |
 | Readers listed explicitly (Terraform `obs_readers`, `eval_readers`) | Required | Owning the catalog doesn't give read access to objects other principals own: dashboard viewers and alert owners need `SELECT` (`m1-probes-t0.md`). |
 | A metastore admin removes `account users`' default `EXECUTE` on `system.ai` and grants `EXECUTE` on each backing model to the services' owner (`cap-ci`) | If model use must be limited to the org services | All account users have `EXECUTE` on `system.ai` by default; the client-side model list doesn't stop direct calls (`docs/admin-playbook.md` section 3, `m2-spend-and-model-policy.md`). |
-| An account admin creates the built-in Unity Gateway usage dashboard and enables the "Enhanced Unity Gateway" preview | If you want the managed dashboard or the unified trace table | Neither has an API or Terraform resource (`m5-observability-review.md`). |
-| A metastore admin sets up the unified trace table (Govern > Traces), grants read, and adds a row filter and a retention policy | If you turn on client tracing | The table holds prompts and responses and grows without a retention policy. |
+| An account admin enables the "Enhanced Unity Gateway" preview | Required | The unified trace table needs it. No API or Terraform resource (`m5-observability-review.md`). |
+| A metastore admin sets up the unified trace table (AI Gateway > Govern > Traces), and `cap-ci` can read it (`SELECT`, plus `USE CATALOG` and `USE SCHEMA`): the owner's or a metastore admin's grant, unless `account users` already read it (pre-flight check 14) | Required | The gateway logs every request there, prompts and replies included, for any harness. The kit's session views, the online evals and review, and the eval dashboard's session pages read it (`m13-trace-table-evals.md`). Its owner decides who else reads it and whether it gets a row filter or a retention policy; without one it grows forever. |
+| An account admin creates the built-in Unity Gateway usage dashboard | If you want the managed dashboard | No API or Terraform resource (`m5-observability-review.md`). |
 | An account admin, for SP federation (CI OIDC instead of stored secrets), account groups and budgets | If you want those | `infra/terraform/account` (budgets) is plan-and-validate only in the kit's own tests. |
 
 ## Identities and secrets
@@ -61,7 +62,7 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 | Claude Code, Codex and the Databricks CLI pre-installed at the pinned versions | Required | `ug configure` otherwise installs the latest, and installs the Databricks CLI with `sudo` (`m1-client-e2e.md`, `docs/toolchain.md`). |
 | PyPI and GitHub reachable for `ug`'s install, or a mirror | If your network restricts egress | `ug` installs from its git tag (`UG_INSTALL_SPEC`). |
 | `~/.local/bin` on `PATH` | Required | The managed `apiKeyHelper` runs `ug auth-token`; without it every call fails with `ug: not found` (`m1-probes-t0.md`). |
-| Per-user OAuth (`ug login`) for people; an SP and a bearer (`DATABRICKS_BEARER`) for headless use | Required | The CLI's `auth token` is U2M only. |
+| Per-user OAuth (`ug configure` signs people in) for people; an SP and a bearer (`DATABRICKS_BEARER`) for headless use | Required | The CLI's `auth token` is U2M only. |
 | **With MDM** (`docs/quickstart.md` step 8): macOS 12 or later in an MDM that runs a root script on a schedule (the Databricks page uses Jamf Pro) | If you roll out with MDM | `ug`'s provisioning script is macOS-only (gap 60). |
 | **With MDM:** devices reach the workspace URL, PyPI (`pypi.org`, `files.pythonhosted.org`), GitHub (`github.com`, `raw.githubusercontent.com`), `astral.sh` and `downloads.claude.ai`, and have the Command Line Tools (or may install them, about 1 GB) | If you roll out with MDM | The script installs `uv`, a Python and `ug` from git, and Claude Code and Codex when missing (`ug` `scripts/mdm/macos-setup.md`). |
 | **With MDM:** the `cap-provisioning` SP (step 1) with a secret limited to `ai-gateway:read` and `unity-catalog:read` | If you roll out with MDM | `ug configure` reads the config and lists models with it; the read scopes can't call a model (403, `m7-mdm-rollout.md`). |
@@ -130,6 +131,11 @@ databricks ai-gateway get-mcp-service mcp-services/system.ai.genie_one_mcp -o js
 # 13. The SQL alerts and Genie spaces APIs answer: two numbers
 databricks alerts-v2 list-alerts -o json | jq length
 databricks genie list-spaces -o json | jq '(.spaces // []) | length'
+
+# 14. The unified trace table: its name (KIT_TRACE_TABLE), that it's there, and whether account users read it (true: no grant for cap-ci)
+T=$(databricks api get /api/ai-gateway/v2/tracing-config/workspace/$KIT_WORKSPACE_ID -o json | jq -r 'if .enabled then "\(.catalog_name).\(.schema_name).\(.table_name_prefix)_otel_spans" else "not set up" end'); echo "$T"
+databricks tables get "$T" -o json | jq -r .full_name
+databricks grants get-effective table "$T" --principal 'account users' -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null'
 ```
 
 | Check | If the answer is wrong |
@@ -147,9 +153,10 @@ databricks genie list-spaces -o json | jq '(.spaces // []) | length'
 | 11 | `0`: use an existing workspace user. Alert subscriptions, the Genie space's permission and the eval review queue all name a user; a group or mailing list fails at step 5 or in the eval Jobs. |
 | 12 | An error: remove `system.ai.genie_one_mcp` from `config/<env>/coding-agent-config.json` after step 2 (and from `policies/codex/<env>/managed_config.toml`), or developers' sessions list a server that isn't there. |
 | 13 | An error: step 5's deploy fails on the alerts or the Genie space; ask your account team about the feature. |
+| 14 | `not set up`: quickstart step 1 sets the table up (an account admin's preview, then a metastore admin). An error on the second line: you can't read the table; its owner or a metastore admin grants you and `cap-ci` read (step 1). `false` on the third: the same grant for `cap-ci`. Either way, put the printed name in `KIT_TRACE_TABLE`. The kit can't install without it: step 4 creates views over it. |
 
-After step 1 you can repeat checks 3 and 8 for `cap-ci` itself: `databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID`
-and the same for the two system schemas.
+After step 1 you can repeat checks 3, 8 and 14 for `cap-ci` itself: `databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID`
+and the same for the two system schemas and `table $KIT_TRACE_TABLE`.
 
 ## Not yet confirmed
 - Which of the previews each layer actually needs.

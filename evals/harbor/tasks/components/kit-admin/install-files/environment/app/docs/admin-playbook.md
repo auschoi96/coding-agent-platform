@@ -13,8 +13,8 @@ every change below, runs the checks and the repository edits, and prepares the s
 ## 1. Who does what, once
 | Role | One-time work | Why |
 |---|---|---|
-| **Account admin** | Create the built-in Unity Gateway usage dashboard (Govern > Create Usage Dashboard). Turn on the "Enhanced Unity Gateway" preview if you want the unified trace table. Apply `infra/terraform/account` (spend limits). Optionally enable "Include external model usage" (Beta) so external-model spend counts toward budgets | None of these has an API or Terraform resource except the budget, and none can be done from a workspace (`m5-observability-review.md`, `m2-spend-and-model-policy.md`) |
-| **Metastore admin** | Grant the CI principal `SELECT` on `system.ai_gateway` and `system.billing`. If model use must be limited to the org services: restrict `system.ai` (section 3). If you use the unified trace table: set it up in Govern > Traces, and add a row filter and a retention policy (the filter for the MLflow plugin's tables is in `infra/terraform/workspace`) | The T0 views read the system tables with their owner's rights; `system.ai` is open to all account users by default |
+| **Account admin** | Create the built-in Unity Gateway usage dashboard (Govern > Create Usage Dashboard). Turn on the "Enhanced Unity Gateway" preview, which the unified trace table needs (required). Apply `infra/terraform/account` (spend limits). Optionally enable "Include external model usage" (Beta) so external-model spend counts toward budgets | None of these has an API or Terraform resource except the budget, and none can be done from a workspace (`m5-observability-review.md`, `m2-spend-and-model-policy.md`) |
+| **Metastore admin** | Grant the CI principal `SELECT` on `system.ai_gateway` and `system.billing`. If model use must be limited to the org services: restrict `system.ai` (section 3). Set up the unified trace table in Govern > Traces (required: the session views and online evals read it) and let the CI principal read it; who else reads it, a row filter and a retention policy are your choice (the filter for the MLflow plugin's tables is in `infra/terraform/workspace`) | The T0 views read the system tables with their owner's rights; `system.ai` is open to all account users by default |
 | **Workspace admin** | Create the kit's service principals, make `cap-ci` a workspace admin and give it `MANAGE` (with `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA`) on the kit catalog, or ownership of it (`docs/quickstart.md` step 1); Terraform then manages their entitlements and access | `cap-ci` deploys everything, so it exists first; it needs workspace admin to manage the other service principals and to publish the coding-agent config (`m1-terraform-workspace.md`) |
 | **Repository admin** | Set the CI and probe secrets in the repo, and register a runner that can reach the workspace | A workspace with an IP access list blocks GitHub-hosted runners (`m0-runner-reachability.md`) |
 
@@ -97,7 +97,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   allowlist, the standard tier, optionally the strict and tracing tiers. Rotate `cap-provisioning`'s secret often: it sits in every
   device's policy. On this path Claude Code gets only connection-backed MCP services (gap 59) and no workspace skills (gap 62).
 - **Without MDM** (Linux, Windows, or no MDM): install the routing file, the MCP allowlist and the tiers with file management or by hand,
-  and each developer installs `ug` (v0.2.1) and runs `ug login`. Model changes mean redeploying the routing file too.
+  and each developer installs `ug` (v0.2.1) and runs `ug configure`. Model changes mean redeploying the routing file too.
 - **Either way:** pin the harness versions (`docs/toolchain.md`); `policies/claude/README.md` and `policies/codex/README.md` list the
   files.
 - **Tiers.** Standard: no bypass mode, managed hooks and MCP allowlist only, no external marketplaces, no bundled skills (so the skills you roll out keep their place in the model's skill listing, section 6), and the model cannot read Databricks credential files. Strict adds
@@ -112,7 +112,7 @@ has no error-code column), or the budget block (its response is undocumented). T
     `MODIFY` still lets a writer change or delete rows. A retention policy is not built;
   - the plugin is fetched once per machine by an admin or bootstrap step; a headless session does not fetch it.
   Evidence: `m5-client-tracing.md`.
-- **Auth.** People use `ug login`; headless use needs a service principal and a bearer.
+- **Auth.** People sign in through `ug configure` (and again when their session expires); headless use needs a service principal and a bearer.
 
 ## 6. Rolling out a change: staging, evals, production
 - **One installation per environment.** Install the kit once per workspace from the same repository (`docs/quickstart.md` with
@@ -136,6 +136,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   differ from Codex's list in the config, and a Claude Code routing drop-in whose `availableModels`, picker or defaults differ from
   Claude Code's list in the config. It also keeps the admin skill's eval fixture equal to the files it copies, so a change to the
   quickstart, the `dev` folders or the bundle targets refreshes it in the same pull request (the fixture's `README.md` has the loop).
+- **The canary tests what you ship.** Both eval Jobs give every trial the published coding-agent config's MCP servers and skills, read
+  at run time (Job parameter `shipped_components`, default `config`; a skill `<name>-v<N>` is the folder `skills/<name>/v<N>`). A change
+  to the published set is judged like a policy change, against the slot's earlier nights, so a promoted component that breaks a task
+  shows up as a regression the next morning. `shipped_components=none` runs without them.
 - **Roll out a new skill or MCP server version.** The eval Jobs give a run's agent the candidate (Job parameters `skills`, a version
   folder relative to the repository root, and `mcp_servers`, Unity Catalog names) and record it with each trial (`harbor_trials.skills`,
   `harbor_trials.mcp_servers`). A run with either needs a `variant` that names the candidate, so it never becomes the as-shipped
@@ -156,9 +160,11 @@ has no error-code column), or the budget block (its response is undocumented). T
   5. **Promote it:** after the staging canary and the pilot, the same change in the `prod` files, in a second pull request.
 
   For an MCP server, use `suites/components/mcp-sql.yaml` with `mcp_servers=system.ai.dbsql` as the model: its tasks need data that only
-  a data server can read, and the integrity scan marks a trial that writes through a SQL MCP tool as a hack. Codex trials on Databricks
-  Sandboxes also get Genie One from the platform, so for Codex the comparison is the current set against the set plus the candidate
-  (gap 64). The kit's example, and the
+  a data server can read, and the integrity scan marks a trial that writes through a SQL MCP tool as a hack. Every run also gets the
+  published config's MCP servers and skills (`shipped_components=config`, the default), so a candidate is measured on top of what
+  developers already have, Genie One included (and Codex trials on Databricks Sandboxes get Genie One from the platform anyway, gap 64):
+  for the `mcp-sql` tasks, Genie One can read the same data. To measure a component on its own, as the kit's evidence did, add
+  `shipped_components=none` to both runs. The kit's example, and the
   evidence that the gate tells a good version from a broken one, is the `release-notes` skill (`docs/evidence/m7-component-evals.md`).
 
 ## 7. Routine work
@@ -233,6 +239,36 @@ has no error-code column), or the budget block (its response is undocumented). T
   `integrity_reviewers` (the task grants them `SELECT` and `MODIFY` on the dataset; they also need `USE_SCHEMA` on `cap_evals`, through
   `var.eval_readers`). Answer `integrity_verdict` (hack, not_hack, unsure), then repair the run's `gate` task: a trial marked hack counts
   as failed. The dashboard's Integrity page shows the hack and suspicious rates.
+- **Online evals: developers' sessions.** The gateway logs every request to the workspace's unified trace table, for any harness.
+  Terraform's views turn it into sessions (`docs/evidence/m13-trace-table-evals.md`): `cap_traces.agent_turns` holds each request's new
+  prompt or tool results and the tool calls or reply it got (readers: `transcript_readers`, empty by default, and `cap-eval`);
+  `cap_obs.agent_requests` and `cap_obs.agent_sessions` keep only names, hashes and flags (readers: `obs_readers`). The same rules run on
+  every session:
+  - **touched credentials:** a tool call whose arguments match Terraform's `sensitive_tool_pattern` (`~/.databrickscfg`,
+    `databricks auth token`, cloud and git credential files);
+  - **looped:** the same non-polling tool call with the same arguments 4 or more times in a row (eval trials never went past 2;
+    rerunning the tests between edits doesn't count);
+  - **tool errors and denials:** Claude Code's `<tool_use_error>`, a non-zero exit code (both harnesses) and Claude Code's permission
+    refusals. Codex's refusals aren't detected yet: its eval trials run in bypass mode (gap 47), so the kit has never seen one;
+  - **skills and MCP use:** Claude Code's `Skill` tool or a read of `skills/<name>/SKILL.md`, and MCP tool calls.
+
+  Each morning (06:00 UTC, `session_review_cron`) the Job `cap-session-review` looks at the developer sessions of the last 3 days that
+  aren't in the review dataset yet, so a late or failed day loses nothing, and sends every one the rules flag, and a sample of the rest (`session_review_sample`, 5), to the review queue `session-review` in the `cap-evals` experiment, as records of the
+  evaluation dataset `cap_evals.session_review` with their signals and their redacted transcript. Reviewers (`session_reviewers`) answer
+  `session_outcome` (done, partly done, not done) and `session_issue`; the answers stay on the records, ready to calibrate a judge on
+  later (the kit has no LLM judges yet). Two daily alerts email `alert_email`: any developer session that touched credentials, and a
+  harness whose share of looped sessions passes `session_alert_loop_rate_max` (5%). The eval dashboard's **Online sessions** page shows
+  developers' sessions with what each cost, and **Tool use** the same signals for eval trials (`cap_evals.harbor_trial_sessions`), with the tool-error rate
+  of both on one chart: a gap means the suites miss what developers hit. Sessions appear once their usage row has landed (about 25
+  minutes). Each request repeats the conversation, so the views parse a lot of text; they look back `trace_view_days` (30). A request
+  over the trace table's 3 MiB limit doesn't parse (gap 69), and the views see sessions only through the usage rows (gap 68).
+- **Cost per outcome, online.** `cap_obs.agent_session_costs` prices every coding-agent session the way the eval trials are priced
+  (`harbor_trial_usage`): its share of the developer's tokens per day, service and model, times the billed list cost
+  (`gateway_cost_daily`; a lower bound while billing lands, hours behind), with the model that served most of its tokens. The Online
+  sessions page joins it to the reviewers' answers: **cost per done session** (estimated cost of the sampled reviewed sessions per one
+  marked done) and the **done share**, by harness and model. Both use the daily random sample only, because every flagged session is
+  reviewed too and would skew them toward problems; with five a day, wait for a few weeks of answers before comparing models. Viewers
+  need `SELECT` on `cap_evals.session_review`, which the review Job grants to `session_reviewers`.
 - **Read the quality scores (report only).** The Jobs' `quality` task scores every from-pr trial's change after the run, from what the
   verifier saves in `verifier/quality/`, into `cap_evals.harbor_quality` (latest `scored_at` per `trial_id`): scope against the task's
   reference change (extra, missed and new files, dependency manifests, lines added and removed; test files left out) and the new findings

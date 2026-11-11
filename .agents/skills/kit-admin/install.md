@@ -19,12 +19,12 @@ file in the same command as anything that reads it (`source ~/cap-values.sh && .
 
    | Step | Done when |
    |---|---|
-   | 0 | The values file sets every key in quickstart step 0 (`KIT_ENV` to `KIT_DEVELOPERS`) |
-   | 1 | `databricks service-principals list --filter 'displayName sw "cap-"' -p P -o json \| jq -r '.[].displayName'` lists `cap-ci`, `cap-probe` and `cap-eval`, and the values file has their `CAP_*_APP_ID` lines. `databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID -p P` shows `USE_CATALOG`, `USE_SCHEMA`, `CREATE_SCHEMA` and `MANAGE` |
+   | 0 | The values file sets every key in quickstart step 0 (`KIT_ENV` to `KIT_TRACE_TABLE`) |
+   | 1 | `databricks service-principals list --filter 'displayName sw "cap-"' -p P -o json \| jq -r '.[].displayName'` lists `cap-ci`, `cap-probe` and `cap-eval`, and the values file has their `CAP_*_APP_ID` lines. `databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID -p P` shows `USE_CATALOG`, `USE_SCHEMA`, `CREATE_SCHEMA` and `MANAGE`, and `databricks grants get-effective table $KIT_TRACE_TABLE --principal $CAP_CI_APP_ID -p P` shows `SELECT` (or pre-flight check 14's `account users` line printed `true`) |
    | 2 | `infra/terraform/workspace/env/$KIT_ENV.tfvars` and `config/$KIT_ENV/` exist, and `yq ".targets.$KIT_ENV" bundles/core/databricks.yml` (and the same for `telemetry` and `evals`) isn't `null` |
    | 3 | `databricks schemas get $KIT_CATALOG.cap_gateway -p P`, `databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.coding_default -p P` and `databricks postgres get-project projects/cap-tfstate -p P` answer |
-   | 4 | The published config matches `config/$KIT_ENV/coding-agent-config.json` (drift check in `operate.md`), and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P` answers |
-   | 5 | `databricks alerts-v2 list-alerts -p P -o json \| jq '[.[] \| select(.display_name \| startswith("[cap]"))] \| length'` is 5 (8 with evals); with evals, `databricks jobs list --name cap-harbor-regression -p P` finds the Job |
+   | 4 | The published config matches `config/$KIT_ENV/coding-agent-config.json` (drift check in `operate.md`), and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P` and `databricks tables get $KIT_CATALOG.cap_obs.agent_sessions -p P` answer |
+   | 5 | `databricks alerts-v2 list-alerts -p P -o json \| jq '[.[] \| select(.display_name \| startswith("[cap]"))] \| length'` is 5 (10 with evals); with evals, `databricks jobs list --name cap-harbor-regression -p P` finds the Job |
 
    Tell the admin where the install stands and resume from the first step that isn't done. If the steps already done aren't this
    admin's (someone else's install, or a test, still in progress in that workspace), stop and ask: taking it over can spoil their run.
@@ -42,6 +42,7 @@ harness has a structured question tool, use it, up to four related questions at 
 | Kit folder | Never changed later | `/Workspace/Shared/cap-kit` | `KIT_FOLDER` |
 | Warehouse for the usage views, dashboard and alerts | `databricks warehouses list -p P -o json \| jq -c '.[] \| {id, name, cluster_size, enable_serverless_compute, auto_stop_mins}'`. With alerts on, they query it 216 times a day (quickstart, "What it costs") | a 2X-Small serverless warehouse with the shortest auto-stop | `KIT_WAREHOUSE_ID` |
 | Who gets alerts, dashboards and eval reviews | must be a workspace user, not a group (check 11) | the admin (`current-user me`) | `KIT_ADMIN_EMAIL` |
+| The unified trace table | pre-flight check 14's first line prints it (`not set up`: step 1 has an account admin turn on a preview and a metastore admin set the table up, in the UI; then look it up again) | — | `KIT_TRACE_TABLE` |
 | Who may call the org models | an account-level group or a user; a workspace-local group fails at Terraform's grants. Ask the admin to confirm it's an account group (Account console > User management > Groups): a workspace profile can't check it, and `databricks account …` needs an account-level profile. Ask too whether they're in it, which step 6's gateway call needs; include themselves to test | — | `KIT_DEVELOPERS` |
 
 Show the file, write it after a yes (append nothing secret), then run every pre-flight check in `docs/prerequisites.md` with
@@ -89,6 +90,9 @@ their IDs to the values file, as the admin's profile. Then:
   manager role has no read-only check here: ask the admin to confirm it, and say step 4 fails on `databricks_access_control_rule_set.eval`
   without it;
 - the system-schema grants: only if pre-flight check 8 printed `false`; prepare them for a metastore admin;
+- the unified trace table: if check 14 printed `not set up`, prepare the preview (an account admin) and the setup (a metastore admin,
+  AI Gateway > Govern > Traces) as handoffs; if its `account users` line printed `false`, prepare step 1's grant for the table's owner
+  or a metastore admin. Step 4 fails on the session views without it. Who else reads the table is the owner's call, not the kit's;
 - `cap-ci`'s secret: a handoff. The admin mints it with step 1's command and keeps it (with `KIT_CI=github`, `gh secret set
   DATABRICKS_CLIENT_SECRET` instead of the clipboard). Prepare the same for `cap-probe` when the probes are set up. Don't suggest a
   Unity Catalog secret for it: that's how the kit's own workspace stores its secrets (`infra/terraform/workspace/README.md`), not the

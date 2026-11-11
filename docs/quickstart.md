@@ -31,33 +31,35 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 
 | Principal | Access |
 |---|---|
-| `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway` and `system.billing`. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
+| `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway`, `system.billing` and the unified trace table. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
 | `cap-probe` | Consumer entitlement. `USE CATALOG`. `EXECUTE` on the three org services. Read and write on the opt-in tracing tables. |
-| `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Runs the eval Jobs. |
+| `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Reads the session and transcript views. Runs the eval Jobs and the daily online review. |
 | `cap-provisioning` (optional, for rollout with MDM, step 8) | Workspace access only. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services. Its secret is limited to the `ai-gateway:read` and `unity-catalog:read` scopes, which can read the config and list models but can't call a model (checked: inference requests fail with 403). |
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, and `EXECUTE` on the three services. The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
-| Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG`, plus `SELECT` on the usage views and the eval tables. |
+| Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG`, plus `SELECT` on the usage and session views and the eval tables (not the transcripts: Terraform `transcript_readers`, empty by default). |
 
 **What it creates:**
 - In the kit catalog:
   - seven `cap_*` schemas;
   - three model services (`coding_default`, `coding_fast`, `coding_codex`), with 120 requests per user per minute each (`user_requests_per_minute` in `bundles/core`);
-  - usage views;
+  - usage views over the system tables, and session views over the unified trace table (`cap_obs.agent_sessions`; the transcripts
+    in `cap_traces.agent_turns`);
   - four append-only eval tables;
   - the run volume `cap_evals.harbor_runs`;
   - two MLflow experiments, each with its own trace tables.
 - A SQL warehouse `cap-evals` (2X-Small serverless).
 - A Lakebase project `cap-tfstate`, which holds Terraform's state.
-- Two dashboards, eight SQL alerts, one Genie space, and four eval Jobs. The five usage alerts and the two Jobs with a nightly schedule
-  start paused; the three eval alerts run once a day.
+- Two dashboards, ten SQL alerts, one Genie space, and five eval Jobs. The five usage alerts and the two Jobs with a nightly schedule
+  start paused; the three eval alerts and the two online alerts run once a day, and so does the online review (`cap-session-review`).
 
 `bundles/core` and Terraform create the eval objects even if you skip the eval layer; skipping it only skips step 5's second command.
 
 **What it changes workspace-wide:**
 - **The coding-agent config.** Step 4 publishes it; if the workspace already has one, you import it first and Terraform overwrites it. It's what `ug` gives every developer in the workspace: Claude Code (the default) and Codex on the org services, plus the MCP server `system.ai.genie_one_mcp`.
 - **`admins` membership** for `cap-ci`.
-- **Nothing else**, apart from step 1's grant on the two system schemas if `cap-ci` needs one: no previews, IP access lists, network
-  settings, metastore settings or `system.ai` grants.
+- **Nothing else**, apart from step 1's grants on the two system schemas and the trace table if `cap-ci` needs them: no previews, IP access
+  lists, network settings, metastore settings or `system.ai` grants. The unified trace table is a prerequisite (step 1); the kit only
+  reads it.
 
 `cap-ci`'s OAuth secret reaches two Terraform providers: Databricks', and `magodo/restful` 0.25.2, which publishes the coding-agent config because the Databricks provider has no resource for it (gap 1).
 
@@ -68,6 +70,9 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
   warehouse with the shortest auto-stop.
 - **`cap-evals`:** auto-stop after 5 minutes. It runs for eval runs and their alerts; in the kit's own workspace, with the nightly runs on, it used about 17 DBU a day.
 - **`cap-tfstate`:** 0.5 to 1 CU, suspends after 5 idle minutes; about 0.1 DBU a day.
+- **The session views** parse every request's messages when they're queried: each request repeats the whole conversation, so they read
+  a lot of text. They look back 30 days (Terraform `trace_view_days`). The eval dashboard's session pages and the two online alerts
+  query them on `cap-evals`; the daily review reads them from its Job's serverless compute.
 - **Model tokens:** pay per token, for everything developers send through the org services.
 - **The nightly eval run,** once you unpause it (step 7): about $1.60 a night at list price on the default suites, plus about an hour of serverless compute per Job.
 
@@ -89,6 +94,7 @@ export KIT_WORKSPACE_ID=<workspace ID>                    # lookup below
 export KIT_ACCOUNT_ID=<account ID>                        # lookup below
 export KIT_ADMIN_EMAIL=<you@example.com>                  # an existing workspace user (not a group): alerts, dashboards, eval reviews
 export KIT_DEVELOPERS=<account group or user email>       # may call the org services; include yourself to test them
+export KIT_TRACE_TABLE=<catalog.schema.table>             # the unified trace table: pre-flight check 14 prints it
 ```
 
 Load it and look up the IDs:
@@ -141,6 +147,16 @@ their lines from the file. Then:
   ```bash
   databricks grants update schema system.ai_gateway --json "{\"changes\": [{\"principal\": \"$CAP_CI_APP_ID\", \"add\": [\"USE_SCHEMA\", \"SELECT\"]}]}"
   ```
+- **The unified trace table (required).** The gateway logs every request there, prompts and replies included, and the kit's session
+  views, online evals and dashboard pages read it. If pre-flight check 14 printed `not set up`, an account admin turns on the "Enhanced
+  Unity Gateway" preview (account console > Previews), then a metastore admin sets the table up: AI Gateway > Govern > Traces > Set up
+  tracing, with a catalog and schema; check 14 then prints its name for `KIT_TRACE_TABLE`. If check 14's `account users` line printed
+  `false`, its owner or a metastore admin grants `cap-ci` read on it:
+  ```bash
+  databricks grants update table $KIT_TRACE_TABLE --json "{\"changes\": [{\"principal\": \"$CAP_CI_APP_ID\", \"add\": [\"SELECT\"]}]}"
+  ```
+  plus `USE_CATALOG` and `USE_SCHEMA` on its catalog and schema the same way (`grants update catalog`, `grants update schema`). Who else
+  reads the table, a row filter and a retention policy are its owner's choice: Databricks keeps it forever unless someone sets one.
 - **Mint `cap-ci`'s OAuth secret** for steps 3 to 5. `cap-ci` is a workspace admin, so treat this as an admin credential. It's shown once
   and expires; keep it in your password manager or CI secret store, never in the repository:
   ```bash
@@ -169,13 +185,15 @@ eval_job_deployers  = []
 obs_readers         = ["$KIT_ADMIN_EMAIL"]
 eval_readers        = ["$KIT_ADMIN_EMAIL"]
 model_service_users = ["$KIT_DEVELOPERS"]
+trace_table         = "$KIT_TRACE_TABLE"
 EOF
 ```
 
 If you created `cap-image-publisher`, also run
 `echo "image_publisher_client_id = \"$CAP_IMAGE_PUBLISHER_APP_ID\"" >> infra/terraform/workspace/env/$KIT_ENV.tfvars`, and for
 `cap-provisioning`, `echo "provisioning_client_id = \"$CAP_PROVISIONING_APP_ID\"" >> infra/terraform/workspace/env/$KIT_ENV.tfvars`. If you add eval
-reviewers later, add each one to both `eval_readers` and the evals target's `integrity_reviewers`.
+reviewers later, add each one to `eval_readers` and to the evals target's `integrity_reviewers` or `session_reviewers` (the online review:
+they read developers' prompts and replies there).
 
 The coding-agent config and the developers' managed files: copy the kit's `dev` folders and swap in your catalog, host and kit folder.
 
@@ -247,6 +265,7 @@ cat >> bundles/evals/databricks.yml <<EOF
           warehouse: cap-evals
       alert_email: $KIT_ADMIN_EMAIL
       integrity_reviewers: $KIT_ADMIN_EMAIL
+      session_reviewers: $KIT_ADMIN_EMAIL
       # The default eval suites start from task images in the kit's own registry: keep the nightly run off until yours exist (step 7).
       canary_pause_status: PAUSED
 EOF
@@ -286,7 +305,7 @@ again.
 
 ## 4. Apply `infra/terraform/workspace` as `cap-ci`
 Terraform grants the access in the table above, sets the SPs' entitlements, publishes the coding-agent config, and creates the usage
-views and the eval tables.
+and session views and the eval tables. Creating the session views fails if `cap-ci` can't read `KIT_TRACE_TABLE` (step 1).
 
 **If pre-flight check 6 found a published config,** import it, so the apply overwrites it with the kit's instead of trying to create a
 second one (the API has no delete). The import and the plan that follows were checked; the overwrite itself hasn't been applied yet. Save it first, from your own terminal:
@@ -340,6 +359,15 @@ Sandboxes. In the same terminal:
   outbound access. The run should succeed with reward 1 on every trial in `$KIT_CATALOG.cap_evals.harbor_trials` and on the dashboard
   "Coding-agent evals". A trial whose Sandbox couldn't start or download (`sandbox_failed`) is excluded, not failed, so check the
   dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens. The default suites need the task images from step 7.
+- **Sessions and online evals:** every coding-agent session through the gateway lands in `cap_obs.agent_sessions` once its usage row
+  and its spans have landed (about 25 minutes; up to an hour on a new trace table). After a `ug claude` or `ug codex` session, or an eval
+  run with a real agent, in your own terminal:
+  ```bash
+  databricks api post /api/2.0/sql/statements -o json --json "{\"warehouse_id\": \"$KIT_WAREHOUSE_ID\", \"statement\": \"SELECT coding_agent, requester_type, count(*) AS sessions FROM $KIT_CATALOG.cap_obs.agent_sessions GROUP BY ALL\", \"wait_timeout\": \"30s\"}" | jq -c '.result.data_array'
+  ```
+  The Job `cap-session-review` runs each morning (06:00 UTC): every developer session of the last 3 days that the rules flag and
+  nobody has reviewed yet, plus a sample of five, goes to the review queue `session-review` in the `cap-evals` experiment, which `KIT_ADMIN_EMAIL` reviews. The eval dashboard's "Online sessions" and
+  "Tool use" pages show the same signals for developers and for eval trials (`docs/admin-playbook.md`, "Online evals").
 - **Sharing:** admins see both dashboards. Other readers need the dashboards shared with them, plus `CAN USE` on the warehouse each one
   queries with the reader's own rights: `KIT_WAREHOUSE_ID` for the usage dashboard, `cap-evals` for the eval dashboard.
 - **Usage alerts** (optional, see the costs above): add `alert_pause_status: UNPAUSED` under `variables:` in your telemetry target and
@@ -413,7 +441,7 @@ Whoever manages each machine installs the files (file management on Linux, or by
 |---|---|---|
 | Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json` (routing), `55-cap-mcp.json` beside it (the MCP allowlist) and `policies/claude/standard/managed-settings.d/60-cap-standard.json` (the standard tier) | `managed-settings.d/` in `/etc/claude-code/` (Linux) or `/Library/Application Support/ClaudeCode/` (macOS) |
 | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/standard/requirements.toml` | `/etc/codex/` (`policies/codex/README.md`) |
-| `ug` | `uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"` | each user; then `ug login` |
+| `ug` | `uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"` | each user; then `ug configure` (signs them in and installs the workspace's MCP servers and skills; again after a config change, gap 65) |
 
 Pin Claude Code and Codex at the versions in `docs/toolchain.md`. Model changes need the routing file updated and redeployed here, because
 it carries the model list. Headless use needs a service principal and a bearer token.

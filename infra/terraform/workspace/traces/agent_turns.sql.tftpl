@@ -1,0 +1,74 @@
+WITH spans AS (
+  SELECT
+    time,
+    trace_id,
+    attributes:['databricks.request_id']::string AS request_id,
+    attributes:['error.type']::string AS error_type,
+    length(attributes:['gen_ai.input.messages']::string) >= ${truncated_at} AS input_truncated,
+    from_json(attributes:['gen_ai.input.messages']::string, '${messages_schema}') AS input_messages,
+    from_json(attributes:['gen_ai.output.messages']::string, '${messages_schema}') AS output_messages
+  FROM ${trace_table}
+  WHERE kind = 'SPAN_KIND_SERVER' AND time >= current_timestamp() - INTERVAL ${days} DAYS
+),
+turns AS (
+  SELECT
+    *,
+    -- Each request repeats the conversation so far: keep the messages after the model's last reply (the new prompt or tool results).
+    slice(input_messages,
+          coalesce(size(input_messages) - nullif(array_position(reverse(transform(input_messages, m -> m.role)), 'assistant'), 0) + 2, 1),
+          greatest(size(input_messages), 1)) AS new_messages,
+    -- A message without parts would turn the whole flatten into NULL.
+    flatten(transform(filter(output_messages, m -> m.parts IS NOT NULL), m -> m.parts)) AS output_parts
+  FROM spans
+)
+SELECT
+  t.time,
+  CAST(t.time AS DATE) AS event_date,
+  g.request_id,
+  t.trace_id,
+  g.client_session_id,
+  g.coding_agent,
+  g.agent_version,
+  g.requester,
+  g.requester_type,
+  g.service_name,
+  g.destination_model,
+  g.status_code,
+  t.error_type,
+  g.input_tokens,
+  g.output_tokens,
+  g.latency_ms,
+  t.input_truncated,
+  left(array_join(transform(filter(flatten(transform(filter(t.new_messages, m -> m.role = 'user' AND m.parts IS NOT NULL), m -> m.parts)),
+                                   p -> p.type = 'text'),
+                            p -> p.content), '\n'), ${text_limit}) AS prompt,
+  transform(filter(t.output_parts, p -> p.type = 'tool_call'), p -> named_struct(
+    'id', p.id,
+    'name', p.name,
+    'arguments', left(p.arguments, ${text_limit}),
+    'arguments_sha', sha2(coalesce(p.arguments, ''), 256),
+    'skill', coalesce(CASE WHEN p.name = 'Skill' THEN get_json_object(p.arguments, '$.skill') END,
+                      nullif(regexp_extract(p.arguments, 'skills/([A-Za-z0-9_.-]+)/SKILL[.]md', 1), '')),
+    'mcp', p.name LIKE 'mcp\\_\\_%' OR array_contains(m.tools, p.name),
+    'sensitive', coalesce(p.arguments RLIKE '${sensitive_pattern}', false)
+  )) AS tool_calls,
+  transform(filter(flatten(transform(filter(t.new_messages, m -> m.parts IS NOT NULL), m -> m.parts)), p -> p.type = 'tool_call_response'),
+            p -> named_struct(
+    'id', p.id,
+    'response', left(p.response, ${text_limit}),
+    'error', coalesce(p.response RLIKE '${error_pattern}', false),
+    'denied', coalesce(p.response RLIKE '${denied_pattern}', false)
+  )) AS tool_results,
+  left(array_join(transform(filter(t.output_parts, p -> p.type = 'text'), p -> p.content), '\n'), ${text_limit}) AS reply
+FROM turns t
+JOIN ${catalog}.cap_obs.gateway_requests g ON g.request_id = t.request_id
+-- Codex names a gateway MCP service's tools without a server prefix, so match them on the tool names the gateway's MCP rows record.
+CROSS JOIN (
+  SELECT coalesce(collect_set(mcp_tool_name), array()) AS tools
+  FROM ${catalog}.cap_obs.gateway_requests
+  WHERE service_type = 'MCP_SERVICE' AND mcp_tool_name IS NOT NULL AND event_time >= current_timestamp() - INTERVAL ${days} DAYS
+) m
+WHERE g.coding_agent IS NOT NULL
+-- A request ID can repeat across spans (55 of 8,583 server spans in 3 days, none a coding agent's): keep one, so nothing counts twice.
+-- Partitioned by session too, so a filter on client_session_id still reaches the scan.
+QUALIFY row_number() OVER (PARTITION BY g.client_session_id, g.request_id ORDER BY t.time) = 1

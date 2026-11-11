@@ -138,6 +138,6 @@ admin to install `yq` (`brew install yq`, or the release binary) before shipping
   the commands with its full path (`install.md`, "Tools").
 - **Then the machines.** Say what each change needs on developer machines: with MDM, a config change reaches devices at the next daily
   run, but files the kit installs (the MCP allowlist, the tiers, the Codex catalog) go out as an MDM package; without MDM, the routing
-  file (which carries Claude Code's model list) and the allowlists are redeployed with file management. A developer signs in once with
-  `ug login` (quickstart step 8); a published change to the config's MCP servers or skills reaches their machine only when they run
-  `ug configure` again (gap 62: a launch doesn't refresh it).
+  file (which carries Claude Code's model list) and the allowlists are redeployed with file management. A developer signs in with
+  `ug configure` (quickstart step 8), which also installs the config's MCP servers and skills; a published change to them reaches the
+  machine only when they run `ug configure` again (gap 62: a launch doesn't refresh it).

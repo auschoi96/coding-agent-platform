@@ -51,6 +51,24 @@ variables:
     description: >-
       Comma-separated users assigned to the review queue integrity-review in the eval experiment, which holds every trial with a suspicious
       integrity finding (evals/harbor/cap_harbor/review.py).
+  session_reviewers:
+    description: >-
+      Comma-separated users assigned to the review queue session-review in the eval experiment, which holds the developer sessions the online
+      evals flag and a daily sample (evals/harbor/cap_harbor/session_review.py). They read developers' prompts, tool calls and replies there.
+  session_review_cron:
+    description: Quartz cron (UTC) of the daily online review (Job cap-session-review).
+    default: "0 0 6 * * ?"
+  session_review_pause_status:
+    description: UNPAUSED runs the daily online review; PAUSED keeps the schedule without running it.
+    default: UNPAUSED
+  session_review_sample:
+    description: Unflagged developer sessions the daily online review samples for the review queue, on top of every flagged one.
+    default: "5"
+  session_alert_loop_rate_max:
+    description: >-
+      The session-loop alert fires when more than this share of the day's developer sessions looped (the same non-polling tool call 4 or more
+      times in a row; cap_obs.agent_sessions).
+    default: 0.05
   eval_alert_cron:
     description: >-
       Quartz cron (UTC) of the eval drift alerts. Once a day, after the nightly canary has finished at the latest: its tasks time out after
@@ -96,3 +114,4 @@ targets:
       eval_warehouse_id: 7e5a4cc646905c1b
       alert_email: austin.choi@databricks.com
       integrity_reviewers: austin.choi@databricks.com
+      session_reviewers: austin.choi@databricks.com
