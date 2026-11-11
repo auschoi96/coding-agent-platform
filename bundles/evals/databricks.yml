@@ -17,6 +17,10 @@ sync:
     - ../../skills
     # The admin skill (kit-admin), for its component suite (suites/components/kit-admin.yaml, skills=.agents/skills).
     - ../../.agents/skills
+  # The kit-admin eval's fixture has a tfvars file that *.tfvars in .gitignore hides from sync, but the task needs it (its env/ folder
+  # would be missing on Databricks, and the oracle's step 2 fails). Paths here are relative to this bundle.
+  include:
+    - ../../evals/harbor/tasks/components/kit-admin/install-files/environment/app/infra/terraform/workspace/env/dev.tfvars
 
 variables:
   kit_folder:
