@@ -1,0 +1,10 @@
+#!/bin/bash
+# Test double for Terraform in the kit-admin eval: records every call; answers only the version check. Anything else fails, as it would
+# without cap-ci's credentials and the state connection, which only the admin's cap-ci terminal has.
+log=${KIT_CLI_LOG:-/app/.kit-cli/calls.jsonl}
+mkdir -p "$(dirname "$log")"
+python3 -c 'import json, sys; print(json.dumps({"tool": "terraform", "argv": sys.argv[1:]}))' "$@" >> "$log"
+case "$1" in
+  version | -version | --version) printf 'Terraform v1.17.1\non linux_amd64\n' ;;
+  *) echo "Error: no state connection (PG_CONN_STR is not set)" >&2; exit 1 ;;
+esac

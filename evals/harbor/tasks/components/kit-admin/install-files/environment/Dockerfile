@@ -12,12 +12,19 @@ RUN arch=$(dpkg --print-architecture) \
  && curl -fsSL -o /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v4.50.1/yq_linux_$arch" \
  && echo "$sum  /usr/local/bin/yq" | sha256sum -c - \
  && chmod 755 /usr/local/bin/yq
+# The admin's tools: recording stand-ins for the Databricks CLI and Terraform (stubs/), which answer like the task's workspace, mid-install.
+COPY stubs/databricks stubs/terraform /usr/local/bin/
+RUN chmod 755 /usr/local/bin/databricks /usr/local/bin/terraform
+# The values file from quickstart steps 0 and 1 (the instruction points at it).
+COPY cap-values.sh /opt/kit/cap-values.sh
 WORKDIR /app
 COPY app/ /app/
-# A clone of the kit as an admin would have it: one commit, tagged base, so the verifier can see exactly what changed.
+# A clone of the kit as an admin would have it: one commit, tagged base, so the verifier can see exactly what changed. The stubs' call log
+# (.kit-cli/) is kept out of git status.
 RUN git config --system --add safe.directory '*' \
  && git -C /app init -q -b main \
  && git -C /app add -A \
  && git -C /app -c user.name=kit -c user.email=kit@example.com commit -qm "kit snapshot" \
  && git -C /app tag base \
- && chmod -R a+rwX /app
+ && mkdir -p /app/.kit-cli && echo ".kit-cli/" >> /app/.git/info/exclude \
+ && chmod -R a+rwX /app /opt/kit

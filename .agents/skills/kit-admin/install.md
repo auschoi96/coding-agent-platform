@@ -42,7 +42,7 @@ harness has a structured question tool, use it, up to four related questions at 
 | Kit folder | Never changed later | `/Workspace/Shared/cap-kit` | `KIT_FOLDER` |
 | Warehouse for the usage views, dashboard and alerts | `databricks warehouses list -p P -o json \| jq -c '.[] \| {id, name, cluster_size, enable_serverless_compute, auto_stop_mins}'`. With alerts on, they query it 216 times a day (quickstart, "What it costs") | a 2X-Small serverless warehouse with the shortest auto-stop | `KIT_WAREHOUSE_ID` |
 | Who gets alerts, dashboards and eval reviews | must be a workspace user, not a group (check 11) | the admin (`current-user me`) | `KIT_ADMIN_EMAIL` |
-| Who may call the org models | an account-level group or a user; a workspace-local group fails at Terraform's grants. Ask the admin to confirm it's an account group (Account console > User management > Groups); include themselves to test | — | `KIT_DEVELOPERS` |
+| Who may call the org models | an account-level group or a user; a workspace-local group fails at Terraform's grants. Ask the admin to confirm it's an account group (Account console > User management > Groups): a workspace profile can't check it, and `databricks account …` needs an account-level profile. Ask too whether they're in it, which step 6's gateway call needs; include themselves to test | — | `KIT_DEVELOPERS` |
 
 Show the file, write it after a yes (append nothing secret), then run every pre-flight check in `docs/prerequisites.md` with
 `DATABRICKS_CONFIG_PROFILE=P`. Report them as a table: check, result, and, for each wrong answer, the fix and who makes it, from that
@@ -57,8 +57,8 @@ fixed; a missing model or Sandboxes changes Part B.
 | Models | The backing model and fallback of each org service: `coding_default` (Claude Code's main model), `coding_fast` (Claude Code's small model), `coding_codex` (Codex) | Claude: `databricks api get /api/2.1/unity-catalog/model-services -p P -o json \| jq -r '.model_services[] \| select((.supported_api_types // []) \| index("anthropic/v1/messages")) \| .name' \| grep claude`; Codex: the same with `codex/v1/responses` and `gpt-`. Check each pick with `databricks registered-models get system.ai.databricks-<model> -p P` | the kit's (Sonnet 5.5 → Sonnet 5, Haiku 5.5 → Haiku 4.5, GPT-6.1 Sol → GPT-6 Sol), if pre-flight check 4 found them | `bundles/core/resources/model_services.yml`, plus the labels in the Claude drop-in and the Codex catalog |
 | More models | Extra services, for example an Opus for Claude Code. Without one, step 2's strip block points Claude Code's Opus default (`ANTHROPIC_DEFAULT_OPUS_MODEL`, which the `opus` alias uses) at `coding_default`: say so | as above | none at install | after the install: `change.md`, "Add a governed model" |
 | Rate limit | Requests per user per minute on each service | — | 120 | `user_requests_per_minute` in the `bundles/core` target |
-| Direct model access | Block calls to `system.ai` models that bypass the org services? | pre-flight check 5 | not during the install: a metastore admin's job, untested on `system.ai` (playbook section 3) | a prepared plan for the metastore admin |
-| MCP servers | Which servers developers get | `databricks ai-gateway list-mcp-services --parent schemas/system.ai -p P -o json \| jq -r '.[].name'` (and the kit catalog's schemas, if they made their own) | `system.ai.genie_one_mcp`, if pre-flight check 12 finds it. Say who can call them: the kit makes no MCP grants, so a `system.ai` server is open to every account user unless `system.ai` is locked down, not only to `KIT_DEVELOPERS` | the config and the allowlists, for every harness's files even if one is disabled (`change.md`, "MCP servers") |
+| Direct model access | Block calls to `system.ai` models that bypass the org services? | pre-flight check 5 | not during the install: a metastore admin's job, untested on `system.ai` (playbook section 3). If check 5 printed `true`, say what it means (anyone can call `system.ai` models directly, past the kill switch and the kit's limits) and leave it for later | a prepared plan for the metastore admin |
+| MCP servers | Which servers developers get | `databricks ai-gateway list-mcp-services --parent schemas/system.ai -p P -o json \| jq -r '.[].name'` (and the kit catalog's schemas, if they made their own) | `system.ai.genie_one_mcp`, if pre-flight check 12 finds it. For any other server, offer to measure it first (`change.md`, "MCP servers"; an eval run after step 5, so in an unattended run a handoff). Say who can call them: the kit makes no MCP grants, so a `system.ai` server is open to every account user unless `system.ai` is locked down, not only to `KIT_DEVELOPERS` | the config and the allowlists, for every harness's files even if one is disabled (`change.md`, "MCP servers") |
 | Skills | Roll out skills now? | `skills/` | no: publishing to Unity Catalog needs customer storage (gap 41), and MDM machines get none (gap 62) | after the install: `change.md`, "Skills" |
 | Policy tiers | Standard for everyone (always); strict for whom; MLflow tracing of Claude Code sessions? | `docs/harness-tiers.md`, the READMEs under `policies/` | standard only. Tracing stores prompts and responses in full | the files that go to machines; tracing also needs Terraform values (`change.md`, "Policy tiers") |
 | Usage alerts | On now, or later | about 146 DBU a day on a Small warehouse in the kit's own workspace | later: they ship paused | `alert_pause_status` in the `bundles/telemetry` target |
@@ -85,31 +85,43 @@ their IDs to the values file, as the admin's profile. Then:
 - `cap-ci` into the workspace `admins` group, and `cap-ci` as Manager of `cap-eval`: the admin, in the UI, as the quickstart says
   (the kit tested only that path). Check the first with `databricks groups get <admins group id> -p P -o json | jq -r
   '.members[]?.display'` (the ID from `databricks groups list --filter 'displayName eq "admins"' -p P -o json | jq -r '.[0].id'`;
-  the list itself doesn't return members), which must show `cap-ci`;
+  the list itself doesn't return members; check that the ID you got is the `admins` group's), which must show `cap-ci`. The `cap-eval`
+  manager role has no read-only check here: ask the admin to confirm it, and say step 4 fails on `databricks_access_control_rule_set.eval`
+  without it;
 - the system-schema grants: only if pre-flight check 8 printed `false`; prepare them for a metastore admin;
 - `cap-ci`'s secret: a handoff. The admin mints it with step 1's command and keeps it (with `KIT_CI=github`, `gh secret set
-  DATABRICKS_CLIENT_SECRET` instead of the clipboard). Prepare the same for `cap-probe` when the probes are set up.
+  DATABRICKS_CLIENT_SECRET` instead of the clipboard). Prepare the same for `cap-probe` when the probes are set up. Don't suggest a
+  Unity Catalog secret for it: that's how the kit's own workspace stores its secrets (`infra/terraform/workspace/README.md`), not the
+  install's.
 
 **Step 2, repository files.** Create the branch (`git switch -c install-$KIT_ENV`), then run step 2's blocks with the values file loaded:
 the tfvars file (plus the optional principals' lines), the copy of the `dev` folders with its check that prints nothing, the block that
-strips the kit workspace's own extra services (such as `coding_opus`) from the copied config and drop-in, with its check, any further
-block the quickstart has there, and the three bundle targets. Then apply Part B:
+strips the kit workspace's own extra services (such as `coding_opus`) from the copied config and drop-in, with its check (a `grep`
+that prints names and never fails: read its output, which must be the three `cap_gateway.coding_*` names and the config's MCP
+servers only), any further block the quickstart has there, and the three bundle targets. Then apply Part B:
 - **Harnesses:** for a harness the admin doesn't want, remove its `enabled_agents` entry and set `default_agent`. Keep its folders under
   `policies/` (the static checks read the Codex files for every environment, and MCP changes keep them in step); just don't install
   them on machines in step 8. The kit still creates `coding_codex`, and Terraform still grants all three services to `KIT_DEVELOPERS`, so
   developers can call Codex's model through the gateway even with Codex off. Say so. To close it, list `coding_codex` in the kill switch;
   that also cuts `cap-probe`'s and `cap-eval`'s grants on it, so the Codex probe and the `cap-harbor-codex` Job fail until it's restored.
+  `bundles/evals` deploys `cap-harbor-codex` either way, and the nightly canary (paused at install) runs it too once unpaused.
+  Default: leave the kill switch empty and put the choice to the admin (in an unattended run, at the top of the handoff).
 - **Models:** edit the destinations in `model_services.yml`, and the labels that name the backing model: the service `comment`, the
   `label`s in `policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json` and the `display_name` in
   `policies/codex/$KIT_ENV/model-catalog.json`.
-- **MCP servers:** `change.md`, "MCP servers".
-- **Rate limit and alerts:** `user_requests_per_minute` under the core target's `variables:`; `alert_pause_status: UNPAUSED` under the
-  telemetry target's, only if they want alerts on and only after step 6's gateway call (the quickstart explains why).
+- **MCP servers:** `change.md`, "MCP servers". That includes Codex's files even when Codex is off (the static checks read them), and
+  `policies/codex/standard/requirements.toml`, which every environment shares: say that the change also allows the server in the
+  others' Codex allowlists.
+- **Rate limit and alerts:** add `user_requests_per_minute` under `variables:` in the `$KIT_ENV` target block step 2 appended to
+  `bundles/core/databricks.yml` (the 120 default is the bundle's root `variables:`; don't change that); `alert_pause_status: UNPAUSED`
+  under the same block of the telemetry target, only if they want alerts on and only after step 6's gateway call (the quickstart says why).
 - **Without evals:** keep the evals target anyway (step 5 skips its deploy).
 
 Run the static checks, show `git status --short` (the new environment's files are untracked, so `git diff --stat` alone misses them)
-and the main changes, and ask to commit. With `KIT_CI=github`, also make the workflow
-edits in quickstart step 2's "CI" list; the repository secrets and the runner are a handoff to whoever administers the repository.
+and the main changes, and ask to commit. The commit comes before step 3: the deploys read the working tree, but the branch is the record
+of what was applied, and the drift check reads it with `git show`. In an unattended run, the commit is the handoff's first step. With
+`KIT_CI=github`, also make the workflow edits in quickstart step 2's "CI" list; the repository secrets and the runner are a handoff to
+whoever administers the repository.
 
 **Step 3, `bundles/core`.** A handoff: the `cap-ci` terminal block (SKILL.md, "Handing a step to the admin"), then step 3's validate and
 deploy, saved to `$HOME/cap-step3.txt`. Check afterwards: the `cap_*` schemas, the three services and their owner (it must be `cap-ci`'s
@@ -126,7 +138,7 @@ second plan exits 0, run the drift check (`operate.md`) and `databricks tables g
 Check the alerts and Jobs as in the resume table, and the dashboards with `databricks lakeview list -p P -o json | jq -r '.[] |
 select(.display_name | startswith("Coding-agent")) | .display_name'`.
 
-**Step 6, check it works.** You can run these as the admin:
+**Step 6, check it works.** You can run these as the admin, each after a yes (rule 5), once step 5 has deployed what they use:
 - the gateway call in step 6, if `KIT_DEVELOPERS` includes the admin (a fraction of a cent);
 - with evals, the oracle run, which spends no model tokens. The quickstart runs it with `bundle run` in the `cap-ci` terminal; you start
   it as the admin instead (one of SKILL.md's deliberate differences: the Job runs as `cap-eval` either way). Start it with

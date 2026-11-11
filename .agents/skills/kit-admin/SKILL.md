@@ -55,15 +55,20 @@ The three files are next to this one.
    published coding-agent config, create or revoke a grant, or edit a model service in place: the next apply undoes it, and the kill
    switch can't remove grants made outside Terraform. Read-only API calls are always fine. **The one exception is the setup grants
    the documents tell the admin to make by hand, because Terraform can't make them first:** quickstart step 1's catalog grant to
-   `cap-ci` (Terraform keeps it afterwards, `databricks_grant.catalog_ci`) and its system-schema grants, and `cap-ci`'s `EXECUTE` on the
-   trace row filter's function (`infra/terraform/workspace/README.md`, "Trace row filter"). Make exactly those, as written there, and no
-   others; quickstart section 10 takes back the first two.
+   `cap-ci` (Terraform keeps it afterwards, `databricks_grant.catalog_ci`) and its system-schema grants (only if pre-flight check 8
+   said so), and, only when the admin turns on the MLflow tracing tier, `cap-ci`'s `EXECUTE` on the trace row filter's function
+   (`infra/terraform/workspace/README.md`, "Trace row filter"; `change.md`, "Policy tiers and tracing"). Make exactly those, as written
+   there, and no others; quickstart section 10 takes back the first two.
 5. **Explain, then ask.** Before each write or handoff, say in a few lines what it does, why, what it changes beyond the kit's own
    objects (anything workspace-wide), what it costs, and how to undo it. Then ask. One yes covers one step.
 6. **Check before doing.** Most quickstart blocks must run once only (a second `service-principals create` makes a second principal of
    each name). Before every step, run its "already done?" check from `install.md` and skip or resume.
-7. **Deploy only as `cap-ci`, only with `-t $KIT_ENV`.** Never deploy a bundle from a person's profile, and never touch the `dev`
-   target or `dev` folders: they are the kit's own workspace.
+7. **Bundles and Terraform run only as `cap-ci`, only with `-t $KIT_ENV`.** Run no `databricks bundle` command yourself, not even
+   `validate`, `plan` or `summary`: as a person's profile it can create the bundle's workspace folders as that person, and `cap-ci`'s
+   deploy then fails on their permissions (seen in the kit's own workspace: a developer's `validate` created their bundle folders, and
+   `bundles/evals` then failed `--strict` on that folder's permissions). The same goes for Terraform beyond `terraform
+   version`. Every bundle and Terraform command is a handoff for the `cap-ci` terminal; what you run is the static checks below.
+   Never touch the `dev` target or `dev` folders: they are the kit's own workspace.
 8. **Stay inside the kit.** The kit owns the `cap_*` schemas in the kit catalog, the coding-agent config, its service principals and
    their grants. Previews, IP access lists, metastore settings and grants on `system.ai` belong to the admin: explain what is needed and
    prepare it; don't do it.
@@ -74,7 +79,9 @@ The three files are next to this one.
 ## Answers given up front, and "just do it"
 If the admin gave answers in the request or points you at a file, don't ask those questions again: map the answers, ask only what's
 missing, show the complete summary once and get one confirmation. If nobody is there to confirm (a scripted or unattended run), take
-the written request as the yes for repository edits only, and stop before anything else that needs one. If the admin asks you to do everything you can without asking, run
+the written request as the yes for repository edits and the values file only, and stop before anything else that needs one: run the
+read-only checks, make those edits, and write every remaining step, writes as the admin included (an eval run, a grant), as a handoff
+that says it's waiting for their yes. Decisions you couldn't settle go at the top of that handoff. If the admin asks you to do everything you can without asking, run
 the repository edits and the read-only checks without stopping, and batch the handoffs so the admin runs as few blocks as possible. Still
 stop for an explicit yes before: anything workspace-wide; anything that can't be undone (deleting a model service, the state project,
 eval history; pushing a registry image); anything that spends more than a few cents (an eval run with a real agent, unpausing alerts or
@@ -131,4 +138,6 @@ admin to install `yq` (`brew install yq`, or the release binary) before shipping
   the commands with its full path (`install.md`, "Tools").
 - **Then the machines.** Say what each change needs on developer machines: with MDM, a config change reaches devices at the next daily
   run, but files the kit installs (the MCP allowlist, the tiers, the Codex catalog) go out as an MDM package; without MDM, the routing
-  file and allowlists are redeployed with file management, and developers run `ug configure` to pick up the published config.
+  file (which carries Claude Code's model list) and the allowlists are redeployed with file management. A developer signs in once with
+  `ug login` (quickstart step 8); a published change to the config's MCP servers or skills reaches their machine only when they run
+  `ug configure` again (gap 62: a launch doesn't refresh it).
