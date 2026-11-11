@@ -1,0 +1,37 @@
+import { describe, expect, it } from 'vitest';
+import { ago, ciEventLabel, conclusionTone, expiryTone, planCounts, ratio, shortModel, verdictTone } from './format';
+
+describe('format', () => {
+  it('labels pull-request rows as plans and main rows as deploys', () => {
+    expect(ciEventLabel('pull_request')).toBe('PR plan: would change');
+    expect(ciEventLabel('push')).toBe('deployed (merge to main)');
+    expect(ciEventLabel('workflow_dispatch', 'refs/heads/main')).toBe('deployed (manual run)');
+    expect(ciEventLabel('workflow_dispatch', 'refs/heads/fix-x')).toBe('deployed (manual run of fix-x)');
+  });
+
+  it('formats plan counts, including rows without a plan', () => {
+    expect(planCounts('0', '3', '0')).toBe('0 add · 3 change · 0 delete');
+    expect(planCounts(null, null, null)).toBe('no plan');
+  });
+
+  it('maps verdicts, conclusions and expiry to tones', () => {
+    expect(verdictTone('regression')).toBe('bad');
+    expect(verdictTone('no_baseline')).toBe('neutral');
+    expect(conclusionTone('success')).toBe('good');
+    expect(conclusionTone('failure')).toBe('bad');
+    expect(expiryTone('19')).toBe('warn');
+    expect(expiryTone(-1)).toBe('bad');
+    expect(expiryTone(40)).toBe('good');
+  });
+
+  it('shortens kit service names only', () => {
+    expect(shortModel('c.cap_gateway.coding_opus')).toBe('coding_opus');
+    expect(shortModel('system.ai.databricks-gpt-5-5')).toBe('system.ai.databricks-gpt-5-5');
+  });
+
+  it('handles string numbers and empty totals', () => {
+    expect(ratio('538', '570')).toBe('94.4%');
+    expect(ratio('1', '0')).toBe('—');
+    expect(ago('2026-11-11T07:00:00Z', Date.parse('2026-11-11T09:00:00Z'))).toBe('2 h ago');
+  });
+});
