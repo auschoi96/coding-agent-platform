@@ -95,18 +95,19 @@ gate counts a `hack` trial as failed. A re-scan with changed rules appends a new
 change (extra, missed and new files, dependency changes, lines) and the new ruff, Bandit and detect-secrets findings in the agent's changed
 files. Report only. A re-score with other tool versions appends a newer row, so readers take the latest `scored_at` per `trial_id`.
 
-The admin command center's feeds (`command_center.tf`) are three more append-only tables in `cap_obs`, written by the kit's workflows as
-`cap-ci` (which creates and owns them) and read through `obs_readers`' schema-level `SELECT`: `ci_runs` (one row per run of the low-frequency
-workflows; not the scheduled probes, whose health is already in the usage rows, because every write wakes a SQL warehouse), `drift_checks`
-(what a plan of the deployed commit would change, per target) and `secret_expiry` (when each kit service principal's OAuth secret expires;
-never a secret value). With `admin_app_name` set, the command center app's own service principal gets `USE_CATALOG` and `USE_SCHEMA` plus
+The admin command center's feeds (`command_center.tf`) are two more append-only tables in `cap_obs`, created and owned by `cap-ci` and read
+through `obs_readers`' schema-level `SELECT`. `ci_runs` has one row per target per run of `bundles.yml` and `terraform-workspace.yml`, written
+by their last step (`.github/actions/record-ci-run`, as `cap-ci`): the commit, the result and the plan's counts. Not the scheduled probes,
+whose health is already in the usage rows, because every write wakes a SQL warehouse. `secret_expiry` has one row per kit service
+principal's OAuth secret, never a value: the admin who mints a secret (`var.secret_recorders`, `MODIFY` on the table) records its expiry
+from the mint response. `cap-ci` can't list secrets: that needs the SP manager role, which only the admin holds. With `admin_app_name` set, the command center app's own service principal gets `USE_CATALOG` and `USE_SCHEMA` plus
 `READ_METADATA` on `cap_gateway`: enough to list the org model services and read their grants, and nothing more (no `EXECUTE`, no `MANAGE`).
 Leave it null until the app exists, or every plan would fail looking it up.
 
 Adding a column alters the table in place, and the provider refuses a column type change at plan time. The provider creates managed Delta
-tables with `CREATE OR REPLACE`, so all seven tables have `prevent_destroy`: a plan that would replace one fails. **If Terraform state is lost,
+tables with `CREATE OR REPLACE`, so all six tables have `prevent_destroy`: a plan that would replace one fails. **If Terraform state is lost,
 import the tables before any apply** (`terraform import databricks_sql_table.harbor_trials <catalog>.cap_evals.harbor_trials`, and the same for
-`harbor_gate_results`, `harbor_integrity`, `harbor_quality` and `cap_obs`'s `ci_runs`, `drift_checks` and `secret_expiry`). An apply without the
+`harbor_gate_results`, `harbor_integrity`, `harbor_quality` and `cap_obs`'s `ci_runs` and `secret_expiry`). An apply without the
 import would replace the history with an empty table.
 
 ## Kill switch

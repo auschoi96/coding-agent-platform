@@ -27,3 +27,6 @@ eval_client_id  = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
 
 image_publisher_client_id = "e27f1726-03bc-4a34-8e37-72436628a07f"
 provisioning_client_id    = "cc63f8c8-b32c-41ff-87fa-8b4c7c31ffc0"
+
+# Records kit SP secret expiry for the command center when minting (command_center.tf).
+secret_recorders = ["austin.choi@databricks.com"]

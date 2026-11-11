@@ -8,12 +8,14 @@ on:
       - infra/terraform/workspace/**
       - config/**
       - .github/workflows/terraform-workspace.yml
+      - .github/actions/record-ci-run/**
   push:
     branches: [main]
     paths:
       - infra/terraform/workspace/**
       - config/**
       - .github/workflows/terraform-workspace.yml
+      - .github/actions/record-ci-run/**
 
 permissions:
   contents: read
@@ -31,6 +33,9 @@ env:
   # Terraform state in the kit's Lakebase project; the role is cap-ci's application ID.
   PG_CONN_STR: postgres://78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2@ep-spring-field-d8thmyc4.database.us-east-2.cloud.databricks.com:5432/databricks_postgres?sslmode=verify-full
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  # The admin command center's apply history (cap_obs.ci_runs, infra/terraform/workspace/command_center.tf).
+  CAP_CATALOG: austin_choi_coding_agent_sandbox
+  CAP_WAREHOUSE_ID: 7e5a4cc646905c1b
 
 jobs:
   dev:
@@ -60,6 +65,7 @@ jobs:
           path: infra/terraform/workspace
 
       - name: Plan (PR comment)
+        id: plan
         if: github.event_name == 'pull_request'
         uses: dflook/terraform-github-actions/terraform-plan@dd5fb128af310eaa8050c9a19e908aa349a404cc # v3.1.2
         with:
@@ -68,9 +74,21 @@ jobs:
           label: dev
 
       - name: Apply the approved plan
+        id: apply
         if: github.event_name == 'push'
         uses: dflook/terraform-github-actions/terraform-apply@dd5fb128af310eaa8050c9a19e908aa349a404cc # v3.1.2
         with:
           path: infra/terraform/workspace
           var_file: infra/terraform/workspace/env/dev.tfvars
           label: dev
+
+      # One cap_obs.ci_runs row with the plan's counts (dflook's text plan), for the admin command center. Best effort.
+      - name: Record the Terraform run for the command center
+        if: always()
+        uses: ./.github/actions/record-ci-run
+        with:
+          catalog: ${{ env.CAP_CATALOG }}
+          warehouse_id: ${{ env.CAP_WAREHOUSE_ID }}
+          conclusion: ${{ job.status }}
+          target: infra/terraform/workspace
+          plan_file: ${{ steps.plan.outputs.text_plan_path || steps.apply.outputs.text_plan_path }}

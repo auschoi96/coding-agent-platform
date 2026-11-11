@@ -177,3 +177,13 @@ variable "admin_app_name" {
   type        = string
   default     = null
 }
+
+variable "secret_recorders" {
+  description = "Admins who mint the kit service principals' OAuth secrets (they hold the SP manager role) and record each secret's expiry in cap_obs.secret_expiry for the command center (docs/quickstart.md section 9). They get MODIFY on that table, so keep the list to those admins: anyone with MODIFY can append a row. Opt-in (default empty); every entry must also be in obs_readers, for USE_SCHEMA on cap_obs."
+  type        = list(string)
+  default     = []
+  validation {
+    condition     = length(setsubtract(var.secret_recorders, var.obs_readers)) == 0
+    error_message = "Every secret_recorders entry must also be in obs_readers (USE_SCHEMA on cap_obs)."
+  }
+}

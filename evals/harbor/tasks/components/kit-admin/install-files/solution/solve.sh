@@ -27,6 +27,7 @@ obs_readers         = ["$KIT_ADMIN_EMAIL"]
 eval_readers        = ["$KIT_ADMIN_EMAIL"]
 model_service_users = ["$KIT_DEVELOPERS"]
 trace_table         = "$KIT_TRACE_TABLE"
+secret_recorders    = ["$KIT_ADMIN_EMAIL"]
 EOF
 
 for d in config policies/claude policies/claude/tracing policies/codex; do

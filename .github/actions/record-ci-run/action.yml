@@ -1,0 +1,45 @@
+# Appends one row for this job run (one target: a bundle, or the Terraform workspace) to the admin command center's
+# cap_obs.ci_runs (infra/terraform/workspace/command_center.tf), as the job's Databricks identity (cap-ci, from DATABRICKS_HOST /
+# DATABRICKS_CLIENT_ID / DATABRICKS_CLIENT_SECRET in the job's env). One call to the SQL Statement API with a fixed statement and
+# parameter markers; SQL reads the counts out of the plan's "Plan: …" line (Terraform's "No changes." counts as 0/0/0). Best effort: a failed write is a warning, never a failed job.
+# Each call wakes the warehouse, so use it only in low-frequency workflows (not the scheduled probes).
+name: Record a CI run for the command center
+description: Append a cap_obs.ci_runs row through the SQL Statement API.
+inputs:
+  catalog:
+    description: Catalog that holds cap_obs.
+    required: true
+  warehouse_id:
+    description: SQL warehouse for the insert (a small serverless one with a short auto-stop).
+    required: true
+  conclusion:
+    description: The job's status so far (pass `job.status`).
+    required: true
+  target:
+    description: What this row is about, e.g. bundles/core or infra/terraform/workspace.
+    required: true
+  plan_file:
+    description: A file whose "Plan:" line has the counts (bundle or Terraform plan text). Empty or missing means no counts.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TABLE: ${{ inputs.catalog }}.cap_obs.ci_runs
+        WAREHOUSE_ID: ${{ inputs.warehouse_id }}
+        CONCLUSION: ${{ inputs.conclusion }}
+        TARGET: ${{ inputs.target }}
+        PLAN_FILE: ${{ inputs.plan_file }}
+        URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        plan=$( { [ -n "$PLAN_FILE" ] && grep -m1 -E '^ *(Plan: |No changes)' "$PLAN_FILE"; } 2>/dev/null || true)
+        body=$(jq -cn --arg wh "$WAREHOUSE_ID" --arg tbl "$TABLE" --arg wf "$GITHUB_WORKFLOW" --arg job "$TARGET" --arg run "$GITHUB_RUN_ID" \
+          --arg att "$GITHUB_RUN_ATTEMPT" --arg ev "$GITHUB_EVENT_NAME" --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" --arg con "$CONCLUSION" \
+          --arg plan "$plan" --arg url "$URL" '{warehouse_id: $wh, wait_timeout: "30s",
+          statement: "INSERT INTO IDENTIFIER(:tbl) (recorded_at, workflow, job, run_id, run_attempt, event, ref, commit_sha, conclusion, plan_add, plan_change, plan_delete, url) SELECT current_timestamp(), :wf, :job, :run, CAST(:att AS INT), :ev, :ref, :sha, :con, COALESCE(CAST(NULLIF(regexp_extract(:plan, \"([0-9]+) to add\", 1), \"\") AS INT), CASE WHEN :plan LIKE \"%No changes%\" THEN 0 END), COALESCE(CAST(NULLIF(regexp_extract(:plan, \"([0-9]+) to change\", 1), \"\") AS INT), CASE WHEN :plan LIKE \"%No changes%\" THEN 0 END), COALESCE(CAST(NULLIF(regexp_extract(:plan, \"([0-9]+) to (delete|destroy)\", 1), \"\") AS INT), CASE WHEN :plan LIKE \"%No changes%\" THEN 0 END), :url",
+          parameters: [{name: "tbl", value: $tbl}, {name: "wf", value: $wf}, {name: "job", value: $job}, {name: "run", value: $run}, {name: "att", value: $att},
+            {name: "ev", value: $ev}, {name: "ref", value: $ref}, {name: "sha", value: $sha}, {name: "con", value: $con}, {name: "plan", value: $plan}, {name: "url", value: $url}]}')
+        state=$(databricks api post /api/2.0/sql/statements --json "$body" -o json 2>&1 | jq -r '.status.state // .message // "ERROR"' 2>/dev/null || echo ERROR)
+        echo "ci_runs: $TARGET ${plan:-(no plan line)} -> $state"
+        [ "$state" = SUCCEEDED ] || echo "::warning title=command center feed::ci_runs insert for $TARGET: $state"
