@@ -1,0 +1,228 @@
+import {
+  Badge,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  useAnalyticsQuery,
+} from '@databricks/appkit-ui/react';
+import { DataState, Failed, Loading, Nothing, Panel } from '@/components/ui';
+import { useCatalogParams, useJson } from '@/lib/kit';
+import type { ConfigView, ServicesResponse, ServiceView } from '@/lib/types';
+import { agentLabel, count, money, ratio, shortModel, utc } from '@/lib/format';
+
+// Which harness can call a service, from the API routes it serves (Claude Code: Anthropic Messages; Codex: the Codex Responses route).
+const harnesses = (s: ServiceView) =>
+  [
+    s.apiTypes.includes('anthropic/v1/messages') && 'Claude Code',
+    s.apiTypes.includes('codex/v1/responses') && 'Codex',
+  ].filter((x): x is string => Boolean(x));
+
+function PublishedLists() {
+  const { data, loading, error } = useJson<ConfigView | null>('/api/cc/config');
+  return (
+    <Panel
+      title="What each harness offers developers"
+      description="The published coding-agent config. A static list fills the client's model picker; the gateway's EXECUTE grants are what actually allow a call."
+      source={`coding-agent config API, as you${data?.updateTime ? ` (published ${utc(data.updateTime)})` : ''}`}
+    >
+      {error ? (
+        <Failed error={error} />
+      ) : loading ? (
+        <Loading />
+      ) : !data ? (
+        <Nothing title="No coding-agent config is published." />
+      ) : (
+        <div className="space-y-4">
+          {data.agents.map((a) => (
+            <div key={a.agent} className="space-y-1">
+              <div className="flex items-center gap-2">
+                <span className="font-medium">{agentLabel(a.agent)}</span>
+                {data.defaultAgent === a.agent && <Badge variant="secondary">default agent</Badge>}
+                <Badge variant="outline">
+                  {a.source === 'model_services' ? 'static list' : a.source.replace(/_/g, ' ')}
+                </Badge>
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {a.models.map((m) => (
+                  <Badge key={m} variant="outline">
+                    {shortModel(m)}
+                  </Badge>
+                ))}
+                {a.location && (
+                  <span className="text-sm text-muted-foreground">
+                    every service in {a.location} the developer can use
+                  </span>
+                )}
+              </div>
+              {Object.keys(a.defaults).length > 0 && (
+                <div className="text-xs text-muted-foreground">
+                  {Object.entries(a.defaults)
+                    .map(
+                      ([k, v]) =>
+                        `${
+                          k
+                            .replace(/^default_/, '')
+                            .replace(/_model$/, '')
+                            .replace(/_/g, ' ') || 'default'
+                        }: ${shortModel(v)}`
+                    )
+                    .join(' · ')}
+                </div>
+              )}
+            </div>
+          ))}
+          <div className="text-xs text-muted-foreground">
+            MCP servers: {data.mcpServers.join(', ') || 'none'} · Skills: {data.skills.join(', ') || 'none'}
+            {data.otherFields.length > 0 && ` · Also set: ${data.otherFields.join(', ')}`}
+          </div>
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+function Services() {
+  const { data, loading, error } = useJson<ServicesResponse>('/api/cc/model-services');
+  const config = useJson<ConfigView | null>('/api/cc/config');
+  const listedBy = (name: string) =>
+    (config.data?.agents ?? []).filter((a) => a.models.includes(name)).map((a) => agentLabel(a.agent));
+  const who = (p: string) => data?.principals[p] ?? p;
+  const setupHint =
+    "The app's service principal reads these with read-only grants that Terraform adds once admin_app_name names this app (docs/quickstart.md).";
+  return (
+    <Panel
+      title="The kit's model services and who may call them"
+      description="Routing, rate limits and who can call each service in cap_gateway: EXECUTE or ALL_PRIVILEGES, on the service or inherited, plus its owner"
+      source="Unity Catalog model-services and effective-permissions APIs, as the app's service principal (read-only grants)"
+    >
+      <DataState
+        data={data?.services}
+        loading={loading}
+        error={error}
+        empty="The app's service principal sees no kit model services."
+        hint={setupHint}
+      >
+        {(rows) => (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Service</TableHead>
+                <TableHead>Routes to</TableHead>
+                <TableHead>Harnesses</TableHead>
+                <TableHead>Rate limits</TableHead>
+                <TableHead>Can call it</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((s) => (
+                <TableRow key={s.name} className="align-top">
+                  <TableCell>
+                    <div className="font-medium">{shortModel(s.name)}</div>
+                    <div className="text-xs text-muted-foreground">owner {who(s.owner ?? '—')}</div>
+                    {listedBy(s.name).length > 0 && (
+                      <div className="text-xs">listed for {listedBy(s.name).join(', ')}</div>
+                    )}
+                    {s.error && <div className="text-xs text-destructive">{s.error}</div>}
+                  </TableCell>
+                  <TableCell className="text-sm">
+                    {s.destinations.join(', ') || '—'}
+                    <div className="text-xs text-muted-foreground">
+                      {s.fallbacks.length ? `fallback ${s.fallbacks.join(', ')}` : 'no fallback'}
+                    </div>
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex flex-wrap gap-1">
+                      {harnesses(s).map((h) => (
+                        <Badge key={h} variant="secondary">
+                          {h}
+                        </Badge>
+                      ))}
+                    </div>
+                  </TableCell>
+                  <TableCell className="text-xs">
+                    {s.rateLimits.map((r) => (
+                      <div key={`${r.key}-${r.principal ?? ''}`}>
+                        {r.requests}/{(r.period ?? '').toLowerCase()} {r.key.toLowerCase().replace(/_/g, ' ')}
+                        {r.principal && ` (${who(r.principal)})`}
+                      </div>
+                    ))}
+                  </TableCell>
+                  <TableCell className="text-xs">
+                    {s.callers.map((c) => (
+                      <div key={`${c.principal}-${c.privilege}-${c.inheritedFrom ?? ''}`}>
+                        {who(c.principal)}
+                        {c.privilege !== 'EXECUTE' && ` (${c.privilege.toLowerCase().replace(/_/g, ' ')})`}
+                        {c.inheritedFrom && <span className="text-muted-foreground"> from {c.inheritedFrom}</span>}
+                      </div>
+                    ))}
+                    {s.owner && <div className="text-muted-foreground">+ owner {who(s.owner)}</div>}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </DataState>
+    </Panel>
+  );
+}
+
+function Usage() {
+  const params = useCatalogParams();
+  const { data, loading, error } = useAnalyticsQuery('service_usage_7d', params);
+  return (
+    <Panel
+      title="Model service use and cost, last 7 days"
+      description="Every model service called in this workspace, the kit's and any others"
+      source="cap_obs.gateway_daily and cap_obs.gateway_cost_daily (list prices; billing rows lag hours)"
+    >
+      <DataState data={data} loading={loading} error={error} empty="No model service was called in the last 7 days.">
+        {(rows) => (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Service</TableHead>
+                <TableHead className="text-right">Requests</TableHead>
+                <TableHead className="text-right">2xx</TableHead>
+                <TableHead className="text-right">429</TableHead>
+                <TableHead className="text-right">5xx</TableHead>
+                <TableHead className="text-right">Worst daily p95</TableHead>
+                <TableHead className="text-right">Callers</TableHead>
+                <TableHead className="text-right">List cost</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((r) => (
+                <TableRow key={r.service_name}>
+                  <TableCell className="font-medium">{shortModel(r.service_name)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{count(r.requests)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{ratio(r.succeeded, r.requests)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{count(r.throttled)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{count(r.server_errors)}</TableCell>
+                  <TableCell className="text-right tabular-nums">
+                    {r.worst_daily_p95_ms === null ? '—' : `${(Number(r.worst_daily_p95_ms) / 1000).toFixed(1)} s`}
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{count(r.requesters)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{money(r.list_cost, r.currency_code)}</TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </DataState>
+    </Panel>
+  );
+}
+
+export function ModelsPage() {
+  return (
+    <div className="space-y-4">
+      <PublishedLists />
+      <Services />
+      <Usage />
+    </div>
+  );
+}

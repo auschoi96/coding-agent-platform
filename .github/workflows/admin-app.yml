@@ -1,0 +1,49 @@
+# The command center app's source checks (bundles/admin/app): typecheck, lint, unit tests, formatting and the production build, the
+# same build the Databricks Apps platform runs at deploy. No workspace access, so it runs on GitHub's hosted runners; bundles.yml
+# validates, plans and deploys the app as cap-ci. Query result types are committed (shared/appkit-types/analytics.d.ts) because type
+# generation needs the warehouse: regenerate them as the developer after changing a query (bundles/admin/README.md).
+name: admin-app
+
+on:
+  pull_request:
+    paths:
+      - bundles/admin/app/**
+      - .github/workflows/admin-app.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DO_NOT_TRACK: "1"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bundles/admin/app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      # pnpm at the version package.json's packageManager pins.
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+
+      - name: Every query has committed result types
+        run: |
+          set -euo pipefail
+          for f in config/queries/*.sql; do
+            key=$(basename "$f" .sql); key=${key%.obo}
+            grep -q "^    $key: {" shared/appkit-types/analytics.d.ts \
+              || { echo "::error file=bundles/admin/app/$f::No types for $key: run appkit generate-types --wait and commit them"; exit 1; }
+          done
+
+      - run: pnpm run typecheck
+      - run: pnpm run lint
+      - run: pnpm run lint:ast-grep
+      - run: pnpm test
+      - run: pnpm run format
+      - run: pnpm run build

@@ -1,0 +1,41 @@
+resources:
+  apps:
+    cap_admin:
+      # infra/terraform/workspace's admin_app_name must match this name.
+      name: cap-admin
+      description: "Coding-agent platform command center (read-only): evals, deployments, models and access, fleet, changes."
+      source_code_path: ../app
+      # Starts the app's compute; a bundle deploy only ships new code when the app's settings change, so CI also runs
+      # `bundle run cap_admin` after each deploy (.github/workflows/bundles.yml).
+      lifecycle:
+        started: true
+      # What the signed-in admin's token may reach. An app's user token can't get the Unity Catalog, Jobs, MLflow, dashboards or SCIM
+      # APIs (not valid app scopes, M11 spike 2026-11-11), so everything else is read through SQL. ai-gateway has no read-only form;
+      # the app only reads the coding-agent config.
+      user_api_scopes:
+        - sql
+        - ai-gateway
+        - workspace.workspace:read
+      config:
+        # The app's settings go in through env(1) in the command, not config.env: the Apps API never returns env var values, so CLI
+        # v1.23.0 (the kit's pin) would plan an app update on every run (databricks/cli#7301, fixed in v1.24.0). Move them to
+        # config.env when the pin passes v1.24.0.
+        # DATABRICKS_WAREHOUSE_ID isn't an app resource either: that would add the app's service principal to the warehouse's
+        # permissions, which bundles/core manages, so core's next plan would remove it. The app's service principal runs no queries;
+        # every query runs as the signed-in admin, whose own CAN_USE counts.
+        # DISABLE_APPKIT_INTERNAL_TELEMETRY: AppKit reports usage to Databricks by default (its docs/privacy.md); the kit turns vendor
+        # telemetry off.
+        command:
+          - env
+          - DATABRICKS_WAREHOUSE_ID=${var.warehouse_id}
+          - CAP_CATALOG=${var.catalog}
+          - CAP_KIT_FOLDER=${var.kit_folder}
+          - CAP_BUNDLE_TARGET=${bundle.target}
+          - CAP_PROBE_APP_ID=${var.probe_application_id}
+          - DISABLE_APPKIT_INTERNAL_TELEMETRY=true
+          - pnpm
+          - run
+          - start
+      permissions:
+        - level: CAN_USE
+          user_name: ${var.admin_user}

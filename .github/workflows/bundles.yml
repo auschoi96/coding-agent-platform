@@ -1,8 +1,9 @@
-# Bundles (bundles/core, bundles/telemetry, bundles/evals) as SP cap-ci, the only deployer of the dev target:
+# Bundles (bundles/core, bundles/admin, bundles/telemetry, bundles/evals) as SP cap-ci, the only deployer of the dev target:
 # validate and plan on every PR (plans in the job summary), deploy on merge to main, then require an empty plan.
 # Repo secret DATABRICKS_CLIENT_SECRET holds cap-ci's OAuth secret (UC secret cap_secrets.cap_ci_oauth).
-# Order matters: core (schemas, model services, experiments, warehouse) before telemetry and evals. Terraform
-# (infra/terraform/workspace) has its own workflow; a change that needs both lands as two PRs in dependency order.
+# Order matters: core (schemas, model services, experiments, warehouse) before admin (the command center app, which uses core's
+# warehouse), telemetry and evals. Terraform (infra/terraform/workspace) has its own workflow; a change that needs both lands as two
+# PRs in dependency order. The app's own typecheck, lint, tests and build run in admin-app.yml.
 name: bundles
 
 on:
@@ -34,7 +35,7 @@ env:
   DATABRICKS_HOST: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
   DATABRICKS_CLIENT_ID: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
   DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
-  BUNDLES: core telemetry evals
+  BUNDLES: core admin telemetry evals
   # The admin command center's deploy history (cap_obs.ci_runs, infra/terraform/workspace/command_center.tf).
   CAP_CATALOG: austin_choi_coding_agent_sandbox
   CAP_WAREHOUSE_ID: 7e5a4cc646905c1b
@@ -75,6 +76,11 @@ jobs:
           set -euo pipefail
           for b in $BUNDLES; do (cd "bundles/$b" && databricks bundle deploy --auto-approve); done
 
+      # A bundle deploy ships the app's code only when the app's own settings change; this deploys the synced source every time.
+      - name: Deploy the command center's code
+        if: github.event_name != 'pull_request'
+        run: cd bundles/admin && databricks bundle run cap_admin
+
       - name: Require an empty plan after deploy
         if: github.event_name != 'pull_request'
         run: |
@@ -96,6 +102,16 @@ jobs:
           conclusion: ${{ job.status }}
           target: bundles/core
           plan_file: ${{ runner.temp }}/plan-core.txt
+
+      - name: Record bundles/admin for the command center
+        if: always()
+        uses: ./.github/actions/record-ci-run
+        with:
+          catalog: ${{ env.CAP_CATALOG }}
+          warehouse_id: ${{ env.CAP_WAREHOUSE_ID }}
+          conclusion: ${{ job.status }}
+          target: bundles/admin
+          plan_file: ${{ runner.temp }}/plan-admin.txt
 
       - name: Record bundles/telemetry for the command center
         if: always()

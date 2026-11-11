@@ -1,0 +1,109 @@
+import { analytics, createApp, getExecutionContext, server } from '@databricks/appkit';
+import type { Request, Response } from 'express';
+import {
+  KIT_BUNDLES,
+  decodeExport,
+  errorMessage,
+  kitEnv,
+  kitServiceNames,
+  servicePrincipalNames,
+  summarizeBundle,
+  summarizeService,
+  trimConfig,
+  type BundleView,
+} from './kit';
+import type { ServicesResponse } from '../shared/cc-types';
+
+const env = kitEnv();
+
+// Read-only: every route is a GET against a Databricks GET endpoint. The execution context's client is the signed-in admin's inside
+// appkit.asUser(req).run(), and the app's service principal outside it. (The root export getWorkspaceClient is Lakebase's, AppKit 0.84.0.)
+async function get(path: string, query?: Record<string, string>): Promise<unknown> {
+  return getExecutionContext().client.apiClient.request({
+    path,
+    method: 'GET',
+    headers: new Headers(),
+    raw: false,
+    query,
+  });
+}
+
+async function bundleState(bundle: string): Promise<BundleView> {
+  const dir = `${env.kitFolder}/.bundle/${bundle}/${env.target}/state`;
+  const file = async (name: string) =>
+    decodeExport(await get('/api/2.0/workspace/export', { path: `${dir}/${name}`, format: 'SOURCE' }));
+  try {
+    const [deployment, metadata] = await Promise.all([file('deployment.json'), file('metadata.json')]);
+    const resources = await file('resources.json').catch(() => null);
+    return summarizeBundle(bundle, deployment, metadata, resources);
+  } catch (e) {
+    const message = errorMessage(e);
+    const missing = /does not exist|RESOURCE_DOES_NOT_EXIST|not found/i.test(message);
+    return {
+      bundle,
+      deployed: false,
+      error: missing ? null : message,
+      seq: null,
+      timestamp: null,
+      cliVersion: null,
+      commit: null,
+      branch: null,
+      originUrl: null,
+      ids: {},
+    };
+  }
+}
+
+async function kitServices(): Promise<ServicesResponse> {
+  const list = await get('/api/2.1/unity-catalog/model-services', { max_results: '1000' });
+  const names = kitServiceNames(list, env.catalog);
+  const services = await Promise.all(
+    names.map(async (name) => {
+      try {
+        const [service, permissions] = await Promise.all([
+          get(`/api/2.1/unity-catalog/model-services/${name}`),
+          get(`/api/2.1/unity-catalog/effective-permissions/model_service/${name}`),
+        ]);
+        return summarizeService(name, service, permissions);
+      } catch (e) {
+        return { ...summarizeService(name, null, null), error: errorMessage(e) };
+      }
+    })
+  );
+  const scim = await get('/api/2.0/preview/scim/v2/ServicePrincipals', {
+    filter: 'displayName sw "cap-"',
+    attributes: 'displayName,applicationId',
+    count: '100',
+  }).catch(() => null);
+  return { services, principals: servicePrincipalNames(scim) };
+}
+
+createApp({
+  plugins: [server(), analytics()],
+  disableInternalTelemetry: true,
+  onPluginsReady(appkit) {
+    const asUser = <T>(req: Request, fn: () => Promise<T>) => appkit.asUser(req).run(() => fn());
+    const send = async (res: Response, fn: () => Promise<unknown>) => {
+      try {
+        res.json(await fn());
+      } catch (e) {
+        res.status(502).json({ error: errorMessage(e) });
+      }
+    };
+
+    appkit.server.extend((app) => {
+      app.get('/api/cc/context', (req, res) => {
+        res.json({ ...env, user: req.header('x-forwarded-email') ?? null });
+      });
+      app.get('/api/cc/config', (req, res) =>
+        send(res, () => asUser(req, async () => trimConfig(await get('/api/ai-gateway/v2/coding-agent-configs'))))
+      );
+      app.get('/api/cc/bundles', (req, res) =>
+        send(res, () => asUser(req, () => Promise.all(KIT_BUNDLES.map(bundleState))))
+      );
+      // As the app's service principal: an app's user token can't reach the Unity Catalog APIs (no such app scope). The SP's
+      // read-only grants come from infra/terraform/workspace (admin_app_name); only admins can open the app (CAN_USE).
+      app.get('/api/cc/model-services', (_req, res) => send(res, kitServices));
+    });
+  },
+}).catch(console.error);
