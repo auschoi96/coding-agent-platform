@@ -20,11 +20,11 @@ every change below, runs the checks and the repository edits, and prepares the s
 
 
 ## 2. Deploying and the order that works
-- **CI deploys.** `bundles/core`, `bundles/telemetry` and `bundles/evals` deploy as the CI principal on merge to `main`, then a second plan must
-  be empty. Terraform (`infra/terraform/workspace`) has its own workflow and applies only the plan a PR approved. A change that needs both
+- **CI deploys.** `bundles/core`, `bundles/admin`, `bundles/telemetry` and `bundles/evals` deploy as the CI principal on merge to `main`,
+  then a second plan must be empty; `bundles/admin` also gets `bundle run cap_admin`, which ships the command center's code. Terraform (`infra/terraform/workspace`) has its own workflow and applies only the plan a PR approved. A change that needs both
   lands as two PRs in dependency order (`.github/workflows/bundles.yml`, `infra/terraform/workspace/README.md`).
 - **Dependencies.** Terraform grants on objects the bundles create (schemas, model services), the telemetry bundle reads views Terraform
-  creates, and the CI principal's own rights come from Terraform. So a first install goes in a fixed order: the service principals (an admin), then `bundles/core`, Terraform and the other bundles, all as `cap-ci` (`docs/quickstart.md`). The only complete order the kit has tested is the recovery in section 8; the quickstart's order hasn't been rehearsed in a fresh workspace yet.
+  creates, and the CI principal's own rights come from Terraform. So a first install goes in a fixed order: the service principals (an admin), then `bundles/core`, `bundles/admin` (Terraform looks its app up to grant its service principal), Terraform and the other bundles, all as `cap-ci` (`docs/quickstart.md`). The only complete order the kit has tested is the recovery in section 8; the quickstart's order hasn't been rehearsed in a fresh workspace yet.
 - **Never deploy from a person's profile.** Bundle state is per deployer. Pin `kit_folder` so replacing the deploying principal does not move
   or recreate kit objects (the variable's comment in `bundles/core/databricks.yml`; `m1-bundle-ci.md` for the CI design). Don't run any
   other bundle command as a person either, `validate` included: it can create the bundle's workspace folders as that person, and a
@@ -70,6 +70,7 @@ matches because it identifies the service by name (`m2-model-service-owner.md`).
 ## 4. Watching health
 | What | Where | Notes |
 |---|---|---|
+| Everything below on one screen: the nightly canary, gateway success, probe freshness, secret expiry, eval runs and reviews, what each bundle deployed, the CI history, each harness's models and who can call each service, harness versions, sessions, what changed | The command center, app `cap-admin` (`bundles/admin`) | Read-only, with the viewer's own rights (quickstart step 6 lists what they need). It links to the dashboards, the Genie space and the eval experiment instead of copying them. Its data lags like its sources: usage rows about 25 minutes, Lakeflow system tables minutes |
 | Success-rate burn (1 hour and 6 hours), time to first byte, usage-table freshness, runaway requester | SQL alerts in `bundles/telemetry` | Shipped paused because of their warehouse cost (`alert_pause_status`; `bundles/telemetry/README.md`). Thresholds are bundle variables. Fault-to-alert in the test: 34 minutes (1 hour burn) and 69 minutes (6 hour burn). The usage table's 25 to 27 minute lag is the floor; the rest is waiting for the next evaluation. The other three alerts were tested with threshold faults (they fired at their next 30-minute evaluation, 5 to 15 minutes after the deploy, and cleared at the first evaluation after the restore; `m5-sli-acceptance.md`) |
 | The same signals as charts, failures by status code, agent and version mix | "Gateway health" page of the T0 dashboard | Fixed 3 and 7 day windows |
 | What happened in one session or on one agent version | Genie space "[cap] Gateway: debug a session" (`bundles/telemetry/resources/genie.yml`) | Reads `cap_obs.gateway_requests` only, so it has no prompt text. `CAN_RUN` is limited to the alert recipient because `requester` holds emails; add your admin group. Spot-checked, not benchmarked: Genie does not always use the saved example queries (`m5-genie-debug-space.md`) |

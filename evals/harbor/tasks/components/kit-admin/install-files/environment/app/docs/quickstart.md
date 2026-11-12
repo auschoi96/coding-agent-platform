@@ -4,7 +4,7 @@
 then, report anything that doesn't match.
 
 You end with the org model services behind Unity Gateway, the workspace's coding-agent config published, usage dashboards and alerts,
-the policy files for your device management, and (optionally) the eval Jobs. Developers then install `ug` and the managed files on their
+the policy files for your device management, a read-only command center app, and (optionally) the eval Jobs. Developers then install `ug` and the managed files on their
 machines (step 8).
 
 ## Before you start
@@ -35,6 +35,7 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 | `cap-probe` | Consumer entitlement. `USE CATALOG`. `EXECUTE` on the three org services. Read and write on the opt-in tracing tables. |
 | `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Reads the session and transcript views. Runs the eval Jobs and the daily online review. |
 | `cap-provisioning` (optional, for rollout with MDM, step 8) | Workspace access only. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services. Its secret is limited to the `ai-gateway:read` and `unity-catalog:read` scopes, which can read the config and list models but can't call a model (checked: inference requests fail with 403). |
+| The command center app's service principal (created with the app in step 3) | `USE CATALOG`, plus `USE SCHEMA` and `READ_METADATA` on `cap_gateway`: enough to list the org services and read who can call them, not to call them. Everything else the app reads, it reads as the admin who opens it. |
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, and `EXECUTE` on the three services. The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
 | Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG`, plus `SELECT` on the usage and session views and the eval tables (not the transcripts: Terraform `transcript_readers`, empty by default). |
 
@@ -49,6 +50,8 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
   - two MLflow experiments, each with its own trace tables.
 - A SQL warehouse `cap-evals` (2X-Small serverless).
 - A Lakebase project `cap-tfstate`, which holds Terraform's state.
+- A Databricks App `cap-admin`, the command center: read-only pages for evals, deployments, models and access, the fleet and what
+  changed (`bundles/admin/README.md`).
 - Two dashboards, ten SQL alerts, one Genie space, and five eval Jobs. The five usage alerts and the two Jobs with a nightly schedule
   start paused; the three eval alerts and the two online alerts run once a day, and so does the online review (`cap-session-review`).
 
@@ -70,6 +73,8 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
   warehouse with the shortest auto-stop.
 - **`cap-evals`:** auto-stop after 5 minutes. It runs for eval runs and their alerts; in the kit's own workspace, with the nightly runs on, it used about 17 DBU a day.
 - **`cap-tfstate`:** 0.5 to 1 CU, suspends after 5 idle minutes; about 0.1 DBU a day.
+- **`cap-admin`:** the app's compute runs while it's started, at the Medium size (0.5 DBU an hour, about 12 DBU a day). Its queries run on
+  `cap-evals` when someone opens it. Stop it when nobody needs it: `databricks apps stop cap-admin`.
 - **The session views** parse every request's messages when they're queried: each request repeats the whole conversation, so they read
   a lot of text. They look back 30 days (Terraform `trace_view_days`). The eval dashboard's session pages and the two online alerts
   query them on `cap-evals`; the daily review reads them from its Job's serverless compute.
@@ -187,10 +192,12 @@ eval_readers        = ["$KIT_ADMIN_EMAIL"]
 model_service_users = ["$KIT_DEVELOPERS"]
 trace_table         = "$KIT_TRACE_TABLE"
 secret_recorders    = ["$KIT_ADMIN_EMAIL"]
+admin_app_name      = "cap-admin"
 EOF
 ```
 
-If you created `cap-image-publisher`, also run
+`admin_app_name` gives the command center's service principal its read-only grants in step 4. To skip the app, leave that line out,
+and skip its bundle target below and its deploy in step 3. If you created `cap-image-publisher`, also run
 `echo "image_publisher_client_id = \"$CAP_IMAGE_PUBLISHER_APP_ID\"" >> infra/terraform/workspace/env/$KIT_ENV.tfvars`, and for
 `cap-provisioning`, `echo "provisioning_client_id = \"$CAP_PROVISIONING_APP_ID\"" >> infra/terraform/workspace/env/$KIT_ENV.tfvars`. If you add eval
 reviewers later, add each one to `eval_readers` and to the evals target's `integrity_reviewers` or `session_reviewers` (the online review:
@@ -240,6 +247,20 @@ cat >> bundles/core/databricks.yml <<EOF
       probe_application_id: $CAP_PROBE_APP_ID
       eval_application_id: $CAP_EVAL_APP_ID
 EOF
+cat >> bundles/admin/databricks.yml <<EOF
+  $KIT_ENV:
+    workspace:
+      host: $KIT_HOST
+      root_path: \${var.kit_folder}/.bundle/\${bundle.name}/\${bundle.target}
+    variables:
+      kit_folder: $KIT_FOLDER
+      catalog: $KIT_CATALOG
+      warehouse_id:
+        lookup:
+          warehouse: cap-evals
+      probe_application_id: $CAP_PROBE_APP_ID
+      admin_user: $KIT_ADMIN_EMAIL
+EOF
 cat >> bundles/telemetry/databricks.yml <<EOF
   $KIT_ENV:
     workspace:
@@ -272,7 +293,7 @@ cat >> bundles/evals/databricks.yml <<EOF
 EOF
 ```
 
-`cap-evals` is the warehouse `bundles/core` creates in step 3; the evals target looks up its ID by name. Commit the branch: it's your
+`cap-evals` is the warehouse `bundles/core` creates in step 3; the admin and evals targets look up its ID by name. Commit the branch: it's your
 installation's configuration.
 
 **CI** is your git provider's, so adapting it is up to you; for a first install, skip it and run steps 3 to 5 from your machine. The
@@ -281,15 +302,18 @@ workflows under `.github/workflows/` carry the kit's own workspace values in the
 - set the Terraform state connection (`PG_CONN_STR`, available after step 3) and the var file in `terraform-workspace.yml`
   (`env/<env>.tfvars`);
 - replace the registry, the image schema and `PUBLISHER_CLIENT_ID` in `sandbox-images.yml`;
-- pass `-t <env>` to the bundle commands in `bundles.yml` before its first run: without it, the workflow plans and deploys the `dev` target;
+- pass `-t <env>` to the bundle commands in `bundles.yml`, `bundle run cap_admin` included, before its first run: without it, the
+  workflow plans and deploys the `dev` target. Without the command center, take `admin` out of its `BUNDLES` and remove that step and
+  its record step;
 - point the client image (`clients/Dockerfile`) and `policy-accept.yml` at your `policies/*/<env>/` folders: they copy the `dev` ones;
 - the workflows run on `runs-on: [self-hosted, cap-dev]`: register a runner with those labels, or change them. With an IP access list,
   hosted runners can't reach the workspace, so the runner has to be inside your network, and it needs port 5432 to the Lakebase endpoint;
 - `probes.yml` runs on a schedule as soon as it's on the default branch: disable it until its runner and `CAP_PROBE_CLIENT_SECRET` exist.
 
-## 3. Deploy `bundles/core` as `cap-ci`
+## 3. Deploy `bundles/core` and `bundles/admin` as `cap-ci`
 Deploy core as `cap-ci` so that `cap-ci` owns the model services: a model service's owner can't be changed later (gap 46), and the
-service runs with its owner's rights.
+service runs with its owner's rights. Then the command center app (`bundles/admin`): it has to exist before step 4, which looks up its
+service principal by the app's name.
 
 **Open a new terminal** for steps 3 to 5, so your own credentials stay out of it, and go to the repository's root folder:
 
@@ -299,14 +323,18 @@ export DATABRICKS_CONFIG_FILE=/dev/null DATABRICKS_HOST=$KIT_HOST DATABRICKS_CLI
 read -rs DATABRICKS_CLIENT_SECRET && export DATABRICKS_CLIENT_SECRET     # paste cap-ci's secret, then Enter; it isn't shown
 databricks current-user me -o json | jq -r .displayName                  # prints cap-ci
 (cd bundles/core && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV)
+(cd bundles/admin && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV && databricks bundle run cap_admin -t $KIT_ENV)
 ```
 
-Never deploy a bundle from a person's profile. Bundle state is per deployer, so a later deploy as `cap-ci` would try to create everything
+The app's `bundle run` deploys its code. A later `bundle deploy` ships new code only when the app's own settings change, so run
+`bundle run cap_admin` after every deploy of `bundles/admin` (CI does). The Databricks Apps platform installs and builds the app; the run
+ends with its URL. Never deploy a bundle from a person's profile. Bundle state is per deployer, so a later deploy as `cap-ci` would try to create everything
 again.
 
 ## 4. Apply `infra/terraform/workspace` as `cap-ci`
-Terraform grants the access in the table above, sets the SPs' entitlements, publishes the coding-agent config, and creates the usage
-and session views and the eval tables. Creating the session views fails if `cap-ci` can't read `KIT_TRACE_TABLE` (step 1).
+Terraform grants the access in the table above (the command center's service principal included, found by `admin_app_name`), sets the
+SPs' entitlements, publishes the coding-agent config, and creates the usage and session views, the eval tables and the command center's
+two feed tables. Creating the session views fails if `cap-ci` can't read `KIT_TRACE_TABLE` (step 1).
 
 **If pre-flight check 6 found a published config,** import it, so the apply overwrites it with the kit's instead of trying to create a
 second one (the API has no delete). The import and the plan that follows were checked; the overwrite itself hasn't been applied yet. Save it first, from your own terminal:
@@ -372,8 +400,20 @@ Sandboxes. In the same terminal:
   The Job `cap-session-review` runs each morning (06:00 UTC): every developer session of the last 3 days that the rules flag and
   nobody has reviewed yet, plus a sample of five, goes to the review queue `session-review` in the `cap-evals` experiment, which `KIT_ADMIN_EMAIL` reviews. The eval dashboard's "Online sessions" and
   "Tool use" pages show the same signals for developers and for eval trials (`docs/admin-playbook.md`, "Online evals").
+- **Command center:** `databricks apps get cap-admin -o json | jq -r .url` in your own terminal, then open the URL and allow the app
+  to act as you (once). Every panel reads with your rights except Models & access's service table, which the app's service principal
+  reads (step 4's grants). So the panels need what you'd need to query the same tables: `SELECT` on the kit's views and tables
+  (step 2 lists you in `obs_readers` and `eval_readers`), `CAN USE` on `cap-evals` (workspace admins have `CAN MANAGE` through `admins`),
+  read access to `KIT_FOLDER`, and `SELECT` on `system.lakeflow` for the Job runs. If the Job runs panel can't read `system.lakeflow`, a metastore admin grants it:
+  ```bash
+  databricks grants update schema system.lakeflow --json "{\"changes\": [{\"principal\": \"$KIT_ADMIN_EMAIL\", \"add\": [\"USE_SCHEMA\", \"SELECT\"]}]}"
+  ```
+  The deploy history and secret expiry panels fill in once CI runs (`cap_obs.ci_runs`) and you record a secret (section 9). Who else may
+  open the app: `admin_user` in the admin target, plus workspace admins; add a group under the app's `permissions` in
+  `bundles/admin/resources/app.yml`. `bundles/core` manages `cap-evals`'s permissions, so a grant made in the UI or the API disappears at the next core deploy: add other viewers under the warehouse's `permissions` in `bundles/core/resources/sql_warehouses.yml` and deploy core.
 - **Sharing:** admins see both dashboards. Other readers need the dashboards shared with them, plus `CAN USE` on the warehouse each one
-  queries with the reader's own rights: `KIT_WAREHOUSE_ID` for the usage dashboard, `cap-evals` for the eval dashboard.
+  queries with the reader's own rights: `KIT_WAREHOUSE_ID` for the usage dashboard, `cap-evals` for the eval dashboard. For `cap-evals`,
+  use the bundle (the command center bullet above says why).
 - **Usage alerts** (optional, see the costs above): add `alert_pause_status: UNPAUSED` under `variables:` in your telemetry target and
   deploy `bundles/telemetry` again. They email `KIT_ADMIN_EMAIL` when the gateway's success rate burns its error budget, time to first
   byte is high, usage rows stop arriving, or one requester sends more than 1,000 requests in an hour (`bundles/telemetry/README.md`).
@@ -477,7 +517,7 @@ Export anything you want to keep first.
 
 Work backwards through the install, in the `cap-ci` terminal from step 3. For step 2 below, also set `PGPASSWORD`, `PG_CONN_STR` and
 `TF_VAR_ci_client_secret` as in step 4. A plain destroy doesn't remove everything: Terraform protects the coding-agent config (it has no
-delete API, gap 1) and the four eval tables, and `bundles/core` protects the state project.
+delete API, gap 1), the four eval tables and the command center's two feed tables, and `bundles/core` protects the state project.
 
 1. **Evals and telemetry:**
    ```bash
@@ -488,17 +528,22 @@ delete API, gap 1) and the four eval tables, and `bundles/core` protects the sta
    ```bash
    terraform -chdir=infra/terraform/workspace state rm restful_resource.coding_agent_config databricks_group_member.ci_admin \
      databricks_grant.catalog_ci databricks_grant.obs_ci databricks_grant.gateway_ci databricks_grant.evals_ci \
-     databricks_sql_table.harbor_trials databricks_sql_table.harbor_gate_results databricks_sql_table.harbor_integrity databricks_sql_table.harbor_quality
+     databricks_sql_table.harbor_trials databricks_sql_table.harbor_gate_results databricks_sql_table.harbor_integrity databricks_sql_table.harbor_quality \
+     databricks_sql_table.ci_runs databricks_sql_table.secret_expiry
    terraform -chdir=infra/terraform/workspace destroy -var-file=env/$KIT_ENV.tfvars
    ```
-   The coding-agent config stays published and points at services that step 3 deletes. If you saved one in step 4, restore it by
+   The destroy looks the command center app up by name, so it comes before the app's; if the app is already gone, delete the
+   `admin_app_name` line from `env/$KIT_ENV.tfvars` first. The coding-agent config stays published and
+   points at services that step 3 deletes. If you saved one in step 4, restore it by
    PATCHing it back with the API (`infra/terraform/workspace/coding_agent_config.tf` shows the request; not tested).
-3. **Core.** Unbind the protected state project, destroy the rest, then delete the project:
+3. **The command center and core.** Destroy the app, then unbind core's protected state project, destroy the rest, and delete the
+   project:
    ```bash
+   (cd bundles/admin && databricks bundle destroy -t $KIT_ENV --auto-approve)
    (cd bundles/core && databricks bundle deployment unbind cap_tfstate_project -t $KIT_ENV && databricks bundle destroy -t $KIT_ENV --auto-approve)
    databricks postgres delete-project projects/cap-tfstate
    ```
-   If the destroy stops on a schema that isn't empty (the eval tables from step 2 are still in `cap_evals`), delete it with
+   If the destroy stops on a schema that isn't empty (step 2 left the eval tables in `cap_evals` and the feed tables in `cap_obs`), delete it with
    `databricks schemas delete $KIT_CATALOG.<schema> --force`, then run the destroy again.
 4. **Admin,** in your own terminal:
    - remove `cap-ci` from `admins`;

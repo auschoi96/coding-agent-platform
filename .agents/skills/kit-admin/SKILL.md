@@ -133,7 +133,7 @@ admin to install `yq` (`brew install yq`, or the release binary) before shipping
   section 2): bundles first when Terraform grants on something a bundle creates, Terraform first when a bundle reads something Terraform
   creates. Each section of `change.md` says which.
 - **`KIT_CI=none`:** after the admin commits, hand them the deploy for their `cap-ci` terminal: `databricks bundle plan` and `deploy` from
-  the bundle's folder with `-t $KIT_ENV`, or Terraform's `plan -out`, `show`, `apply` and a second `plan -detailed-exitcode` (quickstart
+  the bundle's folder with `-t $KIT_ENV` (for `bundles/admin`, then `databricks bundle run cap_admin -t $KIT_ENV`, which ships its code), or Terraform's `plan -out`, `show`, `apply` and a second `plan -detailed-exitcode` (quickstart
   step 4 has the state connection; its Lakebase credential lasts an hour). If the machine's `terraform` on `PATH` isn't 1.17.x, write
   the commands with its full path (`install.md`, "Tools").
 - **Then the machines.** Say what each change needs on developer machines: with MDM, a config change reaches devices at the next daily

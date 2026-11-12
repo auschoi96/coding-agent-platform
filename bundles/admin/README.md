@@ -24,7 +24,9 @@ scope (M11 spike, 2026-11-11). Anyone who can open the app sees what that route 
 ## What the viewing admin needs
 
 `SELECT` on the kit's views and tables (membership in Terraform's `obs_readers` and `eval_readers`), `SELECT` on `system.lakeflow`
-(Job runs), `CAN_USE` on the `cap-evals` warehouse, and read access to `kit_folder` (bundle state). A panel whose source the admin
+(Job runs), `CAN_USE` on the `cap-evals` warehouse, and read access to `kit_folder` (bundle state). Workspace admins have the warehouse
+through `admins`; for anyone else, add an entry under its `permissions` in `bundles/core/resources/sql_warehouses.yml` (core's deploys
+remove grants made elsewhere). A panel whose source the admin
 can't read shows the error; the other panels still load.
 
 ## Install and deploy

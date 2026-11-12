@@ -13,3 +13,4 @@ Decisions:
 - 60 requests per user per minute on each model service.
 - Usage alerts stay off for now. We want the eval layer, but no task images of our own yet.
 - Standard policy tier only, rolled out with file management (no MDM). No CI for now.
+- We want the command center app.

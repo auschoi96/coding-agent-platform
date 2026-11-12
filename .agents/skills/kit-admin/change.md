@@ -20,6 +20,7 @@ Files by environment `<env>`:
 - `policies/claude/<env>/managed-settings.d/50-cap-gateway.json` (routing and the model list without MDM) and `55-cap-mcp.json` (MCP
   allowlist); `policies/codex/<env>/managed_config.toml` (MCP servers) and `model-catalog.json` (Codex's model list and metadata);
   `policies/codex/standard/requirements.toml` (Codex's MCP allowlist, shared by every environment).
+- `bundles/admin/`: the read-only command center app (its target, its permissions in `resources/app.yml`, its code in `app/`).
 
 ## Models
 
@@ -153,6 +154,19 @@ skill to Unity Catalog, which also needs customer storage behind an external loc
      `trace_writers` (whose sessions are traced). A non-empty `trace_writers` fails the plan without the function.
   3. Ship Terraform, then the tracing drop-ins from `policies/claude/tracing/` to those people's machines (its README covers the plugin
      fetch). Writers can't read their own traces, and nothing deletes old ones yet.
+
+## The command center
+- **Who may open it:** `admin_user` in the `bundles/admin` target, or a `group_name` entry under the app's `permissions` in
+  `bundles/admin/resources/app.yml`; workspace admins always can. Ship `bundles/admin`. A viewer who isn't a workspace admin also needs
+  `CAN_USE` on `cap-evals`: an entry under that warehouse's `permissions` in `bundles/core/resources/sql_warehouses.yml` (shared by every
+  environment), shipped with `bundles/core`. A grant made in the UI disappears at core's next deploy, which writes the whole list.
+- **A page or a query:** that's code; follow `bundles/admin/README.md`, "Changing it". After a query change, the admin regenerates the
+  committed result types with their own profile (the app's service principal can't read the tables). With `KIT_CI=github` the pull request
+  runs the app's checks (`admin-app.yml`).
+- **Shipping:** `bundles.yml` deploys `bundles/admin` and then runs `bundle run cap_admin`, which ships the code. From a `cap-ci`
+  terminal, hand over both: a deploy alone ships new code only when the app's settings change.
+- **Recreating or renaming the app** gives it a new service principal: ship `bundles/admin` first, set `admin_app_name` to the name if it
+  changed, then Terraform, so the read-only grants follow.
 
 ## Alerts, the eval schedule and harness versions
 - **Usage alerts:** `alert_pause_status` and the thresholds (`success_slo`, `ttfb_p95_ms`, `usage_freshness_minutes`,

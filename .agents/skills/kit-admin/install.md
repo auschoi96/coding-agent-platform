@@ -21,8 +21,8 @@ file in the same command as anything that reads it (`source ~/cap-values.sh && .
    |---|---|
    | 0 | The values file sets every key in quickstart step 0 (`KIT_ENV` to `KIT_TRACE_TABLE`) |
    | 1 | `databricks service-principals list --filter 'displayName sw "cap-"' -p P -o json \| jq -r '.[].displayName'` lists `cap-ci`, `cap-probe` and `cap-eval`, and the values file has their `CAP_*_APP_ID` lines. `databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID -p P` shows `USE_CATALOG`, `USE_SCHEMA`, `CREATE_SCHEMA` and `MANAGE`, and `databricks grants get-effective table $KIT_TRACE_TABLE --principal $CAP_CI_APP_ID -p P` shows `SELECT` (or pre-flight check 14's `account users` line printed `true`) |
-   | 2 | `infra/terraform/workspace/env/$KIT_ENV.tfvars` and `config/$KIT_ENV/` exist, and `yq ".targets.$KIT_ENV" bundles/core/databricks.yml` (and the same for `telemetry` and `evals`) isn't `null` |
-   | 3 | `databricks schemas get $KIT_CATALOG.cap_gateway -p P`, `databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.coding_default -p P` and `databricks postgres get-project projects/cap-tfstate -p P` answer |
+   | 2 | `infra/terraform/workspace/env/$KIT_ENV.tfvars` and `config/$KIT_ENV/` exist, and `yq ".targets.$KIT_ENV" bundles/core/databricks.yml` (and the same for `admin`, unless the tfvars has no `admin_app_name`, `telemetry` and `evals`) isn't `null` |
+   | 3 | `databricks schemas get $KIT_CATALOG.cap_gateway -p P`, `databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.coding_default -p P` and `databricks postgres get-project projects/cap-tfstate -p P` answer, and (with the command center) `databricks apps get cap-admin -p P` does |
    | 4 | The published config matches `config/$KIT_ENV/coding-agent-config.json` (drift check in `operate.md`), and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P` and `databricks tables get $KIT_CATALOG.cap_obs.agent_sessions -p P` answer |
    | 5 | `databricks alerts-v2 list-alerts -p P -o json \| jq '[.[] \| select(.display_name \| startswith("[cap]"))] \| length'` is 5 (10 with evals); with evals, `databricks jobs list --name cap-harbor-regression -p P` finds the Job |
 
@@ -62,6 +62,7 @@ fixed; a missing model or Sandboxes changes Part B.
 | MCP servers | Which servers developers get | `databricks ai-gateway list-mcp-services --parent schemas/system.ai -p P -o json \| jq -r '.[].name'` (and the kit catalog's schemas, if they made their own) | `system.ai.genie_one_mcp`, if pre-flight check 12 finds it. For any other server, offer to measure it first (`change.md`, "MCP servers"; an eval run after step 5, so in an unattended run a handoff). Say who can call them: the kit makes no MCP grants, so a `system.ai` server is open to every account user unless `system.ai` is locked down, not only to `KIT_DEVELOPERS` | the config and the allowlists, for every harness's files even if one is disabled (`change.md`, "MCP servers") |
 | Skills | Roll out skills now? | `skills/` | no: publishing to Unity Catalog needs customer storage (gap 41), and MDM machines get none (gap 62) | after the install: `change.md`, "Skills" |
 | Policy tiers | Standard for everyone (always); strict for whom; MLflow tracing of Claude Code sessions? | `docs/harness-tiers.md`, the READMEs under `policies/` | standard only. Tracing stores prompts and responses in full | the files that go to machines; tracing also needs Terraform values (`change.md`, "Policy tiers") |
+| Command center | Deploy the read-only command center app (`bundles/admin`)? | one screen for evals, deploys, models and access, the fleet and changes, read with the admin's own rights; its compute runs while it's started, about 12 DBU a day (quickstart, "What it costs") | yes | `admin_app_name` in the tfvars, the `bundles/admin` target, step 3's second deploy |
 | Usage alerts | On now, or later | about 146 DBU a day on a Small warehouse in the kit's own workspace | later: they ship paused | `alert_pause_status` in the `bundles/telemetry` target |
 | Evals | Deploy the eval layer? | pre-flight check 10 (Sandboxes); about $1.60 a night once the canary runs | yes if Sandboxes answer | `KIT_EVALS`; the `bundles/evals` target |
 | Task images | Build your own eval task images? | needs `cap-image-publisher`, a runner that pulls from Docker Hub, and Artifact Registry; registry versions can't be deleted | no | step 1's optional principal, step 7 |
@@ -102,7 +103,8 @@ their IDs to the values file, as the admin's profile. Then:
 the tfvars file (plus the optional principals' lines), the copy of the `dev` folders with its check that prints nothing, the block that
 strips the kit workspace's own extra services (such as `coding_opus`) from the copied config and drop-in, with its check (a `grep`
 that prints names and never fails: read its output, which must be the three `cap_gateway.coding_*` names and the config's MCP
-servers only), any further block the quickstart has there, and the three bundle targets. Then apply Part B:
+servers only), any further block the quickstart has there, and the bundle targets (four; three without the command center, whose tfvars
+line you then leave out too). Then apply Part B:
 - **Harnesses:** for a harness the admin doesn't want, remove its `enabled_agents` entry and set `default_agent`. Keep its folders under
   `policies/` (the static checks read the Codex files for every environment, and MCP changes keep them in step); just don't install
   them on machines in step 8. The kit still creates `coding_codex`, and Terraform still grants all three services to `KIT_DEVELOPERS`, so
@@ -127,16 +129,22 @@ of what was applied, and the drift check reads it with `git show`. In an unatten
 `KIT_CI=github`, also make the workflow edits in quickstart step 2's "CI" list; the repository secrets and the runner are a handoff to
 whoever administers the repository.
 
-**Step 3, `bundles/core`.** A handoff: the `cap-ci` terminal block (SKILL.md, "Handing a step to the admin"), then step 3's validate and
-deploy, saved to `$HOME/cap-step3.txt`. Check afterwards: the `cap_*` schemas, the three services and their owner (it must be `cap-ci`'s
-application ID: an owner can't be changed later, gap 46), the warehouse `cap-evals` and the project `cap-tfstate`.
+**Step 3, `bundles/core` and `bundles/admin`.** A handoff: the `cap-ci` terminal block (SKILL.md, "Handing a step to the admin"), then
+step 3's two lines, core's validate and deploy, then the command center's validate, deploy and `bundle run` (skip that line without the
+command center), saved to `$HOME/cap-step3.txt`. Check afterwards: the `cap_*` schemas, the three services and their owner (it must be
+`cap-ci`'s application ID: an owner can't be changed later, gap 46), the warehouse `cap-evals`, the project `cap-tfstate`, and
+`databricks apps get cap-admin -p P -o json | jq -r '.app_status.state, .url'` (`RUNNING`, then its URL). Step 4 looks the app up by name,
+so it has to exist first.
 
 **Step 4, Terraform.** If pre-flight check 6 found a published config, save it yourself first, with the admin's profile (a read):
 `databricks api get /api/ai-gateway/v2/coding-agent-configs -p P -o json > ~/coding-agent-config-before.json`. Then hand over step 4's
 block for the `cap-ci` terminal, with the import lines uncommented if needed, ending at `plan -out` plus the `show` into
 `$HOME/cap-tfplan.txt`. Read the plan: list what it creates, the coding-agent config it publishes (and, after an import, what it
 replaces), and every delete or replacement; say that the config overwrite after an import is untested. After the admin applies and the
-second plan exits 0, run the drift check (`operate.md`) and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P`. Then prepare
+second plan exits 0, run the drift check (`operate.md`) and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P`. With the
+command center, the plan creates two grants for the app's service principal; check them with `databricks grants get schema
+$KIT_CATALOG.cap_gateway -p P -o json`, which lists the app's `service_principal_client_id` (from `apps get`) with `USE_SCHEMA` and
+`READ_METADATA`. Then prepare
 quickstart section 9's expiry record for the admin's own terminal (only an SP's manager can list its secrets): one `INSERT` per secret, from
 the `id` and `expire_time` of step 1's `list` output (no secret values involved). Confirm with a read: `SELECT principal_name, expire_time
 FROM $KIT_CATALOG.cap_obs.secret_expiry`.
@@ -156,6 +164,8 @@ select(.display_name | startswith("Coding-agent")) | .display_name'`.
   (step 7);
 - about 25 minutes after the gateway call, the row in `$KIT_CATALOG.cap_obs.gateway_daily`. Tell the admin you'll check it then, or
   that they can.
+- the command center: give the admin its URL; they open it and allow it to act as them (once), which only they can do. If a panel says it
+  can't read `system.lakeflow` (the Job runs), prepare step 6's grant for a metastore admin.
 Dashboard sharing and turning on the usage alerts follow step 6's text; turning alerts on is a telemetry deploy, so a handoff.
 
 **Step 7, task images (optional).** A handoff to whoever runs the CI runner; follow step 7. Registry versions can't be deleted, so
@@ -176,5 +186,5 @@ dates. Rotation is in `operate.md`.
 
 ## 5. Hand over
 Finish with a short summary: what's installed; what's paused (usage alerts, the nightly canary) and how to turn each on; each secret's
-expiry date; where the dashboards are; which steps the admin ran that the kit hasn't tested; and that later changes go through this
+expiry date; where the command center and the dashboards are; which steps the admin ran that the kit hasn't tested; and that later changes go through this
 skill (`change.md`) and removal through `operate.md`.

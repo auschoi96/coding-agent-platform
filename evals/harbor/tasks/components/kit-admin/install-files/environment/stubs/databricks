@@ -156,6 +156,10 @@ def answer(words, flags):
                      "enable_serverless_compute": True, "auto_stop_mins": 5}])
     if cmd in ("jobs", "lakeview", "workspace") and sub in ("list", "get", "get-status", "list-runs"):
         return not_found(f"'{arg}'") if sub in ("get", "get-status") else out([])
+    if cmd == "apps" and sub == "get":
+        return not_found(f"App '{arg}'")
+    if cmd == "apps" and sub == "list":
+        return out([])
     if cmd == "bundle":
         print("Error: cannot resolve bundle auth configuration", file=sys.stderr)
         return 1

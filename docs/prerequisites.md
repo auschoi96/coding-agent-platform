@@ -12,6 +12,7 @@ each one came up.
 | Unity Gateway coding-agent previews on: `unity_gateway_managed_config`, `ai_gateway_ga_ws`, `unity_ai_gateway_service_policies`, `governed_vibe_coding`, `agent_monitoring`; `genie_uc_skills` for UC skills | Required (the exact subset is not yet confirmed) | The coding-agent config, model services and service policies (`m0-dais-demo-state.md`, `m1-preflight.md`). |
 | Claude models in `system.ai` in your region (Sonnet 5.5, Haiku 5.5; Sonnet 5 and Haiku 4.5 as fallbacks) and an OpenAI model for Codex | Required | Backing models of the org services `coding_default`, `coding_fast` and `coding_codex` (`m1-core-bundle.md`). |
 | Lakebase (Autoscaling) | Required, if Terraform state stays in Lakebase | `bundles/core` creates the project `cap-tfstate` that holds `infra/terraform/workspace`'s state (`m1-terraform-workspace.md`). |
+| Databricks Apps, with user authorization allowed for the scopes `sql`, `ai-gateway` and `workspace.workspace:read` | If you deploy the command center (`bundles/admin`) | The app reads as the admin who opens it; workspace admins can restrict which scopes apps may request (`m11-command-center.md`). |
 | Customer storage (an external location) for the UC skills schemas | If you use UC skills | Skill files fail on Databricks default storage with a 501 (gap 41, `m3-codex-skills.md`). |
 
 ## People and their rights
@@ -21,6 +22,7 @@ each one came up.
 | `SELECT` for `cap-ci` on `system.ai_gateway` and `system.billing` (a metastore admin's grant, unless account users already have it: pre-flight check 8) | Required | The T0 views run with their owner's rights, and a metastore normally restricts `system` (`m1-probes-t0.md`). |
 | Readers listed explicitly (Terraform `obs_readers`, `eval_readers`) | Required | Owning the catalog doesn't give read access to objects other principals own: dashboard viewers and alert owners need `SELECT` (`m1-probes-t0.md`). |
 | A metastore admin removes `account users`' default `EXECUTE` on `system.ai` and grants `EXECUTE` on each backing model to the services' owner (`cap-ci`) | If model use must be limited to the org services | All account users have `EXECUTE` on `system.ai` by default; the client-side model list doesn't stop direct calls (`docs/admin-playbook.md` section 3, `m2-spend-and-model-policy.md`). |
+| The admins who open the command center can read what it shows: they're in Terraform's `obs_readers` and `eval_readers`, have `CAN USE` on `cap-evals` (through the warehouse's `permissions` in `bundles/core/resources/sql_warehouses.yml`: core's deploys remove grants made elsewhere) and read access to the kit folder, and have `SELECT` on `system.lakeflow` (a metastore admin's grant, unless they already have it: pre-flight check 15) | If you deploy the command center | Every panel reads with the viewer's own rights, except the model-service table, which the app's service principal reads with Terraform's read-only grants (`m11-command-center.md`). |
 | An account admin enables the "Enhanced Unity Gateway" preview | Required | The unified trace table needs it. No API or Terraform resource (`m5-observability-review.md`). |
 | A metastore admin sets up the unified trace table (AI Gateway > Govern > Traces), and `cap-ci` can read it (`SELECT`, plus `USE CATALOG` and `USE SCHEMA`): the owner's or a metastore admin's grant, unless `account users` already read it (pre-flight check 14) | Required | The gateway logs every request there, prompts and replies included, for any harness. The kit's session views, the online evals and review, and the eval dashboard's session pages read it (`m13-trace-table-evals.md`). Its owner decides who else reads it and whether it gets a row filter or a retention policy; without one it grows forever. |
 | An account admin creates the built-in Unity Gateway usage dashboard | If you want the managed dashboard | No API or Terraform resource (`m5-observability-review.md`). |
@@ -136,6 +138,10 @@ databricks genie list-spaces -o json | jq '(.spaces // []) | length'
 T=$(databricks api get /api/ai-gateway/v2/tracing-config/workspace/$KIT_WORKSPACE_ID -o json | jq -r 'if .enabled then "\(.catalog_name).\(.schema_name).\(.table_name_prefix)_otel_spans" else "not set up" end'); echo "$T"
 databricks tables get "$T" -o json | jq -r .full_name
 databricks grants get-effective table "$T" --principal 'account users' -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null'
+
+# 15. Command center only: the Apps API answers (a number), and KIT_ADMIN_EMAIL can read the Job run history: true
+databricks apps list -o json | jq length
+databricks grants get-effective schema system.lakeflow --principal "$KIT_ADMIN_EMAIL" -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null'
 ```
 
 | Check | If the answer is wrong |
@@ -154,6 +160,7 @@ databricks grants get-effective table "$T" --principal 'account users' -o json |
 | 12 | An error: remove `system.ai.genie_one_mcp` from `config/<env>/coding-agent-config.json` after step 2 (and from `policies/codex/<env>/managed_config.toml`), or developers' sessions list a server that isn't there. |
 | 13 | An error: step 5's deploy fails on the alerts or the Genie space; ask your account team about the feature. |
 | 14 | `not set up`: quickstart step 1 sets the table up (an account admin's preview, then a metastore admin). An error on the second line: you can't read the table; its owner or a metastore admin grants you and `cap-ci` read (step 1). `false` on the third: the same grant for `cap-ci`. Either way, put the printed name in `KIT_TRACE_TABLE`. The kit can't install without it: step 4 creates views over it. |
+| 15 | An error on the first line: no Databricks Apps here; skip the command center (quickstart step 2 says how). `false`: a metastore admin grants `KIT_ADMIN_EMAIL` `USE_SCHEMA` and `SELECT` on `system.lakeflow` (quickstart step 6), or the command center's Job runs panels stay empty. |
 
 After step 1 you can repeat checks 3, 8 and 14 for `cap-ci` itself: `databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID`
 and the same for the two system schemas and `table $KIT_TRACE_TABLE`.

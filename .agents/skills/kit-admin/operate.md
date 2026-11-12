@@ -14,7 +14,9 @@ The usage views and eval tables are readable by the principals in the tfvars' `o
 default). A permission error means the person running this skill isn't in them: say so rather than working around it.
 
 ## Status report
-When the admin asks how things are, run these and summarize in a few lines; flag anything that needs action.
+The command center shows these signals on one screen, read with the admin's own rights: offer its URL
+(`databricks apps get cap-admin -p P -o json | jq -r .url`). When the admin asks how things are, run these too and summarize in a few lines;
+flag anything that needs action.
 
 | What | How | Look for |
 |---|---|---|
@@ -25,6 +27,7 @@ When the admin asks how things are, run these and summarize in a few lines; flag
 | Expiring secrets | for each `CAP_*_ID` in the values file: `databricks service-principal-secrets-proxy list <id> -p P -o json \| jq -c '.[] \| {id, expire_time}'` | anything expiring within 7 days |
 | Drift | below | any difference |
 | Kill switch | `jq -c .killed_model_services config/$KIT_ENV/kill-switch.json` | a service still killed that the admin thinks is live |
+| Command center | `databricks apps get cap-admin -p P -o json \| jq -c '{app: .app_status.state, compute: .compute_status.state}'` | not `RUNNING`/`ACTIVE`: stopped (below) or a failed deploy (`databricks apps logs cap-admin -p P`) |
 
 ## Drift check
 Compare the published config with the file that was last applied. Set `REF` to where that file is: `main` with `KIT_CI=github` (CI
@@ -42,6 +45,16 @@ repo=$(git show "$REF:config/$KIT_ENV/coding-agent-config.json" | jq -S "$keys")
 A difference means someone changed the config outside the repository (the UI's JSON editor, or the API). The next Terraform apply
 replaces it with the file, so ask the admin which is right: either copy the published change into the file, or let the next apply restore
 the file. The config's `update_time` and `updated_user_id` (same API call) say when and by whom.
+
+## The command center
+- **Stopped:** `databricks apps start cap-admin -p P` after a yes; it costs compute while it runs (quickstart, "What it costs").
+  `databricks apps stop cap-admin -p P` stops it again; the next deploy starts it.
+- **A panel shows a permission error:** the person viewing it lacks what quickstart step 6 lists (the kit's readers, `CAN USE` on
+  `cap-evals`, the kit folder, `system.lakeflow`). Say which; don't grant it yourself. `CAN USE` on `cap-evals` goes in
+  `bundles/core/resources/sql_warehouses.yml` (a core deploy removes a grant made anywhere else): `change.md`.
+- **Models & access says the app's service principal sees no services:** the tfvars has no `admin_app_name`, or Terraform hasn't been
+  applied since the app was created. Deleting and redeploying the app gives it a new service principal, so after that apply Terraform
+  again (a handoff).
 
 ## Kill or restore a model
 1. Add the service's short name (`coding_fast`, not the full name) to `killed_model_services` in `config/$KIT_ENV/kill-switch.json`; the
