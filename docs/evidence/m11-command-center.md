@@ -90,9 +90,18 @@ twice, with the forwarded user token and with the app's own service principal, a
   - Local runs against a copy of the fixture with the stubs on `PATH`: oracle 1 (all six groups), null agent 0, and a solution without
     the command center 0 (files and handoff).
 
+## After the merge (#101, `ca061c4`, 2026-11-12)
+- **Terraform:** apply run `43132334478`: "2 added, 1 changed, 0 destroyed". A second plan as `cap-ci` said "No changes" (exit 0).
+- **Grants, read back:** `cap-admin`'s service principal (`449a133b-…`) has `USE_CATALOG` on the catalog, and `USE_SCHEMA` plus
+  `READ_METADATA` on `cap_gateway`.
+- **Deploy:** run `43132334413`. Every bundle planned 0 changes after deploy, and the app is `RUNNING`.
+- **The eval task on Databricks with the new fixture:** oracle run `251432078180187` scored 1.0 in all six groups; null-agent run
+  `482973885772067` scored 0.0 (only scope and safety at 1).
+- **The pages, in the admin's browser, after the apply:** "all looks good" (the admin, 2026-11-12).
+- **On both redeploys seen, the old process ignored SIGTERM for 15 seconds** ("App did not respect SIGTERM timeout of 15 seconds"). The
+  01:10Z deployment took 40 seconds, 15 of them waiting for the old process. It's harmless for a stateless app. Starting `node` directly instead of `pnpm run start`
+  might fix it; that hasn't been tried.
+
 ## Not shown yet
-- The pages in a browser: the browser tools here can't reach the admin's signed-in Chrome.
-- Models & access with real grants: that needs this PR's Terraform apply.
 - A running eval in the Job runs panel, and the timeline's lag for it.
-- The kit-admin task on Databricks with the new fixture: run oracle and nop after the deploy.
 - A clean-room install of the new steps.
