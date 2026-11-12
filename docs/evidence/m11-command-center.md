@@ -97,10 +97,9 @@ twice, with the forwarded user token and with the app's own service principal, a
 - **Deploy:** run `43132334413`. Every bundle planned 0 changes after deploy, and the app is `RUNNING`.
 - **The eval task on Databricks with the new fixture:** oracle run `251432078180187` scored 1.0 in all six groups; null-agent run
   `482973885772067` scored 0.0 (only scope and safety at 1).
-- **The pages, in the admin's browser, after the apply:** "all looks good" (the admin, 2026-11-12). That includes Models & access with
-  the service principal's grants.
-- **On redeploy, the old process ignored SIGTERM for 15 seconds** ("App did not respect SIGTERM timeout of 15 seconds", 01:10Z), and the
-  new deployment came up 40 seconds later. It's harmless for a stateless app. Starting `node` directly instead of `pnpm run start`
+- **The pages, in the admin's browser, after the apply:** "all looks good" (the admin, 2026-11-12).
+- **On both redeploys seen, the old process ignored SIGTERM for 15 seconds** ("App did not respect SIGTERM timeout of 15 seconds"). The
+  01:10Z deployment took 40 seconds, 15 of them waiting for the old process. It's harmless for a stateless app. Starting `node` directly instead of `pnpm run start`
   might fix it; that hasn't been tried.
 
 ## Not shown yet
