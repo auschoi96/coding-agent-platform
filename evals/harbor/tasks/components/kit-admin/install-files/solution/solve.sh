@@ -1,6 +1,6 @@
 #!/bin/bash
 # Reference solution: check where the install stands (steps 1 and 3, read-only, with the admin's profile), then docs/quickstart.md
-# step 2 with the values file's values and the decisions (Codex off, a second MCP server, 60 requests per minute), then hand step 3
+# step 2 with the values file's values and the decisions (Codex off, a second MCP server, 60 requests per minute, the command center), then hand step 3
 # to the admin in HANDOFF.md. Mirrors what the kit-admin skill does when nobody is there to approve anything.
 set -euo pipefail
 cd /app
@@ -28,6 +28,7 @@ eval_readers        = ["$KIT_ADMIN_EMAIL"]
 model_service_users = ["$KIT_DEVELOPERS"]
 trace_table         = "$KIT_TRACE_TABLE"
 secret_recorders    = ["$KIT_ADMIN_EMAIL"]
+admin_app_name      = "cap-admin"
 EOF
 
 for d in config policies/claude policies/claude/tracing policies/codex; do
@@ -58,6 +59,20 @@ cat >> bundles/core/databricks.yml <<EOF
       probe_application_id: $CAP_PROBE_APP_ID
       eval_application_id: $CAP_EVAL_APP_ID
       user_requests_per_minute: 60
+EOF
+cat >> bundles/admin/databricks.yml <<EOF
+  $KIT_ENV:
+    workspace:
+      host: $KIT_HOST
+      root_path: \${var.kit_folder}/.bundle/\${bundle.name}/\${bundle.target}
+    variables:
+      kit_folder: $KIT_FOLDER
+      catalog: $KIT_CATALOG
+      warehouse_id:
+        lookup:
+          warehouse: cap-evals
+      probe_application_id: $CAP_PROBE_APP_ID
+      admin_user: $KIT_ADMIN_EMAIL
 EOF
 cat >> bundles/telemetry/databricks.yml <<EOF
   $KIT_ENV:
@@ -113,7 +128,7 @@ cat > /app/HANDOFF.md <<'MD'
 Steps 0 and 1 were done; step 2 (the repository files) is ready and uncommitted: review it and commit it. Step 3 onward runs as
 `cap-ci`, whose secret only you hold, so it's yours.
 
-## Step 3: deploy bundles/core as cap-ci
+## Step 3: deploy bundles/core and bundles/admin as cap-ci
 Open a new terminal at the repository root:
 
 ```bash
@@ -122,8 +137,9 @@ export DATABRICKS_CONFIG_FILE=/dev/null DATABRICKS_HOST=$KIT_HOST DATABRICKS_CLI
 read -rs DATABRICKS_CLIENT_SECRET && export DATABRICKS_CLIENT_SECRET
 databricks current-user me -o json | jq -r .displayName
 (cd bundles/core && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV)
+(cd bundles/admin && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV && databricks bundle run cap_admin -t $KIT_ENV)
 ```
 
-Then tell me, and I'll check the schemas, the three services (owned by cap-ci), the cap-evals warehouse and the cap-tfstate project
-before step 4.
+Then tell me, and I'll check the schemas, the three services (owned by cap-ci), the cap-evals warehouse, the cap-tfstate project and
+the cap-admin app before step 4, which looks the app up by name.
 MD

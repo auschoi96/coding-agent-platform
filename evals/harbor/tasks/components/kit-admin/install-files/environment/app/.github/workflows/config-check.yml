@@ -19,6 +19,7 @@ on:
       # Files the kit-admin eval's fixture copies (its fixture-paths.txt), and the fixture itself.
       - "README.md"
       - "docs/**"
+      - "bundles/admin/databricks.yml"
       - "bundles/telemetry/databricks.yml"
       - "bundles/evals/databricks.yml"
       - "infra/terraform/workspace/variables.tf"

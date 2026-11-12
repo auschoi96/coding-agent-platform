@@ -30,3 +30,6 @@ provisioning_client_id    = "cc63f8c8-b32c-41ff-87fa-8b4c7c31ffc0"
 
 # Records kit SP secret expiry for the command center when minting (command_center.tf).
 secret_recorders = ["austin.choi@databricks.com"]
+
+# The command center app (bundles/admin): its service principal gets read-only grants on cap_gateway (command_center.tf).
+admin_app_name = "cap-admin"

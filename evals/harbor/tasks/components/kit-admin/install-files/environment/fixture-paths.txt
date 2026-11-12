@@ -9,6 +9,7 @@ config/dev
 policies
 bundles/core/databricks.yml
 bundles/core/resources
+bundles/admin/databricks.yml
 bundles/telemetry/databricks.yml
 bundles/evals/databricks.yml
 infra/terraform/workspace/env/dev.tfvars

@@ -34,7 +34,7 @@ resource "databricks_sql_table" "ci_runs" {
   table_type         = "MANAGED"
   data_source_format = "DELTA"
   warehouse_id       = var.warehouse_id
-  comment            = "One row per run of the kit's low-frequency workflow jobs (bundles, terraform-workspace, policy-accept, config-check, sandbox-images), appended by the job's last step as cap-ci: what ran, on which commit, and how it ended. Not the scheduled probes: each write wakes a SQL warehouse, and probe health is already in the usage rows (requester cap-probe). GitHub keeps the logs."
+  comment            = "One row per target per run of the kit workflows that hold cap-ci's credentials (bundles, terraform-workspace), appended by the job's last steps as cap-ci: what ran, on which commit, the plan's counts and how it ended. Not the scheduled probes: each write wakes a SQL warehouse, and probe health is already in the usage rows (requester cap-probe). GitHub keeps the logs."
   properties = {
     "delta.appendOnly" = "true"
   }
