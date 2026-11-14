@@ -22,7 +22,7 @@ numbers are stable; other kit documents refer to them ("gap 46"). Dates are when
 | 13 | No priority tiers, per-team quotas or regional placement for agent sessions | Optional layer, not built: Omnigent automations with cost caps |
 | 14 | Sandbox: no SP identity, no Jobs task type, fixed size | Robot user; Omnigent automations are an optional layer, not built |
 | 15 | Managed Omnigent: automations, Slack, GitHub app, CEL custom policies enabled? | Optional layer, not built; with self-hosted Omnigent on Apps as the fallback |
-| 16 | No server-side harness version pin | MDM packages |
+| 16 | No server-side harness version pin | `config/<env>/client.json` pins the versions per environment, and config-check keeps the eval Jobs on them; MDM packages or a manual install put them on machines |
 | 17 | GitHub environment required reviewers need a paid plan / public repo; only one reviewer must approve | Rulesets for PR approvals |
 | 18 | Agent Bricks: Runtime Store retention; chat-UI cross-actor memory routes; OBO 1h / no recovery; hashed `actor_id` | Only relevant if customers deploy agents |
 | 19 | UC skill revocation latency undocumented | Not yet measured |

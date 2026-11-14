@@ -14,6 +14,8 @@ change ships"). `docs/admin-playbook.md` section 6 is the procedure behind most 
 Files by environment `<env>`:
 - `config/<env>/coding-agent-config.json`: what `ug` gives developers (agents, models, defaults, MCP servers, skills, smart defaults).
 - `config/<env>/kill-switch.json`: org services whose grants are cut.
+- `config/<env>/client.json`: the versions developer machines get (`ug`, Claude Code, Codex, the Databricks CLI). Nothing installs
+  from it yet; the eval Jobs follow it, through the `bundles/evals` target.
 - `infra/terraform/workspace/env/<env>.tfvars`: who gets access, extra org services, tracing.
 - `bundles/core/resources/model_services.yml`: the kit's three org services, shared by every environment.
   `bundles/core/resources/model_services_<env>.yml`: an environment's own services.
@@ -168,11 +170,19 @@ skill to Unity Catalog, which also needs customer storage behind an external loc
 - **Recreating or renaming the app** gives it a new service principal: ship `bundles/admin` first, set `admin_app_name` to the name if it
   changed, then Terraform, so the read-only grants follow.
 
-## Alerts, the eval schedule and harness versions
+## Alerts, the eval schedule and client versions
 - **Usage alerts:** `alert_pause_status` and the thresholds (`success_slo`, `ttfb_p95_ms`, `usage_freshness_minutes`,
   `runaway_requests_per_hour`, …) under `variables:` in the `bundles/telemetry` target; turning them on costs warehouse time (quickstart).
   Ship `bundles/telemetry`.
 - **Nightly canary:** `canary_pause_status` and `canary_cron` in the `bundles/evals` target; reviewers in `integrity_reviewers` there and
   in the tfvars' `eval_readers`. Ship `bundles/evals` (and Terraform for readers).
-- **Harness versions:** `docs/toolchain.md`, the evals target's `claude_code_version` and `codex_version`, and `clients/Dockerfile`, all
-  together; then the MDM packages or file management. Run both eval Jobs after the deploy (playbook section 7).
+- **Harness and `ug` versions:** playbook section 6, "Change a harness or `ug` version". Edit `config/<env>/client.json` (staging
+  first) and run the static checks: the step "Client pins agree with config/<env>/client.json" names every copy that must change with it, which for the admin's environment
+  is `claude_code_version` and `codex_version` under `variables:` in its `bundles/evals` target. It also fails when the pinned Claude
+  Code, Codex or Databricks CLI is older than the pinned `ug`'s minimum, because `ug` would then upgrade it to the latest release by
+  itself: offer a newer version, not a way around the check. Leave the kit's own copies alone (`config/dev`, and `clients/Dockerfile`,
+  `evals/harbor/harbor_job.py`, `docs/toolchain.md` and quickstart step 8, which follow it; rule 7). For a new Codex version, say the
+  model catalog may need rebuilding (`policies/codex/README.md`, "Model catalog"). Ship `bundles/evals` and run both eval Jobs after the
+  deploy (`operate.md`, "Run an eval"). Then the machines, a handoff, since nothing updates them by itself: with MDM, a package with the
+  harnesses and the Databricks CLI at the new versions (and, for a new `ug_mdm.commit`, the pinned script in the MDM policy, both
+  checksums computed again from the reviewed script); without MDM, a reinstall checklist (quickstart step 8).

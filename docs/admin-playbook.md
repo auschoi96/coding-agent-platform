@@ -98,9 +98,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   allowlist, the standard tier, optionally the strict and tracing tiers. Rotate `cap-provisioning`'s secret often: it sits in every
   device's policy. On this path Claude Code gets only connection-backed MCP services (gap 59) and no workspace skills (gap 62).
 - **Without MDM** (Linux, Windows, or no MDM): install the routing file, the MCP allowlist and the tiers with file management or by hand,
-  and each developer installs `ug` (v0.2.1) and runs `ug configure`. Model changes mean redeploying the routing file too.
-- **Either way:** pin the harness versions (`docs/toolchain.md`); `policies/claude/README.md` and `policies/codex/README.md` list the
-  files.
+  and each developer installs `ug` and runs `ug configure`. Model changes mean redeploying the routing file too.
+- **Either way:** install the versions in `config/<env>/client.json`: `ug`, Claude Code, Codex and the Databricks CLI (quickstart
+  step 8). Nothing on the machines reads that file; the MDM package and policy, or whoever installs by hand, carry its values.
+  `policies/claude/README.md` and `policies/codex/README.md` list the files.
 - **Tiers.** Standard: no bypass mode, managed hooks and MCP allowlist only, no external marketplaces, no bundled skills (so the skills you roll out keep their place in the model's skill listing, section 6), and the model cannot read Databricks credential files. Strict adds
   managed-only permission rules and no Remote Control. `policy-accept.yml` tries to undo each setting as a user on every PR.
 - **Optional MLflow tracing tier** (Claude Code): a managed, force-enabled plugin writes finished sessions, **prompts and responses in
@@ -117,9 +118,9 @@ has no error-code column), or the budget block (its response is undocumented). T
 
 ## 6. Rolling out a change: staging, evals, production
 - **One installation per environment.** Install the kit once per workspace from the same repository (`docs/quickstart.md` with
-  `KIT_ENV=staging` in the staging workspace, then `KIT_ENV=prod`). Each has its own `config/<env>/`, `policies/*/<env>/`,
-  `env/<env>.tfvars` and bundle targets. A change lands in staging first, by pull request, and reaches production in a second pull
-  request that makes the same change in the `prod` files. Roll back by reverting the pull request. The coding-agent config is one per
+  `KIT_ENV=staging` in the staging workspace, then `KIT_ENV=prod`). Each has its own `config/<env>/` (client versions included),
+  `policies/*/<env>/`, `env/<env>.tfvars` and bundle targets. A change lands in staging first, by pull request, and reaches production
+  in a second pull request that makes the same change in the `prod` files. Roll back by reverting the pull request. The coding-agent config is one per
   workspace, so there are no cohorts inside a workspace: the staging workspace is the canary.
 - **What a change touches:**
 
@@ -129,14 +130,19 @@ has no error-code column), or the budget block (its response is undocumented). T
   | MCP server | its Unity Catalog name (gap 63) | the MCP service (a `system.ai` one, or yours in `bundles/core` `mcp_services`); `mcp_servers.names` in the config; the allowlists `policies/claude/<env>/.../55-cap-mcp.json`, `policies/codex/<env>/managed_config.toml` and `policies/codex/standard/requirements.toml` | Terraform CI; MDM or file management for the allowlists |
   | Skill | a folder, `skills/<name>/v<N>`, published as the Unity Catalog skill `<name>-v<N>` (`skills/README.md`) | `skills/`; `skills.names` in the config | Terraform CI (publishing to Unity Catalog is blocked in the kit's own workspace, gap 41) |
   | Policy tier | the files | `policies/claude/<tier>`, `policies/codex/standard` | MDM or file management; `policy-accept.yml` checks it |
-  | Harness or `ug` version | the pin | `docs/toolchain.md`, the eval bundle's `claude_code_version` and `codex_version`, the client image | MDM packages; the eval Jobs |
+  | Harness or `ug` version | the pin | `config/<env>/client.json`, plus the copies config-check names (the environment's `bundles/evals` target: `claude_code_version`, `codex_version`) | bundles CI for the eval Jobs; the MDM package and policy, or a reinstall by hand without MDM |
 
   `.github/workflows/config-check.yml` fails a pull request whose config names an MCP server that an allowlist misses, a skill
   version that has no folder, or an org service that `bundles/core` doesn't create for that environment or that Terraform doesn't grant
   (the kit's three, or `extra_model_services`); it also fails a kill switch that names no org service, a Codex catalog whose models
   differ from Codex's list in the config, and a Claude Code routing drop-in whose `availableModels`, picker or defaults differ from
-  Claude Code's list in the config. It also keeps the admin skill's eval fixture equal to the files it copies, so a change to the
-  quickstart, the `dev` folders or the bundle targets refreshes it in the same pull request (the fixture's `README.md` has the loop).
+  Claude Code's list in the config. For client versions, it fails when a copy differs from `config/<env>/client.json` (the
+  environment's `claude_code_version` and `codex_version` in `bundles/evals`; for the kit's own `config/dev`, also `clients/Dockerfile`,
+  `evals/harbor/harbor_job.py`, `docs/toolchain.md` and quickstart step 8), when the `ug` tag no longer points at `ug.commit`, and when
+  the pinned Claude Code, Codex or Databricks CLI is older than the pinned `ug`'s minimum (`ug` would upgrade it to the latest release
+  by itself). An eval target without its environment's `client.json` fails too. It
+  also keeps the admin skill's eval fixture equal to the files it copies, so a change to the quickstart, the `dev` folders or the bundle
+  targets refreshes it in the same pull request (the fixture's `README.md` has the loop).
 - **The canary tests what you ship.** Both eval Jobs give every trial the published coding-agent config's MCP servers and skills, read
   at run time (Job parameter `shipped_components`, default `config`; a skill `<name>-v<N>` is the folder `skills/<name>/v<N>`). A change
   to the published set is judged like a policy change, against the slot's earlier nights, so a promoted component that breaks a task
@@ -167,6 +173,21 @@ has no error-code column), or the budget block (its response is undocumented). T
   for the `mcp-sql` tasks, Genie One can read the same data. To measure a component on its own, as the kit's evidence did, add
   `shipped_components=none` to both runs. The kit's example, and the
   evidence that the gate tells a good version from a broken one, is the `release-notes` skill (`docs/evidence/m7-component-evals.md`).
+- **Change a harness or `ug` version.** `config/<env>/client.json` decides it for each environment, so a version reaches staging first:
+  1. **Pin it:** in a pull request, edit `config/staging/client.json`. Config-check names every copy that must change with it: set
+     `claude_code_version` and `codex_version` under `variables:` in the `staging` target of `bundles/evals/databricks.yml` (the
+     bundle's defaults are the kit's own pins, `config/dev/client.json`). For a new Codex version, check whether the model catalog
+     needs rebuilding (`policies/codex/README.md`, "Model catalog").
+  2. **Measure it:** after the merge, CI deploys `bundles/evals`, and the eval Jobs install the new version in every trial. Start both
+     once (section 7, "Nightly canary, and runs after a change"); the gate compares the run with the slot's earlier nights, like a
+     policy change.
+  3. **Put it on the machines:** nothing installs it by itself. With MDM, a new package with the harnesses and the Databricks CLI at
+     the new versions and, for a new `ug_mdm.commit`, the pinned script in the MDM policy with both checksums computed again (quickstart
+     step 8). Without MDM, whoever manages the machines reinstalls the harnesses, and developers reinstall `ug` at the new tag.
+  4. **Promote it:** the same change in `config/prod/client.json` and the `prod` target, in a second pull request.
+
+  A kit update that changes the bundle's defaults makes config-check fail for any environment whose target doesn't set them, until
+  that environment's `client.json` or target says which version it runs.
 
 ## 7. Routine work
 - **Rotate service-principal secrets before they expire.** The CI and probe secrets last 30 days. Mint a new one into the same Unity Catalog
@@ -208,7 +229,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   `cap-evals` experiment: the variant as params, outcome counts, Harbor's pass@k and tokens as metrics, Harbor's job files as artifacts.
 - **Nightly canary, and runs after a change.** Both eval Jobs run every night at 07:00 UTC with 5 attempts per task (bundle variables
   `canary_cron` and `canary_pause_status`; set the latter to `PAUSED` to stop it). The kit adds no CI trigger. After you merge a change to
-  the model services, `policies/claude`, `config/` or the harness pins, start the Jobs once it has deployed:
+  the model services, `policies/claude` or `config/` (the harness pins in `client.json` included), start the Jobs once it has deployed:
   `databricks bundle run cap_harbor_regression` and `databricks bundle run cap_harbor_codex` from `bundles/evals`, or `databricks jobs run-now`.
   Before merging a change to a suite or task, check it without running anything (Python 3.12 with the Jobs' pins, `harbor @
   git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d`, `databricks-sdk==0.158.0`, `dockerfile-parse`;

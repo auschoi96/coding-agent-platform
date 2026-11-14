@@ -26,8 +26,8 @@ renamed to the org service, and the standard tier's `model_catalog_json` makes C
 - **How it was built:** `dev/model-catalog.json` is `codex debug models --bundled` (Codex 0.166.0, Apache-2.0) entry `gpt-6.1-sol`, with
   `slug`, `display_name`, `description`, `visibility` and `priority` changed. The `ultra` effort is removed because the gateway's model
   accepts only `low` to `max`.
-- **When to rebuild it:** whenever the Codex pin or a Codex model service in the coding-agent config changes. The file must list every
-  Codex model service the config enables.
+- **When to rebuild it:** whenever the Codex pin (`codex` in `config/<env>/client.json`) or a Codex model service in the coding-agent
+  config changes. The file must list every Codex model service the config enables.
 
 `standard/requirements.toml` is the standard tier:
 - approval policies `untrusted`/`on-request`/`never` and sandbox modes `read-only`/`workspace-write`. Disallowed user or `-c` values fall
