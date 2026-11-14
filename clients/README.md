@@ -1,10 +1,11 @@
 # clients/
 
-`Dockerfile` is the E2E "developer machine": stock `ubuntu:24.04`, Claude Code and the Databricks CLI pre-installed at pinned versions
-(what MDM packages do on a real fleet), and the kit's Claude Code drop-ins: routing from `policies/claude/<env>/managed-settings.d/` and the
-standard policy tier from `policies/claude/standard/managed-settings.d/` (see `policies/claude/README.md`).
-`ug` is provisioned at run time by ug's official MDM bootstrap (`databricks/unity-gateway` v0.2.1, `scripts/mdm-bootstrap.sh`, checksum-pinned)
-and used unchanged. The kit ships no script.
+`Dockerfile` is the E2E "developer machine": stock `ubuntu:24.04`, Claude Code, Codex and the Databricks CLI pre-installed at the versions
+in `config/dev/client.json` (what MDM packages do on a real fleet; config-check fails when the `Dockerfile` differs from it), and the
+kit's Claude Code drop-ins: routing from `policies/claude/<env>/managed-settings.d/` and the standard policy tier from
+`policies/claude/standard/managed-settings.d/` (see `policies/claude/README.md`).
+`ug` is provisioned at run time by ug's official MDM bootstrap (`databricks/unity-gateway` at `config/dev/client.json`'s `ug.tag`;
+`scripts/mdm-bootstrap.sh`, checksum-pinned) and used unchanged. The kit ships no script.
 
 ```bash
 docker build -f clients/Dockerfile -t cap/client-e2e:dev .     # from the repo root

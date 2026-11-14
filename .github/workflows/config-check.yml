@@ -2,8 +2,9 @@
 # (docs/admin-playbook.md section 6). Every MCP server the config names is in that environment's Claude Code allowlist, its Codex managed
 # config and the standard tier's allowlist, and nothing else is; every skill it names is <name>-v<N> with a folder skills/<name>/v<N>;
 # every agent's default models are in its static model list, and Claude Code's list equals the routing drop-in's availableModels and
-# model picker (the path without MDM), whose defaults are in it too.
-# It reads only the repository, so it runs on GitHub's hosted runners.
+# model picker (the path without MDM), whose defaults are in it too. Each environment's client.json pins what developer machines run,
+# and every copy of those versions agrees with it.
+# It needs no workspace access, so it runs on GitHub's hosted runners; the last step also reads public GitHub sources at the pinned commits.
 name: config-check
 
 on:
@@ -16,6 +17,9 @@ on:
       - "infra/terraform/workspace/env/**"
       - ".agents/skills/**"
       - ".claude/skills/**"
+      # Copies of client.json's versions.
+      - "clients/Dockerfile"
+      - "evals/harbor/harbor_job.py"
       # Files the kit-admin eval's fixture copies (its fixture-paths.txt), and the fixture itself.
       - "README.md"
       - "docs/**"
@@ -182,5 +186,167 @@ jobs:
               | map(select(. != null) | sub("[[]1m[]]$"; "") | select(. as $v | ($l | index($v)) == null)) | .[]' "$drop")
             [ -z "$bad" ] || fail "$drop" "$env: defaults not in Claude Code's model_services: $bad"
             echo "$env: Claude Code lists $(jq -r 'length' <<< "$want") models in the config and the drop-in"
+          done
+          exit $status
+      # config/<env>/client.json is the admin's one place for the versions developer machines run. Each environment's eval Jobs test
+      # them (its bundles/evals target), and every eval target has an environment; the kit's own copies (client image, harbor_job.py's
+      # default, docs/toolchain.md, quickstart step 8) follow config/dev. Offline; the next step checks the pins against upstream.
+      - name: Client pins agree with config/<env>/client.json
+        shell: bash
+        run: |
+          status=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          ug_url=git+https://github.com/databricks/unity-gateway
+          ug_installs() { grep -o "$ug_url[^\" ]*" "$1" || true; }
+          evals=bundles/evals/databricks.yml
+          for pins in config/*/client.json; do
+            env=$(basename "$(dirname "$pins")")
+            if ! jq -e 'type == "object"' "$pins" > /dev/null 2>&1; then fail "$pins" "$env: not a JSON object"; continue; fi
+            get() { jq -r "($1)? // \"\"" "$pins"; }
+            tag=$(get .ug.tag); commit=$(get .ug.commit); mdm=$(get .ug_mdm.commit)
+            claude=$(get .claude_code); codex=$(get .codex); cli=$(get .databricks_cli)
+            before=$status; status=0
+            for v in "claude_code=$claude" "codex=$codex" "databricks_cli=$cli"; do
+              [[ ${v#*=} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$pins" "$env: ${v%%=*} \"${v#*=}\" isn't a version like 1.2.3"
+            done
+            [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$pins" "$env: ug.tag \"$tag\" isn't a release tag like v1.2.3"
+            [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "$pins" "$env: ug.commit isn't a full commit SHA"
+            [[ -z $mdm || $mdm =~ ^[0-9a-f]{40}$ ]] || fail "$pins" "$env: ug_mdm.commit isn't a full commit SHA"
+            # Compare nothing until the file itself is well formed.
+            [ $status = 0 ] || continue
+            status=$before
+            if E="$env" yq -e '.targets | has(env(E))' "$evals" > /dev/null 2>&1; then
+              for v in "claude_code_version=$claude" "codex_version=$codex"; do
+                have=$(E="$env" V="${v%%=*}" yq -o=json -I=0 \
+                  '.targets[env(E)].variables[env(V)] as $o | ((($o | select(tag == "!!map") | .default) // $o) // .variables[env(V)].default)' "$evals")
+                [ "$have" = "\"${v#*=}\"" ] || fail "$evals" "$env: ${v%%=*} is $have, not \"${v#*=}\" ($pins): set it under targets.$env.variables"
+              done
+            else
+              echo "$env: $evals has no target $env, so no eval Jobs to compare"
+            fi
+            if [ "$env" = dev ]; then
+              # A copy that isn't there can't disagree (the kit-admin eval's fixture has neither of the first two files).
+              df=clients/Dockerfile
+              if [ -f "$df" ]; then
+                arg() { sed -n "s/^ARG $1=//p" "$df"; }
+                [ "$(arg CLAUDE_CODE_VERSION)" = "$claude" ] || fail "$df" "CLAUDE_CODE_VERSION isn't $claude ($pins)"
+                [ "$(arg CODEX_VERSION)" = "$codex" ] || fail "$df" "CODEX_VERSION isn't $codex ($pins)"
+                [ "$(arg UG_COMMIT)" = "$commit" ] || fail "$df" "UG_COMMIT isn't $commit ($pins)"
+                [ "$(sed -n 's/^ENV UG_INSTALL_SPEC=//p' "$df")" = "$ug_url@$tag" ] || fail "$df" "UG_INSTALL_SPEC isn't $ug_url@$tag ($pins)"
+              fi
+              hj=evals/harbor/harbor_job.py
+              if [ -f "$hj" ]; then
+                [ "$(sed -n 's/.*"--agent-version", default="\([^"]*\)".*/\1/p' "$hj")" = "$claude" ] || fail "$hj" "--agent-version's default isn't $claude ($pins)"
+              fi
+              tc=docs/toolchain.md
+              if [ -f "$tc" ]; then
+                row() { awk -F'|' -v l="$1" '{c = $2; gsub(/^ +| +$/, "", c)} c == l {print $3; exit}' "$tc" | sed 's/^ *//; s/ *$//'; }
+                [ "$(row 'Claude Code')" = "$claude" ] || fail "$tc" "the Claude Code row isn't $claude ($pins)"
+                [ "$(row 'Codex CLI')" = "$codex" ] || fail "$tc" "the Codex CLI row isn't $codex ($pins)"
+                [ "v$(row 'Unity Gateway CLI (`ug`)')" = "$tag" ] || fail "$tc" "the ug row isn't ${tag#v} ($pins)"
+                # The MDM path's ug: ug_mdm while it differs, else ug.
+                short=$(row '`ug` on the MDM path' | sed -n 's/^`\([0-9a-f]\{7,\}\)`.*/\1/p')
+                [[ -n $short && ${mdm:-$commit} == "$short"* ]] || fail "$tc" "the ug on the MDM path row isn't ${mdm:-$commit} ($pins)"
+                for i in $(ug_installs "$tc"); do [ "$i" = "$ug_url@$tag" ] || fail "$tc" "installs $i, not $ug_url@$tag ($pins)"; done
+              fi
+              qs=docs/quickstart.md
+              if [ -f "$qs" ]; then
+                n=0
+                for i in $(ug_installs "$qs"); do n=$((n + 1)); [ "$i" = "$ug_url@$tag" ] || fail "$qs" "installs $i, not $ug_url@$tag ($pins)"; done
+                [ $n -gt 0 ] || fail "$qs" "step 8 doesn't install $ug_url@$tag ($pins)"
+                [ "$(sed -n 's/^ *UG=\([0-9a-f]\{40\}\)$/\1/p' "$qs")" = "${mdm:-$commit}" ] || fail "$qs" "step 8's UG= isn't ${mdm:-$commit} ($pins)"
+              fi
+            fi
+            echo "$env: claude_code $claude, codex $codex, databricks_cli $cli, ug $tag${mdm:+ (MDM ${mdm:0:7})}"
+          done
+          for t in $(yq -r '.targets // {} | keys | .[]' "$evals"); do
+            [ -f "config/$t/client.json" ] || fail "$evals" "target $t has no config/$t/client.json, so its eval Jobs test versions no machine is pinned to"
+          done
+          exit $status
+      # The pins against upstream: the ug tag still names ug.commit; the harnesses and the Databricks CLI meet each pinned ug's minimums,
+      # below which ug upgrades them to the latest release by itself (src/ucode/agents/claude.py, codex.py, databricks.py, custom_oauth.py);
+      # the client image's setup-cli commit installs databricks_cli; quickstart step 8's checksums are macos-provision.sh's at its commit,
+      # before and after the one-line pin edit. Reads public GitHub, so the kit-admin eval's grader skips this step.
+      - name: Client pins match ug's and setup-cli's sources at the pinned commits
+        # The kit-admin eval's grader skips this step by its id.
+        id: client-pins-upstream
+        shell: bash
+        run: |
+          status=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          raw=https://raw.githubusercontent.com
+          fetch() { curl -fsS --retry 3 "$raw/$1"; }
+          at_least() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$2" ]; }
+          # A version constant in ug's source as 1.2.3; empty if it isn't defined, "unparsable" if it is in another form.
+          constant() {
+            local line v
+            line=$(grep -E "^$1 *[:=]" "$2" | head -1) || true
+            [ -n "$line" ] || return 0
+            v=$(sed -n "s/^$1 = (\([0-9]*\), *\([0-9]*\), *\([0-9]*\))\$/\1.\2.\3/p" <<< "$line")
+            echo "${v:-unparsable}"
+          }
+          for pins in config/*/client.json; do
+            env=$(basename "$(dirname "$pins")")
+            # A malformed file is the previous step's to report.
+            jq -e 'type == "object"' "$pins" > /dev/null 2>&1 || continue
+            get() { jq -r "($1)? // \"\"" "$pins"; }
+            tag=$(get .ug.tag); commit=$(get .ug.commit); mdm=$(get .ug_mdm.commit)
+            claude=$(get .claude_code); codex=$(get .codex); cli=$(get .databricks_cli)
+            [[ $tag =~ ^v[0-9.]+$ && $commit =~ ^[0-9a-f]{40}$ && ( -z $mdm || $mdm =~ ^[0-9a-f]{40}$ ) ]] || continue
+            [[ $claude =~ ^[0-9.]+$ && $codex =~ ^[0-9.]+$ && $cli =~ ^[0-9.]+$ ]] || continue
+            refs=$(git ls-remote https://github.com/databricks/unity-gateway "refs/tags/$tag" "refs/tags/$tag^{}") || refs=""
+            # An annotated tag's ^{} line is its commit.
+            got=$(awk -v r="refs/tags/$tag^{}" '$2 == r {print $1}' <<< "$refs")
+            [ -n "$got" ] || got=$(awk -v r="refs/tags/$tag" '$2 == r {print $1}' <<< "$refs")
+            [ "$got" = "$commit" ] || fail "$pins" "$env: ug tag $tag is ${got:-unreadable} upstream, not ug.commit $commit"
+            for c in $commit $mdm; do
+              src=$(mktemp -d)
+              for f in agents/claude agents/codex databricks custom_oauth; do
+                fetch "databricks/unity-gateway/$c/src/ucode/$f.py" > "$src/${f#agents/}.py" || { fail "$pins" "$env: can't read ug's src/ucode/$f.py at $c"; continue 2; }
+              done
+              for spec in "Claude Code|$claude|claude|MINIMUM_CLAUDE_VERSION|required" \
+                          "Codex|$codex|codex|MINIMUM_CODEX_VERSION|required" \
+                          "Codex|$codex|codex|MINIMUM_SMART_ROUTING_CODEX_VERSION|" \
+                          "Databricks CLI|$cli|databricks|MIN_DATABRICKS_CLI_VERSION|required" \
+                          "Databricks CLI|$cli|databricks|SKILLS_MCP_MIN_DATABRICKS_CLI_VERSION|" \
+                          "Databricks CLI|$cli|custom_oauth|CUSTOM_OAUTH_CLI_MIN_VERSION|"; do
+                IFS='|' read -r name have file const required <<< "$spec"
+                min=$(constant "$const" "$src/$file.py")
+                if [ -z "$min" ]; then
+                  [ -z "$required" ] || fail "$pins" "$env: ug at $c has no $const; update this check"
+                elif [ "$min" = unparsable ]; then
+                  fail "$pins" "$env: ug at $c defines $const in a form this check can't read; update it"
+                elif ! at_least "$have" "$min"; then
+                  fail "$pins" "$env: $name $have is below ug $c's $const $min, so ug would upgrade it to the latest release"
+                fi
+              done
+            done
+            if [ "$env" = dev ]; then
+              df=clients/Dockerfile
+              if [ -f "$df" ]; then
+                sc=$(sed -n 's/^ARG DATABRICKS_SETUP_CLI_COMMIT=//p' "$df")
+                v=$(fetch "databricks/setup-cli/$sc/install.sh" | sed -n 's/^VERSION="\([^"]*\)"$/\1/p') || v=""
+                [ "$v" = "$cli" ] || fail "$df" "DATABRICKS_SETUP_CLI_COMMIT installs CLI ${v:-unreadable}, not $cli ($pins)"
+              fi
+              qs=docs/quickstart.md
+              if [ -f "$qs" ]; then
+                # The commit step 8 downloads (the previous step compares it with client.json).
+                m=$(sed -n 's/^ *UG=\([0-9a-f]\{40\}\)$/\1/p' "$qs")
+                sums=$(sed -n 's/^ *echo "\([0-9a-f]\{64\}\)  macos-provision\.sh".*/\1/p' "$qs")
+                tmp=$(mktemp)
+                if [ -z "$m" ]; then
+                  fail "$qs" "step 8 has no UG=<commit> line"
+                elif fetch "databricks/unity-gateway/$m/scripts/mdm/macos-provision.sh" > "$tmp"; then
+                  [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$(sed -n 1p <<< "$sums")" ] || fail "$qs" "step 8's first checksum isn't macos-provision.sh at $m"
+                  # The quickstart's one-line pin edit, which must change the script.
+                  UG="$m" perl -pi -e 's#uv tool install --force "git\+\$UG_REPO"#uv tool install --force "git+\$UG_REPO\@$ENV{UG}"#' "$tmp"
+                  grep -qF "uv tool install --force \"git+\$UG_REPO@$m\"" "$tmp" || fail "$qs" "step 8's pin edit doesn't apply to macos-provision.sh at $m"
+                  [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$(sed -n 2p <<< "$sums")" ] || fail "$qs" "step 8's second checksum isn't the pinned script at $m"
+                else
+                  fail "$qs" "can't read macos-provision.sh at $m"
+                fi
+              fi
+            fi
+            echo "$env: checked ug $tag against ug.commit, and the minimums of ug ${commit:0:7}${mdm:+ and ${mdm:0:7}}"
           done
           exit $status

@@ -30,7 +30,7 @@ limit the kit has; cite its number when one comes up.
 | The admin wants to | Read |
 |---|---|
 | Install the kit in a workspace (first time, or a second environment such as staging or prod) | `install.md` |
-| Change models, which models each harness shows, defaults, who may use them, harnesses, MCP servers, skills, policy tiers, tracing, coding-agent settings, alerts or eval schedules | `change.md` |
+| Change models, which models each harness shows, defaults, who may use them, harnesses, MCP servers, skills, policy tiers, tracing, coding-agent settings, alerts, eval schedules, or the harness and `ug` versions machines get | `change.md` |
 | See health, usage, cost, drift, eval verdicts or expiring secrets; kill or restore a model; run an eval; rotate secrets; handle an incident; see history; remove the kit | `operate.md` |
 
 The three files are next to this one.
@@ -114,7 +114,8 @@ plan or deploy output back wholesale.
 
 ## Static checks
 From the repository root, run each step of `.github/workflows/config-check.yml` (MCP servers, skills and models agree across the config,
-the allowlists, the Codex catalog, `bundles/core` and the Terraform values; no workspace access):
+the allowlists, the Codex catalog, `bundles/core` and the Terraform values, and every copy of a client version agrees with
+`config/<env>/client.json`; no workspace access, but the upstream pin step ("Client pins match ug's and setup-cli's sources at the pinned commits") reads public sources on GitHub):
 
 ```bash
 f=.github/workflows/config-check.yml
@@ -123,8 +124,9 @@ for i in $(seq 0 $(( $(yq '.jobs.check.steps | length' $f) - 1 ))); do
 done
 ```
 
-It needs `jq`, `perl` and `yq` (v4). Without `yq`, say so: with `KIT_CI=github` the pull request runs the same checks; otherwise ask the
-admin to install `yq` (`brew install yq`, or the release binary) before shipping.
+It needs `jq`, `perl`, `yq` (v4), and `git`, `curl` and GitHub access for the upstream pin step. Without `yq`, say so: with
+`KIT_CI=github` the pull request runs the same checks; otherwise ask the admin to install `yq` (`brew install yq`, or the release binary)
+before shipping.
 
 ## How a change ships
 - **`KIT_CI=github`:** commit on a branch and open a pull request (after the admin's OK). CI validates and plans; read the plan in the
@@ -138,6 +140,8 @@ admin to install `yq` (`brew install yq`, or the release binary) before shipping
   the commands with its full path (`install.md`, "Tools").
 - **Then the machines.** Say what each change needs on developer machines: with MDM, a config change reaches devices at the next daily
   run, but files the kit installs (the MCP allowlist, the tiers, the Codex catalog) go out as an MDM package; without MDM, the routing
-  file (which carries Claude Code's model list) and the allowlists are redeployed with file management. A developer signs in with
+  file (which carries Claude Code's model list) and the allowlists are redeployed with file management. A version change in
+  `config/<env>/client.json` reaches no machine by itself: with MDM it's a new package (and, for `ug_mdm.commit`, the pinned script in
+  the MDM policy); without MDM, a reinstall (quickstart step 8). A developer signs in with
   `ug configure` (quickstart step 8), which also installs the config's MCP servers and skills; a published change to them reaches the
-  machine only when they run `ug configure` again (gap 62: a launch doesn't refresh it).
+  machine only when they run `ug configure` again (gap 65: a launch doesn't refresh it).

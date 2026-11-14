@@ -67,6 +67,7 @@ fixed; a missing model or Sandboxes changes Part B.
 | Evals | Deploy the eval layer? | pre-flight check 10 (Sandboxes); about $1.60 a night once the canary runs | yes if Sandboxes answer | `KIT_EVALS`; the `bundles/evals` target |
 | Task images | Build your own eval task images? | needs `cap-image-publisher`, a runner that pulls from Docker Hub, and Artifact Registry; registry versions can't be deleted | no | step 1's optional principal, step 7 |
 | Rollout | MDM (macOS) or file management | quickstart step 8 | the admin's | `KIT_ROLLOUT`; `cap-provisioning` for MDM |
+| Client versions | Which `ug`, Claude Code, Codex and Databricks CLI versions machines get | `config/$KIT_ENV/client.json`, which step 2's copy brings: the versions the kit tested | the kit's; another version is a change after the install (`change.md`, "Harness and `ug` versions") | `client.json` |
 | CI | Set up GitHub Actions now or later | quickstart step 2, "CI" | later: run steps 3 to 5 from this machine first | `KIT_CI` |
 
 `model_services.yml` is shared by every environment in this repository. If another environment is installed already, changing a
@@ -100,7 +101,7 @@ their IDs to the values file, as the admin's profile. Then:
   install's.
 
 **Step 2, repository files.** Create the branch (`git switch -c install-$KIT_ENV`), then run step 2's blocks with the values file loaded:
-the tfvars file (plus the optional principals' lines), the copy of the `dev` folders with its check that prints nothing, the block that
+the tfvars file (plus the optional principals' lines), the copy of the `dev` folders (it brings `client.json`) with its check that prints nothing, the block that
 strips the kit workspace's own extra services (such as `coding_opus`) from the copied config and drop-in, with its check (a `grep`
 that prints names and never fails: read its output, which must be the three `cap_gateway.coding_*` names and the config's MCP
 servers only), any further block the quickstart has there, and the bundle targets (four; three without the command center, whose tfvars
@@ -173,11 +174,14 @@ images are pushed only after the admin has checked them.
 
 **Step 8, developer machines.**
 - **With MDM:** the `cap-provisioning` secret is a handoff. You can prepare the pinned script: run step 8's download, both checksum
-  checks and the one-line edit in a new folder outside the repository, and stop if a checksum fails. Then list the package contents
-  for the enabled harnesses and the chosen tiers from step 8's table (step 8 lists both harnesses; leave out a disabled one), and the harness versions from `docs/toolchain.md`. The admin uploads both to the MDM and
-  scopes the policy to a few pilot machines first.
+  checks and the one-line edit in a new folder outside the repository, and stop if a checksum fails. Step 8's `UG=` must be
+  `config/$KIT_ENV/client.json`'s `ug_mdm.commit`; if it isn't, stop too: the checksums are for that commit only, and the admin reviews
+  the script at theirs first. Then list the package contents for the enabled harnesses and the chosen tiers from step 8's table (step 8
+  lists both harnesses; leave out a disabled one), plus Claude Code, Codex and the Databricks CLI at `client.json`'s versions. The
+  admin uploads both to the MDM and scopes the policy to a few pilot machines first. Mention that the script is written for Jamf Pro
+  (step 8 says what another MDM needs).
 - **Without MDM:** list the files and their destinations for the enabled harnesses and the chosen tiers from step 8's second table, the `ug` install command
-  and the harness pins, as a checklist for whoever manages the machines.
+  (at `client.json`'s `ug.tag`), and Claude Code, Codex and the Databricks CLI at its versions, as a checklist for whoever manages the machines.
 - Either way: try it on a test machine or container first, never on a laptop with another coding-agent setup (step 8 says why).
 
 **Step 9, secrets.** List each kit principal's secret expiry (metadata only, no secret):

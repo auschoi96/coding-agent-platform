@@ -61,7 +61,7 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 | Prerequisite | Scope | Why |
 |---|---|---|
 | Device management or config management that installs the managed settings (`managed-settings.d/` drop-ins for Claude Code, Codex's files in `/etc/codex/`), or someone who installs them on each machine | Required | The managed files are what enforce the policy tiers on a bare `claude` or `codex` (`m1-client-e2e.md`). |
-| Claude Code, Codex and the Databricks CLI pre-installed at the pinned versions | Required | `ug configure` otherwise installs the latest, and installs the Databricks CLI with `sudo` (`m1-client-e2e.md`, `docs/toolchain.md`). |
+| Claude Code, Codex and the Databricks CLI pre-installed at the versions in `config/<env>/client.json` | Required | `ug configure` otherwise installs the latest, and installs the Databricks CLI with `sudo` (`m1-client-e2e.md`, `docs/quickstart.md` step 8). |
 | PyPI and GitHub reachable for `ug`'s install, or a mirror | If your network restricts egress | `ug` installs from its git tag (`UG_INSTALL_SPEC`). |
 | `~/.local/bin` on `PATH` | Required | The managed `apiKeyHelper` runs `ug auth-token`; without it every call fails with `ug: not found` (`m1-probes-t0.md`). |
 | Per-user OAuth (`ug configure` signs people in) for people; an SP and a bearer (`DATABRICKS_BEARER`) for headless use | Required | The CLI's `auth token` is U2M only. |

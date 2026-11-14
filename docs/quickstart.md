@@ -203,7 +203,8 @@ and skip its bundle target below and its deploy in step 3. If you created `cap-i
 reviewers later, add each one to `eval_readers` and to the evals target's `integrity_reviewers` or `session_reviewers` (the online review:
 they read developers' prompts and replies there).
 
-The coding-agent config and the developers' managed files: copy the kit's `dev` folders and swap in your catalog, host and kit folder.
+The coding-agent config, the client versions and the developers' managed files: copy the kit's `dev` folders and swap in your catalog,
+host and kit folder.
 
 ```bash
 for d in config policies/claude policies/claude/tracing policies/codex; do
@@ -230,9 +231,13 @@ jq --arg k "$kit" '([.availableModels[] | select(test($k))][0] | sub("[^.]+$"; "
 grep -rhoE '(cap_gateway|system[.]ai)[.][a-z0-9_-]+' config/$KIT_ENV policies/claude/$KIT_ENV | sort -u   # prints the three cap_gateway.coding_* names, and system.ai.genie_one_mcp
 ```
 
-Leave `config/$KIT_ENV/kill-switch.json` with its empty list. Next, one bundle target per bundle. Each `databricks.yml` also has a `dev`
-target, marked default, that points at the kit's own workspace. Leave it alone, and **always pass `-t $KIT_ENV`** as every command below
-does.
+Leave `config/$KIT_ENV/kill-switch.json` with its empty list. `config/$KIT_ENV/client.json` came with the copy: the versions of `ug`,
+Claude Code, Codex and the Databricks CLI for your developers' machines (step 8). Keep the kit's for a first install: the evals target
+below uses the same Claude Code and Codex versions, and config-check fails a pull request where they differ (`docs/admin-playbook.md`
+section 6 has how to change one).
+
+Next, one bundle target per bundle. Each `databricks.yml` also has a `dev` target, marked default, that points at the kit's own
+workspace. Leave it alone, and **always pass `-t $KIT_ENV`** as every command below does.
 
 ```bash
 cat >> bundles/core/databricks.yml <<EOF
@@ -436,6 +441,12 @@ Two ways to get there, with the same policy files. Both write system-wide files,
 on a laptop that already runs another coding-agent setup. The strict and tracing tiers are opt-in in both (the two READMEs under
 `policies/`). `docs/admin-playbook.md` covers the rest: models, health, routine work and incidents.
 
+The versions come from `config/$KIT_ENV/client.json` (step 2): `ug` (`ug.tag` and `ug.commit` without MDM, `ug_mdm.commit` with it),
+Claude Code (`claude_code`), Codex (`codex`) and the Databricks CLI (`databricks_cli`). Nothing on the machines reads that file: your
+MDM package and policy, or whoever installs by hand, use its values. The commands below carry the kit's own pins (`config/dev/client.json`,
+which config-check keeps them equal to). If yours differ, use yours; for another `ug_mdm.commit`, review the script at that commit and
+compute both of its checksums again.
+
 ### With MDM (macOS; the easiest way if you have one)
 Databricks' [MDM rollout](https://docs.databricks.com/aws/en/ai-gateway/coding-agent-rollout): an MDM policy runs `ug`'s provisioning
 script as root once a day. It installs `ug`, the Databricks CLI, Claude Code and Codex under `/usr/local`, then runs
@@ -449,8 +460,8 @@ change you publish reaches every device at its next daily run. Developers launch
    databricks service-principal-secrets-proxy create $CAP_PROVISIONING_ID -o json \
      --json '{"lifetime": "2592000s", "scopes": ["ai-gateway:read", "unity-catalog:read"]}' | jq -r .secret | pbcopy
    ```
-2. **Pin the script.** `ug`'s `scripts/mdm/macos-provision.sh` reinstalls `ug` from its default branch on every run; the kit pins it to the
-   tested commit with a one-line edit:
+2. **Pin the script.** `ug`'s `scripts/mdm/macos-provision.sh` reinstalls `ug` from its default branch on every run; the kit pins it to
+   `ug_mdm.commit` with a one-line edit:
    ```bash
    UG=83d9e3b5938506ed06474a26d299c5783cf0cb68
    curl -fsSL -o macos-provision.sh "https://raw.githubusercontent.com/databricks/unity-gateway/$UG/scripts/mdm/macos-provision.sh"
@@ -459,8 +470,10 @@ change you publish reaches every device at its next daily run. Developers launch
    echo "8e67dc6994fb63b88041f2b4de40fb7395614ddb24604ae4a9796d286e5ce489  macos-provision.sh" | shasum -a 256 -c -
    pbcopy < macos-provision.sh
    ```
-   Paste it into your MDM and set up the daily policy as the Databricks page describes (in Jamf Pro: parameters 4 to 6 are the
-   workspace URL, `$CAP_PROVISIONING_APP_ID` and the secret). Scope it to a few pilot machines first.
+   Paste it into your MDM and set up the daily policy as the Databricks page describes. The script is written for Jamf Pro: it reads
+   the workspace URL, `$CAP_PROVISIONING_APP_ID` and the secret from Jamf's script parameters 4 to 6 (`$4` to `$6`). With another macOS
+   MDM, adapt the same steps: `ug`'s guide (`scripts/mdm/macos-setup.md`) says it needs a script that runs as root with those three
+   values as its fourth to sixth arguments. Scope it to a few pilot machines first.
 3. **Install the kit's policy files with the same MDM** (a package, before the policy's first run):
 
    | Tool | Files from this repository | Where they go |
@@ -468,8 +481,8 @@ change you publish reaches every device at its next daily run. Developers launch
    | Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/55-cap-mcp.json` (the MCP allowlist) and `policies/claude/standard/managed-settings.d/60-cap-standard.json` (the standard tier). Not `50-cap-gateway.json`: `ug` writes the routing itself. | `/Library/Application Support/ClaudeCode/managed-settings.d/` |
    | Codex | `policies/codex/$KIT_ENV/managed_config.toml` (`ug` keeps its analytics-off line and adds its own keys), `policies/codex/$KIT_ENV/model-catalog.json`, and the standard tier with its MCP allowlist pointed at the shared `ug`: `perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#' policies/codex/standard/requirements.toml` | `/etc/codex/` |
 
-   Also install Claude Code and Codex at the versions in `docs/toolchain.md` into `/usr/local/bin`: the script installs the latest only
-   when they're missing, and never updates them.
+   Also install Claude Code, Codex and the Databricks CLI at `client.json`'s versions into `/usr/local/bin`: the script installs the
+   latest of each only when it's missing, and never updates them. A version change in `client.json` therefore means a new package.
 4. **Developers** run `UG_SKIP_OS_SETTINGS=1 ug claude` or `UG_SKIP_OS_SETTINGS=1 ug codex` (or export the variable in their shell
    profile); a bare `claude` works too. The first launch opens a browser to sign in to Databricks.
 
@@ -487,8 +500,10 @@ Whoever manages each machine installs the files (file management on Linux, or by
 | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/standard/requirements.toml` | `/etc/codex/` (`policies/codex/README.md`) |
 | `ug` | `uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"` | each user; then `ug configure` (signs them in and installs the workspace's MCP servers and skills; again after a config change, gap 65) |
 
-Pin Claude Code and Codex at the versions in `docs/toolchain.md`. Model changes need the routing file updated and redeployed here, because
-it carries the model list. Headless use needs a service principal and a bearer token.
+Install Claude Code, Codex and the Databricks CLI at `client.json`'s versions before the first `ug configure`, which otherwise installs
+the latest of each (the Databricks CLI with `sudo`); the `ug` row's command installs `ug.tag`. After a version change in
+`client.json`, reinstall the same way. Model changes need the routing file updated and redeployed here, because it carries the model
+list. Headless use needs a service principal and a bearer token.
 
 ## 9. Secrets and rotation
 - **Rotate** each SP's secret before its `expire_time` (step 1's `list` command). Mint a new secret (step 1's command), replace it wherever
