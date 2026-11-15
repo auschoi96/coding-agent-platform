@@ -84,7 +84,8 @@ def with_candidates(shipped: list[str], candidates: list[str], key) -> list[str]
 
 
 def mcp_name(fqn: str) -> str:
-    """ug's name for a gateway MCP service, so trials and developers' machines call it the same (system.ai.dbsql: system-ai-dbsql)."""
+    """ug's name for a gateway MCP service, so Claude Code trials and developers' machines call it the same (system.ai.dbsql:
+    system-ai-dbsql). Codex trials prefix it with cap- (below)."""
     return fqn.replace(".", "-")
 
 
