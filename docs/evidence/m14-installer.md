@@ -38,6 +38,11 @@ Runs: `43699773497` (PR #111, before the Codex files were left as published) and
 - No `--env`: an error. The self-copy lands when the published copy can't be read.
 - Under the reviewer's runs: a stale drop-in removed with `sudo -n` (a path with spaces on bash 3.2 too); a failed `npm` puts a native
   `claude` back; a changed published copy is switched to once, without a loop.
+- The review's two known lows, fixed afterwards (2026-11-15). When the volume is known at the start (every update, or an install with
+  `--volume`), the curl, tar and git checks run after the self-update, so a machine without one still receives the admin's fixed
+  installer; an install without `--volume` checks first, as before. The Node and policy notices now name the volume. With `git`
+  removed, main's copy exited without fetching the published installer and the fixed copy switched to it first; with Node removed, the
+  fixed copy's notice ends `--env dev --volume /Volumes/<catalog>/cap_gateway/clients` (the policy notice wasn't run).
 
 ## Reviews
 An independent review found 3 high, 5 medium and 6 low issues in the first version, then 1 medium and 4 low in the second (among them
@@ -52,5 +57,4 @@ as in policy-accept's container.
   the LaunchAgent are untested.
 - The schedule: the container has neither launchd nor systemd, so the timers aren't tested.
 - The `databricks fs cat … | bash -s` pipe and a `sudo` password prompt: CI starts the installer from a file, as root.
-- Known lows: the curl, tar and git checks run before the self-update (a machine without one can't receive a fix); the notices leave
-  out `--volume` when it was given.
+- Known low: in an update, a missing curl, tar or git is only logged (exit 1 every 15 minutes), with no desktop notice like Node's.
