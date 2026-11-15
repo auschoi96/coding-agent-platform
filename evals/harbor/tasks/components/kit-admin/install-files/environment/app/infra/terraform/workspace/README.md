@@ -110,6 +110,13 @@ import the tables before any apply** (`terraform import databricks_sql_table.har
 `harbor_gate_results`, `harbor_integrity`, `harbor_quality` and `cap_obs`'s `ci_runs` and `secret_expiry`). An apply without the
 import would replace the history with an empty table.
 
+## Client files (`clients.tf`)
+
+The volume `cap_gateway.clients` holds what developer machines install: `config/<environment>/client.json` (the pinned `ug`, harness and
+Databricks CLI versions) and the environment's policy files, under their repository paths. `model_service_users` and `cap-probe` get
+`READ_VOLUME`; `cap-ci` owns the volume and is the only writer. A file is uploaded again when its contents change (`md5`). The volume is
+here, not in `bundles/core`, so the volume, its files and its grants are created in one apply.
+
 ## Kill switch
 
 To cut every consumer off an org model service, add its name to `config/<environment>/kill-switch.json` in a PR:

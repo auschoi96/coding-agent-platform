@@ -496,7 +496,7 @@ services backed by a connection, not internal ones such as Genie One (Codex gets
 steps on Linux in the client container and the macOS script only with `bash -n` (`docs/evidence/m7-mdm-rollout.md`).
 
 ### Without MDM
-Whoever manages each machine installs the files (file management on Linux, or by hand), and each developer installs `ug`:
+Whoever manages each machine installs the files (file management on Linux, or by hand), and each developer installs `ug`. Step 4's Terraform also publishes `config/$KIT_ENV/client.json` and these policy files to the volume `$KIT_CATALOG.cap_gateway.clients`, which your developers (`model_service_users`) can read, for example `databricks fs cp dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/config/$KIT_ENV/client.json -`:
 
 | Tool | Files from this repository | Where they go |
 |---|---|---|
