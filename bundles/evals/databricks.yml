@@ -115,7 +115,7 @@ targets:
       catalog: austin_choi_coding_agent_sandbox
       ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
       eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
-      eval_warehouse_id: 7e5a4cc646905c1b
+      eval_warehouse_id: e180c7378402e1f5
       alert_email: austin.choi@databricks.com
       integrity_reviewers: austin.choi@databricks.com
       session_reviewers: austin.choi@databricks.com

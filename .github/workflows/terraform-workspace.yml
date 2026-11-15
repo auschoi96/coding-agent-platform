@@ -31,11 +31,11 @@ env:
   DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
   TF_VAR_ci_client_secret: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
   # Terraform state in the kit's Lakebase project; the role is cap-ci's application ID.
-  PG_CONN_STR: postgres://78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2@ep-spring-field-d8thmyc4.database.us-east-2.cloud.databricks.com:5432/databricks_postgres?sslmode=verify-full
+  PG_CONN_STR: postgres://78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2@ep-plain-credit-d2la1t94.database.us-east-1.cloud.databricks.com:5432/databricks_postgres?sslmode=verify-full
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   # The admin command center's apply history (cap_obs.ci_runs, infra/terraform/workspace/command_center.tf).
   CAP_CATALOG: austin_choi_coding_agent_sandbox
-  CAP_WAREHOUSE_ID: 7e5a4cc646905c1b
+  CAP_WAREHOUSE_ID: e180c7378402e1f5
 
 jobs:
   dev:
