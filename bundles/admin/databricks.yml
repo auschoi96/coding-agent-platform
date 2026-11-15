@@ -37,6 +37,6 @@ targets:
       # cap-ci's home (see bundles/core).
       kit_folder: /Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
       catalog: austin_choi_coding_agent_sandbox
-      warehouse_id: 7e5a4cc646905c1b
+      warehouse_id: e180c7378402e1f5
       probe_application_id: d9b79295-978f-42ea-b193-67709b4e42b8
       admin_user: austin.choi@databricks.com

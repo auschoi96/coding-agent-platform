@@ -38,7 +38,7 @@ env:
   BUNDLES: core admin telemetry evals
   # The admin command center's deploy history (cap_obs.ci_runs, infra/terraform/workspace/command_center.tf).
   CAP_CATALOG: austin_choi_coding_agent_sandbox
-  CAP_WAREHOUSE_ID: 7e5a4cc646905c1b
+  CAP_WAREHOUSE_ID: e180c7378402e1f5
 
 jobs:
   dev:
