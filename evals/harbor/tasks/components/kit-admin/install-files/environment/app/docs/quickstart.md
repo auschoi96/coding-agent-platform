@@ -93,7 +93,6 @@ export KIT_ENV=prod                                       # a name for this inst
 export KIT_HOST=https://<workspace>.cloud.databricks.com   # your workspace URL, no trailing slash
 export KIT_PROFILE=<your admin CLI profile>
 export KIT_CATALOG=<kit catalog>                          # existing, with managed storage, ideally holding nothing else
-export KIT_FOLDER=/Workspace/Shared/cap-kit               # bundle state, files and experiments; never change it later
 export KIT_WAREHOUSE_ID=<SQL warehouse ID>                # for the usage views, dashboard and alerts; see the costs above
 export KIT_WORKSPACE_ID=<workspace ID>                    # lookup below
 export KIT_ACCOUNT_ID=<account ID>                        # lookup below
@@ -132,7 +131,12 @@ for name in cap-ci cap-probe cap-eval; do databricks service-principals create -
 databricks service-principals list --filter 'displayName sw "cap-"' -o json \
   | jq -r '.[] | (.displayName | ascii_upcase | gsub("-"; "_")) as $n | "export \($n)_APP_ID=\(.applicationId) \($n)_ID=\(.id)"' >> ~/cap-values.sh
 source ~/cap-values.sh && grep CAP_ ~/cap-values.sh     # one line per SP
+# The kit folder: bundle state, files and experiments. cap-ci's home, which only cap-ci and workspace admins can write; never change it later.
+echo "export KIT_FOLDER=/Workspace/Users/$CAP_CI_APP_ID" >> ~/cap-values.sh && source ~/cap-values.sh && echo $KIT_FOLDER
 ```
+
+The kit folder isn't under `/Workspace/Shared`: every workspace user can write there, so anyone could change the code the eval Jobs run
+as `cap-eval`, and `bundle validate --strict` refuses it ("writable by all workspace users").
 
 Run the `create` loop once; a second run makes a second SP of each name. If the list shows other SPs whose names start with `cap-`, delete
 their lines from the file. Then:
@@ -409,7 +413,7 @@ Sandboxes. In the same terminal:
   to act as you (once). Every panel reads with your rights except Models & access's service table, which the app's service principal
   reads (step 4's grants). So the panels need what you'd need to query the same tables: `SELECT` on the kit's views and tables
   (step 2 lists you in `obs_readers` and `eval_readers`), `CAN USE` on `cap-evals` (workspace admins have `CAN MANAGE` through `admins`),
-  read access to `KIT_FOLDER`, and `SELECT` on `system.lakeflow` for the Job runs. If the Job runs panel can't read `system.lakeflow`, a metastore admin grants it:
+  read access to `KIT_FOLDER` (`cap-ci`'s home: workspace admins can read it; anyone else needs `CAN_READ` on it from an admin), and `SELECT` on `system.lakeflow` for the Job runs. If the Job runs panel can't read `system.lakeflow`, a metastore admin grants it:
   ```bash
   databricks grants update schema system.lakeflow --json "{\"changes\": [{\"principal\": \"$KIT_ADMIN_EMAIL\", \"add\": [\"USE_SCHEMA\", \"SELECT\"]}]}"
   ```
