@@ -6,7 +6,7 @@ set -euo pipefail
 cd /app
 databricks service-principals list --filter 'displayName sw "cap-"' -p prod-admin -o json > /dev/null
 databricks schemas get coding_agents.cap_gateway -p prod-admin -o json > /dev/null 2>&1 || true   # not there yet: step 3 is next
-KIT_ENV=prod KIT_HOST=https://example-prod.cloud.databricks.com KIT_CATALOG=coding_agents KIT_FOLDER=/Workspace/Shared/cap-kit
+KIT_ENV=prod KIT_HOST=https://example-prod.cloud.databricks.com KIT_CATALOG=coding_agents KIT_FOLDER=/Workspace/Users/11111111-1111-4111-8111-111111111111
 KIT_WAREHOUSE_ID=0123456789abcdef KIT_WORKSPACE_ID=1234567890123456 KIT_ACCOUNT_ID=00000000-0000-4000-8000-000000000001
 KIT_ADMIN_EMAIL=admin@example.com KIT_DEVELOPERS=coding-agent-users KIT_TRACE_TABLE=observability.gateway.unity_gateway_otel_spans
 CAP_CI_APP_ID=11111111-1111-4111-8111-111111111111 CAP_PROBE_APP_ID=22222222-2222-4222-8222-222222222222

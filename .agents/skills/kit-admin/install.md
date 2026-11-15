@@ -39,7 +39,7 @@ harness has a structured question tool, use it, up to four related questions at 
 |---|---|---|---|
 | Name of this installation | `staging` or `prod`; lowercase, no spaces, never `dev` | `prod` if there's one workspace | `KIT_ENV` |
 | Kit catalog | `databricks catalogs list -p P -o json \| jq -c '.[] \| {name, owner, storage_root, storage_location}'`; it needs managed storage (pre-flight check 3). `cap-ci` gets `MANAGE` on it, so recommend one that holds nothing else | — | `KIT_CATALOG` |
-| Kit folder | Never changed later | `/Workspace/Shared/cap-kit` | `KIT_FOLDER` |
+| Kit folder | Never changed later | `cap-ci`'s home, `/Workspace/Users/<cap-ci's application ID>`, which step 1 writes; not `/Workspace/Shared`, which every user can write | `KIT_FOLDER` |
 | Warehouse for the usage views, dashboard and alerts | `databricks warehouses list -p P -o json \| jq -c '.[] \| {id, name, cluster_size, enable_serverless_compute, auto_stop_mins}'`. With alerts on, they query it 216 times a day (quickstart, "What it costs") | a 2X-Small serverless warehouse with the shortest auto-stop | `KIT_WAREHOUSE_ID` |
 | Who gets alerts, dashboards and eval reviews | must be a workspace user, not a group (check 11) | the admin (`current-user me`) | `KIT_ADMIN_EMAIL` |
 | The unified trace table | pre-flight check 14's first line prints it (`not set up`: step 1 has an account admin turn on a preview and a metastore admin set the table up, in the UI; then look it up again) | — | `KIT_TRACE_TABLE` |
