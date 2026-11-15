@@ -4,7 +4,7 @@
 #   - the Databricks CLI, Claude Code and Codex at client.json's pins, and ug at its commit;
 #   - the environment's Claude Code drop-ins and the standard tier, and the Codex files with the allowlist naming this ug;
 #   - working harnesses: a real call through each, like the probes (cap-probe rows in system.ai_gateway.usage);
-#   - Codex's managed config and allowlist naming this ug, so Genie One stays enabled;
+#   - Codex's managed config and allowlist as published (command = "ug"), with Genie One enabled;
 #   - an updater run (this PR's copy) that changes nothing when nothing changed, and that reinstalls ug when its pin moved.
 # The updater's schedule (launchd, systemd user timers) and the macOS paths aren't covered: the container has neither.
 name: installer
@@ -81,9 +81,7 @@ jobs:
             [ -s "/etc/claude-code/managed-settings.d/$f" ] || fail "no Claude Code drop-in $f"
           done
           for f in managed_config.toml model-catalog.json requirements.toml; do [ -s "/etc/codex/$f" ] || fail "no /etc/codex/$f"; done
-          grep -qxF "command = \"$(command -v ug)\"" /etc/codex/requirements.toml || fail "Codex's allowlist doesn't name this ug"
-          ! grep -qxF 'command = "ug"' /etc/codex/requirements.toml || fail "a bare ug is left in Codex's allowlist"
-          grep -qxF "command = \"$(command -v ug)\"" /etc/codex/managed_config.toml || fail "Codex's managed config doesn't name this ug"
+          for f in managed_config.toml requirements.toml; do grep -qxF 'command = "ug"' "/etc/codex/$f" || fail "/etc/codex/$f isn't as published"; done
           timeout 60 codex mcp list </dev/null > /tmp/mcp.txt 2>&1 || true; cat /tmp/mcp.txt
           grep -E '^system-ai-genie_one_mcp ' /tmp/mcp.txt | grep -q ' enabled ' || fail "Genie One isn't enabled in Codex"
           echo "== a real call through each harness"
@@ -100,7 +98,8 @@ jobs:
           out=$(CAP_KIT_SWITCHED=1 bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "update exited $?: $out"
           echo "$out" | grep -q '^==> ug ' || fail "the updater didn't reinstall ug: $out"
           echo "== a second developer without sudo: a per-user install, and one notice for the policy files it can't install"
-          # Root's Codex files name root's ug, so this user's files differ. Secrets reach it through the environment (-p), not argv.
+          # A change the admin published that this machine hasn't installed yet. Secrets reach dev through the environment (-p), not argv.
+          printf '\n' >> /etc/claude-code/managed-settings.d/60-cap-standard.json
           useradd -m dev
           as_dev() { runuser -p -u dev -- env HOME=/home/dev PATH=/usr/local/bin:/usr/bin:/bin CAP_KIT_SWITCHED=1 "$@"; }
           out=$(as_dev bash /opt/cap/install.sh --env dev --no-schedule </dev/null 2>&1) || fail "dev's install exited $?: $out"

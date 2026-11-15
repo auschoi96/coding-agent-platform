@@ -200,8 +200,9 @@ if [ "$(state_get config)" != "at:$CONFIG_TIME" ]; then
   state_set config "at:$CONFIG_TIME"
 fi
 
-# The machine-wide policy files: the environment's routing and MCP allowlist, and its tiers (client.json policy_tiers, default the
-# standard tier). Codex matches an MCP server's command by its exact string (gap 40), so both Codex files name this ug by its path.
+# The machine-wide policy files, as published: the environment's routing and MCP allowlist, and its tiers (client.json policy_tiers,
+# default the standard tier). Both Codex files say command = "ug", which Codex matches as the same string (gap 40) and each user's PATH
+# resolves to their own ug.
 if [ "$POLICIES" = 1 ]; then
   if [ "$OS" = darwin ]; then CLAUDE_DIR="/Library/Application Support/ClaudeCode/managed-settings.d"; else CLAUDE_DIR=/etc/claude-code/managed-settings.d; fi
   mkdir -p "$STAGE/claude" "$STAGE/codex"
@@ -217,12 +218,9 @@ if [ "$POLICIES" = 1 ]; then
     fi
     for f in $(grep -E '^[A-Za-z0-9._-]+\.json$' "$STAGE/ls" || true); do fetch "$dir/$f" "$STAGE/claude/$f"; done
   done
-  fetch "policies/codex/$ENV_NAME/managed_config.toml" "$STAGE/codex/managed_config.toml.in"
+  fetch "policies/codex/$ENV_NAME/managed_config.toml" "$STAGE/codex/managed_config.toml"
   fetch "policies/codex/$ENV_NAME/model-catalog.json" "$STAGE/codex/model-catalog.json"
-  fetch policies/codex/standard/requirements.toml "$STAGE/codex/requirements.toml.in"
-  for f in managed_config.toml requirements.toml; do
-    sed "s#^command = \"ug\"\$#command = \"$UG\"#" "$STAGE/codex/$f.in" > "$STAGE/codex/$f"; rm "$STAGE/codex/$f.in"
-  done
+  fetch policies/codex/standard/requirements.toml "$STAGE/codex/requirements.toml"
   wanted="" changed=""
   for f in "$STAGE"/claude/*; do [ -e "$f" ] || continue; t="$CLAUDE_DIR/$(basename "$f")"; wanted="$wanted|$t"; cmp -s "$f" "$t" || changed="$changed $t"; done
   for f in "$STAGE"/codex/*; do t="/etc/codex/$(basename "$f")"; wanted="$wanted|$t"; cmp -s "$f" "$t" || changed="$changed $t"; done

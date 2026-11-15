@@ -500,7 +500,7 @@ Each developer runs one command, which installs everything per user and keeps it
 to the volume `$KIT_CATALOG.cap_gateway.clients`: the installer (`clients/install.sh`), `config/$KIT_ENV/client.json` and the
 environment's policy files. Your developers (`KIT_DEVELOPERS`) can read it (`READ VOLUME`); only `cap-ci` writes it. It runs on macOS
 and Linux, not Windows. It's best effort: a developer with `sudo` can undo what it installs, while the gateway's grants, rate limits and
-kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`); on macOS only its syntax is checked (`bash -n`).
+kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`); on macOS it hasn't been run (`docs/evidence/m14-installer.md`).
 
 1. **Send developers `docs/developers.md`** with your values filled in, from the repository root:
    ```bash
@@ -571,7 +571,7 @@ run `ug configure` again after each config change (gap 65), and push the routing
 - the Terraform state, when the Lakebase project is deleted, which can't be reversed.
 
 Export anything you want to keep first. Without MDM, have each developer remove the installer and its updater first (`docs/developers.md`,
-"Remove it"): once the volume is gone, an updater left behind shows a notice every 15 minutes.
+"Remove it"): once the volume is gone, an updater left behind shows a sign-in notice every 6 hours.
 
 Work backwards through the install, in the `cap-ci` terminal from step 3. For step 2 below, also set `PGPASSWORD`, `PG_CONN_STR` and
 `TF_VAR_ci_client_secret` as in step 4. A plain destroy doesn't remove everything: Terraform protects the coding-agent config (it has no

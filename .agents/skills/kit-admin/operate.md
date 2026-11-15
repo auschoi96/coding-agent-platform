@@ -126,5 +126,5 @@ Quickstart section 10, which is untested and deletes the eval history, both expe
 (`databricks api get /api/ai-gateway/v2/coding-agent-configs ...`), and get a yes for the removal as a whole. Steps 1 to 3 are handoffs for
 the `cap-ci` terminal; read the destroy plan with the admin. Step 4 runs as the admin's profile: you can do it, one command at a time,
 each after a yes. Without MDM, developers remove the installer from their machines first (`docs/developers.md`, "Remove it"), or
-their updaters show a notice every 15 minutes once the volume is gone: say so. The coding-agent config stays published after the removal and points at deleted services: offer to restore the saved one
+their updaters show a sign-in notice every 6 hours once the volume is gone: say so. The coding-agent config stays published after the removal and points at deleted services: offer to restore the saved one
 (step 2's note; untested).

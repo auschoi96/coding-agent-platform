@@ -33,7 +33,7 @@ A reusable template that gives an enterprise the coding-agent experience Databri
 ## How it's built
 - **Any harness:** every harness `ug` launches (Claude Code, Codex, Copilot CLI, Cursor Agent, Gemini CLI, OpenCode, Kilo, Pi) is governed as deeply as it allows. Claude Code and Codex have kit policy tiers and evals; the others are governed at the gateway (`docs/harness-tiers.md`).
 - **No custom code:** configuration, IaC, CI workflows, SQL, skills and docs on managed Databricks services and open-source projects, used as they are. The code exceptions are `evals/harbor/`, which runs Harbor on Databricks and the online review Job, the command center's read-only UI (`bundles/admin/app`), and the developer installer for machines without MDM (`clients/install.sh`).
-- **Nothing the kit deploys runs on a laptop:** bundles, Terraform, Jobs and alerts live in Databricks, and CI runs in the adopter's CI. Developer machines run only the clients (and, without MDM, the installer's updater).
+- **Nothing the kit deploys runs on an admin's laptop:** bundles, Terraform, Jobs and alerts live in Databricks, and CI runs in the adopter's CI. Developer machines run only the developer tools: `ug`, the harnesses and, without MDM, the installer's updater.
 - **Telemetry stays in Databricks:** vendor telemetry is off in the kit's tools (Harbor's PostHog, Codex analytics and feedback); the equivalent goes to MLflow and Unity Catalog.
 
 ## Not built yet

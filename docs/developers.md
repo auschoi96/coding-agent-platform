@@ -45,19 +45,17 @@ Both use the workspace's models, and the MCP servers and skills your admin chose
 ## Staying current
 An updater runs the installer every 15 minutes, and when you log in (macOS) or start the machine (Linux): a LaunchAgent on macOS,
 a systemd user timer on Linux. It never asks you anything. It installs the versions your admin pins and picks up changes to the
-workspace's models, MCP servers and skills. What it can't do by itself, it tells you with a desktop notice:
+workspace's MCP servers and skills. A new model also changes the policy files, so it waits for you (below). What it can't do by itself, it tells you with a desktop notice:
 - **Your admin changed the policy files:** run the installer again, as the notice says. It asks for `sudo` again:
   `bash ~/.local/share/cap-kit/install.sh --profile coding-agents --env <env>`
 - **Your sign-in expired:** `databricks auth login --profile coding-agents`. This notice comes at most every 6 hours; it also comes
   when the machine can't reach the workspace.
+- **It can't find Node** (for example after you switched Node versions with nvm): run the installer again, as the notice says.
 
 To update now: `bash ~/.local/share/cap-kit/install.sh --update`. The updater's log is `~/.local/state/cap-kit/update.log` (on macOS,
 also `~/Library/Logs/cap-kit-updater.log`). On Linux, notices need `notify-send`; without it, they're only in the log. Where there's no
 launchd or systemd user session (some remote hosts and containers), the installer says so: run the `--update` command from cron every
 15 minutes instead.
-
-One developer per machine: Codex matches an MCP server's command by its exact path, so Codex's machine-wide files name the `ug` of
-whoever ran the installer last. On a machine several people use, the others' Codex has Genie One turned off.
 
 Don't install other versions of Claude Code or Codex: their own auto-update is off, and the updater keeps the ones in `~/.local/bin` at
 your admin's versions. If Claude Code's own installer had already put `claude` in `~/.local/bin`, the installer moves it to
@@ -95,8 +93,12 @@ Remove the tools and the updater's files. A Databricks CLI you installed yoursel
 uv tool uninstall unity-gateway
 npm uninstall -g --prefix ~/.local @anthropic-ai/claude-code @openai/codex
 rm -f ~/.local/bin/databricks
-rm -rf ~/.local/share/cap-kit ~/.local/state/cap-kit ~/.config/cap-kit
+rm -rf ~/.local/share/cap-kit ~/.local/state/cap-kit ~/.config/cap-kit ~/Library/Logs/cap-kit-updater.log
 ```
+
+If the installer moved an earlier `claude` or `codex` aside, it's `~/.local/bin/claude.before-cap-kit` (or `codex.before-cap-kit`): move it
+back if you want it. If the installer installed uv, it's `~/.local/bin/uv` and `uvx`, and uv's installer added `~/.local/bin` to your
+shell profile; remove them if you don't use uv otherwise.
 
 Remove the policy files:
 ```bash

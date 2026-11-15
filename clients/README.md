@@ -7,7 +7,7 @@ kit's Claude Code drop-ins: routing from `policies/claude/<env>/managed-settings
 `ug` is provisioned at run time by ug's official MDM bootstrap (`databricks/unity-gateway` at `config/dev/client.json`'s `ug.tag`;
 `scripts/mdm-bootstrap.sh`, checksum-pinned) and used unchanged.
 
-`install.sh` is the developer installer for machines without MDM (`docs/quickstart.md` step 8; custom code, M14): it installs the
+`install.sh` is the developer installer for machines without MDM (`docs/quickstart.md` step 8; custom code): it installs the
 pinned Databricks CLI, Claude Code, Codex and `ug` per user, runs `ug configure`, installs the policy files with `sudo` when they
 change, and sets up an updater (launchd or a systemd user timer) that runs it with `--update` every 15 minutes. It reads everything
 from the volume `cap_gateway.clients`, where Terraform publishes it (`infra/terraform/workspace/clients.tf`). `Dockerfile.installer`
