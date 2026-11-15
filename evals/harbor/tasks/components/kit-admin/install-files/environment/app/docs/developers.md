@@ -56,6 +56,9 @@ also `~/Library/Logs/cap-kit-updater.log`). On Linux, notices need `notify-send`
 launchd or systemd user session (some remote hosts and containers), the installer says so: run the `--update` command from cron every
 15 minutes instead.
 
+One developer per machine: Codex matches an MCP server's command by its exact path, so Codex's machine-wide files name the `ug` of
+whoever ran the installer last. On a machine several people use, the others' Codex has Genie One turned off.
+
 Don't install other versions of Claude Code or Codex: their own auto-update is off, and the updater keeps the ones in `~/.local/bin` at
 your admin's versions. If Claude Code's own installer had already put `claude` in `~/.local/bin`, the installer moves it to
 `claude.before-cap-kit`.
