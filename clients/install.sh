@@ -64,7 +64,7 @@ fi
 STAGE=$(mktemp -d)
 trap 'rm -rf "$LOCK" "$STAGE"' EXIT
 
-for t in curl tar git node npm; do command -v "$t" >/dev/null 2>&1 || die "$t is required (Node 18 or later brings npm)"; done
+for t in curl tar git; do command -v "$t" >/dev/null 2>&1 || die "$t is required"; done
 command -v databricks >/dev/null 2>&1 || die "the Databricks CLI is required to read what the admin publishes: install it, then databricks auth login"
 case "$(uname -s)" in Darwin) OS=darwin ;; Linux) OS=linux ;; *) die "macOS and Linux only" ;; esac
 case "$(uname -m)" in arm64|aarch64) ARCH=arm64 ;; x86_64|amd64) ARCH=amd64 ;; *) die "unsupported CPU $(uname -m)" ;; esac
@@ -73,10 +73,41 @@ json() {  # json <expression over d> < file: a value from JSON on stdin, "" when
   node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>{let v="";try{const d=JSON.parse(s);v=(new Function("d","return "+process.argv[1]))(d)}catch(e){}process.stdout.write(v==null?"":String(v))})' "$1"
 }
 
+# This script first, so an admin's fix reaches the machine even when a later step fails (an update knows the volume from install.conf
+# and gets here before anything needs Node): the updater runs the published copy, and an update switches to it when it changed.
+self_update() {
+  if "${DB[@]}" fs cat "dbfs:$VOLUME/clients/install.sh" > "$STAGE/install.sh" 2>/dev/null && [ -s "$STAGE/install.sh" ]; then
+    if ! cmp -s "$STAGE/install.sh" "$SHARE/install.sh"; then
+      /usr/bin/install -m 0755 "$STAGE/install.sh" "$SHARE/install.sh"
+      if [ "$MODE" = update ] && [ -z "${CAP_KIT_SWITCHED:-}" ]; then
+        log "running the admin's new installer"; rm -rf "$LOCK"; trap - EXIT; rm -rf "$STAGE"
+        CAP_KIT_SWITCHED=1 exec /bin/bash "$SHARE/install.sh" ${ARGS[@]+"${ARGS[@]}"}
+      fi
+    fi
+  elif [ -f "$0" ] && [ "$0" != "$SHARE/install.sh" ]; then
+    /usr/bin/install -m 0755 "$0" "$SHARE/install.sh"   # not published yet: this copy
+  fi
+}
+# An update knows the volume from install.conf: the published copy before anything that needs Node.
+SELF_DONE=""; if [ -n "$VOLUME" ]; then self_update; SELF_DONE=1; fi
+if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
+  if [ "$MODE" = update ]; then
+    if [ "$(state_get node_notice)" != "$NODE_DIR" ]; then
+      notify "The coding-agent updater can't find Node (it was in $NODE_DIR); run the installer again: bash $SHARE/install.sh ${PROFILE:+--profile $PROFILE} --env $ENV_NAME"
+      state_set node_notice "$NODE_DIR"
+    fi
+    exit 0
+  fi
+  die "Node with npm is required (Node 18 or later)"
+fi
+
 # The workspace and, unless given, the volume: the published coding-agent config names the kit catalog's org services.
 HOST=$("${DB[@]}" auth describe -o json 2>/dev/null | json 'd.details.host') || HOST=""
 [ -n "$HOST" ] || HOST="${DATABRICKS_HOST:-}"
-[ -n "$HOST" ] || die "can't tell the workspace: sign in first (databricks auth login --profile <name>)"
+if [ -z "$HOST" ]; then
+  if [ "$MODE" = update ]; then signin_notice "Sign in again to get the admin's updates: databricks auth login ${PROFILE:+--profile $PROFILE}"; exit 0; fi
+  die "can't tell the workspace: sign in first (databricks auth login --profile <name>)"
+fi
 HOST="${HOST%/}"
 if ! "${DB[@]}" api get /api/ai-gateway/v2/coding-agent-configs -o json > "$STAGE/config.json" 2>"$STAGE/err"; then
   if [ "$MODE" = update ]; then signin_notice "Sign in again to get the admin's updates: databricks auth login ${PROFILE:+--profile $PROFILE}"; exit 0; fi
@@ -96,19 +127,7 @@ fetch() {  # fetch <volume path> <local file>
   fi
 }
 
-# This script first, so an admin's fix reaches the machine even when a later step fails: the updater runs the published copy, and an
-# update switches to it at once when it changed.
-if "${DB[@]}" fs cat "dbfs:$VOLUME/clients/install.sh" > "$STAGE/install.sh" 2>/dev/null && [ -s "$STAGE/install.sh" ]; then
-  if ! cmp -s "$STAGE/install.sh" "$SHARE/install.sh"; then
-    /usr/bin/install -m 0755 "$STAGE/install.sh" "$SHARE/install.sh"
-    if [ "$MODE" = update ] && [ -z "${CAP_KIT_SWITCHED:-}" ]; then
-      log "running the admin's new installer"; rm -rf "$LOCK"; trap - EXIT; rm -rf "$STAGE"
-      CAP_KIT_SWITCHED=1 exec /bin/bash "$SHARE/install.sh" ${ARGS[@]+"${ARGS[@]}"}
-    fi
-  fi
-elif [ -f "$0" ] && [ "$0" != "$SHARE/install.sh" ]; then
-  /usr/bin/install -m 0755 "$0" "$SHARE/install.sh"   # not published yet: this copy
-fi
+if [ -z "$SELF_DONE" ]; then self_update; fi
 if [ "$MODE" = install ]; then
   printf 'PROFILE=%q\nENV_NAME=%q\nVOLUME=%q\nPOLICIES=%q\nSCHEDULE=%q\nNODE_DIR=%q\n' "$PROFILE" "$ENV_NAME" "$VOLUME" "$POLICIES" "$SCHEDULE" "$NODE_DIR" > "$CONF"
 fi
@@ -146,13 +165,16 @@ version_of() { "$LOCAL/bin/$1" --version 2>/dev/null | grep -o -E '[0-9]+\.[0-9]
 if [ "$(version_of claude)" != "$CLAUDE_CODE" ] || [ "$(version_of codex)" != "$CODEX" ]; then
   log "Claude Code $CLAUDE_CODE, Codex $CODEX"
   # Claude Code's own installer also puts claude in ~/.local/bin; npm won't replace a file it didn't make.
+  moved=""
   for b in claude codex; do
     if [ -e "$LOCAL/bin/$b" ] && ! readlink "$LOCAL/bin/$b" 2>/dev/null | grep -q 'lib/node_modules/'; then
-      mv "$LOCAL/bin/$b" "$LOCAL/bin/$b.before-cap-kit"; log "moved the existing $LOCAL/bin/$b to $b.before-cap-kit"
+      mv "$LOCAL/bin/$b" "$LOCAL/bin/$b.before-cap-kit"; moved="$moved $b"; log "moved the existing $LOCAL/bin/$b to $b.before-cap-kit"
     fi
   done
-  npm install -g --prefix "$LOCAL" --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE" "@openai/codex@$CODEX" > "$STAGE/npm.log" 2>&1 \
-    || { tail -5 "$STAGE/npm.log"; die "npm couldn't install the harnesses"; }
+  if ! npm install -g --prefix "$LOCAL" --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_CODE" "@openai/codex@$CODEX" > "$STAGE/npm.log" 2>&1; then
+    for b in $moved; do if [ ! -e "$LOCAL/bin/$b" ]; then mv "$LOCAL/bin/$b.before-cap-kit" "$LOCAL/bin/$b"; fi; done
+    tail -5 "$STAGE/npm.log"; die "npm couldn't install the harnesses"
+  fi
 fi
 
 # ug, from its git commit, with uv (uv's own installer, latest, if uv is missing).
@@ -206,13 +228,11 @@ if [ "$POLICIES" = 1 ]; then
   for f in "$STAGE"/codex/*; do t="/etc/codex/$(basename "$f")"; wanted="$wanted|$t"; cmp -s "$f" "$t" || changed="$changed $t"; done
   # Drop-ins this installer put there before and the admin no longer publishes (a tier taken away).
   stale=""
-  old_ifs=$IFS; IFS='|'
-  for t in $(state_get policy_files); do
+  while IFS= read -r t; do
     if [ -n "$t" ]; then case "$wanted|" in *"|$t|"*) ;; *) if [ -e "$t" ]; then stale="$stale|$t"; fi ;; esac; fi
-  done
-  IFS=$old_ifs
+  done <<< "$(state_get policy_files | tr '|' '\n')"
   if [ -n "$changed$stale" ]; then
-    digest=$(cat "$STAGE"/claude/* "$STAGE"/codex/* 2>/dev/null | node -e 'const c=require("crypto").createHash("sha256");process.stdin.on("data",d=>c.update(d)).on("end",()=>process.stdout.write(c.digest("hex").slice(0,16)))')
+    digest=$({ cat "$STAGE"/claude/* "$STAGE"/codex/* 2>/dev/null || true; } | node -e 'const c=require("crypto").createHash("sha256");process.stdin.on("data",d=>c.update(d)).on("end",()=>process.stdout.write(c.digest("hex").slice(0,16)))')
     SUDO=""
     if [ "$(id -u)" != 0 ]; then
       if sudo -n true 2>/dev/null; then SUDO="sudo -n"
@@ -230,7 +250,7 @@ if [ "$POLICIES" = 1 ]; then
       $SUDO /bin/mkdir -p "$CLAUDE_DIR" /etc/codex
       for f in "$STAGE"/claude/*; do if [ -e "$f" ]; then $SUDO /usr/bin/install -m 0644 "$f" "$CLAUDE_DIR/$(basename "$f")"; fi; done
       for f in "$STAGE"/codex/*; do $SUDO /usr/bin/install -m 0644 "$f" "/etc/codex/$(basename "$f")"; done
-      old_ifs=$IFS; IFS='|'; for t in $stale; do if [ -n "$t" ]; then $SUDO /bin/rm -f "$t"; fi; done; IFS=$old_ifs
+      while IFS= read -r t; do if [ -n "$t" ]; then $SUDO /bin/rm -f "$t"; fi; done <<< "$(printf '%s' "$stale" | tr '|' '\n')"
       state_set policy_files "${wanted#|}"
       state_set notified ""
     fi
