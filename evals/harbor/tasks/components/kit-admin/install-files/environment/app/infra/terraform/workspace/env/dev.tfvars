@@ -8,9 +8,9 @@ account_id         = "0d26daa6-5e44-4c97-a497-ef015f91254a"
 eval_job_deployers = ["users/austin.choi@databricks.com"]
 warehouse_id       = "c51258c6910dccd9"
 obs_readers        = ["austin.choi@databricks.com"]
-# The workspace's unified trace table. In dev it lives in another user's catalog; account users can't read it, so Austin granted cap-ci and
-# cap-eval USE_CATALOG, USE_SCHEMA and SELECT (2026-11-14). Its owner, not the kit, controls access and retention.
-trace_table  = "tyosi_genie_trace_catalog.genie_traces.unity_gateway_otel_spans"
+# The workspace's unified trace table, which Austin set up in the kit catalog (2026-11-15). He owns it and granted cap-ci SELECT, as quickstart
+# step 1 has the table's owner do.
+trace_table  = "austin_choi_coding_agent_sandbox.default.unity_gateway_otel_spans"
 eval_readers = ["austin.choi@databricks.com"]
 # Since the move to this workspace (2026-11-14) cap-ci creates every service through bundles/core, owns it and grants all of them to this
 # list, as in a fresh install (gap 46 no longer applies here).
