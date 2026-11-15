@@ -31,7 +31,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  UG_WORKSPACE_HOST: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+  UG_WORKSPACE_HOST: https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com
   UG_CLIENT_ID: d9b79295-978f-42ea-b193-67709b4e42b8
   UG_CLIENT_SECRET: ${{ secrets.CAP_PROBE_CLIENT_SECRET }}
   NPM_REGISTRY: ${{ vars.NPM_REGISTRY }}

@@ -44,7 +44,7 @@ CI, PROBE, EVAL = (
     "33333333-3333-4333-8333-333333333333",
 )
 ROOT_PATH = "${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}"
-DEV_MARKERS = re.compile(r"austin_choi|fe-sandbox|a2040092")
+DEV_MARKERS = re.compile(r"austin_choi|fe-sandbox|78e2dd54")
 ENV_DIRS = ["config", "policies/claude", "policies/claude/tracing", "policies/codex"]
 ALLOWED_CHANGES = {
     "HANDOFF.md",

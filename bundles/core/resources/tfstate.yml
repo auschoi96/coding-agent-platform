@@ -2,8 +2,7 @@
 # one schema per state in the default databricks_postgres database).
 # The identity that creates the project gets a Postgres role (DATABRICKS_SUPERUSER) automatically, so cap-ci, deploying this bundle,
 # can read and write the state with a Lakebase OAuth credential. Declaring a role for it as well fails with "role with that name
-# already exists" (2026-11-04). Another identity that runs Terraform needs its own role (docs/quickstart.md, section 9); the dev target
-# declares one because a developer created dev's project (databricks.yml).
+# already exists" (2026-11-04). Another identity that runs Terraform needs its own role (docs/quickstart.md, section 9).
 resources:
   postgres_projects:
     cap_tfstate_project:

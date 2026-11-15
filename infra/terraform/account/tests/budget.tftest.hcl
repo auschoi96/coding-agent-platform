@@ -77,7 +77,7 @@ run "workspace_filter_is_optional" {
   command = plan
 
   variables {
-    workspace_ids = [7474652013941669]
+    workspace_ids = [7474652437380126]
   }
 
   assert {

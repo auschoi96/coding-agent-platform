@@ -12,8 +12,8 @@ advisory locks. The password is a Lakebase OAuth credential that lasts 1 hour; m
 
 ```bash
 EP=projects/cap-tfstate/branches/production/endpoints/primary
-HOST=$(databricks postgres get-endpoint $EP --profile coding-agent-platform-sandbox -o json | jq -r .status.hosts.host)
-export PGPASSWORD=$(databricks postgres generate-database-credential $EP --profile coding-agent-platform-sandbox -o json | jq -r .token)
+HOST=$(databricks postgres get-endpoint $EP --profile harness-deployment -o json | jq -r .status.hosts.host)
+export PGPASSWORD=$(databricks postgres generate-database-credential $EP --profile harness-deployment -o json | jq -r .token)
 # The role is your Databricks user name (URL-encode @ as %40), or the SP's application ID in CI.
 export PG_CONN_STR="postgres://<role>@$HOST:5432/databricks_postgres?sslmode=verify-full"
 export TF_VAR_databricks_profile=<your CLI profile>
@@ -202,7 +202,7 @@ mints it straight into its secret store: `docs/quickstart.md` step 1):
 
 ```bash
 databricks api get "/api/2.1/unity-catalog/secrets/austin_choi_coding_agent_sandbox.cap_secrets.cap_ci_oauth?include_value=true" \
-  --profile coding-agent-platform-sandbox -o json | jq -r .effective_value \
+  --profile harness-deployment -o json | jq -r .effective_value \
   | gh secret set DATABRICKS_CLIENT_SECRET --repo auschoi96/coding-agent-platform
 ```
 

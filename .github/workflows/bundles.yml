@@ -32,7 +32,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DATABRICKS_HOST: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+  DATABRICKS_HOST: https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com
   DATABRICKS_CLIENT_ID: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
   DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
   BUNDLES: core admin telemetry evals
