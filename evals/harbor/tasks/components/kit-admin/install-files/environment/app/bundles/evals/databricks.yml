@@ -105,13 +105,13 @@ permissions:
 targets:
   dev:
     default: true
-    # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile coding-agent-platform-sandbox.
+    # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile harness-deployment.
     workspace:
-      host: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+      host: https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com
       root_path: ${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}
     variables:
-      # The first cap-ci's home (see bundles/core).
-      kit_folder: /Workspace/Users/a2040092-1d23-4dde-aa65-a4bfeb37f30b
+      # The quickstart's default kit folder (see bundles/core).
+      kit_folder: /Workspace/Shared/cap-kit
       catalog: austin_choi_coding_agent_sandbox
       ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
       eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7

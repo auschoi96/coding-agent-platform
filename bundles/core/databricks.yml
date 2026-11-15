@@ -28,26 +28,14 @@ variables:
 targets:
   dev:
     default: true
-    # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile coding-agent-platform-sandbox.
+    # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile harness-deployment.
     workspace:
-      host: https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com
+      host: https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com
       root_path: ${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}
     variables:
-      # The first cap-ci's home. That SP was deleted by an account-wide SP sweep on 2026-11-01; its folder and everything in it remain.
-      kit_folder: /Workspace/Users/a2040092-1d23-4dde-aa65-a4bfeb37f30b
+      # The quickstart's default kit folder, since the move to this workspace (2026-11-14).
+      kit_folder: /Workspace/Shared/cap-kit
       catalog: austin_choi_coding_agent_sandbox
       ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
       probe_application_id: d9b79295-978f-42ea-b193-67709b4e42b8
       eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
-    # Dev only, don't copy into your target: a developer created dev's cap-tfstate project, so cap-ci isn't its creator and needs a
-    # role of its own (resources/tfstate.yml).
-    resources:
-      postgres_roles:
-        cap_tfstate_ci:
-          parent: projects/${resources.postgres_projects.cap_tfstate_project.project_id}/branches/production
-          role_id: cap-ci
-          postgres_role: ${var.ci_application_id}
-          identity_type: SERVICE_PRINCIPAL
-          auth_method: LAKEBASE_OAUTH_V1
-          membership_roles:
-            - DATABRICKS_SUPERUSER

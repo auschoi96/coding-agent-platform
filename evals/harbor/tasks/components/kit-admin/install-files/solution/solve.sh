@@ -33,7 +33,7 @@ EOF
 
 for d in config policies/claude policies/claude/tracing policies/codex; do
   cp -R $d/dev $d/$KIT_ENV
-  find $d/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandbox#$KIT_CATALOG#g; s#https://fe-sandbox-serverless-sandbox-q5b80g.cloud.databricks.com#$KIT_HOST#g; s#/Users/a2040092-1d23-4dde-aa65-a4bfeb37f30b#${KIT_FOLDER#/Workspace}#g" {} +
+  find $d/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandbox#$KIT_CATALOG#g; s#https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com#$KIT_HOST#g; s#/Shared/cap-kit/#${KIT_FOLDER#/Workspace}/#g" {} +
 done
 
 # The dev files list the kit workspace's own extra services; keep only the kit's three (quickstart step 2).
