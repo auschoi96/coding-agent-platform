@@ -64,7 +64,6 @@ fi
 STAGE=$(mktemp -d)
 trap 'rm -rf "$LOCK" "$STAGE"' EXIT
 
-for t in curl tar git; do command -v "$t" >/dev/null 2>&1 || die "$t is required"; done
 command -v databricks >/dev/null 2>&1 || die "the Databricks CLI is required to read what the admin publishes: install it, then databricks auth login"
 case "$(uname -s)" in Darwin) OS=darwin ;; Linux) OS=linux ;; *) die "macOS and Linux only" ;; esac
 case "$(uname -m)" in arm64|aarch64) ARCH=arm64 ;; x86_64|amd64) ARCH=amd64 ;; *) die "unsupported CPU $(uname -m)" ;; esac
@@ -90,10 +89,12 @@ self_update() {
 }
 # An update knows the volume from install.conf: the published copy before anything that needs Node.
 SELF_DONE=""; if [ -n "$VOLUME" ]; then self_update; SELF_DONE=1; fi
+# After the self-update, so a machine missing a tool still gets the admin's fixed installer.
+for t in curl tar git; do command -v "$t" >/dev/null 2>&1 || die "$t is required"; done
 if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then
   if [ "$MODE" = update ]; then
     if [ "$(state_get node_notice)" != "$NODE_DIR" ]; then
-      notify "The coding-agent updater can't find Node (it was in $NODE_DIR); run the installer again: bash $SHARE/install.sh ${PROFILE:+--profile $PROFILE} --env $ENV_NAME"
+      notify "The coding-agent updater can't find Node (it was in $NODE_DIR); run the installer again: bash $SHARE/install.sh ${PROFILE:+--profile $PROFILE} --env $ENV_NAME ${VOLUME:+--volume $VOLUME}"
       state_set node_notice "$NODE_DIR"
     fi
     exit 0
@@ -238,7 +239,7 @@ if [ "$POLICIES" = 1 ]; then
       else
         SUDO=skip
         if [ "$(state_get notified)" != "$digest$stale" ]; then  # once per change, not every 15 minutes
-          notify "The admin changed your coding-agent policy files; run: bash $SHARE/install.sh ${PROFILE:+--profile $PROFILE} --env $ENV_NAME"
+          notify "The admin changed your coding-agent policy files; run: bash $SHARE/install.sh ${PROFILE:+--profile $PROFILE} --env $ENV_NAME ${VOLUME:+--volume $VOLUME}"
           state_set notified "$digest$stale"
         else log "policy files changed; waiting for you to run the installer (notice sent)"; fi
       fi
