@@ -209,9 +209,9 @@ host and kit folder.
 ```bash
 for d in config policies/claude policies/claude/tracing policies/codex; do
   cp -R $d/dev $d/$KIT_ENV
-  find $d/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandbox#$KIT_CATALOG#g; s#https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com#$KIT_HOST#g; s#/Shared/cap-kit/#${KIT_FOLDER#/Workspace}/#g" {} +
+  find $d/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandbox#$KIT_CATALOG#g; s#https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com#$KIT_HOST#g; s#/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2#${KIT_FOLDER#/Workspace}#g" {} +
 done
-grep -rnE 'austin_choi|fe-sandbox' config/$KIT_ENV policies/claude/$KIT_ENV policies/claude/tracing/$KIT_ENV policies/codex/$KIT_ENV   # prints nothing
+grep -rnE 'austin_choi|fe-sandbox|78e2dd54' config/$KIT_ENV policies/claude/$KIT_ENV policies/claude/tracing/$KIT_ENV policies/codex/$KIT_ENV   # prints nothing
 ```
 
 The `dev` files also list the kit workspace's own extra services (`bundles/core/resources/model_services_dev.yml`), which your target

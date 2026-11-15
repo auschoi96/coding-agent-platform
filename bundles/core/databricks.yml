@@ -33,8 +33,9 @@ targets:
       host: https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com
       root_path: ${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}
     variables:
-      # The quickstart's default kit folder, since the move to this workspace (2026-11-14).
-      kit_folder: /Workspace/Shared/cap-kit
+      # cap-ci's home, so only cap-ci and workspace admins can write the bundles' files: a root under /Workspace/Shared is writable by
+      # every workspace user (bundle validate --strict warns, 2026-11-14).
+      kit_folder: /Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
       catalog: austin_choi_coding_agent_sandbox
       ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
       probe_application_id: d9b79295-978f-42ea-b193-67709b4e42b8
