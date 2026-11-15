@@ -5,7 +5,14 @@ in `config/dev/client.json` (what MDM packages do on a real fleet; config-check 
 kit's Claude Code drop-ins: routing from `policies/claude/<env>/managed-settings.d/` and the standard policy tier from
 `policies/claude/standard/managed-settings.d/` (see `policies/claude/README.md`).
 `ug` is provisioned at run time by ug's official MDM bootstrap (`databricks/unity-gateway` at `config/dev/client.json`'s `ug.tag`;
-`scripts/mdm-bootstrap.sh`, checksum-pinned) and used unchanged. The kit ships no script.
+`scripts/mdm-bootstrap.sh`, checksum-pinned) and used unchanged.
+
+`install.sh` is the developer installer for machines without MDM (`docs/quickstart.md` step 8; custom code, M14): it installs the
+pinned Databricks CLI, Claude Code, Codex and `ug` per user, runs `ug configure`, installs the policy files with `sudo` when they
+change, and sets up an updater (launchd or a systemd user timer) that runs it with `--update` every 15 minutes. It reads everything
+from the volume `cap_gateway.clients`, where Terraform publishes it (`infra/terraform/workspace/clients.tf`). `Dockerfile.installer`
+is its test machine: `.github/workflows/installer.yml` runs it as `cap-probe` and checks the pins, the policy files, a real call
+through each harness and the updater.
 
 ```bash
 docker build -f clients/Dockerfile -t cap/client-e2e:dev .     # from the repo root

@@ -1,11 +1,11 @@
-# What developer machines install, published for the installer (M14): this environment's client.json (the pinned ug, harness and CLI
-# versions) and its policy files, in the volume cap_gateway.clients under their repository paths. The developers in model_service_users
+# What developer machines install, published for the installer (M14): the installer itself (clients/install.sh), this environment's
+# client.json (the pinned ug, harness and CLI versions) and its policy files, in the volume cap_gateway.clients under their repository paths. The developers in model_service_users
 # and cap-probe read it with their own sign-in (databricks fs cp dbfs:/Volumes/...); only cap-ci, which owns it, writes it. The volume is
 # here rather than in bundles/core because the files and grants below need it in the same apply.
 locals {
   repo = "${path.module}/../../.."
   client_files = setunion(
-    ["config/${var.environment}/client.json"],
+    ["config/${var.environment}/client.json", "clients/install.sh"],
     fileset(local.repo, "policies/claude/${var.environment}/managed-settings.d/*.json"),
     fileset(local.repo, "policies/claude/standard/managed-settings.d/*.json"),
     fileset(local.repo, "policies/claude/strict/managed-settings.d/*.json"),
