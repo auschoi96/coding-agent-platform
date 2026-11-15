@@ -2,7 +2,7 @@
 # installer expects (clients/Dockerfile.installer: curl, git, Node, an older Databricks CLI). The installer reads what Terraform
 # published to cap_gateway.clients (main's copy) and must leave:
 #   - the Databricks CLI, Claude Code and Codex at client.json's pins, and ug at its commit;
-#   - the environment's Claude Code drop-ins and the standard tier, and the Codex files with the allowlist naming this ug;
+#   - the environment's Claude Code drop-ins and the standard tier, and the Codex files as published;
 #   - working harnesses: a real call through each, like the probes (cap-probe rows in system.ai_gateway.usage);
 #   - Codex's managed config and allowlist as published (command = "ug"), with Genie One enabled;
 #   - an updater run (this PR's copy) that changes nothing when nothing changed, and that reinstalls ug when its pin moved.

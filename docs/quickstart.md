@@ -522,7 +522,7 @@ kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`)
    | Tool | Files from the volume (the repository's paths) | Where they go |
    |---|---|---|
    | Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json` (routing), `55-cap-mcp.json` beside it (the MCP allowlist), and the tiers in `client.json`'s `policy_tiers`: by default `["standard"]`, `policies/claude/standard/managed-settings.d/60-cap-standard.json`; add `"strict"` or `"tracing"` to the list for those tiers' files | `managed-settings.d/` in `/etc/claude-code/` (Linux) or `/Library/Application Support/ClaudeCode/` (macOS) |
-   | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/standard/requirements.toml`, with its MCP allowlist pointed at that machine's `ug` | `/etc/codex/` (`policies/codex/README.md`) |
+   | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/standard/requirements.toml`, as published | `/etc/codex/` (`policies/codex/README.md`) |
 
    It installs both harnesses and both sets of files, whichever harnesses the config enables. `policy_tiers` applies to every machine
    of the environment. The tracing tier also needs its plugin fetched once per machine, which the installer doesn't do
