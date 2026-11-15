@@ -8,7 +8,7 @@ each one came up.
 | Prerequisite | Scope | Why |
 |---|---|---|
 | A Unity Catalog workspace with serverless compute (SQL warehouse, Jobs) | Required | Everything the kit deploys is a UC object, a Job or a SQL alert; the T0 views, alerts and dashboards need a warehouse (`m1-probes-t0.md`). |
-| A catalog for the kit's `cap_*` schemas, with managed storage | Required | The kit creates its schemas there. MLflow's UC trace locations work on Databricks default storage (`m1-preflight.md`). |
+| A catalog for the kit's `cap_*` schemas, on Default Storage or a managed location | Required | The kit creates its schemas there. Create a Default Storage catalog in Catalog Explorer; the API can't. |
 | Unity Gateway coding-agent previews on: `unity_gateway_managed_config`, `ai_gateway_ga_ws`, `unity_ai_gateway_service_policies`, `governed_vibe_coding`, `agent_monitoring`; `genie_uc_skills` for UC skills | Required (the exact subset is not yet confirmed) | The coding-agent config, model services and service policies (`m0-dais-demo-state.md`, `m1-preflight.md`). |
 | Claude models in `system.ai` in your region (Sonnet 5.5, Haiku 5.5; Sonnet 5 and Haiku 4.5 as fallbacks) and an OpenAI model for Codex | Required | Backing models of the org services `coding_default`, `coding_fast` and `coding_codex` (`m1-core-bundle.md`). |
 | Lakebase (Autoscaling) | Required, if Terraform state stays in Lakebase | `bundles/core` creates the project `cap-tfstate` that holds `infra/terraform/workspace`'s state (`m1-terraform-workspace.md`). |
@@ -148,7 +148,7 @@ databricks grants get-effective schema system.lakeflow --principal "$KIT_ADMIN_E
 |---|---|
 | 1 | Find a workspace admin for steps 1 and 3 to 5. |
 | 2 | Turn the preview on in the workspace's Previews page (or ask your account team). |
-| 3 | An error: create the catalog, or choose another. Step 1 gives `cap-ci` `MANAGE` on it, which lets it change any grant in the catalog, so use one that holds nothing else. The owner shown (or a metastore admin) makes step 1's grant. Without managed storage, `bundles/core` can't create the schemas. |
+| 3 | An error: create the catalog, or choose another. Step 1 gives `cap-ci` `MANAGE` on it, which lets it change any grant in the catalog, so use one that holds nothing else. The owner shown (or a metastore admin) makes step 1's grant. Both `null`: the catalog has no storage of its own, and the kit's volume, experiments and tables fail. Use a catalog on Default Storage or a managed location; a catalog's storage can't be changed later. |
 | 4 | `MISSING`: your region doesn't serve that model. Change the destination or fallback in `bundles/core/resources/model_services.yml` (and the names in `config/<env>/`) to one it does. |
 | 5 | Informational. `true` means anyone can bypass the org services by calling `system.ai` directly; `docs/admin-playbook.md` section 3 covers removing it. |
 | 6 | An error: the Unity Gateway previews (check 2) aren't on. `published`: step 4 replaces the workspace's coding-agent config with the kit's, so save the current one first (`databricks api get /api/ai-gateway/v2/coding-agent-configs -o json > coding-agent-config-before.json`). |
