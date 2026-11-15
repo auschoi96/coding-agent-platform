@@ -7,6 +7,8 @@ on:
     paths:
       - infra/terraform/workspace/**
       - config/**
+      # Published to the clients volume (clients.tf).
+      - policies/**
       - .github/workflows/terraform-workspace.yml
       - .github/actions/record-ci-run/**
   push:
@@ -14,6 +16,8 @@ on:
     paths:
       - infra/terraform/workspace/**
       - config/**
+      # Published to the clients volume (clients.tf).
+      - policies/**
       - .github/workflows/terraform-workspace.yml
       - .github/actions/record-ci-run/**
 

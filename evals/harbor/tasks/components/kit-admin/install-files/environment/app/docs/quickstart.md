@@ -32,11 +32,11 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 | Principal | Access |
 |---|---|
 | `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway`, `system.billing` and the unified trace table. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
-| `cap-probe` | Consumer entitlement. `USE CATALOG`. `EXECUTE` on the three org services. Read and write on the opt-in tracing tables. |
+| `cap-probe` | Consumer entitlement. `USE CATALOG`. `EXECUTE` on the three org services. Read and write on the opt-in tracing tables. `READ VOLUME` on `cap_gateway.clients`. |
 | `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Reads the session and transcript views. Runs the eval Jobs and the daily online review. |
 | `cap-provisioning` (optional, for rollout with MDM, step 8) | Workspace access only. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services. Its secret is limited to the `ai-gateway:read` and `unity-catalog:read` scopes, which can read the config and list models but can't call a model (checked: inference requests fail with 403). |
 | The command center app's service principal (created with the app in step 3) | `USE CATALOG`, plus `USE SCHEMA` and `READ_METADATA` on `cap_gateway`: enough to list the org services and read who can call them, not to call them. Everything else the app reads, it reads as the admin who opens it. |
-| Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, and `EXECUTE` on the three services. The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
+| Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, and `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
 | Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG`, plus `SELECT` on the usage and session views and the eval tables (not the transcripts: Terraform `transcript_readers`, empty by default). |
 
 **What it creates:**
@@ -342,8 +342,8 @@ again.
 
 ## 4. Apply `infra/terraform/workspace` as `cap-ci`
 Terraform grants the access in the table above (the command center's service principal included, found by `admin_app_name`), sets the
-SPs' entitlements, publishes the coding-agent config, and creates the usage and session views, the eval tables and the command center's
-two feed tables. Creating the session views fails if `cap-ci` can't read `KIT_TRACE_TABLE` (step 1).
+SPs' entitlements, publishes the coding-agent config, and creates the usage and session views, the eval tables, the command center's
+two feed tables and the volume `cap_gateway.clients` with what developer machines install. Creating the session views fails if `cap-ci` can't read `KIT_TRACE_TABLE` (step 1).
 
 **If pre-flight check 6 found a published config,** import it, so the apply overwrites it with the kit's instead of trying to create a
 second one (the API has no delete). The import and the plan that follows were checked; the overwrite itself hasn't been applied yet. Save it first, from your own terminal:
@@ -496,7 +496,7 @@ services backed by a connection, not internal ones such as Genie One (Codex gets
 steps on Linux in the client container and the macOS script only with `bash -n` (`docs/evidence/m7-mdm-rollout.md`).
 
 ### Without MDM
-Whoever manages each machine installs the files (file management on Linux, or by hand), and each developer installs `ug`:
+Whoever manages each machine installs the files (file management on Linux, or by hand), and each developer installs `ug`. Step 4's Terraform also publishes `config/$KIT_ENV/client.json` and these policy files to the volume `$KIT_CATALOG.cap_gateway.clients`, which your developers (`model_service_users`) can read, for example `databricks fs cat dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/config/$KIT_ENV/client.json`:
 
 | Tool | Files from this repository | Where they go |
 |---|---|---|
