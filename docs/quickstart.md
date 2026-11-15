@@ -4,8 +4,8 @@
 then, report anything that doesn't match.
 
 You end with the org model services behind Unity Gateway, the workspace's coding-agent config published, usage dashboards and alerts,
-the policy files for your device management, a read-only command center app, and (optionally) the eval Jobs. Developers then install `ug` and the managed files on their
-machines (step 8).
+the policy files for developers' machines, a read-only command center app, and (optionally) the eval Jobs. Developers then get `ug`, the
+harnesses and the managed files on their machines, from your MDM or with the kit's installer (step 8).
 
 ## Before you start
 **You need:**
@@ -446,8 +446,8 @@ on a laptop that already runs another coding-agent setup. The strict and tracing
 `policies/`). `docs/admin-playbook.md` covers the rest: models, health, routine work and incidents.
 
 The versions come from `config/$KIT_ENV/client.json` (step 2): `ug` (`ug.tag` and `ug.commit` without MDM, `ug_mdm.commit` with it),
-Claude Code (`claude_code`), Codex (`codex`) and the Databricks CLI (`databricks_cli`). Nothing on the machines reads that file: your
-MDM package and policy, or whoever installs by hand, use its values. The commands below carry the kit's own pins (`config/dev/client.json`,
+Claude Code (`claude_code`), Codex (`codex`) and the Databricks CLI (`databricks_cli`). Without MDM, the installer reads that file; with
+MDM, your package and policy carry its values. The commands below carry the kit's own pins (`config/dev/client.json`,
 which config-check keeps them equal to). If yours differ, use yours; for another `ug_mdm.commit`, review the script at that commit and
 compute both of its checksums again.
 
@@ -496,18 +496,56 @@ services backed by a connection, not internal ones such as Genie One (Codex gets
 steps on Linux in the client container and the macOS script only with `bash -n` (`docs/evidence/m7-mdm-rollout.md`).
 
 ### Without MDM
-Whoever manages each machine installs the files (file management on Linux, or by hand), and each developer installs `ug`. Step 4's Terraform also publishes `config/$KIT_ENV/client.json` and these policy files to the volume `$KIT_CATALOG.cap_gateway.clients`, which your developers (`model_service_users`) can read, for example `databricks fs cat dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/config/$KIT_ENV/client.json`:
+Each developer runs one command, which installs everything per user and keeps it current. It reads what step 4's Terraform publishes
+to the volume `$KIT_CATALOG.cap_gateway.clients`: the installer (`clients/install.sh`), `config/$KIT_ENV/client.json` and the
+environment's policy files. Your developers (`KIT_DEVELOPERS`) can read it (`READ VOLUME`); only `cap-ci` writes it. It runs on macOS
+and Linux, not Windows. It's best effort: a developer with `sudo` can undo what it installs, while the gateway's grants, rate limits and
+kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`); on macOS it hasn't been run (`docs/evidence/m14-installer.md`).
 
-| Tool | Files from this repository | Where they go |
-|---|---|---|
-| Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json` (routing), `55-cap-mcp.json` beside it (the MCP allowlist) and `policies/claude/standard/managed-settings.d/60-cap-standard.json` (the standard tier) | `managed-settings.d/` in `/etc/claude-code/` (Linux) or `/Library/Application Support/ClaudeCode/` (macOS) |
-| Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/standard/requirements.toml` | `/etc/codex/` (`policies/codex/README.md`) |
-| `ug` | `uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"` | each user; then `ug configure` (signs them in and installs the workspace's MCP servers and skills; again after a config change, gap 65) |
+1. **Send developers `docs/developers.md`** with your values filled in, from the repository root:
+   ```bash
+   sed -e "s#<workspace URL>#$KIT_HOST#g; s#<catalog>#$KIT_CATALOG#g; s#<env>#$KIT_ENV#g" docs/developers.md > ~/developers-$KIT_ENV.md
+   ```
+   It says what they need (macOS or Linux, `curl`, `git`, `tar`, Node.js with `npm`, any recent Databricks CLI, and `sudo` for the policy files) and
+   has their two commands:
+   ```bash
+   databricks auth login --host $KIT_HOST --profile coding-agents
+   databricks fs cat dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/clients/install.sh --profile coding-agents | bash -s -- --profile coding-agents --env $KIT_ENV
+   ```
+   Run them yourself first, on a test machine or container; that needs you in `KIT_DEVELOPERS`, as step 0 suggests. Developers launch
+   with `ug claude` or `ug codex`.
+2. **What it installs.** Per user, in `~/.local` and without `sudo`: the Databricks CLI, Claude Code and Codex at `client.json`'s
+   versions, `uv` if it's missing, and `ug` at `ug.commit`. Then it runs `ug configure --profile <profile>`, which sets up the
+   workspace's models, MCP servers and skills. Then the policy files, machine-wide with `sudo`, and only those that differ from what's
+   there:
 
-Install Claude Code, Codex and the Databricks CLI at `client.json`'s versions before the first `ug configure`, which otherwise installs
-the latest of each (the Databricks CLI with `sudo`); the `ug` row's command installs `ug.tag`. After a version change in
-`client.json`, reinstall the same way. Model changes need the routing file updated and redeployed here, because it carries the model
-list. Headless use needs a service principal and a bearer token.
+   | Tool | Files from the volume (the repository's paths) | Where they go |
+   |---|---|---|
+   | Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json` (routing), `55-cap-mcp.json` beside it (the MCP allowlist), and the tiers in `client.json`'s `policy_tiers`: by default `["standard"]`, `policies/claude/standard/managed-settings.d/60-cap-standard.json`; add `"strict"` or `"tracing"` to the list for those tiers' files | `managed-settings.d/` in `/etc/claude-code/` (Linux) or `/Library/Application Support/ClaudeCode/` (macOS) |
+   | Codex | `policies/codex/$KIT_ENV/managed_config.toml`, `policies/codex/$KIT_ENV/model-catalog.json` and `policies/codex/standard/requirements.toml`, as published | `/etc/codex/` (`policies/codex/README.md`) |
+
+   It installs both harnesses and both sets of files, whichever harnesses the config enables. `policy_tiers` applies to every machine
+   of the environment. The tracing tier also needs its plugin fetched once per machine, which the installer doesn't do
+   (`policies/claude/README.md`).
+3. **The updater.** The installer sets up an updater, a LaunchAgent `com.databricks.cap-kit.updater` on macOS or a systemd user timer
+   `cap-kit-updater` on Linux, which runs the published installer with `--update` every 15 minutes and at login (macOS) or boot (Linux).
+   It never prompts. It installs the versions `client.json` pins, and runs `ug configure` again when the published config changes (gap
+   65). A policy file change it can't install without `sudo` becomes one desktop notice, and the developer runs the installer again;
+   an expired sign-in (or a machine that can't reach the workspace) brings a notice at most every 6 hours until they sign in again. So once Terraform has published a change, new versions
+   and config changes reach machines within 15 minutes, and policy files (a model change touches the routing file, which carries
+   Claude Code's model list) when each developer runs the installer after the notice. The log is `~/.local/state/cap-kit/update.log`
+   on each machine.
+
+Options: `--no-schedule` (no updater), `--no-policies` (no machine-wide files), `--volume <path>` (another copy of the files),
+`--update` (the updater's mode). Without `--profile`, it runs as whatever identity the `DATABRICKS_*` environment gives, with
+`DATABRICKS_BEARER` for `ug`: that's how CI runs it as `cap-probe`, and how a headless machine would run it as a service principal.
+
+**Fleets that already manage files.** Configuration management on Linux can keep writing the policy files above: the installer installs
+only the files that differ from what's there. To install the rest without the installer as well, use the same versions: Claude Code,
+Codex and the Databricks CLI at `client.json`'s versions before the first `ug configure` (which otherwise installs the latest of each,
+the Databricks CLI with `sudo`), and `ug` per user with `uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"`
+(`ug.tag`, the same commit as `ug.commit`). Then nothing updates them: reinstall after each change to `client.json`, have developers
+run `ug configure` again after each config change (gap 65), and push the routing file again after each model change.
 
 ## 9. Secrets and rotation
 - **Rotate** each SP's secret before its `expire_time` (step 1's `list` command). Mint a new secret (step 1's command), replace it wherever
@@ -532,7 +570,8 @@ list. Headless use needs a service principal and a bearer token.
 - both MLflow experiments, and their traces with the `cap_traces` schema;
 - the Terraform state, when the Lakebase project is deleted, which can't be reversed.
 
-Export anything you want to keep first.
+Export anything you want to keep first. Without MDM, have each developer remove the installer and its updater first (`docs/developers.md`,
+"Remove it"): once the volume is gone, an updater left behind shows a sign-in notice every 6 hours.
 
 Work backwards through the install, in the `cap-ci` terminal from step 3. For step 2 below, also set `PGPASSWORD`, `PG_CONN_STR` and
 `TF_VAR_ci_client_secret` as in step 4. A plain destroy doesn't remove everything: Terraform protects the coding-agent config (it has no

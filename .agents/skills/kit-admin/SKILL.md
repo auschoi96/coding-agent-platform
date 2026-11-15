@@ -17,7 +17,7 @@ skill, the documents win (tell the admin, and follow them), except for the delib
 **Where this skill differs from the documents, on purpose:**
 - **Quickstart step 6, the oracle eval run:** you start it with `databricks jobs run-now` as the admin's profile (`install.md`, step 6)
   instead of `bundle run` in the `cap-ci` terminal. The Job runs as `cap-eval` either way, and no handoff is needed.
-- **Quickstart step 8, the files for machines:** list only the enabled harnesses' rows; the step's tables list both harnesses.
+- **Quickstart step 8 with MDM, the package's files:** list only the enabled harnesses' rows; the step's table lists both harnesses.
 - **Additions the documents don't cover:** the interview's choices applied to the step-2 files (rate limit, harnesses, MCP servers,
   alerts); keeping a disabled harness's policy folders; saving handoff output to `$HOME/cap-<step>.txt` and the Terraform plan with
   `terraform show`; the three keys this skill adds to the values file.
@@ -93,7 +93,7 @@ environment you're working on. This skill adds three keys to it, so later sessio
 
 ```bash
 export KIT_CI=none        # github: changes ship by pull request and the kit's workflows; none: the admin runs deploys from a cap-ci terminal
-export KIT_ROLLOUT=files  # mdm: quickstart step 8 with MDM; files: without MDM
+export KIT_ROLLOUT=files  # mdm: quickstart step 8 with MDM; files: without MDM (the kit's installer)
 export KIT_EVALS=yes      # no: bundles/evals isn't deployed
 ```
 
@@ -138,10 +138,10 @@ before shipping.
   the bundle's folder with `-t $KIT_ENV` (for `bundles/admin`, then `databricks bundle run cap_admin -t $KIT_ENV`, which ships its code), or Terraform's `plan -out`, `show`, `apply` and a second `plan -detailed-exitcode` (quickstart
   step 4 has the state connection; its Lakebase credential lasts an hour). If the machine's `terraform` on `PATH` isn't 1.17.x, write
   the commands with its full path (`install.md`, "Tools").
-- **Then the machines.** Say what each change needs on developer machines: with MDM, a config change reaches devices at the next daily
-  run, but files the kit installs (the MCP allowlist, the tiers, the Codex catalog) go out as an MDM package; without MDM, the routing
-  file (which carries Claude Code's model list) and the allowlists are redeployed with file management. A version change in
-  `config/<env>/client.json` reaches no machine by itself: with MDM it's a new package (and, for `ug_mdm.commit`, the pinned script in
-  the MDM policy); without MDM, a reinstall (quickstart step 8). A developer signs in with
-  `ug configure` (quickstart step 8), which also installs the config's MCP servers and skills; a published change to them reaches the
-  machine only when they run `ug configure` again (gap 65: a launch doesn't refresh it).
+- **Then the machines.** Say what each change needs on developer machines. With MDM: a config change reaches devices at the next daily
+  run, but files the kit installs (the MCP allowlist, the tiers, the Codex catalog) go out as an MDM package, and a version change in
+  `config/<env>/client.json` is a new package (and, for `ug_mdm.commit`, the pinned script in the MDM policy). Without MDM, the
+  installer's updater takes what Terraform publishes to `cap_gateway.clients` (quickstart step 8), so `client.json` and policy changes
+  ship through Terraform too: new versions and config changes reach machines within 15 minutes (it runs `ug configure` again, gap 65),
+  and a changed policy file (the routing file, which carries Claude Code's model list, the allowlists, the tiers, the Codex catalog)
+  waits for each developer's `sudo`: they get a desktop notice and run the installer again.

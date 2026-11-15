@@ -14,8 +14,9 @@ change ships"). `docs/admin-playbook.md` section 6 is the procedure behind most 
 Files by environment `<env>`:
 - `config/<env>/coding-agent-config.json`: what `ug` gives developers (agents, models, defaults, MCP servers, skills, smart defaults).
 - `config/<env>/kill-switch.json`: org services whose grants are cut.
-- `config/<env>/client.json`: the versions developer machines get (`ug`, Claude Code, Codex, the Databricks CLI). Nothing installs
-  from it yet; the eval Jobs follow it, through the `bundles/evals` target.
+- `config/<env>/client.json`: the versions developer machines get (`ug`, Claude Code, Codex, the Databricks CLI) and, without MDM, the
+  Claude Code tiers (`policy_tiers`, default `["standard"]`). Terraform publishes it to `cap_gateway.clients` with the policy files
+  below, where the installer reads it (quickstart step 8); the eval Jobs follow it, through the `bundles/evals` target.
 - `infra/terraform/workspace/env/<env>.tfvars`: who gets access, extra org services, tracing.
 - `bundles/core/resources/model_services.yml`: the kit's three org services, shared by every environment.
   `bundles/core/resources/model_services_<env>.yml`: an environment's own services.
@@ -105,7 +106,8 @@ Ship `bundles/core`; a change took 80 to 115 seconds to take effect in the kit's
 ## Harnesses and their settings
 - **Enable or disable a harness, or change the default:** `enabled_agents` and `default_agent` in the config (only
   `CODING_AGENT_CLAUDE_CODE` and `CODING_AGENT_CODEX`). Keep the disabled harness's folders under `policies/` (the static checks read
-  them); its files stay on machines until they're removed with MDM or file management.
+  them); with MDM, its files stay on machines until an MDM package removes them; without MDM, the installer keeps installing both
+  harnesses and their files.
 - **Per-harness settings** in that agent's `config`: `http_headers` (a map sent with every request), `smart_routing` (`{"enabled":
   true}`), `tracing` (`{"enabled": true}`: the gateway's own trace export, which the kit has never turned on in its tests and which needs
   the workspace's tracing configuration, a metastore admin's), and `agent_native_settings`. Say that the kit hasn't tested any of these
@@ -125,19 +127,21 @@ Ship `bundles/core`; a change took 80 to 115 seconds to take effect in the kit's
      the `--url` (`<host>/ai-gateway/mcp-services/<full name>`);
    - `policies/codex/standard/requirements.toml`: `[mcp_servers.<dashed>.identity]` with `command = "ug"`, like the existing one (this file
      is shared, so it allows the server in every environment).
-4. Ship Terraform, then the machines (all three policy files). On the MDM path Claude Code gets only servers backed by a connection
+4. Ship Terraform, then the machines (all three policy files): with MDM, a package; without MDM, Terraform publishes them and each
+   developer installs them with `sudo` after the updater's notice. On the MDM path Claude Code gets only servers backed by a connection
    (gap 59). A `system.ai` server is open to every account user unless `system.ai` was locked down; the kit's Terraform makes no grants
    on MCP services, so a server of the admin's own needs its grants where it's defined.
 
 **Remove one (the MCP kill).** Take it out of the config, `55-cap-mcp.json` and `managed_config.toml`; the static checks fail until all
-three agree. Ship Terraform and the files.
+three agree. Ship Terraform and the files (without MDM, the updater runs `ug configure` within 15 minutes; the allowlists wait for each
+developer's `sudo`).
 
 ## Skills
 Follow `skills/README.md` and playbook section 6: a skill version is a folder `skills/<name>/v<N>/<name>/SKILL.md`; a new version is a copy
 of the latest, edited; measure the current and the candidate version on the skill's component suite before shipping (`operate.md`, "Run
 an eval"); then list `<catalog>.<schema>.<name>-v<N>` in the config's `skills.names`. Say up front: the kit hasn't built publishing a
 skill to Unity Catalog, which also needs customer storage behind an external location (gap 41), and skills don't reach MDM machines
-(gap 62). Without MDM, developers get them with `ug configure`.
+(gap 62). Without MDM, the updater runs `ug configure` within 15 minutes of the published change, which installs them.
 
 ## Smart defaults and spend limits
 - **Smart defaults** (the config's `smart_defaults`): a `budget_id` and `tiers`, each with `spending_percentage` (a fraction from 0 to 1,
@@ -148,6 +152,8 @@ skill to Unity Catalog, which also needs customer storage behind an external loc
 ## Policy tiers and tracing
 - **Standard tier:** every machine (quickstart step 8's tables list the files).
 - **Strict tier:** `policies/claude/strict/managed-settings.d/70-cap-strict.json` on the machines the admin names; scope it in the MDM.
+  Without MDM there's no per-machine choice: `"policy_tiers": ["standard", "strict"]` in `config/<env>/client.json` gives it to every
+  machine of the environment. Ship Terraform; each developer installs it with `sudo` after the updater's notice.
 - **MLflow tracing of Claude Code sessions** (prompts and responses in full; playbook section 5 lists what to settle first):
   1. Create the row filter's function once, as the admin, after a yes (`infra/terraform/workspace/README.md`, "Trace row filter"):
      `CREATE FUNCTION $KIT_CATALOG.cap_traces.cap_trace_hide_rows() RETURNS BOOLEAN RETURN FALSE` through the SQL statements API, then
@@ -155,7 +161,8 @@ skill to Unity Catalog, which also needs customer storage behind an external loc
   2. In the tfvars: `trace_row_filter_function`, `trace_readers` (who may read every session; owners and admins aren't exempt), and
      `trace_writers` (whose sessions are traced). A non-empty `trace_writers` fails the plan without the function.
   3. Ship Terraform, then the tracing drop-ins from `policies/claude/tracing/` to those people's machines (its README covers the plugin
-     fetch). Writers can't read their own traces, and nothing deletes old ones yet.
+     fetch). Without MDM, `"tracing"` in `client.json`'s `policy_tiers` puts the drop-ins on every machine of the environment, not only
+     the writers'; the installer doesn't fetch the plugin. Writers can't read their own traces, and nothing deletes old ones yet.
 
 ## The command center
 - **Who may open it:** `admin_user` in the `bundles/admin` target, or a `group_name` entry under the app's `permissions` in
@@ -182,7 +189,9 @@ skill to Unity Catalog, which also needs customer storage behind an external loc
   Code, Codex or Databricks CLI is older than the pinned `ug`'s minimum, because `ug` would then upgrade it to the latest release by
   itself: offer a newer version, not a way around the check. Leave the kit's own copies alone (`config/dev`, and `clients/Dockerfile`,
   `evals/harbor/harbor_job.py`, `docs/toolchain.md` and quickstart step 8, which follow it; rule 7). For a new Codex version, say the
-  model catalog may need rebuilding (`policies/codex/README.md`, "Model catalog"). Ship `bundles/evals` and run both eval Jobs after the
-  deploy (`operate.md`, "Run an eval"). Then the machines, a handoff, since nothing updates them by itself: with MDM, a package with the
-  harnesses and the Databricks CLI at the new versions (and, for a new `ug_mdm.commit`, the pinned script in the MDM policy, both
-  checksums computed again from the reviewed script); without MDM, a reinstall checklist (quickstart step 8).
+  model catalog may need rebuilding (`policies/codex/README.md`, "Model catalog"). Ship `bundles/evals` and Terraform, which publishes
+  `client.json`, and run both eval Jobs after the deploy (`operate.md`, "Run an eval"). Then the machines. Without MDM, nothing to hand
+  over: each machine's updater installs the new versions within 15 minutes of Terraform's apply, which is why the change goes to staging
+  first; ask the admin to check a pilot machine's updater log (`operate.md`, "When something breaks"). With MDM, a handoff, since nothing
+  updates them by itself: a package with the harnesses and the Databricks CLI at the new versions (and, for a new `ug_mdm.commit`, the
+  pinned script in the MDM policy, both checksums computed again from the reviewed script).
