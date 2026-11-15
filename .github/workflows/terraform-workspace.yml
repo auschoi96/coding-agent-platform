@@ -9,6 +9,7 @@ on:
       - config/**
       # Published to the clients volume (clients.tf).
       - policies/**
+      - clients/install.sh
       - .github/workflows/terraform-workspace.yml
       - .github/actions/record-ci-run/**
   push:
@@ -18,6 +19,7 @@ on:
       - config/**
       # Published to the clients volume (clients.tf).
       - policies/**
+      - clients/install.sh
       - .github/workflows/terraform-workspace.yml
       - .github/actions/record-ci-run/**
 

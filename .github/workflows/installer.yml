@@ -1,0 +1,114 @@
+# The developer installer (clients/install.sh) on a fresh Linux machine, as SP cap-probe (no job code). The machine has only what the
+# installer expects (clients/Dockerfile.installer: curl, git, Node, an older Databricks CLI). The installer reads what Terraform
+# published to cap_gateway.clients (main's copy) and must leave:
+#   - the Databricks CLI, Claude Code and Codex at client.json's pins, and ug at its commit;
+#   - the environment's Claude Code drop-ins and the standard tier, and the Codex files with the allowlist naming this ug;
+#   - working harnesses: a real call through each, like the probes (cap-probe rows in system.ai_gateway.usage);
+#   - Codex's managed config and allowlist naming this ug, so Genie One stays enabled;
+#   - an updater run (this PR's copy) that changes nothing when nothing changed, and that reinstalls ug when its pin moved.
+# The updater's schedule (launchd, systemd user timers) and the macOS paths aren't covered: the container has neither.
+name: installer
+
+on:
+  pull_request:
+    paths:
+      - clients/install.sh
+      - clients/Dockerfile.installer
+      - infra/terraform/workspace/clients.tf
+      # A pin or policy change reaches every machine through the updater, so it's tested first.
+      - config/**
+      - policies/**
+      - .github/workflows/installer.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installer-dev
+  cancel-in-progress: false
+
+env:
+  DATABRICKS_HOST: https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com
+  DATABRICKS_CLIENT_ID: d9b79295-978f-42ea-b193-67709b4e42b8
+  DATABRICKS_CLIENT_SECRET: ${{ secrets.CAP_PROBE_CLIENT_SECRET }}
+  NPM_REGISTRY: ${{ vars.NPM_REGISTRY }}
+  UV_DEFAULT_INDEX: ${{ vars.UV_DEFAULT_INDEX }}
+  PROBE_MODEL: austin_choi_coding_agent_sandbox.cap_gateway.coding_fast
+
+jobs:
+  linux:
+    # Same self-hosted runner as probes.yml (the dev workspace's IP access list blocks GitHub-hosted runners).
+    runs-on: [self-hosted, cap-dev]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build the test machine
+        run: docker build -f clients/Dockerfile.installer -t cap/installer-test:ci .
+
+      # ug takes an SP credential only as a bearer (DATABRICKS_BEARER).
+      - name: Probe bearer for ug (cap-probe M2M, 1h)
+        run: |
+          token=$(printf 'user = "%s:%s"\n' "$DATABRICKS_CLIENT_ID" "$DATABRICKS_CLIENT_SECRET" \
+            | curl -sSf --max-time 15 -K - -d grant_type=client_credentials -d scope=all-apis "$DATABRICKS_HOST/oidc/v1/token" \
+            | jq -r .access_token)
+          echo "::add-mask::$token"
+          echo "PROBE_BEARER=$token" >> "$GITHUB_ENV"
+
+      - name: Install, check, update
+        run: |
+          docker run -i --rm -e DATABRICKS_HOST -e DATABRICKS_CLIENT_ID -e DATABRICKS_CLIENT_SECRET -e PROBE_BEARER -e PROBE_MODEL \
+            ${UV_DEFAULT_INDEX:+-e UV_DEFAULT_INDEX} ${NPM_REGISTRY:+-e npm_config_registry=$NPM_REGISTRY} \
+            cap/installer-test:ci bash -s <<'EOF'
+          set -euo pipefail
+          export DATABRICKS_BEARER="$PROBE_BEARER"
+          fail() { echo "FAIL: $*"; exit 1; }
+          echo "== first install"
+          bash /opt/cap/install.sh --env dev --no-schedule </dev/null
+          export PATH="$HOME/.local/bin:$PATH"
+          pin() { databricks fs cat dbfs:/Volumes/austin_choi_coding_agent_sandbox/cap_gateway/clients/config/dev/client.json \
+            | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const j=JSON.parse(d);process.stdout.write(String(process.argv[1].split(".").reduce((o,k)=>o[k],j)))})' "$1"; }
+          echo "== versions are the pins"
+          [ "$(command -v databricks)" = "$HOME/.local/bin/databricks" ] || fail "databricks is $(command -v databricks)"
+          [ "$(databricks --version)" = "Databricks CLI v$(pin databricks_cli)" ] || fail "CLI $(databricks --version)"
+          claude --version | grep -q "^$(pin claude_code) " || fail "Claude Code $(claude --version)"
+          codex --version | grep -q " $(pin codex)\$" || fail "Codex $(codex --version)"
+          grep -q "^ug=$(pin ug.commit)\$" "$HOME/.local/state/cap-kit/state" || fail "ug isn't at its pin"
+          ug --version
+          echo "== policy files"
+          for f in 50-cap-gateway.json 55-cap-mcp.json 60-cap-standard.json; do
+            [ -s "/etc/claude-code/managed-settings.d/$f" ] || fail "no Claude Code drop-in $f"
+          done
+          for f in managed_config.toml model-catalog.json requirements.toml; do [ -s "/etc/codex/$f" ] || fail "no /etc/codex/$f"; done
+          grep -qxF "command = \"$(command -v ug)\"" /etc/codex/requirements.toml || fail "Codex's allowlist doesn't name this ug"
+          ! grep -qxF 'command = "ug"' /etc/codex/requirements.toml || fail "a bare ug is left in Codex's allowlist"
+          grep -qxF "command = \"$(command -v ug)\"" /etc/codex/managed_config.toml || fail "Codex's managed config doesn't name this ug"
+          timeout 60 codex mcp list </dev/null > /tmp/mcp.txt 2>&1 || true; cat /tmp/mcp.txt
+          grep -E '^system-ai-genie_one_mcp ' /tmp/mcp.txt | grep -q ' enabled ' || fail "Genie One isn't enabled in Codex"
+          echo "== a real call through each harness"
+          out=$(timeout 300 ug claude --model "$PROBE_MODEL" -p "Reply with the word ok and nothing else." --max-turns 1 </dev/null) || fail "claude exited $?"
+          echo "claude: $out" | head -c 200; echo; [ -n "${out//[[:space:]]/}" ] || fail "claude said nothing"
+          out=$(timeout 300 ug codex exec --skip-git-repo-check "Reply with the word ok and nothing else." </dev/null 2>/dev/null) || fail "codex exited $?"
+          echo "codex: $out" | tail -c 200; echo; [ -n "${out//[[:space:]]/}" ] || fail "codex said nothing"
+          echo "== the updater, nothing changed"
+          out=$(CAP_KIT_SWITCHED=1 bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "update exited $?: $out"
+          echo "$out"
+          ! echo "$out" | grep -E '^==> (Databricks CLI|Claude Code|uv$|ug [0-9a-f]|ug configure|policy files)' || fail "the updater redid work"
+          echo "== the updater, ug's pin moved"
+          sed -i 's/^ug=.*/ug=0000000/' "$HOME/.local/state/cap-kit/state"
+          out=$(CAP_KIT_SWITCHED=1 bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "update exited $?: $out"
+          echo "$out" | grep -q '^==> ug ' || fail "the updater didn't reinstall ug: $out"
+          echo "== a second developer without sudo: a per-user install, and one notice for the policy files it can't install"
+          # Root's Codex files name root's ug, so this user's files differ. Secrets reach it through the environment (-p), not argv.
+          useradd -m dev
+          as_dev() { runuser -p -u dev -- env HOME=/home/dev PATH=/usr/local/bin:/usr/bin:/bin CAP_KIT_SWITCHED=1 "$@"; }
+          out=$(as_dev bash /opt/cap/install.sh --env dev --no-schedule </dev/null 2>&1) || fail "dev's install exited $?: $out"
+          echo "$out" | tail -5
+          [ -x /home/dev/.local/bin/claude ] && [ -x /home/dev/.local/bin/ug ] || fail "no per-user harnesses for dev"
+          echo "$out" | grep -q 'notice: The admin changed your coding-agent policy files' || fail "no notice for dev's policy files"
+          out=$(as_dev bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "dev's update exited $?: $out"
+          ! echo "$out" | grep -q 'notice: The admin changed' || fail "the notice came again"
+          echo "$out" | grep -q 'waiting for you to run the installer' || fail "dev's update didn't see the pending policy change"
+          echo "== passed"
+          EOF
