@@ -278,7 +278,10 @@ def main() -> int:
             "span_attributes": {"harbor.task": label, "harbor.run": run_id, "cap.env": "dev"},
         }
         if mcp:
-            codex_config["mcp_servers"] = {mcp_name(f): {
+            # Not ug's name: on default-image Sandboxes the platform's own Codex config (managed, so it wins) already defines
+            # system-ai-genie_one_mcp as a stdio server, and Codex refuses the merged entry ("url is not supported for stdio") and
+            # exits before the task. A name of the kit's own never merges; there Codex sees Genie One twice, the platform's and this one.
+            codex_config["mcp_servers"] = {f"cap-{mcp_name(f)}": {
                 "url": f"{host}/ai-gateway/mcp-services/{f}",
                 "env_http_headers": {"Authorization": "CAP_MCP_AUTHORIZATION"},
                 "default_tools_approval_mode": "approve",
