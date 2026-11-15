@@ -112,6 +112,8 @@ Playbook section 8, plus what to check first:
 | An eval alert fired | the "Coding-agent evals" dashboard (Canary overview, Tasks, Reliability); read the failing task's transcripts before believing it |
 | An alert won't clear | the usage lag (about half an hour); the 6-hour burn alert re-evaluates hourly |
 | Every kit principal is gone | playbook section 8's recovery, starting with quickstart step 1; most steps are handoffs, and services the old `cap-ci` created must be recreated (gap 46) |
+| A developer without MDM is on old versions, or doesn't get a change | first, that Terraform has applied since the merge (it publishes `client.json` and the policy files); then, on the developer's machine (theirs to check), the end of `~/.local/state/cap-kit/update.log`, which records changes, errors and notices. A policy-file notice means running the installer again (`docs/developers.md`), a sign-in notice `databricks auth login`. Whether the updater runs at all: `~/Library/Logs/cap-kit-updater.log` gets a `done:` line per run (macOS), `systemctl --user list-timers cap-kit-updater.timer` (Linux); running the installer again sets it up. `bash ~/.local/share/cap-kit/install.sh --update` updates at once |
+| The installer can't read the volume | the developer is in `model_service_users` in the tfvars (Terraform's `READ VOLUME` on `cap_gateway.clients`) and Terraform has applied since |
 
 ## History
 - **Repository:** `git log --date=short --format='%h %ad %an %s' -- config/$KIT_ENV policies/claude/$KIT_ENV policies/codex/$KIT_ENV
@@ -123,5 +125,6 @@ Quickstart section 10, which is untested and deletes the eval history, both expe
 (irreversible). Before anything: list what will be deleted, offer to export the eval tables and the published config
 (`databricks api get /api/ai-gateway/v2/coding-agent-configs ...`), and get a yes for the removal as a whole. Steps 1 to 3 are handoffs for
 the `cap-ci` terminal; read the destroy plan with the admin. Step 4 runs as the admin's profile: you can do it, one command at a time,
-each after a yes. The coding-agent config stays published after the removal and points at deleted services: offer to restore the saved one
+each after a yes. Without MDM, developers remove the installer from their machines first (`docs/developers.md`, "Remove it"), or
+their updaters show a notice every 15 minutes once the volume is gone: say so. The coding-agent config stays published after the removal and points at deleted services: offer to restore the saved one
 (step 2's note; untested).

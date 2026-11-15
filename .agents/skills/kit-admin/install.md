@@ -61,12 +61,12 @@ fixed; a missing model or Sandboxes changes Part B.
 | Direct model access | Block calls to `system.ai` models that bypass the org services? | pre-flight check 5 | not during the install: a metastore admin's job, untested on `system.ai` (playbook section 3). If check 5 printed `true`, say what it means (anyone can call `system.ai` models directly, past the kill switch and the kit's limits) and leave it for later | a prepared plan for the metastore admin |
 | MCP servers | Which servers developers get | `databricks ai-gateway list-mcp-services --parent schemas/system.ai -p P -o json \| jq -r '.[].name'` (and the kit catalog's schemas, if they made their own) | `system.ai.genie_one_mcp`, if pre-flight check 12 finds it. For any other server, offer to measure it first (`change.md`, "MCP servers"; an eval run after step 5, so in an unattended run a handoff). Say who can call them: the kit makes no MCP grants, so a `system.ai` server is open to every account user unless `system.ai` is locked down, not only to `KIT_DEVELOPERS` | the config and the allowlists, for every harness's files even if one is disabled (`change.md`, "MCP servers") |
 | Skills | Roll out skills now? | `skills/` | no: publishing to Unity Catalog needs customer storage (gap 41), and MDM machines get none (gap 62) | after the install: `change.md`, "Skills" |
-| Policy tiers | Standard for everyone (always); strict for whom; MLflow tracing of Claude Code sessions? | `docs/harness-tiers.md`, the READMEs under `policies/` | standard only. Tracing stores prompts and responses in full | the files that go to machines; tracing also needs Terraform values (`change.md`, "Policy tiers") |
+| Policy tiers | Standard for everyone (always); strict for whom; MLflow tracing of Claude Code sessions? | `docs/harness-tiers.md`, the READMEs under `policies/` | standard only. Tracing stores prompts and responses in full | the files that go to machines (without MDM, `policy_tiers` in `config/$KIT_ENV/client.json`, only when they want more than standard: it applies to every machine of the environment); tracing also needs Terraform values (`change.md`, "Policy tiers") |
 | Command center | Deploy the read-only command center app (`bundles/admin`)? | one screen for evals, deploys, models and access, the fleet and changes, read with the admin's own rights; its compute runs while it's started, about 12 DBU a day (quickstart, "What it costs") | yes | `admin_app_name` in the tfvars, the `bundles/admin` target, step 3's second deploy |
 | Usage alerts | On now, or later | about 146 DBU a day on a Small warehouse in the kit's own workspace | later: they ship paused | `alert_pause_status` in the `bundles/telemetry` target |
 | Evals | Deploy the eval layer? | pre-flight check 10 (Sandboxes); about $1.60 a night once the canary runs | yes if Sandboxes answer | `KIT_EVALS`; the `bundles/evals` target |
 | Task images | Build your own eval task images? | needs `cap-image-publisher`, a runner that pulls from Docker Hub, and Artifact Registry; registry versions can't be deleted | no | step 1's optional principal, step 7 |
-| Rollout | MDM (macOS) or file management | quickstart step 8 | the admin's | `KIT_ROLLOUT`; `cap-provisioning` for MDM |
+| Rollout | MDM (macOS), or without MDM the kit's installer, which each developer runs (macOS and Linux) | quickstart step 8 | the admin's | `KIT_ROLLOUT`; `cap-provisioning` for MDM |
 | Client versions | Which `ug`, Claude Code, Codex and Databricks CLI versions machines get | `config/$KIT_ENV/client.json`, which step 2's copy brings: the versions the kit tested | the kit's; another version is a change after the install (`change.md`, "Harness and `ug` versions") | `client.json` |
 | CI | Set up GitHub Actions now or later | quickstart step 2, "CI" | later: run steps 3 to 5 from this machine first | `KIT_CI` |
 
@@ -107,8 +107,8 @@ that prints names and never fails: read its output, which must be the three `cap
 servers only), any further block the quickstart has there, and the bundle targets (four; three without the command center, whose tfvars
 line you then leave out too). Then apply Part B:
 - **Harnesses:** for a harness the admin doesn't want, remove its `enabled_agents` entry and set `default_agent`. Keep its folders under
-  `policies/` (the static checks read the Codex files for every environment, and MCP changes keep them in step); just don't install
-  them on machines in step 8. The kit still creates `coding_codex`, and Terraform still grants all three services to `KIT_DEVELOPERS`, so
+  `policies/` (the static checks read the Codex files for every environment, the installer without MDM installs both harnesses and
+  their files whichever are enabled, and MCP changes keep them in step); just leave them out of step 8's MDM package. The kit still creates `coding_codex`, and Terraform still grants all three services to `KIT_DEVELOPERS`, so
   developers can call Codex's model through the gateway even with Codex off. Say so. To close it, list `coding_codex` in the kill switch;
   that also cuts `cap-probe`'s and `cap-eval`'s grants on it, so the Codex probe and the `cap-harbor-codex` Job fail until it's restored.
   `bundles/evals` deploys `cap-harbor-codex` either way, and the nightly canary (paused at install) runs it too once unpaused.
@@ -180,8 +180,13 @@ images are pushed only after the admin has checked them.
   lists both harnesses; leave out a disabled one), plus Claude Code, Codex and the Databricks CLI at `client.json`'s versions. The
   admin uploads both to the MDM and scopes the policy to a few pilot machines first. Mention that the script is written for Jamf Pro
   (step 8 says what another MDM needs).
-- **Without MDM:** list the files and their destinations for the enabled harnesses and the chosen tiers from step 8's second table, the `ug` install command
-  (at `client.json`'s `ug.tag`), and Claude Code, Codex and the Databricks CLI at its versions, as a checklist for whoever manages the machines.
+- **Without MDM:** nothing to upload: step 4 published the installer, `client.json` and the policy files to `cap_gateway.clients`.
+  Prepare the developer page with the admin's values: step 8's `sed` line writes it to `$HOME/developers-$KIT_ENV.md`, outside the
+  repository (run it after a yes, or put it in the handoff). Hand the admin its two commands to try on a test machine or container first. Don't run the installer yourself: it
+  installs software and machine-wide files with `sudo`. Say what it does on every machine of the environment: both harnesses and both
+  sets of policy files, whichever harnesses are enabled; the tiers in `policy_tiers`; an updater that installs later changes within 15
+  minutes, except policy files, which wait for each developer's `sudo`. Say it's best effort and tested on Linux only (step 8). If a
+  developer's machine already gets the policy files from configuration management, the installer leaves files that match alone.
 - Either way: try it on a test machine or container first, never on a laptop with another coding-agent setup (step 8 says why).
 
 **Step 9, secrets.** List each kit principal's secret expiry (metadata only, no secret):

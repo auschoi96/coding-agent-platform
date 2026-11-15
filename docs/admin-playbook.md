@@ -97,11 +97,17 @@ has no error-code column), or the budget block (its response is undocumented). T
   published config. A config change you publish reaches devices at the next daily run; policy files still go out as MDM packages: the MCP
   allowlist, the standard tier, optionally the strict and tracing tiers. Rotate `cap-provisioning`'s secret often: it sits in every
   device's policy. On this path Claude Code gets only connection-backed MCP services (gap 59) and no workspace skills (gap 62).
-- **Without MDM** (Linux, Windows, or no MDM): install the routing file, the MCP allowlist and the tiers with file management or by hand,
-  and each developer installs `ug` and runs `ug configure`. Model changes mean redeploying the routing file too.
-- **Either way:** install the versions in `config/<env>/client.json`: `ug`, Claude Code, Codex and the Databricks CLI (quickstart
-  step 8). Nothing on the machines reads that file; the MDM package and policy, or whoever installs by hand, carry its values.
-  `policies/claude/README.md` and `policies/codex/README.md` list the files.
+- **Without MDM** (Linux, or macOS without MDM): each developer runs the kit's installer once (`docs/developers.md`, quickstart step 8).
+  It reads what Terraform publishes to the volume `cap_gateway.clients`: `config/<env>/client.json`, the routing file, the MCP
+  allowlist, the tiers in `client.json`'s `policy_tiers` (default standard) and the Codex files. Its updater runs every 15 minutes and at
+  login or boot: it installs changed pins and runs `ug configure` again when the published config changes. A changed policy file needs the
+  developer's `sudo`, so it becomes a desktop notice and the developer runs the installer again; a model change is one, because the
+  routing file carries Claude Code's model list. Best effort: a developer with `sudo` can undo it, while the grants, rate limits and kill
+  switch still apply. CI runs it on Linux (`installer.yml`); the macOS paths and the schedule aren't run there. Each machine's log is
+  `~/.local/state/cap-kit/update.log`. Windows isn't covered by either path.
+- **Either way:** the versions are `config/<env>/client.json`'s: `ug`, Claude Code, Codex and the Databricks CLI (quickstart step 8).
+  The MDM package and policy carry its values; without MDM the installer reads the file. `policies/claude/README.md` and
+  `policies/codex/README.md` list the files.
 - **Tiers.** Standard: no bypass mode, managed hooks and MCP allowlist only, no external marketplaces, no bundled skills (so the skills you roll out keep their place in the model's skill listing, section 6), and the model cannot read Databricks credential files. Strict adds
   managed-only permission rules and no Remote Control. `policy-accept.yml` tries to undo each setting as a user on every PR.
 - **Optional MLflow tracing tier** (Claude Code): a managed, force-enabled plugin writes finished sessions, **prompts and responses in
@@ -114,7 +120,9 @@ has no error-code column), or the budget block (its response is undocumented). T
     `MODIFY` still lets a writer change or delete rows. A retention policy is not built;
   - the plugin is fetched once per machine by an admin or bootstrap step; a headless session does not fetch it.
   Evidence: `m5-client-tracing.md`.
-- **Auth.** People sign in through `ug configure` (and again when their session expires); headless use needs a service principal and a bearer.
+- **Auth.** People sign in as themselves: with MDM at the first launch, without MDM with `databricks auth login` before the installer (its
+  `ug configure` uses that profile), and again when the sign-in expires (without MDM, the updater's notice says so). Headless use needs a
+  service principal and a bearer.
 
 ## 6. Rolling out a change: staging, evals, production
 - **One installation per environment.** Install the kit once per workspace from the same repository (`docs/quickstart.md` with
@@ -127,10 +135,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   | Component | Version | Where it's defined | What ships it |
   |---|---|---|---|
   | Model | the model service and its routing | `bundles/core` (`model_services`; your own services under your target, as in `resources/model_services_dev.yml`, with their names in `extra_model_services` in `env/<env>.tfvars` so the grants follow) and `config/<env>/coding-agent-config.json` (`enabled_agents[].config.models`); without MDM also `policies/claude/<env>/.../50-cap-gateway.json` and `policies/codex/<env>/model-catalog.json` | bundles and Terraform CI |
-  | MCP server | its Unity Catalog name (gap 63) | the MCP service (a `system.ai` one, or yours in `bundles/core` `mcp_services`); `mcp_servers.names` in the config; the allowlists `policies/claude/<env>/.../55-cap-mcp.json`, `policies/codex/<env>/managed_config.toml` and `policies/codex/standard/requirements.toml` | Terraform CI; MDM or file management for the allowlists |
+  | MCP server | its Unity Catalog name (gap 63) | the MCP service (a `system.ai` one, or yours in `bundles/core` `mcp_services`); `mcp_servers.names` in the config; the allowlists `policies/claude/<env>/.../55-cap-mcp.json`, `policies/codex/<env>/managed_config.toml` and `policies/codex/standard/requirements.toml` | Terraform CI; the allowlists by MDM package, or without MDM the installer, after each developer's `sudo` |
   | Skill | a folder, `skills/<name>/v<N>`, published as the Unity Catalog skill `<name>-v<N>` (`skills/README.md`) | `skills/`; `skills.names` in the config | Terraform CI (publishing to Unity Catalog is blocked in the kit's own workspace, gap 41) |
-  | Policy tier | the files | `policies/claude/<tier>`, `policies/codex/standard` | MDM or file management; `policy-accept.yml` checks it |
-  | Harness or `ug` version | the pin | `config/<env>/client.json`, plus the copies config-check names (the environment's `bundles/evals` target: `claude_code_version`, `codex_version`) | bundles CI for the eval Jobs; the MDM package and policy, or a reinstall by hand without MDM |
+  | Policy tier | the files | `policies/claude/<tier>`, `policies/codex/standard`; without MDM, `policy_tiers` in `config/<env>/client.json` picks the Claude Code tiers | an MDM package, or without MDM Terraform CI and the installer, after each developer's `sudo`; `policy-accept.yml` checks it |
+  | Harness or `ug` version | the pin | `config/<env>/client.json`, plus the copies config-check names (the environment's `bundles/evals` target: `claude_code_version`, `codex_version`) | bundles CI for the eval Jobs; the MDM package and policy, or without MDM Terraform CI (it publishes `client.json`) and the updater |
 
   `.github/workflows/config-check.yml` fails a pull request whose config names an MCP server that an allowlist misses, a skill
   version that has no folder, or an org service that `bundles/core` doesn't create for that environment or that Terraform doesn't grant
@@ -162,8 +170,9 @@ has no error-code column), or the budget block (its response is undocumented). T
      (`suite=suites/regression.yaml`) with the candidate and `baseline_run_ids` set to the last canary, so a skill that helps its own tasks
      doesn't hurt the rest.
   4. **Stage it:** a pull request that puts the new name in `config/staging/` (and, for an MCP server, the allowlists in the staging
-     files). CI publishes the config; staging developers get the change at their next `ug configure`, or the next daily MDM run (where
-     Claude Code takes connection-backed MCP services only and no skills reach the machine, gaps 59 and 62).
+     files). CI publishes the config; staging machines without MDM get it within 15 minutes (the updater runs `ug configure`; a new
+     MCP server's allowlists wait for each developer's `sudo`), MDM devices at the next daily run (where Claude Code takes
+     connection-backed MCP services only and no skills reach the machine, gaps 59 and 62).
   5. **Promote it:** after the staging canary and the pilot, the same change in the `prod` files, in a second pull request.
 
   For an MCP server, use `suites/components/mcp-sql.yaml` with `mcp_servers=system.ai.dbsql` as the model: its tasks need data that only
@@ -181,9 +190,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   2. **Measure it:** after the merge, CI deploys `bundles/evals`, and the eval Jobs install the new version in every trial. Start both
      once (section 7, "Nightly canary, and runs after a change"); the gate compares the run with the slot's earlier nights, like a
      policy change.
-  3. **Put it on the machines:** nothing installs it by itself. With MDM, a new package with the harnesses and the Databricks CLI at
-     the new versions and, for a new `ug_mdm.commit`, the pinned script in the MDM policy with both checksums computed again (quickstart
-     step 8). Without MDM, whoever manages the machines reinstalls the harnesses, and developers reinstall `ug` at the new tag.
+  3. **Put it on the machines.** Without MDM, the same merge ships it: Terraform publishes the new `client.json`, and each machine's
+     updater installs the new versions within 15 minutes (a new `ug` runs `ug configure` again). That's why a version goes to staging
+     first. With MDM, nothing installs it by itself: a new package with the harnesses and the Databricks CLI at the new versions and,
+     for a new `ug_mdm.commit`, the pinned script in the MDM policy with both checksums computed again (quickstart step 8).
   4. **Promote it:** the same change in `config/prod/client.json` and the `prod` target, in a second pull request.
 
   A kit update that changes the bundle's defaults makes config-check fail for any environment whose target doesn't set them, until

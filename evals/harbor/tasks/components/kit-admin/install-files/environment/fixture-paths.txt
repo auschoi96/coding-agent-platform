@@ -5,6 +5,7 @@ docs/admin-playbook.md
 docs/gaps.md
 docs/harness-tiers.md
 docs/toolchain.md
+docs/developers.md
 config/dev
 policies
 bundles/core/databricks.yml
