@@ -99,8 +99,11 @@ twice, with the forwarded user token and with the app's own service principal, a
   `482973885772067` scored 0.0 (only scope and safety at 1).
 - **The pages, in the admin's browser, after the apply:** "all looks good" (the admin, 2026-11-12).
 - **On both redeploys seen, the old process ignored SIGTERM for 15 seconds** ("App did not respect SIGTERM timeout of 15 seconds"). The
-  01:10Z deployment took 40 seconds, 15 of them waiting for the old process. It's harmless for a stateless app. Starting `node` directly instead of `pnpm run start`
-  might fix it; that hasn't been tried.
+  01:10Z deployment took 40 seconds, 15 of them waiting for the old process. It's harmless for a stateless app. **Fixed (PR #114,
+  2026-11-16):** the app now starts with `env NODE_ENV=production node ./dist/server.js` instead of `pnpm run start`. The app's logs
+  show both sides on the deploy after the merge: at 00:33:55Z the last process started through `pnpm` still "did not respect SIGTERM";
+  at 00:35:16Z the first one started with `node` logged AppKit's "Starting graceful shutdown..." and "Graceful shutdown complete" in
+  the same second, with no error.
 
 ## Not shown yet
 - A running eval in the Job runs panel, and the timeline's lag for it.
