@@ -59,7 +59,7 @@ def answer(words, flags):
     w = words + [""] * 4
     cmd, sub, arg = w[0], w[1], w[2]
     if cmd in ("version", "") and ("--version" in flags or cmd == "version"):
-        print("Databricks CLI v1.23.0")
+        print("Databricks CLI v1.26.0")
         return 0
     if "-h" in flags or "--help" in flags or cmd == "help":
         print(f"Usage: databricks {' '.join(words)} [flags]")

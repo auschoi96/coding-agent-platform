@@ -243,6 +243,7 @@ jobs:
                 row() { awk -F'|' -v l="$1" '{c = $2; gsub(/^ +| +$/, "", c)} c == l {print $3; exit}' "$tc" | sed 's/^ *//; s/ *$//'; }
                 [ "$(row 'Claude Code')" = "$claude" ] || fail "$tc" "the Claude Code row isn't $claude ($pins)"
                 [ "$(row 'Codex CLI')" = "$codex" ] || fail "$tc" "the Codex CLI row isn't $codex ($pins)"
+                [ "$(row 'Databricks CLI')" = "$cli" ] || fail "$tc" "the Databricks CLI row isn't $cli ($pins)"
                 [ "v$(row 'Unity Gateway CLI (`ug`)')" = "$tag" ] || fail "$tc" "the ug row isn't ${tag#v} ($pins)"
                 # The MDM path's ug: ug_mdm while it differs, else ug.
                 short=$(row '`ug` on the MDM path' | sed -n 's/^`\([0-9a-f]\{7,\}\)`.*/\1/p')
@@ -328,6 +329,15 @@ jobs:
                 v=$(fetch "databricks/setup-cli/$sc/install.sh" | sed -n 's/^VERSION="\([^"]*\)"$/\1/p') || v=""
                 [ "$v" = "$cli" ] || fail "$df" "DATABRICKS_SETUP_CLI_COMMIT installs CLI ${v:-unreadable}, not $cli ($pins)"
               fi
+              # The workflows that deploy as cap-ci install the CLI with setup-cli at a commit too.
+              for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
+                [ -f "$wf" ] || continue
+                for sc in $(sed -n "s/^[ -]*uses: *[\"']\{0,1\}databricks\/setup-cli@\([^\"' #]*\).*/\1/p" "$wf"); do
+                  if [[ ! $sc =~ ^[0-9a-f]{40}$ ]]; then fail "$wf" "setup-cli@$sc isn't a full commit SHA, so its CLI version can't be checked ($pins)"; continue; fi
+                  v=$(fetch "databricks/setup-cli/$sc/install.sh" | sed -n 's/^VERSION="\([^"]*\)"$/\1/p') || v=""
+                  [ "$v" = "$cli" ] || fail "$wf" "setup-cli@${sc:0:7} installs CLI ${v:-unreadable}, not $cli ($pins)"
+                done
+              done
               qs=docs/quickstart.md
               if [ -f "$qs" ]; then
                 # The commit step 8 downloads (the previous step compares it with client.json).

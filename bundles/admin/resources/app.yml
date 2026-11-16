@@ -17,25 +17,34 @@ resources:
         - ai-gateway
         - workspace.workspace:read
       config:
-        # The app's settings go in through env(1) in the command, not config.env: the Apps API never returns env var values, so CLI
-        # v1.23.0 (the kit's pin) would plan an app update on every run (databricks/cli#7301, fixed in v1.24.0). Move them to
-        # config.env when the pin passes v1.24.0.
-        # DATABRICKS_WAREHOUSE_ID isn't an app resource either: that would add the app's service principal to the warehouse's
-        # permissions, which bundles/core manages, so core's next plan would remove it. The app's service principal runs no queries;
-        # every query runs as the signed-in admin, whose own CAN_USE counts.
+        # DATABRICKS_WAREHOUSE_ID isn't an app resource: that would add the app's service principal to the warehouse's permissions,
+        # which bundles/core manages, so core's next plan would remove it. The app's service principal runs no queries; every query
+        # runs as the signed-in admin, whose own CAN_USE counts. config.env needs CLI v1.24.0 or later: the Apps API never returns env
+        # var values, so older versions plan an app update on every run (databricks/cli#7301).
         # DISABLE_APPKIT_INTERNAL_TELEMETRY: AppKit reports usage to Databricks by default (its docs/privacy.md); the kit turns vendor
         # telemetry off.
+        # The command starts node itself (env(1) execs it) instead of `pnpm run start`, meant to let the platform's SIGTERM on a
+        # redeploy reach AppKit's shutdown handler: under pnpm the old process outlived the platform's 15 s and was killed. Unconfirmed
+        # until a redeploy's log shows it; AppKit's own shutdown budget is also 15 s. NODE_ENV=production is set here, not in env: in
+        # the app's environment it would make the platform's build skip devDependencies, which the build needs (typescript, vite).
         command:
           - env
-          - DATABRICKS_WAREHOUSE_ID=${var.warehouse_id}
-          - CAP_CATALOG=${var.catalog}
-          - CAP_KIT_FOLDER=${var.kit_folder}
-          - CAP_BUNDLE_TARGET=${bundle.target}
-          - CAP_PROBE_APP_ID=${var.probe_application_id}
-          - DISABLE_APPKIT_INTERNAL_TELEMETRY=true
-          - pnpm
-          - run
-          - start
+          - NODE_ENV=production
+          - node
+          - ./dist/server.js
+        env:
+          - name: DATABRICKS_WAREHOUSE_ID
+            value: ${var.warehouse_id}
+          - name: CAP_CATALOG
+            value: ${var.catalog}
+          - name: CAP_KIT_FOLDER
+            value: ${var.kit_folder}
+          - name: CAP_BUNDLE_TARGET
+            value: ${bundle.target}
+          - name: CAP_PROBE_APP_ID
+            value: ${var.probe_application_id}
+          - name: DISABLE_APPKIT_INTERNAL_TELEMETRY
+            value: "true"
       permissions:
         - level: CAN_USE
           user_name: ${var.admin_user}
