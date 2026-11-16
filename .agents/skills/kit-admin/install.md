@@ -8,7 +8,7 @@ file in the same command as anything that reads it (`source ~/cap-values.sh && .
 ## 1. Assess (read-only)
 1. **Repository.** You're at the root of the admin's clone (`docs/quickstart.md` exists). Note the branch and `git status --short`; the
    install's files go on a new branch, so uncommitted work elsewhere is the admin's to keep or set aside.
-2. **Tools.** `databricks version` (1.23 or later), `terraform version` (1.17.x), `jq`, `perl`, and `yq` for the static checks. Name
+2. **Tools.** `databricks version` (1.24 or later), `terraform version` (1.17.x), `jq`, `perl`, and `yq` for the static checks. Name
    what's missing and where the pin is (`docs/toolchain.md`); don't install system tools yourself. If `terraform version` fails or shows
    another version, run `which -a terraform`: another `terraform` (an Anaconda shim, for one) may shadow the real one on `PATH`. Find the
    copy that reports 1.17.x and, as `docs/toolchain.md` says, call it by its full path: put `TF=<that path>` in the `cap-ci` terminal

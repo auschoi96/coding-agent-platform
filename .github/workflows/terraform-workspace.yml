@@ -50,7 +50,7 @@ jobs:
     runs-on: [self-hosted, cap-dev]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: databricks/setup-cli@9625fdde9ba2607df0087e0d3ec7449198bf2180 # v1.23.0
+      - uses: databricks/setup-cli@2da6132749245fbffb3c10d57cec219de3669967 # v1.26.0
 
       # Fails fast with a clear error if the runner's IP is blocked or the secret is wrong.
       - name: Check workspace access

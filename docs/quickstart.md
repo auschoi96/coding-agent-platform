@@ -12,7 +12,7 @@ harnesses and the managed files on their machines, from your MDM or with the kit
 - Workspace admin rights, plus ownership of (or `MANAGE` on) the catalog the kit will use.
 - On the machine you install from:
   - a clone of this repository;
-  - Databricks CLI 1.23 or later (`databricks version`);
+  - Databricks CLI 1.24 or later (`databricks version`);
   - Terraform 1.17.x;
   - `jq`, `perl`, and bash or zsh;
   - a CLI profile that signs you in as that admin (`databricks auth login --host <workspace URL> --profile <name>`).
