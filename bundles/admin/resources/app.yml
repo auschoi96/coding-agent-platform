@@ -23,10 +23,10 @@ resources:
         # var values, so older versions plan an app update on every run (databricks/cli#7301).
         # DISABLE_APPKIT_INTERNAL_TELEMETRY: AppKit reports usage to Databricks by default (its docs/privacy.md); the kit turns vendor
         # telemetry off.
-        # The command starts node itself (env(1) execs it) instead of `pnpm run start`, meant to let the platform's SIGTERM on a
-        # redeploy reach AppKit's shutdown handler: under pnpm the old process outlived the platform's 15 s and was killed. Unconfirmed
-        # until a redeploy's log shows it; AppKit's own shutdown budget is also 15 s. NODE_ENV=production is set here, not in env: in
-        # the app's environment it would make the platform's build skip devDependencies, which the build needs (typescript, vite).
+        # The command starts node itself (env(1) execs it) instead of `pnpm run start`, so the platform's SIGTERM on a redeploy reaches
+        # AppKit's shutdown handler: under pnpm the old process outlived the platform's 15 s and was killed (docs/evidence/
+        # m11-command-center.md). NODE_ENV=production is set here, not in env: in the app's environment it would make the platform's
+        # build skip devDependencies, which the build needs (typescript, vite).
         command:
           - env
           - NODE_ENV=production
