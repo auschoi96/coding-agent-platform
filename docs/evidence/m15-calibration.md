@@ -29,25 +29,26 @@ runs resumed too; the cause is unknown. The calibrated suite is a suite file, li
 ## Stage 2: 15 candidates, 5 attempts, both harnesses
 The 8 split tasks, the 4 failed by both, and 3 cheap tasks both passed. Runs `job-133969674963953` (Claude Code, 91 minutes) and
 `job-437332744449238` (Codex, 62 minutes), same settings. All 150 trials were valid. Passes of 5, mean input tokens per trial (cached
-included) with its coefficient of variation, and the usage view's estimated list cost per trial (a lower bound):
+included) with its coefficient of variation, and the usage view's estimated list cost per trial in dollars (read 2026-11-17 20:10Z, after
+the day's billing had landed; see "Cost and time"):
 
 | Task | TB category | Claude Code | Codex | CC input (CV) | Codex input (CV) | CC $ | Codex $ | In the suite |
 |---|---|---|---|---|---|---|---|---|
-| regex-log | data-processing | 5 | 5 | 47k (0.00) | 47k (0.01) | 0.008 | 0.001 | anchor |
-| prove-plus-comm | software-engineering | 5 | 5 | 68k (0.00) | 62k (0.00) | 0.011 | 0.001 | anchor |
-| constraints-scheduling | personal-assistant | 5 | 5 | 76k (0.00) | 77k (0.13) | 0.013 | 0.002 | anchor |
-| merge-diff-arc-agi-task | debugging | 5 | 4 | 173k (0.15) | 134k (0.14) | 0.028 | 0.002 | yes |
-| overfull-hbox | debugging | 5 | 5 | 221k (0.71) | 387k (0.43) | 0.036 | 0.007 | no: passes on both, the noisiest context |
-| torch-tensor-parallelism | software-engineering | 5 | 2 | 138k (0.34) | 221k (0.09) | 0.023 | 0.004 | yes |
-| extract-elf | file-operations | 4 | 1 | 107k (0.12) | 117k (0.19) | 0.018 | 0.003 | yes |
-| polyglot-c-py | software-engineering | 1 | 5 | 64k (0.61) | 74k (0.27) | 0.011 | 0.002 | yes |
-| polyglot-rust-c | software-engineering | 1 | 5 | 59k (0.23) | 103k (0.24) | 0.010 | 0.002 | yes |
-| dna-insert | scientific-computing | 1 | 2 | 250k (0.19) | 241k (0.13) | 0.041 | 0.005 | yes |
-| adaptive-rejection-sampler | scientific-computing | 0 | 4 | 280k (0.24) | 389k (0.25) | 0.049 | 0.008 | yes |
-| compile-compcert | system-administration | 5 | 5 | 729k (0.32) | 3.5M (0.93) | 0.119 | 0.065 | no: 33 min per CC trial, 3.5M tokens per Codex trial |
-| caffe-cifar-10 | machine-learning | 0 | 0 | 441k (0.21) | 2.9M (0.43) | 0.073 | 0.057 | no: fails on both |
-| configure-git-webserver | system-administration | 0 | 0 | 163k (0.15) | 190k (0.35) | 0.027 | 0.004 | no: fails on both |
-| extract-moves-from-video | file-operations | 0 | 0 | 404k (0.64) | 1.7M (0.95) | 0.066 | 0.032 | no: fails on both |
+| regex-log | data-processing | 5 | 5 | 47k (0.00) | 47k (0.01) | 0.023 | 0.021 | anchor |
+| prove-plus-comm | software-engineering | 5 | 5 | 68k (0.00) | 62k (0.00) | 0.033 | 0.028 | anchor |
+| constraints-scheduling | personal-assistant | 5 | 5 | 76k (0.00) | 77k (0.13) | 0.037 | 0.034 | anchor |
+| merge-diff-arc-agi-task | debugging | 5 | 4 | 173k (0.15) | 134k (0.14) | 0.084 | 0.061 | yes |
+| overfull-hbox | debugging | 5 | 5 | 221k (0.71) | 387k (0.43) | 0.108 | 0.174 | no: passes on both, the noisiest context |
+| torch-tensor-parallelism | software-engineering | 5 | 2 | 138k (0.34) | 221k (0.09) | 0.068 | 0.099 | yes |
+| extract-elf | file-operations | 4 | 1 | 107k (0.12) | 117k (0.19) | 0.052 | 0.050 | yes |
+| polyglot-c-py | software-engineering | 1 | 5 | 64k (0.61) | 74k (0.27) | 0.032 | 0.034 | yes |
+| polyglot-rust-c | software-engineering | 1 | 5 | 59k (0.23) | 103k (0.24) | 0.030 | 0.048 | yes |
+| dna-insert | scientific-computing | 1 | 2 | 250k (0.19) | 241k (0.13) | 0.121 | 0.106 | yes |
+| adaptive-rejection-sampler | scientific-computing | 0 | 4 | 280k (0.24) | 389k (0.25) | 0.146 | 0.179 | yes |
+| compile-compcert | system-administration | 5 | 5 | 729k (0.32) | 3.5M (0.93) | 0.353 | 1.589 | no: 33 min per CC trial, 3.5M tokens per Codex trial |
+| caffe-cifar-10 | machine-learning | 0 | 0 | 441k (0.21) | 2.9M (0.43) | 0.217 | 1.310 | no: fails on both |
+| configure-git-webserver | system-administration | 0 | 0 | 163k (0.15) | 190k (0.35) | 0.080 | 0.084 | no: fails on both |
+| extract-moves-from-video | file-operations | 0 | 0 | 404k (0.64) | 1.7M (0.95) | 0.197 | 0.735 | no: fails on both |
 
 Stage 1 and stage 2 disagree on some tasks (overfull-hbox: Claude Code failed its one stage-1 attempt, then passed 5 of 5;
 merge-diff-arc-agi-task: Codex failed once, then passed 4 of 5), which is why one attempt per task can't place a task.
@@ -79,15 +80,21 @@ smoothed observed rates):
 A broken task is caught only about half the time either way: it must first have passed all 15 baseline trials (0.95^15 = 46%) to count as
 stable; otherwise only the pass@1 interval can catch it.
 
-**Cost and time.** At the stage-2 prices one run of the suite is about $1.06 for Claude Code and $0.15 for Codex (5 attempts), so about
-$1.20 a night for both: a little less than the smoke-suite canary (~$1.60, `m6-nightly-canary.md`). The usage view's price is a lower bound.
+**Cost and time.** One run of the suite (10 tasks, 5 attempts) costs about $3.13 for Claude Code and $3.30 for Codex at list price, so
+about **$6.40 a night** for both Jobs, and the same again for each run after an applied change. The first version of this file said $1.06
+and $0.15 (about $1.20 a night): those were read from the usage view while the day's billing was still landing, about a third of the
+Claude Code cost and a twentieth of the Codex cost. Read again at 20:10Z, cap-eval's billed list cost per gateway token on 2026-11-17 was
+$0.48 per million on `coding_default` and $0.44 on `coding_codex`, against $0.46 and $0.40 on the settled 2026-11-16, so the day has
+largely landed. Read a day's cost only once the next day's billing has started. Each Job's Harbor task takes about 45 to 50 minutes at the
+Job's 4 trials at a time (the stage-2 trial times scheduled in Harbor's order, plus the task's own start and copy; the verifier's
+`~/.cap-dev/tmp/verify-e5/sql/sim.py`, not kit code), well inside its 2-hour timeout.
 
 **What it can detect** (local simulation from the stage-2 rates and token spread, `~/.cap-dev/tmp/m15/e2/power10.py`, not kit code; a run of
 5 attempts against a pooled baseline of 15):
 - pass@1: minimum detectable effect 15.6% (Claude Code) and 17.2% (Codex) at a two-sided 5% test with 80% power, 16.6% and 19.4% with the
   profile's equal work-type weights. That is no smaller than the smoke suite's nominal 18.6%, but the smoke suite can only fall: its tasks
   are at 100%. Harness changes moved success by only ±2 to 5% in HarnessTax (`m15-eval-research.md`), so pass@1 here catches large shifts and
-  breakage, not small ones; more tasks would narrow it, at about $0.12 a night per task.
+  breakage, not small ones; more tasks would narrow it, at about $0.64 a night per task (both Jobs).
 - input tokens: with nothing changed the 95% interval of the ratio is about 0.19 (Claude Code) and 0.14 (Codex) wide, and 0 of 20 simulated
   runs were flagged; a +20% rise is flagged in 6 and 14 of 20, because the gate flags only when the whole interval clears +10%. (This
   simulation weighs tasks equally, not by the profile's work types.) The initial-context check (+2%) has no such noise: the initial context

@@ -188,9 +188,10 @@ has no error-code column), or the budget block (its response is undocumented). T
      `claude_code_version` and `codex_version` under `variables:` in the `staging` target of `bundles/evals/databricks.yml` (the
      bundle's defaults are the kit's own pins, `config/dev/client.json`). For a new Codex version, check whether the model catalog
      needs rebuilding (`policies/codex/README.md`, "Model catalog").
-  2. **Measure it:** after the merge, CI deploys `bundles/evals`, and the eval Jobs install the new version in every trial. Start both
-     once (section 7, "Nightly canary, and runs after a change"); the gate compares the run with the slot's earlier nights, like a
-     policy change.
+  2. **Measure it:** after the merge, CI deploys `bundles/evals`, and the eval Jobs install the new version in every trial. With the
+     after-change run on (`change_eval_pause_status: UNPAUSED`), Terraform's apply of the new `client.json` starts both Jobs by itself;
+     otherwise start both once (section 7, "Nightly canary, and runs after a change"). Either way the gate compares the run with the slot's
+     earlier nights, like a policy change.
   3. **Put it on the machines.** Without MDM, the same merge ships it: Terraform publishes the new `client.json`, and each machine's
      updater installs the new versions within 15 minutes (a new `ug` runs `ug configure` again). That's why a version goes to staging
      first. With MDM, nothing installs it by itself: a new package with the harnesses and the Databricks CLI at the new versions and,
@@ -258,8 +259,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   from `evals/harbor`): `HARBOR_TELEMETRY=0 PYTHONPATH=. harbor run -c suites/<suite>.yaml -a claude-code -m anthropic/<catalog>.cap_gateway.coding_default
   -e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment -k 5 --dry-run`. It needs no workspace access, and a broken suite fails
   with exit 1. In the first 5-attempt runs of the smoke suite, each Job's Harbor task took about 35 minutes, and the canary cost about $1.60 a night at list
-  price (a lower bound); the calibrated suite's calibration priced it at about $1.06 per Claude Code run and $0.15 per
-  Codex run (the 15-task calibration runs took 91 and 62 minutes at `n_concurrent` 8; the Job's default is 4). Installing the agent CLI timed out on 5 of 35 attempts, all recovered by the re-run (`docs/evidence/m6-nightly-canary.md`); the cause was a per-trial apt install of Node on the prebuilt task images, which now carry it (agent setup 21 to 29 s instead of 2 to 5 min, `docs/evidence/m6-agent-setup.md`). If you derive your own `-sandbox` images, build them from `evals/harbor/sandbox-image/Dockerfile`.
+  price (a lower bound, read while that day's billing was still landing); the calibrated suite costs about $3.10 per Claude Code run and $3.30 per
+  Codex run once billing has landed, and each Job's Harbor task takes about 45 to 50 minutes at the Job's `n_concurrent` 4 (`docs/evidence/m15-calibration.md`). Installing the agent CLI timed out on 5 of 35 attempts, all recovered by the re-run (`docs/evidence/m6-nightly-canary.md`); the cause was a per-trial apt install of Node on the prebuilt task images, which now carry it (agent setup 21 to 29 s instead of 2 to 5 min, `docs/evidence/m6-agent-setup.md`). If you derive your own `-sandbox` images, build them from `evals/harbor/sandbox-image/Dockerfile`.
 - **Read the regression gate (advisory).** Each eval Job ends with a `gate` task that compares the run with its baseline: the last 3 earlier runs
   of the same suite version, harness, model service, effort and variant, skipping runs it flagged (set `baseline_run_ids` to choose others). It counts
   only valid trials, compares pass rates task by task with a 95% interval and the minimum detectable effect (MDE), and flags a task that passed
