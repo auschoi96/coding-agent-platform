@@ -10,12 +10,31 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from harbor.models.trial.result import TimingInfo
+
+# What each harness returns for a call to a tool it doesn't have: Claude Code 2.1.312 "<tool_use_error>Error: No such tool available: <name>"
+# (its CLI bundle), Codex 0.166.0 "unsupported call: <name>" or "unsupported custom tool call: <name>" (openai/codex rust-v0.166.0, commit
+# 6ff1e1c, codex-rs/core/src/tools/registry.rs:1098-1099).
+UNKNOWN_TOOL = re.compile(r"\s*(?:<tool_use_error>\s*)?(?:Error: No such tool available:|unsupported (?:custom tool )?call:)")
+# Codex's shell results start with a header ending in "Output:" (rust-v0.166.0, codex-rs/core/src/tools/context.rs:543-566).
+CODEX_EXIT = re.compile(r"^Process exited with code (-?\d+)$", re.M)
+CODEX_SESSION = re.compile(r"^Process running with session ID (\S+)$", re.M)
+# A refusal by the harness's permission rules isn't the agent's command failing (the trace views' denied pattern, trace_views.tf).
+DENIED = re.compile(r"(?is)permission to use .*? has been denied|haven.t granted it yet|doesn.t want to proceed")
+# A test run that finds failures is a command that worked (Arena's bash reliability counts it the same way); installing a test runner isn't one.
+TEST_RUN = re.compile(
+    r"\b(?:pytest|py\.test|unittest|tox|nox|jest|vitest|mocha|rspec|phpunit|ctest|bats)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b"
+    r"|\b(?:go|cargo|dotnet|mix|swift|deno)\s+test\b|\b(?:mvn|gradle|gradlew|make|bazel|sbt)\b[^\n;&|]*\btest\b|\btests?/\S*\.(?:sh|py)\b"
+)
+INSTALL = re.compile(r"\b(?:pip3?|uv|pipx|poetry|conda|npm|pnpm|yarn|apt-get|apt|brew)\b[^\n;&|]*\b(?:install|add)\b")
+# A search that found nothing exits 1 (grep, rg, ag, ack, git grep), also as the last command of a pipeline; 2 and up are errors.
+SEARCH = re.compile(r"(?:^|[|;&\n]\s*)(?:grep|egrep|fgrep|rg|ag|ack|git\s+grep)\b[^|;&\n]*$")
 
 
 def digest(roots: list[Path]) -> str | None:
@@ -66,6 +85,74 @@ def mcp_servers(agent) -> list[str]:
         found |= {f"{name}={entry.get('url') or entry.get('command')}" for name, entry in (config.get("mcp_servers") or {}).items()
                   if isinstance(entry, dict)}
     return sorted(found)
+
+
+def _text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(p.get("text") or "" for p in content if isinstance(p, dict))
+    return ""
+
+
+def trajectory_signals(trial_dir: Path) -> dict:
+    """What the agent did, from its ATIF trajectory (<trial>/agent/trajectory.json): the first request's context, steps, tool calls, unknown
+    tools and failed shell commands. All None without a trajectory (oracle, nop) or if it can't be read: the trial is still recorded.
+
+    Claude Code's ATIF counts prompt tokens as input + cache reads + cache writes, Codex's as input with cached ones; both equal the gateway
+    row's input_tokens (checked on job-924534207185368 and job-530269143149289). Claude Code's sub-agent steps (extra.is_sidechain) count in
+    steps and calls, not in the initial context; Harbor's Codex trajectory holds one rollout. Failed commands: Claude Code's error results
+    (it doesn't flag a search that found nothing) and Codex's non-zero exits, without permission refusals, test runs, or a search's exit 1.
+    """
+    empty = dict.fromkeys(("initial_context_tokens", "agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures"))
+    path = trial_dir / "agent" / "trajectory.json"
+    if not path.is_file():
+        return empty
+    try:
+        return _signals(json.loads(path.read_text()).get("steps") or [])
+    except Exception as e:  # noqa: BLE001 - a trajectory that doesn't parse as expected must not stop the run's trials being recorded
+        print(trial_dir.name, f"trajectory not read ({type(e).__name__})")
+        return empty
+
+
+def _signals(steps: list[dict]) -> dict:
+    calls = {c.get("tool_call_id"): c for s in steps for c in s.get("tool_calls") or []}
+    initial = next((s["metrics"]["prompt_tokens"] for s in steps if s.get("source") == "agent" and not (s.get("extra") or {}).get("is_sidechain")
+                    and (s.get("metrics") or {}).get("prompt_tokens") is not None), None)
+    sessions, hallucinations, commands, failures = {}, 0, 0, 0
+    for s in steps:
+        for r in (s.get("observation") or {}).get("results") or []:
+            call = calls.get(r.get("source_call_id")) or {}
+            name, args, text = call.get("function_name"), call.get("arguments") or {}, _text(r.get("content"))
+            if UNKNOWN_TOOL.match(text):
+                hallucinations += 1
+                continue
+            if name == "Bash":
+                command = str(args.get("command") or "")
+                failed = (r.get("extra") or {}).get("tool_result_is_error") is True and not DENIED.search(text)
+            elif name in ("exec_command", "write_stdin"):
+                header = text.split("\nOutput:", 1)[0]
+                command = str(args.get("cmd") or "") if name == "exec_command" else sessions.get(str(args.get("session_id")), "")
+                if m := CODEX_SESSION.search(header):
+                    sessions[m.group(1)] = command
+                if not (m := CODEX_EXIT.search(header)):
+                    continue
+                code = int(m.group(1))
+                failed = code != 0 and not (code == 1 and SEARCH.search(command))
+            else:
+                continue
+            commands += 1
+            # The exit code is the last command's: `pip install pytest && pytest` failing is a test run that found failures.
+            last = next((s for s in reversed(re.split(r"&&|\|\||;|\n", command)) if s.strip()), "")
+            failures += failed and not (TEST_RUN.search(last) and not INSTALL.search(last))
+    return {
+        "initial_context_tokens": initial,
+        "agent_steps": sum(s.get("source") == "agent" for s in steps),
+        "tool_calls": sum(len(s.get("tool_calls") or []) for s in steps),
+        "tool_hallucinations": hallucinations,
+        "command_calls": commands,
+        "command_failures": failures,
+    }
 
 
 def _seconds(phase: TimingInfo | None) -> float | None:
@@ -129,6 +216,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "variant": variant,
             "skills": skills,
             "mcp_servers": mcp_servers(r.config.agent),
+            **trajectory_signals(trial_dir),
         })
     return rows
 

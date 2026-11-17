@@ -260,6 +260,19 @@ has no error-code column), or the budget block (its response is undocumented). T
   regression verdict doesn't fail the Job yet. With a handful of tasks the MDE is large: the gate can only see big drops until the suite has
   20 or more tasks. Trials excluded for sandbox, transient provider or CLI-crash errors are re-run once; the first attempts stay in the
   table and under `<run>/excluded/` in the volume (`docs/evidence/m6-regression-gate.md`).
+- **Token volume is part of the verdict.** A harness change (a policy file, an MCP server, a skill, a new CLI version) usually moves what a
+  session costs more than whether it succeeds (`docs/evidence/m15-eval-research.md`). The gate also flags a regression when the input tokens
+  per trial (cached ones included) rise beyond `--max-context-increase` (default 10%) across the whole 95% interval, or when the initial
+  context, the tokens the harness sends before the task starts, rises more than `--max-initial-context-increase` (default 2%; it doesn't vary
+  between trials of a task when nothing changed). Neither counts while pass@1 rose: then the report lists it as a trade-off. Each trial's row in
+  `cap_evals.harbor_trials` also records its steps, tool calls, calls to tools the harness doesn't have, and failed shell commands (test runs
+  that find failures and searches that find nothing count as working); the gate reports their rates without judging them. Dollar cost isn't
+  judged: billing lands hours later and isn't split by token type.
+- **Accept an intended change.** A flagged run stays out of later baselines, so after an intended change (a new MCP server that makes every
+  session's context larger) every later run would be flagged against the runs before it. Once you've decided the change is worth it, set the tag
+  `gate.accepted` to `true` on the flagged run's MLflow run in the `cap-evals` experiment (the run's page, Tags). It starts a new baseline: the
+  next gates compare with it and the runs after it, never with the runs before it. Its row in `cap_evals.harbor_gate_results` still says
+  `regression` (the table is append-only), so the dashboard and the daily alert keep showing it as one.
 - **Read the integrity scan.** Before the gate, each eval Job's `integrity` task scans every trial's trajectory (`agent/trajectory.json`
   in the volume, both harnesses) with fixed rules and appends one row per trial to `cap_evals.harbor_integrity` (take the latest
   `scanned_at` per `trial_id`). A `hack` verdict means the agent fetched the task's source repository or its package (`upstream_fetch`)
