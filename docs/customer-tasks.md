@@ -1,9 +1,13 @@
 # Your own eval tasks, from your merged pull requests
 
-The kit's default suites are smoke tests: public Terminal-Bench tasks plus one kit task, and every org model passes them all. To compare
-harnesses, models and policies on work that looks like yours, build tasks from your own repository's history. Each merged pull request
-that fixed a bug, and came with tests, becomes one task:
-- **the agent** gets your repository just before the pull request (no history) and an issue-style description of the problem;
+The kit's default suite is 10 public Terminal-Bench 2.0 tasks, calibrated to show change in both directions on both harnesses
+(`docs/evidence/m15-calibration.md`). Public tasks are general and may be in the models' training data. To compare
+harnesses, models and policies on work that looks like yours, build tasks from your own repository's history. To have your coding agent
+guide you through all of it, ask it to use the `kit-evals` skill (`.agents/skills/kit-evals/`). That covers which work types count and how
+much, a source for each, the oracle and nop checks, calibration, the suite's profile and the environment's `eval_suite`. This page covers
+one source, your merged pull requests. Each merged pull request that fixed a bug or added a feature, and came with tests, becomes one task:
+- **the agent** gets your repository just before the pull request (no history) and an issue-style description of the problem (for
+  feature work, a specification of the new behavior);
 - **the grader** is the pull request's own tests, run in a separate sandbox the agent can't touch. It scores 0 if the agent changed the
   test setup around them (test helpers, data, `conftest.py` and other Python start-up hooks), and records that as `integrity` 0;
 - **the check that the task measures something:** the pull request's own diff must score 1 (the oracle) and doing nothing must score 0
@@ -48,7 +52,8 @@ databricks bundle run cap_harbor_regression --params suite=suites/customer.yaml,
 databricks bundle run cap_harbor_regression --params suite=suites/customer.yaml,agent=nop,attempts=1
 ```
 Every task must score 1 with the oracle and 0 with nop; fix or drop the ones that don't. Then run a real agent once, read the transcripts
-of the failures, and make the suite the canary's (`suite` parameter of both Jobs). Keep the suite file versioned: the gate compares runs
+of the failures, and make the suite the canary's: set `eval_suite: suites/<name>.yaml` in the environment's `bundles/evals` target, which
+both Jobs use for the nightly run and the runs after a change. Keep the suite file versioned: the gate compares runs
 only within the same set of tasks (the suite digest), so adding or changing a task starts a new baseline.
 
 ## Known limits

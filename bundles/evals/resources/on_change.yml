@@ -1,0 +1,39 @@
+resources:
+  jobs:
+    cap_evals_on_change:
+      name: cap-evals-on-change
+      description: >-
+        Runs both eval Jobs (cap-harbor-regression, cap-harbor-codex) with their default suites after an applied change to what a coding agent
+        gets: the coding-agent config, model services, client pins or policy files. Terraform writes a change manifest named after a digest
+        of those files to the clients volume (infra/terraform/workspace/clients.tf), so each change is a new file, which this Job's file
+        arrival trigger watches for. Each eval Job first waits until its own deployment matches the manifest (deploy_check: the bundles
+        deploy separately from Terraform), then its gate compares it with the runs before the change and records this run's ID as
+        change_ref in cap_evals.harbor_gate_results. The trigger follows change_eval_pause_status.
+      # As cap-ci, which owns the clients volume (a file arrival trigger is evaluated as the run-as identity) and manages the eval Jobs. Not
+      # cap-eval: its token is in every trial's sandbox, and starting Jobs would let code in a trial start or cancel them. This Job runs no
+      # code of its own: the eval Jobs run as cap-eval, and each first waits until it was deployed from the change (deploy_check).
+      run_as:
+        service_principal_name: ${var.ci_application_id}
+      # One change run at a time; a change that lands meanwhile waits for it (the eval Jobs queue too, and queue time counts against their
+      # harbor task's timeout, so don't let these pile up).
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      trigger:
+        pause_status: ${var.change_eval_pause_status}
+        file_arrival:
+          url: /Volumes/${var.catalog}/cap_gateway/clients/changes/
+          # An apply writes one manifest; wait a little in case two applies land close together, and start at most one run per 15 minutes.
+          wait_after_last_change_seconds: 120
+          min_time_between_triggers_seconds: 900
+      tasks:
+        - task_key: claude_code
+          run_job_task:
+            job_id: ${resources.jobs.cap_harbor_regression.id}
+            job_parameters:
+              change_ref: "{{job.run_id}}"
+        - task_key: codex
+          run_job_task:
+            job_id: ${resources.jobs.cap_harbor_codex.id}
+            job_parameters:
+              change_ref: "{{job.run_id}}"

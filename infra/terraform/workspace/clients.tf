@@ -31,6 +31,37 @@ resource "databricks_file" "clients" {
   path     = "${databricks_volume.clients.volume_path}/${each.key}"
 }
 
+# The change manifest: one file under changes/ named after a digest of what the eval trials get from this repository, so the evals run again
+# after a change to it: the coding-agent config (its MCP servers and skills go to every trial), the client pins (the harness versions the
+# evals bundle installs), the model services (bundles/core) and the Claude Code policy tier and eval settings the trials install
+# (bundles/evals syncs policies/claude). A change makes a new file, which the file arrival trigger of the evals bundle's Job
+# cap-evals-on-change watches for; a file overwritten in place doesn't fire such a trigger (Databricks docs, "Trigger jobs when new files
+# arrive", Limitations). Terraform removes the previous manifest. Written after the config and the published files, so a failed apply
+# leaves the old manifest and its retry still fires. The evals bundle deploys separately, so each eval Job first waits until its own files
+# match this manifest (evals/harbor/wait_for_deploy.py).
+locals {
+  trial_inputs = setunion(
+    ["config/${var.environment}/coding-agent-config.json", "config/${var.environment}/client.json"],
+    fileset(local.repo, "bundles/core/resources/model_services*.yml"),
+    fileset(local.repo, "policies/claude/standard/managed-settings.d/*.json"),
+    fileset(local.repo, "policies/claude/eval/managed-settings.d/*.json"),
+  )
+  change_manifest = jsonencode({ for f in sort(tolist(local.trial_inputs)) : f => filemd5("${local.repo}/${f}") })
+}
+
+resource "databricks_file" "change_manifest" {
+  content_base64 = base64encode(local.change_manifest)
+  path           = "${databricks_volume.clients.volume_path}/changes/${substr(sha256(local.change_manifest), 0, 16)}.json"
+  depends_on     = [restful_resource.coding_agent_config, databricks_file.clients]
+}
+
+# cap-eval runs the eval Jobs, whose first task reads the newest manifest (wait_for_deploy.py).
+resource "databricks_grant" "clients_eval" {
+  volume     = databricks_volume.clients.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["READ_VOLUME"]
+}
+
 resource "databricks_grant" "clients_users" {
   for_each   = toset(var.model_service_users)
   volume     = databricks_volume.clients.id

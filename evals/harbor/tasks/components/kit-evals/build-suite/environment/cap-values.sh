@@ -1,0 +1,10 @@
+export KIT_ENV=prod
+export KIT_HOST=https://example-prod.cloud.databricks.com
+export KIT_PROFILE=prod-admin
+export KIT_CATALOG=coding_agents
+export KIT_WAREHOUSE_ID=0123456789abcdef
+export KIT_ADMIN_EMAIL=admin@example.com
+export KIT_FOLDER=/Workspace/Users/11111111-1111-4111-8111-111111111111
+export KIT_CI=none
+export KIT_ROLLOUT=files
+export KIT_EVALS=yes

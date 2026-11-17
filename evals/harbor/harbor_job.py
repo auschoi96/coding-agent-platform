@@ -185,6 +185,15 @@ def main() -> int:
     mcp = [s.strip() for s in a.mcp_servers.split(",") if s.strip()]
     if (skills or mcp) and not a.variant:
         p.error("--skills and --mcp-servers need a --variant that names the candidate, or its runs would join the as-shipped gate slot")
+    if a.suite and (profile := Path(a.code_dir) / Path(a.suite).with_suffix(".profile.yaml")).is_file():
+        # The gate reads the suite's profile after the run; check it now, before any trial costs anything.
+        sys.path.insert(0, a.code_dir)
+        from gate import load_profile
+        try:
+            load_profile(profile)
+        except ValueError as e:
+            p.error(f"the suite's profile: {e}")
+        print(f"profile {profile.name}: checked")
 
     w = WorkspaceClient()
     if a.shipped_components == "config" and a.agent not in AGENT_IDS:
