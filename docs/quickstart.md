@@ -36,9 +36,9 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 
 | Principal | Access |
 |---|---|
-| `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway`, `system.billing` and the unified trace table. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
+| `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway`, `system.billing` and the unified trace table. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set, and runs `cap-evals-on-change`, which only starts the eval Jobs. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
 | `cap-probe` | Consumer entitlement. `USE CATALOG`. `EXECUTE` on the three org services. Read and write on the opt-in tracing tables. `READ VOLUME` on `cap_gateway.clients`. |
-| `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Reads the session and transcript views. Runs the eval Jobs and the daily online review. |
+| `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Reads the session and transcript views. `READ VOLUME` on `cap_gateway.clients` (a change run's deploy check reads the change manifest). Runs the eval Jobs and the daily online review. |
 | `cap-provisioning` (optional, for rollout with MDM, step 8) | Workspace access only. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services. Its secret is limited to the `ai-gateway:read` and `unity-catalog:read` scopes, which can read the config and list models but can't call a model (checked: inference requests fail with 403). |
 | The command center app's service principal (created with the app in step 3) | `USE CATALOG`, plus `USE SCHEMA` and `READ_METADATA` on `cap_gateway`: enough to list the org services and read who can call them, not to call them. Everything else the app reads, it reads as the admin who opens it. |
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, and `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
@@ -57,9 +57,10 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 - A Lakebase project `cap-tfstate`, which holds Terraform's state.
 - A Databricks App `cap-admin`, the command center: read-only pages for evals, deployments, models and access, the fleet and what
   changed (`bundles/admin/README.md`).
-- Two dashboards, ten SQL alerts, one Genie space, and five eval Jobs. The five usage alerts and the two Jobs with a nightly schedule
-  start paused, and so does the canary-missing alert, which watches the nightly canary. Once a day run the two other eval alerts (eval
-  regression, eval infra errors) and the two online alerts, plus the online review (`cap-session-review`): four alerts in all.
+- Two dashboards, ten SQL alerts, one Genie space, and six eval Jobs. The five usage alerts, the two Jobs with a nightly schedule and the
+  change trigger (`cap-evals-on-change`) start paused, and so does the canary-missing alert, which watches the nightly canary. Once a day
+  run the two other eval alerts (eval regression, eval infra errors) and the two online alerts, plus the online review
+  (`cap-session-review`): four alerts in all.
 
 `bundles/core` and Terraform create the eval objects even if you skip the eval layer; skipping it only skips step 5's second command.
 
@@ -85,7 +86,8 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
   a lot of text. They look back 30 days (Terraform `trace_view_days`). The eval dashboard's session pages and the two online alerts
   query them on `cap-evals`; the daily review reads them from its Job's serverless compute.
 - **Model tokens:** pay per token, for everything developers send through the org services.
-- **The nightly eval run,** once you unpause it (step 7): about $1.60 a night at list price on the default suites, plus about an hour of serverless compute per Job.
+- **The nightly eval run,** once you unpause it (step 6): about $1.20 a night at list price on the default suite (`suites/calibrated.yaml`, 10 tasks × 5 attempts
+  per harness; a lower bound), plus about an hour of serverless compute per Job. Each run after an applied change costs the same.
 
 **How long it takes:** not measured yet; the first clean-room install will record it.
 
@@ -383,7 +385,7 @@ cat >> bundles/evals/databricks.yml <<EOF
       alert_email: $KIT_ADMIN_EMAIL
       integrity_reviewers: $KIT_ADMIN_EMAIL
       session_reviewers: $KIT_ADMIN_EMAIL
-      # The default eval suites start from task images in the kit's own registry: keep the nightly run off until yours exist (step 7).
+      # Keep the nightly run off until step 6's eval checks pass.
       canary_pause_status: PAUSED
 EOF
 ```
@@ -556,7 +558,11 @@ echo "latest oracle run (trials, reward 1, no reward): $(databricks api post /ap
   The suite's 21 tasks come from a public repository (more-itertools, MIT), which each trial downloads from GitHub, so Sandboxes need
   outbound access. Once the run has finished (check once, not in a loop), the "latest oracle run" line of the Done when block should show every
   trial with reward 1 (`trials` equal to `reward_1`, in `$KIT_CATALOG.cap_evals.harbor_trials`); the dashboard "Coding-agent evals" shows the same run. A trial whose Sandbox couldn't start or download (`sandbox_failed`) is excluded, not failed, so check the
-  dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens. The default suites need the task images from step 7.
+  dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens.
+  Then check the default suite the same way with `suite=suites/calibrated.yaml,agent=oracle,attempts=1` (10 Terminal-Bench 2.0 tasks; no task
+  images: each trial replays the task's Dockerfile, so Sandboxes need outbound access to the Ubuntu package archive). Once both pass, set
+  `canary_pause_status: UNPAUSED` in the evals target to start the nightly run, and `change_eval_pause_status: UNPAUSED` to run both eval
+  Jobs after every applied change (`docs/admin-playbook.md`, "Nightly canary, and runs after a change"); then deploy `bundles/evals` again.
 - **Sessions and online evals:** every coding-agent session through the gateway lands in `cap_obs.agent_sessions` once its usage row
   and its spans have landed (about 25 minutes; up to an hour on a new trace table). After a `ug claude` or `ug codex` session, or an eval
   run with a real agent, check once after the wait (not in a loop), in your own terminal:
@@ -599,8 +605,8 @@ Artifact Registry as `cap-image-publisher` (manual dispatch; `push=true` publish
 - your registry and image schema in the workflow;
 - a runner that matches the workflow's `runs-on` label and can pull from Docker Hub.
 
-Registry versions can't be deleted, so push only images you've checked. Once the default suites' images exist, set
-`canary_pause_status: UNPAUSED` in the evals target and deploy again to start the nightly run.
+Registry versions can't be deleted, so push only images you've checked. The default suite doesn't need them; the smoke suite
+(`suites/regression.yaml`), the ablation suite and your own tasks with a prebuilt `docker_image` do.
 
 ## 8. Developers' machines
 Two ways to get there, with the same policy files. Both write system-wide files, so try them on a test machine or container first, not

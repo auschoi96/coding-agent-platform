@@ -13,6 +13,10 @@ sync:
     - ../../evals/harbor
     # Claude Code policy tiers, installed in each trial's sandbox.
     - ../../policies/claude
+    # What a change run checks it was deployed from (evals/harbor/wait_for_deploy.py compares these with Terraform's change manifest): the
+    # coding-agent config and client pins, and the model services bundles/core deploys before this bundle.
+    - ../../config
+    - ../../bundles/core/resources
     # Skill versions a run can give its agent (Job parameter skills).
     - ../../skills
     # The admin skill (kit-admin), for its component suite (suites/components/kit-admin.yaml, skills=.agents/skills).
@@ -49,6 +53,11 @@ variables:
   canary_pause_status:
     description: UNPAUSED runs the nightly canary; PAUSED keeps the schedule without running it (and pauses the canary-missing alert).
     default: UNPAUSED
+  change_eval_pause_status:
+    description: >-
+      UNPAUSED runs both eval Jobs after every applied change (cap-evals-on-change, a file arrival trigger on the clients volume's change
+      manifest); PAUSED keeps the trigger without running it. The default suite replays its tasks' Dockerfiles, so it needs no task images.
+    default: PAUSED
   alert_email:
     description: Who the eval drift alerts notify.
   integrity_reviewers:
@@ -95,7 +104,8 @@ variables:
     description: A harness needs at least this many trials in the window to be judged by the infra-error alert.
     default: 10
 
-# cap-eval reads the deployed code from the bundle folder; it needs no other permission on this bundle's resources.
+# cap-eval reads the deployed code from the bundle folder; it needs no other permission on this bundle's resources. (cap-eval's token is in
+# every trial's sandbox, so it must not be able to start or cancel the Jobs: cap-evals-on-change runs as cap-ci.)
 permissions:
   - level: CAN_MANAGE
     service_principal_name: ${var.ci_application_id}
@@ -116,6 +126,7 @@ targets:
       ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
       eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
       eval_warehouse_id: e180c7378402e1f5
+      change_eval_pause_status: UNPAUSED
       alert_email: austin.choi@databricks.com
       integrity_reviewers: austin.choi@databricks.com
       session_reviewers: austin.choi@databricks.com

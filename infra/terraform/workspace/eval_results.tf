@@ -184,6 +184,36 @@ resource "databricks_sql_table" "harbor_trials" {
     type    = "array<string>"
     comment = "MCP servers configured for the agent, as <name>=<url>. Empty: none from the eval Job (a task can still declare its own)."
   }
+  # Also last: what the agent did, from its ATIF trajectory (evals/harbor/cap_harbor/results.py). Null: no trajectory (oracle, nop).
+  column {
+    name    = "initial_context_tokens"
+    type    = "bigint"
+    comment = "Input tokens of the agent's first model request, cached ones included: what the harness sends before the task starts (system prompt, tool schemas, skills). Equals the gateway row's input_tokens."
+  }
+  column {
+    name    = "agent_steps"
+    type    = "bigint"
+    comment = "Agent steps in the trajectory (model turns; Claude Code's sub-agent steps included, Harbor's Codex trajectory holds one rollout)."
+  }
+  column {
+    name = "tool_calls"
+    type = "bigint"
+  }
+  column {
+    name    = "tool_hallucinations"
+    type    = "bigint"
+    comment = "Tool calls the harness rejected as unknown (Claude Code: No such tool available; Codex: unsupported call)."
+  }
+  column {
+    name    = "command_calls"
+    type    = "bigint"
+    comment = "Shell calls that finished with a known result (Claude Code Bash; Codex exec_command and write_stdin with an exit code)."
+  }
+  column {
+    name    = "command_failures"
+    type    = "bigint"
+    comment = "Shell calls that failed (Claude Code: an error result; Codex: a non-zero exit), except permission refusals, test runs (by command pattern) and a search's exit 1 (nothing found). Approximate: an outside failure such as a network error also counts."
+  }
 
   # The provider creates managed Delta tables with CREATE OR REPLACE, so a replacement would swap the history for an empty table. If state
   # is lost, import the table instead of applying (README).
@@ -396,6 +426,64 @@ resource "databricks_sql_table" "harbor_gate_results" {
     name    = "variant"
     type    = "string"
     comment = "The run's variant (harbor_trials.variant), part of the slot. Null: as shipped."
+  }
+  # Last, so the provider adds them in place. Token volume and process signals (evals/harbor/gate.py); a context regression is a verdict
+  # reason like a pass-rate drop. The ratios are null without a baseline; initial context, steps and the rates without trajectories.
+  column {
+    name    = "change_ref"
+    type    = "string"
+    comment = "The cap-evals-on-change run (its Job run ID) that started this run after an applied change. Null: the nightly canary or a manual run."
+  }
+  column {
+    name    = "context_ratio"
+    type    = "double"
+    comment = "Input tokens per trial against the baseline, per task, geometric mean over tasks (1.25 = 25% more). Valid non-fallback trials, failed ones included."
+  }
+  column {
+    name = "context_ratio_ci_low"
+    type = "double"
+  }
+  column {
+    name = "context_ratio_ci_high"
+    type = "double"
+  }
+  column {
+    name    = "initial_context_tokens"
+    type    = "double"
+    comment = "Median over the run's counted trials of harbor_trials.initial_context_tokens, all tasks pooled (so it moves with the task mix; initial_context_ratio compares per task)."
+  }
+  column {
+    name = "baseline_initial_context_tokens"
+    type = "double"
+  }
+  column {
+    name    = "initial_context_ratio"
+    type    = "double"
+    comment = "Per-task median initial context against the baseline, geometric mean over tasks."
+  }
+  column {
+    name = "output_tokens_per_trial"
+    type = "double"
+  }
+  column {
+    name = "agent_steps_per_trial"
+    type = "double"
+  }
+  column {
+    name    = "tool_hallucination_rate"
+    type    = "double"
+    comment = "harbor_trials.tool_hallucinations over tool_calls, for the run's counted trials. Reported, not gated."
+  }
+  column {
+    name    = "command_failure_rate"
+    type    = "double"
+    comment = "harbor_trials.command_failures over command_calls, for the run's counted trials. Reported, not gated."
+  }
+  # Last (M15 E2). JSON, so a profile's work types need no new columns: read it with from_json.
+  column {
+    name    = "work_types"
+    type    = "string"
+    comment = "Per work type of the suite's profile (suites/<name>.profile.yaml), JSON: name -> weight, tasks, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, mde, context_ratio, context_ci_low, context_ci_high, initial_context_ratio. Reported, not gated; pass@1 and the overall ratios are weighted by it. Null: the suite has no profile, or the profile matches none of its tasks."
   }
 
   # Same reason as harbor_trials: a replacement would swap the history for an empty table.
