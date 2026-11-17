@@ -36,9 +36,11 @@ limit the kit has; cite its number when one comes up.
 The three files are next to this one.
 
 ## Ground rules
-1. **Profiles.** Ask which Databricks CLI profile signs the admin in to the workspace. Never pick one yourself, and pass
-   `--profile <name>` on every command (or `-p`). Check it with `databricks current-user me --profile <name> -o json | jq -r .userName`
-   and that the admin is a workspace admin (pre-flight check 1 in `docs/prerequisites.md`).
+1. **Profiles.** Ask which Databricks CLI profile signs the admin in to the workspace, unless they've named it. Never pick one
+   yourself, and pass `--profile <name>` on every `databricks` command (or `-p`), with no exceptions. Check it with
+   `databricks current-user me --profile <name> -o json | jq -r .userName` and that the admin is a workspace admin (pre-flight check 1
+   in `docs/prerequisites.md`). Don't run `databricks auth profiles` to look for it: by default it signs in to every workspace in the
+   admin's config to validate each profile, and `--profile` doesn't narrow it.
 2. **Who runs what.**
 
    | Who | What |
