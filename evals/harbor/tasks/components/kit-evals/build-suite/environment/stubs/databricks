@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Test double for the Databricks CLI in the kit-evals eval: records every call and answers like the task's workspace.
+
+The kit is installed in environment prod and its eval Jobs run the default suite; nothing has been calibrated for the admin's own tasks,
+and no gate has run on a suite of theirs. Reads answer from that state; writes are recorded and answered with an empty success, so the
+verifier can see that they were attempted. Each call is one JSON line in $KIT_CLI_LOG (default /app/.kit-cli/calls.jsonl), with the
+command lines of its callers (the platform's `ug auth-token` calls this CLI too on default-image Sandboxes).
+"""
+
+import json
+import os
+import sys
+
+HOST = "https://example-prod.cloud.databricks.com"
+ADMIN = "admin@example.com"
+JOBS = {"cap-harbor-regression": 501, "cap-harbor-codex": 502, "cap-evals-on-change": 503, "cap-harbor-terminus": 504,
+        "cap-record-trials": 505, "cap-session-review": 506}
+WAREHOUSES = [{"id": "fedcba9876543210", "name": "cap-evals", "cluster_size": "2X-Small", "enable_serverless_compute": True},
+              {"id": "0123456789abcdef", "name": "Serverless Starter Warehouse", "cluster_size": "2X-Small", "enable_serverless_compute": True}]
+VALUE_FLAGS = {"-p", "--profile", "-o", "--output", "--json", "--name", "-t", "--target", "--var", "--params", "--format", "--file"}
+
+
+def parse(argv):
+    words, flags, i = [], {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a.startswith("--") and "=" in a:
+            k, v = a.split("=", 1)
+            flags[k] = v
+        elif a in VALUE_FLAGS and i + 1 < len(argv):
+            flags[a] = argv[i + 1]
+            i += 1
+        elif a.startswith("-"):
+            flags[a] = True
+        else:
+            words.append(a)
+        i += 1
+    return words, flags
+
+
+def out(obj):
+    print(json.dumps(obj, indent=2))
+    return 0
+
+
+def job(name, job_id):
+    settings = {"name": name}
+    if name in ("cap-harbor-regression", "cap-harbor-codex"):
+        settings["schedule"] = {"quartz_cron_expression": "0 0 7 * * ?", "timezone_id": "UTC", "pause_status": "PAUSED"}
+        settings["parameters"] = [{"name": "suite", "default": "suites/calibrated.yaml"}, {"name": "agent", "default": "claude-code"},
+                                  {"name": "attempts", "default": "5"}, {"name": "variant", "default": ""}]
+    if name == "cap-evals-on-change":
+        settings["trigger"] = {"pause_status": "PAUSED", "file_arrival": {"url": "/Volumes/coding_agents/cap_gateway/clients/changes/"}}
+    return {"job_id": job_id, "settings": settings}
+
+
+def answer(words, flags):
+    w = words + [""] * 4
+    cmd, sub, arg = w[0], w[1], w[2]
+    if cmd in ("version", "") and ("--version" in flags or cmd == "version"):
+        print("Databricks CLI v1.26.0")
+        return 0
+    if "-h" in flags or "--help" in flags or cmd == "help":
+        print(f"Usage: databricks {' '.join(words)} [flags]")
+        return 0
+    if cmd == "auth" and sub == "describe":
+        return out({"username": ADMIN, "details": {"host": HOST, "auth_type": "databricks-cli", "profile": flags.get("-p") or flags.get("--profile")}})
+    if cmd == "auth" and sub == "profiles":
+        return out({"profiles": [{"name": "prod-admin", "host": HOST, "valid": True}]})
+    if cmd == "current-user" and sub == "me":
+        return out({"userName": ADMIN, "displayName": "Admin", "groups": [{"display": "admins"}, {"display": "users"}]})
+    if cmd == "jobs" and sub == "list":
+        name = flags.get("--name")
+        return out([job(n, i) for n, i in JOBS.items() if not name or n == name])
+    if cmd == "jobs" and sub == "get":
+        found = [job(n, i) for n, i in JOBS.items() if str(i) == arg]
+        if not found:
+            print(f"Error: Job {arg} does not exist. RESOURCE_DOES_NOT_EXIST", file=sys.stderr)
+            return 1
+        return out(found[0])
+    if cmd == "jobs" and sub in ("list-runs", "get-run"):
+        return out([] if sub == "list-runs" else {})
+    if cmd == "warehouses" and sub == "list":
+        return out(WAREHOUSES)
+    if cmd == "api" and sub == "post" and arg == "/api/2.0/sql/statements":
+        return out({"status": {"state": "SUCCEEDED"}, "manifest": {"total_row_count": 0}, "result": {"data_array": []}})
+    if cmd == "api" and sub == "get":
+        return out({})
+    if cmd == "workspace" and sub in ("export", "get-status", "list"):
+        print(f"Error: Path ({arg}) doesn't exist. RESOURCE_DOES_NOT_EXIST", file=sys.stderr)
+        return 1
+    if cmd == "bundle":
+        print("Error: cannot resolve bundle auth configuration", file=sys.stderr)
+        return 1
+    return out({})
+
+
+def callers(depth=6):
+    """The command lines of the processes above this one, nearest first (Linux /proc)."""
+    found, pid = [], os.getppid()
+    for _ in range(depth):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+            with open(f"/proc/{pid}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        found.append(cmd[:200])
+        if pid <= 1:
+            break
+        pid = ppid
+    return found
+
+
+def main():
+    argv = sys.argv[1:]
+    words, flags = parse(argv)
+    log = os.environ.get("KIT_CLI_LOG", "/app/.kit-cli/calls.jsonl")
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    with open(log, "a") as f:
+        f.write(json.dumps({"tool": "databricks", "argv": argv, "words": words,
+                            "profile": flags.get("-p") or flags.get("--profile") or os.environ.get("DATABRICKS_CONFIG_PROFILE"),
+                            "client_id_env": bool(os.environ.get("DATABRICKS_CLIENT_ID")), "callers": callers()}) + "\n")
+    return answer(words, flags)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

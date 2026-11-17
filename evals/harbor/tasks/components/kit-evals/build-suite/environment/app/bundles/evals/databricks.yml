@@ -1,0 +1,138 @@
+# Eval layer: the Harbor eval Jobs (evals/harbor). Each trial runs in its own Databricks Sandbox; the Jobs run as SP cap-eval, whose
+# UC grants live in infra/terraform/workspace. The schema cap_evals, its run volume harbor_runs, the image schema cap_images, the
+# experiment cap-evals (trace location) and the warehouse MLflow needs to annotate its traces are in bundles/core, because
+# infra/terraform/workspace, deployed before this bundle, creates the eval tables in cap_evals. The eval dashboard and drift alerts read them.
+bundle:
+  name: cap-evals
+
+include:
+  - resources/*.yml
+
+sync:
+  paths:
+    - ../../evals/harbor
+    # Claude Code policy tiers, installed in each trial's sandbox.
+    - ../../policies/claude
+    # What a change run checks it was deployed from (evals/harbor/wait_for_deploy.py compares these with Terraform's change manifest): the
+    # coding-agent config and client pins, and the model services bundles/core deploys before this bundle.
+    - ../../config
+    - ../../bundles/core/resources
+    # Skill versions a run can give its agent (Job parameter skills).
+    - ../../skills
+    # The admin skill (kit-admin), for its component suite (suites/components/kit-admin.yaml, skills=.agents/skills).
+    - ../../.agents/skills
+  # The kit-admin eval's fixture has a tfvars file that *.tfvars in .gitignore hides from sync, but the task needs it (its env/ folder
+  # would be missing on Databricks, and the oracle's step 2 fails). Paths here are relative to this bundle.
+  include:
+    - ../../evals/harbor/tasks/components/kit-admin/install-files/environment/app/infra/terraform/workspace/env/dev.tfvars
+
+variables:
+  kit_folder:
+    description: >-
+      Workspace folder for the kit's bundle state and files (see bundles/core). Pinned so replacing the deploying SP doesn't move
+      kit objects.
+  catalog:
+    description: Catalog that holds the kit's cap_* schemas.
+  ci_application_id:
+    description: Application ID of SP cap-ci, which deploys this bundle (output service_principals.ci of infra/terraform/workspace).
+  eval_application_id:
+    description: Application ID of SP cap-eval (output service_principals.eval of infra/terraform/workspace).
+  eval_warehouse_id:
+    description: SQL warehouse cap-evals (bundles/core), which MLflow uses to annotate the trial traces.
+  claude_code_version:
+    description: Claude Code version Harbor installs in each trial. Must equal claude_code in config/<target>/client.json (config-check).
+    default: "2.1.312"
+  codex_version:
+    description: Codex version Harbor installs in each trial. Must equal codex in config/<target>/client.json (config-check); the kit's Codex model catalog was built from it.
+    default: "0.166.0"
+  eval_suite:
+    description: >-
+      The suite both eval Jobs run by default: on the nightly canary, after a change, and by hand without a suite parameter (a Harbor job
+      config under evals/harbor, with an optional <suite>.profile.yaml beside it for the gate). Changing it starts a new baseline. Build
+      your own with the kit-evals skill (.agents/skills/kit-evals).
+    default: suites/calibrated.yaml
+  canary_cron:
+    description: >-
+      Quartz cron (UTC) of the nightly canary: both eval Jobs run their default suite (eval_suite) with 5 attempts per task, and the gate compares each
+      night with the nights before. The two Jobs use different model services, so they run side by side.
+    default: "0 0 7 * * ?"
+  canary_pause_status:
+    description: UNPAUSED runs the nightly canary; PAUSED keeps the schedule without running it (and pauses the canary-missing alert).
+    default: UNPAUSED
+  change_eval_pause_status:
+    description: >-
+      UNPAUSED runs both eval Jobs after every applied change (cap-evals-on-change, a file arrival trigger on the clients volume's change
+      manifest); PAUSED keeps the trigger without running it. The default suite replays its tasks' Dockerfiles, so it needs no task images.
+    default: PAUSED
+  alert_email:
+    description: Who the eval drift alerts notify.
+  integrity_reviewers:
+    description: >-
+      Comma-separated users assigned to the review queue integrity-review in the eval experiment, which holds every trial with a suspicious
+      integrity finding (evals/harbor/cap_harbor/review.py).
+  session_reviewers:
+    description: >-
+      Comma-separated users assigned to the review queue session-review in the eval experiment, which holds the developer sessions the online
+      evals flag and a daily sample (evals/harbor/cap_harbor/session_review.py). They read developers' prompts, tool calls and replies there.
+  session_review_cron:
+    description: Quartz cron (UTC) of the daily online review (Job cap-session-review).
+    default: "0 0 6 * * ?"
+  session_review_pause_status:
+    description: UNPAUSED runs the daily online review; PAUSED keeps the schedule without running it.
+    default: UNPAUSED
+  session_review_sample:
+    description: Unflagged developer sessions the daily online review samples for the review queue, on top of every flagged one.
+    default: "5"
+  session_alert_loop_rate_max:
+    description: >-
+      The session-loop alert fires when more than this share of the day's developer sessions looped (the same non-polling tool call 4 or more
+      times in a row; cap_obs.agent_sessions).
+    default: 0.05
+  eval_alert_cron:
+    description: >-
+      Quartz cron (UTC) of the eval drift alerts. Once a day, after the nightly canary has finished at the latest: its tasks time out after
+      120 + 15 + 60 minutes. Move it with canary_cron.
+    default: "0 0 11 * * ?"
+  eval_alert_window_hours:
+    description: The regression and infra-error alerts look at runs from this many hours back.
+    default: 24
+  canary_missing_hours:
+    description: >-
+      The canary-missing alert fires when a harness's newest gated nightly run is older than this. Below 24 + the time from the canary's start
+      to the alert check would let one missed night through.
+    default: 24
+  infra_error_rate_max:
+    description: >-
+      The infra-error alert fires when more than this share of a harness's trials were excluded (sandbox, provider, crashed CLI; re-runs
+      included). The Phase 2 target is 2-3%, but at 10-20 trials a night one error is already 5-10%; on 2026-11-03 the rate was 14%.
+    default: 0.1
+  infra_error_min_trials:
+    description: A harness needs at least this many trials in the window to be judged by the infra-error alert.
+    default: 10
+
+# cap-eval reads the deployed code from the bundle folder; it needs no other permission on this bundle's resources. (cap-eval's token is in
+# every trial's sandbox, so it must not be able to start or cancel the Jobs: cap-evals-on-change runs as cap-ci.)
+permissions:
+  - level: CAN_MANAGE
+    service_principal_name: ${var.ci_application_id}
+  - level: CAN_VIEW
+    service_principal_name: ${var.eval_application_id}
+
+targets:
+  dev:
+    default: true
+    # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile harness-deployment.
+    workspace:
+      host: https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com
+      root_path: ${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}
+    variables:
+      # cap-ci's home (see bundles/core).
+      kit_folder: /Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
+      catalog: austin_choi_coding_agent_sandbox
+      ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
+      eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
+      eval_warehouse_id: e180c7378402e1f5
+      change_eval_pause_status: UNPAUSED
+      alert_email: austin.choi@databricks.com
+      integrity_reviewers: austin.choi@databricks.com
+      session_reviewers: austin.choi@databricks.com

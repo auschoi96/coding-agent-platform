@@ -226,4 +226,4 @@ done
 
 It needs `jq`, `perl`, `yq` (v4), `git`, and `curl` with GitHub access for the upstream step. Without `yq`, say so: with `KIT_CI=github`
 the pull request runs the same checks. The loop skips `kit-fixture`, which runs only in the kit's own repository: don't change or refresh
-`evals/harbor/tasks/components/kit-admin/` in an install.
+the admin skills' eval tasks (`evals/harbor/tasks/components/kit-admin/`, `kit-evals/`) in an install.
