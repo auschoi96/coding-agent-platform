@@ -10,7 +10,7 @@ description: Build, adjust and explain the coding-agent platform kit's evals for
 # Build and tune the kit's evals for your organization
 
 The kit's evals tell the admin whether a harness change (a policy, a model, an MCP server, a skill, a client version) is safe to roll
-out, measured on the work their organization cares about. Both eval Jobs run a **suite** every night and after every applied change, and
+out, measured on the work their organization cares about. Once the admin has turned them on (they ship paused), both eval Jobs run a **suite** every night and after every applied change, and
 an advisory **gate** compares each run with the runs before it. The default suite is 10 public Terminal-Bench tasks
 (`evals/harbor/suites/calibrated.yaml`). It measures the harness in general, not the organization's own work. This skill builds and
 tunes the admin's own: which tasks, from where, how much each kind of work counts, and how sure the gate must be before it flags a run.

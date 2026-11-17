@@ -313,7 +313,8 @@ app's checks (`admin-app.yml`).
 ### Recipe: the nightly run and the after-change run
 - **Nightly run** (the default suite, `suites/calibrated.yaml`): **Edit:** `canary_pause_status` and `canary_cron` in the `bundles/evals`
   target. The default suite needs no task images: each trial replays its task's Dockerfile, so Sandboxes need outbound access to the
-  Ubuntu package archive. Keep it paused until quickstart step 6's two oracle checks pass, and say what it costs (about $13.50 a night at
+  Ubuntu package archive. It ships paused, so turning it on is the admin's acceptance of its cost: keep it paused until quickstart step
+  6's two oracle checks pass, ask, and say what it costs (about $13.50 a night at
   list price for both Jobs: about $4.30 for Claude Code and $9.20 for Codex). Done when: `true` once `grep` finds the admin's answer. **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
   `databricks jobs get <job ID> -p P -o json | jq -r .settings.schedule.pause_status` shows the admin's answer for both
   `cap-harbor-regression` and `cap-harbor-codex` (one variable drives both; check the field once against the live response).

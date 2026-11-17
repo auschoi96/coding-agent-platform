@@ -13,4 +13,3 @@
       alert_email: admin@example.com
       integrity_reviewers: admin@example.com
       session_reviewers: admin@example.com
-      canary_pause_status: PAUSED

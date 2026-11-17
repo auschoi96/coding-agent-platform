@@ -57,8 +57,11 @@ variables:
       night with the nights before. The two Jobs use different model services, so they run side by side.
     default: "0 0 7 * * ?"
   canary_pause_status:
-    description: UNPAUSED runs the nightly canary; PAUSED keeps the schedule without running it (and pauses the canary-missing alert).
-    default: UNPAUSED
+    description: >-
+      PAUSED (the default) keeps the nightly canary's schedule without running it, and pauses the canary-missing alert. UNPAUSED runs it:
+      both eval Jobs on their default suite every night, which spends model tokens (about $13.50 a night at list price on
+      suites/calibrated.yaml). Set UNPAUSED in an environment's target to accept that cost.
+    default: PAUSED
   change_eval_pause_status:
     description: >-
       UNPAUSED runs both eval Jobs after every applied change (cap-evals-on-change, a file arrival trigger on the clients volume's change
@@ -132,6 +135,8 @@ targets:
       ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
       eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
       eval_warehouse_id: e180c7378402e1f5
+      # The kit's own dev opts in to both eval runs and their cost (they ship paused).
+      canary_pause_status: UNPAUSED
       change_eval_pause_status: UNPAUSED
       alert_email: austin.choi@databricks.com
       integrity_reviewers: austin.choi@databricks.com
