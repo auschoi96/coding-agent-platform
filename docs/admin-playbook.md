@@ -239,9 +239,17 @@ has no error-code column), or the budget block (its response is undocumented). T
   already in the volume (empty `run_ids` records them all; recorded trials are skipped). Each Harbor job is also one MLflow run in the
   `cap-evals` experiment: the variant as params, outcome counts, Harbor's pass@k and tokens as metrics, Harbor's job files as artifacts.
 - **Nightly canary, and runs after a change.** Both eval Jobs run every night at 07:00 UTC with 5 attempts per task (bundle variables
-  `canary_cron` and `canary_pause_status`; set the latter to `PAUSED` to stop it). The kit adds no CI trigger. After you merge a change to
-  the model services, `policies/claude` or `config/` (the harness pins in `client.json` included), start the Jobs once it has deployed:
-  `databricks bundle run cap_harbor_regression` and `databricks bundle run cap_harbor_codex` from `bundles/evals`, or `databricks jobs run-now`.
+  `canary_cron` and `canary_pause_status`; set the latter to `PAUSED` to stop it). **After a change, they also run on their own:** a
+  Terraform apply that changes what the trials get (the coding-agent config, `client.json` (any of its pins, `ug` and the CLI too), the
+  model services files, the Claude Code standard tier and eval settings) writes a new change manifest to the clients volume
+  (`changes/<digest>.json`), and the
+  Job `cap-evals-on-change` (a file arrival trigger, run as `cap-ci`, bundle variable `change_eval_pause_status`) starts both eval Jobs, at
+  most once every 15 minutes. Each first waits, up to 30 minutes, until its own deployment matches the manifest (`deploy_check`), since
+  the bundles deploy separately from Terraform; their gate rows carry the trigger run's ID as `change_ref`. It works the same with or
+  without CI, since it watches what Terraform applied, not the git host. Without CI, deploy `bundles/core` and `bundles/evals` and apply
+  Terraform for the same change (`terraform-workspace.yml` runs on the model services files too). Each change run costs about what a
+  canary night does, and a regression in one reaches you with the daily eval alert (11:00 UTC). To run the Jobs by hand: `databricks bundle run cap_harbor_regression` and `databricks bundle run
+  cap_harbor_codex` from `bundles/evals`, or `databricks jobs run-now`.
   Before merging a change to a suite or task, check it without running anything (Python 3.12 with the Jobs' pins, `harbor @
   git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d`, `databricks-sdk==0.158.0`, `dockerfile-parse`;
   from `evals/harbor`): `HARBOR_TELEMETRY=0 PYTHONPATH=. harbor run -c suites/<suite>.yaml -a claude-code -m anthropic/<catalog>.cap_gateway.coding_default

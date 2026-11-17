@@ -186,6 +186,8 @@ skill to Unity Catalog, which also needs customer storage behind an external loc
 - **Usage alerts:** `alert_pause_status` and the thresholds (`success_slo`, `ttfb_p95_ms`, `usage_freshness_minutes`,
   `runaway_requests_per_hour`, …) under `variables:` in the `bundles/telemetry` target; turning them on costs warehouse time (quickstart).
   Ship `bundles/telemetry`.
+- **Runs after a change:** `change_eval_pause_status` in the `bundles/evals` target (`cap-evals-on-change`; playbook, "Nightly canary,
+  and runs after a change"); with it unpaused, every change in this file ships with an eval run, so don't start one by hand as well.
 - **Nightly canary:** `canary_pause_status` and `canary_cron` in the `bundles/evals` target; reviewers in `integrity_reviewers` there and
   in the tfvars' `eval_readers`. Ship `bundles/evals` (and Terraform for readers).
 - **Harness and `ug` versions:** playbook section 6, "Change a harness or `ug` version". Edit `config/<env>/client.json` (staging first)

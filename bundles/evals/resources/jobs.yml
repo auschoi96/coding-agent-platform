@@ -12,8 +12,8 @@ resources:
         cap_evals.harbor_quality, report only. The gate task, which counts a hack as a failure, compares the run with the last 3 earlier runs of the same
         suite, harness, model, effort and variant (or baseline_run_ids), tags the MLflow run with its verdict (gate.verdict) and appends it to
         cap_evals.harbor_gate_results, which the eval dashboard and drift alerts read; advisory. Runs nightly as the canary (bundle
-        variables canary_cron, canary_pause_status); after a change to model services, policies, config or harness pins, run it by hand
-        (databricks bundle run cap_harbor_regression).
+        variables canary_cron, canary_pause_status), and after every applied change to model services, policies, config or harness pins
+        through cap-evals-on-change (variable change_eval_pause_status).
       run_as:
         service_principal_name: ${var.eval_application_id}
       # Up to 3 runs at once, so a manual run doesn't make the canary queue (queue time counts against the harbor task's timeout)
@@ -39,6 +39,9 @@ resources:
         # Empty: the gate compares with the last 3 unflagged earlier runs of the same suite, harness, model, effort and variant.
         - name: baseline_run_ids
           default: ""
+        # Set by cap-evals-on-change (its run ID) when an applied change started this run; empty for the nightly canary and manual runs.
+        - name: change_ref
+          default: ""
         # Empty: as shipped. no-policy-tier is the control row without the kit's policy tier (and the permission settings it needs),
         # in its own gate slot. A candidate component's runs name it here, e.g. skill:release-notes@v2.
         - name: variant
@@ -55,6 +58,10 @@ resources:
         - name: shipped_components
           default: config
       environments:
+        # No packages: the deploy check needs only the standard library, so a canary night doesn't wait on an install for it.
+        - environment_key: base
+          spec: &base_env
+            environment_version: "4"
         - environment_key: harbor
           # The other Jobs reuse this spec (*harbor_env), so the Harbor and SDK pins live here only.
           spec: &harbor_env
@@ -91,7 +98,25 @@ resources:
               - bandit==1.9.4
               - detect-secrets==1.5.0
       tasks:
+        # A change run (change_ref set by cap-evals-on-change) first waits until this Job was deployed from the change; otherwise it ends at once.
+        - task_key: deploy_check
+          environment_key: base
+          max_retries: 0
+          disable_auto_optimization: true
+          # Its wait is 30 minutes; queue time counts too.
+          timeout_seconds: 2700
+          spark_python_task:
+            python_file: ../../../evals/harbor/wait_for_deploy.py
+            parameters:
+              - --change-ref
+              - "{{job.parameters.change_ref}}"
+              - --manifests
+              - /Volumes/${var.catalog}/cap_gateway/clients/changes
+              - --bundle-root
+              - ${workspace.file_path}
         - task_key: harbor
+          depends_on:
+            - task_key: deploy_check
           environment_key: harbor
           max_retries: 0
           # Serverless auto-optimization retries a failed task even with max_retries 0 (the rewards task ran twice on
@@ -271,6 +296,8 @@ resources:
               - ${var.kit_folder}/cap-evals
               - --baseline-run-ids
               - "{{job.parameters.baseline_run_ids}}"
+              - --change-ref
+              - "{{job.parameters.change_ref}}"
         - task_key: rewards
           depends_on:
             - task_key: harbor
@@ -326,6 +353,9 @@ resources:
           default: "4"
         - name: baseline_run_ids
           default: ""
+        # Set by cap-evals-on-change (its run ID) when an applied change started this run; empty for the nightly canary and manual runs.
+        - name: change_ref
+          default: ""
         # As in cap-harbor-regression.
         - name: variant
           default: ""
@@ -336,6 +366,8 @@ resources:
         - name: shipped_components
           default: config
       environments:
+        - environment_key: base
+          spec: *base_env
         - environment_key: harbor
           spec: *harbor_env
         - environment_key: mlflow
@@ -345,7 +377,25 @@ resources:
         - environment_key: quality
           spec: *quality_env
       tasks:
+        # A change run (change_ref set by cap-evals-on-change) first waits until this Job was deployed from the change; otherwise it ends at once.
+        - task_key: deploy_check
+          environment_key: base
+          max_retries: 0
+          disable_auto_optimization: true
+          # Its wait is 30 minutes; queue time counts too.
+          timeout_seconds: 2700
+          spark_python_task:
+            python_file: ../../../evals/harbor/wait_for_deploy.py
+            parameters:
+              - --change-ref
+              - "{{job.parameters.change_ref}}"
+              - --manifests
+              - /Volumes/${var.catalog}/cap_gateway/clients/changes
+              - --bundle-root
+              - ${workspace.file_path}
         - task_key: harbor
+          depends_on:
+            - task_key: deploy_check
           environment_key: harbor
           max_retries: 0
           disable_auto_optimization: true
@@ -482,6 +532,9 @@ resources:
         - name: n_concurrent
           default: "4"
         - name: baseline_run_ids
+          default: ""
+        # Set by cap-evals-on-change (its run ID) when an applied change started this run; empty for the nightly canary and manual runs.
+        - name: change_ref
           default: ""
       environments:
         - environment_key: harbor

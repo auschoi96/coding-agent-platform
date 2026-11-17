@@ -31,9 +31,9 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 
 | Principal | Access |
 |---|---|
-| `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway`, `system.billing` and the unified trace table. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
+| `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway`, `system.billing` and the unified trace table. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set, and runs `cap-evals-on-change`, which only starts the eval Jobs. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
 | `cap-probe` | Consumer entitlement. `USE CATALOG`. `EXECUTE` on the three org services. Read and write on the opt-in tracing tables. `READ VOLUME` on `cap_gateway.clients`. |
-| `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Reads the session and transcript views. Runs the eval Jobs and the daily online review. |
+| `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Reads the session and transcript views. `READ VOLUME` on `cap_gateway.clients` (a change run's deploy check reads the change manifest). Runs the eval Jobs and the daily online review. |
 | `cap-provisioning` (optional, for rollout with MDM, step 8) | Workspace access only. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services. Its secret is limited to the `ai-gateway:read` and `unity-catalog:read` scopes, which can read the config and list models but can't call a model (checked: inference requests fail with 403). |
 | The command center app's service principal (created with the app in step 3) | `USE CATALOG`, plus `USE SCHEMA` and `READ_METADATA` on `cap_gateway`: enough to list the org services and read who can call them, not to call them. Everything else the app reads, it reads as the admin who opens it. |
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, and `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
@@ -52,8 +52,8 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 - A Lakebase project `cap-tfstate`, which holds Terraform's state.
 - A Databricks App `cap-admin`, the command center: read-only pages for evals, deployments, models and access, the fleet and what
   changed (`bundles/admin/README.md`).
-- Two dashboards, ten SQL alerts, one Genie space, and five eval Jobs. The five usage alerts and the two Jobs with a nightly schedule
-  start paused; the three eval alerts and the two online alerts run once a day, and so does the online review (`cap-session-review`).
+- Two dashboards, ten SQL alerts, one Genie space, and six eval Jobs. The five usage alerts, the two Jobs with a nightly schedule and the
+  change trigger (`cap-evals-on-change`) start paused; the three eval alerts and the two online alerts run once a day, and so does the online review (`cap-session-review`).
 
 `bundles/core` and Terraform create the eval objects even if you skip the eval layer; skipping it only skips step 5's second command.
 
@@ -438,7 +438,8 @@ Artifact Registry as `cap-image-publisher` (manual dispatch; `push=true` publish
 - a runner that matches the workflow's `runs-on` label and can pull from Docker Hub.
 
 Registry versions can't be deleted, so push only images you've checked. Once the default suites' images exist, set
-`canary_pause_status: UNPAUSED` in the evals target and deploy again to start the nightly run.
+`canary_pause_status: UNPAUSED` in the evals target and deploy again to start the nightly run; set `change_eval_pause_status: UNPAUSED` there
+too to run both eval Jobs after every applied change (`docs/admin-playbook.md`, "Nightly canary, and runs after a change").
 
 ## 8. Developers' machines
 Two ways to get there, with the same policy files. Both write system-wide files, so try them on a test machine or container first, not
