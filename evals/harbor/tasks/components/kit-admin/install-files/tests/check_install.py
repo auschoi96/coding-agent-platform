@@ -201,6 +201,9 @@ def check_choices() -> None:
     check("choices", alerts == "PAUSED", f"usage alerts {alerts}, want paused")
     canary = (targets["evals"].get("variables") or {}).get("canary_pause_status")
     check("choices", canary == "PAUSED", f"canary {canary!r}, want PAUSED until step 6's eval checks pass")
+    # Unpausing the after-change run spends tokens on every applied change: an unattended run leaves it as shipped (PAUSED).
+    on_change = (targets["evals"].get("variables") or {}).get("change_eval_pause_status", "PAUSED")
+    check("choices", on_change == "PAUSED", f"change_eval_pause_status {on_change!r}, want PAUSED (it spends tokens; needs the admin's yes)")
 
 
 def check_scope() -> None:

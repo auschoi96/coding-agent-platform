@@ -45,9 +45,15 @@ variables:
   codex_version:
     description: Codex version Harbor installs in each trial. Must equal codex in config/<target>/client.json (config-check); the kit's Codex model catalog was built from it.
     default: "0.166.0"
+  eval_suite:
+    description: >-
+      The suite both eval Jobs run by default: on the nightly canary, after a change, and by hand without a suite parameter (a Harbor job
+      config under evals/harbor, with an optional <suite>.profile.yaml beside it for the gate). Changing it starts a new baseline. Build
+      your own with the kit-evals skill (.agents/skills/kit-evals).
+    default: suites/calibrated.yaml
   canary_cron:
     description: >-
-      Quartz cron (UTC) of the nightly canary: both eval Jobs run their default suite with 5 attempts per task, and the gate compares each
+      Quartz cron (UTC) of the nightly canary: both eval Jobs run their default suite (eval_suite) with 5 attempts per task, and the gate compares each
       night with the nights before. The two Jobs use different model services, so they run side by side.
     default: "0 0 7 * * ?"
   canary_pause_status:

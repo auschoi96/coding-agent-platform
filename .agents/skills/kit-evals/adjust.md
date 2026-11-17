@@ -1,0 +1,113 @@
+# Adjust the evals, and explain a verdict
+
+Each change below follows kit-admin's recipe shape (`.agents/skills/kit-admin/change.md`, "The recipe shape"):
+- an **Edit** half that reads the repository;
+- a **Ship** half that reads the workspace against the change's recorded commit (`.kit-admin/change-<name>.sha`);
+- a **Check**.
+
+Every recipe also says what happens to the baseline. Say that before the edit, because it decides how soon the gate can judge again.
+
+**Before any change:** read `.kit-admin/evals-$KIT_ENV.md`, find the environment's suite (`build.md`, step 0), and show the latest
+verdicts ("Explain a verdict", below). Record the decision in the decisions file afterwards.
+
+**The Ship half for every recipe** is a `bundles/evals` deploy: the Jobs run what that bundle synced from `evals/harbor`.
+- With `KIT_CI=github` it's the merge.
+- With `KIT_CI=none` it's a two-part handoff (kit-admin rule 7).
+
+Done when: `true` once the deployed copy of each changed file matches the commit:
+```bash
+sha=$(cat .kit-admin/change-<name>.sha)
+for f in evals/harbor/suites/<suite>.yaml evals/harbor/suites/<suite>.profile.yaml; do
+  databricks workspace export "$KIT_FOLDER/.bundle/cap-evals/$KIT_ENV/files/$f" -p P | diff -q - <(git show "$sha:$f") >/dev/null \
+    && echo "$f true" || echo "$f false"
+done
+```
+A file that doesn't exist at the commit prints `false`: list only the files the change touched.
+
+## Recipe: weights, work types, anchors or thresholds (keeps the baseline)
+- **Edit:** the suite's profile (the format is in the playbook's "Weigh work types" bullet).
+  - **Weights:** relative, any positive numbers. Ask what the work is now, not what it was.
+  - **Work types:** every task must stay matched, or it counts as `unassigned` with weight 1.
+  - **Anchors:** cheap tasks that passed 5 of 5 on both harnesses. Read their recent record first:
+    ```bash
+    sql "SELECT task_name, harness, count_if(reward >= 1) AS passes, count(*) AS trials FROM $KIT_CATALOG.cap_evals.harbor_trials
+      WHERE suite = 'suites/<suite>.yaml' AND variant IS NULL AND reward_valid AND started_at >= current_date() - 14 GROUP BY ALL ORDER BY passes / trials, task_name"
+    ```
+  - **Thresholds:** `max_context_increase` and `max_initial_context_increase`. A lower bar flags more runs for the admin to read; a higher
+    one lets a costlier harness through. Say which.
+
+  Run the static checks and the profile check (`SKILL.md`). Done when: the profile check prints `true` and `yq` shows the admin's values.
+- **Ship:** above. A profile changes no task, so the suite digest and its baselines stay.
+- **Check:** the next gated run's row shows the new work types (`work_types` in "Explain a verdict").
+
+## Recipe: add tasks, or retire some (a new baseline)
+- **Say first:** the suite's digest changes, so the next run is `no_baseline`, and the gate compares again from the run after it. If the
+  admin wants the old and new sets compared before switching, run both on the same night: the old suite as the environment's default,
+  the new one by hand with a `variant` (`build.md`, step 5's command).
+- **Edit:**
+  - **To add:** follow `build.md` steps 2 and 3 for the new tasks, and map each one in the profile.
+  - **To retire:** take the task out of the suite and the profile, and say why in the decisions file. Common reasons:
+    - it no longer looks like the organization's work;
+    - it's always passed or always failed on both harnesses for weeks;
+    - its oracle broke (an upstream change).
+  - Done when: the static checks and the profile check pass.
+- **Ship:** above, then prove every added task: `build.md` step 4, oracle 1 and nop 0. Done when: both runs show it.
+- **Check:** `build.md` step 4's query for the new tasks.
+
+## Recipe: recalibrate
+When the models or harnesses have moved enough that tasks have drifted. Typical signs:
+- the headroom tasks now pass every time on both;
+- the anchors fail now and then;
+- the MDE in the verdicts has grown.
+
+Run `build.md` steps 5 and 6 again with a new variant date, and show the old and new tables side by side. Keeping the same tasks with a
+new profile keeps the baseline; changing the task set is the recipe above.
+
+## Recipe: switch an environment's suite
+`build.md` step 7: set `eval_suite` in the environment's `bundles/evals` target, or remove it to go back to `suites/calibrated.yaml`. A
+new baseline. Staging first, then production, as kit-admin's `change.md` orders every change.
+
+## Recipe: when and how often they run
+- The nightly schedule and the after-change run are kit-admin's (`change.md`, "the nightly run and the after-change run"). Hand over to
+  that recipe.
+- **Attempts:** keep 5 (`SKILL.md`, rule 4). Every environment uses the same Job default (`attempts` in
+  `bundles/evals/resources/jobs.yml`), so changing it there changes every environment. Fit a budget by the number of tasks instead.
+- **Which model each Job evaluates:** the Jobs' `model` default is an org service. Evaluating another service is a run with the `model`
+  parameter and a `variant` (playbook section 6), not a change to the nightly run.
+
+## Accept an intended change (the admin's step)
+A flagged run stays out of later baselines. After an intended change, such as a new MCP server that makes every session's context larger,
+every later run would be flagged against the runs before it.
+- **Once the admin has decided the change is worth it:** they set the tag `gate.accepted` to `true` on the flagged run's MLflow run. That's
+  experiment `cap-evals`, then the run's page, then Tags. The next gates compare with that run and the ones after it.
+- **Write the handoff with the run.** Name the run (its `mlflow_run_id` from "Explain a verdict"), and say that its row in
+  `harbor_gate_results` still reads `regression` (the table is append-only), so the dashboard and the daily alert keep showing it.
+- Don't set the tag yourself.
+
+## Regrading after a verifier fix
+Not offered yet. Harbor can regrade earlier trials (`source_jobs` in its job config), but the kit hasn't tried it on Databricks. After a
+verifier fix, run the suite again; the fixed task's checksum changes, so the suite starts a new baseline.
+
+## Explain a verdict
+Read-only. The latest gate row per harness for the environment's suite:
+```bash
+sql "SELECT harness, run_id, gated_at, trigger, change_ref, verdict, reasons, pass_at_1, baseline_pass_at_1, ci_low, ci_high, mde,
+  context_ratio, initial_context_ratio, stable_tasks_broken, valid_trials, excluded_trials, mlflow_run_id
+  FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE suite = 'suites/<suite>.yaml' AND variant IS NULL
+  QUALIFY row_number() OVER (PARTITION BY harness ORDER BY gated_at DESC) = 1"
+```
+Then, per work type, from the same row: `from_json(work_types, 'MAP<STRING, STRUCT<weight: DOUBLE, tasks: ARRAY<STRING>, pass_at_1:
+DOUBLE, baseline_pass_at_1: DOUBLE, delta: DOUBLE, ci_low: DOUBLE, ci_high: DOUBLE, mde: DOUBLE, context_ratio: DOUBLE, context_ci_low:
+DOUBLE, context_ci_high: DOUBLE, initial_context_ratio: DOUBLE>>')`. The column is empty when the suite has no profile. A work type
+missing from the candidate or the baseline has only the fields it could compute. Explain it in this order:
+1. **The verdict and its reasons**, in plain words. `regression` stops a rollout; `improvement` and `no_detectable_change` let it go on;
+   `no_baseline` means there was nothing to compare (a new suite or slot). The gate is advisory.
+2. **What it could see:** the MDE. "No detectable change" with an MDE of 17 points means a drop smaller than that could still be there.
+3. **What changed:** for a run started after a change, `change_ref` is the trigger's run. Compare the run's `kit_commit`,
+   `policy_digest`, `harness_version`, `skills` and `mcp_servers` in `harbor_trials` with the baseline runs' (`baseline_run_ids`).
+4. **Per work type:** which kind of work moved, with the warning that one work type's interval is wide (few tasks each), so it's reported,
+   not judged.
+5. **Tokens:** `context_ratio` (input tokens per trial against the baseline) and `initial_context_ratio` (what the harness sends before
+   the task). A rise with pass@1 up is a trade-off for the admin, not a regression.
+6. **What to do next:** read the failed trials' transcripts on the eval dashboard; accept the change (above); or hold the rollout. Never
+   print trial transcripts here: point to the dashboard and the run's files.

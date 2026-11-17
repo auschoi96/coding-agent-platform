@@ -34,6 +34,7 @@ install, and the playbook section a change touches before the change. `docs/gaps
 | Install the kit in a workspace (first time, or a second environment such as staging or prod) | `install.md` |
 | Change models, harnesses, MCP servers, skills, external providers, who may use them, policy tiers, tracing, alerts, eval schedules, or the harness and `ug` versions | `change.md` |
 | See health, usage, cost, drift, eval verdicts or expiring secrets; kill or restore a model; run an eval; rotate secrets; handle an incident; see history; remove the kit | `operate.md` |
+| Build or tune evals for what their own coding agents do (their tasks, work types and weights, the environment's suite) | the `kit-evals` skill, `.agents/skills/kit-evals/SKILL.md` |
 
 ## The loop
 Every step, recipe and check runs this loop. Two kinds of check, one meaning each:
@@ -59,7 +60,7 @@ service principal) and decisions you couldn't settle, which go at the top of the
 without asking, run the repository edits and the read-only checks without stopping, and batch the handoffs into as few blocks as
 possible. Still stop for an explicit yes before anything workspace-wide, anything that can't be undone (deleting a model service, the
 state project, eval history; pushing a registry image), anything that spends more than a few cents (an eval run with a real agent,
-unpausing alerts or the nightly canary), and every commit or push, unless the admin's request named those too.
+unpausing alerts, the nightly canary or the after-change run), and every commit or push, unless the admin's request named those too.
 
 ## Ask, don't assume
 - **Catalogs, environments, principals and sharing are asked, never inferred.** Offer the bounded catalog list from quickstart step 0
@@ -185,6 +186,9 @@ Run the static checks (`install.md`, "Static checks") after every repository edi
 - The installer on a disposable machine or container (quickstart step 8). Never on a laptop with another coding-agent setup: it writes
   machine-wide files and has no uninstall yet.
 - **Task images** (quickstart step 7). Registry versions can't be deleted, so push only what the admin has checked.
-- An eval run (the oracle spends no model tokens; a full agent run of one Job is about $0.80; `attempts=1` for a check).
-- Starting the command center, usage alerts or the nightly canary (each costs warehouse or compute time; see the quickstart's costs).
+- An eval run (the oracle spends no model tokens; a full agent run of the default suite is about $3.10 for Claude Code and $3.30 for
+  Codex; `attempts=1` for a check).
+- Starting the command center, usage alerts, the nightly canary or the after-change run (each costs warehouse, compute or model time;
+  see the quickstart's costs).
+- Evals for the organization's own work: the `kit-evals` skill (`.agents/skills/kit-evals/SKILL.md`).
 - The developer page (quickstart step 8's `sed` line, into `.kit-admin/developers-$KIT_ENV.md`).

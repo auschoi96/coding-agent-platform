@@ -536,11 +536,11 @@ Nothing to undo: the rows stay in their tables.
 source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
 EVAL_WH=$(databricks warehouses list -o json | jq -r '.[] | select(.name == "cap-evals") | .id')
 GW="SELECT service_name, sum(requests) AS requests, sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens FROM $KIT_CATALOG.cap_obs.gateway_daily WHERE event_date >= current_date() - INTERVAL 1 DAY GROUP BY ALL"
-OR="SELECT run_id, count(*) AS trials, count_if(reward = 1) AS reward_1, count_if(reward IS NULL) AS no_reward FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE harness = 'oracle' GROUP BY run_id ORDER BY max(started_at) DESC LIMIT 1"
+OR="SELECT suite, run_id, count(*) AS trials, count_if(reward = 1) AS reward_1, count_if(reward IS NULL) AS no_reward, max(started_at) AS started FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE harness = 'oracle' GROUP BY suite, run_id QUALIFY row_number() OVER (PARTITION BY suite ORDER BY started DESC) = 1"
 GWBODY=$(jq -n --arg w "$EVAL_WH" --arg s "$GW" '{warehouse_id: $w, wait_timeout: "30s", statement: $s}')
 ORBODY=$(jq -n --arg w "$EVAL_WH" --arg s "$OR" '{warehouse_id: $w, wait_timeout: "30s", statement: $s}')
 echo "gateway ping in gateway_daily (last day): $(databricks api post /api/2.0/sql/statements -o json --json "$GWBODY" | jq -c '.result.data_array')"
-echo "latest oracle run (trials, reward 1, no reward): $(databricks api post /api/2.0/sql/statements -o json --json "$ORBODY" | jq -c 'if .status.state == "SUCCEEDED" then (.result.data_array // "no oracle run in harbor_trials yet") else .status.error.message end')"
+echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, started): $(databricks api post /api/2.0/sql/statements -o json --json "$ORBODY" | jq -c 'if .status.state == "SUCCEEDED" then (.result.data_array // "no oracle run in harbor_trials yet") else .status.error.message end')"
 ```
 
 **Do.**
@@ -556,7 +556,7 @@ echo "latest oracle run (trials, reward 1, no reward): $(databricks api post /ap
   (cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/customer.yaml,agent=oracle,attempts=1)
   ```
   The suite's 21 tasks come from a public repository (more-itertools, MIT), which each trial downloads from GitHub, so Sandboxes need
-  outbound access. Once the run has finished (check once, not in a loop), the "latest oracle run" line of the Done when block should show every
+  outbound access. Once the run has finished (check once, not in a loop), the "latest oracle run per suite" line of the Done when block should show every
   trial with reward 1 (`trials` equal to `reward_1`, in `$KIT_CATALOG.cap_evals.harbor_trials`); the dashboard "Coding-agent evals" shows the same run. A trial whose Sandbox couldn't start or download (`sandbox_failed`) is excluded, not failed, so check the
   dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens.
   Then check the default suite the same way with `suite=suites/calibrated.yaml,agent=oracle,attempts=1` (10 Terminal-Bench 2.0 tasks; no task

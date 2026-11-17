@@ -12,6 +12,16 @@ Every recipe has two halves, each with its own Done when, read in the loop's sen
   with the recorded commit (`git show "$sha:<path>"`), never with the working tree or `main`. When `false`: ship it. Bundle changes are a
   two-part handoff (SKILL rule 7); Terraform changes are the step-4 handoff (`install.md`). Ship after Edit, even when Edit is `true`.
 - **Check.** The named read, after the wait it needs. A `false` stops the loop.
+- **Eval run.** When the environment's after-change run is on (`change_eval_pause_status: UNPAUSED` in its `bundles/evals` target),
+  Terraform's apply of a change to what trials get starts both eval Jobs by itself. That covers the config, `client.json`, the model
+  services files, and the Claude Code standard and eval tiers. Don't start one by hand as well.
+
+  Each Job first waits up to 30 minutes for its own `bundles/evals` deployment to match the change, and fails if it doesn't. With
+  `KIT_CI=github` the merge deploys it. With `KIT_CI=none` the Ship half also deploys `bundles/evals` from the same commit: put its
+  two-part handoff in the same sitting as Terraform's apply, before it or right after (playbook, "Nightly canary, and runs after a
+  change").
+
+  When the after-change run is off, offer `operate.md`, "Run an eval", after the Ship.
 - **Undo.** The recipe's reverse, done the same two halves.
 - **Machines.** With MDM: config changes reach devices at the next daily run. The files the kit installs (the MCP allowlist, the tiers, the
   Codex catalog, the Claude Code routing file's model list) go out as an MDM package, so a model or MCP change needs a new package, and a
@@ -303,19 +313,23 @@ app's checks (`admin-app.yml`).
 ### Recipe: the nightly run and the after-change run
 - **Nightly run** (the default suite, `suites/calibrated.yaml`): **Edit:** `canary_pause_status` and `canary_cron` in the `bundles/evals`
   target. The default suite needs no task images: each trial replays its task's Dockerfile, so Sandboxes need outbound access to the
-  Ubuntu package archive. Keep it paused until quickstart step 6's two oracle checks pass, and say what it costs (about $1.20 a night at
-  list price for both Jobs, a lower bound). Done when: `true` once `grep` finds the admin's answer. **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
+  Ubuntu package archive. Keep it paused until quickstart step 6's two oracle checks pass, and say what it costs (about $6.40 a night at
+  list price for both Jobs: about $3.10 for Claude Code and $3.30 for Codex). Done when: `true` once `grep` finds the admin's answer. **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
   `databricks jobs get <job ID> -p P -o json | jq -r .settings.schedule.pause_status` shows the admin's answer for both
   `cap-harbor-regression` and `cap-harbor-codex` (one variable drives both; check the field once against the live response).
-- **After-change run:** the Job `cap-evals-on-change` starts both eval Jobs on their default suites after an applied change. First check
-  this kit version has it: `databricks jobs list --name cap-evals-on-change -p P -o json | jq 'length > 0'`. If not, the admin starts runs
-  by hand after each change (`operate.md`, "Run an eval"), and you say so. **Edit:** `change_eval_pause_status` in the `bundles/evals`
-  target (it ships paused). Say what it costs: each run after a change costs about what a night does. With it unpaused, every change in
-  this file ships with an eval run, so don't offer to start one by hand as well. Done when: `true` once `grep` finds the admin's answer.
-  **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
-  `databricks jobs list --name cap-evals-on-change -p P -o json | jq -r '.[0].settings.trigger.pause_status'` shows the admin's answer.
-- **Your own tasks** for what your coding agents do: `docs/customer-tasks.md` (tasks from merged pull requests, and what they need). Point
-  to the document; don't improvise tasks here.
+- **After-change run:** the Job `cap-evals-on-change` starts both eval Jobs on their default suite after an applied change (playbook,
+  "Nightly canary, and runs after a change"). First check this kit version has it: `[ -f bundles/evals/resources/on_change.yml ] && echo
+  true`. If not, the admin starts runs by hand after each change (`operate.md`, "Run an eval"), and you say so.
+  - **Edit:** `change_eval_pause_status` in the `bundles/evals` target (it ships paused). Done when: `true` once `grep` finds the admin's
+    answer.
+  - **Say:** each run after a change costs about what a night does. With it unpaused, every change in this file ships with an eval run
+    ("The recipe shape", "Eval run"). With `KIT_CI=none`, every such change then also deploys `bundles/evals`.
+  - **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
+    `databricks jobs list --name cap-evals-on-change -p P -o json | jq -r '.[0].settings.trigger.pause_status'` shows the admin's answer
+    (check the field once against the live response).
+- **Your own tasks**, for what the admin's coding agents do (their merged pull requests, a public benchmark for a work type, their own MCP
+  servers and skills): hand over to the `kit-evals` skill (`.agents/skills/kit-evals/SKILL.md`). It builds the suite and its profile
+  and sets the environment's `eval_suite`. Don't improvise tasks here.
 - **Reviewers:** `integrity_reviewers` and `session_reviewers` in the `bundles/evals` target, and `eval_readers` in the tfvars. Ask first:
   reviewers read developers' prompts and replies. Done when: the admin's saved bundle plan after the deploy shows no change (no read exists
   for the variable itself).
@@ -330,7 +344,8 @@ kit's own release, not to an install. For a new Codex version, the model catalog
 catalog"). Done when: `true` once the static checks pass with the new versions.
 - **Ship:** a bundle handoff for `bundles/evals` (SKILL rule 7), then Terraform (it publishes `client.json`). Done when: `true` once the
   volume's `client.json` matches the repository. Stage it first: each machine's updater installs the new versions within 15 minutes of
-  Terraform's apply. Then run both eval Jobs (`operate.md`).
+  Terraform's apply. With the after-change run on, that apply starts both eval Jobs ("The recipe shape", "Eval run"). Otherwise run both
+  by hand (`operate.md`).
 - **Without MDM,** nothing to hand over for the machines; ask the admin to check a pilot machine's updater log (`operate.md`, "When
   something breaks"). **With MDM,** a handoff: a package with the harnesses and the Databricks CLI at the new versions (and, for a new
   `ug_mdm.commit`, the pinned script in the MDM policy, both checksums computed again from the reviewed script).

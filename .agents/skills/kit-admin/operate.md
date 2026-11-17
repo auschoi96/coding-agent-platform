@@ -89,9 +89,8 @@ Start one as the admin after a yes; the Job runs as `cap-eval`. Find the ID with
 databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "suites/calibrated.yaml", "attempts": "1"}}' --no-wait -p P
 ```
 
-- **Cost and time:** a full run (5 attempts) of the default suite is about $1.06 at list price for Claude Code and $0.15 for Codex (a
-  lower bound), and its Harbor task takes about 40 minutes (from the calibration's trial times, 4 at a time), plus 25 to 45 minutes while
-  the gate waits for usage rows. `attempts=1` is a quick check. Each Job runs 3 at a time; a fourth queues, and queue time counts against
+- **Cost and time:** a full run (5 attempts) of the default suite is about $3.10 at list price for Claude Code and $3.30 for Codex, and
+  its Harbor task takes about 45 to 50 minutes (4 trials at a time), plus 25 to 45 minutes while the gate waits for usage rows. `attempts=1` is a quick check. Each Job runs 3 at a time; a fourth queues, and queue time counts against
   the 2-hour timeout (gap 57).
 - **Suites and task images:** the default suite (`suites/calibrated.yaml`) replays its tasks' Dockerfiles and needs no task images; the
   smoke suite (`suites/regression.yaml`) and the ablation suite start from task images in the admin's registry (quickstart step 7). Ask
@@ -106,9 +105,8 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
   `sql "SELECT verdict, gated_at FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE run_id = 'job-<run id>' ORDER BY gated_at DESC LIMIT 1"`.
   `improvement` or `no_detectable_change` lets a change go on; `regression` stops it; `no_baseline` means there was nothing to compare.
   The gate is advisory, and with few tasks it sees only big drops (playbook section 7).
-- **Your own use case:** the default suites measure the kit, not the admin's coding agents' work. For tasks from their own merged pull
-  requests, point to `docs/customer-tasks.md`. Don't write
-  tasks here.
+- **Your own use case:** the default suite measures the harness on general work, not the admin's coding agents' work. To build or tune
+  evals for that, hand over to the `kit-evals` skill (`.agents/skills/kit-evals/SKILL.md`). Don't write tasks here.
 
 ## Rotate secrets
 For each secret near its expiry, prepare quickstart section 9's steps for the admin: mint a new secret (quickstart step 1's command for

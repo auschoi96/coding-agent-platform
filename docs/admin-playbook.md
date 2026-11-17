@@ -298,7 +298,9 @@ has no error-code column), or the budget block (its response is undocumented). T
   baseline. `anchors` matters when tasks pass 90 to 97% of the time: with it, an anchor breaks on 2 failed trials of 5 and any other stable
   task only when all of them fail. On the default suite that cuts false alerts from about 4% of unchanged nights per Job to 0.5 to 1.5%,
   while a task that breaks completely is caught as often as before (`docs/evidence/m15-calibration.md`). Without a profile every task weighs the
-  same and the rule covers every task. `suites/calibrated.profile.yaml` is the default suite's profile, with equal weights.
+  same and the rule covers every task. `suites/calibrated.profile.yaml` is the default suite's profile, with equal weights. An
+  environment runs another suite when its `bundles/evals` target sets `eval_suite` (a new baseline). The `kit-evals` skill
+  (`.agents/skills/kit-evals/`) builds a suite and its profile with you, from your own work types.
 - **Accept an intended change.** A flagged run stays out of later baselines, so after an intended change (a new MCP server that makes every
   session's context larger) every later run would be flagged against the runs before it. Once you've decided the change is worth it, set the tag
   `gate.accepted` to `true` on the flagged run's MLflow run in the `cap-evals` experiment (the run's page, Tags). It starts a new baseline: the

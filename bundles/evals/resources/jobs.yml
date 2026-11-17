@@ -26,7 +26,7 @@ resources:
         pause_status: ${var.canary_pause_status}
       parameters:
         - name: suite
-          default: suites/calibrated.yaml
+          default: ${var.eval_suite}
         - name: agent
           default: claude-code
         - name: model
@@ -346,7 +346,7 @@ resources:
         pause_status: ${var.canary_pause_status}
       parameters:
         - name: suite
-          default: suites/calibrated.yaml
+          default: ${var.eval_suite}
         - name: model
           default: openai/${var.catalog}.cap_gateway.coding_codex
         - name: reasoning_effort

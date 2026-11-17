@@ -170,7 +170,7 @@ the cap-admin app before step 4, which looks the app up by name.
 | Choice | Used | Why | Review |
 |---|---|---|---|
 | Model services and their fallbacks | the kit's three (Sonnet 5.5, Haiku 5.5, GPT-6.1 Sol) | the kit's defaults; you said "the kit's default models" | keep |
-| Canary (nightly eval run) | paused | the default suites need task images, which you don't have yet (quickstart step 7) | later |
+| Canary (nightly eval run) and the after-change run | paused | they run with real agents and cost model tokens; turn them on after step 6's oracle checks pass | later |
 | Usage alerts | paused | you said off for now | later |
 | Kill switch | empty | nothing killed | keep |
 | Reviewers (eval review, session review) | your email | the quickstart's default | keep |

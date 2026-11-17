@@ -61,7 +61,7 @@ Ask after the pre-flight checks, which narrow the options.
 | Policy tiers | standard for everyone (always); strict for whom; MLflow tracing of Claude Code sessions (prompts and replies in full) | standard only | `client.json`'s `policy_tiers` (without MDM); tracing also needs Terraform values (`change.md`) |
 | Command center | the read-only app (`bundles/admin`): one screen for evals, deploys, models and access, read with the admin's own rights. Its compute runs while it's started (quickstart, "What it costs") | yes | `admin_app_name` in the tfvars, the `bundles/admin` target |
 | Usage alerts | on now or later. About 146 DBU a day on a Small warehouse in the kit's own workspace | later: they ship paused | `alert_pause_status` (`bundles/telemetry` target) |
-| Evals | Run the default suite nightly, and after every applied change: yes or later. The nightly run costs about $1.20 a night at list price (2026-11-17, a lower bound) on the default suite (`suites/calibrated.yaml`, 10 tasks), plus about an hour of serverless compute per Job, and each run after a change costs the same. The default suite needs no task images, so both stay paused only until step 6's oracle checks pass. After a change, the job `cap-evals-on-change` runs the eval Jobs if this kit version has it (`databricks jobs list --name cap-evals-on-change -p P -o json`; an empty list means it doesn't, and the admin starts runs by hand, `operate.md`). For their own tasks, point to `docs/customer-tasks.md` | the eval layer on if pre-flight check 10 (Sandboxes) answers; the nightly run paused | `KIT_EVALS`; `canary_pause_status` (`bundles/evals` target) |
+| Evals | Run the default suite nightly, and after every applied change: yes or later. The nightly run costs about $6.40 a night at list price on the default suite (`suites/calibrated.yaml`, 10 tasks), plus about an hour of serverless compute per Job, and each run after a change costs the same. The default suite needs no task images, so both stay paused only until step 6's oracle checks pass. After a change, the Job `cap-evals-on-change` runs the eval Jobs if this kit version has it (`bundles/evals/resources/on_change.yml` exists; if not, the admin starts runs by hand, `operate.md`). For evals of their own work, offer the `kit-evals` skill after the install | the eval layer on if pre-flight check 10 (Sandboxes) answers; the nightly run paused | `KIT_EVALS`; `canary_pause_status`, `change_eval_pause_status` (`bundles/evals` target) |
 | Task images | your own eval task images | no (needs `cap-image-publisher`, a runner, Artifact Registry; versions can't be deleted) | quickstart step 7 |
 | Rollout | MDM (macOS), or without MDM the kit's installer (macOS and Linux) | the admin's | `KIT_ROLLOUT`; quickstart step 8 |
 | Client versions | the versions in `config/$KIT_ENV/client.json`, which step 2 brings: the versions the kit tested | the kit's; another version is a change after the install | `client.json` |
@@ -202,7 +202,7 @@ prebuilt `docker_image` do.
 ## 5. Hand over
 Write `.kit-admin/handoff-$KIT_ENV.md` with a short summary:
 - what's installed (from the checks);
-- what's paused (usage alerts, the nightly canary) and how to turn each on;
+- what's paused (usage alerts, the nightly canary, the after-change run) and how to turn each on;
 - each secret's expiry date;
 - where the command center and the dashboards are;
 - the UI and higher-rights steps still open, with their click paths;
