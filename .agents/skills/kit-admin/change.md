@@ -301,14 +301,19 @@ app's checks (`admin-app.yml`).
 - **Check:** `operate.md`'s status report.
 
 ### Recipe: the nightly run and the after-change run
-- **Nightly run** (the default suites): **Edit:** `canary_pause_status` and `canary_cron` in the `bundles/evals` target. The default suites
-  need task images (quickstart step 7); keep it paused until they exist, and say what it costs (about $1.60 a night at list price). Done
-  when: `true` once `grep` finds the admin's answer. **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
+- **Nightly run** (the default suite, `suites/calibrated.yaml`): **Edit:** `canary_pause_status` and `canary_cron` in the `bundles/evals`
+  target. The default suite needs no task images: each trial replays its task's Dockerfile, so Sandboxes need outbound access to the
+  Ubuntu package archive. Keep it paused until quickstart step 6's two oracle checks pass, and say what it costs (about $1.20 a night at
+  list price for both Jobs, a lower bound). Done when: `true` once `grep` finds the admin's answer. **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
   `databricks jobs get <job ID> -p P -o json | jq -r .settings.schedule.pause_status` shows the admin's answer for both
   `cap-harbor-regression` and `cap-harbor-codex` (one variable drives both; check the field once against the live response).
-- **After-change run:** the Job `cap-evals-on-change` starts the eval Jobs after an applied change. **Done when:** `true` once
-  `databricks jobs list --name cap-evals-on-change -p P -o json | jq 'length > 0'` says this kit version has it. If not, the admin starts runs
-  by hand after each change (`operate.md`, "Run an eval"), and you say so.
+- **After-change run:** the Job `cap-evals-on-change` starts both eval Jobs on their default suites after an applied change. First check
+  this kit version has it: `databricks jobs list --name cap-evals-on-change -p P -o json | jq 'length > 0'`. If not, the admin starts runs
+  by hand after each change (`operate.md`, "Run an eval"), and you say so. **Edit:** `change_eval_pause_status` in the `bundles/evals`
+  target (it ships paused). Say what it costs: each run after a change costs about what a night does. With it unpaused, every change in
+  this file ships with an eval run, so don't offer to start one by hand as well. Done when: `true` once `grep` finds the admin's answer.
+  **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
+  `databricks jobs list --name cap-evals-on-change -p P -o json | jq -r '.[0].settings.trigger.pause_status'` shows the admin's answer.
 - **Your own tasks** for what your coding agents do: `docs/customer-tasks.md` (tasks from merged pull requests, and what they need). Point
   to the document; don't improvise tasks here.
 - **Reviewers:** `integrity_reviewers` and `session_reviewers` in the `bundles/evals` target, and `eval_readers` in the tfvars. Ask first:

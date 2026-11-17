@@ -61,7 +61,7 @@ Ask after the pre-flight checks, which narrow the options.
 | Policy tiers | standard for everyone (always); strict for whom; MLflow tracing of Claude Code sessions (prompts and replies in full) | standard only | `client.json`'s `policy_tiers` (without MDM); tracing also needs Terraform values (`change.md`) |
 | Command center | the read-only app (`bundles/admin`): one screen for evals, deploys, models and access, read with the admin's own rights. Its compute runs while it's started (quickstart, "What it costs") | yes | `admin_app_name` in the tfvars, the `bundles/admin` target |
 | Usage alerts | on now or later. About 146 DBU a day on a Small warehouse in the kit's own workspace | later: they ship paused | `alert_pause_status` (`bundles/telemetry` target) |
-| Evals | Run the default suite nightly, and after every applied change: yes or later. The nightly run costs about $1.60 a night at list price (2026-11-03) on the default suites, plus about an hour of serverless compute per Job. The default suites need task images (quickstart step 7), so the nightly run stays paused until they exist. After a change, the job `cap-evals-on-change` runs the eval Jobs if this kit version has it (`databricks jobs list --name cap-evals-on-change -p P -o json`; an empty list means it doesn't, and the admin starts runs by hand, `operate.md`). For their own tasks, point to `docs/customer-tasks.md` | the eval layer on if pre-flight check 10 (Sandboxes) answers; the nightly run paused | `KIT_EVALS`; `canary_pause_status` (`bundles/evals` target) |
+| Evals | Run the default suite nightly, and after every applied change: yes or later. The nightly run costs about $1.20 a night at list price (2026-11-17, a lower bound) on the default suite (`suites/calibrated.yaml`, 10 tasks), plus about an hour of serverless compute per Job, and each run after a change costs the same. The default suite needs no task images, so both stay paused only until step 6's oracle checks pass. After a change, the job `cap-evals-on-change` runs the eval Jobs if this kit version has it (`databricks jobs list --name cap-evals-on-change -p P -o json`; an empty list means it doesn't, and the admin starts runs by hand, `operate.md`). For their own tasks, point to `docs/customer-tasks.md` | the eval layer on if pre-flight check 10 (Sandboxes) answers; the nightly run paused | `KIT_EVALS`; `canary_pause_status` (`bundles/evals` target) |
 | Task images | your own eval task images | no (needs `cap-image-publisher`, a runner, Artifact Registry; versions can't be deleted) | quickstart step 7 |
 | Rollout | MDM (macOS), or without MDM the kit's installer (macOS and Linux) | the admin's | `KIT_ROLLOUT`; quickstart step 8 |
 | Client versions | the versions in `config/$KIT_ENV/client.json`, which step 2 brings: the versions the kit tested | the kit's; another version is a change after the install | `client.json` |
@@ -168,7 +168,9 @@ me": you read the plans. Then each deploy in its own block. Output to `$KIT_OUT/
   {\"suite\": \"suites/customer.yaml\", \"agent\": \"oracle\", \"attempts\": \"1\"}}" --no-wait -p P`, with the ID from `databricks jobs list
   --name cap-harbor-regression -p P`. Follow it with `databricks jobs get-run`, then check `$KIT_CATALOG.cap_evals.harbor_trials` for reward
   1 on every trial (quickstart step 6's query). A `sandbox_failed` trial is excluded, not failed. The oracle needs no task images,
-  but its trials download their repository from GitHub, so Sandboxes need outbound access; the default suites need task images;
+  but its trials download their repository from GitHub, so Sandboxes need outbound access. Then the same oracle check on the default
+  suite (`suite=suites/calibrated.yaml`), whose trials replay their tasks' Dockerfiles and need the Ubuntu package archive. Once both pass,
+  offer to unpause the nightly run and the after-change run (`change.md`, "the nightly run and the after-change run");
 - the gateway row in `$KIT_CATALOG.cap_obs.gateway_daily`: check once, about 25 minutes after the call. Don't poll;
 - sessions: after a real `ug claude` or `ug codex` session, `cap_obs.agent_sessions` (about 25 minutes, up to an hour on a new trace
   table). `cap-session-review` runs at 06:00 UTC and puts flagged and sampled sessions in the review queue, which `KIT_ADMIN_EMAIL` reviews,
@@ -177,7 +179,8 @@ me": you read the plans. Then each deploy in its own block. Output to `$KIT_OUT/
 Dashboard sharing and turning on usage alerts follow quickstart step 6's text (alerts are a telemetry deploy, so a handoff).
 
 **Step 7, task images (optional).** Offer it. The handoff goes to whoever runs the image CI: quickstart step 7. Images are pushed only
-after the admin has checked them. The default suites need them, so the nightly run stays paused until then.
+after the admin has checked them. The default suite doesn't need them; the smoke and ablation suites and the admin's own tasks with a
+prebuilt `docker_image` do.
 
 **Step 8, developer machines.** The machines are the admin's rollout (`KIT_ROLLOUT`):
 - **With MDM:** the `cap-provisioning` secret is a handoff. Prepare the pinned script (step 8's download, both checksum checks and the

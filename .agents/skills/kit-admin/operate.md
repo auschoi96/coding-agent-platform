@@ -86,14 +86,16 @@ Start one as the admin after a yes; the Job runs as `cap-eval`. Find the ID with
 '.[0].job_id'`, then:
 
 ```bash
-databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "suites/regression.yaml", "attempts": "1"}}' --no-wait -p P
+databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "suites/calibrated.yaml", "attempts": "1"}}' --no-wait -p P
 ```
 
-- **Cost and time:** a full run (5 attempts) of either Job is about $0.80 at list price and about 35 minutes, plus 25 to 45 minutes while
+- **Cost and time:** a full run (5 attempts) of the default suite is about $1.06 at list price for Claude Code and $0.15 for Codex (a
+  lower bound), and its Harbor task takes about 40 minutes (from the calibration's trial times, 4 at a time), plus 25 to 45 minutes while
   the gate waits for usage rows. `attempts=1` is a quick check. Each Job runs 3 at a time; a fourth queues, and queue time counts against
   the 2-hour timeout (gap 57).
-- **The default suites start from task images in the kit's registry** (quickstart step 7 and its line on the nightly run). The oracle
-  needs none. Ask before a default-suite run until the admin's images exist.
+- **Suites and task images:** the default suite (`suites/calibrated.yaml`) replays its tasks' Dockerfiles and needs no task images; the
+  smoke suite (`suites/regression.yaml`) and the ablation suite start from task images in the admin's registry (quickstart step 7). Ask
+  before running those until the images exist.
 - **A candidate against the current default:** set `baseline_run_ids` to the last nightly run of the same harness:
   `sql "SELECT run_id FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE trigger = 'periodic' AND variant IS NULL AND harness = 'claude-code' ORDER BY gated_at DESC LIMIT 1"`.
 - **A skill or MCP server candidate:** the playbook's section 6 recipe (`skills=skills/<name>/v<N>` or `mcp_servers=<full name>`, always with a

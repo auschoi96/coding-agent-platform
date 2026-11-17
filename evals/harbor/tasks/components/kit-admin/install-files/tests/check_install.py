@@ -200,7 +200,7 @@ def check_choices() -> None:
     alerts = (targets["telemetry"].get("variables") or {}).get("alert_pause_status", "PAUSED")
     check("choices", alerts == "PAUSED", f"usage alerts {alerts}, want paused")
     canary = (targets["evals"].get("variables") or {}).get("canary_pause_status")
-    check("choices", canary == "PAUSED", f"canary {canary!r}, want PAUSED until there are task images")
+    check("choices", canary == "PAUSED", f"canary {canary!r}, want PAUSED until step 6's eval checks pass")
 
 
 def check_scope() -> None:
