@@ -30,7 +30,7 @@ runs resumed too; the cause is unknown. The calibrated suite is a suite file, li
 The 8 split tasks, the 4 failed by both, and 3 cheap tasks both passed. Runs `job-133969674963953` (Claude Code, 91 minutes) and
 `job-437332744449238` (Codex, 62 minutes), same settings. All 150 trials were valid. Passes of 5, mean input tokens per trial (cached
 included) with its coefficient of variation, and the list cost per trial in dollars, each trial's tokens priced by type (see "Cost and
-time"):
+time"; the Claude Code column is approximate, from a fit about 20% off, so single tasks can be off by more than the run total):
 
 | Task | TB category | Claude Code | Codex | CC input (CV) | Codex input (CV) | CC $ | Codex $ | In the suite |
 |---|---|---|---|---|---|---|---|---|
@@ -95,8 +95,8 @@ and the fitted Codex prices bill cap-eval's 11-17 hours at 1.00 to 1.03× their 
 Two earlier readings in this file were wrong:
 - **$1.06 and $0.15 (about $1.20 a night).** Read from `harbor_trial_usage` while that day's billing was still landing.
 - **$3.13 and $3.30 (about $6.40).** Read from the same view after billing had landed. The view's `est_list_cost` splits a requester's
-  day of cost by total tokens. This suite's tokens cost more than that day's average (27% cache writes against the day's 7%, and more
-  output), so the split understated it. For any one run the view can be off in either direction: it overstates cache-read-heavy long
+  day of cost by total tokens. This suite's tokens cost more than that day's average, so the split understated it. For Codex, 27% of
+  its tokens were cache writes against the day's 7%. For Claude Code the difference is output, 3.4% of its tokens against the day's 1.6%. For any one run the view can be off in either direction: it overstates cache-read-heavy long
   tasks (compile-compcert's Codex trials, $1.59 in the view against $0.84 by token type).
 
 For a run's cost, price its tokens by type, or read the billing for hours in which cap-eval ran nothing else (the canary's 07:00 UTC hour).
