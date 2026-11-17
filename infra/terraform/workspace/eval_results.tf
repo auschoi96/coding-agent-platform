@@ -479,6 +479,12 @@ resource "databricks_sql_table" "harbor_gate_results" {
     type    = "double"
     comment = "harbor_trials.command_failures over command_calls, for the run's counted trials. Reported, not gated."
   }
+  # Last (M15 E2). JSON, so a profile's work types need no new columns: read it with from_json.
+  column {
+    name    = "work_types"
+    type    = "string"
+    comment = "Per work type of the suite's profile (suites/<name>.profile.yaml), JSON: name -> weight, tasks, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, mde, context_ratio, context_ci_low, context_ci_high, initial_context_ratio. Reported, not gated; pass@1 and the overall ratios are weighted by it. Null: the suite has no profile, or the profile matches none of its tasks."
+  }
 
   # Same reason as harbor_trials: a replacement would swap the history for an empty table.
   lifecycle {

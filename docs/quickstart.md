@@ -79,7 +79,8 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
   a lot of text. They look back 30 days (Terraform `trace_view_days`). The eval dashboard's session pages and the two online alerts
   query them on `cap-evals`; the daily review reads them from its Job's serverless compute.
 - **Model tokens:** pay per token, for everything developers send through the org services.
-- **The nightly eval run,** once you unpause it (step 7): about $1.60 a night at list price on the default suites, plus about an hour of serverless compute per Job.
+- **The nightly eval run,** once you unpause it (step 6): about $1.20 a night at list price on the default suite (`suites/calibrated.yaml`, 10 tasks × 5 attempts
+  per harness; a lower bound), plus about an hour of serverless compute per Job. Each run after an applied change costs the same.
 
 **How long it takes:** not measured yet; the first clean-room install will record it.
 
@@ -297,7 +298,7 @@ cat >> bundles/evals/databricks.yml <<EOF
       alert_email: $KIT_ADMIN_EMAIL
       integrity_reviewers: $KIT_ADMIN_EMAIL
       session_reviewers: $KIT_ADMIN_EMAIL
-      # The default eval suites start from task images in the kit's own registry: keep the nightly run off until yours exist (step 7).
+      # Keep the nightly run off until step 6's eval checks pass.
       canary_pause_status: PAUSED
 EOF
 ```
@@ -399,7 +400,11 @@ Sandboxes. In the same terminal:
   The suite's 21 tasks come from a public repository (more-itertools, MIT), which each trial downloads from GitHub, so Sandboxes need
   outbound access. The run should succeed with reward 1 on every trial in `$KIT_CATALOG.cap_evals.harbor_trials` and on the dashboard
   "Coding-agent evals". A trial whose Sandbox couldn't start or download (`sandbox_failed`) is excluded, not failed, so check the
-  dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens. The default suites need the task images from step 7.
+  dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens.
+  Then check the default suite the same way with `suite=suites/calibrated.yaml,agent=oracle,attempts=1` (10 Terminal-Bench 2.0 tasks; no task
+  images: each trial replays the task's Dockerfile, so Sandboxes need outbound access to the Ubuntu package archive). Once both pass, set
+  `canary_pause_status: UNPAUSED` in the evals target to start the nightly run, and `change_eval_pause_status: UNPAUSED` to run both eval
+  Jobs after every applied change (`docs/admin-playbook.md`, "Nightly canary, and runs after a change"); then deploy `bundles/evals` again.
 - **Sessions and online evals:** every coding-agent session through the gateway lands in `cap_obs.agent_sessions` once its usage row
   and its spans have landed (about 25 minutes; up to an hour on a new trace table). After a `ug claude` or `ug codex` session, or an eval
   run with a real agent, in your own terminal:
@@ -437,9 +442,8 @@ Artifact Registry as `cap-image-publisher` (manual dispatch; `push=true` publish
 - your registry and image schema in the workflow;
 - a runner that matches the workflow's `runs-on` label and can pull from Docker Hub.
 
-Registry versions can't be deleted, so push only images you've checked. Once the default suites' images exist, set
-`canary_pause_status: UNPAUSED` in the evals target and deploy again to start the nightly run; set `change_eval_pause_status: UNPAUSED` there
-too to run both eval Jobs after every applied change (`docs/admin-playbook.md`, "Nightly canary, and runs after a change").
+Registry versions can't be deleted, so push only images you've checked. The default suite doesn't need them; the smoke suite
+(`suites/regression.yaml`), the ablation suite and your own tasks with a prebuilt `docker_image` do.
 
 ## 8. Developers' machines
 Two ways to get there, with the same policy files. Both write system-wide files, so try them on a test machine or container first, not

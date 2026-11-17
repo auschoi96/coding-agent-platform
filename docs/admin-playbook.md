@@ -168,7 +168,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   3. **Measure the candidate against it:** the same with `v<N+1>` and `baseline_run_ids=job-<run ID of step 2>`. Its `gate` task
      writes the verdict to `cap_evals.harbor_gate_results`: `improvement` or `no_detectable_change` lets the version go on;
      `regression` stops it. Repeat both runs with `cap_harbor_codex` for Codex. Then run the as-shipped suite
-     (`suite=suites/regression.yaml`) with the candidate and `baseline_run_ids` set to the last canary, so a skill that helps its own tasks
+     (`suite=suites/calibrated.yaml`) with the candidate and `baseline_run_ids` set to the last canary, so a skill that helps its own tasks
      doesn't hurt the rest.
   4. **Stage it:** a pull request that puts the new name in `config/staging/` (and, for an MCP server, the allowlists in the staging
      files). CI publishes the config; staging machines without MDM get it within 15 minutes (the updater runs `ug configure`; a new
@@ -219,7 +219,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   without starting (gap 57). A manual run never makes the nightly canary queue unless 3 are already running. Each run's sandboxes add to
   the gateway's load on the model service it uses.
 - **Run Codex through the eval harness.** Job `cap-harbor-codex` (`databricks bundle run cap_harbor_codex`, or `databricks jobs run-now` with `suite`, `model`,
-  `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/ablation.yaml`). Its traces
+  `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/calibrated.yaml`, like `cap-harbor-regression`). Its traces
   hold structure and timing but not the conversation, so there are no reward feedback values: read results from the results
   table below (`docs/evidence/m6-codex-harbor.md`).
 - **Compare models apart from their harnesses (neutral-harness rows).** Job `cap-harbor-terminus` (on demand; `suite`, `model`, `attempts`,
@@ -238,8 +238,11 @@ has no error-code column), or the budget block (its response is undocumented). T
   unclassified errors) is not an agent failure: re-run it. Readers come from Terraform `var.eval_readers`. Job `cap-record-trials` records runs that are
   already in the volume (empty `run_ids` records them all; recorded trials are skipped). Each Harbor job is also one MLflow run in the
   `cap-evals` experiment: the variant as params, outcome counts, Harbor's pass@k and tokens as metrics, Harbor's job files as artifacts.
-- **Nightly canary, and runs after a change.** Both eval Jobs run every night at 07:00 UTC with 5 attempts per task (bundle variables
-  `canary_cron` and `canary_pause_status`; set the latter to `PAUSED` to stop it). **After a change, they also run on their own:** a
+- **Nightly canary, and runs after a change.** Both eval Jobs run their default suite, `suites/calibrated.yaml`, every night at 07:00 UTC with
+  5 attempts per task (bundle variables `canary_cron` and `canary_pause_status`; set the latter to `PAUSED` to stop it). Its 10 Terminal-Bench
+  2.0 tasks were picked from 35: 7 with room to move in both directions on Claude Code or Codex, and 3 cheap anchors that always pass
+  (`docs/evidence/m15-calibration.md`); each trial replays the task's Dockerfile, so it needs no task images. `suites/regression.yaml` is
+  the earlier smoke suite (every model passes it; it needs step 7's images). **After a change, they also run on their own:** a
   Terraform apply that changes what the trials get (the coding-agent config, `client.json` (any of its pins, `ug` and the CLI too), the
   model services files, the Claude Code standard tier and eval settings) writes a new change manifest to the clients volume
   (`changes/<digest>.json`), and the
@@ -254,8 +257,9 @@ has no error-code column), or the budget block (its response is undocumented). T
   git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d`, `databricks-sdk==0.158.0`, `dockerfile-parse`;
   from `evals/harbor`): `HARBOR_TELEMETRY=0 PYTHONPATH=. harbor run -c suites/<suite>.yaml -a claude-code -m anthropic/<catalog>.cap_gateway.coding_default
   -e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment -k 5 --dry-run`. It needs no workspace access, and a broken suite fails
-  with exit 1. In the first 5-attempt runs, each Job's Harbor task took about 35 minutes, and the canary cost about $1.60 a night at list
-  price (a lower bound). Installing the agent CLI timed out on 5 of 35 attempts, all recovered by the re-run (`docs/evidence/m6-nightly-canary.md`); the cause was a per-trial apt install of Node on the prebuilt task images, which now carry it (agent setup 21 to 29 s instead of 2 to 5 min, `docs/evidence/m6-agent-setup.md`). If you derive your own `-sandbox` images, build them from `evals/harbor/sandbox-image/Dockerfile`.
+  with exit 1. In the first 5-attempt runs of the smoke suite, each Job's Harbor task took about 35 minutes, and the canary cost about $1.60 a night at list
+  price (a lower bound); the calibrated suite's calibration priced it at about $1.06 per Claude Code run and $0.15 per
+  Codex run (the 15-task calibration runs took 91 and 62 minutes at `n_concurrent` 8; the Job's default is 4). Installing the agent CLI timed out on 5 of 35 attempts, all recovered by the re-run (`docs/evidence/m6-nightly-canary.md`); the cause was a per-trial apt install of Node on the prebuilt task images, which now carry it (agent setup 21 to 29 s instead of 2 to 5 min, `docs/evidence/m6-agent-setup.md`). If you derive your own `-sandbox` images, build them from `evals/harbor/sandbox-image/Dockerfile`.
 - **Read the regression gate (advisory).** Each eval Job ends with a `gate` task that compares the run with its baseline: the last 3 earlier runs
   of the same suite version, harness, model service, effort and variant, skipping runs it flagged (set `baseline_run_ids` to choose others). It counts
   only valid trials, compares pass rates task by task with a 95% interval and the minimum detectable effect (MDE), and flags a task that passed
@@ -270,12 +274,30 @@ has no error-code column), or the budget block (its response is undocumented). T
   table and under `<run>/excluded/` in the volume (`docs/evidence/m6-regression-gate.md`).
 - **Token volume is part of the verdict.** A harness change (a policy file, an MCP server, a skill, a new CLI version) usually moves what a
   session costs more than whether it succeeds (`docs/evidence/m15-eval-research.md`). The gate also flags a regression when the input tokens
-  per trial (cached ones included) rise beyond `--max-context-increase` (default 10%) across the whole 95% interval, or when the initial
-  context, the tokens the harness sends before the task starts, rises more than `--max-initial-context-increase` (default 2%; it doesn't vary
+  per trial (cached ones included) rise beyond `--max-context-increase` (default 10%, or the suite's profile) across the whole 95% interval, or when the initial
+  context, the tokens the harness sends before the task starts, rises more than `--max-initial-context-increase` (default 2%, or the profile's; it doesn't vary
   between trials of a task when nothing changed). Neither counts while pass@1 rose: then the report lists it as a trade-off. Each trial's row in
   `cap_evals.harbor_trials` also records its steps, tool calls, calls to tools the harness doesn't have, and failed shell commands (test runs
   that find failures and searches that find nothing count as working); the gate reports their rates without judging them. Dollar cost isn't
   judged: billing lands hours later and isn't split by token type.
+- **Weigh work types (a suite's profile).** A suite can have a profile beside it, `suites/<name>.profile.yaml`, that groups its tasks
+  into the kinds of work your organization's agents do and says how much each counts:
+  ```yaml
+  work_types:
+    feature-work: {weight: 2, tasks: [polyglot-*, torch-tensor-parallelism]}   # fnmatch patterns on task names; first match wins
+    debugging: {weight: 1, tasks: [merge-diff-arc-agi-task, extract-elf]}
+  anchors: [regex-log, prove-plus-comm]  # optional: these break on 2 failed trials of 5, other stable tasks only when all fail
+  max_context_increase: 0.10            # optional: replaces the gate's default for this suite
+  max_initial_context_increase: 0.02
+  ```
+  The gate then weighs pass@1, its difference and the token ratios by work type (tasks are resampled within each), reports pass@1, its
+  interval and the token and initial-context ratios per work type in `gate/report.json` and in `cap_evals.harbor_gate_results.work_types` (JSON; `from_json` reads it), and names any task the
+  profile leaves out (it counts as `unassigned`, weight 1). Per work type the numbers are reported, not judged: a few tasks each give wide
+  intervals. A profile changes no task, so it keeps the suite's baselines; adding or removing a task makes a new suite version and a new
+  baseline. `anchors` matters when tasks pass 90 to 97% of the time: with it, an anchor breaks on 2 failed trials of 5 and any other stable
+  task only when all of them fail. On the default suite that cuts false alerts from about 4% of unchanged nights per Job to 0.5 to 1.5%,
+  while a task that breaks completely is caught as often as before (`docs/evidence/m15-calibration.md`). Without a profile every task weighs the
+  same and the rule covers every task. `suites/calibrated.profile.yaml` is the default suite's profile, with equal weights.
 - **Accept an intended change.** A flagged run stays out of later baselines, so after an intended change (a new MCP server that makes every
   session's context larger) every later run would be flagged against the runs before it. Once you've decided the change is worth it, set the tag
   `gate.accepted` to `true` on the flagged run's MLflow run in the `cap-evals` experiment (the run's page, Tags). It starts a new baseline: the
@@ -288,11 +310,12 @@ has no error-code column), or the budget block (its response is undocumented). T
   counts that trial as failed and lists it in `gate/report.json` (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
   (other network use, skip markers or test hooks in written code) are recorded but don't change any score; read them before trusting a
   new task. Tasks made with `task-from-pr` also check the test setup in the verifier and record `integrity` 0 in the trial's `rewards`.
-  The Jobs' `review` task puts every suspicious trial in the `cap-evals` experiment's review queue `integrity-review` (Reviews page) as a
-  record of the dataset `cap_evals.integrity_review`, with its findings and the tool calls around them; reviewers are the bundle variable
+  The Jobs' `review` task puts every suspicious trial that passed in the `cap-evals` experiment's review queue `integrity-review`
+  (Reviews page; a shortcut in a failed trial earned nothing) as a record of the dataset `cap_evals.integrity_review`, with its findings and the tool calls around them; reviewers are the bundle variable
   `integrity_reviewers` (the task grants them `SELECT` and `MODIFY` on the dataset; they also need `USE_SCHEMA` on `cap_evals`, through
   `var.eval_readers`). Answer `integrity_verdict` (hack, not_hack, unsure), then repair the run's `gate` task: a trial marked hack counts
-  as failed. The dashboard's Integrity page shows the hack and suspicious rates.
+  as failed. The dashboard's Integrity page shows the hack and suspicious rates. Expect about 20 items a night on the default suite:
+  agents install packages and fetch pages on about a third of its trials (`docs/evidence/m15-calibration.md`).
 - **Online evals: developers' sessions.** The gateway logs every request to the workspace's unified trace table, for any harness.
   Terraform's views turn it into sessions (`docs/evidence/m13-trace-table-evals.md`): `cap_traces.agent_turns` holds each request's new
   prompt or tool results and the tool calls or reply it got (readers: `transcript_readers`, empty by default, and `cap-eval`);

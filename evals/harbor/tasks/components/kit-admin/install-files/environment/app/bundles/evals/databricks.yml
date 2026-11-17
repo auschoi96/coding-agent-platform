@@ -56,7 +56,7 @@ variables:
   change_eval_pause_status:
     description: >-
       UNPAUSED runs both eval Jobs after every applied change (cap-evals-on-change, a file arrival trigger on the clients volume's change
-      manifest); PAUSED keeps the trigger without running it. It needs the default suites' task images, like the canary (quickstart step 7).
+      manifest); PAUSED keeps the trigger without running it. The default suite replays its tasks' Dockerfiles, so it needs no task images.
     default: PAUSED
   alert_email:
     description: Who the eval drift alerts notify.

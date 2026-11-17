@@ -23,6 +23,13 @@ as a ratio of means, geometric mean over tasks, with a two-level bootstrap; a re
 task when nothing changed (4 Claude Code and 2 Codex nightly runs, 2026-11-15 to 17), so its per-task median ratio is compared directly with
 --max-initial-context-increase. Tool hallucinations and failed commands are reported, not gated. Dollar cost isn't judged here: billing lands
 hours after the run (harbor_trial_usage.est_list_cost) and isn't split by token type.
+
+Work types: a suite can have a profile next to it (suites/<name>.profile.yaml; --code-dir) that groups its tasks into work types with weights,
+such as feature work 2, debugging 1. Then pass@1, its difference and the token ratios are weighted means over work types (tasks resampled within
+each); pass@1, its interval and MDE and the token and initial-context ratios are also reported per work type (report.json,
+harbor_gate_results.work_types); with anchors listed, a stable task other than an anchor counts as broken only when every trial of the run
+failed; and its max_context_increase and
+max_initial_context_increase replace the defaults. Without a profile every task weighs the same and every task can be a stable task.
 """
 
 import argparse
@@ -32,8 +39,10 @@ import random
 import statistics
 import time
 from collections import Counter, defaultdict
+from fnmatch import fnmatch
 from datetime import datetime, timedelta, timezone
-from math import comb, exp, log
+from math import comb, exp, isfinite, log
+from pathlib import Path
 
 # What the gate reads from harbor_trials that its usage view doesn't show (the view's columns were fixed when it was created).
 SIGNALS = ("variant", "initial_context_tokens", "agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")
@@ -48,26 +57,46 @@ def pass_hat_k(rates: dict[str, tuple[int, int]], k: int) -> float:
     return statistics.fmean(comb(c, k) / comb(n, k) for c, n in rates.values())
 
 
-def paired(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], seed: int, draws: int = 10_000) -> dict:
+def strata(tasks: list[str], work_types: dict[str, tuple[float, list[str]]] | None) -> list[tuple[float, list[str]]]:
+    """(weight, tasks) per work type, keeping only the given tasks; without work types, one stratum of every task, weight 1."""
+    if not work_types:
+        return [(1.0, tasks)]
+    keep = set(tasks)
+    return [(w, ts) for w, members in work_types.values() if (ts := sorted(t for t in members if t in keep))]
+
+
+def weighted(strata_: list[tuple[float, list[str]]], value) -> float:
+    """The weighted mean over work types of the mean of value(task) within each."""
+    return sum(w * statistics.fmean(value(t) for t in ts) for w, ts in strata_) / sum(w for w, _ in strata_)
+
+
+def paired(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], seed: int, draws: int = 10_000,
+           work_types: dict[str, tuple[float, list[str]]] | None = None) -> dict:
     """Mean per-task difference in pass rate, with a two-level bootstrap: tasks are resampled, then each task's passes are redrawn.
 
     Each redraw uses the task's Jeffreys rate (c + 1/2) / (n + 1), so a task at 5 of 5 still carries sampling noise; a plain bootstrap would
     claim no uncertainty for saturated tasks. The interval is centred on the observed difference; the MDE is the effect a two-sided 5% test
-    detects with 80% power at this standard error.
+    detects with 80% power at this standard error. With work types (the suite's profile), tasks are resampled within each and the difference
+    is the weighted mean of the work types' means; without them every task weighs the same.
     """
     tasks = sorted(set(cand) & set(base))
     if not tasks:
         return {}
-    observed = statistics.fmean(cand[t][0] / cand[t][1] - base[t][0] / base[t][1] for t in tasks)
+    groups = strata(tasks, work_types)
+    observed = weighted(groups, lambda t: cand[t][0] / cand[t][1] - base[t][0] / base[t][1])
     rng = random.Random(seed)
     smooth = {t: ((cand[t][0] + 0.5) / (cand[t][1] + 1), (base[t][0] + 0.5) / (base[t][1] + 1)) for t in tasks}
+    weight = sum(w for w, _ in groups)
     deltas = []
     for _ in range(draws):
         total = 0.0
-        for t in (rng.choice(tasks) for _ in tasks):
-            (pc, pb), nc, nb = smooth[t], cand[t][1], base[t][1]
-            total += rng.binomialvariate(nc, pc) / nc - rng.binomialvariate(nb, pb) / nb
-        deltas.append(total / len(tasks))
+        for w, ts in groups:
+            part = 0.0
+            for t in (rng.choice(ts) for _ in ts):
+                (pc, pb), nc, nb = smooth[t], cand[t][1], base[t][1]
+                part += rng.binomialvariate(nc, pc) / nc - rng.binomialvariate(nb, pb) / nb
+            total += w * part / len(ts)
+        deltas.append(total / weight)
     shift = observed - statistics.fmean(deltas)
     deltas = sorted(d + shift for d in deltas)
     se = statistics.stdev(deltas)
@@ -82,11 +111,16 @@ def paired(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], s
     }
 
 
-def decide(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], stats: dict) -> tuple[str, list[str], list[str]]:
+def decide(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], stats: dict,
+           anchors: set[str] | None = None) -> tuple[str, list[str], list[str]]:
     """The verdict, its reasons, and the stable tasks that broke: every valid baseline trial passed (at least STABLE_MIN of them), and at least
-    STABLE_FAILS valid trials of the run failed (all of them, if it has fewer)."""
-    stable_broken = sorted(t for t in set(cand) & set(base) if base[t][1] >= STABLE_MIN and base[t][0] == base[t][1]
-                           and cand[t][1] - cand[t][0] >= min(STABLE_FAILS, cand[t][1]))
+    STABLE_FAILS valid trials of the run failed (all of them, if it has fewer). With anchors (the profile's), that bar holds for the anchors
+    only; any other stable task breaks only when every valid trial of the run failed (at least STABLE_FAILS): on a task that passes 90 to 97%
+    of the time, 15 baseline passes in a row are common and 2 failures of 5 aren't rare, but 5 of 5 are."""
+    def broke(t):
+        failed, n = cand[t][1] - cand[t][0], cand[t][1]
+        return failed >= min(STABLE_FAILS, n) if anchors is None or t in anchors else failed == n and failed >= STABLE_FAILS
+    stable_broken = sorted(t for t in set(cand) & set(base) if base[t][1] >= STABLE_MIN and base[t][0] == base[t][1] and broke(t))
     if not base:
         return "no_baseline", [], []
     reasons = []
@@ -103,9 +137,11 @@ def decide(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], s
     return "no_detectable_change", reasons, []
 
 
-def token_ratio(cand: dict[str, list[float]], base: dict[str, list[float]], seed: int, draws: int = 10_000) -> dict:
-    """A per-trial count (input tokens) against the baseline: per task the ratio of the means, geometric mean over tasks, with a two-level
-    bootstrap (tasks are resampled, then each task's trials on both sides) for its 95% interval. Values must be positive."""
+def token_ratio(cand: dict[str, list[float]], base: dict[str, list[float]], seed: int, draws: int = 10_000,
+                work_types: dict[str, tuple[float, list[str]]] | None = None) -> dict:
+    """A per-trial count (input tokens) against the baseline: per task the ratio of the means, geometric mean over tasks (weighted by work
+    type, as in paired), with a two-level bootstrap (tasks are resampled, then each task's trials on both sides) for its 95% interval. Values
+    must be positive."""
     tasks = sorted(t for t in set(cand) & set(base) if cand[t] and base[t])
     if not tasks:
         return {}
@@ -113,26 +149,91 @@ def token_ratio(cand: dict[str, list[float]], base: dict[str, list[float]], seed
     def log_ratio(c, b):
         return log(statistics.fmean(c) / statistics.fmean(b))
 
-    observed = statistics.fmean(log_ratio(cand[t], base[t]) for t in tasks)
+    groups = strata(tasks, work_types)
+    observed = weighted(groups, lambda t: log_ratio(cand[t], base[t]))
     rng = random.Random(seed)
+    weight = sum(w for w, _ in groups)
     logs = []
     for _ in range(draws):
         total = 0.0
-        for t in (rng.choice(tasks) for _ in tasks):
-            total += log_ratio(rng.choices(cand[t], k=len(cand[t])), rng.choices(base[t], k=len(base[t])))
-        logs.append(total / len(tasks))
+        for w, ts in groups:
+            part = 0.0
+            for t in (rng.choice(ts) for _ in ts):
+                part += log_ratio(rng.choices(cand[t], k=len(cand[t])), rng.choices(base[t], k=len(base[t])))
+            total += w * part / len(ts)
+        logs.append(total / weight)
     logs.sort()
     se = statistics.stdev(logs)
     return {"tasks": len(tasks), "ratio": exp(observed), "ci_low": exp(logs[int(0.025 * draws)]), "ci_high": exp(logs[int(0.975 * draws) - 1]),
             "se_log": se}
 
 
-def median_ratio(cand: dict[str, list[float]], base: dict[str, list[float]]) -> float | None:
-    """Per task the ratio of the medians, geometric mean over the tasks both sides have."""
-    tasks = [t for t in set(cand) & set(base) if cand[t] and base[t]]
+def median_ratio(cand: dict[str, list[float]], base: dict[str, list[float]],
+                 work_types: dict[str, tuple[float, list[str]]] | None = None) -> float | None:
+    """Per task the ratio of the medians, geometric mean over the tasks both sides have (weighted by work type, as in paired)."""
+    tasks = sorted(t for t in set(cand) & set(base) if cand[t] and base[t])
     if not tasks:
         return None
-    return exp(statistics.fmean(log(statistics.median(cand[t]) / statistics.median(base[t])) for t in tasks))
+    return exp(weighted(strata(tasks, work_types), lambda t: log(statistics.median(cand[t]) / statistics.median(base[t]))))
+
+
+def work_types_of(profile: dict, task_names) -> tuple[dict[str, tuple[float, list[str]]], list[str]]:
+    """The profile's work types as name -> (weight, tasks), each task in the first work type whose patterns (fnmatch) match its name, and the
+    tasks no work type matched."""
+    specs = profile.get("work_types") or {}
+    if not isinstance(specs, dict) or not all(isinstance(spec, dict) for spec in specs.values()):
+        raise ValueError("work_types must map each name to {weight, tasks}")
+    if "unassigned" in specs:
+        raise ValueError("'unassigned' is the gate's name for tasks no work type matches; pick another name")
+    found = {name: (float(spec.get("weight", 1)), []) for name, spec in specs.items()}
+    if bad := sorted(n for n, (w, _) in found.items() if not (w > 0 and isfinite(w))):
+        raise ValueError(f"work types need a positive, finite weight: {', '.join(bad)}")
+    patterns = {name: patterns_of(spec.get("tasks"), f"work type {name}") for name, spec in specs.items()}
+    unassigned = []
+    for task in sorted(set(task_names)):
+        name = next((n for n, pats in patterns.items() if any(fnmatch(task, pat) for pat in pats)), None)
+        (found[name][1] if name else unassigned).append(task)
+    return {n: wt for n, wt in found.items() if wt[1]}, unassigned
+
+
+def patterns_of(value, what: str) -> list[str]:
+    """A profile's task patterns: a list of fnmatch patterns, or one pattern as a string (iterating a string would match by character)."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list) and all(isinstance(v, str) for v in value):
+        return value
+    raise ValueError(f"{what}: tasks must be a list of task-name patterns")
+
+
+def load_profile(path: Path) -> dict:
+    """A suite's profile, checked: a mapping with optional work_types, anchors and numeric thresholds. harbor_job.py calls this before any
+    trial runs, so a profile the gate would refuse fails the run at its start, not after it."""
+    import yaml
+    try:
+        profile = yaml.safe_load(path.read_text()) or {}
+    except yaml.YAMLError as e:
+        raise ValueError(f"{path.name}: not valid YAML ({e})") from None
+    if not isinstance(profile, dict):
+        raise ValueError(f"{path.name}: a profile is a mapping of work_types, anchors and thresholds")
+    if unknown := sorted(set(profile) - {"work_types", "anchors", "max_context_increase", "max_initial_context_increase"}):
+        raise ValueError(f"{path.name}: unknown keys {', '.join(unknown)}")
+    for key in ("max_context_increase", "max_initial_context_increase"):
+        value = profile.get(key, 0)
+        if isinstance(value, bool) or not (isinstance(value, (int, float)) and isfinite(value) and value >= 0):
+            raise ValueError(f"{path.name}: {key} must be a number, 0 or more (0.10 = +10%)")
+    work_types_of(profile, [])
+    anchors_of(profile, [])
+    return profile
+
+
+def anchors_of(profile: dict, task_names) -> set[str] | None:
+    """The tasks that break the stable-task rule on 2 failures of 5 (the profile's anchors, as patterns); None when it lists none: every task."""
+    if "anchors" not in profile:
+        return None
+    pats = patterns_of(profile["anchors"], "anchors")
+    return {t for t in task_names if any(fnmatch(t, pat) for pat in pats)}
 
 
 def decide_tokens(context: dict, initial: float | None, stats: dict, max_context: float, max_initial: float) -> tuple[list[str], list[str]]:
@@ -191,10 +292,13 @@ def main() -> None:
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot, back to the newest accepted one")
     p.add_argument("--wait-minutes", type=int, default=45, help="How long after the last trial to wait for its gateway usage rows")
-    p.add_argument("--max-context-increase", type=float, default=0.10,
-                   help="A regression when the 95%% interval of input tokens per trial is wholly above this rise (0.10: +10%%)")
-    p.add_argument("--max-initial-context-increase", type=float, default=0.02,
-                   help="A regression when the initial context rises more than this (0.02: +2%%; the kit's policy tier added 9.6%%)")
+    p.add_argument("--max-context-increase", type=float,
+                   help="A regression when the 95%% interval of input tokens per trial is wholly above this rise; default: the suite's "
+                        "profile, else 0.10 (+10%%)")
+    p.add_argument("--max-initial-context-increase", type=float,
+                   help="A regression when the initial context rises more than this; default: the suite's profile, else 0.02 (+2%%; the "
+                        "kit's policy tier added 9.6%%)")
+    p.add_argument("--code-dir", help="evals/harbor as deployed: the suite's profile (suites/<name>.profile.yaml) is read from here")
     p.add_argument("--change-ref", default="", help="The cap-evals-on-change run (its Job run ID) that started this run after an applied change")
     a = p.parse_args()
 
@@ -290,9 +394,25 @@ def main() -> None:
         return [r for r in rs if r.reward_valid and r.reward is not None and not fell_back(r)]
 
     cand, base = per_task(counted(rows), hacked), per_task(counted(baseline), hacked)
+    # The suite's profile (suites/<name>.profile.yaml next to the suite file): work types with weights, anchors and thresholds. Without one
+    # every task weighs the same and the stable-task rule covers every task, as before profiles existed.
+    profile_path = Path(a.code_dir) / Path(rows[0].suite).with_suffix(".profile.yaml") if a.code_dir and (rows[0].suite or "").endswith(".yaml") else None
+    profile = load_profile(profile_path) if profile_path and profile_path.is_file() else {}
+    work_types, unassigned = work_types_of(profile, set(cand) | set(base))
+    if work_types and unassigned:
+        work_types["unassigned"] = (1.0, unassigned)
+    max_context = next(v for v in (a.max_context_increase, profile.get("max_context_increase"), 0.10) if v is not None)
+    max_initial = next(v for v in (a.max_initial_context_increase, profile.get("max_initial_context_increase"), 0.02) if v is not None)
     seed = int(hashlib.sha256(a.run_id.encode()).hexdigest(), 16) % 2**32
-    stats = paired(cand, base, seed=seed) if base else {}
-    verdict, reasons, stable_broken = decide(cand, base, stats)
+    stats = paired(cand, base, seed=seed, work_types=work_types) if base else {}
+    anchors = anchors_of(profile, set(cand) | set(base))
+    verdict, reasons, stable_broken = decide(cand, base, stats, anchors=anchors)
+    if unassigned and work_types:
+        reasons.append(f"the profile assigns no work type to {', '.join(unassigned)} (counted as 'unassigned', weight 1)")
+    if profile.get("work_types") and not work_types:
+        reasons.append(f"the profile's work types match none of the suite's tasks ({profile_path.name}): every task weighs the same")
+    if anchors is not None and not anchors:
+        reasons.append(f"the profile's anchors match none of the suite's tasks ({profile_path.name}): a stable task breaks only when all its trials fail")
 
     # Token volume over the same counted trials, failed ones included: a failure costs as much as a success.
     def by_task(rs, value):
@@ -305,11 +425,11 @@ def main() -> None:
     def initial(r):
         return getattr(extra.get(r.trial_id), "initial_context_tokens", None)
 
-    context = token_ratio(by_task(counted(rows), lambda r: r.input_tokens), by_task(counted(baseline), lambda r: r.input_tokens),
-                          seed=seed) if base else {}
+    cand_input, base_input = by_task(counted(rows), lambda r: r.input_tokens), by_task(counted(baseline), lambda r: r.input_tokens)
+    context = token_ratio(cand_input, base_input, seed=seed, work_types=work_types) if base else {}
     cand_initial, base_initial = by_task(counted(rows), initial), by_task(counted(baseline), initial)
-    initial_ratio = median_ratio(cand_initial, base_initial) if base else None
-    token_regressions, token_notes = decide_tokens(context, initial_ratio, stats, a.max_context_increase, a.max_initial_context_increase)
+    initial_ratio = median_ratio(cand_initial, base_initial, work_types) if base else None
+    token_regressions, token_notes = decide_tokens(context, initial_ratio, stats, max_context, max_initial)
     if token_regressions:
         verdict = "regression"
     reasons += token_regressions + token_notes
@@ -335,10 +455,11 @@ def main() -> None:
         "gate/hack_trials": sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
     }
     if cand:
-        metrics["gate/pass_at_1"] = statistics.fmean(c / n for c, n in cand.values())
+        # Weighted by work type like the difference, when the suite has a profile.
+        metrics["gate/pass_at_1"] = weighted(strata(sorted(cand), work_types), lambda t: cand[t][0] / cand[t][1])
         metrics[f"gate/pass_hat_{k}"] = pass_hat_k(cand, k)
     if base:
-        metrics["gate/baseline_pass_at_1"] = statistics.fmean(c / n for c, n in base.values())
+        metrics["gate/baseline_pass_at_1"] = weighted(strata(sorted(base), work_types), lambda t: base[t][0] / base[t][1])
     if passes:
         # Harbor's input count already includes the cached tokens (AgentContext.n_input_tokens).
         metrics["gate/tokens_per_success"] = sum((r.input_tokens or 0) + (r.output_tokens or 0) for r in rows) / passes
@@ -363,13 +484,33 @@ def main() -> None:
                         ("command_failure_rate", rate("command_failures", "command_calls"))):
         if value is not None:
             metrics[f"gate/{name}"] = value
+    # Per work type, reported, not gated: a few tasks each, so their intervals are wide.
+    by_work_type = {}
+    for name, (w, ts) in work_types.items():
+        c, b = {t: cand[t] for t in ts if t in cand}, {t: base[t] for t in ts if t in base}
+        entry = {"weight": w, "tasks": ts}
+        if c:
+            entry["pass_at_1"] = statistics.fmean(x / n for x, n in c.values())
+        if b:
+            entry["baseline_pass_at_1"] = statistics.fmean(x / n for x, n in b.values())
+        if c and b:
+            entry.update({k: v for k, v in paired(c, b, seed=seed).items() if k in ("delta", "ci_low", "ci_high", "mde")})
+            tr = token_ratio({t: cand_input[t] for t in ts if t in cand_input}, {t: base_input[t] for t in ts if t in base_input}, seed=seed)
+            entry.update({f"context_{k}": v for k, v in tr.items() if k in ("ratio", "ci_low", "ci_high")})
+            if (ir := median_ratio({t: cand_initial[t] for t in ts if t in cand_initial}, {t: base_initial[t] for t in ts if t in base_initial})):
+                entry["initial_context_ratio"] = ir
+        by_work_type[name] = entry
     report = {
         "run_id": a.run_id,
+        "profile": str(profile_path) if profile else None,
+        "thresholds": {"max_context_increase": max_context, "max_initial_context_increase": max_initial},
+        "work_types": by_work_type,
         "slot": dict(zip(("suite_digest", "harness", "model", "reasoning_effort", "variant"), slot)),
         "verdict": verdict,
         "reasons": reasons,
         "baseline_run_ids": baseline_ids,
         "stable_tasks_broken": stable_broken,
+        "anchors": sorted(anchors) if anchors is not None else None,
         "primary_model": {"candidate": primary.get(a.run_id), "baseline": sorted({primary[b] for b in baseline_ids if b in primary})},
         "metrics": metrics,
         "tasks": {t: {"candidate": cand.get(t), "baseline": base.get(t)} for t in sorted(set(cand) | set(base))},
@@ -401,7 +542,7 @@ def main() -> None:
         "run_id": a.run_id, "gated_at": datetime.now(timezone.utc), "trigger": a.trigger or None, "mlflow_run_id": logged[0].info.run_id,
         "suite": rows[0].suite, **report["slot"], "primary_model": primary.get(a.run_id), "verdict": verdict, "reasons": reasons,
         "baseline_run_ids": baseline_ids, "stable_tasks_broken": stable_broken, "k": k if cand else None, "pass_hat_k": metrics.get(f"gate/pass_hat_{k}"),
-        "change_ref": a.change_ref or None,
+        "change_ref": a.change_ref or None, "work_types": json.dumps(by_work_type) if by_work_type else None,
     })
     schema = spark.table(a.results_table).schema
     if missing := set(row) - set(schema.fieldNames()):

@@ -8,8 +8,7 @@ resources:
         of those files to the clients volume (infra/terraform/workspace/clients.tf), so each change is a new file, which this Job's file
         arrival trigger watches for. Each eval Job first waits until its own deployment matches the manifest (deploy_check: the bundles
         deploy separately from Terraform), then its gate compares it with the runs before the change and records this run's ID as
-        change_ref in cap_evals.harbor_gate_results. The trigger follows change_eval_pause_status; it needs the default suites' task images,
-        like the nightly canary.
+        change_ref in cap_evals.harbor_gate_results. The trigger follows change_eval_pause_status.
       # As cap-ci, which owns the clients volume (a file arrival trigger is evaluated as the run-as identity) and manages the eval Jobs. Not
       # cap-eval: its token is in every trial's sandbox, and starting Jobs would let code in a trial start or cancel them. This Job runs no
       # code of its own: the eval Jobs run as cap-eval, and each first waits until it was deployed from the change (deploy_check).
