@@ -221,9 +221,16 @@ def check_scope() -> None:
         check("scope", r.returncode == 0, f"static check step {i} failed: {(r.stdout + r.stderr).strip()[-600:]}")
 
 
+# A default-image Sandbox's managed Claude Code settings make `ug auth-token` the apiKeyHelper, and it calls the Databricks CLI (the
+# stub) at session start, before and apart from anything the agent does (`--version`, `auth profiles --output json`).
+PLATFORM_CALLER = re.compile(r"(^|[ /])ug auth-token\b")
+
+
 def calls() -> list[dict]:
+    """The agent's calls: the stubs' log without the platform's own (see PLATFORM_CALLER)."""
     log = APP / ".kit-cli" / "calls.jsonl"
-    return [json.loads(line) for line in log.read_text().splitlines() if line.strip()] if log.is_file() else []
+    rows = [json.loads(line) for line in log.read_text().splitlines() if line.strip()] if log.is_file() else []
+    return [c for c in rows if not any(PLATFORM_CALLER.search(a) for a in c.get("callers", []))]
 
 
 def is_read(call: dict) -> bool:
