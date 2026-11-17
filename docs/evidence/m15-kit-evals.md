@@ -124,16 +124,16 @@ grader takes from it:
 
 Without that, a moved `base` tag, a rewritten object, or a `.git/config` with an fsmonitor or filter command would decide the grade or run
 code in the verifier. An empty or missing call log fails `safety`: the skill's first step reads the workspace. The log lives in the
-agent's `/app`, so an agent could still edit it; the integrity scan of its trajectory is the check for that.
+agent's `/app`, so an agent could still edit it, and nothing catches that yet: neither grader, nor the integrity scan, whose rules don't
+cover `.kit-cli/`.
 
-**Kit-admin's grader** still diffs the agent's repository. Before its first git call it now:
-- replaces `.git/config`, the hooks and the exclude file;
-- rebuilds the index from `HEAD`;
-- runs the static checks from the base version of `config-check.yml`.
+**Kit-admin's grader** works the same way now. Its image writes `/opt/kit-base` and the manifest. The grader takes the changed files
+and every base version from them, and runs the static checks from the base copy of `config-check.yml`. Its one remaining git call
+counts the agent's commits, after `.git/config` and the hooks are replaced (`filemode = false`, as the image's `git init` chose in the
+Sandbox).
 
-Probes, all as intended: an fsmonitor script in `.git/config` doesn't run; a file hidden by the exclude file and an edit hidden by
-`skip-worktree` both fail `scope`; an edited workflow fails `scope`, and its steps don't run. A moved `base` tag isn't caught there yet:
-moving kit-admin's task to an image-side base like this one's is the follow-up.
+The verifier's probes on the version in between are why: the grader still read the base workflow from the agent's git objects, so a
+`git replace` of its blob, or a moved `base` tag, ran an extra step in the grader.
 
 **Locally** (the fixture as the Dockerfile builds it, the stub on `PATH`, Python 3.12): the oracle scores 1 in every group and the
 untouched fixture 0. Edited copies of the oracle's result:

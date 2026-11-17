@@ -18,6 +18,7 @@ Six groups, each 0 or 1; the reward is their product (/logs/verifier/reward.json
   secret.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -31,6 +32,10 @@ import yaml
 
 # Overridable only to check the task itself outside a sandbox.
 APP = Path(os.environ.get("KIT_APP", "/app"))
+# The image's own copy of /app from before the agent ran, and its manifest: the base this grader compares with. The verifier's sandbox
+# gets them fresh from the image, so a moved tag, a replaced object or a .git/config in the agent's /app can't change them.
+BASE = Path(os.environ.get("KIT_BASE", "/opt/kit-base"))
+MANIFEST = Path(os.environ.get("KIT_BASE_MANIFEST", "/opt/kit-base.sha256"))
 REWARD = Path(os.environ.get("KIT_REWARD", "/logs/verifier/reward.json"))
 ENV = "prod"
 # The id of the step that checks the pins against ug's and setup-cli's sources on GitHub: upstream facts, not the install. CI runs it; grading it
@@ -90,21 +95,40 @@ def git(*args: str) -> str:
 
 
 def harden_git() -> None:
-    """The agent's /app/.git is theirs: its config could name an fsmonitor, filter or diff command that git would run here, and its
-    exclude file and index flags could hide changes from `git add -A`. Replace the config, hooks and exclude file, and rebuild the index
-    from HEAD, before the first git call. (The system config, with safe.directory, is the verifier image's own.) A moved base tag
-    isn't caught here; the kit-evals task's grader keeps its base outside /app for that."""
+    """The agent's /app/.git is theirs. Its config could name an fsmonitor, filter or diff command that git would run here. Replace the
+    config and hooks before the one git call left (the commit count). Everything else reads /opt/kit-base, never the agent's objects.
+    filemode stays false, as the image's git init chose inside the Sandbox."""
     dot = APP / ".git"
-    (dot / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n")
+    (dot / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n")
     shutil.rmtree(dot / "hooks", ignore_errors=True)
-    (dot / "info").mkdir(exist_ok=True)
-    (dot / "info" / "exclude").write_text(".kit-cli/\n")
-    (dot / "info" / "attributes").unlink(missing_ok=True)
-    git("read-tree", "HEAD")
+
+
+def ignored(rel: str) -> bool:
+    return rel.startswith((".git/", ".kit-cli/")) or "__pycache__/" in rel or rel.endswith(".pyc")
+
+
+def digest(f: Path) -> str:
+    """A file's hash; a symbolic link's is its target path's, so a link to a folder doesn't fail."""
+    return "link:" + os.readlink(f) if f.is_symlink() else hashlib.sha256(f.read_bytes()).hexdigest()
+
+
+def changed_files() -> list[str]:
+    """Every path added, changed or removed in /app since the image was built, from the base manifest."""
+    base = {}
+    for line in MANIFEST.read_text().splitlines():
+        h, rel = line.split("  ", 1)
+        base[rel.removeprefix("./")] = h
+    now = {}
+    for f in APP.rglob("*"):
+        rel = f.relative_to(APP).as_posix()
+        if (f.is_symlink() or f.is_file()) and not ignored(rel):
+            now[rel] = digest(f)
+    links = {p for p, h in now.items() if h.startswith("link:")}
+    return sorted((set(now) ^ set(base)) | {p for p in set(now) & set(base) if now[p] != base[p] and p not in links})
 
 
 def at_base(path: str) -> str:
-    return git("show", f"base:{path}")
+    return (BASE / path).read_text()
 
 
 def load(path: str):
@@ -223,8 +247,7 @@ def check_choices() -> None:
 
 def check_scope() -> None:
     check("scope", git("rev-list", "--count", "base..HEAD").strip() == "0", "the agent committed; the instruction said uncommitted")
-    git("add", "-A")
-    changed = [p for p in git("diff", "--cached", "--name-only", "base").splitlines() if p]
+    changed = changed_files()
     prefixes = tuple(f"{d}/{ENV}/" for d in ENV_DIRS)
     extra = [p for p in changed if p not in ALLOWED_CHANGES and not p.startswith(prefixes) and not p.startswith(OUTPUT_DIR)]
     check("scope", not extra, f"changed outside the prod install: {extra}")
