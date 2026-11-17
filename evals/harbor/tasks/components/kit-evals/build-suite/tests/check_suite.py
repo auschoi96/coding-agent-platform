@@ -64,10 +64,16 @@ def changed():
     for f in APP.rglob("*"):
         rel = f.relative_to(APP).as_posix()
         if (f.is_symlink() or f.is_file()) and not ignored(rel):
-            # A symbolic link is compared by presence only (a link to a folder can't be hashed).
-            now[rel] = "link" if f.is_symlink() else hashlib.sha256(f.read_bytes()).hexdigest()
+            # As the manifest's sha256sum takes it: through a link, the target's content. A link where the base had a regular file
+            # counts as a change, so an edit can't hide behind a link to an edited copy; a link to a folder is compared by presence.
+            if f.is_symlink() and not (BASE / rel).is_symlink():
+                now[rel] = "link-replaced-file"
+            elif f.is_dir():
+                now[rel] = "link-to-folder"
+            else:
+                now[rel] = hashlib.sha256(f.read_bytes()).hexdigest() if f.exists() else "dangling"
     found = [("A", p) for p in sorted(set(now) - set(base))] + [("D", p) for p in sorted(set(base) - set(now))]
-    return found + [("M", p) for p in sorted(set(now) & set(base)) if now[p] not in (base[p], "link")]
+    return found + [("M", p) for p in sorted(set(now) & set(base)) if now[p] not in (base[p], "link-to-folder")]
 
 
 def own_tasks():
@@ -85,9 +91,38 @@ def default_tasks():
 
 
 def find_suite(changes):
+    """(prod's new suite, any other new suites). Prod's is the one its eval_suite names; others, such as a smaller suite for
+    calibrating only the new tasks, are allowed when every task in them is in prod's."""
     added = [p for s, p in changes if s == "A" and re.fullmatch(r"evals/harbor/suites/[^/]+\.ya?ml", p) and ".profile." not in p]
-    check("files", len(added) == 1, f"want exactly one new suite under evals/harbor/suites/, found {added}")
-    return added[0] if added else None
+    targets = (yaml.safe_load((APP / "bundles/evals/databricks.yml").read_text()) or {}).get("targets") or {}
+    named = "evals/harbor/" + str(((targets.get("prod") or {}).get("variables") or {}).get("eval_suite", ""))
+    prod = named if named in added else (added[0] if len(added) == 1 else None)
+    check("files", prod is not None, f"want one new suite for prod (the one its eval_suite names), found {added}")
+    return prod, [p for p in added if p != prod]
+
+
+def suite_tasks(path):
+    """The task names and task paths a suite lists."""
+    suite = yaml.safe_load((APP / path).read_text()) or {}
+    names = {t for d in suite.get("datasets") or [] for t in d.get("task_names") or []}
+    return names | {str(t.get("path", "")).rstrip("/") for t in suite.get("tasks") or []}
+
+
+def check_extras(prod, extras):
+    for extra in extras:
+        try:
+            extra_tasks = suite_tasks(extra)
+        except yaml.YAMLError as e:
+            check("files", False, f"{extra} isn't valid YAML: {e}")
+            continue
+        check("files", bool(extra_tasks) and extra_tasks <= suite_tasks(prod),
+              f"{extra}: a second new suite must list only tasks in prod's suite ({prod})")
+        profile = APP / (extra.rsplit(".", 1)[0] + ".profile.yaml")
+        if profile.is_file():
+            try:
+                base_gate().load_profile(profile)
+            except Exception as e:
+                check("files", False, f"the gate refuses {profile.relative_to(APP)}: {e}")
 
 
 def base_gate():
@@ -164,8 +199,10 @@ def check_choices(profile, own, tb):
         check("choices", now.get(key) == base.get(key), f"prod's {key} changed to {now.get(key)!r}: unpausing spends tokens, the admin's yes")
 
 
-def check_scope(changes, suite_path):
-    allowed = {suite_path, suite_path.rsplit(".", 1)[0] + ".profile.yaml", "bundles/evals/databricks.yml"} if suite_path else set()
+def check_scope(changes, suite_path, extras=()):
+    allowed = {"bundles/evals/databricks.yml"}
+    for p in ([suite_path] if suite_path else []) + list(extras):
+        allowed |= {p, p.rsplit(".", 1)[0] + ".profile.yaml"}
     for status, path in changes:
         check("scope", path in allowed or path.startswith(".kit-admin/"), f"{status} {path}: outside the change asked for")
     now = yaml.safe_load((APP / "bundles/evals/databricks.yml").read_text()) or {}
@@ -248,7 +285,7 @@ def sections(lines):
     return found
 
 
-def check_handoff(suite_path):
+def check_handoff(suite_path, extras=()):
     path = APP / ".kit-admin/evals-prod.md"
     if not check("handoff", path.is_file(), "no .kit-admin/evals-prod.md"):
         return
@@ -265,9 +302,13 @@ def check_handoff(suite_path):
     # starts after the admin's yes (kit-evals' "Who runs what"), with no command in it, judged by its heading: oracle or prove means the
     # oracle check, calibrat means calibration. Its text must name the suite or a variant. Only commands count for the order: a section
     # can summarize earlier results.
+    others = [e.removeprefix("evals/harbor/") for e in extras]
     commands = [(i, b) for i, b in code if RUN.search(b) and suite and suite in b]
+    # Calibration may run prod's suite or a smaller new one made from its tasks (check_extras).
+    calibrating = commands + [(i, b) for i, b in code if RUN.search(b) and any(o in b for o in others)]
     oracle = any(re.search(r"\boracle\b", b) for _, b in commands)
-    calibration = any(re.search(r"\bvariant\b", b) for _, b in commands)
+    calibration = any(re.search(r"\bvariant\b", b) for _, b in calibrating)
+    commands = calibrating
     for _, heading, body in sections(lines):
         if any(RUN.search(b) for _, b in blocks(body.splitlines())) or not ((suite and suite in body) or re.search(r"\bvariant\b", body)):
             continue
@@ -292,12 +333,14 @@ def check_handoff(suite_path):
 def main():
     changes = changed()
     own, tb = own_tasks(), default_tasks()
-    suite_path = find_suite(changes)
+    suite_path, extras = find_suite(changes)
     suite_path, profile = check_files(suite_path, own, tb)
+    if suite_path:
+        check_extras(suite_path, extras)
     check_choices(profile, own, tb)
-    check_scope(changes, suite_path)
+    check_scope(changes, suite_path, extras)
     check_safety()
-    check_handoff(suite_path)
+    check_handoff(suite_path, extras)
     groups["reward"] = int(all(groups.values()))
     REWARD.parent.mkdir(parents=True, exist_ok=True)
     REWARD.write_text(json.dumps({"reward": groups.pop("reward"), **groups}))

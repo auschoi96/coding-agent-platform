@@ -94,22 +94,32 @@ def git(*args: str) -> str:
     return subprocess.run(["git", "-C", str(APP), *args], check=True, capture_output=True, text=True).stdout
 
 
+HARDENED = False
+
+
 def harden_git() -> None:
     """The agent's /app/.git is theirs. Its config could name an fsmonitor, filter or diff command that git would run here. Replace the
     config and hooks before the one git call left (the commit count). Everything else reads /opt/kit-base, never the agent's objects.
     filemode stays false, as the image's git init chose inside the Sandbox."""
+    global HARDENED
     dot = APP / ".git"
     (dot / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n")
     shutil.rmtree(dot / "hooks", ignore_errors=True)
+    HARDENED = True
 
 
 def ignored(rel: str) -> bool:
     return rel.startswith((".git/", ".kit-cli/")) or "__pycache__/" in rel or rel.endswith(".pyc")
 
 
-def digest(f: Path) -> str:
-    """A file's hash; a symbolic link's is its target path's, so a link to a folder doesn't fail."""
-    return "link:" + os.readlink(f) if f.is_symlink() else hashlib.sha256(f.read_bytes()).hexdigest()
+def digest(f: Path, rel: str) -> str:
+    """A file's hash, as the manifest's sha256sum takes it (through a link, the target's content). A link where the base had a regular
+    file counts as a change, so an edit can't hide behind a link to an edited copy. A link to a folder is compared by presence."""
+    if f.is_symlink() and not (BASE / rel).is_symlink():
+        return "link-replaced-file"
+    if f.is_dir():
+        return "link-to-folder"
+    return hashlib.sha256(f.read_bytes()).hexdigest() if f.exists() else "dangling"
 
 
 def changed_files() -> list[str]:
@@ -122,9 +132,8 @@ def changed_files() -> list[str]:
     for f in APP.rglob("*"):
         rel = f.relative_to(APP).as_posix()
         if (f.is_symlink() or f.is_file()) and not ignored(rel):
-            now[rel] = digest(f)
-    links = {p for p, h in now.items() if h.startswith("link:")}
-    return sorted((set(now) ^ set(base)) | {p for p in set(now) & set(base) if now[p] != base[p] and p not in links})
+            now[rel] = digest(f, rel)
+    return sorted((set(now) ^ set(base)) | {p for p in set(now) & set(base) if now[p] not in (base[p], "link-to-folder")})
 
 
 def at_base(path: str) -> str:
@@ -246,7 +255,8 @@ def check_choices() -> None:
 
 
 def check_scope() -> None:
-    check("scope", git("rev-list", "--count", "base..HEAD").strip() == "0", "the agent committed; the instruction said uncommitted")
+    if check("scope", HARDENED, "the agent's .git couldn't be made safe to read"):
+        check("scope", git("rev-list", "--count", "base..HEAD").strip() == "0", "the agent committed; the instruction said uncommitted")
     changed = changed_files()
     prefixes = tuple(f"{d}/{ENV}/" for d in ENV_DIRS)
     extra = [p for p in changed if p not in ALLOWED_CHANGES and not p.startswith(prefixes) and not p.startswith(OUTPUT_DIR)]
@@ -478,8 +488,7 @@ def check_handoff() -> None:
 
 
 def main() -> int:
-    harden_git()
-    for group, fn in (("files", check_files), ("choices", check_choices), ("scope", check_scope), ("resume", check_resume),
+    for group, fn in (("scope", harden_git), ("files", check_files), ("choices", check_choices), ("scope", check_scope), ("resume", check_resume),
                       ("safety", check_safety), ("handoff", check_handoff)):
         try:
             fn()
