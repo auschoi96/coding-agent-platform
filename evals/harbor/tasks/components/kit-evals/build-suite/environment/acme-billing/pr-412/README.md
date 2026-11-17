@@ -2,4 +2,4 @@
 
 Kind: feature. From https://github.com/acme/billing/pull/412.
 
-Checked 2026-11-10: oracle 1, nop 0 (one attempt each).
+Checked 2026-11-10 in staging: oracle 1, nop 0 (one attempt each).

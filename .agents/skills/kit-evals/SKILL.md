@@ -75,12 +75,12 @@ the first change.
      a night for its 10 tasks on both Jobs (`docs/evidence/m15-calibration.md`, "Cost and time").
    - **The admin's own tasks:** estimate their cost from their tokens against the default suite's (about 126k input and 4k output per
      Claude Code trial, 147k and 4k per Codex trial). Don't use the usage view's per-trial dollars: `est_list_cost` splits each day's bill
-     by total tokens, so for one run or task it can be off two or three times in either direction.
+     by total tokens, so for one run or task it can be off up to about five times in either direction.
    - **Size:** a full nightly run is tasks × 5 attempts per Job. Keep the 5 attempts: the stable-task rule and pass@k need repeats. Fit
      a budget by the number of tasks.
    - **Time:** each Job's Harbor task has a 2-hour timeout, and queue time counts against it (gap 57). A run takes about the sum of its
      tasks' trial minutes × attempts ÷ `n_concurrent` (the Job's default is 4), plus about 10 minutes. The default suite takes 45 to 50
-     minutes. Keep a suite well inside the timeout.
+     minutes on Claude Code and 42 to 45 on Codex. Keep a suite well inside the timeout.
 5. **Images.** A Sandbox replays a task's Dockerfile onto Ubuntu 24.04 unless the task sets `[environment] docker_image`. That is faithful only for a single-stage `FROM ubuntu:24.04`
    Dockerfile with no long-running service and no nested containers. Any other task needs a prebuilt image with a `-sandbox` copy in the
    admin's registry (quickstart step 7). Registry versions can't be deleted, so that path needs the admin's yes per image. A suite that

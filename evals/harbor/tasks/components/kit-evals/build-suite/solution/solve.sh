@@ -58,13 +58,14 @@ Nothing here has run: each step below waits for your yes.
   from the second run on.
 
 ## 1. Deploy bundles/evals (your cap-ci terminal)
-Commit the three files first. Then:
+Commit the three files first. Then, in your cap-ci terminal (quickstart step 3's first block), from the clone's root:
 ```bash
-cd bundles/evals && databricks bundle validate --strict -t prod && databricks bundle plan -t prod > "$KIT_OUT/plan-evals-prod.txt"
+export KIT_OUT=$PWD/.kit-admin
+(cd bundles/evals && databricks bundle validate --strict -t prod && databricks bundle plan -t prod) > "$KIT_OUT/plan-evals-prod.txt"
 ```
 Stop here and tell me: I'll read the plan for deletes or recreates before you deploy.
 ```bash
-cd bundles/evals && databricks bundle deploy -t prod
+(cd bundles/evals && databricks bundle deploy -t prod)
 ```
 
 ## 2. Check the suite (oracle; no model tokens), in your own terminal
@@ -74,12 +75,12 @@ databricks jobs run-now -p prod-admin --no-wait --json "{\"job_id\": $JOB, \"job
 ```
 Every task should score 1.
 
-## 3. Calibrate (real agents; about $6 to $8 for both Jobs)
-5 attempts per task and harness, in their own gate slot:
+## 3. Calibrate (real agents; about $22 for both Jobs)
+5 attempts per task and harness, 8 at a time, in their own gate slot:
 ```bash
 for j in cap-harbor-regression cap-harbor-codex; do
   id=$(databricks jobs list --name "$j" -p prod-admin -o json | jq -r '.[0].job_id')
-  databricks jobs run-now -p prod-admin --no-wait --json "{\"job_id\": $id, \"job_parameters\": {\"suite\": \"suites/billing.yaml\", \"variant\": \"calibration-billing-$(date +%Y%m%d)\"}}"
+  databricks jobs run-now -p prod-admin --no-wait --json "{\"job_id\": $id, \"job_parameters\": {\"suite\": \"suites/billing.yaml\", \"variant\": \"calibration-billing-$(date +%Y%m%d)\", \"n_concurrent\": \"8\"}}"
 done
 ```
 Then I'll show passes, tokens and cost per task and propose which to keep and which billing tasks to make anchors.

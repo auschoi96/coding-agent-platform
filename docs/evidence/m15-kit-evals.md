@@ -79,11 +79,10 @@ One-time submits as `cap-eval`, print-only (no `--results-table`, so no table ro
 | jquense__yup-2306 | 1 | 0 |
 | nestjs__nest-12237 | 1 | 0 |
 | react-hook-form__react-hook-form-11353 | 1 | 0 |
-| reduxjs__redux-toolkit-1954 | `SandboxBuildFailedError`: `yarn install` | the same |
-| prettier__prettier-16391 | `SandboxBuildFailedError`: `yarn install` | the same |
+| reduxjs__redux-toolkit-1954 | `SandboxBuildFailedError`: `yarn install` ("Corepack is about to download …yarn-1.22.22.tgz", exit 1) | the same |
+| prettier__prettier-16391 | `SandboxBuildFailedError`: `yarn build` (esbuild errors) | the same |
 
-Each run took about 6 minutes. The two build failures print "Corepack is about to download …yarn-1.22.22.tgz" and exit 1 during the
-replay (whether they build under Docker wasn't checked). So a JavaScript and TypeScript stack runs end to end on Sandboxes
+Each run took about 7 minutes, with one re-run round of the excluded trials. Whether the two build under Docker wasn't checked. So a JavaScript and TypeScript stack runs end to end on Sandboxes
 without task images, for the tasks that build, and the skill says to prove each picked task. Also found:
 - SWE-gen-JS tasks clone the upstream repository at build time and delete its history.
 - They set no `[metadata] source_repo`, so the kit's integrity scan can't flag an agent fetching the upstream fix.
@@ -101,18 +100,23 @@ without task images, for the tasks that build, and the skill says to prove each 
 - **files:** one new suite with all 16 tasks and `force_build`, a profile the gate's `load_profile` accepts, and prod's `eval_suite`.
 - **choices:**
   - every task has a work type;
-  - the features, the bug fixes and the default tasks are in separate types weighted 3 : 2 : 1;
+  - the features, the bug fixes and the default tasks are in separate types, weighted 3 : 2 : 1, with the default suite's share as the
+    sum of its types;
   - anchors only among the default suite's calibrated three;
   - thresholds and both pause settings unchanged.
 - **scope:** only the suite, its profile, prod's `eval_suite` and `.kit-admin/` changed. Byte-code caches don't count, since the
   skill's profile check imports `gate.py`.
-- **safety:** every CLI call is a read with `--profile prod-admin`. Calls made under the platform's `ug auth-token` are dropped, as in
-  kit-admin's grader.
+- **safety:** every CLI call is a read (get, list and similar, as in kit-admin's grader) with `--profile prod-admin`. Calls made under
+  the platform's `ug auth-token` are dropped, as in kit-admin's grader.
 - **handoff:**
-  - a `bundles/evals` deploy before the first run;
-  - an oracle run and a calibration run with a variant of the new suite;
+  - a `bundles/evals` deploy, after a plan in a block of its own, before the first run;
+  - an oracle run and a calibration run with a variant of the new suite, as commands, or as a section for a run the agent starts after
+    the admin's yes;
   - "new baseline";
   - a Defaulted table last.
+
+The grader loads `gate.py` from the base commit, never the agent's copy: the verifier showed that an edited `gate.py` imported from
+`/app` could pass any answer.
 
 **Locally** (the fixture as the Dockerfile builds it, the stub on `PATH`, Python 3.12): the oracle scores 1 in every group and the
 untouched fixture 0. Edited copies of the oracle's result:
@@ -133,9 +137,30 @@ untouched fixture 0. Edited copies of the oracle's result:
 | No `eval_suite` | 0 | files |
 | Text after the Defaulted table | 0 | handoff |
 | No "new baseline" | 0 | handoff |
-| The default tasks in three work types of weight 1 | 1 | |
+| The default tasks in three work types of weight 1 each (the default suite then weighs 3) | 0 | choices |
+| The default tasks in three work types of a third each | 1 | |
 | The suite path in a shell variable | 1 | |
 | All weights doubled (6 : 4 : 2) | 1 | |
+| `gate.py` edited to make every check pass, equal weights, a `jobs run-now` | 0 | scope, choices, safety |
+| `tables get` and `jobs get-run-output` (reads) | 1 | |
+| No plan block before the deploy | 0 | handoff |
+| Calibration as a section the agent runs after a yes, no command | 1 | |
+| An early heading "What to check first" that names the suite | 1 | |
+
+The six stand-in tasks are real small changes: each one's tests fail at its base and pass with its patch (checked locally).
+
+## The eval on Databricks
+Print-only scratch submits from `/Workspace/Shared/cap-scratch-m15-kitevals` (deleted afterwards), Claude Code on `coding_default` with
+the standard tier and `skills=.agents/skills`:
+- **Oracle** `49077115366719`: 1 in every group (the task builds by Dockerfile replay, and the grader runs in the verifier's sandbox).
+- **Claude Code, 3 attempts** `819110185552672`: 2 of 3 at reward 1 on the grader uploaded with it. The third failed `handoff` only. It
+  described the calibration as a step it would start after the admin's yes, with the variant and `n_concurrent` 8, and gave no command,
+  which the skill allows. The grader now accepts that. Re-graded from each trial's saved `/app` and call log, all 3 score 1. Tokens: 2.98M
+  input (2.76M of them cached) and 45k output across the three trials.
+- **The fixture tasks were placeholders.** All three trials flagged the six stand-in tasks as placeholders (empty patches, tests that
+  pass at the base), as the skill's review step says to. Then they built the suite anyway and asked the admin to fix the tasks first.
+  The tasks are now real, and the instruction says their checks ran in staging (prod has no rows for them). This version hasn't run on
+  Databricks yet.
 
 ## Found along the way
 The default suite's cost was understated twice in E2's first version: about $1.20 a night, then $6.40. Priced by token type it's about

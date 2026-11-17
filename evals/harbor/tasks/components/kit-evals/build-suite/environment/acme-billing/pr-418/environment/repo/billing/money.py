@@ -1,1 +1,7 @@
-"""Fix currency rounding for negative credit notes (base commit: the change is still to do)."""
+"""Money helpers: amounts are integer cents."""
+import math
+
+
+def round_cents(amount: float) -> int:
+    """Dollars to cents, half away from zero."""
+    return math.floor(amount * 100 + 0.5)

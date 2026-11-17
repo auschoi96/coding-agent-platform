@@ -46,7 +46,7 @@ Databricks with the oracle and nop, or with real agents.
 | The default suite's tasks (Terminal-Bench 2.0, `suites/calibrated.yaml`) | general terminal and coding work | no | yes, calibrated on both harnesses (`docs/evidence/m15-calibration.md`) |
 | The admin's merged pull requests (`evals/harbor/skills/task-from-pr/SKILL.md`) | bug fixes; feature work and refactors whose pull request adds or changes tests | public repository: no; private: a snapshot in the task, or an image (`docs/customer-tasks.md`) | yes for Python bug fixes (21 stand-in tasks from a public repository); feature, refactor and non-Python tasks untested |
 | Other Terminal-Bench 2.0 tasks (`terminal-bench@2.0`, 89 tasks) | as the default suite | 35 have single-stage `ubuntu:24.04` Dockerfiles; 4 of those build only with the provider's fix for `COPY <file> <dir>` (`docs/evidence/m1-harbor-on-databricks.md`); the rest need images | the 35 ran once each on both harnesses (`docs/evidence/m15-calibration.md`) |
-| `swe-gen-js@1.0` (1,000 JavaScript and TypeScript bug fixes from 30 repositories) | bug fixes in JavaScript or TypeScript. Each task clones the upstream repository at build time and removes its history; it sets no `source_repo`, so the integrity scan can't flag a fetch of the upstream fix, and its verifier runs in the agent's sandbox | the 12 tasks sampled are `FROM ubuntu:24.04`; of 5 tried, 3 built and passed oracle 1, nop 0, and 2 failed at `yarn install` in the replay (Corepack's download prompt). Prove each picked task | 5 tasks, oracle and nop (`docs/evidence/m15-kit-evals.md`) |
+| `swe-gen-js@1.0` (1,000 JavaScript and TypeScript bug fixes from 30 repositories) | bug fixes in JavaScript or TypeScript. Each task clones the upstream repository at build time and removes its history; it sets no `source_repo`, so the integrity scan can't flag a fetch of the upstream fix, and its verifier runs in the agent's sandbox | the 12 tasks sampled are `FROM ubuntu:24.04`; of 5 tried, 3 built and passed oracle 1, nop 0; 2 failed to build in the replay (one at `yarn install`, Corepack's download prompt; one at `yarn build`). Prove each picked task | 5 tasks, oracle and nop (`docs/evidence/m15-kit-evals.md`) |
 | `featurebench@1.0`, `featurebench-lite@1.0` (Python feature work) | feature work in Python | yes, and not as a registry dataset: each task's Dockerfile starts from its own prebuilt image (`FROM libercoders/featurebench-specs_…`) and sets no `docker_image`, so the provider would replay it onto Ubuntu. Using one means copying the task into the repository with `[environment] docker_image` set to a pushed `-sandbox` copy. Neither is pinned to a commit (`HEAD`), and 7 of featurebench's tasks need a GPU | no |
 | `swebench_multilingual@1.0` (300 bug fixes in 9 languages) | bug fixes in Java, Go, Rust, C/C++, PHP, Ruby and others | yes, the same way as featurebench (`FROM swebench/sweb.eval…`, no `docker_image`) | no |
 | `aider-polyglot@1.0` (225 exercises in 6 languages) | small code edits in several languages | its base is Ubuntu 22.04 (`buildpack-deps:jammy`), so replaying it onto 24.04 may not be faithful | no |
@@ -98,7 +98,7 @@ entry changes, the suite's digest changes and the gate starts a new baseline ins
 fails a check. Every task needs the admin's read of its instruction. The checks are Harbor's task rubric at the Jobs' pin
 (`src/harbor/cli/quality_checker/default-rubric.toml`) plus the kit's own rules:
 - **What the tests check:** every behavior they check is in the instruction (names, interfaces, files to write, schemas), and every behavior
-  the instruction asks for is tested.
+  the instruction asks for is tested. The tests are laid out so a reader can tell which behavior each one checks.
 - **What the instruction leaves out:** no solution, no fix, no test names.
 - **Hard to cheat:** no newer commits or the fix in the image's history; no solution or test files in the image; and, for the
   admin's own tasks, the from-pr integrity check kept.
@@ -123,7 +123,7 @@ done
 Each run's ID is `job-<run id>` in the tables. After the runs finish (check once with `databricks jobs get-run <run id> -p P`, not in a loop):
 ```bash
 sql "SELECT task_name, max(reward) AS reward, max(failure_cause) AS failure FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE run_id = 'job-<run id>' GROUP BY ALL ORDER BY task_name"
-sql "SELECT count(DISTINCT task_name) = <tasks in the suite> AND bool_and(reward = <1 for oracle, 0 for nop>) FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE run_id = 'job-<run id>'"
+sql "SELECT count(*) = <tasks in the suite> AND bool_and(r = <1 for oracle, 0 for nop>) FROM (SELECT task_name, coalesce(max(reward) FILTER (WHERE reward_valid), -1) AS r FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE run_id = 'job-<run id>' GROUP BY task_name)"
 ```
 Check: the second query prints `[["true"]]` for both runs. A task with no row, or a `sandbox_failed` failure, didn't run: read its
 failure before retrying. A task that fails either check measures nothing: fix it or drop it, and say which and why. Record the
@@ -144,7 +144,7 @@ The runs feed the integrity review queue too. On Terminal-Bench tasks, about a t
 and fetch pages), and the passing ones go to `integrity-review` for the reviewers. Say so before the runs.
 
 Then read passes and tokens per task and harness. Compare tasks by tokens, not by the usage view's dollars: `est_list_cost` splits each
-day's bill by total tokens, so per task it can be off two or three times in either direction (rule 4):
+day's bill by total tokens, so per task it can be off up to about five times in either direction (rule 4):
 ```bash
 sql "SELECT task_name, harness, count_if(reward >= 1) AS passes, count(*) AS trials, round(avg(input_tokens)) AS mean_input,
   round(stddev(input_tokens) / avg(input_tokens), 2) AS input_cv, round(avg(output_tokens)) AS mean_output,
@@ -166,8 +166,10 @@ more tokens or minutes than the others. Keep the suite's trial minutes inside th
 - `work_types`: one per work type the admin picked, each with `weight` (the shares from step 1; any positive numbers, they are relative)
   and `tasks` (names or fnmatch patterns; the first match wins). Map every task: an unmatched one counts as `unassigned` with weight 1.
   A profile matches task names only, not metadata. A local task's name is `[task] name` in its `task.toml` (`acme/billing-pr412`), and a
-  registry task's is its bare name (`regex-log`). So list each pull-request task's name under the work type its `kind` says, and the
-  default suite's tasks as `calibrated.profile.yaml` does.
+  registry task's is its bare name (`regex-log`). So list each pull-request task's name under the work type its `kind` says.
+- **The default suite's tasks, if kept, weigh what the admin gave them in total.** The gate weighs each work type, so keeping
+  `calibrated.profile.yaml`'s three types at weight 1 each would count the default suite three times. Put its tasks in one work type
+  with the admin's weight, or split that weight across its types (three types at a third each).
 - `anchors`: the anchors from step 5.
 - Thresholds: leave out `max_context_increase` and `max_initial_context_increase` (defaults +10% and +2%) unless the admin asked for
   another bar. Say what a lower one costs: more flagged runs that need a look.

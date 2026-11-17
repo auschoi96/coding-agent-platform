@@ -1,1 +1,9 @@
-"""Support usage tiers in price plans (base commit: the change is still to do)."""
+"""Price plans."""
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Plan:
+    name: str
+    flat_cents: int = 0
+    tiers: list = field(default_factory=list)
