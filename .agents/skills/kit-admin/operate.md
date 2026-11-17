@@ -70,8 +70,8 @@ To kill an MCP server, take it out of the config and the allowlists (`change.md`
 ## Run an eval
 | Job | Harness | Parameters |
 |---|---|---|
-| `cap-harbor-regression` | Claude Code | `suite`, `agent` (`oracle` or `nop` spend no tokens), `model` (`anthropic/<catalog>.cap_gateway.<service>`), `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers` |
-| `cap-harbor-codex` | Codex | `suite`, `model` (`openai/<catalog>.cap_gateway.<service>`), `reasoning_effort`, `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers` |
+| `cap-harbor-regression` | Claude Code | `suite`, `agent` (`oracle` or `nop` spend no tokens), `model` (`anthropic/<catalog>.cap_gateway.<service>`), `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers`, `shipped_components` |
+| `cap-harbor-codex` | Codex | `suite`, `model` (`openai/<catalog>.cap_gateway.<service>`), `reasoning_effort`, `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers`, `shipped_components` |
 
 Start one as the admin after a yes; the Job runs as `cap-eval`. Find the ID with `databricks jobs list --name <job> -p P -o json | jq -r
 '.[0].job_id'`, then:
@@ -86,7 +86,10 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
 - **A candidate against the current default:** set `baseline_run_ids` to the last nightly run of the same harness:
   `sql "SELECT run_id FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE trigger = 'periodic' AND variant IS NULL AND harness = 'claude-code' ORDER BY gated_at DESC LIMIT 1"`.
 - **A skill or MCP server candidate:** the playbook's section 6 recipe (`skills=skills/<name>/v<N>` or `mcp_servers=<full name>`,
-  always with a `variant` naming it, so it never becomes the as-shipped baseline).
+  always with a `variant` naming it, so it never becomes the as-shipped baseline). By default (`shipped_components=config`) the trials
+  also get the published config's MCP servers and skills, so a candidate is measured on top of what developers have (a candidate skill
+  replaces its shipped version). To measure it alone, add `shipped_components=none` to both runs, the candidate's and its
+  baseline's.
 - **The verdict:** follow the run with `databricks jobs get-run <run id> -p P`, then
   `sql "SELECT verdict, gated_at FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE run_id = 'job-<run id>' ORDER BY gated_at DESC LIMIT 1"`.
   `improvement` or `no_detectable_change` lets a change go on; `regression` stops it; `no_baseline` means there was nothing to compare.

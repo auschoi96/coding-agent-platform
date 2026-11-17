@@ -74,7 +74,9 @@ Edit the service's destinations (and `comment`) where it's defined, and the labe
 `display_name`). The kit's three are in `model_services.yml`, so the change reaches every environment at its next `bundles/core` deploy;
 to stage it, add a new service for staging instead, or ship it when every environment should change. Read the bundle plan: the service
 must be updated in place, not deleted and recreated (a recreated service loses its grants until Terraform runs again). Clients keep
-using the same name, so only the labels need a file push.
+using the same name, so only the labels need to reach machines. With MDM, a package with the changed Codex catalog (MDM machines
+don't get `50-cap-gateway.json`: `ug` writes Claude Code's routing from the published config). Without MDM, Terraform publishes
+both files to `cap_gateway.clients` (ship Terraform too), and each developer installs them with `sudo` after the updater's notice.
 
 ### Change what a harness shows, or its defaults
 Edit the agent's `models.model_services` and `default_models` in the config; for Claude Code keep `50-cap-gateway.json`'s
@@ -127,10 +129,12 @@ Ship `bundles/core`; a change took 80 to 115 seconds to take effect in the kit's
      the `--url` (`<host>/ai-gateway/mcp-services/<full name>`);
    - `policies/codex/standard/requirements.toml`: `[mcp_servers.<dashed>.identity]` with `command = "ug"`, like the existing one (this file
      is shared, so it allows the server in every environment).
-4. Ship Terraform, then the machines (all three policy files): with MDM, a package; without MDM, Terraform publishes them and each
-   developer installs them with `sudo` after the updater's notice. On the MDM path Claude Code gets only servers backed by a connection
-   (gap 59). A `system.ai` server is open to every account user unless `system.ai` was locked down; the kit's Terraform makes no grants
-   on MCP services, so a server of the admin's own needs its grants where it's defined.
+4. Ship Terraform, then the machines (all three policy files): with MDM, a package, whose `requirements.toml` has its allowlist pointed at
+   the shared `ug` (`perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#'`, quickstart step 8's MDM table), or Codex disables the
+   servers; without MDM, Terraform publishes them and each developer installs them with `sudo` after the updater's notice. On the MDM path
+   Claude Code gets only servers backed by a connection (gap 59). A `system.ai` server is open to every account user unless `system.ai`
+   was locked down; the kit's Terraform makes no grants on MCP services, so a server of the admin's own needs its grants where it's
+   defined.
 
 **Remove one (the MCP kill).** Take it out of the config, `55-cap-mcp.json` and `managed_config.toml`; the static checks fail until all
 three agree. Ship Terraform and the files (without MDM, the updater runs `ug configure` within 15 minutes; the allowlists wait for each
@@ -167,7 +171,8 @@ skill to Unity Catalog, which also needs customer storage behind an external loc
 ## The command center
 - **Who may open it:** `admin_user` in the `bundles/admin` target, or a `group_name` entry under the app's `permissions` in
   `bundles/admin/resources/app.yml`; workspace admins always can. Ship `bundles/admin`. A viewer who isn't a workspace admin also needs
-  `CAN_USE` on `cap-evals`: an entry under that warehouse's `permissions` in `bundles/core/resources/sql_warehouses.yml` (shared by every
+  `CAN_READ` on `KIT_FOLDER` (`cap-ci`'s home; quickstart step 6, "Command center") and `CAN_USE` on `cap-evals`: an entry under that
+  warehouse's `permissions` in `bundles/core/resources/sql_warehouses.yml` (shared by every
   environment), shipped with `bundles/core`. A grant made in the UI disappears at core's next deploy, which writes the whole list.
 - **A page or a query:** that's code; follow `bundles/admin/README.md`, "Changing it". After a query change, the admin regenerates the
   committed result types with their own profile (the app's service principal can't read the tables). With `KIT_CI=github` the pull request
@@ -183,15 +188,16 @@ skill to Unity Catalog, which also needs customer storage behind an external loc
   Ship `bundles/telemetry`.
 - **Nightly canary:** `canary_pause_status` and `canary_cron` in the `bundles/evals` target; reviewers in `integrity_reviewers` there and
   in the tfvars' `eval_readers`. Ship `bundles/evals` (and Terraform for readers).
-- **Harness and `ug` versions:** playbook section 6, "Change a harness or `ug` version". Edit `config/<env>/client.json` (staging
-  first) and run the static checks: the step "Client pins agree with config/<env>/client.json" names every copy that must change with it, which for the admin's environment
-  is `claude_code_version` and `codex_version` under `variables:` in its `bundles/evals` target. It also fails when the pinned Claude
-  Code, Codex or Databricks CLI is older than the pinned `ug`'s minimum, because `ug` would then upgrade it to the latest release by
-  itself: offer a newer version, not a way around the check. Leave the kit's own copies alone (`config/dev`, and `clients/Dockerfile`,
-  `evals/harbor/harbor_job.py`, `docs/toolchain.md` and quickstart step 8, which follow it; rule 7). For a new Codex version, say the
-  model catalog may need rebuilding (`policies/codex/README.md`, "Model catalog"). Ship `bundles/evals` and Terraform, which publishes
-  `client.json`, and run both eval Jobs after the deploy (`operate.md`, "Run an eval"). Then the machines. Without MDM, nothing to hand
-  over: each machine's updater installs the new versions within 15 minutes of Terraform's apply, which is why the change goes to staging
-  first; ask the admin to check a pilot machine's updater log (`operate.md`, "When something breaks"). With MDM, a handoff, since nothing
-  updates them by itself: a package with the harnesses and the Databricks CLI at the new versions (and, for a new `ug_mdm.commit`, the
-  pinned script in the MDM policy, both checksums computed again from the reviewed script).
+- **Harness and `ug` versions:** playbook section 6, "Change a harness or `ug` version". Edit `config/<env>/client.json` (staging first)
+  and run the static checks: the step "Client pins agree with config/<env>/client.json" names every copy that must change with it, which
+  for the admin's environment is `claude_code_version` and `codex_version` under `variables:` in its `bundles/evals` target. It also fails
+  when the pinned Claude Code, Codex or Databricks CLI is older than the pinned `ug`'s minimum, because `ug` would then upgrade it to the
+  latest release by itself: offer a newer version, not a way around the check. Leave the kit's own copies alone (`config/dev`, and
+  `clients/Dockerfile`, `evals/harbor/harbor_job.py`, `docs/toolchain.md`, quickstart step 8 and the workflows' `databricks/setup-cli`
+  commits, which follow it; rule 7). For a new Codex version, say the model catalog may need rebuilding (`policies/codex/README.md`,
+  "Model catalog"). Ship `bundles/evals` and Terraform, which publishes `client.json`, and run both eval Jobs after the deploy
+  (`operate.md`, "Run an eval"). Then the machines. Without MDM, nothing to hand over: each machine's updater installs the new versions
+  within 15 minutes of Terraform's apply, which is why the change goes to staging first; ask the admin to check a pilot machine's updater
+  log (`operate.md`, "When something breaks"). With MDM, a handoff, since nothing updates them by itself: a package with the harnesses and
+  the Databricks CLI at the new versions (and, for a new `ug_mdm.commit`, the pinned script in the MDM policy, both checksums computed
+  again from the reviewed script).

@@ -101,8 +101,11 @@ jobs:
           exit $status
       # The kit-admin skill's component eval runs against a copy of the kit's files (environment/app of the task below, paths in its
       # fixture-paths.txt). It must equal the repository, or the eval keeps passing against an old install procedure; refresh it as that
-      # folder's README says.
+      # folder's README says. Only in the kit's own repository: an adopter's step 2 adds its environment's policy folders and bundle
+      # targets, so the copy can never match there.
       - name: The kit-admin eval's fixture matches the repository
+        id: kit-fixture
+        if: github.repository == 'auschoi96/coding-agent-platform'
         shell: bash
         run: |
           status=0

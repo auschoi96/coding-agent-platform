@@ -20,10 +20,10 @@ file in the same command as anything that reads it (`source ~/cap-values.sh && .
    | Step | Done when |
    |---|---|
    | 0 | The values file sets every key in quickstart step 0 (`KIT_ENV` to `KIT_TRACE_TABLE`) |
-   | 1 | `databricks service-principals list --filter 'displayName sw "cap-"' -p P -o json \| jq -r '.[].displayName'` lists `cap-ci`, `cap-probe` and `cap-eval`, and the values file has their `CAP_*_APP_ID` lines. `databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID -p P` shows `USE_CATALOG`, `USE_SCHEMA`, `CREATE_SCHEMA` and `MANAGE`, and `databricks grants get-effective table $KIT_TRACE_TABLE --principal $CAP_CI_APP_ID -p P` shows `SELECT` (or pre-flight check 14's `account users` line printed `true`) |
+   | 1 | `databricks service-principals list --filter 'displayName sw "cap-"' -p P -o json \| jq -r '.[].displayName'` lists `cap-ci`, `cap-probe` and `cap-eval`, and the values file has their `CAP_*_APP_ID` lines and `KIT_FOLDER`. `databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID -p P` shows `USE_CATALOG`, `USE_SCHEMA`, `CREATE_SCHEMA` and `MANAGE`, and `databricks grants get-effective table $KIT_TRACE_TABLE --principal $CAP_CI_APP_ID -p P` shows `SELECT` (or pre-flight check 14's `account users` line printed `true`) |
    | 2 | `infra/terraform/workspace/env/$KIT_ENV.tfvars` and `config/$KIT_ENV/` exist, and `yq ".targets.$KIT_ENV" bundles/core/databricks.yml` (and the same for `admin`, unless the tfvars has no `admin_app_name`, `telemetry` and `evals`) isn't `null` |
    | 3 | `databricks schemas get $KIT_CATALOG.cap_gateway -p P`, `databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.coding_default -p P` and `databricks postgres get-project projects/cap-tfstate -p P` answer, and (with the command center) `databricks apps get cap-admin -p P` does |
-   | 4 | The published config matches `config/$KIT_ENV/coding-agent-config.json` (drift check in `operate.md`), and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P` and `databricks tables get $KIT_CATALOG.cap_obs.agent_sessions -p P` answer |
+   | 4 | The published config matches `config/$KIT_ENV/coding-agent-config.json` (drift check in `operate.md`), and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P` and `databricks tables get $KIT_CATALOG.cap_obs.agent_sessions -p P` answer, and (if `KIT_DEVELOPERS` includes the admin, who can then read the volume) `databricks fs ls dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/config/$KIT_ENV -p P` lists `client.json` |
    | 5 | `databricks alerts-v2 list-alerts -p P -o json \| jq '[.[] \| select(.display_name \| startswith("[cap]"))] \| length'` is 5 (10 with evals); with evals, `databricks jobs list --name cap-harbor-regression -p P` finds the Job |
 
    Tell the admin where the install stands and resume from the first step that isn't done. If the steps already done aren't this
@@ -38,8 +38,8 @@ harness has a structured question tool, use it, up to four related questions at 
 | Question | Offer | Default | Sets |
 |---|---|---|---|
 | Name of this installation | `staging` or `prod`; lowercase, no spaces, never `dev` | `prod` if there's one workspace | `KIT_ENV` |
-| Kit catalog | `databricks catalogs list -p P -o json \| jq -c '.[] \| {name, owner, storage_root, storage_location}'`; it needs managed storage (pre-flight check 3). `cap-ci` gets `MANAGE` on it, so recommend one that holds nothing else | — | `KIT_CATALOG` |
-| Kit folder | Never changed later | `cap-ci`'s home, `/Workspace/Users/<cap-ci's application ID>`, which step 1 writes; not `/Workspace/Shared`, which every user can write | `KIT_FOLDER` |
+| Kit catalog | `databricks catalogs list -p P -o json \| jq -c '.[] \| {name, owner, storage_root, storage_location}'`; it needs Default Storage or a managed location (pre-flight check 3); a Default Storage catalog is created in Catalog Explorer, not the API. `cap-ci` gets `MANAGE` on it, so recommend one that holds nothing else | — | `KIT_CATALOG` |
+| Kit folder | Not a choice: step 1 appends `KIT_FOLDER` (`cap-ci`'s home, `/Workspace/Users/<cap-ci's application ID>`) once `cap-ci` exists, so don't write it here. Never changed later; not `/Workspace/Shared`, which every user can write | `cap-ci`'s home | (step 1) |
 | Warehouse for the usage views, dashboard and alerts | `databricks warehouses list -p P -o json \| jq -c '.[] \| {id, name, cluster_size, enable_serverless_compute, auto_stop_mins}'`. With alerts on, they query it 216 times a day (quickstart, "What it costs") | a 2X-Small serverless warehouse with the shortest auto-stop | `KIT_WAREHOUSE_ID` |
 | Who gets alerts, dashboards and eval reviews | must be a workspace user, not a group (check 11) | the admin (`current-user me`) | `KIT_ADMIN_EMAIL` |
 | The unified trace table | pre-flight check 14's first line prints it (`not set up`: step 1 has an account admin turn on a preview and a metastore admin set the table up, in the UI; then look it up again) | — | `KIT_TRACE_TABLE` |
@@ -142,13 +142,14 @@ so it has to exist first.
 block for the `cap-ci` terminal, with the import lines uncommented if needed, ending at `plan -out` plus the `show` into
 `$HOME/cap-tfplan.txt`. Read the plan: list what it creates, the coding-agent config it publishes (and, after an import, what it
 replaces), and every delete or replacement; say that the config overwrite after an import is untested. After the admin applies and the
-second plan exits 0, run the drift check (`operate.md`) and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P`. With the
-command center, the plan creates two grants for the app's service principal; check them with `databricks grants get schema
-$KIT_CATALOG.cap_gateway -p P -o json`, which lists the app's `service_principal_client_id` (from `apps get`) with `USE_SCHEMA` and
-`READ_METADATA`. Then prepare
-quickstart section 9's expiry record for the admin's own terminal (only an SP's manager can list its secrets): one `INSERT` per secret, from
-the `id` and `expire_time` of step 1's `list` output (no secret values involved). Confirm with a read: `SELECT principal_name, expire_time
-FROM $KIT_CATALOG.cap_obs.secret_expiry`.
+second plan exits 0, run the drift check (`operate.md`) and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P`. If
+`KIT_DEVELOPERS` includes the admin (only they and `cap-probe` can read the volume), also check what developer machines will install:
+`databricks fs ls dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/config/$KIT_ENV -p P` lists `client.json`, and `.../clients/clients`
+lists `install.sh`. With the command center, the plan creates two grants for the app's service principal; check them with `databricks
+grants get schema $KIT_CATALOG.cap_gateway -p P -o json`, which lists the app's `service_principal_client_id` (from `apps get`) with
+`USE_SCHEMA` and `READ_METADATA`. Then prepare quickstart section 9's expiry record for the admin's own terminal (only an SP's manager can
+list its secrets): one `INSERT` per secret, from the `id` and `expire_time` of step 1's `list` output (no secret values involved). Confirm
+with a read: `SELECT principal_name, expire_time FROM $KIT_CATALOG.cap_obs.secret_expiry`.
 
 **Step 5, telemetry and evals.** A handoff: step 5's two deploys (the second only with `KIT_EVALS=yes`), saved to `$HOME/cap-step5.txt`.
 Check the alerts and Jobs as in the resume table, and the dashboards with `databricks lakeview list -p P -o json | jq -r '.[] |
@@ -165,6 +166,9 @@ select(.display_name | startswith("Coding-agent")) | .display_name'`.
   (step 7);
 - about 25 minutes after the gateway call, the row in `$KIT_CATALOG.cap_obs.gateway_daily`. Tell the admin you'll check it then, or
   that they can.
+- sessions and online evals, after a `ug claude` or `ug codex` session or an eval run with a real agent: step 6's `cap_obs.agent_sessions`
+  query (about 25 minutes, up to an hour on a new trace table). Say that `cap-session-review` runs at 06:00 UTC and puts flagged and
+  sampled developer sessions in the `session-review` queue, which `KIT_ADMIN_EMAIL` reviews (it reads prompts and replies).
 - the command center: give the admin its URL; they open it and allow it to act as them (once), which only they can do. If a panel says it
   can't read `system.lakeflow` (the Job runs), prepare step 6's grant for a metastore admin.
 Dashboard sharing and turning on the usage alerts follow step 6's text; turning alerts on is a telemetry deploy, so a handoff.
@@ -180,13 +184,15 @@ images are pushed only after the admin has checked them.
   lists both harnesses; leave out a disabled one), plus Claude Code, Codex and the Databricks CLI at `client.json`'s versions. The
   admin uploads both to the MDM and scopes the policy to a few pilot machines first. Mention that the script is written for Jamf Pro
   (step 8 says what another MDM needs).
-- **Without MDM:** nothing to upload: step 4 published the installer, `client.json` and the policy files to `cap_gateway.clients`.
-  Prepare the developer page with the admin's values: step 8's `sed` line writes it to `$HOME/developers-$KIT_ENV.md`, outside the
-  repository (run it after a yes, or put it in the handoff). Hand the admin its two commands to try on a test machine or container first. Don't run the installer yourself: it
-  installs software and machine-wide files with `sudo`. Say what it does on every machine of the environment: both harnesses and both
-  sets of policy files, whichever harnesses are enabled; the tiers in `policy_tiers`; an updater that installs later changes within 15
-  minutes, except policy files, which wait for each developer's `sudo`. Say it's best effort and tested on Linux only (step 8). If a
-  developer's machine already gets the policy files from configuration management, the installer leaves files that match alone.
+- **Without MDM:** nothing to upload: step 4 published the installer, `client.json` and the policy files to `cap_gateway.clients`. Prepare
+  the developer page with the admin's values: step 8's `sed` line writes it to `$HOME/developers-$KIT_ENV.md`, outside the repository (run
+  it after a yes, or put it in the handoff). Hand the admin its two commands to try on a test machine or container first; that needs the
+  admin in `KIT_DEVELOPERS`, whose `READ VOLUME` on `cap_gateway.clients` lets the installer read what step 4 published. Don't run the
+  installer yourself: it installs software and machine-wide files with `sudo`. Say what it does on every machine of the environment: both
+  harnesses and both sets of policy files, whichever harnesses are enabled; the tiers in `policy_tiers`; an updater that installs later
+  changes within 15 minutes, except policy files, which wait for each developer's `sudo`. Say it's best effort and tested on Linux only
+  (step 8). If a developer's machine already gets the policy files from configuration management, the installer leaves files that match
+  alone.
 - Either way: try it on a test machine or container first, never on a laptop with another coding-agent setup (step 8 says why).
 
 **Step 9, secrets.** List each kit principal's secret expiry (metadata only, no secret):

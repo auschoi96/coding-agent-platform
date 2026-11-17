@@ -150,7 +150,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   the pinned Claude Code, Codex or Databricks CLI is older than the pinned `ug`'s minimum (`ug` would upgrade it to the latest release
   by itself). An eval target without its environment's `client.json` fails too. It
   also keeps the admin skill's eval fixture equal to the files it copies, so a change to the quickstart, the `dev` folders or the bundle
-  targets refreshes it in the same pull request (the fixture's `README.md` has the loop).
+  targets refreshes it in the same pull request (the fixture's `README.md` has the loop). That step runs only in the kit's own
+  repository (its `if:`): your step 2 adds files the fixture doesn't have, so it could never pass in yours.
 - **The canary tests what you ship.** Both eval Jobs give every trial the published coding-agent config's MCP servers and skills, read
   at run time (Job parameter `shipped_components`, default `config`; a skill `<name>-v<N>` is the folder `skills/<name>/v<N>`). A change
   to the published set is judged like a policy change, against the slot's earlier nights, so a promoted component that breaks a task
