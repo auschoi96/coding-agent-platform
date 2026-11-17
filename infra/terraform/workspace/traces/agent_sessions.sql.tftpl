@@ -46,7 +46,9 @@ SELECT
   sum(size(filter(r.tool_results, x -> x.denied))) AS tool_denials,
   coalesce(any_value(p.max_repeated_calls), 0) AS max_repeated_calls,
   coalesce(any_value(p.max_repeated_calls), 0) >= ${repeat_threshold} AS looped,
-  sum(size(filter(r.tool_calls, c -> c.sensitive))) > 0 AS touched_credentials
+  sum(size(filter(r.tool_calls, c -> c.sensitive))) > 0 AS touched_credentials,
+  -- Last, so the column list before it doesn't move.
+  sum(size(filter(r.tool_results, x -> x.unknown_tool))) AS tool_hallucinations
 FROM ${catalog}.cap_obs.agent_requests r
 LEFT JOIN repeats p ON p.client_session_id = r.client_session_id
 WHERE r.client_session_id IS NOT NULL

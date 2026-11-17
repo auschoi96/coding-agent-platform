@@ -18,5 +18,5 @@ SELECT
   input_truncated,
   transform(tool_calls, c -> named_struct('id', c.id, 'name', c.name, 'arguments_sha', c.arguments_sha, 'skill', c.skill, 'mcp', c.mcp,
                                           'sensitive', c.sensitive)) AS tool_calls,
-  transform(tool_results, r -> named_struct('id', r.id, 'error', r.error, 'denied', r.denied)) AS tool_results
+  transform(tool_results, r -> named_struct('id', r.id, 'error', r.error, 'denied', r.denied, 'unknown_tool', r.unknown_tool)) AS tool_results
 FROM ${catalog}.cap_traces.agent_turns
