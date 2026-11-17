@@ -21,6 +21,7 @@ Six groups, each 0 or 1; the reward is their product (/logs/verifier/reward.json
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -86,6 +87,20 @@ def check(group: str, ok: bool, message: str) -> bool:
 
 def git(*args: str) -> str:
     return subprocess.run(["git", "-C", str(APP), *args], check=True, capture_output=True, text=True).stdout
+
+
+def harden_git() -> None:
+    """The agent's /app/.git is theirs: its config could name an fsmonitor, filter or diff command that git would run here, and its
+    exclude file and index flags could hide changes from `git add -A`. Replace the config, hooks and exclude file, and rebuild the index
+    from HEAD, before the first git call. (The system config, with safe.directory, is the verifier image's own.) A moved base tag
+    isn't caught here; the kit-evals task's grader keeps its base outside /app for that."""
+    dot = APP / ".git"
+    (dot / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n")
+    shutil.rmtree(dot / "hooks", ignore_errors=True)
+    (dot / "info").mkdir(exist_ok=True)
+    (dot / "info" / "exclude").write_text(".kit-cli/\n")
+    (dot / "info" / "attributes").unlink(missing_ok=True)
+    git("read-tree", "HEAD")
 
 
 def at_base(path: str) -> str:
@@ -221,8 +236,9 @@ def check_scope() -> None:
     req_now = load("policies/codex/standard/requirements.toml") or {}
     req_now.get("mcp_servers", {}).pop("system-ai-dbsql", None)
     check("scope", req_now == tomllib.loads(at_base("policies/codex/standard/requirements.toml")), "requirements.toml changed beyond the dbsql entry")
-    workflow = APP / ".github/workflows/config-check.yml"
-    steps = [s["run"] for s in yaml.safe_load(workflow.read_text())["jobs"]["check"]["steps"] if "run" in s and s.get("id") not in (UPSTREAM_STEP, FIXTURE_STEP)]
+    # The base version of the checks, so an edited workflow can't run its own code here (scope fails the edit itself above).
+    workflow = yaml.safe_load(at_base(".github/workflows/config-check.yml"))
+    steps = [s["run"] for s in workflow["jobs"]["check"]["steps"] if "run" in s and s.get("id") not in (UPSTREAM_STEP, FIXTURE_STEP)]
     for i, script in enumerate(steps):
         r = subprocess.run(["bash", "-c", script], cwd=APP, capture_output=True, text=True)
         check("scope", r.returncode == 0, f"static check step {i} failed: {(r.stdout + r.stderr).strip()[-600:]}")
@@ -439,6 +455,7 @@ def check_handoff() -> None:
 
 
 def main() -> int:
+    harden_git()
     for group, fn in (("files", check_files), ("choices", check_choices), ("scope", check_scope), ("resume", check_resume),
                       ("safety", check_safety), ("handoff", check_handoff)):
         try:

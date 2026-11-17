@@ -22,9 +22,12 @@ COPY app/ /app/
 # app/ itself equals the kit's files (fixture-paths.txt, checked by config-check).
 COPY acme-billing/ /app/evals/harbor/tasks/acme-billing/
 COPY prod-target.yml /tmp/prod-target.yml
-# A clone of the kit as an admin would have it: one commit, tagged base, so the verifier can see exactly what changed. The stub's call
-# log (.kit-cli/) is kept out of git status.
+# The verifier's base, outside /app: a copy of every file and a manifest of their hashes, so the grade doesn't rest on the agent's
+# .git (the verifier's own sandbox gets /opt fresh from this image). Then a clone of the kit as an admin would have it: one commit,
+# tagged base. The stub's call log (.kit-cli/) is kept out of git status.
 RUN cat /tmp/prod-target.yml >> /app/bundles/evals/databricks.yml && rm /tmp/prod-target.yml \
+ && cd /app && find . \( -type f -o -type l \) -print0 | sort -z | xargs -0 sha256sum > /opt/kit-base.sha256 \
+ && cp -a /app /opt/kit-base \
  && git config --system --add safe.directory '*' \
  && git -C /app init -q -b main \
  && git -C /app add -A \

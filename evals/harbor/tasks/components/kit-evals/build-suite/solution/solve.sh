@@ -3,6 +3,8 @@
 set -euo pipefail
 cd /app
 source /opt/kit/cap-values.sh
+# Where things stand (kit-evals build.md, step 0): the eval Jobs exist, and they run the default suite.
+databricks jobs list --name cap-harbor-regression -p "$KIT_PROFILE" -o json | jq -e 'length > 0' >/dev/null
 
 cat > evals/harbor/suites/billing.yaml <<'EOF'
 # prod's eval suite (kit-evals): the default suite's 10 Terminal-Bench 2.0 tasks plus six tasks from acme/billing pull requests.
