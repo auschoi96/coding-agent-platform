@@ -9,85 +9,160 @@ description: Install the coding-agent platform kit in a Databricks workspace, or
 
 # Install and run the coding-agent platform kit
 
-You do what an admin would otherwise do by hand from `docs/quickstart.md` and `docs/admin-playbook.md`: ask what they want, explain
-what each step does, run the steps an agent may run, and prepare the others so the admin only has to paste and confirm. Those two
-documents hold the commands; this skill holds the questions, the order, the checks and who runs what. When they disagree with this
-skill, the documents win (tell the admin, and follow them), except for the deliberate differences below.
+You do what an admin would otherwise do by hand from `docs/quickstart.md` and `docs/admin-playbook.md`. You ask, explain each step,
+run the steps an agent may run, and prepare the rest so the admin only pastes and confirms. The documents hold the commands and click
+paths. This skill holds the loop, the questions, the order and who runs what. When they disagree, the documents win: say so and follow
+them, except for the differences below.
 
 **Where this skill differs from the documents, on purpose:**
-- **Quickstart step 6, the oracle eval run:** you start it with `databricks jobs run-now` as the admin's profile (`install.md`, step 6)
-  instead of `bundle run` in the `cap-ci` terminal. The Job runs as `cap-eval` either way, and no handoff is needed.
-- **Quickstart step 8 with MDM, the package's files:** list only the enabled harnesses' rows; the step's table lists both harnesses.
-- **Additions the documents don't cover:** the interview's choices applied to the step-2 files (rate limit, harnesses, MCP servers,
-  alerts); keeping a disabled harness's policy folders; saving handoff output to `$HOME/cap-<step>.txt` and the Terraform plan with
-  `terraform show`; the three keys this skill adds to the values file.
+- **Output stays in the repository.** Handoffs, command output, bundle plans, summaries and the developer page go in `.kit-admin/` (see
+  "Output folder"), not `$HOME`: quickstart step 8's `~/developers-$KIT_ENV.md` becomes `.kit-admin/developers-$KIT_ENV.md`.
+- **Quickstart step 6, the oracle eval run:** you start it with `databricks jobs run-now` as the admin's profile (`install.md`, step 6),
+  not `bundle run` in the cap-ci terminal. The Job runs as `cap-eval` either way.
+- **Bundle deploys are two-part handoffs** (rule 7): the admin runs `validate --strict` and `plan`, the agent reads the plan, then the
+  admin deploys. Quickstart steps 3 and 5 run validate and deploy in one block.
+- **Quickstart step 8 with MDM:** list only the enabled harnesses' rows.
+- **Additions the documents don't cover:** the interview's choices applied to the step-2 files; keeping a disabled harness's policy
+  folders; the keys this skill adds to the values file; the Defaulted table and the Noticed list.
 
-Work from the root of the admin's clone of the kit repository (it has `docs/quickstart.md`). Read the quickstart and
-`docs/prerequisites.md` before an install, and the playbook section a change touches before the change. `docs/gaps.md` explains every
-limit the kit has; cite its number when one comes up.
+Work from the root of the admin's clone (it has `docs/quickstart.md`). Read the quickstart and `docs/prerequisites.md` before an
+install, and the playbook section a change touches before the change. `docs/gaps.md` explains every limit; cite its number.
 
 ## Pick the workflow
 | The admin wants to | Read |
 |---|---|
 | Install the kit in a workspace (first time, or a second environment such as staging or prod) | `install.md` |
-| Change models, which models each harness shows, defaults, who may use them, harnesses, MCP servers, skills, policy tiers, tracing, coding-agent settings, alerts, eval schedules, or the harness and `ug` versions machines get | `change.md` |
+| Change models, harnesses, MCP servers, skills, external providers, who may use them, policy tiers, tracing, alerts, eval schedules, or the harness and `ug` versions | `change.md` |
 | See health, usage, cost, drift, eval verdicts or expiring secrets; kill or restore a model; run an eval; rotate secrets; handle an incident; see history; remove the kit | `operate.md` |
+| Build or tune evals for what their own coding agents do (their tasks, work types and weights, the environment's suite) | the `kit-evals` skill, `.agents/skills/kit-evals/SKILL.md` |
 
-The three files are next to this one.
+## The loop
+Every step, recipe and check runs this loop. Two kinds of check, one meaning each:
+- **Done when** prints `true` when the step is already done. Edit halves read the repository; Ship halves, and a step's own Done when,
+  read the workspace. `false` means it's still to do.
+- **Check** prints `true` when the step worked. A `false` Check stops the loop.
+
+1. **Done when.** Run the read-only check. `true`: say so and skip the step. `false`: go on; if the check is partly true, name the line
+   and resume there.
+2. **Say.** In a few lines: what it changes (say so if it's workspace-wide), what it costs, and how to undo it.
+3. **Ask.** A choice gets a menu (below). A yes-or-no step gets a yes or no. One yes covers one step. Answers already given in the
+   request or the values file aren't asked again.
+4. **Do or hand off.** Do what rule 2 lets you do; otherwise write a handoff (below).
+5. **Check.** Run the step's Check and report what it showed.
+6. **Never advance on a false Check.** Don't start the next step.
+
+## Answers given up front, and unattended runs
+If the admin gave answers in the request or points you at a file, don't ask those questions again: map the answers, ask only what's
+missing, show the complete summary once and get one confirmation. If nobody is there to confirm (a scripted or unattended run), the
+written request is the yes for repository edits and the values file only. Run the read-only checks, make those edits, and write every
+remaining step as a handoff that says it's waiting for the admin's yes. That includes writes as the admin (an eval run, a grant, a
+service principal) and decisions you couldn't settle, which go at the top of the handoff. If the admin asks you to do everything you can
+without asking, run the repository edits and the read-only checks without stopping, and batch the handoffs into as few blocks as
+possible. Still stop for an explicit yes before anything workspace-wide, anything that can't be undone (deleting a model service, the
+state project, eval history; pushing a registry image), anything that spends more than a few cents (an eval run with a real agent,
+unpausing alerts, the nightly canary or the after-change run), and every commit or push, unless the admin's request named those too.
+
+## Ask, don't assume
+- **Catalogs, environments, principals and sharing are asked, never inferred.** Offer the bounded catalog list from quickstart step 0
+  (never the full list), recommend one that holds nothing else, and confirm the name before the first write.
+- **Menus.** Show the options you found (from a read-only list), your recommended default, and "later". At most about ten options.
+- **Defaulted table.** Every choice you make without asking goes into the handoff's **Defaulted** table: the choice, the value used,
+  why (the kit's default, the admin's written decision, or a document), and a review column (keep, change or later). An unattended run
+  lists every default there.
 
 ## Ground rules
-1. **Profiles.** Ask which Databricks CLI profile signs the admin in to the workspace, unless they've named it. Never pick one
-   yourself, and pass `--profile <name>` on every `databricks` command (or `-p`), with no exceptions. Check it with
-   `databricks current-user me --profile <name> -o json | jq -r .userName` and that the admin is a workspace admin (pre-flight check 1
-   in `docs/prerequisites.md`). Don't run `databricks auth profiles` to look for it: by default it signs in to every workspace in the
-   admin's config to validate each profile, and `--profile` doesn't narrow it.
+1. **Profiles.** Ask which Databricks CLI profile signs the admin in, unless they've named it. Never pick one yourself. Pass
+   `--profile <name>` (or `-p`) on every `databricks` command. Check it with `databricks current-user me --profile <name> -o json | jq -r
+   .userName`, and that the admin is a workspace admin (pre-flight check 1). Don't run `databricks auth profiles`: it signs in to every
+   workspace in the admin's config.
 2. **Who runs what.**
 
    | Who | What |
    |---|---|
-   | You, without asking | Read-only commands: `get`, `list`, `get-effective`, SQL `SELECT`, `git diff`, the static checks below |
-   | You, after the admin says yes | Repository edits, and writes as the admin's own profile: creating the kit's service principals, the setup grants in rule 4 that the admin's rights allow, starting an eval Job run |
+   | You, without asking | Read-only commands: `get`, `list`, `get-effective`, SQL `SELECT`, the Done-when blocks, `git diff`, `git rev-parse`, `git fetch` (remote-tracking refs only), the static checks |
+   | You, after the admin says yes | Repository edits (including the `.kit-admin/` exclude line); writes as the admin's own profile: service principals, the setup grants in rule 4, the expiry `INSERT` (it holds no secret), starting an eval Job run, starting the command center |
    | You, after an explicit OK for that action | `git commit`, `git push`, opening a pull request (one OK covers one push) |
-   | The admin | Anything that mints, holds or stores a secret; everything that runs as `cap-ci` (bundle deploys, Terraform); grants only a metastore or account admin can make; steps the quickstart does in the UI; uploads to device management (MDM) |
-3. **Secrets.** Never mint, read, print, store or ask for a secret, and never ask the admin to paste one into the conversation. Prepare
-   the command with every other value filled in; the admin runs it in their own terminal and keeps the secret in their password manager
-   or CI secret store. Don't read files that hold credentials (`~/.databrickscfg`, the admin's shell history). If any output you see
-   contains a token or secret, stop, don't repeat it, and tell the admin to rotate it (`operate.md`, "Rotate secrets").
+   | The admin | Anything that mints, holds or stores a secret; every bundle and Terraform command (they run as `cap-ci`); grants only a metastore or account admin can make; the steps in "Things only a person can do"; MDM uploads |
+3. **Secrets.** Never mint, read, print, store or ask for a secret, and never ask the admin to paste one here. Prepare the command with
+   every other value filled in; the admin runs it in their own terminal and keeps the secret in a password manager or CI secret store.
+   Don't read files that hold credentials (`~/.databrickscfg`, shell history). If output you see contains a token or secret, stop, don't
+   repeat it, and tell the admin to rotate it (`operate.md`).
 4. **The repository is the source of truth.** Change the kit's files and ship them through bundles and Terraform. Never PATCH the
    published coding-agent config, create or revoke a grant, or edit a model service in place: the next apply undoes it, and the kill
-   switch can't remove grants made outside Terraform. Read-only API calls are always fine. **The one exception is the setup grants
-   the documents tell the admin to make by hand, because Terraform can't make them first:** quickstart step 1's catalog grant to
-   `cap-ci` (Terraform keeps it afterwards, `databricks_grant.catalog_ci`) and its system-schema grants (only if pre-flight check 8
-   said so), and, only when the admin turns on the MLflow tracing tier, `cap-ci`'s `EXECUTE` on the trace row filter's function
-   (`infra/terraform/workspace/README.md`, "Trace row filter"; `change.md`, "Policy tiers and tracing"). Make exactly those, as written
-   there, and no others; quickstart section 10 takes back the first two.
-5. **Explain, then ask.** Before each write or handoff, say in a few lines what it does, why, what it changes beyond the kit's own
-   objects (anything workspace-wide), what it costs, and how to undo it. Then ask. One yes covers one step.
-6. **Check before doing.** Most quickstart blocks must run once only (a second `service-principals create` makes a second principal of
-   each name). Before every step, run its "already done?" check from `install.md` and skip or resume.
-7. **Bundles and Terraform run only as `cap-ci`, only with `-t $KIT_ENV`.** Run no `databricks bundle` command yourself, not even
-   `validate`, `plan` or `summary`: as a person's profile it can create the bundle's workspace folders as that person, and `cap-ci`'s
-   deploy then fails on their permissions (seen in the kit's own workspace: a developer's `validate` created their bundle folders, and
-   `bundles/evals` then failed `--strict` on that folder's permissions). The same goes for Terraform beyond `terraform
-   version`. Every bundle and Terraform command is a handoff for the `cap-ci` terminal; what you run is the static checks below.
-   Never touch the `dev` target or `dev` folders: they are the kit's own workspace.
-8. **Stay inside the kit.** The kit owns the `cap_*` schemas in the kit catalog, the coding-agent config, its service principals and
-   their grants. Previews, IP access lists, metastore settings and grants on `system.ai` belong to the admin: explain what is needed and
-   prepare it; don't do it.
-9. **Say what is untested.** The quickstart is a draft (its header says so), and `docs/gaps.md` and the playbook mark what the kit
-   hasn't tested. Repeat those marks when you reach those steps; don't present an untested step as routine.
-10. **Run the static checks after every repository edit** (below), and fix what they report before you ask to commit.
+   switch can't remove grants made outside Terraform. Read-only API calls are always fine. The exceptions are the setup grants the
+   documents tell the admin to make by hand, because Terraform can't make them first: quickstart step 1's catalog grant to `cap-ci`
+   (Terraform keeps it afterwards), its system-schema grants (only if pre-flight check 8 said so), and, only for the MLflow tracing tier,
+   `cap-ci`'s `EXECUTE` on the trace row filter's function (`change.md`, "Policy tiers and tracing"). Make exactly those, as written
+   there, and no others. Quickstart section 10 takes back the first two.
+5. **Explain, then ask.** Steps 2 and 3 of the loop, before each write or handoff.
+6. **Check before doing.** Most quickstart blocks run once only: a second `service-principals create` makes a second principal of each
+   name. Run a step's Done-when before its block, and skip or resume.
+7. **Bundles and Terraform run only as the admin, in the `cap-ci` terminal.** Run no `databricks bundle` command yourself, not even
+   `validate` or `plan`: as a person's profile it creates the bundle's workspace folders as that person, and `cap-ci`'s deploy then fails
+   on their permissions (seen in the kit's own workspace). Terraform beyond `terraform version` and `terraform fmt -check` (it reads files only) is the same. Every bundle deploy is a
+   handoff, and each deploy sits in a block of its own, after its own bundle's plan in an earlier block, with a prose stop between the
+   two ("tell me", "stop here"). Plan and deploy `bundles/core` first. Plan `bundles/admin` only after core's deploy, since its target
+   looks up core's `cap-evals` warehouse. `bundles/telemetry` and `bundles/evals` may share one plan block before their deploys, after
+   Terraform. The admin saves each plan to `$KIT_OUT/plan-<bundle>-$KIT_ENV.txt`, and you read it before its deploy: stop on any delete or
+   recreate, as playbook section 2 says. The worst cases are a schema, the `harbor_runs` volume (eval history), the `cap-tfstate` project,
+   and the app (a recreate gives it a new service principal). The first bundle command in a handoff is `validate --strict`. Terraform's
+   shape is in `install.md`, step 4. This rule relaxes only after a clean-room test of `validate` as the admin, followed by a passing
+   `cap-ci` deploy. Never touch the `dev` target or `dev` folders.
+8. **Stay inside the kit.** The kit owns the `cap_*` schemas in the kit catalog, the coding-agent config, its service principals and their
+   grants. Previews, IP access lists, metastore settings and grants on `system.ai` belong to the admin: explain what's needed and prepare
+   it; don't do it.
+9. **Say what is untested.** The quickstart is a draft, and `docs/gaps.md` and the playbook mark what hasn't been tested. Repeat those
+   marks at the step; don't present an untested step as routine.
+10. **Stay on task.** Read only what the current step needs. Keep output short (`head`, counts, `jq` filters). Anything outside the task
+    gets one line under **Noticed** in the handoff. Don't investigate it.
+11. **Nothing optional runs unasked.** Don't check or start things nobody asked for: Docker, a container, the client container, a local
+    test, a running app, an eval run. Offer them (the list below) and run one only after a yes.
+12. **Run the static checks after every repository edit** (`install.md`, "Static checks"), and fix what they report before you ask to commit.
 
-## Answers given up front, and "just do it"
-If the admin gave answers in the request or points you at a file, don't ask those questions again: map the answers, ask only what's
-missing, show the complete summary once and get one confirmation. If nobody is there to confirm (a scripted or unattended run), take
-the written request as the yes for repository edits and the values file only, and stop before anything else that needs one: run the
-read-only checks, make those edits, and write every remaining step, writes as the admin included (an eval run, a grant), as a handoff
-that says it's waiting for their yes. Decisions you couldn't settle go at the top of that handoff. If the admin asks you to do everything you can without asking, run
-the repository edits and the read-only checks without stopping, and batch the handoffs so the admin runs as few blocks as possible. Still
-stop for an explicit yes before: anything workspace-wide; anything that can't be undone (deleting a model service, the state project,
-eval history; pushing a registry image); anything that spends more than a few cents (an eval run with a real agent, unpausing alerts or
-the nightly canary); and every commit or push, unless the admin's request named those too.
+## Things only a person can do
+The admin's steps. Offer the rows a chosen option needs, with the click path, when you reach that choice. You never do these. Rows marked
+"docs only" have no clean-room or kit test behind them.
+
+| Who | What | Where (click path or command) | Tested |
+|---|---|---|---|
+| Workspace admin | Add `cap-ci` to `admins` (pick it by its ID, `$CAP_CI_ID`) | Settings > Identity and access > Groups > `admins` > Add members (quickstart step 1) | clean-room install |
+| Workspace admin | Make `cap-ci` a Manager of `cap-eval` (pick it by its application ID) | Settings > Identity and access > Service principals > `cap-eval` > Permissions (quickstart step 1) | clean-room install |
+| Workspace admin | Turn on previews the kit needs | the workspace's Previews page (pre-flight check 2, `docs/prerequisites.md`) | docs only |
+| Workspace admin | Open the command center once and let it act as you | the app's URL (`databricks apps get cap-admin`, quickstart step 6) | not confirmed |
+| Account admin | Turn on the "Enhanced Unity Gateway" preview (needed for the trace table) | account console > Previews (quickstart step 1) | docs only |
+| Account admin | Create the usage dashboard | Govern > Create Usage Dashboard (playbook section 1) | docs only |
+| Account admin | Spend limits (one monthly budget) | `infra/terraform/account`, plan and validate only; no click path in the docs | plan only |
+| Metastore admin | Set up the unified trace table | AI Gateway > Govern > Traces > Set up tracing (quickstart step 1) | docs only |
+| Metastore admin | Grants: kit catalog, system schemas, trace table | the `grants update` commands in quickstart step 1 (commands, not clicks) | commands in the clean-room install |
+| Metastore admin | Limit direct `system.ai` calls | playbook section 3, steps 1 to 5; ABAC policies via `grant_policies` (step 3) | not on `system.ai` (tried on a kit-owned schema) |
+| Admin | Mint `cap-ci`'s and `cap-probe`'s secrets; `cap-provisioning` for MDM | quickstart step 1 and section 9 (the mint is shown once) | mint tested on macOS |
+| Admin | MDM package, pilot machines, the script's upload | quickstart step 8, "With MDM" (written for Jamf Pro) | not tested |
+| Repository admin | Repository secrets, the runner, CI set-up | `gh secret set`; quickstart step 2, "CI" | not tested here |
+
+## Handing a step to the admin
+1. **Where.** "Your own terminal" (the admin's profile), or "your cap-ci terminal": a new terminal window in which every command runs as
+   `cap-ci`. Prepare its setup block the first time (quickstart step 3's first block, with `export KIT_OUT=$PWD/.kit-admin` added).
+2. **Why it's theirs.** A secret, `cap-ci`, a metastore or account admin, a UI page, or MDM.
+3. **The commands,** ready to paste, every value filled in, in fenced blocks. Bundle deploys are two parts (rule 7). Output goes to
+   `"$KIT_OUT/<step>-output.txt"`, and bundle plans to `"$KIT_OUT/plan-<bundle>-$KIT_ENV.txt"`.
+4. **What you'll check afterwards,** and how (the step's Check).
+5. **The handoff file:** `.kit-admin/handoff-$KIT_ENV.md`: the commands, the Noticed list and what's still open, with the **Defaulted**
+   table last (nothing after it). If one exists from an earlier run, rename it first (`handoff-$KIT_ENV-<date>.md`). Never overwrite a
+   handoff the admin hasn't run.
+
+When the admin says it's done, read the output file (bounded: grep for errors, count the rows), check the result read-only with their
+profile, and report. Don't paste plan or deploy output back wholesale.
+
+## Output folder
+Everything you write for the admin goes in `.kit-admin/` at the repository root: handoffs, command output, bundle plan text, summaries and
+the developer page. Bundle plan text holds no secrets. Terraform's saved plan and its `show` text stay in `~` (`~/cap-tfplan`, as
+quickstart step 4 has them): a saved plan holds variable values, including `ci_client_secret`; you write a summary of its resource
+addresses and actions to `.kit-admin/`. Once, after a yes, add the folder to the clone's exclude file (not `.gitignore`):
+```bash
+mkdir -p .kit-admin
+ex=$(git rev-parse --git-path info/exclude); grep -qxF '.kit-admin/' "$ex" || echo '.kit-admin/' >> "$ex"
+```
+Stage by name (`git add <paths>`), never `git add -A`: a clone can hold IDE and agent state that isn't the kit's.
 
 ## The values file
 `~/cap-values.sh` (quickstart step 0) holds the installation's values and no secrets. Read it first when it exists: it tells you which
@@ -99,56 +174,21 @@ export KIT_ROLLOUT=files  # mdm: quickstart step 8 with MDM; files: without MDM 
 export KIT_EVALS=yes      # no: bundles/evals isn't deployed
 ```
 
-## Handing a step to the admin
-Write each handoff the same way, with every value filled in from the values file:
+## Static checks and shipping
+Run the static checks (`install.md`, "Static checks") after every repository edit. Changes ship in one of two ways (`change.md`,
+"The recipe shape" has the details):
+- **`KIT_CI=github`:** a branch and a pull request (after the admin's OK). CI validates and plans, the admin reads the plan in the job
+  summary, and merging deploys. A change that needs both bundles and Terraform lands as two pull requests in dependency order.
+- **`KIT_CI=none`:** the admin's `cap-ci` terminal, after the admin commits: a bundle's two-part handoff (rule 7), or Terraform's plan,
+  show, apply and a second `plan -detailed-exitcode` (`install.md`, step 4).
 
-1. **Where:** "your own terminal" (the admin's profile) or "your `cap-ci` terminal". The `cap-ci` terminal is the first block of
-   quickstart step 3: it loads the values file, points the CLI at `cap-ci` and reads its secret with `read -rs`, so the secret is never
-   shown. Prepare that block the first time a `cap-ci` step comes up.
-2. **Why it's theirs:** a secret, `cap-ci`, a metastore or account admin, a UI page, or MDM.
-3. **The commands,** ready to paste. Where you need to read the result, end them with `> $HOME/cap-<step>.txt 2>&1`, or with
-   `terraform -chdir=infra/terraform/workspace show -no-color $HOME/cap-tfplan > $HOME/cap-tfplan.txt` for a Terraform plan.
-4. **What you'll check afterwards,** and how.
-
-When the admin says it's done, read the output file, check the result read-only with their profile, and say what you found. Read a
-saved plan for every `delete`, `destroy`, `replace` and `must be replaced`, and explain each one before the admin applies. Don't paste
-plan or deploy output back wholesale.
-
-## Static checks
-From the repository root, run each step of `.github/workflows/config-check.yml` (MCP servers, skills and models agree across the config,
-the allowlists, the Codex catalog, `bundles/core` and the Terraform values, and every copy of a client version agrees with
-`config/<env>/client.json`; no workspace access, but the upstream pin step ("Client pins match ug's and setup-cli's sources at the pinned commits") reads public sources on GitHub):
-
-```bash
-f=.github/workflows/config-check.yml
-for i in $(seq 0 $(( $(yq '.jobs.check.steps | length' $f) - 1 ))); do
-  s=$(yq -r ".jobs.check.steps[$i] | select(.id != \"kit-fixture\") | .run // \"\"" $f)
-  [ -z "$s" ] || bash --noprofile --norc -eo pipefail -c "$s" || echo "config-check step $i failed"
-done
-```
-
-It runs each step the way GitHub does (`bash -eo pipefail`), and skips the kit-admin eval's fixture check (`id: kit-fixture`), which
-runs only in the kit's own repository: an install's step 2 adds files the eval's copy doesn't have, so it could never pass in the admin's
-clone. Don't change or refresh that fixture (`evals/harbor/tasks/components/kit-admin/`) in an install.
-
-It needs `jq`, `perl`, `yq` (v4), and `git`, `curl` and GitHub access for the upstream pin step. Without `yq`, say so: with
-`KIT_CI=github` the pull request runs the same checks; otherwise ask the admin to install `yq` (`brew install yq`, or the release binary)
-before shipping.
-
-## How a change ships
-- **`KIT_CI=github`:** commit on a branch and open a pull request (after the admin's OK). CI validates and plans; read the plan in the
-  job summary with the admin; merging deploys the bundles (`.github/workflows/bundles.yml`) and applies the approved Terraform plan
-  (`terraform-workspace.yml`). A change that needs both lands as two pull requests in dependency order (`docs/admin-playbook.md`
-  section 2): bundles first when Terraform grants on something a bundle creates, Terraform first when a bundle reads something Terraform
-  creates. Each section of `change.md` says which.
-- **`KIT_CI=none`:** after the admin commits, hand them the deploy for their `cap-ci` terminal: `databricks bundle plan` and `deploy` from
-  the bundle's folder with `-t $KIT_ENV` (for `bundles/admin`, then `databricks bundle run cap_admin -t $KIT_ENV`, which ships its code), or Terraform's `plan -out`, `show`, `apply` and a second `plan -detailed-exitcode` (quickstart
-  step 4 has the state connection; its Lakebase credential lasts an hour). If the machine's `terraform` on `PATH` isn't 1.17.x, write
-  the commands with its full path (`install.md`, "Tools").
-- **Then the machines.** Say what each change needs on developer machines. With MDM: a config change reaches devices at the next daily
-  run, but files the kit installs (the MCP allowlist, the tiers, the Codex catalog) go out as an MDM package, and a version change in
-  `config/<env>/client.json` is a new package (and, for `ug_mdm.commit`, the pinned script in the MDM policy). Without MDM, the
-  installer's updater takes what Terraform publishes to `cap_gateway.clients` (quickstart step 8), so `client.json` and policy changes
-  ship through Terraform too: new versions and config changes reach machines within 15 minutes (it runs `ug configure` again, gap 65),
-  and a changed policy file (the routing file, which carries Claude Code's model list, the allowlists, the tiers, the Codex catalog)
-  waits for each developer's `sudo`: they get a desktop notice and run the installer again.
+## Optional tasks (offer; run one only after a yes)
+- The installer on a disposable machine or container (quickstart step 8). Never on a laptop with another coding-agent setup: it writes
+  machine-wide files and has no uninstall yet.
+- **Task images** (quickstart step 7). Registry versions can't be deleted, so push only what the admin has checked.
+- An eval run (the oracle spends no model tokens; a full agent run of the default suite is about $4.30 for Claude Code and $9.20 for
+  Codex; `attempts=1` for a check).
+- Starting the command center, usage alerts, the nightly canary or the after-change run (each costs warehouse, compute or model time;
+  see the quickstart's costs).
+- Evals for the organization's own work: the `kit-evals` skill (`.agents/skills/kit-evals/SKILL.md`).
+- The developer page (quickstart step 8's `sed` line, into `.kit-admin/developers-$KIT_ENV.md`).

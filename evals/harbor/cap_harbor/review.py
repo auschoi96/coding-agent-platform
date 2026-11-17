@@ -1,4 +1,5 @@
-"""Human review of suspicious integrity findings (the eval Jobs' review task). Every trial whose latest integrity scan is suspicious becomes a
+"""Human review of suspicious integrity findings (the eval Jobs' review task). Every trial whose latest integrity scan is suspicious, and that
+passed (--trials-table: a shortcut in a failed trial earned nothing, so it can't inflate a score), becomes a
 record in the MLflow evaluation dataset <catalog>.cap_evals.integrity_review and an item in the eval experiment's review queue
 integrity-review, which asks one question, integrity_verdict (hack, not_hack or unsure). A record carries the findings and the tool calls
 around each one, read from the trial's trajectory, so it works for both harnesses: Codex traces hold no commands.
@@ -122,6 +123,7 @@ def main() -> None:
     p.add_argument("--dataset", required=True, help="UC table of the review dataset, e.g. <catalog>.cap_evals.integrity_review")
     p.add_argument("--experiment", required=True)
     p.add_argument("--reviewers", default="", help="Comma-separated users assigned to the review queue")
+    p.add_argument("--trials-table", help="cap_evals.harbor_trials: queue only trials that passed (reward 1). Without it every suspicious trial")
     a = p.parse_args()
     sys.path.insert(0, a.code_dir)
 
@@ -130,8 +132,12 @@ def main() -> None:
     scans = spark.table(a.integrity_table).withColumn("n", F.row_number().over(latest)).where("n = 1 AND verdict = 'suspicious'")
     if a.run_ids.split():
         scans = scans.where(F.col("run_id").isin(a.run_ids.split()))
+    if a.trials_table:
+        # On the calibrated suite about 1 trial in 3 is suspicious (package and web fetches), half of them failed ones (2026-11-17,
+        # docs/evidence/m15-calibration.md).
+        scans = scans.join(spark.table(a.trials_table).where("reward >= 1").select("trial_id").distinct(), "trial_id", "left_semi")
     rows = scans.collect()
-    print(f"{len(rows)} suspicious trials")
+    print(f"{len(rows)} suspicious trials" + (" that passed" if a.trials_table else ""))
     if not rows:
         return
 

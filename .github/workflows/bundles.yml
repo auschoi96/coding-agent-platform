@@ -15,6 +15,8 @@ on:
       # bundles/evals syncs these for the eval Jobs (Job parameter skills); a change to them alone must deploy too.
       - skills/**
       - .agents/skills/**
+      # Also synced by bundles/evals: a change run's deploy check compares them with Terraform's change manifest.
+      - config/**
       - .github/workflows/bundles.yml
       - .github/actions/record-ci-run/**
   push:
@@ -25,6 +27,7 @@ on:
       - policies/claude/**
       - skills/**
       - .agents/skills/**
+      - config/**
       - .github/workflows/bundles.yml
       - .github/actions/record-ci-run/**
   workflow_dispatch:

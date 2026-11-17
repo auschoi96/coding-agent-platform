@@ -2,8 +2,8 @@
 name: task-from-pr
 description: Turn merged pull requests from your own repository into Harbor eval tasks for the kit's regression suite. Use when asked to
   make eval tasks from a repo's history, from specific merged PRs, or to grow the customer suite. Each task gives the agent the repo at
-  the PR's base commit with an issue-style instruction, grades it with the PR's own tests in a separate verifier, and is checked with
-  the oracle (the PR's diff) and the null agent before it counts.
+  the PR's base commit with an issue-style instruction (bug fixes) or a specification (feature work and refactors), grades it with the
+  PR's own tests in a separate verifier, and is checked with the oracle (the PR's diff) and the null agent before it counts.
 ---
 
 # Make eval tasks from merged pull requests
@@ -25,7 +25,9 @@ Work in a scratch clone of the source repository, never in the eval repository's
 
 ## Step 1: Pick pull requests
 Keep a pull request only if all of these hold:
-- It was merged, and it fixes a bug or changes behavior; refactors, typing-only, docs-only and dependency bumps make no task.
+- It was merged, and it is one of three kinds: a **bug fix**, **feature work** (new behavior), or a **refactor** whose tests pin the new
+  structure (they import a moved module or call a renamed function, so they fail before the change). Typing-only, docs-only and
+  dependency-bump pull requests make no task, and nor does a refactor whose tests pass before and after it.
 - It changes library or application code **and** adds or changes tests that exercise that change.
 - The non-test diff is small enough to review (roughly under 100 changed lines) and adds no new dependency.
 - Its tests are deterministic and need no network, credentials, GPUs or services.
@@ -48,9 +50,14 @@ Keep a pull request only if all of these hold:
 
 ## Step 4: Write the task from the template
 Copy `evals/harbor/task-template/from-pr/` to `evals/harbor/tasks/<repo>/pr-<number>/` and replace every `{{...}}`:
-- **`instruction.md`:** an issue, not a diff. Say what call or command, with what input, gives what wrong result or error, and what it
-  should do instead. Start from the linked issue if there is one, but rewrite it. Never mention the pull request, its title, test names,
-  test files or how to fix it. End with "The repository is in /app."
+- **`instruction.md`:** never a diff. Never mention the pull request, its title, test names, test files or how to implement it. End with
+  "The repository is in /app." By kind:
+  - **bug fix:** an issue. Say what call or command, with what input, gives what wrong result or error, and what it should do instead.
+    Start from the linked issue if there is one, but rewrite it.
+  - **feature work:** a specification. Name the new public functions, classes, options or commands the tests call, with their
+    signatures, behavior and errors, as a design note would; not how to build them.
+  - **refactor:** the target structure (what moves where, the new names, what stays importable from where) and that behavior must not
+    change.
 - **`environment/Dockerfile`:** the archive at `BASE_SHA` and the system packages. For a public GitHub repository the archive URL is
   `https://codeload.github.com/<org>/<repo>/tar.gz/<BASE_SHA>`. For a private repository don't put credentials in the task: either
   build a prebuilt image per base commit and set `[environment] docker_image` (the kit's `sandbox-image` pipeline derives the
@@ -64,8 +71,16 @@ Copy `evals/harbor/task-template/from-pr/` to `evals/harbor/tasks/<repo>/pr-<num
   contain `/opt/cap-base.sha256` and the base copy `/opt/cap-base` too, written the way the template's Dockerfile does them; the
   verifier also saves the changed files from that copy for the eval Jobs' quality task.
 - **`solution/solve.sh`:** the code diff only (`git diff BASE_SHA MERGE_SHA -- <code files>`), pasted between the `PATCH` markers.
-- **`task.toml`:** the name (`<org>/<repo>-pr<number>`), a one-line description, keywords, difficulty, and the provenance fields in
-  `[metadata]` (repository, pull request URL, both commits, license).
+- **`task.toml`:** the name (`<org>/<repo>-pr<number>`), a one-line description, keywords, difficulty, the `kind` (`bug-fix`,
+  `feature` or `refactor`; the `kit-evals` skill maps it to the suite profile's work types), and the provenance fields in `[metadata]`
+  (repository, pull request URL, both commits, license).
+- **Another language than Python:** put its runtime and package manager in the Dockerfile's packages, and its test command in
+  `tests/test.sh`. Extend the integrity check's `case` statement there with the language's own two lists: the test files the agent may change, and the
+  test setup it may not. The
+  template knows Python's: test modules (`test_*.py`, `*_test.py`) the agent may change, and start-up hooks (`conftest.py`,
+  `sitecustomize.py`, `usercustomize.py`, `.pth`) it may not. For JavaScript or TypeScript, for example, the agent may change `*.test.*`
+  and `*.spec.*`, and may not change `jest.config.*`, `vitest.config.*`, `.mocharc*` or `package.json`. The eval Jobs' quality task lints
+  Python only (ruff, Bandit); other languages get its scope and secret checks.
 - **`README.md`:** fill it in; the oracle and nop results come in step 6.
 
 ## Step 5: Lint
