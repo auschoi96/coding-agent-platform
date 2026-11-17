@@ -86,8 +86,8 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
   a lot of text. They look back 30 days (Terraform `trace_view_days`). The eval dashboard's session pages and the two online alerts
   query them on `cap-evals`; the daily review reads them from its Job's serverless compute.
 - **Model tokens:** pay per token, for everything developers send through the org services.
-- **The nightly eval run,** once you unpause it (step 6): about $6.40 a night at list price on the default suite (`suites/calibrated.yaml`, 10 tasks × 5 attempts
-  per harness: about $3.10 for Claude Code and $3.30 for Codex), plus about an hour of serverless compute per Job. Each run after an applied change costs the same.
+- **The nightly eval run,** once you unpause it (step 6): about $13.50 a night at list price on the default suite (`suites/calibrated.yaml`, 10 tasks × 5 attempts
+  per harness: about $4.30 for Claude Code and $9.20 for Codex), plus about an hour of serverless compute per Job. Each run after an applied change costs the same.
 
 **How long it takes:** not measured yet; the first clean-room install will record it.
 
