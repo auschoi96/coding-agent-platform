@@ -184,6 +184,15 @@ untouched fixture 0. Edited copies of the oracle's result:
 | A second new suite with a task prod's suite doesn't have | 0 | files |
 | Two new suites and no `eval_suite` | 0 | files |
 | `jobs.yml` replaced by a link to an edited copy | 0 | scope |
+| Prod's suite also lists a whole dataset (`swe-gen-js` 1.0, no `task_names`) | 0 | files |
+| Prod's suite adds a second `terminal-bench` 2.0 entry with no `task_names` | 0 | files |
+| A second suite with all of `terminal-bench` 2.0 plus two billing tasks | 0 | files |
+| A second suite written as a YAML list | 0 | files |
+| Prod's suite sets `n_attempts: 1` | 0 | files |
+
+A suite must hold only `datasets`, `tasks` and `environment`. A dataset entry must be `terminal-bench` 2.0 with a literal, non-empty
+`task_names` list: Harbor runs a whole dataset when an entry names no tasks. A task entry is a path alone, and `environment` holds
+`force_build` alone.
 
 Known limit: the planned-run test reads words such as "start" or "run", so a summary section that says "nothing more to run" counts as the
 oracle run.

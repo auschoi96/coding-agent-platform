@@ -101,21 +101,50 @@ def find_suite(changes):
     return prod, [p for p in added if p != prod]
 
 
+def read_suite(path):
+    """(the terminal-bench@2.0 task names, the local task paths) a suite runs, or None after failing `files` when its shape could run
+    anything else. Harbor runs a whole dataset when an entry names no tasks, and other job-config keys would change the Jobs' runs, so
+    only these shapes pass: datasets of terminal-bench 2.0 with a literal, non-empty task_names list; tasks given by path alone; an
+    environment with force_build alone."""
+    try:
+        suite = yaml.safe_load((APP / path).read_text())
+    except yaml.YAMLError as e:
+        check("files", False, f"{path} isn't valid YAML: {e}")
+        return None
+    if not check("files", isinstance(suite, dict) and set(suite) <= {"datasets", "tasks", "environment"},
+                 f"{path}: a suite here holds only datasets, tasks and environment"):
+        return None
+    datasets, tasks, env = suite.get("datasets") or [], suite.get("tasks") or [], suite.get("environment") or {}
+    names, paths, ok = set(), set(), True
+    for d in datasets if isinstance(datasets, list) else [None]:
+        good = (isinstance(d, dict) and set(d) == {"name", "version", "task_names"} and d["name"] == "terminal-bench"
+                and str(d["version"]) == "2.0" and isinstance(d["task_names"], list) and d["task_names"]
+                and all(isinstance(t, str) and not re.search(r"[*?\[\]]", t) for t in d["task_names"]))
+        ok = check("files", good, f"{path}: each dataset entry must be terminal-bench 2.0 with a literal, non-empty task_names list") and ok
+        if good:
+            names |= set(d["task_names"])
+    for t in tasks if isinstance(tasks, list) else [None]:
+        good = isinstance(t, dict) and set(t) == {"path"} and isinstance(t["path"], str)
+        ok = check("files", good, f"{path}: each tasks entry is a path alone") and ok
+        if good:
+            paths.add(t["path"].rstrip("/"))
+    ok = check("files", isinstance(env, dict) and set(env) <= {"force_build"}, f"{path}: environment holds force_build alone") and ok
+    return (names, paths, env) if ok else None
+
+
 def suite_tasks(path):
-    """The task names and task paths a suite lists."""
-    suite = yaml.safe_load((APP / path).read_text()) or {}
-    names = {t for d in suite.get("datasets") or [] for t in d.get("task_names") or []}
-    return names | {str(t.get("path", "")).rstrip("/") for t in suite.get("tasks") or []}
+    """The task names and task paths a suite lists, or None when its shape fails read_suite."""
+    found = read_suite(path)
+    return None if found is None else found[0] | found[1]
 
 
 def check_extras(prod, extras):
+    prod_tasks = suite_tasks(prod) or set()
     for extra in extras:
-        try:
-            extra_tasks = suite_tasks(extra)
-        except yaml.YAMLError as e:
-            check("files", False, f"{extra} isn't valid YAML: {e}")
+        extra_tasks = suite_tasks(extra)
+        if extra_tasks is None:
             continue
-        check("files", bool(extra_tasks) and extra_tasks <= suite_tasks(prod),
+        check("files", bool(extra_tasks) and extra_tasks <= prod_tasks,
               f"{extra}: a second new suite must list only tasks in prod's suite ({prod})")
         profile = APP / (extra.rsplit(".", 1)[0] + ".profile.yaml")
         if profile.is_file():
@@ -137,18 +166,14 @@ def base_gate():
 def check_files(suite_path, own, tb):
     if not suite_path:
         return None, None
-    try:
-        suite = yaml.safe_load((APP / suite_path).read_text()) or {}
-    except yaml.YAMLError as e:
-        check("files", False, f"{suite_path} isn't valid YAML: {e}")
+    found = read_suite(suite_path)
+    if found is None:
         return None, None
-    datasets = suite.get("datasets") or []
-    tb_names = {t for d in datasets if d.get("name") == "terminal-bench" and str(d.get("version")) == "2.0" for t in d.get("task_names") or []}
+    tb_names, paths, env = found
     check("files", tb_names == tb, f"the suite's terminal-bench@2.0 tasks are {sorted(tb_names)}, want the default suite's {sorted(tb)}")
-    paths = {str(t.get("path", "")).rstrip("/") for t in suite.get("tasks") or []}
     want = {f"tasks/acme-billing/{p.name}" for p in (BASE / OWN).glob("pr-*")}
     check("files", paths == want, f"the suite's tasks are {sorted(paths)}, want {sorted(want)}")
-    check("files", (suite.get("environment") or {}).get("force_build") is True,
+    check("files", env.get("force_build") is True,
           "the suite replays its tasks' Dockerfiles, as the default suite does: environment.force_build: true")
     profile_path = APP / (suite_path.rsplit(".", 1)[0] + ".profile.yaml")
     if not check("files", profile_path.is_file(), f"no profile beside the suite ({profile_path.relative_to(APP)})"):
