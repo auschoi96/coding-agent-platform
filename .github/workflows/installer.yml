@@ -1,11 +1,14 @@
 # The developer installer (clients/install.sh) on a fresh Linux machine, as SP cap-probe (no job code). The machine has only what the
-# installer expects (clients/Dockerfile.installer: curl, git, Node, an older Databricks CLI). The installer reads what Terraform
+# installer expects (clients/Dockerfile.installer: curl, git, sudo, Node, an older Databricks CLI). The installer reads what Terraform
 # published to cap_gateway.clients (main's copy) and must leave:
-#   - the Databricks CLI, Claude Code and Codex at client.json's pins, and ug at its commit;
+#   - the Databricks CLI, Claude Code and Codex at client.json's pins, and ug at its commit, with no machine-wide ug file;
 #   - the environment's Claude Code drop-ins and the standard tier, and the Codex files as published;
 #   - working harnesses: a real call through each, like the probes (cap-probe rows in system.ai_gateway.usage);
 #   - Codex's managed config and allowlist as published (command = "ug"), with Genie One enabled;
-#   - an updater run (this PR's copy) that changes nothing when nothing changed, and that reinstalls ug when its pin moved.
+#   - an updater run (this PR's copy) that changes nothing when nothing changed, and that reinstalls ug when its pin moved;
+#   - a machine it refused to change (no terminal, no sudo, or a file it didn't install) left as it was, and one it took over (with a
+#     terminal) put back as it was: the user's tools by --uninstall (a pre-existing ug, the user's own databricks link), the
+#     machine-wide files by --uninstall-machine.
 # The updater's schedule (launchd, systemd user timers) and the macOS paths aren't covered: the container has neither.
 name: installer
 
@@ -40,7 +43,7 @@ jobs:
   linux:
     # Same self-hosted runner as probes.yml (the dev workspace's IP access list blocks GitHub-hosted runners).
     runs-on: [self-hosted, cap-dev]
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -55,6 +58,39 @@ jobs:
             | jq -r .access_token)
           echo "::add-mask::$token"
           echo "PROBE_BEARER=$token" >> "$GITHUB_ENV"
+
+      # Each run here is a machine the installer must refuse to change: no terminal to confirm, and no sudo it can use without one.
+      - name: Refusals without a terminal (nothing installed, nothing changed)
+        run: |
+          docker run -i --rm -e DATABRICKS_HOST -e DATABRICKS_CLIENT_ID -e DATABRICKS_CLIENT_SECRET -e PROBE_BEARER \
+            ${UV_DEFAULT_INDEX:+-e UV_DEFAULT_INDEX} ${NPM_REGISTRY:+-e npm_config_registry=$NPM_REGISTRY} \
+            cap/installer-test:ci bash -s <<'EOF'
+          set -euo pipefail
+          export DATABRICKS_BEARER="$PROBE_BEARER"
+          fail() { echo "FAIL: $*"; exit 1; }
+          refused() {  # refused <what>: the installer exits non-zero, says no tools or policy files were changed, and installed nothing
+            local out rc
+            out=$("$@" 2>&1) && rc=0 || rc=$?
+            echo "$out" | tail -3
+            [ "$rc" -ne 0 ] || fail "$1 ran to the end"
+            echo "$out" | grep -q 'no tools or policy files were changed' || fail "no 'no tools or policy files were changed' message"
+          }
+          echo "== a foreign file in /etc/codex, root, no terminal"
+          mkdir -p /etc/codex && printf 'foreign-corporate-requirements\n' > /etc/codex/requirements.toml
+          refused bash /opt/cap/install.sh --env dev --no-schedule </dev/null
+          grep -qxF 'foreign-corporate-requirements' /etc/codex/requirements.toml || fail "the foreign file changed"
+          [ ! -e /root/.local/bin/ug ] && [ ! -e /root/.local/bin/claude ] || fail "root's per-user tools were installed"
+          rm -f /etc/codex/requirements.toml
+          echo "== a user whose sudo needs a password, no terminal"
+          useradd -m -G sudo pw && echo "pw:$(head -c 12 /dev/urandom | base64)" | chpasswd
+          refused runuser -p -u pw -- env HOME=/home/pw PATH=/usr/local/bin:/usr/bin:/bin bash /opt/cap/install.sh --env dev --no-schedule </dev/null
+          [ ! -e /home/pw/.local/bin/ug ] && [ ! -e /home/pw/.local/bin/claude ] || fail "pw's per-user tools were installed"
+          echo "== a user with no sudo rights, no terminal"
+          useradd -m nosudo
+          refused runuser -p -u nosudo -- env HOME=/home/nosudo PATH=/usr/local/bin:/usr/bin:/bin bash /opt/cap/install.sh --env dev --no-schedule </dev/null
+          [ ! -e /home/nosudo/.local/bin/ug ] || fail "nosudo's per-user tools were installed"
+          echo "== passed"
+          EOF
 
       - name: Install, check, update
         run: |
@@ -77,37 +113,142 @@ jobs:
           grep -q "^ug=$(pin ug.commit)\$" "$HOME/.local/state/cap-kit/state" || fail "ug isn't at its pin"
           ug --version
           echo "== policy files"
+          [ -s /etc/cap-kit/record ] || fail "no machine-wide record of the kit's files"
           for f in 50-cap-gateway.json 55-cap-mcp.json 60-cap-standard.json; do
             [ -s "/etc/claude-code/managed-settings.d/$f" ] || fail "no Claude Code drop-in $f"
           done
           for f in managed_config.toml model-catalog.json requirements.toml; do [ -s "/etc/codex/$f" ] || fail "no /etc/codex/$f"; done
           for f in managed_config.toml requirements.toml; do grep -qxF 'command = "ug"' "/etc/codex/$f" || fail "/etc/codex/$f isn't as published"; done
+          "$HOME/.local/bin/databricks" fs cat dbfs:/Volumes/austin_choi_coding_agent_sandbox/cap_gateway/clients/policies/codex/dev/managed_config.toml \
+            | cmp -s - /etc/codex/managed_config.toml || fail "/etc/codex/managed_config.toml isn't the published file (did ug merge into it?)"
+          echo "== ug wrote no machine-wide file (its workspace policy and managed settings are the kit's, not ug's)"
+          for f in /etc/unitygateway/managed-settings.json /etc/codex/managed_config.toml.ug /etc/claude-code/managed-settings.json; do
+            [ ! -e "$f" ] || fail "ug wrote $f"
+          done
           timeout 60 codex mcp list </dev/null > /tmp/mcp.txt 2>&1 || true; cat /tmp/mcp.txt
           grep -E '^system-ai-genie_one_mcp ' /tmp/mcp.txt | grep -q ' enabled ' || fail "Genie One isn't enabled in Codex"
-          echo "== a real call through each harness"
+          echo "== a real call through each harness, as the docs say a developer runs them (UG_SKIP_OS_SETTINGS=1)"
+          export UG_SKIP_OS_SETTINGS=1
           out=$(timeout 300 ug claude --model "$PROBE_MODEL" -p "Reply with the word ok and nothing else." --max-turns 1 </dev/null) || fail "claude exited $?"
           echo "claude: $out" | head -c 200; echo; [ -n "${out//[[:space:]]/}" ] || fail "claude said nothing"
           out=$(timeout 300 ug codex exec --skip-git-repo-check "Reply with the word ok and nothing else." </dev/null 2>/dev/null) || fail "codex exited $?"
           echo "codex: $out" | tail -c 200; echo; [ -n "${out//[[:space:]]/}" ] || fail "codex said nothing"
+          unset UG_SKIP_OS_SETTINGS
           echo "== the updater, nothing changed"
           out=$(CAP_KIT_SWITCHED=1 bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "update exited $?: $out"
           echo "$out"
-          ! echo "$out" | grep -E '^==> (Databricks CLI|Claude Code|uv$|ug [0-9a-f]|ug configure|policy files)' || fail "the updater redid work"
+          ! echo "$out" | grep -E '^==> (Databricks CLI|Claude Code|uv$|ug [0-9a-f]|ug configure|policy files|notice:)' || fail "the updater redid work or noticed something"
           echo "== the updater, ug's pin moved"
           sed -i 's/^ug=.*/ug=0000000/' "$HOME/.local/state/cap-kit/state"
           out=$(CAP_KIT_SWITCHED=1 bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "update exited $?: $out"
           echo "$out" | grep -q '^==> ug ' || fail "the updater didn't reinstall ug: $out"
-          echo "== a second developer without sudo: a per-user install, and one notice for the policy files it can't install"
-          # A change the admin published that this machine hasn't installed yet. Secrets reach dev through the environment (-p), not argv.
-          printf '\n' >> /etc/claude-code/managed-settings.d/60-cap-standard.json
+          echo "== a second developer without sudo: the files root installed are in the machine-wide record already, so an install needs no sudo or question"
           useradd -m dev
           as_dev() { runuser -p -u dev -- env HOME=/home/dev PATH=/usr/local/bin:/usr/bin:/bin CAP_KIT_SWITCHED=1 "$@"; }
-          out=$(as_dev bash /opt/cap/install.sh --env dev --no-schedule </dev/null 2>&1) || fail "dev's install exited $?: $out"
-          echo "$out" | tail -5
+          out=$(as_dev bash /opt/cap/install.sh --env dev --no-schedule </dev/null 2>&1) || fail "dev's install over the kit's own files exited $?: $out"
           [ -x /home/dev/.local/bin/claude ] && [ -x /home/dev/.local/bin/ug ] || fail "no per-user harnesses for dev"
-          echo "$out" | grep -q 'notice: The admin changed your coding-agent policy files' || fail "no notice for dev's policy files"
+          echo "== a second developer's uninstall is per-user: no sudo, nothing machine-wide, and it names the machine part"
+          out=$(as_dev bash /opt/cap/install.sh --uninstall </dev/null 2>&1) || fail "dev's uninstall exited $?: $out"
+          echo "$out" | grep -q 'uninstall-machine' || fail "dev's uninstall doesn't say how to remove the machine-wide files"
+          [ -s /etc/claude-code/managed-settings.d/50-cap-gateway.json ] || fail "dev's uninstall removed root's policy file"
+          [ ! -e /home/dev/.local/bin/ug ] || fail "dev's uninstall left dev's ug"
+          out=$(as_dev bash /opt/cap/install.sh --env dev --no-schedule </dev/null 2>&1) || fail "dev's reinstall exited $?: $out"
+          echo "== a change the admin published that this machine hasn't got: dev is refused without a terminal, then per user, then one notice"
+          # Secrets reach dev through the environment (-p), not argv. The change is an edit outside the kit, so the record's checksum no longer matches.
+          printf '\n' >> /etc/claude-code/managed-settings.d/60-cap-standard.json
+          if out=$(as_dev bash /opt/cap/install.sh --env dev --no-schedule </dev/null 2>&1); then fail "dev's install should refuse: $out"; fi
+          echo "$out" | tail -2
+          echo "$out" | grep -q 'no tools or policy files were changed' || fail "dev's refusal doesn't say no tools or policy files were changed"
+          out=$(as_dev bash /opt/cap/install.sh --env dev --no-schedule --no-policies </dev/null 2>&1) || fail "dev's per-user install exited $?: $out"
+          [ -x /home/dev/.local/bin/claude ] && [ -x /home/dev/.local/bin/ug ] || fail "no per-user harnesses for dev"
+          # Test only: the conf kept --no-policies, so turn the policies back on for the updater to see the change.
+          sed -i 's/^POLICIES=.*/POLICIES=1/' /home/dev/.config/cap-kit/install.conf
           out=$(as_dev bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "dev's update exited $?: $out"
-          ! echo "$out" | grep -q 'notice: The admin changed' || fail "the notice came again"
-          echo "$out" | grep -q 'waiting for you to run the installer' || fail "dev's update didn't see the pending policy change"
+          echo "$out" | grep -q 'notice: the policy files would replace files the kit' || fail "no notice for dev's policy files: $out"
+          out=$(as_dev bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "dev's update exited $?: $out"
+          ! echo "$out" | grep -q 'notice: the policy files' || fail "the notice came again"
+          echo "$out" | grep -q 'notice sent before' || fail "dev's update didn't see the pending policy change"
+          echo "== passed"
+          EOF
+
+      # Two users, one machine. The first user's uninstall is per-user: the second user's files stay, and the machine part is run
+      # separately, by a person with sudo, which lists the other users with the kit (their 0750 home included).
+      - name: A second user's files survive the first user's uninstall
+        run: |
+          docker run -i --rm -e DATABRICKS_HOST -e DATABRICKS_CLIENT_ID -e DATABRICKS_CLIENT_SECRET -e PROBE_BEARER \
+            ${UV_DEFAULT_INDEX:+-e UV_DEFAULT_INDEX} ${NPM_REGISTRY:+-e npm_config_registry=$NPM_REGISTRY} \
+            cap/installer-test:ci bash -s <<'EOF'
+          set -euo pipefail
+          export DATABRICKS_BEARER="$PROBE_BEARER"
+          fail() { echo "FAIL: $*"; exit 1; }
+          useradd -m dev && useradd -m nosudo && chmod 0750 /home/nosudo
+          as_dev() { runuser -p -u dev -- env HOME=/home/dev PATH=/usr/local/bin:/usr/bin:/bin CAP_KIT_SWITCHED=1 "$@"; }
+          as_nosudo() { runuser -p -u nosudo -- env HOME=/home/nosudo PATH=/usr/local/bin:/usr/bin:/bin CAP_KIT_SWITCHED=1 "$@"; }
+          echo "== root installs; dev (no sudo) installs over the same files; nosudo (home 0750) too"
+          bash /opt/cap/install.sh --env dev --no-schedule </dev/null >/tmp/root-install.out 2>&1 || fail "root install"
+          as_dev bash /opt/cap/install.sh --env dev --no-schedule </dev/null >/tmp/dev-install.out 2>&1 || fail "dev install"
+          as_nosudo bash /opt/cap/install.sh --env dev --no-schedule </dev/null >/tmp/nosudo-install.out 2>&1 || fail "nosudo install"
+          echo "== dev uninstalls: its tools go, root's tools and the machine-wide files stay"
+          as_dev bash /opt/cap/install.sh --uninstall </dev/null >/tmp/dev-uninstall.out 2>&1 || fail "dev uninstall"
+          [ ! -e /home/dev/.local/bin/ug ] || fail "dev's ug is still there"
+          [ -x /root/.local/bin/ug ] || fail "root's ug went with dev's uninstall"
+          [ -s /etc/codex/requirements.toml ] && [ -s /etc/claude-code/managed-settings.d/50-cap-gateway.json ] || fail "dev's uninstall removed the machine-wide files"
+          echo "== root uninstalls (per-user): the machine-wide files are still there, and the uninstall names the machine part"
+          bash /opt/cap/install.sh --uninstall </dev/null >/tmp/root-uninstall.out 2>&1 || fail "root uninstall"
+          grep -q 'uninstall-machine' /tmp/root-uninstall.out || fail "root's uninstall doesn't name the machine part"
+          [ -s /etc/codex/requirements.toml ] || fail "root's uninstall removed the machine-wide files"
+          echo "== the machine part, as root with --yes: it lists nosudo (a 0750 home), removes the files and the record"
+          bash /opt/cap/install.sh --uninstall-machine --yes </dev/null >/tmp/machine.out 2>&1 || fail "machine part: $(cat /tmp/machine.out)"
+          grep -q 'appear to have the kit: nosudo' /tmp/machine.out || fail "the machine part doesn't list nosudo: $(cat /tmp/machine.out)"
+          [ ! -e /etc/codex/requirements.toml ] && [ ! -e /etc/claude-code/managed-settings.d/50-cap-gateway.json ] || fail "the machine part left the files"
+          [ ! -e /etc/cap-kit/record ] || fail "the record is still there"
+          echo "== passed"
+          EOF
+
+      # Takes over a machine with the pieces --uninstall must put back: a file in /etc/codex the kit didn't install, the developer's own
+      # databricks link (to an older CLI), and a ug already installed at the pinned commit. A terminal (script) answers yes to the takeover.
+      - name: Takeover, update and uninstall
+        run: |
+          docker run -i --rm -e DATABRICKS_HOST -e DATABRICKS_CLIENT_ID -e DATABRICKS_CLIENT_SECRET -e PROBE_BEARER \
+            ${UV_DEFAULT_INDEX:+-e UV_DEFAULT_INDEX} ${NPM_REGISTRY:+-e npm_config_registry=$NPM_REGISTRY} \
+            cap/installer-test:ci bash -s <<'EOF'
+          set -euo pipefail
+          export DATABRICKS_BEARER="$PROBE_BEARER"
+          fail() { echo "FAIL: $*"; exit 1; }
+          echo "== the machine before the install"
+          mkdir -p /etc/codex && printf 'foreign-corporate-requirements\n' > /etc/codex/requirements.toml
+          mkdir -p /etc/unitygateway && printf '{"workspace": "https://other.example.com", "config": {}}\n' > /etc/unitygateway/managed-settings.json
+          curl -LsSf https://astral.sh/uv/install.sh | sh >/tmp/uv.log 2>&1 || fail "uv"
+          export PATH="$HOME/.local/bin:$PATH"
+          ug_commit=$(databricks fs cat dbfs:/Volumes/austin_choi_coding_agent_sandbox/cap_gateway/clients/config/dev/client.json \
+            | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>process.stdout.write(JSON.parse(d).ug.commit))')
+          uv tool install "git+https://github.com/databricks/unity-gateway@$ug_commit" >/tmp/ug-pre.log 2>&1 || { tail -5 /tmp/ug-pre.log; fail "pre-install ug"; }
+          # The restored ug must have the same contents as this one (a restore from uv's ?rev= form installs main's head instead).
+          ug_hash() { find "$(uv tool dir)/unity-gateway" -name managed_files.py -path '*ucode*' | head -1 | xargs sha256sum | cut -c1-16; }
+          ug_before_hash=$(ug_hash)
+          mkdir -p /opt/cap-test && printf '#!/bin/bash\nif [ "$1" = --version ]; then echo "Databricks CLI v0.0.1"; else exec /usr/local/bin/databricks "$@"; fi\n' > /opt/cap-test/databricks-old
+          chmod +x /opt/cap-test/databricks-old && ln -sfn /opt/cap-test/databricks-old "$HOME/.local/bin/databricks"
+          echo "== install, with a terminal that answers yes"
+          printf 'y\n' | script -qefc "bash /opt/cap/install.sh --env dev --no-schedule" /dev/null > /tmp/takeover.out 2>&1 || { tr -d '\r' < /tmp/takeover.out | tail -20; fail "install"; }
+          grep -q 'kept /etc/codex/requirements.toml' /tmp/takeover.out || fail "the foreign file wasn't kept"
+          grep -q 'command = "ug"' /etc/codex/requirements.toml || fail "codex requirements isn't the kit's"
+          [ -L "$HOME/.local/bin/databricks.before-cap-kit" ] || fail "the developer's databricks link wasn't moved aside"
+          [ ! -e /etc/unitygateway/managed-settings.json ] || fail "the other workspace's ug policy file wasn't taken over"
+          echo "== the updater, nothing changed"
+          out=$(CAP_KIT_SWITCHED=1 bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "update exited $?: $out"
+          ! echo "$out" | grep -E '^==> (Databricks CLI|Claude Code|uv$|ug [0-9a-f]|ug configure|policy files)' || fail "the updater redid work"
+          echo "== uninstall: per-user, then the machine part (which puts the other workspace's ug policy and the foreign file back)"
+          bash /opt/cap/install.sh --uninstall </dev/null || fail "uninstall"
+          bash /opt/cap/install.sh --uninstall-machine --yes </dev/null || fail "machine uninstall"
+          grep -q 'other.example.com' /etc/unitygateway/managed-settings.json || fail "the other workspace's ug policy file wasn't put back"
+          [ "$(ug_hash)" = "$ug_before_hash" ] || fail "the ug put back has other contents than the one before (main's head, not the pin?)"
+          grep -qxF 'foreign-corporate-requirements' /etc/codex/requirements.toml || fail "the foreign file wasn't put back"
+          [ ! -e /etc/codex/managed_config.toml ] && [ ! -e /etc/codex/model-catalog.json ] || fail "the kit's Codex files are still there"
+          [ ! -e /etc/claude-code/managed-settings.d/50-cap-gateway.json ] || fail "the kit's Claude Code drop-in is still there"
+          [ "$(readlink "$HOME/.local/bin/databricks")" = /opt/cap-test/databricks-old ] || fail "the developer's databricks link wasn't put back"
+          [ -x "$HOME/.local/bin/ug" ] || fail "the ug that was there before wasn't put back"
+          [ ! -e "$HOME/.local/bin/claude" ] || fail "the kit's claude is still there"
+          [ -x "$HOME/.local/bin/uv" ] || fail "uv (not the kit's to remove) was removed"
+          [ ! -e "$HOME/.local/state/cap-kit" ] || fail "the installer's state is still there"
           echo "== passed"
           EOF
