@@ -1,0 +1,40 @@
+# A Harbor task made from one merged pull request (evals/harbor/skills/task-from-pr).
+schema_version = "1.4"
+artifacts = ["/app"]
+
+[task]
+name = "acme/billing-pr431"
+version = "1.0.0"
+description = "Support usage tiers in price plans"
+authors = []
+keywords = ["from-pr", "python", "billing", "tiers"]
+
+[metadata]
+kind = "feature"
+difficulty = "medium"
+category = "programming"
+tags = ["customer-task"]
+source_repo = "https://github.com/acme/billing"
+source_pr = "https://github.com/acme/billing/pull/431"
+base_sha = "0431aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+merge_sha = "0431bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+license = "LicenseRef-Proprietary"
+
+[verifier]
+timeout_sec = 300.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

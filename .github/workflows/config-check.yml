@@ -29,6 +29,13 @@ on:
       - "infra/terraform/workspace/variables.tf"
       - "infra/terraform/workspace/README.md"
       - "evals/harbor/tasks/components/kit-admin/**"
+      # The kit-evals eval's fixture (its fixture-paths.txt), and the fixture itself.
+      - "evals/harbor/tasks/components/kit-evals/**"
+      - "evals/harbor/gate.py"
+      - "evals/harbor/suites/calibrated*"
+      - "evals/harbor/skills/task-from-pr/**"
+      - "evals/harbor/task-template/**"
+      - "bundles/evals/resources/**"
       - ".github/workflows/config-check.yml"
   workflow_dispatch:
 
@@ -99,19 +106,19 @@ jobs:
             if [ "$a" = "$b" ]; then echo "$stub matches $shared"; else echo "::error file=$stub::name or description differs from $shared"; status=1; fi
           done
           exit $status
-      # The kit-admin skill's component eval runs against a copy of the kit's files (environment/app of the task below, paths in its
-      # fixture-paths.txt). It must equal the repository, or the eval keeps passing against an old install procedure; refresh it as that
-      # folder's README says. Only in the kit's own repository: an adopter's step 2 adds its environment's policy folders and bundle
-      # targets, so the copy can never match there.
-      - name: The kit-admin eval's fixture matches the repository
+      # The admin skills' component evals (kit-admin, kit-evals) run against copies of the kit's files (environment/app of each task,
+      # paths in its fixture-paths.txt). They must equal the repository, or an eval keeps passing against an old procedure; refresh them
+      # as the kit-admin task's environment/README.md says. Only in the kit's own repository: an adopter's step 2 adds its environment's
+      # policy folders and bundle targets, so the copies can never match there.
+      - name: The admin skills' eval fixtures match the repository
         id: kit-fixture
         if: github.repository == 'auschoi96/coding-agent-platform'
         shell: bash
         run: |
           status=0
-          env_dir=evals/harbor/tasks/components/kit-admin/install-files/environment
-          list="$env_dir/fixture-paths.txt"
-          [ -f "$list" ] || { echo "no $list"; exit 0; }
+          for list in evals/harbor/tasks/components/*/*/environment/fixture-paths.txt; do
+          [ -f "$list" ] || continue
+          env_dir=$(dirname "$list")
           while read -r p; do
             [ -n "$p" ] || continue
             if [ ! -e "$p" ]; then echo "::error file=$list::$p is listed but isn't in the repository"; status=1; continue; fi
@@ -125,7 +132,9 @@ jobs:
             while read -r p; do case "$f" in "$p" | "$p"/*) listed=1; break ;; esac; done < "$list"
             [ $listed = 1 ] || { echo "::error file=$list::$env_dir/app/$f isn't under a listed path"; status=1; }
           done < <(cd "$env_dir/app" && find . -type f | sed 's#^\./##')
-          [ $status = 0 ] && echo "the fixture matches the repository ($(grep -c . "$list") paths)"
+          echo "$env_dir: $(grep -c . "$list") listed paths checked"
+          done
+          [ $status = 0 ] && echo "the fixtures match the repository"
           exit $status
       - name: MCP servers and skills agree with the allowlists and skills/
         shell: bash
@@ -190,6 +199,25 @@ jobs:
             [ -z "$bad" ] || fail "$drop" "$env: defaults not in Claude Code's model_services: $bad"
             echo "$env: Claude Code lists $(jq -r 'length' <<< "$want") models in the config and the drop-in"
           done
+          exit $status
+      # Quickstart step 2 appends each environment's target by hand, and a root variable without a default that a target leaves unset
+      # fails only at deploy. Every target sets each such variable (yq v4; offline).
+      - name: Bundle targets set every variable without a default
+        id: bundle-targets
+        shell: bash
+        run: |
+          status=0
+          for f in bundles/*/databricks.yml; do
+            req=$(yq -r '.variables // {} | to_entries[] | select(.value | has("default") | not) | .key' "$f")
+            for t in $(yq -r '.targets // {} | keys | .[]' "$f"); do
+              have=$(E="$t" yq -r '.targets[env(E)].variables // {} | keys | .[]' "$f")
+              while IFS= read -r k; do
+                [ -n "$k" ] || continue
+                grep -qxF "$k" <<< "$have" || { echo "::error file=$f::target $t doesn't set $k, which has no default"; status=1; }
+              done <<< "$req"
+            done
+          done
+          [ $status = 0 ] && echo "every bundle target sets the variables that have no default"
           exit $status
       # config/<env>/client.json is the admin's one place for the versions developer machines run. Each environment's eval Jobs test
       # them (its bundles/evals target), and every eval target has an environment; the kit's own copies (client image, harbor_job.py's

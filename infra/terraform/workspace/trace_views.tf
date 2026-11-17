@@ -18,6 +18,11 @@ locals {
     sensitive_pattern = var.sensitive_tool_pattern
     # Claude Code: <tool_use_error> and Bash's "Exit code N"; Codex: "Process exited with code N" (measured 2026-11-10).
     error_pattern = "<tool_use_error>|^Exit code [1-9]|Process exited with code [1-9]"
+    # A call to a tool the harness doesn't have (Arena's tool hallucination): Claude Code 2.1.312 "<tool_use_error>Error: No such tool available:
+    # <name>", Codex 0.166.0 "unsupported call: <name>" (openai/codex rust-v0.166.0, commit 6ff1e1c, codex-rs/core/src/tools/registry.rs:
+    # 1098-1099). Anchored: the text also appears inside files and logs an agent reads. The same messages as the eval trials'
+    # tool_hallucinations (evals/harbor/cap_harbor/results.py).
+    unknown_tool_pattern = "^<tool_use_error>Error: No such tool available:|^unsupported (custom tool )?call:"
     # Claude Code's permission refusals. Codex's weren't seen: its eval trials run in bypass mode (gap 47).
     denied_pattern = "(?i)permission to use .* has been denied|haven.t granted it yet|doesn.t want to proceed"
     # Polling tools repeat identical calls by design, so they don't count toward a loop.

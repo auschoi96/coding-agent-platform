@@ -14,10 +14,15 @@ harnesses and the managed files on their machines, from your MDM or with the kit
   - a clone of this repository;
   - Databricks CLI 1.24 or later (`databricks version`);
   - Terraform 1.17.x;
-  - `jq`, `perl`, and bash or zsh;
+  - `jq`, `yq` (v4), `perl`, and bash or zsh;
   - a CLI profile that signs you in as that admin (`databricks auth login --host <workspace URL> --profile <name>`).
 
 `docs/prerequisites.md` lists what the account, workspace and network need. Run every command below from the repository's root folder.
+
+Steps 0 to 2, 6 and 8 have all five parts, in this order: **Runs as** says who runs it; **Changes, costs, undo** says what it does;
+**Done when** is read-only, each line printing `true` or a value, so you (or an agent) can tell where the install stands; **Do** is the
+work; **Check** says what to look at afterwards. A `false` in Done when means the step isn't finished. Steps 3 to 5 have Done when and
+Check around their deploys. Sections 7, 9 and 10 are optional or upkeep and have neither.
 
 **With an agent instead.** Open this repository in Claude Code or Codex and ask it to install the kit. Its admin skill
 (`.agents/skills/kit-admin`) follows this guide: it asks for your values and decisions, runs the pre-flight checks and the steps an agent
@@ -31,9 +36,9 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 
 | Principal | Access |
 |---|---|
-| `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway`, `system.billing` and the unified trace table. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
+| `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway`, `system.billing` and the unified trace table. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set, and runs `cap-evals-on-change`, which only starts the eval Jobs. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
 | `cap-probe` | Consumer entitlement. `USE CATALOG`. `EXECUTE` on the three org services. Read and write on the opt-in tracing tables. `READ VOLUME` on `cap_gateway.clients`. |
-| `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Reads the session and transcript views. Runs the eval Jobs and the daily online review. |
+| `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Reads the session and transcript views. `READ VOLUME` on `cap_gateway.clients` (a change run's deploy check reads the change manifest). Runs the eval Jobs and the daily online review. |
 | `cap-provisioning` (optional, for rollout with MDM, step 8) | Workspace access only. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services. Its secret is limited to the `ai-gateway:read` and `unity-catalog:read` scopes, which can read the config and list models but can't call a model (checked: inference requests fail with 403). |
 | The command center app's service principal (created with the app in step 3) | `USE CATALOG`, plus `USE SCHEMA` and `READ_METADATA` on `cap_gateway`: enough to list the org services and read who can call them, not to call them. Everything else the app reads, it reads as the admin who opens it. |
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, and `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
@@ -52,8 +57,10 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 - A Lakebase project `cap-tfstate`, which holds Terraform's state.
 - A Databricks App `cap-admin`, the command center: read-only pages for evals, deployments, models and access, the fleet and what
   changed (`bundles/admin/README.md`).
-- Two dashboards, ten SQL alerts, one Genie space, and five eval Jobs. The five usage alerts and the two Jobs with a nightly schedule
-  start paused; the three eval alerts and the two online alerts run once a day, and so does the online review (`cap-session-review`).
+- Two dashboards, ten SQL alerts, one Genie space, and six eval Jobs. The five usage alerts, the two Jobs with a nightly schedule and the
+  change trigger (`cap-evals-on-change`) start paused, and so does the canary-missing alert, which watches the nightly canary. Once a day
+  run the two other eval alerts (eval regression, eval infra errors) and the two online alerts, plus the online review
+  (`cap-session-review`): four alerts in all.
 
 `bundles/core` and Terraform create the eval objects even if you skip the eval layer; skipping it only skips step 5's second command.
 
@@ -79,14 +86,35 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
   a lot of text. They look back 30 days (Terraform `trace_view_days`). The eval dashboard's session pages and the two online alerts
   query them on `cap-evals`; the daily review reads them from its Job's serverless compute.
 - **Model tokens:** pay per token, for everything developers send through the org services.
-- **The nightly eval run,** once you unpause it (step 7): about $1.60 a night at list price on the default suites, plus about an hour of serverless compute per Job.
+- **The nightly eval run,** once you unpause it (step 6): about $13.50 a night at list price on the default suite (`suites/calibrated.yaml`, 10 tasks × 5 attempts
+  per harness: about $4.30 for Claude Code and $9.20 for Codex), plus about an hour of serverless compute per Job. Each run after an applied change costs the same.
 
 **How long it takes:** not measured yet; the first clean-room install will record it.
 
 **How to undo it:** section 10. It deletes the eval history and the Terraform state.
 
 ## 0. Write down your values
-Every later step reads them from one file outside the repository. It holds no secrets. Create `~/cap-values.sh`:
+**Runs as:** your admin profile (`KIT_PROFILE`), in your own terminal. Reads only.
+
+**Changes, costs, undo:** writes `~/cap-values.sh`, outside the repository, and nothing in the workspace. The lookups below don't start a
+warehouse. Undo: delete the file.
+
+**Done when** (read-only):
+```bash
+source ~/cap-values.sh 2>/dev/null
+missing=$(for v in KIT_ENV KIT_HOST KIT_PROFILE KIT_CATALOG KIT_WAREHOUSE_ID KIT_WORKSPACE_ID KIT_ACCOUNT_ID KIT_ADMIN_EMAIL KIT_DEVELOPERS KIT_TRACE_TABLE; do [ -n "$(printenv "$v")" ] || echo "$v"; done)
+echo "values missing: ${missing:-none}"
+echo "KIT_ENV is not dev: $([ "$KIT_ENV" != dev ] && echo true || echo false)"
+```
+
+**Do.** First pick the kit catalog. These are the managed catalogs with storage that you own, or own through a group (names only, 20 at
+most). A catalog someone else owns, where you hold `MANAGE`, doesn't show here: ask its owner.
+```bash
+me=$(databricks current-user me -o json)
+databricks catalogs list -o json | jq -r --argjson me "$me" '([$me | .userName] + [$me | .groups[]?.display]) as $mine
+  | .[] | select(.catalog_type == "MANAGED_CATALOG" and (.storage_root or .storage_location) and (.owner as $o | $mine | index($o) != null)) | .name' | head -20
+```
+Pre-flight check 3 then checks the one you choose. Create `~/cap-values.sh`:
 
 ```bash
 export KIT_ENV=prod                                       # a name for this installation: lowercase, no spaces, not "dev" (the kit's own)
@@ -107,21 +135,50 @@ Load it and look up the IDs:
 source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
 databricks metastores current -o json | jq -r .workspace_id                 # workspace ID
 databricks warehouses list -o json | jq -c '.[] | {id, name}'               # pick a warehouse
-databricks api post /api/2.0/sql/statements -o json --json "{\"warehouse_id\": \"$KIT_WAREHOUSE_ID\", \"statement\": \"SELECT account_id FROM system.billing.usage LIMIT 1\", \"wait_timeout\": \"30s\"}" | jq -r '.result.data_array[0][0]'   # account ID
+A=$(databricks auth describe -o json | jq -r '.details.configuration.account_id.value // empty')   # account ID: your profile's
+[ -n "$A" ] || A=$(databricks catalogs get $KIT_CATALOG -o json | jq -r '.storage_root // .storage_location // empty' | sed -n 's#.*/uc/\([0-9a-f-]\{36\}\)/.*#\1#p')
+echo "account ID: ${A:-not found}"
 ```
 
-The account ID query uses the warehouse ID, so fill that in and `source` the file first. If the query prints `null`, the account console
-shows the account ID in your user menu. Edit the file and `source ~/cap-values.sh` again.
+The account ID comes from your profile, or from the kit catalog's storage path (`s3://…/uc/<account ID>/…`), so no warehouse starts.
+If it prints `not found`, the account console shows it in your user menu. Put it in the file, then `source ~/cap-values.sh` again.
 
 `KIT_DEVELOPERS` must be an account-level group or a user, not a workspace-local group: Unity Catalog grants go to account principals.
 
 **Run the pre-flight checks** in `docs/prerequisites.md` in the same terminal. They're read-only and find a missing preview, model,
 Lakebase or Sandboxes before anything is created.
 
+**Check:** the values-missing line prints `none` and `KIT_ENV is not dev` prints `true`. Otherwise edit the file and source it again.
+
 ## 1. Create the kit's service principals (workspace admin)
 `cap-ci` deploys everything, so it has to exist before the first deploy, which also refers to the other two
-(`infra/terraform/workspace/README.md`, "Bootstrap"). In the terminal from step 0:
+(`infra/terraform/workspace/README.md`, "Bootstrap"). Its secret is what steps 3 to 5 sign in with, so you'll meet "the cap-ci
+terminal" there: a new terminal window, set up with `cap-ci`'s client ID and secret, in which every command runs as `cap-ci`.
 
+**Runs as:** your admin profile for the service principals and the reads; the workspace UI for the `admins` membership and `cap-eval`'s
+Manager role; the catalog's owner or a metastore admin for any grant you don't hold (prepare it for them).
+
+**Changes, costs, undo:** creates the service principals `cap-ci`, `cap-probe` and `cap-eval` (plus any optional ones), appends their IDs to
+`~/cap-values.sh`, grants `cap-ci` four privileges on the kit catalog, adds it to `admins`, and makes it a manager of `cap-eval`. No
+compute runs. Undo: `databricks service-principals delete <id>`, the grants with `"remove"` in place of `"add"`, and the UI changes reversed.
+After step 4, `cap-eval`'s rule set belongs to Terraform, so take the Manager role back there, not in the UI.
+
+**Done when** (read-only, your profile; each line prints `true` or a value):
+```bash
+source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+for n in cap-ci cap-probe cap-eval; do echo "$n: exactly one service principal: $(databricks service-principals list --filter "displayName eq \"$n\"" -o json | jq 'length == 1')"; done
+echo "cap-ci's IDs in the values file: $([ -n "$CAP_CI_APP_ID" ] && [ -n "$CAP_CI_ID" ] && echo true || echo false)"
+echo "KIT_FOLDER in the values file: $([ -n "$KIT_FOLDER" ] && echo true || echo false)"
+echo "cap-ci's catalog privileges: $(databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] as $p | all(["USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA"][]; . as $x | ($p | index($x) != null or index("ALL_PRIVILEGES") != null)) and ($p | index("MANAGE") != null)')"
+for s in system.ai_gateway system.billing; do echo "cap-ci reads $s: $(databricks grants get-effective schema $s --principal $CAP_CI_APP_ID -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null or index("ALL_PRIVILEGES") != null')"; done
+echo "cap-ci reads the trace table: $(databricks grants get-effective table $KIT_TRACE_TABLE --principal $CAP_CI_APP_ID -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null or index("ALL_PRIVILEGES") != null')"
+echo "cap-ci in admins: $(G=$(databricks groups list --filter 'displayName eq "admins"' -o json | jq -r '.[0].id'); databricks groups get "$G" -o json | jq --arg id "$CAP_CI_ID" '[.members[]?.value] | index($id) != null')"
+echo "cap-ci is a Manager of cap-eval: $(databricks api get "/api/2.0/preview/accounts/access-control/rule-sets?name=accounts/$KIT_ACCOUNT_ID/servicePrincipals/$CAP_EVAL_APP_ID/ruleSets/default&etag=" -o json | jq --arg p "servicePrincipals/$CAP_CI_APP_ID" '[.grant_rules[]? | select(.role == "roles/servicePrincipal.manager") | .principals[]] | index($p) != null')"
+```
+The last two match by ID, not name: two installs in one account can each have a `cap-ci`. The rule-set read is a GET; it works with a workspace
+profile.
+
+**Do.**
 ```bash
 for name in cap-ci cap-probe cap-eval; do databricks service-principals create --display-name $name; done
 # Only if you'll build your own eval task images (step 7):
@@ -140,17 +197,21 @@ as `cap-eval`, and `bundle validate --strict` refuses it ("writable by all works
 
 Run the `create` loop once; a second run makes a second SP of each name. If the list shows other SPs whose names start with `cap-`, delete
 their lines from the file. Then:
-- **Add `cap-ci` to the workspace `admins` group**: Settings > Identity and access > Groups > `admins` > Add members. It manages the other
-  SPs' entitlements and publishes the coding-agent config. From then on, Terraform keeps the membership (`databricks_group_member.ci_admin`).
+- **Add `cap-ci` to the workspace `admins` group** (the UI): Settings > Identity and access > Groups > `admins` > Add members. The picker
+  shows display names, and another install in the same account may have a `cap-ci` too: choose the one whose ID is `$CAP_CI_ID`
+  (`grep CAP_ ~/cap-values.sh` prints it), then check the admins line of Done when. It manages the other SPs' entitlements and publishes the
+  coding-agent config. From then on, Terraform keeps the membership (`databricks_group_member.ci_admin`).
 - **Grant `cap-ci` the kit catalog.** The catalog's owner, someone with `MANAGE` on it, or a metastore admin runs:
   ```bash
   databricks grants update catalog $KIT_CATALOG --json "{\"changes\": [{\"principal\": \"$CAP_CI_APP_ID\", \"add\": [\"USE_CATALOG\", \"USE_SCHEMA\", \"CREATE_SCHEMA\", \"MANAGE\"]}]}"
   ```
   Terraform keeps exactly these four afterwards (`databricks_grant.catalog_ci`). Transferring ownership of the catalog to `cap-ci` also
   works, but then you lose the owner's rights.
-- **Make `cap-ci` a manager of `cap-eval`**: the service principal's Permissions tab, Service Principal: Manager. You created `cap-eval`, so
-  you hold that role. Terraform takes the rule set over in step 4 and needs to be allowed to; if step 4 fails with a permission error on
-  `databricks_access_control_rule_set.eval`, this grant is missing.
+- **Make `cap-ci` a manager of `cap-eval`** (the UI): Settings > Identity and access > Service principals > `cap-eval` (find it by its
+  application ID, `$CAP_EVAL_APP_ID`) > Permissions > grant the role **Service Principal: Manager** to `cap-ci`, picked by its application
+  ID as above. You created `cap-eval`, so you hold that role. Terraform takes the rule set over in step 4 and needs to be allowed to; if
+  step 4 fails with a permission error on `databricks_access_control_rule_set.eval`, this grant is missing. The Done when line
+  "a Manager of cap-eval" checks it without the UI.
 - **System tables.** If pre-flight check 8 printed `true` for both schemas, skip this. Otherwise a metastore admin runs this, and again
   with `system.billing`:
   ```bash
@@ -167,17 +228,44 @@ their lines from the file. Then:
   plus `USE_CATALOG` and `USE_SCHEMA` on its catalog and schema the same way (`grants update catalog`, `grants update schema`). Who else
   reads the table, a row filter and a retention policy are its owner's choice: Databricks keeps it forever unless someone sets one.
 - **Mint `cap-ci`'s OAuth secret** for steps 3 to 5. `cap-ci` is a workspace admin, so treat this as an admin credential. It's shown once
-  and expires; keep it in your password manager or CI secret store, never in the repository:
+  and expires; keep it in your password manager or CI secret store, never in the repository. Pass the lifetime explicitly: the documented
+  default is 730 days (63072000s), and a workspace can set its own. `7776000s` is 90 days:
   ```bash
-  databricks service-principal-secrets-proxy create $CAP_CI_ID -o json | jq -r .secret | pbcopy    # macOS clipboard; Linux: xclip -selection clipboard
+  databricks service-principal-secrets-proxy create $CAP_CI_ID --lifetime 7776000s -o json | jq -r .secret | pbcopy    # macOS clipboard; Linux: xclip -selection clipboard
   databricks service-principal-secrets-proxy list $CAP_CI_ID -o json | jq -c '.[] | {id, expire_time}'
   ```
+  The `list` runs right after the mint, and on a first install it prints exactly one row. Two rows mean something else minted a secret for
+  `cap-ci`: find out what before step 3, because you can't tell from a secret's value which one it is. Write the row's expiry date down; step 4 records it.
+
   With GitHub Actions, pipe the secret to `gh secret set DATABRICKS_CLIENT_SECRET` instead. When you set up the scheduled probes, do the
   same for `cap-probe` (`$CAP_PROBE_ID`, `CAP_PROBE_CLIENT_SECRET`). Section 9 covers rotation.
 
+  > **How the `cap-ci` secret works.** You mint it here and keep it in your password manager. In step 3 you open a new terminal (the
+  > "cap-ci terminal"), run that block, and paste the secret when it asks: the block sets `DATABRICKS_CLIENT_ID` to `cap-ci` and
+  > `DATABRICKS_CONFIG_FILE` to `/dev/null`, so the terminal signs in as `cap-ci` and ignores your own profile. Step 4 gives the same secret
+  > to Terraform. Why `cap-ci` and not you: it owns the model services and the bundle state, and a service's owner can't be changed later
+  > (gap 46), so deploys have to run as it. You only need the secret again to deploy, or to rotate it (section 9).
+
+**Check:** every line of Done when prints `true` (the Manager line can't be `true` until its UI step is done). A `false` names the missing
+step; the usual ones are the admins membership of the wrong `cap-ci` (compare IDs, not names) and a Manager grant made to the other one.
+
 ## 2. Put your values in the repository
-On a branch of your clone, in the same terminal. Run each block once; to redo one, first delete what it made (the `$KIT_ENV` file or
-folders, or the target it appended).
+**Runs as:** you, in a branch of your clone and the terminal from step 0. No workspace calls.
+
+**Changes, costs, undo:** adds `infra/terraform/workspace/env/$KIT_ENV.tfvars`, the environment folders under `config/` and `policies/`, and
+one target per bundle, all in your clone; nothing in the workspace, nothing costs anything. Undo: `git switch main`, delete the branch,
+and remove the new files (`git clean -n` lists them first).
+
+**Done when** (read-only, in the clone):
+```bash
+source ~/cap-values.sh
+echo "tfvars for $KIT_ENV: $(test -f infra/terraform/workspace/env/$KIT_ENV.tfvars && echo true || echo false)"
+for d in config policies/claude policies/claude/tracing policies/codex; do echo "$d/$KIT_ENV: $(test -d $d/$KIT_ENV && echo true || echo false)"; done
+echo "tracing file named for $KIT_ENV: $(test -f policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-$KIT_ENV.json && echo true || echo false)"
+for b in core admin telemetry evals; do echo "bundles/$b has target $KIT_ENV: $(yq -r ".targets | has(\"$KIT_ENV\")" bundles/$b/databricks.yml)"; done
+```
+
+**Do.** Run each block once; to redo one, first delete what it made (the `$KIT_ENV` file or folders, or the target it appended).
 
 ```bash
 cat > infra/terraform/workspace/env/$KIT_ENV.tfvars <<EOF
@@ -215,7 +303,7 @@ for d in config policies/claude policies/claude/tracing policies/codex; do
   cp -R $d/dev $d/$KIT_ENV
   find $d/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandbox#$KIT_CATALOG#g; s#https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com#$KIT_HOST#g; s#/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2#${KIT_FOLDER#/Workspace}#g" {} +
 done
-grep -rnE 'austin_choi|fe-sandbox|78e2dd54' config/$KIT_ENV policies/claude/$KIT_ENV policies/claude/tracing/$KIT_ENV policies/codex/$KIT_ENV   # prints nothing
+mv policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-dev.json policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-$KIT_ENV.json
 ```
 
 The `dev` files also list the kit workspace's own extra services (`bundles/core/resources/model_services_dev.yml`), which your target
@@ -297,8 +385,6 @@ cat >> bundles/evals/databricks.yml <<EOF
       alert_email: $KIT_ADMIN_EMAIL
       integrity_reviewers: $KIT_ADMIN_EMAIL
       session_reviewers: $KIT_ADMIN_EMAIL
-      # The default eval suites start from task images in the kit's own registry: keep the nightly run off until yours exist (step 7).
-      canary_pause_status: PAUSED
 EOF
 ```
 
@@ -318,6 +404,16 @@ workflows under `.github/workflows/` carry the kit's own workspace values in the
 - the workflows run on `runs-on: [self-hosted, cap-dev]`: register a runner with those labels, or change them. With an IP access list,
   hosted runners can't reach the workspace, so the runner has to be inside your network, and it needs port 5432 to the Lakebase endpoint;
 - `probes.yml` runs on a schedule as soon as it's on the default branch: disable it until its runner and `CAP_PROBE_CLIENT_SECRET` exist.
+
+**Check:** the kit workspace's own names and IDs must not be left in your copies. The markers are the dev host, the dev catalog and every ID
+in `infra/terraform/workspace/env/dev.tfvars` (its own file, so the list stays current). The output lists the files that still have one, then
+`dev leftovers: none`:
+```bash
+DEV=$(perl -ne 'print "$1|" if /^\s*(?:catalog|workspace_host)\s*=\s*"(?:https:\/\/)?([^"\/]+)/; print "$1|" while /"([0-9a-f]{8}-[0-9a-f-]{27}|[0-9]{10,}|[0-9a-f]{16})"/g' infra/terraform/workspace/env/dev.tfvars)
+DEV=${DEV%|}
+if grep -rlE "$DEV" config/$KIT_ENV policies/claude/$KIT_ENV policies/claude/tracing/$KIT_ENV policies/codex/$KIT_ENV; then echo "dev leftovers: listed above"; else echo "dev leftovers: none"; fi
+```
+Then the **Done when** block above should print `true` on every line.
 
 ## 3. Deploy `bundles/core` and `bundles/admin` as `cap-ci`
 Deploy core as `cap-ci` so that `cap-ci` owns the model services: a model service's owner can't be changed later (gap 46), and the
@@ -339,6 +435,20 @@ The app's `bundle run` deploys its code. A later `bundle deploy` ships new code 
 `bundle run cap_admin` after every deploy of `bundles/admin` (CI does). The Databricks Apps platform installs and builds the app; the run
 ends with its URL. Never deploy a bundle from a person's profile. Bundle state is per deployer, so a later deploy as `cap-ci` would try to create everything
 again.
+
+**Done when** (read with your profile in your own terminal, after the deploys):
+```bash
+source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+echo "cap_* schemas (seven): $(databricks schemas list $KIT_CATALOG -o json | jq '[.[]?.name | select(startswith("cap_"))] | length')"
+for s in coding_default coding_fast coding_codex; do echo "$s is owned by cap-ci: $(databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.$s -o json | jq --arg a "$CAP_CI_APP_ID" '.effective_owner == $a')"; done
+echo "cap-evals warehouse: $(databricks warehouses list -o json | jq 'any(.[]?; .name == "cap-evals")')"
+echo "cap-tfstate project: $(databricks postgres get-project projects/cap-tfstate -o json >/dev/null 2>&1 && echo true || echo false)"
+echo "command center state: $(databricks apps get cap-admin -o json | jq -r '.app_status.state')"
+```
+
+**Check:** each service's owner is `cap-ci`'s application ID, not yours: an owner can't be changed later (gap 46). If a service read fails
+with a permission error, run the same line in the cap-ci terminal. The command center prints `RUNNING`, and its URL is
+`databricks apps get cap-admin -o json | jq -r .url`.
 
 ## 4. Apply `infra/terraform/workspace` as `cap-ci`
 Terraform grants the access in the table above (the command center's service principal included, found by `admin_app_name`), sets the
@@ -375,6 +485,21 @@ Terraform changes go through it: `terraform-workspace.yml` applies only the plan
 Then, in your own terminal, record the expiry of the secrets you minted in step 1 for the admin command center (section 9): only an
 SP's manager can list its secrets, so `cap-ci` and CI can't.
 
+**Done when** (read with your profile, in your own terminal):
+```bash
+source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+keys='{default_agent, enabled_agents, mcp_servers, skills, smart_defaults} | with_entries(select(.value != null))'
+pub=$(databricks api get /api/ai-gateway/v2/coding-agent-configs -o json | jq -S ".coding_agent_configs[0] | $keys")
+repo=$(jq -S "$keys" config/$KIT_ENV/coding-agent-config.json)
+echo "published config equals config/$KIT_ENV/coding-agent-config.json (run from the repository root): $([ -n "$pub" ] && [ "$pub" = "$repo" ] && echo true || echo false)"
+echo "usage table: $(databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -o json >/dev/null 2>&1 && echo true || echo false)"
+echo "agent sessions view: $(databricks tables get $KIT_CATALOG.cap_obs.agent_sessions -o json >/dev/null 2>&1 && echo true || echo false)"
+echo "developer volume (if you're in KIT_DEVELOPERS): $(databricks fs ls dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/config/$KIT_ENV -o json >/dev/null 2>&1 && echo true || echo false)"
+```
+
+**Check:** the second plan exits 0 (in the cap-ci terminal, above). The first line prints `true` once the config is published. The
+developer-volume line matters only if you're in `KIT_DEVELOPERS`: that's who can read the volume developers' machines install from (step 8).
+
 ## 5. Deploy `bundles/telemetry` and `bundles/evals` as `cap-ci`
 Telemetry reads the usage views from step 4. Skip the second command if you don't want the eval Jobs, or if pre-flight check 10 found no
 Sandboxes. In the same terminal:
@@ -384,27 +509,66 @@ Sandboxes. In the same terminal:
 (cd bundles/evals && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV)
 ```
 
+**Done when** (read with your profile, in your own terminal):
+```bash
+source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+echo "[cap] alerts: $(databricks alerts-v2 list-alerts -o json | jq '[.[] | select(.display_name | startswith("[cap]"))] | length') (5 without evals, 10 with)"
+echo "[cap] alerts paused: $(databricks alerts-v2 list-alerts -o json | jq '[.[] | select(.display_name | startswith("[cap]")) | select(.schedule.pause_status == "PAUSED")] | length') (5 usage alerts, plus the canary-missing alert with evals)"
+echo "dashboards: $(databricks lakeview list -o json | jq '[.[] | select(.display_name | startswith("Coding-agent"))] | length') (2 with evals, 1 without)"
+# With evals: the Job exists and runs as cap-eval (jobs list shows run_as as null, so ask jobs get)
+JOB=$(databricks jobs list --name cap-harbor-regression -o json | jq -r '.[0].job_id'); echo "cap-harbor-regression runs as cap-eval: $(databricks jobs get $JOB -o json | jq --arg a "$CAP_EVAL_APP_ID" '.run_as_user_name == $a')"
+```
+
+**Check:** the counts above are the ones this step expects. A `false` on the Job line means the Job runs as someone else: stop, because
+the eval Jobs' rights are `cap-eval`'s. The usage alerts stay paused until step 6 says to turn them on.
+
 ## 6. Check it works
+**Runs as:** your profile in your own terminal (the gateway ping, the reads, the command center's URL); the `cap-ci` terminal for the oracle run.
+
+**Changes, costs, undo:** the ping is one request, a fraction of a cent, and one usage row. The oracle runs trials in Sandboxes and appends
+eval rows to `cap_evals`; it spends no model tokens. The reads run on `cap-evals` (auto-stop after 5 minutes), not on `KIT_WAREHOUSE_ID`.
+Nothing to undo: the rows stay in their tables.
+
+**Done when** (read-only; run each line once, after its wait, because a repeated query keeps the warehouse up):
+```bash
+source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+EVAL_WH=$(databricks warehouses list -o json | jq -r '.[] | select(.name == "cap-evals") | .id')
+GW="SELECT service_name, sum(requests) AS requests, sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens FROM $KIT_CATALOG.cap_obs.gateway_daily WHERE event_date >= current_date() - INTERVAL 1 DAY GROUP BY ALL"
+OR="SELECT suite, run_id, count(*) AS trials, count_if(reward = 1) AS reward_1, count_if(reward IS NULL) AS no_reward, max(started_at) AS started FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE harness = 'oracle' GROUP BY suite, run_id QUALIFY row_number() OVER (PARTITION BY suite ORDER BY started DESC) = 1"
+GWBODY=$(jq -n --arg w "$EVAL_WH" --arg s "$GW" '{warehouse_id: $w, wait_timeout: "30s", statement: $s}')
+ORBODY=$(jq -n --arg w "$EVAL_WH" --arg s "$OR" '{warehouse_id: $w, wait_timeout: "30s", statement: $s}')
+echo "gateway ping in gateway_daily (last day): $(databricks api post /api/2.0/sql/statements -o json --json "$GWBODY" | jq -c '.result.data_array')"
+echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, started): $(databricks api post /api/2.0/sql/statements -o json --json "$ORBODY" | jq -c 'if .status.state == "SUCCEEDED" then (.result.data_array // "no oracle run in harbor_trials yet") else .status.error.message end')"
+```
+
+**Do.**
 - **Gateway:** in your own terminal from step 0, if `KIT_DEVELOPERS` includes you:
   ```bash
   databricks api post /ai-gateway/anthropic/v1/messages --json "{\"model\": \"$KIT_CATALOG.cap_gateway.coding_fast\", \"max_tokens\": 16, \"messages\": [{\"role\": \"user\", \"content\": \"ping\"}]}"
   ```
-  It answers with a short message. About 25 minutes later the call shows in `system.ai_gateway.usage` and on the dashboard "Coding-agent
-  gateway (T0)" (on the Dashboards page).
+  It answers with a short message. Check once, about 25 minutes after the call, when the row reaches `cap_obs.gateway_daily` (the
+  Done when line above) and the dashboard "Coding-agent gateway (T0)" (on the Dashboards page). Don't poll for it.
 - **Evals,** if you deployed them: in the `cap-ci` terminal, run the oracle, which applies each task's reference solution. It checks
   Sandboxes, verifiers and the eval tables without spending model tokens:
   ```bash
   (cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/customer.yaml,agent=oracle,attempts=1)
   ```
   The suite's 21 tasks come from a public repository (more-itertools, MIT), which each trial downloads from GitHub, so Sandboxes need
-  outbound access. The run should succeed with reward 1 on every trial in `$KIT_CATALOG.cap_evals.harbor_trials` and on the dashboard
-  "Coding-agent evals". A trial whose Sandbox couldn't start or download (`sandbox_failed`) is excluded, not failed, so check the
-  dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens. The default suites need the task images from step 7.
+  outbound access. Once the run has finished (check once, not in a loop), the "latest oracle run per suite" line of the Done when block should show every
+  trial with reward 1 (`trials` equal to `reward_1`, in `$KIT_CATALOG.cap_evals.harbor_trials`); the dashboard "Coding-agent evals" shows the same run. A trial whose Sandbox couldn't start or download (`sandbox_failed`) is excluded, not failed, so check the
+  dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens.
+  Then check the default suite the same way with `suite=suites/calibrated.yaml,agent=oracle,attempts=1` (10 Terminal-Bench 2.0 tasks; no task
+  images: each trial replays the task's Dockerfile, so Sandboxes need outbound access to the Ubuntu package archive). Both scheduled runs
+  ship paused, because they spend model tokens: the nightly run about $13.50 a night, and the run after a change the same each time.
+  Turning one on is how you accept that cost. Once both checks pass, set `canary_pause_status: UNPAUSED` in the evals target to start the
+  nightly run, and `change_eval_pause_status: UNPAUSED` to run both eval Jobs after every applied change (`docs/admin-playbook.md`,
+  "Nightly canary, and runs after a change"); then deploy `bundles/evals` again.
 - **Sessions and online evals:** every coding-agent session through the gateway lands in `cap_obs.agent_sessions` once its usage row
   and its spans have landed (about 25 minutes; up to an hour on a new trace table). After a `ug claude` or `ug codex` session, or an eval
-  run with a real agent, in your own terminal:
+  run with a real agent, check once after the wait (not in a loop), in your own terminal:
   ```bash
-  databricks api post /api/2.0/sql/statements -o json --json "{\"warehouse_id\": \"$KIT_WAREHOUSE_ID\", \"statement\": \"SELECT coding_agent, requester_type, count(*) AS sessions FROM $KIT_CATALOG.cap_obs.agent_sessions GROUP BY ALL\", \"wait_timeout\": \"30s\"}" | jq -c '.result.data_array'
+  EVAL_WH=$(databricks warehouses list -o json | jq -r '.[] | select(.name == "cap-evals") | .id')
+  databricks api post /api/2.0/sql/statements -o json --json "{\"warehouse_id\": \"$EVAL_WH\", \"statement\": \"SELECT coding_agent, requester_type, count(*) AS sessions FROM $KIT_CATALOG.cap_obs.agent_sessions GROUP BY ALL\", \"wait_timeout\": \"30s\"}" | jq -c '.result.data_array'
   ```
   The Job `cap-session-review` runs each morning (06:00 UTC): every developer session of the last 3 days that the rules flag and
   nobody has reviewed yet, plus a sample of five, goes to the review queue `session-review` in the `cap-evals` experiment, which `KIT_ADMIN_EMAIL` reviews. The eval dashboard's "Online sessions" and
@@ -430,6 +594,10 @@ Sandboxes. In the same terminal:
 - **Probes and policy checks** (once CI is set up): run `.github/workflows/probes.yml` and, on a pull request touching `policies/**`,
   `policy-accept.yml`.
 
+**Check:** the gateway line shows your ping's requests in `gateway_daily`, and the oracle line shows every trial with reward 1. No gateway
+row about 25 minutes after the ping means the call didn't reach the gateway: its status code is in `system.ai_gateway.usage`. Trials
+without a reward are the ones the dashboard's Reliability page shows as excluded; any other is a verifier or setup problem to look at first.
+
 ## 7. Optional: task images for the evals
 `.github/workflows/sandbox-images.yml` builds `-sandbox` images from the public task images and pushes them to your workspace's
 Artifact Registry as `cap-image-publisher` (manual dispatch; `push=true` publishes). It needs:
@@ -437,8 +605,8 @@ Artifact Registry as `cap-image-publisher` (manual dispatch; `push=true` publish
 - your registry and image schema in the workflow;
 - a runner that matches the workflow's `runs-on` label and can pull from Docker Hub.
 
-Registry versions can't be deleted, so push only images you've checked. Once the default suites' images exist, set
-`canary_pause_status: UNPAUSED` in the evals target and deploy again to start the nightly run.
+Registry versions can't be deleted, so push only images you've checked. The default suite doesn't need them; the smoke suite
+(`suites/regression.yaml`), the ablation suite and your own tasks with a prebuilt `docker_image` do.
 
 ## 8. Developers' machines
 Two ways to get there, with the same policy files. Both write system-wide files, so try them on a test machine or container first, not
@@ -450,6 +618,27 @@ Claude Code (`claude_code`), Codex (`codex`) and the Databricks CLI (`databricks
 MDM, your package and policy carry its values. The commands below carry the kit's own pins (`config/dev/client.json`,
 which config-check keeps them equal to). If yours differ, use yours; for another `ug_mdm.commit`, review the script at that commit and
 compute both of its checksums again.
+
+**Runs as:** with MDM, your MDM policy (as root, on each device) and your terminal for the `cap-provisioning` secret; without MDM, each
+developer as themselves, on a test machine or container first.
+
+**Changes, costs, undo:** installs `ug`, Claude Code, Codex and the Databricks CLI, writes the policy files to machine-wide folders
+(`/etc/codex`, the `managed-settings.d` folders), and, without MDM, a per-user updater. Each developer signs in with their own identity;
+the gateway bills their model tokens, as usual. Undo: the removal steps in `docs/developers.md` ("Remove it").
+
+**Done when** (read on one machine, read-only; compare the versions with `config/$KIT_ENV/client.json`):
+```bash
+echo "ug: $(command -v ug || echo missing)"
+echo "claude: $(claude --version 2>/dev/null || echo missing)"
+echo "codex: $(codex --version 2>/dev/null || echo missing)"
+echo "databricks: $(databricks --version 2>/dev/null || echo missing)"
+echo "Codex managed config installed: $(test -f /etc/codex/managed_config.toml && echo true || echo false)"
+echo "Claude Code MCP allowlist installed: $(test -f "/Library/Application Support/ClaudeCode/managed-settings.d/55-cap-mcp.json" -o -f /etc/claude-code/managed-settings.d/55-cap-mcp.json && echo true || echo false)"
+echo "updater (without MDM): $(launchctl list com.databricks.cap-kit.updater >/dev/null 2>&1 && echo loaded || systemctl --user is-enabled cap-kit-updater.timer 2>/dev/null || echo none)"
+```
+
+`cap_obs.agent_sessions` about 25 minutes later (step 6). Without MDM, the updater line reads `loaded` or `enabled` after the installer runs.
+**Do.** Pick one of the two paths below.
 
 ### With MDM (macOS; the easiest way if you have one)
 Databricks' [MDM rollout](https://docs.databricks.com/aws/en/ai-gateway/coding-agent-rollout): an MDM policy runs `ug`'s provisioning
@@ -575,6 +764,9 @@ first `ug configure` (which otherwise installs the latest of each, the Databrick
 `ug configure` with `UG_SKIP_OS_SETTINGS=1` as the installer does. Then nothing updates them: reinstall after each change to
 `client.json`, have developers run `ug configure` again after each config change (gap 65), and push the routing file again after each
 model change.
+
+**Check:** the versions match `client.json`, and `ug claude` (or `ug codex`) opens a session on the kit's gateway. That session appears in
+`cap_obs.agent_sessions` about 25 minutes later (step 6). Without MDM, the updater line reads `loaded` or `enabled` after the installer runs.
 
 ## 9. Secrets and rotation
 - **Rotate** each SP's secret before its `expire_time` (step 1's `list` command). Mint a new secret (step 1's command), replace it wherever

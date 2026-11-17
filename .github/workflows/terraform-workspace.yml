@@ -10,6 +10,8 @@ on:
       # Published to the clients volume (clients.tf).
       - policies/**
       - clients/install.sh
+      # Named in the change manifest that starts cap-evals-on-change (clients.tf).
+      - bundles/core/resources/model_services*.yml
       - .github/workflows/terraform-workspace.yml
       - .github/actions/record-ci-run/**
   push:
@@ -20,6 +22,8 @@ on:
       # Published to the clients volume (clients.tf).
       - policies/**
       - clients/install.sh
+      # Named in the change manifest that starts cap-evals-on-change (clients.tf).
+      - bundles/core/resources/model_services*.yml
       - .github/workflows/terraform-workspace.yml
       - .github/actions/record-ci-run/**
 

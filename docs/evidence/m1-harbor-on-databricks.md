@@ -124,6 +124,13 @@ CI runners don't have this problem.
 ## Problems found and fixed during the spike
 - Sandbox IDs must match AIP-122 (`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`). Harbor session IDs contain `_`.
 - Harbor's replay rejects a comment before `FROM` (Terminal-Bench's canary line). The provider plans from a comment-free copy of the build context.
+- `COPY <file> <dir>` without a trailing slash (`WORKDIR /app`, then `COPY orig.c /app`; found in the M15 calibration, 2026-11-17)
+  moved the uploaded file to `/app/<random>.bin` instead of `/app/orig.c`, where Docker puts it, so the next `RUN` failed: Harbor's plan
+  marks a destination as a directory only for a trailing slash, `.` or several sources. It broke 4 of the 35 Terminal-Bench 2.0 tasks
+  whose Dockerfiles replay (chess-best-move, path-tracing, path-tracing-reverse, write-compressor). The provider now asks the sandbox
+  (`test -d`, from `/`) for a single file source, as Harbor's Snowflake provider does. Oracle, one attempt, Dockerfile replay
+  (print-only run `scratch-m15-replay-723937991242731`, on this code): the 4 scored 1, and so did 3 tasks with other COPY forms as controls
+  (build-pov-ray copies to a file path, crack-7z-hash copies a directory to `./`, regex-log has no COPY).
 - In a serverless job, the Harbor subprocess has no notebook context, so the runtime credential provider fails (`'NoneType' object has no attribute 'parent_header'`). The job passes host and token to the subprocess.
 - A serverless Python task treats `SystemExit(0)` as a failure and retries. That ran Harbor twice and duplicated traces. The task now sets `max_retries: 0` and raises only on error.
 
