@@ -12,6 +12,9 @@ on:
       - bundles/**
       - evals/harbor/**
       - policies/claude/**
+      # bundles/evals syncs these for the eval Jobs (Job parameter skills); a change to them alone must deploy too.
+      - skills/**
+      - .agents/skills/**
       - .github/workflows/bundles.yml
       - .github/actions/record-ci-run/**
   push:
@@ -20,6 +23,8 @@ on:
       - bundles/**
       - evals/harbor/**
       - policies/claude/**
+      - skills/**
+      - .agents/skills/**
       - .github/workflows/bundles.yml
       - .github/actions/record-ci-run/**
   workflow_dispatch:
