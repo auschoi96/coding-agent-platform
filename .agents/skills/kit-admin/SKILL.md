@@ -120,9 +120,14 @@ the allowlists, the Codex catalog, `bundles/core` and the Terraform values, and 
 ```bash
 f=.github/workflows/config-check.yml
 for i in $(seq 0 $(( $(yq '.jobs.check.steps | length' $f) - 1 ))); do
-  s=$(yq -r ".jobs.check.steps[$i].run // \"\"" $f); [ -z "$s" ] || bash -c "$s" || echo "config-check step $i failed"
+  s=$(yq -r ".jobs.check.steps[$i] | select(.id != \"kit-fixture\") | .run // \"\"" $f)
+  [ -z "$s" ] || bash --noprofile --norc -eo pipefail -c "$s" || echo "config-check step $i failed"
 done
 ```
+
+It runs each step the way GitHub does (`bash -eo pipefail`), and skips the kit-admin eval's fixture check (`id: kit-fixture`), which
+runs only in the kit's own repository: an install's step 2 adds files the eval's copy doesn't have, so it could never pass in the admin's
+clone. Don't change or refresh that fixture (`evals/harbor/tasks/components/kit-admin/`) in an install.
 
 It needs `jq`, `perl`, `yq` (v4), and `git`, `curl` and GitHub access for the upstream pin step. Without `yq`, say so: with
 `KIT_CI=github` the pull request runs the same checks; otherwise ask the admin to install `yq` (`brew install yq`, or the release binary)
