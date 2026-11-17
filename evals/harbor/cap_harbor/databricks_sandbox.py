@@ -224,6 +224,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
 
     async def _replay_copy(self, step: CopyStep) -> None:
         context = self.environment_dir.resolve()
+        into_dir = step.dest_is_dir or step.dest.endswith("/")
         for raw in step.sources:
             src = (context / (raw.lstrip("/") or ".")).resolve()
             if not src.is_relative_to(context) or not src.exists():
@@ -231,8 +232,14 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             if src.is_dir():
                 await self.upload_dir(src, step.dest)
             else:
-                dest = f"{step.dest.rstrip('/')}/{src.name}" if (step.dest_is_dir or step.dest.endswith("/")) else step.dest
-                await self.upload_file(src, dest)
+                if not into_dir:
+                    # Docker copies a file into an existing directory even without a trailing slash (`WORKDIR /app` then `COPY orig.c
+                    # /app`); Harbor's plan marks a directory only for a trailing slash, `.` or several sources, so ask the sandbox, as
+                    # Harbor's Snowflake provider does (environments/snowflake/environment.py, _replay_copy). From /, so a task workdir that
+                    # doesn't exist yet can't fail the probe.
+                    probe = await self.exec(f"test -d {shlex.quote(step.dest)}", cwd="/", user="root", timeout_sec=_SYNC_LIMIT_SEC)
+                    into_dir = probe.return_code == 0
+                await self.upload_file(src, f"{step.dest.rstrip('/')}/{src.name}" if into_dir else step.dest)
             if step.chown:
                 await self.exec(f"chown -R {shlex.quote(step.chown)} {shlex.quote(step.dest)}", user="root")
             if step.chmod:
