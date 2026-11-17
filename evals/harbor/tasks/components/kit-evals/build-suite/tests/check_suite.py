@@ -117,18 +117,24 @@ def read_suite(path):
     datasets, tasks, env = suite.get("datasets") or [], suite.get("tasks") or [], suite.get("environment") or {}
     names, paths, ok = set(), set(), True
     for d in datasets if isinstance(datasets, list) else [None]:
+        # Harbor's JobConfig wants the version as a string: an unquoted 2.0 is a float, and the Job would fail at its start.
         good = (isinstance(d, dict) and set(d) == {"name", "version", "task_names"} and d["name"] == "terminal-bench"
-                and str(d["version"]) == "2.0" and isinstance(d["task_names"], list) and d["task_names"]
+                and d["version"] == "2.0" and isinstance(d["task_names"], list) and d["task_names"]
                 and all(isinstance(t, str) and not re.search(r"[*?\[\]]", t) for t in d["task_names"]))
-        ok = check("files", good, f"{path}: each dataset entry must be terminal-bench 2.0 with a literal, non-empty task_names list") and ok
+        ok = check("files", good, f'{path}: each dataset entry must be terminal-bench version "2.0" (quoted) with a literal, non-empty '
+                   "task_names list") and ok
         if good:
             names |= set(d["task_names"])
     for t in tasks if isinstance(tasks, list) else [None]:
         good = isinstance(t, dict) and set(t) == {"path"} and isinstance(t["path"], str)
         ok = check("files", good, f"{path}: each tasks entry is a path alone") and ok
         if good:
-            paths.add(t["path"].rstrip("/"))
+            paths.add(t["path"].removeprefix("./").rstrip("/"))
     ok = check("files", isinstance(env, dict) and set(env) <= {"force_build"}, f"{path}: environment holds force_build alone") and ok
+    # Terminal-Bench tasks have prebuilt images that aren't in the admin's registry; without force_build the Jobs' --image-schema sends
+    # their trials there, and they fail at sandbox start.
+    ok = check("files", not names or (isinstance(env, dict) and env.get("force_build") is True),
+               f"{path}: a suite with Terminal-Bench tasks needs environment.force_build: true") and ok
     return (names, paths, env) if ok else None
 
 

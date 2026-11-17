@@ -77,7 +77,8 @@ entry changes, the suite's digest changes and the gate starts a new baseline ins
 
   For a language other than Python, follow that skill's "Another language than Python" bullet: the runtime and test command, and the
   language's test files and test-runner configuration in the integrity check. Say that the eval Jobs' quality task lints Python only.
-- **From a registry dataset:** list the tasks by name, not by `n_tasks`, so the suite stays the same set:
+- **From a registry dataset:** list the tasks by name, not by `n_tasks`, so the suite stays the same set. Quote the version: Harbor
+  refuses an unquoted `2.0`, which YAML reads as a number.
   ```yaml
   datasets:
     - name: swe-gen-js

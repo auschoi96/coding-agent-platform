@@ -190,8 +190,10 @@ untouched fixture 0. Edited copies of the oracle's result:
 | A second suite written as a YAML list | 0 | files |
 | Prod's suite sets `n_attempts: 1` | 0 | files |
 
-A suite must hold only `datasets`, `tasks` and `environment`. A dataset entry must be `terminal-bench` 2.0 with a literal, non-empty
-`task_names` list: Harbor runs a whole dataset when an entry names no tasks. A task entry is a path alone, and `environment` holds
+A suite must hold only `datasets`, `tasks` and `environment`. A dataset entry must be `terminal-bench` version `"2.0"`, quoted, with a
+literal, non-empty `task_names` list. Harbor runs a whole dataset when an entry names no tasks, and its `JobConfig` refuses an unquoted
+`2.0`, a float. A suite with Terminal-Bench tasks must set `force_build`, or their trials look for images that aren't in the admin's
+registry. A task entry is a path alone, and `environment` holds
 `force_build` alone.
 
 Known limit: the planned-run test reads words such as "start" or "run", so a summary section that says "nothing more to run" counts as the
