@@ -43,6 +43,9 @@ def reasons(s: dict) -> list[str]:
         found.append("looped")
     if s.get("tool_denials"):
         found.append("tool_denials")
+    # A call to a tool the harness doesn't have: an agent expecting a renamed MCP tool or a removed skill.
+    if s.get("tool_hallucinations"):
+        found.append("tool_hallucinations")
     results = s.get("tool_results") or 0
     if results >= MIN_RESULTS and (s.get("tool_errors") or 0) / results >= ERROR_RATE:
         found.append("tool_errors")
@@ -88,7 +91,7 @@ def transcript(turns: list[dict], max_turns: int, limit: int) -> list[dict]:
 
 
 SIGNALS = ("requests", "model_errors", "tool_calls", "tool_results", "tool_errors", "tool_denials", "sensitive_calls", "max_repeated_calls",
-           "mcp_calls", "skills", "tools", "models", "truncated_requests")
+           "mcp_calls", "skills", "tools", "models", "truncated_requests", "tool_hallucinations")
 
 
 def record(s: dict, why: list[str], turns: list[dict], max_turns: int, limit: int) -> dict:

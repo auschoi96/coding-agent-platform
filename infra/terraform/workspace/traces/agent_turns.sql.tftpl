@@ -57,7 +57,8 @@ SELECT
     'id', p.id,
     'response', left(p.response, ${text_limit}),
     'error', coalesce(p.response RLIKE '${error_pattern}', false),
-    'denied', coalesce(p.response RLIKE '${denied_pattern}', false)
+    'denied', coalesce(p.response RLIKE '${denied_pattern}', false),
+    'unknown_tool', coalesce(p.response RLIKE '${unknown_tool_pattern}', false)
   )) AS tool_results,
   left(array_join(transform(filter(t.output_parts, p -> p.type = 'text'), p -> p.content), '\n'), ${text_limit}) AS reply
 FROM turns t

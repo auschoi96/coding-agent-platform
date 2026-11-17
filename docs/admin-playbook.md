@@ -283,7 +283,10 @@ has no error-code column), or the budget block (its response is undocumented). T
     rerunning the tests between edits doesn't count);
   - **tool errors and denials:** Claude Code's `<tool_use_error>`, a non-zero exit code (both harnesses) and Claude Code's permission
     refusals. Codex's refusals aren't detected yet: its eval trials run in bypass mode (gap 47), so the kit has never seen one;
-  - **skills and MCP use:** Claude Code's `Skill` tool or a read of `skills/<name>/SKILL.md`, and MCP tool calls.
+  - **skills and MCP use:** Claude Code's `Skill` tool or a read of `skills/<name>/SKILL.md`, and MCP tool calls;
+  - **tool hallucinations:** calls to a tool the harness doesn't have (`tool_hallucinations`: Claude Code's "No such tool available",
+    Codex's "unsupported call"), the same messages the eval trials count. One sends the session to review; a rise after a change (a
+    renamed MCP tool, a removed skill) shows the change broke what agents expect.
 
   Each morning (06:00 UTC, `session_review_cron`) the Job `cap-session-review` looks at the developer sessions of the last 3 days that
   aren't in the review dataset yet, so a late or failed day loses nothing, and sends every one the rules flag, and a sample of the rest (`session_review_sample`, 5), to the review queue `session-review` in the `cap-evals` experiment, as records of the

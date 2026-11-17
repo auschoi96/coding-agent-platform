@@ -66,9 +66,9 @@ for the session and harness, which the spans don't carry, gap 68), last `var.tra
 | View | One row per | Readers |
 |---|---|---|
 | `cap_traces.agent_turns` | request: its new prompt or tool results, the tool calls (with arguments) or reply it got, each cut to 4,000 characters, and the flags below | `var.transcript_readers` (empty by default), `cap-eval` (the online review Job) |
-| `cap_obs.agent_requests` | request, without the text: tool names, argument hashes, skill, MCP and credential flags; tool results' error and denial flags | `var.obs_readers` |
+| `cap_obs.agent_requests` | request, without the text: tool names, argument hashes, skill, MCP and credential flags; tool results' error, denial and unknown-tool flags | `var.obs_readers` |
 | `cap_obs.agent_session_costs` | session, from the usage rows only (no trace text): tokens, the model that served most of them, and an estimated list cost priced like a Harbor trial (`harbor_trial_usage`) | `var.obs_readers` |
-| `cap_obs.agent_sessions` | session (`client_session_id`): requests, tokens, tools, MCP calls, skills, tool errors and denials, credential touches, `looped` (the same non-polling call 4+ times in a row) | `var.obs_readers`, `cap-eval` |
+| `cap_obs.agent_sessions` | session (`client_session_id`): requests, tokens, tools, MCP calls, skills, tool errors and denials, credential touches, `looped` (the same non-polling call 4+ times in a row), `tool_hallucinations` (calls to a tool the harness doesn't have) | `var.obs_readers`, `cap-eval` |
 
 `agent_session_costs` reads only the usage rows, so it doesn't parse any text. `cap_evals.harbor_trial_sessions` (`eval_results.tf`)
 joins each Harbor trial to its sessions, so the evals get the same signals.
