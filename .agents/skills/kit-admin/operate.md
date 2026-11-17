@@ -38,8 +38,10 @@ unsure). Before the first apply there's nothing published, so there's nothing to
 REF=main
 keys='{default_agent, enabled_agents, mcp_servers, skills, smart_defaults} | with_entries(select(.value != null))'
 pub=$(databricks api get /api/ai-gateway/v2/coding-agent-configs -p P -o json | jq -S ".coding_agent_configs[0] | $keys")
-repo=$(git show "$REF:config/$KIT_ENV/coding-agent-config.json" | jq -S "$keys")
-[ "$pub" = "$repo" ] && echo "no drift" || diff <(echo "$pub") <(echo "$repo")
+repo=$(git show "${REF}:config/${KIT_ENV}/coding-agent-config.json" | jq -S "$keys")
+if [ -z "$pub" ] || [ -z "$repo" ]; then echo "nothing compared: the published config or config/$KIT_ENV at $REF couldn't be read"
+elif [ "$pub" = "$repo" ]; then echo "no drift"
+else diff <(echo "$pub") <(echo "$repo"); fi
 ```
 
 A difference means someone changed the config outside the repository (the UI's JSON editor, or the API). The next Terraform apply

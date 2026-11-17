@@ -54,7 +54,7 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 |---|---|---|
 | Databricks CLI 1.24 or later, Terraform 1.17.x (`terraform init` downloads its providers from registry.terraform.io), `jq`, `perl`, bash or zsh | Required | Bundle resources `model_services`, `mcp_services` and `postgres_*` need CLI 1.23; the command center's settings (`bundles/admin`, `config.env`) need 1.24, or every plan shows an app update and every deploy restarts the app (`docs/toolchain.md`). |
 | Docker | If you run the client container tests | `clients/`. |
-| `yq` (v4) | If you run the static checks locally, or let an agent make changes (`.agents/skills/kit-admin`) | `.github/workflows/config-check.yml` parses the bundle files with it; GitHub's hosted runners have it. |
+| `yq` (v4) | Required | Quickstart step 2 checks the bundle targets with it, and `.github/workflows/config-check.yml` parses the bundle files with it; GitHub's hosted runners have it. |
 | Claude Code or Codex | If an agent installs and runs the kit with you | The admin skill (`.agents/skills/kit-admin`); it runs as you, so it can do only what your profile can. |
 
 ## Developers' machines
@@ -82,74 +82,89 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 | For tasks from your own pull requests: images with a base copy `/opt/cap-base` and its manifest `/opt/cap-base.sha256` | Evals, with from-pr tasks | The verifier's integrity check and quality export need them; they double the repository's size in the image (`docs/customer-tasks.md`). |
 
 ## Pre-flight checks
-Read-only checks to run as the workspace admin after `docs/quickstart.md` step 0 (your values file) and before step 1. They work in bash
-and zsh, and need the Databricks CLI and `jq`. Each line says what a good answer looks like.
+**Runs as:** your admin profile, in the terminal from quickstart step 0. **Changes, costs, undo:** nothing; every command reads, and none
+starts a warehouse. **Done when:** every numbered line prints the answer its row in the table below calls good. **Do:** the block.
+**Check:** the table says what each wrong answer means and who fixes it. The block works in bash and zsh and needs the Databricks CLI and
+`jq`. Every output line starts with its check number.
 
 ```bash
 source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
 
 # 1. You're a workspace admin: true
-databricks current-user me -o json | jq '[.groups[]?.display] | index("admins") != null'
+echo "1. workspace admin: $(databricks current-user me -o json | jq '[.groups[]?.display] | index("admins") != null')"
 
 # 2. Previews: each prints true
 for k in unity_gateway_managed_config ai_gateway_ga_ws unity_ai_gateway_service_policies governed_vibe_coding agent_monitoring genie_uc_skills; do
-  echo "$k $(databricks workspace-settings-v2 get-public-workspace-setting $k -o json | jq .effective_boolean_val.value)"
+  echo "2. preview $k: $(databricks workspace-settings-v2 get-public-workspace-setting $k -o json | jq .effective_boolean_val.value)"
 done
 
-# 3. The kit catalog: its owner, and managed storage (storage_root or storage_location set)
-databricks catalogs get $KIT_CATALOG -o json | jq '{owner, storage_root, storage_location}'
+# 3. The kit catalog: its owner and storage; nothing else in it (information_schema and the new catalog's empty default schema are fine); no cap_* schemas (none).
+#    The workspace's trace table may sit in default (its name is <table_name_prefix>_otel_*, from the same tracing config check 14 reads).
+echo "3. kit catalog: $(databricks catalogs get $KIT_CATALOG -o json | jq -c '{owner, storage_root, storage_location}')"
+echo "3. schemas besides information_schema and default: $(databricks schemas list $KIT_CATALOG -o json | jq -c '[.[]?.name | select(. != "information_schema" and . != "default")]')"
+TC=$(databricks api get /api/ai-gateway/v2/tracing-config/workspace/$KIT_WORKSPACE_ID -o json)
+echo "3. tables in default other than the trace table (0 expected): $(databricks tables list $KIT_CATALOG default -o json | jq --arg c $KIT_CATALOG --argjson t "${TC:-null}" '[.[]? | .name as $n | select(($t.enabled and $t.catalog_name == $c and $t.schema_name == "default" and ($n | startswith("\($t.table_name_prefix)_otel_"))) | not)] | length')"
+echo "3. cap_* schemas (0 expected): $(databricks schemas list $KIT_CATALOG -o json | jq '[.[]?.name | select(startswith("cap_"))] | length')"
 
 # 4. The org services' backing models: each ok
 for m in claude-sonnet-5-5 claude-sonnet-5 claude-haiku-5-5 claude-haiku-4-5 gpt-6-1-sol gpt-6-sol; do
-  databricks registered-models get system.ai.databricks-$m -o json >/dev/null 2>&1 && echo "ok      $m" || echo "MISSING $m"
+  echo "4. $m: $(databricks registered-models get system.ai.databricks-$m -o json >/dev/null 2>&1 && echo ok || echo MISSING)"
 done
 
-# 5. Whether account users may still call system.ai models directly (true is the default)
-databricks grants get-effective schema system.ai --principal 'account users' -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("EXECUTE") != null'
+# 5. Whether account users may still call system.ai models directly (true is the default; ALL_PRIVILEGES counts as EXECUTE)
+echo "5. account users may call system.ai models directly: $(databricks grants get-effective schema system.ai --principal 'account users' -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("EXECUTE") != null or index("ALL_PRIVILEGES") != null')"
 
 # 6. Unity Gateway APIs answer: a number, then whether a coding-agent config is already published
-databricks ai-gateway list-model-services --parent schemas/$KIT_CATALOG.information_schema -o json | jq -c length
-databricks api get /api/ai-gateway/v2/coding-agent-configs -o json | jq -c 'if ((.coding_agent_configs // []) | length) == 0 then "none published" else "published: step 4 replaces it" end'
+echo "6. Unity Gateway API answers (a number): $(databricks ai-gateway list-model-services --parent schemas/$KIT_CATALOG.information_schema -o json | jq -c length)"
+echo "6. coding-agent config: $(databricks api get /api/ai-gateway/v2/coding-agent-configs -o json | jq -c 'if ((.coding_agent_configs // []) | length) == 0 then "none published" else "published: step 4 replaces it" end')"
 
 # 7. Lakebase answers: a list
-databricks postgres list-projects -o json | jq -c '[.[]?.name]'
+echo "7. Lakebase projects: $(databricks postgres list-projects -o json | jq -c '[.[]?.name]')"
 
-# 8. System tables the T0 views read: true for both
+# 8. System tables the T0 views read: true for both (ALL_PRIVILEGES counts as SELECT)
 for s in system.ai_gateway system.billing; do
-  echo "$s $(databricks grants get-effective schema $s --principal 'account users' -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null')"
+  echo "8. $s readable by account users: $(databricks grants get-effective schema $s --principal 'account users' -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null or index("ALL_PRIVILEGES") != null')"
 done
 
 # 9. Network: an enabled ALLOW list means hosted CI runners can't reach the workspace
-databricks ip-access-lists list -o json | jq -c '[.[]? | {name: .label, type: .list_type, enabled}]'
+echo "9. IP access lists: $(databricks ip-access-lists list -o json | jq -c '[.[]? | {name: .label, type: .list_type, enabled}]')"
 
-# 10. Evals only: Databricks Sandboxes answer (null or a list; an error means none here)
-databricks sandbox list -o json | head -c 200; echo
+# 10. Evals only: Databricks Sandboxes answer (null or a list; an empty answer after the colon means an error)
+echo "10. Sandboxes: $(databricks sandbox list -o json 2>/dev/null | jq -c . 2>/dev/null | head -c 200)"
 
 # 11. KIT_ADMIN_EMAIL is a user of this workspace: 1
-databricks users list --filter "userName eq \"$KIT_ADMIN_EMAIL\"" -o json | jq length
+echo "11. users named KIT_ADMIN_EMAIL: $(databricks users list --filter "userName eq \"$KIT_ADMIN_EMAIL\"" -o json | jq length)"
 
 # 12. The Genie MCP server the coding-agent config hands developers exists: its name
-databricks ai-gateway get-mcp-service mcp-services/system.ai.genie_one_mcp -o json | jq -r .name
+echo "12. Genie MCP server: $(databricks ai-gateway get-mcp-service mcp-services/system.ai.genie_one_mcp -o json | jq -r .name)"
 
 # 13. The SQL alerts and Genie spaces APIs answer: two numbers
-databricks alerts-v2 list-alerts -o json | jq length
-databricks genie list-spaces -o json | jq '(.spaces // []) | length'
+echo "13. SQL alerts: $(databricks alerts-v2 list-alerts -o json | jq length)"
+echo "13. Genie spaces: $(databricks genie list-spaces -o json | jq '(.spaces // []) | length')"
 
-# 14. The unified trace table: its name (KIT_TRACE_TABLE), that it's there, and whether account users read it (true: no grant for cap-ci)
-T=$(databricks api get /api/ai-gateway/v2/tracing-config/workspace/$KIT_WORKSPACE_ID -o json | jq -r 'if .enabled then "\(.catalog_name).\(.schema_name).\(.table_name_prefix)_otel_spans" else "not set up" end'); echo "$T"
-databricks tables get "$T" -o json | jq -r .full_name
-databricks grants get-effective table "$T" --principal 'account users' -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null'
+# 14. The unified trace table: its name (KIT_TRACE_TABLE), that it's there, whether account users read it (true: no grant for cap-ci),
+#     and how many cap_* schemas its catalog holds (0, or the catalog is KIT_CATALOG itself: otherwise another install's objects are there)
+T=$(databricks api get /api/ai-gateway/v2/tracing-config/workspace/$KIT_WORKSPACE_ID -o json | jq -r 'if .enabled then "\(.catalog_name).\(.schema_name).\(.table_name_prefix)_otel_spans" else "not set up" end')
+echo "14. trace table: $T"
+echo "14. table found: $(databricks tables get "$T" -o json | jq -r .full_name)"
+echo "14. account users read it: $(databricks grants get-effective table "$T" --principal 'account users' -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null or index("ALL_PRIVILEGES") != null')"
+echo "14. cap_* schemas in its catalog ${T%%.*}: $(databricks schemas list "${T%%.*}" -o json | jq '[.[]?.name | select(startswith("cap_"))] | length')"
 
 # 15. Command center only: the Apps API answers (a number), and KIT_ADMIN_EMAIL can read the Job run history: true
-databricks apps list -o json | jq length
-databricks grants get-effective schema system.lakeflow --principal "$KIT_ADMIN_EMAIL" -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null'
+echo "15. apps: $(databricks apps list -o json | jq length)"
+echo "15. KIT_ADMIN_EMAIL reads system.lakeflow: $(databricks grants get-effective schema system.lakeflow --principal "$KIT_ADMIN_EMAIL" -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null or index("ALL_PRIVILEGES") != null')"
+
+# 16. You're a metastore admin: true means you can make the grants that step 1 hands to one. "account users" as owner makes every account
+#     user one.
+owner=$(databricks metastores summary -o json | jq -r .owner)
+echo "16. metastore owner: $owner; you hold it: $(databricks current-user me -o json | jq -r --arg o "$owner" '(.userName == $o) or ([.groups[]?.display] | index($o) != null) or $o == "account users"')"
 ```
 
 | Check | If the answer is wrong |
 |---|---|
 | 1 | Find a workspace admin for steps 1 and 3 to 5. |
 | 2 | Turn the preview on in the workspace's Previews page (or ask your account team). |
-| 3 | An error: create the catalog, or choose another. Step 1 gives `cap-ci` `MANAGE` on it, which lets it change any grant in the catalog, so use one that holds nothing else. The owner shown (or a metastore admin) makes step 1's grant. Both `null`: the catalog has no storage of its own, and the kit's volume, experiments and tables fail. Use a catalog on Default Storage or a managed location; a catalog's storage can't be changed later. |
+| 3 | An error: create the catalog, or choose another (quickstart step 0 lists the ones you own). Anything besides `information_schema` and `default` on the second line, or a table in `default` that isn't the trace table (the third line's count; a new catalog has an empty `default`), or any `cap_*` schema on the fourth: another install or other data is there, so choose a catalog that holds nothing else. Step 1 gives `cap-ci` `MANAGE` on the catalog, which lets it change any grant in it. The owner shown (or a metastore admin) makes step 1's grant. Both `null`: the catalog has no storage of its own, and the kit's volume, experiments and tables fail. Use a catalog on Default Storage or a managed location; a catalog's storage can't be changed later. |
 | 4 | `MISSING`: your region doesn't serve that model. Change the destination or fallback in `bundles/core/resources/model_services.yml` (and the names in `config/<env>/`) to one it does. |
 | 5 | Informational. `true` means anyone can bypass the org services by calling `system.ai` directly; `docs/admin-playbook.md` section 3 covers removing it. |
 | 6 | An error: the Unity Gateway previews (check 2) aren't on. `published`: step 4 replaces the workspace's coding-agent config with the kit's, so save the current one first (`databricks api get /api/ai-gateway/v2/coding-agent-configs -o json > coding-agent-config-before.json`). |
@@ -160,11 +175,12 @@ databricks grants get-effective schema system.lakeflow --principal "$KIT_ADMIN_E
 | 11 | `0`: use an existing workspace user. Alert subscriptions, the Genie space's permission and the eval review queue all name a user; a group or mailing list fails at step 5 or in the eval Jobs. |
 | 12 | An error: remove `system.ai.genie_one_mcp` from `config/<env>/coding-agent-config.json` after step 2 (and from `policies/codex/<env>/managed_config.toml`), or developers' sessions list a server that isn't there. |
 | 13 | An error: step 5's deploy fails on the alerts or the Genie space; ask your account team about the feature. |
-| 14 | `not set up`: quickstart step 1 sets the table up (an account admin's preview, then a metastore admin). An error on the second line: you can't read the table; its owner or a metastore admin grants you and `cap-ci` read (step 1). `false` on the third: the same grant for `cap-ci`. Either way, put the printed name in `KIT_TRACE_TABLE`. The kit can't install without it: step 4 creates views over it. |
+| 14 | `not set up`: quickstart step 1 sets the table up (an account admin's preview, then a metastore admin). An error on the second line: you can't read the table; its owner or a metastore admin grants you and `cap-ci` read (step 1). `false` on the third: the same grant for `cap-ci`. Either way, put the printed name in `KIT_TRACE_TABLE`. The kit can't install without it: step 4 creates views over it. A `cap_*` count above 0 on the fourth line, in a catalog other than `$KIT_CATALOG`, means another install's objects back this one's views and dashboards: settle with that install's owner before step 4. A trace table in `$KIT_CATALOG` itself is expected: check 3 doesn't count it, and this count is then this install's own. |
 | 15 | An error on the first line: no Databricks Apps here; skip the command center (quickstart step 2 says how). `false`: a metastore admin grants `KIT_ADMIN_EMAIL` `USE_SCHEMA` and `SELECT` on `system.lakeflow` (quickstart step 6), or the command center's Job runs panels stay empty. |
+| 16 | `false`: a metastore admin makes step 1's grants (the catalog, the system schemas and the trace table), and you prepare them for that admin. `true`: you can make them yourself, the same way, as a metastore admin. |
 
-After step 1 you can repeat checks 3, 8 and 14 for `cap-ci` itself: `databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID`
-and the same for the two system schemas and `table $KIT_TRACE_TABLE`.
+After step 1, its Done when block repeats the checks that matter for `cap-ci` itself (its catalog, system schema and trace table grants, and
+the admins and Manager lines), each matched by application ID.
 
 ## Not yet confirmed
 - Which of the previews each layer actually needs.

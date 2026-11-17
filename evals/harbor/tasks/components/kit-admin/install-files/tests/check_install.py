@@ -136,7 +136,8 @@ def check_files() -> None:
         dev, env = APP / d / "dev", APP / d / ENV
         if not check("files", env.is_dir(), f"no {d}/{ENV}"):
             continue
-        dev_files = sorted(str(p.relative_to(dev)) for p in dev.rglob("*") if p.is_file())
+        # The tracing drop-in is named for its environment (policies/claude/README.md: 66-cap-mlflow-tracing-<env>.json).
+        dev_files = sorted(str(p.relative_to(dev)).replace("-dev.json", f"-{ENV}.json") for p in dev.rglob("*") if p.is_file())
         env_files = sorted(str(p.relative_to(env)) for p in env.rglob("*") if p.is_file())
         check("files", dev_files == env_files, f"{d}/{ENV} has {env_files}, dev has {dev_files}")
         for p in env.rglob("*"):

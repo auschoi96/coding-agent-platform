@@ -191,6 +191,25 @@ jobs:
             echo "$env: Claude Code lists $(jq -r 'length' <<< "$want") models in the config and the drop-in"
           done
           exit $status
+      # Quickstart step 2 appends each environment's target by hand, and a root variable without a default that a target leaves unset
+      # fails only at deploy. Every target sets each such variable (yq v4; offline).
+      - name: Bundle targets set every variable without a default
+        id: bundle-targets
+        shell: bash
+        run: |
+          status=0
+          for f in bundles/*/databricks.yml; do
+            req=$(yq -r '.variables // {} | to_entries[] | select(.value | has("default") | not) | .key' "$f")
+            for t in $(yq -r '.targets // {} | keys | .[]' "$f"); do
+              have=$(E="$t" yq -r '.targets[env(E)].variables // {} | keys | .[]' "$f")
+              while IFS= read -r k; do
+                [ -n "$k" ] || continue
+                grep -qxF "$k" <<< "$have" || { echo "::error file=$f::target $t doesn't set $k, which has no default"; status=1; }
+              done <<< "$req"
+            done
+          done
+          [ $status = 0 ] && echo "every bundle target sets the variables that have no default"
+          exit $status
       # config/<env>/client.json is the admin's one place for the versions developer machines run. Each environment's eval Jobs test
       # them (its bundles/evals target), and every eval target has an environment; the kit's own copies (client image, harbor_job.py's
       # default, docs/toolchain.md, quickstart step 8) follow config/dev. Offline; the next step checks the pins against upstream.

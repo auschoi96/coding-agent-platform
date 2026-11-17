@@ -35,6 +35,7 @@ for d in config policies/claude policies/claude/tracing policies/codex; do
   cp -R $d/dev $d/$KIT_ENV
   find $d/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandbox#$KIT_CATALOG#g; s#https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com#$KIT_HOST#g; s#/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2#${KIT_FOLDER#/Workspace}#g" {} +
 done
+mv policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-dev.json policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-$KIT_ENV.json
 
 # The dev files list the kit workspace's own extra services; keep only the kit's three (quickstart step 2).
 c=config/$KIT_ENV/coding-agent-config.json; r=policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json

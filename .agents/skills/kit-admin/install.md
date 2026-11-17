@@ -24,7 +24,7 @@ file in the same command as anything that reads it (`source ~/cap-values.sh && .
    | 2 | `infra/terraform/workspace/env/$KIT_ENV.tfvars` and `config/$KIT_ENV/` exist, and `yq ".targets.$KIT_ENV" bundles/core/databricks.yml` (and the same for `admin`, unless the tfvars has no `admin_app_name`, `telemetry` and `evals`) isn't `null` |
    | 3 | `databricks schemas get $KIT_CATALOG.cap_gateway -p P`, `databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.coding_default -p P` and `databricks postgres get-project projects/cap-tfstate -p P` answer, and (with the command center) `databricks apps get cap-admin -p P` does |
    | 4 | The published config matches `config/$KIT_ENV/coding-agent-config.json` (drift check in `operate.md`), and `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P` and `databricks tables get $KIT_CATALOG.cap_obs.agent_sessions -p P` answer, and (if `KIT_DEVELOPERS` includes the admin, who can then read the volume) `databricks fs ls dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/config/$KIT_ENV -p P` lists `client.json` |
-   | 5 | `databricks alerts-v2 list-alerts -p P -o json \| jq '[.[] \| select(.display_name \| startswith("[cap]"))] \| length'` is 5 (10 with evals); with evals, `databricks jobs list --name cap-harbor-regression -p P` finds the Job |
+   | 5 | `databricks alerts-v2 list-alerts -p P -o json \| jq '[.[] \| select(.display_name \| startswith("[cap]"))] \| length'` is 5 (10 with evals); the paused count (`.schedule.pause_status == "PAUSED"`) is 5 (6 with evals: the canary-missing alert ships paused with the canary); with evals, `databricks jobs list --name cap-harbor-regression -p P` finds the Job, and `databricks jobs get <its job_id> -p P -o json \| jq -r .run_as_user_name` is the `cap-eval` application ID (`jobs list` shows `run_as` as null) |
 
    Tell the admin where the install stands and resume from the first step that isn't done. If the steps already done aren't this
    admin's (someone else's install, or a test, still in progress in that workspace), stop and ask: taking it over can spoil their run.
@@ -38,7 +38,7 @@ harness has a structured question tool, use it, up to four related questions at 
 | Question | Offer | Default | Sets |
 |---|---|---|---|
 | Name of this installation | `staging` or `prod`; lowercase, no spaces, never `dev` | `prod` if there's one workspace | `KIT_ENV` |
-| Kit catalog | `databricks catalogs list -p P -o json \| jq -c '.[] \| {name, owner, storage_root, storage_location}'`; it needs Default Storage or a managed location (pre-flight check 3); a Default Storage catalog is created in Catalog Explorer, not the API. `cap-ci` gets `MANAGE` on it, so recommend one that holds nothing else | — | `KIT_CATALOG` |
+| Kit catalog | The bounded listing in quickstart step 0 (managed catalogs with storage that you own or own through a group, names only, 20 at most; never the full `catalogs list`); it needs Default Storage or a managed location (pre-flight check 3); a Default Storage catalog is created in Catalog Explorer, not the API. `cap-ci` gets `MANAGE` on it, so recommend one that holds nothing else | — | `KIT_CATALOG` |
 | Kit folder | Not a choice: step 1 appends `KIT_FOLDER` (`cap-ci`'s home, `/Workspace/Users/<cap-ci's application ID>`) once `cap-ci` exists, so don't write it here. Never changed later; not `/Workspace/Shared`, which every user can write | `cap-ci`'s home | (step 1) |
 | Warehouse for the usage views, dashboard and alerts | `databricks warehouses list -p P -o json \| jq -c '.[] \| {id, name, cluster_size, enable_serverless_compute, auto_stop_mins}'`. With alerts on, they query it 216 times a day (quickstart, "What it costs") | a 2X-Small serverless warehouse with the shortest auto-stop | `KIT_WAREHOUSE_ID` |
 | Who gets alerts, dashboards and eval reviews | must be a workspace user, not a group (check 11) | the admin (`current-user me`) | `KIT_ADMIN_EMAIL` |
@@ -85,12 +85,11 @@ Check each step's "done when" row first.
 their IDs to the values file, as the admin's profile. Then:
 - the catalog grant: you, if `databricks catalogs get $KIT_CATALOG -p P` shows the admin as owner or they hold `MANAGE`; otherwise
   prepare it for the catalog's owner or a metastore admin;
-- `cap-ci` into the workspace `admins` group, and `cap-ci` as Manager of `cap-eval`: the admin, in the UI, as the quickstart says
-  (the kit tested only that path). Check the first with `databricks groups get <admins group id> -p P -o json | jq -r
-  '.members[]?.display'` (the ID from `databricks groups list --filter 'displayName eq "admins"' -p P -o json | jq -r '.[0].id'`;
-  the list itself doesn't return members; check that the ID you got is the `admins` group's), which must show `cap-ci`. The `cap-eval`
-  manager role has no read-only check here: ask the admin to confirm it, and say step 4 fails on `databricks_access_control_rule_set.eval`
-  without it;
+- `cap-ci` into the workspace `admins` group, and `cap-ci` as Manager of `cap-eval`: the admin, in the UI, as the quickstart says, with
+  the click paths in quickstart step 1. Pick `cap-ci` by application ID (display names repeat across installs in one account). Check
+  the admins group with quickstart step 1's `cap-ci in admins` line: members match by their numeric `id`, `$CAP_CI_ID`, not by name.
+  Check the Manager role with step 1's `cap-ci is a Manager of cap-eval` line (the account rule-set GET, which works with a workspace
+  profile). Say step 4 fails on `databricks_access_control_rule_set.eval` without it;
 - the system-schema grants: only if pre-flight check 8 printed `false`; prepare them for a metastore admin;
 - the unified trace table: if check 14 printed `not set up`, prepare the preview (an account admin) and the setup (a metastore admin,
   AI Gateway > Govern > Traces) as handoffs; if its `account users` line printed `false`, prepare step 1's grant for the table's owner
@@ -99,9 +98,11 @@ their IDs to the values file, as the admin's profile. Then:
   DATABRICKS_CLIENT_SECRET` instead of the clipboard). Prepare the same for `cap-probe` when the probes are set up. Don't suggest a
   Unity Catalog secret for it: that's how the kit's own workspace stores its secrets (`infra/terraform/workspace/README.md`), not the
   install's.
+  Right after the mint, the admin lists `cap-ci`'s secrets (quickstart step 1): a first install has exactly one row; a second one means
+  something else minted a secret, which you flag at once, not at step 9. The lifetime is explicit (`--lifetime 7776000s`).
 
 **Step 2, repository files.** Create the branch (`git switch -c install-$KIT_ENV`), then run step 2's blocks with the values file loaded:
-the tfvars file (plus the optional principals' lines), the copy of the `dev` folders (it brings `client.json`) with its check that prints nothing, the block that
+the tfvars file (plus the optional principals' lines), the copy of the `dev` folders (it brings `client.json`) with its check (which must print `dev leftovers: none`), the block that
 strips the kit workspace's own extra services (such as `coding_opus`) from the copied config and drop-in, with its check (a `grep`
 that prints names and never fails: read its output, which must be the three `cap_gateway.coding_*` names and the config's MCP
 servers only), any further block the quickstart has there, and the bundle targets (four; three without the command center, whose tfvars
@@ -132,8 +133,9 @@ whoever administers the repository.
 
 **Step 3, `bundles/core` and `bundles/admin`.** A handoff: the `cap-ci` terminal block (SKILL.md, "Handing a step to the admin"), then
 step 3's two lines, core's validate and deploy, then the command center's validate, deploy and `bundle run` (skip that line without the
-command center), saved to `$HOME/cap-step3.txt`. Check afterwards: the `cap_*` schemas, the three services and their owner (it must be
-`cap-ci`'s application ID: an owner can't be changed later, gap 46), the warehouse `cap-evals`, the project `cap-tfstate`, and
+command center), saved to `$HOME/cap-step3.txt`. Check afterwards: the `cap_*` schemas, the three services and their owner (`databricks ai-gateway get-model-service
+model-services/$KIT_CATALOG.cap_gateway.coding_default -p P -o json | jq -r .effective_owner` must be `cap-ci`'s application ID: an
+owner can't be changed later, gap 46; the field is `effective_owner`, not `owner`, which is null), the warehouse `cap-evals`, the project `cap-tfstate`, and
 `databricks apps get cap-admin -p P -o json | jq -r '.app_status.state, .url'` (`RUNNING`, then its URL). Step 4 looks the app up by name,
 so it has to exist first.
 
@@ -161,11 +163,13 @@ select(.display_name | startswith("Coding-agent")) | .display_name'`.
   it as the admin instead (one of SKILL.md's deliberate differences: the Job runs as `cap-eval` either way). Start it with
   `databricks jobs run-now --json "{\"job_id\": <id>, \"job_parameters\": {\"suite\": \"suites/customer.yaml\", \"agent\": \"oracle\", \"attempts\": \"1\"}}" --no-wait -p P`
   (the ID from `databricks jobs list --name cap-harbor-regression`), follow it with `databricks jobs get-run`, and check
-  `$KIT_CATALOG.cap_evals.harbor_trials` for reward 1 on every trial. A `sandbox_failed` trial is excluded, not failed. This suite needs
+  `$KIT_CATALOG.cap_evals.harbor_trials` for reward 1 on every trial (the oracle's rows have `harness = 'oracle'`, and quickstart
+  step 6 has the query for the latest one). The Job must run as `cap-eval`: check it with
+  `databricks jobs get <id> -p P -o json | jq -r .run_as_user_name` (quickstart step 5). A `sandbox_failed` trial is excluded, not failed. This suite needs
   no task images (each trial downloads its repository from GitHub, so Sandboxes need outbound access); the nightly default suites do
   (step 7);
-- about 25 minutes after the gateway call, the row in `$KIT_CATALOG.cap_obs.gateway_daily`. Tell the admin you'll check it then, or
-  that they can.
+- the gateway row in `$KIT_CATALOG.cap_obs.gateway_daily`: check once, about 25 minutes after the call, after the wait; don't poll (each
+  query can start the warehouse). Tell the admin you'll check it then, or that they can.
 - sessions and online evals, after a `ug claude` or `ug codex` session or an eval run with a real agent: step 6's `cap_obs.agent_sessions`
   query (about 25 minutes, up to an hour on a new trace table). Say that `cap-session-review` runs at 06:00 UTC and puts flagged and
   sampled developer sessions in the `session-review` queue, which `KIT_ADMIN_EMAIL` reviews (it reads prompts and replies).
