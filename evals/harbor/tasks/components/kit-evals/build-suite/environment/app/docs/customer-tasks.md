@@ -6,7 +6,8 @@ harnesses, models and policies on work that looks like yours, build tasks from y
 guide you through all of it, ask it to use the `kit-evals` skill (`.agents/skills/kit-evals/`). That covers which work types count and how
 much, a source for each, the oracle and nop checks, calibration, the suite's profile and the environment's `eval_suite`. This page covers
 one source, your merged pull requests. Each merged pull request that fixed a bug or added a feature, and came with tests, becomes one task:
-- **the agent** gets your repository just before the pull request (no history) and an issue-style description of the problem;
+- **the agent** gets your repository just before the pull request (no history) and an issue-style description of the problem (for
+  feature work, a specification of the new behavior);
 - **the grader** is the pull request's own tests, run in a separate sandbox the agent can't touch. It scores 0 if the agent changed the
   test setup around them (test helpers, data, `conftest.py` and other Python start-up hooks), and records that as `integrity` 0;
 - **the check that the task measures something:** the pull request's own diff must score 1 (the oracle) and doing nothing must score 0

@@ -89,8 +89,8 @@ Start one as the admin after a yes; the Job runs as `cap-eval`. Find the ID with
 databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "suites/calibrated.yaml", "attempts": "1"}}' --no-wait -p P
 ```
 
-- **Cost and time:** a full run (5 attempts) of the default suite is about $3.10 at list price for Claude Code and $3.30 for Codex, and
-  its Harbor task takes about 45 to 50 minutes (4 trials at a time), plus 25 to 45 minutes while the gate waits for usage rows. `attempts=1` is a quick check. Each Job runs 3 at a time; a fourth queues, and queue time counts against
+- **Cost and time:** a full run (5 attempts) of the default suite is about $4.30 at list price for Claude Code and $9.20 for Codex, and
+  its Harbor task takes about 45 to 50 minutes for Claude Code and 42 to 45 for Codex (4 trials at a time), plus 25 to 45 minutes while the gate waits for usage rows. `attempts=1` is a quick check. Each Job runs 3 at a time; a fourth queues, and queue time counts against
   the 2-hour timeout (gap 57).
 - **Suites and task images:** the default suite (`suites/calibrated.yaml`) replays its tasks' Dockerfiles and needs no task images; the
   smoke suite (`suites/regression.yaml`) and the ablation suite start from task images in the admin's registry (quickstart step 7). Ask

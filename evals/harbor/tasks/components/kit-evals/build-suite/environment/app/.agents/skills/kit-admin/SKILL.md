@@ -186,7 +186,7 @@ Run the static checks (`install.md`, "Static checks") after every repository edi
 - The installer on a disposable machine or container (quickstart step 8). Never on a laptop with another coding-agent setup: it writes
   machine-wide files and has no uninstall yet.
 - **Task images** (quickstart step 7). Registry versions can't be deleted, so push only what the admin has checked.
-- An eval run (the oracle spends no model tokens; a full agent run of the default suite is about $3.10 for Claude Code and $3.30 for
+- An eval run (the oracle spends no model tokens; a full agent run of the default suite is about $4.30 for Claude Code and $9.20 for
   Codex; `attempts=1` for a check).
 - Starting the command center, usage alerts, the nightly canary or the after-change run (each costs warehouse, compute or model time;
   see the quickstart's costs).

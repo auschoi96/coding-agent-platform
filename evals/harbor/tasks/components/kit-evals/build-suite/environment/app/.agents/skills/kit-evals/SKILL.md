@@ -3,7 +3,7 @@ name: kit-evals
 description: Build, adjust and explain the coding-agent platform kit's evals for an organization's own use case, on behalf of a workspace
   admin. Use when an admin asks to make evals for what their coding agents do; to add eval tasks from their merged pull requests, a
   public benchmark, or their own MCP servers and skills; to weigh work types or change the gate's thresholds and anchors; to add, retire
-  or recalibrate tasks; to change which suite the nightly and after-change runs use; or to read what an eval verdict means. Interviews the
+  or recalibrate tasks; to change which suite the nightly and after-change runs use; or to explain a verdict by work type. Interviews the
   admin, picks task sources, writes the suite and its profile, and prepares the runs that prove and calibrate them.
 ---
 
@@ -70,12 +70,18 @@ the first change.
 2. **A task counts only after its oracle scores 1 and nop scores 0 on Databricks.** Fix or drop the ones that don't.
 3. **Say up front what starts a new baseline:** a new suite, or a task added, removed or changed. The first run of a new digest is
    `no_baseline`; from the second on the gate compares with up to 3 earlier runs. A profile change keeps the baseline.
-4. **Say what it costs before every run with a real agent.** The default suite's trials averaged about $0.06 per Claude Code trial and
-   $0.07 per Codex trial at list price, once billing had landed (`docs/evidence/m15-calibration.md`). That is about $6.40 a night for its
-   10 tasks on both Jobs. The admin's own tasks may cost more: estimate from their first run, and read a day's cost only once the next
-   day's billing has started. A full nightly run is tasks × 5 attempts per Job. Keep the 5 attempts: the stable-task rule and pass@k
-   need repeats. Fit a budget by the number of tasks.
-5. **Images.** A Sandbox replays a task's Dockerfile onto Ubuntu 24.04. That is faithful only for a single-stage `FROM ubuntu:24.04`
+4. **Say what it costs and how long it takes before every run with a real agent.**
+   - **Cost:** the default suite's trials cost about $0.09 per Claude Code trial and $0.18 per Codex trial at list price, so about $13.50
+     a night for its 10 tasks on both Jobs (`docs/evidence/m15-calibration.md`, "Cost and time").
+   - **The admin's own tasks:** estimate their cost from their tokens against the default suite's (about 126k input and 4k output per
+     Claude Code trial, 147k and 4k per Codex trial). Don't use the usage view's per-trial dollars: `est_list_cost` splits each day's bill
+     by total tokens, so for one run or task it can be off two or three times in either direction.
+   - **Size:** a full nightly run is tasks × 5 attempts per Job. Keep the 5 attempts: the stable-task rule and pass@k need repeats. Fit
+     a budget by the number of tasks.
+   - **Time:** each Job's Harbor task has a 2-hour timeout, and queue time counts against it (gap 57). A run takes about the sum of its
+     tasks' trial minutes × attempts ÷ `n_concurrent` (the Job's default is 4), plus about 10 minutes. The default suite takes 45 to 50
+     minutes. Keep a suite well inside the timeout.
+5. **Images.** A Sandbox replays a task's Dockerfile onto Ubuntu 24.04 unless the task sets `[environment] docker_image`. That is faithful only for a single-stage `FROM ubuntu:24.04`
    Dockerfile with no long-running service and no nested containers. Any other task needs a prebuilt image with a `-sandbox` copy in the
    admin's registry (quickstart step 7). Registry versions can't be deleted, so that path needs the admin's yes per image. A suite that
    replays sets `environment: force_build: true`, as `calibrated.yaml` does. That makes every task in the suite replay, so don't mix in

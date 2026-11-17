@@ -60,7 +60,7 @@ When the models or harnesses have moved enough that tasks have drifted. Typical 
 - the anchors fail now and then;
 - the MDE in the verdicts has grown.
 
-Run `build.md` steps 5 and 6 again with a new variant date, and show the old and new tables side by side. Keeping the same tasks with a
+Run `build.md` steps 5 and 6 again with a new variant date and `n_concurrent` 8, and show the old and new tables side by side. Keeping the same tasks with a
 new profile keeps the baseline; changing the task set is the recipe above.
 
 ## Recipe: switch an environment's suite
@@ -81,7 +81,8 @@ every later run would be flagged against the runs before it.
 - **Once the admin has decided the change is worth it:** they set the tag `gate.accepted` to `true` on the flagged run's MLflow run. That's
   experiment `cap-evals`, then the run's page, then Tags. The next gates compare with that run and the ones after it.
 - **Write the handoff with the run.** Name the run (its `mlflow_run_id` from "Explain a verdict"), and say that its row in
-  `harbor_gate_results` still reads `regression` (the table is append-only), so the dashboard and the daily alert keep showing it.
+  `harbor_gate_results` still reads `regression` (the table is append-only). The dashboard keeps showing it as one, and the daily alert
+  reported it on the day it ran.
 - Don't set the tag yourself.
 
 ## Regrading after a verifier fix
