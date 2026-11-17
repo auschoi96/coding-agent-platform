@@ -102,7 +102,6 @@ cat >> bundles/evals/databricks.yml <<EOF
       alert_email: $KIT_ADMIN_EMAIL
       integrity_reviewers: $KIT_ADMIN_EMAIL
       session_reviewers: $KIT_ADMIN_EMAIL
-      canary_pause_status: PAUSED
 EOF
 
 # Claude Code only: drop Codex from the config (its files stay; the static checks read them).

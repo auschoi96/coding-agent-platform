@@ -240,7 +240,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   already in the volume (empty `run_ids` records them all; recorded trials are skipped). Each Harbor job is also one MLflow run in the
   `cap-evals` experiment: the variant as params, outcome counts, Harbor's pass@k and tokens as metrics, Harbor's job files as artifacts.
 - **Nightly canary, and runs after a change.** Both eval Jobs run their default suite, `suites/calibrated.yaml`, every night at 07:00 UTC with
-  5 attempts per task (bundle variables `canary_cron` and `canary_pause_status`; set the latter to `PAUSED` to stop it). Its 10 Terminal-Bench
+  5 attempts per task (bundle variables `canary_cron` and `canary_pause_status`). It ships paused, because it spends model tokens (about
+  $13.50 a night on the default suite): set `canary_pause_status: UNPAUSED` in an environment's target to start it, and `PAUSED` to stop it. Its 10 Terminal-Bench
   2.0 tasks were picked from 35: 7 with room to move in both directions on Claude Code or Codex, and 3 cheap anchors that always pass
   (`docs/evidence/m15-calibration.md`); each trial replays the task's Dockerfile, so it needs no task images. `suites/regression.yaml` is
   the earlier smoke suite (every model passes it; it needs step 7's images). **After a change, they also run on their own:** a

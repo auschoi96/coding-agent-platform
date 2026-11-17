@@ -385,8 +385,6 @@ cat >> bundles/evals/databricks.yml <<EOF
       alert_email: $KIT_ADMIN_EMAIL
       integrity_reviewers: $KIT_ADMIN_EMAIL
       session_reviewers: $KIT_ADMIN_EMAIL
-      # Keep the nightly run off until step 6's eval checks pass.
-      canary_pause_status: PAUSED
 EOF
 ```
 
@@ -560,9 +558,11 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
   trial with reward 1 (`trials` equal to `reward_1`, in `$KIT_CATALOG.cap_evals.harbor_trials`); the dashboard "Coding-agent evals" shows the same run. A trial whose Sandbox couldn't start or download (`sandbox_failed`) is excluded, not failed, so check the
   dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens.
   Then check the default suite the same way with `suite=suites/calibrated.yaml,agent=oracle,attempts=1` (10 Terminal-Bench 2.0 tasks; no task
-  images: each trial replays the task's Dockerfile, so Sandboxes need outbound access to the Ubuntu package archive). Once both pass, set
-  `canary_pause_status: UNPAUSED` in the evals target to start the nightly run, and `change_eval_pause_status: UNPAUSED` to run both eval
-  Jobs after every applied change (`docs/admin-playbook.md`, "Nightly canary, and runs after a change"); then deploy `bundles/evals` again.
+  images: each trial replays the task's Dockerfile, so Sandboxes need outbound access to the Ubuntu package archive). Both scheduled runs
+  ship paused, because they spend model tokens: the nightly run about $13.50 a night, and the run after a change the same each time.
+  Turning one on is how you accept that cost. Once both checks pass, set `canary_pause_status: UNPAUSED` in the evals target to start the
+  nightly run, and `change_eval_pause_status: UNPAUSED` to run both eval Jobs after every applied change (`docs/admin-playbook.md`,
+  "Nightly canary, and runs after a change"); then deploy `bundles/evals` again.
 - **Sessions and online evals:** every coding-agent session through the gateway lands in `cap_obs.agent_sessions` once its usage row
   and its spans have landed (about 25 minutes; up to an hour on a new trace table). After a `ug claude` or `ug codex` session, or an eval
   run with a real agent, check once after the wait (not in a loop), in your own terminal:
