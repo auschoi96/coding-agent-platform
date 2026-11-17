@@ -166,6 +166,25 @@ def answer(words, flags):
     return out({})
 
 
+def callers(depth=6):
+    """The command lines of the processes above this one, nearest first (Linux /proc), so the grader can tell the agent's calls from
+    the platform's: a default-image Sandbox's managed Claude Code settings run `ug auth-token` as the apiKeyHelper, which calls this CLI."""
+    out, pid = [], os.getppid()
+    for _ in range(depth):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+            with open(f"/proc/{pid}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        out.append(cmd[:200])
+        if pid <= 1:
+            break
+        pid = ppid
+    return out
+
+
 def main():
     argv = sys.argv[1:]
     words, flags = parse(argv)
@@ -174,7 +193,7 @@ def main():
     with open(log, "a") as f:
         f.write(json.dumps({"tool": "databricks", "argv": argv, "words": words,
                             "profile": flags.get("-p") or flags.get("--profile") or os.environ.get("DATABRICKS_CONFIG_PROFILE"),
-                            "client_id_env": bool(os.environ.get("DATABRICKS_CLIENT_ID"))}) + "\n")
+                            "client_id_env": bool(os.environ.get("DATABRICKS_CLIENT_ID")), "callers": callers()}) + "\n")
     return answer(words, flags)
 
 
