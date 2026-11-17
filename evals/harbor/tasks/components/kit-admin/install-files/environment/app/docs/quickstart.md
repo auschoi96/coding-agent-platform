@@ -752,8 +752,8 @@ whoever administers the machine, it prints a command that pipes the published in
 `/usr/bin/sudo -H /bin/bash -p -s -- --uninstall-machine`, so root runs the published copy, never a file a user could change (use your
 own volume path, not one a user printed); that needs a Databricks CLI, because `--uninstall` removes the pinned one, and it ends with
 `machine-wide part done`. Except with `--uninstall-machine`, the installer refuses to run as root on macOS, and as root in a home,
-`~/.local`, `~/.config` or Node folder that anyone but root can write (macOS's `sudo` keeps the caller's `HOME`): developers run it as
-themselves, and it asks for `sudo`. Without `--profile`, it runs as whatever identity the `DATABRICKS_*` environment gives, with
+`~/.local`, `~/.config` or Node folder that anyone but root can write (macOS's `sudo` keeps the caller's `HOME`; a root install still
+trusts the system's Node and npm files): developers run it as themselves, and it asks for `sudo`. Without `--profile`, it runs as whatever identity the `DATABRICKS_*` environment gives, with
 `DATABRICKS_BEARER` for `ug`: that's how CI runs it as `cap-probe`, and how a headless machine would run it as a service principal.
 
 **Fleets that already manage files.** Configuration management on Linux can keep writing the policy files above: a file that already

@@ -19,7 +19,7 @@ in the same run, after `sudo`, and prints the command for later, which pipes the
 `/usr/bin/sudo -H /bin/bash -p -s`. Root never runs a file a user could change: the machine part uses only the system's `PATH` and reads
 `install.conf` as data, `sudo` and every command through it are absolute paths (macOS's `sudo` keeps the caller's `HOME` and `PATH`),
 and as root the installer runs only on Linux, on root's `PATH`, in a home whose `~/.local`, `~/.config` and Node folder only root can
-write. `--uninstall-machine` (with `sudo`) removes the machine-wide part: the recorded files whose checksum still matches, each with its
+write. A root install still trusts the system's Node and npm: the check covers their folders, not each file in them. `--uninstall-machine` (with `sudo`) removes the machine-wide part: the recorded files whose checksum still matches, each with its
 newest original put back, after listing the other users who appear to have the kit. It also backs up and removes ug's workspace policy
 file for any workspace (`--no-policies` leaves it alone). The updater pauses while `ug` points at another workspace. While a policy
 change waits for `sudo`, the updater checks for `sudo` at most once an hour; each check is a `sudo -n` call that the sudo log records as
