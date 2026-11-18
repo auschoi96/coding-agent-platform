@@ -118,10 +118,12 @@ present() { [ -e "$1" ] || [ -L "$1" ]; }  # a file or a symlink, even one whose
 sudo_quiet() { [ "$ME" = 0 ] || /usr/bin/sudo -n /usr/bin/true 2>/dev/null; }  # sudo without a prompt: root, or a cached ticket (never asks)
 # Root-only paths. Each `sudo -n` that fails is a line in the sudo log, so an update tries sudo at most once an hour (SUDO_READ, decided
 # once per run before plan_policies: these run in subshells). 1: an install or a root run, sudo -n where it's cached, as always.
-# 2: an update that found sudo working: reads with sudo, a failed read means not the kit's file. 0: an update without sudo this run
-# (within the hour, or the hourly probe failed): no sudo call, and a root-only path keeps the machine-wide record's answer. An update
-# never writes from a 0 plan: it plans again at 2 once sudo works (the update block below).
-SUDO_READ=1
+# 2: an update that found sudo working: reads with sudo, a failed read means not the kit's file. 0: an update's first plan, and its
+# only one when no installed path is root-only, sudo was tried within the hour, or that try failed: no sudo call, and a root-only
+# path keeps the machine-wide record's answer. An update never writes from a 0 plan: it plans again at 2 once sudo works (the update
+# block below). ROOT_ONLY: the plan met a root-only path, so an hourly sudo try is worth a line in the sudo log.
+SUDO_READ=1 ROOT_ONLY=0
+note_root_only() { if [ ! -r "$1" ] && { [ -e "$1" ] || [ ! -x "$(dirname "$1")" ]; }; then ROOT_ONLY=1; fi; }
 root_exists() {  # a machine-wide path: looked at directly when its folder can be searched; sudo (if cached) only when it can't be
   present "$1" && return 0
   local d; d=$(dirname "$1")
@@ -474,7 +476,7 @@ UG_COMMIT=$(pin UG_COMMIT) CLAUDE_CODE=$(pin CLAUDE_CODE) CODEX=$(pin CODEX) DAT
 staged_of() { local s="$STAGE/claude/$(basename "$1")"; [ -e "$s" ] || s="$STAGE/codex/$(basename "$1")"; echo "$s"; }
 add_policy() {  # add_policy <staged file> <installed path>
   local cur rec pub
-  P_WANTED="$P_WANTED|$2"; pub=$(sha256 "$1")
+  P_WANTED="$P_WANTED|$2"; pub=$(sha256 "$1"); note_root_only "$2"
   rec=$(rec_get "$2" 2)
   if root_exists "$2"; then
     cur=$(root_sha "$2")
@@ -485,7 +487,7 @@ add_policy() {  # add_policy <staged file> <installed path>
   else P_CHANGED="$P_CHANGED|$2"; fi
 }
 plan_policies() {
-  P_WANTED="" P_CHANGED="" P_ADOPT="" P_STALE="" P_FOREIGN="" P_NEED="" P_DIGEST="" P_UGFILE="" UGFILE_OTHER="" UG_NOTE=""
+  P_WANTED="" P_CHANGED="" P_ADOPT="" P_STALE="" P_FOREIGN="" P_NEED="" P_DIGEST="" P_UGFILE="" UGFILE_OTHER="" UG_NOTE="" ROOT_ONLY=0
   rec_load
   if [ "$POLICIES" = 1 ]; then
     mkdir -p "$STAGE/claude" "$STAGE/codex"
@@ -517,6 +519,7 @@ plan_policies() {
       P_DIGEST=$({ cat "$STAGE"/claude/* "$STAGE"/codex/* 2>/dev/null || true; } | node -e 'const c=require("crypto").createHash("sha256");process.stdin.on("data",d=>c.update(d)).on("end",()=>process.stdout.write(c.digest("hex").slice(0,16)))')
     fi
   fi
+  note_root_only "$UG_FILE"
   if root_exists "$UG_FILE"; then
     if [ "$POLICIES" = 1 ]; then
       P_UGFILE=1
@@ -529,15 +532,17 @@ plan_policies() {
   if [ -n "$P_CHANGED$P_STALE$P_FOREIGN$P_UGFILE" ]; then P_NEED=1; fi
 }
 if [ "$MODE" = update ] && [ "$ME" != 0 ] && [ -f "$STATE" ]; then
-  now_s=$(date +%s); last_s=$(state_get sudo_read); last_s=${last_s:-0}
   SUDO_READ=0
-  # An hour since the last sudo try, or a clock moved back past it: one probe decides this run.
-  if [ $((now_s - last_s)) -ge 3600 ] || [ "$last_s" -gt "$now_s" ]; then
+  plan_policies
+  now_s=$(date +%s); last_s=$(state_get sudo_read); last_s=${last_s:-0}
+  # Only with a root-only path to look at, once an hour (or after the clock moved back past the last try): one probe decides.
+  if [ "$ROOT_ONLY" = 1 ] && { [ $((now_s - last_s)) -ge 3600 ] || [ "$last_s" -gt "$now_s" ]; }; then
     state_set sudo_read "$now_s"
-    if /usr/bin/sudo -n /usr/bin/true 2>/dev/null; then SUDO_READ=2; fi
+    if /usr/bin/sudo -n /usr/bin/true 2>/dev/null; then SUDO_READ=2; plan_policies; fi
   fi
+else
+  plan_policies
 fi
-plan_policies
 
 # ug's workspace on this machine. An update leaves a machine that ug set to another workspace alone, and pauses (it would switch ug back).
 UG_WS=$(ws_of "$HOME/.ucode/state.json" 'd.current_workspace||""')

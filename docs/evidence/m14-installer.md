@@ -248,3 +248,7 @@ linked into `/usr/local/bin`, where the image keeps Node and the CLI, because ro
   one `sudo -n /usr/bin/true` probe; when sudo works it reads with sudo and a failed read means not the kit's file (as on main); when
   it doesn't, or within the hour, it makes no sudo call and uses the record; and before any write it plans again with sudo. A user
   without sudo now leaves one failed line in the sudo log an hour, not one per root-only file; `installer.yml` counts every attempt.
+- **The third pass** confirmed all three reproductions and found that the hourly probe now ran for every user, a failed line an hour
+  for anyone without sudo even with no root-only file. An update now plans without sudo first, and probes (at most once an hour)
+  only when that plan met a root-only installed path; on success it plans again with sudo. A user with no root-only file makes no sudo
+  call, as on main, apart from main's existing hourly probe while a change waits.
