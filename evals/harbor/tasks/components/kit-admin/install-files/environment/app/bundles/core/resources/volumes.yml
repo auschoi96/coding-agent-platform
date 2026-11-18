@@ -6,3 +6,16 @@ resources:
       name: harbor_runs
       volume_type: MANAGED
       comment: Harbor job outputs, one directory per Job run.
+    # The eval Jobs' wheel (bundles/evals: workspace.artifact_path, built by evals/harbor/build_wheel.py). cap-ci owns it (it deploys
+    # bundles/evals, which uploads the wheel); cap-eval, which runs the eval Jobs, installs it. The grant lives here, not in Terraform, so a
+    # change that adds both can't race: the volume and the grant are created together.
+    evals_code:
+      catalog_name: ${var.catalog}
+      schema_name: ${resources.schemas.cap_evals_schema.name}
+      name: evals_code
+      volume_type: MANAGED
+      comment: The eval Jobs' code and the repository files they read, as one wheel per deploy of bundles/evals.
+      grants:
+        - principal: ${var.eval_application_id}
+          privileges:
+            - READ_VOLUME
