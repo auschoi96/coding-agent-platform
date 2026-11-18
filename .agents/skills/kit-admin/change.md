@@ -204,7 +204,10 @@ Terraform, then run the config check.
 - **Before editing, ask, with the menu:** `databricks ai-gateway list-mcp-services --parent schemas/system.ai -p P -o json | jq -r '.[].name'`,
   and the admin's own schemas (`--parent schemas/<catalog>.<schema>`). Confirm the pick with `databricks ai-gateway get-mcp-service
   mcp-services/<full name> -p P`. The kit makes no MCP grants, so a `system.ai` server is open to every account user unless `system.ai` is
-  locked down, not only to `KIT_DEVELOPERS`. A server of the admin's own needs its grants where it's defined. Offer to measure it first
+  locked down, not only to `KIT_DEVELOPERS`. A server of the admin's own needs its grants where it's defined. Say two more things before
+  the pick: every server's tools load into every developer's sessions (more context per request: offer to measure it first), and
+  some `system.ai` servers are third-party connectors (Slack, Gmail, Google Calendar and Drive, Microsoft 365, Atlassian, GitHub) that
+  each developer signs in to with their own account, which may need the organization's compliance review. Offer to measure it first
   (playbook section 6; `operate.md`, "Run an eval"), only after a yes.
 - **Ship:** Terraform, then the volume. Done when: `true` once the config check prints `no drift` (`mcp_servers`) and the volume diffs for
   `55-cap-mcp.json`, `managed_config.toml` and `requirements.toml` print nothing. With MDM, a package whose `requirements.toml` points at
@@ -222,14 +225,45 @@ Terraform, then run the config check.
 ## Skills
 
 ### Recipe: add a skill version
-- **Say:** a skill version is a folder, `skills/<name>/v<N>/<name>/SKILL.md` (`skills/README.md`). Publishing to Unity Catalog needs customer
-  storage behind an external location (gap 41), and skills don't reach MDM machines (gap 62). Without MDM, the updater runs `ug configure`
-  within 15 minutes of the published change, which installs them.
-- **Ask:** the skill's name and content (from the admin); whether to measure it first (a component suite, `operate.md`, "Run an eval").
+- **Say:** a skill version is a folder, `skills/<name>/v<N>/<name>/SKILL.md` (`skills/README.md`), published to Unity Catalog as the skill
+  `$KIT_CATALOG.cap_skills_stable.<name>-v<N>` (`cap_skills_beta` for a beta channel), and named in the config's `skills.names`. Three
+  limits, said before anything else: the upload fails on a Default Storage catalog (gap 41: `501 … not supported for this skill's
+  storage location`), so read pre-flight check 3's storage first and stop there with the gap if it's Default Storage; skills don't reach
+  MDM machines (gap 62); and developers need `USE_CATALOG`, `USE_SCHEMA` on the schema and `READ_VOLUME` on each skill to download it,
+  which the kit's Terraform doesn't grant yet (untested: publishing is blocked in the kit's own workspace). Without MDM, the updater
+  runs `ug configure` within 15 minutes of the published config, which installs the skill.
+- **Ask:** the skill's name and content (from the admin); whether to measure it first (a component task, `evals-reference.md`).
 - **Edit:** a new version is a copy of the latest, edited, under `skills/`; then `skills.names` in the config. Done when: `true` once both
   are in the repository.
+- **Publish** (the admin's cap-ci terminal, before the config ships). The CLI creates and finalizes the skill; the upload goes through the
+  Files API, which the CLI doesn't wrap, so it uses the Python SDK (0.142 or later; the kit tests 0.168.0) in a virtual environment.
+  Once per machine:
+  ```bash
+  python3 -m venv ~/.cap-kit-venv && ~/.cap-kit-venv/bin/pip install -q databricks-sdk==0.168.0 && echo "sdk ready"
+  ```
+  Then, with `NAME`, `V` and `SCHEMA` filled in:
+  ```bash
+  source ~/cap-values.sh && cd "$KIT_REPO"
+  NAME=release-notes V=2 SCHEMA=cap_skills_stable
+  databricks ai-gateway create-skill schemas/$KIT_CATALOG.$SCHEMA $NAME-v$V -o json | jq -r .name
+  ~/.cap-kit-venv/bin/python - "$KIT_CATALOG" "$SCHEMA" "$NAME-v$V" "skills/$NAME/v$V/$NAME" <<'EOF'
+  import sys
+  from pathlib import Path
+  from databricks.sdk import WorkspaceClient
+  cat, schema, skill, src = sys.argv[1:5]
+  w = WorkspaceClient()
+  for f in sorted(p for p in Path(src).rglob("*") if p.is_file()):
+      with f.open("rb") as fh:
+          w.files.upload(f"/Skills/{cat}/{schema}/{skill}/{f.relative_to(src).as_posix()}", fh, overwrite=True)
+      print("uploaded", f.relative_to(src))
+  EOF
+  databricks ai-gateway finalize-skill skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V -o json | jq -c '{name, bundle_name, description}'
+  ```
+  The SDK signs in from the cap-ci terminal's environment, like the CLI. A failed upload leaves an empty skill:
+  `databricks ai-gateway delete-skill skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V`. Done when: `databricks ai-gateway get-skill
+  skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V -p P -o json | jq -r .bundle_name` prints the skill's name.
 - **Ship:** Terraform (publishes the config). Done when: `true` once the config check prints `no drift` (`skills`).
-- **Check:** the config check.
+- **Check:** the config check, then a developer's `ug configure` lists the skill. Untested end to end in the kit.
 
 ## External providers
 
@@ -329,8 +363,8 @@ app's checks (`admin-app.yml`).
     `databricks jobs list --name cap-evals-on-change -p P -o json | jq -r '.[0].settings.trigger.pause_status'` shows the admin's answer
     (check the field once against the live response).
 - **Your own tasks**, for what the admin's coding agents do (their merged pull requests, a public benchmark for a work type, their own MCP
-  servers and skills): hand over to the `kit-evals` skill (`.agents/skills/kit-evals/SKILL.md`). It builds the suite and its profile
-  and sets the environment's `eval_suite`. Don't improvise tasks here.
+  servers and skills): `evals.md`. It builds the suite and its profile with the admin and sets the environment's `eval_suite`; changes
+  to an existing suite are `evals-adjust.md`. Don't improvise tasks here.
 - **Reviewers:** `integrity_reviewers` and `session_reviewers` in the `bundles/evals` target, and `eval_readers` in the tfvars. Ask first:
   reviewers read developers' prompts and replies. Done when: the admin's saved bundle plan after the deploy shows no change (no read exists
   for the variable itself).

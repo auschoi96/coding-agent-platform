@@ -49,7 +49,7 @@ variables:
     description: >-
       The suite both eval Jobs run by default: on the nightly canary, after a change, and by hand without a suite parameter (a Harbor job
       config under evals/harbor, with an optional <suite>.profile.yaml beside it for the gate). Changing it starts a new baseline. Build
-      your own with the kit-admin skill's eval setup (.agents/skills/kit-admin).
+      your own with the kit-admin skill's eval setup (.agents/skills/kit-admin/evals.md).
     default: suites/calibrated.yaml
   canary_cron:
     description: >-

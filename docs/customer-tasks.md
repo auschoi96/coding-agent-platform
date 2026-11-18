@@ -3,8 +3,8 @@
 The kit's default suite is 10 public Terminal-Bench 2.0 tasks, calibrated to show change in both directions on both harnesses
 (`docs/evidence/m15-calibration.md`). Public tasks are general and may be in the models' training data. To compare
 harnesses, models and policies on work that looks like yours, build tasks from your own repository's history. To have your coding agent
-guide you through all of it, ask it to use the `kit-evals` skill (`.agents/skills/kit-evals/`). That covers which work types count and how
-much, a source for each, the oracle and nop checks, calibration, the suite's profile and the environment's `eval_suite`. This page covers
+guide you through all of it, ask it to use the `kit-admin` skill's eval setup (`.agents/skills/kit-admin/evals.md`). That covers which
+work types count and how much, a source for each, the oracle and nop checks, calibration, the suite's profile and the environment's `eval_suite`. This page covers
 one source, your merged pull requests. Each merged pull request that fixed a bug or added a feature, and came with tests, becomes one task:
 - **the agent** gets your repository just before the pull request (no history) and an issue-style description of the problem (for
   feature work, a specification of the new behavior);

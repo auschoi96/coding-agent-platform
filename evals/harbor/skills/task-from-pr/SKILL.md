@@ -72,7 +72,7 @@ Copy `evals/harbor/task-template/from-pr/` to `evals/harbor/tasks/<repo>/pr-<num
   verifier also saves the changed files from that copy for the eval Jobs' quality task.
 - **`solution/solve.sh`:** the code diff only (`git diff BASE_SHA MERGE_SHA -- <code files>`), pasted between the `PATCH` markers.
 - **`task.toml`:** the name (`<org>/<repo>-pr<number>`), a one-line description, keywords, difficulty, the `kind` (`bug-fix`,
-  `feature` or `refactor`; the `kit-evals` skill maps it to the suite profile's work types), and the provenance fields in `[metadata]`
+  `feature` or `refactor`; the kit-admin skill's eval setup maps it to the suite profile's work types), and the provenance fields in `[metadata]`
   (repository, pull request URL, both commits, license).
 - **Another language than Python:** put its runtime and package manager in the Dockerfile's packages, and its test command in
   `tests/test.sh`. Extend the integrity check's `case` statement there with the language's own two lists: the test files the agent may change, and the

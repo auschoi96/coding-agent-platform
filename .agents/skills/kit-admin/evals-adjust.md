@@ -1,18 +1,18 @@
 # Adjust the evals, and explain a verdict
 
-Each change below follows kit-admin's recipe shape (`.agents/skills/kit-admin/change.md`, "The recipe shape"):
+Each change below follows the recipe shape in `change.md` ("The recipe shape"):
 - an **Edit** half that reads the repository;
 - a **Ship** half that reads the workspace against the change's recorded commit (`.kit-admin/change-<name>.sha`);
 - a **Check**.
 
 Every recipe also says what happens to the baseline. Say that before the edit, because it decides how soon the gate can judge again.
 
-**Before any change:** read `.kit-admin/evals-$KIT_ENV.md`, find the environment's suite (`build.md`, step 0), and show the latest
+**Before any change:** read `.kit-admin/evals-$KIT_ENV.md`, find the environment's suite (`evals.md`, step 1), and show the latest
 verdicts ("Explain a verdict", below). Record the decision in the decisions file afterwards.
 
 **The Ship half for every recipe** is a `bundles/evals` deploy: the Jobs run what that bundle synced from `evals/harbor`.
 - With `KIT_CI=github` it's the merge.
-- With `KIT_CI=none` it's a two-part handoff (kit-admin rule 7).
+- With `KIT_CI=none` it's two handoffs (`SKILL.md` rule 5), with the commands in the reply.
 
 Done when: `true` once the deployed copy of each changed file matches the commit:
 ```bash
@@ -36,23 +36,23 @@ A file that doesn't exist at the commit prints `false`: list only the files the 
   - **Thresholds:** `max_context_increase` and `max_initial_context_increase`. A lower bar flags more runs for the admin to read; a higher
     one lets a costlier harness through. Say which.
 
-  Run the static checks and the profile check (`SKILL.md`). Done when: the profile check prints `true` and `yq` shows the admin's values.
+  Run the static checks and the profile check (`evals-reference.md`, "The profile"). Done when: the profile check prints `true` and `yq` shows the admin's values.
 - **Ship:** above. A profile changes no task, so the suite digest and its baselines stay.
 - **Check:** the next gated run's row shows the new work types (`work_types` in "Explain a verdict").
 
 ## Recipe: add tasks, or retire some (a new baseline)
 - **Say first:** the suite's digest changes, so the next run is `no_baseline`, and the gate compares again from the run after it. If the
   admin wants the old and new sets compared before switching, run both on the same night: the old suite as the environment's default,
-  the new one by hand with a `variant` (`build.md`, step 5's command).
+  the new one by hand with a `variant` (`evals-reference.md`, "Calibrate").
 - **Edit:**
-  - **To add:** follow `build.md` steps 2 and 3 for the new tasks, and map each one in the profile.
+  - **To add:** follow `evals.md` steps 4 and 5 for the new tasks, and map each one in the profile.
   - **To retire:** take the task out of the suite and the profile, and say why in the decisions file. Common reasons:
     - it no longer looks like the organization's work;
     - it's always passed or always failed on both harnesses for weeks;
     - its oracle broke (an upstream change).
   - Done when: the static checks and the profile check pass.
-- **Ship:** above, then prove every added task: `build.md` step 4, oracle 1 and nop 0. Done when: both runs show it.
-- **Check:** `build.md` step 4's query for the new tasks.
+- **Ship:** above, then prove every added task: `evals-reference.md`, "Prove", oracle 1 and nop 0. Done when: both runs show it.
+- **Check:** the "Prove" queries in `evals-reference.md` for the new tasks.
 
 ## Recipe: recalibrate
 When the models or harnesses have moved enough that tasks have drifted. Typical signs:
@@ -60,17 +60,17 @@ When the models or harnesses have moved enough that tasks have drifted. Typical 
 - the anchors fail now and then;
 - the MDE in the verdicts has grown.
 
-Run `build.md` steps 5 and 6 again with a new variant date and `n_concurrent` 8, and show the old and new tables side by side. Keeping the same tasks with a
+Run `evals.md` step 7 again with a new variant date and `n_concurrent` 8, and show the old and new tables side by side. Keeping the same tasks with a
 new profile keeps the baseline; changing the task set is the recipe above.
 
 ## Recipe: switch an environment's suite
-`build.md` step 7: set `eval_suite` in the environment's `bundles/evals` target, or remove it to go back to `suites/calibrated.yaml`. A
-new baseline. Staging first, then production, as kit-admin's `change.md` orders every change.
+`evals.md` step 8: set `eval_suite` in the environment's `bundles/evals` target, or remove it to go back to `suites/calibrated.yaml`. A
+new baseline. Staging first, then production, as `change.md` orders every change.
 
 ## Recipe: when and how often they run
-- The nightly schedule and the after-change run are kit-admin's (`change.md`, "the nightly run and the after-change run"). Hand over to
+- The nightly schedule and the after-change run are in `change.md` ("the nightly run and the after-change run"). Hand over to
   that recipe.
-- **Attempts:** keep 5 (`SKILL.md`, rule 4). Every environment uses the same Job default (`attempts` in
+- **Attempts:** keep 5 (`evals-reference.md`, rule 4). Every environment uses the same Job default (`attempts` in
   `bundles/evals/resources/jobs.yml`), so changing it there changes every environment. Fit a budget by the number of tasks instead.
 - **Which model each Job evaluates:** the Jobs' `model` default is an org service. Evaluating another service is a run with the `model`
   parameter and a `variant` (playbook section 6), not a change to the nightly run.
