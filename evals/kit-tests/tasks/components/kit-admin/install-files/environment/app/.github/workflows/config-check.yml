@@ -1,0 +1,393 @@
+# Static check, no workspace access: each environment's coding-agent config and the files that must agree with it
+# (docs/admin-playbook.md section 6). Every MCP server the config names is in that environment's Claude Code allowlist, its Codex managed
+# config and the standard tier's allowlist, and nothing else is; every skill it names is <name>-v<N> with a folder skills/<name>/v<N>;
+# every agent's default models are in its static model list, and Claude Code's list equals the routing drop-in's availableModels and
+# model picker (the path without MDM), whose defaults are in it too. Each environment's client.json pins what developer machines run,
+# and every copy of those versions agrees with it.
+# It needs no workspace access, so it runs on GitHub's hosted runners; the last step also reads public GitHub sources at the pinned commits.
+name: config-check
+
+on:
+  pull_request:
+    paths:
+      - "config/**"
+      - "policies/**"
+      - "skills/**"
+      - "bundles/core/**"
+      - "infra/terraform/workspace/env/**"
+      - ".agents/skills/**"
+      - ".claude/skills/**"
+      # Copies of client.json's versions.
+      - "clients/Dockerfile"
+      - "evals/harbor/harbor_job.py"
+      # Files the kit-admin eval's fixture copies (its fixture-paths.txt), and the fixture itself.
+      - "README.md"
+      - "docs/**"
+      - "bundles/admin/databricks.yml"
+      - "bundles/telemetry/databricks.yml"
+      - "bundles/evals/databricks.yml"
+      - "infra/terraform/workspace/variables.tf"
+      - "infra/terraform/workspace/README.md"
+      - "evals/kit-tests/tasks/components/kit-admin/**"
+      # The kit-evals eval's fixture (its fixture-paths.txt), and the fixture itself.
+      - "evals/kit-tests/tasks/components/kit-evals/**"
+      - "evals/harbor/gate.py"
+      - "evals/harbor/suites/calibrated*"
+      - "evals/harbor/skills/task-from-pr/**"
+      - "evals/harbor/task-template/**"
+      - "bundles/evals/resources/**"
+      - ".github/workflows/config-check.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Every org service (<catalog>.cap_gateway.<name>) the config names is in the environment's catalog, is created by bundles/core
+      # for that target, and gets Terraform's EXECUTE grants (the kit's three, or extra_model_services in env/<env>.tfvars); every
+      # extra service exists; the kill switch names only org services, so a typo can't kill nothing; and the Codex catalog lists exactly
+      # Codex's models. Direct system.ai entries are skipped: the kit neither creates nor grants them. Uses jq, yq (v4) and perl, which
+      # GitHub's ubuntu-latest image has.
+      - name: Model services exist, get grants, and match the Codex catalog
+        shell: bash
+        run: |
+          status=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          kit="coding_default coding_fast coding_codex"
+          for cfg in config/*/coding-agent-config.json; do
+            env=$(basename "$(dirname "$cfg")")
+            tfvars="infra/terraform/workspace/env/$env.tfvars"
+            if [ ! -f "$tfvars" ]; then fail "$cfg" "$env: no $tfvars, so nothing grants EXECUTE on its services"; continue; fi
+            catalog=$(perl -ne 'print $1 if /^\s*catalog\s*=\s*"([^"]+)"/' "$tfvars")
+            extra=$(perl -0777 -ne 'if (/^\s*extra_model_services\s*=\s*\[(.*?)\]/ms) { my $l = $1; print "$1\n" while $l =~ /"([^"]+)"/g }' "$tfvars")
+            granted=" $kit $(echo $extra) "
+            defined=$(for f in bundles/core/databricks.yml bundles/core/resources/*.yml; do
+              E="$env" yq -r '((.resources.model_services // {}), (.targets[env(E)].resources.model_services // {})) | to_entries | .[] | (.value.model_service_id // .key)' "$f"
+            done | sort -u)
+            for svc in $(jq -r '[(.enabled_agents[].config | (.models.model_services[]?, (.default_models // {} | .[]))), (.smart_defaults.tiers[]?.recommended_model // empty)] | unique | .[]' "$cfg"); do
+              case "$svc" in *.cap_gateway.*) ;; *) continue ;; esac
+              [ "${svc%%.cap_gateway.*}" = "$catalog" ] || fail "$cfg" "$env: $svc isn't in this environment's catalog $catalog ($tfvars)"
+              short=${svc##*.}
+              grep -qxF "$short" <<< "$defined" || fail "$cfg" "$env: $svc isn't a model service bundles/core creates for target $env"
+              case "$granted" in *" $short "*) ;; *) fail "$cfg" "$env: $svc gets no EXECUTE grants: add \"$short\" to extra_model_services in $tfvars" ;; esac
+            done
+            for short in $extra; do
+              grep -qxF "$short" <<< "$defined" || fail "$tfvars" "$env: extra_model_services lists $short, which bundles/core doesn't create for target $env"
+            done
+            ks="config/$env/kill-switch.json"
+            for short in $(jq -r '.killed_model_services[]?' "$ks" 2>/dev/null); do
+              case "$granted" in *" $short "*) ;; *) fail "$ks" "$env: the kill switch lists $short, which isn't one of this environment's org services, so it kills nothing" ;; esac
+            done
+            cat_file="policies/codex/$env/model-catalog.json"
+            if [ -f "$cat_file" ] && jq -e 'any(.enabled_agents[]; .agent == "CODING_AGENT_CODEX" and (.config.models.model_services | type) == "array")' "$cfg" > /dev/null; then
+              want=$(jq -c '[.enabled_agents[] | select(.agent == "CODING_AGENT_CODEX") | .config.models.model_services[]] | sort' "$cfg")
+              have=$(jq -c '[.models[]?.slug] | sort' "$cat_file")
+              [ "$have" = "$want" ] || fail "$cat_file" "$env: the Codex catalog's models $have differ from Codex's model_services in $cfg $want"
+            fi
+            echo "$env: checked $(wc -w <<< "$granted" | tr -d ' ') org services against bundles/core, $tfvars and the kill switch"
+          done
+          exit $status
+      # Admin skills live in .agents/skills (Codex and others); Claude Code reads .claude/skills, where each has a short entry point that
+      # points at the shared copy. The two must keep the same name and description, or Claude Code loads it for different requests.
+      - name: Claude Code skill entry points match their shared skills
+        shell: bash
+        run: |
+          status=0
+          for stub in .claude/skills/*/SKILL.md; do
+            [ -f "$stub" ] || continue
+            shared=".agents/skills/$(basename "$(dirname "$stub")")/SKILL.md"
+            if [ ! -f "$shared" ]; then echo "::error file=$stub::$stub has no $shared"; status=1; continue; fi
+            a=$(yq --front-matter=extract '.name + " " + .description' "$stub")
+            b=$(yq --front-matter=extract '.name + " " + .description' "$shared")
+            if [ "$a" = "$b" ]; then echo "$stub matches $shared"; else echo "::error file=$stub::name or description differs from $shared"; status=1; fi
+          done
+          exit $status
+      # The admin skills' component evals (kit-admin, kit-evals) run against copies of the kit's files (environment/app of each task,
+      # paths in its fixture-paths.txt). They must equal the repository, or an eval keeps passing against an old procedure; refresh them
+      # as the kit-admin task's environment/README.md says. Only in the kit's own repository: an adopter's step 2 adds its environment's
+      # policy folders and bundle targets, so the copies can never match there.
+      - name: The admin skills' eval fixtures match the repository
+        id: kit-fixture
+        if: github.repository == 'auschoi96/coding-agent-platform'
+        shell: bash
+        run: |
+          status=0
+          for list in evals/kit-tests/tasks/components/*/*/environment/fixture-paths.txt; do
+          [ -f "$list" ] || continue
+          env_dir=$(dirname "$list")
+          while read -r p; do
+            [ -n "$p" ] || continue
+            if [ ! -e "$p" ]; then echo "::error file=$list::$p is listed but isn't in the repository"; status=1; continue; fi
+            if ! out=$(diff -rq "$p" "$env_dir/app/$p" 2>&1); then
+              echo "::error file=$list::the fixture's copy of $p differs from the repository; refresh it ($env_dir/README.md)"
+              echo "$out" | head -5; status=1
+            fi
+          done < "$list"
+          while read -r f; do
+            listed=0
+            while read -r p; do case "$f" in "$p" | "$p"/*) listed=1; break ;; esac; done < "$list"
+            [ $listed = 1 ] || { echo "::error file=$list::$env_dir/app/$f isn't under a listed path"; status=1; }
+          done < <(cd "$env_dir/app" && find . -type f | sed 's#^\./##')
+          echo "$env_dir: $(grep -c . "$list") listed paths checked"
+          done
+          [ $status = 0 ] && echo "the fixtures match the repository"
+          exit $status
+      - name: MCP servers and skills agree with the allowlists and skills/
+        shell: bash
+        run: |
+          status=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          for cfg in config/*/coding-agent-config.json; do
+            env=$(basename "$(dirname "$cfg")")
+            claude="policies/claude/$env/managed-settings.d/55-cap-mcp.json"
+            codex="policies/codex/$env/managed_config.toml"
+            wanted=""
+            for fqn in $(jq -r '.mcp_servers.names[]?' "$cfg"); do
+              name=${fqn//./-}
+              wanted="$wanted $name"
+              jq -e --arg n "$name" 'any(.allowedMcpServers[]?; .serverName == $n)' "$claude" > /dev/null || fail "$cfg" "$env: MCP server $fqn is missing from $claude"
+              grep -qxF "[mcp_servers.$name]" "$codex" || fail "$cfg" "$env: MCP server $fqn is missing from $codex"
+              grep -qxF "[mcp_servers.$name.identity]" policies/codex/standard/requirements.toml || fail "$cfg" "$env: MCP server $fqn is missing from policies/codex/standard/requirements.toml"
+            done
+            # The other way round: a server taken out of the config (the MCP kill) must leave the allowlists too, or Codex keeps running it.
+            for name in $(jq -r '.allowedMcpServers[]?.serverName' "$claude"); do
+              [ "$name" = web_search ] || case " $wanted " in *" $name "*) ;; *) fail "$claude" "$env: $name is allowed but not in $cfg" ;; esac
+            done
+            for name in $(sed -n 's/^\[mcp_servers\.\([^].]*\)\]$/\1/p' "$codex"); do
+              case " $wanted " in *" $name "*) ;; *) fail "$codex" "$env: $name is defined but not in $cfg" ;; esac
+            done
+            for fqn in $(jq -r '.skills.names[]?' "$cfg"); do
+              id=${fqn##*.}
+              if [[ $id =~ ^(.+)-v([0-9]+)$ ]]; then
+                dir="skills/${BASH_REMATCH[1]}/v${BASH_REMATCH[2]}/${BASH_REMATCH[1]}/SKILL.md"
+                [ -f "$dir" ] || fail "$cfg" "$env: skill $fqn has no $dir"
+              else
+                fail "$cfg" "$env: skill $fqn isn't named <name>-v<N> (skills/README.md)"
+              fi
+            done
+            echo "$env: checked $(jq -r '[.mcp_servers.names[]?] | length' "$cfg") MCP servers and $(jq -r '[.skills.names[]?] | length' "$cfg") skills"
+          done
+          exit $status
+      - name: Model lists and defaults agree with the routing drop-in
+        # While the config file is what Terraform publishes. Once an admin app publishes the config instead, this compares stale files.
+        shell: bash
+        run: |
+          status=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          for cfg in config/*/coding-agent-config.json; do
+            env=$(basename "$(dirname "$cfg")")
+            bad=$(jq -r '.enabled_agents[] | select(.config.models.model_services) | .agent as $a | .config.models.model_services as $l
+              | (.config.default_models // {}) | to_entries[] | select(.value as $v | ($l | index($v)) == null) | "\($a) \(.key)=\(.value)"' "$cfg")
+            [ -z "$bad" ] || fail "$cfg" "$env: defaults not in the agent's model_services: $bad"
+            drop="policies/claude/$env/managed-settings.d/50-cap-gateway.json"
+            [ -f "$drop" ] || continue
+            # Only a static list can be compared; a unity_catalog_location or model_provider_service is resolved per developer.
+            jq -e 'any(.enabled_agents[]; .agent == "CODING_AGENT_CLAUDE_CODE" and .config.models.model_services != null)' "$cfg" > /dev/null || continue
+            want=$(jq -c '[.enabled_agents[] | select(.agent == "CODING_AGENT_CLAUDE_CODE") | .config.models.model_services[]] | sort' "$cfg")
+            # ug and admins may add Claude Code's 1M-context suffix to an ID; it names the same service.
+            avail=$(jq -c '[.availableModels[]? | sub("[[]1m[]]$"; "")] | sort' "$drop")
+            picker=$(jq -c '[.modelPicker.options[]?.model | sub("[[]1m[]]$"; "")] | sort' "$drop")
+            [ "$avail" = "$want" ] || fail "$drop" "$env: availableModels $avail differs from Claude Code's model_services in $cfg $want"
+            [ "$picker" = "$want" ] || fail "$drop" "$env: modelPicker models $picker differ from Claude Code's model_services in $cfg $want"
+            bad=$(jq -r --argjson l "$want" '[.model, (.env // {} | to_entries[]
+                | select(.key | test("^(ANTHROPIC_DEFAULT_[A-Z]+_MODEL|ANTHROPIC_MODEL|CLAUDE_CODE_SUBAGENT_MODEL)$")) | .value)]
+              | map(select(. != null) | sub("[[]1m[]]$"; "") | select(. as $v | ($l | index($v)) == null)) | .[]' "$drop")
+            [ -z "$bad" ] || fail "$drop" "$env: defaults not in Claude Code's model_services: $bad"
+            echo "$env: Claude Code lists $(jq -r 'length' <<< "$want") models in the config and the drop-in"
+          done
+          exit $status
+      # Quickstart step 2 appends each environment's target by hand, and a root variable without a default that a target leaves unset
+      # fails only at deploy. Every target sets each such variable (yq v4; offline).
+      - name: Bundle targets set every variable without a default
+        id: bundle-targets
+        shell: bash
+        run: |
+          status=0
+          for f in bundles/*/databricks.yml; do
+            req=$(yq -r '.variables // {} | to_entries[] | select(.value | has("default") | not) | .key' "$f")
+            for t in $(yq -r '.targets // {} | keys | .[]' "$f"); do
+              have=$(E="$t" yq -r '.targets[env(E)].variables // {} | keys | .[]' "$f")
+              while IFS= read -r k; do
+                [ -n "$k" ] || continue
+                grep -qxF "$k" <<< "$have" || { echo "::error file=$f::target $t doesn't set $k, which has no default"; status=1; }
+              done <<< "$req"
+            done
+          done
+          [ $status = 0 ] && echo "every bundle target sets the variables that have no default"
+          exit $status
+      # config/<env>/client.json is the admin's one place for the versions developer machines run. Each environment's eval Jobs test
+      # them (its bundles/evals target), and every eval target has an environment; the kit's own copies (client image, harbor_job.py's
+      # default, docs/toolchain.md, quickstart step 8) follow config/dev. Offline; the next step checks the pins against upstream.
+      - name: Client pins agree with config/<env>/client.json
+        shell: bash
+        run: |
+          status=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          ug_url=git+https://github.com/databricks/unity-gateway
+          ug_installs() { grep -o "$ug_url[^\" ]*" "$1" || true; }
+          evals=bundles/evals/databricks.yml
+          for pins in config/*/client.json; do
+            env=$(basename "$(dirname "$pins")")
+            if ! jq -e 'type == "object"' "$pins" > /dev/null 2>&1; then fail "$pins" "$env: not a JSON object"; continue; fi
+            get() { jq -r "($1)? // \"\"" "$pins"; }
+            tag=$(get .ug.tag); commit=$(get .ug.commit); mdm=$(get .ug_mdm.commit)
+            claude=$(get .claude_code); codex=$(get .codex); cli=$(get .databricks_cli)
+            before=$status; status=0
+            for v in "claude_code=$claude" "codex=$codex" "databricks_cli=$cli"; do
+              [[ ${v#*=} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$pins" "$env: ${v%%=*} \"${v#*=}\" isn't a version like 1.2.3"
+            done
+            [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$pins" "$env: ug.tag \"$tag\" isn't a release tag like v1.2.3"
+            [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "$pins" "$env: ug.commit isn't a full commit SHA"
+            [[ -z $mdm || $mdm =~ ^[0-9a-f]{40}$ ]] || fail "$pins" "$env: ug_mdm.commit isn't a full commit SHA"
+            # Compare nothing until the file itself is well formed.
+            [ $status = 0 ] || continue
+            status=$before
+            if E="$env" yq -e '.targets | has(env(E))' "$evals" > /dev/null 2>&1; then
+              for v in "claude_code_version=$claude" "codex_version=$codex"; do
+                have=$(E="$env" V="${v%%=*}" yq -o=json -I=0 \
+                  '.targets[env(E)].variables[env(V)] as $o | ((($o | select(tag == "!!map") | .default) // $o) // .variables[env(V)].default)' "$evals")
+                [ "$have" = "\"${v#*=}\"" ] || fail "$evals" "$env: ${v%%=*} is $have, not \"${v#*=}\" ($pins): set it under targets.$env.variables"
+              done
+            else
+              echo "$env: $evals has no target $env, so no eval Jobs to compare"
+            fi
+            if [ "$env" = dev ]; then
+              # A copy that isn't there can't disagree (the kit-admin eval's fixture has neither of the first two files).
+              df=clients/Dockerfile
+              if [ -f "$df" ]; then
+                arg() { sed -n "s/^ARG $1=//p" "$df"; }
+                [ "$(arg CLAUDE_CODE_VERSION)" = "$claude" ] || fail "$df" "CLAUDE_CODE_VERSION isn't $claude ($pins)"
+                [ "$(arg CODEX_VERSION)" = "$codex" ] || fail "$df" "CODEX_VERSION isn't $codex ($pins)"
+                [ "$(arg UG_COMMIT)" = "$commit" ] || fail "$df" "UG_COMMIT isn't $commit ($pins)"
+                [ "$(sed -n 's/^ENV UG_INSTALL_SPEC=//p' "$df")" = "$ug_url@$tag" ] || fail "$df" "UG_INSTALL_SPEC isn't $ug_url@$tag ($pins)"
+              fi
+              hj=evals/harbor/harbor_job.py
+              if [ -f "$hj" ]; then
+                [ "$(sed -n 's/.*"--agent-version", default="\([^"]*\)".*/\1/p' "$hj")" = "$claude" ] || fail "$hj" "--agent-version's default isn't $claude ($pins)"
+              fi
+              tc=docs/toolchain.md
+              if [ -f "$tc" ]; then
+                row() { awk -F'|' -v l="$1" '{c = $2; gsub(/^ +| +$/, "", c)} c == l {print $3; exit}' "$tc" | sed 's/^ *//; s/ *$//'; }
+                [ "$(row 'Claude Code')" = "$claude" ] || fail "$tc" "the Claude Code row isn't $claude ($pins)"
+                [ "$(row 'Codex CLI')" = "$codex" ] || fail "$tc" "the Codex CLI row isn't $codex ($pins)"
+                [ "$(row 'Databricks CLI')" = "$cli" ] || fail "$tc" "the Databricks CLI row isn't $cli ($pins)"
+                [ "v$(row 'Unity Gateway CLI (`ug`)')" = "$tag" ] || fail "$tc" "the ug row isn't ${tag#v} ($pins)"
+                # The MDM path's ug: ug_mdm while it differs, else ug.
+                short=$(row '`ug` on the MDM path' | sed -n 's/^`\([0-9a-f]\{7,\}\)`.*/\1/p')
+                [[ -n $short && ${mdm:-$commit} == "$short"* ]] || fail "$tc" "the ug on the MDM path row isn't ${mdm:-$commit} ($pins)"
+                for i in $(ug_installs "$tc"); do [ "$i" = "$ug_url@$tag" ] || fail "$tc" "installs $i, not $ug_url@$tag ($pins)"; done
+              fi
+              qs=docs/quickstart.md
+              if [ -f "$qs" ]; then
+                n=0
+                for i in $(ug_installs "$qs"); do n=$((n + 1)); [ "$i" = "$ug_url@$tag" ] || fail "$qs" "installs $i, not $ug_url@$tag ($pins)"; done
+                [ $n -gt 0 ] || fail "$qs" "step 8 doesn't install $ug_url@$tag ($pins)"
+                [ "$(sed -n 's/^ *UG=\([0-9a-f]\{40\}\)$/\1/p' "$qs")" = "${mdm:-$commit}" ] || fail "$qs" "step 8's UG= isn't ${mdm:-$commit} ($pins)"
+              fi
+            fi
+            echo "$env: claude_code $claude, codex $codex, databricks_cli $cli, ug $tag${mdm:+ (MDM ${mdm:0:7})}"
+          done
+          for t in $(yq -r '.targets // {} | keys | .[]' "$evals"); do
+            [ -f "config/$t/client.json" ] || fail "$evals" "target $t has no config/$t/client.json, so its eval Jobs test versions no machine is pinned to"
+          done
+          exit $status
+      # The pins against upstream: the ug tag still names ug.commit; the harnesses and the Databricks CLI meet each pinned ug's minimums,
+      # below which ug upgrades them to the latest release by itself (src/ucode/agents/claude.py, codex.py, databricks.py, custom_oauth.py);
+      # the client image's setup-cli commit installs databricks_cli; quickstart step 8's checksums are macos-provision.sh's at its commit,
+      # before and after the one-line pin edit. Reads public GitHub, so the kit-admin eval's grader skips this step.
+      - name: Client pins match ug's and setup-cli's sources at the pinned commits
+        # The kit-admin eval's grader skips this step by its id.
+        id: client-pins-upstream
+        shell: bash
+        run: |
+          status=0
+          fail() { echo "::error file=$1::$2"; status=1; }
+          raw=https://raw.githubusercontent.com
+          fetch() { curl -fsS --retry 3 "$raw/$1"; }
+          at_least() { [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$2" ]; }
+          # A version constant in ug's source as 1.2.3; empty if it isn't defined, "unparsable" if it is in another form.
+          constant() {
+            local line v
+            line=$(grep -E "^$1 *[:=]" "$2" | head -1) || true
+            [ -n "$line" ] || return 0
+            v=$(sed -n "s/^$1 = (\([0-9]*\), *\([0-9]*\), *\([0-9]*\))\$/\1.\2.\3/p" <<< "$line")
+            echo "${v:-unparsable}"
+          }
+          for pins in config/*/client.json; do
+            env=$(basename "$(dirname "$pins")")
+            # A malformed file is the previous step's to report.
+            jq -e 'type == "object"' "$pins" > /dev/null 2>&1 || continue
+            get() { jq -r "($1)? // \"\"" "$pins"; }
+            tag=$(get .ug.tag); commit=$(get .ug.commit); mdm=$(get .ug_mdm.commit)
+            claude=$(get .claude_code); codex=$(get .codex); cli=$(get .databricks_cli)
+            [[ $tag =~ ^v[0-9.]+$ && $commit =~ ^[0-9a-f]{40}$ && ( -z $mdm || $mdm =~ ^[0-9a-f]{40}$ ) ]] || continue
+            [[ $claude =~ ^[0-9.]+$ && $codex =~ ^[0-9.]+$ && $cli =~ ^[0-9.]+$ ]] || continue
+            refs=$(git ls-remote https://github.com/databricks/unity-gateway "refs/tags/$tag" "refs/tags/$tag^{}") || refs=""
+            # An annotated tag's ^{} line is its commit.
+            got=$(awk -v r="refs/tags/$tag^{}" '$2 == r {print $1}' <<< "$refs")
+            [ -n "$got" ] || got=$(awk -v r="refs/tags/$tag" '$2 == r {print $1}' <<< "$refs")
+            [ "$got" = "$commit" ] || fail "$pins" "$env: ug tag $tag is ${got:-unreadable} upstream, not ug.commit $commit"
+            for c in $commit $mdm; do
+              src=$(mktemp -d)
+              for f in agents/claude agents/codex databricks custom_oauth; do
+                fetch "databricks/unity-gateway/$c/src/ucode/$f.py" > "$src/${f#agents/}.py" || { fail "$pins" "$env: can't read ug's src/ucode/$f.py at $c"; continue 2; }
+              done
+              for spec in "Claude Code|$claude|claude|MINIMUM_CLAUDE_VERSION|required" \
+                          "Codex|$codex|codex|MINIMUM_CODEX_VERSION|required" \
+                          "Codex|$codex|codex|MINIMUM_SMART_ROUTING_CODEX_VERSION|" \
+                          "Databricks CLI|$cli|databricks|MIN_DATABRICKS_CLI_VERSION|required" \
+                          "Databricks CLI|$cli|databricks|SKILLS_MCP_MIN_DATABRICKS_CLI_VERSION|" \
+                          "Databricks CLI|$cli|custom_oauth|CUSTOM_OAUTH_CLI_MIN_VERSION|"; do
+                IFS='|' read -r name have file const required <<< "$spec"
+                min=$(constant "$const" "$src/$file.py")
+                if [ -z "$min" ]; then
+                  [ -z "$required" ] || fail "$pins" "$env: ug at $c has no $const; update this check"
+                elif [ "$min" = unparsable ]; then
+                  fail "$pins" "$env: ug at $c defines $const in a form this check can't read; update it"
+                elif ! at_least "$have" "$min"; then
+                  fail "$pins" "$env: $name $have is below ug $c's $const $min, so ug would upgrade it to the latest release"
+                fi
+              done
+            done
+            if [ "$env" = dev ]; then
+              df=clients/Dockerfile
+              if [ -f "$df" ]; then
+                sc=$(sed -n 's/^ARG DATABRICKS_SETUP_CLI_COMMIT=//p' "$df")
+                v=$(fetch "databricks/setup-cli/$sc/install.sh" | sed -n 's/^VERSION="\([^"]*\)"$/\1/p') || v=""
+                [ "$v" = "$cli" ] || fail "$df" "DATABRICKS_SETUP_CLI_COMMIT installs CLI ${v:-unreadable}, not $cli ($pins)"
+              fi
+              # The workflows that deploy as cap-ci install the CLI with setup-cli at a commit too.
+              for wf in .github/workflows/*.yml .github/workflows/*.yaml; do
+                [ -f "$wf" ] || continue
+                for sc in $(sed -n "s/^[ -]*uses: *[\"']\{0,1\}databricks\/setup-cli@\([^\"' #]*\).*/\1/p" "$wf"); do
+                  if [[ ! $sc =~ ^[0-9a-f]{40}$ ]]; then fail "$wf" "setup-cli@$sc isn't a full commit SHA, so its CLI version can't be checked ($pins)"; continue; fi
+                  v=$(fetch "databricks/setup-cli/$sc/install.sh" | sed -n 's/^VERSION="\([^"]*\)"$/\1/p') || v=""
+                  [ "$v" = "$cli" ] || fail "$wf" "setup-cli@${sc:0:7} installs CLI ${v:-unreadable}, not $cli ($pins)"
+                done
+              done
+              qs=docs/quickstart.md
+              if [ -f "$qs" ]; then
+                # The commit step 8 downloads (the previous step compares it with client.json).
+                m=$(sed -n 's/^ *UG=\([0-9a-f]\{40\}\)$/\1/p' "$qs")
+                sums=$(sed -n 's/^ *echo "\([0-9a-f]\{64\}\)  macos-provision\.sh".*/\1/p' "$qs")
+                tmp=$(mktemp)
+                if [ -z "$m" ]; then
+                  fail "$qs" "step 8 has no UG=<commit> line"
+                elif fetch "databricks/unity-gateway/$m/scripts/mdm/macos-provision.sh" > "$tmp"; then
+                  [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$(sed -n 1p <<< "$sums")" ] || fail "$qs" "step 8's first checksum isn't macos-provision.sh at $m"
+                  # The quickstart's one-line pin edit, which must change the script.
+                  UG="$m" perl -pi -e 's#uv tool install --force "git\+\$UG_REPO"#uv tool install --force "git+\$UG_REPO\@$ENV{UG}"#' "$tmp"
+                  grep -qF "uv tool install --force \"git+\$UG_REPO@$m\"" "$tmp" || fail "$qs" "step 8's pin edit doesn't apply to macos-provision.sh at $m"
+                  [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$(sed -n 2p <<< "$sums")" ] || fail "$qs" "step 8's second checksum isn't the pinned script at $m"
+                else
+                  fail "$qs" "can't read macos-provision.sh at $m"
+                fi
+              fi
+            fi
+            echo "$env: checked ug $tag against ug.commit, and the minimums of ug ${commit:0:7}${mdm:+ and ${mdm:0:7}}"
+          done
+          exit $status

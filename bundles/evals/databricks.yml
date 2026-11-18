@@ -8,23 +8,30 @@ bundle:
 include:
   - resources/*.yml
 
-sync:
-  paths:
-    - ../../evals/harbor
-    # Claude Code policy tiers, installed in each trial's sandbox.
-    - ../../policies/claude
-    # What a change run checks it was deployed from (evals/harbor/wait_for_deploy.py compares these with Terraform's change manifest): the
-    # coding-agent config and client pins, and the model services bundles/core deploys before this bundle.
-    - ../../config
-    - ../../bundles/core/resources
-    # Skill versions a run can give its agent (Job parameter skills).
-    - ../../skills
-    # The admin skill (kit-admin), for its component suite (suites/components/kit-admin.yaml, skills=.agents/skills).
-    - ../../.agents/skills
-  # The kit-admin eval's fixture has a tfvars file that *.tfvars in .gitignore hides from sync, but the task needs it (its env/ folder
-  # would be missing on Databricks, and the oracle's step 2 fails). Paths here are relative to this bundle.
-  include:
-    - ../../evals/harbor/tasks/components/kit-admin/install-files/environment/app/infra/terraform/workspace/env/dev.tfvars
+# The eval Jobs run their code and read their files (evals/harbor, the Claude Code policy tiers, the config, bundles/core's model services
+# files, skills) from one wheel that each task installs from the evals_code volume (bundles/core), never from the bundle's /Workspace
+# folder: on a new workspace, serverless reads of /Workspace files can fail with Errno 5 for hours (docs/evidence/m15-evals-from-volume.md).
+# The deploying machine builds it with python3 (3.9 or later, standard library only); the dev target's build adds the kit's own test
+# tasks (evals/kit-tests) and admin skills (.agents/skills). Bundles allow /Volumes only for artifact_path.
+workspace:
+  artifact_path: /Volumes/${var.catalog}/cap_evals/evals_code
+
+# Keep earlier wheels on every deploy. By default a deploy first deletes <artifact_path>/.internal (cli bundle/artifacts/upload.go
+# cleanUp at v1.26.0), but a running eval Job keeps the wheel its Job named when it started, and each later task installs it when that
+# task starts: a deploy during a 2-hour canary would take the wheel from under its gate. A wheel's name carries a hash of its
+# contents, so an unchanged deploy rewrites the same file and a changed one adds a file (about 85 KB; the dev target's 1.3 MB).
+experimental:
+  skip_artifact_cleanup: true
+
+artifacts:
+  kit_evals:
+    type: whl
+    path: .
+    build: python3 ../../evals/harbor/build_wheel.py --out dist
+    files:
+      - source: dist/cap_kit_evals-*.whl
+
+# Nothing the Jobs read comes from the bundle's files any more, so only this folder (the dashboard and the resource files) is synced.
 
 variables:
   kit_folder:
@@ -49,7 +56,7 @@ variables:
     description: >-
       The suite both eval Jobs run by default: on the nightly canary, after a change, and by hand without a suite parameter (a Harbor job
       config under evals/harbor, with an optional <suite>.profile.yaml beside it for the gate). Changing it starts a new baseline. Build
-      your own with the kit-evals skill (.agents/skills/kit-evals).
+      your own with the kit-admin skill's eval setup (.agents/skills/kit-admin/evals.md).
     default: suites/calibrated.yaml
   canary_cron:
     description: >-
@@ -113,8 +120,9 @@ variables:
     description: A harness needs at least this many trials in the window to be judged by the infra-error alert.
     default: 10
 
-# cap-eval reads the deployed code from the bundle folder; it needs no other permission on this bundle's resources. (cap-eval's token is in
-# every trial's sandbox, so it must not be able to start or cancel the Jobs: cap-evals-on-change runs as cap-ci.)
+# cap-eval installs the Jobs' wheel from the evals_code volume (its READ_VOLUME grant is in bundles/core) and can view this bundle's
+# resources, nothing more. (cap-eval's token is in every trial's sandbox, so it must not be able to start or cancel the Jobs:
+# cap-evals-on-change runs as cap-ci.)
 permissions:
   - level: CAN_MANAGE
     service_principal_name: ${var.ci_application_id}
@@ -128,6 +136,11 @@ targets:
     workspace:
       host: https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com
       root_path: ${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}
+    # The kit's own dev also ships its test tasks (evals/kit-tests: run them with suite=../kit-tests/suites/<name>.yaml) and the admin
+    # skills their component suites need (skills=.agents/skills).
+    artifacts:
+      kit_evals:
+        build: python3 ../../evals/harbor/build_wheel.py --out dist --kit-tests
     variables:
       # cap-ci's home (see bundles/core).
       kit_folder: /Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2

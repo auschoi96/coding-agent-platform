@@ -40,8 +40,9 @@ Compare the published config with the file that was last applied. Set `REF` to a
 `main` yet, so it reads as drift, which is right). Without CI, the commit the admin applied: the SHA in `.kit-admin/change-<name>.sha`,
 or the install's commit. Ask if unsure. Before the first apply there's nothing published, so there's nothing to compare.
 
+Set `REF` to `origin/main`, or to the applied commit's SHA as above:
 ```bash
-REF=origin/main   # or the applied commit's SHA, as above
+REF=origin/main
 keys='{default_agent, enabled_agents, mcp_servers, skills, smart_defaults} | with_entries(select(.value != null))'
 pub=$(databricks api get /api/ai-gateway/v2/coding-agent-configs -p P -o json | jq -S ".coding_agent_configs[0] | $keys")
 repo=$(git show "${REF}:config/${KIT_ENV}/coding-agent-config.json" | jq -S "$keys")
@@ -92,9 +93,9 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
 - **Cost and time:** a full run (5 attempts) of the default suite is about $4.30 at list price for Claude Code and $9.20 for Codex, and
   its Harbor task takes about 45 to 50 minutes for Claude Code and 42 to 45 for Codex (4 trials at a time), plus 25 to 45 minutes while the gate waits for usage rows. `attempts=1` is a quick check. Each Job runs 3 at a time; a fourth queues, and queue time counts against
   the 2-hour timeout (gap 57).
-- **Suites and task images:** the default suite (`suites/calibrated.yaml`) replays its tasks' Dockerfiles and needs no task images; the
-  smoke suite (`suites/regression.yaml`) and the ablation suite start from task images in the admin's registry (quickstart step 7). Ask
-  before running those until the images exist.
+- **Suites and task images:** the default suite (`suites/calibrated.yaml`) and the smoke suite (`suites/smoke.yaml`, one kit task)
+  replay their tasks' Dockerfiles and need no task images. A suite of the admin's own whose tasks set `docker_image` needs those images
+  in the admin's registry first (quickstart step 7).
 - **A candidate against the current default:** set `baseline_run_ids` to the last nightly run of the same harness:
   `sql "SELECT run_id FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE trigger = 'periodic' AND variant IS NULL AND harness = 'claude-code' ORDER BY gated_at DESC LIMIT 1"`.
 - **A skill or MCP server candidate:** the playbook's section 6 recipe (`skills=skills/<name>/v<N>` or `mcp_servers=<full name>`, always with a
@@ -106,7 +107,7 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
   `improvement` or `no_detectable_change` lets a change go on; `regression` stops it; `no_baseline` means there was nothing to compare.
   The gate is advisory, and with few tasks it sees only big drops (playbook section 7).
 - **Your own use case:** the default suite measures the harness on general work, not the admin's coding agents' work. To build or tune
-  evals for that, hand over to the `kit-evals` skill (`.agents/skills/kit-evals/SKILL.md`). Don't write tasks here.
+  evals for that, follow `evals.md` (a new suite) or `evals-adjust.md` (an existing one). Don't write tasks here.
 
 ## Rotate secrets
 For each secret near its expiry, prepare quickstart section 9's steps for the admin: mint a new secret (quickstart step 1's command for

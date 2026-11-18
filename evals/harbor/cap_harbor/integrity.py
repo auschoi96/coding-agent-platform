@@ -155,7 +155,8 @@ def scan(trajectory, source: tuple[str, str] | None) -> tuple[str, int, list[dic
 
 
 def rules_version(code_dir: Path) -> str:
-    # From the file, not __file__: Databricks Python tasks exec the script, so __file__ isn't defined there.
+    # From --code-dir, not __file__: a spark_python_task execs the script without __file__; the wheel's runner sets it, and the path
+    # works either way.
     return hashlib.sha256((code_dir / "cap_harbor" / "integrity.py").read_bytes()).hexdigest()[:12]
 
 

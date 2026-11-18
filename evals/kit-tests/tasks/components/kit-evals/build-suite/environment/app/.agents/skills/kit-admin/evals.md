@@ -1,0 +1,152 @@
+# Evals for the organization's own work
+
+Install step 8, or any time the admin asks for evals of what their coding agents do. You build, with the admin, a suite of tasks that
+looks like their developers' work, prove every task, calibrate the suite, and make it the one the nightly and after-change runs use. The
+rules in `SKILL.md` apply throughout: commands in the reply, one question at a time, setup never blocks, finish the job.
+`evals-reference.md` has the pieces, the task sources, the review checklist, the costs and the run commands; load it now.
+
+```
+→ 1  Where things stand (read-only)
+→ 2  Explain how the evals work: print the box below
+→ 3  Interview: six questions, one at a time, in the wording below
+→ 4  Propose the suite: a table, its cost per night and what it can detect; one yes
+→ 5  Build the tasks and the suite on the branch; review each task with the admin
+→ 6  Ship the files (the admin's evals deploy), then prove every task: oracle 1, nop 0, no model tokens
+→ 7  Calibrate (a yes with its cost), cut the suite, write the profile
+→ 8  Make it the environment's suite, deploy, offer to turn the runs on
+→ 9  Hand over: the decisions file and the summary, printed in the reply
+```
+
+**Where the steps go.** Every step the admin runs or says yes to goes in the reply and in the decisions file,
+`.kit-admin/evals-$KIT_ENV.md` (`evals-reference.md`, "The decisions file"), or in the file the admin named.
+
+**Unattended** (nobody there to answer, `SKILL.md`, "Answers given up front, and unattended runs"): the written request answers the
+interview and is the yes for the repository edits only. Clone or test an admin's repository only if the request names it; otherwise
+list its pull-request tasks as open. Do steps 1 to 5, then write steps 6 to 8 into that file as waiting for the
+admin's yes, each with its commands: the `bundles/evals` deploy (validate and plan, a stop, then the deploy), the oracle and nop
+runs of the new suite, the calibration run with its variant, `eval_suite` and the deploy that ships it.
+
+While a run or a deploy is going (steps 6 and 7 take up to an hour each), carry on with the rest of the install (step 9 of the quick
+start) and come back when the admin reports it done. Say so when you hand the run over.
+
+## 1. Where things stand
+Read-only, before asking anything:
+- `.kit-admin/evals-$KIT_ENV.md`: an earlier session's decisions. If it exists, show its summary and ask whether to continue from it.
+- The suite this environment runs: `yq ".targets.$KIT_ENV.variables.eval_suite // \"suites/calibrated.yaml\"" bundles/evals/databricks.yml`.
+  Anything other than `suites/calibrated.yaml` means a suite was built before: offer `evals-adjust.md` instead.
+- Whether the eval Jobs exist: `databricks jobs list --name cap-harbor-regression -p P -o json | jq 'length > 0'`. If `false`, say the
+  suite can be written now and proved once `bundles/evals` is deployed.
+- Whether the smoke check passed (install step 7). If it failed, say evals can't run here until that's fixed, and do steps 2 to 5 now:
+  the rest waits for the fix.
+- `KIT_EVALS` in the values file. With `no`, `bundles/evals` isn't deployed: do steps 2 to 5 (the suite is ready when the admin turns
+  the eval layer on), and stop there.
+
+## 2. Explain how the evals work
+Print this box, with the numbers for this environment (the current suite's task count, the cost from `evals-reference.md`):
+
+> **How the evals work.** Two Jobs, one per harness (Claude Code and Codex), run a suite of coding tasks, each in a fresh Databricks
+> sandbox, through your org's model services and with what you publish to developers (MCP servers, skills, the policy tier). A task is
+> a real piece of work, such as fixing a bug or adding a feature, and tests grade it, not a model. Each run does every task 5 times per
+> harness. Once you turn the runs on (they ship off), every night and after every change you ship, a gate compares the run with the
+> runs before it. It
+> flags a drop in the pass rate, a rise in tokens, or a task that always passed now failing. That's how you see whether a change is safe
+> to roll out before your developers notice it.
+>
+> **What's there now.** 10 public Terminal-Bench tasks. They catch a broken harness, model or policy, but they say nothing about your
+> code, and public tasks may be in the models' training data.
+>
+> **What we'll build.** A suite from your own work: tasks made from your merged pull requests (the agent gets the code from before the
+> change, and the change's own tests grade it), public tasks matched to your stack, and a task for each MCP server or skill your
+> developers rely on. I'll ask six questions, write the tasks, and show you each one. Proving them uses no model tokens. Calibrating
+> costs about $<calibration cost> once. Each night then costs about $<cost per night> for both harnesses, and each run after a change the
+> same again.
+
+Then ask whether to go ahead now or later. "Later" ends this file: the summary says evals use the default suite, and the next session
+starts at step 1.
+
+## 3. Interview
+One question per reply, in this wording. Before each, look up what you can (read-only) and say what you found. Record every answer in
+the decisions file. "I don't know" takes the default; "later" stops the interview, keeps what's answered, and goes to the summary.
+
+1. **What the agents do.** "What do your developers mostly use coding agents for? For example: fixing bugs, building features,
+   refactoring, SQL and data pipelines, infrastructure and scripts, writing tests. Name as many as fit, and roughly how much of the work
+   each one is." Default: the default suite's three work types, equal weights.
+2. **Where the work is.** "Which languages and repositories is that work in? For each repository, is it public or private, and may I
+   clone it here to make tasks from its merged pull requests?" Default: none; public sources only.
+3. **How their tests run**, per repository the admin let you clone. Clone it into a scratch folder outside this clone (after the yes in
+   question 2), read its README and CI config, and ask: "This looks like the command that runs one test file: `<command>`. Is that right,
+   and do the tests run offline on Ubuntu in a few minutes?" Default: what the CI config runs.
+4. **Their own components.** Read the published config's `mcp_servers` and `skills` (`config/$KIT_ENV/coding-agent-config.json`), then
+   ask: "Your developers get <list>. Which of these, or others, do they rely on most? A task that needs one tells you when a change breaks
+   it." Default: none.
+5. **The public tasks.** "Keep the 10 public tasks alongside yours? They catch harness breakage your own tasks may not exercise."
+   Default: keep.
+6. **The budget.** "What may a night cost, for both harnesses together? The current suite costs about $13.50, and each run after a change
+   costs the same again." Default: about $13.50. The suite's size follows from it: a night costs about $1.35 per task.
+
+When the kit has run in this workspace for a while, offer one more source (after a yes; aggregates only, `evals-reference.md`, "Session
+hint"): which tools, MCP servers and skills developers' sessions used in the last 30 days. It suggests work types to ask about; it never
+replaces the admin's answer.
+
+## 4. Propose the suite
+Show one table, one row per work type the admin named, and recommend a source for each from `evals-reference.md`, "Task sources":
+
+| Work type | Weight | Source | Tasks | Needs task images? | Tested in the kit |
+|---|---|---|---|---|---|
+
+Below it, in a few lines: the number of tasks; the cost per night (tasks × about $1.35) and per after-change run; the calibration's
+one-time cost (candidates × about $1.35); what the gate can detect at this size (about 10 tasks: drops of 16 to 19 points; 20 or more:
+smaller ones); the work types nothing fits, which go on the open list instead of into the suite with a weak task; and that a new suite
+starts a new baseline, so the gate compares from its second run on. Ask for one yes for the plan.
+
+## 5. Build the tasks and the suite
+On the install's branch (or a new `evals-$KIT_ENV` branch after the install), after the yes:
+- **From the admin's pull requests:** `evals/harbor/skills/task-from-pr/SKILL.md`, in the scratch clone. Steps 1, 2 and 4 are yours.
+  Step 3 runs the repository's tests on this machine: ask first, and run them only in the scratch clone. Step 5 (`harbor lint`) is
+  optional. Its step 6 is replaced by step 6 below. Aim for 3 to 5 tasks per repository: recent, human-written, each with tests that the
+  change added or changed.
+- **From a public dataset:** `evals-reference.md`, "Task sources", with the task names listed, not a count, and the version quoted.
+- **For an MCP server or skill:** a component task (`evals-reference.md`, "Task sources", last row).
+- **The suite file:** `evals/harbor/suites/<name>.yaml`, with a header comment that says what it measures and where its decisions are.
+
+**Review every task with the admin before it counts.** For each one, print its instruction in full and one line on what its tests
+check, then ask the admin to confirm it reads like their developers' work. Apply the checklist in `evals-reference.md`, "Review", and
+show anything that fails it. Don't edit a task you didn't write in this session (the admin's existing tasks are theirs): report what
+the review found, propose the change, and let the admin decide; unattended, list it in the decisions file. Run the static checks. Commit after a yes.
+
+Done when: the suite file lists every task picked, every task's review is done, and the static checks pass.
+
+## 6. Ship the files, then prove every task
+The Jobs get new suites and tasks only through a `bundles/evals` deploy (`SKILL.md` rule 5). With `KIT_CI=github`, open the pull request
+after an OK; the merge deploys. With `KIT_CI=none`, hand over the two-part deploy (validate and plan, then deploy) with its commands.
+
+Then, after a yes (no model tokens), start the oracle and nop runs yourself as the admin's profile (`evals-reference.md`, "Prove"), and
+tell the admin when they'll be done (about the suite's largest task build plus a few minutes per task). When they finish, check once
+(not in a loop), show the table of tasks with their oracle and nop rewards, and fix or drop every task that isn't oracle 1 and nop 0,
+saying which and why. A task with no row didn't run: read its failure before retrying. Record the results in the decisions file and
+in each pull-request task's README.
+
+## 7. Calibrate, then write the profile
+Say what it costs (candidates × about $1.35), how long it takes, and that about a third of public trials land in the integrity review
+queue. After a yes, start both Jobs with a real agent (`evals-reference.md`, "Calibrate"). Then show the table of passes, tokens and
+minutes per task and harness, and propose the cut: keep tasks that pass 1 to 4 times in 5 on at least one harness (they show change both
+ways), 2 or 3 cheap anchors that pass every time, and tasks no harness passes only if the admin wants a target to grow into. Drop tasks
+whose trials were often not valid, whose input tokens vary far more than the others' (`input_cv` well above the rest), or that take
+far more tokens or minutes than the others. Keep the suite's minutes inside the timeout (`evals-reference.md`, "Calibrate"). Ask, then write the kept set back to the suite and write the profile (`evals-reference.md`, "The profile"). Static
+checks, commit.
+
+## 8. Make it the environment's suite
+Say again that this starts a new baseline. After a yes, set `eval_suite: suites/<name>.yaml` under `variables:` in the environment's
+`bundles/evals` target, commit, and ship it as in step 6. Done when both Jobs' `suite` parameter defaults to the new suite
+(`evals-reference.md`, "Wired"). Then offer to turn on the nightly run and the after-change run, with the cost per night from step 4
+(`change.md`, "the nightly run and the after-change run"). Off is a fine answer; say what it means: no verdicts until someone starts a run.
+
+## 9. Hand over
+Write the decisions file (`evals-reference.md`, "The decisions file") and print, in the reply:
+- the suite: its work types, weights and tasks, and what each work type rests on (own tasks, a public dataset, or untested);
+- the oracle, nop and calibration results;
+- what the gate can detect now, and the cost per night;
+- whether the runs are on, and how to turn them on or off;
+- the open list (work types with no tasks, repositories not cloned, anything deferred);
+- for later changes: `evals-adjust.md`;
+- the **Defaulted** table, last.

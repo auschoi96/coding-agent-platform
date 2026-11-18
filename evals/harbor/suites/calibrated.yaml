@@ -20,6 +20,6 @@ datasets:
       - adaptive-rejection-sampler  # 0 / 4
 environment:
   # Replay each task's Dockerfile onto Ubuntu 24.04 even though the Jobs pass --image-schema: these tasks have no pushed -sandbox images
-  # (quickstart step 7 covers the smoke suite's four). Harbor's force_build makes the provider skip a prebuilt image whenever the task has a
+  # (quickstart step 7 covers the four of the kit's own regression suite, evals/kit-tests). Harbor's force_build makes the provider skip a prebuilt image whenever the task has a
   # Dockerfile (environments/definition.py, should_use_prebuilt_docker_image). The calibration ran the same way.
   force_build: true

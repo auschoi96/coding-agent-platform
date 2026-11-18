@@ -28,9 +28,9 @@ on:
       - "bundles/evals/databricks.yml"
       - "infra/terraform/workspace/variables.tf"
       - "infra/terraform/workspace/README.md"
-      - "evals/harbor/tasks/components/kit-admin/**"
+      - "evals/kit-tests/tasks/components/kit-admin/**"
       # The kit-evals eval's fixture (its fixture-paths.txt), and the fixture itself.
-      - "evals/harbor/tasks/components/kit-evals/**"
+      - "evals/kit-tests/tasks/components/kit-evals/**"
       - "evals/harbor/gate.py"
       - "evals/harbor/suites/calibrated*"
       - "evals/harbor/skills/task-from-pr/**"
@@ -116,7 +116,7 @@ jobs:
         shell: bash
         run: |
           status=0
-          for list in evals/harbor/tasks/components/*/*/environment/fixture-paths.txt; do
+          for list in evals/kit-tests/tasks/components/*/*/environment/fixture-paths.txt; do
           [ -f "$list" ] || continue
           env_dir=$(dirname "$list")
           while read -r p; do

@@ -223,7 +223,7 @@ resource "databricks_sql_table" "harbor_trials" {
   depends_on = [databricks_grant.evals_ci]
 }
 
-# Fixed data for the MCP component suite (evals/harbor/suites/components/mcp-sql.yaml): a trial's agent can read these values only through
+# Fixed data for the MCP component suite (evals/kit-tests/suites/components/mcp-sql.yaml, the kit's own dev): a trial's agent can read these values only through
 # a SQL MCP server, and its verifier knows them. A view over literals, so nothing writes to it.
 resource "databricks_sql_table" "eval_fixture_discounts" {
   catalog_name    = var.catalog

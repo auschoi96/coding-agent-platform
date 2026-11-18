@@ -7,6 +7,7 @@ where they differ from it.
 | Tool | Version | Notes |
 |---|---|---|
 | Databricks CLI | 1.26.0 | `brew upgrade databricks`; skills verbs (`ai-gateway create-skill`, `finalize-skill`, `list-skills`) need ≥ 1.23, and `bundles/admin`'s `config.env` needs ≥ 1.24 (older versions plan an app update on every run, databricks/cli#7301). Developers' machines get `databricks_cli` from `client.json` |
+| Databricks Python SDK (`databricks-sdk`) | 0.168.0 | The latest release (2026-11-18). The eval Jobs' environments pin it (`bundles/evals/resources/jobs.yml`). Admins don't need it: the CLI covers skills, including the upload (`databricks fs cp` to `dbfs:/Skills/…`) |
 | Terraform | 1.17.1 | `brew install hashicorp/tap/terraform`; call `/opt/homebrew/bin/terraform` if another `terraform` shadows it on `PATH` |
 | Terraform provider `databricks/databricks` | 1.140.0 | pinned in `infra/terraform/**/versions.tf` |
 | Unity Gateway CLI (`ug`) | 0.2.1 | `ug.tag` and `ug.commit` (`5f72236`) in `client.json`. `uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"`. Pin the tag: an untagged install builds from the default branch and reports `0.1.0+<sha>` (on 2026-10-30 that build was 44 commits behind v0.2.1) |

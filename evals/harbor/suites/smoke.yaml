@@ -1,0 +1,6 @@
+# The install's health check (quickstart step 6): one small kit-authored task, cap/fix-median, run with agent=oracle. It replays its
+# Dockerfile onto Ubuntu 24.04 (no task image) and needs no outbound access beyond the Ubuntu package archive, so a reward of 1 shows
+# the eval Jobs, the Sandbox provider, the separate verifier and the results table work, in a few minutes and without model tokens.
+# A Harbor job config holding only the task source; the Job sets the agent, model and environment. Paths are relative to evals/harbor.
+tasks:
+  - path: tasks/cap-fix-median

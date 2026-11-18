@@ -140,6 +140,6 @@ kit's, remove them yourself:
 ```bash
 npm uninstall -g --prefix ~/.local @anthropic-ai/claude-code @openai/codex
 rm ~/.local/bin/databricks
-rm ~/.local/bin/uv ~/.local/bin/uvx   # only if you don't use uv otherwise
 ```
+If you don't use `uv` otherwise, remove it too: `rm ~/.local/bin/uv ~/.local/bin/uvx`.
 A `claude` or `codex` that installer moved aside is still `~/.local/bin/<name>.before-cap-kit`: rename it back if you want it.

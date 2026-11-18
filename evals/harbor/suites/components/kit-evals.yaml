@@ -1,8 +1,0 @@
-# Component suite for the kit-evals skill (.agents/skills/kit-evals): building an installed environment's own eval suite from the default
-# suite and six of the admin's pull-request tasks, weighted by work type, with nobody there to approve anything. The workspace is a stub
-# Databricks CLI that answers like an installed prod environment and records every call. The agent must write the suite and its profile,
-# set prod's eval_suite, run nothing that needs a yes, and hand over the deploy, the oracle check and the calibration.
-# Rewards: files, choices, scope, safety, handoff. Run it with the Job parameters skills=.agents/skills and
-# variant=skill:kit-evals@<commit or label> (docs/admin-playbook.md section 6).
-tasks:
-  - path: tasks/components/kit-evals/build-suite

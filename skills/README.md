@@ -17,5 +17,5 @@ skills/<name>/v<N>/<name>/SKILL.md
 
 How to roll out a new version, with the eval that has to pass first: `docs/admin-playbook.md` section 6. `release-notes` is the kit's
 example: a team convention for changelog entries that an agent can't guess, with the component suite
-`evals/harbor/suites/components/release-notes.yaml` that measures it. v1 and v2 differ only in the description (v2 says when to
+`evals/kit-tests/suites/components/release-notes.yaml` that measures it (in the kit's own dev; copy the pattern into `evals/harbor/` for yours). v1 and v2 differ only in the description (v2 says when to
 load the skill); both pass once the standard tier keeps bundled skills out (`docs/evidence/m7-component-evals.md`).

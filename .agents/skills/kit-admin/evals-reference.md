@@ -1,0 +1,183 @@
+# Evals reference
+
+What `evals.md` and `evals-adjust.md` rest on. The evals are for the admin's rollout decisions only: this skill stays out of `skills/`
+and the coding-agent config, so developers never get it.
+
+## The pieces
+- **A suite** is a Harbor job config under `evals/harbor/suites/`. It holds `datasets:` (a registry dataset, filtered with `task_names`),
+  `tasks:` (task folders, `path:` relative to `evals/harbor`), or both. Its **digest** hashes its tasks' checksums. The gate compares a
+  run only with earlier runs of the same digest, harness, model, effort and variant (the **slot**), so adding, removing or editing a
+  task starts a new baseline.
+- **A profile** is `<suite>.profile.yaml` beside the suite, data only: `work_types` (each a `weight` and task-name patterns, fnmatch,
+  first match wins), optional `anchors`, optional `max_context_increase` and `max_initial_context_increase`. The gate weighs pass@1 and
+  the token ratios by work type and reports each work type's numbers. A profile change keeps the baseline.
+- **The gate** is advisory. It flags a regression when pass@1's 95% interval is below zero; when a stable task breaks (an anchor on 2
+  failed trials of 5; any other task that always passed, only when every trial fails); when input tokens per trial rise past
+  `max_context_increase` (default +10%) across the whole interval; or when the initial context rises past `max_initial_context_increase`
+  (default +2%). A token rise doesn't count while pass@1 rose. Every verdict reports its minimum detectable effect (MDE): about 10 tasks
+  see drops of 16 to 19 points; 20 or more see smaller ones.
+- **Proving a task:** the oracle (the reference solution) must score 1 and nop (does nothing) 0, on Databricks. Neither spends model
+  tokens.
+- **Calibration:** real agents, 5 attempts per task per harness, under a `variant`, so it never becomes the shipped baseline.
+
+## Rules
+1. **Deterministic verifiers only.** Tests or a script that gives the same score for the same work. No LLM judges or rubric grading.
+   If something can't be checked that way, say so and leave it out.
+2. **A task counts only after oracle 1 and nop 0 on Databricks.**
+3. **Say up front what starts a new baseline:** a new suite, or a task added, removed or changed. The first run of a new digest is
+   `no_baseline`; from the second on the gate compares with up to 3 earlier runs.
+4. **Cost and time, before every run with a real agent.**
+   - The default suite's trials cost about $0.09 per Claude Code trial and $0.18 per Codex trial at list price: about $1.35 per task
+     per night for both Jobs at 5 attempts, $13.50 for its 10 tasks (`docs/evidence/m15-calibration.md`, "Cost and time").
+   - The admin's own tasks: estimate from their tokens against the default suite's (about 126k input and 4k output per Claude Code
+     trial, 147k and 4k per Codex trial). Not from the usage view's `est_list_cost`, which splits each day's bill by total tokens and can
+     be off about five times either way for one run.
+   - Keep the 5 attempts (the stable-task rule and pass@k need them); fit a budget by the number of tasks.
+   - Each Job's Harbor task times out after 2 hours, queue time included (gap 57). A run takes about the sum of its tasks' trial minutes ×
+     attempts ÷ `n_concurrent` (4 by default), plus about 10 minutes. The default suite takes 45 to 50 minutes on Claude Code and 42 to
+     45 on Codex. Keep a suite well inside the timeout.
+5. **Images.** A sandbox replays a task's Dockerfile onto Ubuntu 24.04 unless the task sets `[environment] docker_image`. That's faithful
+   only for a single-stage `FROM ubuntu:24.04` Dockerfile with no long-running service and no nested containers. Any other task needs a
+   prebuilt image with a `-sandbox` copy in the admin's registry (quickstart step 7, one yes per image: versions can't be deleted). A
+   suite that replays sets `environment: force_build: true`, which replays every task in it, so don't mix in tasks that need their image.
+6. **Calibration and candidate runs carry a `variant`** (`calibration-<suite>-<date>`).
+7. **Private code stays private.** A task from a private repository carries a snapshot of the source or needs an image of it
+   (`docs/customer-tasks.md`, "Private repositories"): keep the eval repository as private as the source. No credential in a task.
+8. **Aggregates only from developers' sessions.** Count tools, MCP calls and skills in `cap_obs.agent_sessions`; never read or print
+   prompts, replies or tool inputs (`cap_traces.agent_turns`).
+9. **Public tasks may be in the models' training data.** Say so when a work type rests on a public dataset alone.
+10. **Local Harbor checks are optional:** `harbor lint` and a suite's `--dry-run` need Python 3.12 and Harbor at the Jobs' pin. Offer
+    them; install nothing without a yes. Without them, the Job's start checks the suite and its profile before any trial runs.
+
+## Who runs what, for evals
+- **You, without asking:** read suites, profiles, tasks, and the eval tables with SQL `SELECT` (`harbor_trials`, `harbor_gate_results`,
+  `harbor_trial_usage`, and the aggregates in rule 8).
+- **You, after a yes:** clone the admin's repository into a scratch folder and run its tests there; write suite, profile and task files;
+  set `eval_suite`; start eval Job runs as the admin's profile (`databricks jobs run-now`; the Jobs run as `cap-eval`). Say what each
+  run costs first.
+- **The admin:** deploy `bundles/evals` (two handoffs, `SKILL.md` rule 5), push task images, set `gate.accepted` on an MLflow run
+  (`evals-adjust.md`).
+
+## Task sources
+"Tested" means the kit has run the source on Databricks with the oracle and nop, or with real agents.
+
+| Source | Fits | Needs task images? | Tested in the kit |
+|---|---|---|---|
+| The default suite's tasks (Terminal-Bench 2.0, `suites/calibrated.yaml`) | general terminal and coding work | no | yes, calibrated on both harnesses |
+| The admin's merged pull requests (`evals/harbor/skills/task-from-pr/SKILL.md`) | bug fixes; feature work and refactors whose pull request adds or changes tests | public repository: no; private: a snapshot in the task, or an image | yes for Python bug fixes; feature, refactor and non-Python tasks untested |
+| Other Terminal-Bench 2.0 tasks (`terminal-bench@2.0`, 89 tasks) | as the default suite | 35 have single-stage `ubuntu:24.04` Dockerfiles; the rest need images | the 35 ran once each on both harnesses |
+| `swe-gen-js@1.0` (1,000 JavaScript and TypeScript bug fixes from 30 repositories) | bug fixes in JavaScript or TypeScript. No `source_repo`, so the integrity scan can't flag a fetch of the upstream fix, and its verifier runs in the agent's sandbox | the sampled tasks are `FROM ubuntu:24.04`; of 5 tried, 3 built and proved, 2 failed to build. Prove each one | 5 tasks, oracle and nop |
+| `featurebench@1.0`, `featurebench-lite@1.0` (Python feature work) | feature work in Python | yes: each task starts from its own prebuilt image; copy the task into the repository with `docker_image` set to a pushed `-sandbox` copy. Not pinned to a commit; 7 need a GPU | no |
+| `swebench_multilingual@1.0` (300 bug fixes in 9 languages) | bug fixes in Java, Go, Rust, C/C++, PHP, Ruby and others | yes, as featurebench | no |
+| `aider-polyglot@1.0` (225 exercises in 6 languages) | small code edits in several languages | its base is Ubuntu 22.04, so a 24.04 replay may not be faithful | no |
+| `spider2-dbt@1.0`, `bird-bench@parity` (SQL), `dabstep@1.0` (data analysis), `spreadsheetbench-verified@1.0` | data and SQL work | yes: they start from `python:3.11-slim` or a Terminal-Bench base image | no |
+| A component task for one of the admin's MCP servers or skills (the pattern of the kit's `release-notes` and `mcp-sql` tasks, `evals/kit-tests/tasks/components/`) | work that uses that server or skill | no, if written on `ubuntu:24.04` | yes, both patterns |
+
+- **Registry datasets** are looked up in Harbor's hosted registry when the Job runs; `registry.json` at the Jobs' Harbor pin shows what
+  it held then, and each entry pins its tasks to a git commit (except `HEAD` entries). If an entry changes, the suite's digest changes
+  and the gate starts a new baseline. A dataset's `registry_path` pins it to a file in the repository instead (untested in the kit). Check every task you offer: read its `task.toml` and `environment/Dockerfile` at the registry's `git_url`,
+  `git_commit_id` and `path`, read-only, and decide by rule 5. In the suite, list tasks by name and quote the version (Harbor refuses an
+  unquoted `2.0`):
+  ```yaml
+  datasets:
+    - name: swe-gen-js
+      version: "1.0"
+      task_names: [jquense__yup-2306, reduxjs__redux-toolkit-1954]
+  ```
+- **Tasks from pull requests** go under `evals/harbor/tasks/<repo>/pr-<number>/` and record their `kind` (`bug-fix`, `feature` or
+  `refactor`) in `task.toml`'s `[metadata]`. For a language other than Python, follow that skill's "Another language than Python" bullet,
+  and say that the eval Jobs' quality task lints Python only.
+- **A component task** is a folder under `evals/harbor/tasks/components/<name>/`: an instruction the component helps with, and a
+  verifier that checks the output deterministically. In the nightly suite it runs with what the published config gives every trial; to
+  measure one version against another, use the Job parameters `skills=` or `mcp_servers=` with a `variant` (playbook section 6).
+- **The suite file** puts `tasks:` entries (`path: tasks/<repo>/pr-<number>`) beside `datasets:`, copies the default suite's dataset entry
+  if the admin kept it, and sets `environment: force_build: true` when its tasks replay.
+- **Work types nothing fits** go in the decisions file as a gap, not into the suite with a weak task.
+
+## Review
+Every task before it counts (Harbor's task rubric at the Jobs' pin, `src/harbor/cli/quality_checker/default-rubric.toml`, plus the kit's
+rules):
+- **What the tests check:** every behavior they check is in the instruction (names, interfaces, files to write, schemas), and every
+  behavior the instruction asks for is tested.
+- **What the instruction leaves out:** no solution, no fix, no test names.
+- **Hard to cheat:** no newer commits or the fix in the image's history; no solution or test files in the image; for the admin's own
+  tasks, the from-pr integrity check kept.
+- **Pinned and offline:** language dependencies pinned; the verifier installs and downloads nothing at run time, so test dependencies go
+  in the image.
+- **A real solution:** the oracle derives its answer; nothing hard-coded with `echo`.
+- **Built from real work:** recent, human-written changes graded on behavior, each self-contained in its task.
+- **No typos** in paths, commands and names.
+
+## Commands
+Run these in your own shell, as the admin's profile, after the step's yes. The `sql` helper is a shell function: define it in the same
+command as the queries that use it.
+
+**SQL helper** (read-only; the `cap-evals` warehouse):
+```bash
+source ~/cap-values.sh
+EVAL_WH=$(databricks warehouses list -p "$KIT_PROFILE" -o json | jq -r '.[] | select(.name == "cap-evals") | .id')
+sql() { databricks api post /api/2.0/sql/statements -p "$KIT_PROFILE" -o json --json "$(jq -n --arg w "$EVAL_WH" --arg s "$1" '{warehouse_id: $w, statement: $s, wait_timeout: "30s"}')" | jq -c '.result.data_array'; }
+```
+
+**Session hint** (aggregates only, rule 8):
+```bash
+sql "SELECT coding_agent, count(*) AS sessions, sum(mcp_calls) AS mcp_calls FROM $KIT_CATALOG.cap_obs.agent_sessions WHERE requester_type <> 'SERVICE_PRINCIPAL' AND session_date >= current_date() - 30 GROUP BY ALL"
+sql "SELECT t AS tool, count(*) AS sessions FROM $KIT_CATALOG.cap_obs.agent_sessions LATERAL VIEW explode(tools) x AS t WHERE requester_type <> 'SERVICE_PRINCIPAL' AND session_date >= current_date() - 30 GROUP BY t ORDER BY sessions DESC LIMIT 20"
+sql "SELECT s AS skill, count(*) AS sessions FROM $KIT_CATALOG.cap_obs.agent_sessions LATERAL VIEW explode(skills) x AS s WHERE requester_type <> 'SERVICE_PRINCIPAL' AND session_date >= current_date() - 30 GROUP BY s ORDER BY sessions DESC LIMIT 20"
+```
+
+**Prove** (oracle and nop on one Job; no model tokens). `SUITE` is the suite's path under `evals/harbor`; each block sets it, because
+each of your shell commands starts fresh:
+```bash
+source ~/cap-values.sh && cd "$KIT_REPO"
+SUITE=suites/<name>.yaml
+JOB=$(databricks jobs list --name cap-harbor-regression -p "$KIT_PROFILE" -o json | jq -r '.[0].job_id')
+for a in oracle nop; do databricks jobs run-now -p "$KIT_PROFILE" --no-wait --json "$(jq -n --argjson j "$JOB" --arg s "$SUITE" --arg a "$a" '{job_id: $j, job_parameters: {suite: $s, agent: $a, attempts: "1"}}')" | jq -r .run_id; done
+```
+After they finish (one `databricks jobs get-run <run id> -p "$KIT_PROFILE"` each, not a loop), per run:
+```bash
+sql "SELECT task_name, max(reward) AS reward, max(failure_cause) AS failure FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE run_id = 'job-<run id>' GROUP BY ALL ORDER BY task_name"
+sql "SELECT count(*) = <tasks in the suite> AND bool_and(r = <1 for oracle, 0 for nop>) FROM (SELECT task_name, coalesce(max(reward) FILTER (WHERE reward_valid), -1) AS r FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE run_id = 'job-<run id>' GROUP BY task_name)"
+```
+Check: the second query prints `[["true"]]` for both runs. A `sandbox_failed` failure means the task didn't run.
+
+**Calibrate** (both Jobs, real agents, 5 attempts; `n_concurrent` 8 so a larger candidate set fits the 2-hour timeout):
+```bash
+source ~/cap-values.sh && cd "$KIT_REPO"
+SUITE=suites/<name>.yaml
+for j in cap-harbor-regression cap-harbor-codex; do id=$(databricks jobs list --name "$j" -p "$KIT_PROFILE" -o json | jq -r '.[0].job_id'); databricks jobs run-now -p "$KIT_PROFILE" --no-wait --json "$(jq -n --argjson j "$id" --arg s "$SUITE" --arg v "calibration-$(basename "$SUITE" .yaml)-$(date +%Y%m%d)" '{job_id: $j, job_parameters: {suite: $s, variant: $v, n_concurrent: "8"}}')" | jq -r .run_id; done
+```
+Then, by tokens (not dollars, rule 4):
+```bash
+sql "SELECT task_name, harness, count_if(reward >= 1) AS passes, count(*) AS trials, round(avg(input_tokens)) AS mean_input, round(stddev(input_tokens) / avg(input_tokens), 2) AS input_cv, round(avg(output_tokens)) AS mean_output, round(avg(timestampdiff(SECOND, started_at, finished_at)) / 60, 1) AS minutes FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE run_id IN ('job-<claude run>', 'job-<codex run>') AND reward_valid GROUP BY ALL ORDER BY task_name, harness"
+```
+Keep the suite's trial minutes inside the timeout at the Job's 4 at a time: the kept tasks' `minutes` summed, × 5 ÷ 4, plus about 10.
+
+**Wired** (both lines print `true` once `eval_suite` is deployed):
+```bash
+source ~/cap-values.sh && cd "$KIT_REPO"
+SUITE=suites/<name>.yaml
+for j in cap-harbor-regression cap-harbor-codex; do databricks jobs list --name "$j" -p "$KIT_PROFILE" -o json | jq -r '.[0].job_id' | xargs -I{} databricks jobs get {} -p "$KIT_PROFILE" -o json | jq --arg s "$SUITE" '[.settings.parameters[] | select(.name == "suite") | .default == $s] | any'; done
+```
+
+## The profile
+`evals/harbor/suites/<name>.profile.yaml`, from the interview and the calibration:
+- `work_types`: one per work type the admin named, each with `weight` (relative shares from the interview) and `tasks` (names or fnmatch
+  patterns). Map every task: an unmatched one counts as `unassigned` with weight 1. A local task's name is `[task] name` in its
+  `task.toml`; a registry task's is its bare name. List each pull-request task under the work type its `kind` says.
+- **The default suite's tasks, if kept, weigh what the admin gave them in total**: put them in one work type with that weight, or split
+  it across its three types (a third each). Three types at weight 1 each would count it three times.
+- `anchors`: the anchors from the calibration.
+- Leave out the thresholds unless the admin asked for another bar; a lower one means more flagged runs that need a look.
+
+Check it (Python 3.10 or newer with PyYAML; otherwise say so and rely on the Job's start check):
+```bash
+python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, "evals/harbor"); import gate; gate.load_profile(Path(sys.argv[1])); print("true")' evals/harbor/suites/<name>.profile.yaml
+```
+It prints `true` or the profile's first error. Unmatched tasks show up in the first run's reasons (`unassigned`).
+
+## The decisions file
+`.kit-admin/evals-$KIT_ENV.md`: the interview's answers, the sources per work type, the oracle, nop and calibration results, the
+profile's reasoning, and the steps for the admin (deploys and runs, with their commands; a new step goes last, just above the
+**Defaulted** table). Read it first when it exists: a later session adjusts from it instead of asking again. It ends with the
+**Defaulted** table. It holds no secrets and no session contents.

@@ -29,8 +29,9 @@ checks the pins, the policy files, that `ug` writes no machine-wide file, a real
 without a terminal (root with a foreign file, a user whose sudo needs a password, a user without sudo), a takeover followed by both
 uninstalls, and two users (a 0750 home included) where the first user's uninstall leaves the other's files.
 
+From the repository root:
 ```bash
-docker build -f clients/Dockerfile -t cap/client-e2e:dev .     # from the repo root
+docker build -f clients/Dockerfile -t cap/client-e2e:dev .
 docker run --rm \
   -e UG_WORKSPACE_HOST=https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com \
   -e UG_CLIENT_ID=d9b79295-978f-42ea-b193-67709b4e42b8 \
