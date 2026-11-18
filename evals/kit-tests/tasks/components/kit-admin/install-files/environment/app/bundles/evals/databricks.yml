@@ -16,6 +16,13 @@ include:
 workspace:
   artifact_path: /Volumes/${var.catalog}/cap_evals/evals_code
 
+# Keep earlier wheels on every deploy. By default a deploy first deletes <artifact_path>/.internal (cli bundle/artifacts/upload.go
+# cleanUp at v1.26.0), but a running eval Job keeps the wheel its Job named when it started, and each later task installs it when that
+# task starts: a deploy during a 2-hour canary would take the wheel from under its gate. A wheel's name carries a hash of its
+# contents, so an unchanged deploy rewrites the same file and a changed one adds a file (about 85 KB; the dev target's 1.3 MB).
+experimental:
+  skip_artifact_cleanup: true
+
 artifacts:
   kit_evals:
     type: whl

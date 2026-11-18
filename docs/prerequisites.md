@@ -44,7 +44,7 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 | Prerequisite | Scope | Why |
 |---|---|---|
 | A runner that can reach the workspace | If your workspace has an IP access list or Private Link | Hosted runners are then blocked (gap 28, `m0-runner-reachability.md`). |
-| Docker on the runner, plus `jq` and `curl` | Required | The Terraform actions are container actions; the probes build `clients/Dockerfile` (`m1-probes-t0.md`). |
+| Docker on the runner, plus `jq`, `curl`, `git` and `python3` 3.9 or later (the evals deploy builds the eval Jobs' wheel there) | Required | The Terraform actions are container actions; the probes build `clients/Dockerfile` (`m1-probes-t0.md`). |
 | Outbound access from the runner to npm, PyPI, nodejs.org, GitHub and raw.githubusercontent.com, or mirrors (`NPM_REGISTRY`, `UV_DEFAULT_INDEX`) | If your network restricts egress | The client image build and `ug`'s bootstrap fetch packages. |
 | The runner reaches the workspace's Lakebase endpoint on port 5432 | If CI runs Terraform | Terraform's state is in Lakebase (`terraform-workspace.yml`'s `PG_CONN_STR`). |
 | A runner that can pull the public task images and reach the workspace's Artifact Registry | Evals, with custom task images | `.github/workflows/sandbox-images.yml`. |

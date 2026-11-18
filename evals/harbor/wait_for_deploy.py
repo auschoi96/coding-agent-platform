@@ -92,7 +92,15 @@ def wait_for_jobs(a) -> None:
         differ = None
         if expected is not None:
             differ = {}
-            for job_id, wheel in job_wheels(job_ids).items():
+            try:
+                wheels = job_wheels(job_ids)
+            except Exception as e:  # one failed API call shouldn't end the wait (the task has no retries)
+                if time.monotonic() > deadline:
+                    raise
+                print(f"reading the eval Jobs failed, retrying: {e}")
+                time.sleep(a.poll_seconds)
+                continue
+            for job_id, wheel in wheels.items():
                 try:
                     if d := mismatches(expected, from_wheel(wheel)):
                         differ[job_id] = d

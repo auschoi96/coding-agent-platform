@@ -40,7 +40,7 @@ were deleted afterwards.
   race a Terraform grant on a volume that doesn't exist yet). cap-eval can't write it: code in a trial (cap-eval's token is in every
   sandbox) can't change the code later runs install.
 - **`bundles/evals`**: `workspace.artifact_path` is that volume; artifact `kit_evals` (type `whl`) runs the builder; every environment of
-  every Job depends on `./dist/cap_kit_evals-*.whl`; all 23 tasks are `python_wheel_task` (`package_name: cap_kit_evals`,
+  every Job depends on `../dist/cap_kit_evals-*.whl` (relative to `resources/`); all 23 tasks are `python_wheel_task` (`package_name: cap_kit_evals`,
   `entry_point: run`) with the script's path in the tree as the first parameter and `@kit` where `${workspace.file_path}` was; the
   `sync` paths are gone (only the bundle's own folder syncs).
 - **Change runs.** A run keeps the wheel its Job named when the run started, so the old deploy check (wait until the synced files match the
@@ -91,3 +91,13 @@ were deleted afterwards.
 ## Rollout order
 Two pull requests: `bundles/core`'s volume first (its deploy creates `evals_code`), then everything else, because the evals bundle's
 validation, in CI too, needs the volume to exist. An adopter's install already deploys core before evals (quickstart steps 3 and 5).
+
+## Deploying it
+- **Keep earlier wheels.** A deploy deletes `<artifact_path>/.internal` before it uploads (cli `bundle/artifacts/upload.go` `cleanUp`
+  at v1.26.0), while a running eval Job keeps the wheel it started with and each later task installs it when it starts. So
+  `bundles/evals` sets `experimental.skip_artifact_cleanup: true` (found by the verifier). Wheels are named by a hash of their
+  contents, so the volume grows by one wheel per changed deploy: about 85 KB, or 1.3 MB for the dev target's.
+- **The first deploy of this change** deletes the old synced tree under `/Workspace/.../.bundle/cap-evals/<target>/files`, which a
+  run started before it still reads. Deploy it when no eval run is in progress (in dev: after the 07:00 UTC canary).
+- **What a deploy now runs:** the deployer (`cap-ci` in CI, or the admin's cap-ci terminal) runs `evals/harbor/build_wheel.py`
+  with `python3` and `git`, from tracked files only; it fails if `git` can't list them.

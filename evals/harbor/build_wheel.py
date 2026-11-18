@@ -33,13 +33,17 @@ FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 
 
 def repo_files(repo: Path, roots: list[str]) -> list[str]:
-    """Repository-relative paths under the roots that git doesn't ignore; without git, every file except caches."""
+    """Repository-relative paths under the roots that git tracks, read from the working tree. Untracked files never ship (a local log or
+    an admin's scratch file would reach every sandbox, where cap-eval's token can read the volume), so a new task is committed before it
+    deploys. Without git this fails instead of walking the folders, which would pick up ignored files (.env, *.tfvars, run output).
+    safe.directory on the command line lets a CI container read a checkout another user owns."""
     try:
-        out = subprocess.run(["git", "-C", str(repo), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *roots],
+        out = subprocess.run(["git", "-c", "safe.directory=*", "-C", str(repo), "ls-files", "-z", "--cached", "--", *roots],
                              capture_output=True, check=True).stdout
-        paths = sorted({p for p in out.decode().split("\0") if p})
-    except (OSError, subprocess.CalledProcessError):
-        paths = sorted(str((Path(d) / f).relative_to(repo)) for r in roots for d, _, fs in os.walk(repo / r) for f in fs)
+    except (OSError, subprocess.CalledProcessError) as e:
+        detail = e.stderr.decode(errors="replace").strip() if isinstance(e, subprocess.CalledProcessError) and e.stderr else str(e)
+        sys.exit(f"build_wheel: git can't list the repository's files ({detail}); the eval wheel is built from tracked files only")
+    paths = sorted({p for p in out.decode().split("\0") if p})
     return [p for p in paths if (repo / p).is_file() and not SKIP_PARTS & set(Path(p).parts) and not p.endswith(".pyc")]
 
 

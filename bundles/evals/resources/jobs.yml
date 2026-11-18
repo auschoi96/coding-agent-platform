@@ -112,7 +112,8 @@ resources:
           environment_key: base
           max_retries: 0
           disable_auto_optimization: true
-          timeout_seconds: 900
+          # One comparison, but a change run can wait in the queue behind 3 running runs, and queue time counts against this.
+          timeout_seconds: 2700
           python_wheel_task:
             package_name: cap_kit_evals
             entry_point: run
@@ -411,7 +412,8 @@ resources:
           environment_key: base
           max_retries: 0
           disable_auto_optimization: true
-          timeout_seconds: 900
+          # One comparison, but a change run can wait in the queue behind 3 running runs, and queue time counts against this.
+          timeout_seconds: 2700
           python_wheel_task:
             package_name: cap_kit_evals
             entry_point: run
