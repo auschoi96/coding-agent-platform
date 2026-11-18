@@ -116,23 +116,25 @@ ws_of() {  # ws_of <file> <expression over d>: a value from a JSON file, "" when
 }
 present() { [ -e "$1" ] || [ -L "$1" ]; }  # a file or a symlink, even one whose target is gone
 sudo_quiet() { [ "$ME" = 0 ] || /usr/bin/sudo -n /usr/bin/true 2>/dev/null; }  # sudo without a prompt: root, or a cached ticket (never asks)
-# Root-only paths. Each `sudo -n` that fails is a line in the sudo log, so an update looks at each one with sudo at most once an hour
-# (SUDO_READ, decided once per run before plan_policies: these run in subshells). In between, and when that look fails, a root-only
-# path keeps the machine-wide record's answer; before an update writes anything, it plans again with sudo (the update block below).
+# Root-only paths. Each `sudo -n` that fails is a line in the sudo log, so an update tries sudo at most once an hour (SUDO_READ, decided
+# once per run before plan_policies: these run in subshells). 1: an install or a root run, sudo -n where it's cached, as always.
+# 2: an update that found sudo working: reads with sudo, a failed read means not the kit's file. 0: an update without sudo this run
+# (within the hour, or the hourly probe failed): no sudo call, and a root-only path keeps the machine-wide record's answer. An update
+# never writes from a 0 plan: it plans again at 2 once sudo works (the update block below).
 SUDO_READ=1
 root_exists() {  # a machine-wide path: looked at directly when its folder can be searched; sudo (if cached) only when it can't be
   present "$1" && return 0
   local d; d=$(dirname "$1")
   if [ ! -e "$d" ] || [ -x "$d" ]; then return 1; fi
   [ "$ME" != 0 ] || return 1
-  if [ "$SUDO_READ" = 1 ]; then /usr/bin/sudo -n /bin/test -e "$1" 2>/dev/null; return; fi
-  [ "$(rec_get "$1" 4 2>/dev/null)" = policy ]   # a policy file the kit wrote; a ugfile line means the kit moved that file aside
+  if [ "$SUDO_READ" = 0 ]; then [ "$(rec_get "$1" 4 2>/dev/null)" = policy ]; return; fi  # a ugfile line: the kit moved it aside
+  /usr/bin/sudo -n /bin/test -e "$1" 2>/dev/null
 }
 root_sha() {  # the checksum of a file that may be root-only; empty when it can't be read
   if [ -r "$1" ]; then sha256 "$1"
   elif [ "$ME" = 0 ]; then :
-  elif [ "$SUDO_READ" = 1 ] && /usr/bin/sudo -n /bin/cat "$1" > "$STAGE/root-sha" 2>/dev/null; then sha256 "$STAGE/root-sha"
-  elif [ "$MODE" = update ]; then rec_get "$1" 2 2>/dev/null || true; fi
+  elif [ "$SUDO_READ" = 0 ]; then rec_get "$1" 2 2>/dev/null || true
+  elif /usr/bin/sudo -n /bin/cat "$1" > "$STAGE/root-sha" 2>/dev/null; then sha256 "$STAGE/root-sha"; fi
 }
 machine_sudo() {  # The prefix for a machine-wide write: "" as root, "sudo -n" when sudo is cached, "sudo" when a terminal can answer.
   # sudo and every command run through it are absolute paths: a sudo without secure_path (macOS's) looks names up in the caller's PATH.
@@ -528,8 +530,12 @@ plan_policies() {
 }
 if [ "$MODE" = update ] && [ "$ME" != 0 ] && [ -f "$STATE" ]; then
   now_s=$(date +%s); last_s=$(state_get sudo_read); last_s=${last_s:-0}
-  # An hour since the last sudo look, or a clock moved back past it.
-  if [ $((now_s - last_s)) -ge 3600 ] || [ "$last_s" -gt "$now_s" ]; then state_set sudo_read "$now_s"; else SUDO_READ=0; fi
+  SUDO_READ=0
+  # An hour since the last sudo try, or a clock moved back past it: one probe decides this run.
+  if [ $((now_s - last_s)) -ge 3600 ] || [ "$last_s" -gt "$now_s" ]; then
+    state_set sudo_read "$now_s"
+    if /usr/bin/sudo -n /usr/bin/true 2>/dev/null; then SUDO_READ=2; fi
+  fi
 fi
 plan_policies
 
@@ -560,7 +566,7 @@ if [ "$MODE" = update ]; then
       state_set sudo_probe "$now"
       if machine_sudo >/dev/null; then
         # Sudo works, so the root-only files are read for real before anything is written: this run may have planned from the record.
-        if [ "$SUDO_READ" = 0 ]; then SUDO_READ=1; plan_policies; fi
+        if [ "$SUDO_READ" != 2 ]; then SUDO_READ=2; plan_policies; fi
         if [ -n "$UGFILE_OTHER" ] || [ -n "$P_FOREIGN" ]; then foreign_block; else BLOCK="" BLOCK_KEY=""; fi
       fi
     fi

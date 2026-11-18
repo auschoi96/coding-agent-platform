@@ -243,3 +243,8 @@ linked into `/usr/local/bin`, where the image keeps Node and the CLI, because ro
   before `plan_policies`, so `--no-policies` runs follow it too; the script ends with `exit` inside its group, so a fetch's fallback
   can't run after a finished install. `installer.yml` adds the review's case: with NOPASSWD sudo, within the hour, a root-only file
   another tool changed (its record checksum stale) survives the update, which sends the foreign-file notice.
+- **The second review pass** confirmed the re-plan, and found that a failed read with working sudo (a dangling symlink at a recorded
+  path) still took the record's checksum, so it was never foreign. The decision is now one per run: an update whose hour is up makes
+  one `sudo -n /usr/bin/true` probe; when sudo works it reads with sudo and a failed read means not the kit's file (as on main); when
+  it doesn't, or within the hour, it makes no sudo call and uses the record; and before any write it plans again with sudo. A user
+  without sudo now leaves one failed line in the sudo log an hour, not one per root-only file; `installer.yml` counts every attempt.
