@@ -21,7 +21,8 @@ rules in `SKILL.md` apply throughout: commands in the reply, one question at a t
 `.kit-admin/evals-$KIT_ENV.md` (`evals-reference.md`, "The decisions file"), or in the file the admin named.
 
 **Unattended** (nobody there to answer, `SKILL.md`, "Answers given up front, and unattended runs"): the written request answers the
-interview and is the yes for the repository edits only. Do steps 1 to 5, then write steps 6 to 8 into that file as waiting for the
+interview and is the yes for the repository edits only. Clone or test an admin's repository only if the request names it; otherwise
+list its pull-request tasks as open. Do steps 1 to 5, then write steps 6 to 8 into that file as waiting for the
 admin's yes, each with its commands: the `bundles/evals` deploy (validate and plan, a stop, then the deploy), the oracle and nop
 runs of the new suite, the calibration run with its variant, `eval_suite` and the deploy that ships it.
 

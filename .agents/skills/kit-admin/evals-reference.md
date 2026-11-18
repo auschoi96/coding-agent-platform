@@ -178,5 +178,6 @@ It prints `true` or the profile's first error. Unmatched tasks show up in the fi
 
 ## The decisions file
 `.kit-admin/evals-$KIT_ENV.md`: the interview's answers, the sources per work type, the oracle, nop and calibration results, the
-profile's reasoning, and the steps for the admin (deploys and runs, with their commands, newest last). Read it first when it exists: a later session adjusts from it instead of asking again. It ends with the
+profile's reasoning, and the steps for the admin (deploys and runs, with their commands; a new step goes last, just above the
+**Defaulted** table). Read it first when it exists: a later session adjusts from it instead of asking again. It ends with the
 **Defaulted** table. It holds no secrets and no session contents.
