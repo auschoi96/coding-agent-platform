@@ -63,18 +63,21 @@ def build(repo: Path, out: Path, kit_tests: bool) -> Path:
     paths = repo_files(repo, ROOTS + (KIT_TEST_ROOTS if kit_tests else []))
     if not any(p.startswith("evals/harbor/") for p in paths):
         sys.exit(f"no files under {repo / 'evals/harbor'}: run from the kit's repository")
+    # The version hashes what the wheel holds (each file's path, mode and uncompressed bytes), not the compressed archive: another
+    # zlib build may compress the same files differently, and the name must depend on the commit alone (evals-adjust.md compares it).
+    content = hashlib.sha256()
     tree = io.BytesIO()
     with zipfile.ZipFile(tree, "w") as z:
         for p in paths:
             src = repo / p
-            info, data = entry(p, src.read_bytes(), executable=os.access(src, os.X_OK))
+            executable = os.access(src, os.X_OK)
+            info, data = entry(p, src.read_bytes(), executable=executable)
             z.writestr(info, data, compresslevel=9)
+            content.update(p.encode() + b"\0" + (b"x" if executable else b"-") + hashlib.sha256(data).digest())
     package = repo / "evals/harbor" / NAME / "__init__.py"
-    files = [entry(f"{NAME}/__init__.py", package.read_bytes()), entry(f"{NAME}/tree.zip", tree.getvalue())]
-
-    content = hashlib.sha256()
-    for info, data in files:
-        content.update(info.filename.encode() + b"\0" + hashlib.sha256(data).digest())
+    init = package.read_bytes()
+    content.update(f"{NAME}/__init__.py".encode() + b"\0-" + hashlib.sha256(init).digest())
+    files = [entry(f"{NAME}/__init__.py", init), entry(f"{NAME}/tree.zip", tree.getvalue())]
     version = f"{BASE_VERSION}+{content.hexdigest()[:12]}"
     dist_info = f"{NAME}-{version}.dist-info"
     meta = [

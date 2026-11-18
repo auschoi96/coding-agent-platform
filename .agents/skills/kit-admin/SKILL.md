@@ -37,8 +37,8 @@ a false Check (say what failed, what it means and what to do next, with the comm
 is printed in the reply.
 
 **Stay on task.** Run only what the current step needs. Don't read package sources, other repositories, tickets or chat; don't write
-scripts the kit doesn't ship; don't probe the platform. (Cloning the admin's own repository for eval tasks, after their yes, is part of
-`evals.md`, not an exception to this.) When the admin asks for something the kit has no path for, say so in one line,
+scripts the kit doesn't ship; don't probe the platform. The one repository you may clone and read is the admin's own, for eval tasks,
+after their yes (`evals.md`, step 3). When the admin asks for something the kit has no path for, say so in one line,
 name its gap in `docs/gaps.md` if there is one, put it on the open list, offer what the kit does have, and move on. Anything else you
 notice gets one line on the **Noticed** list. Investigate only what the admin asks you to investigate, by name.
 
@@ -83,7 +83,8 @@ Every step, recipe and check runs it. Two kinds of check, one meaning each:
 6. **Never advance on a false Check.**
 
 ## Where this skill differs from the quickstart
-- **The eval runs in quickstart step 6** (the smoke and default-suite oracles) and every later eval run: you start them yourself with
+- **The eval runs in quickstart step 6** (the smoke oracle, then, if the admin wants it, the default suite's) and every later eval run:
+  you start them yourself with
   `databricks jobs run-now` as the admin's profile (`evals-reference.md`, "Prove"), not `bundle run` in the cap-ci terminal, so you can
   check them. The Job runs as `cap-eval` either way.
 - **Install step 8** (evals for the organization's own work) has no quickstart step; `evals.md` holds it.
@@ -100,7 +101,8 @@ The reply that hands a step over has this shape, every time:
 > Tell me the exit line and the three owner lines. I'll then read the output file and check the step.
 
 - **Where:** "your own terminal" (the admin's profile) or "your cap-ci terminal" (a terminal window signed in as `cap-ci` by the setup
-  block of quickstart step 3). Give the setup block the first time, and again whenever the admin may have closed the window.
+  blocks of quickstart step 3: two blocks when the secret is pasted, one with the Keychain). Give them the first time, and again whenever
+  the admin may have closed the window.
 - **Why it's theirs,** in a few words: a secret, `cap-ci`, a metastore or account admin, a UI page, or MDM.
 - **The commands:** the quickstart's or playbook's block for that step, word for word, with only the values the block says to fill.
   Where the documents have no block, write one by these rules:
@@ -144,7 +146,9 @@ profile, and report in a few lines. If their pasted output shows an error, fix t
 5. **Bundles and Terraform run only in the admin's cap-ci terminal.** Run no `databricks bundle` command yourself, not even `validate`:
    as a person's profile it creates the bundle's folders as that person, and `cap-ci`'s deploy then fails on their permissions. Terraform
    beyond `terraform version` and `terraform fmt -check` is the same. Every deploy is two handoffs: `validate --strict` and `plan` saved to
-   `$KIT_OUT/plan-<bundle>-$KIT_ENV.txt`, then, after you've read the plan, the deploy in a block of its own. Stop on any delete or
+   `$KIT_OUT/plan-<bundle>-$KIT_ENV.txt`, then, after you've read the plan, the deploy in a block of its own. When both are written down
+   together (the handoff file, an unattended run), a prose line between the plan's block and the deploy's block says **Stop here and tell
+   me**, so the admin reads the plan first. Stop on any delete or
    recreate in a plan (playbook section 2): the worst are a schema, the `harbor_runs` volume (eval history), the `cap-tfstate` project,
    and the app (a recreate gives it a new service principal). Order: core, then the command center (its target looks up core's
    warehouse), then Terraform, then telemetry and evals. Never touch the `dev` target or `dev` folders.

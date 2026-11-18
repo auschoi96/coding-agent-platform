@@ -13,6 +13,7 @@ harnesses and the managed files on their machines, from your MDM or with the kit
 - On the machine you install from:
   - a clone of this repository;
   - Databricks CLI 1.26 or later, the latest release (`databricks version`);
+  - `git`, and `python3` 3.9 or later: the evals deploy builds the eval Jobs' wheel with them (macOS's `/usr/bin/python3` is enough);
   - Terraform 1.17.x;
   - `jq`, `yq` (v4), `perl`, and bash or zsh;
   - a CLI profile that signs you in as that admin (`databricks auth login --host <workspace URL> --profile <name>`).
@@ -473,7 +474,8 @@ Each deploy below comes after its own plan: validate and plan, read the plan, th
 (cd bundles/core && databricks bundle plan -t $KIT_ENV) > "$KIT_OUT/plan-core-$KIT_ENV.txt" 2>&1; echo "plan exit: $?"
 ```
 
-Read `.kit-admin/plan-core-<env>.txt`: a first install only creates. Stop on any delete or recreate (playbook section 2). Then deploy core
+**Stop here** and read `.kit-admin/plan-core-<env>.txt`: a first install only creates. Stop on any delete or recreate (playbook
+section 2). Then deploy core
 and check that `cap-ci` owns the services (your own profile can't read them until step 4's grants):
 
 ```bash
@@ -487,6 +489,8 @@ Then the command center: validate and plan, read the plan, deploy and start it:
 (cd bundles/admin && databricks bundle validate --strict -t $KIT_ENV) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "validate exit: $?"
 (cd bundles/admin && databricks bundle plan -t $KIT_ENV) > "$KIT_OUT/plan-admin-$KIT_ENV.txt" 2>&1; echo "plan exit: $?"
 ```
+
+**Stop here** and read `.kit-admin/plan-admin-<env>.txt` (a first install only creates), then deploy and start the app:
 
 ```bash
 (cd bundles/admin && databricks bundle deploy -t $KIT_ENV && databricks bundle run cap_admin -t $KIT_ENV) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy and run exit: $?"
@@ -592,7 +596,7 @@ workspace, serverless reads of `/Workspace` files can fail for hours (`docs/evid
 (cd bundles/evals && databricks bundle plan -t $KIT_ENV) > "$KIT_OUT/plan-evals-$KIT_ENV.txt" 2>&1; echo "evals plan exit: $?"
 ```
 
-Read both plans (a first install only creates), then deploy each:
+**Stop here** and read both plans (a first install only creates). Then deploy each:
 
 ```bash
 (cd bundles/telemetry && databricks bundle deploy -t $KIT_ENV) >> "$KIT_OUT/step5-output.txt" 2>&1; echo "telemetry deploy exit: $?"
@@ -870,7 +874,7 @@ model change.
   ```bash
   databricks api post /api/2.0/sql/statements -o json --json "{\"warehouse_id\": \"$KIT_WAREHOUSE_ID\", \"wait_timeout\": \"30s\", \"statement\": \"INSERT INTO $KIT_CATALOG.cap_obs.secret_expiry (checked_at, principal_name, application_id, secret_id, expire_time) VALUES (current_timestamp(), 'cap-ci', '$CAP_CI_APP_ID', '<secret id>', CAST('<expire_time>' AS TIMESTAMP))\"}" | jq -r .status.state
   ```
-  It prints `SUCCEEDED`.  The table is append-only: a secret recorded twice just has two rows, and the command center reads the latest per secret.
+  It prints `SUCCEEDED`. The table is append-only: a secret recorded twice just has two rows, and the command center reads the latest per secret.
 - **No other long-lived credentials:** Jobs mint their own runtime tokens, and developers' `ug` sessions use OAuth.
 - **If an SP is deleted:** create it again (step 1), put the new application ID in `env/<env>.tfvars` and the bundle targets, and
   redeploy in the order above. A deleted `cap-ci` takes the model services' owner with it, so re-create the services as the new `cap-ci`

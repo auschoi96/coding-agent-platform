@@ -116,7 +116,8 @@ values file loaded. The choices apply as follows:
 
 ## 6. Deploys (quickstart steps 3 to 5), in the admin's cap-ci terminal
 Every block here is the admin's (`SKILL.md` rule 5), and every reply that hands one over shows it. In order:
-1. **The cap-ci terminal:** quickstart step 3's setup block, the version for where the admin keeps the secret. The last line must print `cap-ci`.
+1. **The cap-ci terminal:** quickstart step 3's setup blocks for where the admin keeps the secret: both blocks when it's pasted (the
+   first ends at `read -rs`), the one block with the Keychain. The last line must print `cap-ci`.
 2. **Core:** quickstart step 3's validate-and-plan block. Read `$KIT_OUT/plan-core-$KIT_ENV.txt`: a first install only creates; stop on any delete
    or recreate. Then core's deploy block, which also prints whether `cap-ci` owns each service (all `true`: an owner can't change, gap 46).
 3. **The command center** (skip it if the admin said no): its validate-and-plan block, read the plan, then its deploy-and-run block.
@@ -141,7 +142,8 @@ Each after a yes, once install step 6 has deployed what it uses:
 - **The eval smoke run** (with evals; no model tokens): the oracle on `suites/smoke.yaml`, one kit task whose sandbox replays a plain
   Ubuntu Dockerfile. Start it yourself as the admin's profile (`evals-reference.md`, "Prove", with that suite), check it once when it's
   done, and read `harbor_trials` for reward 1. If it fails, say what failed in one line, look it up in `docs/gaps.md` and `operate.md`,
-  "When something breaks", and give the documented fix. Install step 8 still runs: its steps 1 to 5 (explain, interview, propose,
+  "When something breaks", and give the documented fix. When the smoke run passes, offer the default suite's oracle too (quickstart
+  step 6: no model tokens, about an hour; carry on with install step 8 meanwhile). Install step 8 still runs after a failed smoke run: its steps 1 to 5 (explain, interview, propose,
   build) need no working eval run; only proving, calibrating and deploying the suite wait for the fix.
 - **The gateway row** in `$KIT_CATALOG.cap_obs.gateway_daily`: check once, about 25 minutes after the call. Don't poll.
 - **Sessions,** after a real `ug claude` or `ug codex` session: `cap_obs.agent_sessions` (about 25 minutes, up to an hour on a new trace

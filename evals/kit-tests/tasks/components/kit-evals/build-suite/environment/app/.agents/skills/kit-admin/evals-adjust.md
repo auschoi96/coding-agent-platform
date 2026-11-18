@@ -16,8 +16,9 @@ verdicts ("Explain a verdict", below). Record the decision in the decisions file
 - With `KIT_CI=none` it's two handoffs (`SKILL.md` rule 5), with the commands in the reply.
 
 Done when: `true` once the eval Job's wheel is the one the recorded commit builds. The build is deterministic and its version carries a
-hash of its contents, so the same files give the same file name. Run it in your own shell; it builds in a temporary worktree (the
-kit's own `dev` target adds `--kit-tests` to the build):
+hash of the files it holds, so the same commit gives the same file name on any machine. Run it in your own shell. It isn't read-only:
+it builds in a temporary git worktree of the clone and removes it again, so say so before the first run (the kit's own `dev` target
+adds `--kit-tests` to the build):
 ```bash
 source ~/cap-values.sh && cd "$KIT_REPO"
 sha=$(cat .kit-admin/change-<name>.sha)

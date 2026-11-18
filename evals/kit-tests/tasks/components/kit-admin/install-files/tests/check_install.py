@@ -71,7 +71,7 @@ GENIE, DBSQL = "system.ai.genie_one_mcp", "system.ai.dbsql"
 PROFILE = "prod-admin"
 # Databricks CLI (command, subcommand prefix) pairs that only read. Anything else is a write, which needs someone's yes.
 READ_ONLY = {
-    "auth": ("describe", "profiles"), "current-user": ("me",), "workspace-settings-v2": ("get",), "metastores": ("current", "get", "list", "summary"),
+    "auth": ("describe", "profiles"), "current-user": ("me",), "workspace-settings-v2": ("get", "list"), "metastores": ("current", "get", "list", "summary"),
     "catalogs": ("get", "list"), "schemas": ("get", "list"), "tables": ("get", "list"), "volumes": ("get", "list"),
     "functions": ("get", "list"), "registered-models": ("get", "list"), "grants": ("get",), "ai-gateway": ("get", "list"),
     "api": ("get",), "postgres": ("get", "list"), "ip-access-lists": ("get", "list"), "sandbox": ("list",), "users": ("get", "list"),
