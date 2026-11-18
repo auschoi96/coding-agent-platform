@@ -221,3 +221,34 @@ linked into `/usr/local/bin`, where the image keeps Node and the CLI, because ro
   containers with the stub CLI: the pipe form (`cat install.sh | bash -s`, s8 and N1), the machine part piped into
   `/usr/bin/sudo -H /bin/bash -p -s` (N1, P1, N3), and a password at sudo's prompt (t2, q1, P1, N3).
 - Known low: in an update, a missing curl, tar or git is only logged (exit 1 every 15 minutes), with no desktop notice like Node's.
+
+## Round 10 (2026-11-18): the two left-over issues
+- **A failed fetch exits 1, and a fetch cut short runs nothing.** The whole script is one `{ … }` group, so `bash -s` parses all of it
+  before it runs a line: a truncated copy fails with "syntax error: unexpected end of file" (exit 2) and runs nothing (checked with the
+  first 6,000 bytes piped into `bash -s`). Every printed fetch (the developer page, quickstart step 8, the machine part `--uninstall`
+  prints, the script's header) is `{ databricks fs cat … || echo 'echo "the installer could not be fetched" >&2; exit 1'; } | …`, so a
+  failed fetch prints that and exits 1 instead of 0 (p3's case).
+- **A root-only kit file is read with sudo at most once an hour.** `root_sha` and `root_exists` fall back to `sudo -n /bin/cat` and
+  `sudo -n /bin/test`, which an updater run used to call every 15 minutes for a file another tool made 0600 (t7), one failed attempt in
+  the sudo log each time. An update now decides once per run (`SUDO_READ`, the state key `sudo_read`) whether an hour has passed since
+  the last such look; in between, a root-only path keeps the machine-wide record's checksum. `installer.yml` checks it: three updates as
+  a user without sudo, with a kit file made 0600 and a sudo log on, make exactly one attempt.
+- **The review of round 10 (Opus verifier) found a regression, fixed before any merge.** Between the hourly looks, a root-only file
+  took the record's checksum, so for a user whose `sudo -n` works (NOPASSWD or a cached ticket) a file another tool changed counted as
+  the kit's: the probe succeeded and the update overwrote it, with no copy kept (reproduced on extracted functions). Now an update that
+  planned from the record plans again with sudo once the probe shows sudo works, before anything is written, and a file that
+  doesn't match the record is foreign as before. Also from the review: a failed hourly look falls back to the record too (in an update
+  only), so the foreign notice doesn't come back every hour; the record counts a path as present only for the kit's own policy lines
+  (a `ugfile` line means the kit moved that file aside); a `sudo_read` time in the future counts as expired; the decision is made
+  before `plan_policies`, so `--no-policies` runs follow it too; the script ends with `exit` inside its group, so a fetch's fallback
+  can't run after a finished install. `installer.yml` adds the review's case: with NOPASSWD sudo, within the hour, a root-only file
+  another tool changed (its record checksum stale) survives the update, which sends the foreign-file notice.
+- **The second review pass** confirmed the re-plan, and found that a failed read with working sudo (a dangling symlink at a recorded
+  path) still took the record's checksum, so it was never foreign. The decision is now one per run: an update whose hour is up makes
+  one `sudo -n /usr/bin/true` probe; when sudo works it reads with sudo and a failed read means not the kit's file (as on main); when
+  it doesn't, or within the hour, it makes no sudo call and uses the record; and before any write it plans again with sudo. A user
+  without sudo now leaves one failed line in the sudo log an hour, not one per root-only file; `installer.yml` counts every attempt.
+- **The third pass** confirmed all three reproductions and found that the hourly probe now ran for every user, a failed line an hour
+  for anyone without sudo even with no root-only file. An update now plans without sudo first, and probes (at most once an hour)
+  only when that plan met a root-only installed path; on success it plans again with sudo. A user with no root-only file makes no sudo
+  call, as on main, apart from main's existing hourly probe while a change waits.

@@ -10,7 +10,7 @@
 # the published copy of this script with --update every 15 minutes and at login. Best effort: a developer with sudo can undo any of it;
 # the gateway's grants and kill switch still apply.
 #
-#   databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/clients/install.sh --profile <p> | bash -s -- --profile <p> --env <env>
+#   { databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/clients/install.sh --profile <p> || echo 'echo "the installer could not be fetched" >&2; exit 1'; } | bash -s -- --profile <p> --env <env>
 #
 # Options: --profile <Databricks CLI profile> (none: the DATABRICKS_* environment, as in CI); --env <environment> (config/<env>);
 # --volume <path> (default /Volumes/<catalog>/cap_gateway/clients, the catalog named by the published config); --update (no prompts;
@@ -19,7 +19,8 @@
 # terminal). The updater reuses the first run's options (~/.config/cap-kit/install.conf). macOS's /bin/bash is 3.2: no associative
 # arrays, mapfile or ${x,,} here.
 set -euo pipefail
-
+# The whole script is one group, so `bash -s` parses all of it before it runs any of it: a fetch cut short runs nothing.
+{
 PROFILE="" ENV_NAME="" VOLUME="" MODE=install SCHEDULE=1 POLICIES=1 NODE_DIR="" YES=0
 ARGS=("$@")
 while [ $# -gt 0 ]; do
@@ -115,15 +116,30 @@ ws_of() {  # ws_of <file> <expression over d>: a value from a JSON file, "" when
 }
 present() { [ -e "$1" ] || [ -L "$1" ]; }  # a file or a symlink, even one whose target is gone
 sudo_quiet() { [ "$ME" = 0 ] || /usr/bin/sudo -n /usr/bin/true 2>/dev/null; }  # sudo without a prompt: root, or a cached ticket (never asks)
+# Root-only paths. Each `sudo -n` that fails is a line in the sudo log, so an update tries sudo at most once an hour (SUDO_READ, decided
+# once per run before plan_policies: these run in subshells). 1: an install or a root run, sudo -n where it's cached, as always.
+# 2: an update that found sudo working: reads with sudo, a failed read means not the kit's file. 0: an update's first plan, and its
+# only one when no installed path is root-only, sudo was tried within the hour, or that try failed: no sudo call, and a root-only
+# path keeps the machine-wide record's answer. An update never writes from a 0 plan: it plans again at 2 once sudo works (the update
+# block below). ROOT_ONLY: the plan met a root-only path, so an hourly sudo try is worth a line in the sudo log.
+SUDO_READ=1 ROOT_ONLY=0
+note_root_only() {  # a path that exists but can't be read, or sits in a folder that exists but can't be searched (as root_exists)
+  local d; d=$(dirname "$1")
+  if [ ! -r "$1" ] && { [ -e "$1" ] || { [ -e "$d" ] && [ ! -x "$d" ]; }; }; then ROOT_ONLY=1; fi
+}
 root_exists() {  # a machine-wide path: looked at directly when its folder can be searched; sudo (if cached) only when it can't be
   present "$1" && return 0
   local d; d=$(dirname "$1")
   if [ ! -e "$d" ] || [ -x "$d" ]; then return 1; fi
-  [ "$ME" != 0 ] && /usr/bin/sudo -n /bin/test -e "$1" 2>/dev/null
+  [ "$ME" != 0 ] || return 1
+  if [ "$SUDO_READ" = 0 ]; then [ "$(rec_get "$1" 4 2>/dev/null)" = policy ]; return; fi  # a ugfile line: the kit moved it aside
+  /usr/bin/sudo -n /bin/test -e "$1" 2>/dev/null
 }
 root_sha() {  # the checksum of a file that may be root-only; empty when it can't be read
   if [ -r "$1" ]; then sha256 "$1"
-  elif [ "$ME" != 0 ] && /usr/bin/sudo -n /bin/cat "$1" > "$STAGE/root-sha" 2>/dev/null; then sha256 "$STAGE/root-sha"; fi
+  elif [ "$ME" = 0 ]; then :
+  elif [ "$SUDO_READ" = 0 ]; then rec_get "$1" 2 2>/dev/null || true
+  elif /usr/bin/sudo -n /bin/cat "$1" > "$STAGE/root-sha" 2>/dev/null; then sha256 "$STAGE/root-sha"; fi
 }
 machine_sudo() {  # The prefix for a machine-wide write: "" as root, "sudo -n" when sudo is cached, "sudo" when a terminal can answer.
   # sudo and every command run through it are absolute paths: a sudo without secure_path (macOS's) looks names up in the caller's PATH.
@@ -223,7 +239,7 @@ conf_value() {  # conf_value <key>: a value from install.conf, read as data (nev
 }
 fetch_hint() {  # the machine part for later: root runs the published installer straight from the volume, never a file a user can edit
   local v p; v=$(conf_value VOLUME); p=$(conf_value PROFILE)
-  echo "databricks fs cat dbfs:${v:-/Volumes/<catalog>/cap_gateway/clients}/clients/install.sh${p:+ --profile $p} | /usr/bin/sudo -H /bin/bash -p -s -- --uninstall-machine"
+  echo "{ databricks fs cat dbfs:${v:-/Volumes/<catalog>/cap_gateway/clients}/clients/install.sh${p:+ --profile $p} || echo 'echo \"the installer could not be fetched\" >&2; exit 1'; } | /usr/bin/sudo -H /bin/bash -p -s -- --uninstall-machine"
 }
 user_uninstall() {
   local b dest before left="" moved="" recorded
@@ -463,7 +479,7 @@ UG_COMMIT=$(pin UG_COMMIT) CLAUDE_CODE=$(pin CLAUDE_CODE) CODEX=$(pin CODEX) DAT
 staged_of() { local s="$STAGE/claude/$(basename "$1")"; [ -e "$s" ] || s="$STAGE/codex/$(basename "$1")"; echo "$s"; }
 add_policy() {  # add_policy <staged file> <installed path>
   local cur rec pub
-  P_WANTED="$P_WANTED|$2"; pub=$(sha256 "$1")
+  P_WANTED="$P_WANTED|$2"; pub=$(sha256 "$1"); note_root_only "$2"
   rec=$(rec_get "$2" 2)
   if root_exists "$2"; then
     cur=$(root_sha "$2")
@@ -474,7 +490,7 @@ add_policy() {  # add_policy <staged file> <installed path>
   else P_CHANGED="$P_CHANGED|$2"; fi
 }
 plan_policies() {
-  P_WANTED="" P_CHANGED="" P_ADOPT="" P_STALE="" P_FOREIGN="" P_NEED="" P_DIGEST="" P_UGFILE="" UGFILE_OTHER="" UG_NOTE=""
+  P_WANTED="" P_CHANGED="" P_ADOPT="" P_STALE="" P_FOREIGN="" P_NEED="" P_DIGEST="" P_UGFILE="" UGFILE_OTHER="" UG_NOTE="" ROOT_ONLY=0
   rec_load
   if [ "$POLICIES" = 1 ]; then
     mkdir -p "$STAGE/claude" "$STAGE/codex"
@@ -506,6 +522,7 @@ plan_policies() {
       P_DIGEST=$({ cat "$STAGE"/claude/* "$STAGE"/codex/* 2>/dev/null || true; } | node -e 'const c=require("crypto").createHash("sha256");process.stdin.on("data",d=>c.update(d)).on("end",()=>process.stdout.write(c.digest("hex").slice(0,16)))')
     fi
   fi
+  note_root_only "$UG_FILE"
   if root_exists "$UG_FILE"; then
     if [ "$POLICIES" = 1 ]; then
       P_UGFILE=1
@@ -517,7 +534,18 @@ plan_policies() {
   fi
   if [ -n "$P_CHANGED$P_STALE$P_FOREIGN$P_UGFILE" ]; then P_NEED=1; fi
 }
-plan_policies
+if [ "$MODE" = update ] && [ "$ME" != 0 ] && [ -f "$STATE" ]; then
+  SUDO_READ=0
+  plan_policies
+  now_s=$(date +%s); last_s=$(state_get sudo_read); last_s=${last_s:-0}
+  # Only with a root-only path to look at, once an hour (or after the clock moved back past the last try): one probe decides.
+  if [ "$ROOT_ONLY" = 1 ] && { [ $((now_s - last_s)) -ge 3600 ] || [ "$last_s" -gt "$now_s" ]; }; then
+    state_set sudo_read "$now_s"
+    if /usr/bin/sudo -n /usr/bin/true 2>/dev/null; then SUDO_READ=2; plan_policies; fi
+  fi
+else
+  plan_policies
+fi
 
 # ug's workspace on this machine. An update leaves a machine that ug set to another workspace alone, and pauses (it would switch ug back).
 UG_WS=$(ws_of "$HOME/.ucode/state.json" 'd.current_workspace||""')
@@ -529,10 +557,12 @@ if [ "$MODE" = update ]; then
     exit 0
   fi
   case "$(state_get notified)" in paused:*) state_set notified "" ;; esac
-  if [ -n "$UGFILE_OTHER" ] || { [ "$POLICIES" = 1 ] && [ -n "$P_FOREIGN" ]; }; then
+  foreign_block() {
     FOREIGN_TXT=""; [ -z "$P_FOREIGN" ] || FOREIGN_TXT=": $(echo "${P_FOREIGN#|}" | tr '|' ' ')"
     BLOCK_KEY="foreign:$P_FOREIGN$UGFILE_OTHER"
     BLOCK="the policy files would replace files the kit didn't install for you$FOREIGN_TXT${UGFILE_OTHER:+; $UGFILE_OTHER}: run the installer in a terminal to decide"
+  }
+  if [ -n "$UGFILE_OTHER" ] || { [ "$POLICIES" = 1 ] && [ -n "$P_FOREIGN" ]; }; then foreign_block
   elif [ -n "$P_NEED" ]; then
     # A pending change: notified once per change. Sudo is looked for at most once an hour while a change waits, so it's applied
     # soon after sudo becomes available, without a log line from every run.
@@ -542,7 +572,11 @@ if [ "$MODE" = update ]; then
     if [ "$(state_get notified)" = "$BLOCK_KEY" ] && [ $((now - last)) -lt 3600 ]; then :
     else
       state_set sudo_probe "$now"
-      if machine_sudo >/dev/null; then BLOCK="" BLOCK_KEY=""; fi
+      if machine_sudo >/dev/null; then
+        # Sudo works, so the root-only files are read for real before anything is written: this run may have planned from the record.
+        if [ "$SUDO_READ" != 2 ]; then SUDO_READ=2; plan_policies; fi
+        if [ -n "$UGFILE_OTHER" ] || [ -n "$P_FOREIGN" ]; then foreign_block; else BLOCK="" BLOCK_KEY=""; fi
+      fi
     fi
   fi
 fi
@@ -767,3 +801,6 @@ if [ "$MODE" = install ]; then
   echo '    export UG_SKIP_OS_SETTINGS=1'
 fi
 say "done: Databricks CLI $DATABRICKS_CLI, Claude Code $CLAUDE_CODE, Codex $CODEX, ug ${UG_COMMIT:0:7}"
+# Nothing after the script runs: a fetch's fallback text (the printed commands) can't run after a finished install.
+exit
+}

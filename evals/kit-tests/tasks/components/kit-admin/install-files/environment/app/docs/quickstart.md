@@ -796,7 +796,7 @@ kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`)
    has their two commands:
    ```bash
    databricks auth login --host $KIT_HOST --profile coding-agents
-   databricks fs cat dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/clients/install.sh --profile coding-agents | bash -s -- --profile coding-agents --env $KIT_ENV
+   { databricks fs cat dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/clients/install.sh --profile coding-agents || echo 'echo "the installer could not be fetched" >&2; exit 1'; } | bash -s -- --profile coding-agents --env $KIT_ENV
    ```
    Run them yourself first, on a test machine or container; that needs you in `KIT_DEVELOPERS`, as step 0 suggests. Developers launch
    with `UG_SKIP_OS_SETTINGS=1 ug claude` or `UG_SKIP_OS_SETTINGS=1 ug codex` (they export the variable in their shell profile;
