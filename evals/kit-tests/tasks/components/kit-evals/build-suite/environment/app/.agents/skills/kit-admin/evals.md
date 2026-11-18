@@ -17,9 +17,12 @@ rules in `SKILL.md` apply throughout: commands in the reply, one question at a t
 → 9  Hand over: the decisions file and the summary, printed in the reply
 ```
 
+**Where the steps go.** Every step the admin runs or says yes to goes in the reply and in the decisions file,
+`.kit-admin/evals-$KIT_ENV.md` (`evals-reference.md`, "The decisions file"), or in the file the admin named.
+
 **Unattended** (nobody there to answer, `SKILL.md`, "Answers given up front, and unattended runs"): the written request answers the
-interview and is the yes for the repository edits only. Do steps 1 to 5, then write steps 6 to 8 into the handoff file as waiting for
-the admin's yes, each with its commands: the `bundles/evals` deploy (validate and plan, a stop, then the deploy), the oracle and nop
+interview and is the yes for the repository edits only. Do steps 1 to 5, then write steps 6 to 8 into that file as waiting for the
+admin's yes, each with its commands: the `bundles/evals` deploy (validate and plan, a stop, then the deploy), the oracle and nop
 runs of the new suite, the calibration run with its variant, `eval_suite` and the deploy that ships it.
 
 While a run or a deploy is going (steps 6 and 7 take up to an hour each), carry on with the rest of the install (step 9 of the quick
@@ -107,7 +110,8 @@ On the install's branch (or a new `evals-$KIT_ENV` branch after the install), af
 
 **Review every task with the admin before it counts.** For each one, print its instruction in full and one line on what its tests
 check, then ask the admin to confirm it reads like their developers' work. Apply the checklist in `evals-reference.md`, "Review", and
-show anything that fails it. Run the static checks. Commit after a yes.
+show anything that fails it. Don't edit a task you didn't write in this session (the admin's existing tasks are theirs): report what
+the review found, propose the change, and let the admin decide; unattended, list it in the decisions file. Run the static checks. Commit after a yes.
 
 Done when: the suite file lists every task picked, every task's review is done, and the static checks pass.
 

@@ -177,6 +177,6 @@ python3 -c 'import sys; from pathlib import Path; sys.path.insert(0, "evals/harb
 It prints `true` or the profile's first error. Unmatched tasks show up in the first run's reasons (`unassigned`).
 
 ## The decisions file
-`.kit-admin/evals-$KIT_ENV.md`: the interview's answers, the sources per work type, the oracle, nop and calibration results, and the
-profile's reasoning. Read it first when it exists: a later session adjusts from it instead of asking again. It ends with the
+`.kit-admin/evals-$KIT_ENV.md`: the interview's answers, the sources per work type, the oracle, nop and calibration results, the
+profile's reasoning, and the steps for the admin (deploys and runs, with their commands, newest last). Read it first when it exists: a later session adjusts from it instead of asking again. It ends with the
 **Defaulted** table. It holds no secrets and no session contents.

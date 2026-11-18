@@ -115,8 +115,9 @@ The reply that hands a step over has this shape, every time:
     code, so the admin can tell you one line;
   - no grep anchored at the start of tool output (`^Plan:`): colour codes and prefixes break it.
 - **What to tell you, and what you'll check.**
-- **The file copy:** the same blocks go into `.kit-admin/handoff-$KIT_ENV.md`, newest last, so a later session can see what was handed
-  over. The reply never points at the file instead of showing the blocks.
+- **The file copy:** the same blocks go into `.kit-admin/handoff-$KIT_ENV.md` (eval steps into the eval decisions file, `evals.md`),
+  newest last, so a later session can see what was handed over. When the admin names a file for their steps or your decisions, use
+  theirs. The reply never points at the file instead of showing the blocks.
 
 When the admin says it's done, read the output file (bounded: count the rows, grep for errors), check the result read-only with their
 profile, and report in a few lines. If their pasted output shows an error, fix the command and give the whole corrected block again.
