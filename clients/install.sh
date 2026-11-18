@@ -123,7 +123,10 @@ sudo_quiet() { [ "$ME" = 0 ] || /usr/bin/sudo -n /usr/bin/true 2>/dev/null; }  #
 # path keeps the machine-wide record's answer. An update never writes from a 0 plan: it plans again at 2 once sudo works (the update
 # block below). ROOT_ONLY: the plan met a root-only path, so an hourly sudo try is worth a line in the sudo log.
 SUDO_READ=1 ROOT_ONLY=0
-note_root_only() { if [ ! -r "$1" ] && { [ -e "$1" ] || [ ! -x "$(dirname "$1")" ]; }; then ROOT_ONLY=1; fi; }
+note_root_only() {  # a path that exists but can't be read, or sits in a folder that exists but can't be searched (as root_exists)
+  local d; d=$(dirname "$1")
+  if [ ! -r "$1" ] && { [ -e "$1" ] || { [ -e "$d" ] && [ ! -x "$d" ]; }; }; then ROOT_ONLY=1; fi
+}
 root_exists() {  # a machine-wide path: looked at directly when its folder can be searched; sudo (if cached) only when it can't be
   present "$1" && return 0
   local d; d=$(dirname "$1")

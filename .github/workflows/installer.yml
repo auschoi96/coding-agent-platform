@@ -170,8 +170,12 @@ jobs:
           echo "$out" | grep -q 'notice sent before' || fail "dev's update didn't see the pending policy change"
           echo "== a root-only kit file: dev's updater tries sudo at most once an hour (each failed sudo -n is a sudo log line)"
           printf 'Defaults logfile=/var/log/sudo-cap.log\n' > /etc/sudoers.d/zz-cap-log && chmod 0440 /etc/sudoers.d/zz-cap-log
-          chmod 0600 /etc/codex/model-catalog.json
           sed -i '/^sudo_read=/d' /home/dev/.local/state/cap-kit/state
+          out=$(as_dev bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "dev's update exited $?: $out"
+          echo "$out" | grep -q 'notice sent before' || fail "dev's update didn't reach the policy files: $out"
+          n=$(grep -c 'COMMAND=' /var/log/sudo-cap.log 2>/dev/null || true)
+          [ "${n:-0}" -eq 0 ] || fail "an update with no root-only file made ${n} sudo attempts"
+          chmod 0600 /etc/codex/model-catalog.json
           for i in 1 2 3; do
             out=$(as_dev bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "dev's update $i exited $?: $out"
             echo "$out" | grep -q 'notice sent before' || fail "dev's update $i didn't reach the policy files: $out"
