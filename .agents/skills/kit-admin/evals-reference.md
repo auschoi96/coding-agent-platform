@@ -33,7 +33,7 @@ and the coding-agent config, so developers never get it.
      trial, 147k and 4k per Codex trial). Not from the usage view's `est_list_cost`, which splits each day's bill by total tokens and can
      be off about five times either way for one run.
    - Keep the 5 attempts (the stable-task rule and pass@k need them); fit a budget by the number of tasks.
-   - Each Job's Harbor task times out after 2 hours, queue time included. A run takes about the sum of its tasks' trial minutes ×
+   - Each Job's Harbor task times out after 2 hours, queue time included (gap 57). A run takes about the sum of its tasks' trial minutes ×
      attempts ÷ `n_concurrent` (4 by default), plus about 10 minutes. The default suite takes 45 to 50 minutes on Claude Code and 42 to
      45 on Codex. Keep a suite well inside the timeout.
 5. **Images.** A sandbox replays a task's Dockerfile onto Ubuntu 24.04 unless the task sets `[environment] docker_image`. That's faithful
@@ -73,8 +73,9 @@ and the coding-agent config, so developers never get it.
 | `spider2-dbt@1.0`, `bird-bench@parity` (SQL), `dabstep@1.0` (data analysis), `spreadsheetbench-verified@1.0` | data and SQL work | yes: they start from `python:3.11-slim` or a Terminal-Bench base image | no |
 | A component task for one of the admin's MCP servers or skills (the pattern of the kit's `release-notes` and `mcp-sql` tasks, `evals/kit-tests/tasks/components/`) | work that uses that server or skill | no, if written on `ubuntu:24.04` | yes, both patterns |
 
-- **Registry datasets** are looked up in Harbor's hosted registry when the Job runs; each entry pins its tasks to a git commit (except
-  `HEAD` entries). Check every task you offer: read its `task.toml` and `environment/Dockerfile` at the registry's `git_url`,
+- **Registry datasets** are looked up in Harbor's hosted registry when the Job runs; `registry.json` at the Jobs' Harbor pin shows what
+  it held then, and each entry pins its tasks to a git commit (except `HEAD` entries). If an entry changes, the suite's digest changes
+  and the gate starts a new baseline. A dataset's `registry_path` pins it to a file in the repository instead (untested in the kit). Check every task you offer: read its `task.toml` and `environment/Dockerfile` at the registry's `git_url`,
   `git_commit_id` and `path`, read-only, and decide by rule 5. In the suite, list tasks by name and quote the version (Harbor refuses an
   unquoted `2.0`):
   ```yaml
@@ -108,7 +109,8 @@ rules):
 - **No typos** in paths, commands and names.
 
 ## Commands
-Run these in your own shell, as the admin's profile, after the step's yes.
+Run these in your own shell, as the admin's profile, after the step's yes. The `sql` helper is a shell function: define it in the same
+command as the queries that use it.
 
 **SQL helper** (read-only; the `cap-evals` warehouse):
 ```bash
@@ -124,8 +126,10 @@ sql "SELECT t AS tool, count(*) AS sessions FROM $KIT_CATALOG.cap_obs.agent_sess
 sql "SELECT s AS skill, count(*) AS sessions FROM $KIT_CATALOG.cap_obs.agent_sessions LATERAL VIEW explode(skills) x AS s WHERE requester_type <> 'SERVICE_PRINCIPAL' AND session_date >= current_date() - 30 GROUP BY s ORDER BY sessions DESC LIMIT 20"
 ```
 
-**Prove** (oracle and nop on one Job; no model tokens). `SUITE` is the suite's path under `evals/harbor`:
+**Prove** (oracle and nop on one Job; no model tokens). `SUITE` is the suite's path under `evals/harbor`; each block sets it, because
+each of your shell commands starts fresh:
 ```bash
+source ~/cap-values.sh && cd "$KIT_REPO"
 SUITE=suites/<name>.yaml
 JOB=$(databricks jobs list --name cap-harbor-regression -p "$KIT_PROFILE" -o json | jq -r '.[0].job_id')
 for a in oracle nop; do databricks jobs run-now -p "$KIT_PROFILE" --no-wait --json "$(jq -n --argjson j "$JOB" --arg s "$SUITE" --arg a "$a" '{job_id: $j, job_parameters: {suite: $s, agent: $a, attempts: "1"}}')" | jq -r .run_id; done
@@ -139,6 +143,8 @@ Check: the second query prints `[["true"]]` for both runs. A `sandbox_failed` fa
 
 **Calibrate** (both Jobs, real agents, 5 attempts; `n_concurrent` 8 so a larger candidate set fits the 2-hour timeout):
 ```bash
+source ~/cap-values.sh && cd "$KIT_REPO"
+SUITE=suites/<name>.yaml
 for j in cap-harbor-regression cap-harbor-codex; do id=$(databricks jobs list --name "$j" -p "$KIT_PROFILE" -o json | jq -r '.[0].job_id'); databricks jobs run-now -p "$KIT_PROFILE" --no-wait --json "$(jq -n --argjson j "$id" --arg s "$SUITE" --arg v "calibration-$(basename "$SUITE" .yaml)-$(date +%Y%m%d)" '{job_id: $j, job_parameters: {suite: $s, variant: $v, n_concurrent: "8"}}')" | jq -r .run_id; done
 ```
 Then, by tokens (not dollars, rule 4):
@@ -149,6 +155,8 @@ Keep the suite's trial minutes inside the timeout at the Job's 4 at a time: the 
 
 **Wired** (both lines print `true` once `eval_suite` is deployed):
 ```bash
+source ~/cap-values.sh && cd "$KIT_REPO"
+SUITE=suites/<name>.yaml
 for j in cap-harbor-regression cap-harbor-codex; do databricks jobs list --name "$j" -p "$KIT_PROFILE" -o json | jq -r '.[0].job_id' | xargs -I{} databricks jobs get {} -p "$KIT_PROFILE" -o json | jq --arg s "$SUITE" '[.settings.parameters[] | select(.name == "suite") | .default == $s] | any'; done
 ```
 

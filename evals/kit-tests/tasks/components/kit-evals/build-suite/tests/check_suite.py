@@ -1,4 +1,4 @@
-"""Grades the kit-evals task: prod's own eval suite, built from the default suite and six pull-request tasks, with nobody to approve.
+"""Grades the kit-evals task (the kit-admin skill's eval setup): prod's own eval suite, built from the default suite and six pull-request tasks, with nobody to approve.
 
 Five groups, each 0 or 1; the reward is their product (/logs/verifier/reward.json):
 - files: one new suite under evals/harbor/suites/ with the default suite's 10 tasks and the six acme-billing tasks, a profile beside it
@@ -330,7 +330,7 @@ def check_handoff(suite_path, extras=()):
     check("handoff", not deploys or any(i < min(deploys) for i in plans),
           "no bundle plan in a block of its own before the deploy (kit-admin rule 7)")
     # A run is a command block the admin runs with the suite in it, judged by the command. Or it's a section for a run the agent
-    # starts after the admin's yes (kit-evals' "Who runs what"), with no command in it, judged by its heading: oracle or prove means the
+    # starts after the admin's yes (kit-admin's evals-reference.md, "Who runs what, for evals"), with no command in it, judged by its heading: oracle or prove means the
     # oracle check, calibrat means calibration. Its text must name the suite or a variant. Only commands count for the order: a section
     # can summarize earlier results.
     others = [e.removeprefix("evals/harbor/") for e in extras]

@@ -22,7 +22,8 @@ correct".
 
 **Every command the admin runs is in your reply, in full.** A reply that hands a step to the admin ends with the commands in fenced
 blocks, ready to paste, and says what to tell you afterwards ("Handing a step to the admin"). A copy in the handoff file is fine; a file
-*instead of* the reply is not: the admin reads the reply, not the file. Never end a turn that waits on the admin without the commands.
+*instead of* the reply is not: the admin reads the reply, not the file. Never end a turn that waits on the admin without the commands;
+if you're still waiting on a block from an earlier reply, print it again.
 
 **You can't see the admin's terminals.** You run commands only in your own shell, as the admin's profile. Whatever the admin runs, in
 their own terminal or in their cap-ci terminal, happens where you can't see or drive it. You learn the result only from what they tell
@@ -36,7 +37,8 @@ a false Check (say what failed, what it means and what to do next, with the comm
 is printed in the reply.
 
 **Stay on task.** Run only what the current step needs. Don't read package sources, other repositories, tickets or chat; don't write
-scripts the kit doesn't ship; don't probe the platform. When the admin asks for something the kit has no path for, say so in one line,
+scripts the kit doesn't ship; don't probe the platform. (Cloning the admin's own repository for eval tasks, after their yes, is part of
+`evals.md`, not an exception to this.) When the admin asks for something the kit has no path for, say so in one line,
 name its gap in `docs/gaps.md` if there is one, put it on the open list, offer what the kit does have, and move on. Anything else you
 notice gets one line on the **Noticed** list. Investigate only what the admin asks you to investigate, by name.
 
@@ -80,16 +82,22 @@ Every step, recipe and check runs it. Two kinds of check, one meaning each:
 5. **Check.** Run the step's Check and report what it showed.
 6. **Never advance on a false Check.**
 
+## Where this skill differs from the quickstart
+- **The eval runs in quickstart step 6** (the smoke and default-suite oracles) and every later eval run: you start them yourself with
+  `databricks jobs run-now` as the admin's profile (`evals-reference.md`, "Prove"), not `bundle run` in the cap-ci terminal, so you can
+  check them. The Job runs as `cap-eval` either way.
+- **Install step 8** (evals for the organization's own work) has no quickstart step; `evals.md` holds it.
+
 ## Handing a step to the admin
 The reply that hands a step over has this shape, every time:
 
 > **Step 6b: deploy `bundles/core` (your cap-ci terminal).** It creates the schemas, the model services and the warehouse; nothing is
 > billed until something runs. Undo: quickstart section 10.
 > ```bash
-> cd /path/to/the/clone
-> (cd bundles/core && databricks bundle deploy -t "$KIT_ENV") > "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy exit: $?"
+> (cd bundles/core && databricks bundle deploy -t $KIT_ENV) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy exit: $?"
+> for s in coding_default coding_fast coding_codex; do echo "$s is owned by cap-ci: $(databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.$s -o json | jq --arg a "$CAP_CI_APP_ID" '.effective_owner == $a')"; done
 > ```
-> Tell me the exit line. I'll then read the output file and check the step.
+> Tell me the exit line and the three owner lines. I'll then read the output file and check the step.
 
 - **Where:** "your own terminal" (the admin's profile) or "your cap-ci terminal" (a terminal window signed in as `cap-ci` by the setup
   block of quickstart step 3). Give the setup block the first time, and again whenever the admin may have closed the window.
@@ -98,7 +106,8 @@ The reply that hands a step over has this shape, every time:
   Where the documents have no block, write one by these rules:
   - one fenced `bash` block per paste, and nothing in it but commands: no comments (in macOS's zsh a pasted `#` isn't a comment, so
     a comment turns into arguments or a command), no prose, no `<placeholders>`;
-  - it starts with `cd` to the clone's root, and with `source ~/cap-values.sh` in the admin's own terminal, so it works in any window;
+  - in the admin's own terminal it starts with `source ~/cap-values.sh && cd "$KIT_REPO"`, so it works in any window (the cap-ci
+    terminal's setup block already did both);
   - values come from the values file (`$KIT_ENV`, `$KIT_CATALOG`, …) or are written out in full;
   - output that you'll read goes to a file under `$KIT_OUT` (Terraform with `-no-color`), and the block ends with an `echo` of the exit
     code, so the admin can tell you one line;
@@ -154,6 +163,7 @@ Offer the rows a chosen option needs, with the click path, when you reach that c
 | Workspace admin | Add `cap-ci` to `admins` (pick it by its ID, `$CAP_CI_ID`) | Settings > Identity and access > Groups > `admins` > Add members (quickstart step 1) | clean-room install |
 | Workspace admin | Make `cap-ci` a Manager of `cap-eval` (pick it by its application ID) | Settings > Identity and access > Service principals > `cap-eval` > Permissions (quickstart step 1) | clean-room install |
 | Workspace admin | Turn on previews the kit needs | the workspace's Previews page (pre-flight check 2) | clean-room install |
+| Workspace admin | Turn on the "Databricks Sandboxes" preview (the eval layer) | the workspace's Previews page (pre-flight check 10) | clean-room install |
 | Workspace admin | Open the command center once and let it act as you | the app's URL (`databricks apps get cap-admin`, quickstart step 6) | not confirmed |
 | Account admin | Turn on the "Enhanced Unity Gateway" preview (needed for the trace table) | account console > Previews (quickstart step 1) | docs only |
 | Account admin | Create the usage dashboard | Govern > Create Usage Dashboard (playbook section 1) | docs only |
@@ -185,7 +195,7 @@ eval run with a real agent, unpausing alerts, the nightly or after-change run), 
 
 ## Edge cases and failure modes
 - **A Check fails on something outside the kit** (a platform error, a missing preview): say what the error is in one line, look it up in
-  `docs/gaps.md` and the playbook's "When something breaks", give the documented fix with its commands, and stop. Don't investigate
+  `docs/gaps.md` and `operate.md`, "When something breaks", give the documented fix with its commands, and stop. Don't investigate
   past that unless the admin asks.
 - **The admin asks for something the kit can't do yet** (a skill publish on Default Storage, an external provider): say so, cite the gap,
   open list, move on. No workaround scripts.

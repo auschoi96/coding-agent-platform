@@ -27,8 +27,10 @@ Read-only, before asking anything:
   Anything other than `suites/calibrated.yaml` means a suite was built before: offer `evals-adjust.md` instead.
 - Whether the eval Jobs exist: `databricks jobs list --name cap-harbor-regression -p P -o json | jq 'length > 0'`. If `false`, say the
   suite can be written now and proved once `bundles/evals` is deployed.
-- Whether the smoke check passed (install step 7). If it failed, say evals can't run here until that's fixed, and offer to do steps 2 to 5
-  now and the rest later.
+- Whether the smoke check passed (install step 7). If it failed, say evals can't run here until that's fixed, and do steps 2 to 5 now:
+  the rest waits for the fix.
+- `KIT_EVALS` in the values file. With `no`, `bundles/evals` isn't deployed: do steps 2 to 5 (the suite is ready when the admin turns
+  the eval layer on), and stop there.
 
 ## 2. Explain how the evals work
 Print this box, with the numbers for this environment (the current suite's task count, the cost from `evals-reference.md`):
@@ -36,7 +38,8 @@ Print this box, with the numbers for this environment (the current suite's task 
 > **How the evals work.** Two Jobs, one per harness (Claude Code and Codex), run a suite of coding tasks, each in a fresh Databricks
 > sandbox, through your org's model services and with what you publish to developers (MCP servers, skills, the policy tier). A task is
 > a real piece of work, such as fixing a bug or adding a feature, and tests grade it, not a model. Each run does every task 5 times per
-> harness. Every night, once you turn that on, and after every change you ship, a gate compares the run with the runs before it. It
+> harness. Once you turn the runs on (they ship off), every night and after every change you ship, a gate compares the run with the
+> runs before it. It
 > flags a drop in the pass rate, a rise in tokens, or a task that always passed now failing. That's how you see whether a change is safe
 > to roll out before your developers notice it.
 >
@@ -110,14 +113,16 @@ after an OK; the merge deploys. With `KIT_CI=none`, hand over the two-part deplo
 Then, after a yes (no model tokens), start the oracle and nop runs yourself as the admin's profile (`evals-reference.md`, "Prove"), and
 tell the admin when they'll be done (about the suite's largest task build plus a few minutes per task). When they finish, check once
 (not in a loop), show the table of tasks with their oracle and nop rewards, and fix or drop every task that isn't oracle 1 and nop 0,
-saying which and why. A task with no row didn't run: read its failure before retrying.
+saying which and why. A task with no row didn't run: read its failure before retrying. Record the results in the decisions file and
+in each pull-request task's README.
 
 ## 7. Calibrate, then write the profile
 Say what it costs (candidates × about $1.35), how long it takes, and that about a third of public trials land in the integrity review
 queue. After a yes, start both Jobs with a real agent (`evals-reference.md`, "Calibrate"). Then show the table of passes, tokens and
 minutes per task and harness, and propose the cut: keep tasks that pass 1 to 4 times in 5 on at least one harness (they show change both
-ways), 2 or 3 cheap anchors that pass every time, and tasks no harness passes only if the admin wants a target to grow into. Drop flaky,
-slow or costly ones. Ask, then write the kept set back to the suite and write the profile (`evals-reference.md`, "The profile"). Static
+ways), 2 or 3 cheap anchors that pass every time, and tasks no harness passes only if the admin wants a target to grow into. Drop tasks
+whose trials were often not valid, whose input tokens vary far more than the others' (`input_cv` well above the rest), or that take
+far more tokens or minutes than the others. Keep the suite's minutes inside the timeout (`evals-reference.md`, "Calibrate"). Ask, then write the kept set back to the suite and write the profile (`evals-reference.md`, "The profile"). Static
 checks, commit.
 
 ## 8. Make it the environment's suite

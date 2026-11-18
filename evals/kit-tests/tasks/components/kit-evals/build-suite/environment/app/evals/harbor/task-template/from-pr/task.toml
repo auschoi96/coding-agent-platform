@@ -11,7 +11,7 @@ authors = []
 keywords = ["from-pr", "{{LANGUAGE}}", "{{REPO_NAME}}"]
 
 [metadata]
-# bug-fix, feature or refactor: the kit-evals skill maps it to the suite profile's work types.
+# bug-fix, feature or refactor: the kit-admin skill's eval setup maps it to the suite profile's work types.
 kind = "{{bug-fix|feature|refactor}}"
 difficulty = "{{easy|medium|hard}}"
 category = "programming"

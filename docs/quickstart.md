@@ -12,7 +12,7 @@ harnesses and the managed files on their machines, from your MDM or with the kit
 - Workspace admin rights, plus ownership of (or `MANAGE` on) the catalog the kit will use.
 - On the machine you install from:
   - a clone of this repository;
-  - Databricks CLI 1.24 or later (`databricks version`);
+  - Databricks CLI 1.26 or later, the latest release (`databricks version`);
   - Terraform 1.17.x;
   - `jq`, `yq` (v4), `perl`, and bash or zsh;
   - a CLI profile that signs you in as that admin (`databricks auth login --host <workspace URL> --profile <name>`).
@@ -236,12 +236,15 @@ their lines from the file. Then:
   databricks service-principal-secrets-proxy create $CAP_CI_ID --lifetime 7776000s -o json | jq -r .secret | pbcopy
   databricks service-principal-secrets-proxy list $CAP_CI_ID -o json | jq -c '.[] | {id, expire_time}'
   ```
-  Without a password manager, on macOS, keep it in the Keychain. `security` asks for the value twice: paste it (Cmd+V) and press Enter
-  each time. The `pbcopy < /dev/null` line clears the clipboard:
+  Without a password manager, on macOS, keep it in the Keychain. The block's last line asks for the value twice: paste it (Cmd+V) and
+  press Enter each time:
   ```bash
   source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
   databricks service-principal-secrets-proxy create $CAP_CI_ID --lifetime 7776000s -o json | jq -r .secret | pbcopy
   security add-generic-password -U -s cap-ci-$KIT_ENV -a "$CAP_CI_APP_ID" -l "cap-ci OAuth secret ($KIT_ENV)" -w
+  ```
+  Then clear the clipboard and list the secrets:
+  ```bash
   pbcopy < /dev/null
   databricks service-principal-secrets-proxy list $CAP_CI_ID -o json | jq -c '.[] | {id, expire_time}'
   ```
@@ -433,14 +436,20 @@ service runs with its owner's rights. Then the command center app (`bundles/admi
 service principal by the app's name.
 
 **Open a new terminal: the cap-ci terminal** for steps 3 to 5, so your own credentials stay out of it. Set it up with one of these
-blocks; the last line prints `cap-ci`. If you keep the secret in a password manager, `read -rs` waits for you to paste it and press
-Enter, and shows nothing:
+blocks; its last line prints `cap-ci`. If you keep the secret in a password manager, paste this block; its last line waits for you to
+paste the secret and press Enter, and shows nothing:
 
 ```bash
 source ~/cap-values.sh && cd "$KIT_REPO"
 unset DATABRICKS_CONFIG_PROFILE
 export DATABRICKS_CONFIG_FILE=/dev/null DATABRICKS_HOST=$KIT_HOST DATABRICKS_CLIENT_ID=$CAP_CI_APP_ID
-read -rs DATABRICKS_CLIENT_SECRET && export DATABRICKS_CLIENT_SECRET
+read -rs DATABRICKS_CLIENT_SECRET
+```
+
+Then:
+
+```bash
+export DATABRICKS_CLIENT_SECRET
 mkdir -p .kit-admin && export KIT_OUT=$PWD/.kit-admin
 databricks current-user me -o json | jq -r .displayName
 ```
@@ -508,8 +517,8 @@ two feed tables and the volume `cap_gateway.clients` with what developer machine
 
 **If pre-flight check 6 found a published config,** import it, so the apply overwrites it with the kit's instead of trying to create a
 second one (the API has no delete). The import and the plan that follows were checked; the overwrite itself hasn't been applied yet. Save it first, from your own terminal:
-`databricks api get /api/ai-gateway/v2/coding-agent-configs -o json > ~/coding-agent-config-before.json`, and run the two commented
-block below the first one.
+`databricks api get /api/ai-gateway/v2/coding-agent-configs -o json > ~/coding-agent-config-before.json`, and run the import block below
+the first one.
 
 The state lives in the `cap-tfstate` project from step 3, in schema `cap_workspace_dev` whatever `KIT_ENV` is (`versions.tf`).
 `cap-ci` created the project, so it can already sign in. In the `cap-ci` terminal:

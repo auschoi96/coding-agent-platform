@@ -1,7 +1,7 @@
 # Change an installed kit
 
-Everything an admin can change after the install, as repository edits that ship through bundles and Terraform (SKILL.md, "Static checks
-and shipping"). `docs/admin-playbook.md` section 6 is the procedure behind most recipes here; read it before the first change.
+Everything an admin can change after the install, as repository edits that ship through bundles and Terraform (`SKILL.md` rule 5; the static checks are
+`install.md`, "Static checks"). `docs/admin-playbook.md` section 6 is the procedure behind most recipes here; read it before the first change.
 
 ## The recipe shape
 Every recipe has two halves, each with its own Done when, read in the loop's sense (`true` means done):
@@ -10,7 +10,7 @@ Every recipe has two halves, each with its own Done when, read in the loop's sen
   `.kit-admin/change-<name>.sha` (one line, written after the commit), because Ship compares the workspace with that commit.
 - **Ship.** Done when: `true` once the change is live. This half reads the workspace, with the checks below, each comparing the live state
   with the recorded commit (`git show "$sha:<path>"`), never with the working tree or `main`. When `false`: ship it. Bundle changes are a
-  two-part handoff (SKILL rule 7); Terraform changes are the step-4 handoff (`install.md`). Ship after Edit, even when Edit is `true`.
+  two-part handoff (`SKILL.md` rule 5); Terraform changes are the Terraform handoff (`install.md`, step 6, item 4). Ship after Edit, even when Edit is `true`.
 - **Check.** The named read, after the wait it needs. A `false` stops the loop.
 - **Eval run.** When the environment's after-change run is on (`change_eval_pause_status: UNPAUSED` in its `bundles/evals` target),
   Terraform's apply of a change to what trials get starts both eval Jobs by itself. That covers the config, `client.json`, the model
@@ -89,7 +89,7 @@ and say the repository needs the change that added `extra_model_services` first.
   model_services:`. `model_services_dev.yml` is the worked example. Keep the same `parent` and `rate_limits` block, set
   `model_service_id` to the short name, and put the destinations in `routing` (leave out `fallback` if there's none). Done when: `true`
   once the file names `<name>`.
-- **Ship:** a bundle handoff for `bundles/core` (SKILL rule 7). The plan should add one service and change nothing else. Done when: `true`
+- **Ship:** a bundle handoff for `bundles/core` (`SKILL.md` rule 5). The plan should add one service and change nothing else. Done when: `true`
   once `databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.<name> -p P` answers (the service live).
 
 **Half 2, access and the client lists.** Only after half 1's Ship check is `true`.
@@ -111,7 +111,7 @@ and say the repository needs the change that added `extra_model_services` first.
   `50-cap-gateway.json`, the Codex `display_name`). Done when: `true` once `grep` finds the new model in those files.
 - **Say:** the change reaches every environment at its next `bundles/core` deploy, because the file is shared. To stage it, add a new
   service for staging instead (the recipe above), and ship this when every environment should change.
-- **Ship:** a bundle handoff for `bundles/core` (SKILL rule 7). The service must update in place, not be deleted and recreated (a
+- **Ship:** a bundle handoff for `bundles/core` (`SKILL.md` rule 5). The service must update in place, not be deleted and recreated (a
   recreated service loses its grants until Terraform runs again): the plan's `recreate` line stops the handoff. Done when: `true` once the
   service's `.config.routing` (from the service read above) names the new model; the field is the bundle's `routing` key, so check it once
   against the live response. Then the labels ship: without MDM, with the config and volume checks above; with MDM, a package with the changed Codex
@@ -142,7 +142,7 @@ switch (`operate.md`).
 - **Edit:** `user_requests_per_minute` under `variables:` in the environment's `bundles/core` target. Done when: `true` once `grep` finds the
   admin's number there. Leave the root default alone. The model services also support per-group and per-principal limits (playbook
   section 3); the kit sets only the per-user limit, so a finer one is a change to `model_services.yml`, offered as its own choice.
-- **Ship:** a bundle handoff for `bundles/core` (SKILL rule 7). Done when: `true` once the service read below shows the admin's number. A
+- **Ship:** a bundle handoff for `bundles/core` (`SKILL.md` rule 5). Done when: `true` once the service read below shows the admin's number. A
   change took 80 to 115 seconds to take effect in the kit's test.
 - **Check:** after the wait, read the limit back: `databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.coding_default
   -p P -o json | jq '[.config.rate_limits[]? | select(.key == "RATE_LIMIT_KEY_USER_DEFAULT") | .requests]'` shows the new number (the limits
@@ -153,7 +153,7 @@ switch (`operate.md`).
 ### Recipe: who may call the models
 - **Edit:** `model_service_users` in the tfvars (account groups or users). Each gets `EXECUTE` on every org service the kill switch doesn't
   list. Done when: `true` once the tfvars list equals the admin's answer (`grep` the file).
-- **Ship:** Terraform (SKILL "Static checks and shipping"). Done when: `true` once the grant is live. Read it with
+- **Ship:** Terraform (`install.md`, step 6, item 4). Done when: `true` once the grant is live. Read it with
   `databricks grants get-effective model_service $KIT_CATALOG.cap_gateway.<name> -p P -o json` (the securable type is `model_service`):
   it lists EXECUTE for each principal, so the change's group or user must appear there. It is read-only.
 - **Check:** a call from a member this change adds, a fraction of a cent. Run it before the apply too: it must be refused then, so the call
@@ -167,7 +167,7 @@ switch (`operate.md`).
 - **Ship:** Terraform. Done when: `true` once `databricks grants get-effective table $KIT_CATALOG.cap_obs.gateway_requests --principal <group> -p P`
   shows `SELECT` for the group.
 - **Not here:** different models for different groups. The kit's Terraform grants every listed principal every service, so it can't yet.
-  Say so, and don't grant by hand (SKILL rule 4).
+  Say so, and don't grant by hand (`SKILL.md` rules 3 and 4).
 
 ### Restrict direct calls to `system.ai`
 A metastore admin's job (playbook section 3, steps 1 to 5). Not tested on `system.ai` itself. Prepare the steps for the admin to rehearse,
@@ -205,10 +205,10 @@ Terraform, then run the config check.
   and the admin's own schemas (`--parent schemas/<catalog>.<schema>`). Confirm the pick with `databricks ai-gateway get-mcp-service
   mcp-services/<full name> -p P`. The kit makes no MCP grants, so a `system.ai` server is open to every account user unless `system.ai` is
   locked down, not only to `KIT_DEVELOPERS`. A server of the admin's own needs its grants where it's defined. Say two more things before
-  the pick: every server's tools load into every developer's sessions (more context per request: offer to measure it first), and
+  the pick: every server's tools load into every developer's sessions (more context per request), and
   some `system.ai` servers are third-party connectors (Slack, Gmail, Google Calendar and Drive, Microsoft 365, Atlassian, GitHub) that
   each developer signs in to with their own account, which may need the organization's compliance review. Offer to measure it first
-  (playbook section 6; `operate.md`, "Run an eval"), only after a yes.
+  (playbook section 6; `operate.md`, "Run an eval"), and run it only after a yes.
 - **Ship:** Terraform, then the volume. Done when: `true` once the config check prints `no drift` (`mcp_servers`) and the volume diffs for
   `55-cap-mcp.json`, `managed_config.toml` and `requirements.toml` print nothing. With MDM, a package whose `requirements.toml` points at
   the shared `ug` (`perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#'`, quickstart step 8's MDM table), or Codex disables the
@@ -226,44 +226,34 @@ Terraform, then run the config check.
 
 ### Recipe: add a skill version
 - **Say:** a skill version is a folder, `skills/<name>/v<N>/<name>/SKILL.md` (`skills/README.md`), published to Unity Catalog as the skill
-  `$KIT_CATALOG.cap_skills_stable.<name>-v<N>` (`cap_skills_beta` for a beta channel), and named in the config's `skills.names`. Three
-  limits, said before anything else: the upload fails on a Default Storage catalog (gap 41: `501 … not supported for this skill's
-  storage location`), so read pre-flight check 3's storage first and stop there with the gap if it's Default Storage; skills don't reach
-  MDM machines (gap 62); and developers need `USE_CATALOG`, `USE_SCHEMA` on the schema and `READ_VOLUME` on each skill to download it,
-  which the kit's Terraform doesn't grant yet (untested: publishing is blocked in the kit's own workspace). Without MDM, the updater
-  runs `ug configure` within 15 minutes of the published config, which installs the skill.
+  `$KIT_CATALOG.cap_skills_stable.<name>-v<N>` (`cap_skills_beta` for a beta channel) and named in the config's `skills.names`. Say three
+  limits before anything else:
+  - **Storage:** the upload fails on a Default Storage catalog (gap 41: `501 … not supported for this skill's storage location`).
+    Pre-flight check 3 can't tell the two kinds apart, so ask the admin how the kit catalog was made. On Default Storage, stop here:
+    the skill goes on the open list.
+  - **Readers:** developers need `USE_CATALOG`, `USE_SCHEMA` on the skill's schema and `READ_VOLUME` on the skill to download it, and the
+    kit's Terraform doesn't grant those yet (untested: publishing is blocked in the kit's own workspace by gap 41). Until it does, a
+    published skill reaches only its owner, `cap-ci`: say so, and put the grants on the open list.
+  - **Machines:** skills don't reach MDM machines (gap 62). Without MDM, the updater's `ug configure` installs the published config's
+    skills within 15 minutes.
 - **Ask:** the skill's name and content (from the admin); whether to measure it first (a component task, `evals-reference.md`).
-- **Edit:** a new version is a copy of the latest, edited, under `skills/`; then `skills.names` in the config. Done when: `true` once both
-  are in the repository.
-- **Publish** (the admin's cap-ci terminal, before the config ships). The CLI creates and finalizes the skill; the upload goes through the
-  Files API, which the CLI doesn't wrap, so it uses the Python SDK (0.142 or later; the kit tests 0.168.0) in a virtual environment.
-  Once per machine:
+- **Edit:** a new version is a copy of the latest, edited, under `skills/`. Done when: `true` once the folder is in the repository.
+- **Publish** (the admin's cap-ci terminal, which owns the skills schemas). The Databricks CLI does all of it: `create-skill` makes the
+  skill, `fs cp` uploads its folder through the Files API (`dbfs:/Skills/…` paths), and `finalize-skill` reads its `SKILL.md`. With
+  `NAME`, `V` and `SCHEMA` filled in:
   ```bash
-  python3 -m venv ~/.cap-kit-venv && ~/.cap-kit-venv/bin/pip install -q databricks-sdk==0.168.0 && echo "sdk ready"
-  ```
-  Then, with `NAME`, `V` and `SCHEMA` filled in:
-  ```bash
-  source ~/cap-values.sh && cd "$KIT_REPO"
   NAME=release-notes V=2 SCHEMA=cap_skills_stable
   databricks ai-gateway create-skill schemas/$KIT_CATALOG.$SCHEMA $NAME-v$V -o json | jq -r .name
-  ~/.cap-kit-venv/bin/python - "$KIT_CATALOG" "$SCHEMA" "$NAME-v$V" "skills/$NAME/v$V/$NAME" <<'EOF'
-  import sys
-  from pathlib import Path
-  from databricks.sdk import WorkspaceClient
-  cat, schema, skill, src = sys.argv[1:5]
-  w = WorkspaceClient()
-  for f in sorted(p for p in Path(src).rglob("*") if p.is_file()):
-      with f.open("rb") as fh:
-          w.files.upload(f"/Skills/{cat}/{schema}/{skill}/{f.relative_to(src).as_posix()}", fh, overwrite=True)
-      print("uploaded", f.relative_to(src))
-  EOF
+  databricks fs cp -r --overwrite skills/$NAME/v$V/$NAME dbfs:/Skills/$KIT_CATALOG/$SCHEMA/$NAME-v$V; echo "upload exit: $?"
   databricks ai-gateway finalize-skill skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V -o json | jq -c '{name, bundle_name, description}'
   ```
-  The SDK signs in from the cap-ci terminal's environment, like the CLI. A failed upload leaves an empty skill:
-  `databricks ai-gateway delete-skill skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V`. Done when: `databricks ai-gateway get-skill
-  skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V -p P -o json | jq -r .bundle_name` prints the skill's name.
-- **Ship:** Terraform (publishes the config). Done when: `true` once the config check prints `no drift` (`skills`).
-- **Check:** the config check, then a developer's `ug configure` lists the skill. Untested end to end in the kit.
+  Finalize again after every change to the folder. A failed upload leaves an empty skill: `databricks ai-gateway delete-skill
+  skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V`. Done when, in the same terminal (the admin's own profile can't read the schema):
+  `databricks ai-gateway get-skill skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V -o json | jq -r .bundle_name` prints the skill's name.
+  Untested in the kit end to end (gap 41).
+- **Ship,** only once developers can read it (the readers limit above): `skills.names` in the config, then Terraform (it publishes the
+  config). Done when: `true` once the config check prints `no drift` (`skills`).
+- **Check:** the config check, then a developer's `ug configure` lists the skill.
 
 ## External providers
 
@@ -338,7 +328,7 @@ app's checks (`admin-app.yml`).
   under `variables:` in the `bundles/telemetry` target. Done when: `true` once `grep` finds the admin's answer.
 - **Say:** turning them on costs warehouse time (about 146 DBU a day on a Small warehouse in the kit's own workspace; the starter warehouse
   is Small). Move `KIT_WAREHOUSE_ID` to a 2X-Small first.
-- **Ship:** a bundle handoff for `bundles/telemetry` (SKILL rule 7). Done when: `true` once
+- **Ship:** a bundle handoff for `bundles/telemetry` (`SKILL.md` rule 5). Done when: `true` once
   `databricks alerts-v2 list-alerts -p P -o json | jq -r '[.[] | select(.display_name | test("^\\[cap\\] (Gateway|No gateway|A requester)")) | .schedule.pause_status] | unique'`
   shows the admin's answer. Those are the five telemetry alerts (names starting `[cap] Gateway`, `[cap] No gateway` and `[cap] A requester`);
   the eval alerts aren't in this check.
@@ -377,7 +367,7 @@ by itself. Offer a newer version, not a way around the check. Leave the kit's ow
 `evals/harbor/harbor_job.py`, `docs/toolchain.md`, quickstart step 8, and the workflows' `databricks/setup-cli` commits): they belong to the
 kit's own release, not to an install. For a new Codex version, the model catalog may need rebuilding (`policies/codex/README.md`, "Model
 catalog"). Done when: `true` once the static checks pass with the new versions.
-- **Ship:** a bundle handoff for `bundles/evals` (SKILL rule 7), then Terraform (it publishes `client.json`). Done when: `true` once the
+- **Ship:** a bundle handoff for `bundles/evals` (`SKILL.md` rule 5), then Terraform (it publishes `client.json`). Done when: `true` once the
   volume's `client.json` matches the repository. Stage it first: each machine's updater installs the new versions within 15 minutes of
   Terraform's apply. With the after-change run on, that apply starts both eval Jobs ("The recipe shape", "Eval run"). Otherwise run both
   by hand (`operate.md`).

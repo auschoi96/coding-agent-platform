@@ -40,8 +40,9 @@ Compare the published config with the file that was last applied. Set `REF` to a
 `main` yet, so it reads as drift, which is right). Without CI, the commit the admin applied: the SHA in `.kit-admin/change-<name>.sha`,
 or the install's commit. Ask if unsure. Before the first apply there's nothing published, so there's nothing to compare.
 
+Set `REF` to `origin/main`, or to the applied commit's SHA as above:
 ```bash
-REF=origin/main   # or the applied commit's SHA, as above
+REF=origin/main
 keys='{default_agent, enabled_agents, mcp_servers, skills, smart_defaults} | with_entries(select(.value != null))'
 pub=$(databricks api get /api/ai-gateway/v2/coding-agent-configs -p P -o json | jq -S ".coding_agent_configs[0] | $keys")
 repo=$(git show "${REF}:config/${KIT_ENV}/coding-agent-config.json" | jq -S "$keys")
@@ -106,7 +107,7 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
   `improvement` or `no_detectable_change` lets a change go on; `regression` stops it; `no_baseline` means there was nothing to compare.
   The gate is advisory, and with few tasks it sees only big drops (playbook section 7).
 - **Your own use case:** the default suite measures the harness on general work, not the admin's coding agents' work. To build or tune
-  evals for that, hand over to the `kit-evals` skill (`.agents/skills/kit-evals/SKILL.md`). Don't write tasks here.
+  evals for that, follow `evals.md` (a new suite) or `evals-adjust.md` (an existing one). Don't write tasks here.
 
 ## Rotate secrets
 For each secret near its expiry, prepare quickstart section 9's steps for the admin: mint a new secret (quickstart step 1's command for

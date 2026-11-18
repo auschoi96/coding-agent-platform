@@ -10,7 +10,7 @@ block says to fill. This file adds the questions, their order, who runs each ste
 ## 1. Assess (read-only)
 1. **Repository.** You're at the root of the admin's clone (`docs/quickstart.md` exists). Note the branch and `git status --short`. The
    install's files go on a new branch, so uncommitted work elsewhere is the admin's to keep or set aside.
-2. **Tools.** `databricks version` (1.26 or later), `terraform version` (1.17.x), `jq`, `perl`, `yq` (v4) and `python3`. Name what's
+2. **Tools.** `databricks version` (1.26 or later, the latest release), `terraform version` (1.17.x), `jq`, `perl`, `yq` (v4) and `python3`. Name what's
    missing and where its pin is (`docs/toolchain.md`); don't install system tools. If `terraform` isn't 1.17.x, `which -a terraform` may
    show a shim ahead of the real one: find the 1.17.x copy and tell the admin to put its folder first on `PATH` in the cap-ci terminal.
 3. **Profile.** Ask for it (`SKILL.md` rule 1). Read the host without credentials: `databricks auth describe -p P -o json | jq -r
@@ -21,7 +21,7 @@ block says to fill. This file adds the questions, their order, who runs each ste
    share a display name. Tell the admin where the install stands, and resume from the first step that isn't done.
 
 ## 2. The values file, then the pre-flight checks
-One topic per reply. A structured question tool may ask up to four questions of one topic at once. For each question, show the menu with
+One question per reply (a structured question tool is fine for one question with its options). For each question, show the menu with
 what you found, your recommended default and "later", and say what the answer changes or costs.
 
 | Question | Menu, from what you found | Default | Sets |
@@ -31,12 +31,12 @@ what you found, your recommended default and "later", and say what the answer ch
 | Warehouse for usage views, dashboard, alerts | `databricks warehouses list -p P -o json \| jq -c '.[] \| {id, name, cluster_size, enable_serverless_compute, auto_stop_mins}'`. The alerts query it about 216 times a day once they're on | a 2X-Small serverless warehouse with the shortest auto-stop; while alerts stay paused, any warehouse | `KIT_WAREHOUSE_ID` |
 | Admin email (alerts, dashboards, eval reviews) | a workspace user, not a group (pre-flight check 11) | the admin | `KIT_ADMIN_EMAIL` |
 | Unified trace table | pre-flight check 14 prints its name, or `not set up` (then Part D) | none | `KIT_TRACE_TABLE` |
-| Who may call the org models | an account group or a user; ask the admin to confirm an account group (a workspace profile can't check it), and whether they're in it, which step 7 needs | none | `KIT_DEVELOPERS` |
+| Who may call the org models | an account group or a user; ask the admin to confirm an account group (a workspace profile can't check it), and whether they're in it, which the gateway check (quickstart step 6) needs | none | `KIT_DEVELOPERS` |
 
-`KIT_REPO` is the clone's root, which you know; the kit folder isn't a choice (step 4 sets it to `cap-ci`'s home). Show the values file,
+`KIT_REPO` is the clone's root, which you know; the kit folder isn't a choice (quickstart step 1 sets it to `cap-ci`'s home). Show the values file,
 write it after a yes (no secrets in it), then run every pre-flight check in `docs/prerequisites.md` with `DATABRICKS_CONFIG_PROFILE=P`.
 Report them as a table: check, result, and for each wrong answer the fix and who makes it (the document's table). A missing preview,
-catalog, Lakebase or admin right stops the install until fixed. A missing model or Sandboxes changes step 3.
+catalog, Lakebase or admin right stops the install until fixed. A missing model or Sandboxes changes the next section's menus.
 
 ## 3. What developers get, their components, the person-only steps; the plan
 ### Part B: what developers get
@@ -45,18 +45,18 @@ catalog, Lakebase or admin right stops the install until fixed. A missing model 
 | Harnesses | Claude Code, Codex or both, and which `ug` starts by default | both; Claude Code default | `enabled_agents`, `default_agent` in `config/$KIT_ENV/coding-agent-config.json` |
 | Models | Each org service's backing model and fallback: `coding_default` (Claude Code's main model), `coding_fast` (its small model), `coding_codex` (Codex). Menus: `change.md`, "See what's available" | the kit's, when pre-flight check 4 found them (Sonnet 5.5 with Sonnet 5; Haiku 5.5 with Haiku 4.5; GPT-6.1 Sol with GPT-6 Sol) | `bundles/core/resources/model_services.yml`, the labels in the Claude drop-in and the Codex catalog |
 | Rate limit | Requests per user per minute, per service | 120 | `user_requests_per_minute` (`bundles/core` target) |
-| More models | Extra services, for example an Opus for Claude Code. Without one, step 5's strip block points Claude Code's Opus default at `coding_default`: say so. One is two halves (`change.md`, "Add a governed model"): its service goes into step 5's commit and deploys in step 6; its grant and client lists go into a second commit before Terraform | none | `bundles/core/resources/model_services_$KIT_ENV.yml`, then the tfvars and client lists |
+| More models | Extra services, for example an Opus for Claude Code. Without one, quickstart step 2's strip block points Claude Code's Opus default at `coding_default`: say so. One is two halves (`change.md`, "Add a governed model"): its service goes into the repository-files commit and deploys with core; its grant and client lists go into a second commit before Terraform | none | `bundles/core/resources/model_services_$KIT_ENV.yml`, then the tfvars and client lists |
 | Direct `system.ai` calls | pre-flight check 5 | not during the install: a metastore admin's job (playbook section 3). If check 5 printed `true`, say what it means: anyone can call `system.ai` models past the kill switch and the kit's limits | a prepared plan for the metastore admin |
 | MCP servers | `change.md`, "MCP servers": `system.ai.genie_one_mcp` when pre-flight check 12 finds it; the others from the same list. Say which are third-party connectors that each developer signs in to, and that every server's tools load into every session | Genie One, if found | the config and the allowlists, for every harness's files, even a disabled one |
 | Skills | `change.md`, "Skills" | none now: publishing needs customer storage (gap 41), and MDM machines get no skills (gap 62) | later: `change.md` |
 | Policy tiers | standard for everyone (always); strict for whom; MLflow tracing of Claude Code sessions (prompts and replies in full) | standard only | `client.json`'s `policy_tiers` (without MDM); tracing also needs Terraform values (`change.md`) |
 | Command center | the read-only app (`bundles/admin`): one screen for evals, deploys, models and access, read with the admin's own rights. Its compute runs while it's started (quickstart, "What it costs") | yes | `admin_app_name` in the tfvars, the `bundles/admin` target |
 | Usage alerts | on now or later. About 146 DBU a day on a Small warehouse in the kit's own workspace | later: they ship paused | `alert_pause_status` (`bundles/telemetry` target) |
-| The eval layer | Whether to deploy `bundles/evals` at all. It needs Sandboxes (pre-flight check 10). Say now that step 8 builds a suite from the organization's own work with them, and that the nightly and after-change runs ship paused: turning them on is a choice at the end of step 8, with its cost | on if check 10 answers | `KIT_EVALS` |
+| The eval layer | Whether to deploy `bundles/evals` at all. It needs Sandboxes (pre-flight check 10). Say now that install step 8 builds a suite from the organization's own work with them, and that the nightly and after-change runs ship paused: turning them on is a choice at the end of step 8, with its cost | on if check 10 answers | `KIT_EVALS` |
 | Task images | your own eval task images | no (needs `cap-image-publisher`, a runner, Artifact Registry; versions can't be deleted) | quickstart step 7 |
 | Rollout | MDM (macOS), or without MDM the kit's installer (macOS and Linux) | the admin's | `KIT_ROLLOUT`; quickstart step 8 |
-| Client versions | the versions in `config/$KIT_ENV/client.json`, which step 5 brings: the versions the kit tested | the kit's; another version is a change after the install | `client.json` |
-| CI | GitHub Actions now, or later (steps 6 and 7 from the admin's machine first) | later | `KIT_CI` |
+| Client versions | the versions in `config/$KIT_ENV/client.json`, which quickstart step 2 brings: the versions the kit tested | the kit's; another version is a change after the install | `client.json` |
+| CI | GitHub Actions now, or later (quickstart steps 3 to 5 from the admin's machine first) | later | `KIT_CI` |
 
 Don't fold questions with a cost or a lasting effect into one "accept the defaults": ask models, MCP servers, the command center, the
 eval layer and rollout each on their own. The rest may go as one summary with its defaults, and each goes into the **Defaulted** table.
@@ -100,27 +100,28 @@ After a yes, run step 1's `create` block as the admin's profile, with the option
   exactly one row; a second row means something else minted one: say so now, not at step 9.
 
 ## 5. Repository files (quickstart step 2)
-Create the branch (`git switch -c install-$KIT_ENV`), then run step 2's blocks (they're yours: repository edits after a yes) with the
+Create the branch (`git switch -c install-$KIT_ENV`), then run quickstart step 2's blocks (they're yours: repository edits after a yes) with the
 values file loaded. The choices apply as follows:
 - **Harnesses:** for a harness the admin doesn't want, remove its `enabled_agents` entry and set `default_agent`. Keep its folders under
   `policies/` (the static checks read the Codex files for every environment). The kit still creates `coding_codex`, and Terraform still
   grants it to `KIT_DEVELOPERS`: say so, and that closing it means listing it in the kill switch.
 - **Models, MCP servers, skills:** `change.md`'s recipes. For MCP servers, the Codex files and the shared `requirements.toml` change too,
   which allows the server in every environment.
-- **Rate limit and alerts:** step 2's variables block of each target. Usage alerts stay paused unless the admin turns them on after step 7.
-- **Evals:** keep the evals target even without evals; step 6 skips its deploy.
+- **Rate limit and alerts:** quickstart step 2's variables block of each target. Usage alerts stay paused unless the admin turns them on
+  after the checks (install step 7).
+- **Evals:** keep the evals target even without evals; quickstart step 5 skips its deploy.
 - **Commit:** run the static checks, show `git status --short` and the main changes, and ask to commit. Stage by name. With
-  `KIT_CI=github`, also make the workflow edits in step 2's "CI" list (each workflow's deploy must pass `-t $KIT_ENV`); the repository
+  `KIT_CI=github`, also make the workflow edits in quickstart step 2's "CI" list (each workflow's deploy must pass `-t $KIT_ENV`); the repository
   secrets and the runner go to whoever administers the repository.
 
 ## 6. Deploys (quickstart steps 3 to 5), in the admin's cap-ci terminal
 Every block here is the admin's (`SKILL.md` rule 5), and every reply that hands one over shows it. In order:
-1. **The cap-ci terminal:** step 3's setup block, the version for where the admin keeps the secret. The last line must print `cap-ci`.
-2. **Core:** step 3's validate-and-plan block. Read `$KIT_OUT/plan-core-$KIT_ENV.txt`: a first install only creates; stop on any delete
+1. **The cap-ci terminal:** quickstart step 3's setup block, the version for where the admin keeps the secret. The last line must print `cap-ci`.
+2. **Core:** quickstart step 3's validate-and-plan block. Read `$KIT_OUT/plan-core-$KIT_ENV.txt`: a first install only creates; stop on any delete
    or recreate. Then core's deploy block, which also prints whether `cap-ci` owns each service (all `true`: an owner can't change, gap 46).
 3. **The command center** (skip it if the admin said no): its validate-and-plan block, read the plan, then its deploy-and-run block.
    Check: `databricks apps get cap-admin -p P -o json | jq -r '.app_status.state, .url'` prints `RUNNING` and the URL.
-4. **Terraform** (step 4): if pre-flight check 6 found a published config, first save it yourself (a read, as the admin's profile:
+4. **Terraform** (quickstart step 4): if pre-flight check 6 found a published config, first save it yourself (a read, as the admin's profile:
    `databricks api get /api/ai-gateway/v2/coding-agent-configs -p P -o json > ~/coding-agent-config-before.json`), then the import block
    goes between init and plan. Hand over the init block, then the plan block. Read `~/cap-tfplan.txt` and write a summary to
    `.kit-admin/`: what it creates, the coding-agent config it publishes (after an import, what it replaces), every delete or replacement,
@@ -129,18 +130,19 @@ Every block here is the admin's (`SKILL.md` rule 5), and every reply that hands 
 5. **After Terraform:** the drift check (`operate.md`); `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P`; with the command
    center, `databricks grants get schema $KIT_CATALOG.cap_gateway -p P -o json` lists the app's principal with `USE_SCHEMA` and
    `READ_METADATA`; if `KIT_DEVELOPERS` includes the admin, the `clients/install.sh` and `client.json` files in `cap_gateway.clients`.
-   Then the secret-expiry records: prepare one `INSERT` per secret from step 1's `list` (quickstart section 9; IDs and dates only), and run
+   Then the secret-expiry records: prepare one `INSERT` per secret from quickstart step 1's `list` (quickstart section 9; IDs and dates only), and run
    it after a yes as the admin's profile. Confirm with `SELECT principal_name, expire_time FROM $KIT_CATALOG.cap_obs.secret_expiry`.
-6. **Telemetry and evals** (step 5): one validate-and-plan block for both (the evals lines only with `KIT_EVALS=yes`); read both plans;
-   then each deploy in its own block. Check with step 5's Done when (alert and Job counts, the Job's `run_as`, the dashboards).
+6. **Telemetry and evals** (quickstart step 5): one validate-and-plan block for both (the evals lines only with `KIT_EVALS=yes`); read both plans;
+   then each deploy in its own block. Check with quickstart step 5's Done when (alert and Job counts, the Job's `run_as`, the dashboards).
 
 ## 7. Check it works (quickstart step 6)
-Each after a yes, once step 6 has deployed what it uses:
+Each after a yes, once install step 6 has deployed what it uses:
 - **The gateway call,** if `KIT_DEVELOPERS` includes the admin (a fraction of a cent).
 - **The eval smoke run** (with evals; no model tokens): the oracle on `suites/smoke.yaml`, one kit task whose sandbox replays a plain
   Ubuntu Dockerfile. Start it yourself as the admin's profile (`evals-reference.md`, "Prove", with that suite), check it once when it's
-  done, and read `harbor_trials` for reward 1. If it fails, say what failed in one line, look it up in `docs/gaps.md` and the playbook's
-  "When something breaks", give the documented fix, and go on with step 9: step 8 needs a working smoke run.
+  done, and read `harbor_trials` for reward 1. If it fails, say what failed in one line, look it up in `docs/gaps.md` and `operate.md`,
+  "When something breaks", and give the documented fix. Install step 8 still runs: its steps 1 to 5 (explain, interview, propose,
+  build) need no working eval run; only proving, calibrating and deploying the suite wait for the fix.
 - **The gateway row** in `$KIT_CATALOG.cap_obs.gateway_daily`: check once, about 25 minutes after the call. Don't poll.
 - **Sessions,** after a real `ug claude` or `ug codex` session: `cap_obs.agent_sessions` (about 25 minutes, up to an hour on a new trace
   table). `cap-session-review` runs at 06:00 UTC and puts flagged and sampled sessions in the review queue, which `KIT_ADMIN_EMAIL`
@@ -152,17 +154,17 @@ Dashboard sharing and turning on usage alerts follow quickstart step 6's text (a
 `evals.md`, from its step 1. It's part of the install: start it here, and let the admin choose "later" there, not you.
 
 ## 9. Developer machines and secrets (quickstart steps 7 to 9)
-- **Task images (optional, step 7).** Offer it only if step 8 picked tasks that need images. The handoff goes to whoever runs the image CI.
-- **With MDM:** the `cap-provisioning` secret is a handoff. Prepare the pinned script (step 8's download, both checksum checks and the
+- **Task images (optional, quickstart step 7).** Offer it only if install step 8 picked tasks that need images. The handoff goes to whoever runs the image CI.
+- **With MDM:** the `cap-provisioning` secret is a handoff. Prepare the pinned script (quickstart step 8's download, both checksum checks and the
   one-line edit) in `.kit-admin/mdm/`, and stop if a checksum fails. `UG=` must be `config/$KIT_ENV/client.json`'s `ug_mdm.commit`. List
-  the package contents from step 8's table for the enabled harnesses and the chosen tiers. The admin uploads both and scopes the policy to
+  the package contents from quickstart step 8's table for the enabled harnesses and the chosen tiers. The admin uploads both and scopes the policy to
   a few pilot machines first. The script is written for Jamf Pro.
-- **Without MDM:** step 4 published the installer, `client.json` and the policy files to `cap_gateway.clients`. Write the developer page
-  with step 8's `sed` line, into `.kit-admin/developers-$KIT_ENV.md`. Don't run the installer yourself. Tell the admin what it does on
+- **Without MDM:** quickstart step 4 published the installer, `client.json` and the policy files to `cap_gateway.clients`. Write the
+  developer page with quickstart step 8's `sed` line, into `.kit-admin/developers-$KIT_ENV.md`. Don't run the installer yourself. Tell the admin what it does on
   every machine: both harnesses and their policy files, the tiers in `policy_tiers`, an updater that applies later changes within 15
   minutes (policy files wait for each developer's `sudo`). It backs up what it replaces and has an uninstall, but it's tested on Linux
   only: the admin tries it first on a machine without another coding-agent setup.
-- **Secrets (step 9):** list each kit principal's secret expiry (metadata only): `databricks service-principal-secrets-proxy list <SP id>
+- **Secrets (quickstart step 9):** list each kit principal's secret expiry (metadata only): `databricks service-principal-secrets-proxy list <SP id>
   -p P -o json | jq -c '.[] | {id, expire_time}'`. Give the admin the dates. Rotation is in `operate.md`.
 
 ## 10. Hand over

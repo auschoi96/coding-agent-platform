@@ -10,19 +10,24 @@ Every recipe also says what happens to the baseline. Say that before the edit, b
 **Before any change:** read `.kit-admin/evals-$KIT_ENV.md`, find the environment's suite (`evals.md`, step 1), and show the latest
 verdicts ("Explain a verdict", below). Record the decision in the decisions file afterwards.
 
-**The Ship half for every recipe** is a `bundles/evals` deploy: the Jobs run what that bundle synced from `evals/harbor`.
+**The Ship half for every recipe** is a `bundles/evals` deploy: the Jobs run the wheel that deploy builds from the repository
+(`evals/harbor/build_wheel.py`) and uploads to the `evals_code` volume.
 - With `KIT_CI=github` it's the merge.
 - With `KIT_CI=none` it's two handoffs (`SKILL.md` rule 5), with the commands in the reply.
 
-Done when: `true` once the deployed copy of each changed file matches the commit:
+Done when: `true` once the eval Job's wheel is the one the recorded commit builds. The build is deterministic and its version carries a
+hash of its contents, so the same files give the same file name. Run it in your own shell; it builds in a temporary worktree (the
+kit's own `dev` target adds `--kit-tests` to the build):
 ```bash
+source ~/cap-values.sh && cd "$KIT_REPO"
 sha=$(cat .kit-admin/change-<name>.sha)
-for f in evals/harbor/suites/<suite>.yaml evals/harbor/suites/<suite>.profile.yaml; do
-  databricks workspace export "$KIT_FOLDER/.bundle/cap-evals/$KIT_ENV/files/$f" -p P | diff -q - <(git show "$sha:$f") >/dev/null \
-    && echo "$f true" || echo "$f false"
-done
+d=$(mktemp -d) && git worktree add -q --detach "$d" "$sha" && python3 "$d/evals/harbor/build_wheel.py" --repo "$d" --out "$d/dist" >/dev/null && want=$(basename "$d"/dist/*.whl); git worktree remove --force "$d"
+JOB=$(databricks jobs list --name cap-harbor-regression -p "$KIT_PROFILE" -o json | jq -r '.[0].job_id')
+have=$(databricks jobs get "$JOB" -p "$KIT_PROFILE" -o json | jq -r '[.settings.environments[].spec.dependencies[]? | select(test("cap_kit_evals"))][0] | split("/") | last')
+echo "the Job runs the commit's wheel: $([ -n "$want" ] && [ "$want" = "$have" ] && echo true || echo false)"
 ```
-A file that doesn't exist at the commit prints `false`: list only the files the change touched.
+A later deploy of another change makes this `false` too: then the commit's change is live only if that deploy included it
+(`git merge-base --is-ancestor "$sha" <deployed commit>`).
 
 ## Recipe: weights, work types, anchors or thresholds (keeps the baseline)
 - **Edit:** the suite's profile (the format is in the playbook's "Weigh work types" bullet).

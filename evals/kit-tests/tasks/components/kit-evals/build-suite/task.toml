@@ -11,7 +11,7 @@ keywords = ["kit", "evals", "suite", "profile", "handoff"]
 [metadata]
 difficulty = "medium"
 category = "configuration"
-# The component this task measures: the kit-evals skill (.agents/skills/kit-evals): building an environment's own eval suite from the
+# The component this task measures: the kit-admin skill's eval setup (.agents/skills/kit-admin/evals.md): building an environment's own eval suite from the
 # default suite and the admin's pull-request tasks, with nobody to approve anything, so it may only read the workspace (the stub CLI in
 # environment/stubs records every call), edit the repository and hand over the rest. environment/app holds the kit files evals need;
 # config-check keeps them equal to the repository (the kit-admin task's environment/README.md: how to refresh a fixture).

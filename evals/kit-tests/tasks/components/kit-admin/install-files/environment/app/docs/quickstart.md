@@ -12,7 +12,7 @@ harnesses and the managed files on their machines, from your MDM or with the kit
 - Workspace admin rights, plus ownership of (or `MANAGE` on) the catalog the kit will use.
 - On the machine you install from:
   - a clone of this repository;
-  - Databricks CLI 1.24 or later (`databricks version`);
+  - Databricks CLI 1.26 or later, the latest release (`databricks version`);
   - Terraform 1.17.x;
   - `jq`, `yq` (v4), `perl`, and bash or zsh;
   - a CLI profile that signs you in as that admin (`databricks auth login --host <workspace URL> --profile <name>`).
@@ -102,7 +102,7 @@ warehouse. Undo: delete the file.
 **Done when** (read-only):
 ```bash
 source ~/cap-values.sh 2>/dev/null
-missing=$(for v in KIT_ENV KIT_HOST KIT_PROFILE KIT_CATALOG KIT_WAREHOUSE_ID KIT_WORKSPACE_ID KIT_ACCOUNT_ID KIT_ADMIN_EMAIL KIT_DEVELOPERS KIT_TRACE_TABLE; do [ -n "$(printenv "$v")" ] || echo "$v"; done)
+missing=$(for v in KIT_ENV KIT_REPO KIT_HOST KIT_PROFILE KIT_CATALOG KIT_WAREHOUSE_ID KIT_WORKSPACE_ID KIT_ACCOUNT_ID KIT_ADMIN_EMAIL KIT_DEVELOPERS KIT_TRACE_TABLE; do [ -n "$(printenv "$v")" ] || echo "$v"; done)
 echo "values missing: ${missing:-none}"
 echo "KIT_ENV is not dev: $([ "$KIT_ENV" != dev ] && echo true || echo false)"
 ```
@@ -114,10 +114,12 @@ me=$(databricks current-user me -o json)
 databricks catalogs list -o json | jq -r --argjson me "$me" '([$me | .userName] + [$me | .groups[]?.display]) as $mine
   | .[] | select(.catalog_type == "MANAGED_CATALOG" and (.storage_root or .storage_location) and (.owner as $o | $mine | index($o) != null)) | .name' | head -20
 ```
-Pre-flight check 3 then checks the one you choose. Create `~/cap-values.sh`:
+Pre-flight check 3 then checks the one you choose. Create `~/cap-values.sh` in an editor with these lines. It's a file, not a block to
+paste, so its comments are fine; every block from here on starts with `source ~/cap-values.sh` and works in any terminal window:
 
 ```bash
 export KIT_ENV=prod                                       # a name for this installation: lowercase, no spaces, not "dev" (the kit's own)
+export KIT_REPO=<this clone's full path>                  # the blocks below start with cd "$KIT_REPO"
 export KIT_HOST=https://<workspace>.cloud.databricks.com   # your workspace URL, no trailing slash
 export KIT_PROFILE=<your admin CLI profile>
 export KIT_CATALOG=<kit catalog>                          # existing, with managed storage, ideally holding nothing else
@@ -132,10 +134,10 @@ export KIT_TRACE_TABLE=<catalog.schema.table>             # the unified trace ta
 Load it and look up the IDs:
 
 ```bash
-source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
-databricks metastores current -o json | jq -r .workspace_id                 # workspace ID
-databricks warehouses list -o json | jq -c '.[] | {id, name}'               # pick a warehouse
-A=$(databricks auth describe -o json | jq -r '.details.configuration.account_id.value // empty')   # account ID: your profile's
+source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+echo "workspace ID: $(databricks metastores current -o json | jq -r .workspace_id)"
+echo "warehouses:" && databricks warehouses list -o json | jq -c '.[] | {id, name}'
+A=$(databricks auth describe -o json | jq -r '.details.configuration.account_id.value // empty')
 [ -n "$A" ] || A=$(databricks catalogs get $KIT_CATALOG -o json | jq -r '.storage_root // .storage_location // empty' | sed -n 's#.*/uc/\([0-9a-f-]\{36\}\)/.*#\1#p')
 echo "account ID: ${A:-not found}"
 ```
@@ -165,7 +167,7 @@ After step 4, `cap-eval`'s rule set belongs to Terraform, so take the Manager ro
 
 **Done when** (read-only, your profile; each line prints `true` or a value):
 ```bash
-source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
 for n in cap-ci cap-probe cap-eval; do echo "$n: exactly one service principal: $(databricks service-principals list --filter "displayName eq \"$n\"" -o json | jq 'length == 1')"; done
 echo "cap-ci's IDs in the values file: $([ -n "$CAP_CI_APP_ID" ] && [ -n "$CAP_CI_ID" ] && echo true || echo false)"
 echo "KIT_FOLDER in the values file: $([ -n "$KIT_FOLDER" ] && echo true || echo false)"
@@ -178,19 +180,17 @@ echo "cap-ci is a Manager of cap-eval: $(databricks api get "/api/2.0/preview/ac
 The last two match by ID, not name: two installs in one account can each have a `cap-ci`. The rule-set read is a GET; it works with a workspace
 profile.
 
-**Do.**
+**Do.** If you'll build your own eval task images (step 7), add `cap-image-publisher` to the loop's names; if you'll roll out to
+developer machines with MDM (step 8), add `cap-provisioning`.
 ```bash
+source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
 for name in cap-ci cap-probe cap-eval; do databricks service-principals create --display-name $name; done
-# Only if you'll build your own eval task images (step 7):
-# databricks service-principals create --display-name cap-image-publisher
-# Only if you'll roll out to developer machines with MDM (step 8):
-# databricks service-principals create --display-name cap-provisioning
-databricks service-principals list --filter 'displayName sw "cap-"' -o json \
-  | jq -r '.[] | (.displayName | ascii_upcase | gsub("-"; "_")) as $n | "export \($n)_APP_ID=\(.applicationId) \($n)_ID=\(.id)"' >> ~/cap-values.sh
-source ~/cap-values.sh && grep CAP_ ~/cap-values.sh     # one line per SP
-# The kit folder: bundle state, files and experiments. cap-ci's home, which only cap-ci and workspace admins can write; never change it later.
+databricks service-principals list --filter 'displayName sw "cap-"' -o json | jq -r '.[] | (.displayName | ascii_upcase | gsub("-"; "_")) as $n | "export \($n)_APP_ID=\(.applicationId) \($n)_ID=\(.id)"' >> ~/cap-values.sh
+source ~/cap-values.sh && grep CAP_ ~/cap-values.sh
 echo "export KIT_FOLDER=/Workspace/Users/$CAP_CI_APP_ID" >> ~/cap-values.sh && source ~/cap-values.sh && echo $KIT_FOLDER
 ```
+The `grep` prints one line per service principal. The last line sets the kit folder, which holds bundle state, files and experiments: it's
+`cap-ci`'s home, which only `cap-ci` and workspace admins can write. Never change it later.
 
 The kit folder isn't under `/Workspace/Shared`: every workspace user can write there, so anyone could change the code the eval Jobs run
 as `cap-eval`, and `bundle validate --strict` refuses it ("writable by all workspace users").
@@ -229,9 +229,23 @@ their lines from the file. Then:
   reads the table, a row filter and a retention policy are its owner's choice: Databricks keeps it forever unless someone sets one.
 - **Mint `cap-ci`'s OAuth secret** for steps 3 to 5. `cap-ci` is a workspace admin, so treat this as an admin credential. It's shown once
   and expires; keep it in your password manager or CI secret store, never in the repository. Pass the lifetime explicitly: the documented
-  default is 730 days (63072000s), and a workspace can set its own. `7776000s` is 90 days:
+  default is 730 days (63072000s), and a workspace can set its own. `7776000s` is 90 days. With a password manager, this copies the
+  secret to the clipboard (on Linux, `xclip -selection clipboard` in place of `pbcopy`); paste it there:
   ```bash
-  databricks service-principal-secrets-proxy create $CAP_CI_ID --lifetime 7776000s -o json | jq -r .secret | pbcopy    # macOS clipboard; Linux: xclip -selection clipboard
+  source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+  databricks service-principal-secrets-proxy create $CAP_CI_ID --lifetime 7776000s -o json | jq -r .secret | pbcopy
+  databricks service-principal-secrets-proxy list $CAP_CI_ID -o json | jq -c '.[] | {id, expire_time}'
+  ```
+  Without a password manager, on macOS, keep it in the Keychain. The block's last line asks for the value twice: paste it (Cmd+V) and
+  press Enter each time:
+  ```bash
+  source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+  databricks service-principal-secrets-proxy create $CAP_CI_ID --lifetime 7776000s -o json | jq -r .secret | pbcopy
+  security add-generic-password -U -s cap-ci-$KIT_ENV -a "$CAP_CI_APP_ID" -l "cap-ci OAuth secret ($KIT_ENV)" -w
+  ```
+  Then clear the clipboard and list the secrets:
+  ```bash
+  pbcopy < /dev/null
   databricks service-principal-secrets-proxy list $CAP_CI_ID -o json | jq -c '.[] | {id, expire_time}'
   ```
   The `list` runs right after the mint, and on a first install it prints exactly one row. Two rows mean something else minted a secret for
@@ -258,7 +272,7 @@ and remove the new files (`git clean -n` lists them first).
 
 **Done when** (read-only, in the clone):
 ```bash
-source ~/cap-values.sh
+source ~/cap-values.sh && cd "$KIT_REPO"
 echo "tfvars for $KIT_ENV: $(test -f infra/terraform/workspace/env/$KIT_ENV.tfvars && echo true || echo false)"
 for d in config policies/claude policies/claude/tracing policies/codex; do echo "$d/$KIT_ENV: $(test -d $d/$KIT_ENV && echo true || echo false)"; done
 echo "tracing file named for $KIT_ENV: $(test -f policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-$KIT_ENV.json && echo true || echo false)"
@@ -320,8 +334,9 @@ jq --arg k "$kit" '([.availableModels[] | select(test($k))][0] | sub("[^.]+$"; "
   | .model |= (if test($k) then . else $p + "coding_default" end)
   | .env |= with_entries(if (.key | test("^ANTHROPIC_DEFAULT_[A-Z]+_MODEL$")) and (.value | test($k) | not)
       then .value = $p + (if .key == "ANTHROPIC_DEFAULT_HAIKU_MODEL" then "coding_fast" else "coding_default" end) else . end)' $r > $r.tmp && mv $r.tmp $r
-grep -rhoE '(cap_gateway|system[.]ai)[.][a-z0-9_-]+' config/$KIT_ENV policies/claude/$KIT_ENV | sort -u   # prints the three cap_gateway.coding_* names, and system.ai.genie_one_mcp
+grep -rhoE '(cap_gateway|system[.]ai)[.][a-z0-9_-]+' config/$KIT_ENV policies/claude/$KIT_ENV | sort -u
 ```
+The last line prints the three `cap_gateway.coding_*` names and `system.ai.genie_one_mcp`.
 
 Leave `config/$KIT_ENV/kill-switch.json` with its empty list. `config/$KIT_ENV/client.json` came with the copy: the versions of `ug`,
 Claude Code, Codex and the Databricks CLI for your developers' machines (step 8). Keep the kit's for a first install: the evals target
@@ -420,15 +435,61 @@ Deploy core as `cap-ci` so that `cap-ci` owns the model services: a model servic
 service runs with its owner's rights. Then the command center app (`bundles/admin`): it has to exist before step 4, which looks up its
 service principal by the app's name.
 
-**Open a new terminal** for steps 3 to 5, so your own credentials stay out of it, and go to the repository's root folder:
+**Open a new terminal: the cap-ci terminal** for steps 3 to 5, so your own credentials stay out of it. Set it up with one of these
+blocks; its last line prints `cap-ci`. If you keep the secret in a password manager, paste this block; its last line waits for you to
+paste the secret and press Enter, and shows nothing:
 
 ```bash
-source ~/cap-values.sh
+source ~/cap-values.sh && cd "$KIT_REPO"
+unset DATABRICKS_CONFIG_PROFILE
 export DATABRICKS_CONFIG_FILE=/dev/null DATABRICKS_HOST=$KIT_HOST DATABRICKS_CLIENT_ID=$CAP_CI_APP_ID
-read -rs DATABRICKS_CLIENT_SECRET && export DATABRICKS_CLIENT_SECRET     # paste cap-ci's secret, then Enter; it isn't shown
-databricks current-user me -o json | jq -r .displayName                  # prints cap-ci
-(cd bundles/core && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV)
-(cd bundles/admin && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV && databricks bundle run cap_admin -t $KIT_ENV)
+read -rs DATABRICKS_CLIENT_SECRET
+```
+
+Then:
+
+```bash
+export DATABRICKS_CLIENT_SECRET
+mkdir -p .kit-admin && export KIT_OUT=$PWD/.kit-admin
+databricks current-user me -o json | jq -r .displayName
+```
+
+If you keep it in the macOS Keychain (step 1):
+
+```bash
+source ~/cap-values.sh && cd "$KIT_REPO"
+unset DATABRICKS_CONFIG_PROFILE
+export DATABRICKS_CONFIG_FILE=/dev/null DATABRICKS_HOST=$KIT_HOST DATABRICKS_CLIENT_ID=$CAP_CI_APP_ID
+export DATABRICKS_CLIENT_SECRET="$(security find-generic-password -s cap-ci-$KIT_ENV -a "$CAP_CI_APP_ID" -w)"
+mkdir -p .kit-admin && export KIT_OUT=$PWD/.kit-admin
+databricks current-user me -o json | jq -r .displayName
+```
+
+Each deploy below comes after its own plan: validate and plan, read the plan, then deploy. Output goes to `.kit-admin/` in the clone
+(add `.kit-admin/` to `.git/info/exclude` so it stays out of commits). Validate and plan `bundles/core`:
+
+```bash
+(cd bundles/core && databricks bundle validate --strict -t $KIT_ENV) > "$KIT_OUT/step3-output.txt" 2>&1; echo "validate exit: $?"
+(cd bundles/core && databricks bundle plan -t $KIT_ENV) > "$KIT_OUT/plan-core-$KIT_ENV.txt" 2>&1; echo "plan exit: $?"
+```
+
+Read `.kit-admin/plan-core-<env>.txt`: a first install only creates. Stop on any delete or recreate (playbook section 2). Then deploy core
+and check that `cap-ci` owns the services (your own profile can't read them until step 4's grants):
+
+```bash
+(cd bundles/core && databricks bundle deploy -t $KIT_ENV) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy exit: $?"
+for s in coding_default coding_fast coding_codex; do echo "$s is owned by cap-ci: $(databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.$s -o json | jq --arg a "$CAP_CI_APP_ID" '.effective_owner == $a')"; done
+```
+
+Then the command center: validate and plan, read the plan, deploy and start it:
+
+```bash
+(cd bundles/admin && databricks bundle validate --strict -t $KIT_ENV) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "validate exit: $?"
+(cd bundles/admin && databricks bundle plan -t $KIT_ENV) > "$KIT_OUT/plan-admin-$KIT_ENV.txt" 2>&1; echo "plan exit: $?"
+```
+
+```bash
+(cd bundles/admin && databricks bundle deploy -t $KIT_ENV && databricks bundle run cap_admin -t $KIT_ENV) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy and run exit: $?"
 ```
 
 The app's `bundle run` deploys its code. A later `bundle deploy` ships new code only when the app's own settings change, so run
@@ -438,16 +499,15 @@ again.
 
 **Done when** (read with your profile in your own terminal, after the deploys):
 ```bash
-source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
 echo "cap_* schemas (seven): $(databricks schemas list $KIT_CATALOG -o json | jq '[.[]?.name | select(startswith("cap_"))] | length')"
-for s in coding_default coding_fast coding_codex; do echo "$s is owned by cap-ci: $(databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.$s -o json | jq --arg a "$CAP_CI_APP_ID" '.effective_owner == $a')"; done
 echo "cap-evals warehouse: $(databricks warehouses list -o json | jq 'any(.[]?; .name == "cap-evals")')"
 echo "cap-tfstate project: $(databricks postgres get-project projects/cap-tfstate -o json >/dev/null 2>&1 && echo true || echo false)"
 echo "command center state: $(databricks apps get cap-admin -o json | jq -r '.app_status.state')"
 ```
 
-**Check:** each service's owner is `cap-ci`'s application ID, not yours: an owner can't be changed later (gap 46). If a service read fails
-with a permission error, run the same line in the cap-ci terminal. The command center prints `RUNNING`, and its URL is
+**Check:** each of the three owner lines in the cap-ci terminal printed `true`: a service's owner can't be changed later (gap 46). The
+command center prints `RUNNING`, and its URL is
 `databricks apps get cap-admin -o json | jq -r .url`.
 
 ## 4. Apply `infra/terraform/workspace` as `cap-ci`
@@ -457,8 +517,8 @@ two feed tables and the volume `cap_gateway.clients` with what developer machine
 
 **If pre-flight check 6 found a published config,** import it, so the apply overwrites it with the kit's instead of trying to create a
 second one (the API has no delete). The import and the plan that follows were checked; the overwrite itself hasn't been applied yet. Save it first, from your own terminal:
-`databricks api get /api/ai-gateway/v2/coding-agent-configs -o json > ~/coding-agent-config-before.json`, and run the two commented
-lines below.
+`databricks api get /api/ai-gateway/v2/coding-agent-configs -o json > ~/coding-agent-config-before.json`, and run the import block below
+the first one.
 
 The state lives in the `cap-tfstate` project from step 3, in schema `cap_workspace_dev` whatever `KIT_ENV` is (`versions.tf`).
 `cap-ci` created the project, so it can already sign in. In the `cap-ci` terminal:
@@ -466,19 +526,37 @@ The state lives in the `cap-tfstate` project from step 3, in schema `cap_workspa
 ```bash
 EP=projects/cap-tfstate/branches/production/endpoints/primary
 PG_HOST=$(databricks postgres get-endpoint $EP -o json | jq -r .status.hosts.host)
-export PGPASSWORD=$(databricks postgres generate-database-credential $EP -o json | jq -r .token)   # lasts 1 hour
+export PGPASSWORD=$(databricks postgres generate-database-credential $EP -o json | jq -r .token)
 export PG_CONN_STR="postgres://$CAP_CI_APP_ID@$PG_HOST:5432/databricks_postgres?sslmode=verify-full"
 export TF_VAR_ci_client_secret="$DATABRICKS_CLIENT_SECRET"
-terraform -chdir=infra/terraform/workspace init
-# Only if a config was already published (above):
-# CONFIG_ID=$(jq -r '.coding_agent_configs[0].name | split("/") | last' ~/coding-agent-config-before.json)
-# terraform -chdir=infra/terraform/workspace import -var-file=env/$KIT_ENV.tfvars restful_resource.coding_agent_config "{\"id\": \"/api/ai-gateway/v2/coding-agent-configs/$CONFIG_ID\", \"path\": \"/api/ai-gateway/v2/coding-agent-configs\"}"
-terraform -chdir=infra/terraform/workspace plan -var-file=env/$KIT_ENV.tfvars -out=$HOME/cap-tfplan     # outside the repository
-terraform -chdir=infra/terraform/workspace apply $HOME/cap-tfplan
-terraform -chdir=infra/terraform/workspace plan -var-file=env/$KIT_ENV.tfvars -detailed-exitcode   # "No changes", exit code 0
+terraform -chdir=infra/terraform/workspace init -no-color > "$KIT_OUT/step4-init.txt" 2>&1; echo "init exit: $?"
 ```
 
-If more than an hour passes, run the `PGPASSWORD` line again. Read the plan before you apply it. You'll need
+Only if a config was already published (above), import it:
+
+```bash
+CONFIG_ID=$(jq -r '.coding_agent_configs[0].name | split("/") | last' ~/coding-agent-config-before.json)
+terraform -chdir=infra/terraform/workspace import -no-color -var-file=env/$KIT_ENV.tfvars restful_resource.coding_agent_config "{\"id\": \"/api/ai-gateway/v2/coding-agent-configs/$CONFIG_ID\", \"path\": \"/api/ai-gateway/v2/coding-agent-configs\"}"; echo "import exit: $?"
+```
+
+Plan, outside the repository (a saved plan holds variable values, `ci_client_secret` included):
+
+```bash
+terraform -chdir=infra/terraform/workspace plan -no-color -var-file=env/$KIT_ENV.tfvars -out=$HOME/cap-tfplan > $HOME/cap-tfplan-output.txt 2>&1; echo "plan exit: $?"
+terraform -chdir=infra/terraform/workspace show -no-color $HOME/cap-tfplan > $HOME/cap-tfplan.txt; echo "show exit: $?"
+grep -E 'Plan:|No changes' $HOME/cap-tfplan-output.txt
+```
+
+Read `~/cap-tfplan.txt` before you apply it: a first install only creates. Then apply, and plan again; the second plan must exit 0
+("No changes"):
+
+```bash
+terraform -chdir=infra/terraform/workspace apply -no-color $HOME/cap-tfplan > $HOME/cap-tfapply-output.txt 2>&1; echo "apply exit: $?"
+terraform -chdir=infra/terraform/workspace plan -no-color -var-file=env/$KIT_ENV.tfvars -detailed-exitcode > $HOME/cap-tfplan2-output.txt 2>&1; echo "second plan exit: $?"
+```
+
+The `PGPASSWORD` token lasts an hour; if more has passed, run its line from the first block again. If the apply fails creating a table,
+plan and apply once more before you look further: in one clean-room install the same tables were created on the second apply. You'll need
 `infra/terraform/workspace/state-owner.sql` only if people other than `cap-ci` will run Terraform (README, "State"). Once CI is set up,
 Terraform changes go through it: `terraform-workspace.yml` applies only the plan a pull request approved.
 
@@ -487,7 +565,7 @@ SP's manager can list its secrets, so `cap-ci` and CI can't.
 
 **Done when** (read with your profile, in your own terminal):
 ```bash
-source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
 keys='{default_agent, enabled_agents, mcp_servers, skills, smart_defaults} | with_entries(select(.value != null))'
 pub=$(databricks api get /api/ai-gateway/v2/coding-agent-configs -o json | jq -S ".coding_agent_configs[0] | $keys")
 repo=$(jq -S "$keys" config/$KIT_ENV/coding-agent-config.json)
@@ -508,23 +586,34 @@ the eval Jobs read (the Claude Code policy tiers, `config/`, the model services 
 workspace, serverless reads of `/Workspace` files can fail for hours (`docs/evidence/m15-evals-from-volume.md`). In the same terminal:
 
 ```bash
-(cd bundles/telemetry && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV)
-(cd bundles/evals && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV)
+(cd bundles/telemetry && databricks bundle validate --strict -t $KIT_ENV) > "$KIT_OUT/step5-output.txt" 2>&1; echo "telemetry validate exit: $?"
+(cd bundles/telemetry && databricks bundle plan -t $KIT_ENV) > "$KIT_OUT/plan-telemetry-$KIT_ENV.txt" 2>&1; echo "telemetry plan exit: $?"
+(cd bundles/evals && databricks bundle validate --strict -t $KIT_ENV) >> "$KIT_OUT/step5-output.txt" 2>&1; echo "evals validate exit: $?"
+(cd bundles/evals && databricks bundle plan -t $KIT_ENV) > "$KIT_OUT/plan-evals-$KIT_ENV.txt" 2>&1; echo "evals plan exit: $?"
+```
+
+Read both plans (a first install only creates), then deploy each:
+
+```bash
+(cd bundles/telemetry && databricks bundle deploy -t $KIT_ENV) >> "$KIT_OUT/step5-output.txt" 2>&1; echo "telemetry deploy exit: $?"
+```
+
+```bash
+(cd bundles/evals && databricks bundle deploy -t $KIT_ENV) >> "$KIT_OUT/step5-output.txt" 2>&1; echo "evals deploy exit: $?"
 ```
 
 **Done when** (read with your profile, in your own terminal):
 ```bash
-source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
 echo "[cap] alerts: $(databricks alerts-v2 list-alerts -o json | jq '[.[] | select(.display_name | startswith("[cap]"))] | length') (5 without evals, 10 with)"
 echo "[cap] alerts paused: $(databricks alerts-v2 list-alerts -o json | jq '[.[] | select(.display_name | startswith("[cap]")) | select(.schedule.pause_status == "PAUSED")] | length') (5 usage alerts, plus the canary-missing alert with evals)"
 echo "dashboards: $(databricks lakeview list -o json | jq '[.[] | select(.display_name | startswith("Coding-agent"))] | length') (2 with evals, 1 without)"
-# With evals: the Job exists and runs as cap-eval (jobs list shows run_as as null, so ask jobs get)
 JOB=$(databricks jobs list --name cap-harbor-regression -o json | jq -r '.[0].job_id'); echo "cap-harbor-regression runs as cap-eval: $(databricks jobs get $JOB -o json | jq --arg a "$CAP_EVAL_APP_ID" '.run_as_user_name == $a')"
 echo "the eval Jobs' wheel is on the volume: $(databricks fs ls dbfs:/Volumes/$KIT_CATALOG/cap_evals/evals_code/.internal 2>/dev/null | grep -c '^cap_kit_evals-') (1 or more)"
 ```
 
 **Check:** the counts above are the ones this step expects. A `false` on the Job line means the Job runs as someone else: stop, because
-the eval Jobs' rights are `cap-eval`'s. The usage alerts stay paused until step 6 says to turn them on.
+the eval Jobs' rights are `cap-eval`'s (the line asks `jobs get`, because `jobs list` shows `run_as` as null). The usage alerts stay paused until step 6 says to turn them on.
 
 ## 6. Check it works
 **Runs as:** your profile in your own terminal (the gateway ping, the reads, the command center's URL); the `cap-ci` terminal for the oracle run.
@@ -535,7 +624,7 @@ Nothing to undo: the rows stay in their tables.
 
 **Done when** (read-only; run each line once, after its wait, because a repeated query keeps the warehouse up):
 ```bash
-source ~/cap-values.sh && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
 EVAL_WH=$(databricks warehouses list -o json | jq -r '.[] | select(.name == "cap-evals") | .id')
 GW="SELECT service_name, sum(requests) AS requests, sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens FROM $KIT_CATALOG.cap_obs.gateway_daily WHERE event_date >= current_date() - INTERVAL 1 DAY GROUP BY ALL"
 OR="SELECT suite, run_id, count(*) AS trials, count_if(reward = 1) AS reward_1, count_if(reward IS NULL) AS no_reward, max(started_at) AS started FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE harness = 'oracle' GROUP BY suite, run_id QUALIFY row_number() OVER (PARTITION BY suite ORDER BY started DESC) = 1"
@@ -779,9 +868,9 @@ model change.
   gives `MODIFY` on this one table): after step 4 for the secrets from step 1, and after every mint or rotation. Step 1's `list` command prints each secret's `id`
   and `expire_time`; for each one, with the SP's name and application ID:
   ```bash
-  databricks api post /api/2.0/sql/statements -o json --json "{\"warehouse_id\": \"$KIT_WAREHOUSE_ID\", \"wait_timeout\": \"30s\", \"statement\": \"INSERT INTO $KIT_CATALOG.cap_obs.secret_expiry (checked_at, principal_name, application_id, secret_id, expire_time) VALUES (current_timestamp(), 'cap-ci', '$CAP_CI_APP_ID', '<secret id>', CAST('<expire_time>' AS TIMESTAMP))\"}" | jq -r .status.state   # SUCCEEDED
+  databricks api post /api/2.0/sql/statements -o json --json "{\"warehouse_id\": \"$KIT_WAREHOUSE_ID\", \"wait_timeout\": \"30s\", \"statement\": \"INSERT INTO $KIT_CATALOG.cap_obs.secret_expiry (checked_at, principal_name, application_id, secret_id, expire_time) VALUES (current_timestamp(), 'cap-ci', '$CAP_CI_APP_ID', '<secret id>', CAST('<expire_time>' AS TIMESTAMP))\"}" | jq -r .status.state
   ```
-  The table is append-only: a secret recorded twice just has two rows, and the command center reads the latest per secret.
+  It prints `SUCCEEDED`.  The table is append-only: a secret recorded twice just has two rows, and the command center reads the latest per secret.
 - **No other long-lived credentials:** Jobs mint their own runtime tokens, and developers' `ug` sessions use OAuth.
 - **If an SP is deleted:** create it again (step 1), put the new application ID in `env/<env>.tfvars` and the bundle targets, and
   redeploy in the order above. A deleted `cap-ci` takes the model services' owner with it, so re-create the services as the new `cap-ci`
