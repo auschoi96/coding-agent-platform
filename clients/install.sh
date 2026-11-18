@@ -116,22 +116,23 @@ ws_of() {  # ws_of <file> <expression over d>: a value from a JSON file, "" when
 }
 present() { [ -e "$1" ] || [ -L "$1" ]; }  # a file or a symlink, even one whose target is gone
 sudo_quiet() { [ "$ME" = 0 ] || /usr/bin/sudo -n /usr/bin/true 2>/dev/null; }  # sudo without a prompt: root, or a cached ticket (never asks)
-# Root-only paths. Each `sudo -n` that fails is a line in the sudo log, so the updater looks with sudo at most once an hour (SUDO_READ,
-# decided once per run: these run in subshells); in between, a path the machine-wide record knows keeps the record's answer.
+# Root-only paths. Each `sudo -n` that fails is a line in the sudo log, so an update looks at each one with sudo at most once an hour
+# (SUDO_READ, decided once per run before plan_policies: these run in subshells). In between, and when that look fails, a root-only
+# path keeps the machine-wide record's answer; before an update writes anything, it plans again with sudo (the update block below).
 SUDO_READ=1
 root_exists() {  # a machine-wide path: looked at directly when its folder can be searched; sudo (if cached) only when it can't be
   present "$1" && return 0
   local d; d=$(dirname "$1")
   if [ ! -e "$d" ] || [ -x "$d" ]; then return 1; fi
   [ "$ME" != 0 ] || return 1
-  if [ "$SUDO_READ" = 0 ]; then [ -n "$(rec_get "$1" 2 2>/dev/null)" ]; return; fi
-  /usr/bin/sudo -n /bin/test -e "$1" 2>/dev/null
+  if [ "$SUDO_READ" = 1 ]; then /usr/bin/sudo -n /bin/test -e "$1" 2>/dev/null; return; fi
+  [ "$(rec_get "$1" 4 2>/dev/null)" = policy ]   # a policy file the kit wrote; a ugfile line means the kit moved that file aside
 }
 root_sha() {  # the checksum of a file that may be root-only; empty when it can't be read
   if [ -r "$1" ]; then sha256 "$1"
   elif [ "$ME" = 0 ]; then :
-  elif [ "$SUDO_READ" = 0 ]; then rec_get "$1" 2 2>/dev/null || true
-  elif /usr/bin/sudo -n /bin/cat "$1" > "$STAGE/root-sha" 2>/dev/null; then sha256 "$STAGE/root-sha"; fi
+  elif [ "$SUDO_READ" = 1 ] && /usr/bin/sudo -n /bin/cat "$1" > "$STAGE/root-sha" 2>/dev/null; then sha256 "$STAGE/root-sha"
+  elif [ "$MODE" = update ]; then rec_get "$1" 2 2>/dev/null || true; fi
 }
 machine_sudo() {  # The prefix for a machine-wide write: "" as root, "sudo -n" when sudo is cached, "sudo" when a terminal can answer.
   # sudo and every command run through it are absolute paths: a sudo without secure_path (macOS's) looks names up in the caller's PATH.
@@ -503,11 +504,7 @@ plan_policies() {
     fetch "policies/codex/$ENV_NAME/managed_config.toml" "$STAGE/codex/managed_config.toml"
     fetch "policies/codex/$ENV_NAME/model-catalog.json" "$STAGE/codex/model-catalog.json"
     fetch policies/codex/standard/requirements.toml "$STAGE/codex/requirements.toml"
-    local f now_s last_s
-    if [ "$MODE" = update ] && [ "$ME" != 0 ] && [ -f "$STATE" ]; then
-      now_s=$(date +%s); last_s=$(state_get sudo_read); last_s=${last_s:-0}
-      if [ $((now_s - last_s)) -ge 3600 ]; then state_set sudo_read "$now_s"; else SUDO_READ=0; fi
-    fi
+    local f
     for f in "$STAGE"/claude/*; do [ -e "$f" ] || continue; add_policy "$f" "$CLAUDE_DIR/$(basename "$f")"; done
     for f in "$STAGE"/codex/*; do [ -e "$f" ] || continue; add_policy "$f" "/etc/codex/$(basename "$f")"; done
     while IFS='|' read -r p sha bak kind; do
@@ -529,6 +526,11 @@ plan_policies() {
   fi
   if [ -n "$P_CHANGED$P_STALE$P_FOREIGN$P_UGFILE" ]; then P_NEED=1; fi
 }
+if [ "$MODE" = update ] && [ "$ME" != 0 ] && [ -f "$STATE" ]; then
+  now_s=$(date +%s); last_s=$(state_get sudo_read); last_s=${last_s:-0}
+  # An hour since the last sudo look, or a clock moved back past it.
+  if [ $((now_s - last_s)) -ge 3600 ] || [ "$last_s" -gt "$now_s" ]; then state_set sudo_read "$now_s"; else SUDO_READ=0; fi
+fi
 plan_policies
 
 # ug's workspace on this machine. An update leaves a machine that ug set to another workspace alone, and pauses (it would switch ug back).
@@ -541,10 +543,12 @@ if [ "$MODE" = update ]; then
     exit 0
   fi
   case "$(state_get notified)" in paused:*) state_set notified "" ;; esac
-  if [ -n "$UGFILE_OTHER" ] || { [ "$POLICIES" = 1 ] && [ -n "$P_FOREIGN" ]; }; then
+  foreign_block() {
     FOREIGN_TXT=""; [ -z "$P_FOREIGN" ] || FOREIGN_TXT=": $(echo "${P_FOREIGN#|}" | tr '|' ' ')"
     BLOCK_KEY="foreign:$P_FOREIGN$UGFILE_OTHER"
     BLOCK="the policy files would replace files the kit didn't install for you$FOREIGN_TXT${UGFILE_OTHER:+; $UGFILE_OTHER}: run the installer in a terminal to decide"
+  }
+  if [ -n "$UGFILE_OTHER" ] || { [ "$POLICIES" = 1 ] && [ -n "$P_FOREIGN" ]; }; then foreign_block
   elif [ -n "$P_NEED" ]; then
     # A pending change: notified once per change. Sudo is looked for at most once an hour while a change waits, so it's applied
     # soon after sudo becomes available, without a log line from every run.
@@ -554,7 +558,11 @@ if [ "$MODE" = update ]; then
     if [ "$(state_get notified)" = "$BLOCK_KEY" ] && [ $((now - last)) -lt 3600 ]; then :
     else
       state_set sudo_probe "$now"
-      if machine_sudo >/dev/null; then BLOCK="" BLOCK_KEY=""; fi
+      if machine_sudo >/dev/null; then
+        # Sudo works, so the root-only files are read for real before anything is written: this run may have planned from the record.
+        if [ "$SUDO_READ" = 0 ]; then SUDO_READ=1; plan_policies; fi
+        if [ -n "$UGFILE_OTHER" ] || [ -n "$P_FOREIGN" ]; then foreign_block; else BLOCK="" BLOCK_KEY=""; fi
+      fi
     fi
   fi
 fi
@@ -779,4 +787,6 @@ if [ "$MODE" = install ]; then
   echo '    export UG_SKIP_OS_SETTINGS=1'
 fi
 say "done: Databricks CLI $DATABRICKS_CLI, Claude Code $CLAUDE_CODE, Codex $CODEX, ug ${UG_COMMIT:0:7}"
+# Nothing after the script runs: a fetch's fallback text (the printed commands) can't run after a finished install.
+exit
 }

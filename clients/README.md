@@ -22,7 +22,7 @@ and as root the installer runs only on Linux, on root's `PATH`, in a home whose 
 write. A root install still trusts the system's Node and npm: the check covers their folders, not each file in them. `--uninstall-machine` (with `sudo`) removes the machine-wide part: the recorded files whose checksum still matches, each with its
 newest original put back, after listing the other users who appear to have the kit. It also backs up and removes ug's workspace policy
 file for any workspace (`--no-policies` leaves it alone). The updater pauses while `ug` points at another workspace. While a policy
-change waits for `sudo`, the updater checks for `sudo` at most once an hour, and reads a root-only kit file with `sudo` at most once an hour too; each check is a `sudo -n` call that the sudo log records as
+change waits for `sudo`, the updater checks for `sudo` at most once an hour, and looks at each root-only kit file with `sudo` at most once an hour too (in between it uses the machine-wide record, and it reads the files for real before it writes any); each check is a `sudo -n` call that the sudo log records as
 a failed attempt, for any user with a change waiting, including users without sudo (security monitoring may see these lines). The
 updater never prompts for it. `Dockerfile.installer` is its test machine: `.github/workflows/installer.yml` runs it as `cap-probe` and
 checks the pins, the policy files, that `ug` writes no machine-wide file, a real call through each harness, the updater, the refusals

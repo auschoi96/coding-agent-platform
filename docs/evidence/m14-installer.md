@@ -233,3 +233,13 @@ linked into `/usr/local/bin`, where the image keeps Node and the CLI, because ro
   the sudo log each time. An update now decides once per run (`SUDO_READ`, the state key `sudo_read`) whether an hour has passed since
   the last such look; in between, a root-only path keeps the machine-wide record's checksum. `installer.yml` checks it: three updates as
   a user without sudo, with a kit file made 0600 and a sudo log on, make exactly one attempt.
+- **The review of round 10 (Opus verifier) found a regression, fixed before any merge.** Between the hourly looks, a root-only file
+  took the record's checksum, so for a user whose `sudo -n` works (NOPASSWD or a cached ticket) a file another tool changed counted as
+  the kit's: the probe succeeded and the update overwrote it, with no copy kept (reproduced on extracted functions). Now an update that
+  planned from the record plans again with sudo once the probe shows sudo works, before anything is written, and a file that
+  doesn't match the record is foreign as before. Also from the review: a failed hourly look falls back to the record too (in an update
+  only), so the foreign notice doesn't come back every hour; the record counts a path as present only for the kit's own policy lines
+  (a `ugfile` line means the kit moved that file aside); a `sudo_read` time in the future counts as expired; the decision is made
+  before `plan_policies`, so `--no-policies` runs follow it too; the script ends with `exit` inside its group, so a fetch's fallback
+  can't run after a finished install. `installer.yml` adds the review's case: with NOPASSWD sudo, within the hour, a root-only file
+  another tool changed (its record checksum stale) survives the update, which sends the foreign-file notice.

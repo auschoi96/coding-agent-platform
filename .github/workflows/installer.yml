@@ -172,11 +172,24 @@ jobs:
           printf 'Defaults logfile=/var/log/sudo-cap.log\n' > /etc/sudoers.d/zz-cap-log && chmod 0440 /etc/sudoers.d/zz-cap-log
           chmod 0600 /etc/codex/model-catalog.json
           sed -i '/^sudo_read=/d' /home/dev/.local/state/cap-kit/state
-          for i in 1 2 3; do as_dev bash /opt/cap/install.sh --update </dev/null >/dev/null 2>&1 || true; done
+          for i in 1 2 3; do
+            out=$(as_dev bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "dev's update $i exited $?: $out"
+            echo "$out" | grep -q 'notice sent before' || fail "dev's update $i didn't reach the policy files: $out"
+          done
           n=$(grep -c 'cat /etc/codex/model-catalog.json' /var/log/sudo-cap.log 2>/dev/null || true)
           echo "sudo reads of the root-only file in three updates: ${n:-0}"
           [ "${n:-0}" -eq 1 ] || fail "expected one sudo read of the root-only file in three updates within the hour, saw ${n:-0}"
-          chmod 0644 /etc/codex/model-catalog.json; rm -f /etc/sudoers.d/zz-cap-log
+          rm -f /etc/sudoers.d/zz-cap-log
+          echo "== a user whose sudo works: within the hour, a root-only file another tool changed is read for real before any write"
+          truncate -s -1 /etc/claude-code/managed-settings.d/60-cap-standard.json
+          printf 'dev ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/zz-dev && chmod 0440 /etc/sudoers.d/zz-dev
+          printf '{"changed by another tool": true}\n' > /etc/codex/model-catalog.json && chmod 0600 /etc/codex/model-catalog.json
+          sed -i 's#^\(/etc/codex/model-catalog.json\)|[^|]*|#\1|0000000000000000000000000000000000000000000000000000000000000000|#' /etc/cap-kit/record
+          sed -i '/^sudo_read=/d' /home/dev/.local/state/cap-kit/state && echo "sudo_read=$(date +%s)" >> /home/dev/.local/state/cap-kit/state
+          out=$(as_dev bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "dev's update exited $?: $out"
+          grep -q 'changed by another tool' /etc/codex/model-catalog.json || fail "the update overwrote a root-only file another tool changed: $out"
+          echo "$out" | grep -q "notice: the policy files would replace files the kit didn't install" || fail "no notice for the changed root-only file: $out"
+          rm -f /etc/sudoers.d/zz-dev
           echo "== passed"
           EOF
 
