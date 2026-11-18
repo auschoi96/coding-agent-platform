@@ -17,6 +17,11 @@ rules in `SKILL.md` apply throughout: commands in the reply, one question at a t
 → 9  Hand over: the decisions file and the summary, printed in the reply
 ```
 
+**Unattended** (nobody there to answer, `SKILL.md`, "Answers given up front, and unattended runs"): the written request answers the
+interview and is the yes for the repository edits only. Do steps 1 to 5, then write steps 6 to 8 into the handoff file as waiting for
+the admin's yes, each with its commands: the `bundles/evals` deploy (validate and plan, a stop, then the deploy), the oracle and nop
+runs of the new suite, the calibration run with its variant, `eval_suite` and the deploy that ships it.
+
 While a run or a deploy is going (steps 6 and 7 take up to an hour each), carry on with the rest of the install (step 9 of the quick
 start) and come back when the admin reports it done. Say so when you hand the run over.
 
