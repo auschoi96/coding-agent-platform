@@ -1,0 +1,15 @@
+# Spike, not a kit suite: one multi-turn trial of the kit's smoke task through Harbor's simulated user (the ACP bridge,
+# docs-mintlify/jobs/simulate-a-user.mdx at the Jobs' Harbor pin). The user agent gets the task's instruction and asks the target for
+# it in conversation; the target starts without it; the task's verifier grades the result as usual. Run from evals/harbor with
+# suite=../kit-tests/suites/spikes/simulated-user.yaml. It tests whether the bridge (acpx, installed with npm) works in a
+# Databricks Sandbox, the first step toward an eval of the kit-admin skill in conversation.
+tasks:
+  - path: tasks/cap-fix-median
+user_agent:
+  name: claude-code
+  model_name: anthropic/austin_choi_coding_agent_sandbox.cap_gateway.coding_fast
+  kwargs:
+    permission_mode: dontAsk
+    allowed_tools: Bash,Read,Edit,Write,Glob,Grep,TodoWrite
+  bridge:
+    kind: acp
