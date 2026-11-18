@@ -26,7 +26,7 @@ On a machine your company manages with MDM, everything is already installed: run
    ```
 2. Run the installer:
    ```bash
-   databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/clients/install.sh --profile coding-agents | bash -s -- --profile coding-agents --env <env>
+   { databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/clients/install.sh --profile coding-agents || echo 'echo "the installer could not be fetched" >&2; exit 1'; } | bash -s -- --profile coding-agents --env <env>
    ```
    It asks for your password for `sudo` when it installs or removes the policy files (again once your `sudo` session has expired).
 3. Put `~/.local/bin` first on your `PATH`, and set `UG_SKIP_OS_SETTINGS=1`, in `~/.zshrc` or `~/.bashrc` (the installer prints both
@@ -115,7 +115,7 @@ runs a copy of the installer that a user could have changed: `--uninstall` offer
 start, before it removes the pinned Databricks CLI, so running it later needs a Databricks CLI: one you installed yourself, or an
 admin's:
 ```bash
-databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/clients/install.sh --profile coding-agents | /usr/bin/sudo -H /bin/bash -p -s -- --uninstall-machine
+{ databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/clients/install.sh --profile coding-agents || echo 'echo "the installer could not be fetched" >&2; exit 1'; } | /usr/bin/sudo -H /bin/bash -p -s -- --uninstall-machine
 ```
 It ends with `machine-wide part done`; without that line nothing was removed (for example, the Databricks CLI couldn't read the file and
 said why). An admin doing this for someone uses the kit's own volume path, as above, not one another user printed.

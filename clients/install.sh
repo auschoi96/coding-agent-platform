@@ -10,7 +10,7 @@
 # the published copy of this script with --update every 15 minutes and at login. Best effort: a developer with sudo can undo any of it;
 # the gateway's grants and kill switch still apply.
 #
-#   databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/clients/install.sh --profile <p> | bash -s -- --profile <p> --env <env>
+#   { databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/clients/install.sh --profile <p> || echo 'echo "the installer could not be fetched" >&2; exit 1'; } | bash -s -- --profile <p> --env <env>
 #
 # Options: --profile <Databricks CLI profile> (none: the DATABRICKS_* environment, as in CI); --env <environment> (config/<env>);
 # --volume <path> (default /Volumes/<catalog>/cap_gateway/clients, the catalog named by the published config); --update (no prompts;
@@ -19,7 +19,8 @@
 # terminal). The updater reuses the first run's options (~/.config/cap-kit/install.conf). macOS's /bin/bash is 3.2: no associative
 # arrays, mapfile or ${x,,} here.
 set -euo pipefail
-
+# The whole script is one group, so `bash -s` parses all of it before it runs any of it: a fetch cut short runs nothing.
+{
 PROFILE="" ENV_NAME="" VOLUME="" MODE=install SCHEDULE=1 POLICIES=1 NODE_DIR="" YES=0
 ARGS=("$@")
 while [ $# -gt 0 ]; do
@@ -115,15 +116,22 @@ ws_of() {  # ws_of <file> <expression over d>: a value from a JSON file, "" when
 }
 present() { [ -e "$1" ] || [ -L "$1" ]; }  # a file or a symlink, even one whose target is gone
 sudo_quiet() { [ "$ME" = 0 ] || /usr/bin/sudo -n /usr/bin/true 2>/dev/null; }  # sudo without a prompt: root, or a cached ticket (never asks)
+# Root-only paths. Each `sudo -n` that fails is a line in the sudo log, so the updater looks with sudo at most once an hour (SUDO_READ,
+# decided once per run: these run in subshells); in between, a path the machine-wide record knows keeps the record's answer.
+SUDO_READ=1
 root_exists() {  # a machine-wide path: looked at directly when its folder can be searched; sudo (if cached) only when it can't be
   present "$1" && return 0
   local d; d=$(dirname "$1")
   if [ ! -e "$d" ] || [ -x "$d" ]; then return 1; fi
-  [ "$ME" != 0 ] && /usr/bin/sudo -n /bin/test -e "$1" 2>/dev/null
+  [ "$ME" != 0 ] || return 1
+  if [ "$SUDO_READ" = 0 ]; then [ -n "$(rec_get "$1" 2 2>/dev/null)" ]; return; fi
+  /usr/bin/sudo -n /bin/test -e "$1" 2>/dev/null
 }
 root_sha() {  # the checksum of a file that may be root-only; empty when it can't be read
   if [ -r "$1" ]; then sha256 "$1"
-  elif [ "$ME" != 0 ] && /usr/bin/sudo -n /bin/cat "$1" > "$STAGE/root-sha" 2>/dev/null; then sha256 "$STAGE/root-sha"; fi
+  elif [ "$ME" = 0 ]; then :
+  elif [ "$SUDO_READ" = 0 ]; then rec_get "$1" 2 2>/dev/null || true
+  elif /usr/bin/sudo -n /bin/cat "$1" > "$STAGE/root-sha" 2>/dev/null; then sha256 "$STAGE/root-sha"; fi
 }
 machine_sudo() {  # The prefix for a machine-wide write: "" as root, "sudo -n" when sudo is cached, "sudo" when a terminal can answer.
   # sudo and every command run through it are absolute paths: a sudo without secure_path (macOS's) looks names up in the caller's PATH.
@@ -223,7 +231,7 @@ conf_value() {  # conf_value <key>: a value from install.conf, read as data (nev
 }
 fetch_hint() {  # the machine part for later: root runs the published installer straight from the volume, never a file a user can edit
   local v p; v=$(conf_value VOLUME); p=$(conf_value PROFILE)
-  echo "databricks fs cat dbfs:${v:-/Volumes/<catalog>/cap_gateway/clients}/clients/install.sh${p:+ --profile $p} | /usr/bin/sudo -H /bin/bash -p -s -- --uninstall-machine"
+  echo "{ databricks fs cat dbfs:${v:-/Volumes/<catalog>/cap_gateway/clients}/clients/install.sh${p:+ --profile $p} || echo 'echo \"the installer could not be fetched\" >&2; exit 1'; } | /usr/bin/sudo -H /bin/bash -p -s -- --uninstall-machine"
 }
 user_uninstall() {
   local b dest before left="" moved="" recorded
@@ -495,7 +503,11 @@ plan_policies() {
     fetch "policies/codex/$ENV_NAME/managed_config.toml" "$STAGE/codex/managed_config.toml"
     fetch "policies/codex/$ENV_NAME/model-catalog.json" "$STAGE/codex/model-catalog.json"
     fetch policies/codex/standard/requirements.toml "$STAGE/codex/requirements.toml"
-    local f
+    local f now_s last_s
+    if [ "$MODE" = update ] && [ "$ME" != 0 ] && [ -f "$STATE" ]; then
+      now_s=$(date +%s); last_s=$(state_get sudo_read); last_s=${last_s:-0}
+      if [ $((now_s - last_s)) -ge 3600 ]; then state_set sudo_read "$now_s"; else SUDO_READ=0; fi
+    fi
     for f in "$STAGE"/claude/*; do [ -e "$f" ] || continue; add_policy "$f" "$CLAUDE_DIR/$(basename "$f")"; done
     for f in "$STAGE"/codex/*; do [ -e "$f" ] || continue; add_policy "$f" "/etc/codex/$(basename "$f")"; done
     while IFS='|' read -r p sha bak kind; do
@@ -767,3 +779,4 @@ if [ "$MODE" = install ]; then
   echo '    export UG_SKIP_OS_SETTINGS=1'
 fi
 say "done: Databricks CLI $DATABRICKS_CLI, Claude Code $CLAUDE_CODE, Codex $CODEX, ug ${UG_COMMIT:0:7}"
+}

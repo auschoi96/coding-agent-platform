@@ -221,3 +221,15 @@ linked into `/usr/local/bin`, where the image keeps Node and the CLI, because ro
   containers with the stub CLI: the pipe form (`cat install.sh | bash -s`, s8 and N1), the machine part piped into
   `/usr/bin/sudo -H /bin/bash -p -s` (N1, P1, N3), and a password at sudo's prompt (t2, q1, P1, N3).
 - Known low: in an update, a missing curl, tar or git is only logged (exit 1 every 15 minutes), with no desktop notice like Node's.
+
+## Round 10 (2026-11-18): the two left-over issues
+- **A failed fetch exits 1, and a fetch cut short runs nothing.** The whole script is one `{ … }` group, so `bash -s` parses all of it
+  before it runs a line: a truncated copy fails with "syntax error: unexpected end of file" (exit 2) and runs nothing (checked with the
+  first 6,000 bytes piped into `bash -s`). Every printed fetch (the developer page, quickstart step 8, the machine part `--uninstall`
+  prints, the script's header) is `{ databricks fs cat … || echo 'echo "the installer could not be fetched" >&2; exit 1'; } | …`, so a
+  failed fetch prints that and exits 1 instead of 0 (p3's case).
+- **A root-only kit file is read with sudo at most once an hour.** `root_sha` and `root_exists` fall back to `sudo -n /bin/cat` and
+  `sudo -n /bin/test`, which an updater run used to call every 15 minutes for a file another tool made 0600 (t7), one failed attempt in
+  the sudo log each time. An update now decides once per run (`SUDO_READ`, the state key `sudo_read`) whether an hour has passed since
+  the last such look; in between, a root-only path keeps the machine-wide record's checksum. `installer.yml` checks it: three updates as
+  a user without sudo, with a kit file made 0600 and a sudo log on, make exactly one attempt.

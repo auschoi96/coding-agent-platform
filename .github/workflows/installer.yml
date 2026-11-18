@@ -168,6 +168,15 @@ jobs:
           out=$(as_dev bash /opt/cap/install.sh --update </dev/null 2>&1) || fail "dev's update exited $?: $out"
           ! echo "$out" | grep -q 'notice: the policy files' || fail "the notice came again"
           echo "$out" | grep -q 'notice sent before' || fail "dev's update didn't see the pending policy change"
+          echo "== a root-only kit file: dev's updater looks at it with sudo at most once an hour (each failed sudo -n is a sudo log line)"
+          printf 'Defaults logfile=/var/log/sudo-cap.log\n' > /etc/sudoers.d/zz-cap-log && chmod 0440 /etc/sudoers.d/zz-cap-log
+          chmod 0600 /etc/codex/model-catalog.json
+          sed -i '/^sudo_read=/d' /home/dev/.local/state/cap-kit/state
+          for i in 1 2 3; do as_dev bash /opt/cap/install.sh --update </dev/null >/dev/null 2>&1 || true; done
+          n=$(grep -c 'cat /etc/codex/model-catalog.json' /var/log/sudo-cap.log 2>/dev/null || true)
+          echo "sudo reads of the root-only file in three updates: ${n:-0}"
+          [ "${n:-0}" -eq 1 ] || fail "expected one sudo read of the root-only file in three updates within the hour, saw ${n:-0}"
+          chmod 0644 /etc/codex/model-catalog.json; rm -f /etc/sudoers.d/zz-cap-log
           echo "== passed"
           EOF
 
