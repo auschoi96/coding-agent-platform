@@ -1,0 +1,14 @@
+# Dev only: evals/kit-tests ships in the dev target's wheel (bundles/evals, --kit-tests), not in an adopter's. Paths are relative to
+# evals/harbor, so run it with the Job parameter suite=../kit-tests/suites/regression.yaml.
+# M1 regression suite: the Job parameter "suite" of bundles/evals. A Harbor job config holding only the task sources;
+# the Job sets the agent, model and environment. Paths are relative to evals/harbor.
+datasets:
+  # Run from the -sandbox images in cap_images (evals/harbor/sandbox-image).
+  - name: terminal-bench
+    version: "2.0"
+    task_names:
+      - fix-git
+      - large-scale-text-editing
+tasks:
+  - name: hello-world/hello-world
+  - path: tasks/cap-fix-median

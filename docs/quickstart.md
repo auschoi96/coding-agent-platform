@@ -51,7 +51,7 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
   - usage views over the system tables, and session views over the unified trace table (`cap_obs.agent_sessions`; the transcripts
     in `cap_traces.agent_turns`);
   - four append-only eval tables;
-  - the run volume `cap_evals.harbor_runs`;
+  - the run volume `cap_evals.harbor_runs`, and `cap_evals.evals_code`, which holds the eval Jobs' code as one wheel (step 5);
   - two MLflow experiments, each with its own trace tables.
 - A SQL warehouse `cap-evals` (2X-Small serverless).
 - A Lakebase project `cap-tfstate`, which holds Terraform's state.
@@ -502,7 +502,10 @@ developer-volume line matters only if you're in `KIT_DEVELOPERS`: that's who can
 
 ## 5. Deploy `bundles/telemetry` and `bundles/evals` as `cap-ci`
 Telemetry reads the usage views from step 4. Skip the second command if you don't want the eval Jobs, or if pre-flight check 10 found no
-Sandboxes. In the same terminal:
+Sandboxes. The evals deploy first builds one wheel with `python3` (3.9 or later; standard library only) from `evals/harbor` and the files
+the eval Jobs read (the Claude Code policy tiers, `config/`, the model services files, `skills/`), and uploads it to the volume
+`cap_evals.evals_code`. Every eval task installs it and runs from that copy, never from the bundle's `/Workspace` folder: on a new
+workspace, serverless reads of `/Workspace` files can fail for hours (`docs/evidence/m15-evals-from-volume.md`). In the same terminal:
 
 ```bash
 (cd bundles/telemetry && databricks bundle validate --strict -t $KIT_ENV && databricks bundle deploy -t $KIT_ENV)
@@ -517,6 +520,7 @@ echo "[cap] alerts paused: $(databricks alerts-v2 list-alerts -o json | jq '[.[]
 echo "dashboards: $(databricks lakeview list -o json | jq '[.[] | select(.display_name | startswith("Coding-agent"))] | length') (2 with evals, 1 without)"
 # With evals: the Job exists and runs as cap-eval (jobs list shows run_as as null, so ask jobs get)
 JOB=$(databricks jobs list --name cap-harbor-regression -o json | jq -r '.[0].job_id'); echo "cap-harbor-regression runs as cap-eval: $(databricks jobs get $JOB -o json | jq --arg a "$CAP_EVAL_APP_ID" '.run_as_user_name == $a')"
+echo "the eval Jobs' wheel is on the volume: $(databricks fs ls dbfs:/Volumes/$KIT_CATALOG/cap_evals/evals_code/.internal 2>/dev/null | grep -c '^cap_kit_evals-') (1 or more)"
 ```
 
 **Check:** the counts above are the ones this step expects. A `false` on the Job line means the Job runs as someone else: stop, because
@@ -551,10 +555,10 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
 - **Evals,** if you deployed them: in the `cap-ci` terminal, run the oracle, which applies each task's reference solution. It checks
   Sandboxes, verifiers and the eval tables without spending model tokens:
   ```bash
-  (cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/customer.yaml,agent=oracle,attempts=1)
+  (cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/smoke.yaml,agent=oracle,attempts=1)
   ```
-  The suite's 21 tasks come from a public repository (more-itertools, MIT), which each trial downloads from GitHub, so Sandboxes need
-  outbound access. Once the run has finished (check once, not in a loop), the "latest oracle run per suite" line of the Done when block should show every
+  The smoke suite is one small task written for the kit (`cap/fix-median`); its trial replays the task's Dockerfile, so Sandboxes need
+  outbound access to the Ubuntu package archive, and it takes a few minutes. Once the run has finished (check once, not in a loop), the "latest oracle run per suite" line of the Done when block should show every
   trial with reward 1 (`trials` equal to `reward_1`, in `$KIT_CATALOG.cap_evals.harbor_trials`); the dashboard "Coding-agent evals" shows the same run. A trial whose Sandbox couldn't start or download (`sandbox_failed`) is excluded, not failed, so check the
   dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens.
   Then check the default suite the same way with `suite=suites/calibrated.yaml,agent=oracle,attempts=1` (10 Terminal-Bench 2.0 tasks; no task
@@ -605,8 +609,8 @@ Artifact Registry as `cap-image-publisher` (manual dispatch; `push=true` publish
 - your registry and image schema in the workflow;
 - a runner that matches the workflow's `runs-on` label and can pull from Docker Hub.
 
-Registry versions can't be deleted, so push only images you've checked. The default suite doesn't need them; the smoke suite
-(`suites/regression.yaml`), the ablation suite and your own tasks with a prebuilt `docker_image` do.
+Registry versions can't be deleted, so push only images you've checked. The default and smoke suites don't need them; your own tasks
+with a prebuilt `docker_image` do (and the kit's own regression and ablation suites, which only its dev workspace runs).
 
 ## 8. Developers' machines
 Two ways to get there, with the same policy files. Both write system-wide files, so try them on a test machine or container first, not

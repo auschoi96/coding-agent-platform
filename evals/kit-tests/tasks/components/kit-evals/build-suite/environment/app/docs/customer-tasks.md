@@ -1,0 +1,67 @@
+# Your own eval tasks, from your merged pull requests
+
+The kit's default suite is 10 public Terminal-Bench 2.0 tasks, calibrated to show change in both directions on both harnesses
+(`docs/evidence/m15-calibration.md`). Public tasks are general and may be in the models' training data. To compare
+harnesses, models and policies on work that looks like yours, build tasks from your own repository's history. To have your coding agent
+guide you through all of it, ask it to use the `kit-evals` skill (`.agents/skills/kit-evals/`). That covers which work types count and how
+much, a source for each, the oracle and nop checks, calibration, the suite's profile and the environment's `eval_suite`. This page covers
+one source, your merged pull requests. Each merged pull request that fixed a bug or added a feature, and came with tests, becomes one task:
+- **the agent** gets your repository just before the pull request (no history) and an issue-style description of the problem (for
+  feature work, a specification of the new behavior);
+- **the grader** is the pull request's own tests, run in a separate sandbox the agent can't touch. It scores 0 if the agent changed the
+  test setup around them (test helpers, data, `conftest.py` and other Python start-up hooks), and records that as `integrity` 0;
+- **the check that the task measures something:** the pull request's own diff must score 1 (the oracle) and doing nothing must score 0
+  (the null agent), on Databricks, before the task counts.
+
+The kit's own dev tests this with 21 tasks from a public stand-in, `more-itertools/more-itertools` (MIT), in
+`evals/kit-tests/tasks/more-itertools/` and the suite `evals/kit-tests/suites/customer.yaml`. They're examples to read, not part of an
+install: only the dev target's wheel carries `evals/kit-tests`. Your own tasks go in `evals/harbor/tasks/<repo>/` and your suite in
+`evals/harbor/suites/`, which every environment's wheel carries.
+
+## What you need
+- A repository with tests that run in a few minutes on Ubuntu 24.04 without network, credentials or services.
+- 20 or more merged pull requests that changed code and tests together. With fewer tasks the regression gate can only see large drops
+  (the minimum detectable effect is reported with every verdict).
+- A coding agent on a developer machine (any harness `ug` launches), a clone of your repository and of this one, and the Harbor CLI
+  at the Jobs' pin for `harbor lint` (install command in `docs/admin-playbook.md`, "Nightly canary, and runs after a change").
+
+## Make the tasks
+Ask your coding agent to follow `evals/harbor/skills/task-from-pr/SKILL.md`, for example: "Read
+evals/harbor/skills/task-from-pr/SKILL.md and make tasks from these merged pull requests of github.com/acme/billing: 812, 840, 877."
+For each pull request the skill:
+1. checks that it fits: a fix with tests, a reviewable diff, no new dependencies, offline tests;
+2. checks it in a scratch clone: the pull request's tests fail at the base commit and pass with its diff;
+3. writes `evals/harbor/tasks/<repo>/pr-<number>/` from `evals/harbor/task-template/from-pr/`, with an instruction that describes the
+   problem without quoting the tests or the fix;
+4. lints it (`HARBOR_TELEMETRY=0 harbor lint <task dir>`).
+
+Read every `instruction.md` before you merge: it must read like an issue someone filed, and must not give away the fix or the test names.
+
+## Private repositories
+The template downloads a source archive of the base commit at build time, which works for public repositories only. For a private
+repository, don't put credentials in a task. Use one of these instead:
+- **A snapshot in the task.** Put `git archive <base sha>` output under `environment/repo/` and replace the download with `COPY repo/ /app/`.
+  The task carries your source code, so keep the eval repository as private as the source.
+- **A prebuilt image per base commit.** Push it to Artifact Registry, set `[environment] docker_image` in `task.toml`, and derive its
+  `-sandbox` copy with `evals/harbor/sandbox-image/Dockerfile` (`.github/workflows/sandbox-images.yml`). Build `/opt/cap-base.sha256` and
+  `/opt/cap-base` into it the way the template's Dockerfile does: the verifier's integrity check and quality export need them. Versions can't be deleted, so push only
+  reviewed images.
+
+## Prove each task, then use it
+Add the tasks to a suite file, merge, and run the eval Job twice from `bundles/evals`:
+```
+databricks bundle run cap_harbor_regression --params suite=suites/<name>.yaml,agent=oracle,attempts=1
+databricks bundle run cap_harbor_regression --params suite=suites/<name>.yaml,agent=nop,attempts=1
+```
+Every task must score 1 with the oracle and 0 with nop; fix or drop the ones that don't. Then run a real agent once, read the transcripts
+of the failures, and make the suite the canary's: set `eval_suite: suites/<name>.yaml` in the environment's `bundles/evals` target, which
+both Jobs use for the nightly run and the runs after a change. Keep the suite file versioned: the gate compares runs
+only within the same set of tasks (the suite digest), so adding or changing a task starts a new baseline.
+
+## Known limits
+- Public pull requests may be in a model's training data, so the stand-in tasks can overstate what a model does on code it has never seen.
+  Your own private history doesn't have this problem.
+- Sandboxes don't restrict network egress (gap 48), so an agent could look up a public project's fix online. The integrity checks
+  (M6 Phase 2) are meant to catch that.
+- The verifier's integrity check covers test setup files only. Code under test that patches the test framework when it is imported
+  isn't caught by it.

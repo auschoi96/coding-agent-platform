@@ -58,10 +58,14 @@ resources:
         - name: shipped_components
           default: config
       environments:
-        # No packages: the deploy check needs only the standard library, so a canary night doesn't wait on an install for it.
+        # Every environment installs the kit's wheel (artifact kit_evals in databricks.yml) from the evals_code volume: each task runs its
+        # script from the installed copy (cap_kit_evals.run), so no task reads /Workspace, where serverless reads can fail for hours on a
+        # new workspace (docs/evidence/m15-evals-from-volume.md). The deploy check needs nothing else.
         - environment_key: base
           spec: &base_env
             environment_version: "4"
+            dependencies:
+              - ../dist/cap_kit_evals-*.whl
         - environment_key: harbor
           # The other Jobs reuse this spec (*harbor_env), so the Harbor and SDK pins live here only.
           spec: &harbor_env
@@ -69,7 +73,7 @@ resources:
             dependencies:
               # The Dockerfile replay module isn't in a Harbor release yet.
               - harbor @ git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d
-              - databricks-sdk==0.158.0
+              - databricks-sdk==0.168.0
               - dockerfile-parse
               # Harbor requires litellm>=1.92.0 and loads it in every run: each agent parses its provider/model name with it, the Claude
               # Code and Codex adapters estimate cost with it, and terminus_2 calls models through it. Pinned so an unreviewed new release
@@ -77,11 +81,13 @@ resources:
               # (2026-10-21) were compromised and ran code at every Python start from a .pth file (docs/toolchain.md). harbor_job.py sets
               # LITELLM_LOCAL_MODEL_COST_MAP, so litellm doesn't download its model map from GitHub at import.
               - litellm==1.106.6
+              - ../dist/cap_kit_evals-*.whl
         - environment_key: mlflow
           spec: &mlflow_env
             environment_version: "4"
             dependencies:
               - mlflow==3.17.2
+              - ../dist/cap_kit_evals-*.whl
         # MLflow's evaluation datasets need databricks-agents on Databricks.
         - environment_key: review
           spec: &review_env
@@ -89,6 +95,7 @@ resources:
             dependencies:
               - mlflow==3.17.2
               - databricks-agents==1.13.0
+              - ../dist/cap_kit_evals-*.whl
         # The quality task's tools; detect-secrets runs with --no-verify (by default it sends found secrets to the vendors' APIs).
         - environment_key: quality
           spec: &quality_env
@@ -97,23 +104,26 @@ resources:
               - ruff==0.17.3
               - bandit==1.9.4
               - detect-secrets==1.5.0
+              - ../dist/cap_kit_evals-*.whl
       tasks:
-        # A change run (change_ref set by cap-evals-on-change) first waits until this Job was deployed from the change; otherwise it ends at once.
+        # A change run (change_ref set by cap-evals-on-change, which first waits for the evals deploy) checks once that its installed wheel
+        # holds the change's files; otherwise it ends at once.
         - task_key: deploy_check
           environment_key: base
           max_retries: 0
           disable_auto_optimization: true
-          # Its wait is 30 minutes; queue time counts too.
-          timeout_seconds: 2700
-          spark_python_task:
-            python_file: ../../../evals/harbor/wait_for_deploy.py
+          timeout_seconds: 900
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters:
+              - evals/harbor/wait_for_deploy.py
               - --change-ref
               - "{{job.parameters.change_ref}}"
               - --manifests
               - /Volumes/${var.catalog}/cap_gateway/clients/changes
               - --bundle-root
-              - ${workspace.file_path}
+              - "@kit"
         - task_key: harbor
           depends_on:
             - task_key: deploy_check
@@ -127,11 +137,13 @@ resources:
           # to the volume (2026-11-04); at 5 attempts that is about 85 minutes. Time in the queue counts against this timeout
           # (2026-11-04: a run queued behind max_concurrent_runs timed out unstarted). eval_alert_cron assumes this value.
           timeout_seconds: 7200
-          spark_python_task:
-            python_file: ../../../evals/harbor/harbor_job.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters:
+              - evals/harbor/harbor_job.py
               - --code-dir
-              - ${workspace.file_path}/evals/harbor
+              - "@kit/evals/harbor"
               - --suite
               - "{{job.parameters.suite}}"
               - --agent
@@ -147,9 +159,9 @@ resources:
               - --image-schema
               - ${var.catalog}.cap_images
               - --claude-settings
-              - ${workspace.file_path}/policies/claude/eval/managed-settings.d
+              - "@kit/policies/claude/eval/managed-settings.d"
               - --policy-tier
-              - ${workspace.file_path}/policies/claude/standard/managed-settings.d
+              - "@kit/policies/claude/standard/managed-settings.d"
               # The standard tier disables bypass mode, Harbor's default, so trials pre-approve the built-in tools
               # the way a user approves prompts; the tier's deny rules still win. Without the tier (variant no-policy-tier) Harbor's
               # default, bypass mode, applies.
@@ -162,7 +174,7 @@ resources:
               - --skills
               - "{{job.parameters.skills}}"
               - --skills-root
-              - ${workspace.file_path}
+              - "@kit"
               - --mcp-servers
               - "{{job.parameters.mcp_servers}}"
               - --shipped-components
@@ -186,9 +198,11 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 900
-          spark_python_task:
-            python_file: ../../../evals/harbor/log_run.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters:
+              - evals/harbor/log_run.py
               - --run-id
               - job-{{job.run_id}}
               - --volume
@@ -207,15 +221,17 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 900
-          spark_python_task:
-            python_file: ../../../evals/harbor/cap_harbor/integrity.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: &integrity_params
+              - evals/harbor/cap_harbor/integrity.py
               - --run-ids
               - job-{{job.run_id}}
               - --volume
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --code-dir
-              - ${workspace.file_path}/evals/harbor
+              - "@kit/evals/harbor"
               - --table
               - ${var.catalog}.cap_evals.harbor_integrity
         # Suspicious trials go to the eval experiment's review queue integrity-review (evals/harbor/cap_harbor/review.py); the gate reads the
@@ -227,15 +243,17 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 900
-          spark_python_task:
-            python_file: ../../../evals/harbor/cap_harbor/review.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: &review_params
+              - evals/harbor/cap_harbor/review.py
               - --run-ids
               - job-{{job.run_id}}
               - --volume
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --code-dir
-              - ${workspace.file_path}/evals/harbor
+              - "@kit/evals/harbor"
               - --integrity-table
               - ${var.catalog}.cap_evals.harbor_integrity
               - --dataset
@@ -256,15 +274,17 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 1800
-          spark_python_task:
-            python_file: ../../../evals/harbor/cap_harbor/quality.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: &quality_params
+              - evals/harbor/cap_harbor/quality.py
               - --run-ids
               - job-{{job.run_id}}
               - --volume
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
               - --code-dir
-              - ${workspace.file_path}/evals/harbor
+              - "@kit/evals/harbor"
               - --table
               - ${var.catalog}.cap_evals.harbor_quality
         # Advisory: compares the run with its baseline task by task and logs the verdict to the run's MLflow run; a regression verdict doesn't fail the Job.
@@ -277,9 +297,11 @@ resources:
           disable_auto_optimization: true
           # It waits up to 45 minutes after the last trial for the gateway usage rows.
           timeout_seconds: 3600
-          spark_python_task:
-            python_file: ../../../evals/harbor/gate.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: &gate_params
+              - evals/harbor/gate.py
               - --run-id
               - job-{{job.run_id}}
               - --trials-table
@@ -299,7 +321,7 @@ resources:
               - --baseline-run-ids
               - "{{job.parameters.baseline_run_ids}}"
               - --code-dir
-              - ${workspace.file_path}/evals/harbor
+              - "@kit/evals/harbor"
               - --change-ref
               - "{{job.parameters.change_ref}}"
         - task_key: rewards
@@ -311,9 +333,11 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 1800
-          spark_python_task:
-            python_file: ../../../evals/harbor/log_rewards.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters:
+              - evals/harbor/log_rewards.py
               - --run-id
               - job-{{job.run_id}}
               - --volume
@@ -381,22 +405,24 @@ resources:
         - environment_key: quality
           spec: *quality_env
       tasks:
-        # A change run (change_ref set by cap-evals-on-change) first waits until this Job was deployed from the change; otherwise it ends at once.
+        # A change run (change_ref set by cap-evals-on-change, which first waits for the evals deploy) checks once that its installed wheel
+        # holds the change's files; otherwise it ends at once.
         - task_key: deploy_check
           environment_key: base
           max_retries: 0
           disable_auto_optimization: true
-          # Its wait is 30 minutes; queue time counts too.
-          timeout_seconds: 2700
-          spark_python_task:
-            python_file: ../../../evals/harbor/wait_for_deploy.py
+          timeout_seconds: 900
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters:
+              - evals/harbor/wait_for_deploy.py
               - --change-ref
               - "{{job.parameters.change_ref}}"
               - --manifests
               - /Volumes/${var.catalog}/cap_gateway/clients/changes
               - --bundle-root
-              - ${workspace.file_path}
+              - "@kit"
         - task_key: harbor
           depends_on:
             - task_key: deploy_check
@@ -405,11 +431,13 @@ resources:
           disable_auto_optimization: true
           # As in cap-harbor-regression.
           timeout_seconds: 7200
-          spark_python_task:
-            python_file: ../../../evals/harbor/harbor_job.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters:
+              - evals/harbor/harbor_job.py
               - --code-dir
-              - ${workspace.file_path}/evals/harbor
+              - "@kit/evals/harbor"
               - --suite
               - "{{job.parameters.suite}}"
               - --agent
@@ -425,7 +453,7 @@ resources:
               - --skills
               - "{{job.parameters.skills}}"
               - --skills-root
-              - ${workspace.file_path}
+              - "@kit"
               - --mcp-servers
               - "{{job.parameters.mcp_servers}}"
               - --shipped-components
@@ -455,9 +483,11 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 900
-          spark_python_task:
-            python_file: ../../../evals/harbor/log_run.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters:
+              - evals/harbor/log_run.py
               - --run-id
               - job-{{job.run_id}}
               - --volume
@@ -474,8 +504,9 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 900
-          spark_python_task:
-            python_file: ../../../evals/harbor/cap_harbor/integrity.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: *integrity_params
         - task_key: review
           depends_on:
@@ -484,8 +515,9 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 900
-          spark_python_task:
-            python_file: ../../../evals/harbor/cap_harbor/review.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: *review_params
         - task_key: quality
           depends_on:
@@ -495,8 +527,9 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 1800
-          spark_python_task:
-            python_file: ../../../evals/harbor/cap_harbor/quality.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: *quality_params
         - task_key: gate
           depends_on:
@@ -506,8 +539,9 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 3600
-          spark_python_task:
-            python_file: ../../../evals/harbor/gate.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: *gate_params
 
     cap_harbor_terminus:
@@ -528,7 +562,7 @@ resources:
       max_concurrent_runs: 3
       parameters:
         - name: suite
-          default: suites/customer.yaml
+          default: ${var.eval_suite}
         - name: model
           default: openai/${var.catalog}.cap_gateway.coding_codex
         - name: attempts
@@ -556,11 +590,13 @@ resources:
           disable_auto_optimization: true
           # As in cap-harbor-regression.
           timeout_seconds: 7200
-          spark_python_task:
-            python_file: ../../../evals/harbor/harbor_job.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters:
+              - evals/harbor/harbor_job.py
               - --code-dir
-              - ${workspace.file_path}/evals/harbor
+              - "@kit/evals/harbor"
               - --suite
               - "{{job.parameters.suite}}"
               - --agent
@@ -597,9 +633,11 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 900
-          spark_python_task:
-            python_file: ../../../evals/harbor/log_run.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters:
+              - evals/harbor/log_run.py
               - --run-id
               - job-{{job.run_id}}
               - --volume
@@ -616,8 +654,9 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 900
-          spark_python_task:
-            python_file: ../../../evals/harbor/cap_harbor/integrity.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: *integrity_params
         - task_key: review
           depends_on:
@@ -626,8 +665,9 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 900
-          spark_python_task:
-            python_file: ../../../evals/harbor/cap_harbor/review.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: *review_params
         - task_key: quality
           depends_on:
@@ -637,8 +677,9 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 1800
-          spark_python_task:
-            python_file: ../../../evals/harbor/cap_harbor/quality.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: *quality_params
         - task_key: gate
           depends_on:
@@ -648,8 +689,9 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 3600
-          spark_python_task:
-            python_file: ../../../evals/harbor/gate.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters: *gate_params
 
     cap_record_trials:
@@ -675,9 +717,11 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 1800
-          spark_python_task:
-            python_file: ../../../evals/harbor/cap_harbor/results.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters:
+              - evals/harbor/cap_harbor/results.py
               - --run-ids
               - "{{job.parameters.run_ids}}"
               - --volume
@@ -714,11 +758,13 @@ resources:
           max_retries: 0
           disable_auto_optimization: true
           timeout_seconds: 1800
-          spark_python_task:
-            python_file: ../../../evals/harbor/cap_harbor/session_review.py
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
             parameters:
+              - evals/harbor/cap_harbor/session_review.py
               - --code-dir
-              - ${workspace.file_path}/evals/harbor
+              - "@kit/evals/harbor"
               - --sessions-view
               - ${var.catalog}.cap_obs.agent_sessions
               - --turns-view

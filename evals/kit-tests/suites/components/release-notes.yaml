@@ -1,0 +1,9 @@
+# Dev only: evals/kit-tests ships in the dev target's wheel (bundles/evals, --kit-tests), not in an adopter's. Paths are relative to
+# evals/harbor, so run it with the Job parameter suite=../kit-tests/suites/components/release-notes.yaml.
+# Component suite for the release-notes skill (skills/release-notes): three small changes whose verifier checks the code and the team's
+# changelog convention separately (rewards "code" and "convention"). Without the skill the convention fails; a good version passes it.
+# Run it with the Job parameters skills=<version root> and variant=skill:release-notes@<version> (docs/admin-playbook.md).
+tasks:
+  - path: ../kit-tests/tasks/components/release-notes/fix-rounding
+  - path: ../kit-tests/tasks/components/release-notes/fix-slug
+  - path: ../kit-tests/tasks/components/release-notes/add-precision

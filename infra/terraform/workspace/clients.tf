@@ -34,11 +34,11 @@ resource "databricks_file" "clients" {
 # The change manifest: one file under changes/ named after a digest of what the eval trials get from this repository, so the evals run again
 # after a change to it: the coding-agent config (its MCP servers and skills go to every trial), the client pins (the harness versions the
 # evals bundle installs), the model services (bundles/core) and the Claude Code policy tier and eval settings the trials install
-# (bundles/evals syncs policies/claude). A change makes a new file, which the file arrival trigger of the evals bundle's Job
+# (the evals bundle's wheel carries policies/claude). A change makes a new file, which the file arrival trigger of the evals bundle's Job
 # cap-evals-on-change watches for; a file overwritten in place doesn't fire such a trigger (Databricks docs, "Trigger jobs when new files
 # arrive", Limitations). Terraform removes the previous manifest. Written after the config and the published files, so a failed apply
-# leaves the old manifest and its retry still fires. The evals bundle deploys separately, so each eval Job first waits until its own files
-# match this manifest (evals/harbor/wait_for_deploy.py).
+# leaves the old manifest and its retry still fires. The evals bundle deploys separately, so cap-evals-on-change first waits until the
+# wheel each eval Job installs holds these files, and each eval Job checks its copy once more (evals/harbor/wait_for_deploy.py).
 locals {
   trial_inputs = setunion(
     ["config/${var.environment}/coding-agent-config.json", "config/${var.environment}/client.json"],

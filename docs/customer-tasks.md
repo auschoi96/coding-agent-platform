@@ -13,8 +13,10 @@ one source, your merged pull requests. Each merged pull request that fixed a bug
 - **the check that the task measures something:** the pull request's own diff must score 1 (the oracle) and doing nothing must score 0
   (the null agent), on Databricks, before the task counts.
 
-The kit ships 21 such tasks from a public stand-in, `more-itertools/more-itertools` (MIT), in `evals/harbor/tasks/more-itertools/` and
-the suite `evals/harbor/suites/customer.yaml`. Replace them with tasks from your repository.
+The kit's own dev tests this with 21 tasks from a public stand-in, `more-itertools/more-itertools` (MIT), in
+`evals/kit-tests/tasks/more-itertools/` and the suite `evals/kit-tests/suites/customer.yaml`. They're examples to read, not part of an
+install: only the dev target's wheel carries `evals/kit-tests`. Your own tasks go in `evals/harbor/tasks/<repo>/` and your suite in
+`evals/harbor/suites/`, which every environment's wheel carries.
 
 ## What you need
 - A repository with tests that run in a few minutes on Ubuntu 24.04 without network, credentials or services.
@@ -48,8 +50,8 @@ repository, don't put credentials in a task. Use one of these instead:
 ## Prove each task, then use it
 Add the tasks to a suite file, merge, and run the eval Job twice from `bundles/evals`:
 ```
-databricks bundle run cap_harbor_regression --params suite=suites/customer.yaml,agent=oracle,attempts=1
-databricks bundle run cap_harbor_regression --params suite=suites/customer.yaml,agent=nop,attempts=1
+databricks bundle run cap_harbor_regression --params suite=suites/<name>.yaml,agent=oracle,attempts=1
+databricks bundle run cap_harbor_regression --params suite=suites/<name>.yaml,agent=nop,attempts=1
 ```
 Every task must score 1 with the oracle and 0 with nop; fix or drop the ones that don't. Then run a real agent once, read the transcripts
 of the failures, and make the suite the canary's: set `eval_suite: suites/<name>.yaml` in the environment's `bundles/evals` target, which

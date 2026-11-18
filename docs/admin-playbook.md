@@ -162,8 +162,9 @@ has no error-code column), or the budget block (its response is undocumented). T
   baseline. In the `cap-ci` terminal from the quickstart, from the repository root:
   1. **Make the version:** copy `skills/<name>/v<N>` to `v<N+1>` and edit the copy; for an MCP server, create the new service under a
      new name.
-  2. **Measure the current version** on the component's suite (`evals/harbor/suites/components/`; write one if it has none: tasks whose
-     verifier needs the component, so that a run without it fails):
+  2. **Measure the current version** on the component's suite (`evals/harbor/suites/components/<name>.yaml`; write one if it has none:
+     tasks whose verifier needs the component, so that a run without it fails. The kit's own examples, `release-notes` and `mcp-sql`, are
+     in `evals/kit-tests/`, which only its dev workspace deploys: copy their pattern):
      `(cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/components/<name>.yaml,skills=skills/<name>/v<N>,variant=skill:<name>@v<N>)`.
   3. **Measure the candidate against it:** the same with `v<N+1>` and `baseline_run_ids=job-<run ID of step 2>`. Its `gate` task
      writes the verdict to `cap_evals.harbor_gate_results`: `improvement` or `no_detectable_change` lets the version go on;
@@ -176,8 +177,8 @@ has no error-code column), or the budget block (its response is undocumented). T
      connection-backed MCP services only and no skills reach the machine, gaps 59 and 62).
   5. **Promote it:** after the staging canary and the pilot, the same change in the `prod` files, in a second pull request.
 
-  For an MCP server, use `suites/components/mcp-sql.yaml` with `mcp_servers=system.ai.dbsql` as the model: its tasks need data that only
-  a data server can read, and the integrity scan marks a trial that writes through a SQL MCP tool as a hack. Every run also gets the
+  For an MCP server, follow the kit's example `evals/kit-tests/suites/components/mcp-sql.yaml` (in dev,
+  `suite=../kit-tests/suites/components/mcp-sql.yaml` with `mcp_servers=system.ai.dbsql`): its tasks need data that only a data server can read, and the integrity scan marks a trial that writes through a SQL MCP tool as a hack. Every run also gets the
   published config's MCP servers and skills (`shipped_components=config`, the default), so a candidate is measured on top of what
   developers already have, Genie One included (and Codex trials on Databricks Sandboxes get Genie One from the platform anyway, gap 64):
   for the `mcp-sql` tasks, Genie One can read the same data. To measure a component on its own, as the kit's evidence did, add
@@ -243,23 +244,28 @@ has no error-code column), or the budget block (its response is undocumented). T
   5 attempts per task (bundle variables `canary_cron` and `canary_pause_status`). It ships paused, because it spends model tokens (about
   $13.50 a night on the default suite): set `canary_pause_status: UNPAUSED` in an environment's target to start it, and `PAUSED` to stop it. Its 10 Terminal-Bench
   2.0 tasks were picked from 35: 7 with room to move in both directions on Claude Code or Codex, and 3 cheap anchors that always pass
-  (`docs/evidence/m15-calibration.md`); each trial replays the task's Dockerfile, so it needs no task images. `suites/regression.yaml` is
-  the earlier smoke suite (every model passes it; it needs step 7's images). **After a change, they also run on their own:** a
+  (`docs/evidence/m15-calibration.md`); each trial replays the task's Dockerfile, so it needs no task images. `suites/smoke.yaml` is the
+  install's one-task health check (quickstart step 6, oracle only). The kit's earlier default, `evals/kit-tests/suites/regression.yaml`,
+  every model passes, and it needs step 7's images; only the kit's own dev deploys `evals/kit-tests`. **After a change, they also run on their own:** a
   Terraform apply that changes what the trials get (the coding-agent config, `client.json` (any of its pins, `ug` and the CLI too), the
   model services files, the Claude Code standard tier and eval settings) writes a new change manifest to the clients volume
   (`changes/<digest>.json`), and the
   Job `cap-evals-on-change` (a file arrival trigger, run as `cap-ci`, bundle variable `change_eval_pause_status`) starts both eval Jobs, at
-  most once every 15 minutes. Each first waits, up to 30 minutes, until its own deployment matches the manifest (`deploy_check`), since
-  the bundles deploy separately from Terraform; their gate rows carry the trigger run's ID as `change_ref`. It works the same with or
+  most once every 15 minutes. Its first task waits, up to 30 minutes, until the wheel each eval Job installs (`cap_evals.evals_code`,
+  bundles/evals) holds the manifest's files, since the bundles deploy separately from Terraform and a run keeps the wheel its Job named
+  when it started; then it starts them, and each checks its installed copy once more (`deploy_check`). Their gate rows carry the trigger
+  run's ID as `change_ref`. It works the same with or
   without CI, since it watches what Terraform applied, not the git host. Without CI, deploy `bundles/core` and `bundles/evals` and apply
   Terraform for the same change (`terraform-workspace.yml` runs on the model services files too). Each change run costs about what a
   canary night does, and a regression in one reaches you with the daily eval alert (11:00 UTC). To run the Jobs by hand: `databricks bundle run cap_harbor_regression` and `databricks bundle run
-  cap_harbor_codex` from `bundles/evals`, or `databricks jobs run-now`.
+  cap_harbor_codex` from `bundles/evals`, or `databricks jobs run-now`. The Jobs run their code from the wheel that the evals deploy
+  builds and uploads to `cap_evals.evals_code` (`evals/harbor/build_wheel.py`), so a change to a suite, a task or the eval code reaches
+  them only with a `bundles/evals` deploy.
   Before merging a change to a suite or task, check it without running anything (Python 3.12 with the Jobs' pins, `harbor @
-  git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d`, `databricks-sdk==0.158.0`, `dockerfile-parse`;
+  git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d`, `databricks-sdk==0.168.0`, `dockerfile-parse`;
   from `evals/harbor`): `HARBOR_TELEMETRY=0 PYTHONPATH=. harbor run -c suites/<suite>.yaml -a claude-code -m anthropic/<catalog>.cap_gateway.coding_default
   -e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment -k 5 --dry-run`. It needs no workspace access, and a broken suite fails
-  with exit 1. In the first 5-attempt runs of the smoke suite, each Job's Harbor task took about 35 minutes, and the canary cost about $2.10 to $2.40 a night
+  with exit 1. In the first 5-attempt runs of the earlier regression suite, each Job's Harbor task took about 35 minutes, and the canary cost about $2.10 to $2.40 a night
   at list price once billing had landed. The calibrated suite costs about $4.30 per Claude Code run and $9.20 per Codex run, and each Job's Harbor task
   takes about 45 to 50 minutes (Claude Code) or 42 to 45 (Codex) at the Job's `n_concurrent` 4 (`docs/evidence/m15-calibration.md`, "Cost and time": the usage view's per-trial cost splits
   a day's bill by total tokens, so price a run from its tokens by type). Installing the agent CLI timed out on 5 of 35 attempts, all recovered by the re-run (`docs/evidence/m6-nightly-canary.md`); the cause was a per-trial apt install of Node on the prebuilt task images, which now carry it (agent setup 21 to 29 s instead of 2 to 5 min, `docs/evidence/m6-agent-setup.md`). If you derive your own `-sandbox` images, build them from `evals/harbor/sandbox-image/Dockerfile`.

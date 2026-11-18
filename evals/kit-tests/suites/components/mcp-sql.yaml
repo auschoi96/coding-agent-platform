@@ -1,0 +1,9 @@
+# Dev only: evals/kit-tests ships in the dev target's wheel (bundles/evals, --kit-tests), not in an adopter's. Paths are relative to
+# evals/harbor, so run it with the Job parameter suite=../kit-tests/suites/components/mcp-sql.yaml.
+# Component suite for a SQL MCP server: two tasks whose answers exist only in the view cap_evals.eval_fixture_discounts
+# (infra/terraform/workspace/eval_results.tf), so an agent without the server can't do them. Run it with the Job parameters
+# mcp_servers=<Unity Catalog name of the MCP service, e.g. system.ai.dbsql> and variant=mcp:<name> (docs/admin-playbook.md).
+# Codex trials also get Genie One from the platform's config on default-image Sandboxes, which can read the view too (gap 64).
+tasks:
+  - path: ../kit-tests/tasks/components/mcp-sql/sync-discounts
+  - path: ../kit-tests/tasks/components/mcp-sql/tier-summary

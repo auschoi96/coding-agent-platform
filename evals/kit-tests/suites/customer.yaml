@@ -1,0 +1,27 @@
+# Dev only: evals/kit-tests ships in the dev target's wheel (bundles/evals, --kit-tests), not in an adopter's. Paths are relative to
+# evals/harbor, so run it with the Job parameter suite=../kit-tests/suites/customer.yaml.
+# Customer-style tasks made from merged pull requests (evals/harbor/skills/task-from-pr). The kit ships tasks from a public stand-in,
+# more-itertools (MIT); replace them with tasks from your own repository. Each task must score 1 with the oracle and 0 with nop
+# (docs/customer-tasks.md).
+tasks:
+  - path: ../kit-tests/tasks/more-itertools/pr-1082
+  - path: ../kit-tests/tasks/more-itertools/pr-1088
+  - path: ../kit-tests/tasks/more-itertools/pr-1117
+  - path: ../kit-tests/tasks/more-itertools/pr-1118
+  - path: ../kit-tests/tasks/more-itertools/pr-1119
+  - path: ../kit-tests/tasks/more-itertools/pr-1125
+  - path: ../kit-tests/tasks/more-itertools/pr-1128
+  - path: ../kit-tests/tasks/more-itertools/pr-1139
+  - path: ../kit-tests/tasks/more-itertools/pr-1153
+  - path: ../kit-tests/tasks/more-itertools/pr-1193
+  - path: ../kit-tests/tasks/more-itertools/pr-1194
+  - path: ../kit-tests/tasks/more-itertools/pr-1200
+  - path: ../kit-tests/tasks/more-itertools/pr-1211
+  - path: ../kit-tests/tasks/more-itertools/pr-1223
+  - path: ../kit-tests/tasks/more-itertools/pr-1251
+  - path: ../kit-tests/tasks/more-itertools/pr-1260
+  - path: ../kit-tests/tasks/more-itertools/pr-1261
+  - path: ../kit-tests/tasks/more-itertools/pr-1270
+  - path: ../kit-tests/tasks/more-itertools/pr-1279
+  - path: ../kit-tests/tasks/more-itertools/pr-1309
+  - path: ../kit-tests/tasks/more-itertools/pr-1342
