@@ -28,6 +28,11 @@ locals {
     compact([var.ci_client_id, var.probe_client_id, var.eval_client_id, var.image_publisher_client_id, var.provisioning_client_id]),
   )
   provisioning_services = var.provisioning_client_id == null ? toset([]) : local.live_model_services
+  # Who downloads the published skills: the developers and cap-probe (its probes run ug configure, which installs them).
+  skill_readers = {
+    for pair in setproduct(setunion(var.model_service_users, [var.probe_client_id]), ["cap_skills_beta", "cap_skills_stable"]) :
+    "${pair[0]}|${pair[1]}" => { principal = pair[0], schema = pair[1] }
+  }
 }
 
 # ---- Service principals ----------------------------------------------------------
@@ -330,6 +335,16 @@ resource "databricks_grant" "model_service_users" {
   model_service = "${local.gateway_schema}.${each.value.service}"
   principal     = each.value.principal
   privileges    = ["EXECUTE"]
+}
+
+# Reading a skill needs USE_SCHEMA (its metadata) and READ_VOLUME (its files); READ_VOLUME on the schema covers every skill version
+# published there, so no grant per skill. Without READ_VOLUME the files look missing ("no such directory", "file does not exist";
+# tested 2026-11-18, docs/evidence/m15-skill-readers.md).
+resource "databricks_grant" "skill_readers" {
+  for_each   = local.skill_readers
+  schema     = "${var.catalog}.${each.value.schema}"
+  principal  = each.value.principal
+  privileges = ["USE_SCHEMA", "READ_VOLUME"]
 }
 
 # Every person or group the kit grants something in the catalog needs USE_CATALOG on it. One resource per principal: databricks_grant

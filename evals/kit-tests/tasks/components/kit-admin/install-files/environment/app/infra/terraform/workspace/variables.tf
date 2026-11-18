@@ -40,7 +40,7 @@ variable "obs_readers" {
 }
 
 variable "model_service_users" {
-  description = "Who may call the org model services through the gateway: your developers' account group, or users. They get USE_SCHEMA on cap_gateway and EXECUTE on each service the kill switch doesn't list, except developer_owned_model_services (plus USE_CATALOG, see catalog_users). The kit's SPs have their own grants; don't list them."
+  description = "Who may call the org model services through the gateway: your developers' account group, or users. They get USE_SCHEMA on cap_gateway; EXECUTE on each service the kill switch doesn't list, except developer_owned_model_services; USE_SCHEMA and READ_VOLUME on the skills schemas cap_skills_beta and cap_skills_stable; READ_VOLUME on the clients volume; and USE_CATALOG (see catalog_users). The kit's SPs have their own grants; don't list them."
   type        = list(string)
 }
 

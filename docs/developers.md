@@ -43,8 +43,13 @@ Options you can add to the installer's command: `--no-schedule` skips the update
 your admin says they're installed another way); `--volume <path>` reads the files from another place (only if your admin gives you one).
 
 Before it installs anything, the installer tells you which of these it would do and asks you to confirm when it would take over
-something: a machine already set up for another workspace, or a policy file it didn't install (it keeps each replaced file, and
-`--uninstall-machine` puts it back). Without a terminal to answer, it stops and installs nothing.
+something: a machine already set up for another workspace (`ug`, or Claude Code's machine-wide `managed-settings.json`), or a policy
+file it didn't install (it keeps each replaced file, and `--uninstall-machine` puts it back). Without a terminal to answer, it stops and
+installs nothing.
+
+`ug configure` may also warn "Could not configure Claude Desktop: …" ("No Claude-family models found for Desktop" on macOS, "Open
+Claude Desktop once, then run ug configure again" on Linux). That's expected: the kit sets up Claude Code and Codex, not the Claude
+Desktop app (gap 72 in `docs/gaps.md`).
 
 ## Use it
 ```bash

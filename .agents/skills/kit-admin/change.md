@@ -226,14 +226,16 @@ Terraform, then run the config check.
 
 ### Recipe: add a skill version
 - **Say:** a skill version is a folder, `skills/<name>/v<N>/<name>/SKILL.md` (`skills/README.md`), published to Unity Catalog as the skill
-  `$KIT_CATALOG.cap_skills_stable.<name>-v<N>` (`cap_skills_beta` for a beta channel) and named in the config's `skills.names`. Say three
-  limits before anything else:
+  `$KIT_CATALOG.cap_skills_stable.<name>-v<N>` (`cap_skills_beta` for a beta channel) and named in the config's `skills.names`. Say these
+  three things before anything else:
   - **Storage:** the upload fails on a Default Storage catalog (gap 41: `501 … not supported for this skill's storage location`).
     Pre-flight check 3 can't tell the two kinds apart, so ask the admin how the kit catalog was made. On Default Storage, stop here:
-    the skill goes on the open list.
-  - **Readers:** developers need `USE_CATALOG`, `USE_SCHEMA` on the skill's schema and `READ_VOLUME` on the skill to download it, and the
-    kit's Terraform doesn't grant those yet (untested: publishing is blocked in the kit's own workspace by gap 41). Until it does, a
-    published skill reaches only its owner, `cap-ci`: say so, and put the grants on the open list.
+    the skill goes on the open list. On a catalog with customer storage, the publish steps below and the reader grants have worked;
+    a developer's `ug configure` installing the skill is untested.
+  - **Readers:** Terraform gives `model_service_users` and `cap-probe` `USE_SCHEMA` and `READ_VOLUME` on both skills schemas, which
+    covers every version published there. The config names the skill for everyone, but anyone outside `model_service_users` can't
+    download it without the same two grants and `USE_CATALOG`. Without `READ_VOLUME` the files look missing ("no such directory",
+    "file does not exist"), not forbidden.
   - **Machines:** skills don't reach MDM machines (gap 62). Without MDM, the updater's `ug configure` installs the published config's
     skills within 15 minutes.
 - **Ask:** the skill's name and content (from the admin); whether to measure it first (a component task, `evals-reference.md`).
@@ -248,12 +250,13 @@ Terraform, then run the config check.
   databricks ai-gateway finalize-skill skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V -o json | jq -c '{name, bundle_name, description}'
   ```
   Finalize again after every change to the folder. A failed upload leaves an empty skill: `databricks ai-gateway delete-skill
-  skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V`. Done when, in the same terminal (the admin's own profile can't read the schema):
+  skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V`. Done when, in the same terminal (`cap-ci` owns the schema, so it can read the skill at once):
   `databricks ai-gateway get-skill skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V -o json | jq -r .bundle_name` prints the skill's name.
-  Untested in the kit end to end (gap 41).
-- **Ship,** only once developers can read it (the readers limit above): `skills.names` in the config, then Terraform (it publishes the
-  config). Done when: `true` once the config check prints `no drift` (`skills`).
-- **Check:** the config check, then a developer's `ug configure` lists the skill.
+  Untested in the kit as `cap-ci` and in `cap_skills_*` (tried as a catalog owner in a scratch schema, `docs/evidence/m15-skill-readers.md`).
+- **Ship:** `skills.names` in the config, then Terraform (it publishes the config; the reader grants are already there). Done when:
+  `true` once the config check prints `no drift` (`skills`).
+- **Check:** the config check, then a developer's `ug configure` lists the skill. Untested in the kit (a developer's `ug configure`
+  installing a published skill hasn't run).
 
 ## External providers
 
