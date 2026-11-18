@@ -3,6 +3,10 @@
 This page sets up Claude Code and Codex on your machine through your company's Databricks workspace, at the versions your admin
 chose, and keeps them current. Your admin sends it with three values filled in: the workspace URL, the catalog and the environment.
 
+> **Don't run this on a machine that already has another coding-agent setup; it switches every running session.** Claude Code and
+> Codex sessions open on the machine pick up the kit's settings, and the installer asks before it takes over a setup for another
+> workspace or a machine-wide file it didn't install. On a company laptop, ask your admin first.
+
 On a machine your company manages with MDM, everything is already installed: run `UG_SKIP_OS_SETTINGS=1 ug claude` or
 `UG_SKIP_OS_SETTINGS=1 ug codex`, and the first launch opens a browser to sign in. The rest of this page is for machines without MDM.
 
@@ -11,7 +15,8 @@ On a machine your company manages with MDM, everything is already installed: run
 - `curl`, `git`, `tar`, and Node.js 18 or later with `npm`.
 - The Databricks CLI, any recent version, to start with (on macOS: `brew tap databricks/tap && brew install databricks`). The installer
   then installs the version your admin pinned.
-- `sudo` on your machine, for the policy files (below): once, and again when your admin changes them.
+- `sudo` on your machine, for the policy files (below). The installer asks for it before it installs anything, and only if the policy
+  files change. Run it in a terminal, as yourself (not with `sudo`): without a terminal it refuses, and installs nothing.
 - Access from your admin: you're in the group that may use the coding agents.
 
 ## Install
@@ -23,10 +28,12 @@ On a machine your company manages with MDM, everything is already installed: run
    ```bash
    databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/clients/install.sh --profile coding-agents | bash -s -- --profile coding-agents --env <env>
    ```
-   It asks for your password once, for `sudo`, when it installs the policy files.
-3. Put `~/.local/bin` first on your `PATH`, for example in `~/.zshrc` or `~/.bashrc`, then open a new terminal:
+   It asks for your password for `sudo` when it installs or removes the policy files (again once your `sudo` session has expired).
+3. Put `~/.local/bin` first on your `PATH`, and set `UG_SKIP_OS_SETTINGS=1`, in `~/.zshrc` or `~/.bashrc` (the installer prints both
+   lines at the end; it doesn't edit your shell files), then open a new terminal:
    ```bash
    export PATH="$HOME/.local/bin:$PATH"
+   export UG_SKIP_OS_SETTINGS=1
    ```
 
 `coding-agents` is the name of this sign-in (a Databricks CLI profile). Any name works if you use the same one everywhere on this page.
@@ -35,12 +42,19 @@ If the installer says it can't read a file, ask your admin to check that you're 
 Options you can add to the installer's command: `--no-schedule` skips the updater; `--no-policies` skips the policy files (only if
 your admin says they're installed another way); `--volume <path>` reads the files from another place (only if your admin gives you one).
 
+Before it installs anything, the installer tells you which of these it would do and asks you to confirm when it would take over
+something: a machine already set up for another workspace, or a policy file it didn't install (it keeps each replaced file, and
+`--uninstall-machine` puts it back). Without a terminal to answer, it stops and installs nothing.
+
 ## Use it
 ```bash
-ug claude
-ug codex
+UG_SKIP_OS_SETTINGS=1 ug claude
+UG_SKIP_OS_SETTINGS=1 ug codex
 ```
-Both use the workspace's models, and the MCP servers and skills your admin chose.
+Both use the workspace's models, and the MCP servers and skills your admin chose. The variable is required (step 3 puts it in your
+shell profile): without it, an interactive `ug claude` or `ug codex` writes the machine-wide Claude Code and Codex settings through
+`sudo`, which is a prompt in your terminal, and that changes the kit's own policy files (`/etc/codex/managed_config.toml` is merged
+into).
 
 ## Staying current
 An updater runs the installer every 15 minutes, and when you log in (macOS) or start the machine (Linux): a LaunchAgent on macOS,
@@ -51,6 +65,8 @@ workspace's MCP servers and skills. A new model also changes the policy files, s
 - **Your sign-in expired:** `databricks auth login --profile coding-agents`. This notice comes at most every 6 hours; it also comes
   when the machine can't reach the workspace.
 - **It can't find Node** (for example after you switched Node versions with nvm): run the installer again, as the notice says.
+- **`ug` points at another workspace** (you ran `ug configure` for your own): the updater pauses. It doesn't switch `ug` back. Run the
+  installer again to take the machine back, or `--uninstall`.
 
 To update now: `bash ~/.local/share/cap-kit/install.sh --update`. The updater's log is `~/.local/state/cap-kit/update.log` (on macOS,
 also `~/Library/Logs/cap-kit-updater.log`). On Linux, notices need `notify-send`; without it, they're only in the log. Where there's no
@@ -69,6 +85,13 @@ In your home folder, without `sudo`:
   `~/.config/cap-kit/install.conf`, and `~/Library/LaunchAgents/com.databricks.cap-kit.updater.plist` (macOS) or
   `~/.config/systemd/user/cap-kit-updater.service` and `.timer` (Linux).
 
+`ug` writes no machine-wide file, because the installer runs it with `UG_SKIP_OS_SETTINGS=1`. The installer moves a `claude`, `codex` or
+`databricks` it didn't install aside (`~/.local/bin/<name>.before-cap-kit`). Machine-wide, `/etc/cap-kit/` (root-owned) holds a record
+of the policy files the kit wrote, with their checksums, and the originals it replaced. ug's own workspace policy file
+(`/etc/unitygateway/managed-settings.json`) is backed up and removed for any workspace, because ug would keep reading it and never take
+the kit's configuration. `--no-policies` leaves it alone, and then ug uses that file's workspace, models and MCP servers instead of this
+one.
+
 Machine-wide, with `sudo`, and only when they differ from what's there: the policy files, in
 `/Library/Application Support/ClaudeCode/managed-settings.d/` (macOS) or `/etc/claude-code/managed-settings.d/` (Linux) for Claude Code,
 and `/etc/codex/` for Codex. They hold your admin's settings: the workspace's gateway and models, the MCP servers you may use, and rules
@@ -77,34 +100,46 @@ such as no bypass-permissions mode and no auto-update. They apply to every user 
 What the workspace allows you (which models, how many requests) is decided on the workspace, not by these files.
 
 ## Remove it
-Stop the updater:
+Removing has two parts. Your part needs no `sudo`:
 ```bash
-# macOS
-launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.databricks.cap-kit.updater.plist
-rm ~/Library/LaunchAgents/com.databricks.cap-kit.updater.plist
-# Linux
-systemctl --user disable --now cap-kit-updater.timer
-rm ~/.config/systemd/user/cap-kit-updater.service ~/.config/systemd/user/cap-kit-updater.timer
-systemctl --user daemon-reload
+bash ~/.local/share/cap-kit/install.sh --uninstall
 ```
+It stops and removes the updater, your Claude Code, Codex, Databricks CLI and `ug`, and puts back what the installer moved aside for
+you (your `claude`, `codex` and `databricks`, a previous `ug`). It removes `uv` only if the installer installed it (uv's PATH line in your
+shell profile stays). It leaves `~/.ucode` (`ug`'s settings) and what `ug` added to Claude Code's and Codex's user settings. It never
+touches a machine-wide file, and no other user's account is affected by it.
 
-Remove the tools and the updater's files. A Databricks CLI you installed yourself, somewhere else, stays:
+The machine-wide part is the policy files, and ug's workspace policy file if the kit moved it aside. It needs `sudo`, and root never
+runs a copy of the installer that a user could have changed: `--uninstall` offers the machine part at the end of the same run (using
+`sudo` for each change), and later it runs straight from the volume, with no file in between. `--uninstall` prints that command at the
+start, before it removes the pinned Databricks CLI, so running it later needs a Databricks CLI: one you installed yourself, or an
+admin's:
 ```bash
-uv tool uninstall unity-gateway
+databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/clients/install.sh --profile coding-agents | /usr/bin/sudo -H /bin/bash -p -s -- --uninstall-machine
+```
+It ends with `machine-wide part done`; without that line nothing was removed (for example, the Databricks CLI couldn't read the file and
+said why). An admin doing this for someone uses the kit's own volume path, as above, not one another user printed.
+
+Once it has `sudo`, it lists the other people on the machine whose account appears to have the kit (a list from the system's accounts, so
+it can miss some domain accounts, and it's information, not a guarantee), and asks you to confirm before it removes anything. Without a
+terminal it refuses unless you add `--yes`. For each file it recorded, it removes the file if its checksum still matches what the kit
+wrote, and puts back the newest original it kept (with its owner and mode). A file someone has changed by hand is left, and older
+backups are listed in `/etc/cap-kit/replaced/`, never deleted.
+
+- **A laptop with one user:** answer yes when `--uninstall` offers the machine part, and it asks for `sudo` next. Answering no leaves
+  everything in place; the volume command removes the machine-wide files later.
+- **A shared machine:** leave the machine part to whoever administers it, with the volume command. Your own uninstall still works
+  without them.
+- **A trade-off:** a file that config management or MDM already wrote, identical to the kit's copy, is adopted into the record with no
+  original kept. `--uninstall-machine` removes it like any other kit file.
+
+`--uninstall` leaves a `claude`, `codex`, `databricks` or `uv` in `~/.local/bin` that it has no record of installing, and names it with
+these commands: on a machine set up by an installer before this one, which kept no record (it removes `ug`, which that installer did
+record), or for a tool that was there before the installer ran. It can't tell them from tools you installed yourself. If they're the
+kit's, remove them yourself:
+```bash
 npm uninstall -g --prefix ~/.local @anthropic-ai/claude-code @openai/codex
-rm -f ~/.local/bin/databricks
-rm -rf ~/.local/share/cap-kit ~/.local/state/cap-kit ~/.config/cap-kit ~/Library/Logs/cap-kit-updater.log
+rm ~/.local/bin/databricks
+rm ~/.local/bin/uv ~/.local/bin/uvx   # only if you don't use uv otherwise
 ```
-
-If the installer moved an earlier `claude` or `codex` aside, it's `~/.local/bin/claude.before-cap-kit` (or `codex.before-cap-kit`): move it
-back if you want it. If the installer installed uv, it's `~/.local/bin/uv` and `uvx`, and uv's installer added `~/.local/bin` to your
-shell profile; remove them if you don't use uv otherwise.
-
-Remove the policy files:
-```bash
-sudo rm -f "/Library/Application Support/ClaudeCode/managed-settings.d/"*-cap-*.json   # macOS
-sudo rm -f /etc/claude-code/managed-settings.d/*-cap-*.json                            # Linux
-sudo rm -f /etc/codex/managed_config.toml /etc/codex/model-catalog.json /etc/codex/requirements.toml
-```
-
-`ug`'s settings in `~/.ucode`, and what it added to Claude Code's and Codex's user settings, stay until you delete them.
+A `claude` or `codex` that installer moved aside is still `~/.local/bin/<name>.before-cap-kit`: rename it back if you want it.

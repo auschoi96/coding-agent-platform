@@ -702,10 +702,14 @@ kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`)
    databricks fs cat dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/clients/install.sh --profile coding-agents | bash -s -- --profile coding-agents --env $KIT_ENV
    ```
    Run them yourself first, on a test machine or container; that needs you in `KIT_DEVELOPERS`, as step 0 suggests. Developers launch
-   with `ug claude` or `ug codex`.
+   with `UG_SKIP_OS_SETTINGS=1 ug claude` or `UG_SKIP_OS_SETTINGS=1 ug codex` (they export the variable in their shell profile;
+   `docs/developers.md`).
 2. **What it installs.** Per user, in `~/.local` and without `sudo`: the Databricks CLI, Claude Code and Codex at `client.json`'s
-   versions, `uv` if it's missing, and `ug` at `ug.commit`. Then it runs `ug configure --profile <profile>`, which sets up the
-   workspace's models, MCP servers and skills. Then the policy files, machine-wide with `sudo`, and only those that differ from what's
+   versions, `uv` if it's missing, and `ug` at `ug.commit`. Then it runs `ug configure --profile <profile>` with
+   `UG_SKIP_OS_SETTINGS=1`, which sets up the workspace's models, MCP servers and skills and writes nothing machine-wide: `ug`'s
+   workspace policy (`/etc/unitygateway/managed-settings.json`) and its Claude Code and Codex managed settings stay unwritten, so the
+   policy files below are the only machine-wide files the kit writes (`ug`'s guide: `managed_settings_skipped` in
+   `src/ucode/managed_files.py` at `ug.commit`). Then the policy files, machine-wide with `sudo`, and only those that differ from what's
    there:
 
    | Tool | Files from the volume (the repository's paths) | Where they go |
@@ -716,25 +720,50 @@ kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`)
    It installs both harnesses and both sets of files, whichever harnesses the config enables. `policy_tiers` applies to every machine
    of the environment. The tracing tier also needs its plugin fetched once per machine, which the installer doesn't do
    (`policies/claude/README.md`).
+
+   Before it installs anything, it reads what would change and refuses, installing nothing, when it has no terminal to answer: for a
+   `sudo` it can't get without one, or to take over a machine already set up for another workspace (`ug` set to it, or a Claude Code
+   machine-wide settings file) or a policy file it didn't install. In a terminal it asks first. A replaced file is kept under
+   `/etc/cap-kit/replaced/` (with its owner and mode), and `--uninstall-machine` puts it back. A `claude`, `codex` or `databricks` it
+   moved aside in a user's `~/.local/bin` is per user: that user's `--uninstall` puts it back. The kit's machine-wide files are listed
+   in `/etc/cap-kit/record` (path, checksum and the original's backup). A file that already matches the published copy is adopted into
+   the record during a run with `sudo` cached (or as root), without a question; it has no original kept, so the machine part removes it.
+   Removal is two parts: `--uninstall` is per user and needs no `sudo`, and `--uninstall-machine` (with `sudo`) removes the machine-wide
+   files whose checksum still matches, after listing the other users who appear to have the kit. ug's own workspace policy file
+   (`/etc/unitygateway/managed-settings.json`) is backed up and removed for any workspace, so ug takes the kit's configuration;
+   `--no-policies` leaves it alone.
 3. **The updater.** The installer sets up an updater, a LaunchAgent `com.databricks.cap-kit.updater` on macOS or a systemd user timer
    `cap-kit-updater` on Linux, which runs the published installer with `--update` every 15 minutes and at login (macOS) or boot (Linux).
    It never prompts. It installs the versions `client.json` pins, and runs `ug configure` again when the published config changes (gap
    65). A policy file change it can't install without `sudo` becomes one desktop notice, and the developer runs the installer again;
-   an expired sign-in (or a machine that can't reach the workspace) brings a notice at most every 6 hours until they sign in again. So once Terraform has published a change, new versions
-   and config changes reach machines within 15 minutes, and policy files (a model change touches the routing file, which carries
-   Claude Code's model list) when each developer runs the installer after the notice. The log is `~/.local/state/cap-kit/update.log`
-   on each machine.
+   while the change waits, it checks for cached `sudo` at most once an hour with `sudo -n`, which the sudo log records as a failed
+   attempt (also for users without `sudo`; `clients/README.md`). An expired sign-in (or a machine that can't reach the workspace) brings
+   a notice at most every 6 hours until they sign in again. It pauses while `ug` points at another workspace, rather than switching `ug`
+   back. So once Terraform has published a change, new versions and config changes reach machines within 15 minutes, and policy files (a
+   model change touches the routing file, which carries Claude Code's model list) when each developer runs the installer after the
+   notice. The log is `~/.local/state/cap-kit/update.log` on each machine.
 
 Options: `--no-schedule` (no updater), `--no-policies` (no machine-wide files), `--volume <path>` (another copy of the files),
-`--update` (the updater's mode). Without `--profile`, it runs as whatever identity the `DATABRICKS_*` environment gives, with
+`--update` (the updater's mode), `--uninstall` (this user's part, no `sudo`: their tools and updater, nothing machine-wide),
+`--uninstall-machine` (the machine-wide part, with `sudo`: the recorded files and their originals, after listing the other users who
+appear to have the kit; run it as root or with `sudo -H /bin/bash`, and it refuses without a terminal unless `--yes` is added).
+Developers run the uninstalls as `docs/developers.md` says: `--uninstall` offers the machine part in the same run, and for later, or for
+whoever administers the machine, it prints a command that pipes the published installer from the volume (`databricks fs cat`) into
+`/usr/bin/sudo -H /bin/bash -p -s -- --uninstall-machine`, so root runs the published copy, never a file a user could change (use your
+own volume path, not one a user printed); that needs a Databricks CLI, because `--uninstall` removes the pinned one, and it ends with
+`machine-wide part done`. Except with `--uninstall-machine`, the installer refuses to run as root on macOS, and as root in a home,
+`~/.local`, `~/.config` or Node folder that anyone but root can write (macOS's `sudo` keeps the caller's `HOME`; a root install still
+trusts the system's Node and npm files): developers run it as themselves, and it asks for `sudo`. Without `--profile`, it runs as whatever identity the `DATABRICKS_*` environment gives, with
 `DATABRICKS_BEARER` for `ug`: that's how CI runs it as `cap-probe`, and how a headless machine would run it as a service principal.
 
-**Fleets that already manage files.** Configuration management on Linux can keep writing the policy files above: the installer installs
-only the files that differ from what's there. To install the rest without the installer as well, use the same versions: Claude Code,
-Codex and the Databricks CLI at `client.json`'s versions before the first `ug configure` (which otherwise installs the latest of each,
-the Databricks CLI with `sudo`), and `ug` per user with `uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"`
-(`ug.tag`, the same commit as `ug.commit`). Then nothing updates them: reinstall after each change to `client.json`, have developers
-run `ug configure` again after each config change (gap 65), and push the routing file again after each model change.
+**Fleets that already manage files.** Configuration management on Linux can keep writing the policy files above: a file that already
+matches the published copy is adopted without a question, and the installer writes only the files that differ. To install the rest
+without the installer as well, use the same versions: Claude Code, Codex and the Databricks CLI at `client.json`'s versions before the
+first `ug configure` (which otherwise installs the latest of each, the Databricks CLI with `sudo`), and `ug` per user with
+`uv tool install --force "git+https://github.com/databricks/unity-gateway@v0.2.1"` (`ug.tag`, the same commit as `ug.commit`), and
+`ug configure` with `UG_SKIP_OS_SETTINGS=1` as the installer does. Then nothing updates them: reinstall after each change to
+`client.json`, have developers run `ug configure` again after each config change (gap 65), and push the routing file again after each
+model change.
 
 **Check:** the versions match `client.json`, and `ug claude` (or `ug codex`) opens a session on the kit's gateway. That session appears in
 `cap_obs.agent_sessions` about 25 minutes later (step 6). Without MDM, the updater line reads `loaded` or `enabled` after the installer runs.

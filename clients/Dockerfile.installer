@@ -1,5 +1,5 @@
 # The installer's test machine (.github/workflows/installer.yml): stock Ubuntu with only what clients/install.sh expects a developer
-# machine to have (curl, git, tar, Node with npm) and a Databricks CLI older than the pin, as a developer might have; no harnesses, no
+# machine to have (curl, git, tar, sudo, Node with npm) and a Databricks CLI older than the pin, as a developer might have; no harnesses, no
 # ug, no policy files. Build from the repo root: docker build -f clients/Dockerfile.installer .
 FROM ubuntu:24.04
 
@@ -7,19 +7,21 @@ ARG NODE_VERSION=22.14.0
 ARG BOOTSTRAP_CLI=1.20.0
 
 RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git sudo \
  && rm -rf /var/lib/apt/lists/*
 
+# --no-same-owner: as root, tar keeps the archive's owners (uid 1001 in Node's), and the first user CI adds would own /usr/local/bin.
 RUN arch="$(dpkg --print-architecture | sed 's/^amd64$/x64/')" \
  && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${arch}.tar.gz" \
-  | tar -xz -C /usr/local --strip-components=1 \
+  | tar -xz --no-same-owner -C /usr/local --strip-components=1 \
  && node --version && npm --version
 
 RUN arch="$(dpkg --print-architecture)" base="https://github.com/databricks/cli/releases/download/v${BOOTSTRAP_CLI}" \
  && tgz="databricks_cli_${BOOTSTRAP_CLI}_linux_${arch}.tar.gz" \
  && curl -fsSL -o "/tmp/$tgz" "$base/$tgz" && curl -fsSL -o /tmp/sums "$base/databricks_cli_${BOOTSTRAP_CLI}_SHA256SUMS" \
  && (cd /tmp && grep " $tgz\$" sums | sha256sum -c -) \
- && tar -xzf "/tmp/$tgz" -C /usr/local/bin databricks && rm -f "/tmp/$tgz" /tmp/sums \
- && databricks --version
+ && tar -xzf "/tmp/$tgz" --no-same-owner -C /usr/local/bin databricks && rm -f "/tmp/$tgz" /tmp/sums \
+ && databricks --version \
+ && [ -z "$(find /usr/local -not -user 0 | head -1)" ]
 
 COPY clients/install.sh /opt/cap/install.sh

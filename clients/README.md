@@ -7,12 +7,27 @@ kit's Claude Code drop-ins: routing from `policies/claude/<env>/managed-settings
 `ug` is provisioned at run time by ug's official MDM bootstrap (`databricks/unity-gateway` at `config/dev/client.json`'s `ug.tag`;
 `scripts/mdm-bootstrap.sh`, checksum-pinned) and used unchanged.
 
-`install.sh` is the developer installer for machines without MDM (`docs/quickstart.md` step 8; custom code): it installs the
-pinned Databricks CLI, Claude Code, Codex and `ug` per user, runs `ug configure`, installs the policy files with `sudo` when they
-change, and sets up an updater (launchd or a systemd user timer) that runs it with `--update` every 15 minutes. It reads everything
-from the volume `cap_gateway.clients`, where Terraform publishes it (`infra/terraform/workspace/clients.tf`). `Dockerfile.installer`
-is its test machine: `.github/workflows/installer.yml` runs it as `cap-probe` and checks the pins, the policy files, a real call
-through each harness and the updater.
+`install.sh` is the developer installer for machines without MDM (`docs/quickstart.md` step 8; custom code): it installs the pinned
+Databricks CLI, Claude Code, Codex and `ug` per user, runs `ug configure` with `UG_SKIP_OS_SETTINGS=1` (so `ug` writes no machine-wide
+file), installs the policy files with `sudo` when they change, and sets up an updater (launchd or a systemd user timer) that runs it
+with `--update` every 15 minutes. It reads everything from the volume `cap_gateway.clients`, where Terraform publishes it
+(`infra/terraform/workspace/clients.tf`). Before it changes anything it checks what it would take over (another workspace's setup, a
+policy file it didn't install) and refuses without a terminal to confirm; a replaced file is kept under `/etc/cap-kit/replaced/`. Its
+machine-wide files are recorded in `/etc/cap-kit/record` (path, checksum, original). `--uninstall` removes this user's part with no
+`sudo`: their tools and the updater, and it puts back any `claude`, `codex` or `databricks` it moved aside; it offers the machine part
+in the same run, after `sudo`, and prints the command for later, which pipes the published copy from the volume into
+`/usr/bin/sudo -H /bin/bash -p -s`. Root never runs a file a user could change: the machine part uses only the system's `PATH` and reads
+`install.conf` as data, `sudo` and every command through it are absolute paths (macOS's `sudo` keeps the caller's `HOME` and `PATH`),
+and as root the installer runs only on Linux, on root's `PATH`, in a home whose `~/.local`, `~/.config` and Node folder only root can
+write. A root install still trusts the system's Node and npm: the check covers their folders, not each file in them. `--uninstall-machine` (with `sudo`) removes the machine-wide part: the recorded files whose checksum still matches, each with its
+newest original put back, after listing the other users who appear to have the kit. It also backs up and removes ug's workspace policy
+file for any workspace (`--no-policies` leaves it alone). The updater pauses while `ug` points at another workspace. While a policy
+change waits for `sudo`, the updater checks for `sudo` at most once an hour; each check is a `sudo -n` call that the sudo log records as
+a failed attempt, for any user with a change waiting, including users without sudo (security monitoring may see these lines). The
+updater never prompts for it. `Dockerfile.installer` is its test machine: `.github/workflows/installer.yml` runs it as `cap-probe` and
+checks the pins, the policy files, that `ug` writes no machine-wide file, a real call through each harness, the updater, the refusals
+without a terminal (root with a foreign file, a user whose sudo needs a password, a user without sudo), a takeover followed by both
+uninstalls, and two users (a 0750 home included) where the first user's uninstall leaves the other's files.
 
 ```bash
 docker build -f clients/Dockerfile -t cap/client-e2e:dev .     # from the repo root
