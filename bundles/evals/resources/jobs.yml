@@ -358,17 +358,13 @@ resources:
         platform's own provider, whose fixed User-Agent misreports the Codex version in the usage rows, and gets its Genie MCP server.
         Results are rows in cap_evals.harbor_trials (gateway usage joined in cap_evals.harbor_trial_usage) and an MLflow run in the eval
         experiment; Harbor's own telemetry and Codex's analytics are off. Excluded trials are re-run once, the integrity task scans each trajectory
-        (see cap-harbor-regression), and the gate task tags the MLflow run with its verdict against the baseline and records it in cap_evals.harbor_gate_results (see cap-harbor-regression). Runs
-        nightly with it.
+        (see cap-harbor-regression), and the gate task tags the MLflow run with its verdict against the baseline and records it in cap_evals.harbor_gate_results (see cap-harbor-regression). No
+        nightly schedule (Austin, 2026-11-19): it runs after an applied change (cap-evals-on-change) and by hand.
       run_as:
         service_principal_name: ${var.eval_application_id}
-      # Up to 3 runs at once, so a manual run doesn't make the canary queue (queue time counts against the harbor task's timeout)
+      # Up to 3 runs at once, so a manual run doesn't make a change run queue (queue time counts against the harbor task's timeout)
       # and comparison rounds don't wait on each other.
       max_concurrent_runs: 3
-      schedule:
-        quartz_cron_expression: ${var.canary_cron}
-        timezone_id: UTC
-        pause_status: ${var.canary_pause_status}
       parameters:
         - name: suite
           default: ${var.eval_suite}
@@ -382,7 +378,7 @@ resources:
           default: "4"
         - name: baseline_run_ids
           default: ""
-        # Set by cap-evals-on-change (its run ID) when an applied change started this run; empty for the nightly canary and manual runs.
+        # Set by cap-evals-on-change (its run ID) when an applied change started this run; empty for manual runs.
         - name: change_ref
           default: ""
         # As in cap-harbor-regression.

@@ -47,8 +47,8 @@ Print this box, with the numbers for this environment (the current suite's task 
 > **How the evals work.** Two Jobs, one per harness (Claude Code and Codex), run a suite of coding tasks, each in a fresh Databricks
 > sandbox, through your org's model services and with what you publish to developers (MCP servers, skills, the policy tier). A task is
 > a real piece of work, such as fixing a bug or adding a feature, and tests grade it, not a model. Each run does every task 5 times per
-> harness. Once you turn the runs on (they ship off), every night and after every change you ship, a gate compares the run with the
-> runs before it. It
+> harness. Once you turn the runs on (they ship off), every night (Claude Code) and after every change you ship (both), a gate compares
+> the run with the runs before it. It
 > flags a drop in the pass rate, a rise in tokens, or a task that always passed now failing. That's how you see whether a change is safe
 > to roll out before your developers notice it.
 >
@@ -81,8 +81,9 @@ the decisions file. "I don't know" takes the default; "later" stops the intervie
    it." Default: none.
 5. **The public tasks.** "Keep the 10 public tasks alongside yours? They catch harness breakage your own tasks may not exercise."
    Default: keep.
-6. **The budget.** "What may a night cost, for both harnesses together? The current suite costs about $13.50, and each run after a change
-   costs the same again." Default: about $13.50. The suite's size follows from it: a night costs about $1.35 per task.
+6. **The budget.** "What may a run cost? The nightly runs Claude Code only: the current suite costs about $4.30 a night. Each run after
+   a change runs both harnesses: about $13.50." Default: those. The suite's size follows from it: about $0.43 per task a night, and
+   $1.35 per task for a change run.
 
 When the kit has run in this workspace for a while, offer one more source (after a yes; aggregates only, `evals-reference.md`, "Session
 hint"): which tools, MCP servers and skills developers' sessions used in the last 30 days. It suggests work types to ask about; it never

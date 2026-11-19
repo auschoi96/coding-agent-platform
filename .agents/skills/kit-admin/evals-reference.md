@@ -28,7 +28,8 @@ and the coding-agent config, so developers never get it.
    `no_baseline`; from the second on the gate compares with up to 3 earlier runs.
 4. **Cost and time, before every run with a real agent.**
    - The default suite's trials cost about $0.09 per Claude Code trial and $0.18 per Codex trial at list price: about $1.35 per task
-     per night for both Jobs at 5 attempts, $13.50 for its 10 tasks (`docs/evidence/m15-calibration.md`, "Cost and time").
+     per run of both Jobs at 5 attempts, $13.50 for its 10 tasks; the nightly runs Claude Code only, about $4.30
+     (`docs/evidence/m15-calibration.md`, "Cost and time").
    - The admin's own tasks: estimate from their tokens against the default suite's (about 126k input and 4k output per Claude Code
      trial, 147k and 4k per Codex trial). Not from the usage view's `est_list_cost`, which splits each day's bill by total tokens and can
      be off about five times either way for one run.

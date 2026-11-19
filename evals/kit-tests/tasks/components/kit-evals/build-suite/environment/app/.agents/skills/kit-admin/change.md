@@ -341,10 +341,10 @@ app's checks (`admin-app.yml`).
 - **Nightly run** (the default suite, `suites/calibrated.yaml`): **Edit:** `canary_pause_status` and `canary_cron` in the `bundles/evals`
   target. The default suite needs no task images: each trial replays its task's Dockerfile, so Sandboxes need outbound access to the
   Ubuntu package archive. It ships paused, so turning it on is the admin's acceptance of its cost: keep it paused until quickstart step
-  6's two oracle checks pass, ask, and say what it costs (about $13.50 a night at
-  list price for both Jobs: about $4.30 for Claude Code and $9.20 for Codex). Done when: `true` once `grep` finds the admin's answer. **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
-  `databricks jobs get <job ID> -p P -o json | jq -r .settings.schedule.pause_status` shows the admin's answer for both
-  `cap-harbor-regression` and `cap-harbor-codex` (one variable drives both; check the field once against the live response).
+  6's two oracle checks pass, ask, and say what it costs (about $4.30 a night at
+  list price: the nightly runs the Claude Code Job only; each after-change run runs both Jobs, about $13.50). Done when: `true` once `grep` finds the admin's answer. **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
+  `databricks jobs get <job ID> -p P -o json | jq -r .settings.schedule.pause_status` shows the admin's answer for
+  `cap-harbor-regression` (the Codex Job has no nightly schedule; check the field once against the live response).
 - **After-change run:** the Job `cap-evals-on-change` starts both eval Jobs on their default suite after an applied change (playbook,
   "Nightly canary, and runs after a change"). First check this kit version has it: `[ -f bundles/evals/resources/on_change.yml ] && echo
   true`. If not, the admin starts runs by hand after each change (`operate.md`, "Run an eval"), and you say so.
