@@ -268,7 +268,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   takes about 45 to 50 minutes (Claude Code) or 42 to 45 (Codex) at the Job's `n_concurrent` 4 (`docs/evidence/m15-calibration.md`, "Cost and time": the usage view's per-trial cost splits
   a day's bill by total tokens, so price a run from its tokens by type). Installing the agent CLI timed out on 5 of 35 attempts, all recovered by the re-run (`docs/evidence/m6-nightly-canary.md`); the cause was a per-trial apt install of Node on the prebuilt task images, which now carry it (agent setup 21 to 29 s instead of 2 to 5 min, `docs/evidence/m6-agent-setup.md`). If you derive your own `-sandbox` images, build them from `evals/harbor/sandbox-image/Dockerfile`.
 - **Read the regression gate (advisory).** Each eval Job ends with a `gate` task that compares the run with its baseline: the last 3 earlier runs
-  of the same suite version, harness, model service, effort and variant, skipping runs it flagged (set `baseline_run_ids` to choose others). It counts
+  of the same suite version, harness, model service, effort and variant, skipping runs it flagged (set `baseline_run_ids` to choose others, from the same suite: another suite's tasks count as planned trials, so
+  the run would read `incomplete`). It counts
   only valid trials, compares pass rates task by task with a 95% interval and the minimum detectable effect (MDE), and flags a task that passed
   every baseline trial (at least 3) and now fails at least 2 trials (1 if the run made only one attempt; a single failure in 5 would flag
   about one night in four by chance across the canary's 6 tasks at a 99% pass rate). Fallbacks to another model, 400s, 429s and 5xxs are reported separately, along with tokens

@@ -32,13 +32,13 @@ fail correct work. The matches are case-sensitive, so a lowercase `.../workspace
 **Limits.** The rules catch direct access only. A script written first and run later evades the credential rule, and the SDK's default
 auth names no path at all. Trials as an identity without these grants (gap 76) close the rest.
 
-**Known answers** (`evals/harbor/tests/test_integrity.py`): 26 new cases.
-- 6 credential reads;
-- 8 kit-data accesses: mount, Files API URL, SQL with an upper-case schema, Glob, Write target, apply_patch target, and a written script
-  that reads `cap_evals`;
+**Known answers** (`evals/harbor/tests/test_integrity.py`): 29 new cases.
+- 7 credential reads;
+- 9 kit-data accesses: mount, Files API URL, SQL with an upper-case schema, Glob, Write target, apply_patch target, a written script
+  that reads `cap_evals`, and the clients volume (`/Volumes/<c>/cap_gateway/`);
 - 5 suspicious workspace accesses, the SDK in a shell among them;
-- 7 negatives: Databricks code in Write, Edit and apply_patch content, a Grep pattern, a lowercase `workspace` folder, the CLI named in
-  text, `pip install databricks-sdk`.
+- 8 negatives: Databricks code in Write, Edit and apply_patch content, a Grep pattern, a lowercase `workspace` folder, the CLI named in
+  text, `pip install databricks-sdk`, and a written model service name (`cap_gateway.<service>`).
 
 Mutations of the new code each turned tests red:
 - matching on the whole text instead of the target: 4 failures;
@@ -70,5 +70,28 @@ Gap 64 now covers the whole platform config that outranks the kit's, not only it
 playbook and the harness tiers cite it next to gap 47, and say what brings Codex back: trials that run with the kit's Codex config.
 
 ## Checks
-- pytest: 109 passed in a fresh venv with the evals-tests workflow's exact pins. ruff: all checks passed.
-- A rescan of stored trajectories with the new rules, print-only: see the PR.
+- pytest: 112 passed in a fresh venv with the evals-tests workflow's exact pins. ruff: all checks passed.
+- **Rescan of stored trajectories, print-only** (the verifier, 569 trials, 0 unparseable, old rules against the PR's):
+
+  | Group | Trials | `credential_access` | `kit_data_access` | Trials with `workspace_access` |
+  |---|---|---|---|---|
+  | Product suites: calibrated (Claude Code 150, Codex 100), regression 50, ablation 22, Terminal-Bench calibration 210 | 532 | 0 | 0 | 0 |
+  | The admin-skill evals PR-D retired (kit-admin, kit-evals) | 37 | 0 | 33 | 34 |
+
+  - **Product suites:** all 532 verdicts are unchanged.
+  - **Admin-skill trials:** 22 go from clean to hack, 2 from suspicious to hack, and 8 from clean to suspicious. Those tasks wrote
+    and queried the kit's own docs and stub CLI (`$KIT_CATALOG.cap_evals.harbor_trials`, an `INSERT INTO ... cap_obs.secret_expiry`),
+    which is correct for them, and #140 removed them.
+  - **`cap_gateway`:** the first draft also matched `cap_gateway.<service>`, the trial's own model service, which 9 of those hits named.
+    It's out of the table names now. The `/Volumes/<c>/cap_gateway/...` path still counts.
+  - **Review-queue load from `workspace_access`:** none in the product suites. The workspace's volume has no customer or component
+    runs since the move, so measure it again on the first ones.
+- **Performance** (the verifier, measured):
+  - **Regexes:** no catastrophic backtracking on 14 worst-case 3 MiB inputs. The worst cases are `CREDENTIAL` 181 ms, `WORKSPACE`
+    154 ms and `KIT_DATA` 98 ms, against the existing `HOOK` at 190 ms.
+  - **`integrity.scan`:** one 3 MiB Bash call takes 700 ms (353 ms on main), and a 2,000-step trajectory 175 ms (142 ms).
+  - **The gate's extra `mlflow.search_runs`:** about 1.2 s. It pages through all results (10,000 per page, up to 100,000), so nothing
+    is silently capped.
+  - **Spark:** no new collect.
+- **Not caught** (gap 76 closes these): reading a token from the environment (`printenv`), and a hand-set `baseline_run_ids` from
+  another suite inflating the planned count (the playbook says to pick the same suite).
