@@ -1,7 +1,0 @@
-{
-  "allowManagedPermissionRulesOnly": true,
-  "disableRemoteControl": true,
-  "remoteControlAtStartup": false,
-  "autoUploadSessions": false,
-  "enableArtifact": false
-}

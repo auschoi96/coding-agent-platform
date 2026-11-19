@@ -12,7 +12,7 @@ include:
 # files, skills) from one wheel that each task installs from the evals_code volume (bundles/core), never from the bundle's /Workspace
 # folder: on a new workspace, serverless reads of /Workspace files can fail with Errno 5 for hours (docs/evidence/m15-evals-from-volume.md).
 # The deploying machine builds it with python3 (3.9 or later, standard library only); the dev target's build adds the kit's own test
-# tasks (evals/kit-tests) and admin skills (.agents/skills). Bundles allow /Volumes only for artifact_path.
+# tasks (evals/kit-tests). Bundles allow /Volumes only for artifact_path.
 workspace:
   artifact_path: /Volumes/${var.catalog}/cap_evals/evals_code
 
@@ -137,8 +137,7 @@ targets:
     workspace:
       host: https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com
       root_path: ${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}
-    # The kit's own dev also ships its test tasks (evals/kit-tests: run them with suite=../kit-tests/suites/<name>.yaml) and the admin
-    # skills their component suites need (skills=.agents/skills).
+    # The kit's own dev also ships its test tasks (evals/kit-tests: run them with suite=../kit-tests/suites/<name>.yaml).
     artifacts:
       kit_evals:
         build: python3 ../../evals/harbor/build_wheel.py --out dist --kit-tests

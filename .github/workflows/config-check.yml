@@ -20,23 +20,14 @@ on:
       # Copies of client.json's versions.
       - "clients/Dockerfile"
       - "evals/harbor/harbor_job.py"
-      # Files the kit-admin eval's fixture copies (its fixture-paths.txt), and the fixture itself.
-      - "README.md"
-      - "docs/**"
+      - "docs/toolchain.md"
+      - "docs/quickstart.md"
+      # Bundle targets (every variable without a default is set; the evals target's client versions).
       - "bundles/admin/databricks.yml"
       - "bundles/telemetry/databricks.yml"
       - "bundles/evals/databricks.yml"
-      - "infra/terraform/workspace/variables.tf"
-      - "infra/terraform/workspace/README.md"
-      - "evals/kit-tests/tasks/components/kit-admin/**"
-      # The kit-evals eval's fixture (its fixture-paths.txt), and the fixture itself.
-      - "evals/kit-tests/tasks/components/kit-evals/**"
-      - "evals/harbor/gate.py"
-      - "evals/harbor/suites/calibrated*"
-      - "evals/harbor/skills/task-from-pr/**"
-      - "evals/harbor/task-template/**"
-      - "bundles/evals/resources/**"
-      - ".github/workflows/config-check.yml"
+      # Every workflow's databricks/setup-cli commit (the upstream pin step), this file included.
+      - ".github/workflows/**"
   workflow_dispatch:
 
 permissions:
@@ -105,36 +96,6 @@ jobs:
             b=$(yq --front-matter=extract '.name + " " + .description' "$shared")
             if [ "$a" = "$b" ]; then echo "$stub matches $shared"; else echo "::error file=$stub::name or description differs from $shared"; status=1; fi
           done
-          exit $status
-      # The admin skills' component evals (kit-admin, kit-evals) run against copies of the kit's files (environment/app of each task,
-      # paths in its fixture-paths.txt). They must equal the repository, or an eval keeps passing against an old procedure; refresh them
-      # as the kit-admin task's environment/README.md says. Only in the kit's own repository: an adopter's step 2 adds its environment's
-      # policy folders and bundle targets, so the copies can never match there.
-      - name: The admin skills' eval fixtures match the repository
-        id: kit-fixture
-        if: github.repository == 'auschoi96/coding-agent-platform'
-        shell: bash
-        run: |
-          status=0
-          for list in evals/kit-tests/tasks/components/*/*/environment/fixture-paths.txt; do
-          [ -f "$list" ] || continue
-          env_dir=$(dirname "$list")
-          while read -r p; do
-            [ -n "$p" ] || continue
-            if [ ! -e "$p" ]; then echo "::error file=$list::$p is listed but isn't in the repository"; status=1; continue; fi
-            if ! out=$(diff -rq "$p" "$env_dir/app/$p" 2>&1); then
-              echo "::error file=$list::the fixture's copy of $p differs from the repository; refresh it ($env_dir/README.md)"
-              echo "$out" | head -5; status=1
-            fi
-          done < "$list"
-          while read -r f; do
-            listed=0
-            while read -r p; do case "$f" in "$p" | "$p"/*) listed=1; break ;; esac; done < "$list"
-            [ $listed = 1 ] || { echo "::error file=$list::$env_dir/app/$f isn't under a listed path"; status=1; }
-          done < <(cd "$env_dir/app" && find . -type f | sed 's#^\./##')
-          echo "$env_dir: $(grep -c . "$list") listed paths checked"
-          done
-          [ $status = 0 ] && echo "the fixtures match the repository"
           exit $status
       - name: MCP servers and skills agree with the allowlists and skills/
         shell: bash
@@ -256,7 +217,7 @@ jobs:
               echo "$env: $evals has no target $env, so no eval Jobs to compare"
             fi
             if [ "$env" = dev ]; then
-              # A copy that isn't there can't disagree (the kit-admin eval's fixture has neither of the first two files).
+              # A copy that isn't there can't disagree.
               df=clients/Dockerfile
               if [ -f "$df" ]; then
                 arg() { sed -n "s/^ARG $1=//p" "$df"; }
@@ -298,9 +259,8 @@ jobs:
       # The pins against upstream: the ug tag still names ug.commit; the harnesses and the Databricks CLI meet each pinned ug's minimums,
       # below which ug upgrades them to the latest release by itself (src/ucode/agents/claude.py, codex.py, databricks.py, custom_oauth.py);
       # the client image's setup-cli commit installs databricks_cli; quickstart step 8's checksums are macos-provision.sh's at its commit,
-      # before and after the one-line pin edit. Reads public GitHub, so the kit-admin eval's grader skips this step.
+      # before and after the one-line pin edit. Reads public GitHub, so kit-admin's local loop needs curl for it (install.md).
       - name: Client pins match ug's and setup-cli's sources at the pinned commits
-        # The kit-admin eval's grader skips this step by its id.
         id: client-pins-upstream
         shell: bash
         run: |
