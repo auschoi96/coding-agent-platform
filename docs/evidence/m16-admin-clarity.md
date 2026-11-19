@@ -57,12 +57,45 @@ researcher for the alert emails.
   9, `runs` 23, `tasks` 577, `task_summary` 31, `excluded` 44, `integrity` 576, `phases` 2209 and `trial_sessions` 537 rows). The four
   session datasets fail in the check before and after this change: it only qualifies `harbor_` names, not `cap_obs.`.
 
-## Acceptance after the deploy
-1. The bundles plan shows updates only: the alerts, the Jobs and the dashboard, with no recreate or delete.
-2. **Forced fire** (a decision point; run it as `cap-ci`, then restore by dispatching `bundles` on main):
-   - deploy `bundles/evals` with an `eval_alert_window_hours` that covers a known flagged row and an `eval_alert_cron` a few minutes out;
-   - the email must show the row table, and the next evaluation with no rows must go back to OK;
-   - if the rows don't show, keep count alerts and record it here.
-3. **Failure email:** run `cap-harbor-regression` with `suite=suites/missing.yaml,agent=oracle,attempts=1`. Its failure email must arrive.
-   This spends no tokens.
-4. Austin looks at a `cap-scratch-*` preview of the app, which is deleted afterwards.
+## Acceptance after the deploy (2026-11-19; #142 merged as `02a0b94`)
+### Proven live
+- **The deploy:** evals 0 add, 10 change (the 3 eval alerts, the dashboard, the 6 Jobs), 0 delete.
+- **A forced fire.** No as-shipped regression or incomplete row exists yet, and the eval tables are append-only, so the fire used
+  `eval_canary_missing`, which has the same new shape.
+  - A deploy as `cap-ci` from a clean `origin/main` worktree set `canary_missing_hours=1` and an `18:56` cron. Only the 5 alerts changed.
+  - The 18:56:24Z evaluation set `eval_canary_missing` to TRIGGERED, which was induced. **Austin saw the email's row table**, with the
+    harness and its last gated run.
+  - At the same evaluation, `eval_regression`, `eval_infra_errors` and both online alerts read OK on 0 rows. That proves
+    `empty_result_state: OK` live on four alerts.
+  - A second deploy with the default threshold brought it back to OK at 19:04:27Z. `notify_on_ok` is true, with 1 subscription.
+  - The restore (a `bundles` dispatch on main, run 44594900249) put all five alerts back on `0 0 11 * * ?` and the "24 h" name, and the
+    post-deploy evals plan was 0 changes.
+- **`eval_regression`, validated read-only but not fired:**
+  - as shipped, its query returns 0 rows with the 6 columns;
+  - with `no_detectable_change` added to its verdict list, it returns 8 rows with `run_id, harness, trigger, verdict, reasons, gated_at`;
+    the longest reason is 57 characters, under the 300 cut;
+  - its firing is proven only by sharing canary-missing's shape. The first real regression or incomplete run proves it.
+- **A failure run.** Run 855282088170543 (`suite=suites/missing.yaml`, oracle, 1 attempt) ended with RUN_EXECUTION_ERROR at 18:54:47Z.
+  - Task results:
+    - harbor FAILED;
+    - `mlflow_run` FAILED ("No rows");
+    - gate UPSTREAM_FAILED;
+    - the other tasks had nothing to do.
+  - It left 0 rows in the eval tables and 0 MLflow runs (the verifier). Its only trace is an empty `harbor_runs/job-855282088170543`
+    folder, left in place.
+  - The live Job settings have `on_failure` with 1 recipient.
+- **This morning's 11:00:32Z trigger** of `eval_canary_missing` was Codex alone. Codex last gated 2026-11-18 07:57Z, its nightly was paused
+  by hand, and #138's `harness <> 'codex'` hadn't deployed yet. An expected one-off.
+
+### Confirmed by Austin (2026-11-19)
+- The `notify_on_ok` email (19:04Z) arrived.
+- The failure email for run 855282088170543 arrived.
+- The command center reads right: amber for `no_detectable_change`, the "could miss drops under N pts" line and the legend. It was
+  redeployed at 18:47Z, after the merge, so it replaced the scratch preview.
+
+No API shows whether an email was sent: the Jobs and alerts APIs expose no delivery, and `system.access.audit` had 0 notification, email
+or alert rows since 18:40Z. So Austin's inbox is the evidence for the emails.
+
+**#142's acceptance is closed.** The only part still unproven is `eval_regression` firing on a real regression or incomplete row; none
+exists yet.
+So Austin's inbox is the evidence.
