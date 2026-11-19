@@ -94,8 +94,8 @@ Show one table, one row per work type the admin named, and recommend a source fo
 | Work type | Weight | Source | Tasks | Needs task images? | Tested in the kit |
 |---|---|---|---|---|---|
 
-Below it, in a few lines: the number of tasks; the cost per night (tasks × about $1.35) and per after-change run; the calibration's
-one-time cost (candidates × about $1.35); what the gate can detect at this size (about 10 tasks: drops of 16 to 19 points; 20 or more:
+Below it, in a few lines: the number of tasks; the cost per night (tasks × about $0.43) and per after-change run (the same); the calibration's
+one-time cost (candidates × about $0.43); what the gate can detect at this size (about 10 tasks: drops of 16 to 19 points; 20 or more:
 smaller ones); the work types nothing fits, which go on the open list instead of into the suite with a weak task; and that a new suite
 starts a new baseline, so the gate compares from its second run on. Ask for one yes for the plan.
 

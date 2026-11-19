@@ -34,7 +34,7 @@ A later deploy of another change makes this `false` too: then the commit's chang
 - **Edit:** the suite's profile (the format is in the playbook's "Weigh work types" bullet).
   - **Weights:** relative, any positive numbers. Ask what the work is now, not what it was.
   - **Work types:** every task must stay matched, or it counts as `unassigned` with weight 1.
-  - **Anchors:** cheap tasks that passed 5 of 5 on both harnesses. Read their recent record first:
+  - **Anchors:** cheap tasks that passed 5 of 5 on Claude Code (Codex evals are paused). Read their recent record first:
     ```bash
     sql "SELECT task_name, harness, count_if(reward >= 1) AS passes, count(*) AS trials FROM $KIT_CATALOG.cap_evals.harbor_trials
       WHERE suite = 'suites/<suite>.yaml' AND variant IS NULL AND reward_valid AND started_at >= current_date() - 14 GROUP BY ALL ORDER BY passes / trials, task_name"
@@ -54,7 +54,7 @@ A later deploy of another change makes this `false` too: then the commit's chang
   - **To add:** follow `evals.md` steps 4 and 5 for the new tasks, and map each one in the profile.
   - **To retire:** take the task out of the suite and the profile, and say why in the decisions file. Common reasons:
     - it no longer looks like the organization's work;
-    - it's always passed or always failed on both harnesses for weeks;
+    - it's always passed or always failed on Claude Code for weeks;
     - its oracle broke (an upstream change).
   - Done when: the static checks and the profile check pass.
 - **Ship:** above, then prove every added task: `evals-reference.md`, "Prove", oracle 1 and nop 0. Done when: both runs show it.
