@@ -721,7 +721,8 @@ developer as themselves, on a test machine or container first.
 
 **Changes, costs, undo:** installs `ug`, Claude Code, Codex and the Databricks CLI, writes the policy files to machine-wide folders
 (`/etc/codex`, the `managed-settings.d` folders), and, without MDM, a per-user updater. Each developer signs in with their own identity;
-the gateway bills their model tokens, as usual. Undo: the removal steps in `docs/developers.md` ("Remove it").
+the gateway bills their model tokens, as usual. Undo: the removal steps in `docs/developers.md` ("Remove it"). Everything it touches
+on a machine, and what's untested: `docs/developer-machine.md`.
 
 **Done when** (read on one machine, read-only; compare the versions with `config/$KIT_ENV/client.json`):
 ```bash
@@ -786,9 +787,11 @@ Each developer runs one command, which installs everything per user and keeps it
 to the volume `$KIT_CATALOG.cap_gateway.clients`: the installer (`clients/install.sh`), `config/$KIT_ENV/client.json` and the
 environment's policy files. Your developers (`KIT_DEVELOPERS`) can read it (`READ VOLUME`); only `cap-ci` writes it. It runs on macOS
 and Linux, not Windows. It's best effort: a developer with `sudo` can undo what it installs, while the gateway's grants, rate limits and
-kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`); on macOS it hasn't been run (`docs/evidence/m14-installer.md`).
+kill switch still apply. CI runs it on Linux (`.github/workflows/installer.yml`); on macOS only the per-user part has run, on one laptop
+(`docs/evidence/m14-installer.md`, Round 11): the LaunchAgent and the machine-wide files haven't.
 
-1. **Send developers `docs/developers.md`** with your values filled in, from the repository root:
+1. **Send developers `docs/developers.md`** with your values filled in, and `docs/developer-machine.md` (what the kit changes on their
+   machine; it has no values to fill in), from the repository root:
    ```bash
    sed -e "s#<workspace URL>#$KIT_HOST#g; s#<catalog>#$KIT_CATALOG#g; s#<env>#$KIT_ENV#g" docs/developers.md > ~/developers-$KIT_ENV.md
    ```
