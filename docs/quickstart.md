@@ -58,7 +58,7 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 - A Lakebase project `cap-tfstate`, which holds Terraform's state.
 - A Databricks App `cap-admin`, the command center: read-only pages for evals, deployments, models and access, the fleet and what
   changed (`bundles/admin/README.md`).
-- Two dashboards, ten SQL alerts, one Genie space, and six eval Jobs. The five usage alerts, the two Jobs with a nightly schedule and the
+- Two dashboards, ten SQL alerts, one Genie space, and six eval Jobs. The five usage alerts, the Job with a nightly schedule (`cap-harbor-regression`) and the
   change trigger (`cap-evals-on-change`) start paused, and so does the canary-missing alert, which watches the nightly canary. Once a day
   run the two other eval alerts (eval regression, eval infra errors) and the two online alerts, plus the online review
   (`cap-session-review`): four alerts in all.
@@ -87,8 +87,9 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
   a lot of text. They look back 30 days (Terraform `trace_view_days`). The eval dashboard's session pages and the two online alerts
   query them on `cap-evals`; the daily review reads them from its Job's serverless compute.
 - **Model tokens:** pay per token, for everything developers send through the org services.
-- **The nightly eval run,** once you unpause it (step 6): about $13.50 a night at list price on the default suite (`suites/calibrated.yaml`, 10 tasks × 5 attempts
-  per harness: about $4.30 for Claude Code and $9.20 for Codex), plus about an hour of serverless compute per Job. Each run after an applied change costs the same.
+- **The nightly eval run,** once you unpause it (step 6): about $4.30 a night at list price on the default suite (`suites/calibrated.yaml`, 10 tasks × 5 attempts,
+  Claude Code), plus about an hour of serverless compute. Each run after an applied change costs the same. Codex evals are paused
+  (`docs/admin-playbook.md` section 7), so they cost nothing.
 
 **How long it takes:** not measured yet; the first clean-room install will record it.
 
@@ -656,9 +657,9 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
   dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens.
   Then check the default suite the same way with `suite=suites/calibrated.yaml,agent=oracle,attempts=1` (10 Terminal-Bench 2.0 tasks; no task
   images: each trial replays the task's Dockerfile, so Sandboxes need outbound access to the Ubuntu package archive). Both scheduled runs
-  ship paused, because they spend model tokens: the nightly run about $13.50 a night, and the run after a change the same each time.
+  ship paused, because they spend model tokens: the nightly run about $4.30 a night, and the run after a change the same each time (Claude Code only: Codex evals are paused).
   Turning one on is how you accept that cost. Once both checks pass, set `canary_pause_status: UNPAUSED` in the evals target to start the
-  nightly run, and `change_eval_pause_status: UNPAUSED` to run both eval Jobs after every applied change (`docs/admin-playbook.md`,
+  nightly run, and `change_eval_pause_status: UNPAUSED` to run the Claude Code eval Job after every applied change (`docs/admin-playbook.md`,
   "Nightly canary, and runs after a change"); then deploy `bundles/evals` again.
 - **Sessions and online evals:** every coding-agent session through the gateway lands in `cap_obs.agent_sessions` once its usage row
   and its spans have landed (about 25 minutes; up to an hour on a new trace table). After a `ug claude` or `ug codex` session, or an eval

@@ -3,13 +3,14 @@ resources:
     cap_evals_on_change:
       name: cap-evals-on-change
       description: >-
-        Runs both eval Jobs (cap-harbor-regression, cap-harbor-codex) with their default suites after an applied change to what a coding agent
+        Runs the Claude Code eval Job (cap-harbor-regression) with its default suite after an applied change to what a coding agent
         gets: the coding-agent config, model services, client pins or policy files. Terraform writes a change manifest named after a digest
         of those files to the clients volume (infra/terraform/workspace/clients.tf), so each change is a new file, which this Job's file
         arrival trigger watches for. Its first task waits until the wheel each eval Job installs matches the manifest (the bundles deploy
-        separately from Terraform, and a run keeps the wheel its Job named when it started), then it starts them; each eval Job checks its
+        separately from Terraform, and a run keeps the wheel its Job named when it started), then it starts it; the eval Job checks its
         installed copy once more (deploy_check), and its gate compares it with the runs before the change and records this run's ID as
-        change_ref in cap_evals.harbor_gate_results. The trigger follows change_eval_pause_status.
+        change_ref in cap_evals.harbor_gate_results. Codex evals are paused, so cap-harbor-codex isn't started (see its description). The
+        trigger follows change_eval_pause_status.
       # As cap-ci, which owns the clients and evals_code volumes (a file arrival trigger is evaluated as the run-as identity) and manages the
       # eval Jobs. Not cap-eval: its token is in every trial's sandbox, and starting Jobs would let code in a trial start or cancel them. Its
       # one task of code (wait_for_deploy.py from the kit's wheel) reads the manifest, the eval Jobs' settings and their wheels, and writes nothing.
@@ -51,18 +52,11 @@ resources:
               - --manifests
               - /Volumes/${var.catalog}/cap_gateway/clients/changes
               - --jobs
-              - ${resources.jobs.cap_harbor_regression.id},${resources.jobs.cap_harbor_codex.id}
+              - ${resources.jobs.cap_harbor_regression.id}
         - task_key: claude_code
           depends_on:
             - task_key: wait_for_deploy
           run_job_task:
             job_id: ${resources.jobs.cap_harbor_regression.id}
-            job_parameters:
-              change_ref: "{{job.run_id}}"
-        - task_key: codex
-          depends_on:
-            - task_key: wait_for_deploy
-          run_job_task:
-            job_id: ${resources.jobs.cap_harbor_codex.id}
             job_parameters:
               change_ref: "{{job.run_id}}"

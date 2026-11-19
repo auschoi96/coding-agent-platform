@@ -28,7 +28,8 @@ and the coding-agent config, so developers never get it.
    `no_baseline`; from the second on the gate compares with up to 3 earlier runs.
 4. **Cost and time, before every run with a real agent.**
    - The default suite's trials cost about $0.09 per Claude Code trial and $0.18 per Codex trial at list price: about $1.35 per task
-     per night for both Jobs at 5 attempts, $13.50 for its 10 tasks (`docs/evidence/m15-calibration.md`, "Cost and time").
+     per run of both Jobs at 5 attempts. Codex evals are paused (playbook section 7), so a night or a change run is Claude Code only:
+     about $0.43 per task, $4.30 for the 10 tasks (`docs/evidence/m15-calibration.md`, "Cost and time").
    - The admin's own tasks: estimate from their tokens against the default suite's (about 126k input and 4k output per Claude Code
      trial, 147k and 4k per Codex trial). Not from the usage view's `est_list_cost`, which splits each day's bill by total tokens and can
      be off about five times either way for one run.
@@ -141,15 +142,15 @@ sql "SELECT count(*) = <tasks in the suite> AND bool_and(r = <1 for oracle, 0 fo
 ```
 Check: the second query prints `[["true"]]` for both runs. A `sandbox_failed` failure means the task didn't run.
 
-**Calibrate** (both Jobs, real agents, 5 attempts; `n_concurrent` 8 so a larger candidate set fits the 2-hour timeout):
+**Calibrate** (the Claude Code Job, a real agent, 5 attempts; Codex evals are paused; `n_concurrent` 8 so a larger candidate set fits the 2-hour timeout):
 ```bash
 source ~/cap-values.sh && cd "$KIT_REPO"
 SUITE=suites/<name>.yaml
-for j in cap-harbor-regression cap-harbor-codex; do id=$(databricks jobs list --name "$j" -p "$KIT_PROFILE" -o json | jq -r '.[0].job_id'); databricks jobs run-now -p "$KIT_PROFILE" --no-wait --json "$(jq -n --argjson j "$id" --arg s "$SUITE" --arg v "calibration-$(basename "$SUITE" .yaml)-$(date +%Y%m%d)" '{job_id: $j, job_parameters: {suite: $s, variant: $v, n_concurrent: "8"}}')" | jq -r .run_id; done
+for j in cap-harbor-regression; do id=$(databricks jobs list --name "$j" -p "$KIT_PROFILE" -o json | jq -r '.[0].job_id'); databricks jobs run-now -p "$KIT_PROFILE" --no-wait --json "$(jq -n --argjson j "$id" --arg s "$SUITE" --arg v "calibration-$(basename "$SUITE" .yaml)-$(date +%Y%m%d)" '{job_id: $j, job_parameters: {suite: $s, variant: $v, n_concurrent: "8"}}')" | jq -r .run_id; done
 ```
 Then, by tokens (not dollars, rule 4):
 ```bash
-sql "SELECT task_name, harness, count_if(reward >= 1) AS passes, count(*) AS trials, round(avg(input_tokens)) AS mean_input, round(stddev(input_tokens) / avg(input_tokens), 2) AS input_cv, round(avg(output_tokens)) AS mean_output, round(avg(timestampdiff(SECOND, started_at, finished_at)) / 60, 1) AS minutes FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE run_id IN ('job-<claude run>', 'job-<codex run>') AND reward_valid GROUP BY ALL ORDER BY task_name, harness"
+sql "SELECT task_name, harness, count_if(reward >= 1) AS passes, count(*) AS trials, round(avg(input_tokens)) AS mean_input, round(stddev(input_tokens) / avg(input_tokens), 2) AS input_cv, round(avg(output_tokens)) AS mean_output, round(avg(timestampdiff(SECOND, started_at, finished_at)) / 60, 1) AS minutes FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE run_id IN ('job-<claude run>') AND reward_valid GROUP BY ALL ORDER BY task_name, harness"
 ```
 Keep the suite's trial minutes inside the timeout at the Job's 4 at a time: the kept tasks' `minutes` summed, × 5 ÷ 4, plus about 10.
 

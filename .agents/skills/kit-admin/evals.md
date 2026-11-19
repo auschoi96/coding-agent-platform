@@ -44,11 +44,12 @@ Read-only, before asking anything:
 ## 2. Explain how the evals work
 Print this box, with the numbers for this environment (the current suite's task count, the cost from `evals-reference.md`):
 
-> **How the evals work.** Two Jobs, one per harness (Claude Code and Codex), run a suite of coding tasks, each in a fresh Databricks
+> **How the evals work.** A Job runs a suite of coding tasks with Claude Code (Codex evals are paused: Codex trials measure the
+> platform's Codex config, not yours), each in a fresh Databricks
 > sandbox, through your org's model services and with what you publish to developers (MCP servers, skills, the policy tier). A task is
-> a real piece of work, such as fixing a bug or adding a feature, and tests grade it, not a model. Each run does every task 5 times per
-> harness. Once you turn the runs on (they ship off), every night and after every change you ship, a gate compares the run with the
-> runs before it. It
+> a real piece of work, such as fixing a bug or adding a feature, and tests grade it, not a model. Each run does every task 5 times.
+> Once you turn the runs on (they ship off), every night and after every change you ship, a gate compares the run with the runs before
+> it. It
 > flags a drop in the pass rate, a rise in tokens, or a task that always passed now failing. That's how you see whether a change is safe
 > to roll out before your developers notice it.
 >
@@ -58,8 +59,7 @@ Print this box, with the numbers for this environment (the current suite's task 
 > **What we'll build.** A suite from your own work: tasks made from your merged pull requests (the agent gets the code from before the
 > change, and the change's own tests grade it), public tasks matched to your stack, and a task for each MCP server or skill your
 > developers rely on. I'll ask six questions, write the tasks, and show you each one. Proving them uses no model tokens. Calibrating
-> costs about $<calibration cost> once. Each night then costs about $<cost per night> for both harnesses, and each run after a change the
-> same again.
+> costs about $<calibration cost> once. Each night then costs about $<cost per night>, and each run after a change the same again.
 
 Then ask whether to go ahead now or later. "Later" ends this file: the summary says evals use the default suite, and the next session
 starts at step 1.
@@ -81,8 +81,8 @@ the decisions file. "I don't know" takes the default; "later" stops the intervie
    it." Default: none.
 5. **The public tasks.** "Keep the 10 public tasks alongside yours? They catch harness breakage your own tasks may not exercise."
    Default: keep.
-6. **The budget.** "What may a night cost, for both harnesses together? The current suite costs about $13.50, and each run after a change
-   costs the same again." Default: about $13.50. The suite's size follows from it: a night costs about $1.35 per task.
+6. **The budget.** "What may a night cost? The current suite costs about $4.30, and each run after a change costs the same again."
+   Default: about $4.30. The suite's size follows from it: a night costs about $0.43 per task.
 
 When the kit has run in this workspace for a while, offer one more source (after a yes; aggregates only, `evals-reference.md`, "Session
 hint"): which tools, MCP servers and skills developers' sessions used in the last 30 days. It suggests work types to ask about; it never
@@ -94,8 +94,8 @@ Show one table, one row per work type the admin named, and recommend a source fo
 | Work type | Weight | Source | Tasks | Needs task images? | Tested in the kit |
 |---|---|---|---|---|---|
 
-Below it, in a few lines: the number of tasks; the cost per night (tasks × about $1.35) and per after-change run; the calibration's
-one-time cost (candidates × about $1.35); what the gate can detect at this size (about 10 tasks: drops of 16 to 19 points; 20 or more:
+Below it, in a few lines: the number of tasks; the cost per night (tasks × about $0.43) and per after-change run (the same); the calibration's
+one-time cost (candidates × about $0.43); what the gate can detect at this size (about 10 tasks: drops of 16 to 19 points; 20 or more:
 smaller ones); the work types nothing fits, which go on the open list instead of into the suite with a weak task; and that a new suite
 starts a new baseline, so the gate compares from its second run on. Ask for one yes for the plan.
 
@@ -127,8 +127,8 @@ saying which and why. A task with no row didn't run: read its failure before ret
 in each pull-request task's README.
 
 ## 7. Calibrate, then write the profile
-Say what it costs (candidates × about $1.35), how long it takes, and that about a third of public trials land in the integrity review
-queue. After a yes, start both Jobs with a real agent (`evals-reference.md`, "Calibrate"). Then show the table of passes, tokens and
+Say what it costs (candidates × about $0.43), how long it takes, and that about a third of public trials land in the integrity review
+queue. After a yes, start the Claude Code Job with a real agent (`evals-reference.md`, "Calibrate"). Then show the table of passes, tokens and
 minutes per task and harness, and propose the cut: keep tasks that pass 1 to 4 times in 5 on at least one harness (they show change both
 ways), 2 or 3 cheap anchors that pass every time, and tasks no harness passes only if the admin wants a target to grow into. Drop tasks
 whose trials were often not valid, whose input tokens vary far more than the others' (`input_cv` well above the rest), or that take

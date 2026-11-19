@@ -54,24 +54,25 @@ variables:
     default: "0.166.0"
   eval_suite:
     description: >-
-      The suite both eval Jobs run by default: on the nightly canary, after a change, and by hand without a suite parameter (a Harbor job
+      The suite both eval Jobs run by default: on the nightly canary and after a change (Claude Code only while Codex evals are paused), and by
+      hand without a suite parameter (a Harbor job
       config under evals/harbor, with an optional <suite>.profile.yaml beside it for the gate). Changing it starts a new baseline. Build
       your own with the kit-admin skill's eval setup (.agents/skills/kit-admin/evals.md).
     default: suites/calibrated.yaml
   canary_cron:
     description: >-
-      Quartz cron (UTC) of the nightly canary: both eval Jobs run their default suite (eval_suite) with 5 attempts per task, and the gate compares each
-      night with the nights before. The two Jobs use different model services, so they run side by side.
+      Quartz cron (UTC) of the nightly canary: the Claude Code Job (cap-harbor-regression) runs its default suite (eval_suite) with 5 attempts per
+      task, and the gate compares each night with the nights before. The Codex Job has no nightly: Codex evals are paused (see cap-harbor-codex).
     default: "0 0 7 * * ?"
   canary_pause_status:
     description: >-
       PAUSED (the default) keeps the nightly canary's schedule without running it, and pauses the canary-missing alert. UNPAUSED runs it:
-      both eval Jobs on their default suite every night, which spends model tokens (about $13.50 a night at list price on
+      the Claude Code Job on its default suite every night, which spends model tokens (about $4.30 a night at list price on
       suites/calibrated.yaml). Set UNPAUSED in an environment's target to accept that cost.
     default: PAUSED
   change_eval_pause_status:
     description: >-
-      UNPAUSED runs both eval Jobs after every applied change (cap-evals-on-change, a file arrival trigger on the clients volume's change
+      UNPAUSED runs the Claude Code eval Job after every applied change (cap-evals-on-change, a file arrival trigger on the clients volume's change
       manifest); PAUSED keeps the trigger without running it. The default suite replays its tasks' Dockerfiles, so it needs no task images.
     default: PAUSED
   alert_email:
@@ -108,7 +109,7 @@ variables:
     default: 24
   canary_missing_hours:
     description: >-
-      The canary-missing alert fires when a harness's newest gated nightly run is older than this. Below 24 + the time from the canary's start
+      The canary-missing alert fires when Claude Code's newest gated nightly run is older than this. Below 24 + the time from the canary's start
       to the alert check would let one missed night through.
     default: 24
   infra_error_rate_max:

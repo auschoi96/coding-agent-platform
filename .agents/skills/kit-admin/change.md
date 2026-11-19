@@ -13,7 +13,7 @@ Every recipe has two halves, each with its own Done when, read in the loop's sen
   two-part handoff (`SKILL.md` rule 5); Terraform changes are the Terraform handoff (`install.md`, step 6, item 4). Ship after Edit, even when Edit is `true`.
 - **Check.** The named read, after the wait it needs. A `false` stops the loop.
 - **Eval run.** When the environment's after-change run is on (`change_eval_pause_status: UNPAUSED` in its `bundles/evals` target),
-  Terraform's apply of a change to what trials get starts both eval Jobs by itself. That covers the config, `client.json`, the model
+  Terraform's apply of a change to what trials get starts the Claude Code eval Job by itself (Codex evals are paused). That covers the config, `client.json`, the model
   services files, and the Claude Code standard and eval tiers. Don't start one by hand as well.
 
   Each Job first waits up to 30 minutes for its own `bundles/evals` deployment to match the change, and fails if it doesn't. With
@@ -341,11 +341,11 @@ app's checks (`admin-app.yml`).
 - **Nightly run** (the default suite, `suites/calibrated.yaml`): **Edit:** `canary_pause_status` and `canary_cron` in the `bundles/evals`
   target. The default suite needs no task images: each trial replays its task's Dockerfile, so Sandboxes need outbound access to the
   Ubuntu package archive. It ships paused, so turning it on is the admin's acceptance of its cost: keep it paused until quickstart step
-  6's two oracle checks pass, ask, and say what it costs (about $13.50 a night at
-  list price for both Jobs: about $4.30 for Claude Code and $9.20 for Codex). Done when: `true` once `grep` finds the admin's answer. **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
-  `databricks jobs get <job ID> -p P -o json | jq -r .settings.schedule.pause_status` shows the admin's answer for both
-  `cap-harbor-regression` and `cap-harbor-codex` (one variable drives both; check the field once against the live response).
-- **After-change run:** the Job `cap-evals-on-change` starts both eval Jobs on their default suite after an applied change (playbook,
+  6's two oracle checks pass, ask, and say what it costs (about $4.30 a night at
+  list price, Claude Code only: Codex evals are paused, playbook section 7). Done when: `true` once `grep` finds the admin's answer. **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
+  `databricks jobs get <job ID> -p P -o json | jq -r .settings.schedule.pause_status` shows the admin's answer for
+  `cap-harbor-regression` (the Codex Job has no schedule while its evals are paused; check the field once against the live response).
+- **After-change run:** the Job `cap-evals-on-change` starts the Claude Code eval Job on its default suite after an applied change (playbook,
   "Nightly canary, and runs after a change"). First check this kit version has it: `[ -f bundles/evals/resources/on_change.yml ] && echo
   true`. If not, the admin starts runs by hand after each change (`operate.md`, "Run an eval"), and you say so.
   - **Edit:** `change_eval_pause_status` in the `bundles/evals` target (it ships paused). Done when: `true` once `grep` finds the admin's
@@ -372,7 +372,7 @@ kit's own release, not to an install. For a new Codex version, the model catalog
 catalog"). Done when: `true` once the static checks pass with the new versions.
 - **Ship:** a bundle handoff for `bundles/evals` (`SKILL.md` rule 5), then Terraform (it publishes `client.json`). Done when: `true` once the
   volume's `client.json` matches the repository. Stage it first: each machine's updater installs the new versions within 15 minutes of
-  Terraform's apply. With the after-change run on, that apply starts both eval Jobs ("The recipe shape", "Eval run"). Otherwise run both
+  Terraform's apply. With the after-change run on, that apply starts the Claude Code eval Job ("The recipe shape", "Eval run"). Otherwise run it
   by hand (`operate.md`).
 - **Without MDM,** nothing to hand over for the machines; ask the admin to check a pilot machine's updater log (`operate.md`, "When
   something breaks"). **With MDM,** a handoff: a package with the harnesses and the Databricks CLI at the new versions (and, for a new

@@ -76,7 +76,7 @@ matches because it identifies the service by name (`m2-model-service-owner.md`).
 | What happened in one session or on one agent version | Genie space "[cap] Gateway: debug a session" (`bundles/telemetry/resources/genie.yml`) | Reads `cap_obs.gateway_requests` only, so it has no prompt text. `CAN_RUN` is limited to the alert recipient because `requester` holds emails; add your admin group. Spot-checked, not benchmarked: Genie does not always use the saved example queries (`m5-genie-debug-space.md`) |
 | Usage, spend, adoption, performance | The **built-in** Unity Gateway usage dashboard | Needs an account admin to create it. The T0 dashboard's usage and cost pages stand in until then (`m5-observability-review.md`) |
 | End-to-end check per harness | Scheduled probes (`.github/workflows/probes.yml`) | Rejected requests (403, 404, 429) are not reliably logged, so the usage table alone cannot show them |
-| Eval drift: a regression verdict, a missing nightly canary, eval infra errors | SQL alerts in `bundles/evals` (`resources/alerts.yml`) | Once a day at 11:00 UTC (`eval_alert_cron`), after the canary has finished at the latest. Regression: the gate's latest verdict on any run in the last 24 hours. Canary missing: a harness with a nightly run in the last 7 days has no gated nightly run in 24 hours (paused with `canary_pause_status`). Infra errors: more than 10% of a harness's trials excluded in 24 hours, at least 10 trials (`infra_error_rate_max`; it fired at the 2026-11-03 rate of 14%) |
+| Eval drift: a regression verdict, a missing nightly canary, eval infra errors | SQL alerts in `bundles/evals` (`resources/alerts.yml`) | Once a day at 11:00 UTC (`eval_alert_cron`), after the canary has finished at the latest. Regression: the gate's latest verdict on any run in the last 24 hours. Canary missing: Claude Code, with a nightly run in the last 7 days, has no gated nightly run in 24 hours (paused with `canary_pause_status`; Codex evals are paused). Infra errors: more than 10% of a harness's trials excluded in 24 hours, at least 10 trials (`infra_error_rate_max`; it fired at the 2026-11-03 rate of 14%) |
 | Eval trends: verdicts, pass rate per slot, task grid, excluded trials, cost and time per trial | Dashboard "Coding-agent evals" (`bundles/evals/src/evals.lvdash.json`) | Viewers need `SELECT` from Terraform `var.eval_readers` and `CAN_USE` on the `cap-evals` warehouse |
 
 **When the success-rate alert fires:** open the Gateway health page. Failures by status code show the cause; the version table shows
@@ -86,7 +86,7 @@ reasoning-effort error, a missing coding-agent-mode header), not an outage. Aler
 **When an eval alert fires:** open "Coding-agent evals". For a regression, the Canary overview page gives the verdict's reasons (a stable
 task that broke, or the pass-rate interval below zero), and the Tasks page shows which task changed; read that task's transcripts before
 believing it. For infra errors, the Reliability page shows the exceptions; the known one is the agent install timing out at 360 s. For a
-missing canary, look at the Jobs' run history: a failed task, or a `gate` task that never ran.
+missing canary, look at `cap-harbor-regression`'s run history: a failed task, or a `gate` task that never ran.
 
 **Known blind spots:** no alert sees the kill switch's 404s, a policy denial that returns 200 (reported, not verified here: the usage table
 has no error-code column), or the budget block (its response is undocumented). The usage table keeps no 403, 404 or 429 rows reliably (`m2-kill-switch.md`, `m1-probes-t0.md`).
@@ -154,8 +154,9 @@ has no error-code column), or the budget block (its response is undocumented). T
   repository (its `if:`): your step 2 adds files the fixture doesn't have, so it could never pass in yours.
 - **The canary tests what you ship.** Both eval Jobs give every trial the published coding-agent config's MCP servers and skills, read
   at run time (Job parameter `shipped_components`, default `config`; a skill `<name>-v<N>` is the folder `skills/<name>/v<N>`). A change
-  to the published set is judged like a policy change, against the slot's earlier nights, so a promoted component that breaks a task
-  shows up as a regression the next morning. `shipped_components=none` runs without them.
+  to the published set is judged like a policy change, against the slot's earlier runs, so a promoted component that breaks a task
+  shows up as a regression in the run after the change and the next morning (Claude Code; Codex evals are paused, section 7).
+  `shipped_components=none` runs without them.
 - **Roll out a new skill or MCP server version.** The eval Jobs give a run's agent the candidate (Job parameters `skills`, a version
   folder relative to the repository root, and `mcp_servers`, Unity Catalog names) and record it with each trial (`harbor_trials.skills`,
   `harbor_trials.mcp_servers`). A run with either needs a `variant` that names the candidate, so it never becomes the as-shipped
@@ -168,7 +169,7 @@ has no error-code column), or the budget block (its response is undocumented). T
      `(cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/components/<name>.yaml,skills=skills/<name>/v<N>,variant=skill:<name>@v<N>)`.
   3. **Measure the candidate against it:** the same with `v<N+1>` and `baseline_run_ids=job-<run ID of step 2>`. Its `gate` task
      writes the verdict to `cap_evals.harbor_gate_results`: `improvement` or `no_detectable_change` lets the version go on;
-     `regression` stops it. Repeat both runs with `cap_harbor_codex` for Codex. Then run the as-shipped suite
+     `regression` stops it. (Codex evals are paused, section 7, so don't measure it with `cap_harbor_codex`.) Then run the as-shipped suite
      (`suite=suites/calibrated.yaml`) with the candidate and `baseline_run_ids` set to the last canary, so a skill that helps its own tasks
      doesn't hurt the rest.
   4. **Stage it:** a pull request that puts the new name in `config/staging/` (and, for an MCP server, the allowlists in the staging
@@ -190,8 +191,8 @@ has no error-code column), or the budget block (its response is undocumented). T
      bundle's defaults are the kit's own pins, `config/dev/client.json`). For a new Codex version, check whether the model catalog
      needs rebuilding (`policies/codex/README.md`, "Model catalog").
   2. **Measure it:** after the merge, CI deploys `bundles/evals`, and the eval Jobs install the new version in every trial. With the
-     after-change run on (`change_eval_pause_status: UNPAUSED`), Terraform's apply of the new `client.json` starts both Jobs by itself;
-     otherwise start both once (section 7, "Nightly canary, and runs after a change"). Either way the gate compares the run with the slot's
+     after-change run on (`change_eval_pause_status: UNPAUSED`), Terraform's apply of the new `client.json` starts the Claude Code Job by itself;
+     otherwise start it once (section 7, "Nightly canary, and runs after a change"). Either way the gate compares the run with the slot's
      earlier nights, like a policy change.
   3. **Put it on the machines.** Without MDM, the same merge ships it: Terraform publishes the new `client.json`, and each machine's
      updater installs the new versions within 15 minutes (a new `ug` runs `ug configure` again). That's why a version goes to staging
@@ -220,7 +221,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   once; a 4th queues. Time in the queue counts against the harbor task's 2-hour timeout, so a run queued behind long ones can time out
   without starting (gap 57). A manual run never makes the nightly canary queue unless 3 are already running. Each run's sandboxes add to
   the gateway's load on the model service it uses.
-- **Run Codex through the eval harness.** Job `cap-harbor-codex` (`databricks bundle run cap_harbor_codex`, or `databricks jobs run-now` with `suite`, `model`,
+- **Run Codex through the eval harness.** Codex evals are paused: on default-image Sandboxes the platform's managed Codex config outranks the kit's, and Harbor starts Codex in bypass mode (gap 47), so Codex trials measure the platform's setup, not yours. It has no nightly and no runs after a change; run it by hand only to look,
+  and don't read its verdicts as your config's. Job `cap-harbor-codex` (`databricks bundle run cap_harbor_codex`, or `databricks jobs run-now` with `suite`, `model`,
   `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/calibrated.yaml`, like `cap-harbor-regression`). Its traces
   hold structure and timing but not the conversation, so there are no reward feedback values: read results from the results
   table below (`docs/evidence/m6-codex-harbor.md`).
@@ -240,9 +242,9 @@ has no error-code column), or the budget block (its response is undocumented). T
   unclassified errors) is not an agent failure: re-run it. Readers come from Terraform `var.eval_readers`. Job `cap-record-trials` records runs that are
   already in the volume (empty `run_ids` records them all; recorded trials are skipped). Each Harbor job is also one MLflow run in the
   `cap-evals` experiment: the variant as params, outcome counts, Harbor's pass@k and tokens as metrics, Harbor's job files as artifacts.
-- **Nightly canary, and runs after a change.** Both eval Jobs run their default suite, `suites/calibrated.yaml`, every night at 07:00 UTC with
-  5 attempts per task (bundle variables `canary_cron` and `canary_pause_status`). It ships paused, because it spends model tokens (about
-  $13.50 a night on the default suite): set `canary_pause_status: UNPAUSED` in an environment's target to start it, and `PAUSED` to stop it. Its 10 Terminal-Bench
+- **Nightly canary, and runs after a change.** The Claude Code eval Job (`cap-harbor-regression`) runs its default suite, `suites/calibrated.yaml`,
+  every night at 07:00 UTC with 5 attempts per task (bundle variables `canary_cron` and `canary_pause_status`); Codex evals are paused (above).
+  It ships paused, because it spends model tokens (about $4.30 a night on the default suite): set `canary_pause_status: UNPAUSED` in an environment's target to start it, and `PAUSED` to stop it. Its 10 Terminal-Bench
   2.0 tasks were picked from 35: 7 with room to move in both directions on Claude Code or Codex, and 3 cheap anchors that always pass
   (`docs/evidence/m15-calibration.md`); each trial replays the task's Dockerfile, so it needs no task images. `suites/smoke.yaml` is the
   install's one-task health check (quickstart step 6, oracle only). The kit's earlier default, `evals/kit-tests/suites/regression.yaml`,
@@ -250,15 +252,14 @@ has no error-code column), or the budget block (its response is undocumented). T
   Terraform apply that changes what the trials get (the coding-agent config, `client.json` (any of its pins, `ug` and the CLI too), the
   model services files, the Claude Code standard tier and eval settings) writes a new change manifest to the clients volume
   (`changes/<digest>.json`), and the
-  Job `cap-evals-on-change` (a file arrival trigger, run as `cap-ci`, bundle variable `change_eval_pause_status`) starts both eval Jobs, at
-  most once every 15 minutes. Its first task waits, up to 30 minutes, until the wheel each eval Job installs (`cap_evals.evals_code`,
+  Job `cap-evals-on-change` (a file arrival trigger, run as `cap-ci`, bundle variable `change_eval_pause_status`) starts the Claude Code eval Job,
+  at most once every 15 minutes. Its first task waits, up to 30 minutes, until the wheel the eval Job installs (`cap_evals.evals_code`,
   bundles/evals) holds the manifest's files, since the bundles deploy separately from Terraform and a run keeps the wheel its Job named
-  when it started; then it starts them, and each checks its installed copy once more (`deploy_check`). Their gate rows carry the trigger
+  when it started; then it starts it, and the Job checks its installed copy once more (`deploy_check`). Its gate rows carry the trigger
   run's ID as `change_ref`. It works the same with or
   without CI, since it watches what Terraform applied, not the git host. Without CI, deploy `bundles/core` and `bundles/evals` and apply
-  Terraform for the same change (`terraform-workspace.yml` runs on the model services files too). Each change run costs about what a
-  canary night does, and a regression in one reaches you with the daily eval alert (11:00 UTC). To run the Jobs by hand: `databricks bundle run cap_harbor_regression` and `databricks bundle run
-  cap_harbor_codex` from `bundles/evals`, or `databricks jobs run-now`. The Jobs run their code from the wheel that the evals deploy
+  Terraform for the same change (`terraform-workspace.yml` runs on the model services files too). Each change run costs about what a canary night does, and a regression in one reaches you with the daily eval alert (11:00 UTC). To run it by hand:
+  `databricks bundle run cap_harbor_regression` from `bundles/evals`, or `databricks jobs run-now`. The Jobs run their code from the wheel that the evals deploy
   builds and uploads to `cap_evals.evals_code` (`evals/harbor/build_wheel.py`), so a change to a suite, a task or the eval code reaches
   them only with a `bundles/evals` deploy.
   Before merging a change to a suite or task, check it without running anything (Python 3.12 with the Jobs' pins, `harbor @
