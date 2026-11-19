@@ -132,8 +132,8 @@ grants (PR-F, PR-G) close it.
 
 ## Open
 - S4-D2 (MCP `headersHelper` refresh): PR-G's acceptance.
-- #142's three acceptance items waiting on Austin (`m16-admin-clarity.md`): the `notify_on_ok` email, the failure email, and a look at
-  the command center.
+
+#142's acceptance is closed: Austin confirmed both emails and the command center (`m16-admin-clarity.md`).
 
 ## Moved or deferred
 - **S1** (Jev through the gateway): just before PR-Q.

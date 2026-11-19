@@ -87,11 +87,15 @@ researcher for the alert emails.
 - **This morning's 11:00:32Z trigger** of `eval_canary_missing` was Codex alone. Codex last gated 2026-11-18 07:57Z, its nightly was paused
   by hand, and #138's `harness <> 'codex'` hadn't deployed yet. An expected one-off.
 
-### Open (waiting on Austin)
-- The `notify_on_ok` email (19:04Z).
-- The failure email for run 855282088170543.
-- A look at the command center. It was redeployed at 18:47Z, after the merge, so it replaces the scratch preview.
+### Confirmed by Austin (2026-11-19)
+- The `notify_on_ok` email (19:04Z) arrived.
+- The failure email for run 855282088170543 arrived.
+- The command center reads right: amber for `no_detectable_change`, the "could miss drops under N pts" line and the legend. It was
+  redeployed at 18:47Z, after the merge, so it replaced the scratch preview.
 
 No API shows whether an email was sent: the Jobs and alerts APIs expose no delivery, and `system.access.audit` had 0 notification, email
-or alert rows since 18:40Z.
+or alert rows since 18:40Z. So Austin's inbox is the evidence for the emails.
+
+**#142's acceptance is closed.** The only part still unproven is `eval_regression` firing on a real regression or incomplete row; none
+exists yet.
 So Austin's inbox is the evidence.
