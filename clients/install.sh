@@ -270,8 +270,8 @@ user_uninstall() {
     fi
   fi
   if [ "$(state_get harnesses)" = 1 ] && command -v npm >/dev/null 2>&1; then
-    npm uninstall -g --prefix "$LOCAL" @anthropic-ai/claude-code @openai/codex >/dev/null 2>&1 \
-      || say "npm couldn't remove Claude Code and Codex: npm uninstall -g --prefix ~/.local @anthropic-ai/claude-code @openai/codex"
+    if npm uninstall -g --prefix "$LOCAL" @anthropic-ai/claude-code @openai/codex >/dev/null 2>&1; then say "removed Claude Code and Codex"
+    else say "npm couldn't remove Claude Code and Codex: npm uninstall -g --prefix ~/.local @anthropic-ai/claude-code @openai/codex"; fi
   fi
   for b in claude codex; do
     dest=$(state_get "moved_$b")

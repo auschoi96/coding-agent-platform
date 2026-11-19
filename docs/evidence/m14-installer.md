@@ -252,3 +252,32 @@ linked into `/usr/local/bin`, where the image keeps Node and the CLI, because ro
   for anyone without sudo even with no root-only file. An update now plans without sudo first, and probes (at most once an hour)
   only when that plan met a root-only installed path; on success it plans again with sudo. A user with no root-only file makes no sudo
   call, as on main, apart from main's existing hourly probe while a change waits.
+
+## Round 11 (2026-11-18): macOS, on a developer laptop that has another coding-agent setup
+- **Setup.** macOS 26.7.1 on arm64, `/bin/bash` 3.2.57 (what `bash -s` runs there). The installer came from the dev volume with the
+  developer page's command (the published copy matched `main` at `c593f61`, sha256 `cc16b213…`). It ran in a throwaway `HOME` with
+  `--no-policies --no-schedule`, so it could write nothing machine-wide and load no LaunchAgent. `DATABRICKS_AUTH_STORAGE=plaintext`
+  kept the sign-in in a file there: the laptop's CLI config stores sign-ins in the Keychain (`auth_storage = secure`). The laptop's npm
+  and PyPI mirrors were passed as `npm_config_registry` and `UV_DEFAULT_INDEX`. The laptop already has another setup's machine-wide Claude
+  Code settings (`/Library/Application Support/ClaudeCode/managed-settings.json`) and Codex files (`/etc/codex/`).
+- **Without a terminal it refused**, as on Linux: "no tools or policy files were changed: this needs a terminal to confirm: Claude Code
+  has machine-wide settings at /Library/Application Support/ClaudeCode/managed-settings.json that aren't for <host>", exit 1.
+- **Install** (in a pseudo-terminal, answering `y` at `Continue? [y/N]`): the CLI 1.26.0 from its GitHub release (darwin arm64, checked
+  against the release's checksums), Claude Code 2.1.312 and Codex 0.166.0 with npm, `ug` at `5f72236` with `uv`, then `ug configure`
+  for Claude Code and Codex with the workspace's MCP server; exit 0. `ug`'s own sign-in step used the file in the throwaway `HOME` (the
+  Keychain entry for that workspace kept its earlier modification time). `ug configure` also warned that it couldn't configure Claude
+  Desktop: it takes Desktop's models only from IDs matching `\bclaude-`, which the kit's services don't (gap 72). It tries Desktop on
+  Linux too, where CI's installer run gets a different warning ("Open Claude Desktop once, then run ug configure again").
+- **Update:** two `--update` runs, exit 0 in 3.5 s each, nothing reinstalled.
+- **`--uninstall`** removed the CLI, `ug`, Claude Code and Codex, and left `~/.ucode` and the harness settings `ug` wrote, as the
+  developer page says. It printed no line for Claude Code and Codex; it does now ("removed Claude Code and Codex").
+- **Nothing outside the throwaway `HOME` changed.** A snapshot before and after (local, `~/.cap-dev/tmp/mac-installer/snap.sh`: mode,
+  owner, size and checksum of every file in `/Library/Application Support/ClaudeCode`, `/etc/codex`, `/etc/unitygateway`, `/etc/cap-kit`
+  and `~/Library/LaunchAgents`; the real `~/.local/bin`; the shell and tool config files; the tool versions; the loaded `com.databricks.*`
+  launchd jobs; the modification time of each Databricks CLI Keychain entry) was identical, except two Keychain entries that other
+  processes refreshed during the test (other profiles' sign-ins).
+- **Not tested on macOS:** the LaunchAgent updater (its plist sets no `HOME`, so loaded from a throwaway `HOME` it would run against the
+  real one), the machine-wide policy files and `--uninstall-machine` (they'd change the laptop's real Claude Code and Codex settings), and
+  launching `ug claude` or `ug codex` (the other setup's machine-wide settings outrank the ones `ug` writes for the user). Linux CI covers
+  the policy files, `--uninstall-machine` and the launches (`installer.yml`, `probes.yml`); no test covers the updater's schedule
+  (launchd or systemd), only updater runs started by hand.
