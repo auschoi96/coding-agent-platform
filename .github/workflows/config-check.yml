@@ -26,7 +26,8 @@ on:
       - "bundles/admin/databricks.yml"
       - "bundles/telemetry/databricks.yml"
       - "bundles/evals/databricks.yml"
-      - ".github/workflows/config-check.yml"
+      # Every workflow's databricks/setup-cli commit (the upstream pin step), this file included.
+      - ".github/workflows/**"
   workflow_dispatch:
 
 permissions:

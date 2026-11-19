@@ -15,8 +15,9 @@ found what they missed).
 - From `config-check.yml`:
   - the `kit-fixture` step;
   - the path triggers that existed only for the fixtures. The remaining triggers are what its other steps read: `docs/toolchain.md`
-    and `docs/quickstart.md` (the pin step), and the three bundle files `bundles/{admin,telemetry,evals}/databricks.yml` (the
-    bundle-targets step);
+    and `docs/quickstart.md` (the pin step), the three bundle files `bundles/{admin,telemetry,evals}/databricks.yml` (the bundle-targets
+    step), and now every workflow file (`.github/workflows/**`), whose `databricks/setup-cli` commits the upstream pin step checks; before
+    this PR only `config-check.yml` itself was listed;
   - the comments about the kit-admin grader skipping the upstream step.
 - `.agents/skills` from the dev wheel (`build_wheel.py` `KIT_TEST_ROOTS`): only these two evals used it (`skills=.agents/skills`).
 - The fixture text in `kit-admin/install.md` (its local config-check loop no longer skips a step), in the admin playbook (section 6)
