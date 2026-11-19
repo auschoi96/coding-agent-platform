@@ -20,8 +20,11 @@ resources:
         -- An incomplete run (too few valid trials, or nothing shared with its baseline) is as much news as a regression: it measured nothing.
         WHERE verdict IN ('regression', 'incomplete')
         ORDER BY gated_at DESC
+      # HTML with {{...}} placeholders (QUERY_RESULT_TABLE: the first 100 rows); the kit's subscriptions are email, which renders it.
+      custom_template_format: HTML
       custom_description: >-
-        <p>The gate flagged these as-shipped runs (latest verdict per run). <b>regression</b>: worse than its baseline.
+        <p>The gate flagged these as-shipped runs (latest verdict per run). <b>regression</b>: worse than its baseline, in pass rate or
+        tokens (the reason says which).
         <b>incomplete</b>: too few valid trials to judge; read why trials were excluded, then run it again.</p>
         {{QUERY_RESULT_TABLE}}
         <p>Details: the command center's Evals page, or cap_evals.harbor_gate_results.</p>
@@ -55,6 +58,8 @@ resources:
           GROUP BY harness
         )
         WHERE last_gated < current_timestamp() - INTERVAL ${var.canary_missing_hours} HOURS
+      # HTML with {{...}} placeholders (QUERY_RESULT_TABLE: the first 100 rows); the kit's subscriptions are email, which renders it.
+      custom_template_format: HTML
       custom_description: >-
         <p>No nightly run was gated for these harnesses in ${var.canary_missing_hours} hours. Look at the eval Job's run history: a failed
         task, or a gate task that never ran.</p>
@@ -88,6 +93,8 @@ resources:
           GROUP BY harness
         )
         WHERE trials >= ${var.infra_error_min_trials} AND excluded / trials > ${var.infra_error_rate_max}
+      # HTML with {{...}} placeholders (QUERY_RESULT_TABLE: the first 100 rows); the kit's subscriptions are email, which renders it.
+      custom_template_format: HTML
       custom_description: >-
         <p>More than ${var.infra_error_rate_max} of these harnesses' as-shipped trials were excluded in ${var.eval_alert_window_hours}
         hours: Sandbox, provider or CLI errors, not agent failures. The Reliability page of the eval dashboard has the causes.</p>

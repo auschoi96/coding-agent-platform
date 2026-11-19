@@ -5,6 +5,7 @@ import {
   conclusionTone,
   expiryTone,
   firstReason,
+  missableDrop,
   planCounts,
   ratio,
   shortModel,
@@ -45,6 +46,12 @@ describe('format', () => {
     expect(firstReason([])).toBeNull();
     expect(firstReason(null)).toBeNull();
     expect(firstReason('one reason')).toBe('one reason');
+  });
+
+  it('says how small a drop an amber verdict could miss, and nothing otherwise', () => {
+    expect(missableDrop('no_detectable_change', 0.168)).toBe('could miss drops under 17 pts');
+    expect(missableDrop('no_detectable_change', null)).toBeNull();
+    expect(missableDrop('regression', 0.168)).toBeNull();
   });
 
   it('shortens kit service names only', () => {

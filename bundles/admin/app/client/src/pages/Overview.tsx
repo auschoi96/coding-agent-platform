@@ -11,6 +11,7 @@ import {
   count,
   expiryTone,
   firstReason,
+  missableDrop,
   hoursSince,
   pct,
   planCounts,
@@ -43,10 +44,8 @@ function Canary() {
                     {shortModel(r.model)} · pass@1 {pct(r.pass_at_1)} · {count(r.valid_trials)} valid ·{' '}
                     {count(r.excluded_trials)} excluded · {ago(r.gated_at)}
                   </div>
-                  {verdictTone(r.verdict) === 'warn' && r.mde !== null && (
-                    <div className="text-xs text-muted-foreground">
-                      could miss drops under {Math.round(Number(r.mde) * 100)} pts
-                    </div>
+                  {missableDrop(r.verdict, r.mde) && (
+                    <div className="text-xs text-muted-foreground">{missableDrop(r.verdict, r.mde)}</div>
                   )}
                   {verdictTone(r.verdict) === 'bad' && firstReason(r.reasons) && (
                     <div className="text-xs text-muted-foreground truncate" title={(r.reasons ?? []).join('\n')}>

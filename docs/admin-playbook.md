@@ -165,7 +165,7 @@ has no error-code column), or the budget block (its response is undocumented). T
      in `evals/kit-tests/`, which only its dev workspace deploys: copy their pattern):
      `(cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/components/<name>.yaml,skills=skills/<name>/v<N>,variant=skill:<name>@v<N>)`.
   3. **Measure the candidate against it:** the same with `v<N+1>` and `baseline_run_ids=job-<run ID of step 2>`. Its `gate` task
-     writes the verdict to `cap_evals.harbor_gate_results`: `improvement` or `no_detectable_change` lets the version go on;
+     writes the verdict to `cap_evals.harbor_gate_results`: `improvement` or `no_detectable_change` lets the version go on, though `no_detectable_change` doesn't rule out a drop smaller than its MDE (amber in the command center);
      `regression` stops it, and so does `incomplete` until a rerun gives a verdict. (Codex evals are paused, section 7, so don't measure it with `cap_harbor_codex`.) Then run the as-shipped suite
      (`suite=suites/calibrated.yaml`) with the candidate and `baseline_run_ids` set to the last canary, so a skill that helps its own tasks
      doesn't hurt the rest.

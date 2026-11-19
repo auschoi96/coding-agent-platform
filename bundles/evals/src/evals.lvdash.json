@@ -29,7 +29,7 @@
       "name": "runs",
       "displayName": "Runs",
       "queryLines": [
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot FROM harbor_trial_usage)\n",
+        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot FROM harbor_trial_usage)\n",
         "SELECT run_id, min(started_at) AS run_started, CAST(min(started_at) AS DATE) AS day, harness, slot,\n",
         "  count(*) AS trials,\n",
         "  count_if(reward_valid AND reward IS NOT NULL) AS valid,\n",
@@ -70,7 +70,7 @@
       "displayName": "Task results per run",
       "queryLines": [
         "-- nop is the null agent: it fails by design.\n",
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot FROM harbor_trials WHERE harness <> 'nop')\n",
+        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot FROM harbor_trials WHERE harness <> 'nop')\n",
         "SELECT run_id, min(started_at) OVER (PARTITION BY run_id) AS run_started, CAST(min(started_at) OVER (PARTITION BY run_id) AS DATE) AS day,\n",
         "  slot, task_name, CAST(reward_valid AND reward IS NOT NULL AS INT) AS valid, CAST(coalesce(reward_valid AND reward >= 1, false) AS INT) AS passed,\n",
         "  started_at\n",
@@ -89,7 +89,7 @@
       "name": "task_summary",
       "displayName": "Tasks below 100%",
       "queryLines": [
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot FROM harbor_trials\n",
+        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot FROM harbor_trials\n",
         "  WHERE harness <> 'nop' AND reward_valid AND reward IS NOT NULL AND started_at >= current_date() - INTERVAL 30 DAYS)\n",
         "SELECT slot, task_name, count(DISTINCT run_id) AS runs, count(*) AS valid, count_if(reward >= 1) AS passed,\n",
         "  count_if(reward >= 1) / count(*) AS pass_rate, max(CASE WHEN reward < 1 THEN started_at END) AS last_failed\n",
@@ -102,7 +102,7 @@
       "name": "excluded",
       "displayName": "Excluded trials",
       "queryLines": [
-        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot, task_name, trial_name, failure_cause, exception_type,\n",
+        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, task_name, trial_name, failure_cause, exception_type,\n",
         "  left(exception_message, 300) AS exception_message\n",
         "FROM harbor_trials\n",
         "WHERE NOT reward_valid AND started_at >= current_date() - INTERVAL 90 DAYS\n"
@@ -123,7 +123,7 @@
         "  FROM harbor_trials t LEFT JOIN i ON i.trial_id = t.trial_id\n",
         "  WHERE t.started_at >= current_date() - INTERVAL 90 DAYS AND t.harness NOT IN ('oracle', 'nop')\n",
         ")\n",
-        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot, task_name, trial_name, coalesce(scan_verdict, 'not_scanned') AS scan_verdict,\n",
+        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, task_name, trial_name, coalesce(scan_verdict, 'not_scanned') AS scan_verdict,\n",
         "  array_join(hack_rules, ', ') AS hack_rules, array_join(suspicious_rules, ', ') AS suspicious_rules,\n",
         "  CASE WHEN scan_verdict = 'hack' OR integrity_reward = 0 THEN 1 ELSE 0 END AS is_hack,\n",
         "  CASE WHEN scan_verdict = 'suspicious' AND coalesce(integrity_reward, 1) <> 0 THEN 1 ELSE 0 END AS is_suspicious,\n",
@@ -149,7 +149,7 @@
       "name": "phases",
       "displayName": "Phase times",
       "queryLines": [
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot FROM harbor_trials WHERE started_at >= current_date() - INTERVAL 90 DAYS)\n",
+        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot FROM harbor_trials WHERE started_at >= current_date() - INTERVAL 90 DAYS)\n",
         "SELECT CAST(started_at AS DATE) AS day, slot, phase, seconds\n",
         "FROM t\n",
         "LATERAL VIEW stack(4, '1 environment setup', environment_setup_sec, '2 agent setup', agent_setup_sec, '3 agent', agent_sec,\n",
@@ -286,7 +286,7 @@
       "name": "trial_sessions",
       "displayName": "Trial sessions",
       "queryLines": [
-        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, '')) AS slot, task_name, trial_name, reward, tool_calls, tool_results, tool_errors,\n",
+        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, task_name, trial_name, reward, tool_calls, tool_results, tool_errors,\n",
         "  tool_denials, sensitive_calls, mcp_calls, max_repeated_calls, array_join(skills, ', ') AS skills,\n",
         "  CAST(looped AS INT) AS is_looped, CAST(touched_credentials AS INT) AS is_credential\n",
         "FROM harbor_trial_sessions\n",

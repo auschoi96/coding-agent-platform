@@ -93,7 +93,13 @@ export function verdictTone(verdict: string | null | undefined): Tone {
 }
 
 export const VERDICT_LEGEND =
-  'Green: did better. Amber: no drop seen; drops under the MDE would be missed. Red: regression, or incomplete (measured too little). Grey: nothing to compare yet.';
+  'Green: did better. Amber: no drop seen, but a smaller drop could be missed (the row says how small). Red: regression, or incomplete (measured too little). Grey: nothing to compare yet.';
+
+export function missableDrop(verdict: string | null | undefined, mde: number | null | undefined): string | null {
+  return verdictTone(verdict) === 'warn' && mde != null
+    ? `could miss drops under ${Math.round(Number(mde) * 100)} pts`
+    : null;
+}
 
 export function firstReason(reasons: readonly unknown[] | string | null | undefined): string | null {
   const list = Array.isArray(reasons) ? reasons : typeof reasons === 'string' && reasons ? [reasons] : [];

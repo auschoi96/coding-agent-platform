@@ -15,6 +15,7 @@ import {
   count,
   duration,
   firstReason,
+  missableDrop,
   pct,
   shortModel,
   signed,
@@ -130,7 +131,10 @@ function Gate() {
                   </TableCell>
                   <TableCell className="max-w-72" title={(r.reasons ?? []).join('\n')}>
                     <StatusBadge tone={verdictTone(r.verdict)}>{r.verdict.replace(/_/g, ' ')}</StatusBadge>
-                    {firstReason(r.reasons) && (
+                    {missableDrop(r.verdict, r.mde) && (
+                      <div className="text-xs text-muted-foreground">{missableDrop(r.verdict, r.mde)}</div>
+                    )}
+                    {verdictTone(r.verdict) === 'bad' && firstReason(r.reasons) && (
                       <div className="text-xs text-muted-foreground truncate">{firstReason(r.reasons)}</div>
                     )}
                   </TableCell>
