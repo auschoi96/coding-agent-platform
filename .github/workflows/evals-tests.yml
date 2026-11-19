@@ -1,0 +1,43 @@
+# Tests for the eval code (evals/harbor): the custom-code exception's condition (AGENTS.md, Rules). Known-answer pytest on synthetic data
+# plus the repository's ruff command. Hosted runner, no workspace access: nothing here talks to Databricks.
+name: evals-tests
+
+on:
+  pull_request:
+    paths:
+      - "evals/harbor/**"
+      - "evals/kit-tests/tasks/more-itertools/pr-1342/**"
+      - ".github/workflows/evals-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "evals/harbor/**"
+      - ".github/workflows/evals-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Ubuntu 24.04's python3 is 3.12, which the gate's statistics need (random.binomialvariate).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Jobs' Harbor pin and the test tools
+        env:
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+        run: |
+          python3 --version
+          python3 -m venv .venv
+          # litellm is pinned with Harbor, as in bundles/evals/resources/jobs.yml (&harbor_env): its PyPI releases 1.82.7, 1.82.8 and
+          # 1.107.0 were compromised, so an unpinned install could run hostile code at Python start.
+          .venv/bin/pip install -q "harbor @ git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d" \
+            litellm==1.106.6 pytest==8.4.2 ruff==0.15.0
+      - name: Ruff (the AGENTS.md command)
+        run: .venv/bin/ruff check evals/ --extend-exclude 'evals/kit-tests/tasks/*/*/tests/hidden'
+      - name: Known-answer tests
+        env:
+          HARBOR_TELEMETRY: "0"
+          LITELLM_LOCAL_MODEL_COST_MAP: "True"
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider evals/harbor/tests
