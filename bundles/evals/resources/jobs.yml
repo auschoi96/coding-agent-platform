@@ -2,6 +2,10 @@ resources:
   jobs:
     cap_harbor_regression:
       name: cap-harbor-regression
+      # A failed run emails the admin (alert_email) with the run's link; the daily alerts cover verdicts.
+      email_notifications: &on_failure_email
+        on_failure:
+          - ${var.alert_email}
       description: >-
         Advisory regression eval: Harbor runs a suite of coding tasks with Claude Code through the kit gateway, one
         Databricks Sandbox per trial with the published coding-agent config's MCP servers and skills (parameter shipped_components),
@@ -352,6 +356,7 @@ resources:
 
     cap_harbor_codex:
       name: cap-harbor-codex
+      email_notifications: *on_failure_email
       description: >-
         Codex counterpart of cap-harbor-regression: Harbor runs a suite with Codex through the kit gateway's Codex route and the org service
         coding_codex, one Databricks Sandbox per trial, with the published config's MCP servers and skills. Codex exports traces to the eval trace table, but they hold structure and timing,
@@ -548,6 +553,7 @@ resources:
 
     cap_harbor_terminus:
       name: cap-harbor-terminus
+      email_notifications: *on_failure_email
       description: >-
         Neutral-harness rows for comparing models apart from their harnesses: Harbor's terminus-2 agent (a minimal tmux harness that ships
         with Harbor) runs a suite with any org model service, one Databricks Sandbox per trial. terminus-2 runs in this Job's process and
@@ -698,6 +704,7 @@ resources:
 
     cap_record_trials:
       name: cap-record-trials
+      email_notifications: *on_failure_email
       description: >-
         Records Harbor runs that are already in the harbor_runs volume in the results table cap_evals.harbor_trials, one row per trial
         (evals/harbor/cap_harbor/results.py). The eval Jobs record their own runs; use this for runs from before the table existed or a run
@@ -733,6 +740,7 @@ resources:
 
     cap_session_review:
       name: cap-session-review
+      email_notifications: *on_failure_email
       description: >-
         Online evals: once a day, the developer sessions of the last 3 days not reviewed yet (cap_obs.agent_sessions, over the unified
         trace table) are checked against the rules, and every flagged session (a credential touch, a loop, a permission denial, a high tool-error

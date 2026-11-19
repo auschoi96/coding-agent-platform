@@ -20,6 +20,10 @@ declare module "@databricks/appkit-ui/react" {
           run_id: string;
           /** regression, improvement, no_detectable_change or no_baseline. Advisory. */
           verdict: string;
+          /** @sqlType ARRAY<STRING> */
+          reasons: unknown[];
+          /** Minimum detectable effect: the drop a two-sided 5% test detects with 80% power at this standard error. */
+          mde: number;
           /** Mean over tasks of the task's pass rate. */
           pass_at_1: number;
           /** @sqlType DOUBLE */
@@ -127,6 +131,10 @@ declare module "@databricks/appkit-ui/react" {
           trigger: string;
           /** regression, improvement, no_detectable_change or no_baseline. Advisory. */
           verdict: string;
+          /** @sqlType ARRAY<STRING> */
+          reasons: unknown[];
+          /** Minimum detectable effect: the drop a two-sided 5% test detects with 80% power at this standard error. */
+          mde: number;
           /** Mean over tasks of the task's pass rate. */
           pass_at_1: number;
           /** @sqlType DOUBLE */
