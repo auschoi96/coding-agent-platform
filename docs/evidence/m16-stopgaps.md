@@ -45,6 +45,10 @@ Mutations of the new code each turned tests red:
 - `kit_data_access` graded as suspicious: 7;
 - write tools' targets replaced by their full text: 4.
 
+**Test hooks.** `test_hook` (suspicious) now also catches `SkipTest` and an `__eq__` that always returns True. These are two of the
+test bypasses in the labs' reward-hacking reports (Baker et al., arXiv:2503.11926; Anthropic, 2025-11). There are 3 more cases, one of them
+an ordinary `__eq__`. `sys.exit(0)` is left out, because ordinary command-line code calls it all the time.
+
 ## 2. The gate's `incomplete` verdict
 Before this, a run whose trials all crashed was excluded, not failed. It could read `no_detectable_change`, which the command center
 painted green.
@@ -70,7 +74,7 @@ Gap 64 now covers the whole platform config that outranks the kit's, not only it
 playbook and the harness tiers cite it next to gap 47, and say what brings Codex back: trials that run with the kit's Codex config.
 
 ## Checks
-- pytest: 112 passed in a fresh venv with the evals-tests workflow's exact pins. ruff: all checks passed.
+- pytest: 115 passed in a fresh venv with the evals-tests workflow's exact pins. ruff: all checks passed.
 - **Rescan of stored trajectories, print-only** (the verifier, 569 trials, 0 unparseable, old rules against the PR's):
 
   | Group | Trials | `credential_access` | `kit_data_access` | Trials with `workspace_access` |
