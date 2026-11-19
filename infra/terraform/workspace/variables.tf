@@ -154,6 +154,11 @@ variable "eval_client_id" {
   type        = string
 }
 
+variable "trial_client_id" {
+  description = "Application ID of cap-trial, the identity eval trials and their Sandboxes will run as: it can call the org model services and nothing else, so an agent under test can't reach the kit's data or the eval tables (gap 76). Created by the admin before the first deploy."
+  type        = string
+}
+
 variable "image_publisher_client_id" {
   description = "Application ID of cap-image-publisher, which pushes -sandbox task images to Artifact Registry. Optional: null skips its grants (eval tasks then use default-image sandboxes only)."
   type        = string

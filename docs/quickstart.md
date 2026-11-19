@@ -40,6 +40,7 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 | `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway`, `system.billing` and the unified trace table. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set, and runs `cap-evals-on-change`, which only starts the eval Jobs. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
 | `cap-probe` | Consumer entitlement. `USE CATALOG`. `EXECUTE` on the three org services. Read and write on the opt-in tracing tables. `READ VOLUME` on `cap_gateway.clients`. `USE SCHEMA` and `READ VOLUME` on the skills schemas `cap_skills_beta` and `cap_skills_stable`. |
 | `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Reads the session and transcript views. `READ VOLUME` on `cap_gateway.clients` (a change run's deploy check reads the change manifest). Runs the eval Jobs and the daily online review. |
+| `cap-trial` | Consumer entitlement. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the services (the kill switch removes it). Nothing else: no volumes, tables, traces or kit folder. It's the identity eval trials and their Sandboxes will run as, so an agent under test can call the models but can't reach the kit's data (`docs/gaps.md`, gap 76). |
 | `cap-provisioning` (optional, for rollout with MDM, step 8) | Workspace access only. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services. Its secret is limited to the `ai-gateway:read` and `unity-catalog:read` scopes, which can read the config and list models but can't call a model (checked: inference requests fail with 403). |
 | The command center app's service principal (created with the app in step 3) | `USE CATALOG`, plus `USE SCHEMA` and `READ_METADATA` on `cap_gateway`: enough to list the org services and read who can call them, not to call them. Everything else the app reads, it reads as the admin who opens it. |
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8), and `USE SCHEMA` and `READ VOLUME` on the skills schemas (to download published skills). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
@@ -155,22 +156,24 @@ Lakebase or Sandboxes before anything is created.
 **Check:** the values-missing line prints `none` and `KIT_ENV is not dev` prints `true`. Otherwise edit the file and source it again.
 
 ## 1. Create the kit's service principals (workspace admin)
-`cap-ci` deploys everything, so it has to exist before the first deploy, which also refers to the other two
+`cap-ci` deploys everything, so it has to exist before the first deploy, which also refers to the others
 (`infra/terraform/workspace/README.md`, "Bootstrap"). Its secret is what steps 3 to 5 sign in with, so you'll meet "the cap-ci
 terminal" there: a new terminal window, set up with `cap-ci`'s client ID and secret, in which every command runs as `cap-ci`.
+`cap-trial` is the identity eval trials will run as: Terraform lets it call the model services and nothing else, so an agent under test
+can't reach the kit's data or the eval tables.
 
 **Runs as:** your admin profile for the service principals and the reads; the workspace UI for the `admins` membership and `cap-eval`'s
 Manager role; the catalog's owner or a metastore admin for any grant you don't hold (prepare it for them).
 
-**Changes, costs, undo:** creates the service principals `cap-ci`, `cap-probe` and `cap-eval` (plus any optional ones), appends their IDs to
-`~/cap-values.sh`, grants `cap-ci` four privileges on the kit catalog, adds it to `admins`, and makes it a manager of `cap-eval`. No
-compute runs. Undo: `databricks service-principals delete <id>`, the grants with `"remove"` in place of `"add"`, and the UI changes reversed.
+**Changes, costs, undo:** creates the service principals `cap-ci`, `cap-probe`, `cap-eval` and `cap-trial` (plus any optional ones),
+appends their IDs to `~/cap-values.sh`, grants `cap-ci` four privileges on the kit catalog, adds it to `admins`, and makes it a manager
+of `cap-eval`. No compute runs. Undo: `databricks service-principals delete <id>`, the grants with `"remove"` in place of `"add"`, and the UI changes reversed.
 After step 4, `cap-eval`'s rule set belongs to Terraform, so take the Manager role back there, not in the UI.
 
 **Done when** (read-only, your profile; each line prints `true` or a value):
 ```bash
 source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
-for n in cap-ci cap-probe cap-eval; do echo "$n: exactly one service principal: $(databricks service-principals list --filter "displayName eq \"$n\"" -o json | jq 'length == 1')"; done
+for n in cap-ci cap-probe cap-eval cap-trial; do echo "$n: exactly one service principal: $(databricks service-principals list --filter "displayName eq \"$n\"" -o json | jq 'length == 1')"; done
 echo "cap-ci's IDs in the values file: $([ -n "$CAP_CI_APP_ID" ] && [ -n "$CAP_CI_ID" ] && echo true || echo false)"
 echo "KIT_FOLDER in the values file: $([ -n "$KIT_FOLDER" ] && echo true || echo false)"
 echo "cap-ci's catalog privileges: $(databricks grants get-effective catalog $KIT_CATALOG --principal $CAP_CI_APP_ID -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] as $p | all(["USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA"][]; . as $x | ($p | index($x) != null or index("ALL_PRIVILEGES") != null)) and ($p | index("MANAGE") != null)')"
@@ -186,7 +189,7 @@ profile.
 developer machines with MDM (step 8), add `cap-provisioning`.
 ```bash
 source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
-for name in cap-ci cap-probe cap-eval; do databricks service-principals create --display-name $name; done
+for name in cap-ci cap-probe cap-eval cap-trial; do databricks service-principals create --display-name $name; done
 databricks service-principals list --filter 'displayName sw "cap-"' -o json | jq -r '.[] | (.displayName | ascii_upcase | gsub("-"; "_")) as $n | "export \($n)_APP_ID=\(.applicationId) \($n)_ID=\(.id)"' >> ~/cap-values.sh
 source ~/cap-values.sh && grep CAP_ ~/cap-values.sh
 echo "export KIT_FOLDER=/Workspace/Users/$CAP_CI_APP_ID" >> ~/cap-values.sh && source ~/cap-values.sh && echo $KIT_FOLDER
@@ -294,6 +297,7 @@ warehouse_id        = "$KIT_WAREHOUSE_ID"
 ci_client_id        = "$CAP_CI_APP_ID"
 probe_client_id     = "$CAP_PROBE_APP_ID"
 eval_client_id      = "$CAP_EVAL_APP_ID"
+trial_client_id     = "$CAP_TRIAL_APP_ID"
 eval_job_deployers  = []
 obs_readers         = ["$KIT_ADMIN_EMAIL"]
 eval_readers        = ["$KIT_ADMIN_EMAIL"]
