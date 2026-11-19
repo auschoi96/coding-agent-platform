@@ -1,6 +1,0 @@
-{
-  "env": {
-    "MLFLOW_EXPERIMENT_NAME": "/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2/cap-coding-agents",
-    "MLFLOW_TRACE_LOCATION": "austin_choi_coding_agent_sandbox.cap_traces.cap_agents"
-  }
-}

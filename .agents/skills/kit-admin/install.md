@@ -189,11 +189,10 @@ the allowlists, the Codex catalog, `bundles/core` and the Terraform values, and 
 ```bash
 f=.github/workflows/config-check.yml
 for i in $(seq 0 $(( $(yq '.jobs.check.steps | length' $f) - 1 ))); do
-  s=$(yq -r ".jobs.check.steps[$i] | select(.id != \"kit-fixture\") | .run // \"\"" $f)
+  s=$(yq -r ".jobs.check.steps[$i].run // \"\"" $f)
   [ -z "$s" ] || bash --noprofile --norc -eo pipefail -c "$s" || echo "config-check step $i failed"
 done
 ```
 
 It needs `jq`, `perl`, `yq` (v4), `git`, and `curl` with GitHub access for the upstream step. Without `yq`, say so: with `KIT_CI=github`
-the pull request runs the same checks. The loop skips `kit-fixture`, which runs only in the kit's own repository: never change or refresh
-the kit's own test tasks (`evals/kit-tests/`) in an install.
+the pull request runs the same checks. Never change the kit's own test tasks (`evals/kit-tests/`) in an install.

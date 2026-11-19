@@ -1,5 +1,0 @@
-{
-  "env": {
-    "ANTHROPIC_CUSTOM_HEADERS": "x-databricks-use-coding-agent-mode: true"
-  }
-}

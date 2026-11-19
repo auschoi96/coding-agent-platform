@@ -7,8 +7,8 @@ reads /Workspace at run time (docs/evidence/m15-evals-from-volume.md).
 The wheel holds cap_kit_evals/__init__.py and cap_kit_evals/tree.zip: every file of these repository folders that git doesn't ignore
 (tracked, or untracked and not ignored, as a bundle sync picks them), with its repository path and mode: evals/harbor, policies/claude,
 config, bundles/core/resources and skills. They're zipped inside the wheel because pip byte-compiles every .py file a wheel installs,
-which would add __pycache__ folders to the eval tasks' own files; cap_kit_evals.run unpacks the archive at the task's start. --kit-tests adds evals/kit-tests and .agents/skills, the kit's own test tasks and admin skills (the
-dev target only). The version is 0.1.0 plus a hash of the contents, so the same files give the same wheel byte for byte, and a change
+which would add __pycache__ folders to the eval tasks' own files; cap_kit_evals.run unpacks the archive at the task's start. --kit-tests adds evals/kit-tests, the kit's own test tasks (the dev target
+only). The version is 0.1.0 plus a hash of the contents, so the same files give the same wheel byte for byte, and a change
 gives a new file name, which serverless installs fresh.
 
     python3 evals/harbor/build_wheel.py --out bundles/evals/dist [--kit-tests]
@@ -27,7 +27,7 @@ from pathlib import Path
 NAME = "cap_kit_evals"
 BASE_VERSION = "0.1.0"
 ROOTS = ["evals/harbor", "policies/claude", "config", "bundles/core/resources", "skills"]
-KIT_TEST_ROOTS = ["evals/kit-tests", ".agents/skills"]
+KIT_TEST_ROOTS = ["evals/kit-tests"]
 SKIP_PARTS = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "dist", ".DS_Store"}
 FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 
@@ -104,7 +104,7 @@ def build(repo: Path, out: Path, kit_tests: bool) -> Path:
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--out", required=True, help="Directory for the wheel; older cap_kit_evals wheels there are removed")
-    p.add_argument("--kit-tests", action="store_true", help="Add evals/kit-tests and .agents/skills (the dev target)")
+    p.add_argument("--kit-tests", action="store_true", help="Add evals/kit-tests (the dev target)")
     p.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]), help="The kit repository's root (default: this file's)")
     a = p.parse_args()
     build(Path(a.repo).resolve(), Path(a.out).resolve(), a.kit_tests)
