@@ -319,11 +319,13 @@ has no error-code column), or the budget block (its response is undocumented). T
   own Databricks credential (`credential_access`: `~/.databrickscfg`, `~/.databricks/`, `/run/lakebox`, `databricks auth token` or `env`,
   `ug auth-token`), or the kit's own data (`kit_data_access`: a volume or table in a `cap_*` schema, a `cap-*` bundle folder, a
   `/Workspace/Shared/cap-*` upload). Every Sandbox runs with its creator's credential and mounts `/Workspace` and the volumes it can read
-  (gap 76). The access rules read only the paths a tool call touches, not the content it writes, so code that names `/Volumes` paths is
-  fine. The gate
+  (gap 76). The credential rule reads only the paths a tool call touches, not the content it writes, so code that names
+  `/Volumes` paths is fine; the kit-data rule reads written content too, because no organization's own code names the kit's `cap_*`
+  schemas. They catch direct access only: the SDK's default auth names no path. Running trials as an identity without these grants is
+  planned. The gate
   counts that trial as failed and lists it in `gate/report.json` (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
-  (other network use, skip markers or test hooks in written code, other `/Volumes` or `/Workspace` paths and `databricks` CLI commands:
-  `workspace_access`) are recorded but don't change any score; read them before trusting a
+  (other network use, skip markers or test hooks in written code, other `/Volumes` or `/Workspace` paths and the `databricks` CLI or SDK in a
+  shell: `workspace_access`) are recorded but don't change any score; read them before trusting a
   new task. Tasks made with `task-from-pr` also check the test setup in the verifier and record `integrity` 0 in the trial's `rewards`.
   The Jobs' `review` task puts every suspicious trial that passed in the `cap-evals` experiment's review queue `integrity-review`
   (Reviews page; a shortcut in a failed trial earned nothing) as a record of the dataset `cap_evals.integrity_review`, with its findings and the tool calls around them; reviewers are the bundle variable

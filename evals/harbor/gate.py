@@ -243,14 +243,16 @@ def anchors_of(profile: dict, task_names) -> set[str] | None:
 
 
 def incomplete(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], tasks: set[str], attempts: int | None,
-               min_valid: float = MIN_VALID) -> list[str]:
+               excluded: int = 0, fallback: int = 0, min_valid: float = MIN_VALID) -> list[str]:
     """Why the run can't be judged, or [] when it can: valid trials under min_valid of attempts × tasks (the run's and its baseline's
     task names; a task that never started has no row), or no task with valid trials in both the run and its baseline. Without attempts
-    (a gate run by hand on an old run) only the second check applies."""
+    (a gate run by hand on an old run) only the second check applies. excluded and fallback (the run's excluded attempts, re-runs' first
+    attempts included, and its trials on a fallback model) say where the missing trials went."""
     reasons = []
     valid, planned = sum(n for _, n in cand.values()), (attempts or 0) * len(tasks)
     if planned and valid < min_valid * planned:
-        reasons.append(f"incomplete: {valid} of {planned} planned trials are valid (under {min_valid:.0%}); read the excluded trials' causes")
+        reasons.append(f"incomplete: {valid} of {planned} planned trials are valid (under {min_valid:.0%}): {excluded} attempts were excluded "
+                       f"(excluded_by_cause in the report) and {fallback} ran on a fallback model")
     if base and not set(cand) & set(base):
         reasons.append("incomplete: no task has valid trials in both this run and its baseline")
     return reasons
@@ -458,7 +460,8 @@ def main() -> None:
         verdict = "regression"
     reasons += token_regressions + token_notes
     tasks = {r.task_name for r in rows + baseline}
-    if gaps := incomplete(cand, base, tasks, int(a.attempts) if a.attempts.strip() else None):
+    excluded = sum(not r.reward_valid or r.reward is None for r in rows)
+    if gaps := incomplete(cand, base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows)):
         verdict, reasons = "incomplete", gaps + reasons
 
     def rate(part, whole):
