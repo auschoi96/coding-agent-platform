@@ -165,6 +165,29 @@ def test_median_ratio():
     assert abs(gate.median_ratio(num, den, wt) - 2 ** 0.5) < 1e-12
 
 
+def test_decide_tokens():
+    up30 = {"ratio": 1.3, "ci_low": 1.2, "ci_high": 1.4}
+    flat = {"ci_low": -0.1, "ci_high": 0.1, "delta": 0.0}
+    better = {"ci_low": 0.05, "ci_high": 0.3, "delta": 0.15}
+    reg, notes = gate.decide_tokens(up30, None, flat, 0.10, 0.02)
+    assert len(reg) == 1 and not notes
+    reg, notes = gate.decide_tokens(up30, 1.08, better, 0.10, 0.02)
+    assert not reg and len(notes) == 2 and all(n.endswith("with pass@1 up") for n in notes)
+    assert gate.decide_tokens({}, 1.015, flat, 0.10, 0.02) == ([], [])
+    reg, notes = gate.decide_tokens({}, 1.096, flat, 0.10, 0.02)
+    assert len(reg) == 1 and "initial context up 9.6%" in reg[0]
+    assert gate.decide_tokens({}, None, {}, 0.10, 0.02) == ([], [])
+
+
+def test_pick_baseline():
+    pb = gate.pick_baseline
+    assert pb(["r5", "r4", "r3", "r2", "r1"], {"r4"}, set()) == ["r5", "r3", "r2"]
+    assert pb(["r2", "r1", "r0", "r-1"], set(), {"r1"}) == ["r2", "r1"]
+    assert pb(["r1", "r0", "r-1"], set(), {"r1"}) == ["r1"]
+    assert pb(["r3", "r2", "r1"], {"r3"}, {"r1"}) == ["r2", "r1"]
+    assert pb([], set(), set()) == []
+
+
 def test_load_profile(tmp_path):
     good = tmp_path / "s.profile.yaml"
     good.write_text("work_types:\n  a: {weight: 2, tasks: [x-*]}\nanchors: [x-1]\nmax_context_increase: 0.1\n")

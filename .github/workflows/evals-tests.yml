@@ -3,15 +3,15 @@
 name: evals-tests
 
 on:
+  # All of evals/, because the ruff step lints all of it (and the tests read the stand-in task pr-1342 under evals/kit-tests).
   pull_request:
     paths:
-      - "evals/harbor/**"
-      - "evals/kit-tests/tasks/more-itertools/pr-1342/**"
+      - "evals/**"
       - ".github/workflows/evals-tests.yml"
   push:
     branches: [main]
     paths:
-      - "evals/harbor/**"
+      - "evals/**"
       - ".github/workflows/evals-tests.yml"
   workflow_dispatch:
 
@@ -30,10 +30,11 @@ jobs:
         run: |
           python3 --version
           python3 -m venv .venv
-          # litellm is pinned with Harbor, as in bundles/evals/resources/jobs.yml (&harbor_env): its PyPI releases 1.82.7, 1.82.8 and
-          # 1.107.0 were compromised, so an unpinned install could run hostile code at Python start.
+          # litellm and the SDK are pinned with Harbor, as in bundles/evals/resources/jobs.yml (&harbor_env): litellm's PyPI releases
+          # 1.82.7, 1.82.8 and 1.107.0 were compromised, so an unpinned install could run hostile code at Python start. The SDK is there
+          # because harbor_job.py imports it.
           .venv/bin/pip install -q "harbor @ git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d" \
-            litellm==1.106.6 pytest==8.4.2 ruff==0.15.0
+            litellm==1.106.6 databricks-sdk==0.168.0 pytest==8.4.2 ruff==0.15.0
       - name: Ruff (the AGENTS.md command)
         run: .venv/bin/ruff check evals/ --extend-exclude 'evals/kit-tests/tasks/*/*/tests/hidden'
       - name: Known-answer tests
