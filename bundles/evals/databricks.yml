@@ -54,14 +54,15 @@ variables:
     default: "0.166.0"
   eval_suite:
     description: >-
-      The suite both eval Jobs run by default: on the nightly canary (Claude Code only), after a change, and by hand without a suite parameter (a Harbor job
+      The suite both eval Jobs run by default: on the nightly canary and after a change (Claude Code only while Codex evals are paused), and by
+      hand without a suite parameter (a Harbor job
       config under evals/harbor, with an optional <suite>.profile.yaml beside it for the gate). Changing it starts a new baseline. Build
       your own with the kit-admin skill's eval setup (.agents/skills/kit-admin/evals.md).
     default: suites/calibrated.yaml
   canary_cron:
     description: >-
       Quartz cron (UTC) of the nightly canary: the Claude Code Job (cap-harbor-regression) runs its default suite (eval_suite) with 5 attempts per
-      task, and the gate compares each night with the nights before. The Codex Job has no nightly (2026-11-19): it runs after a change and by hand.
+      task, and the gate compares each night with the nights before. The Codex Job has no nightly: Codex evals are paused (see cap-harbor-codex).
     default: "0 0 7 * * ?"
   canary_pause_status:
     description: >-
@@ -71,7 +72,7 @@ variables:
     default: PAUSED
   change_eval_pause_status:
     description: >-
-      UNPAUSED runs both eval Jobs after every applied change (cap-evals-on-change, a file arrival trigger on the clients volume's change
+      UNPAUSED runs the Claude Code eval Job after every applied change (cap-evals-on-change, a file arrival trigger on the clients volume's change
       manifest); PAUSED keeps the trigger without running it. The default suite replays its tasks' Dockerfiles, so it needs no task images.
     default: PAUSED
   alert_email:

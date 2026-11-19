@@ -25,7 +25,7 @@ few lines. Flag anything that needs action.
 | Gateway traffic, last 2 days | `sql "SELECT event_date, coding_agent, service_name, sum(requests), sum(succeeded), sum(denied), sum(throttled), sum(server_errors) FROM $KIT_CATALOG.cap_obs.gateway_daily WHERE event_date >= current_date() - 2 GROUP BY ALL ORDER BY 1 DESC"` | failures, 403s (denied), 429s (throttled), 5xx. Rows lag about 25 minutes, and 403, 404 and 429 aren't reliably logged (playbook section 4) |
 | Cost, last 7 days | `sql "SELECT service_name, destination_model, round(sum(list_cost), 2) FROM $KIT_CATALOG.cap_obs.gateway_cost_daily WHERE usage_date >= current_date() - 7 GROUP BY ALL ORDER BY 3 DESC"` | a second `destination_model` for a service means fallbacks; billing lags longer than usage |
 | Alerts | `databricks alerts-v2 list-alerts -p P -o json \| jq -c '.[] \| select(.display_name \| startswith("[cap]")) \| {name: .display_name, state: .evaluation.state, paused: .schedule.pause_status}'` | any state other than `OK`; which are paused |
-| Nightly evals | `sql "SELECT harness, model, verdict, max(gated_at) FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE trigger = 'periodic' AND variant IS NULL AND gated_at > current_timestamp() - INTERVAL 3 DAYS GROUP BY ALL ORDER BY 4 DESC"` | `regression`; Claude Code with no row in 24 hours (canary missing, unless paused). Codex has no nightly, so it has no row here |
+| Nightly evals | `sql "SELECT harness, model, verdict, max(gated_at) FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE trigger = 'periodic' AND variant IS NULL AND gated_at > current_timestamp() - INTERVAL 3 DAYS GROUP BY ALL ORDER BY 4 DESC"` | `regression`; Claude Code with no row in 24 hours (canary missing, unless paused). Codex evals are paused, so it has no row here |
 | Expiring secrets | for each `CAP_*_ID` in the values file: `databricks service-principal-secrets-proxy list <id> -p P -o json \| jq -c '.[] \| {id, expire_time}'` | anything expiring within 7 days |
 | Drift | below | any difference |
 | Kill switch | `jq -c .killed_model_services config/$KIT_ENV/kill-switch.json` | a service still killed that the admin thinks is live |
@@ -81,7 +81,7 @@ the file. The config's `update_time` and `updated_user_id` (same API call) say w
 | Job | Harness | Parameters |
 |---|---|---|
 | `cap-harbor-regression` | Claude Code | `suite`, `agent` (`oracle` or `nop` spend no tokens), `model` (`anthropic/<catalog>.cap_gateway.<service>`), `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers`, `shipped_components` |
-| `cap-harbor-codex` | Codex | `suite`, `model` (`openai/<catalog>.cap_gateway.<service>`), `reasoning_effort`, `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers`, `shipped_components` |
+| `cap-harbor-codex` | Codex (paused: run it only to look, playbook section 7) | `suite`, `model` (`openai/<catalog>.cap_gateway.<service>`), `reasoning_effort`, `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers`, `shipped_components` |
 
 Start one as the admin after a yes; the Job runs as `cap-eval`. Find the ID with `databricks jobs list --name <job> -p P -o json | jq -r
 '.[0].job_id'`, then:
@@ -96,8 +96,7 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
 - **Suites and task images:** the default suite (`suites/calibrated.yaml`) and the smoke suite (`suites/smoke.yaml`, one kit task)
   replay their tasks' Dockerfiles and need no task images. A suite of the admin's own whose tasks set `docker_image` needs those images
   in the admin's registry first (quickstart step 7).
-- **A candidate against the current default:** set `baseline_run_ids` to the last nightly run of the same harness (Codex has no nightly:
-  use its last as-shipped run, `variant IS NULL AND harness = 'codex'`, without the `trigger` filter):
+- **A candidate against the current default:** set `baseline_run_ids` to the last nightly run of the same harness:
   `sql "SELECT run_id FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE trigger = 'periodic' AND variant IS NULL AND harness = 'claude-code' ORDER BY gated_at DESC LIMIT 1"`.
 - **A skill or MCP server candidate:** the playbook's section 6 recipe (`skills=skills/<name>/v<N>` or `mcp_servers=<full name>`, always with a
   `variant` naming it, so it never becomes the as-shipped baseline). By default (`shipped_components=config`) the trials also get the

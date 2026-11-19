@@ -30,7 +30,7 @@ function Canary() {
       description="The latest gate verdict per harness"
       source="cap_evals.harbor_gate_results (periodic runs)"
     >
-      <DataState data={data} loading={loading} error={error} empty="No canary run has been gated yet.">
+      <DataState data={data} loading={loading} error={error} empty="No nightly run gated in the last 7 days.">
         {(rows) => (
           <div className="space-y-3">
             {rows.map((r) => (

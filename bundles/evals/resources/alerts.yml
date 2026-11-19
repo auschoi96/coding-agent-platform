@@ -36,9 +36,9 @@ resources:
     eval_canary_missing:
       display_name: "[cap] Eval canary missing: a harness has no gated nightly run in ${var.canary_missing_hours} h"
       warehouse_id: ${var.eval_warehouse_id}
-      # A harness counts once it has had a nightly run in the last 7 days, so a retired Job stops alerting after a week. The Codex Job has
-      # had no nightly since 2026-11-19; its last nightly rows would otherwise alert for a week. Excluding Codex, rather than naming Claude Code,
-      # keeps the alert watching if the Claude Code harness's name ever changes.
+      # A harness counts once it has had a nightly run in the last 7 days, so a retired Job stops alerting after a week. Codex evals are paused
+      # (no nightly), so its last nightly rows would otherwise alert for a week. Excluding Codex, rather than naming Claude Code, keeps the
+      # alert watching if the Claude Code harness's name ever changes.
       query_text: |
         SELECT count(*) AS missing_harnesses
         FROM (

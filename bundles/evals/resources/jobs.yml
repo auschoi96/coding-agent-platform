@@ -358,8 +358,10 @@ resources:
         platform's own provider, whose fixed User-Agent misreports the Codex version in the usage rows, and gets its Genie MCP server.
         Results are rows in cap_evals.harbor_trials (gateway usage joined in cap_evals.harbor_trial_usage) and an MLflow run in the eval
         experiment; Harbor's own telemetry and Codex's analytics are off. Excluded trials are re-run once, the integrity task scans each trajectory
-        (see cap-harbor-regression), and the gate task tags the MLflow run with its verdict against the baseline and records it in cap_evals.harbor_gate_results (see cap-harbor-regression). No
-        nightly schedule (Austin, 2026-11-19): it runs after an applied change (cap-evals-on-change) and by hand.
+        (see cap-harbor-regression), and the gate task tags the MLflow run with its verdict against the baseline and records it in cap_evals.harbor_gate_results (see cap-harbor-regression).
+        Paused: no nightly schedule and no runs after a change. On default-image Sandboxes the platform's managed Codex config outranks the
+        kit's, and Harbor starts Codex in bypass mode (gap 47), so Codex trials measure the platform's setup, not yours. Run it by hand only
+        to look; its verdicts don't describe your config.
       run_as:
         service_principal_name: ${var.eval_application_id}
       # Up to 3 runs at once, so a manual run doesn't make a change run queue (queue time counts against the harbor task's timeout)
@@ -378,7 +380,7 @@ resources:
           default: "4"
         - name: baseline_run_ids
           default: ""
-        # Set by cap-evals-on-change (its run ID) when an applied change started this run; empty for manual runs.
+        # Empty: while Codex evals are paused, cap-evals-on-change doesn't start this Job.
         - name: change_ref
           default: ""
         # As in cap-harbor-regression.

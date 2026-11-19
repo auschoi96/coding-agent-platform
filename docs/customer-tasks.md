@@ -55,7 +55,7 @@ databricks bundle run cap_harbor_regression --params suite=suites/<name>.yaml,ag
 ```
 Every task must score 1 with the oracle and 0 with nop; fix or drop the ones that don't. Then run a real agent once, read the transcripts
 of the failures, and make the suite the canary's: set `eval_suite: suites/<name>.yaml` in the environment's `bundles/evals` target, which
-both Jobs use for the runs after a change, and the Claude Code Job for the nightly run. Keep the suite file versioned: the gate compares runs
+the Jobs use for the nightly run and the runs after a change (Claude Code only while Codex evals are paused). Keep the suite file versioned: the gate compares runs
 only within the same set of tasks (the suite digest), so adding or changing a task starts a new baseline.
 
 ## Known limits
