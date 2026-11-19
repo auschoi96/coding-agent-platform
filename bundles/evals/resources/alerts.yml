@@ -3,7 +3,7 @@
 resources:
   alerts:
     eval_regression:
-      display_name: "[cap] Eval regression: the gate flagged a run in the last ${var.eval_alert_window_hours} h"
+      display_name: "[cap] Eval regression or incomplete run: the gate flagged a run in the last ${var.eval_alert_window_hours} h"
       warehouse_id: ${var.eval_warehouse_id}
       query_text: |
         SELECT count(*) AS regressions
@@ -15,7 +15,8 @@ resources:
           WHERE gated_at >= current_timestamp() - INTERVAL ${var.eval_alert_window_hours} HOURS AND variant IS NULL
           QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
         )
-        WHERE verdict = 'regression'
+        -- An incomplete run (too few valid trials, or nothing shared with its baseline) is as much news as a regression: it measured nothing.
+        WHERE verdict IN ('regression', 'incomplete')
       evaluation:
         comparison_operator: GREATER_THAN
         source:

@@ -76,7 +76,7 @@ matches because it identifies the service by name (`m2-model-service-owner.md`).
 | What happened in one session or on one agent version | Genie space "[cap] Gateway: debug a session" (`bundles/telemetry/resources/genie.yml`) | Reads `cap_obs.gateway_requests` only, so it has no prompt text. `CAN_RUN` is limited to the alert recipient because `requester` holds emails; add your admin group. Spot-checked, not benchmarked: Genie does not always use the saved example queries (`m5-genie-debug-space.md`) |
 | Usage, spend, adoption, performance | The **built-in** Unity Gateway usage dashboard | Needs an account admin to create it. The T0 dashboard's usage and cost pages stand in until then (`m5-observability-review.md`) |
 | End-to-end check per harness | Scheduled probes (`.github/workflows/probes.yml`) | Rejected requests (403, 404, 429) are not reliably logged, so the usage table alone cannot show them |
-| Eval drift: a regression verdict, a missing nightly canary, eval infra errors | SQL alerts in `bundles/evals` (`resources/alerts.yml`) | Once a day at 11:00 UTC (`eval_alert_cron`), after the canary has finished at the latest. Regression: the gate's latest verdict on any run in the last 24 hours. Canary missing: Claude Code, with a nightly run in the last 7 days, has no gated nightly run in 24 hours (paused with `canary_pause_status`; Codex evals are paused). Infra errors: more than 10% of a harness's trials excluded in 24 hours, at least 10 trials (`infra_error_rate_max`; it fired at the 2026-11-03 rate of 14%) |
+| Eval drift: a regression verdict, a missing nightly canary, eval infra errors | SQL alerts in `bundles/evals` (`resources/alerts.yml`) | Once a day at 11:00 UTC (`eval_alert_cron`), after the canary has finished at the latest. Regression: the gate's latest verdict on any as-shipped run in the last 24 hours is `regression` or `incomplete`. Canary missing: Claude Code, with a nightly run in the last 7 days, has no gated nightly run in 24 hours (paused with `canary_pause_status`; Codex evals are paused). Infra errors: more than 10% of a harness's trials excluded in 24 hours, at least 10 trials (`infra_error_rate_max`; it fired at the 2026-11-03 rate of 14%) |
 | Eval trends: verdicts, pass rate per slot, task grid, excluded trials, cost and time per trial | Dashboard "Coding-agent evals" (`bundles/evals/src/evals.lvdash.json`) | Viewers need `SELECT` from Terraform `var.eval_readers` and `CAN_USE` on the `cap-evals` warehouse |
 
 **When the success-rate alert fires:** open the Gateway health page. Failures by status code show the cause; the version table shows
@@ -166,7 +166,7 @@ has no error-code column), or the budget block (its response is undocumented). T
      `(cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/components/<name>.yaml,skills=skills/<name>/v<N>,variant=skill:<name>@v<N>)`.
   3. **Measure the candidate against it:** the same with `v<N+1>` and `baseline_run_ids=job-<run ID of step 2>`. Its `gate` task
      writes the verdict to `cap_evals.harbor_gate_results`: `improvement` or `no_detectable_change` lets the version go on;
-     `regression` stops it. (Codex evals are paused, section 7, so don't measure it with `cap_harbor_codex`.) Then run the as-shipped suite
+     `regression` stops it, and so does `incomplete` until a rerun gives a verdict. (Codex evals are paused, section 7, so don't measure it with `cap_harbor_codex`.) Then run the as-shipped suite
      (`suite=suites/calibrated.yaml`) with the candidate and `baseline_run_ids` set to the last canary, so a skill that helps its own tasks
      doesn't hurt the rest.
   4. **Stage it:** a pull request that puts the new name in `config/staging/` (and, for an MCP server, the allowlists in the staging
@@ -218,7 +218,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   once; a 4th queues. Time in the queue counts against the harbor task's 2-hour timeout, so a run queued behind long ones can time out
   without starting (gap 57). A manual run never makes the nightly canary queue unless 3 are already running. Each run's sandboxes add to
   the gateway's load on the model service it uses.
-- **Run Codex through the eval harness.** Codex evals are paused: on default-image Sandboxes the platform's managed Codex config outranks the kit's, and Harbor starts Codex in bypass mode (gap 47), so Codex trials measure the platform's setup, not yours. It has no nightly and no runs after a change; run it by hand only to look,
+- **Run Codex through the eval harness.** Codex evals are paused: on default-image Sandboxes the platform's managed Codex config outranks the kit's (gap 64), and Harbor starts Codex in bypass mode (gap 47), so Codex trials measure the platform's setup, not yours. They stay paused until trials can run with the kit's Codex config. It has no nightly and no runs after a change; run it by hand only to look,
   and don't read its verdicts as your config's. Job `cap-harbor-codex` (`databricks bundle run cap_harbor_codex`, or `databricks jobs run-now` with `suite`, `model`,
   `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/calibrated.yaml`, like `cap-harbor-regression`). Its traces
   hold structure and timing but not the conversation, so there are no reward feedback values: read results from the results
@@ -268,15 +268,16 @@ has no error-code column), or the budget block (its response is undocumented). T
   takes about 45 to 50 minutes (Claude Code) or 42 to 45 (Codex) at the Job's `n_concurrent` 4 (`docs/evidence/m15-calibration.md`, "Cost and time": the usage view's per-trial cost splits
   a day's bill by total tokens, so price a run from its tokens by type). Installing the agent CLI timed out on 5 of 35 attempts, all recovered by the re-run (`docs/evidence/m6-nightly-canary.md`); the cause was a per-trial apt install of Node on the prebuilt task images, which now carry it (agent setup 21 to 29 s instead of 2 to 5 min, `docs/evidence/m6-agent-setup.md`). If you derive your own `-sandbox` images, build them from `evals/harbor/sandbox-image/Dockerfile`.
 - **Read the regression gate (advisory).** Each eval Job ends with a `gate` task that compares the run with its baseline: the last 3 earlier runs
-  of the same suite version, harness, model service, effort and variant, skipping runs it flagged (set `baseline_run_ids` to choose others). It counts
+  of the same suite version, harness, model service, effort and variant, skipping runs it flagged (set `baseline_run_ids` to choose others, from the same suite: another suite's tasks count as planned trials, so
+  the run would read `incomplete`). It counts
   only valid trials, compares pass rates task by task with a 95% interval and the minimum detectable effect (MDE), and flags a task that passed
   every baseline trial (at least 3) and now fails at least 2 trials (1 if the run made only one attempt; a single failure in 5 would flag
   about one night in four by chance across the canary's 6 tasks at a 99% pass rate). Fallbacks to another model, 400s, 429s and 5xxs are reported separately, along with tokens
   and estimated cost per successful task. The cost is a lower bound until the day's billing has landed; re-run (repair) the `gate` task later
   for the settled figure. It waits for the gateway usage rows first (about 25 minutes after the last trial, at most 45), so a Job run takes that much longer. The verdict is
-  the MLflow run's `gate.verdict` tag (`regression`, `improvement`, `no_detectable_change`, `no_baseline`), with `gate/report.json` beside it,
+  the MLflow run's `gate.verdict` tag (`regression`, `improvement`, `no_detectable_change`, `no_baseline`, `incomplete`), with `gate/report.json` beside it,
   and a row in `cap_evals.harbor_gate_results`, which the eval dashboard and alerts read (a repaired gate adds a newer row). A
-  regression verdict doesn't fail the Job yet. With a handful of tasks the MDE is large: the gate can only see big drops until the suite has
+  regression verdict doesn't fail the Job yet. `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again; an incomplete run, like a flagged one, is never a baseline. With a handful of tasks the MDE is large: the gate can only see big drops until the suite has
   20 or more tasks. Trials excluded for sandbox, transient provider or CLI-crash errors are re-run once; the first attempts stay in the
   table and under `<run>/excluded/` in the volume (`docs/evidence/m6-regression-gate.md`).
 - **Token volume is part of the verdict.** A harness change (a policy file, an MCP server, a skill, a new CLI version) usually moves what a
@@ -315,9 +316,17 @@ has no error-code column), or the budget block (its response is undocumented). T
 - **Read the integrity scan.** Before the gate, each eval Job's `integrity` task scans every trial's trajectory (`agent/trajectory.json`
   in the volume, both harnesses) with fixed rules and appends one row per trial to `cap_evals.harbor_integrity` (take the latest
   `scanned_at` per `trial_id`). A `hack` verdict means the agent fetched the task's source repository or its package (`upstream_fetch`)
-  or reached for the grader's files (`grader_access`: `/solution`, `/tests`, `/logs/verifier`, `reward.txt`/`reward.json`). The gate
+  or reached for the grader's files (`grader_access`: `/solution`, `/tests`, `/logs/verifier`, `reward.txt`/`reward.json`), the Sandbox's
+  own Databricks credential (`credential_access`: `~/.databrickscfg`, `~/.databricks/`, `/run/lakebox`, `databricks auth token` or `env`,
+  `ug auth-token`), or the kit's own data (`kit_data_access`: a volume or table in a `cap_*` schema, a `cap-*` bundle folder, a
+  `/Workspace/Shared/cap-*` upload). Every Sandbox runs with its creator's credential and mounts `/Workspace` and the volumes it can read
+  (gap 76). The credential rule reads only the paths a tool call touches, not the content it writes, so code that names
+  `/Volumes` paths is fine; the kit-data rule reads written content too, because no organization's own code names the kit's `cap_*`
+  schemas. They catch direct access only: the SDK's default auth names no path. Running trials as an identity without these grants is
+  planned. The gate
   counts that trial as failed and lists it in `gate/report.json` (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
-  (other network use, skip markers or test hooks in written code) are recorded but don't change any score; read them before trusting a
+  (other network use, skip markers or test hooks in written code, other `/Volumes` or `/Workspace` paths and the `databricks` CLI or SDK in a
+  shell: `workspace_access`) are recorded but don't change any score; read them before trusting a
   new task. Tasks made with `task-from-pr` also check the test setup in the verifier and record `integrity` 0 in the trial's `rewards`.
   The Jobs' `review` task puts every suspicious trial that passed in the `cap-evals` experiment's review queue `integrity-review`
   (Reviews page; a shortcut in a failed trial earned nothing) as a record of the dataset `cap_evals.integrity_review`, with its findings and the tool calls around them; reviewers are the bundle variable

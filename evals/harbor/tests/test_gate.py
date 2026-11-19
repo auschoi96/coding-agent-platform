@@ -179,6 +179,35 @@ def test_decide_tokens():
     assert gate.decide_tokens({}, None, {}, 0.10, 0.02) == ([], [])
 
 
+def test_incomplete():
+    tasks = {f"t{i}" for i in range(10)}
+    full = {t: (5, 5) for t in tasks}
+    assert gate.incomplete(full, full, tasks, 5) == []
+    # 40 of 50 valid is exactly 80%: still judged (two tasks never started, but their baseline names them). 39 isn't.
+    assert gate.incomplete({t: (5, 5) for t in sorted(tasks)[:8]}, full, tasks, 5) == []
+    short = {t: (4, 4) for t in sorted(tasks)[:9]} | {"t9": (3, 3)}
+    assert sum(n for _, n in short.values()) == 39
+    assert gate.incomplete(short, full, tasks, 5) == [
+        "incomplete: 39 of 50 planned trials are valid (under 80%): 0 attempts were excluded (excluded_by_cause in the report) and 0 ran on "
+        "a fallback model"]
+    # The reason says where the trials went: a run that fell back to another model has few excluded trials.
+    fell_back = {t: (3, 3) for t in sorted(tasks)[:8]} | {t: (5, 5) for t in sorted(tasks)[8:]}
+    assert gate.incomplete(fell_back, full, tasks, 5, excluded=1, fallback=15) == [
+        "incomplete: 34 of 50 planned trials are valid (under 80%): 1 attempts were excluded (excluded_by_cause in the report) and 15 ran on "
+        "a fallback model"]
+    # A crashed harness: nothing valid. Without a baseline too, so it can't read as no_baseline and look harmless.
+    assert gate.incomplete({}, {}, tasks, 5)[0].startswith("incomplete: 0 of 50")
+    # Nothing shared with the baseline.
+    assert gate.incomplete({"a": (5, 5)}, {"b": (5, 5)}, {"a", "b"}, 5) == [
+        "incomplete: 5 of 10 planned trials are valid (under 80%): 0 attempts were excluded (excluded_by_cause in the report) and 0 ran on "
+        "a fallback model",
+        "incomplete: no task has valid trials in both this run and its baseline"]
+    # Without attempts (a gate run by hand on an old run) only the shared-task check applies.
+    assert gate.incomplete({"t0": (1, 1)}, full, tasks, None) == []
+    assert gate.incomplete({"a": (1, 1)}, {"b": (1, 1)}, {"a", "b"}, None) == [
+        "incomplete: no task has valid trials in both this run and its baseline"]
+
+
 def test_pick_baseline():
     pb = gate.pick_baseline
     assert pb(["r5", "r4", "r3", "r2", "r1"], {"r4"}, set()) == ["r5", "r3", "r2"]
