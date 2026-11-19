@@ -6,6 +6,9 @@ chose, and keeps them current. Your admin sends it with three values filled in: 
 > **Don't run this on a machine that already has another coding-agent setup; it switches every running session.** Claude Code and
 > Codex sessions open on the machine pick up the kit's settings, and the installer asks before it takes over a setup for another
 > workspace or a machine-wide file it didn't install. On a company laptop, ask your admin first.
+>
+> **Read `docs/developer-machine.md` before you install:** every file, background job and network call the kit adds to your machine,
+> including the machine-wide policy files and the updater that runs every 15 minutes.
 
 On a machine your company manages with MDM, everything is already installed: run `UG_SKIP_OS_SETTINGS=1 ug claude` or
 `UG_SKIP_OS_SETTINGS=1 ug codex`, and the first launch opens a browser to sign in. The rest of this page is for machines without MDM.
@@ -29,6 +32,7 @@ On a machine your company manages with MDM, everything is already installed: run
    { databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/clients/install.sh --profile coding-agents || echo 'echo "the installer could not be fetched" >&2; exit 1'; } | bash -s -- --profile coding-agents --env <env>
    ```
    It asks for your password for `sudo` when it installs or removes the policy files (again once your `sudo` session has expired).
+   Near the end, `ug configure` opens your browser to sign in again.
 3. Put `~/.local/bin` first on your `PATH`, and set `UG_SKIP_OS_SETTINGS=1`, in `~/.zshrc` or `~/.bashrc` (the installer prints both
    lines at the end; it doesn't edit your shell files), then open a new terminal:
    ```bash
@@ -63,7 +67,8 @@ into).
 
 ## Staying current
 An updater runs the installer every 15 minutes, and when you log in (macOS) or start the machine (Linux): a LaunchAgent on macOS,
-a systemd user timer on Linux. It never asks you anything. It installs the versions your admin pins and picks up changes to the
+a systemd user timer on Linux. It never asks in the terminal, but when the published config changes, `ug configure` opens your
+browser to sign in again. It installs the versions your admin pins and picks up changes to the
 workspace's MCP servers and skills. A new model also changes the policy files, so it waits for you (below). What it can't do by itself, it tells you with a desktop notice:
 - **Your admin changed the policy files:** run the installer again, as the notice says. It asks for `sudo` again:
   `bash ~/.local/share/cap-kit/install.sh --profile coding-agents --env <env>`

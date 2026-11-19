@@ -276,6 +276,11 @@ linked into `/usr/local/bin`, where the image keeps Node and the CLI, because ro
   and `~/Library/LaunchAgents`; the real `~/.local/bin`; the shell and tool config files; the tool versions; the loaded `com.databricks.*`
   launchd jobs; the modification time of each Databricks CLI Keychain entry) was identical, except two Keychain entries that other
   processes refreshed during the test (other profiles' sign-ins).
+- **But a sign-in on the server may have changed.** About five hours later the laptop's own CLI profile for the same workspace failed
+  with "the refresh token is invalid" and needed a new `databricks auth login`. Its Keychain entry hadn't changed since before the
+  test. The throwaway home had signed in twice to that workspace as the same user (the developer's step 1 and `ug configure`'s own
+  sign-in), and a new sign-in may have replaced the older refresh token. A snapshot of local files can't show that. Next time, sign
+  the throwaway home in as another user or to another workspace.
 - **Not tested on macOS:** the LaunchAgent updater (its plist sets no `HOME`, so loaded from a throwaway `HOME` it would run against the
   real one), the machine-wide policy files and `--uninstall-machine` (they'd change the laptop's real Claude Code and Codex settings), and
   launching `ug claude` or `ug codex` (the other setup's machine-wide settings outrank the ones `ug` writes for the user). Linux CI covers

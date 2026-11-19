@@ -13,7 +13,8 @@ A reusable template that gives an enterprise the coding-agent experience Databri
   claim.
 - **Developers** use the harnesses through `ug` and don't need this repository. On machines with MDM, the admin's MDM installs `ug`, the
   harnesses and the kit's files. Without MDM, a developer runs one command that installs them at the admin's versions and keeps them
-  current: `docs/developers.md`, which the admin sends with the workspace's values (`docs/quickstart.md` step 8).
+  current: `docs/developers.md`, which the admin sends with the workspace's values (`docs/quickstart.md` step 8), and
+  `docs/developer-machine.md`, everything the kit changes on their machine.
 
 ## What's in it
 
