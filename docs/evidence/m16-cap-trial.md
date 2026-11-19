@@ -47,12 +47,13 @@ list secrets in the schema: ok; 3 returned
 So `READ_SECRET` is per secret: `USE_SCHEMA` reads no other secret's value. It does expose every secret's metadata in the schema (name,
 comment, owner, expiry), which the docstrings again say needs `MANAGE`. Kit secret metadata holds no credentials.
 
-## Terraform (this PR)
+## Terraform (#144, then the entitlement in a follow-up)
 - `variables.tf`: required `trial_client_id`. It's required, not optional, because an optional value would let an install quietly keep
   running trials as `cap-eval`.
 - `main.tf`:
   - the SP lookup;
-  - the consumer entitlement, as `cap-probe` has;
+  - workspace access. #144 gave it the consumer entitlement, as `cap-probe` has, and the acceptance run showed the Sandbox API refuses
+    a consumer (below), so the follow-up replaced it;
   - `USE_CATALOG` on the kit catalog;
   - `USE_SCHEMA` on `cap_gateway`;
   - `EXECUTE` on the live org services, so the kill switch drops it too.
@@ -63,19 +64,43 @@ comment, owner, expiry), which the docstrings again say needs `MANAGE`. Kit secr
 - `eval_results.tf`: a `labels map<string,string>` column, last in `harbor_trials` and `harbor_gate_results`, so the provider adds it in
   place. Both tables are append-only with `prevent_destroy`.
 
-## Acceptance (after the apply)
-*Pending:*
-- the PR's plan shows only creates, plus in-place updates of the two tables, and no replace or destroy;
-- a second plan exits 0;
-- as `cap-trial`, through the eval Job's path (`cap-eval` reads the secret and builds a client for `cap-trial`):
-  - create a Sandbox, then print its identity and mounts;
-  - make one gateway call from inside it;
-  - check that `cap_traces.agent_turns`, the `evals_code` and `harbor_runs` volumes, and `MODIFY` on `harbor_trials` are denied through the
-    APIs;
-- then the secret's owner revokes `cap-eval`'s `READ_SECRET` and `USE_SCHEMA` until PR-G (residual risks, last bullet).
+## Acceptance
+**#144 (2026-11-19):**
+- The PR's plan was 7 to add (the entitlements, two grants and the four model-service grants) and 2 updated in place (the `labels`
+  column, nothing else), with nothing replaced or destroyed. The apply matched, and a second plan as `cap-ci` exited 0.
+- `grants get-effective` for `cap-trial`, read-only as the developer, and as `cap-ci` for the model service:
+  | Object | `cap-trial`'s effective privileges |
+  |---|---|
+  | `cap_traces.agent_turns`, `cap_evals.harbor_trials`, `cap_evals.harbor_gate_results` | none |
+  | volumes `cap_evals.evals_code`, `cap_evals.harbor_runs` | none |
+  | schemas `cap_images`, `cap_secrets`; secret `cap_trial_oauth` | none |
+  | the kit catalog | `BROWSE`, `USE_CATALOG` (`account users`) |
+  | `cap_gateway.coding_fast` | `EXECUTE` |
+- **The Sandbox check failed** (run 88955679692863, print-only, as `cap-eval`). The script read the secret and built the `cap-trial`
+  client (`/Me` returned `cap-trial`'s application ID), then tried to create a Sandbox as `cap-trial` from the default image and from
+  `fix-git`'s `-sandbox` image. Both creates returned 403, and listing Sandboxes failed with: "This API is disabled for users without
+  the workspace-access entitlement." **So S3-D2 is settled: a consumer can't create a Sandbox.** Nothing was created. The scratch folder
+  was deleted.
+- The secret's owner revoked `cap-eval`'s `READ_SECRET` and `USE_SCHEMA` during that run, after the read: both now `[]`.
 
-That settles whether the consumer entitlement is enough to create a Sandbox (S3-D2). If not, `workspace_access` comes in a second PR. It
-also settles which OAuth scopes the secret can be cut to without breaking the in-Sandbox helper (S4-D1).
+**The follow-up (workspace access), pending:**
+- its plan updates `databricks_entitlements.trial` only, and a second plan exits 0;
+- the owner grants `cap-eval` the secret again, the same script runs again, and the owner revokes as soon as it has read the secret:
+  - Sandboxes created as `cap-trial` from both images. If `fix-git`'s fails, `cap-trial` needs `READ_VOLUME` on `cap_images` (PR-G);
+  - identity and mounts (spike S3's probe), and one gateway call from inside;
+  - HTTP status only, with the Sandbox's own token: the two eval volumes, the kit bundle root, and the trial secret's metadata and value
+    (the value must be denied);
+- inside the Sandbox, read-only, as counts or status codes: the jobs and SQL warehouses it can see, and the token API's status (200
+  means the API is open to `cap-trial`, not that a create would succeed; nothing is created).
+
+**The kit's workspace objects, read from outside (2026-11-19, done):** workspace access is what would let a trial reach them, so their ACLs
+were read as the developer, a workspace admin, for `users`, `account users` and `cap-trial`. None of them grants any of those anything:
+- the six `cap-*` Jobs;
+- the `cap-evals` and `cap-coding-agents` experiments;
+- the `cap-evals` warehouse;
+- the kit folder, its `.bundle` and the evals bundle's `dev` root.
+
+The OAuth scopes of the secret are PR-G's: the in-Sandbox token is the platform's, not one minted from the secret.
 
 ## Residual risks
 These remain once trials run as `cap-trial`:
@@ -85,6 +110,17 @@ These remain once trials run as `cap-trial`:
   any other place every user can write. That includes another catalog's volumes, if they're open to `account users`. The kit runs nothing
   from `/Workspace/Shared`: scratch submits use the evals bundle root, and nothing a trial writes there is read back by the kit.
 - **More Sandboxes:** `cap-trial` can create Sandboxes of its own, limited only by the workspace's quotas.
+- **Workspace access:** a Sandbox's token can call the Workspace, Jobs and SQL APIs as `cap-trial`, and reach whatever `cap-trial` or
+  `users` is granted there. The acceptance reads the kit's own objects' ACLs. Anything else open to `users` in the workspace is open to a
+  trial too. Checked read-only in this workspace (2026-11-19):
+  - **Personal access tokens:** enabled, at most 90 days, and no token permissions are set, so every user with workspace access can
+    create one. A trial's 1-hour Sandbox token could mint a 90-day `cap-trial` token that outlives the trial. This is already true today
+    for `cap-eval`, which has workspace access and whose credential every trial carries until PR-G. The fix is a workspace setting,
+    the admin's call: token permissions that name who may create tokens, never `users`. Not tested by creating one.
+  - **SQL:** the workspace's starter warehouse gives `users` `CAN_USE`, so a trial can run SQL on any table `account users` can read
+    and wake that warehouse. The kit's `cap-evals` warehouse grants only admins and named principals.
+  - **Jobs:** a trial can't see or run the kit's eval Jobs (their ACLs have no `users` entry), but could likely submit serverless runs
+    of its own (cost). Not tested, since a submit is a write.
 - **The secret itself:** it lets whoever holds it create Sandboxes and call the models as `cap-trial`. PR-G's rule is that it never enters
   a Sandbox: the Job reads it, builds the client outside the trial, and `harbor_job.py` scrubs it from every output file.
 - **Until PR-G:** trials still carry `cap-eval`'s credential, so an agent under test can read `cap_trial_oauth`'s value. Its rights are a
