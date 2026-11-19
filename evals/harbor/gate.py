@@ -16,6 +16,11 @@ Verdict: a regression when the 95% interval of the paired per-task difference in
 trial passed, at least 3) fails at least 2 valid trials (1 if the run has only 1). One failure of 5 isn't enough: at the canary's ~99% pass rate it
 would flag roughly one night in four by chance across its 6 tasks. Advisory: the Job never fails on it.
 
+Incomplete (checked last, so it replaces any other verdict; the other reasons stay): fewer than MIN_VALID (80%) of the planned trials
+(--attempts × the tasks in the run or its baseline) are valid, which is what a crashing harness or an outage looks like, or the run and
+its baseline share no task with valid trials. Such a run says nothing about the change, so it never reads as safe, and like a regression
+it never becomes a baseline.
+
 Token volume is a regression too, unless pass@1 rose (its interval above zero): a harness change mostly moves cost, not success (HarnessTax,
 docs/evidence/m15-eval-research.md). The input tokens per trial (cached ones included; Harbor's count equals the gateway's) are compared per task
 as a ratio of means, geometric mean over tasks, with a two-level bootstrap; a regression when the whole 95% interval is above
@@ -49,6 +54,7 @@ SIGNALS = ("variant", "initial_context_tokens", "agent_steps", "tool_calls", "to
 
 STABLE_MIN = 3
 STABLE_FAILS = 2
+MIN_VALID = 0.8
 Z_95, Z_80 = 1.959964, 0.841621
 
 
@@ -236,6 +242,20 @@ def anchors_of(profile: dict, task_names) -> set[str] | None:
     return {t for t in task_names if any(fnmatch(t, pat) for pat in pats)}
 
 
+def incomplete(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], tasks: set[str], attempts: int | None,
+               min_valid: float = MIN_VALID) -> list[str]:
+    """Why the run can't be judged, or [] when it can: valid trials under min_valid of attempts × tasks (the run's and its baseline's
+    task names; a task that never started has no row), or no task with valid trials in both the run and its baseline. Without attempts
+    (a gate run by hand on an old run) only the second check applies."""
+    reasons = []
+    valid, planned = sum(n for _, n in cand.values()), (attempts or 0) * len(tasks)
+    if planned and valid < min_valid * planned:
+        reasons.append(f"incomplete: {valid} of {planned} planned trials are valid (under {min_valid:.0%}); read the excluded trials' causes")
+    if base and not set(cand) & set(base):
+        reasons.append("incomplete: no task has valid trials in both this run and its baseline")
+    return reasons
+
+
 def decide_tokens(context: dict, initial: float | None, stats: dict, max_context: float, max_initial: float) -> tuple[list[str], list[str]]:
     """(regression reasons, notes) for token volume. A rise counts as a regression only while pass@1 hasn't risen (its interval above zero);
     with a pass@1 rise it is a note, a trade-off for the admin to judge."""
@@ -299,6 +319,8 @@ def main() -> None:
                    help="A regression when the initial context rises more than this; default: the suite's profile, else 0.02 (+2%%; the "
                         "kit's policy tier added 9.6%%)")
     p.add_argument("--code-dir", help="evals/harbor as deployed: the suite's profile (suites/<name>.profile.yaml) is read from here")
+    p.add_argument("--attempts", default="", help="Attempts per task the Job asked Harbor for ({{job.parameters.attempts}}); empty skips "
+                   "the planned-trials check")
     p.add_argument("--change-ref", default="", help="The cap-evals-on-change run (its Job run ID) that started this run after an applied change")
     a = p.parse_args()
 
@@ -344,7 +366,9 @@ def main() -> None:
     # starts a new baseline: it and the runs after it, never the runs before it, or the next run would still be pooled with the old setup.
     regressions = mlflow.search_runs([experiment.experiment_id], filter_string="tags.`gate.verdict` = 'regression'", output_format="list")
     accepted = {r.data.tags["harbor.run"] for r in regressions if r.data.tags.get("gate.accepted", "").lower() == "true"}
-    flagged = {r.data.tags["harbor.run"] for r in regressions} - accepted
+    # An incomplete run is never a baseline, accepted or not: it measured too little.
+    unjudged = mlflow.search_runs([experiment.experiment_id], filter_string="tags.`gate.verdict` = 'incomplete'", output_format="list")
+    flagged = ({r.data.tags["harbor.run"] for r in regressions} - accepted) | {r.data.tags["harbor.run"] for r in unjudged}
 
     if a.baseline_run_ids.split():
         baseline_ids = a.baseline_run_ids.split()
@@ -433,6 +457,9 @@ def main() -> None:
     if token_regressions:
         verdict = "regression"
     reasons += token_regressions + token_notes
+    tasks = {r.task_name for r in rows + baseline}
+    if gaps := incomplete(cand, base, tasks, int(a.attempts) if a.attempts.strip() else None):
+        verdict, reasons = "incomplete", gaps + reasons
 
     def rate(part, whole):
         rs = [extra.get(r.trial_id) for r in counted(rows)]

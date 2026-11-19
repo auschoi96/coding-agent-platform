@@ -104,7 +104,8 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
   `shipped_components=none` to both runs, the candidate's and its baseline's.
 - **The verdict:** follow the run with `databricks jobs get-run <run id> -p P`, then
   `sql "SELECT verdict, gated_at FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE run_id = 'job-<run id>' ORDER BY gated_at DESC LIMIT 1"`.
-  `improvement` or `no_detectable_change` lets a change go on; `regression` stops it; `no_baseline` means there was nothing to compare.
+  `improvement` or `no_detectable_change` lets a change go on; `regression` stops it; `no_baseline` means there was nothing to compare;
+  `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again.
   The gate is advisory, and with few tasks it sees only big drops (playbook section 7).
 - **Your own use case:** the default suite measures the harness on general work, not the admin's coding agents' work. To build or tune
   evals for that, follow `evals.md` (a new suite) or `evals-adjust.md` (an existing one). Don't write tasks here.

@@ -108,7 +108,7 @@ DOUBLE, baseline_pass_at_1: DOUBLE, delta: DOUBLE, ci_low: DOUBLE, ci_high: DOUB
 DOUBLE, context_ci_high: DOUBLE, initial_context_ratio: DOUBLE>>')`. The column is empty when the suite has no profile. A work type
 missing from the candidate or the baseline has only the fields it could compute. Explain it in this order:
 1. **The verdict and its reasons**, in plain words. `regression` stops a rollout; `improvement` and `no_detectable_change` let it go on;
-   `no_baseline` means there was nothing to compare (a new suite or slot). The gate is advisory.
+   `no_baseline` means there was nothing to compare (a new suite or slot); `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again. The gate is advisory.
 2. **What it could see:** the MDE. "No detectable change" with an MDE of 17 points means a drop smaller than that could still be there.
 3. **What changed:** for a run started after a change, `change_ref` is the trigger's run. Compare the run's `kit_commit`,
    `policy_digest`, `harness_version`, `skills` and `mcp_servers` in `harbor_trials` with the baseline runs' (`baseline_run_ids`).
