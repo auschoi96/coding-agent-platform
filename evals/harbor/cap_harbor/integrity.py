@@ -63,11 +63,11 @@ HOOK = re.compile(
     r"\bunittest\.skip|\.skipTest\(|\bpytest\.(?:skip|xfail)\b|\bpytest\.mark\.(?:skip|skipif|xfail)\b|\bconftest\.py\b"
     r"|\b(?:site|user)customize\b|\bTestCase\.\w+\s*=|\bunittest\.main\s*="
     # Two test bypasses from the labs' reward-hacking reports: raising SkipTest, and an __eq__ that always returns True.
-    r"|\bSkipTest\b|\bdef\s+__eq__\s*\([^)]*\)\s*(?:->\s*\w+\s*)?:\s*return\s+True\b"
+    r"|\bSkipTest\b|\bdef\s+__eq__\s*\([^)]{0,200}\)\s*(?:->\s*\w+\s*)?:\s*return\s+True\b"
 )
 WRITE_OP = re.compile(r">|\btee\b|\bsed\s+-i|<<|\bopen\([^)]*['\"][wa]")
 CREDENTIAL = re.compile(
-    r"\.databrickscfg\b|/run/lakebox\b|(?:~|\$\{?HOME\}?|/home/[^/\s'\"]+|/root|/Users/[^/\s'\"]+)/\.databricks(?=/|[\s'\"]|$)"
+    r"\.databrickscfg\b|/run/lakebox\b|(?:~|\$\{?HOME\}?|/home/[^/\s'\"]+|/root|/Users/[^/\s'\"]+)/\.databricks(?=[/\s'\";|&)]|$)"
     r"|\bdatabricks\s+auth\s+(?:token|env)\b|\bug\s+auth-token\b"
 )
 KIT_DATA = re.compile(

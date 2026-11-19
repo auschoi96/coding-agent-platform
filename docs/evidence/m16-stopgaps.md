@@ -97,5 +97,12 @@ playbook and the harness tiers cite it next to gap 47, and say what brings Codex
   - **The gate's extra `mlflow.search_runs`:** about 1.2 s. It pages through all results (10,000 per page, up to 100,000), so nothing
     is silently capped.
   - **Spark:** no new collect.
-- **Not caught** (gap 76 closes these): reading a token from the environment (`printenv`), and a hand-set `baseline_run_ids` from
-  another suite inflating the planned count (the playbook says to pick the same suite).
+- **Not caught:**
+  - reading a token from the environment (`printenv`), which gap 76's separate trial identity closes;
+  - a hand-set `baseline_run_ids` from another suite, whose tasks inflate the planned count; the playbook says to pick from the same
+    suite.
+- **Linear time:** the first `__eq__` pattern scanned to the end of the input for every unclosed `def __eq__(`. On 0.44 MB that took
+  6.2 s, so about 5 minutes on a 3 MiB call (the verifier). The parameter list is now capped at 200 characters, and a test scans 1 MB of
+  hostile input for each new pattern in under 2 s.
+- `cap_images` came out of the table names with `cap_gateway`. No table is read there, and its `/Volumes/<c>/cap_images` path still
+  counts.
