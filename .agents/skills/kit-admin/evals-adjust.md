@@ -107,7 +107,7 @@ Then, per work type, from the same row: `from_json(work_types, 'MAP<STRING, STRU
 DOUBLE, baseline_pass_at_1: DOUBLE, delta: DOUBLE, ci_low: DOUBLE, ci_high: DOUBLE, mde: DOUBLE, context_ratio: DOUBLE, context_ci_low:
 DOUBLE, context_ci_high: DOUBLE, initial_context_ratio: DOUBLE>>')`. The column is empty when the suite has no profile. A work type
 missing from the candidate or the baseline has only the fields it could compute. Explain it in this order:
-1. **The verdict and its reasons**, in plain words. `regression` stops a rollout; `improvement` and `no_detectable_change` let it go on;
+1. **The verdict and its reasons**, in plain words. `regression` stops a rollout; `improvement` and `no_detectable_change` let it go on, though `no_detectable_change` doesn't rule out a drop smaller than its MDE (amber in the command center);
    `no_baseline` means there was nothing to compare (a new suite or slot); `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again. The gate is advisory.
 2. **What it could see:** the MDE. "No detectable change" with an MDE of 17 points means a drop smaller than that could still be there.
 3. **What changed:** for a run started after a change, `change_ref` is the trigger's run. Compare the run's `kit_commit`,

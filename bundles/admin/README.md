@@ -5,7 +5,9 @@ the fleet, and what changed. It's the kit's one custom-code UI (M11 Phase 1 in `
 config writes; that hasn't been decided.
 
 Built with AppKit 0.84.0 (TypeScript, React): `app/server/server.ts` holds four read-only routes, `app/config/queries/*.obo.sql` the
-warehouse queries, and `app/client/src/pages/` the six pages.
+warehouse queries, and `app/client/src/pages/` the six pages. Verdict colours: green only for `improvement`; amber for
+`no_detectable_change`, since drops under the MDE can still be there; red for `regression` and `incomplete` (too few valid trials to
+judge); grey for nothing to compare yet. Each verdict shows its first reason.
 
 ## Who it reads as
 

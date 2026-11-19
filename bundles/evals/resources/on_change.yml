@@ -2,6 +2,10 @@ resources:
   jobs:
     cap_evals_on_change:
       name: cap-evals-on-change
+      # A failed run (a deploy that never matched, a child Job that failed) emails the admin.
+      email_notifications:
+        on_failure:
+          - ${var.alert_email}
       description: >-
         Runs the Claude Code eval Job (cap-harbor-regression) with its default suite after an applied change to what a coding agent
         gets: the coding-agent config, model services, client pins or policy files. Terraform writes a change manifest named after a digest

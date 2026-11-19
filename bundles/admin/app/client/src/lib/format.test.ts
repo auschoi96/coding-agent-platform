@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { ago, ciEventLabel, conclusionTone, expiryTone, planCounts, ratio, shortModel, verdictTone } from './format';
+import {
+  ago,
+  ciEventLabel,
+  conclusionTone,
+  expiryTone,
+  firstReason,
+  missableDrop,
+  planCounts,
+  ratio,
+  shortModel,
+  verdictTone,
+} from './format';
 
 describe('format', () => {
   it('labels pull-request rows as plans and main rows as deploys', () => {
@@ -16,12 +27,31 @@ describe('format', () => {
 
   it('maps verdicts, conclusions and expiry to tones', () => {
     expect(verdictTone('regression')).toBe('bad');
+    expect(verdictTone('incomplete')).toBe('bad');
+    expect(verdictTone('improvement')).toBe('good');
+    expect(verdictTone('no_detectable_change')).toBe('warn');
     expect(verdictTone('no_baseline')).toBe('neutral');
+    expect(verdictTone(null)).toBe('neutral');
     expect(conclusionTone('success')).toBe('good');
     expect(conclusionTone('failure')).toBe('bad');
     expect(expiryTone('19')).toBe('warn');
     expect(expiryTone(-1)).toBe('bad');
     expect(expiryTone(40)).toBe('good');
+  });
+
+  it('takes the first gate reason, from a list or a plain string', () => {
+    expect(firstReason(['incomplete: 0 of 50 planned trials are valid', 'pass@1 down'])).toBe(
+      'incomplete: 0 of 50 planned trials are valid'
+    );
+    expect(firstReason([])).toBeNull();
+    expect(firstReason(null)).toBeNull();
+    expect(firstReason('one reason')).toBe('one reason');
+  });
+
+  it('says how small a drop an amber verdict could miss, and nothing otherwise', () => {
+    expect(missableDrop('no_detectable_change', 0.168)).toBe('could miss drops under 17 pts');
+    expect(missableDrop('no_detectable_change', null)).toBeNull();
+    expect(missableDrop('regression', 0.168)).toBeNull();
   });
 
   it('shortens kit service names only', () => {

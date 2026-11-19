@@ -83,10 +83,27 @@ export function agentLabel(v: string | null | undefined): string {
     .replace(/_/g, ' ');
 }
 
+// Green only when the gate showed the run did better. "No detectable change" is amber: drops smaller than the MDE can still be there.
+// Incomplete is red: the run measured too little to judge, which is as much news as a regression.
 export function verdictTone(verdict: string | null | undefined): Tone {
-  if (verdict === 'regression') return 'bad';
-  if (verdict === 'improvement' || verdict === 'no_detectable_change') return 'good';
+  if (verdict === 'regression' || verdict === 'incomplete') return 'bad';
+  if (verdict === 'improvement') return 'good';
+  if (verdict === 'no_detectable_change') return 'warn';
   return 'neutral';
+}
+
+export const VERDICT_LEGEND =
+  'Green: did better. Amber: no drop seen, but a smaller drop could be missed (the row says how small). Red: regression, or incomplete (measured too little). Grey: nothing to compare yet.';
+
+export function missableDrop(verdict: string | null | undefined, mde: number | null | undefined): string | null {
+  return verdictTone(verdict) === 'warn' && mde != null
+    ? `could miss drops under ${Math.round(Number(mde) * 100)} pts`
+    : null;
+}
+
+export function firstReason(reasons: readonly unknown[] | string | null | undefined): string | null {
+  const list = Array.isArray(reasons) ? reasons : typeof reasons === 'string' && reasons ? [reasons] : [];
+  return list.length ? String(list[0]) : null;
 }
 
 export function conclusionTone(conclusion: string | null | undefined): Tone {

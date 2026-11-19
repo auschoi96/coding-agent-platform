@@ -10,6 +10,8 @@ import {
   conclusionTone,
   count,
   expiryTone,
+  firstReason,
+  missableDrop,
   hoursSince,
   pct,
   planCounts,
@@ -17,6 +19,7 @@ import {
   sha,
   shortModel,
   utc,
+  VERDICT_LEGEND,
   verdictTone,
   type Tone,
 } from '@/lib/format';
@@ -27,7 +30,7 @@ function Canary() {
   return (
     <Panel
       title="Nightly canary"
-      description="The latest gate verdict per harness"
+      description={`The latest as-shipped gate verdict per harness. ${VERDICT_LEGEND}`}
       source="cap_evals.harbor_gate_results (periodic runs)"
     >
       <DataState data={data} loading={loading} error={error} empty="No nightly run gated in the last 7 days.">
@@ -38,8 +41,17 @@ function Canary() {
                 <div className="min-w-0">
                   <div className="font-medium">{r.harness}</div>
                   <div className="text-xs text-muted-foreground truncate">
-                    {shortModel(r.model)} · pass@1 {pct(r.pass_at_1)} · {ago(r.gated_at)}
+                    {shortModel(r.model)} · pass@1 {pct(r.pass_at_1)} · {count(r.valid_trials)} valid ·{' '}
+                    {count(r.excluded_trials)} excluded · {ago(r.gated_at)}
                   </div>
+                  {missableDrop(r.verdict, r.mde) && (
+                    <div className="text-xs text-muted-foreground">{missableDrop(r.verdict, r.mde)}</div>
+                  )}
+                  {verdictTone(r.verdict) === 'bad' && firstReason(r.reasons) && (
+                    <div className="text-xs text-muted-foreground truncate" title={(r.reasons ?? []).join('\n')}>
+                      {firstReason(r.reasons)}
+                    </div>
+                  )}
                 </div>
                 <StatusBadge tone={verdictTone(r.verdict)}>{r.verdict.replace(/_/g, ' ')}</StatusBadge>
               </div>

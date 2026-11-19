@@ -1,14 +1,16 @@
 # Drift alerts over the eval results. They run once a day after the nightly canary (eval_alert_cron), on the eval warehouse, and email
-# alert_email. Each query returns a count and the alert fires above 0, as in bundles/telemetry.
+# alert_email. The three eval alerts return the rows that need attention and fire when there is at least one (no aggregation: the
+# first row's key column is not null); the email lists them ({{QUERY_RESULT_TABLE}}, the first 100 rows). The two online alerts return a
+# count, as in bundles/telemetry, because their rows would put developers' names and session IDs into email.
 resources:
   alerts:
     eval_regression:
       display_name: "[cap] Eval regression or incomplete run: the gate flagged a run in the last ${var.eval_alert_window_hours} h"
       warehouse_id: ${var.eval_warehouse_id}
       query_text: |
-        SELECT count(*) AS regressions
+        SELECT run_id, harness, trigger, verdict, left(array_join(reasons, '; '), 300) AS reasons, gated_at
         FROM (
-          SELECT verdict
+          SELECT run_id, harness, trigger, verdict, reasons, gated_at
           FROM ${var.catalog}.cap_evals.harbor_gate_results
           -- As-shipped runs only: a candidate component's verdict (docs/admin-playbook.md section 6) or a control row's is read by whoever
           -- ran it, and a rejected candidate isn't drift.
@@ -17,14 +19,21 @@ resources:
         )
         -- An incomplete run (too few valid trials, or nothing shared with its baseline) is as much news as a regression: it measured nothing.
         WHERE verdict IN ('regression', 'incomplete')
+        ORDER BY gated_at DESC
+      # HTML with {{...}} placeholders (QUERY_RESULT_TABLE: the first 100 rows); the kit's subscriptions are email, which renders it.
+      custom_template_format: HTML
+      custom_description: >-
+        <p>The gate flagged these as-shipped runs (latest verdict per run). <b>regression</b>: worse than its baseline, in pass rate or
+        tokens (the reason says which).
+        <b>incomplete</b>: too few valid trials to judge; read why trials were excluded, then run it again.</p>
+        {{QUERY_RESULT_TABLE}}
+        <p>Details: the command center's Evals page, or cap_evals.harbor_gate_results.</p>
       evaluation:
-        comparison_operator: GREATER_THAN
+        comparison_operator: IS_NOT_NULL
+        empty_result_state: OK
         source:
-          name: regressions
-          display: regressions
-        threshold:
-          value:
-            double_value: 0
+          name: run_id
+          display: run_id
         notification:
           notify_on_ok: true
           subscriptions:
@@ -41,22 +50,26 @@ resources:
       # (no nightly), so its last nightly rows would otherwise alert for a week. Excluding Codex, rather than naming Claude Code, keeps the
       # alert watching if the Claude Code harness's name ever changes.
       query_text: |
-        SELECT count(*) AS missing_harnesses
+        SELECT harness, last_gated
         FROM (
           SELECT harness, max(gated_at) AS last_gated
           FROM ${var.catalog}.cap_evals.harbor_gate_results
-          WHERE lower(trigger) = 'periodic' AND harness <> 'codex' AND gated_at >= current_timestamp() - INTERVAL 7 DAYS
+          WHERE lower(trigger) = 'periodic' AND variant IS NULL AND harness <> 'codex' AND gated_at >= current_timestamp() - INTERVAL 7 DAYS
           GROUP BY harness
         )
         WHERE last_gated < current_timestamp() - INTERVAL ${var.canary_missing_hours} HOURS
+      # HTML with {{...}} placeholders (QUERY_RESULT_TABLE: the first 100 rows); the kit's subscriptions are email, which renders it.
+      custom_template_format: HTML
+      custom_description: >-
+        <p>No nightly run was gated for these harnesses in ${var.canary_missing_hours} hours. Look at the eval Job's run history: a failed
+        task, or a gate task that never ran.</p>
+        {{QUERY_RESULT_TABLE}}
       evaluation:
-        comparison_operator: GREATER_THAN
+        comparison_operator: IS_NOT_NULL
+        empty_result_state: OK
         source:
-          name: missing_harnesses
-          display: missing_harnesses
-        threshold:
-          value:
-            double_value: 0
+          name: harness
+          display: harness
         notification:
           notify_on_ok: true
           subscriptions:
@@ -71,23 +84,27 @@ resources:
       display_name: "[cap] Eval infra errors: more than ${var.infra_error_rate_max} of a harness's trials excluded in ${var.eval_alert_window_hours} h"
       warehouse_id: ${var.eval_warehouse_id}
       query_text: |
-        SELECT count(*) AS harnesses_over
+        SELECT harness, trials, excluded, round(excluded / trials, 3) AS excluded_rate
         FROM (
           SELECT harness, count(*) AS trials, count_if(NOT reward_valid) AS excluded
           FROM ${var.catalog}.cap_evals.harbor_trials
           WHERE started_at >= current_timestamp() - INTERVAL ${var.eval_alert_window_hours} HOURS
-            AND harness NOT IN ('oracle', 'nop')
+            AND harness NOT IN ('oracle', 'nop') AND variant IS NULL
           GROUP BY harness
         )
         WHERE trials >= ${var.infra_error_min_trials} AND excluded / trials > ${var.infra_error_rate_max}
+      # HTML with {{...}} placeholders (QUERY_RESULT_TABLE: the first 100 rows); the kit's subscriptions are email, which renders it.
+      custom_template_format: HTML
+      custom_description: >-
+        <p>More than ${var.infra_error_rate_max} of these harnesses' as-shipped trials were excluded in ${var.eval_alert_window_hours}
+        hours: Sandbox, provider or CLI errors, not agent failures. The Reliability page of the eval dashboard has the causes.</p>
+        {{QUERY_RESULT_TABLE}}
       evaluation:
-        comparison_operator: GREATER_THAN
+        comparison_operator: IS_NOT_NULL
+        empty_result_state: OK
         source:
-          name: harnesses_over
-          display: harnesses_over
-        threshold:
-          value:
-            double_value: 0
+          name: harness
+          display: harness
         notification:
           notify_on_ok: true
           subscriptions:

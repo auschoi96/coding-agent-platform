@@ -9,7 +9,20 @@ import {
 } from '@databricks/appkit-ui/react';
 import { DataState, ExternalLink, Failed, Loading, Panel, Stat, StatusBadge } from '@/components/ui';
 import { NO_PARAMS, useCatalogParams, useKit, workspaceLink } from '@/lib/kit';
-import { ago, conclusionTone, count, duration, pct, shortModel, signed, utc, verdictTone } from '@/lib/format';
+import {
+  ago,
+  conclusionTone,
+  count,
+  duration,
+  firstReason,
+  missableDrop,
+  pct,
+  shortModel,
+  signed,
+  utc,
+  VERDICT_LEGEND,
+  verdictTone,
+} from '@/lib/format';
 
 function JobRuns() {
   const kit = useKit();
@@ -78,7 +91,7 @@ function Gate() {
   return (
     <Panel
       title="Gate verdicts, latest 25 runs"
-      description="Advisory. Regression: the paired bootstrap's 95% interval for the change in pass rate is below 0, or a task that always passed in the baseline (the last 3 unflagged runs in the same slot) failed at least 2 valid trials"
+      description={`Advisory; each run against the last 3 unflagged runs in the same slot. ${VERDICT_LEGEND}`}
       source="cap_evals.harbor_gate_results (latest row per run)"
     >
       <DataState data={data} loading={loading} error={error} empty="No eval run has been gated yet.">
@@ -116,8 +129,14 @@ function Gate() {
                   <TableCell className="text-right tabular-nums">
                     {count(r.valid_trials)} · {count(r.excluded_trials)}
                   </TableCell>
-                  <TableCell>
+                  <TableCell className="max-w-72" title={(r.reasons ?? []).join('\n')}>
                     <StatusBadge tone={verdictTone(r.verdict)}>{r.verdict.replace(/_/g, ' ')}</StatusBadge>
+                    {missableDrop(r.verdict, r.mde) && (
+                      <div className="text-xs text-muted-foreground">{missableDrop(r.verdict, r.mde)}</div>
+                    )}
+                    {verdictTone(r.verdict) === 'bad' && firstReason(r.reasons) && (
+                      <div className="text-xs text-muted-foreground truncate">{firstReason(r.reasons)}</div>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}
