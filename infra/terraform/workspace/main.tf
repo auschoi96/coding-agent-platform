@@ -25,7 +25,8 @@ locals {
   }
   catalog_users = setsubtract(
     setunion(var.model_service_users, var.obs_readers, var.eval_readers, var.trace_writers, var.transcript_readers),
-    compact([var.ci_client_id, var.probe_client_id, var.eval_client_id, var.image_publisher_client_id, var.provisioning_client_id]),
+    compact([var.ci_client_id, var.probe_client_id, var.eval_client_id, var.trial_client_id, var.image_publisher_client_id,
+    var.provisioning_client_id]),
   )
   provisioning_services = var.provisioning_client_id == null ? toset([]) : local.live_model_services
   # Who downloads the published skills: the developers and cap-probe (its probes run ug configure, which installs them).
@@ -52,6 +53,18 @@ data "databricks_service_principal" "probe" {
 
 resource "databricks_entitlements" "probe" {
   service_principal_id = data.databricks_service_principal.probe.id
+  workspace_consume    = true
+}
+
+# Eval trials and their Sandboxes will run as cap-trial, not cap-eval (M16 PR-G): a Sandbox carries its creator's credential and
+# mounts, and an agent under test could use them (gap 76). It gets what a trial needs and no more: the consumer entitlement, as cap-probe
+# has, and EXECUTE on the org services. No volume, trace, result-table or kit-folder access.
+data "databricks_service_principal" "trial" {
+  application_id = var.trial_client_id
+}
+
+resource "databricks_entitlements" "trial" {
+  service_principal_id = data.databricks_service_principal.trial.id
   workspace_consume    = true
 }
 
@@ -225,6 +238,18 @@ resource "databricks_grant" "gateway_eval" {
   privileges = ["USE_SCHEMA"]
 }
 
+resource "databricks_grant" "catalog_trial" {
+  catalog    = var.catalog
+  principal  = data.databricks_service_principal.trial.application_id
+  privileges = ["USE_CATALOG"]
+}
+
+resource "databricks_grant" "gateway_trial" {
+  schema     = local.gateway_schema
+  principal  = data.databricks_service_principal.trial.application_id
+  privileges = ["USE_SCHEMA"]
+}
+
 # Trials start from the -sandbox task images.
 resource "databricks_grant" "images_eval" {
   schema     = "${var.catalog}.cap_images"
@@ -311,6 +336,14 @@ resource "databricks_grant" "model_service_eval" {
   for_each      = local.live_model_services
   model_service = "${local.gateway_schema}.${each.key}"
   principal     = data.databricks_service_principal.eval.application_id
+  privileges    = ["EXECUTE"]
+}
+
+# Trials call the org services from inside their Sandboxes as cap-trial; over live_model_services, so the kill switch drops these too.
+resource "databricks_grant" "model_service_trial" {
+  for_each      = local.live_model_services
+  model_service = "${local.gateway_schema}.${each.key}"
+  principal     = data.databricks_service_principal.trial.application_id
   privileges    = ["EXECUTE"]
 }
 

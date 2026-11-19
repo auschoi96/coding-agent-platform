@@ -22,6 +22,7 @@ workspace_host  = "https://fe-sandbox-harness-deployment-admin-test.cloud.databr
 ci_client_id    = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
 probe_client_id = "d9b79295-978f-42ea-b193-67709b4e42b8"
 eval_client_id  = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
+trial_client_id = "579e6b2f-0e06-4181-8433-6b0409faeeee"
 
 image_publisher_client_id = "e27f1726-03bc-4a34-8e37-72436628a07f"
 provisioning_client_id    = "cc63f8c8-b32c-41ff-87fa-8b4c7c31ffc0"

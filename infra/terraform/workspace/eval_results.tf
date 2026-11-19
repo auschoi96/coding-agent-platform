@@ -214,6 +214,13 @@ resource "databricks_sql_table" "harbor_trials" {
     type    = "bigint"
     comment = "Shell calls that failed (Claude Code: an error result; Codex: a non-zero exit), except permission refusals, test runs (by command pattern) and a search's exit 1 (nothing found). Approximate: an outside failure such as a network error also counts."
   }
+  # Last, so the provider adds it in place (M16 PR-F). Open-ended facts about a trial without a new column each: the arm, the task's version,
+  # the Harbor version and component metadata (filled from M16 PR-H on).
+  column {
+    name    = "labels"
+    type    = "map<string,string>"
+    comment = "Facts about the trial as name -> value: arm, task version, Harbor version, components used. Null for trials recorded before the column existed."
+  }
 
   # The provider creates managed Delta tables with CREATE OR REPLACE, so a replacement would swap the history for an empty table. If state
   # is lost, import the table instead of applying (README).
@@ -484,6 +491,12 @@ resource "databricks_sql_table" "harbor_gate_results" {
     name    = "work_types"
     type    = "string"
     comment = "Per work type of the suite's profile (suites/<name>.profile.yaml), JSON: name -> weight, tasks, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, mde, context_ratio, context_ci_low, context_ci_high, initial_context_ratio. Reported, not gated; pass@1 and the overall ratios are weighted by it. Null: the suite has no profile, or the profile matches none of its tasks."
+  }
+  # Last, so the provider adds it in place (M16 PR-F). The run's card and comparison facts without a new column each (filled from M16 PR-J on).
+  column {
+    name    = "labels"
+    type    = "map<string,string>"
+    comment = "Facts about the gated run as name -> value: the change card, the comparison identity, the cost line. Null for runs gated before the column existed."
   }
 
   # Same reason as harbor_trials: a replacement would swap the history for an empty table.

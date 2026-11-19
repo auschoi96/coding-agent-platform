@@ -17,8 +17,8 @@ block says to fill. This file adds the questions, their order, who runs each ste
    .details.host`.
 4. **Where the install stands.** If `~/cap-values.sh` exists, read it, then run each step's Done-when block in the quickstart with the
    admin's profile. Match service principals by application ID, not display name: `databricks service-principals get $CAP_CI_ID -p P -o
-   json | jq -r .applicationId` must equal `$CAP_CI_APP_ID` (the same for `cap-probe` and `cap-eval`); two installs in one account can
-   share a display name. Tell the admin where the install stands, and resume from the first step that isn't done.
+   json | jq -r .applicationId` must equal `$CAP_CI_APP_ID` (the same for `cap-probe`, `cap-eval` and `cap-trial`); two installs in one
+   account can share a display name. Tell the admin where the install stands, and resume from the first step that isn't done.
 
 ## 2. The values file, then the pre-flight checks
 One question per reply (a structured question tool is fine for one question with its options). For each question, show the menu with
