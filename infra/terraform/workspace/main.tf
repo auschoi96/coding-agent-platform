@@ -58,15 +58,17 @@ resource "databricks_entitlements" "probe" {
 
 # Eval trials and their Sandboxes will run as cap-trial, not cap-eval (M16 PR-G): a Sandbox carries its creator's credential and
 # mounts, and an agent under test could use them (gap 76). It gets what a trial needs and no more: workspace access, because the Sandbox
-# API refuses a consumer (403, "disabled for users without the workspace-access entitlement"; docs/evidence/m16-cap-trial.md), and
-# EXECUTE on the org services. No volume, trace, result-table or kit-folder access.
+# API refuses a consumer (403, "disabled for users without the workspace-access entitlement"; docs/evidence/m16-cap-trial.md); SQL
+# access, for the SQL MCP server's queries (Austin, 2026-11-19); EXECUTE on the org services; read on the task images and the MCP
+# fixture view. No other volume, trace, result-table or kit-folder access.
 data "databricks_service_principal" "trial" {
   application_id = var.trial_client_id
 }
 
 resource "databricks_entitlements" "trial" {
-  service_principal_id = data.databricks_service_principal.trial.id
-  workspace_access     = true
+  service_principal_id  = data.databricks_service_principal.trial.id
+  workspace_access      = true
+  databricks_sql_access = true
 }
 
 # Pushes -sandbox images to Artifact Registry (evals/harbor/sandbox-image). Optional: only for eval tasks with custom images.
@@ -255,6 +257,14 @@ resource "databricks_grant" "gateway_trial" {
 resource "databricks_grant" "images_eval" {
   schema     = "${var.catalog}.cap_images"
   principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["USE_SCHEMA", "READ_VOLUME"]
+}
+
+# The Sandbox's creator pulls its image, so a trial created as cap-trial needs the same read: without it, creating a Sandbox from a
+# -sandbox image fails with PermissionDenied (docs/evidence/m16-cap-trial.md).
+resource "databricks_grant" "images_trial" {
+  schema     = "${var.catalog}.cap_images"
+  principal  = data.databricks_service_principal.trial.application_id
   privileges = ["USE_SCHEMA", "READ_VOLUME"]
 }
 

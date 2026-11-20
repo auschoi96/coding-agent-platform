@@ -12,3 +12,7 @@ resources:
       permissions:
         - level: CAN_USE
           service_principal_name: ${var.eval_application_id}
+        # Trials will run as cap-trial (M16 PR-G), and the SQL MCP server picks a warehouse among those the caller can use: the
+        # harnesses' calls don't name one.
+        - level: CAN_USE
+          service_principal_name: ${var.trial_application_id}
