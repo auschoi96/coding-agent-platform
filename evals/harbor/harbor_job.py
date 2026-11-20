@@ -13,7 +13,6 @@ from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
-from harbor.models.trial.error_policy import policy_for
 
 HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
 
@@ -154,12 +153,15 @@ def copy_settings(src: Path, out: Path) -> Path:
 
 
 def to_rerun(job_dir: Path) -> list[tuple[Path, str]]:
-    """Trials whose failure Harbor would retry and whose reward it treats as invalid: sandbox, transient provider and unclassified errors."""
+    """Trials whose failure Harbor would retry and whose reward it treats as invalid (sandbox and transient provider errors), read with
+    Harbor's own model, so the policy is the one it applied (a suite's override_error_policy included)."""
+    from harbor.models.trial.result import TrialResult
+
     found = []
     for result in sorted(job_dir.glob("*/result.json")):
-        exc = (json.loads(result.read_text()).get("exception_info") or {}).get("exception_type")
-        if exc and (policy := policy_for(exc)).retry and not policy.reward_valid:
-            found.append((result.parent, exc))
+        r = TrialResult.model_validate_json(result.read_text())
+        if (exc := r.exception_info) and exc.policy.should_retry and not r.reward_valid:
+            found.append((result.parent, exc.exception_type))
     return found
 
 

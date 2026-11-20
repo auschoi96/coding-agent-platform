@@ -2,7 +2,8 @@
 and append it to cap_evals.harbor_gate_results, which the eval dashboard and drift alerts read.
 
 The slot is suite digest + harness + model service + reasoning effort + variant (harbor_trials.variant: null as shipped, or a deliberate variant
-such as the control row without the kit's policy tier); what differs between runs in a slot (CLI version, policy files, kit commit) is what is
+such as the control row without the kit's policy tier) + Harbor version (labels.harbor_version, null before v0.26.0: Harbor's error policy
+decides which trials count, so runs of two versions aren't compared, and the first runs of a new version have no baseline); what differs between runs in a slot (CLI version, policy files, kit commit) is what is
 under test. The baseline pools the valid trials of the last 3 earlier runs in the slot that the gate didn't flag (or --baseline-run-ids). A
 flagged run the admin accepted (MLflow tag gate.accepted = true) starts a new baseline: the pool goes back to it and no further. Only
 valid trials count: Harbor's reward_valid, a reward, and no fallback to another model (fallbacks, 4xx and 5xx are reported separately). The gate
@@ -50,7 +51,7 @@ from math import comb, exp, isfinite, log
 from pathlib import Path
 
 # What the gate reads from harbor_trials that its usage view doesn't show (the view's columns were fixed when it was created).
-SIGNALS = ("variant", "initial_context_tokens", "agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")
+SIGNALS = ("variant", "labels", "initial_context_tokens", "agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")
 
 STABLE_MIN = 3
 STABLE_FAILS = 2
@@ -354,10 +355,13 @@ def main() -> None:
 
     extra = signals([a.run_id])
     variants = {r.variant for r in extra.values()}
-    slots = {(r.suite_digest, r.harness, r.model, r.reasoning_effort, v) for r in rows for v in variants}
+    harbors = {(r.labels or {}).get("harbor_version") for r in extra.values()}
+    slots = {(r.suite_digest, r.harness, r.model, r.reasoning_effort, v, h) for r in rows for v in variants for h in harbors}
     if len(slots) != 1:
-        raise RuntimeError(f"{a.run_id} spans {len(slots)} slots (suite digest, harness, model, effort, variant); the gate compares one")
-    (suite_digest, harness, model, effort, variant) = slot = slots.pop()
+        raise RuntimeError(f"{a.run_id} spans {len(slots)} slots (suite digest, harness, model, effort, variant, Harbor version); the gate "
+                           "compares one")
+    (suite_digest, harness, model, effort, variant, harbor) = slots.pop()
+    slot = (suite_digest, harness, model, effort, variant)
 
     mlflow.set_tracking_uri("databricks")
     experiment = mlflow.set_experiment(a.experiment)
@@ -376,7 +380,8 @@ def main() -> None:
         baseline_ids = a.baseline_run_ids.split()
     else:
         in_slot = (F.col("suite_digest").eqNullSafe(suite_digest) & F.col("harness").eqNullSafe(harness) & F.col("model").eqNullSafe(model)
-                   & F.col("reasoning_effort").eqNullSafe(effort) & F.col("variant").eqNullSafe(variant) & (F.col("run_id") != a.run_id))
+                   & F.col("reasoning_effort").eqNullSafe(effort) & F.col("variant").eqNullSafe(variant)
+                   & F.col("labels").getItem("harbor_version").eqNullSafe(harbor) & (F.col("run_id") != a.run_id))
         earlier = (
             spark.table(a.trials_table).where(in_slot)
             .groupBy("run_id").agg(F.min("started_at").alias("start"), F.sum(F.col("reward_valid").cast("int")).alias("valid"))
@@ -536,6 +541,7 @@ def main() -> None:
         "thresholds": {"max_context_increase": max_context, "max_initial_context_increase": max_initial},
         "work_types": by_work_type,
         "slot": dict(zip(("suite_digest", "harness", "model", "reasoning_effort", "variant"), slot)),
+        "harbor_version": harbor,
         "verdict": verdict,
         "reasons": reasons,
         "baseline_run_ids": baseline_ids,
@@ -573,6 +579,7 @@ def main() -> None:
         "suite": rows[0].suite, **report["slot"], "primary_model": primary.get(a.run_id), "verdict": verdict, "reasons": reasons,
         "baseline_run_ids": baseline_ids, "stable_tasks_broken": stable_broken, "k": k if cand else None, "pass_hat_k": metrics.get(f"gate/pass_hat_{k}"),
         "change_ref": a.change_ref or None, "work_types": json.dumps(by_work_type) if by_work_type else None,
+        "labels": {"harbor_version": harbor} if harbor else None,
     })
     schema = spark.table(a.results_table).schema
     if missing := set(row) - set(schema.fieldNames()):

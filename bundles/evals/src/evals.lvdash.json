@@ -102,9 +102,9 @@
       "name": "excluded",
       "displayName": "Excluded trials",
       "queryLines": [
-        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, task_name, trial_name, failure_cause, exception_type,\n",
+        "SELECT run_id, started_at, CAST(started_at AS DATE) AS day, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, task_name, trial_name, outcome AS failure_cause, exception_type,\n",
         "  left(exception_message, 300) AS exception_message\n",
-        "FROM harbor_trials\n",
+        "FROM harbor_trial_usage\n",
         "WHERE NOT reward_valid AND started_at >= current_date() - INTERVAL 90 DAYS\n"
       ]
     },

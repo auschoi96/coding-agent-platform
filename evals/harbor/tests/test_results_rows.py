@@ -6,7 +6,9 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import harbor_job
-from cap_harbor.results import init_model, model_mismatches, trial_rows
+import pytest
+from cap_harbor.results import failure_category, init_model, model_mismatches, trial_rows
+from harbor.models.trial.error_policy import ERROR_POLICIES
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.id import LocalTaskId
 from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
@@ -43,7 +45,8 @@ def run_dir(tmp_path):
     write(job / "b__2", result("b__2", "task-b", "c-b", exc="RewardFileNotFoundError"))
     write(job / "a__2", result("a__2", "task-a", "c-a", reward=1.0))
     write(run / "excluded" / "a__2", result("a__2", "task-a", "c-a", exc="SandboxBuildFailedError", message="x" * 5000))
-    (job / "lock.json").write_text(json.dumps({"trials": [{"skills": [{"name": "release-notes", "digest": "d1"}]}, {"skills": []}]}))
+    (job / "lock.json").write_text(json.dumps({"harbor": {"version": "0.26.0", "git_commit_hash": "3cb62739"},
+                                               "trials": [{"skills": [{"name": "release-notes", "digest": "d1"}]}, {"skills": []}]}))
     return run, job
 
 
@@ -62,18 +65,77 @@ def test_trial_rows(tmp_path):
     assert ok["skills"] == ["release-notes@d1"] and ok["mcp_servers"] == ["sql=https://example.com/mcp"]
     assert (ok["variant"], ok["kit_commit"], ok["policy_digest"], ok["run_id"]) == ("skill:release-notes@v2", "abc123", "pd", "job-1")
     assert ok["tool_calls"] is None  # no trajectory
+    assert ok["labels"] == {"harbor_version": "0.26.0", "harbor_commit": "3cb62739"}
 
     # A timeout is the agent's failure: graded and valid, not re-run.
     timeout = by[("b__1", "AgentTimeoutError")]
-    assert (timeout["reward"], timeout["reward_valid"], timeout["failure_cause"], timeout["retryable"]) == (
-        0.0, True, "agent_exhausted_budget", False)
+    assert (timeout["reward"], timeout["reward_valid"], timeout["failure_cause"], timeout["retryable"]) == (0.0, True, "agent", False)
     # A verifier that wrote no reward: no reward, not valid, not re-run.
     lost = by[("b__2", "RewardFileNotFoundError")]
-    assert (lost["reward"], lost["reward_valid"], lost["failure_cause"], lost["retryable"]) == (None, False, "verifier_failed", False)
+    assert (lost["reward"], lost["reward_valid"], lost["failure_cause"], lost["retryable"]) == (None, False, "verifier", False)
     # The replaced attempt under excluded/ is recorded too, as an infra failure, with its message cut.
     sandbox = by[("a__2", "SandboxBuildFailedError")]
-    assert (sandbox["reward_valid"], sandbox["failure_cause"], sandbox["retryable"]) == (False, "sandbox_failed", True)
+    assert (sandbox["reward_valid"], sandbox["failure_cause"], sandbox["retryable"]) == (False, "infra", True)
     assert len(sandbox["exception_message"]) == 2000
+
+
+def test_harbor_grades_a_crashed_or_timed_out_agent(tmp_path):
+    """Harbor v0.26.0's defaults, which the kit relies on instead of a suite's override_error_policy: a non-zero agent exit and a timeout
+    are the agent's failures, graded and valid, not re-run. A change in a Harbor upgrade fails here, not in the gate."""
+    for name in ("NonZeroAgentExitCodeError", "AgentTimeoutError"):
+        policy = ERROR_POLICIES[name]
+        assert (policy.should_retry, policy.should_grade, policy.has_valid_reward) == (False, True, True)
+    run = tmp_path / "job-1"
+    write(run / "j" / "x__1", result("x__1", "task-x", "c-x", reward=0.0, exc="NonZeroAgentExitCodeError"))
+    [row] = trial_rows(run, "job-1", None, None, None)
+    assert (row["reward"], row["reward_valid"], row["failure_cause"], row["retryable"]) == (0.0, True, "agent", False)
+    assert harbor_job.to_rerun(run / "j") == []
+
+
+def test_a_trial_without_a_reward_is_not_valid_even_without_an_exception(tmp_path):
+    run = tmp_path / "job-1"
+    write(run / "j" / "x__1", result("x__1", "task-x", "c-x"))
+    [row] = trial_rows(run, "job-1", None, None, None)
+    assert (row["reward"], row["reward_valid"], row["failure_cause"], row["labels"]) == (None, False, None, None)
+
+
+# Every exception type Harbor v0.26.0 lists, by the kit's category.
+CATEGORIES = {
+    "infra": ["EnvironmentStartTimeoutError", "SandboxBuildFailedError", "AgentSetupTimeoutError", "HealthcheckError",
+              "SandboxLikelyOutOfMemoryError", "MemoryLimitExceededError", "SSHAccessError", "GKEExecStreamClosedError",
+              "GKEPodNotFoundError", "RuntimeRequestError", "AddTestsDirError", "DownloadVerifierDirError"],
+    "provider": ["ApiError", "ApiRateLimitError", "ApiInternalServerError", "ApiOverloadedError", "ApiConnectionClosedError",
+                 "ApiResponseStalledError", "UnknownApiError", "NetworkConnectionError", "ApiConnectionError", "ApiUsageLimitError",
+                 "RateLimitError", "InternalServerError", "ServiceUnavailableError", "APIConnectionError", "APIError", "Timeout",
+                 "UnsupportedModelParametersError", "BadRequestError", "UnprocessableEntityError", "UnsupportedParamsError",
+                 "APIResponseValidationError", "BudgetExceededError"],
+    "verifier": ["VerifierTimeoutError", "RewardFileNotFoundError", "RewardFileEmptyError", "VerifierOutputParseError"],
+    "config": ["AgentAuthenticationError", "ModelNotFoundError", "ApiProviderResourceNotFoundError", "AuthenticationError",
+               "PermissionDeniedError", "NotFoundError", "ServiceOperationsUnsupportedError", "VercelScopeError", "DspyImportError",
+               "MissingExtraError", "RegradeError"],
+    "cancelled": ["CancelledError"],
+    "agent": ["NonZeroAgentExitCodeError", "AgentTimeoutError", "ContextWindowExceededError", "OutputTokenExceededError",
+              "ContextLengthExceededError", "OutputLengthExceededError", "AgentSafetyRefusalError", "ContentPolicyViolationError"],
+}
+
+
+@pytest.mark.parametrize("category,name", [(c, n) for c, names in CATEGORIES.items() for n in names])
+def test_failure_category_of_every_listed_exception(category, name):
+    assert failure_category(name) == category
+
+
+def test_the_category_table_covers_harbors_list():
+    # A name Harbor adds or drops in an upgrade shows up here, so its category is decided on purpose.
+    assert sorted(n for names in CATEGORIES.values() for n in names) == sorted(ERROR_POLICIES)
+
+
+def test_an_unlisted_exception_is_unclassified_and_graded_as_the_agents(tmp_path):
+    # Why the provider raises HealthcheckError, not RuntimeError, for a Sandbox call that fails mid-trial: Harbor grades an unlisted type.
+    assert failure_category("RuntimeError") == "unclassified"
+    run = tmp_path / "job-1"
+    write(run / "j" / "x__1", result("x__1", "task-x", "c-x", reward=0.0, exc="RuntimeError"))
+    [row] = trial_rows(run, "job-1", None, None, None)
+    assert (row["reward_valid"], row["failure_cause"], row["retryable"]) == (True, "unclassified", True)
 
 
 def test_to_rerun_picks_retryable_invalid_trials_only(tmp_path):
@@ -81,7 +143,11 @@ def test_to_rerun_picks_retryable_invalid_trials_only(tmp_path):
     assert harbor_job.to_rerun(job) == []
     write(job / "c__1", result("c__1", "task-c", "c-c", exc="SandboxBuildFailedError"))
     write(job / "c__2", result("c__2", "task-c", "c-c", exc="HealthcheckError"))
-    assert harbor_job.to_rerun(job) == [(job / "c__1", "SandboxBuildFailedError"), (job / "c__2", "HealthcheckError")]
+    # A provider's transient error is retried and invalid too; an unlisted type is graded, so it isn't re-run.
+    write(job / "c__3", result("c__3", "task-c", "c-c", exc="ApiRateLimitError"))
+    write(job / "c__4", result("c__4", "task-c", "c-c", reward=0.0, exc="RuntimeError"))
+    assert harbor_job.to_rerun(job) == [(job / "c__1", "SandboxBuildFailedError"), (job / "c__2", "HealthcheckError"),
+                                        (job / "c__3", "ApiRateLimitError")]
 
 
 def test_scrub_replaces_the_token_in_every_file(tmp_path):

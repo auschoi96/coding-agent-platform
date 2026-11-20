@@ -11,11 +11,11 @@ on:
     paths:
       - bundles/**
       # bundles/evals builds its wheel from these (evals/harbor/build_wheel.py), so a change to one of them alone must deploy too:
-      # the eval code and files, the Claude Code policy tiers, skill versions (Job parameter skills), the config (a change run's deploy
-      # check compares it with Terraform's change manifest), and, in dev, the kit's own test tasks.
+      # the eval code and files, skill versions (Job parameter skills), the config (a change run's deploy check compares it with
+      # Terraform's change manifest), and, in dev, the kit's own test tasks. Not the Claude Code policy tiers: trials read them from the
+      # clients volume, which Terraform publishes (terraform-workspace.yml).
       - evals/harbor/**
       - evals/kit-tests/**
-      - policies/claude/**
       - skills/**
       - config/**
       - .github/workflows/bundles.yml
@@ -26,7 +26,6 @@ on:
       - bundles/**
       - evals/harbor/**
       - evals/kit-tests/**
-      - policies/claude/**
       - skills/**
       - config/**
       - .github/workflows/bundles.yml

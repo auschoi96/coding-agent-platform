@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,6 +36,41 @@ TEST_RUN = re.compile(
 INSTALL = re.compile(r"\b(?:pip3?|uv|pipx|poetry|conda|npm|pnpm|yarn|apt-get|apt|brew)\b[^\n;&|]*\b(?:install|add)\b")
 # A search that found nothing exits 1 (grep, rg, ag, ack, git grep), also as the last command of a pipeline; 2 and up are errors.
 SEARCH = re.compile(r"(?:^|[|;&\n]\s*)(?:grep|egrep|fgrep|rg|ag|ack|git\s+grep)\b[^|;&\n]*$")
+
+
+# Harbor's verifier errors, which it gives the same policy as a permanent provider error (graded, not valid, not retried), so only they
+# need naming to tell the two apart (harbor/models/trial/error_policy.py at v0.26.0).
+VERIFIER_ERRORS = frozenset({"VerifierTimeoutError", "RewardFileNotFoundError", "RewardFileEmptyError", "VerifierOutputParseError"})
+
+
+def failure_category(exception_type: str) -> str:
+    """The kit's category for an exception (harbor_trials.failure_cause), from Harbor's default policy for its type: Harbor v0.26.0 dropped
+    its own FailureCause. agent: graded as the agent's (a non-zero exit, a timeout, a budget, a refusal); infra: the sandbox, re-run and not
+    graded; provider: a model provider's error; verifier: the verifier's; config: authentication, a missing model, Harbor's own setup;
+    cancelled; unclassified: a type Harbor doesn't list, which it grades as the agent's. Overrides in a suite don't change the category,
+    only reward_valid and retryable."""
+    from harbor.models.trial.error_policy import ERROR_POLICIES
+
+    policy = ERROR_POLICIES.get(exception_type)
+    if policy is None:
+        return "unclassified"
+    if exception_type in VERIFIER_ERRORS:
+        return "verifier"
+    if exception_type == "CancelledError":
+        return "cancelled"
+    if policy.has_valid_reward:
+        return "agent"
+    if policy.should_retry:
+        return "provider" if policy.should_grade else "infra"
+    return "provider" if policy.should_grade else "config"
+
+
+def harbor_build(run_dir: Path) -> dict[str, str]:
+    """The Harbor version and commit that ran the run (its job lock.json), as labels."""
+    for lock in sorted(run_dir.glob("*/lock.json")):
+        harbor = json.loads(lock.read_text()).get("harbor") or {}
+        return {k: v for k, v in (("harbor_version", harbor.get("version")), ("harbor_commit", harbor.get("git_commit_hash"))) if v}
+    return {}
 
 
 def digest(roots: list[Path]) -> str | None:
@@ -200,7 +236,6 @@ def model_mismatches(run_dir: Path) -> list[str]:
 def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | None, policy_digest: str | None,
                variant: str | None = None) -> list[dict]:
     # Imported here, so append() works in environments without Harbor (the quality task).
-    from harbor.models.trial.error_policy import policy_for
     from harbor.models.trial.result import TrialResult
 
     # <run>/<job>/<trial>/result.json; harbor_job.py keeps trials that a resume replaced under <run>/excluded/<trial>/, which this glob also finds.
@@ -211,11 +246,12 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
     suite_digest = hashlib.sha256("\n".join(checksums).encode()).hexdigest() if checksums else None
     recorded_at = datetime.now(timezone.utc)
     skills = run_skills(run_dir)
+    labels = harbor_build(run_dir) or None
     rows = []
     for trial_dir, r in found:
         usage = r.agent_result
-        exc = r.exception_info
-        policy = policy_for(exc.exception_type) if exc else None
+        # The trial's exception, or a step's (Harbor's order); its policy is the one Harbor applied, a suite's override included.
+        exc = next(iter(r.recorded_exceptions()), None)
         rewards = {k: float(v) for k, v in ((r.verifier_result.rewards if r.verifier_result else None) or {}).items()}
         rows.append({
             "run_id": run_id,
@@ -236,9 +272,10 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "rewards": rewards,
             "exception_type": exc.exception_type if exc else None,
             "exception_message": exc.exception_message[:2000] if exc else None,
-            "failure_cause": policy.cause.value if policy else None,
-            "retryable": policy.retry if policy else None,
-            "reward_valid": policy is None or policy.reward_valid,
+            "failure_cause": failure_category(exc.exception_type) if exc else None,
+            "retryable": exc.policy.should_retry if exc else None,
+            # Harbor's own: a reward was written and every exception's policy keeps it valid.
+            "reward_valid": r.reward_valid,
             "input_tokens": usage.n_input_tokens if usage else None,
             "cache_tokens": usage.n_cache_tokens if usage else None,
             "output_tokens": usage.n_output_tokens if usage else None,
@@ -252,6 +289,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "variant": variant,
             "skills": skills,
             "mcp_servers": mcp_servers(r.config.agent, r.config.environment),
+            "labels": labels,
             **trajectory_signals(trial_dir),
         })
     return rows
@@ -306,6 +344,12 @@ def main() -> None:
         except Exception as e:  # noqa: BLE001 - a run outside the Jobs' history (local, expired) keeps its trials, without a suite
             print(run_id, f"no Job run parameters ({type(e).__name__})")
             params = {}
+        # The rows come from the installed Harbor's models and error policy, so a run another Harbor version made would be graded by
+        # rules it didn't run under (v0.26.0 grades a non-zero agent exit that the pin excluded).
+        ran = harbor_build(Path(a.volume) / run_id).get("harbor_version")
+        if ran != (installed := version("harbor")):
+            print(run_id, f"skipped: recorded by Harbor {ran or 'unknown'}, this is {installed}")
+            continue
         if wrong := model_mismatches(Path(a.volume) / run_id):
             # The harbor task refused to record it; don't record it here either, and go on with the other runs.
             print(run_id, f"skipped: model mismatch in {len(wrong)} trials")

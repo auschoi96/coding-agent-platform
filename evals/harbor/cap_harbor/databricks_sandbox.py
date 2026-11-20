@@ -37,6 +37,7 @@ from google.protobuf.duration_pb2 import Duration
 from harbor.environments.base import BaseEnvironment, ExecResult, HealthcheckError, SandboxBuildFailedError
 from harbor.environments.capabilities import EnvironmentCapabilities
 from harbor.environments.definition import should_use_prebuilt_docker_image
+from harbor.environments.options import EnvironmentOptions
 from harbor.environments.snowflake.dockerfile_replay import CopyStep, RunStep, plan_from_dockerfile
 from harbor.environments.tar_transfer import (
     extract_dir_from_bytes,
@@ -81,7 +82,25 @@ def managed_mcp(servers: list[dict]) -> dict:
     return {"mcpServers": {s["name"]: {"type": "http", "url": s["url"], "headersHelper": helper} for s in servers}}
 
 
+class DatabricksSandboxOptions(EnvironmentOptions):
+    """The provider's kwargs (Harbor's --ek). Harbor checks a job's kwargs against them before any trial, so a misspelt name fails the job
+    instead of being ignored."""
+
+    profile: str | None = None
+    inactivity_timeout_min: int = 60
+    keep_sandbox: bool = False
+    image_schema: str | None = None
+    image_tag_suffix: str = "-sandbox"
+    # Colon-separated directories of Claude Code managed-settings drop-ins (the kit's policy tiers).
+    claude_settings_dirs: str | None = None
+    # The trial's gateway MCP services as [{"name", "url"}] (harbor_job.py), installed as Claude Code's managed MCP config.
+    mcp_servers: list[dict[str, str]] = []
+
+
 class DatabricksSandboxEnvironment(BaseEnvironment):
+    options_model = DatabricksSandboxOptions
+    options: DatabricksSandboxOptions
+
     def __init__(
         self,
         environment_dir: Path,
@@ -99,16 +118,19 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         mcp_servers: list[dict] | None = None,
         **kwargs,
     ):
-        self._client = trial_client(profile)
-        # The trial's gateway MCP services as [{"name", "url"}] (harbor_job.py), installed as Claude Code's managed MCP config.
-        self._mcp_servers = list(mcp_servers or [])
-        self._image_schema = image_schema
-        self._image_tag_suffix = image_tag_suffix
-        # Colon-separated directories of Claude Code managed-settings drop-ins (the kit's policy tiers).
-        self._claude_settings = [f for d in (claude_settings_dirs or "").split(":") if d for f in sorted(Path(d).glob("*.json"))]
+        # Set before BaseEnvironment's __init__, which then keeps it: the job's kwargs were checked against the model already.
+        self.options = o = self.parse_options({
+            "profile": profile, "inactivity_timeout_min": inactivity_timeout_min, "keep_sandbox": keep_sandbox, "image_schema": image_schema,
+            "image_tag_suffix": image_tag_suffix, "claude_settings_dirs": claude_settings_dirs, "mcp_servers": mcp_servers or [],
+        })
+        self._client = trial_client(o.profile)
+        self._mcp_servers = list(o.mcp_servers)
+        self._image_schema = o.image_schema
+        self._image_tag_suffix = o.image_tag_suffix
+        self._claude_settings = [f for d in (o.claude_settings_dirs or "").split(":") if d for f in sorted(Path(d).glob("*.json"))]
         self._from_image = False
-        self._inactivity_timeout_min = int(inactivity_timeout_min)
-        self._keep_sandbox = str(keep_sandbox).lower() in ("1", "true", "yes")
+        self._inactivity_timeout_min = o.inactivity_timeout_min
+        self._keep_sandbox = o.keep_sandbox
         self._sandbox_name: str | None = None
         self._image_env: dict[str, str] = {}
         self._workdir: str | None = None
@@ -191,7 +213,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             if isinstance(exc, SandboxBuildFailedError):
                 raise
             # Harbor classifies a failure by its exception class name. Anything that keeps the sandbox from getting ready is
-            # sandbox_failed (excluded and re-run), not unclassified; a 504 from create_sandbox was recorded as DeadlineExceeded.
+            # the sandbox's failure (excluded and re-run), not an unlisted type Harbor grades as the agent's; a 504 from create_sandbox was
+            # recorded as DeadlineExceeded.
             raise SandboxBuildFailedError(f"Sandbox {sandbox_id} did not get ready: {type(exc).__name__}: {exc}") from exc
 
     async def _install_claude_settings(self) -> None:
@@ -307,7 +330,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 execution_timeout=Duration(seconds=timeout_s),
             )
         except (DatabricksError, OSError) as exc:
-            # A failed Sandbox API call is the sandbox's failure, not the agent's; HealthcheckError is one of Harbor's sandbox_failed names.
+            # A failed Sandbox API call is the sandbox's failure, not the agent's: HealthcheckError is in Harbor's sandbox group (re-run, not graded).
             raise HealthcheckError(f"Databricks Sandbox request failed: {type(exc).__name__}: {exc}") from exc
         code = r.exit_code if r.exit_code is not None else -1
         return code, r.stdout or "", r.stderr or ""
@@ -358,6 +381,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         return ExecResult(stdout=stdout, stderr=stderr, return_code=return_code)
 
     # ---- file transfer -------------------------------------------------------------
+    # A failed transfer is the Sandbox's failure: HealthcheckError, which Harbor excludes and re-runs. Harbor classifies by class name,
+    # and since v0.26.0 it grades a type it doesn't list (a RuntimeError) as the agent's failure.
 
     async def _write_bytes(self, remote_path: str, data: bytes) -> None:
         encoded = base64.b64encode(data).decode()
@@ -366,10 +391,10 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         for i in range(0, len(encoded), _ARG_CHUNK):
             code, _, err = await self._raw(f'printf %s "$CHUNK" >> {shlex.quote(staged)}', envs={"CHUNK": encoded[i : i + _ARG_CHUNK]})
             if code != 0:
-                raise RuntimeError(f"Upload chunk failed for {remote_path}: {err}")
+                raise HealthcheckError(f"Upload chunk failed for {remote_path}: {err}")
         code, _, err = await self._raw(f"base64 -d {shlex.quote(staged)} > {shlex.quote(remote_path)} && rm -f {shlex.quote(staged)}")
         if code != 0:
-            raise RuntimeError(f"Upload decode failed for {remote_path}: {err}")
+            raise HealthcheckError(f"Upload decode failed for {remote_path}: {err}")
 
     async def _write_text(self, remote_path: str, text: str) -> None:
         await self._write_bytes(remote_path, text.encode())
@@ -378,7 +403,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         staged = f"{_SCRATCH}/{uuid.uuid4().hex[:12]}.b64"
         code, _, err = await self._raw(f"sudo -n base64 -w0 {shlex.quote(remote_path)} > {staged} && stat -c %s {staged}")
         if code != 0:
-            raise RuntimeError(f"Download failed for {remote_path}: {err}")
+            raise HealthcheckError(f"Download failed for {remote_path}: {err}")
         _, size_out, _ = await self._raw(f"stat -c %s {staged}")
         size = int(size_out.strip() or 0)
         parts = []
@@ -396,7 +421,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             f"sudo -n mkdir -p {shlex.quote(str(Path(target_path).parent))} && sudo -n mv {staged} {shlex.quote(target_path)}"
         )
         if code != 0:
-            raise RuntimeError(f"Failed to place {target_path}: {err}")
+            raise HealthcheckError(f"Failed to place {target_path}: {err}")
 
     @override
     async def upload_dir(self, source_dir, target_dir: str) -> None:
@@ -405,7 +430,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         await self._write_bytes(staged, buffer.getvalue())
         result = await self.exec(f"{remote_unpack_command(staged, target_dir, no_same_owner=True)} && rm -f {staged}", user="root", timeout_sec=_SYNC_LIMIT_SEC)
         if result.return_code != 0:
-            raise RuntimeError(f"Failed to extract upload into {target_dir!r}: {result.stderr or result.stdout}")
+            raise HealthcheckError(f"Failed to extract upload into {target_dir!r}: {result.stderr or result.stdout}")
 
     @override
     async def download_file(self, source_path: str, target_path) -> None:
@@ -419,7 +444,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         staged = f"{_SCRATCH}/{uuid.uuid4().hex[:12]}.tgz"
         result = await self.exec(remote_pack_command(source_dir, staged), user="root", timeout_sec=_SYNC_LIMIT_SEC)
         if not tar_pack_succeeded(result.return_code, stdout=result.stdout, stderr=result.stderr, logger=self.logger):
-            raise RuntimeError(f"Failed to pack {source_dir!r}: {result.stderr or result.stdout}")
+            raise HealthcheckError(f"Failed to pack {source_dir!r}: {result.stderr or result.stdout}")
         data = await self._read_bytes(staged)
         await asyncio.to_thread(extract_dir_from_bytes, data, target_dir)
         await self.exec(f"rm -f {staged}", user="root", timeout_sec=_SYNC_LIMIT_SEC)

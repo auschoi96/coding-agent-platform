@@ -78,8 +78,9 @@ resources:
           spec: &harbor_env
             environment_version: "4"
             dependencies:
-              # The Dockerfile replay module isn't in a Harbor release yet.
-              - harbor @ git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d
+              # Harbor v0.26.0, by its tag's commit (a tag can move). Its error policy decides which trials count, so the gate's slot
+              # includes the version (gate.py), and a run is never resumed or re-recorded by another version (results.py).
+              - harbor @ git+https://github.com/harbor-framework/harbor@3cb627394b95d3ae605f31e0d694edf508cf4b7b
               - databricks-sdk==0.168.0
               - dockerfile-parse
               # Harbor requires litellm>=1.92.0 and loads it in every run: each agent parses its provider/model name with it, the Claude

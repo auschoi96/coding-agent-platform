@@ -683,7 +683,7 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
   ```
   The smoke suite is one small task written for the kit (`cap/fix-median`); its trial replays the task's Dockerfile, so Sandboxes need
   outbound access to the Ubuntu package archive, and it takes a few minutes. Once the run has finished (check once, not in a loop), the "latest oracle run per suite" line of the Done when block should show every
-  trial with reward 1 (`trials` equal to `reward_1`, in `$KIT_CATALOG.cap_evals.harbor_trials`); the dashboard "Coding-agent evals" shows the same run. A trial whose Sandbox couldn't start or download (`sandbox_failed`) is excluded, not failed, so check the
+  trial with reward 1 (`trials` equal to `reward_1`, in `$KIT_CATALOG.cap_evals.harbor_trials`); the dashboard "Coding-agent evals" shows the same run. A trial whose Sandbox couldn't start or download (`infra`) is excluded, not failed, so check the
   dashboard's Reliability page as well as the Job's status. To test a real agent, drop `agent=oracle`; that costs tokens.
   Then check the default suite the same way with `suite=suites/calibrated.yaml,agent=oracle,attempts=1` (10 Terminal-Bench 2.0 tasks; no task
   images: each trial replays the task's Dockerfile, so Sandboxes need outbound access to the Ubuntu package archive). Both scheduled runs

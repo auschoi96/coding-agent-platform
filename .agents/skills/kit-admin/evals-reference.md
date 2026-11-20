@@ -140,7 +140,7 @@ After they finish (one `databricks jobs get-run <run id> -p "$KIT_PROFILE"` each
 sql "SELECT task_name, max(reward) AS reward, max(failure_cause) AS failure FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE run_id = 'job-<run id>' GROUP BY ALL ORDER BY task_name"
 sql "SELECT count(*) = <tasks in the suite> AND bool_and(r = <1 for oracle, 0 for nop>) FROM (SELECT task_name, coalesce(max(reward) FILTER (WHERE reward_valid), -1) AS r FROM $KIT_CATALOG.cap_evals.harbor_trials WHERE run_id = 'job-<run id>' GROUP BY task_name)"
 ```
-Check: the second query prints `[["true"]]` for both runs. A `sandbox_failed` failure means the task didn't run.
+Check: the second query prints `[["true"]]` for both runs. An `infra` failure means the task didn't run.
 
 **Calibrate** (the Claude Code Job, a real agent, 5 attempts; Codex evals are paused; `n_concurrent` 8 so a larger candidate set fits the 2-hour timeout):
 ```bash
