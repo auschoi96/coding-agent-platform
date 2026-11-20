@@ -19,6 +19,7 @@ created `cap-trial` and gave it what a trial needs. This PR makes the eval Job c
     not in a Sandbox.
 - **The model key:** Claude Code trials get the environment's developer drop-ins (`--developer-settings
   policies/claude/<env>/managed-settings.d`), transformed by `trial_settings`. That's Austin's decision of 2026-11-19, "Kit eval drop-in":
+  - `model`, the developers' default, is left out (since the follow-up to #148, below): the Job chooses each run's model.
   - `apiKeyHelper` becomes `SANDBOX_TOKEN_COMMAND`, a read of the token in `/run/lakebox/databrickscfg`. That's the Sandbox's own 1-hour
     token, which the platform rewrites about every 30 minutes; spike S4 kept a session authenticated for 80 minutes with it.
   - `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` is added. The standard tier sets it, but the `no-policy-tier` control had been running
@@ -64,33 +65,85 @@ These differences are by design, and `docs/harness-tiers.md` records them too:
   - `harbor_job` refusing Codex, and Claude Code without `--developer-settings`, before it touches the workspace.
 - Ruff: clean.
 
-## Acceptance (after the merge)
-*Pending.* The order matters:
-1. **Before the merge:** the secret's owner grants `cap-eval` `USE_SCHEMA` and `READ_SECRET` again (`grant-cap-eval-trial-secret.sh`).
-   The grant is permanent from here on, because every eval run reads the secret.
-2. **The automatic run.** The merge's apply writes a new change manifest, so `cap-evals-on-change` starts a Claude Code run, the first as
-   `cap-trial`. From it:
-   - every trial's stream-json `init` line (`agent/claude-code.txt`) lists each MCP server, Genie One included, as `connected`. That
-     proves `headersHelper` on 2.1.312, which so far is only seen as a string in a later binary;
-   - the run's gateway usage rows (`system.ai_gateway.usage`, requester only) show `cap-trial`'s application ID, not `cap-eval`'s;
-   - the session log's `version` equals the pin (`2.1.312`);
-   - `~/.cap-dev/tmp/scrub-harbor-runs.py` finds no token in the run's files.
+## Acceptance (2026-11-20)
+1. **Grant:** the secret's owner granted `cap-eval` `USE_SCHEMA` and `READ_SECRET` before the merge. It's permanent.
+2. **The automatic run** (`cap-evals-on-change` run 366351286066440, on #148's new manifest; harbor task 3,195 s from start to end,
+   Harbor's own exit at 2,925 s). Checks, read-only:
 
-   Its verdict can move because the trial setup changed, not because anything regressed:
-   - custom-image trials now get the developer env and an enforced model allowlist;
-   - MCP connects differently.
+   | Check | Result |
+   |---|---|
+   | Trials recorded | 50 of 50: 31 passed, 1 invalid |
+   | Claude Code version | `2.1.312` on every trial, the pin |
+   | MCP, from each trial's stream-json `init` line | 50 of 50 show `system-ai-genie_one_mcp` as `connected`, so `headersHelper` works on 2.1.312 |
+   | Gateway rows, on the run's session IDs (`cap_obs.gateway_requests`) | one requester, `cap-trial` (`579e6b2f…`): 212 requests over 47 sessions while rows were arriving |
+   | Gateway rows by identity, 11:42:11 to 12:35:26 UTC | `cap-eval` 0. `cap-trial`: 231 model requests and 200 MCP requests, so MCP authenticated as `cap-trial` too |
+   | Credentials in the run's files | none: the scrub replaced 0 of 755 files |
+   | Agent env in `config.json` | empty; the environment kwargs are `claude_settings_dirs`, `image_schema` and `mcp_servers` |
+   | Gate | `no_detectable_change`: pass@1 66.7% against a 71.2% baseline (95% interval -17.2% to +7.3%, MDE 17.3%). No setup-driven move to accept |
+3. **Targeted runs**, one attempt each, with `acceptance:*` variants so they stay out of the as-shipped slots:
 
-   Read its reasons first. If it's flagged as a regression and the reasons come from the setup, mark the run accepted (MLflow tag
-   `gate.accepted`; the gate reads it only on flagged runs) so it starts the new baseline.
-3. **Targeted runs,** one attempt each:
-   - the oracle on `smoke.yaml`, which must score 1;
-   - the SQL MCP component suite (`suite=../kit-tests/suites/components/mcp-sql.yaml`, `mcp_servers=system.ai.dbsql`,
-     `variant=mcp:system.ai.dbsql`). It proves the SQL path as `cap-trial` end to end: SQL access, the warehouse auto-select, the
-     fixture view;
-   - a model outside the developer allowlist (`coding_codex`, a GPT service). It must be refused in a trial, while the automatic run's
-     allowed model passes;
-   - the trial's MCP server names compared with `claude mcp list` in the client container as `cap-probe`.
-4. **The next dev canary** (07:00 UTC, about 35 to 85 minutes): its late trials still authenticate.
+   | Run | Parameters | Result |
+   |---|---|---|
+   | 304731676830345 | oracle, `smoke.yaml` | 1 of 1 reward 1: a default-image Sandbox created as `cap-trial` works end to end |
+   | 1001571220110849 | `mcp-sql` component suite, `mcp_servers=system.ai.dbsql` | 2 of 2 passed; both trials show `system-ai-dbsql` and `system-ai-genie_one_mcp` as `connected`. The SQL path works as `cap-trial`: SQL access, the warehouse auto-select, the fixture view |
+   | 322760109505661 | `model=coding_codex`, outside the allowlist | passed, but the `init` line's model was `coding_default` |
+   | 852105923201022 | `model=coding_fast`, allowed (the control) | passed, but the `init` line's model was `coding_default` |
 
-Not yet exercised: rotating `cap-trial`'s secret in place with `secrets-uc update-secret ... value` (`docs/quickstart.md` section 9). The
-SDK's `update_secret` documents `value` as updatable, and the CLI accepts the arguments. It runs at the next rotation, before 2026-12-15.
+   **Finding: the model parameter was ignored.** The trial drop-ins kept the developers' managed `model` (`coding_default`), which
+   outranks Harbor's choice. So from #148 until the follow-up, a run with a non-default `model` ran `coding_default`. The two rows above
+   record `coding_codex` and `coding_fast` in `harbor_trials.model` but ran `coding_default`. Their `acceptance:*` variants keep them out
+   of every gate slot. Every other run recorded since #148 used the default model, so its label is right. The fix leaves `model` out of
+   the trial drop-ins (`DEVELOPER_ONLY`). After it merges, runs 3 and 3b run again; the allowlist check is pending until then.
+   The gates of those two runs record their `primary_model` (a destination model) apart from the slot's `model`, a second record of
+   what ran.
+
+   *Pending, the follow-up's acceptance*, written before the reruns, with new variants (`acceptance:allowed-model-2`,
+   `acceptance:disallowed-model-2`), so the mislabeled runs don't become their baseline:
+   - **3b, `model=coding_fast`:** the `init` line's model is `coding_fast`, and the run's gateway rows name only `coding_fast` (a
+     `coding_default` row would be an alias side call). This rerun is what tells the outcomes apart.
+   - **3, `model=coding_codex`:** read it only after 3b shows `coding_fast`, which proves the Job's model is honored. The gateway's
+     rows decide the outcome; the `init` line only says which path was taken. "Nothing names `coding_codex`" isn't enough on its
+     own, because the bug produced exactly that. The possible outcomes:
+     - **refused:** Claude Code's own allowlist message, not an API error, and no gateway request from the trial. A pass. An `init` line
+       naming `coding_codex` followed by a local refusal also passes;
+     - **fell back:** the `init` line shows `coding_default`, and the gateway rows are `coding_default` only. The allowlist held, since
+       the disallowed model never ran, and the model check turns the harbor task red by design. A pass on both counts;
+     - **not enforced:** any `coding_codex` gateway row, a subagent's included (Harbor sets `CLAUDE_CODE_SUBAGENT_MODEL` to the Job's
+       model, and no drop-in sets it), or a gateway 4xx for `coding_codex` in the log. A fail, and a gap entry.
+
+     When the check fires, the run's other tasks behave as follows:
+     - `harbor` fails;
+     - `mlflow_run` fails ("No rows for ...");
+     - the gate is skipped;
+     - `integrity` and `quality` still append correctly labeled rows for that unrecorded run, and `review` queues its suspicious trials.
+   - **The model check** (`cap_harbor/results.py` `model_mismatches`) compares each Claude Code trial's `init` model with the model its
+     row would record, which is Harbor's `model_info.name`, the Job's model. On run 852105923201022 it reports the mislabeled trial:
+     "asked ...coding_fast, ran ...coding_default". The harbor task raises before the results write. The `cap-record-trials`
+     backfill prints `skipped: model mismatch` and goes on to the next run. So neither writer records a trial that ran another model,
+     the two earlier mislabeled runs included. A trial refused before its `init` line passes, since nothing ran.
+
+     The check is a guard, not proof. `claude-code.txt` is written inside the Sandbox, so an agent could rewrite it. That would be a
+     loud denial (a red run and a failure email), never a wrong row. The gateway's rows by service decide "requested = used", and
+     PR-H's model-used column should come from them. Until then, every targeted run states it from those rows.
+
+   The developer aliases (`ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL`) stay as developers have them, so a trial's subagent and
+   background calls follow the developer mapping. In run 366351286066440 every trial had one destination model
+   (`claude-sonnet-5-5`, 50 of 50), so none was set aside as a fallback. The `coding_fast` rerun checks the same thing for a
+   non-default model: a trial with two destinations because of an alias would be wrongly set aside as a fallback.
+   Watch `gate/fallback_trials`: with the Job's model at `coding_default`, a haiku-tier side call lands on `coding_fast` and removes
+   that trial from the gate's count.
+   **The MCP names** a developer client registers (`claude mcp list` in the installer test, #148's CI) include `system-ai-genie_one_mcp`,
+   the same name the trials use.
+4. **The next dev canary** (07:00 UTC): its late trials still authenticate. *Pending.*
+
+**The 07:00 canary on 2026-11-20** (run 1067333265521288) ran G2a's code before #148 deployed:
+- its `harbor` task succeeded ("recorded 50 of 50");
+- `integrity` and `mlflow_run` both started at 08:08:18 and timed out at about 915 s. Integrity hung after its scan, at its first table query, and `mlflow_run` before its first print;
+- the same tasks took 87 s and 84 s in the run above.
+
+It looks like a transient serverless Spark stall, not G2a (the verifier agrees: neither file changed, and integrity doesn't use
+`fresh`). That night has no integrity or gate row.
+
+Not yet exercised: rotating `cap-trial`'s secret in place with `secrets-uc update-secret ... value` (`docs/quickstart.md` section 9).
+The SDK's `update_secret` documents `value` as updatable, and the CLI accepts the arguments. It runs at the next rotation, before
+2026-12-15.

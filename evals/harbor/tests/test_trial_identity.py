@@ -33,8 +33,10 @@ def test_trial_settings_keep_the_developer_settings_and_swap_the_key():
     developer = json.loads((DEV / "50-cap-gateway.json").read_text())
     trial = harbor_job.trial_settings(developer, SANDBOX_TOKEN_COMMAND)
     assert trial["apiKeyHelper"] == SANDBOX_TOKEN_COMMAND
-    # Everything else as developers have it: the model allowlist, its enforcement, the picker, the default model.
-    for key in ("availableModels", "enforceAvailableModels", "modelPicker", "model"):
+    # The Job picks the model, so the developers' default doesn't come along: as a managed setting it would outrank Harbor's choice.
+    assert "model" in developer and "model" not in trial
+    # Everything else as developers have it: the model allowlist, its enforcement, the picker.
+    for key in ("availableModels", "enforceAvailableModels", "modelPicker"):
         assert trial[key] == developer[key]
     assert {k: v for k, v in trial["env"].items() if k != "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"} == developer["env"]
     assert trial["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
@@ -112,3 +114,4 @@ def test_harbor_job_refuses_before_touching_the_workspace(monkeypatch, extra):
     with pytest.raises(SystemExit) as e:
         harbor_job.main()
     assert e.value.code == 2
+

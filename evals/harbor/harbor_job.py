@@ -97,9 +97,12 @@ def trial_mcp(host: str, fqns: list[str]) -> list[dict]:
     return [{"name": mcp_name(f), "url": f"{host}/ai-gateway/mcp-services/{f}"} for f in fqns]
 
 
-# Settings of the developer drop-ins that trials can't use: apiKeyHelper runs `ug auth-token`, and trials have no ug (custom images) and
-# no developer sign-in. Everything else passes through, so a new developer setting reaches trials without a change here.
-DEVELOPER_ONLY = ("apiKeyHelper",)
+# Settings of the developer drop-ins that trials can't use. apiKeyHelper runs `ug auth-token`, and trials have no ug (custom images) and
+# no developer sign-in. model is the developers' default, and the Job chooses each run's model (the Job's --model, which Harbor passes to
+# Claude Code as ANTHROPIC_MODEL): kept as a managed setting it outranks that, so a run asked for coding_fast ran coding_default
+# (2026-11-20, run 852105923201022).
+# Everything else passes through, so a new developer setting reaches trials without a change here.
+DEVELOPER_ONLY = ("apiKeyHelper", "model")
 
 
 def trial_settings(developer: dict, token_command: str) -> dict:
@@ -232,6 +235,7 @@ def main() -> int:
 
     sys.path.insert(0, a.code_dir)
     from cap_harbor.databricks_sandbox import SANDBOX_TOKEN_COMMAND
+    from cap_harbor.results import model_mismatches
 
     w = WorkspaceClient()
     if a.shipped_components == "config" and a.agent not in AGENT_IDS:
@@ -349,6 +353,10 @@ def main() -> int:
         summary = json.loads(result.read_text())
         print("result", result.relative_to(dest), json.dumps(summary.get("stats", summary), default=str)[:1500])
     print("outputs", dest, "run", run_id)
+    # The model Claude Code ran must be the one each row records (a managed setting once replaced it silently, DEVELOPER_ONLY): fail the
+    # task before the results write, so nothing mislabeled reaches the append-only table. The files stay in the volume.
+    if wrong := model_mismatches(local_out):
+        raise RuntimeError(f"{len(wrong)} trials ran another model than the one asked for; not recording the run: {wrong[:5]}")
 
     if a.results_table:
         # The Harbor subprocess gets the code directory through PYTHONPATH; this process needs it for cap_harbor too.
