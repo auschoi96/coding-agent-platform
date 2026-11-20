@@ -143,8 +143,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   `.github/workflows/config-check.yml` fails a pull request whose config names an MCP server that an allowlist misses, a skill
   version that has no folder, or an org service that `bundles/core` doesn't create for that environment or that Terraform doesn't grant
   (the kit's three, or `extra_model_services`); it also fails a kill switch that names no org service, a Codex catalog whose models
-  differ from Codex's list in the config, and a Claude Code routing drop-in whose `availableModels`, picker or defaults differ from
-  Claude Code's list in the config. For client versions, it fails when a copy differs from `config/<env>/client.json` (the
+  differ from Codex's list in the config, a Claude Code routing drop-in whose `availableModels`, picker or defaults differ from
+  Claude Code's list in the config, any Claude Code drop-in that isn't one JSON object (Claude Code won't start with a malformed one), and any Codex managed file that isn't valid TOML. For client versions, it fails when a copy differs from `config/<env>/client.json` (the
   environment's `claude_code_version` and `codex_version` in `bundles/evals`; for the kit's own `config/dev`, also `clients/Dockerfile`,
   `evals/harbor/harbor_job.py`, `docs/toolchain.md` and quickstart step 8), when the `ug` tag no longer points at `ug.commit`, and when
   the pinned Claude Code, Codex or Databricks CLI is older than the pinned `ug`'s minimum (`ug` would upgrade it to the latest release

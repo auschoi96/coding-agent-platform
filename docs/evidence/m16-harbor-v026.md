@@ -119,10 +119,11 @@ What 3b means:
   those, only a crash with Claude Code's "Managed settings document could not be parsed" message should count as Broken; any other
   setup failure stays infra or Incomplete. Harbor's `override_error_policy` keys on the type alone, so this needs the message, which is kit
   logic. Grading stays as it is until then: the run reads `incomplete` and nothing passes silently.
-- Before merge:
-  - config-check parses the environment's `55-cap-mcp.json` with `jq`, so a malformed one fails it;
-  - nothing parses the standard tier's `60-cap-standard.json` except policy-accept, which runs Claude Code with the tier installed
-    and so should fail. That's an inference, not tested.
+- Before merge: config-check's first step fails any Claude Code drop-in, in any tier, that isn't one JSON object as JavaScript's
+  `JSON.parse` reads it, and any Codex managed file that isn't valid TOML. It's proven on a copy with six planted drop-ins (two
+  concatenated objects, an empty file, `NaN`, a byte-order mark, an array, a trailing comma) and a broken `requirements.toml`: all are
+  named and the step exits 1. `jq`, which the first draft used, passed four of those six. Before that step, only the environment's
+  `55-cap-mcp.json` was parsed (by `jq` in the MCP step).
 
 4. **Seeding:** pending, the next nightly canaries.
 
