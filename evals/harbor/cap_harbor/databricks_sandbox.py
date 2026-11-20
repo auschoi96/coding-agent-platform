@@ -5,12 +5,20 @@ has a prebuilt ``docker_image``, the trial starts from that image's Artifact Reg
 with ``evals/harbor/sandbox-image/Dockerfile``). Otherwise the task's ``environment/Dockerfile`` is
 replayed on the sandbox's Ubuntu 24.04 image with Harbor's own Dockerfile replay.
 Run with ``-e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment``.
+
+A Sandbox runs with its creator's credential and mounts (gap 76), so the eval Job creates them as cap-trial, which can call the model
+services and nothing of the kit's: harbor_job.py passes its OAuth client in CAP_TRIAL_CLIENT_ID and CAP_TRIAL_CLIENT_SECRET (process
+env only; Harbor saves environment kwargs in its run files). Inside, Claude Code authenticates with the Sandbox's own refreshing token
+(SANDBOX_TOKEN_COMMAND), for the model through the eval drop-in's apiKeyHelper and for MCP through managed-mcp.json's headersHelper,
+so no token is passed into a trial.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import json
+import os
 import re
 import shlex
 import shutil
@@ -21,6 +29,7 @@ from pathlib import Path
 from typing import override
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.core import Config
 from databricks.sdk.errors import DatabricksError
 from databricks.sdk.service import sandbox as sb
 from google.protobuf.duration_pb2 import Duration
@@ -50,6 +59,26 @@ _SANDBOX_IMAGE = "ubuntu:24.04"
 # Written by evals/harbor/sandbox-image/Dockerfile: the image's ENV, which sandboxes don't apply to commands.
 _IMAGE_ENV_FILE = "/etc/sandbox-image.env"
 _CLAUDE_DROPIN_DIR = "/etc/claude-code/managed-settings.d"
+_CLAUDE_MANAGED_MCP = "/etc/claude-code/managed-mcp.json"
+# Prints the Sandbox's own token: the platform writes its creator's credential there, a 1-hour token it rewrites about every 30
+# minutes, on default and custom images alike (docs/evidence/m16-spikes.md, S3 and S4).
+SANDBOX_TOKEN_COMMAND = "sed -nE 's/^[[:space:]]*token[[:space:]]*=[[:space:]]*//p' /run/lakebox/databrickscfg | head -1"
+
+
+def trial_client(profile: str | None = None) -> WorkspaceClient:
+    """cap-trial's client when harbor_job.py passed its credential, else the default (a local run with a profile)."""
+    if client_id := os.environ.get("CAP_TRIAL_CLIENT_ID"):
+        # An explicit auth type: another credential in the environment must not win (the SDK then skips its one-method check).
+        return WorkspaceClient(config=Config(host=os.environ["DATABRICKS_HOST"], client_id=client_id,
+                                             client_secret=os.environ["CAP_TRIAL_CLIENT_SECRET"], auth_type="oauth-m2m"))
+    return WorkspaceClient(profile=profile) if profile else WorkspaceClient()
+
+
+def managed_mcp(servers: list[dict]) -> dict:
+    """Claude Code's managed MCP config for the trial's gateway MCP services: HTTP, with a headersHelper that reads the Sandbox's own
+    token on each connection and after a 401. It has exclusive control, so Harbor's --mcp-config isn't used for these."""
+    helper = f"printf '{{\"Authorization\":\"Bearer %s\"}}' \"$({SANDBOX_TOKEN_COMMAND})\""
+    return {"mcpServers": {s["name"]: {"type": "http", "url": s["url"], "headersHelper": helper} for s in servers}}
 
 
 class DatabricksSandboxEnvironment(BaseEnvironment):
@@ -67,9 +96,12 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         image_schema: str | None = None,
         image_tag_suffix: str = "-sandbox",
         claude_settings_dirs: str | None = None,
+        mcp_servers: list[dict] | None = None,
         **kwargs,
     ):
-        self._client = WorkspaceClient(profile=profile) if profile else WorkspaceClient()
+        self._client = trial_client(profile)
+        # The trial's gateway MCP services as [{"name", "url"}] (harbor_job.py), installed as Claude Code's managed MCP config.
+        self._mcp_servers = list(mcp_servers or [])
         self._image_schema = image_schema
         self._image_tag_suffix = image_tag_suffix
         # Colon-separated directories of Claude Code managed-settings drop-ins (the kit's policy tiers).
@@ -153,6 +185,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             await self.ensure_dirs(self._mount_targets(writable_only=True))
             await self._upload_environment_dir_after_start()
             await self._install_claude_settings()
+            await self._install_managed_mcp()
         except Exception as exc:
             await self.stop(delete=True)
             if isinstance(exc, SandboxBuildFailedError):
@@ -174,6 +207,19 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         if result.return_code != 0:
             raise RuntimeError(f"Failed to install Claude Code drop-ins: {result.stderr or result.stdout}")
         self.logger.info(f"Installed Claude Code drop-ins: {result.stdout.strip()}")
+
+    async def _install_managed_mcp(self) -> None:
+        if not self._mcp_servers:
+            return
+        with tempfile.TemporaryDirectory(prefix="harbor-dbx-") as tmp:
+            f = Path(tmp) / "managed-mcp.json"
+            f.write_text(json.dumps(managed_mcp(self._mcp_servers), indent=2))
+            await self.upload_file(f, _CLAUDE_MANAGED_MCP)
+        m = shlex.quote(_CLAUDE_MANAGED_MCP)
+        result = await self.exec(f"chown root:root {m} && chmod 0644 {m}", user="root")
+        if result.return_code != 0:
+            raise RuntimeError(f"Failed to install Claude Code's managed MCP config: {result.stderr or result.stdout}")
+        self.logger.info(f"Installed managed MCP servers: {', '.join(s['name'] for s in self._mcp_servers)}")
 
     def _plan(self):
         # Harbor's replay rejects comments before FROM (Terminal-Bench puts a canary line there), so plan

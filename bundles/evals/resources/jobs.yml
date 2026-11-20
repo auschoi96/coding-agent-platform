@@ -163,8 +163,14 @@ resources:
               - "{{job.parameters.n_concurrent}}"
               - --image-schema
               - ${var.catalog}.cap_images
-              - --claude-settings
-              - "@kit/policies/claude/eval/managed-settings.d"
+              # Trials' Sandboxes are created as cap-trial (gap 76); cap-eval reads its secret (READ_SECRET, granted by the secret's owner).
+              - --trial-secret
+              - ${var.trial_secret}
+              - --trial-client-id
+              - ${var.trial_application_id}
+              # Trials get the environment's developer drop-ins, with the key from the Sandbox's own token (harbor_job.py trial_settings).
+              - --developer-settings
+              - "@kit/policies/claude/${bundle.target}/managed-settings.d"
               - --policy-tier
               - "@kit/policies/claude/standard/managed-settings.d"
               # The standard tier disables bypass mode, Harbor's default, so trials pre-approve the built-in tools
@@ -344,7 +350,8 @@ resources:
         (see cap-harbor-regression), and the gate task tags the MLflow run with its verdict against the baseline and records it in cap_evals.harbor_gate_results (see cap-harbor-regression).
         Paused: no nightly schedule and no runs after a change, until trials can run with the kit's Codex config. On default-image Sandboxes
         the platform's managed Codex config outranks the kit's (gap 64), and Harbor starts Codex in bypass mode (gap 47), so Codex trials
-        measure the platform's setup, not yours. Run it by hand only to look; its verdicts don't describe your config.
+        measure the platform's setup, not yours. Its route would also carry cap-eval's credential into the Sandbox, so the harbor task
+        refuses Codex and the run fails at once until M16 Phase 6.
       run_as:
         service_principal_name: ${var.eval_application_id}
       # Up to 3 runs at once, so a manual run doesn't make a change run queue (queue time counts against the harbor task's timeout)
@@ -447,6 +454,11 @@ resources:
               - "{{job.parameters.n_concurrent}}"
               - --image-schema
               - ${var.catalog}.cap_images
+              # Trials' Sandboxes are created as cap-trial (gap 76); cap-eval reads its secret (READ_SECRET, granted by the secret's owner).
+              - --trial-secret
+              - ${var.trial_secret}
+              - --trial-client-id
+              - ${var.trial_application_id}
               - --run-id
               - job-{{job.run_id}}
               - --volume
@@ -599,6 +611,11 @@ resources:
               - "{{job.parameters.n_concurrent}}"
               - --image-schema
               - ${var.catalog}.cap_images
+              # Trials' Sandboxes are created as cap-trial (gap 76); cap-eval reads its secret (READ_SECRET, granted by the secret's owner).
+              - --trial-secret
+              - ${var.trial_secret}
+              - --trial-client-id
+              - ${var.trial_application_id}
               - --run-id
               - job-{{job.run_id}}
               - --volume

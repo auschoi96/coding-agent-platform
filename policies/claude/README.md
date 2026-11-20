@@ -8,7 +8,6 @@ Linux and `/Library/Application Support/ClaudeCode/` on macOS.
 |---|---|---|
 | `<env>/managed-settings.d/50-cap-gateway.json` | Routing for one workspace: gateway URL, `apiKeyHelper`, org models. It blanks `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` because a user-set token outranks `apiKeyHelper`. | Developer machines without MDM. With MDM, `ug configure --global` writes the same keys to `managed-settings.json` from the published config (`docs/quickstart.md` step 8), so leave this file out |
 | `<env>/managed-settings.d/55-cap-mcp.json` | The MCP allowlist: the servers the coding-agent config delivers, plus `ug`'s `web_search`. The standard tier allows managed MCP servers only, so a server missing here is blocked. Add a server here when you add it to the config. | Developer machines, with or without MDM |
-| `eval/managed-settings.d/50-cap-eval-gateway.json` | The gateway's coding-agent-mode header for eval trials. Without it the upstream model rejects Claude Code's tool-search beta header with a `400` at the start of every session. It also replaces the static `User-Agent` the platform's own file sets on default-image sandboxes. | Eval sandboxes |
 | `standard/managed-settings.d/60-cap-standard.json` | The standard tier. No bypass mode; deny `WebSearch` (the gateway rejects its hosted tool, and `ug` supplies a `web_search` MCP server) and reads or edits of Databricks credentials; managed hooks and MCP allowlist only; no marketplaces until the kit marketplace exists; no `--plugin-dir`/`--agents`/`--mcp-config`; no claude.ai connectors; no non-essential traffic or auto-update; no bundled skills (`disableBundledSkills`: Claude Code lists skills in 1% of the context, and its 18 bundled skills pushed an admin-rolled-out skill's description out, so the model never loaded it; `docs/evidence/m7-component-evals.md`). | Developer machines and eval sandboxes |
 | `strict/managed-settings.d/70-cap-strict.json` | The strict tier, on top of standard: only managed permission rules apply (user-settings and `--allowedTools` rules are ignored, so headless use needs managed allow rules); Remote Control off; no session upload to claude.ai; no Artifact tool. | Opt-in, for fleets that need it |
 | `tracing/managed-settings.d/65-cap-mlflow-tracing.json` and `tracing/<env>/managed-settings.d/66-cap-mlflow-tracing-<env>.json` | Client tracing with the MLflow Claude Code plugin: admits the `mlflow/mlflow` marketplace, force-enables `mlflow-tracing@mlflow-plugins` so its `Stop` hook runs under `allowManagedHooksOnly`, and points it at the kit's trace tables (the second file holds the environment's experiment and `catalog.schema.prefix`). See "MLflow tracing" below. | Opt-in, on top of standard |
@@ -25,8 +24,12 @@ What an admin has to do, beyond installing the two files:
 
 Checked in `.github/workflows/policy-accept.yml` (the policy, not the export): the managed plugin's hook runs, a user setting that disables it does not stop it, and the same plugin enabled by the user alone is skipped. `docs/evidence/m5-client-tracing.md` has the details and what is not yet shown.
 
-Eval sandboxes get the eval file and the tier files (the Harbor provider installs them per trial), not the workspace routing file: their
-base URL and token come from the eval Job, because custom task images have no `ug` for the `apiKeyHelper`.
+Eval trials get the `<env>` files as `evals/harbor/harbor_job.py` (`trial_settings`) derives them, plus the tier files; the Harbor
+provider installs them per trial. The derived files are the developers' except for two settings: `apiKeyHelper` reads the Sandbox's
+own token, because trials have no `ug` and no developer sign-in, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is on even without a
+tier. So trials get the developers' model allowlist (enforced), aliases and coding-agent-mode header, which also replaces the static
+`User-Agent` the platform's own file sets on default-image Sandboxes. A copy of what each run installed is in its output folder
+(`trial-settings/`).
 
 The routing file doesn't set a `User-Agent`. `ug`'s MDM template sets a static `ucode/managed claude/managed`, which leaves
 `agent_version` empty in `system.ai_gateway.usage`; Claude Code's own `User-Agent` carries its real version.

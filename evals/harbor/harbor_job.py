@@ -8,11 +8,11 @@ import shutil
 import subprocess
 import sys
 import time
-import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.core import Config
 from harbor.models.trial.error_policy import policy_for
 
 HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
@@ -85,23 +85,48 @@ def with_candidates(shipped: list[str], candidates: list[str], key) -> list[str]
 
 def mcp_name(fqn: str) -> str:
     """ug's name for a gateway MCP service, so Claude Code trials and developers' machines call it the same (system.ai.dbsql:
-    system-ai-dbsql). Codex trials prefix it with cap- (below)."""
+    system-ai-dbsql)."""
     return fqn.replace(".", "-")
 
 
-def mcp_setup(host: str, fqns: list[str], work: Path) -> tuple[Path, Path]:
-    """Harbor MCP config for the gateway's MCP services, and a Claude Code drop-in that allows them under the standard tier.
+def trial_mcp(host: str, fqns: list[str]) -> list[dict]:
+    """The gateway MCP services as the provider installs them (Claude Code's managed MCP config, with the Sandbox's own token).
 
-    The token is a ${VAR} reference: Harbor resolves it from its own environment and writes only the reference to its run files."""
-    servers = [{"name": mcp_name(f), "transport": "streamable-http", "url": f"{host}/ai-gateway/mcp-services/{f}",
-                "headers": {"Authorization": "Bearer ${DATABRICKS_TOKEN}"}} for f in fqns]
-    work.mkdir(parents=True, exist_ok=True)
-    config = work / "mcp.json"
-    config.write_text(json.dumps({"mcp_servers": servers}, indent=2))
-    dropins = work / "managed-settings.d"
-    dropins.mkdir(exist_ok=True)
-    (dropins / "57-cap-eval-mcp.json").write_text(json.dumps({"allowedMcpServers": [{"serverName": s["name"]} for s in servers]}, indent=2))
-    return config, dropins
+    Not Harbor's --mcp-config: Harbor resolves header values here and passes them into the Sandbox's env, which put cap-eval's token
+    into every trial with MCP servers, and a token minted for the run would expire after an hour."""
+    return [{"name": mcp_name(f), "url": f"{host}/ai-gateway/mcp-services/{f}"} for f in fqns]
+
+
+# Settings of the developer drop-ins that trials can't use: apiKeyHelper runs `ug auth-token`, and trials have no ug (custom images) and
+# no developer sign-in. Everything else passes through, so a new developer setting reaches trials without a change here.
+DEVELOPER_ONLY = ("apiKeyHelper",)
+
+
+def trial_settings(developer: dict, token_command: str) -> dict:
+    """A developer drop-in as trials get it (Austin, 2026-11-19, "Kit eval drop-in"): the same settings, the model allowlist
+    included, but the key comes from the Sandbox's own token, and Claude Code's nonessential traffic is off even without the
+    policy tier (the no-policy-tier control)."""
+    settings = {k: v for k, v in developer.items() if k not in DEVELOPER_ONLY}
+    if "apiKeyHelper" in developer:
+        settings["apiKeyHelper"] = token_command
+    settings["env"] = {**developer.get("env", {}), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
+    return settings
+
+
+def write_trial_settings(developer_dir: Path, out: Path, token_command: str, mcp_servers: tuple[str, ...] = ()) -> Path:
+    """Every drop-in in developer_dir, transformed by trial_settings, into out (kept with the run's files, so its digest and content are
+    on record), plus an MCP allowlist entry for each of the trial's servers: the developer allowlist names the published servers only,
+    and a candidate (a component suite's server) must not be filtered out. Allowlists concatenate across drop-ins."""
+    out.mkdir(parents=True, exist_ok=True)
+    files = sorted(developer_dir.glob("*.json"))
+    if not any("apiKeyHelper" in json.loads(f.read_text()) for f in files):
+        raise ValueError(f"{developer_dir} has no drop-in with an apiKeyHelper: not the environment's developer drop-ins")
+    for f in files:
+        (out / f.name).write_text(json.dumps(trial_settings(json.loads(f.read_text()), token_command), indent=2) + "\n")
+    if mcp_servers:
+        allowed = {"allowedMcpServers": [{"serverName": name} for name in mcp_servers]}
+        (out / "57-trial-mcp.json").write_text(json.dumps(allowed, indent=2) + "\n")
+    return out
 
 
 def to_rerun(job_dir: Path) -> list[tuple[Path, str]]:
@@ -133,12 +158,14 @@ def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
     return len(files)
 
 
-def scrub(root: Path, secret: str) -> int:
-    needle = secret.encode()
+def scrub(root: Path, *secrets: str) -> int:
+    needles = [s.encode() for s in secrets if s]
     changed = 0
     for path in root.rglob("*"):
-        if path.is_file() and not path.is_symlink() and needle in (data := path.read_bytes()):
-            path.write_bytes(data.replace(needle, b"<redacted>"))
+        if path.is_file() and not path.is_symlink() and any(n in (data := path.read_bytes()) for n in needles):
+            for n in needles:
+                data = data.replace(n, b"<redacted>")
+            path.write_bytes(data)
             changed += 1
     return changed
 
@@ -151,6 +178,10 @@ def main() -> int:
     p.add_argument("--include", action="append", default=[], help="Task name from --dataset (repeatable)")
     p.add_argument("--image-schema", help="UC schema with sandbox-ready task images (see evals/harbor/sandbox-image)")
     p.add_argument("--claude-settings", action="append", default=[], help="Directory of Claude Code managed-settings drop-ins to install in each sandbox (repeatable)")
+    p.add_argument("--developer-settings", help="The environment's developer drop-ins (policies/claude/<env>/managed-settings.d); Claude Code "
+                                                "trials get them as trial_settings makes them, in place of the developer sign-in")
+    p.add_argument("--trial-secret", required=True, help="Full name of the UC secret with cap-trial's OAuth secret: trials' Sandboxes are created as cap-trial")
+    p.add_argument("--trial-client-id", required=True, help="cap-trial's application ID")
     p.add_argument("--policy-tier", help="Directory of the kit policy tier's Claude Code drop-ins, installed like --claude-settings unless the variant drops it")
     p.add_argument("--policy-tier-kwarg", action="append", default=[], help="Agent kwarg key=value that the policy tier needs (repeatable; dropped with it)")
     p.add_argument("--skills", default="", help="Comma-separated skill roots relative to --skills-root (a version folder, skills/<name>/v<N>); empty: none")
@@ -176,6 +207,13 @@ def main() -> int:
     p.add_argument("--rerun-excluded", action=argparse.BooleanOptionalAction, default=True,
                    help="Re-run excluded trials once with `harbor job resume`, keeping the excluded attempts under <run>/excluded/")
     a = p.parse_args()
+    if a.agent == "codex":
+        # Its route put cap-eval's token into the Sandbox (OPENAI_API_KEY, the platform provider's DATABRICKS_BEARER, MCP headers), and on
+        # default-image Sandboxes the platform's Codex config outranks the kit's (gap 64): paused until both are solved (M16 Phase 6; the
+        # Codex route from before M16 PR-G2b is in git history).
+        p.error("Codex trials are paused: they would carry cap-eval's credential into the Sandbox and measure the platform's Codex config")
+    if a.agent == "claude-code" and not a.developer_settings:
+        p.error("--developer-settings is required for claude-code: trials get the developer drop-ins (and their model allowlist)")
     if a.variant and not VARIANT.fullmatch(a.variant):
         p.error("--variant takes lowercase letters, digits and ._:@/+- (at most 80 characters)")
     skills = [s.strip() for s in a.skills.split(",") if s.strip()]
@@ -191,6 +229,9 @@ def main() -> int:
         except ValueError as e:
             p.error(f"the suite's profile: {e}")
         print(f"profile {profile.name}: checked")
+
+    sys.path.insert(0, a.code_dir)
+    from cap_harbor.databricks_sandbox import SANDBOX_TOKEN_COMMAND
 
     w = WorkspaceClient()
     if a.shipped_components == "config" and a.agent not in AGENT_IDS:
@@ -216,19 +257,28 @@ def main() -> int:
 
     host = w.config.host.rstrip("/")
     token = w.config.authenticate()["Authorization"].split(" ", 1)[1]
+    # Sandboxes are created as cap-trial (gap 76). Its secret stays in this process and Harbor's env; check it before any trial runs.
+    trial_secret = w.secrets_uc.get_secret(a.trial_secret, include_value=True).effective_value
+    if not trial_secret:
+        raise RuntimeError(f"{a.trial_secret} returned no value: cap-eval needs READ_SECRET on it")
+    trial = WorkspaceClient(config=Config(host=host, client_id=a.trial_client_id, client_secret=trial_secret, auth_type="oauth-m2m"))
+    if (me := trial.current_user.me().user_name) != a.trial_client_id:
+        raise RuntimeError(f"the trial secret signs in as {me}, not {a.trial_client_id}")
+    print(f"trials' Sandboxes are created as {me}")
     run_id = a.run_id
     local_out = Path("/tmp/harbor-jobs") / run_id
+    if a.agent == "claude-code":
+        settings_out = write_trial_settings(Path(a.developer_settings), local_out / "trial-settings", SANDBOX_TOKEN_COMMAND,
+                                            tuple(mcp_name(f) for f in mcp))
+        settings_dirs.insert(0, str(settings_out))
     component_args = [arg for d in skill_dirs for arg in ("--skill", str(d))]
-    # Codex gets its servers in its own config (below): Harbor writes a --mcp-config server without an approval mode, and under Harbor's
-    # bypass mode (approval never) Codex refuses every MCP tool call that isn't pre-approved (docs/evidence/m3-codex-skills.md).
-    if mcp and a.agent != "codex":
-        mcp_config, mcp_dropins = mcp_setup(host, mcp, Path("/tmp/harbor-jobs") / f"{run_id}-mcp")
-        component_args += ["--mcp-config", str(mcp_config)]
-        if a.agent == "claude-code":
-            # The standard tier admits managed MCP servers only, and its dontAsk mode runs only the tools it lists.
-            settings_dirs.append(str(mcp_dropins))
-            extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
-            agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
+    if mcp and a.agent != "claude-code":
+        p.error(f"MCP servers go to Claude Code trials only (the provider installs them as its managed MCP config), not {a.agent}")
+    if mcp:
+        component_args += ["--ek", f"mcp_servers={json.dumps(trial_mcp(host, mcp))}"]
+        # The standard tier's dontAsk mode runs only the tools it lists; trial-settings/57-trial-mcp.json allows the servers themselves.
+        extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
+        agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
     # Trials export no live traces (M16): an agent under test could read or forge them, and every signal the kit uses comes from
     # Harbor's saved trajectory (integrity, quality, results) and the gateway's own usage and trace tables.
     if a.suite:
@@ -250,39 +300,21 @@ def main() -> int:
         cmd += ["--ek", f"image_schema={a.image_schema}"]
     if settings_dirs:
         cmd += ["--ek", f"claude_settings_dirs={':'.join(settings_dirs)}"]
-    if a.agent == "codex":
-        gateway = {"OPENAI_BASE_URL": f"{host}/ai-gateway/codex/v1", "OPENAI_API_KEY": token}
-        codex_config = tomllib.loads((Path(a.code_dir) / "codex" / "config.toml").read_text())
-        # No otel table, so no trace export; the metrics exporter follows [analytics], which config.toml turns off.
-        if mcp:
-            # Not ug's name: on default-image Sandboxes the platform's own Codex config (managed, so it wins) already defines
-            # system-ai-genie_one_mcp as a stdio server, and Codex refuses the merged entry ("url is not supported for stdio") and
-            # exits before the task. A name of the kit's own never merges; there Codex sees Genie One twice, the platform's and this one.
-            codex_config["mcp_servers"] = {f"cap-{mcp_name(f)}": {
-                "url": f"{host}/ai-gateway/mcp-services/{f}",
-                "env_http_headers": {"Authorization": "CAP_MCP_AUTHORIZATION"},
-                "default_tools_approval_mode": "approve",
-            } for f in mcp}
-            gateway["CAP_MCP_AUTHORIZATION"] = f"Bearer {token}"
-            cmd += ["--ae", "CAP_MCP_AUTHORIZATION=${CAP_MCP_AUTHORIZATION}"]
-        cmd += ["--ak", f"config={json.dumps(codex_config)}"]
-        # On default-image sandboxes the platform's Codex config wins and authenticates with `ug auth-token`, which takes this variable.
-        cmd += ["--ae", "DATABRICKS_BEARER=${DATABRICKS_TOKEN}"]
-    elif a.agent == "terminus-2":
+    if a.agent == "terminus-2":
         # terminus-2 calls models from this process through litellm (Harbor's only general client for it), on the gateway's
         # OpenAI-compatible route, which serves every model service the same way. Harbor resolves both from its own environment.
         gateway = {"OPENAI_BASE_URL": f"{host}/ai-gateway/mlflow/v1", "OPENAI_API_KEY": token}
     else:
-        gateway = {
-            "ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic",
-            "ANTHROPIC_AUTH_TOKEN": token,
-        }
+        # No key: the trial drop-in's apiKeyHelper reads the Sandbox's own token, and with none here Harbor passes none in.
+        gateway = {"ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic"}
     env = {
         **os.environ,
-        # The subprocess has no notebook context, so the runtime credential provider can't work there.
+        # The provider creates the Sandboxes as cap-trial (cap_harbor/databricks_sandbox.py, trial_client). Not --ek: Harbor saves
+        # environment kwargs in its run files. Nothing in the subprocess gets cap-eval's token, except terminus-2's model calls, which run
+        # in this process, not in a Sandbox.
         "DATABRICKS_HOST": host,
-        "DATABRICKS_TOKEN": token,
-        "DATABRICKS_AUTH_TYPE": "pat",
+        "CAP_TRIAL_CLIENT_ID": a.trial_client_id,
+        "CAP_TRIAL_CLIENT_SECRET": trial_secret,
         # Harbor sends job events, model names included, to PostHog unless this is off; log_run.py records the run in MLflow instead.
         "HARBOR_TELEMETRY": "0",
         # Harbor loads litellm in every run (to parse provider/model names), and litellm then downloads its model map from its GitHub
@@ -307,8 +339,8 @@ def main() -> int:
         resumed = subprocess.run([*HARBOR, "job", "resume", "-p", str(job_dir), *[arg for t in types for arg in ("-f", t)]],
                                  env=env, cwd=a.code_dir).returncode
         print(f"harbor resume exit {resumed}")
-    # Harbor redacts agent env by name only; the token can still land in output files (a kwarg, an agent's own logs).
-    print(f"removed the run's token from {scrub(local_out, token)} output files")
+    # Harbor redacts env by name only; a credential can still land in output files (a kwarg, an agent's own logs).
+    print(f"removed the run's credentials from {scrub(local_out, token, trial_secret)} output files")
 
     dest = Path(a.volume) / run_id
     copy_started = time.time()
@@ -324,7 +356,7 @@ def main() -> int:
         from cap_harbor.results import append, digest, trial_rows
         from pyspark.sql import SparkSession
 
-        policy = [Path(a.code_dir) / "codex" / "config.toml"] if a.agent == "codex" else [Path(d) for d in settings_dirs]
+        policy = [Path(d) for d in settings_dirs]
         rows = trial_rows(dest, run_id, a.suite or a.dataset or a.task, a.kit_commit, digest(policy), variant=a.variant or None)
         # fresh: this run's first write, so any row already there for it came from somewhere else (a trial with table access).
         recorded = append(SparkSession.builder.getOrCreate(), a.results_table, rows, fresh=True)

@@ -98,6 +98,9 @@ After a yes, run step 1's `create` block as the admin's profile, with the option
 - **`cap-ci`'s secret:** ask where the admin keeps secrets (a password manager, the macOS Keychain, a CI secret store), then give step 1's
   mint block for that choice, word for word, and the "How the `cap-ci` secret works" box. Right after the mint the `list` must show
   exactly one row; a second row means something else minted one: say so now, not at step 9.
+- **`cap-trial`'s secret:** the admin's step, never yours. Give step 1's `cap_secrets` block word for word: it creates the schema the
+  admin owns, pipes the new secret straight into Unity Catalog and grants `cap-eval` `USE_SCHEMA` and `READ_SECRET`. Its Done-when
+  line checks the grant.
 
 ## 5. Repository files (quickstart step 2)
 Create the branch (`git switch -c install-$KIT_ENV`), then run quickstart step 2's blocks (they're yours: repository edits after a yes) with the

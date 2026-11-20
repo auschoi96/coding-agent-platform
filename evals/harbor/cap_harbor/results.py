@@ -71,10 +71,14 @@ def run_skills(run_dir: Path) -> list[str]:
     return sorted(found)
 
 
-def mcp_servers(agent) -> list[str]:
-    """<name>=<url> of the MCP servers the Job gave the agent: Harbor's own list, and for Codex the servers in its config kwarg
-    (harbor_job.py puts them there, with an approval mode Harbor doesn't set)."""
+def mcp_servers(agent, environment=None) -> list[str]:
+    """<name>=<url> of the MCP servers the Job gave the agent: Harbor's own list; the provider's mcp_servers kwarg, which Claude Code
+    trials get as a managed MCP config (cap_harbor/databricks_sandbox.py); and for Codex the servers in its config kwarg (harbor_job.py
+    puts them there, with an approval mode Harbor doesn't set)."""
     found = {f"{m.name}={m.url or m.command}" for m in agent.mcp_servers}
+    for s in (getattr(environment, "kwargs", None) or {}).get("mcp_servers") or []:
+        if isinstance(s, dict) and s.get("name"):
+            found.add(f"{s['name']}={s.get('url')}")
     config = agent.kwargs.get("config")
     if isinstance(config, str):
         try:
@@ -215,7 +219,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "recorded_at": recorded_at,
             "variant": variant,
             "skills": skills,
-            "mcp_servers": mcp_servers(r.config.agent),
+            "mcp_servers": mcp_servers(r.config.agent, r.config.environment),
             **trajectory_signals(trial_dir),
         })
     return rows

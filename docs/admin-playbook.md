@@ -214,14 +214,19 @@ has no error-code column), or the budget block (its response is undocumented). T
   it deploys asks a model to judge a trial. An earlier experimental online judge, `task_correctness`, was removed on 2026-11-04: it repeated
   the verifier and wrongly failed correct solutions whose evidence was an image or document (`docs/evidence/m6-l3-default-scorer.md`). If you
   registered it before, delete it: `mlflow.genai.scorers.delete_scorer(name="task_correctness", experiment_id=<cap-evals experiment ID>)`.
+- **Trials run as `cap-trial`.** The eval Jobs run as `cap-eval`, read `cap-trial`'s secret (`trial_secret`, `docs/quickstart.md`
+  step 1) and create every trial's Sandbox as `cap-trial`, which can call the model services and read the task images, the SQL MCP
+  eval's fixture view and the `cap-evals` warehouse, and nothing else of the kit's. No token goes into a trial: Claude Code reads the
+  Sandbox's own, for the model and for MCP. Trials get the environment's developer drop-ins, so a model that isn't in their
+  `availableModels` is refused in a trial as it is on a developer machine. A run that fails with "returned no value" or "signs in as"
+  has lost `cap-eval`'s `READ_SECRET`, or holds another SP's secret. Codex runs are refused while Codex is paused.
 - **How many eval runs at once.** Each Harbor Job (`cap-harbor-regression`, `cap-harbor-codex`, `cap-harbor-terminus`) runs up to 3 runs at
   once; a 4th queues. Time in the queue counts against the harbor task's 2-hour timeout, so a run queued behind long ones can time out
   without starting (gap 57). A manual run never makes the nightly canary queue unless 3 are already running. Each run's sandboxes add to
   the gateway's load on the model service it uses.
-- **Run Codex through the eval harness.** Codex evals are paused: on default-image Sandboxes the platform's managed Codex config outranks the kit's (gap 64), and Harbor starts Codex in bypass mode (gap 47), so Codex trials measure the platform's setup, not yours. They stay paused until trials can run with the kit's Codex config. It has no nightly and no runs after a change; run it by hand only to look,
-  and don't read its verdicts as your config's. Job `cap-harbor-codex` (`databricks bundle run cap_harbor_codex`, or `databricks jobs run-now` with `suite`, `model`,
-  `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/calibrated.yaml`, like `cap-harbor-regression`). Read results
-  from the results table below (`docs/evidence/m6-codex-harbor.md`). Eval trials export no live traces: every signal comes from Harbor's
+- **Run Codex through the eval harness.** Codex evals are paused: on default-image Sandboxes the platform's managed Codex config outranks the kit's (gap 64), and Harbor starts Codex in bypass mode (gap 47), so Codex trials measure the platform's setup, not yours. They stay paused until trials can run with the kit's Codex config. Its route would also carry `cap-eval`'s
+  credential into the Sandbox, so Job `cap-harbor-codex` refuses to run (its harbor task exits with "Codex trials are paused", and the
+  run fails); earlier Codex rows stay in the results table below (`docs/evidence/m6-codex-harbor.md`). Eval trials export no live traces: every signal comes from Harbor's
   saved trajectory and the gateway's own usage and trace tables.
 - **Compare models apart from their harnesses (neutral-harness rows).** Job `cap-harbor-terminus` (on demand; `suite`, `model`, `attempts`,
   `n_concurrent`) runs a suite with Harbor's `terminus-2`, a minimal tmux harness, on any org model service (`openai/<catalog>.cap_gateway.<service>`).
