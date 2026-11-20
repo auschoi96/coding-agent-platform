@@ -170,15 +170,12 @@ def main() -> int:
     p.add_argument("--n-concurrent", type=int, default=3)
     p.add_argument("--code-dir", required=True, help="Workspace directory holding the cap_harbor package")
     p.add_argument("--volume", required=True, help="Volume path that gets each run directory (cap_evals/harbor_runs)")
-    p.add_argument("--spans-table", help="UC spans table of the eval experiment's traces; required except for terminus-2, which exports none")
-    p.add_argument("--run-id", default=f"job-{int(time.time())}", help="Output directory name and harbor.run trace attribute")
+    p.add_argument("--run-id", default=f"job-{int(time.time())}", help="Output directory name in --volume")
     p.add_argument("--results-table", help="UC table that gets one row per trial (cap_evals.harbor_trials)")
     p.add_argument("--kit-commit", help="Git commit of the deployed bundle, recorded with each trial")
     p.add_argument("--rerun-excluded", action=argparse.BooleanOptionalAction, default=True,
                    help="Re-run excluded trials once with `harbor job resume`, keeping the excluded attempts under <run>/excluded/")
     a = p.parse_args()
-    if a.agent != "terminus-2" and not a.spans_table:
-        p.error("--spans-table is required for this agent")
     if a.variant and not VARIANT.fullmatch(a.variant):
         p.error("--variant takes lowercase letters, digits and ._:@/+- (at most 80 characters)")
     skills = [s.strip() for s in a.skills.split(",") if s.strip()]
@@ -232,25 +229,8 @@ def main() -> int:
             settings_dirs.append(str(mcp_dropins))
             extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
             agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
-    label = Path(a.suite).stem if a.suite else a.dataset or a.task.split("/")[-1]
-
-    # Claude Code's trace settings. Codex reads its own from config.toml (below); terminus-2 runs here, not in the sandbox, and exports none.
-    otel = {} if a.agent in ("codex", "terminus-2") else {
-        "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
-        "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
-        "OTEL_TRACES_EXPORTER": "otlp",
-        "OTEL_METRICS_EXPORTER": "none",
-        "OTEL_LOGS_EXPORTER": "none",
-        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": f"{host}/api/2.0/otel/v1/traces",
-        # Harbor saves agent env verbatim in its run files unless the name looks secret. A ${VAR} reference is resolved from
-        # Harbor's own environment (set below) and saved as the reference.
-        "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "${CAP_OTEL_TRACES_HEADERS}",
-        "OTEL_LOG_USER_PROMPTS": "1",
-        "OTEL_LOG_TOOL_DETAILS": "1",
-        "OTEL_TRACES_EXPORT_INTERVAL": "1000",
-        "OTEL_RESOURCE_ATTRIBUTES": f"harbor.task={label},harbor.run={run_id},cap.env=dev",
-    }
+    # Trials export no live traces (M16): an agent under test could read or forge them, and every signal the kit uses comes from
+    # Harbor's saved trajectory (integrity, quality, results) and the gateway's own usage and trace tables.
     if a.suite:
         source = ["-c", a.suite]
     elif a.dataset:
@@ -270,23 +250,10 @@ def main() -> int:
         cmd += ["--ek", f"image_schema={a.image_schema}"]
     if settings_dirs:
         cmd += ["--ek", f"claude_settings_dirs={':'.join(settings_dirs)}"]
-    for key, value in otel.items():
-        cmd += ["--ae", f"{key}={value}"]
     if a.agent == "codex":
         gateway = {"OPENAI_BASE_URL": f"{host}/ai-gateway/codex/v1", "OPENAI_API_KEY": token}
-        # Codex takes trace export from config.toml only, so this run's token and labels go into an otel table on the kit's base file.
-        # The metrics exporter would otherwise follow Codex's analytics setting.
         codex_config = tomllib.loads((Path(a.code_dir) / "codex" / "config.toml").read_text())
-        codex_config["otel"] = {
-            "log_user_prompt": True,
-            "metrics_exporter": "none",
-            "trace_exporter": {"otlp-http": {
-                "endpoint": f"{host}/api/2.0/otel/v1/traces",
-                "protocol": "binary",
-                "headers": {"Authorization": f"Bearer {token}", "X-Databricks-UC-Table-Name": a.spans_table},
-            }},
-            "span_attributes": {"harbor.task": label, "harbor.run": run_id, "cap.env": "dev"},
-        }
+        # No otel table, so no trace export; the metrics exporter follows [analytics], which config.toml turns off.
         if mcp:
             # Not ug's name: on default-image Sandboxes the platform's own Codex config (managed, so it wins) already defines
             # system-ai-genie_one_mcp as a stdio server, and Codex refuses the merged entry ("url is not supported for stdio") and
@@ -309,7 +276,6 @@ def main() -> int:
         gateway = {
             "ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic",
             "ANTHROPIC_AUTH_TOKEN": token,
-            "CAP_OTEL_TRACES_HEADERS": f"Authorization=Bearer {token},X-Databricks-UC-Table-Name={a.spans_table}",
         }
     env = {
         **os.environ,
@@ -341,7 +307,7 @@ def main() -> int:
         resumed = subprocess.run([*HARBOR, "job", "resume", "-p", str(job_dir), *[arg for t in types for arg in ("-f", t)]],
                                  env=env, cwd=a.code_dir).returncode
         print(f"harbor resume exit {resumed}")
-    # Codex's trace header can only be a literal in the config kwarg, which Harbor saves in config.json, lock.json and result.json.
+    # Harbor redacts agent env by name only; the token can still land in output files (a kwarg, an agent's own logs).
     print(f"removed the run's token from {scrub(local_out, token)} output files")
 
     dest = Path(a.volume) / run_id
@@ -360,7 +326,9 @@ def main() -> int:
 
         policy = [Path(a.code_dir) / "codex" / "config.toml"] if a.agent == "codex" else [Path(d) for d in settings_dirs]
         rows = trial_rows(dest, run_id, a.suite or a.dataset or a.task, a.kit_commit, digest(policy), variant=a.variant or None)
-        print(f"recorded {append(SparkSession.builder.getOrCreate(), a.results_table, rows)} of {len(rows)} trials in {a.results_table}")
+        # fresh: this run's first write, so any row already there for it came from somewhere else (a trial with table access).
+        recorded = append(SparkSession.builder.getOrCreate(), a.results_table, rows, fresh=True)
+        print(f"recorded {recorded} of {len(rows)} trials in {a.results_table}")
     return proc.returncode or resumed
 
 

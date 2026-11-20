@@ -1,5 +1,6 @@
-# Codex config for Harbor trials (cap-harbor-codex). harbor_job.py adds an otel table (trace export with the run's token) and passes it
-# as Harbor's config agent kwarg; Harbor merges in the gateway base URL (OPENAI_BASE_URL) and uploads it as $CODEX_HOME/config.toml.
+# Codex config for Harbor trials (cap-harbor-codex). harbor_job.py passes it as Harbor's config agent kwarg, with the MCP servers it
+# adds and no otel table (trials export no live traces); Harbor merges in the gateway base URL (OPENAI_BASE_URL) and uploads it as
+# $CODEX_HOME/config.toml.
 #
 # A custom provider, not the built-in "openai" one: with the built-in provider Codex tried a Responses WebSocket and the trial died
 # with BAD_REQUEST "Protocol violation" (docs/evidence/m6-codex-harbor.md). ug's own config (docs/evidence/m3-codex-skills.md) uses a
