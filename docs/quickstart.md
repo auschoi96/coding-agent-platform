@@ -574,7 +574,8 @@ CONFIG_ID=$(jq -r '.coding_agent_configs[0].name | split("/") | last' ~/coding-a
 terraform -chdir=infra/terraform/workspace import -no-color -var-file=env/$KIT_ENV.tfvars restful_resource.coding_agent_config "{\"id\": \"/api/ai-gateway/v2/coding-agent-configs/$CONFIG_ID\", \"path\": \"/api/ai-gateway/v2/coding-agent-configs\"}"; echo "import exit: $?"
 ```
 
-Plan, outside the repository (a saved plan holds variable values, `ci_client_secret` included):
+Plan, outside the repository. A saved plan holds the other variable values. `ci_client_secret` is ephemeral, so Terraform never writes
+it to the plan or to state, and the apply below reads it again from `TF_VAR_ci_client_secret`. Run the plan and the apply in this same shell:
 
 ```bash
 terraform -chdir=infra/terraform/workspace plan -no-color -var-file=env/$KIT_ENV.tfvars -out=$HOME/cap-tfplan > $HOME/cap-tfplan-output.txt 2>&1; echo "plan exit: $?"

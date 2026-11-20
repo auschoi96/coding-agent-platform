@@ -190,8 +190,9 @@ eval run with a real agent, unpausing alerts, the nightly or after-change run), 
 
 ## Output folder and values file
 - **`.kit-admin/`** at the clone's root holds what you write for the admin: the handoff copy, command output, bundle plan text, plan
-  summaries, the eval decisions file and the developer page. Terraform's saved plan and its `show` text stay in `~` (they hold variable
-  values, including `ci_client_secret`); you write a summary of their resource addresses and actions to `.kit-admin/`. Once, after a yes,
+  summaries, the eval decisions file and the developer page. Terraform's saved plan and its `show` text stay in `~`. They hold variable
+  values, though not `ci_client_secret`, which is ephemeral. You write a summary of their resource addresses and actions to
+  `.kit-admin/`. Once, after a yes,
   add the folder to the clone's exclude file: `mkdir -p .kit-admin && ex=$(git rev-parse --git-path info/exclude) && { grep -qxF
   '.kit-admin/' "$ex" || echo '.kit-admin/' >> "$ex"; }`. If a handoff file exists from an earlier run, rename it
   (`handoff-$KIT_ENV-<date>.md`) before the first new handoff. Stage by name (`git add <paths>`), never `git add -A`.
