@@ -98,3 +98,31 @@ Two consequences to keep in mind when reading rows:
    - fewer `unclassified` exclusions (the pin's `unclassified` was `NonZeroAgentExitCodeError`, which v0.26.0 grades);
    - a lower infra-error exclusion rate;
    - pass@k that isn't comparable across the boundary.
+
+## Results (2026-11-20, after #154 deployed with empty plans; job 564048586997144 and one-time submits as cap-eval)
+| Item | Run | Result |
+|---|---|---|
+| 1. Oracle on smoke | 265242060596546, `acceptance:oracle-v026` | Pass. Reward 1, valid, `failure_cause` null, `labels` `{"harbor_version": "0.26.0", "harbor_commit": "3cb6273…"}`. Gate `no_baseline` (a new slot); the gate row's `labels` carry `harbor_version`. Every task succeeded. |
+| 2. Forced Sandbox failure | 598401581561531, `acceptance:forced-sandbox-failure`, `evals/kit-tests/suites/regression.yaml`, oracle, bogus schema | Pass. `fix-git` and `large-scale-text-editing` (prebuilt images) have two rows each: the first attempt and the resume's re-run, all `SandboxBuildFailedError`, `infra`, `retryable` true and `reward_valid` false. So resume works at v0.26.0, lock check included. The two Dockerfile-replay tasks ignored the schema and passed (reward 1). |
+| 3a. Crashing drop-in, broken sign-in (`apiKeyHelper` exits 1) | 574378007833177, `acceptance:crashing-drop-in-auth` | Pass, outcome (a). Claude Code exited 1 about 6 s into the run. Its output matched none of Harbor's patterns, so the verifier ran: `NonZeroAgentExitCodeError`, `agent`, valid, reward 0. A policy change that breaks sign-in now reads as a failure, not an exclusion. |
+| 3b. Crashing drop-in, malformed JSON | 1004366984273113, `acceptance:crashing-drop-in-json` | A third outcome, not pre-registered. Claude Code refuses to run at all with a malformed managed drop-in: even `claude --version`, at the end of Harbor's agent setup, exits 1 with "Managed settings document could not be parsed as a JSON object; none of its settings are in effect. Fix or remove it." The failure is in setup, so no verifier ran. The row is `NonZeroAgentExitCodeError`, `agent`, `reward_valid` false (no reward), not retried; its outcome in the usage view is `no_reward`. |
+
+What 3b means:
+- A malformed published drop-in fails closed for every developer, and in evals every trial is excluded. Under the current gate's
+  80%-valid rule (PR-A) such a run reads `incomplete`, not green.
+- For PR-J: the ladder checks Incomplete before Broken, so a run where every trial crashed this way reads Incomplete unless the
+  Incomplete check counts settings-caused crashes as valid failures. Not every setup failure is the agent's, though:
+  - an install that fails on the network raises the same `NonZeroAgentExitCodeError` in setup;
+  - the install timeout (`AgentSetupTimeoutError`) is already `infra`.
+
+  The row's signal for "failed before the agent ran" is `failure_cause` `agent` with `agent_sec` null (3b: null; 3a: 5.8 s). Of
+  those, only a crash with Claude Code's "Managed settings document could not be parsed" message should count as Broken; any other
+  setup failure stays infra or Incomplete. Harbor's `override_error_policy` keys on the type alone, so this needs the message, which is kit
+  logic. Grading stays as it is until then: the run reads `incomplete` and nothing passes silently.
+- Before merge:
+  - config-check parses the environment's `55-cap-mcp.json` with `jq`, so a malformed one fails it;
+  - nothing parses the standard tier's `60-cap-standard.json` except policy-accept, which runs Claude Code with the tier installed
+    and so should fail. That's an inference, not tested.
+
+4. **Seeding:** pending, the next nightly canaries.
+
