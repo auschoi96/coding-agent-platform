@@ -171,11 +171,12 @@ resources:
               - ${var.trial_secret}
               - --trial-client-id
               - ${var.trial_application_id}
-              # Trials get the environment's developer drop-ins, with the key from the Sandbox's own token (harbor_job.py trial_settings).
+              # Trials get the drop-ins Terraform publishes for developers to the clients volume (clients.tf), not the wheel's copies,
+              # copied once per run. The developer drop-ins get the key from the Sandbox's own token (harbor_job.py trial_settings).
               - --developer-settings
-              - "@kit/policies/claude/${bundle.target}/managed-settings.d"
+              - /Volumes/${var.catalog}/cap_gateway/clients/policies/claude/${bundle.target}/managed-settings.d
               - --policy-tier
-              - "@kit/policies/claude/standard/managed-settings.d"
+              - /Volumes/${var.catalog}/cap_gateway/clients/policies/claude/standard/managed-settings.d
               # The standard tier disables bypass mode, Harbor's default, so trials pre-approve the built-in tools
               # the way a user approves prompts; the tier's deny rules still win. Without the tier (variant no-policy-tier) Harbor's
               # default, bypass mode, applies.
