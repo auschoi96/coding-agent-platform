@@ -163,7 +163,9 @@ These differences are by design, and `docs/harness-tiers.md` records them too:
      Harbor's `CLAUDE_CODE_SUBAGENT_MODEL` is held to the allowlist needs a task that delegates (gap 77).
    - **3c answers the open question:** a deliberate Opus run reports plain `...coding_opus`. `[1m]` appears only on the fallback path,
      so the exact check doesn't turn correct Opus runs red.
-   - The first as-shipped run after the merge is the next nightly canary.
+   - **The first as-shipped run after the merge** was PR-H2's change run (on-change 746421363888687, eval run 458371583714171, still
+     on the Harbor pin): every Job task succeeded (49 of 50 trials valid), the exact model check passed and rows were written, and the gate read
+     `no_detectable_change` (pass@1 +0.5%, 95% interval -10.1% to +11.0%). The verdict didn't move, so G2d is accepted.
 
    *Earlier criteria* (for #149's reruns 3b-2 and 3-2, both refused by the model check), with new variants (`acceptance:allowed-model-2`,
    `acceptance:disallowed-model-2`), so the mislabeled runs don't become their baseline:
