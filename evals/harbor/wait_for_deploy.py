@@ -4,7 +4,8 @@ cap-evals-on-change starts the eval Jobs when Terraform writes a new change mani
 take the policy tier, the harness versions and the model services from the evals bundle's wheel (evals/harbor/build_wheel.py), which deploys
 separately and may not have finished. The manifest lists the md5 of every repository file the trials depend on, and the wheel carries those
 files in cap_kit_evals/tree.zip. A run uses the wheel its Job named when the run started, so waiting inside an eval run can't pick up a later
-deploy. Two modes:
+deploy. A key `clients:<path>` is a file the trials read from the clients volume at run time (the Claude Code drop-ins developers install),
+compared with the volume's copy, which Terraform writes before the manifest. Two modes:
 - --jobs (cap-evals-on-change's first task, as cap-ci): wait until the wheel each eval Job names now matches the newest manifest, read from
   the volume, then let the Job start them. bundles/core deploys before bundles/evals (bundles.yml, and the quickstart's order), so matching
   model services files mean both are deployed.
@@ -21,6 +22,8 @@ import zipfile
 from pathlib import Path
 
 TREE = "cap_kit_evals/tree.zip"
+# A manifest key for a file the trials read from the clients volume (its path there), not from the wheel.
+PUBLISHED = "clients:"
 
 
 def mismatches(manifest: dict[str, str], read) -> list[str]:
@@ -35,6 +38,12 @@ def mismatches(manifest: dict[str, str], read) -> list[str]:
 
 def from_dir(root: Path):
     return lambda rel: (root / rel).read_bytes() if (root / rel).is_file() else None
+
+
+def with_published(installed, clients_root: Path):
+    """read(key) for a manifest key: a clients: key from the clients volume, any other from the installed copy (installed(path))."""
+    published = from_dir(clients_root)
+    return lambda key: published(key.removeprefix(PUBLISHED)) if key.startswith(PUBLISHED) else installed(key)
 
 
 def from_wheel(wheel: Path):
@@ -77,7 +86,7 @@ def check_installed(a) -> None:
     manifest, expected = read_manifest(Path(a.manifests))
     if expected is None:
         raise RuntimeError(f"No readable change manifest in {a.manifests}: has Terraform applied clients.tf?")
-    differ = mismatches(expected, from_dir(Path(a.bundle_root)))
+    differ = mismatches(expected, with_published(from_dir(Path(a.bundle_root)), Path(a.manifests).parent))
     if differ:
         raise RuntimeError(f"{len(differ)} of {len(expected)} files differ from {manifest.name}: this run started from an evals deploy "
                            f"older than the change (cap-evals-on-change waits for the deploy first): {', '.join(differ[:10])}")
@@ -102,7 +111,7 @@ def wait_for_jobs(a) -> None:
                 continue
             for job_id, wheel in wheels.items():
                 try:
-                    if d := mismatches(expected, from_wheel(wheel)):
+                    if d := mismatches(expected, with_published(from_wheel(wheel), Path(a.manifests).parent)):
                         differ[job_id] = d
                 except (OSError, zipfile.BadZipFile) as e:
                     differ[job_id] = [f"{wheel}: {e}"]
@@ -122,7 +131,7 @@ def wait_for_jobs(a) -> None:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--change-ref", default="", help="The cap-evals-on-change run that started this run; empty: not a change run")
-    p.add_argument("--manifests", required=True, help="/Volumes/<catalog>/cap_gateway/clients/changes")
+    p.add_argument("--manifests", required=True, help="/Volumes/<catalog>/cap_gateway/clients/changes (its parent is the clients volume)")
     where = p.add_mutually_exclusive_group(required=True)
     where.add_argument("--bundle-root", help="The installed copy of the repository files (@kit): compare once")
     where.add_argument("--jobs", help="Comma-separated eval Job IDs: wait until the wheel each names matches")

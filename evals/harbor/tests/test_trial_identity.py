@@ -77,6 +77,20 @@ def test_write_trial_settings_refuses_a_folder_that_is_not_the_developer_drop_in
         harbor_job.write_trial_settings(REPO / "policies" / "claude" / "standard" / "managed-settings.d", tmp_path / "out", SANDBOX_TOKEN_COMMAND)
 
 
+def test_copy_settings_snapshots_the_tier_once(tmp_path):
+    tier = REPO / "policies" / "claude" / "standard" / "managed-settings.d"
+    out = harbor_job.copy_settings(tier, tmp_path / "policy-tier")
+    assert sorted(f.name for f in out.iterdir()) == sorted(f.name for f in tier.glob("*.json"))
+    assert all((out / f.name).read_bytes() == f.read_bytes() for f in tier.glob("*.json"))
+
+
+@pytest.mark.parametrize("make", [lambda d: None, lambda d: d.mkdir(), lambda d: (d.mkdir(), (d / "README.md").write_text("x"))])
+def test_copy_settings_refuses_a_missing_or_empty_folder(tmp_path, make):
+    make(tmp_path / "tier")
+    with pytest.raises(ValueError, match="has no drop-ins"):
+        harbor_job.copy_settings(tmp_path / "tier", tmp_path / "out")
+
+
 @pytest.mark.parametrize("shell", ["sh", "bash"])
 def test_the_token_command_prints_the_sandbox_token(shell, cfg):
     assert run_shell(shell, SANDBOX_TOKEN_COMMAND, cfg).strip() == "eyJhbGciOi.eyJzdWIi.c2ln"

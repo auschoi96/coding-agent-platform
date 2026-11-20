@@ -217,8 +217,9 @@ has no error-code column), or the budget block (its response is undocumented). T
 - **Trials run as `cap-trial`.** The eval Jobs run as `cap-eval`, read `cap-trial`'s secret (`trial_secret`, `docs/quickstart.md`
   step 1) and create every trial's Sandbox as `cap-trial`, which can call the model services and read the task images, the SQL MCP
   eval's fixture view and the `cap-evals` warehouse, and nothing else of the kit's. No token goes into a trial: Claude Code reads the
-  Sandbox's own, for the model and for MCP. Trials get the environment's developer drop-ins, `availableModels` and its enforcement
-  included, but not the developers' default `model`: the Job's `model` parameter (a full service name) picks each run's model. A run
+  Sandbox's own, for the model and for MCP. Trials get the files Terraform publishes for developers to the clients volume, copied once
+  per run: the environment's developer drop-ins (`availableModels` and its enforcement included, but not the developers' default `model`)
+  and the standard tier. The Job's `model` parameter (a full service name) picks each run's model. A run
   whose trials ran any other model fails before it records anything ("ran another model than the one asked for"). A model that isn't
   in `availableModels` isn't refused: Claude Code silently uses its default instead (the opus alias), so such a run fails that check. A run that fails with "returned no value" or "signs in as"
   has lost `cap-eval`'s `READ_SECRET`, or holds another SP's secret. Codex runs are refused while Codex is paused.

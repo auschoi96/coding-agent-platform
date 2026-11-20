@@ -140,6 +140,19 @@ def write_trial_settings(developer_dir: Path, out: Path, token_command: str, mcp
     return out
 
 
+def copy_settings(src: Path, out: Path) -> Path:
+    """The drop-ins in src copied into out, read once: the provider reads its settings folders again for every trial, and src (the clients
+    volume) can change during a run (a Terraform apply), so every trial, the policy digest and a resume get the copy. An empty or missing
+    src fails, so a run never goes ahead without its policy tier."""
+    files = sorted(src.glob("*.json"))
+    if not files:
+        raise ValueError(f"{src} has no drop-ins (*.json): has Terraform published them to the clients volume?")
+    out.mkdir(parents=True, exist_ok=True)
+    for f in files:
+        (out / f.name).write_bytes(f.read_bytes())
+    return out
+
+
 def to_rerun(job_dir: Path) -> list[tuple[Path, str]]:
     """Trials whose failure Harbor would retry and whose reward it treats as invalid: sandbox, transient provider and unclassified errors."""
     found = []
@@ -189,8 +202,9 @@ def main() -> int:
     p.add_argument("--include", action="append", default=[], help="Task name from --dataset (repeatable)")
     p.add_argument("--image-schema", help="UC schema with sandbox-ready task images (see evals/harbor/sandbox-image)")
     p.add_argument("--claude-settings", action="append", default=[], help="Directory of Claude Code managed-settings drop-ins to install in each sandbox (repeatable)")
-    p.add_argument("--developer-settings", help="The environment's developer drop-ins (policies/claude/<env>/managed-settings.d); Claude Code "
-                                                "trials get them as trial_settings makes them, in place of the developer sign-in")
+    p.add_argument("--developer-settings", help="The environment's developer drop-ins as published to the clients volume (policies/claude/<env>/"
+                                                "managed-settings.d there); Claude Code trials get them as trial_settings makes them, in place of "
+                                                "the developer sign-in")
     p.add_argument("--trial-secret", required=True, help="Full name of the UC secret with cap-trial's OAuth secret: trials' Sandboxes are created as cap-trial")
     p.add_argument("--trial-client-id", required=True, help="cap-trial's application ID")
     p.add_argument("--policy-tier", help="Directory of the kit policy tier's Claude Code drop-ins, installed like --claude-settings unless the variant drops it")
@@ -264,7 +278,7 @@ def main() -> int:
     if missing := [str(d) for d in skill_dirs if not a.skills_root or not d.is_dir()]:
         p.error(f"--skills: no such folder under --skills-root: {', '.join(missing)}")
     with_tier = a.policy_tier is not None and a.variant != "no-policy-tier"
-    settings_dirs = [*a.claude_settings, *([a.policy_tier] if with_tier else [])]
+    settings_dirs = [*a.claude_settings]
     agent_kwargs = [*a.agent_kwarg, *(a.policy_tier_kwarg if with_tier else [])]
 
     host = w.config.host.rstrip("/")
@@ -279,6 +293,8 @@ def main() -> int:
     print(f"trials' Sandboxes are created as {me}")
     run_id = a.run_id
     local_out = Path("/tmp/harbor-jobs") / run_id
+    if with_tier:
+        settings_dirs.append(str(copy_settings(Path(a.policy_tier), local_out / "policy-tier")))
     if a.agent == "claude-code":
         settings_out = write_trial_settings(Path(a.developer_settings), local_out / "trial-settings", SANDBOX_TOKEN_COMMAND,
                                             tuple(mcp_name(f) for f in mcp), model=a.model.split("/", 1)[-1])
