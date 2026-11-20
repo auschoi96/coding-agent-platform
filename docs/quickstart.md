@@ -40,7 +40,7 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 | `cap-ci` (you create it in step 1) | Member of the workspace `admins` group. `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA` and `MANAGE` on the kit catalog. `SELECT` on `system.ai_gateway`, `system.billing` and the unified trace table. It deploys everything, so it owns every object below, including the Lakebase state project, where it gets `DATABRICKS_SUPERUSER`. It manages `cap-eval`'s rule set, and runs `cap-evals-on-change`, which only starts the eval Jobs. That rule set is authoritative, so the person who created `cap-eval` loses its manager role; workspace admins keep theirs. |
 | `cap-probe` | Consumer entitlement. `USE CATALOG`. `EXECUTE` on the three org services. Read and write on the opt-in tracing tables. `READ VOLUME` on `cap_gateway.clients`. `USE SCHEMA` and `READ VOLUME` on the skills schemas `cap_skills_beta` and `cap_skills_stable`. |
 | `cap-eval` | Workspace and SQL access. `EXECUTE` on the services. Read and write on the eval tables, the eval trace tables and the run volume. `CREATE TABLE` in `cap_evals`. Reads the session and transcript views. `READ VOLUME` on `cap_gateway.clients` (a change run's deploy check reads the change manifest). Runs the eval Jobs and the daily online review. |
-| `cap-trial` | Workspace and SQL access. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the services (the kill switch removes it), `READ VOLUME` on `cap_images`, `SELECT` on `cap_evals.eval_fixture_discounts`, `CAN USE` on the `cap-evals` warehouse. Nothing else. Eval trials will run as it, so an agent under test can call the models but can't reach the kit's data (`docs/gaps.md`, gap 76). |
+| `cap-trial` | Workspace and SQL access. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the services (the kill switch removes it), `READ VOLUME` on `cap_images`, `SELECT` on `cap_evals.eval_fixture_discounts`, `CAN USE` on the `cap-evals` warehouse. Nothing else. Eval trials run as it, so an agent under test can call the models but can't reach the kit's data (`docs/gaps.md`, gap 76). |
 | `cap-provisioning` (optional, for rollout with MDM, step 8) | Workspace access only. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services. Its secret is limited to the `ai-gateway:read` and `unity-catalog:read` scopes, which can read the config and list models but can't call a model (checked: inference requests fail with 403). |
 | The command center app's service principal (created with the app in step 3) | `USE CATALOG`, plus `USE SCHEMA` and `READ_METADATA` on `cap_gateway`: enough to list the org services and read who can call them, not to call them. Everything else the app reads, it reads as the admin who opens it. |
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8), and `USE SCHEMA` and `READ VOLUME` on the skills schemas (to download published skills). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
@@ -159,15 +159,17 @@ Lakebase or Sandboxes before anything is created.
 `cap-ci` deploys everything, so it has to exist before the first deploy, which also refers to the others
 (`infra/terraform/workspace/README.md`, "Bootstrap"). Its secret is what steps 3 to 5 sign in with, so you'll meet "the cap-ci
 terminal" there: a new terminal window, set up with `cap-ci`'s client ID and secret, in which every command runs as `cap-ci`.
-`cap-trial` is the identity eval trials will run as: Terraform lets it call the model services and nothing else, so an agent under test
+`cap-trial` is the identity eval trials run as: Terraform lets it call the model services and nothing else, so an agent under test
 can't reach the kit's data or the eval tables.
 
 **Runs as:** your admin profile for the service principals and the reads; the workspace UI for the `admins` membership and `cap-eval`'s
 Manager role; the catalog's owner or a metastore admin for any grant you don't hold (prepare it for them).
 
 **Changes, costs, undo:** creates the service principals `cap-ci`, `cap-probe`, `cap-eval` and `cap-trial` (plus any optional ones),
-appends their IDs to `~/cap-values.sh`, grants `cap-ci` four privileges on the kit catalog, adds it to `admins`, and makes it a manager
-of `cap-eval`. No compute runs. Undo: `databricks service-principals delete <id>`, the grants with `"remove"` in place of `"add"`, and the UI changes reversed.
+appends their IDs to `~/cap-values.sh`, grants `cap-ci` four privileges on the kit catalog, adds it to `admins`, makes it a manager
+of `cap-eval`, and keeps `cap-trial`'s secret in a schema `cap_secrets` that you own, readable by `cap-eval`. No compute runs. Undo:
+`databricks service-principals delete <id>`, the grants with `"remove"` in place of `"add"`, `databricks secrets-uc delete-secret
+$KIT_CATALOG.cap_secrets.cap_trial_oauth` and `databricks schemas delete $KIT_CATALOG.cap_secrets`, and the UI changes reversed.
 After step 4, `cap-eval`'s rule set belongs to Terraform, so take the Manager role back there, not in the UI.
 
 **Done when** (read-only, your profile; each line prints `true` or a value):
@@ -181,6 +183,7 @@ for s in system.ai_gateway system.billing; do echo "cap-ci reads $s: $(databrick
 echo "cap-ci reads the trace table: $(databricks grants get-effective table $KIT_TRACE_TABLE --principal $CAP_CI_APP_ID -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("SELECT") != null or index("ALL_PRIVILEGES") != null')"
 echo "cap-ci in admins: $(G=$(databricks groups list --filter 'displayName eq "admins"' -o json | jq -r '.[0].id'); databricks groups get "$G" -o json | jq --arg id "$CAP_CI_ID" '[.members[]?.value] | index($id) != null')"
 echo "cap-ci is a Manager of cap-eval: $(databricks api get "/api/2.0/preview/accounts/access-control/rule-sets?name=accounts/$KIT_ACCOUNT_ID/servicePrincipals/$CAP_EVAL_APP_ID/ruleSets/default&etag=" -o json | jq --arg p "servicePrincipals/$CAP_CI_APP_ID" '[.grant_rules[]? | select(.role == "roles/servicePrincipal.manager") | .principals[]] | index($p) != null')"
+echo "cap-eval reads cap-trial's secret: $(databricks grants get secret $KIT_CATALOG.cap_secrets.cap_trial_oauth -o json | jq --arg p "$CAP_EVAL_APP_ID" '[.privilege_assignments[]? | select(.principal == $p) | .privileges[]?] | index("READ_SECRET") != null')"
 ```
 The last two match by ID, not name: two installs in one account can each have a `cap-ci`. The rule-set read is a GET; it works with a workspace
 profile.
@@ -264,6 +267,25 @@ their lines from the file. Then:
   > `DATABRICKS_CONFIG_FILE` to `/dev/null`, so the terminal signs in as `cap-ci` and ignores your own profile. Step 4 gives the same secret
   > to Terraform. Why `cap-ci` and not you: it owns the model services and the bundle state, and a service's owner can't be changed later
   > (gap 46), so deploys have to run as it. You only need the secret again to deploy, or to rotate it (section 9).
+- **Store `cap-trial`'s OAuth secret in Unity Catalog.** The eval Jobs run as `cap-eval` and create every trial's Sandbox as `cap-trial`,
+  so `cap-eval` reads this secret at run time. It never goes into a Sandbox. You create the schema that holds it and own it, so `cap-ci`
+  gets no rights on it, and you make the two grants by hand: `cap-ci` can't grant on a secret it doesn't own. The secret goes straight
+  from the mint into Unity Catalog through a pipe, so it's never on screen or on a command line. Don't add `--debug`: debug logging
+  prints request and response bodies, and the first line turns it off:
+  ```bash
+  source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE && unset DATABRICKS_LOG_LEVEL DATABRICKS_LOG_FILE
+  databricks schemas create cap_secrets $KIT_CATALOG --comment "Kit service principal secrets. The admin owns it; cap-ci has no rights here."
+  databricks service-principal-secrets-proxy create $CAP_TRIAL_ID --lifetime 7776000s -o json \
+    | jq --arg c "$KIT_CATALOG" '{name: "cap_trial_oauth", catalog_name: $c, schema_name: "cap_secrets", value: .secret, comment: "cap-trial OAuth secret, read by cap-eval"}' \
+    | databricks secrets-uc create-secret --json @/dev/stdin -o json | jq '{full_name}'
+  databricks grants update schema $KIT_CATALOG.cap_secrets --json "{\"changes\": [{\"principal\": \"$CAP_EVAL_APP_ID\", \"add\": [\"USE_SCHEMA\"]}]}"
+  databricks grants update secret $KIT_CATALOG.cap_secrets.cap_trial_oauth --json "{\"changes\": [{\"principal\": \"$CAP_EVAL_APP_ID\", \"add\": [\"READ_SECRET\"]}]}"
+  databricks service-principal-secrets-proxy list $CAP_TRIAL_ID -o json | jq -c '.[] | {id, expire_time}'
+  ```
+  The `list` prints one row; write its expiry date down with `cap-ci`'s. If `create-secret` failed, the `list` still shows the SP secret
+  the first line minted: delete it (`databricks service-principal-secrets-proxy delete $CAP_TRIAL_ID <secret id>`) before trying again.
+  `USE_SCHEMA` also lets `cap-eval` see the other secrets' names and metadata in the schema, but not their values. The grants are
+  permanent: every eval run reads this secret.
 
 **Check:** every line of Done when prints `true` (the Manager line can't be `true` until its UI step is done). A `false` names the missing
 step; the usual ones are the admins membership of the wrong `cap-ci` (compare IDs, not names) and a Manager grant made to the other one.
@@ -350,7 +372,8 @@ below uses the same Claude Code and Codex versions, and config-check fails a pul
 section 6 has how to change one).
 
 Next, one bundle target per bundle. Each `databricks.yml` also has a `dev` target, marked default, that points at the kit's own
-workspace. Leave it alone, and **always pass `-t $KIT_ENV`** as every command below does.
+workspace. Leave it alone, and **always pass `-t $KIT_ENV`** as every command below does. Name each target `$KIT_ENV`, as below:
+the eval Jobs give trials the drop-ins in `policies/claude/<target>/`.
 
 ```bash
 cat >> bundles/core/databricks.yml <<EOF
@@ -401,6 +424,8 @@ cat >> bundles/evals/databricks.yml <<EOF
       catalog: $KIT_CATALOG
       ci_application_id: $CAP_CI_APP_ID
       eval_application_id: $CAP_EVAL_APP_ID
+      trial_application_id: $CAP_TRIAL_APP_ID
+      trial_secret: $KIT_CATALOG.cap_secrets.cap_trial_oauth
       eval_warehouse_id:
         lookup:
           warehouse: cap-evals
@@ -876,7 +901,10 @@ model change.
 
 ## 9. Secrets and rotation
 - **Rotate** each SP's secret before its `expire_time` (step 1's `list` command). Mint a new secret (step 1's command), replace it wherever
-  you keep it, then delete the old one: `databricks service-principal-secrets-proxy delete <SP id> <secret id>`.
+  you keep it, then delete the old one: `databricks service-principal-secrets-proxy delete <SP id> <secret id>`. For `cap-trial`, its
+  owner (you, from step 1) replaces the value in place, so the grants stay: step 1's mint pipe, ending in `databricks secrets-uc
+  update-secret $KIT_CATALOG.cap_secrets.cap_trial_oauth value --json @/dev/stdin` in place of `create-secret`. Then, once no eval run is
+  running, delete the old SP secret: a running Job keeps using the value it read at its start.
 - **Record each secret's expiry** for the admin command center, in your own terminal (step 2 put you in `secret_recorders`, which
   gives `MODIFY` on this one table): after step 4 for the secrets from step 1, and after every mint or rotation. Step 1's `list` command prints each secret's `id`
   and `expire_time`; for each one, with the SP's name and application ID:

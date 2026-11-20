@@ -15,10 +15,20 @@ controls need the harness's own managed settings. "Tested" means the kit's own c
 | Rollout without MDM (the kit's installer and updater, `clients/install.sh`; best effort: a developer with `sudo` can undo it, the server-side rows still apply) | Installer + user-level updater (every 15 minutes) + `ug` | Pins, `ug configure` (with `UG_SKIP_OS_SETTINGS=1`: no machine-wide ug file), routing, MCP allowlist and the standard tier tested on Linux in CI (`installer.yml`: refusals without a terminal, a real call, an update that changes nothing, an update after a pin change, a second user, a takeover with both uninstalls, `--uninstall` and `--uninstall-machine`); the schedule and macOS not run (`docs/evidence/m14-installer.md`) | Pins, the Codex files as published (Genie One enabled) and a real call, tested the same way | `ug` launches them; the installer installs only Claude Code and Codex |
 | Kit strict tier | Managed settings | Tested (`m2-claude-tiers.md`) | None | None |
 | Traces: T0 usage rows / the unified trace table (every gateway request, prompts and replies) / T2 content-rich client traces | System tables / the gateway / MLflow | T0 tested; the unified trace table's session, tool, error and loop rules tested on live traffic, the online review Job not run yet (`m13-trace-table-evals.md`); T2 tested with the opt-in MLflow tracing tier (`m5-client-tracing.md`) | T0 and the unified trace table's rules the same way; permission refusals not detected yet (none seen: eval trials bypass, gap 47) | T0 and the unified trace table wherever they're routed (not tested); Pi has no OpenTelemetry for client traces (gap 4) |
-| Regression evals (Harbor, nightly canary) | `bundles/evals` | `cap-harbor-regression`, with the standard tier and the published config's MCP servers and skills in each trial | Paused: `cap-harbor-codex` runs without the kit tier (Harbor forces bypass mode, gap 47), and on default-image Sandboxes the platform's managed Codex config outranks the kit's (gap 64), so its trials measure the platform's setup; no nightly or after-change runs until trials can run with the kit's Codex config | None |
+| Regression evals (Harbor, nightly canary) | `bundles/evals` | `cap-harbor-regression`, with the developer drop-ins (key from the Sandbox's own token, model allowlist enforced), the standard tier and the published config's MCP servers and skills in each trial, run as `cap-trial` | Paused, and the eval Job refuses it: its route would carry `cap-eval`'s credential into the Sandbox, `cap-harbor-codex` runs without the kit tier (Harbor forces bypass mode, gap 47), and on default-image Sandboxes the platform's managed Codex config outranks the kit's (gap 64), so its trials would measure the platform's setup | None |
 
 terminus-2 (Harbor's minimal harness) appears only in evals, as a neutral harness for comparing models apart from their harnesses
 (`cap-harbor-terminus`, `m6-comparison.md`); it isn't a developer tool.
+
+**How a Claude Code trial differs from a developer machine.** The model sees the same settings, models and MCP tool names. Three
+things differ, by design:
+- **Auth:** the key is the Sandbox's own token (`cap-trial`'s), read by `apiKeyHelper`, not `ug auth-token`.
+- **MCP transport:** trials reach the gateway's MCP services over HTTP, through Claude Code's managed MCP config with a
+  `headersHelper` that reads the same token; developers go through `ug`'s stdio proxy. Latency and error shapes can differ.
+- **Project MCP servers:** the managed MCP config has exclusive control, so a repository's own `.mcp.json` servers don't load in a
+  trial, while a developer gets them, subject to the allowlist. No kit task declares any.
+
+Trial MCP calls see `cap-trial`'s data, not a developer's: a server such as Genie One answers from far less.
 
 ## What "not tested" means for the other harnesses
 `ug` installs and launches them and points them at the gateway, so the server-side rows apply to whatever traffic they send through the

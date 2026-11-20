@@ -56,7 +56,7 @@ resource "databricks_entitlements" "probe" {
   workspace_consume    = true
 }
 
-# Eval trials and their Sandboxes will run as cap-trial, not cap-eval (M16 PR-G): a Sandbox carries its creator's credential and
+# Eval trials and their Sandboxes run as cap-trial, not cap-eval (M16 PR-G2b): a Sandbox carries its creator's credential and
 # mounts, and an agent under test could use them (gap 76). It gets what a trial needs and no more: workspace access, because the Sandbox
 # API refuses a consumer (403, "disabled for users without the workspace-access entitlement"; docs/evidence/m16-cap-trial.md); SQL
 # access, for the SQL MCP server's queries (Austin, 2026-11-19); EXECUTE on the org services; read on the task images and the MCP

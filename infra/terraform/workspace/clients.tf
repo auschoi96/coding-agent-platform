@@ -33,7 +33,7 @@ resource "databricks_file" "clients" {
 
 # The change manifest: one file under changes/ named after a digest of what the eval trials get from this repository, so the evals run again
 # after a change to it: the coding-agent config (its MCP servers and skills go to every trial), the client pins (the harness versions the
-# evals bundle installs), the model services (bundles/core) and the Claude Code policy tier and eval settings the trials install
+# evals bundle installs), the model services (bundles/core) and the Claude Code policy tier and developer drop-ins the trials install
 # (the evals bundle's wheel carries policies/claude). A change makes a new file, which the file arrival trigger of the evals bundle's Job
 # cap-evals-on-change watches for; a file overwritten in place doesn't fire such a trigger (Databricks docs, "Trigger jobs when new files
 # arrive", Limitations). Terraform removes the previous manifest. Written after the config and the published files, so a failed apply
@@ -44,7 +44,8 @@ locals {
     ["config/${var.environment}/coding-agent-config.json", "config/${var.environment}/client.json"],
     fileset(local.repo, "bundles/core/resources/model_services*.yml"),
     fileset(local.repo, "policies/claude/standard/managed-settings.d/*.json"),
-    fileset(local.repo, "policies/claude/eval/managed-settings.d/*.json"),
+    # Trials get the environment's developer drop-ins (with the key from the Sandbox's own token, evals/harbor/harbor_job.py trial_settings).
+    fileset(local.repo, "policies/claude/${var.environment}/managed-settings.d/*.json"),
   )
   change_manifest = jsonencode({ for f in sort(tolist(local.trial_inputs)) : f => filemd5("${local.repo}/${f}") })
 }

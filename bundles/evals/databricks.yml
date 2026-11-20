@@ -44,6 +44,13 @@ variables:
     description: Application ID of SP cap-ci, which deploys this bundle (output service_principals.ci of infra/terraform/workspace).
   eval_application_id:
     description: Application ID of SP cap-eval (output service_principals.eval of infra/terraform/workspace).
+  trial_application_id:
+    description: >-
+      Application ID of SP cap-trial, which the eval Jobs create every trial's Sandbox as (infra/terraform/workspace var.trial_client_id).
+  trial_secret:
+    description: >-
+      Full name of the Unity Catalog secret holding cap-trial's OAuth secret, <catalog>.<schema>.<name>. The admin creates the schema and
+      the secret and grants cap-eval USE_SCHEMA on the schema and READ_SECRET on the secret (docs/quickstart.md step 1).
   eval_warehouse_id:
     description: SQL warehouse cap-evals (bundles/core), which the eval dashboard and alerts query.
   claude_code_version:
@@ -147,6 +154,8 @@ targets:
       catalog: austin_choi_coding_agent_sandbox
       ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
       eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
+      trial_application_id: 579e6b2f-0e06-4181-8433-6b0409faeeee
+      trial_secret: austin_choi_coding_agent_sandbox.cap_secrets.cap_trial_oauth
       eval_warehouse_id: e180c7378402e1f5
       # The kit's own dev opts in to both eval runs and their cost (they ship paused).
       canary_pause_status: UNPAUSED
