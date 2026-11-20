@@ -262,7 +262,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   Job `cap-evals-on-change` (a file arrival trigger, run as `cap-ci`, bundle variable `change_eval_pause_status`) starts the Claude Code eval Job,
   at most once every 15 minutes. Its first task waits, up to 30 minutes, until the wheel the eval Job installs (`cap_evals.evals_code`,
   bundles/evals) holds the manifest's files, since the bundles deploy separately from Terraform and a run keeps the wheel its Job named
-  when it started; then it starts it, and the Job checks its installed copy once more (`deploy_check`). Its gate rows carry the trigger
+  when it started (the Claude Code drop-ins, which trials read from the clients volume, are checked there); then it starts it, and the Job
+  checks its installed copy once more (`deploy_check`). Its gate rows carry the trigger
   run's ID as `change_ref`. It works the same with or
   without CI, since it watches what Terraform applied, not the git host. Without CI, deploy `bundles/core` and `bundles/evals` and apply
   Terraform for the same change (`terraform-workspace.yml` runs on the model services files too). Each change run costs about what a canary night does, and a regression in one reaches you with the daily eval alert (11:00 UTC). To run it by hand:

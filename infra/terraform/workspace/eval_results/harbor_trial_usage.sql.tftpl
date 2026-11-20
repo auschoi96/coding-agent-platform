@@ -47,8 +47,18 @@ cost AS (
 )
 SELECT
   t.*,
+  -- An excluded trial's outcome is its failure category: the kit's own since Harbor v0.26.0 (infra, provider, verifier, config,
+  -- cancelled, unclassified; evals/harbor/cap_harbor/results.py), and Harbor's earlier FailureCause in the same terms. An excluded
+  -- trial of an agent failure lost its reward (no_reward).
   CASE
-    WHEN NOT t.reward_valid THEN t.failure_cause
+    WHEN NOT t.reward_valid THEN CASE
+      WHEN t.failure_cause IS NULL OR t.failure_cause IN ('agent', 'agent_exhausted_budget', 'agent_refused_task') THEN 'no_reward'
+      WHEN t.failure_cause = 'sandbox_failed' THEN 'infra'
+      WHEN t.failure_cause = 'model_provider_failed' THEN 'provider'
+      WHEN t.failure_cause = 'verifier_failed' THEN 'verifier'
+      WHEN t.failure_cause = 'harbor_failed' THEN 'config'
+      ELSE t.failure_cause
+    END
     WHEN t.reward IS NULL THEN 'no_reward'
     WHEN t.reward >= 1 THEN 'passed'
     ELSE 'failed'
