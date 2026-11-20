@@ -113,17 +113,17 @@ resource "databricks_sql_table" "harbor_trials" {
   column {
     name    = "failure_cause"
     type    = "string"
-    comment = "Harbor's FailureCause for exception_type (sandbox_failed, model_provider_failed, agent_exhausted_budget, ...); null when the trial raised nothing."
+    comment = "Why the trial failed, from exception_type; null when it raised nothing. With labels.harbor_version (Harbor v0.26.0 on), the kit's category: agent, infra, provider, verifier, config, cancelled, or unclassified (a type Harbor doesn't list, which it grades as the agent's). Before, Harbor's FailureCause (sandbox_failed, model_provider_failed, agent_exhausted_budget, ...). harbor_trial_usage.outcome gives both in the kit's terms."
   }
   column {
     name    = "retryable"
     type    = "boolean"
-    comment = "Harbor's retry policy for the exception; null when the trial raised nothing."
+    comment = "Harbor's retry policy for the exception (should_retry from v0.26.0); null when the trial raised nothing."
   }
   column {
     name    = "reward_valid"
     type    = "boolean"
-    comment = "Whether the reward measures the agent: no exception, or one Harbor attributes to the agent (budget, refusal)."
+    comment = "Whether the reward measures the agent. From Harbor v0.26.0, its TrialResult.reward_valid: a reward was written and every exception is graded as the agent's (a non-zero exit, a timeout, a budget, a refusal, an unlisted type). Before, no exception, or a budget or refusal one."
   }
   column {
     name    = "input_tokens"

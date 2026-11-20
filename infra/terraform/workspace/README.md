@@ -79,8 +79,9 @@ loop rules are in `local.trace_vars`, measured on the kit's own traffic (`docs/e
 ## Eval results (`eval_results.tf`)
 
 `cap_evals.harbor_trials` is an append-only Delta table (`delta.appendOnly`) with one row per Harbor trial, written by both eval Jobs. The view
-`cap_evals.harbor_trial_usage` joins each trial to its gateway usage rows on `client_session_id`. It adds an outcome (Harbor's failure cause when
-the reward doesn't measure the agent, otherwise `passed`/`failed`), request counts by status, the destination models (fallbacks show up as a
+`cap_evals.harbor_trial_usage` joins each trial to its gateway usage rows on `client_session_id`. It adds an outcome (when the reward doesn't measure the agent, its
+failure category: `infra`, `provider`, `verifier`, `config`, `cancelled`, `unclassified` or `no_reward`, with Harbor's earlier failure causes in
+the same terms; otherwise `passed`/`failed`), request counts by status, the destination models (fallbacks show up as a
 second model) and an estimated list cost: the trial's share of its requester's tokens per day, service and destination model.
 
 `cap_evals.harbor_gate_results` (append-only too) has one row per run of the regression gate: the verdict, the baseline runs and the run's pass
