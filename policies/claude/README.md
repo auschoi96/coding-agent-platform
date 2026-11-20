@@ -25,9 +25,10 @@ What an admin has to do, beyond installing the two files:
 Checked in `.github/workflows/policy-accept.yml` (the policy, not the export): the managed plugin's hook runs, a user setting that disables it does not stop it, and the same plugin enabled by the user alone is skipped. `docs/evidence/m5-client-tracing.md` has the details and what is not yet shown.
 
 Eval trials get the `<env>` files as `evals/harbor/harbor_job.py` (`trial_settings`) derives them, plus the tier files; the Harbor
-provider installs them per trial. The derived files are the developers' except for two settings: `apiKeyHelper` reads the Sandbox's
-own token, because trials have no `ug` and no developer sign-in, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is on even without a
-tier. So trials get the developers' model allowlist (enforced), aliases and coding-agent-mode header, which also replaces the static
+provider installs them per trial. The derived files are the developers' except for three settings: `apiKeyHelper` reads the
+Sandbox's own token, because trials have no `ug` and no developer sign-in; `model`, the developers' default, is left out, because each
+eval run chooses its model and a managed `model` would outrank that choice; and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is on even
+without a tier. Plus `57-trial-mcp.json`, allowing the run's MCP servers. So trials get the developers' model allowlist (enforced), aliases and coding-agent-mode header, which also replaces the static
 `User-Agent` the platform's own file sets on default-image Sandboxes. A copy of what each run installed is in its output folder
 (`trial-settings/`).
 

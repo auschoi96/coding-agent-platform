@@ -6,7 +6,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import harbor_job
-from cap_harbor.results import trial_rows
+from cap_harbor.results import init_model, model_mismatches, trial_rows
 from harbor.models.agent.context import AgentContext
 from harbor.models.task.id import LocalTaskId
 from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
@@ -98,3 +98,22 @@ def test_scrub_replaces_the_token_in_every_file(tmp_path):
     assert (tmp_path / "a" / "b" / "log.txt").read_bytes() == b"Bearer <redacted>\n<redacted>"
     assert outside.read_text() == secret  # links aren't followed
     assert harbor_job.scrub(tmp_path, secret) == 0
+
+
+def test_model_mismatches_compare_each_trial_with_the_model_its_row_records(tmp_path):
+    run = tmp_path / "job-2"
+    job = run / "2026-01-01__00-00-00"
+    for name in ("ok__1", "wrong__1", "refused__1", "nolog__1"):
+        write(job / name, result(name, "task", "c", reward=1.0, harness="claude-code"))
+    def init(model):
+        return json.dumps({"type": "system", "subtype": "init", "model": model}) + "\n"
+    (job / "ok__1" / "agent").mkdir()
+    (job / "ok__1" / "agent" / "claude-code.txt").write_text("[claude-code:unrecognized_model] {}\n" + init("cat.cap_gateway.coding_codex"))
+    (job / "wrong__1" / "agent").mkdir()
+    (job / "wrong__1" / "agent" / "claude-code.txt").write_text(init("cat.cap_gateway.coding_default"))
+    (job / "refused__1" / "agent").mkdir()
+    (job / "refused__1" / "agent" / "claude-code.txt").write_text("Error: model not allowed\n")
+    assert init_model(job / "ok__1") == "cat.cap_gateway.coding_codex" and init_model(job / "nolog__1") is None
+    # The builder's rows record cat.cap_gateway.coding_codex: only the trial that ran another model is reported, by its path.
+    assert model_mismatches(run) == [
+        "2026-01-01__00-00-00/wrong__1: asked cat.cap_gateway.coding_codex, ran cat.cap_gateway.coding_default"]

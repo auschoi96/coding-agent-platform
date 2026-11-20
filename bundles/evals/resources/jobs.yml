@@ -33,6 +33,9 @@ resources:
           default: ${var.eval_suite}
         - name: agent
           default: claude-code
+        # A full model service name, anthropic/<catalog>.cap_gateway.<service>, not an alias such as sonnet: the harbor task fails a run whose
+        # trials ran another model than this one (cap_harbor/results.py model_mismatches), and it has to be in the trial drop-ins'
+        # availableModels.
         - name: model
           default: anthropic/${var.catalog}.cap_gateway.coding_default
         # Harbor reports pass@k for k in {2, 4, 5, ...} up to the attempts, and the gate's pass^k and stable-task flag need repeats.

@@ -165,6 +165,37 @@ def _seconds(phase: TimingInfo | None) -> float | None:
     return (phase.finished_at - phase.started_at).total_seconds()
 
 
+def init_model(trial_dir: Path) -> str | None:
+    """The model in a Claude Code trial's stream-json init line (agent/claude-code.txt), None without one (another harness, or refused
+    before its init line). Agent text inside stream-json is escaped, so it can't pose as the init line, though an agent with write access
+    to the file could change it: a guard, not proof (the gateway's rows by service are).
+    """
+    log = trial_dir / "agent" / "claude-code.txt"
+    if not log.is_file():
+        return None
+    for line in log.read_text(errors="replace").splitlines():
+        if line.startswith("{") and '"subtype":"init"' in line.replace(" ", ""):
+            try:
+                return json.loads(line).get("model")
+            except ValueError:
+                return None
+    return None
+
+
+def model_mismatches(run_dir: Path) -> list[str]:
+    """Trials whose Claude Code ran another model than the one their row would record (Harbor's model_info, the Job's model): since #148
+    a managed setting had silently replaced it, which put two mislabeled rows into the append-only table. Each attempt counts apart."""
+    from harbor.models.trial.result import TrialResult
+
+    wrong = []
+    for p in sorted(run_dir.glob("*/*/result.json")):
+        r = TrialResult.model_validate_json(p.read_text())
+        asked = r.agent_info.model_info.name if r.agent_info.model_info else None
+        if (ran := init_model(p.parent)) and asked and ran != asked:
+            wrong.append(f"{p.parent.relative_to(run_dir)}: asked {asked}, ran {ran}")
+    return wrong
+
+
 def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | None, policy_digest: str | None,
                variant: str | None = None) -> list[dict]:
     # Imported here, so append() works in environments without Harbor (the quality task).
@@ -274,6 +305,10 @@ def main() -> None:
         except Exception as e:  # noqa: BLE001 - a run outside the Jobs' history (local, expired) keeps its trials, without a suite
             print(run_id, f"no Job run parameters ({type(e).__name__})")
             params = {}
+        if wrong := model_mismatches(Path(a.volume) / run_id):
+            # The harbor task refused to record it; don't record it here either, and go on with the other runs.
+            print(run_id, f"skipped: model mismatch in {len(wrong)} trials")
+            continue
         # A control run recorded as shipped would become a later product run's baseline.
         rows = trial_rows(Path(a.volume) / run_id, run_id, suite=params.get("suite"), kit_commit=None, policy_digest=None,
                           variant=params.get("variant") or None)
