@@ -172,9 +172,10 @@ variable "provisioning_client_id" {
 }
 
 variable "ci_client_secret" {
-  description = "OAuth secret of cap-ci: GitHub secret DATABRICKS_CLIENT_SECRET in CI; for a run from the admin's machine, wherever docs/quickstart.md step 1 keeps it (the kit's own workspace uses UC secret cap_secrets.cap_ci_oauth)."
+  description = "OAuth secret of cap-ci: GitHub secret DATABRICKS_CLIENT_SECRET in CI; for a run from the admin's machine, wherever docs/quickstart.md step 1 keeps it (the kit's own workspace uses UC secret cap_secrets.cap_ci_oauth). Ephemeral: Terraform never writes it to a saved plan or to state, so applying a saved plan needs it set again (TF_VAR_ci_client_secret in the same shell)."
   type        = string
   sensitive   = true
+  ephemeral   = true
 }
 
 variable "admin_app_name" {
