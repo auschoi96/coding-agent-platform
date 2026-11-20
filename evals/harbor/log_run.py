@@ -47,7 +47,8 @@ def main() -> None:
         "tasks": len(tasks),
         "passed": len(passed),
         "failed": len(valid) - len(passed),
-        # Sandbox, provider and unclassified errors: re-run, never an agent failure (Harbor's reward_valid).
+        # Not Harbor's reward_valid: sandbox, provider and verifier errors and trials without a reward, never an agent failure (since
+        # Harbor v0.26.0 a non-zero agent exit and an unlisted error are graded as the agent's; before, they were excluded too).
         "excluded": len(rows) - len(valid),
         "errored": sum(r.exception_type is not None for r in rows),
         "pass_rate": len(passed) / len(valid) if valid else 0.0,
@@ -62,6 +63,7 @@ def main() -> None:
     if starts and ends:
         metrics["duration_sec"] = (max(ends) - min(starts)).total_seconds()
     # Harbor's unbiased pass@k per eval group (agent__model__dataset); it reports k in {2, 4, 5, 8, 10, ...} up to the attempts per task.
+    # From v0.26.0 it skips invalid trials and stops counting a missing reward as 0, so compare it only within one harbor.version tag.
     for group, ev in (stats.get("evals") or {}).items():
         for k, value in (ev.get("pass_at_k") or {}).items():
             metrics[f"pass_at_{k}/{group.rsplit('__', 1)[-1]}"] = value

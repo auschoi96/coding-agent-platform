@@ -147,6 +147,24 @@ These differences are by design, and `docs/harness-tiers.md` records them too:
    - **the first as-shipped run after the merge:** `58` sets `coding_default`, the `init` model matches exactly, rows are written as
      usual, and the verdict doesn't move. The policy digest changes, but the slot doesn't include it.
 
+   *Results (2026-11-20, after #151 deployed; job 564048586997144, `suites/smoke.yaml`, 1 attempt; gateway rows read at 16:25Z, about
+   30 minutes after the trials, and unchanged over a second read):*
+
+   | Run | Asked for | `init` model | Rows | Gateway rows (cap-trial) | Gate |
+   |---|---|---|---|---|---|
+   | 3b-3, 373701812647671 | `coding_fast` | `...coding_fast` | 1, `coding_fast`, reward 1 | 3 to `coding_fast` (`claude-haiku-5-5`), no others | `no_baseline`, `primary_model` `claude-haiku-5-5` |
+   | 3-3, 701714922539927 | `coding_codex` | `...coding_opus[1m]` | none: the model check failed the harbor task | 4 to `coding_opus`, none to `coding_codex` | skipped (upstream failed) |
+   | 3c, 601853119004813 (`acceptance:opus-name-3`) | `coding_opus` | `...coding_opus` | 1, `coding_opus`, reward 1 | 4 to `coding_opus` (`claude-opus-5-5`) | `no_baseline`, `primary_model` `claude-opus-5-5` |
+
+   - **3b-3 passes:** the Job's model runs, with no alias side calls.
+   - **3-3 passes:** the unlisted model fell back to the opus alias, the check refused the run, and nothing was recorded. Its
+     `mlflow_run` failed on "No rows for job-701714922539927", as it should without rows.
+   - **The subagent question stays open:** no gateway row of any run carries a `client_subagent_id`, so no subagent ran. Whether
+     Harbor's `CLAUDE_CODE_SUBAGENT_MODEL` is held to the allowlist needs a task that delegates (gap 77).
+   - **3c answers the open question:** a deliberate Opus run reports plain `...coding_opus`. `[1m]` appears only on the fallback path,
+     so the exact check doesn't turn correct Opus runs red.
+   - The first as-shipped run after the merge is the next nightly canary.
+
    *Earlier criteria* (for #149's reruns 3b-2 and 3-2, both refused by the model check), with new variants (`acceptance:allowed-model-2`,
    `acceptance:disallowed-model-2`), so the mislabeled runs don't become their baseline:
    - **3b, `model=coding_fast`:** the `init` line's model is `coding_fast`, and the run's gateway rows name only `coding_fast` (a

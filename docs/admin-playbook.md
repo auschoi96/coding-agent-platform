@@ -241,10 +241,14 @@ has no error-code column), or the budget block (its response is undocumented). T
   standard tier and the permission settings it needs (Harbor's default bypass mode instead). The run gets its own gate slot, so it never becomes a
   product run's baseline. Trials have no skills or MCP servers to remove, and Codex has no kit tier in trials (gap 47).
 - **Read eval results.** Both eval Jobs append one row per trial to `cap_evals.harbor_trials`: the variant (harness and version, model, effort, policy
-  digest, kit commit), the suite and a digest of its tasks, the reward, Harbor's failure cause with its retry and reward-valid flags, tokens and phase
-  times. `cap_evals.harbor_trial_usage` adds an `outcome` and each trial's gateway rows: requests by status, destination models (a fallback shows as a
+  digest, kit commit), the suite and a digest of its tasks, the reward, a failure category (`agent`, `infra`, `provider`, `verifier`, `config`, `cancelled`, or
+  `unclassified` for an error Harbor doesn't list; runs before Harbor v0.26.0 have Harbor's own failure cause) with Harbor's retry and
+  reward-valid flags, tokens and phase times. `cap_evals.harbor_trial_usage` adds an `outcome` and each trial's gateway rows: requests by status, destination models (a fallback shows as a
   second model) and an estimated list cost; usage rows lag about 25 minutes and billing longer. A trial whose reward isn't valid (sandbox, provider or
-  unclassified errors) is not an agent failure: re-run it. Readers come from Terraform `var.eval_readers`. Job `cap-record-trials` records runs that are
+  verifier errors, or no reward) is not an agent failure: re-run it. A non-zero agent exit, a timeout and an unlisted error are the
+  agent's failures, graded. Runs of two Harbor versions aren't compared or mixed: the gate's slot includes the version, and
+  `cap-record-trials` skips a run another version made. After a Harbor upgrade, a run from before it can't be resumed (`harbor job
+  resume` refuses it): start a new run. Readers come from Terraform `var.eval_readers`. Job `cap-record-trials` records runs that are
   already in the volume (empty `run_ids` records them all; recorded trials are skipped). The harbor task itself refuses to write a run
   that already has rows in `harbor_trials`, so a row inserted ahead of it can't stand for a trial: if its error says so and the rows are
   genuine (an earlier attempt of the same run wrote them), record the run with `cap-record-trials` instead. Each Harbor job is also one MLflow run in the
@@ -271,7 +275,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   builds and uploads to `cap_evals.evals_code` (`evals/harbor/build_wheel.py`), so a change to a suite, a task or the eval code reaches
   them only with a `bundles/evals` deploy.
   Before merging a change to a suite or task, check it without running anything (Python 3.12 with the Jobs' pins, `harbor @
-  git+https://github.com/harbor-framework/harbor@c23909f47508af47a70321eb22c2b40aa190ca5d`, `databricks-sdk==0.168.0`, `dockerfile-parse`;
+  git+https://github.com/harbor-framework/harbor@3cb627394b95d3ae605f31e0d694edf508cf4b7b`, `databricks-sdk==0.168.0`, `dockerfile-parse`;
   from `evals/harbor`): `HARBOR_TELEMETRY=0 PYTHONPATH=. harbor run -c suites/<suite>.yaml -a claude-code -m anthropic/<catalog>.cap_gateway.coding_default
   -e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment -k 5 --dry-run`. It needs no workspace access, and a broken suite fails
   with exit 1. In the first 5-attempt runs of the earlier regression suite, each Job's Harbor task took about 35 minutes, and the canary cost about $2.10 to $2.40 a night
