@@ -1,4 +1,5 @@
-# Static check, no workspace access: each environment's coding-agent config and the files that must agree with it
+# Static check, no workspace access: the policy files parse, and each environment's coding-agent config and the files
+# that must agree with it
 # (docs/admin-playbook.md section 6). Every MCP server the config names is in that environment's Claude Code allowlist, its Codex managed
 # config and the standard tier's allowlist, and nothing else is; every skill it names is <name>-v<N> with a folder skills/<name>/v<N>;
 # every agent's default models are in its static model list, and Claude Code's list equals the routing drop-in's availableModels and
@@ -38,6 +39,29 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Claude Code refuses to start at all when a managed drop-in can't be parsed ("Managed settings document could not be parsed";
+      # docs/evidence/m16-harbor-v026.md), so one bad file would stop it on every developer machine it reaches and fail every eval
+      # trial. Every tier's drop-ins, not only the environment's, must be one JSON object as JavaScript's JSON.parse reads it (Claude
+      # Code is a JavaScript program; jq would pass two concatenated objects, an empty file, NaN and a byte-order mark). That Claude Code
+      # refuses the other non-objects (an array, an empty file) is untested; refusing them here is right either way, since ignoring the
+      # file would drop the policy silently. Codex's managed files reach every Codex developer too; what Codex does
+      # with a malformed one is untested, so they're only checked to parse as TOML (Python's tomllib, on the hosted runner).
+      - name: Policy files parse (Claude Code drop-ins are JSON objects, Codex files are TOML)
+        run: |
+          files=$(find policies/claude -path '*/managed-settings.d/*.json' | sort)
+          [ -n "$files" ] || { echo "::error::no Claude Code drop-ins under policies/claude"; exit 1; }
+          bad=0
+          for f in $files; do
+            node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!v || typeof v !== "object" || Array.isArray(v)) process.exit(1)' "$f" \
+              >/dev/null 2>&1 || { echo "::error file=$f::not one JSON object: Claude Code won't use it"; bad=1; }
+          done
+          toml=$(find policies/codex -name '*.toml' | sort)
+          for f in $toml; do
+            python3 -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "$f" >/dev/null 2>&1 \
+              || { echo "::error file=$f::not valid TOML"; bad=1; }
+          done
+          [ "$bad" = 0 ] && echo "$(echo "$files" | wc -l | tr -d ' ') drop-ins and $(echo "$toml" | grep -c . || true) Codex files parse"
+          exit $bad
       # Every org service (<catalog>.cap_gateway.<name>) the config names is in the environment's catalog, is created by bundles/core
       # for that target, and gets Terraform's EXECUTE grants (the kit's three, or extra_model_services in env/<env>.tfvars); every
       # extra service exists; the kill switch names only org services, so a typo can't kill nothing; and the Codex catalog lists exactly
