@@ -10,9 +10,6 @@ locals {
   # UC DENY policies can't deny EXECUTE (only MANAGE ACCESS CONTROL), so revoking is the server-side kill.
   killed_model_services = jsondecode(file("${path.module}/../../../config/${var.environment}/kill-switch.json")).killed_model_services
   live_model_services   = setsubtract(local.model_services, local.killed_model_services)
-  # Trace location of MLflow experiment cap-evals (bundles/core), table prefix "cap_evals".
-  eval_trace_tables = ["cap_evals_otel_spans", "cap_evals_otel_logs", "cap_evals_otel_metrics", "cap_evals_otel_annotations"]
-  eval_trace_views  = ["cap_evals_trace_unified", "cap_evals_trace_metadata"]
   # Trace location of MLflow experiment cap-coding-agents (bundles/core), table prefix "cap_agents": where the MLflow tracing plugin
   # (policies/claude/tracing) writes Claude Code sessions, prompts and responses included.
   agent_trace_tables = ["cap_agents_otel_spans", "cap_agents_otel_logs", "cap_agents_otel_metrics", "cap_agents_otel_annotations"]
@@ -77,8 +74,9 @@ data "databricks_service_principal" "image_publisher" {
   application_id = var.image_publisher_client_id
 }
 
-# Runs the Harbor eval Jobs (bundles/evals): creates the trial sandboxes, calls the gateway, writes traces and results.
-# SQL access: MLflow reads and annotates UC-stored traces through a SQL warehouse, and the warehouse APIs need it.
+# Runs the Harbor eval Jobs (bundles/evals): reads cap-trial's secret and creates the trial Sandboxes as cap-trial, writes the results.
+# Its trace-table grants went with the trials' live traces (M16, #147). SQL access was for MLflow's annotation of those traces through a
+# warehouse; it stays until a run shows nothing else needs it (MLflow's evaluation-dataset API in the review task is the open question).
 data "databricks_service_principal" "eval" {
   application_id = var.eval_client_id
 }
@@ -286,21 +284,6 @@ resource "databricks_grant" "traces_eval" {
   schema     = "${var.catalog}.cap_traces"
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["USE_SCHEMA"]
-}
-
-# Only the eval experiment's trace location: OTel spans in, reward feedback into the annotations table.
-resource "databricks_grant" "eval_traces_eval" {
-  for_each   = toset(local.eval_trace_tables)
-  table      = "${var.catalog}.cap_traces.${each.key}"
-  principal  = data.databricks_service_principal.eval.application_id
-  privileges = ["SELECT", "MODIFY"]
-}
-
-resource "databricks_grant" "eval_trace_views_eval" {
-  for_each   = toset(local.eval_trace_views)
-  table      = "${var.catalog}.cap_traces.${each.key}"
-  principal  = data.databricks_service_principal.eval.application_id
-  privileges = ["SELECT"]
 }
 
 # The MLflow tracing plugin's writers. The ingest path needs MODIFY and SELECT on the target table for the writing principal (Zerobus

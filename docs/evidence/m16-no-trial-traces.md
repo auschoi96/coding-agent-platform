@@ -30,8 +30,17 @@ Every reader of the trial span tables (`cap_traces.cap_evals_otel_*`) and of the
 | `integrity.py`, `quality.py`, `review.py` | the trajectory and verifier files in the `harbor_runs` volume | still fed |
 | The command center's queries | the result tables and `cap_obs` views | still fed |
 
-Nothing reads the reward feedback. The trace tables, the `cap-evals` experiment's trace location and `cap-eval`'s grants on them stay,
-because they hold earlier runs' traces. A later cleanup can drop the grants.
+Nothing reads the reward feedback. The trace tables and the `cap-evals` experiment's trace location stay, because they hold earlier
+runs' traces. The cleanup after #149 drops `cap-eval`'s grants on them: `SELECT` and `MODIFY` on the four `cap_evals_otel_*` tables,
+and `SELECT` on the two `cap_evals_trace_*` views. None of `log_run.py`, `gate.py`, `review.py` or `session_review.py` reads or writes
+a trace. `session_review.py` reads `cap_traces.agent_turns`, whose grant is separate (`trace_views.tf`), as is `USE_SCHEMA` on
+`cap_traces`. `cap-eval`'s SQL-access entitlement stays until a run shows nothing else needs it.
+Its acceptance:
+- the plan destroys exactly those 6 grant resources and nothing else, which is expected, unlike the earlier add-only PRs;
+- a second plan exits 0;
+- the next eval run's `mlflow_run`, `review` and `gate` succeed, and `review` adds its items (its log). The code sets the experiment
+  without a trace location (MLflow 3.17.2 then touches no trace table), but the review-queue service can't be checked from source;
+- the next daily `cap-session-review` succeeds.
 
 ## Checks
 - `python -m pytest evals/harbor/tests`: 138 passed. That's 6 new tests in `test_results_append.py`: skip mode, fresh mode into an empty
