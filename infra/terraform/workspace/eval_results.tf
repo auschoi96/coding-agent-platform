@@ -746,6 +746,20 @@ resource "databricks_grant" "eval_fixture_discounts_eval" {
   privileges = ["SELECT"]
 }
 
+# Once trials run as cap-trial (M16 PR-G), their MCP calls do too. USE_SCHEMA on cap_evals reads nothing else in it: cap-trial has no
+# other grant there, and the volumes need READ_VOLUME.
+resource "databricks_grant" "evals_trial" {
+  schema     = "${var.catalog}.cap_evals"
+  principal  = data.databricks_service_principal.trial.application_id
+  privileges = ["USE_SCHEMA"]
+}
+
+resource "databricks_grant" "eval_fixture_discounts_trial" {
+  table      = databricks_sql_table.eval_fixture_discounts.id
+  principal  = data.databricks_service_principal.trial.application_id
+  privileges = ["SELECT"]
+}
+
 # The regression gate (evals/harbor/gate.py) runs as cap-eval and reads each trial's gateway rows.
 resource "databricks_grant" "harbor_trial_usage_eval" {
   table      = databricks_sql_table.harbor_trial_usage.id

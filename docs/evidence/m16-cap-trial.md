@@ -83,15 +83,43 @@ comment, owner, expiry), which the docstrings again say needs `MANAGE`. Kit secr
   was deleted.
 - The secret's owner revoked `cap-eval`'s `READ_SECRET` and `USE_SCHEMA` during that run, after the read: both now `[]`.
 
-**The follow-up (workspace access), pending:**
-- its plan updates `databricks_entitlements.trial` only, and a second plan exits 0;
-- the owner grants `cap-eval` the secret again, the same script runs again, and the owner revokes as soon as it has read the secret:
-  - Sandboxes created as `cap-trial` from both images. If `fix-git`'s fails, `cap-trial` needs `READ_VOLUME` on `cap_images` (PR-G);
-  - identity and mounts (spike S3's probe), and one gateway call from inside;
-  - HTTP status only, with the Sandbox's own token: the two eval volumes, the kit bundle root, and the trial secret's metadata and value
-    (the value must be denied);
-- inside the Sandbox, read-only, as counts or status codes: the jobs and SQL warehouses it can see, and the token API's status (200
-  means the API is open to `cap-trial`, not that a create would succeed; nothing is created).
+**#145, workspace access (2026-11-19):**
+- Its plan updated `databricks_entitlements.trial` in place (`workspace_access` false to true, `workspace_consume` true to false), and
+  nothing else. The apply matched, and a second plan as `cap-ci` exited 0.
+- The secret's owner granted `cap-eval` the secret again, and the same script ran (run 700976963484836). The owner revoked once the run
+  had finished, and both lists are `[]` again.
+- **The default image passed**:
+  | Check, as the Sandbox's own credential | Result |
+  |---|---|
+  | `/Me` (spike S3's P4) | `cap-trial`'s application ID, from a 1-hour token |
+  | Mounts | `/Volumes` and `/Workspace`; `/Workspace/Users` shows no entries |
+  | The kit bundle root, through the mount | not readable |
+  | `evals_code` and `harbor_runs`, through the mount | not readable; `harbor_runs` not writable |
+  | A gateway call (`coding_fast`, 5 tokens) | 200 |
+  | Files API on `evals_code` and on `harbor_runs` | 403 and 403 |
+  | `cap_trial_oauth`: metadata, then the value | 200 (`BROWSE`), then 403 |
+  | The token list API | 403 |
+  | Jobs visible, SQL warehouses visible | 0, 0 |
+- **The `fix-git` `-sandbox` image failed:** creating it as `cap-trial` was refused (`PermissionDenied`). A Sandbox's creator pulls its
+  image, so `cap-trial` needs `READ_VOLUME` on `cap_images`, which #146 adds.
+- **Two results to confirm with PR-G's run**, which prints counts as well as status codes:
+  - The Workspace API list of the kit bundle root returned 200, but the mount said "not readable", and no ACL on `.bundle` or any
+    bundle's folder grants `users` or `cap-trial` anything. That 200 is probably an empty listing.
+  - The 0 warehouses: `cap-trial` is in `users` (the workspace's `users` group lists it; an SP's own `groups` field leaves that group
+    out), and the starter warehouse gives `users` `CAN_USE`. But `cap-trial` had no SQL access then, which SQL warehouses need.
+- No Sandboxes were left, and the scratch folder was deleted. **S3-D2 is settled:** workspace access creates and runs a Sandbox, and a
+  custom image also needs `cap_images` read.
+
+**#146, what trials need before PR-G (Austin's decisions, 2026-11-19):**
+- `READ_VOLUME` and `USE_SCHEMA` on `cap_images`, for the task images.
+- SQL access, `USE_SCHEMA` on `cap_evals`, `SELECT` on `eval_fixture_discounts`, and `CAN_USE` on the `cap-evals` warehouse (a
+  `bundles/core` variable). Today trial MCP calls carry `cap-eval`'s token; after PR-G they run as `cap-trial`, and the SQL MCP server's
+  component tasks need these. The server's `execute_sql` tool takes only `query` as arguments. A warehouse can be named only through the
+  call's `_meta.warehouse_id`, which the harnesses don't send (a fair reading, untested), so the server picks one among the warehouses the
+  caller can use, by a rule that isn't published. That can be the starter warehouse, which is open to `users`. Austin: "SQL + cap-evals, accept risk"
+  (residual risks, below).
+- Personal access tokens: "Record as residual for now", revisited before PR-G's first trial run (below).
+- The adopter's secrets schema: the admin creates and owns it, and grants `cap-eval` by hand (PR-G documents it).
 
 **The kit's workspace objects, read from outside (2026-11-19, done):** workspace access is what would let a trial reach them, so their ACLs
 were read as the developer, a workspace admin, for `users`, `account users` and `cap-trial`. None of them grants any of those anything:
@@ -117,8 +145,9 @@ These remain once trials run as `cap-trial`:
     create one. A trial's 1-hour Sandbox token could mint a 90-day `cap-trial` token that outlives the trial. This is already true today
     for `cap-eval`, which has workspace access and whose credential every trial carries until PR-G. The fix is a workspace setting,
     the admin's call: token permissions that name who may create tokens, never `users`. Not tested by creating one.
-  - **SQL:** the workspace's starter warehouse gives `users` `CAN_USE`, so a trial can run SQL on any table `account users` can read
-    and wake that warehouse. The kit's `cap-evals` warehouse grants only admins and named principals.
+  - **SQL:** with SQL access (#146), a trial can use any warehouse `users` can use, because the SQL MCP server picks among them and the
+    harnesses' calls don't name one. In this workspace that's the starter warehouse, so a trial can run SQL on any table `account users` can read,
+    and wake that warehouse. Austin accepted this (2026-11-19); the alternative was taking `users`' `CAN_USE` off the starter warehouse.
   - **Jobs:** a trial can't see or run the kit's eval Jobs (their ACLs have no `users` entry), but could likely submit serverless runs
     of its own (cost). Not tested, since a submit is a write.
 - **The secret itself:** it lets whoever holds it create Sandboxes and call the models as `cap-trial`. PR-G's rule is that it never enters
