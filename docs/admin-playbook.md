@@ -219,7 +219,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   eval's fixture view and the `cap-evals` warehouse, and nothing else of the kit's. No token goes into a trial: Claude Code reads the
   Sandbox's own, for the model and for MCP. Trials get the environment's developer drop-ins, `availableModels` and its enforcement
   included, but not the developers' default `model`: the Job's `model` parameter (a full service name) picks each run's model. A run
-  whose trials ran any other model fails before it records anything ("ran another model than the one asked for"). A run that fails with "returned no value" or "signs in as"
+  whose trials ran any other model fails before it records anything ("ran another model than the one asked for"). A model that isn't
+  in `availableModels` isn't refused: Claude Code silently uses its default instead (the opus alias), so such a run fails that check. A run that fails with "returned no value" or "signs in as"
   has lost `cap-eval`'s `READ_SECRET`, or holds another SP's secret. Codex runs are refused while Codex is paused.
 - **How many eval runs at once.** Each Harbor Job (`cap-harbor-regression`, `cap-harbor-codex`, `cap-harbor-terminus`) runs up to 3 runs at
   once; a 4th queues. Time in the queue counts against the harbor task's 2-hour timeout, so a run queued behind long ones can time out

@@ -191,6 +191,7 @@ def model_mismatches(run_dir: Path) -> list[str]:
     for p in sorted(run_dir.glob("*/*/result.json")):
         r = TrialResult.model_validate_json(p.read_text())
         asked = r.agent_info.model_info.name if r.agent_info.model_info else None
+        # Exact: a suffix such as [1m] marks Claude Code's own default (its fallback when a model isn't allowed), not the pin taking.
         if (ran := init_model(p.parent)) and asked and ran != asked:
             wrong.append(f"{p.parent.relative_to(run_dir)}: asked {asked}, ran {ran}")
     return wrong

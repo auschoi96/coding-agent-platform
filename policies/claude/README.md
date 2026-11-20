@@ -27,8 +27,10 @@ Checked in `.github/workflows/policy-accept.yml` (the policy, not the export): t
 Eval trials get the `<env>` files as `evals/harbor/harbor_job.py` (`trial_settings`) derives them, plus the tier files; the Harbor
 provider installs them per trial. The derived files are the developers' except for three settings: `apiKeyHelper` reads the
 Sandbox's own token, because trials have no `ug` and no developer sign-in; `model`, the developers' default, is left out, because each
-eval run chooses its model and a managed `model` would outrank that choice; and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is on even
-without a tier. Plus `57-trial-mcp.json`, allowing the run's MCP servers. So trials get the developers' model allowlist (enforced), aliases and coding-agent-mode header, which also replaces the static
+eval run chooses its model; and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` is on even without a tier. Plus `57-trial-mcp.json`,
+allowing the run's MCP servers, and `58-trial-model.json`, which sets env `ANTHROPIC_MODEL` to the run's model. The platform's own managed file on default-image Sandboxes sets env `ANTHROPIC_MODEL` to the published default, and
+managed env outranks the model Harbor passes in. No other drop-in here may set `ANTHROPIC_MODEL` or `CLAUDE_CODE_SUBAGENT_MODEL` (a
+test checks): a later file would override the run's model, or Harbor's subagent model. So trials get the developers' model allowlist (enforced), aliases and coding-agent-mode header, which also replaces the static
 `User-Agent` the platform's own file sets on default-image Sandboxes. A copy of what each run installed is in its output folder
 (`trial-settings/`).
 

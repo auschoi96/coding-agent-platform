@@ -25,10 +25,21 @@ things differ, by design:
 - **Auth:** the key is the Sandbox's own token (`cap-trial`'s), read by `apiKeyHelper`, not `ug auth-token`.
 - **MCP transport:** trials reach the gateway's MCP services over HTTP, through Claude Code's managed MCP config with a
   `headersHelper` that reads the same token; developers go through `ug`'s stdio proxy. Latency and error shapes can differ.
+- **The model:** each eval run sets it in a managed drop-in. The platform's own managed file on default-image Sandboxes sets the published
+  default, which would otherwise win.
 - **Project MCP servers:** the managed MCP config has exclusive control, so a repository's own `.mcp.json` servers don't load in a
   trial, while a developer gets them, subject to the allowlist. No kit task declares any.
 
 Trial MCP calls see `cap-trial`'s data, not a developer's: a server such as Genie One answers from far less.
+
+**`availableModels` with `enforceAvailableModels`** (Claude Code 2.1.312, observed 2026-11-20; gap 77): an unlisted model isn't refused.
+Claude Code silently uses its built-in default instead, through the opus alias (the service your opus alias points at, in its
+1M-context mode). That held in a trial and on a developer client, given as `--model` or as `ANTHROPIC_MODEL`, even with the developer
+drop-in's `model` set. So an unlisted model never runs as the session's model, but the fallback is the costliest service, and nothing
+reports it. Whether subagents are held to the list is untested.
+
+**Subagents in a trial** run the trial's model: Harbor sets `CLAUDE_CODE_SUBAGENT_MODEL` to it. A developer's subagents follow Claude
+Code's own choice and the developer alias mapping.
 
 ## What "not tested" means for the other harnesses
 `ug` installs and launches them and points them at the gateway, so the server-side rows apply to whatever traffic they send through the

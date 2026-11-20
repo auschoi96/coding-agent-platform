@@ -111,9 +111,14 @@ def test_model_mismatches_compare_each_trial_with_the_model_its_row_records(tmp_
     (job / "ok__1" / "agent" / "claude-code.txt").write_text("[claude-code:unrecognized_model] {}\n" + init("cat.cap_gateway.coding_codex"))
     (job / "wrong__1" / "agent").mkdir()
     (job / "wrong__1" / "agent" / "claude-code.txt").write_text(init("cat.cap_gateway.coding_default"))
+    write(job / "suffix__1", result("suffix__1", "task", "c", reward=1.0, harness="claude-code"))
+    (job / "suffix__1" / "agent").mkdir()
+    (job / "suffix__1" / "agent" / "claude-code.txt").write_text(init("cat.cap_gateway.coding_codex[1m]"))
     (job / "refused__1" / "agent").mkdir()
     (job / "refused__1" / "agent" / "claude-code.txt").write_text("Error: model not allowed\n")
     assert init_model(job / "ok__1") == "cat.cap_gateway.coding_codex" and init_model(job / "nolog__1") is None
-    # The builder's rows record cat.cap_gateway.coding_codex: only the trial that ran another model is reported, by its path.
+    # The builder's rows record cat.cap_gateway.coding_codex: the trials that ran another model are reported, by their paths. A context
+    # suffix counts as another model: it marks Claude Code's own default, its fallback for a model that isn't allowed.
     assert model_mismatches(run) == [
+        "2026-01-01__00-00-00/suffix__1: asked cat.cap_gateway.coding_codex, ran cat.cap_gateway.coding_codex[1m]",
         "2026-01-01__00-00-00/wrong__1: asked cat.cap_gateway.coding_codex, ran cat.cap_gateway.coding_default"]
