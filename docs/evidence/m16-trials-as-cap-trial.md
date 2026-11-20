@@ -89,15 +89,65 @@ These differences are by design, and `docs/harness-tiers.md` records them too:
    | 322760109505661 | `model=coding_codex`, outside the allowlist | passed, but the `init` line's model was `coding_default` |
    | 852105923201022 | `model=coding_fast`, allowed (the control) | passed, but the `init` line's model was `coding_default` |
 
-   **Finding: the model parameter was ignored.** The trial drop-ins kept the developers' managed `model` (`coding_default`), which
-   outranks Harbor's choice. So from #148 until the follow-up, a run with a non-default `model` ran `coding_default`. The two rows above
-   record `coding_codex` and `coding_fast` in `harbor_trials.model` but ran `coding_default`. Their `acceptance:*` variants keep them out
-   of every gate slot. Every other run recorded since #148 used the default model, so its label is right. The fix leaves `model` out of
-   the trial drop-ins (`DEVELOPER_ONLY`). After it merges, runs 3 and 3b run again; the allowlist check is pending until then.
+   **Finding: the model parameter was ignored.** The two rows above record `coding_codex` and `coding_fast` in `harbor_trials.model`
+   but ran `coding_default`. Their `acceptance:*` variants keep them out of every gate slot. #149 blamed the developers' managed
+   `model` and left it out of the trial drop-ins. That was wrong, and "The cause" below has the real one. #149's model check is what
+   caught the reruns.
+
+   **The cause** (bisected 2026-11-20). On default-image Sandboxes the platform's own `/etc/claude-code/managed-settings.json` now
+   mirrors the published config: `availableModels`, `enforceAvailableModels`, `modelPicker`, and env `ANTHROPIC_MODEL` = the config's
+   default, `coding_default`. That reverses S3-D4's "not set: ... availableModels" from 2026-11-19, so the change landed after spike S4.
+   Managed env is assigned onto the process environment last (`m2-claude-tiers.md`), so it outranks the `ANTHROPIC_MODEL` Harbor sets.
+
+   | Run | Where | Result |
+   |---|---|---|
+   | 1053225862227666, 138947019484073 | default image, as `cap-trial` | no `claude` on the PATH before Harbor's install, even after the platform's files appear; after Harbor's bootstrap install, `claude --version` = 2.1.312. No wrapper is involved |
+   | local client container (2.1.312, as `cap-probe`) | managed files replaced | `ANTHROPIC_MODEL=coding_fast` ran `coding_fast` under every kit setting: the allowlist and its enforcement, the picker, the developer aliases, the full standard tier, Harbor's env and flags, a fresh `CLAUDE_CONFIG_DIR`. A managed `model: coding_default` doesn't outrank it either |
+   | 715178457321723 | default image, Harbor's install and the trial drop-ins | the platform file has env `ANTHROPIC_MODEL` = `coding_default`; Harbor's launch with `ANTHROPIC_MODEL=coding_fast` ran `coding_default` |
+   | 543131190945329 | the same, plus the fix's `58-trial-model.json` | **F1:** `coding_fast` ran, and the reply succeeded. **F2:** with the file set to `coding_codex`, which is off the allowlist, Claude Code ran `coding_opus[1m]` and succeeded: it wasn't refused |
+
+   **The fix.** `write_trial_settings` writes `58-trial-model.json`, with env `ANTHROPIC_MODEL` set to the run's model. Drop-ins load
+   after the platform's base file and merge env per key, so it wins and leaves the other keys alone. Subagents keep Harbor's own
+   `CLAUDE_CODE_SUBAGENT_MODEL` (process env, the run's model). A test keeps every kit drop-in from setting `ANTHROPIC_MODEL` or
+   `CLAUDE_CODE_SUBAGENT_MODEL`. The model check compares exactly: a suffix such as `[1m]` marks Claude Code's own default, its
+   fallback, so it counts as another model.
+
+   **The allowlist, as observed** (gap 77). `enforceAvailableModels` doesn't refuse an unlisted model. Claude Code silently uses its
+   built-in default instead, through the opus alias, here `coding_opus[1m]`:
+   - in a trial (F2), given as managed env `ANTHROPIC_MODEL`;
+   - on a developer client (the client container as `cap-probe`, 2.1.312, the real developer drop-in, which sets `model:
+     coding_default`), given as `--model` and as `ANTHROPIC_MODEL`. A listed `--model coding_fast` ran as asked.
+
+   So an unlisted model never runs as the session's model (subagents: untested, 3-3), but the fallback is the costliest service, and
+   nothing reports it. This supersedes the earlier
+   client note (`m1-client-e2e.md`) that an unlisted `--model` got past the allowlist; that predates `enforceAvailableModels`. In a
+   trial, the model check fails such a run before anything is recorded.
+
+   **An unannounced platform change.** The platform's managed file had no model settings on 2026-11-19 (spike S4, S3-D4). On
+   2026-11-20 it carried the published config's `availableModels`, `enforceAvailableModels`, `modelPicker` and env `ANTHROPIC_MODEL`.
+   Any env the platform sets outranks what Harbor sets, so PR-O's fingerprints add the platform file's key and env names per run.
+
+   **Scope.** `harbor_trials` rows for Claude Code since 2026-11-19: `coding_default` in 3 as-shipped runs (154 trials) and 1
+   `mcp:system.ai.dbsql` run (2), plus the two mislabeled acceptance rows. The reruns wrote none. Every run between the platform change
+   and today asked for `coding_default` anyway. Custom-image trials have no platform file, so they always ran the Job's model.
    The gates of those two runs record their `primary_model` (a destination model) apart from the slot's `model`, a second record of
    what ran.
 
-   *Pending, the follow-up's acceptance*, written before the reruns, with new variants (`acceptance:allowed-model-2`,
+   *Pending, the acceptance of the fix (`58-trial-model.json`)*, written before its reruns (`acceptance:allowed-model-3`,
+   `acceptance:disallowed-model-3`):
+   - **3b-3, `model=coding_fast`:** the `init` model is exactly `...coding_fast`, the rows record `coding_fast`, and the gateway rows are
+     `coding_fast`. A `coding_default` or `coding_opus` row would be an alias side call: note it;
+   - **3-3, `model=coding_codex`:** the model check fails the run, no rows are written, and the `init` model is anything but
+     `coding_codex`. Check the subagents specifically: Harbor's `CLAUDE_CODE_SUBAGENT_MODEL` is `coding_codex` there, so a
+     `coding_codex` gateway row would mean the allowlist doesn't cover subagents, which belongs under gap 77. The trial runs to the end
+     on the fallback (one Opus smoke trial) before the check fails it;
+   - **3c, `model=coding_opus`** (new): what the `init` line reports for a deliberate Opus run. If it's `...coding_opus[1m]`, the exact
+     check turns every correct Opus run red, and the comparison then has to tell "asked for X, ran X with a context suffix" apart from
+     "asked for Y, fell back to X" before Opus runs can be recorded;
+   - **the first as-shipped run after the merge:** `58` sets `coding_default`, the `init` model matches exactly, rows are written as
+     usual, and the verdict doesn't move. The policy digest changes, but the slot doesn't include it.
+
+   *Earlier criteria* (for #149's reruns 3b-2 and 3-2, both refused by the model check), with new variants (`acceptance:allowed-model-2`,
    `acceptance:disallowed-model-2`), so the mislabeled runs don't become their baseline:
    - **3b, `model=coding_fast`:** the `init` line's model is `coding_fast`, and the run's gateway rows name only `coding_fast` (a
      `coding_default` row would be an alias side call). This rerun is what tells the outcomes apart.

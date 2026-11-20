@@ -98,9 +98,8 @@ def trial_mcp(host: str, fqns: list[str]) -> list[dict]:
 
 
 # Settings of the developer drop-ins that trials can't use. apiKeyHelper runs `ug auth-token`, and trials have no ug (custom images) and
-# no developer sign-in. model is the developers' default, and the Job chooses each run's model (the Job's --model, which Harbor passes to
-# Claude Code as ANTHROPIC_MODEL): kept as a managed setting it outranks that, so a run asked for coding_fast ran coding_default
-# (2026-11-20, run 852105923201022).
+# no developer sign-in. model is the developers' default, and each run chooses its own (write_trial_settings' 58-trial-model.json). A
+# managed model doesn't outrank ANTHROPIC_MODEL (tested 2026-11-20); the platform's managed env ANTHROPIC_MODEL did (below).
 # Everything else passes through, so a new developer setting reaches trials without a change here.
 DEVELOPER_ONLY = ("apiKeyHelper", "model")
 
@@ -116,10 +115,17 @@ def trial_settings(developer: dict, token_command: str) -> dict:
     return settings
 
 
-def write_trial_settings(developer_dir: Path, out: Path, token_command: str, mcp_servers: tuple[str, ...] = ()) -> Path:
+def write_trial_settings(developer_dir: Path, out: Path, token_command: str, mcp_servers: tuple[str, ...] = (),
+                         model: str | None = None) -> Path:
     """Every drop-in in developer_dir, transformed by trial_settings, into out (kept with the run's files, so its digest and content are
-    on record), plus an MCP allowlist entry for each of the trial's servers: the developer allowlist names the published servers only,
-    and a candidate (a component suite's server) must not be filtered out. Allowlists concatenate across drop-ins."""
+    on record), plus:
+    - 57-trial-mcp.json, an MCP allowlist entry for each of the trial's servers: the developer allowlist names the published servers only,
+      and a candidate (a component suite's server) must not be filtered out. Allowlists concatenate across drop-ins.
+    - 58-trial-model.json, env ANTHROPIC_MODEL = the run's model. On default-image Sandboxes the platform's own
+      /etc/claude-code/managed-settings.json sets env ANTHROPIC_MODEL to the published config's default, and managed env outranks the
+      process env Harbor sets, so every trial there ran the default (2026-11-20). Drop-ins load after that file and merge env per key,
+      so this one wins without touching the other env keys. Subagents keep Harbor's own CLAUDE_CODE_SUBAGENT_MODEL (process env).
+    """
     out.mkdir(parents=True, exist_ok=True)
     files = sorted(developer_dir.glob("*.json"))
     if not any("apiKeyHelper" in json.loads(f.read_text()) for f in files):
@@ -129,6 +135,8 @@ def write_trial_settings(developer_dir: Path, out: Path, token_command: str, mcp
     if mcp_servers:
         allowed = {"allowedMcpServers": [{"serverName": name} for name in mcp_servers]}
         (out / "57-trial-mcp.json").write_text(json.dumps(allowed, indent=2) + "\n")
+    if model:
+        (out / "58-trial-model.json").write_text(json.dumps({"env": {"ANTHROPIC_MODEL": model}}, indent=2) + "\n")
     return out
 
 
@@ -273,7 +281,7 @@ def main() -> int:
     local_out = Path("/tmp/harbor-jobs") / run_id
     if a.agent == "claude-code":
         settings_out = write_trial_settings(Path(a.developer_settings), local_out / "trial-settings", SANDBOX_TOKEN_COMMAND,
-                                            tuple(mcp_name(f) for f in mcp))
+                                            tuple(mcp_name(f) for f in mcp), model=a.model.split("/", 1)[-1])
         settings_dirs.insert(0, str(settings_out))
     component_args = [arg for d in skill_dirs for arg in ("--skill", str(d))]
     if mcp and a.agent != "claude-code":

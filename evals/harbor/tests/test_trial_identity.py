@@ -64,6 +64,14 @@ def test_write_trial_settings_allows_the_trials_mcp_servers(tmp_path):
     assert not (harbor_job.write_trial_settings(DEV, tmp_path / "u", SANDBOX_TOKEN_COMMAND) / "57-trial-mcp.json").exists()
 
 
+def test_write_trial_settings_pins_the_runs_model_over_the_platforms(tmp_path):
+    # The platform's managed file on default-image Sandboxes sets env ANTHROPIC_MODEL to the published default; a later drop-in wins.
+    out = harbor_job.write_trial_settings(DEV, tmp_path / "t", SANDBOX_TOKEN_COMMAND, model="c.cap_gateway.coding_fast")
+    assert json.loads((out / "58-trial-model.json").read_text()) == {"env": {"ANTHROPIC_MODEL": "c.cap_gateway.coding_fast"}}
+    assert sorted(f.name for f in out.glob("*.json"))[-1] == "58-trial-model.json"  # after every developer drop-in
+    assert not (harbor_job.write_trial_settings(DEV, tmp_path / "u", SANDBOX_TOKEN_COMMAND) / "58-trial-model.json").exists()
+
+
 def test_write_trial_settings_refuses_a_folder_that_is_not_the_developer_drop_ins(tmp_path):
     with pytest.raises(ValueError, match="no drop-in with an apiKeyHelper"):
         harbor_job.write_trial_settings(REPO / "policies" / "claude" / "standard" / "managed-settings.d", tmp_path / "out", SANDBOX_TOKEN_COMMAND)
@@ -115,3 +123,10 @@ def test_harbor_job_refuses_before_touching_the_workspace(monkeypatch, extra):
         harbor_job.main()
     assert e.value.code == 2
 
+
+
+def test_no_kit_drop_in_sets_the_model_variables_58_pins():
+    # A later-numbered kit file setting either would win over 58-trial-model.json (env merges per key, later files win).
+    for f in sorted((REPO / "policies" / "claude").rglob("*.json")):
+        env = json.loads(f.read_text()).get("env") or {}
+        assert not {"ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"} & set(env), f
