@@ -1,6 +1,6 @@
 resources:
   sql_warehouses:
-    # MLflow reads and annotates the cap-evals traces through a SQL warehouse (MLFLOW_TRACING_SQL_WAREHOUSE_ID).
+    # The eval dashboard, the eval alerts and the command center query through it, and trials' SQL MCP calls may land on it.
     cap_evals_warehouse:
       name: cap-evals
       cluster_size: 2X-Small

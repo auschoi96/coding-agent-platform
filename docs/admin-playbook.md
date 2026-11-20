@@ -220,9 +220,9 @@ has no error-code column), or the budget block (its response is undocumented). T
   the gateway's load on the model service it uses.
 - **Run Codex through the eval harness.** Codex evals are paused: on default-image Sandboxes the platform's managed Codex config outranks the kit's (gap 64), and Harbor starts Codex in bypass mode (gap 47), so Codex trials measure the platform's setup, not yours. They stay paused until trials can run with the kit's Codex config. It has no nightly and no runs after a change; run it by hand only to look,
   and don't read its verdicts as your config's. Job `cap-harbor-codex` (`databricks bundle run cap_harbor_codex`, or `databricks jobs run-now` with `suite`, `model`,
-  `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/calibrated.yaml`, like `cap-harbor-regression`). Its traces
-  hold structure and timing but not the conversation, so there are no reward feedback values: read results from the results
-  table below (`docs/evidence/m6-codex-harbor.md`).
+  `reasoning_effort`, `attempts`, `n_concurrent`) runs a suite with Codex on the org service `coding_codex` (default suite `suites/calibrated.yaml`, like `cap-harbor-regression`). Read results
+  from the results table below (`docs/evidence/m6-codex-harbor.md`). Eval trials export no live traces: every signal comes from Harbor's
+  saved trajectory and the gateway's own usage and trace tables.
 - **Compare models apart from their harnesses (neutral-harness rows).** Job `cap-harbor-terminus` (on demand; `suite`, `model`, `attempts`,
   `n_concurrent`) runs a suite with Harbor's `terminus-2`, a minimal tmux harness, on any org model service (`openai/<catalog>.cap_gateway.<service>`).
   It calls the model from the Job through the gateway's OpenAI-compatible route, the same route for every model, so two of its runs differ only in
@@ -237,7 +237,9 @@ has no error-code column), or the budget block (its response is undocumented). T
   times. `cap_evals.harbor_trial_usage` adds an `outcome` and each trial's gateway rows: requests by status, destination models (a fallback shows as a
   second model) and an estimated list cost; usage rows lag about 25 minutes and billing longer. A trial whose reward isn't valid (sandbox, provider or
   unclassified errors) is not an agent failure: re-run it. Readers come from Terraform `var.eval_readers`. Job `cap-record-trials` records runs that are
-  already in the volume (empty `run_ids` records them all; recorded trials are skipped). Each Harbor job is also one MLflow run in the
+  already in the volume (empty `run_ids` records them all; recorded trials are skipped). The harbor task itself refuses to write a run
+  that already has rows in `harbor_trials`, so a row inserted ahead of it can't stand for a trial: if its error says so and the rows are
+  genuine (an earlier attempt of the same run wrote them), record the run with `cap-record-trials` instead. Each Harbor job is also one MLflow run in the
   `cap-evals` experiment: the variant as params, outcome counts, Harbor's pass@k and tokens as metrics, Harbor's job files as artifacts.
 - **Nightly canary, and runs after a change.** The Claude Code eval Job (`cap-harbor-regression`) runs its default suite, `suites/calibrated.yaml`,
   every night at 07:00 UTC with 5 attempts per task (bundle variables `canary_cron` and `canary_pause_status`); Codex evals are paused (above).

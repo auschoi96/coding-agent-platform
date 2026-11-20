@@ -221,9 +221,13 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
     return rows
 
 
-def append(spark, table: str, rows: list[dict], same: tuple[str, ...] = ()) -> int:
+def append(spark, table: str, rows: list[dict], same: tuple[str, ...] = (), fresh: bool = False) -> int:
     """Append the rows whose trial isn't in the table yet (with the same values in the `same` columns, e.g. the integrity scan's
-    rules_version, which every row shares); returns how many were written."""
+    rules_version, which every row shares); returns how many were written.
+
+    fresh: the caller is the run's first and only writer (the harbor task), so a row already in the table for one of its runs came from
+    somewhere else, such as a trial that could write the table. Skipping it would let that row stand for the trial; raise instead.
+    The backfill (main) keeps skipping, because it re-records runs that are already in the table."""
     if not rows:
         return 0
     existing = set()
@@ -231,6 +235,11 @@ def append(spark, table: str, rows: list[dict], same: tuple[str, ...] = ()) -> i
     for run_id in sorted({r["run_id"] for r in rows}):
         args = {"run": run_id, **{col: rows[0][col] for col in same}}
         existing |= {x.trial_id for x in spark.sql(f"SELECT trial_id FROM {table} WHERE run_id = :run{match}", args=args).collect()}
+    if fresh and existing:
+        raise RuntimeError(f"{table} already has {len(existing)} rows for this run before its first write; not appending, since rows"
+                           " written by something other than this task would stand for its trials. If they are genuine (an earlier"
+                           " attempt of this run wrote them), record the run with the cap-record-trials Job instead, which skips"
+                           " recorded trials; otherwise find out what wrote them before trusting the run.")
     new = [r for r in rows if r["trial_id"] not in existing]
     if not new:
         return 0

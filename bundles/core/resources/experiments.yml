@@ -12,7 +12,8 @@ resources:
       permissions:
         - level: CAN_EDIT
           service_principal_name: ${var.probe_application_id}
-    # Harbor regression eval traces (bundles/evals); the eval Job attaches verifier rewards to them as feedback.
+    # The eval Jobs' MLflow runs, one per Harbor job (bundles/evals, log_run.py). Its trace tables keep the traces of earlier runs; trials
+    # no longer export live traces (M16).
     cap_evals:
       name: ${var.kit_folder}/cap-evals
       trace_location:

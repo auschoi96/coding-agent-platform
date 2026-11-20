@@ -45,7 +45,7 @@ variables:
   eval_application_id:
     description: Application ID of SP cap-eval (output service_principals.eval of infra/terraform/workspace).
   eval_warehouse_id:
-    description: SQL warehouse cap-evals (bundles/core), which MLflow uses to annotate the trial traces.
+    description: SQL warehouse cap-evals (bundles/core), which the eval dashboard and alerts query.
   claude_code_version:
     description: Claude Code version Harbor installs in each trial. Must equal claude_code in config/<target>/client.json (config-check).
     default: "2.1.312"

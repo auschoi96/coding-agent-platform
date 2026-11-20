@@ -8,9 +8,9 @@ resources:
           - ${var.alert_email}
       description: >-
         Advisory regression eval: Harbor runs a suite of coding tasks with Claude Code through the kit gateway, one
-        Databricks Sandbox per trial with the published coding-agent config's MCP servers and skills (parameter shipped_components),
-        then attaches each trial's verifier reward to its trace as MLflow feedback. Each trial is a row in
-        cap_evals.harbor_trials, and the run is an MLflow run in the eval experiment; Harbor's own telemetry is off. Excluded trials
+        Databricks Sandbox per trial with the published coding-agent config's MCP servers and skills (parameter shipped_components).
+        Trials export no live traces: every signal comes from Harbor's saved trajectory and the gateway's own usage and trace tables.
+        Each trial is a row in cap_evals.harbor_trials, and the run is an MLflow run in the eval experiment; Harbor's own telemetry is off. Excluded trials
         (sandbox, transient provider, crashed CLI) are re-run once. The integrity task scans each trial's trajectory for reward hacking
         (upstream fetches, grader access) into cap_evals.harbor_integrity. The quality task scores each from-pr trial's change (scope against the reference, new lint, security and secret findings) into
         cap_evals.harbor_quality, report only. The gate task, which counts a hack as a failure, compares the run with the last 3 earlier runs of the same
@@ -134,8 +134,8 @@ resources:
             - task_key: deploy_check
           environment_key: harbor
           max_retries: 0
-          # Serverless auto-optimization retries a failed task even with max_retries 0 (the rewards task ran twice on
-          # 2026-11-04); a second harbor attempt would re-run every agent trial. Every task here turns it off.
+          # Serverless auto-optimization retries a failed task even with max_retries 0 (a task ran twice on 2026-11-04); a second
+          # harbor attempt would re-run every agent trial. Every task here turns it off.
           disable_auto_optimization: true
           # The regression suite at 5 attempts per task took 34 to 37 minutes on 2026-11-03, including one re-run round after 360-second
           # agent-setup timeouts. The 21-task customer suite at 3 attempts took 37 to 47 minutes, plus about 14 minutes to copy the run
@@ -188,8 +188,6 @@ resources:
               - job-{{job.run_id}}
               - --volume
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
-              - --spans-table
-              - ${var.catalog}.cap_traces.cap_evals_otel_spans
               - --results-table
               - ${var.catalog}.cap_evals.harbor_trials
               - --kit-commit
@@ -331,36 +329,14 @@ resources:
               - "{{job.parameters.change_ref}}"
               - --attempts
               - "{{job.parameters.attempts}}"
-        - task_key: rewards
-          depends_on:
-            - task_key: harbor
-          # Attach whatever finished, even when some trials errored.
-          run_if: ALL_DONE
-          environment_key: mlflow
-          max_retries: 0
-          disable_auto_optimization: true
-          timeout_seconds: 1800
-          python_wheel_task:
-            package_name: cap_kit_evals
-            entry_point: run
-            parameters:
-              - evals/harbor/log_rewards.py
-              - --run-id
-              - job-{{job.run_id}}
-              - --volume
-              - /Volumes/${var.catalog}/cap_evals/harbor_runs
-              - --trace-location
-              - ${var.catalog}.cap_traces.cap_evals
-              - --warehouse-id
-              - ${var.eval_warehouse_id}
 
     cap_harbor_codex:
       name: cap-harbor-codex
       email_notifications: *on_failure_email
       description: >-
         Codex counterpart of cap-harbor-regression: Harbor runs a suite with Codex through the kit gateway's Codex route and the org service
-        coding_codex, one Databricks Sandbox per trial, with the published config's MCP servers and skills. Codex exports traces to the eval trace table, but they hold structure and timing,
-        not the conversation, so there is no rewards task. The kit's Codex policy tier is not installed,
+        coding_codex, one Databricks Sandbox per trial, with the published config's MCP servers and skills. Trials export no live traces.
+        The kit's Codex policy tier is not installed,
         because Harbor always starts Codex in bypass mode, which the tier refuses (gap 47). On default-image sandboxes Codex uses the
         platform's own provider, whose fixed User-Agent misreports the Codex version in the usage rows, and gets its Genie MCP server.
         Results are rows in cap_evals.harbor_trials (gateway usage joined in cap_evals.harbor_trial_usage) and an MLflow run in the eval
@@ -475,8 +451,6 @@ resources:
               - job-{{job.run_id}}
               - --volume
               - /Volumes/${var.catalog}/cap_evals/harbor_runs
-              - --spans-table
-              - ${var.catalog}.cap_traces.cap_evals_otel_spans
               - --results-table
               - ${var.catalog}.cap_evals.harbor_trials
               - --kit-commit
@@ -559,7 +533,7 @@ resources:
         with Harbor) runs a suite with any org model service, one Databricks Sandbox per trial. terminus-2 runs in this Job's process and
         calls the model through litellm on the kit gateway's OpenAI-compatible route (/ai-gateway/mlflow/v1), the same route for every
         model; it installs tmux in each sandbox. Compare its rows with the product rows (cap-harbor-regression, cap-harbor-codex) on the
-        same suite. It has no traces (terminus-2 exports none), so there is no rewards task; the trajectory is in the harbor_runs volume.
+        same suite. Trials export no live traces; the trajectory is in the harbor_runs volume.
         Results, integrity, quality and the gate work as in cap-harbor-regression. Runs on demand only. Claude services fail on this route
         whenever the model reasons (the gateway returns the reasoning inside message.content, which litellm rejects; gap 58), so the
         default is the GPT service.
