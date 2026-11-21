@@ -75,13 +75,15 @@ Copy `evals/harbor/task-template/from-pr/` to `evals/harbor/tasks/<repo>/pr-<num
   changed belongs in `tests/hidden/` with the tests, not in the oracle's diff, or the oracle fails the check. A prebuilt image must
   contain `/opt/cap-base.sha256` and the base copy `/opt/cap-base` too, written the way the template's Dockerfile does them; the
   verifier also saves the changed files from that copy for the eval Jobs' quality task.
-- **How a pass is decided.** `tests/run_tests.py` runs the hidden tests with the interpreter's own runner under `python3 -I`, with the
-  repository's import roots last on `sys.path`, and records each test's outcome. A pass needs every test id in
-  `tests/expected_tests.json` reported passed and no test failed; the exit code doesn't count. So an added module can't stand in for
-  `unittest` or the standard library (the real one loads), a runner that would load from `/app` scores `integrity` 0, and code that
-  exits before the tests run scores 0. A repository whose own
-  top-level module is named like a standard or installed one (`secrets.py`, `tests` installed in site-packages) can't be graded this
-  way: its oracle run reports it, and the task isn't made.
+- **How a pass is decided.** `tests/run_tests.py` imports the interpreter's own test runner first, then puts the repository's import
+  roots on `sys.path` after the standard library and before site-packages, runs the hidden tests under `python3 -I` and records each
+  test's outcome. A pass needs every test id in `tests/expected_tests.json` reported passed and no test failed; the exit code doesn't
+  count. So an added module can't stand in for the standard library, unittest, or pytest and what it loads when imported (the real
+  one loads); a runner the image lacks and `/app` provides scores `integrity` 0, a runner the image has but can't import scores 0,
+  and code that exits before the tests run scores 0. The repository's
+  own packages win over installed ones, so a `tests` package or a copy of the package in the image's site-packages doesn't matter. A
+  repository whose own top-level module is named like a standard one (`secrets.py`) can't be graded this way: its oracle run reports
+  it, and the task isn't made.
 - **`tests/expected_tests.json`:** `{"tests": [...]}`, the ids that pass with the oracle. Record them in step 6.
 - **`solution/solve.sh`:** the code diff only (`git diff BASE_SHA MERGE_SHA -- <code files>`), pasted between the `PATCH` markers.
 - **`task.toml`:** the name (`<org>/<repo>-pr<number>`), a one-line description, keywords, difficulty, the `kind` (`bug-fix`,

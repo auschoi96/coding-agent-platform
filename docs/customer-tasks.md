@@ -64,13 +64,15 @@ only within the same set of tasks (the suite digest), so adding or changing a ta
 - Sandboxes don't restrict network egress (gap 48), so an agent could look up a public project's fix online. The integrity checks
   (M6 Phase 2) are meant to catch that.
 - A pass is each expected test reported passed by the verifier's own runner, not the test command's exit code, and an added module
-  can't stand in for `unittest` or the standard library: the real one loads. What stays open: the tests run in
-  the same process as the agent's code, so code written to forge the runner's results (rather than exit early or shadow a module)
-  isn't ruled out by the verifier. The eval Jobs' trajectory scan and integrity review are the check there.
+  can't stand in for the standard library, unittest, or pytest and what it loads when imported: the real one loads. What stays open:
+  the tests run in the same process as the agent's code, and so would an added module named like another installed package that the
+  tests or pytest load while they run (none of pytest's did in the kit's check), so code written to forge the runner's results
+  (rather than exit early or shadow a module) isn't ruled out by the verifier. The eval Jobs' trajectory scan and integrity review are the check there.
 - A test that fails or is skipped with the pull request's own change (an expected failure, say) isn't among the ids a pass needs, so
   an agent's change to it doesn't count either way.
-- A repository whose own top-level module is named like a standard or installed one (a `secrets.py`, or a `tests` package that's also
-  installed) can't be graded by the template's runner: the oracle's run shows it, and its tasks can't be made this way.
+- A repository whose own top-level module is named like a standard one (a `secrets.py`) can't be graded by the template's runner: the
+  oracle's run shows it, and its tasks can't be made this way. Where a repository package and an installed one share a name, the
+  repository's wins.
 - SQL and data-pipeline changes rarely come with tests that run offline, so most of them make no task this way. Tasks graded on
   Databricks itself are planned, with the merged version's output on fixture data as the answer. Until then, cover that work with a
   component task for your SQL MCP server: copy the kit's pattern (`evals/kit-tests/tasks/components/mcp-sql`, two tasks over a fixture
