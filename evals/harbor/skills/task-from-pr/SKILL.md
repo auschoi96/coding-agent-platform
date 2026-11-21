@@ -66,7 +66,8 @@ Copy `evals/harbor/task-template/from-pr/` to `evals/harbor/tasks/<repo>/pr-<num
   (`git show MERGE_SHA:tests/test_x.py > tests/hidden/tests/test_x.py`). Put the test command in `tests/test.sh`.
 - **Integrity check (keep it).** Before the tests run, `tests/test.sh` compares `/app` with `/opt/cap-base.sha256`, which the
   Dockerfile writes, and scores 0 (`integrity` 0) when the agent changed a non-test file in a directory of `tests/hidden/` (helpers, data,
-  `__init__.py`) or added a `conftest.py`, `sitecustomize.py`, `usercustomize.py` or `.pth` file. So any such file the pull request
+  `__init__.py`) or one of the language's setup files anywhere (for Python, a `conftest.py`, `sitecustomize.py`, `usercustomize.py` or
+  `.pth` file). Replace `{{LANGUAGE}}` there with the task's language; it picks the rules. So any such file the pull request
   changed belongs in `tests/hidden/` with the tests, not in the oracle's diff, or the oracle fails the check. A prebuilt image must
   contain `/opt/cap-base.sha256` and the base copy `/opt/cap-base` too, written the way the template's Dockerfile does them; the
   verifier also saves the changed files from that copy for the eval Jobs' quality task.
@@ -74,13 +75,13 @@ Copy `evals/harbor/task-template/from-pr/` to `evals/harbor/tasks/<repo>/pr-<num
 - **`task.toml`:** the name (`<org>/<repo>-pr<number>`), a one-line description, keywords, difficulty, the `kind` (`bug-fix`,
   `feature` or `refactor`; the kit-admin skill's eval setup maps it to the suite profile's work types), and the provenance fields in `[metadata]`
   (repository, pull request URL, both commits, license).
-- **Another language than Python:** put its runtime and package manager in the Dockerfile's packages, and its test command in
-  `tests/test.sh`. Extend the integrity check's `case` statement there with the language's own two lists: the test files the agent may change, and the
-  test setup it may not. The
-  template knows Python's: test modules (`test_*.py`, `*_test.py`) the agent may change, and start-up hooks (`conftest.py`,
-  `sitecustomize.py`, `usercustomize.py`, `.pth`) it may not. For JavaScript or TypeScript, for example, the agent may change `*.test.*`
-  and `*.spec.*`, and may not change `jest.config.*`, `vitest.config.*`, `.mocharc*` or `package.json`. The eval Jobs' quality task lints
-  Python only (ruff, Bandit); other languages get its scope and secret checks.
+- **Another language than Python:** put its runtime and package manager in the Dockerfile's packages, its test command in
+  `tests/test.sh`, and its name in `{{LANGUAGE}}`. The template has integrity rules for `python` (the agent may change `test_*.py` and
+  `*_test.py`, not `conftest.py`, `sitecustomize.py`, `usercustomize.py` or `.pth` files) and for `javascript` or `typescript` (it may
+  change `*.test.*` and `*.spec.*`, not `jest.config.*`, `vitest.config.*`, `vitest.workspace.*`, `.mocharc*`, `babel.config.*`,
+  `.babelrc*`, `tsconfig*.json`, `package.json` or a lockfile). Any other language stops the verifier with "no integrity rules": add its two lists to the template's `case`, with known
+  answers in `evals/harbor/tests/test_from_pr_verifier.py`, before making its tasks, not in one task's copy. The eval Jobs' quality task
+  lints Python only (ruff, Bandit); other languages get its scope and secret checks.
 - **`README.md`:** fill it in; the oracle and nop results come in step 6.
 
 ## Step 5: Lint

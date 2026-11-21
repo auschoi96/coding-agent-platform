@@ -9,7 +9,7 @@ one source, your merged pull requests. Each merged pull request that fixed a bug
 - **the agent** gets your repository just before the pull request (no history) and an issue-style description of the problem (for
   feature work, a specification of the new behavior);
 - **the grader** is the pull request's own tests, run in a separate sandbox the agent can't touch. It scores 0 if the agent changed the
-  test setup around them (test helpers, data, `conftest.py` and other Python start-up hooks), and records that as `integrity` 0;
+  test setup around them (test helpers, data, and the language's setup files: `conftest.py` and other Python start-up hooks, or `package.json` and the test runner's config for JavaScript and TypeScript), and records that as `integrity` 0;
 - **the check that the task measures something:** the pull request's own diff must score 1 (the oracle) and doing nothing must score 0
   (the null agent), on Databricks, before the task counts.
 
@@ -63,5 +63,15 @@ only within the same set of tasks (the suite digest), so adding or changing a ta
   Your own private history doesn't have this problem.
 - Sandboxes don't restrict network egress (gap 48), so an agent could look up a public project's fix online. The integrity checks
   (M6 Phase 2) are meant to catch that.
-- The verifier's integrity check covers test setup files only. Code under test that patches the test framework when it is imported
-  isn't caught by it.
+- The verifier's integrity check covers test setup files only, and a pass is the test command's exit code. So two shortcuts aren't
+  caught yet: a module the agent adds that shadows the test runner (an `unittest.py` in the repository root runs instead of Python's),
+  and code under test that exits with 0 when it is imported (`os._exit(0)`), before any test runs. Both score 1 with no test run.
+  Python's tasks are affected, the kit's stand-in tasks included. A stricter verifier (one that also checks for added modules that shadow
+  the test runner, and reads the runner's own summary of how many tests ran) is the kit's next change to this template.
+- SQL and data-pipeline changes rarely come with tests that run offline, so most of them make no task this way. Tasks graded on
+  Databricks itself are planned, with the merged version's output on fixture data as the answer. Until then, cover that work with a
+  component task for your SQL MCP server: copy the kit's pattern (`evals/kit-tests/tasks/components/mcp-sql`, two tasks over a fixture
+  view) into `evals/harbor/tasks/components/`.
+- The template's integrity rules cover Python and JavaScript or TypeScript. The kit has proved Python tasks only: bug fixes and feature
+  work, from its stand-in. For JavaScript and TypeScript, the eval Jobs' trajectory scan doesn't know the test runners' skip markers
+  (`it.skip`, `describe.skip`, `test.todo`, `xit`), and the quality task counts their test files as code.
