@@ -293,8 +293,8 @@ step; the usual ones are the admins membership of the wrong `cap-ci` (compare ID
 ## 2. Put your values in the repository
 **Runs as:** you, in a branch of your clone and the terminal from step 0. No workspace calls.
 
-**Changes, costs, undo:** adds the environment's folder `config/$KIT_ENV/` (your values in `config/$KIT_ENV/kit.yaml`) and one target per
-bundle, all in your clone; nothing in the workspace, nothing costs anything. Undo: `git switch main`, delete the branch,
+**Changes, costs, undo:** adds the environment's folder `config/$KIT_ENV/` (your values in `config/$KIT_ENV/kit.yaml`) in your clone;
+nothing in the workspace, nothing costs anything. Undo: `git switch main`, delete the branch,
 and remove the new files (`git clean -n` lists them first).
 
 **Done when** (read-only, in the clone):
@@ -302,10 +302,10 @@ and remove the new files (`git clean -n` lists them first).
 source ~/cap-values.sh && cd "$KIT_REPO"
 echo "kit.yaml for $KIT_ENV names your catalog: $(test "$(yq -r .catalog config/$KIT_ENV/kit.yaml 2>/dev/null)" = "$KIT_CATALOG" && echo true || echo false)"
 echo "kit.yaml for $KIT_ENV names your kit folder: $(test "$(yq -r .kit_folder config/$KIT_ENV/kit.yaml 2>/dev/null)" = "$KIT_FOLDER" && echo true || echo false)"
-for b in core admin telemetry evals; do echo "bundles/$b has target $KIT_ENV: $(yq -r ".targets | has(\"$KIT_ENV\")" bundles/$b/databricks.yml)"; done
+echo "kit.yaml for $KIT_ENV gives every bundle its values: $(test "$(echo 'jsonencode(local.problems)' | terraform -chdir=infra/terraform/workspace/modules/bundle-vars console -var "environment=$KIT_ENV" -var "repo=$PWD")" = '"[]"' && echo true || echo false)"
 ```
 
-**Do.** Run each block once; to redo one, first delete what it made (the `$KIT_ENV` file or folders, or the target it appended).
+**Do.** Run each block once; to redo one, first delete what it made (the `$KIT_ENV` file or folders).
 
 The coding-agent config and the client versions: copy the kit's `config/dev` folder and swap in your catalog and host. The developers'
 managed files (the Claude Code routing, MCP allowlist and tracing drop-ins, the Codex managed config and model catalog) aren't copied:
@@ -332,6 +332,15 @@ ci_client_id: "$CAP_CI_APP_ID"
 probe_client_id: "$CAP_PROBE_APP_ID"
 eval_client_id: "$CAP_EVAL_APP_ID"
 trial_client_id: "$CAP_TRIAL_APP_ID"
+bundles:
+  admin:
+    admin_user: "$KIT_ADMIN_EMAIL"
+  telemetry:
+    alert_email: "$KIT_ADMIN_EMAIL"
+  evals:
+    alert_email: "$KIT_ADMIN_EMAIL"
+    integrity_reviewers: "$KIT_ADMIN_EMAIL"
+    session_reviewers: "$KIT_ADMIN_EMAIL"
 terraform:
   eval_job_deployers: []
   obs_readers: ["$KIT_ADMIN_EMAIL"]
@@ -343,12 +352,12 @@ terraform:
 EOF
 ```
 
-`admin_app_name` gives the command center's service principal its read-only grants in step 4. To skip the app, leave that line out,
-and skip its bundle target below and its deploy in step 3. If you created `cap-image-publisher`, also run
+`admin_app_name` gives the command center's service principal its read-only grants in step 4. To skip the app, leave that line out
+and skip its deploy in step 3 (keep `bundles.admin`: the values check reads every bundle). If you created `cap-image-publisher`, also run
 `echo "image_publisher_client_id: \"$CAP_IMAGE_PUBLISHER_APP_ID\"" >> config/$KIT_ENV/kit.yaml`, and for
 `cap-provisioning`, `echo "provisioning_client_id: \"$CAP_PROVISIONING_APP_ID\"" >> config/$KIT_ENV/kit.yaml` (both are top-level
-keys). If you add eval reviewers later, add each one to `terraform.eval_readers` and to the evals target's `integrity_reviewers` or
-`session_reviewers` (the online review: they read developers' prompts and replies there).
+keys). If you add eval reviewers later, add each one to `terraform.eval_readers` and to `bundles.evals.integrity_reviewers` or
+`bundles.evals.session_reviewers`, comma-separated (the online review: they read developers' prompts and replies there).
 
 The model pickers show each org service by its name ("coding_default" as "Coding default"). To give one a label instead, add a
 top-level `model_labels` mapping, as `config/dev/kit.yaml` does: `coding_default: "Coding default (Claude Sonnet 5.5)"`. Codex's model
@@ -356,7 +365,7 @@ catalog has an entry for GPT-6.1 Sol, the backing model of the kit's `coding_cod
 added first (`docs/gaps.md`, gap 39), or Terraform's plan in step 4 stops and names it.
 
 The `dev` config also lists the kit workspace's own extra services (`bundles/core/resources/model_services_dev.yml`), which your target
-doesn't create. Keep only the kit's three; a default that names another model goes back to the kit's (`coding_fast` for Haiku,
+doesn't create. Keep only the kit's three (target `kit` creates those); a default that names another model goes back to the kit's (`coding_fast` for Haiku,
 `coding_default` otherwise), so Claude Code's model aliases keep pointing at a service it may use. Add your own services later as in
 `docs/admin-playbook.md` section 6 ("Model"):
 
@@ -371,76 +380,19 @@ grep -rhoE '(cap_gateway|system[.]ai)[.][a-z0-9_-]+' config/$KIT_ENV | sort -u
 The last line prints the three `cap_gateway.coding_*` names and `system.ai.genie_one_mcp`.
 
 Leave `config/$KIT_ENV/kill-switch.json` with its empty list. `config/$KIT_ENV/client.json` came with the copy: the versions of `ug`,
-Claude Code, Codex and the Databricks CLI for your developers' machines (step 8). Keep the kit's for a first install: the evals target
-below uses the same Claude Code and Codex versions, and config-check fails a pull request where they differ (`docs/admin-playbook.md`
+Claude Code, Codex and the Databricks CLI for your developers' machines (step 8). Keep the kit's for a first install: the eval Jobs install
+the same Claude Code and Codex versions (`bundles/evals`' defaults, or `bundles.evals.claude_code_version` and `codex_version` in your
+`kit.yaml`), and config-check fails a pull request where they differ (`docs/admin-playbook.md`
 section 6 has how to change one).
 
-Next, one bundle target per bundle. Each `databricks.yml` also has a `dev` target, marked default, that points at the kit's own
-workspace. Leave it alone, and **always pass `-t $KIT_ENV`** as every command below does. Name each target `$KIT_ENV`, as below:
-the eval Jobs give trials the drop-ins in `policies/claude/<target>/`.
-
-```bash
-cat >> bundles/core/databricks.yml <<EOF
-  $KIT_ENV:
-    workspace:
-      host: $KIT_HOST
-      root_path: \${var.kit_folder}/.bundle/\${bundle.name}/\${bundle.target}
-    variables:
-      kit_folder: $KIT_FOLDER
-      catalog: $KIT_CATALOG
-      ci_application_id: $CAP_CI_APP_ID
-      probe_application_id: $CAP_PROBE_APP_ID
-      eval_application_id: $CAP_EVAL_APP_ID
-      trial_application_id: $CAP_TRIAL_APP_ID
-EOF
-cat >> bundles/admin/databricks.yml <<EOF
-  $KIT_ENV:
-    workspace:
-      host: $KIT_HOST
-      root_path: \${var.kit_folder}/.bundle/\${bundle.name}/\${bundle.target}
-    variables:
-      kit_folder: $KIT_FOLDER
-      catalog: $KIT_CATALOG
-      warehouse_id:
-        lookup:
-          warehouse: cap-evals
-      probe_application_id: $CAP_PROBE_APP_ID
-      admin_user: $KIT_ADMIN_EMAIL
-EOF
-cat >> bundles/telemetry/databricks.yml <<EOF
-  $KIT_ENV:
-    workspace:
-      host: $KIT_HOST
-      root_path: \${var.kit_folder}/.bundle/\${bundle.name}/\${bundle.target}
-    variables:
-      kit_folder: $KIT_FOLDER
-      catalog: $KIT_CATALOG
-      warehouse_id: $KIT_WAREHOUSE_ID
-      alert_email: $KIT_ADMIN_EMAIL
-EOF
-cat >> bundles/evals/databricks.yml <<EOF
-  $KIT_ENV:
-    workspace:
-      host: $KIT_HOST
-      root_path: \${var.kit_folder}/.bundle/\${bundle.name}/\${bundle.target}
-    variables:
-      kit_folder: $KIT_FOLDER
-      catalog: $KIT_CATALOG
-      ci_application_id: $CAP_CI_APP_ID
-      eval_application_id: $CAP_EVAL_APP_ID
-      trial_application_id: $CAP_TRIAL_APP_ID
-      trial_secret: $KIT_CATALOG.cap_secrets.cap_trial_oauth
-      eval_warehouse_id:
-        lookup:
-          warehouse: cap-evals
-      alert_email: $KIT_ADMIN_EMAIL
-      integrity_reviewers: $KIT_ADMIN_EMAIL
-      session_reviewers: $KIT_ADMIN_EMAIL
-EOF
-```
-
-`cap-evals` is the warehouse `bundles/core` creates in step 3; the admin and evals targets look up its ID by name. Commit the branch: it's your
-installation's configuration.
+The bundles need no target of your own. Each `databricks.yml` has two: `dev`, marked default, for the kit's own workspace, and `kit`
+for every other environment. `kit` takes the workspace from the identity that deploys it and every value from your `kit.yaml`:
+`infra/terraform/workspace/modules/bundle-vars` maps its keys to each bundle's variables, and the `bundles:` section above holds the
+values only one bundle reads. The command center and the evals find the `cap-evals` warehouse, which `bundles/core` creates in step 3,
+by name. So **every bundle command below passes `-t kit`**, never the default. A bundle variable with a default can be set under
+`bundles:` too: `canary_pause_status: "UNPAUSED"` under `evals` turns on the daily canary, and its cost. The `kit` target creates the
+kit's three model services only; one of your own needs a target named after your environment (config-check names a service the
+config lists that `bundles/core` doesn't create). Commit the branch: it's your installation's configuration.
 
 **CI** is your git provider's, so adapting it is up to you; for a first install, skip it and run steps 3 to 5 from your machine. The
 workflows under `.github/workflows/` carry the kit's own workspace values in their `env:` blocks. To adapt them:
@@ -448,8 +400,8 @@ workflows under `.github/workflows/` carry the kit's own workspace values in the
 - set the Terraform state connection (`PG_CONN_STR`, available after step 3) and `TF_VAR_environment` (the kit's is `dev`) in
   `terraform-workspace.yml`;
 - replace the registry, the image schema and `PUBLISHER_CLIENT_ID` in `sandbox-images.yml`;
-- pass `-t <env>` to the bundle commands in `bundles.yml`, `bundle run cap_admin` included, before its first run: without it, the
-  workflow plans and deploys the `dev` target. Without the command center, take `admin` out of its `BUNDLES` and remove that step and
+- set `KIT_ENVIRONMENT` in `bundles.yml`'s `env:` to your environment before its first run: its Bundle values step gives every bundle
+  command your values and the target (`kit`). Left at `dev`, the workflow plans and deploys the kit's own workspace's values. Without the command center, take `admin` out of its `BUNDLES` and remove that step and
   its record step;
 - in `policy-accept.yml` and `probes.yml`, set the render step's `environments: dev` to your environment, and the client image's
   (`clients/Dockerfile`) `clients/rendered/policies/*/dev/` paths to it: they test with dev's rendered client files;
@@ -502,12 +454,32 @@ mkdir -p .kit-admin && export KIT_OUT=$PWD/.kit-admin
 databricks current-user me -o json | jq -r .displayName
 ```
 
+Either way, then write your bundle values for the commands below (Terraform, `jq` and `yq`; no changes in the workspace). It first
+clears any `BUNDLE_VAR_*` the terminal already has and the values files of an earlier run, then writes new ones only if `kit.yaml`
+gives every bundle its values and this terminal is signed in to `kit.yaml`'s workspace (target `kit` deploys wherever the terminal
+is). The last line says `bundle values written`; otherwise it prints what to fix (in `config/$KIT_ENV/kit.yaml`, or the terminal's
+sign-in), and the bundle commands below stop at the missing file. Fix it and run the block again.
+
+```bash
+for v in $(env | sed -n 's/^\(BUNDLE_VAR_[^=]*\)=.*/\1/p'); do unset $v; done
+m=infra/terraform/workspace/modules/bundle-vars && mkdir -p "$KIT_OUT/bundle-vars" && find "$KIT_OUT/bundle-vars" -name '*.env' -delete
+p=$(echo 'jsonencode(local.problems)' | terraform -chdir=$m console -var "environment=$KIT_ENV" -var "repo=$PWD")
+have=$(databricks auth describe -o json | jq -r .details.host) && want=$(yq -r .workspace_host config/$KIT_ENV/kit.yaml)
+if [ "$p" = '"[]"' ] && [ "${have%/}" = "${want%/}" ]; then
+  v=$(echo 'jsonencode(local.vars)' | terraform -chdir=$m console -var "environment=$KIT_ENV" -var "repo=$PWD")
+  for b in core admin telemetry evals; do echo "$v" | jq -r --arg b $b 'fromjson | .[$b] | to_entries[] | "export BUNDLE_VAR_\(.key)=\(.value | @sh)"' > "$KIT_OUT/bundle-vars/$b.env"; done
+  echo "bundle values written: $KIT_ENV in $want"
+else
+  echo "not written. kit.yaml's problems: $p. This terminal is signed in to $have; kit.yaml's workspace is $want."
+fi
+```
+
 Each deploy below comes after its own plan: validate and plan, read the plan, then deploy. Output goes to `.kit-admin/` in the clone
 (add `.kit-admin/` to `.git/info/exclude` so it stays out of commits). Validate and plan `bundles/core`:
 
 ```bash
-(cd bundles/core && databricks bundle validate --strict -t $KIT_ENV) > "$KIT_OUT/step3-output.txt" 2>&1; echo "validate exit: $?"
-(cd bundles/core && databricks bundle plan -t $KIT_ENV) > "$KIT_OUT/plan-core-$KIT_ENV.txt" 2>&1; echo "plan exit: $?"
+(cd bundles/core && . "$KIT_OUT/bundle-vars/core.env" && databricks bundle validate --strict -t kit) > "$KIT_OUT/step3-output.txt" 2>&1; echo "validate exit: $?"
+(cd bundles/core && . "$KIT_OUT/bundle-vars/core.env" && databricks bundle plan -t kit) > "$KIT_OUT/plan-core-$KIT_ENV.txt" 2>&1; echo "plan exit: $?"
 ```
 
 **Stop here** and read `.kit-admin/plan-core-<env>.txt`: a first install only creates. Stop on any delete or recreate (playbook
@@ -515,21 +487,21 @@ section 2). Then deploy core
 and check that `cap-ci` owns the services (your own profile can't read them until step 4's grants):
 
 ```bash
-(cd bundles/core && databricks bundle deploy -t $KIT_ENV) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy exit: $?"
+(cd bundles/core && . "$KIT_OUT/bundle-vars/core.env" && databricks bundle deploy -t kit) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy exit: $?"
 for s in coding_default coding_fast coding_codex; do echo "$s is owned by cap-ci: $(databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.$s -o json | jq --arg a "$CAP_CI_APP_ID" '.effective_owner == $a')"; done
 ```
 
 Then the command center: validate and plan, read the plan, deploy and start it:
 
 ```bash
-(cd bundles/admin && databricks bundle validate --strict -t $KIT_ENV) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "validate exit: $?"
-(cd bundles/admin && databricks bundle plan -t $KIT_ENV) > "$KIT_OUT/plan-admin-$KIT_ENV.txt" 2>&1; echo "plan exit: $?"
+(cd bundles/admin && . "$KIT_OUT/bundle-vars/admin.env" && databricks bundle validate --strict -t kit) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "validate exit: $?"
+(cd bundles/admin && . "$KIT_OUT/bundle-vars/admin.env" && databricks bundle plan -t kit) > "$KIT_OUT/plan-admin-$KIT_ENV.txt" 2>&1; echo "plan exit: $?"
 ```
 
 **Stop here** and read `.kit-admin/plan-admin-<env>.txt` (a first install only creates), then deploy and start the app:
 
 ```bash
-(cd bundles/admin && databricks bundle deploy -t $KIT_ENV && databricks bundle run cap_admin -t $KIT_ENV) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy and run exit: $?"
+(cd bundles/admin && . "$KIT_OUT/bundle-vars/admin.env" && databricks bundle deploy -t kit && databricks bundle run cap_admin -t kit) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy and run exit: $?"
 ```
 
 The app's `bundle run` deploys its code. A later `bundle deploy` ships new code only when the app's own settings change, so run
@@ -629,20 +601,20 @@ the eval Jobs read (the Claude Code policy tiers, `config/`, the model services 
 workspace, serverless reads of `/Workspace` files can fail for hours (`docs/evidence/m15-evals-from-volume.md`). In the same terminal:
 
 ```bash
-(cd bundles/telemetry && databricks bundle validate --strict -t $KIT_ENV) > "$KIT_OUT/step5-output.txt" 2>&1; echo "telemetry validate exit: $?"
-(cd bundles/telemetry && databricks bundle plan -t $KIT_ENV) > "$KIT_OUT/plan-telemetry-$KIT_ENV.txt" 2>&1; echo "telemetry plan exit: $?"
-(cd bundles/evals && databricks bundle validate --strict -t $KIT_ENV) >> "$KIT_OUT/step5-output.txt" 2>&1; echo "evals validate exit: $?"
-(cd bundles/evals && databricks bundle plan -t $KIT_ENV) > "$KIT_OUT/plan-evals-$KIT_ENV.txt" 2>&1; echo "evals plan exit: $?"
+(cd bundles/telemetry && . "$KIT_OUT/bundle-vars/telemetry.env" && databricks bundle validate --strict -t kit) > "$KIT_OUT/step5-output.txt" 2>&1; echo "telemetry validate exit: $?"
+(cd bundles/telemetry && . "$KIT_OUT/bundle-vars/telemetry.env" && databricks bundle plan -t kit) > "$KIT_OUT/plan-telemetry-$KIT_ENV.txt" 2>&1; echo "telemetry plan exit: $?"
+(cd bundles/evals && . "$KIT_OUT/bundle-vars/evals.env" && databricks bundle validate --strict -t kit) >> "$KIT_OUT/step5-output.txt" 2>&1; echo "evals validate exit: $?"
+(cd bundles/evals && . "$KIT_OUT/bundle-vars/evals.env" && databricks bundle plan -t kit) > "$KIT_OUT/plan-evals-$KIT_ENV.txt" 2>&1; echo "evals plan exit: $?"
 ```
 
 **Stop here** and read both plans (a first install only creates). Then deploy each:
 
 ```bash
-(cd bundles/telemetry && databricks bundle deploy -t $KIT_ENV) >> "$KIT_OUT/step5-output.txt" 2>&1; echo "telemetry deploy exit: $?"
+(cd bundles/telemetry && . "$KIT_OUT/bundle-vars/telemetry.env" && databricks bundle deploy -t kit) >> "$KIT_OUT/step5-output.txt" 2>&1; echo "telemetry deploy exit: $?"
 ```
 
 ```bash
-(cd bundles/evals && databricks bundle deploy -t $KIT_ENV) >> "$KIT_OUT/step5-output.txt" 2>&1; echo "evals deploy exit: $?"
+(cd bundles/evals && . "$KIT_OUT/bundle-vars/evals.env" && databricks bundle deploy -t kit) >> "$KIT_OUT/step5-output.txt" 2>&1; echo "evals deploy exit: $?"
 ```
 
 **Done when** (read with your profile, in your own terminal):
@@ -687,7 +659,7 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
 - **Evals,** if you deployed them: in the `cap-ci` terminal, run the oracle, which applies each task's reference solution. It checks
   Sandboxes, verifiers and the eval tables without spending model tokens:
   ```bash
-  (cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/smoke.yaml,agent=oracle,attempts=1)
+  (cd bundles/evals && . "$KIT_OUT/bundle-vars/evals.env" && databricks bundle run cap_harbor_regression -t kit --params suite=suites/smoke.yaml,agent=oracle,attempts=1)
   ```
   The smoke suite is one small task written for the kit (`cap/fix-median`); its trial replays the task's Dockerfile, so Sandboxes need
   outbound access to the Ubuntu package archive, and it takes a few minutes. Once the run has finished (check once, not in a loop), the "latest oracle run per suite" line of the Done when block should show every
@@ -696,9 +668,10 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
   Then check the default suite the same way with `suite=suites/calibrated.yaml,agent=oracle,attempts=1` (10 Terminal-Bench 2.0 tasks; no task
   images: each trial replays the task's Dockerfile, so Sandboxes need outbound access to the Ubuntu package archive). Both scheduled runs
   ship paused, because they spend model tokens: the nightly run about $4.30 a night, and the run after a change the same each time (Claude Code only: Codex evals are paused).
-  Turning one on is how you accept that cost. Once both checks pass, set `canary_pause_status: UNPAUSED` in the evals target to start the
-  nightly run, and `change_eval_pause_status: UNPAUSED` to run the Claude Code eval Job after every applied change (`docs/admin-playbook.md`,
-  "Nightly canary, and runs after a change"); then deploy `bundles/evals` again.
+  Turning one on is how you accept that cost. Once both checks pass, set `canary_pause_status: "UNPAUSED"` under `bundles.evals` in
+  `config/$KIT_ENV/kit.yaml` to start the nightly run, and `change_eval_pause_status: "UNPAUSED"` to run the Claude Code eval Job after
+  every applied change (`docs/admin-playbook.md`, "Nightly canary, and runs after a change"); then write the bundle values again (step
+  3's block) and deploy `bundles/evals` again.
 - **Sessions and online evals:** every coding-agent session through the gateway lands in `cap_obs.agent_sessions` once its usage row
   and its spans have landed (about 25 minutes; up to an hour on a new trace table). After a `ug claude` or `ug codex` session, or an eval
   run with a real agent, check once after the wait (not in a loop), in your own terminal:
@@ -718,13 +691,13 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
   databricks grants update schema system.lakeflow --json "{\"changes\": [{\"principal\": \"$KIT_ADMIN_EMAIL\", \"add\": [\"USE_SCHEMA\", \"SELECT\"]}]}"
   ```
   The deploy history and secret expiry panels fill in once CI runs (`cap_obs.ci_runs`) and you record a secret (section 9). Who else may
-  open the app: `admin_user` in the admin target, plus workspace admins; add a group under the app's `permissions` in
+  open the app: `admin_user` under `bundles.admin` in `config/$KIT_ENV/kit.yaml`, plus workspace admins; add a group under the app's `permissions` in
   `bundles/admin/resources/app.yml`. `bundles/core` manages `cap-evals`'s permissions, so a grant made in the UI or the API disappears at the next core deploy: add other viewers under the warehouse's `permissions` in `bundles/core/resources/sql_warehouses.yml` and deploy core.
 - **Sharing:** admins see both dashboards. Other readers need the dashboards shared with them, plus `CAN USE` on the warehouse each one
   queries with the reader's own rights: `KIT_WAREHOUSE_ID` for the usage dashboard, `cap-evals` for the eval dashboard. For `cap-evals`,
   use the bundle (the command center bullet above says why).
-- **Usage alerts** (optional, see the costs above): add `alert_pause_status: UNPAUSED` under `variables:` in your telemetry target and
-  deploy `bundles/telemetry` again. They email `KIT_ADMIN_EMAIL` when the gateway's success rate burns its error budget, time to first
+- **Usage alerts** (optional, see the costs above): add `alert_pause_status: "UNPAUSED"` under `bundles.telemetry` in
+  `config/$KIT_ENV/kit.yaml`, write the bundle values again (step 3's block) and deploy `bundles/telemetry` again. They email `KIT_ADMIN_EMAIL` when the gateway's success rate burns its error budget, time to first
   byte is high, usage rows stop arriving, or one requester sends more than 1,000 requests in an hour (`bundles/telemetry/README.md`).
   Turn them on after the gateway call above has reached the usage table, or the freshness alert fires once on the empty table.
 - **Probes and policy checks** (once CI is set up): run `.github/workflows/probes.yml` and, on a pull request touching `policies/**`,
@@ -924,7 +897,7 @@ model change.
   ```
   It prints `SUCCEEDED`. The table is append-only: a secret recorded twice just has two rows, and the command center reads the latest per secret.
 - **No other long-lived credentials:** Jobs mint their own runtime tokens, and developers' `ug` sessions use OAuth.
-- **If an SP is deleted:** create it again (step 1), put the new application ID in `config/<env>/kit.yaml` and the bundle targets, and
+- **If an SP is deleted:** create it again (step 1), put the new application ID in `config/<env>/kit.yaml` (the bundles read it there too), and
   redeploy in the order above. A deleted `cap-ci` takes the model services' owner with it, so re-create the services as the new `cap-ci`
   (gap 46). The new `cap-ci` also needs a Lakebase role on `cap-tfstate` and ownership of the state tables
   (`databricks postgres create-role`, then `infra/terraform/workspace/state-owner.sql`). This path hasn't been tested outside the kit's
@@ -945,7 +918,7 @@ coding-agent config (it has no delete API, gap 1), the four eval tables and the 
 
 1. **Evals and telemetry:**
    ```bash
-   for b in evals telemetry; do (cd bundles/$b && databricks bundle destroy -t $KIT_ENV --auto-approve); done
+   for b in evals telemetry; do (cd bundles/$b && . "$KIT_OUT/bundle-vars/$b.env" && databricks bundle destroy -t kit --auto-approve); done
    ```
 2. **Terraform.** Take out of its state the protected resources, plus `cap-ci`'s own admin membership and catalog grants: `cap-ci`
    still needs those for step 3, and step 4 removes them.
@@ -963,8 +936,8 @@ coding-agent config (it has no delete API, gap 1), the four eval tables and the 
 3. **The command center and core.** Destroy the app, then unbind core's protected state project, destroy the rest, and delete the
    project:
    ```bash
-   (cd bundles/admin && databricks bundle destroy -t $KIT_ENV --auto-approve)
-   (cd bundles/core && databricks bundle deployment unbind cap_tfstate_project -t $KIT_ENV && databricks bundle destroy -t $KIT_ENV --auto-approve)
+   (cd bundles/admin && . "$KIT_OUT/bundle-vars/admin.env" && databricks bundle destroy -t kit --auto-approve)
+   (cd bundles/core && . "$KIT_OUT/bundle-vars/core.env" && databricks bundle deployment unbind cap_tfstate_project -t kit && databricks bundle destroy -t kit --auto-approve)
    databricks postgres delete-project projects/cap-tfstate
    ```
    If the destroy stops on a schema that isn't empty (step 2 left the eval tables in `cap_evals` and the feed tables in `cap_obs`), delete it with

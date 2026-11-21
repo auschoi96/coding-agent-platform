@@ -33,3 +33,10 @@ terraform:
       to_principals: ["developers"]
       when_condition: "hasTag('tier', 'approved')"
       comment: "approved services"
+
+# Bundle-only values (modules/bundle-vars), each a quoted string.
+bundles:
+  admin:
+    admin_user: "admin@example.invalid"
+  evals:
+    integrity_reviewers: "a@example.invalid,b@example.invalid"

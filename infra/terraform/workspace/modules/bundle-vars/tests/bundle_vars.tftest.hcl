@@ -1,0 +1,176 @@
+# Known answers for the bundle-vars module. No providers, so `terraform init && terraform test` here needs nothing downloaded. It reads
+# the repository's own bundles/<bundle>/databricks.yml, so a variable a bundle adds without a value fails dev's run below.
+# Dev's values must be exactly what the dev targets set inline before this module (bundles/*/databricks.yml at f9bbcd4): a different
+# value would change dev's deploy. `bundle validate -o json` as cap-ci showed the same resolved variables and resources (2026-11-21).
+
+variables {
+  environment = "dev"
+  repo        = "../../../../.."
+}
+
+run "dev_gets_the_values_its_targets_had" {
+  command = plan
+  assert {
+    condition     = output.problems == []
+    error_message = "Dev's kit.yaml gives every bundle what it needs: ${join("; ", output.problems)}"
+  }
+  assert {
+    condition     = output.target == "dev" && output.workspace_host == "https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com"
+    error_message = "Dev deploys its own target, in its own workspace."
+  }
+  assert {
+    condition = output.vars == {
+      admin = {
+        admin_user           = "austin.choi@databricks.com"
+        catalog              = "austin_choi_coding_agent_sandbox"
+        environment          = "dev"
+        kit_folder           = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+        probe_application_id = "d9b79295-978f-42ea-b193-67709b4e42b8"
+      }
+      core = {
+        catalog              = "austin_choi_coding_agent_sandbox"
+        ci_application_id    = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+        environment          = "dev"
+        eval_application_id  = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
+        kit_folder           = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+        probe_application_id = "d9b79295-978f-42ea-b193-67709b4e42b8"
+        trial_application_id = "579e6b2f-0e06-4181-8433-6b0409faeeee"
+      }
+      evals = {
+        alert_email              = "austin.choi@databricks.com"
+        canary_pause_status      = "UNPAUSED"
+        catalog                  = "austin_choi_coding_agent_sandbox"
+        change_eval_pause_status = "UNPAUSED"
+        ci_application_id        = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+        environment              = "dev"
+        eval_application_id      = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
+        integrity_reviewers      = "austin.choi@databricks.com"
+        kit_folder               = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+        session_reviewers        = "austin.choi@databricks.com"
+        trial_application_id     = "579e6b2f-0e06-4181-8433-6b0409faeeee"
+        trial_secret             = "austin_choi_coding_agent_sandbox.cap_secrets.cap_trial_oauth"
+      }
+      telemetry = {
+        alert_email  = "austin.choi@databricks.com"
+        catalog      = "austin_choi_coding_agent_sandbox"
+        environment  = "dev"
+        kit_folder   = "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+        warehouse_id = "c51258c6910dccd9"
+      }
+    }
+    error_message = "Dev's values are the ones its targets set inline before (this file's header)."
+  }
+}
+
+run "another_environment_uses_the_generic_target" {
+  command = plan
+  variables {
+    environment = "prod"
+    kit_file    = "tests/fixtures/kit-prod.yaml"
+  }
+  assert {
+    condition     = output.problems == [] && output.target == "kit"
+    error_message = "An environment without a target of its own deploys target kit: ${join("; ", output.problems)}"
+  }
+  assert {
+    condition     = alltrue([for b in ["core", "admin", "telemetry", "evals"] : output.vars[b].environment == "prod"])
+    error_message = "environment is the environment's name, in every bundle (target kit's state path names it)."
+  }
+  assert {
+    condition     = output.vars.evals.trial_secret == "prod_catalog.cap_secrets.cap_trial_oauth"
+    error_message = "cap-trial's secret is the one the bootstrap writes in the environment's catalog."
+  }
+  assert {
+    condition     = output.vars.telemetry.warehouse_id == "wh-telemetry" && !contains(keys(output.vars.admin), "warehouse_id")
+    error_message = "bundles.<bundle> overrides a shared key for that bundle only, and a lookup (the command center's warehouse) takes no value."
+  }
+  assert {
+    condition     = output.vars.evals.canary_pause_status == "PAUSED" && !contains(keys(output.vars.evals), "change_eval_pause_status")
+    error_message = "A variable with a default is set only when kit.yaml sets it."
+  }
+  assert {
+    condition     = output.vars.core.ci_application_id == "ci-id" && output.vars.evals.integrity_reviewers == "a@example.invalid,b@example.invalid"
+    error_message = "Shared keys map to the bundles' names, and a comma-separated value passes as written."
+  }
+}
+
+run "missing_bundle_values_are_named" {
+  command = plan
+  variables {
+    environment = "prod"
+    kit_file    = "tests/fixtures/kit-no-bundles.yaml"
+  }
+  assert {
+    condition = toset(output.problems) == toset([
+      "bundles/admin needs admin_user: set bundles.admin.admin_user in tests/fixtures/kit-no-bundles.yaml",
+      "bundles/evals needs alert_email: set bundles.evals.alert_email in tests/fixtures/kit-no-bundles.yaml",
+      "bundles/evals needs integrity_reviewers: set bundles.evals.integrity_reviewers in tests/fixtures/kit-no-bundles.yaml",
+      "bundles/evals needs session_reviewers: set bundles.evals.session_reviewers in tests/fixtures/kit-no-bundles.yaml",
+      "bundles/telemetry needs alert_email: set bundles.telemetry.alert_email in tests/fixtures/kit-no-bundles.yaml",
+    ])
+    error_message = "Each bundle-only value a bundle needs is named, with where to set it: ${join("; ", output.problems)}"
+  }
+}
+
+run "a_missing_shared_key_names_the_kit_key" {
+  command = plan
+  variables {
+    environment = "prod"
+    kit_file    = "tests/fixtures/kit-no-ci.yaml"
+  }
+  assert {
+    condition = toset(output.problems) == toset([
+      "bundles/core needs ci_application_id: set ci_client_id in tests/fixtures/kit-no-ci.yaml",
+      "bundles/evals needs ci_application_id: set ci_client_id in tests/fixtures/kit-no-ci.yaml",
+    ])
+    error_message = "A shared value is set at kit.yaml's top level, under its own name: ${join("; ", output.problems)}"
+  }
+}
+
+run "bundles_that_is_not_a_mapping_does_not_crash" {
+  command = plan
+  variables {
+    environment = "prod"
+    kit_file    = "tests/fixtures/kit-bundles-string.yaml"
+  }
+  assert {
+    condition     = length(output.problems) == 5
+    error_message = "bundles: as a string counts as no values (kit.tf refuses its shape): ${join("; ", output.problems)}"
+  }
+}
+
+run "bad_bundle_values_are_refused" {
+  command = plan
+  variables {
+    environment = "prod"
+    kit_file    = "tests/fixtures/kit-bad-bundles.yaml"
+  }
+  assert {
+    condition = alltrue([for want in [
+      "bundles.alerts: no such bundle",
+      "bundles.evals.nope: bundles/evals has no variable nope",
+      "bundles.admin.warehouse_id: has a lookup",
+      "bundles/evals alert_email: a string, not a list or mapping",
+      "bundles/evals integrity_reviewers: a value can't span lines",
+      "bundles.evals.environment: set from the environment's name",
+    ] : anytrue([for p in output.problems : strcontains(p, want)])])
+    error_message = "Each bad value is named: ${join("; ", output.problems)}"
+  }
+}
+
+run "a_target_named_after_the_environment_must_be_in_every_bundle" {
+  command = plan
+  variables {
+    environment = "prod"
+    repo        = "tests/fixtures/repo-partial-target"
+    kit_file    = "tests/fixtures/kit-prod.yaml"
+  }
+  assert {
+    condition = output.target == "prod" && toset([for p in output.problems : p if strcontains(p, "has no target prod")]) == toset([
+      "bundles/admin has no target prod, which another bundle has: add it, copied from target kit",
+      "bundles/telemetry has no target prod, which another bundle has: add it, copied from target kit",
+      "bundles/evals has no target prod, which another bundle has: add it, copied from target kit",
+    ])
+    error_message = "Only core has target prod, so the other three are named: ${join("; ", output.problems)}"
+  }
+}

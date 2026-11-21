@@ -48,13 +48,14 @@ repository, don't put credentials in a task. Use one of these instead:
   reviewed images.
 
 ## Prove each task, then use it
-Add the tasks to a suite file, merge, and run the eval Job twice from `bundles/evals`:
+Add the tasks to a suite file, merge, and run the eval Job twice from `bundles/evals`, in the cap-ci terminal with your values loaded
+(quickstart step 3 writes `$KIT_OUT/bundle-vars/`):
 ```
-databricks bundle run cap_harbor_regression --params suite=suites/<name>.yaml,agent=oracle,attempts=1
-databricks bundle run cap_harbor_regression --params suite=suites/<name>.yaml,agent=nop,attempts=1
+(cd bundles/evals && . "$KIT_OUT/bundle-vars/evals.env" && databricks bundle run cap_harbor_regression -t kit --params suite=suites/<name>.yaml,agent=oracle,attempts=1)
+(cd bundles/evals && . "$KIT_OUT/bundle-vars/evals.env" && databricks bundle run cap_harbor_regression -t kit --params suite=suites/<name>.yaml,agent=nop,attempts=1)
 ```
 Every task must score 1 with the oracle and 0 with nop; fix or drop the ones that don't. Then run a real agent once, read the transcripts
-of the failures, and make the suite the canary's: set `eval_suite: suites/<name>.yaml` in the environment's `bundles/evals` target, which
+of the failures, and make the suite the canary's: set `eval_suite: "suites/<name>.yaml"` under `bundles.evals` in the environment's `kit.yaml`, which
 the Jobs use for the nightly run and the runs after a change (Claude Code only while Codex evals are paused). Keep the suite file versioned: the gate compares runs
 only within the same set of tasks (the suite digest), so adding or changing a task starts a new baseline.
 

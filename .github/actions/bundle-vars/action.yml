@@ -1,0 +1,53 @@
+# Each bundle's variable values for an environment, from config/<environment>/kit.yaml (infra/terraform/workspace/modules/bundle-vars),
+# as one file per bundle of `export BUNDLE_VAR_<name>=<value>` lines, and the target that deploys the environment. A bundle command
+# sources its own bundle's file, never a job-wide set: one bundle's variable can share its name with another's lookup (warehouse_id is
+# telemetry's value and the command center's cap-evals lookup), which a value would override.
+# The module has no providers and no state, so it needs no init and downloads nothing. Needs terraform (hashicorp/setup-terraform), jq
+# and the authenticated databricks CLI on the runner: target kit has no host of its own (DABs can't interpolate workspace.host), so the
+# identity's workspace is checked against kit.yaml's workspace_host first.
+name: Bundle values
+description: Write each bundle's BUNDLE_VAR_* values for an environment, and its target.
+inputs:
+  environment:
+    description: The environment, config/<environment>/kit.yaml.
+    required: true
+  out:
+    description: The folder to write <bundle>.env into; created if missing.
+    required: true
+outputs:
+  target:
+    description: The bundle target that deploys the environment (its own, else kit).
+    value: ${{ steps.values.outputs.target }}
+runs:
+  using: composite
+  steps:
+    - name: Values
+      id: values
+      shell: bash
+      env:
+        ENVIRONMENT: ${{ inputs.environment }}
+        OUT: ${{ inputs.out }}
+      run: |
+        set -euo pipefail
+        m=infra/terraform/workspace/modules/bundle-vars
+        tf() { echo "$1" | terraform -chdir="$m" console -no-color -var "environment=$ENVIRONMENT" -var "repo=$GITHUB_WORKSPACE"; }
+        # What the bundles need and kit.yaml doesn't give (or gives wrong) stops here, before any bundle command, naming the fix.
+        problems=$(tf 'jsonencode(local.problems)' | jq -r 'fromjson | .[]')
+        if [ -n "$problems" ]; then
+          printf '::error::config/%s/kit.yaml: %s\n' "$ENVIRONMENT" "$(echo "$problems" | paste -sd ';' -)"
+          exit 1
+        fi
+        want=$(tf 'local.workspace_host' | jq -r .)
+        have=$(databricks auth describe -o json | jq -r .details.host)
+        if [ "${have%/}" != "${want%/}" ]; then
+          printf '::error::config/%s/kit.yaml names workspace %s, but this job deploys to %s\n' "$ENVIRONMENT" "$want" "$have"
+          exit 1
+        fi
+        mkdir -p "$OUT"
+        # console prints the JSON as a quoted string: fromjson decodes it, and @sh quotes each value for the shell.
+        vars=$(tf 'jsonencode(local.vars)')
+        for b in $(echo "$vars" | jq -r 'fromjson | keys[]'); do
+          echo "$vars" | jq -r --arg b "$b" 'fromjson | .[$b] | to_entries[] | "export BUNDLE_VAR_\(.key)=\(.value | @sh)"' > "$OUT/$b.env"
+          echo "bundles/$b: $(wc -l < "$OUT/$b.env" | tr -d ' ') values for $ENVIRONMENT"
+        done
+        echo "target=$(tf 'local.target' | jq -r .)" >> "$GITHUB_OUTPUT"

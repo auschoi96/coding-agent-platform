@@ -38,6 +38,24 @@ image_publisher_client_id: "e27f1726-03bc-4a34-8e37-72436628a07f"
 # scopes. Leave it out to skip it.
 provisioning_client_id: "cc63f8c8-b32c-41ff-87fa-8b4c7c31ffc0"
 
+# The values only one bundle reads, by bundle; every other bundle variable comes from the keys above (infra/terraform/workspace/modules/
+# bundle-vars) or keeps its default (bundles/<bundle>/databricks.yml). A variable listed here overrides its default for this environment.
+bundles:
+  admin:
+    # A user who may open the command center (CAN_USE); workspace admins can open it anyway.
+    admin_user: "austin.choi@databricks.com"
+  telemetry:
+    # Who the gateway health alerts notify.
+    alert_email: "austin.choi@databricks.com"
+  evals:
+    # Who the eval drift alerts notify, and who reviews the integrity and session review queues (comma-separated users).
+    alert_email: "austin.choi@databricks.com"
+    integrity_reviewers: "austin.choi@databricks.com"
+    session_reviewers: "austin.choi@databricks.com"
+    # The kit's own dev opts in to the daily canary and the after-change eval, and their cost (both ship paused).
+    canary_pause_status: "UNPAUSED"
+    change_eval_pause_status: "UNPAUSED"
+
 terraform:
   # Principals that deploy bundles/evals besides cap-ci, as ACL principal IDs (users/<email>, groups/<name>,
   # servicePrincipals/<application id>). They get servicePrincipal.user on cap-eval.

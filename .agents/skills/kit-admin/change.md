@@ -12,7 +12,7 @@ Every recipe has two halves, each with its own Done when, read in the loop's sen
   with the recorded commit (`git show "$sha:<path>"`), never with the working tree or `main`. When `false`: ship it. Bundle changes are a
   two-part handoff (`SKILL.md` rule 5); Terraform changes are the Terraform handoff (`install.md`, step 6, item 4). Ship after Edit, even when Edit is `true`.
 - **Check.** The named read, after the wait it needs. A `false` stops the loop.
-- **Eval run.** When the environment's after-change run is on (`change_eval_pause_status: UNPAUSED` in its `bundles/evals` target),
+- **Eval run.** When the environment's after-change run is on (`change_eval_pause_status: "UNPAUSED"` under `bundles.evals` in its `kit.yaml`),
   Terraform's apply of a change to what trials get starts the Claude Code eval Job by itself (Codex evals are paused). That covers the config, `client.json`, the model
   services files, and the Claude Code standard and eval tiers. Don't start one by hand as well.
 
@@ -62,7 +62,8 @@ The live reads recipes name (`sha` is the recorded commit: `sha=$(cat .kit-admin
   MDM, the MCP allowlist), `policies/claude/tracing/<env>/` and `policies/codex/<env>/` (MCP servers, Codex's model catalog). Picker labels
   are `kit.yaml`'s `model_labels`. `policies/codex/standard/requirements.toml` (Codex's MCP allowlist) is a file, shared by every
   environment.
-- `bundles/admin/`: the command center (its target, its permissions in `resources/app.yml`, its code in `app/`).
+- `bundles/admin/`: the command center (its permissions in `resources/app.yml`, its code in `app/`; its values, `admin_user`
+  included, are `kit.yaml`'s `bundles.admin`).
 
 ## Models
 
@@ -88,8 +89,10 @@ and say the repository needs the change that added `extra_model_services` first.
   one under the same name needs every grant again. To stop it now without deleting, use the kill switch (`operate.md`).
 
 **Half 1, the service.**
-- **Edit:** add it to `bundles/core/resources/model_services_<env>.yml` (create the file if needed) under `targets: <env>: resources:
-  model_services:`. `model_services_dev.yml` is the worked example. Keep the same `parent` and `rate_limits` block, set
+- **Edit:** an environment's own service needs a bundle target named after it (gap 78): if the environment has none yet, add a target
+  `<env>` to each of the four `bundles/<bundle>/databricks.yml`, copied from target `kit` (same `root_path`, so its state stays put; the
+  bundle values then deploy `-t <env>`, and stop if only some bundles have it). Then add the service to
+  `bundles/core/resources/model_services_<env>.yml` (create the file if needed) under `targets: <env>: resources: model_services:`. `model_services_dev.yml` is the worked example. Keep the same `parent` and `rate_limits` block, set
   `model_service_id` to the short name, and put the destinations in `routing` (leave out `fallback` if there's none). Done when: `true`
   once the file names `<name>`.
 - **Ship:** a bundle handoff for `bundles/core` (`SKILL.md` rule 5). The plan should add one service and change nothing else. Done when: `true`
@@ -146,8 +149,8 @@ delete it from `model_services_<env>.yml` and ship `bundles/core` (a bundle hand
 switch (`operate.md`).
 
 ### Recipe: rate limits
-- **Edit:** `user_requests_per_minute` under `variables:` in the environment's `bundles/core` target. Done when: `true` once `grep` finds the
-  admin's number there. Leave the root default alone. The model services also support per-group and per-principal limits (playbook
+- **Edit:** `user_requests_per_minute` under `bundles.core` in the environment's `kit.yaml` (a quoted number). Done when: `true` once
+  `yq '.bundles.core.user_requests_per_minute' config/<env>/kit.yaml` prints the admin's number. Leave the root default alone. The model services also support per-group and per-principal limits (playbook
   section 3); the kit sets only the per-user limit, so a finer one is a change to `model_services.yml`, offered as its own choice.
 - **Ship:** a bundle handoff for `bundles/core` (`SKILL.md` rule 5). Done when: `true` once the service read below shows the admin's number. A
   change took 80 to 115 seconds to take effect in the kit's test.
@@ -169,7 +172,7 @@ switch (`operate.md`).
 ### Recipe: who reads the results
 - **Edit:** `terraform.obs_readers` and `terraform.eval_readers` in `kit.yaml`: who sees the dashboards, alerts and eval results. Add an
   account group of platform admins for production (`infra/terraform/workspace/README.md`, "Identities"). Eval reviewers
-  (`integrity_reviewers`, `session_reviewers` in the bundle's `evals` target) read developers' prompts, so ask before adding one. Done
+  (`integrity_reviewers`, `session_reviewers` under `bundles.evals` in `kit.yaml`) read developers' prompts, so ask before adding one. Done
   when: `true` once the lists equal the admin's answer.
 - **Ship:** Terraform. Done when: `true` once `databricks grants get-effective table $KIT_CATALOG.cap_obs.gateway_requests --principal <group> -p P`
   shows `SELECT` for the group.
@@ -311,7 +314,8 @@ the row filter or the readers, so the admin confirms each step.
 ## The command center
 
 ### Recipe: who may open it
-- **Edit:** `admin_user` in the `bundles/admin` target, or `group_name` under the app's `permissions` in `bundles/admin/resources/app.yml`.
+- **Edit:** `admin_user` under `bundles.admin` in the environment's `kit.yaml`, or `group_name` under the app's `permissions` in
+  `bundles/admin/resources/app.yml`.
   A viewer who isn't a workspace admin also needs `CAN_READ` on `KIT_FOLDER` (quickstart step 6, "Command center") and `CAN_USE` on
   `cap-evals`: an entry under that warehouse's `permissions` in `bundles/core/resources/sql_warehouses.yml` (shared by every environment).
   A grant made in the UI disappears at core's next deploy, which writes the whole list. Done when: `true` once `grep` finds the admin's list.
@@ -334,7 +338,8 @@ app's checks (`admin-app.yml`).
 
 ### Recipe: usage alerts
 - **Edit:** `alert_pause_status` and the thresholds (`success_slo`, `ttfb_p95_ms`, `usage_freshness_minutes`, `runaway_requests_per_hour`)
-  under `variables:` in the `bundles/telemetry` target. Done when: `true` once `grep` finds the admin's answer.
+  under `bundles.telemetry` in the environment's `kit.yaml` (quoted). Done when: `true` once `yq '.bundles.telemetry'` on that file shows
+  the admin's answer.
 - **Say:** turning them on costs warehouse time (about 146 DBU a day on a Small warehouse in the kit's own workspace; the starter warehouse
   is Small). Move `KIT_WAREHOUSE_ID` to a 2X-Small first.
 - **Ship:** a bundle handoff for `bundles/telemetry` (`SKILL.md` rule 5). Done when: `true` once
@@ -344,8 +349,8 @@ app's checks (`admin-app.yml`).
 - **Check:** `operate.md`'s status report.
 
 ### Recipe: the nightly run and the after-change run
-- **Nightly run** (the default suite, `suites/calibrated.yaml`): **Edit:** `canary_pause_status` and `canary_cron` in the `bundles/evals`
-  target. The default suite needs no task images: each trial replays its task's Dockerfile, so Sandboxes need outbound access to the
+- **Nightly run** (the default suite, `suites/calibrated.yaml`): **Edit:** `canary_pause_status` and `canary_cron` under
+  `bundles.evals` in the environment's `kit.yaml`. The default suite needs no task images: each trial replays its task's Dockerfile, so Sandboxes need outbound access to the
   Ubuntu package archive. It ships paused, so turning it on is the admin's acceptance of its cost: keep it paused until quickstart step
   6's two oracle checks pass, ask, and say what it costs (about $4.30 a night at
   list price, Claude Code only: Codex evals are paused, playbook section 7). Done when: `true` once `grep` finds the admin's answer. **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
@@ -354,8 +359,8 @@ app's checks (`admin-app.yml`).
 - **After-change run:** the Job `cap-evals-on-change` starts the Claude Code eval Job on its default suite after an applied change (playbook,
   "Nightly canary, and runs after a change"). First check this kit version has it: `[ -f bundles/evals/resources/on_change.yml ] && echo
   true`. If not, the admin starts runs by hand after each change (`operate.md`, "Run an eval"), and you say so.
-  - **Edit:** `change_eval_pause_status` in the `bundles/evals` target (it ships paused). Done when: `true` once `grep` finds the admin's
-    answer.
+  - **Edit:** `change_eval_pause_status` under `bundles.evals` in the environment's `kit.yaml` (it ships paused). Done when: `true` once
+    `yq '.bundles.evals.change_eval_pause_status'` on that file prints the admin's answer.
   - **Say:** each run after a change costs about what a night does. With it unpaused, every change in this file ships with an eval run
     ("The recipe shape", "Eval run"). With `KIT_CI=none`, every such change then also deploys `bundles/evals`.
   - **Ship:** a bundle handoff for `bundles/evals`. Done when: `true` once
@@ -364,13 +369,14 @@ app's checks (`admin-app.yml`).
 - **Your own tasks**, for what the admin's coding agents do (their merged pull requests, a public benchmark for a work type, their own MCP
   servers and skills): `evals.md`. It builds the suite and its profile with the admin and sets the environment's `eval_suite`; changes
   to an existing suite are `evals-adjust.md`. Don't improvise tasks here.
-- **Reviewers:** `integrity_reviewers` and `session_reviewers` in the `bundles/evals` target, and `terraform.eval_readers` in `kit.yaml`.
+- **Reviewers:** `integrity_reviewers` and `session_reviewers` under `bundles.evals`, and `terraform.eval_readers`, all in `kit.yaml`.
   Ask first: reviewers read developers' prompts and replies. Done when: the admin's saved bundle plan after the deploy shows no change (no
   read exists for the variable itself).
 
 ### Recipe: harness and `ug` versions
 Playbook section 6, "Change a harness or `ug` version". **Edit:** `config/<env>/client.json` (staging first), and the copies the static
-checks name: for the admin's environment, `claude_code_version` and `codex_version` under `variables:` in its `bundles/evals` target. The
+checks name: for the admin's environment, `claude_code_version` and `codex_version` under `bundles.evals` in its `kit.yaml` (or the bundle's
+defaults). The
 check also fails when the pinned Claude Code, Codex or Databricks CLI is older than the pinned `ug`'s minimum, because `ug` would upgrade it
 by itself. Offer a newer version, not a way around the check. Leave the kit's own copies alone (`config/dev`, `clients/Dockerfile`,
 `evals/harbor/harbor_job.py`, `docs/toolchain.md`, quickstart step 8, and the workflows' `databricks/setup-cli` commits): they belong to the

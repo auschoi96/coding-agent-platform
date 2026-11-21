@@ -127,7 +127,8 @@ has no error-code column), or the budget block (its response is undocumented). T
 ## 6. Rolling out a change: staging, evals, production
 - **One installation per environment.** Install the kit once per workspace from the same repository (`docs/quickstart.md` with
   `KIT_ENV=staging` in the staging workspace, then `KIT_ENV=prod`). Each has its own `config/<env>/` (client versions included),
-  `config/<env>/kit.yaml` and bundle targets (its client files are rendered from that folder). A change lands in staging first, by pull request, and reaches production
+  `config/<env>/kit.yaml`, which the bundles read too (its client files are rendered from that folder; the bundles deploy their
+  generic `kit` target with its values, `infra/terraform/workspace/modules/bundle-vars`). A change lands in staging first, by pull request, and reaches production
   in a second pull request that makes the same change in the `prod` files. Roll back by reverting the pull request. The coding-agent config is one per
   workspace, so there are no cohorts inside a workspace: the staging workspace is the canary.
 - **What a change touches:**
@@ -138,7 +139,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   | MCP server | its Unity Catalog name (gap 63) | the MCP service (a `system.ai` one, or yours in `bundles/core` `mcp_services`); `mcp_servers.names` in the config (Claude Code's allowlist and Codex's server table follow it, rendered by Terraform); the shared allowlist `policies/codex/standard/requirements.toml` | Terraform CI; the allowlists by MDM package, or without MDM the installer, after each developer's `sudo` |
   | Skill | a folder, `skills/<name>/v<N>`, published as the Unity Catalog skill `<name>-v<N>` (`skills/README.md`) | `skills/`; `skills.names` in the config | Terraform CI (publishing to Unity Catalog is blocked in the kit's own workspace, gap 41) |
   | Policy tier | the files | `policies/claude/<tier>`, `policies/codex/standard`; without MDM, `policy_tiers` in `config/<env>/client.json` picks the Claude Code tiers | an MDM package, or without MDM Terraform CI and the installer, after each developer's `sudo`; `policy-accept.yml` checks it |
-  | Harness or `ug` version | the pin | `config/<env>/client.json`, plus the copies config-check names (the environment's `bundles/evals` target: `claude_code_version`, `codex_version`) | bundles CI for the eval Jobs; the MDM package and policy, or without MDM Terraform CI (it publishes `client.json`) and the updater |
+  | Harness or `ug` version | the pin | `config/<env>/client.json`, plus the copies config-check names (`bundles.evals` in the environment's `kit.yaml`: `claude_code_version`, `codex_version`, or the bundle's defaults) | bundles CI for the eval Jobs; the MDM package and policy, or without MDM Terraform CI (it publishes `client.json`) and the updater |
 
   `.github/workflows/config-check.yml` fails a pull request whose config names an MCP server that an allowlist misses, a skill
   version that has no folder, or an org service that `bundles/core` doesn't create for that environment or that Terraform doesn't grant
@@ -148,7 +149,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   environment's `claude_code_version` and `codex_version` in `bundles/evals`; for the kit's own `config/dev`, also `clients/Dockerfile`,
   `evals/harbor/harbor_job.py`, `docs/toolchain.md` and quickstart step 8), when the `ug` tag no longer points at `ug.commit`, and when
   the pinned Claude Code, Codex or Databricks CLI is older than the pinned `ug`'s minimum (`ug` would upgrade it to the latest release
-  by itself). An eval target without its environment's `client.json` fails too.
+  by itself). An environment with a `kit.yaml` but no `client.json` fails too.
 - **The canary tests what you ship.** Both eval Jobs give every trial the published coding-agent config's MCP servers and skills, read
   at run time (Job parameter `shipped_components`, default `config`; a skill `<name>-v<N>` is the folder `skills/<name>/v<N>`). A change
   to the published set is judged like a policy change, against the slot's earlier runs, so a promoted component that breaks a task
@@ -163,7 +164,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   2. **Measure the current version** on the component's suite (`evals/harbor/suites/components/<name>.yaml`; write one if it has none:
      tasks whose verifier needs the component, so that a run without it fails. The kit's own examples, `release-notes` and `mcp-sql`, are
      in `evals/kit-tests/`, which only its dev workspace deploys: copy their pattern):
-     `(cd bundles/evals && databricks bundle run cap_harbor_regression -t $KIT_ENV --params suite=suites/components/<name>.yaml,skills=skills/<name>/v<N>,variant=skill:<name>@v<N>)`.
+     `(cd bundles/evals && . "$KIT_OUT/bundle-vars/evals.env" && databricks bundle run cap_harbor_regression -t kit --params suite=suites/components/<name>.yaml,skills=skills/<name>/v<N>,variant=skill:<name>@v<N>)`.
   3. **Measure the candidate against it:** the same with `v<N+1>` and `baseline_run_ids=job-<run ID of step 2>`. Its `gate` task
      writes the verdict to `cap_evals.harbor_gate_results`: `improvement` or `no_detectable_change` lets the version go on, though `no_detectable_change` doesn't rule out a drop smaller than its MDE (amber in the command center);
      `regression` stops it, and so does `incomplete` until a rerun gives a verdict. (Codex evals are paused, section 7, so don't measure it with `cap_harbor_codex`.) Then run the as-shipped suite
@@ -184,8 +185,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   evidence that the gate tells a good version from a broken one, is the `release-notes` skill (`docs/evidence/m7-component-evals.md`).
 - **Change a harness or `ug` version.** `config/<env>/client.json` decides it for each environment, so a version reaches staging first:
   1. **Pin it:** in a pull request, edit `config/staging/client.json`. Config-check names every copy that must change with it: set
-     `claude_code_version` and `codex_version` under `variables:` in the `staging` target of `bundles/evals/databricks.yml` (the
-     bundle's defaults are the kit's own pins, `config/dev/client.json`). For a new Codex version, check whether the model catalog
+     `claude_code_version` and `codex_version` under `bundles.evals` in `config/staging/kit.yaml` (the bundle's defaults are the
+     kit's own pins, `config/dev/client.json`). For a new Codex version, check whether the model catalog
      needs rebuilding (`policies/codex/README.md`, "Model catalog").
   2. **Measure it:** after the merge, CI deploys `bundles/evals`, and the eval Jobs install the new version in every trial. With the
      after-change run on (`change_eval_pause_status: UNPAUSED`), Terraform's apply of the new `client.json` starts the Claude Code Job by itself;
@@ -195,10 +196,10 @@ has no error-code column), or the budget block (its response is undocumented). T
      updater installs the new versions within 15 minutes (a new `ug` runs `ug configure` again). That's why a version goes to staging
      first. With MDM, nothing installs it by itself: a new package with the harnesses and the Databricks CLI at the new versions and,
      for a new `ug_mdm.commit`, the pinned script in the MDM policy with both checksums computed again (quickstart step 8).
-  4. **Promote it:** the same change in `config/prod/client.json` and the `prod` target, in a second pull request.
+  4. **Promote it:** the same change in `config/prod/client.json` and `config/prod/kit.yaml`, in a second pull request.
 
-  A kit update that changes the bundle's defaults makes config-check fail for any environment whose target doesn't set them, until
-  that environment's `client.json` or target says which version it runs.
+  A kit update that changes the bundle's defaults makes config-check fail for any environment whose `kit.yaml` doesn't set them, until
+  that environment's `client.json` or `kit.yaml` says which version it runs.
 
 ## 7. Routine work
 - **Rotate service-principal secrets before they expire.** The CI and probe secrets last 30 days. Mint a new one into the same Unity Catalog
@@ -255,7 +256,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   `cap-evals` experiment: the variant as params, outcome counts, Harbor's pass@k and tokens as metrics, Harbor's job files as artifacts.
 - **Nightly canary, and runs after a change.** The Claude Code eval Job (`cap-harbor-regression`) runs its default suite, `suites/calibrated.yaml`,
   every night at 07:00 UTC with 5 attempts per task (bundle variables `canary_cron` and `canary_pause_status`); Codex evals are paused (above).
-  It ships paused, because it spends model tokens (about $4.30 a night on the default suite): set `canary_pause_status: UNPAUSED` in an environment's target to start it, and `PAUSED` to stop it. Its 10 Terminal-Bench
+  It ships paused, because it spends model tokens (about $4.30 a night on the default suite): set `canary_pause_status: "UNPAUSED"` under `bundles.evals` in an environment's `kit.yaml` to start it, and `"PAUSED"` to stop it. Its 10 Terminal-Bench
   2.0 tasks were picked from 35: 7 with room to move in both directions on Claude Code or Codex, and 3 cheap anchors that always pass
   (`docs/evidence/m15-calibration.md`); each trial replays the task's Dockerfile, so it needs no task images. `suites/smoke.yaml` is the
   install's one-task health check (quickstart step 6, oracle only). The kit's earlier default, `evals/kit-tests/suites/regression.yaml`,
@@ -321,7 +322,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   task only when all of them fail. On the default suite that cuts false alerts from about 4% of unchanged nights per Job to 0.5 to 1.5%,
   while a task that breaks completely is caught as often as before (`docs/evidence/m15-calibration.md`). Without a profile every task weighs the
   same and the rule covers every task. `suites/calibrated.profile.yaml` is the default suite's profile, with equal weights. An
-  environment runs another suite when its `bundles/evals` target sets `eval_suite` (a new baseline). The `kit-admin` skill's eval
+  environment runs another suite when its `kit.yaml` sets `bundles.evals.eval_suite` (a new baseline). The `kit-admin` skill's eval
   setup (`.agents/skills/kit-admin/evals.md`, also install step 8) builds a suite and its profile with you, from your own work types.
 - **Accept an intended change.** A flagged run stays out of later baselines, so after an intended change (a new MCP server that makes every
   session's context larger) every later run would be flagged against the runs before it. Once you've decided the change is worth it, set the tag

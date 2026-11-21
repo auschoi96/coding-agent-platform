@@ -1,0 +1,11 @@
+bundle:
+  name: cap-admin
+variables:
+  catalog:
+    description: x
+  environment:
+    description: x
+targets:
+  kit:
+    workspace:
+      root_path: ${var.catalog}/.bundle/${bundle.name}/${var.environment}

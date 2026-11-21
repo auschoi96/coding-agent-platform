@@ -52,7 +52,11 @@ variables:
       Full name of the Unity Catalog secret holding cap-trial's OAuth secret, <catalog>.<schema>.<name>. The admin creates the schema and
       the secret and grants cap-eval USE_SCHEMA on the schema and READ_SECRET on the secret (docs/quickstart.md step 1).
   eval_warehouse_id:
-    description: SQL warehouse cap-evals (bundles/core), which the eval dashboard and alerts query.
+    description: SQL warehouse cap-evals (bundles/core), which the eval dashboard and alerts query, found by name at deploy time.
+    lookup:
+      warehouse: cap-evals
+  environment:
+    description: The environment, config/<environment>/ (trials install its developer drop-ins from the clients volume).
   claude_code_version:
     description: Claude Code version Harbor installs in each trial. Must equal claude_code in config/<target>/client.json (config-check).
     default: "2.1.312"
@@ -75,7 +79,7 @@ variables:
     description: >-
       PAUSED (the default) keeps the nightly canary's schedule without running it, and pauses the canary-missing alert. UNPAUSED runs it:
       the Claude Code Job on its default suite every night, which spends model tokens (about $4.30 a night at list price on
-      suites/calibrated.yaml). Set UNPAUSED in an environment's target to accept that cost.
+      suites/calibrated.yaml). Set "UNPAUSED" under bundles.evals in config/<env>/kit.yaml to accept that cost.
     default: PAUSED
   change_eval_pause_status:
     description: >-
@@ -139,6 +143,8 @@ permissions:
 
 targets:
   dev:
+    # Default, so a databricks command run in this folder resolves auth; dev's host is the kit's own, so a bundle command that leaves out
+    # -t fails for any other workspace instead of deploying there.
     default: true
     # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile harness-deployment.
     workspace:
@@ -148,18 +154,12 @@ targets:
     artifacts:
       kit_evals:
         build: python3 ../../evals/harbor/build_wheel.py --out dist --kit-tests
-    variables:
-      # cap-ci's home (see bundles/core).
-      kit_folder: /Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
-      catalog: austin_choi_coding_agent_sandbox
-      ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
-      eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
-      trial_application_id: 579e6b2f-0e06-4181-8433-6b0409faeeee
-      trial_secret: austin_choi_coding_agent_sandbox.cap_secrets.cap_trial_oauth
-      eval_warehouse_id: e180c7378402e1f5
-      # The kit's own dev opts in to both eval runs and their cost (they ship paused).
-      canary_pause_status: UNPAUSED
-      change_eval_pause_status: UNPAUSED
-      alert_email: austin.choi@databricks.com
-      integrity_reviewers: austin.choi@databricks.com
-      session_reviewers: austin.choi@databricks.com
+    # Its values come from config/dev/kit.yaml, as every environment's do (see target kit).
+
+  # Every other environment: the same bundle, with the environment's values from config/<environment>/kit.yaml
+  # (infra/terraform/workspace/modules/bundle-vars, passed as BUNDLE_VAR_<name>) and the workspace of the deploying identity
+  # (DATABRICKS_HOST; the bundle values check that it is kit.yaml's workspace_host). The state path names the environment, so two
+  # environments in one workspace never share state, and the command center finds it (CAP_BUNDLE_TARGET, bundles/admin).
+  kit:
+    workspace:
+      root_path: ${var.kit_folder}/.bundle/${bundle.name}/${var.environment}

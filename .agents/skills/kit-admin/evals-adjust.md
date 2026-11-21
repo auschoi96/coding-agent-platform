@@ -70,7 +70,7 @@ Run `evals.md` step 7 again with a new variant date and `n_concurrent` 8, and sh
 new profile keeps the baseline; changing the task set is the recipe above.
 
 ## Recipe: switch an environment's suite
-`evals.md` step 8: set `eval_suite` in the environment's `bundles/evals` target, or remove it to go back to `suites/calibrated.yaml`. A
+`evals.md` step 8: set `eval_suite` under `bundles.evals` in the environment's `kit.yaml`, or remove it to go back to `suites/calibrated.yaml`. A
 new baseline. Staging first, then production, as `change.md` orders every change.
 
 ## Recipe: when and how often they run

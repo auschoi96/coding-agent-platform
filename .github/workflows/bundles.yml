@@ -18,6 +18,9 @@ on:
       - evals/kit-tests/**
       - skills/**
       - config/**
+      # Each bundle's values for the environment (config/<env>/kit.yaml).
+      - infra/terraform/workspace/modules/bundle-vars/**
+      - .github/actions/bundle-vars/**
       - .github/workflows/bundles.yml
       - .github/actions/record-ci-run/**
   push:
@@ -28,6 +31,9 @@ on:
       - evals/kit-tests/**
       - skills/**
       - config/**
+      # Each bundle's values for the environment (config/<env>/kit.yaml).
+      - infra/terraform/workspace/modules/bundle-vars/**
+      - .github/actions/bundle-vars/**
       - .github/workflows/bundles.yml
       - .github/actions/record-ci-run/**
   workflow_dispatch:
@@ -44,6 +50,8 @@ env:
   DATABRICKS_CLIENT_ID: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
   DATABRICKS_CLIENT_SECRET: ${{ secrets.DATABRICKS_CLIENT_SECRET }}
   BUNDLES: core admin telemetry evals
+  # The environment this workflow deploys: its values are config/dev/kit.yaml (the Bundle values step).
+  KIT_ENVIRONMENT: dev
   # The admin command center's deploy history (cap_obs.ci_runs, infra/terraform/workspace/command_center.tf).
   CAP_CATALOG: austin_choi_coding_agent_sandbox
   CAP_WAREHOUSE_ID: e180c7378402e1f5
@@ -56,21 +64,38 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: databricks/setup-cli@2da6132749245fbffb3c10d57cec219de3669967 # v1.26.0
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.1
+          terraform_wrapper: false
+
+      # Each bundle command below sources its bundle's values ($RUNNER_TEMP/bundle-vars/<bundle>.env) and deploys the environment's
+      # target (TARGET, from this step).
+      - name: Bundle values
+        id: vars
+        uses: ./.github/actions/bundle-vars
+        with:
+          environment: ${{ env.KIT_ENVIRONMENT }}
+          out: ${{ runner.temp }}/bundle-vars
 
       # Fails fast with a clear error if the runner's IP is blocked or the secret is wrong.
       - name: Check workspace access
         run: databricks current-user me
 
       - name: Validate
+        env:
+          TARGET: ${{ steps.vars.outputs.target }}
         run: |
           set -euo pipefail
-          for b in $BUNDLES; do (cd "bundles/$b" && databricks bundle validate --strict); done
+          for b in $BUNDLES; do (cd "bundles/$b" && . "$RUNNER_TEMP/bundle-vars/$b.env" && databricks bundle validate --strict -t "$TARGET"); done
 
       - name: Plan
+        env:
+          TARGET: ${{ steps.vars.outputs.target }}
         run: |
           set -euo pipefail
           for b in $BUNDLES; do
-            (cd "bundles/$b" && databricks bundle plan) | tee "$RUNNER_TEMP/plan-$b.txt"
+            (cd "bundles/$b" && . "$RUNNER_TEMP/bundle-vars/$b.env" && databricks bundle plan -t "$TARGET") | tee "$RUNNER_TEMP/plan-$b.txt"
             { echo "### bundles/$b"; echo '```'; cat "$RUNNER_TEMP/plan-$b.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
             if grep -E '^(delete|recreate) ' "$RUNNER_TEMP/plan-$b.txt"; then
               echo "::warning title=bundles/$b::The plan deletes or recreates resources; review it before merging."
@@ -80,21 +105,27 @@ jobs:
       # The PR showed this plan; destructive changes need --auto-approve to run unattended.
       - name: Deploy
         if: github.event_name != 'pull_request'
+        env:
+          TARGET: ${{ steps.vars.outputs.target }}
         run: |
           set -euo pipefail
-          for b in $BUNDLES; do (cd "bundles/$b" && databricks bundle deploy --auto-approve); done
+          for b in $BUNDLES; do (cd "bundles/$b" && . "$RUNNER_TEMP/bundle-vars/$b.env" && databricks bundle deploy --auto-approve -t "$TARGET"); done
 
       # A bundle deploy ships the app's code only when the app's own settings change; this deploys the synced source every time.
       - name: Deploy the command center's code
         if: github.event_name != 'pull_request'
-        run: cd bundles/admin && databricks bundle run cap_admin
+        env:
+          TARGET: ${{ steps.vars.outputs.target }}
+        run: cd bundles/admin && . "$RUNNER_TEMP/bundle-vars/admin.env" && databricks bundle run cap_admin -t "$TARGET"
 
       - name: Require an empty plan after deploy
         if: github.event_name != 'pull_request'
+        env:
+          TARGET: ${{ steps.vars.outputs.target }}
         run: |
           set -euo pipefail
           for b in $BUNDLES; do
-            out=$(cd "bundles/$b" && databricks bundle plan)
+            out=$(cd "bundles/$b" && . "$RUNNER_TEMP/bundle-vars/$b.env" && databricks bundle plan -t "$TARGET")
             echo "bundles/$b: $(echo "$out" | tail -1)"
             echo "$out" | grep -qE '^Plan: 0 to add, 0 to change, 0 to delete' \
               || { echo "::error title=bundles/$b::Not converged after deploy"; echo "$out"; exit 1; }

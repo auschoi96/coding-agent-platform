@@ -5,8 +5,8 @@ after those views exist. The alerts run on `warehouse_id` and email `alert_email
 
 **The five alerts ship paused** (`alert_pause_status`, default `PAUSED`). Running, they query the warehouse 216 times a day (four every
 30 minutes and one hourly, 5 to 10 minutes apart), so it rarely stops: in the kit's own workspace a Small serverless warehouse with a
-10-minute auto-stop used about 146 DBU a day, almost all of it from these alerts. To turn them on, set `alert_pause_status: UNPAUSED` in
-your target and deploy again; a 2X-Small serverless warehouse with the shortest auto-stop keeps the cost down.
+10-minute auto-stop used about 146 DBU a day, almost all of it from these alerts. To turn them on, set `alert_pause_status: "UNPAUSED"` under
+`bundles.telemetry` in `config/<env>/kit.yaml` and deploy again; a 2X-Small serverless warehouse with the shortest auto-stop keeps the cost down.
 
 ## Asking what happened in a session (Genie)
 The space "[cap] Gateway: debug a session" (`resources/genie.yml`) answers questions about `cap_obs.gateway_requests`: which sessions
@@ -50,7 +50,8 @@ Limits:
 - **Real fault (end to end, includes the data lag).** Send malformed requests to a live model service as `cap-probe`. The gateway logs
   them as 400s. Twenty or more in an hour pushes the fast-burn alert over its floor.
 - **Threshold fault (tests the alert path only).** Deploy as `cap-ci` with the alerts running and a variable that makes today's data a
-  breach, for example `databricks bundle deploy -t <env> --var alert_pause_status=UNPAUSED --var usage_freshness_minutes=1`. Restore
+  breach, for example `databricks bundle deploy -t kit --var alert_pause_status=UNPAUSED --var usage_freshness_minutes=1` with the environment's
+  values loaded (quickstart step 3; `-t dev` in the kit's own workspace). Restore
   by deploying again without the variables (or, with CI, by dispatching the `bundles` workflow on `main`). To fault the time-to-first-byte alert in a quiet hour, also set `--var min_requests_fast=1`: it shares that request floor with the
   fast-burn alert (in the 2026-11-02 test the hour's model traffic was 8, 5 and 5 requests per service, below the default 10).
 - **Fault-to-alert time** is the gap between the fault and the alert's first `TRIGGERED` evaluation. Read it live from the alert

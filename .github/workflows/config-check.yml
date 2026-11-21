@@ -24,10 +24,11 @@ on:
       - "evals/harbor/harbor_job.py"
       - "docs/toolchain.md"
       - "docs/quickstart.md"
-      # Bundle targets (every variable without a default is set; the evals target's client versions).
+      # The bundles' variables, which each environment's kit.yaml must cover (modules/bundle-vars), and evals' client versions.
       - "bundles/admin/databricks.yml"
       - "bundles/telemetry/databricks.yml"
       - "bundles/evals/databricks.yml"
+      - ".github/actions/bundle-vars/**"
       # Every workflow's databricks/setup-cli commit (the upstream pin step), this file included.
       - ".github/workflows/**"
   workflow_dispatch:
@@ -85,6 +86,9 @@ jobs:
           # The client files module's known answers, dev's byte-for-byte render among them (no providers, so nothing to download).
           terraform -chdir=modules/client-files init -backend=false -input=false -no-color > /dev/null
           terraform -chdir=modules/client-files test -no-color
+          # The bundle values module's known answers, dev's exact values among them.
+          terraform -chdir=modules/bundle-vars init -backend=false -input=false -no-color > /dev/null
+          terraform -chdir=modules/bundle-vars test -no-color
           for f in ../../../config/*/kit.yaml; do
             env=$(basename "$(dirname "$f")")
             echo "== config/$env/kit.yaml"
@@ -214,27 +218,28 @@ jobs:
             echo "$env: Claude Code lists $(jq -r 'length' <<< "$want") models in the config and the drop-in"
           done
           exit $status
-      # Quickstart step 2 appends each environment's target by hand, and a root variable without a default that a target leaves unset
-      # fails only at deploy. Every target sets each such variable (yq v4; offline).
-      - name: Bundle targets set every variable without a default
-        id: bundle-targets
+      # Each environment's bundle values come from its kit.yaml (infra/terraform/workspace/modules/bundle-vars), and a bundle variable
+      # without a default that nothing gives fails only at deploy, so every environment's file is checked here first, as CI's and
+      # cap-deploy's bundle commands check theirs (.github/actions/bundle-vars). Offline: the module has no providers.
+      - name: Every environment's kit.yaml gives each bundle its values
+        id: bundle-values
         shell: bash
         run: |
           status=0
-          for f in bundles/*/databricks.yml; do
-            req=$(yq -r '.variables // {} | to_entries[] | select(.value | has("default") | not) | .key' "$f")
-            for t in $(yq -r '.targets // {} | keys | .[]' "$f"); do
-              have=$(E="$t" yq -r '.targets[env(E)].variables // {} | keys | .[]' "$f")
-              while IFS= read -r k; do
-                [ -n "$k" ] || continue
-                grep -qxF "$k" <<< "$have" || { echo "::error file=$f::target $t doesn't set $k, which has no default"; status=1; }
-              done <<< "$req"
-            done
+          for f in config/*/kit.yaml; do
+            env=$(basename "$(dirname "$f")")
+            problems=$(echo 'jsonencode(local.problems)' \
+              | terraform -chdir=infra/terraform/workspace/modules/bundle-vars console -no-color -var "environment=$env" -var "repo=$GITHUB_WORKSPACE" \
+              | jq -r 'fromjson | .[]')
+            if [ -n "$problems" ]; then
+              while IFS= read -r p; do echo "::error file=$f::$env: $p"; done <<< "$problems"; status=1
+            else
+              echo "$env: every bundle has its values"
+            fi
           done
-          [ $status = 0 ] && echo "every bundle target sets the variables that have no default"
           exit $status
       # config/<env>/client.json is the admin's one place for the versions developer machines run. Each environment's eval Jobs test
-      # them (its bundles/evals target), and every eval target has an environment; the kit's own copies (client image, harbor_job.py's
+      # them (bundles/evals, with the values in its kit.yaml), and every environment has one; the kit's own copies (client image, harbor_job.py's
       # default, docs/toolchain.md, quickstart step 8) follow config/dev. Offline; the next step checks the pins against upstream.
       - name: Client pins agree with config/<env>/client.json
         shell: bash
@@ -260,15 +265,13 @@ jobs:
             # Compare nothing until the file itself is well formed.
             [ $status = 0 ] || continue
             status=$before
-            if E="$env" yq -e '.targets | has(env(E))' "$evals" > /dev/null 2>&1; then
-              for v in "claude_code_version=$claude" "codex_version=$codex"; do
-                have=$(E="$env" V="${v%%=*}" yq -o=json -I=0 \
-                  '.targets[env(E)].variables[env(V)] as $o | ((($o | select(tag == "!!map") | .default) // $o) // .variables[env(V)].default)' "$evals")
-                [ "$have" = "\"${v#*=}\"" ] || fail "$evals" "$env: ${v%%=*} is $have, not \"${v#*=}\" ($pins): set it under targets.$env.variables"
-              done
-            else
-              echo "$env: $evals has no target $env, so no eval Jobs to compare"
-            fi
+            # The environment's eval Jobs install what its kit.yaml sets (bundles.evals.<variable>), else the bundle's default.
+            kitfile="config/$env/kit.yaml"
+            for v in "claude_code_version=$claude" "codex_version=$codex"; do
+              have=$(V="${v%%=*}" yq -o=json -I=0 '.bundles.evals[env(V)] // ""' "$kitfile" 2>/dev/null)
+              [ -n "$have" ] && [ "$have" != '""' ] || have=$(V="${v%%=*}" yq -o=json -I=0 '.variables[env(V)].default' "$evals")
+              [ "$have" = "\"${v#*=}\"" ] || fail "$kitfile" "$env: its eval Jobs install ${v%%=*} $have, not \"${v#*=}\" ($pins): set bundles.evals.${v%%=*} in $kitfile"
+            done
             if [ "$env" = dev ]; then
               # A copy that isn't there can't disagree.
               df=clients/Dockerfile
@@ -305,8 +308,20 @@ jobs:
             fi
             echo "$env: claude_code $claude, codex $codex, databricks_cli $cli, ug $tag${mdm:+ (MDM ${mdm:0:7})}"
           done
-          for t in $(yq -r '.targets // {} | keys | .[]' "$evals"); do
-            [ -f "config/$t/client.json" ] || fail "$evals" "target $t has no config/$t/client.json, so its eval Jobs test versions no machine is pinned to"
+          for f in config/*/kit.yaml; do
+            env=$(basename "$(dirname "$f")")
+            [ -f "config/$env/client.json" ] || fail "$f" "$env has no config/$env/client.json, so its eval Jobs test versions no machine is pinned to"
+          done
+          # Every workflow that installs Terraform installs the toolchain's version (the bundle values, the client files and kit.yaml's
+          # checks are read with it).
+          tf=$(awk -F'|' '{c = $2; gsub(/^ +| +$/, "", c)} c == "Terraform" {print $3; exit}' docs/toolchain.md | sed 's/^ *//; s/ *$//')
+          for wf in .github/workflows/*.yml; do
+            # setup-terraform without terraform_version installs the latest release, so each step must name one.
+            [ "$(grep -cE '^ *(- )?uses: *hashicorp/setup-terraform@' "$wf")" = "$(grep -cE '^ *terraform_version:' "$wf")" ] \
+              || fail "$wf" "a hashicorp/setup-terraform step has no terraform_version (it would install the latest)"
+            for v in $(sed -n 's/^ *terraform_version: *//p' "$wf"); do
+              [ "$v" = "$tf" ] || fail "$wf" "terraform_version is $v, not docs/toolchain.md's Terraform $tf"
+            done
           done
           exit $status
       # The pins against upstream: the ug tag still names ug.commit; the harnesses and the Databricks CLI meet each pinned ug's minimums,

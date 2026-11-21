@@ -42,6 +42,33 @@ run "full_file_plans_with_its_values" {
   }
 }
 
+run "full_file_with_bundle_values_plans" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition     = local.kit_bundles_src.admin.admin_user == "admin@example.invalid" && length(local.kit_not_string) == 0
+    error_message = "A bundles: section of quoted strings is accepted (modules/bundle-vars reads it)."
+  }
+}
+
+run "bundles_entry_not_a_mapping" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-bundles-not-mapping.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "bundles_value_unquoted_yes_is_a_boolean" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-bundles-unquoted.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
 run "environment_must_be_a_plain_name" {
   command = plan
   variables {
