@@ -89,7 +89,9 @@ locals {
   # The kill switch's rule (it names only services Terraform grants on) is Terraform's plan precondition (outputs.tf); here only that
   # the file is there and readable, so a run stops before its first stage rather than at Terraform's, after core and admin.
   kill_switch_file = coalesce(var.kill_switch_file, "${var.repo}/config/${var.environment}/kill-switch.json")
-  kill_switch_ok   = can([for x in jsondecode(file(local.kill_switch_file)).killed_model_services : tostring(x)])
+  # A list (not a mapping) whose every entry is a JSON string; iterated as decoded, since tolist would turn a number into a string.
+  kill_switch_list = try(jsondecode(file(local.kill_switch_file)).killed_model_services, null)
+  kill_switch_ok   = try(!can(keys(local.kill_switch_list)) && alltrue([for x in local.kill_switch_list : startswith(jsonencode(x), "\"")]), false)
   core_files       = concat(["databricks.yml"], [for f in fileset("${var.repo}/bundles/core/resources", "*.yml") : "resources/${f}"])
   created = distinct(flatten([for f in local.core_files : [for d in [try(yamldecode(file("${var.repo}/bundles/core/${f}")), {})] : concat(
     [for k, v in try(d.resources.model_services, {}) : try(tostring(v.model_service_id), k)],

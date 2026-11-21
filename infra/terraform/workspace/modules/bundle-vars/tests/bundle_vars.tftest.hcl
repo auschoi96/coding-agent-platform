@@ -300,3 +300,16 @@ run "an_unreadable_kill_switch_is_named" {
     error_message = "A kill switch without its list is named: ${join("; ", output.problems)}"
   }
 }
+
+run "a_kill_switch_entry_that_is_not_a_name_is_named" {
+  command = plan
+  variables {
+    environment      = "prod"
+    repo             = "tests/fixtures/repo-models"
+    kill_switch_file = "tests/fixtures/kill-switch-number.json"
+  }
+  assert {
+    condition     = contains(output.problems, "config/prod/kill-switch.json is missing or isn't {\"killed_model_services\": [<service names>]}")
+    error_message = "A number in the kill switch is named (tolist would have turned it into \"7\"): ${join("; ", output.problems)}"
+  }
+}

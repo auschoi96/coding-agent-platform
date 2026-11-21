@@ -136,6 +136,6 @@ target, `kit`, so a new environment no longer adds four `targets:` blocks to rel
   The module's problems, reduced the same way, are the same 20 findings minus the two kill-switch lines (Terraform's rule): `diff`
   prints nothing. Neither flags the `system.ai` service, and both resolve `model_service_id`. The wording differs on purpose:
   config-check names "target staging", which doesn't exist; the module names `kit`, the target that deploys it. The module's tests
-  hold these answers (14 runs: the created rule for both environments, the catalog and grant rules, odd shapes, a missing config
-  and kill switch, a config that isn't JSON, an unreadable kill switch), and
+  hold these answers (15 runs: the created rule for both environments, the catalog and grant rules, odd shapes, a missing config
+  and kill switch, a config that isn't JSON, a kill switch that is unreadable or holds a number), and
   dev's problems stay empty.
