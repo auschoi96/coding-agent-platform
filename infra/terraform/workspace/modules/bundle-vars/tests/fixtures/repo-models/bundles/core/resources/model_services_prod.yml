@@ -1,0 +1,6 @@
+targets:
+  prod:
+    resources:
+      model_services:
+        svc_prod:
+          name: svc_prod

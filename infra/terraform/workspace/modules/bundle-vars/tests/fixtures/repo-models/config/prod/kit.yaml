@@ -1,0 +1,3 @@
+catalog: "cat"
+terraform:
+  extra_model_services: ["svc_prod", "svc_gone"]

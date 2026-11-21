@@ -4,7 +4,8 @@
 #
 # No providers and no data sources, so CI reads it with `terraform console` and nothing to download (.github/actions/bundle-vars), as
 # cap-deploy will. It reads each bundle's own databricks.yml for the variables it declares, so a variable a bundle adds without a value
-# here is in `problems` before any bundle command runs. kit.yaml's other checks are the workspace module's (kit.tf).
+# here is in `problems` before any bundle command runs, and bundles/core's model services, so a configured service no deploy of this
+# environment would create is too. kit.yaml's other checks are the workspace module's (kit.tf).
 
 variable "environment" {
   description = "The environment: config/<environment>/kit.yaml is read."
@@ -18,6 +19,18 @@ variable "repo" {
 
 variable "kit_file" {
   description = "Tests only: read this kit.yaml instead of config/<environment>/kit.yaml."
+  type        = string
+  default     = null
+}
+
+variable "kill_switch_file" {
+  description = "Tests only: read this kill switch instead of config/<environment>/kill-switch.json."
+  type        = string
+  default     = null
+}
+
+variable "config_file" {
+  description = "Tests only: read this coding-agent config instead of config/<environment>/coding-agent-config.json."
   type        = string
   default     = null
 }
@@ -66,6 +79,37 @@ locals {
   # checks its services against that target); otherwise the generic target `kit` deploys it, with bundles/core's shared services.
   target = anytrue([for b, c in local.bundles : contains(keys(try(c.targets, {})), var.environment)]) ? var.environment : "kit"
 
+  # The kit's model services this environment's coding-agent config names (<catalog>.cap_gateway.<name>: in a model list, a default
+  # or a smart-default tier) and terraform.extra_model_services, against the ones bundles/core creates for the target that deploys
+  # it (base resources, plus targets.<target> in databricks.yml or resources/*.yml), by model_service_id or key. The same rule
+  # config-check's model step applies, read from the deploying target, so cap-deploy, CI and config-check all refuse a configured
+  # service no deploy would create.
+  config_file = coalesce(var.config_file, "${var.repo}/config/${var.environment}/coding-agent-config.json")
+  config      = try(jsondecode(file(local.config_file)), {})
+  # The kill switch's rule (it names only services Terraform grants on) is Terraform's plan precondition (outputs.tf); here only that
+  # the file is there and readable, so a run stops before its first stage rather than at Terraform's, after core and admin.
+  kill_switch_file = coalesce(var.kill_switch_file, "${var.repo}/config/${var.environment}/kill-switch.json")
+  kill_switch_ok   = can([for x in jsondecode(file(local.kill_switch_file)).killed_model_services : tostring(x)])
+  core_files       = concat(["databricks.yml"], [for f in fileset("${var.repo}/bundles/core/resources", "*.yml") : "resources/${f}"])
+  created = distinct(flatten([for f in local.core_files : [for d in [try(yamldecode(file("${var.repo}/bundles/core/${f}")), {})] : concat(
+    [for k, v in try(d.resources.model_services, {}) : try(tostring(v.model_service_id), k)],
+    [for k, v in try(d.targets[local.target].resources.model_services, {}) : try(tostring(v.model_service_id), k)],
+  )]]))
+  # Each agent's model list and defaults, and the smart-default tiers, read whatever their shape (config-check's jq takes a defaults
+  # list as well as a mapping); a shape that isn't a list of names is named below rather than failing the whole module.
+  agents      = try([for a in local.config.enabled_agents : a], [])
+  model_lists = [for a in local.agents : try([for x in a.config.models.model_services : x], null)]
+  defaults    = [for a in local.agents : try(values(a.config.default_models), [for x in a.config.default_models : x], [])]
+  tiers       = try([for t in local.config.smart_defaults.tiers : try(t.recommended_model, null)], [])
+  raw_names   = concat(flatten([for l in local.model_lists : l == null ? [] : l]), flatten(local.defaults), [for t in local.tiers : t if t != null])
+  named       = distinct([for x in local.raw_names : tostring(x) if can(tostring(x))])
+  kit_named   = [for svc in local.named : svc if strcontains(svc, ".cap_gateway.")]
+  catalog     = try(tostring(local.kit.catalog), "")
+  extra       = try([for x in local.kit.terraform.extra_model_services : tostring(x)], [])
+  # The services Terraform grants EXECUTE on: the kit's three and extra_model_services (infra/terraform/workspace/main.tf,
+  # local.model_services). Its plan also refuses a kill switch that names any other (outputs.tf), so that rule isn't repeated here.
+  granted = concat(["coding_default", "coding_fast", "coding_codex"], local.extra)
+
   problems = concat(
     [for b in keys(local.own) : "bundles.${b}: no such bundle (${join(", ", local.bundle_names)})" if !contains(local.bundle_names, b)],
     flatten([for b, m in local.own : [for k, v in try(merge(m), {}) :
@@ -84,6 +128,21 @@ locals {
     if can(keys(m)) && contains(keys(m), k)]]),
     flatten([for b, m in local.raw : [for k, v in m : "bundles/${b} ${k}: a string, not a list or mapping" if v != null && !can(tostring(v))]]),
     flatten([for b, m in local.vars : [for k, v in m : "bundles/${b} ${k}: a value can't span lines" if strcontains(v, "\n")]]),
+    fileexists(local.config_file) ? [] : ["config/${var.environment}/coding-agent-config.json doesn't exist: the environment's coding-agent config"],
+    !fileexists(local.config_file) || can(jsondecode(file(local.config_file))) ? [] : ["config/${var.environment}/coding-agent-config.json isn't JSON"],
+    local.kill_switch_ok ? [] : ["config/${var.environment}/kill-switch.json is missing or isn't {\"killed_model_services\": [<service names>]}"],
+    [for i, l in local.model_lists : "coding-agent config: enabled_agents[${i}].config.models.model_services must be a list of model names"
+    if l == null && try(local.agents[i].config.models.model_services, null) != null],
+    length([for x in local.raw_names : x if !can(tostring(x))]) == 0 ? [] : [
+    "coding-agent config: every model name (models, defaults, smart-default tiers) must be a string"],
+    [for svc in local.kit_named : "${svc}: isn't in this environment's catalog ${local.catalog} (kit.yaml)"
+    if !startswith(svc, "${local.catalog}.cap_gateway.")],
+    [for svc in local.kit_named : "${svc}: the coding-agent config names it, but bundles/core doesn't create it for target ${local.target}"
+    if !contains(local.created, reverse(split(".", svc))[0])],
+    [for svc in local.kit_named : "${svc}: the coding-agent config names it, but it gets no EXECUTE grants: add \"${reverse(split(".", svc))[0]}\" to terraform.extra_model_services"
+    if !contains(local.granted, reverse(split(".", svc))[0])],
+    [for x in local.extra : "terraform.extra_model_services lists ${x}, which bundles/core doesn't create for target ${local.target}"
+    if !contains(local.created, x)],
     # A target named after the environment is deployed in every bundle, so each must have it (copied from target kit, same root_path).
     [for b, c in local.bundles : "bundles/${b} has no target ${var.environment}, which another bundle has: add it, copied from target kit"
     if local.target != "kit" && !contains(keys(try(c.targets, {})), var.environment)],

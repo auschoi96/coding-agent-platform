@@ -65,8 +65,10 @@ run "dev_gets_the_values_its_targets_had" {
 run "another_environment_uses_the_generic_target" {
   command = plan
   variables {
-    environment = "prod"
-    kit_file    = "tests/fixtures/kit-prod.yaml"
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod.yaml"
   }
   assert {
     condition     = output.problems == [] && output.target == "kit"
@@ -97,8 +99,10 @@ run "another_environment_uses_the_generic_target" {
 run "missing_bundle_values_are_named" {
   command = plan
   variables {
-    environment = "prod"
-    kit_file    = "tests/fixtures/kit-no-bundles.yaml"
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-no-bundles.yaml"
   }
   assert {
     condition = toset(output.problems) == toset([
@@ -115,8 +119,10 @@ run "missing_bundle_values_are_named" {
 run "a_missing_shared_key_names_the_kit_key" {
   command = plan
   variables {
-    environment = "prod"
-    kit_file    = "tests/fixtures/kit-no-ci.yaml"
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-no-ci.yaml"
   }
   assert {
     condition = toset(output.problems) == toset([
@@ -130,8 +136,10 @@ run "a_missing_shared_key_names_the_kit_key" {
 run "bundles_that_is_not_a_mapping_does_not_crash" {
   command = plan
   variables {
-    environment = "prod"
-    kit_file    = "tests/fixtures/kit-bundles-string.yaml"
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-bundles-string.yaml"
   }
   assert {
     condition     = length(output.problems) == 5
@@ -142,8 +150,10 @@ run "bundles_that_is_not_a_mapping_does_not_crash" {
 run "bad_bundle_values_are_refused" {
   command = plan
   variables {
-    environment = "prod"
-    kit_file    = "tests/fixtures/kit-bad-bundles.yaml"
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-bad-bundles.yaml"
   }
   assert {
     condition = alltrue([for want in [
@@ -172,5 +182,121 @@ run "a_target_named_after_the_environment_must_be_in_every_bundle" {
       "bundles/evals has no target prod, which another bundle has: add it, copied from target kit",
     ])
     error_message = "Only core has target prod, so the other three are named: ${join("; ", output.problems)}"
+  }
+}
+
+# The model-service rule, on the fixture repo tests/fixtures/repo-models: a base service, one named by model_service_id, one under
+# targets.prod, a missing default, a missing smart-default tier, a missing extra, a system.ai service (not the kit's) and a
+# kill-switch target (config-check's grant rule, not this one). config-check's model step gave the same services on this repo
+# (docs/evidence/m17-bundle-vars.md, "Model-service rule").
+run "configured_services_must_be_created_for_the_deploying_target" {
+  command = plan
+  variables {
+    environment = "prod"
+    repo        = "tests/fixtures/repo-models"
+  }
+  assert {
+    condition = output.target == "prod" && toset([for p in output.problems : p if strcontains(p, "create")]) == toset([
+      "cat.cap_gateway.svc_missing: the coding-agent config names it, but bundles/core doesn't create it for target prod",
+      "cat.cap_gateway.svc_tier_missing: the coding-agent config names it, but bundles/core doesn't create it for target prod",
+      "terraform.extra_model_services lists svc_gone, which bundles/core doesn't create for target prod",
+    ])
+    error_message = "Base, model_service_id and targets.prod services are created; the missing ones are named: ${join("; ", output.problems)}"
+  }
+}
+
+run "an_environment_on_the_generic_target_gets_the_base_services_only" {
+  command = plan
+  variables {
+    environment = "staging"
+    repo        = "tests/fixtures/repo-models"
+  }
+  assert {
+    condition = output.target == "kit" && toset([for p in output.problems : p if strcontains(p, "create")]) == toset([
+      "cat.cap_gateway.svc_missing: the coding-agent config names it, but bundles/core doesn't create it for target kit",
+      "cat.cap_gateway.svc_prod: the coding-agent config names it, but bundles/core doesn't create it for target kit",
+      "cat.cap_gateway.svc_tier_missing: the coding-agent config names it, but bundles/core doesn't create it for target kit",
+      "terraform.extra_model_services lists svc_gone, which bundles/core doesn't create for target kit",
+      "terraform.extra_model_services lists svc_prod, which bundles/core doesn't create for target kit",
+    ])
+    error_message = "Without a target of its own, prod's own service isn't created: ${join("; ", output.problems)}"
+  }
+}
+
+run "configured_services_must_be_in_the_catalog_and_granted" {
+  command = plan
+  variables {
+    environment = "prod"
+    repo        = "tests/fixtures/repo-models"
+  }
+  assert {
+    condition     = contains(output.problems, "other.cap_gateway.svc_base: isn't in this environment's catalog cat (kit.yaml)")
+    error_message = "A service in another catalog is named, though its short name is created: ${join("; ", output.problems)}"
+  }
+  assert {
+    condition = toset([for p in output.problems : regex("^([^:]+):", p)[0] if strcontains(p, "EXECUTE")]) == toset([
+      "cat.cap_gateway.svc_base", "cat.cap_gateway.svc_named", "cat.cap_gateway.svc_missing", "cat.cap_gateway.svc_tier_missing",
+      "other.cap_gateway.svc_base",
+    ])
+    error_message = "Every configured service outside the kit's three and extra_model_services (svc_prod is an extra) gets no grants: ${join("; ", output.problems)}"
+  }
+}
+
+run "odd_config_shapes_are_named_not_a_crash" {
+  command = plan
+  variables {
+    environment = "prod"
+    repo        = "tests/fixtures/repo-models"
+    config_file = "tests/fixtures/config-odd-shapes.json"
+  }
+  assert {
+    condition = alltrue([for want in [
+      "enabled_agents[0].config.models.model_services must be a list of model names",
+      "every model name (models, defaults, smart-default tiers) must be a string",
+      "cat.cap_gateway.svc_base: the coding-agent config names it, but it gets no EXECUTE grants",
+    ] : anytrue([for p in output.problems : strcontains(p, want)])])
+    error_message = "A string model list and a nested default are named, and a defaults list is still read: ${join("; ", output.problems)}"
+  }
+}
+
+run "a_missing_coding_agent_config_is_named" {
+  command = plan
+  variables {
+    environment = "prod"
+    kit_file    = "tests/fixtures/kit-prod.yaml"
+  }
+  assert {
+    condition     = contains(output.problems, "config/prod/coding-agent-config.json doesn't exist: the environment's coding-agent config")
+    error_message = "No coding-agent config is a problem, not an empty one: ${join("; ", output.problems)}"
+  }
+  assert {
+    condition     = contains(output.problems, "config/prod/kill-switch.json is missing or isn't {\"killed_model_services\": [<service names>]}")
+    error_message = "No kill switch stops the run before its first stage: ${join("; ", output.problems)}"
+  }
+}
+
+run "a_coding_agent_config_that_is_not_json_is_named" {
+  command = plan
+  variables {
+    environment = "prod"
+    repo        = "tests/fixtures/repo-models"
+    config_file = "tests/fixtures/config-not-json.txt"
+  }
+  assert {
+    condition     = contains(output.problems, "config/prod/coding-agent-config.json isn't JSON")
+    error_message = "A config that doesn't parse is named, not read as empty: ${join("; ", output.problems)}"
+  }
+}
+
+run "an_unreadable_kill_switch_is_named" {
+  command = plan
+  variables {
+    environment      = "prod"
+    repo             = "tests/fixtures/repo-models"
+    kill_switch_file = "tests/fixtures/kill-switch-bad.json"
+  }
+  assert {
+    condition     = contains(output.problems, "config/prod/kill-switch.json is missing or isn't {\"killed_model_services\": [<service names>]}")
+    error_message = "A kill switch without its list is named: ${join("; ", output.problems)}"
   }
 }
