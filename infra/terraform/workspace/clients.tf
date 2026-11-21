@@ -36,11 +36,15 @@ resource "databricks_volume" "clients" {
   comment      = "What developer machines install: client.json and the policy files, published by Terraform (infra/terraform/workspace/clients.tf). Developers read it; only cap-ci writes it."
 }
 
+# A rendered file's text is marked sensitive only to keep it out of the text plan (and so the pull request's plan comment): there a
+# change shows as its md5, as a repository file's does. It holds no secrets; the JSON plan and the state carry it as they would anyway.
+# The Codex model catalog is ~117 KB in base64, and one plan line that long cut dflook's plan text off (Go's bufio.Scanner limit of 64 KB
+# per line), hiding the rest of the plan from the pull request and its summary from cap_obs.ci_runs.
 resource "databricks_file" "clients" {
   for_each       = local.client_files
   source         = each.value == null ? "${local.repo}/${each.key}" : null
-  md5            = each.value == null ? filemd5("${local.repo}/${each.key}") : null
-  content_base64 = each.value == null ? null : base64encode(each.value)
+  md5            = each.value == null ? filemd5("${local.repo}/${each.key}") : md5(each.value)
+  content_base64 = each.value == null ? null : sensitive(base64encode(each.value))
   path           = "${databricks_volume.clients.volume_path}/${each.key}"
 }
 

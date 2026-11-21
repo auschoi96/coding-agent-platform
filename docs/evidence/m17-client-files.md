@@ -21,6 +21,11 @@ dev's five files render byte for byte as they were.
   letters, digits, `_`, `-` and `.`, or two names that collide once dots become dashes, also fails the plan with the name.
 - `clients.tf` publishes the rendered files under the same volume paths (`databricks_file.clients`, same addresses), and the change
   manifest takes their md5s, so `wait_for_deploy.py`, the installer, MDM and the eval Jobs read them unchanged.
+- A rendered file's text goes to the provider marked sensitive, and its `md5` is set, so the text plan (and the pull request's plan
+  comment) shows a change as the file's md5, as it did for a repository file. The JSON plan still carries the text, as the state does;
+  it holds no secrets. The first CI plan of this PR printed the text: dev's Codex catalog is ~117 KB in base64, and that one line
+  stopped dflook's plan text (`bufio.Scanner: token too long`, Go's 64 KB line limit), so the plan comment had no `Plan:` line (the
+  fifth file's entry was cut off) and `cap_obs.ci_runs` recorded no counts for the run.
 - `policies/claude/dev`, `policies/claude/tracing/dev` and `policies/codex/dev` are deleted.
 - CI renders the same way (`.github/actions/render-client-files`: `terraform init` and `terraform console`, then `jq`): config-check
   parses the rendered drop-ins and Codex TOML (M16's hand-off from #156) and checks them against the config; policy-accept and probes
@@ -32,8 +37,10 @@ dev's five files render byte for byte as they were.
   (`f88c947c…`, `295783fe…`, `92a03d15…`, `376e4f79…`, `fd23f74c…`), and the CI render path (console, then `jq -j`) reproduced the
   same bytes. A one-byte change to a template fails the test.
 - **Plan of dev, as cap-ci:** `Plan: 0 to add, 5 to change, 0 to destroy`: the five files go from `source` to `content_base64` in
-  place, with unchanged md5s, and the change manifest doesn't change, so dev's on-change eval doesn't run. The plan after the apply is
-  expected to be "No changes".
+  place (shown as `(sensitive value)`; the longest plan line is 270 characters), with unchanged md5s, and the change manifest
+  (`databricks_file.change_manifest`) doesn't change, so dev's on-change eval doesn't run. The plan after the apply is expected to be
+  "No changes". This is a local plan; dflook's own formatting of it, and the run's counts in `cap_obs.ci_runs`, are shown by this pull
+  request's CI run after the change.
 - **Known answers:** the module's 11 runs (byte identity; a missing label derived from the name; labels from `kit.yaml`, with quotes
   escaped; two MCP servers in both harnesses' files; no Codex agent, no Codex files; an uncovered Codex service listed and not
   rendered; an MCP name TOML can't hold, and two that collide; routes read from the environment's own target only, for dev and for
