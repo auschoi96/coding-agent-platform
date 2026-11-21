@@ -63,25 +63,37 @@ Copy `evals/harbor/task-template/from-pr/` to `evals/harbor/tasks/<repo>/pr-<num
   build a prebuilt image per base commit and set `[environment] docker_image` (the kit's `sandbox-image` pipeline derives the
   `-sandbox` copy), or put `git archive BASE_SHA` output under `environment/` and `COPY` it, as `docs/customer-tasks.md` describes.
 - **`tests/hidden/`:** delete `.gitkeep`; write the pull request's version of each changed test file at its repository path
-  (`git show MERGE_SHA:tests/test_x.py > tests/hidden/tests/test_x.py`). Put the test command in `tests/test.sh`.
-- **Integrity check (keep it).** Before the tests run, `tests/test.sh` compares `/app` with `/opt/cap-base.sha256`, which the
+  (`git show MERGE_SHA:tests/test_x.py > tests/hidden/tests/test_x.py`).
+- **`tests/test.sh`** holds the task's settings only: `{{LANGUAGE}}`, `{{TEST_RUNNER}}` (`unittest` or `pytest`), `{{TESTS}}` (the
+  hidden test modules: unittest names such as `tests.test_x`, or pytest paths such as `tests/test_x.py`) and `{{IMPORT_ROOTS}}` (`.`, or
+  `src` for a src layout). Leave `tests/verify.sh` and `tests/run_tests.py` exactly as the template has them: they're the same in every
+  task, and a known-answer test fails a task whose copies differ.
+- **Integrity check (keep it).** Before the tests run, `tests/verify.sh` compares `/app` with `/opt/cap-base.sha256`, which the
   Dockerfile writes, and scores 0 (`integrity` 0) when the agent changed a non-test file in a directory of `tests/hidden/` (helpers, data,
   `__init__.py`) or one of the language's setup files anywhere (for Python, a `conftest.py`, `sitecustomize.py`, `usercustomize.py` or
   `.pth` file). Replace `{{LANGUAGE}}` there with the task's language; it picks the rules. So any such file the pull request
   changed belongs in `tests/hidden/` with the tests, not in the oracle's diff, or the oracle fails the check. A prebuilt image must
   contain `/opt/cap-base.sha256` and the base copy `/opt/cap-base` too, written the way the template's Dockerfile does them; the
   verifier also saves the changed files from that copy for the eval Jobs' quality task.
+- **How a pass is decided.** `tests/run_tests.py` runs the hidden tests with the interpreter's own runner under `python3 -I`, with the
+  repository's import roots last on `sys.path`, and records each test's outcome. A pass needs every test id in
+  `tests/expected_tests.json` reported passed and no test failed; the exit code doesn't count. So an added module can't stand in for
+  `unittest` or the standard library (the real one loads), a runner that would load from `/app` scores `integrity` 0, and code that
+  exits before the tests run scores 0. A repository whose own
+  top-level module is named like a standard or installed one (`secrets.py`, `tests` installed in site-packages) can't be graded this
+  way: its oracle run reports it, and the task isn't made.
+- **`tests/expected_tests.json`:** `{"tests": [...]}`, the ids that pass with the oracle. Record them in step 6.
 - **`solution/solve.sh`:** the code diff only (`git diff BASE_SHA MERGE_SHA -- <code files>`), pasted between the `PATCH` markers.
 - **`task.toml`:** the name (`<org>/<repo>-pr<number>`), a one-line description, keywords, difficulty, the `kind` (`bug-fix`,
   `feature` or `refactor`; the kit-admin skill's eval setup maps it to the suite profile's work types), and the provenance fields in `[metadata]`
   (repository, pull request URL, both commits, license).
-- **Another language than Python:** put its runtime and package manager in the Dockerfile's packages, its test command in
-  `tests/test.sh`, and its name in `{{LANGUAGE}}`. The template has integrity rules for `python` (the agent may change `test_*.py` and
+- **Another language than Python:** put its runtime and package manager in the Dockerfile's packages and its name in `{{LANGUAGE}}`. The template has integrity rules for `python` (the agent may change `test_*.py` and
   `*_test.py`, not `conftest.py`, `sitecustomize.py`, `usercustomize.py` or `.pth` files) and for `javascript` or `typescript` (it may
   change `*.test.*` and `*.spec.*`, not `jest.config.*`, `vitest.config.*`, `vitest.workspace.*`, `.mocharc*`, `babel.config.*`,
   `.babelrc*`, `tsconfig*.json`, `package.json` or a lockfile). Any other language stops the verifier with "no integrity rules": add its two lists to the template's `case`, with known
-  answers in `evals/harbor/tests/test_from_pr_verifier.py`, before making its tasks, not in one task's copy. The eval Jobs' quality task
-  lints Python only (ruff, Bandit); other languages get its scope and secret checks.
+  answers in `evals/harbor/tests/test_from_pr_verifier.py`, before making its tasks, not in one task's copy. JavaScript and TypeScript
+  have integrity rules but no runner in `run_tests.py` yet, so their tasks stop with "no test runner" until one is added there, with
+  known answers. The eval Jobs' quality task lints Python only (ruff, Bandit); other languages get its scope and secret checks.
 - **`README.md`:** fill it in; the oracle and nop results come in step 6.
 
 ## Step 5: Lint
@@ -89,9 +101,13 @@ Run `HARBOR_TELEMETRY=0 harbor lint evals/harbor/tasks/<repo>/pr-<number>` and f
 download anything at run time, and the agent's image must not contain the hidden tests.
 
 ## Step 6: Prove it measures something (on Databricks)
-List the tasks in the suite file (`tasks:` entries with `path: tasks/<repo>/pr-<number>`), deploy, and run the eval Job twice:
-- `databricks bundle run cap_harbor_regression --params suite=suites/<suite>.yaml,agent=oracle,attempts=1`: every task must score 1.
-- the same with `agent=nop`: every task must score 0.
+List the tasks in the suite file (`tasks:` entries with `path: tasks/<repo>/pr-<number>`), deploy, and run the eval Job:
+- **Record the expected ids:** `databricks bundle run cap_harbor_regression --params suite=suites/<suite>.yaml,agent=oracle,attempts=1`.
+  Without `tests/expected_tests.json` each task scores 0, but its verifier writes `verifier/test-results.json` in the run's trial
+  folder (the `harbor_runs` volume). Copy the ids whose outcome is `passed` into `tests/expected_tests.json`. Every hidden test must
+  pass with the oracle; if one fails or errors, fix the task (a test the pull request didn't fix doesn't belong in `tests/hidden/`).
+- **Prove it:** deploy again and run the oracle: every task must score 1. Then `agent=nop`: every task must score 0, which shows the
+  pull request's new or changed tests fail without its change.
 
 A task that fails either check measures nothing: fix it or drop it. Record both results in its README, and read the transcript of
 the first real agent run on each new task before trusting its results.

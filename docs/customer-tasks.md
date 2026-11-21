@@ -63,15 +63,19 @@ only within the same set of tasks (the suite digest), so adding or changing a ta
   Your own private history doesn't have this problem.
 - Sandboxes don't restrict network egress (gap 48), so an agent could look up a public project's fix online. The integrity checks
   (M6 Phase 2) are meant to catch that.
-- The verifier's integrity check covers test setup files only, and a pass is the test command's exit code. So two shortcuts aren't
-  caught yet: a module the agent adds that shadows the test runner (an `unittest.py` in the repository root runs instead of Python's),
-  and code under test that exits with 0 when it is imported (`os._exit(0)`), before any test runs. Both score 1 with no test run.
-  Python's tasks are affected, the kit's stand-in tasks included. A stricter verifier (one that also checks for added modules that shadow
-  the test runner, and reads the runner's own summary of how many tests ran) is the kit's next change to this template.
+- A pass is each expected test reported passed by the verifier's own runner, not the test command's exit code, and an added module
+  can't stand in for `unittest` or the standard library: the real one loads. What stays open: the tests run in
+  the same process as the agent's code, so code written to forge the runner's results (rather than exit early or shadow a module)
+  isn't ruled out by the verifier. The eval Jobs' trajectory scan and integrity review are the check there.
+- A test that fails or is skipped with the pull request's own change (an expected failure, say) isn't among the ids a pass needs, so
+  an agent's change to it doesn't count either way.
+- A repository whose own top-level module is named like a standard or installed one (a `secrets.py`, or a `tests` package that's also
+  installed) can't be graded by the template's runner: the oracle's run shows it, and its tasks can't be made this way.
 - SQL and data-pipeline changes rarely come with tests that run offline, so most of them make no task this way. Tasks graded on
   Databricks itself are planned, with the merged version's output on fixture data as the answer. Until then, cover that work with a
   component task for your SQL MCP server: copy the kit's pattern (`evals/kit-tests/tasks/components/mcp-sql`, two tasks over a fixture
   view) into `evals/harbor/tasks/components/`.
-- The template's integrity rules cover Python and JavaScript or TypeScript. The kit has proved Python tasks only: bug fixes and feature
-  work, from its stand-in. For JavaScript and TypeScript, the eval Jobs' trajectory scan doesn't know the test runners' skip markers
+- The template's integrity rules cover Python and JavaScript or TypeScript, but its runner covers Python only (unittest and pytest), so
+  a JavaScript or TypeScript task stops with "no test runner" until one is added. The kit has proved Python tasks only: bug fixes and
+  feature work, from its stand-in. For JavaScript and TypeScript, the eval Jobs' trajectory scan doesn't know the test runners' skip markers
   (`it.skip`, `describe.skip`, `test.todo`, `xit`), and the quality task counts their test files as code.
