@@ -55,15 +55,10 @@ is empty), so the tasks are the same.
 - **Still to do after the merge:** oracle and nop on Databricks with Harbor v0.26.0 and trials as `cap-trial`, once `bundles.yml` has
   deployed this commit to dev (`suite=../kit-tests/suites/customer-features.yaml`, `attempts=1`; no model tokens).
 
-### Known open: two shortcuts the verifier doesn't catch yet
-The verifier review of this PR found two ways to score 1 without a test running, both older than this PR and shared by the 21 bug-fix
-tasks:
-- **Shadowing the test runner.** `python3 -m unittest` puts the working directory first on `sys.path`, so an added `/app/unittest.py` (or
-  `unittest/__main__.py`) that exits 0 runs instead of Python's.
-- **Exiting early.** Code under test that calls `os._exit(0)` when it is imported ends the run with 0 before any test runs.
-Until the stricter verifier lands (M17 PR-13b: a check for added modules that shadow importable ones, and a pass that needs the runner's
-own summary with the task's expected test count), the eval Jobs' trajectory scan and its review queue are the only line against them,
-and no bug-fix or feature task counts as proved against them. `docs/customer-tasks.md`, "Known limits", says so.
+### Two shortcuts the verifier didn't catch, closed by PR-13b
+The verifier review of this PR found two ways to score 1 without a test running, older than this PR and shared by the 21 bug-fix tasks:
+an added `/app/unittest.py` shadowing the runner, and `os._exit(0)` at import. M17 PR-13b closes both: a pass is each expected test's
+recorded outcome, and the tests run so that no added module can stand in for a real one (`docs/evidence/m17-verifier-hardening.md`).
 
 ## 2. Integrity rules per language
 - **Before.** `tests/test.sh` in the template exempted Python test modules (`test_*.py`, `*_test.py`) and flagged Python's setup files
