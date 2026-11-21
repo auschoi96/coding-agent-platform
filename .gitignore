@@ -14,8 +14,8 @@ build/
 *.tfstate.*
 *.tfvars
 !*.example.tfvars
-# Per-environment values for infra/terraform/workspace hold no secrets (the cap-ci secret comes from TF_VAR_ci_client_secret).
-!infra/terraform/workspace/env/*.tfvars
+# Per-environment values are config/<env>/kit.yaml (no secrets: the cap-ci secret comes from TF_VAR_ci_client_secret). A tfvars file stays
+# ignored, so a local one with a secret can't be committed by accident.
 crash.log
 
 .env

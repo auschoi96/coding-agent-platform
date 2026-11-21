@@ -1,21 +1,21 @@
 # The admin command center's data that no Databricks service records by itself (M11 Phase 1): CI runs, appended by the kit's workflows
 # as cap-ci (it creates and so owns these tables), and kit service-principal secret expiry, recorded by the admins who mint secrets
-# (var.secret_recorders). Readers get them through obs_readers' schema-level SELECT on cap_obs. Plus the read-only grants the command
+# (local.kit.secret_recorders). Readers get them through obs_readers' schema-level SELECT on cap_obs. Plus the read-only grants the command
 # center app's own service principal needs to list the org model services and read their grants (USE + READ_METADATA: metadata only,
 # no EXECUTE, no MANAGE). The variable admin_app_name is in variables.tf.
 
 data "databricks_app" "admin" {
-  count = var.admin_app_name == null ? 0 : 1
-  name  = var.admin_app_name
+  count = local.kit.admin_app_name == null ? 0 : 1
+  name  = local.kit.admin_app_name
 }
 
 locals {
-  admin_app_sp = var.admin_app_name == null ? null : data.databricks_app.admin[0].app.service_principal_client_id
+  admin_app_sp = local.kit.admin_app_name == null ? null : data.databricks_app.admin[0].app.service_principal_client_id
 }
 
 resource "databricks_grant" "admin_app_catalog" {
   count      = local.admin_app_sp == null ? 0 : 1
-  catalog    = var.catalog
+  catalog    = local.kit.catalog
   principal  = local.admin_app_sp
   privileges = ["USE_CATALOG"]
 }
@@ -28,12 +28,12 @@ resource "databricks_grant" "admin_app_gateway" {
 }
 
 resource "databricks_sql_table" "ci_runs" {
-  catalog_name       = var.catalog
+  catalog_name       = local.kit.catalog
   schema_name        = "cap_obs"
   name               = "ci_runs"
   table_type         = "MANAGED"
   data_source_format = "DELTA"
-  warehouse_id       = var.warehouse_id
+  warehouse_id       = local.kit.warehouse_id
   comment            = "One row per target per run of the kit workflows that hold cap-ci's credentials (bundles, terraform-workspace), appended by the job's last steps as cap-ci: what ran, on which commit, the plan's counts and how it ended. Not the scheduled probes: each write wakes a SQL warehouse, and probe health is already in the usage rows (requester cap-probe). GitHub keeps the logs."
   properties = {
     "delta.appendOnly" = "true"
@@ -108,12 +108,12 @@ resource "databricks_sql_table" "ci_runs" {
 }
 
 resource "databricks_sql_table" "secret_expiry" {
-  catalog_name       = var.catalog
+  catalog_name       = local.kit.catalog
   schema_name        = "cap_obs"
   name               = "secret_expiry"
   table_type         = "MANAGED"
   data_source_format = "DELTA"
-  warehouse_id       = var.warehouse_id
+  warehouse_id       = local.kit.warehouse_id
   comment            = "One row per kit service-principal OAuth secret, appended by the admin who mints it (the SP's manager), from the mint response: when it expires. Never holds a secret value. cap-ci can't list secrets: that needs the SP manager role, which only the admin holds."
   properties = {
     "delta.appendOnly" = "true"
@@ -152,8 +152,8 @@ resource "databricks_sql_table" "secret_expiry" {
 
 # The admins who mint the kit SPs' secrets record their expiry here (docs/quickstart.md section 9, the kit-admin skill's rotation step).
 resource "databricks_grant" "secret_expiry_recorders" {
-  for_each   = toset(var.secret_recorders)
-  table      = "${var.catalog}.cap_obs.secret_expiry"
+  for_each   = toset(local.kit.secret_recorders)
+  table      = "${local.kit.catalog}.cap_obs.secret_expiry"
   principal  = each.key
   privileges = ["MODIFY"]
   depends_on = [databricks_sql_table.secret_expiry]

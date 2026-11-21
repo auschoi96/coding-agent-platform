@@ -6,5 +6,5 @@ resources:
       warehouse_id: ${var.eval_warehouse_id}
       dataset_catalog: ${var.catalog}
       dataset_schema: cap_evals
-      # Viewers query with their own rights: they need SELECT on the cap_evals tables (Terraform var.eval_readers) and CAN_USE on the warehouse.
+      # Viewers query with their own rights: they need SELECT on the cap_evals tables (terraform.eval_readers in config/<env>/kit.yaml) and CAN_USE on the warehouse.
       embed_credentials: false

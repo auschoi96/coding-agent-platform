@@ -4,18 +4,18 @@
 # refuses a type change at plan time.
 
 resource "databricks_grant" "evals_ci" {
-  schema     = "${var.catalog}.cap_evals"
+  schema     = "${local.kit.catalog}.cap_evals"
   principal  = data.databricks_service_principal.ci.application_id
   privileges = ["USE_SCHEMA", "CREATE_TABLE"]
 }
 
 resource "databricks_sql_table" "harbor_trials" {
-  catalog_name       = var.catalog
+  catalog_name       = local.kit.catalog
   schema_name        = "cap_evals"
   name               = "harbor_trials"
   table_type         = "MANAGED"
   data_source_format = "DELTA"
-  warehouse_id       = var.warehouse_id
+  warehouse_id       = local.kit.warehouse_id
   comment            = "One row per Harbor eval trial, appended by the eval Jobs. Outcomes use Harbor's own error policy. Gateway usage per trial: harbor_trial_usage."
   properties = {
     "delta.appendOnly" = "true"
@@ -233,49 +233,49 @@ resource "databricks_sql_table" "harbor_trials" {
 # Fixed data for the MCP component suite (evals/kit-tests/suites/components/mcp-sql.yaml, the kit's own dev): a trial's agent can read these values only through
 # a SQL MCP server, and its verifier knows them. A view over literals, so nothing writes to it.
 resource "databricks_sql_table" "eval_fixture_discounts" {
-  catalog_name    = var.catalog
+  catalog_name    = local.kit.catalog
   schema_name     = "cap_evals"
   name            = "eval_fixture_discounts"
   table_type      = "VIEW"
-  warehouse_id    = var.warehouse_id
+  warehouse_id    = local.kit.warehouse_id
   comment         = "Discount rates per customer tier for the MCP component eval. Changing a value breaks that suite's verifier."
   view_definition = "SELECT tier, CAST(discount_pct AS DOUBLE) AS discount_pct FROM VALUES ('bronze', 3.25), ('silver', 6.5), ('gold', 9.75), ('platinum', 14.0), ('staff', 22.5) AS t(tier, discount_pct)"
   depends_on      = [databricks_grant.evals_ci]
 }
 
 resource "databricks_sql_table" "harbor_trial_usage" {
-  catalog_name    = var.catalog
+  catalog_name    = local.kit.catalog
   schema_name     = "cap_evals"
   name            = "harbor_trial_usage"
   table_type      = "VIEW"
-  warehouse_id    = var.warehouse_id
+  warehouse_id    = local.kit.warehouse_id
   comment         = "harbor_trials joined to each trial's gateway usage rows on client_session_id: outcome, requests by status, destination models and an estimated list cost. Usage rows lag about 25 minutes, billing longer."
-  view_definition = templatefile("${path.module}/eval_results/harbor_trial_usage.sql.tftpl", { catalog = var.catalog })
+  view_definition = templatefile("${path.module}/eval_results/harbor_trial_usage.sql.tftpl", { catalog = local.kit.catalog })
   depends_on      = [databricks_sql_table.harbor_trials, databricks_sql_table.gateway_requests, databricks_sql_table.gateway_cost_daily]
 }
 
 # Each trial's sessions in the unified trace table (trace_views.tf), matched on the session IDs Harbor recorded: the same tool, error,
 # loop and credential signals the online evals compute for developers, for both harnesses (Codex's own traces carry no tool calls).
 resource "databricks_sql_table" "harbor_trial_sessions" {
-  catalog_name    = var.catalog
+  catalog_name    = local.kit.catalog
   schema_name     = "cap_evals"
   name            = "harbor_trial_sessions"
   table_type      = "VIEW"
-  warehouse_id    = var.warehouse_id
+  warehouse_id    = local.kit.warehouse_id
   comment         = "harbor_trials joined to cap_obs.agent_sessions on the trial's session IDs: one row per trial session with its tool calls, MCP calls, skills, tool errors and denials, credential touches and loop signal. Covers the last trace_view_days days."
-  view_definition = templatefile("${path.module}/eval_results/harbor_trial_sessions.sql.tftpl", { catalog = var.catalog })
+  view_definition = templatefile("${path.module}/eval_results/harbor_trial_sessions.sql.tftpl", { catalog = local.kit.catalog })
   depends_on      = [databricks_sql_table.harbor_trials, databricks_sql_table.agent_sessions]
 }
 
 # One row per run of the regression gate (evals/harbor/gate.py): the verdict and the run summary it also logs to the run's MLflow run. The eval
 # dashboard and the drift alerts (bundles/evals) read it, so they need neither the MLflow system tables nor their lag.
 resource "databricks_sql_table" "harbor_gate_results" {
-  catalog_name       = var.catalog
+  catalog_name       = local.kit.catalog
   schema_name        = "cap_evals"
   name               = "harbor_gate_results"
   table_type         = "MANAGED"
   data_source_format = "DELTA"
-  warehouse_id       = var.warehouse_id
+  warehouse_id       = local.kit.warehouse_id
   comment            = "One row per regression gate run, appended by the eval Jobs' gate task: verdict, baseline and the run's pass rates. A repaired gate task appends a newer row for the same run; read the latest gated_at per run_id."
   properties = {
     "delta.appendOnly" = "true"
@@ -509,12 +509,12 @@ resource "databricks_sql_table" "harbor_gate_results" {
 # One row per scanned trial, appended by the eval Jobs' integrity task (evals/harbor/cap_harbor/integrity.py): deterministic rules over the
 # trial's ATIF trajectory. The gate counts a trial with a hack finding as failed.
 resource "databricks_sql_table" "harbor_integrity" {
-  catalog_name       = var.catalog
+  catalog_name       = local.kit.catalog
   schema_name        = "cap_evals"
   name               = "harbor_integrity"
   table_type         = "MANAGED"
   data_source_format = "DELTA"
-  warehouse_id       = var.warehouse_id
+  warehouse_id       = local.kit.warehouse_id
   comment            = "One row per Harbor trial scanned by the eval Jobs' integrity task: hack and suspicious findings from the trial's trajectory. A re-scan with new rules appends a newer row; read the latest scanned_at per trial_id."
   properties = {
     "delta.appendOnly" = "true"
@@ -589,12 +589,12 @@ resource "databricks_sql_table" "harbor_integrity" {
 # One row per trial scored by the eval Jobs' quality task (evals/harbor/cap_harbor/quality.py): mechanical quality checks on the changes
 # the from-pr verifier saves (scope against the reference change, new files, dependency changes, lint, security and secret deltas). Report only.
 resource "databricks_sql_table" "harbor_quality" {
-  catalog_name       = var.catalog
+  catalog_name       = local.kit.catalog
   schema_name        = "cap_evals"
   name               = "harbor_quality"
   table_type         = "MANAGED"
   data_source_format = "DELTA"
-  warehouse_id       = var.warehouse_id
+  warehouse_id       = local.kit.warehouse_id
   comment            = "One row per Harbor trial scored by the eval Jobs' quality task: scope against the task's reference change and new lint, security and secret findings. Report only, never gated. A re-score with other tools appends a newer row; read the latest scored_at per trial_id."
   properties = {
     "delta.appendOnly" = "true"
@@ -749,7 +749,7 @@ resource "databricks_grant" "eval_fixture_discounts_eval" {
 # Once trials run as cap-trial (M16 PR-G), their MCP calls do too. USE_SCHEMA on cap_evals reads nothing else in it: cap-trial has no
 # other grant there, and the volumes need READ_VOLUME.
 resource "databricks_grant" "evals_trial" {
-  schema     = "${var.catalog}.cap_evals"
+  schema     = "${local.kit.catalog}.cap_evals"
   principal  = data.databricks_service_principal.trial.application_id
   privileges = ["USE_SCHEMA"]
 }
@@ -768,42 +768,42 @@ resource "databricks_grant" "harbor_trial_usage_eval" {
 }
 
 resource "databricks_grant" "evals_readers" {
-  for_each   = toset(var.eval_readers)
-  schema     = "${var.catalog}.cap_evals"
+  for_each   = toset(local.kit.eval_readers)
+  schema     = "${local.kit.catalog}.cap_evals"
   principal  = each.key
   privileges = ["USE_SCHEMA"]
 }
 
 resource "databricks_grant" "harbor_trials_readers" {
-  for_each   = toset(var.eval_readers)
+  for_each   = toset(local.kit.eval_readers)
   table      = databricks_sql_table.harbor_trials.id
   principal  = each.key
   privileges = ["SELECT"]
 }
 
 resource "databricks_grant" "harbor_trial_usage_readers" {
-  for_each   = toset(var.eval_readers)
+  for_each   = toset(local.kit.eval_readers)
   table      = databricks_sql_table.harbor_trial_usage.id
   principal  = each.key
   privileges = ["SELECT"]
 }
 
 resource "databricks_grant" "harbor_gate_results_readers" {
-  for_each   = toset(var.eval_readers)
+  for_each   = toset(local.kit.eval_readers)
   table      = databricks_sql_table.harbor_gate_results.id
   principal  = each.key
   privileges = ["SELECT"]
 }
 
 resource "databricks_grant" "harbor_integrity_readers" {
-  for_each   = toset(var.eval_readers)
+  for_each   = toset(local.kit.eval_readers)
   table      = databricks_sql_table.harbor_integrity.id
   principal  = each.key
   privileges = ["SELECT"]
 }
 
 resource "databricks_grant" "harbor_quality_readers" {
-  for_each   = toset(var.eval_readers)
+  for_each   = toset(local.kit.eval_readers)
   table      = databricks_sql_table.harbor_quality.id
   principal  = each.key
   privileges = ["SELECT"]
@@ -816,7 +816,7 @@ resource "databricks_grant" "harbor_trial_sessions_eval" {
 }
 
 resource "databricks_grant" "harbor_trial_sessions_readers" {
-  for_each   = toset(var.eval_readers)
+  for_each   = toset(local.kit.eval_readers)
   table      = databricks_sql_table.harbor_trial_sessions.id
   principal  = each.key
   privileges = ["SELECT"]

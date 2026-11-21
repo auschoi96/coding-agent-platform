@@ -23,7 +23,7 @@ variables:
     description: Application ID of SP cap-eval (output service_principals.eval of infra/terraform/workspace).
   trial_application_id:
     description: >-
-      Application ID of SP cap-trial, the identity eval trials run as (infra/terraform/workspace var.trial_client_id). It gets
+      Application ID of SP cap-trial, the identity eval trials run as (trial_client_id in config/<env>/kit.yaml). It gets
       CAN_USE on the cap-evals warehouse, for the SQL MCP server's queries from trials.
   probe_requests_per_minute:
     description: Request limit for cap-probe on each org model service. A runaway guard; set it to 1 to inject the 429 fault.

@@ -1,0 +1,341 @@
+# Known answers for kit.yaml (kit.tf and the preconditions in outputs.tf), with mock providers: no workspace, no state.
+#   terraform init -backend=false && terraform test -filter=tests/kit.tftest.hcl
+# Each bad fixture must fail the plan at the kit.yaml checks; the good ones must plan, with today's defaults where a key is left out.
+# expect_failures can only name the output that carries every check, so a run passes on any of its preconditions. Each bad fixture's
+# messages were read once by hand (2026-11-20): the check a run is named for is among those that fail.
+
+mock_provider "databricks" {}
+mock_provider "restful" {}
+
+variables {
+  environment      = "dev"
+  ci_client_secret = "test-only"
+}
+
+run "minimal_file_plans_with_the_old_defaults" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition     = strcontains(databricks_sql_table.agent_turns.view_definition, "INTERVAL 30 DAYS")
+    error_message = "trace_view_days left out should default to 30, as the variable did."
+  }
+  assert {
+    condition     = strcontains(databricks_sql_table.agent_turns.view_definition, "databricks +auth +token|ug +auth-token")
+    error_message = "sensitive_tool_pattern left out should default to the kit's pattern, as the variable did."
+  }
+  assert {
+    condition     = length(databricks_grant.model_service_users) == 3
+    error_message = "model_service_users should get EXECUTE on the kit's three org services (no extra_model_services in this file)."
+  }
+}
+
+run "full_file_plans_with_its_values" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition     = strcontains(databricks_sql_table.agent_turns.view_definition, "INTERVAL 7 DAYS")
+    error_message = "trace_view_days from the file should reach the views."
+  }
+}
+
+run "environment_must_be_a_plain_name" {
+  command = plan
+  variables {
+    environment = "../dev"
+    kit_file    = "tests/fixtures/good-minimal.yaml"
+  }
+  expect_failures = [var.environment]
+}
+
+run "not_a_mapping" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-not-mapping.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "missing_required_keys" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-missing.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "unknown_key_is_a_typo" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-unknown-key.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "unquoted_yes_is_a_boolean" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-unquoted-bool.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "unquoted_hex_is_a_number" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-unquoted-hex.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "unquoted_leading_zero_is_a_number" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-unquoted-octal.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "unquoted_exponent_is_a_number" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-unquoted-exp.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "unquoted_list_item" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-unquoted-list-item.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "list_key_given_a_string" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-not-list.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "empty_required_string" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-empty.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "trace_table_needs_three_parts" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-trace-table.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "trace_writers_need_a_row_filter" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-writers-no-filter.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+# Security: the pattern is pasted into a SQL string literal, so a quote would end the literal.
+run "sensitive_pattern_cannot_break_out_of_sql" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-pattern-quote.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "grant_policy_securable_type" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-securable-type.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "grant_policy_unknown_attribute" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-policy-attribute.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "secret_recorders_must_be_obs_readers" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-recorder-not-reader.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "trace_view_days_must_be_a_number" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-view-days.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "byte_order_mark_is_ignored" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-bom.yaml"
+  }
+  assert {
+    condition     = local.kit.catalog == "cat" && length(local.kit_unknown) == 0
+    error_message = "A UTF-8 byte order mark before the first key should be ignored."
+  }
+}
+
+run "missing_file" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/does-not-exist.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "kit_file_is_for_tests_only" {
+  command = plan
+  variables {
+    kit_file = "../../../config/dev/kit.yaml"
+  }
+  expect_failures = [var.kit_file]
+}
+
+run "duplicate_key_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-duplicate-key.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+# The placeholder for a missing trace_table has three parts, so only the blank check stops a blank one.
+run "blank_trace_table" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-blank-trace-table.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "list_key_given_a_mapping" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-list-is-mapping.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+# A list here used to decode to no policies at all, with no error.
+run "grant_policies_given_a_list" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-policies-list.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "grant_policy_principals_given_a_string" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-principals-string.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "trace_view_days_at_least_one" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-view-days-zero.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+# A policy named like a known key, and text that holds `catalog:` lines, aren't duplicates.
+run "look_alike_keys_plan" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-look-alike-keys.yaml"
+  }
+  assert {
+    condition     = length(local.kit_duplicate) == 0 && length(databricks_policy_info.grant) == 2
+    error_message = "Keys at other levels or inside text should not count as duplicates."
+  }
+}
+
+run "duplicate_policy_attribute_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-duplicate-policy-attribute.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+# A null list item would otherwise reach for_each, which refuses nulls with no file or key in the message.
+run "null_list_item" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-null-list-item.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "kit_file_cannot_climb_out_of_fixtures" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/../../../../config/dev/kit.yaml"
+  }
+  expect_failures = [var.kit_file]
+}
+
+# Attributes written with no value decode as null; the resource must still get a placeholder, so only the readable checks fail.
+run "grant_policy_attributes_without_values" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-policy-null-attributes.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "quoted_key_duplicates_a_bare_one" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-quoted-duplicate-key.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+# A mapping on one line in braces could hide a repeated key from the line check.
+run "one_line_mapping_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-flow-mapping.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+# Only one pair of quotes comes off a key: the policies '"catalog"' and "catalog" are two different keys.
+run "quoted_keys_stay_distinct" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-quoted-keys.yaml"
+  }
+  assert {
+    condition     = length(local.kit_duplicate) == 0 && length(databricks_policy_info.grant) == 2
+    error_message = "Keys that differ only in their quotes are different keys."
+  }
+}
