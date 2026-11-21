@@ -1,0 +1,11 @@
+# Dev only: evals/kit-tests ships in the dev target's wheel (bundles/evals, --kit-tests), not in an adopter's. Paths are relative to
+# evals/harbor, so run it with the Job parameter suite=../kit-tests/suites/customer-features.yaml.
+# Feature work made from merged pull requests (evals/harbor/skills/task-from-pr, kind = "feature"), from the same public stand-in as
+# customer.yaml, more-itertools (MIT): each adds a public function or a keyword-only option and its tests. Kept apart from customer.yaml
+# so that suite's baseline doesn't restart. Each task must score 1 with the oracle and 0 with nop (docs/customer-tasks.md).
+tasks:
+  - path: ../kit-tests/tasks/more-itertools/pr-988
+  - path: ../kit-tests/tasks/more-itertools/pr-1085
+  - path: ../kit-tests/tasks/more-itertools/pr-1101
+  - path: ../kit-tests/tasks/more-itertools/pr-1127
+  - path: ../kit-tests/tasks/more-itertools/pr-1166
