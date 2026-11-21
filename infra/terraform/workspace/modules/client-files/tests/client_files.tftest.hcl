@@ -1,0 +1,165 @@
+# Known answers for the client-files module. No providers, so `terraform init && terraform test` here needs nothing downloaded.
+# Dev's files must render byte for byte as the per-environment copies did before this module (their md5s, recorded 2026-11-21 from
+# policies/{claude,claude/tracing,codex}/dev/ at 80907a9): a different byte would publish new drop-ins and start dev's on-change eval.
+
+variables {
+  environment = "dev"
+  repo        = "../../../../.."
+}
+
+run "dev_renders_byte_for_byte" {
+  command = plan
+  assert {
+    condition = { for p, t in output.files : p => md5(t) } == {
+      "policies/claude/dev/managed-settings.d/50-cap-gateway.json"                    = "f88c947c0916a6767ea640981fbefa0d"
+      "policies/claude/dev/managed-settings.d/55-cap-mcp.json"                        = "295783fef09ead3385f7ed8170b80edf"
+      "policies/claude/tracing/dev/managed-settings.d/66-cap-mlflow-tracing-dev.json" = "92a03d151d4aed940eaf21c96135d52b"
+      "policies/codex/dev/managed_config.toml"                                        = "376e4f795553e4d3b43b8ec15e735632"
+      "policies/codex/dev/model-catalog.json"                                         = "fd23f74c5fd29cdadaae45c8817b2336"
+    }
+    error_message = "Dev's client files must render exactly as published before (md5s in this file's header)."
+  }
+  assert {
+    condition     = length(output.codex_uncovered) == 0
+    error_message = "Dev's Codex service has a catalog entry."
+  }
+}
+
+run "a_missing_label_is_the_service_name" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/kit-no-labels.yaml"
+  }
+  assert {
+    condition = [for o in jsondecode(output.files["policies/claude/dev/managed-settings.d/50-cap-gateway.json"]).modelPicker.options : o.label] == [
+    "Coding default", "Coding fast", "Coding opus"] && jsondecode(output.files["policies/codex/dev/model-catalog.json"]).models[0].display_name == "Coding codex"
+    error_message = "Without model_labels, each service is labelled by its name."
+  }
+  assert {
+    condition     = jsondecode(output.files["policies/claude/tracing/dev/managed-settings.d/66-cap-mlflow-tracing-dev.json"]).env.MLFLOW_EXPERIMENT_NAME == "/Users/someone/kit/cap-coding-agents"
+    error_message = "The tracing drop-in's experiment is under kit_folder, without /Workspace."
+  }
+}
+
+run "labels_come_from_kit_yaml_and_are_escaped" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-labels.yaml"
+    config_file = "tests/fixtures/config-two-mcp.json"
+  }
+  assert {
+    condition     = [for o in jsondecode(output.files["policies/claude/dev/managed-settings.d/50-cap-gateway.json"]).modelPicker.options : o.label] == ["Everyday \"Sonnet\"", "Coding fast"]
+    error_message = "A label from kit.yaml is used, and quotes in it stay valid JSON."
+  }
+}
+
+run "every_mcp_server_is_allowed_and_configured" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-two-mcp.json"
+  }
+  assert {
+    condition = [for s in jsondecode(output.files["policies/claude/dev/managed-settings.d/55-cap-mcp.json"]).allowedMcpServers : s.serverName] == [
+    "system-ai-genie_one_mcp", "cat-cap_gateway-my_sql", "web_search"]
+    error_message = "Claude Code's allowlist names every config MCP server, then web_search."
+  }
+  assert {
+    condition = length(regexall("(?m)^\\[mcp_servers\\.", output.files["policies/codex/dev/managed_config.toml"])) == 2 && strcontains(
+    output.files["policies/codex/dev/managed_config.toml"], "\"https://example.cloud.databricks.com/ai-gateway/mcp-services/cat.cap_gateway.my_sql\"")
+    error_message = "Codex's managed config has one server block per config MCP server, at the environment's host."
+  }
+  assert {
+    condition     = jsondecode(output.files["policies/claude/dev/managed-settings.d/50-cap-gateway.json"]).env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "cat.cap_gateway.coding_fast" && !can(jsondecode(output.files["policies/claude/dev/managed-settings.d/50-cap-gateway.json"]).env.ANTHROPIC_DEFAULT_OPUS_MODEL)
+    error_message = "Only the default models the config sets appear in the drop-in's env."
+  }
+}
+
+run "no_codex_agent_no_codex_files" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-claude-only.json"
+  }
+  assert {
+    condition     = sort(keys(output.files)) == sort(["policies/claude/dev/managed-settings.d/50-cap-gateway.json", "policies/claude/dev/managed-settings.d/55-cap-mcp.json", "policies/claude/tracing/dev/managed-settings.d/66-cap-mlflow-tracing-dev.json"])
+    error_message = "An environment without Codex gets no Codex files."
+  }
+}
+
+# A Codex service whose backing model has no catalog entry template: listed, so the workspace module fails the plan, and not rendered.
+run "a_codex_service_without_a_catalog_entry_is_listed" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-codex-uncovered.json"
+  }
+  assert {
+    condition     = output.codex_uncovered == ["coding_other (backed by an unknown model)"] && !contains(keys(output.files), "policies/codex/dev/model-catalog.json")
+    error_message = "An uncovered Codex service is reported and gets no catalog."
+  }
+}
+
+# MCP server names become bare TOML table keys in Codex's managed config (dots as dashes), so an unusable or colliding name is listed.
+run "an_mcp_name_toml_cannot_hold_is_listed" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-mcp-bad-name.json"
+  }
+  assert {
+    condition     = length(output.mcp_problems) == 1 && strcontains(output.mcp_problems[0], "cat.cap_gateway.my sql") && !contains(keys(output.files), "policies/codex/dev/managed_config.toml")
+    error_message = "A name with a space is reported and no Codex config is rendered."
+  }
+}
+
+run "mcp_names_that_collide_as_dashes_are_listed" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-mcp-collision.json"
+  }
+  assert {
+    condition     = output.mcp_problems == ["cat-x-y (two servers share it once dots become dashes)"]
+    error_message = "cat.x.y and cat.x-y are the same table once dots become dashes."
+  }
+}
+
+# Only the environment's own bundle target counts: dev's coding_opus (targets.dev in model_services_dev.yml) is invisible to prod.
+run "service_routes_come_from_the_environments_own_target" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-codex-on-opus.json"
+  }
+  assert {
+    condition     = output.codex_uncovered == ["coding_opus (backed by databricks-claude-opus-5-5)"]
+    error_message = "For dev, coding_opus routes to dev's Opus model, which has no Codex catalog entry."
+  }
+}
+
+run "another_environment_does_not_see_devs_target" {
+  command = plan
+  variables {
+    environment = "prod"
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-codex-on-opus.json"
+  }
+  assert {
+    condition     = output.codex_uncovered == ["coding_opus (backed by an unknown model)"]
+    error_message = "prod has no coding_opus: dev's target isn't read for it."
+  }
+}
+
+# One service in both harnesses' lists (allowed by the config) renders for both.
+run "a_service_both_harnesses_list" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-shared-service.json"
+  }
+  assert {
+    condition     = jsondecode(output.files["policies/codex/dev/model-catalog.json"]).models[0].slug == "cat.cap_gateway.coding_codex" && jsondecode(output.files["policies/claude/dev/managed-settings.d/50-cap-gateway.json"]).model == "cat.cap_gateway.coding_codex"
+    error_message = "A service listed by both harnesses appears in both files."
+  }
+}

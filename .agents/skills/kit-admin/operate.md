@@ -135,8 +135,8 @@ Playbook section 8, plus what to check first:
 | The installer can't read the volume | the developer is in `terraform.model_service_users` in `kit.yaml` (Terraform's `READ VOLUME` on `cap_gateway.clients`) and Terraform has applied since |
 
 ## History
-- **Repository:** `git log --date=short --format='%h %ad %an %s' -- config/$KIT_ENV policies/claude/$KIT_ENV policies/codex/$KIT_ENV
-  bundles/core/resources`, and `git log -p -- config/$KIT_ENV/kill-switch.json` for kills.
+- **Repository:** `git log --date=short --format='%h %ad %an %s' -- config/$KIT_ENV bundles/core/resources
+  infra/terraform/workspace/modules/client-files`, and `git log -p -- config/$KIT_ENV/kill-switch.json` for kills.
   Pipe through `head -n 40`.
 - **Workspace:** the published config's `update_time`, `updated_user_id` and `spec_version` (the drift check's API call).
 

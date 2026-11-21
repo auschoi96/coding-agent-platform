@@ -40,6 +40,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.1
+          terraform_wrapper: false
+      # Each environment's own client files are rendered from config/<env>/ (infra/terraform/workspace/modules/client-files), not kept per
+      # environment under policies/; the checks below read them from this tree, as Terraform will publish them.
+      - uses: ./.github/actions/render-client-files
+        with:
+          out: ${{ runner.temp }}/rendered
+      - run: echo "RENDERED=$RUNNER_TEMP/rendered" >> "$GITHUB_ENV"
       # Claude Code refuses to start at all when a managed drop-in can't be parsed ("Managed settings document could not be parsed";
       # docs/evidence/m16-harbor-v026.md), so one bad file would stop it on every developer machine it reaches and fail every eval
       # trial. Every tier's drop-ins, not only the environment's, must be one JSON object as JavaScript's JSON.parse reads it (Claude
@@ -49,14 +59,14 @@ jobs:
       # with a malformed one is untested, so they're only checked to parse as TOML (Python's tomllib, on the hosted runner).
       - name: Policy files parse (Claude Code drop-ins are JSON objects, Codex files are TOML)
         run: |
-          files=$(find policies/claude -path '*/managed-settings.d/*.json' | sort)
+          files=$(find policies/claude "$RENDERED/policies/claude" -path '*/managed-settings.d/*.json' | sort)
           [ -n "$files" ] || { echo "::error::no Claude Code drop-ins under policies/claude"; exit 1; }
           bad=0
           for f in $files; do
             node -e 'const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (!v || typeof v !== "object" || Array.isArray(v)) process.exit(1)' "$f" \
               >/dev/null 2>&1 || { echo "::error file=$f::not one JSON object: Claude Code won't use it"; bad=1; }
           done
-          toml=$(find policies/codex -name '*.toml' | sort)
+          toml=$(find policies/codex "$RENDERED/policies/codex" -name '*.toml' | sort)
           for f in $toml; do
             python3 -c 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))' "$f" >/dev/null 2>&1 \
               || { echo "::error file=$f::not valid TOML"; bad=1; }
@@ -66,16 +76,15 @@ jobs:
       # config/<env>/kit.yaml, the environment's values (infra/terraform/workspace/kit.tf): Terraform's known answers with fixtures, then
       # each environment's own file. Mock providers and no backend, so it needs no workspace access. The rules live in one place, kit.tf
       # and its preconditions in outputs.tf.
-      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
-        with:
-          terraform_version: 1.17.1
-          terraform_wrapper: false
       - name: kit.yaml passes Terraform's checks (fixtures, then every environment)
         shell: bash
         working-directory: infra/terraform/workspace
         run: |
           terraform init -backend=false -input=false -no-color -lockfile=readonly
           terraform test -no-color -filter=tests/kit.tftest.hcl
+          # The client files module's known answers, dev's byte-for-byte render among them (no providers, so nothing to download).
+          terraform -chdir=modules/client-files init -backend=false -input=false -no-color > /dev/null
+          terraform -chdir=modules/client-files test -no-color
           for f in ../../../config/*/kit.yaml; do
             env=$(basename "$(dirname "$f")")
             echo "== config/$env/kit.yaml"
@@ -117,7 +126,7 @@ jobs:
             for short in $(jq -r '.killed_model_services[]?' "$ks" 2>/dev/null); do
               case "$granted" in *" $short "*) ;; *) fail "$ks" "$env: the kill switch lists $short, which isn't one of this environment's org services, so it kills nothing" ;; esac
             done
-            cat_file="policies/codex/$env/model-catalog.json"
+            cat_file="$RENDERED/policies/codex/$env/model-catalog.json"
             if [ -f "$cat_file" ] && jq -e 'any(.enabled_agents[]; .agent == "CODING_AGENT_CODEX" and (.config.models.model_services | type) == "array")' "$cfg" > /dev/null; then
               want=$(jq -c '[.enabled_agents[] | select(.agent == "CODING_AGENT_CODEX") | .config.models.model_services[]] | sort' "$cfg")
               have=$(jq -c '[.models[]?.slug] | sort' "$cat_file")
@@ -148,8 +157,8 @@ jobs:
           fail() { echo "::error file=$1::$2"; status=1; }
           for cfg in config/*/coding-agent-config.json; do
             env=$(basename "$(dirname "$cfg")")
-            claude="policies/claude/$env/managed-settings.d/55-cap-mcp.json"
-            codex="policies/codex/$env/managed_config.toml"
+            claude="$RENDERED/policies/claude/$env/managed-settings.d/55-cap-mcp.json"
+            codex="$RENDERED/policies/codex/$env/managed_config.toml"
             wanted=""
             for fqn in $(jq -r '.mcp_servers.names[]?' "$cfg"); do
               name=${fqn//./-}
@@ -188,7 +197,7 @@ jobs:
             bad=$(jq -r '.enabled_agents[] | select(.config.models.model_services) | .agent as $a | .config.models.model_services as $l
               | (.config.default_models // {}) | to_entries[] | select(.value as $v | ($l | index($v)) == null) | "\($a) \(.key)=\(.value)"' "$cfg")
             [ -z "$bad" ] || fail "$cfg" "$env: defaults not in the agent's model_services: $bad"
-            drop="policies/claude/$env/managed-settings.d/50-cap-gateway.json"
+            drop="$RENDERED/policies/claude/$env/managed-settings.d/50-cap-gateway.json"
             [ -f "$drop" ] || continue
             # Only a static list can be compared; a unity_catalog_location or model_provider_service is resolved per developer.
             jq -e 'any(.enabled_agents[]; .agent == "CODING_AGENT_CLAUDE_CODE" and .config.models.model_services != null)' "$cfg" > /dev/null || continue

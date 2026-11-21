@@ -293,30 +293,27 @@ step; the usual ones are the admins membership of the wrong `cap-ci` (compare ID
 ## 2. Put your values in the repository
 **Runs as:** you, in a branch of your clone and the terminal from step 0. No workspace calls.
 
-**Changes, costs, undo:** adds the environment folders under `config/` (your values in `config/$KIT_ENV/kit.yaml`) and `policies/`, and
-one target per bundle, all in your clone; nothing in the workspace, nothing costs anything. Undo: `git switch main`, delete the branch,
+**Changes, costs, undo:** adds the environment's folder `config/$KIT_ENV/` (your values in `config/$KIT_ENV/kit.yaml`) and one target per
+bundle, all in your clone; nothing in the workspace, nothing costs anything. Undo: `git switch main`, delete the branch,
 and remove the new files (`git clean -n` lists them first).
 
 **Done when** (read-only, in the clone):
 ```bash
 source ~/cap-values.sh && cd "$KIT_REPO"
 echo "kit.yaml for $KIT_ENV names your catalog: $(test "$(yq -r .catalog config/$KIT_ENV/kit.yaml 2>/dev/null)" = "$KIT_CATALOG" && echo true || echo false)"
-for d in config policies/claude policies/claude/tracing policies/codex; do echo "$d/$KIT_ENV: $(test -d $d/$KIT_ENV && echo true || echo false)"; done
-echo "tracing file named for $KIT_ENV: $(test -f policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-$KIT_ENV.json && echo true || echo false)"
+echo "kit.yaml for $KIT_ENV names your kit folder: $(test "$(yq -r .kit_folder config/$KIT_ENV/kit.yaml 2>/dev/null)" = "$KIT_FOLDER" && echo true || echo false)"
 for b in core admin telemetry evals; do echo "bundles/$b has target $KIT_ENV: $(yq -r ".targets | has(\"$KIT_ENV\")" bundles/$b/databricks.yml)"; done
 ```
 
 **Do.** Run each block once; to redo one, first delete what it made (the `$KIT_ENV` file or folders, or the target it appended).
 
-The coding-agent config, the client versions and the developers' managed files: copy the kit's `dev` folders and swap in your catalog,
-host and kit folder.
+The coding-agent config and the client versions: copy the kit's `config/dev` folder and swap in your catalog and host. The developers'
+managed files (the Claude Code routing, MCP allowlist and tracing drop-ins, the Codex managed config and model catalog) aren't copied:
+Terraform renders them from this folder (`infra/terraform/workspace/modules/client-files`).
 
 ```bash
-for d in config policies/claude policies/claude/tracing policies/codex; do
-  cp -R $d/dev $d/$KIT_ENV
-  find $d/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandbox#$KIT_CATALOG#g; s#https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com#$KIT_HOST#g; s#/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2#${KIT_FOLDER#/Workspace}#g" {} +
-done
-mv policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-dev.json policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-$KIT_ENV.json
+cp -R config/dev config/$KIT_ENV
+find config/$KIT_ENV -type f -exec perl -pi -e "s#austin_choi_coding_agent_sandbox#$KIT_CATALOG#g; s#https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com#$KIT_HOST#g" {} +
 ```
 
 The copy brought the kit workspace's `kit.yaml` along: replace it with your values. Terraform reads this file in step 4
@@ -330,6 +327,7 @@ workspace_host: "$KIT_HOST"
 workspace_id: "$KIT_WORKSPACE_ID"
 account_id: "$KIT_ACCOUNT_ID"
 warehouse_id: "$KIT_WAREHOUSE_ID"
+kit_folder: "$KIT_FOLDER"
 ci_client_id: "$CAP_CI_APP_ID"
 probe_client_id: "$CAP_PROBE_APP_ID"
 eval_client_id: "$CAP_EVAL_APP_ID"
@@ -352,21 +350,23 @@ and skip its bundle target below and its deploy in step 3. If you created `cap-i
 keys). If you add eval reviewers later, add each one to `terraform.eval_readers` and to the evals target's `integrity_reviewers` or
 `session_reviewers` (the online review: they read developers' prompts and replies there).
 
-The `dev` files also list the kit workspace's own extra services (`bundles/core/resources/model_services_dev.yml`), which your target
-doesn't create. Keep only the kit's three. In the config, a default that names another model is removed; in the drop-in it goes back to the kit's
-(`coding_fast` for Haiku, `coding_default` otherwise). Add your own services later as in `docs/admin-playbook.md` section 6 ("Model"):
+The model pickers show each org service by its name ("coding_default" as "Coding default"). To give one a label instead, add a
+top-level `model_labels` mapping, as `config/dev/kit.yaml` does: `coding_default: "Coding default (Claude Sonnet 5.5)"`. Codex's model
+catalog has an entry for GPT-6.1 Sol, the backing model of the kit's `coding_codex`; a Codex service on another model needs its entry
+added first (`docs/gaps.md`, gap 39), or Terraform's plan in step 4 stops and names it.
+
+The `dev` config also lists the kit workspace's own extra services (`bundles/core/resources/model_services_dev.yml`), which your target
+doesn't create. Keep only the kit's three; a default that names another model goes back to the kit's (`coding_fast` for Haiku,
+`coding_default` otherwise), so Claude Code's model aliases keep pointing at a service it may use. Add your own services later as in
+`docs/admin-playbook.md` section 6 ("Model"):
 
 ```bash
-c=config/$KIT_ENV/coding-agent-config.json; r=policies/claude/$KIT_ENV/managed-settings.d/50-cap-gateway.json
+c=config/$KIT_ENV/coding-agent-config.json
 kit='[.]cap_gateway[.]coding_(default|fast|codex)$'
 jq --arg k "$kit" '.enabled_agents[].config |= ((if .models.model_services then .models.model_services |= map(select(test($k))) else . end)
-  | (if .default_models then .default_models |= with_entries(select(.value | test($k))) else . end))' $c > $c.tmp && mv $c.tmp $c
-jq --arg k "$kit" '([.availableModels[] | select(test($k))][0] | sub("[^.]+$"; "")) as $p
-  | .availableModels |= map(select(test($k))) | .modelPicker.options |= map(select(.model | test($k)))
-  | .model |= (if test($k) then . else $p + "coding_default" end)
-  | .env |= with_entries(if (.key | test("^ANTHROPIC_DEFAULT_[A-Z]+_MODEL$")) and (.value | test($k) | not)
-      then .value = $p + (if .key == "ANTHROPIC_DEFAULT_HAIKU_MODEL" then "coding_fast" else "coding_default" end) else . end)' $r > $r.tmp && mv $r.tmp $r
-grep -rhoE '(cap_gateway|system[.]ai)[.][a-z0-9_-]+' config/$KIT_ENV policies/claude/$KIT_ENV | sort -u
+  | (if .default_models then .default_models |= with_entries(if (.value | test($k)) then . else .value = (.value | sub("[^.]+$"; ""))
+      + (if .key == "default_haiku_model" then "coding_fast" else "coding_default" end) end) else . end))' $c > $c.tmp && mv $c.tmp $c
+grep -rhoE '(cap_gateway|system[.]ai)[.][a-z0-9_-]+' config/$KIT_ENV | sort -u
 ```
 The last line prints the three `cap_gateway.coding_*` names and `system.ai.genie_one_mcp`.
 
@@ -451,7 +451,8 @@ workflows under `.github/workflows/` carry the kit's own workspace values in the
 - pass `-t <env>` to the bundle commands in `bundles.yml`, `bundle run cap_admin` included, before its first run: without it, the
   workflow plans and deploys the `dev` target. Without the command center, take `admin` out of its `BUNDLES` and remove that step and
   its record step;
-- point the client image (`clients/Dockerfile`) and `policy-accept.yml` at your `policies/*/<env>/` folders: they copy the `dev` ones;
+- in `policy-accept.yml` and `probes.yml`, set the render step's `environments: dev` to your environment, and the client image's
+  (`clients/Dockerfile`) `clients/rendered/policies/*/dev/` paths to it: they test with dev's rendered client files;
 - the workflows run on `runs-on: [self-hosted, cap-dev]`: register a runner with those labels, or change them. With an IP access list,
   hosted runners can't reach the workspace, so the runner has to be inside your network, and it needs port 5432 to the Lakebase endpoint;
 - `probes.yml` runs on a schedule as soon as it's on the default branch: disable it until its runner and `CAP_PROBE_CLIENT_SECRET` exist.
@@ -462,7 +463,7 @@ in `config/dev/kit.yaml` (its own file, so the list stays current). The output l
 ```bash
 DEV=$(perl -ne 'print "$1|" if /^\s*(?:catalog|workspace_host):\s*"(?:https:\/\/)?([^"\/]+)/; print "$1|" while /"([0-9a-f]{8}-[0-9a-f-]{27}|[0-9]{10,}|[0-9a-f]{16})"/g' config/dev/kit.yaml)
 DEV=${DEV%|}
-if grep -rlE "$DEV" config/$KIT_ENV policies/claude/$KIT_ENV policies/claude/tracing/$KIT_ENV policies/codex/$KIT_ENV; then echo "dev leftovers: listed above"; else echo "dev leftovers: none"; fi
+if grep -rlE "$DEV" config/$KIT_ENV; then echo "dev leftovers: listed above"; else echo "dev leftovers: none"; fi
 ```
 Then the **Done when** block above should print `true` on every line.
 
@@ -803,9 +804,12 @@ change you publish reaches every device at its next daily run. Developers launch
    the workspace URL, `$CAP_PROVISIONING_APP_ID` and the secret from Jamf's script parameters 4 to 6 (`$4` to `$6`). With another macOS
    MDM, adapt the same steps: `ug`'s guide (`scripts/mdm/macos-setup.md`) says it needs a script that runs as root with those three
    values as its fourth to sixth arguments. Scope it to a few pilot machines first.
-3. **Install the kit's policy files with the same MDM** (a package, before the policy's first run):
+3. **Install the kit's policy files with the same MDM** (a package, before the policy's first run). The environment's own files are
+   rendered by Terraform and published to the clients volume after step 4; copy them from there, for example
+   `databricks fs cp dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/policies/codex/$KIT_ENV/model-catalog.json .`; the shared tiers are in
+   this repository too:
 
-   | Tool | Files from this repository | Where they go |
+   | Tool | Files (the clients volume's paths, which are the repository's for the shared tiers) | Where they go |
    |---|---|---|
    | Claude Code | `policies/claude/$KIT_ENV/managed-settings.d/55-cap-mcp.json` (the MCP allowlist) and `policies/claude/standard/managed-settings.d/60-cap-standard.json` (the standard tier). Not `50-cap-gateway.json`: `ug` writes the routing itself. | `/Library/Application Support/ClaudeCode/managed-settings.d/` |
    | Codex | `policies/codex/$KIT_ENV/managed_config.toml` (`ug` keeps its analytics-off line and adds its own keys), `policies/codex/$KIT_ENV/model-catalog.json`, and the standard tier with its MCP allowlist pointed at the shared `ug`: `perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#' policies/codex/standard/requirements.toml` | `/etc/codex/` |

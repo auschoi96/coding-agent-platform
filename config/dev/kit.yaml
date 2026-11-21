@@ -14,6 +14,15 @@ workspace_id: "7474652437380126"
 account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"
 # SQL warehouse that creates the T0 views.
 warehouse_id: "c51258c6910dccd9"
+# Workspace folder that holds the kit's bundles and the MLflow experiment the tracing plugin writes to (the bundles' kit_folder).
+kit_folder: "/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+# Optional. The model pickers' label for each org model service, by its short name. A service without one is shown by its name
+# ("coding_default" as "Coding default").
+model_labels:
+  coding_default: "Coding default (Claude Sonnet 5.5)"
+  coding_fast: "Coding fast (Claude Haiku 5.5)"
+  coding_opus: "Coding opus (Claude Opus 5.5)"
+  coding_codex: "Coding (GPT-6.1 Sol)"
 
 # Application IDs of the kit service principals, which the admin creates before the first deploy (README, Bootstrap).
 # cap-ci deploys and publishes the coding-agent config; cap-probe calls the gateway like a developer; cap-eval runs the eval Jobs;

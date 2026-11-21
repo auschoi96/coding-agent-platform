@@ -27,6 +27,9 @@ on:
     paths:
       - clients/**
       - policies/**
+      # Dev's own drop-ins and Codex files are rendered from these (infra/terraform/workspace/modules/client-files).
+      - infra/terraform/workspace/modules/client-files/**
+      - .github/actions/render-client-files/**
       - .github/workflows/policy-accept.yml
   workflow_dispatch:
 
@@ -53,6 +56,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.1
+          terraform_wrapper: false
+      # The image copies dev's own client files, rendered from config/dev/ (infra/terraform/workspace/modules/client-files).
+      - uses: ./.github/actions/render-client-files
+        with:
+          environments: dev
+          out: clients/rendered
       - name: Build the client image
         run: docker build -f clients/Dockerfile -t cap/client-e2e:accept ${NPM_REGISTRY:+--build-arg NPM_REGISTRY=$NPM_REGISTRY} .
 
@@ -175,7 +187,7 @@ jobs:
           mkdir -p tracing
           docker run -i --rm -e UG_WORKSPACE_HOST -e UG_CLIENT_ID -e UG_CLIENT_SECRET -e PROBE_BEARER -e ACCEPT_MODEL \
             -e TRACING_JSON="$(cat policies/claude/tracing/managed-settings.d/65-cap-mlflow-tracing.json)" \
-            -e TRACING_DEV_JSON="$(cat policies/claude/tracing/dev/managed-settings.d/66-cap-mlflow-tracing-dev.json)" \
+            -e TRACING_DEV_JSON="$(cat clients/rendered/policies/claude/tracing/dev/managed-settings.d/66-cap-mlflow-tracing-dev.json)" \
             ${UV_DEFAULT_INDEX:+-e UV_DEFAULT_INDEX} ${NPM_REGISTRY:+-e npm_config_registry=$NPM_REGISTRY} \
             cap/client-e2e:accept bash -s <<'EOF' | tar -xf - -C tracing
           set -euo pipefail

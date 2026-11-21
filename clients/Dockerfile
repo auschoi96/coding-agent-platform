@@ -40,10 +40,12 @@ RUN curl -fsSL -o /usr/local/bin/mdm-bootstrap.sh \
  && echo "${UG_BOOTSTRAP_SHA256}  /usr/local/bin/mdm-bootstrap.sh" | sha256sum -c - \
  && chmod 0755 /usr/local/bin/mdm-bootstrap.sh
 
-COPY policies/claude/dev/managed-settings.d/ /etc/claude-code/managed-settings.d/
+# Dev's own client files are rendered from config/dev/ (infra/terraform/workspace/modules/client-files) into clients/rendered/ first:
+# the workflows do it with .github/actions/render-client-files, and clients/README.md has the command for a local build.
+COPY clients/rendered/policies/claude/dev/managed-settings.d/ /etc/claude-code/managed-settings.d/
 COPY policies/claude/standard/managed-settings.d/ /etc/claude-code/managed-settings.d/
-COPY policies/codex/dev/managed_config.toml /etc/codex/managed_config.toml
-COPY policies/codex/dev/model-catalog.json /etc/codex/model-catalog.json
+COPY clients/rendered/policies/codex/dev/managed_config.toml /etc/codex/managed_config.toml
+COPY clients/rendered/policies/codex/dev/model-catalog.json /etc/codex/model-catalog.json
 COPY policies/codex/standard/requirements.toml /etc/codex/requirements.toml
 ENV UG_INSTALL_SPEC=git+https://github.com/databricks/unity-gateway@v0.2.1
 

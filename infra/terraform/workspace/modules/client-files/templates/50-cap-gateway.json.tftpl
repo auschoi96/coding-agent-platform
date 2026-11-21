@@ -1,0 +1,28 @@
+{
+  "apiKeyHelper": ${jsonencode("ug auth-token --host ${host}")},
+  "model": ${jsonencode(model)},
+  "env": {
+    "ANTHROPIC_BASE_URL": ${jsonencode("${host}/ai-gateway/anthropic")},
+    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_AUTH_TOKEN": "",
+    "ANTHROPIC_CUSTOM_HEADERS": "x-databricks-use-coding-agent-mode: true",
+    "CLAUDE_CODE_USE_GATEWAY": "1",
+    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "900000",
+    "ENABLE_PROMPT_CACHING_1H": "1",
+    "ENABLE_TOOL_SEARCH": "true"%{ for e in default_env },
+    ${jsonencode(e.key)}: ${jsonencode(e.value)}%{ endfor }
+  },
+  "availableModels": [%{ for i, m in models }${i > 0 ? "," : ""}
+    ${jsonencode(m)}%{ endfor }
+  ],
+  "enforceAvailableModels": true,
+  "modelPicker": {
+    "replaceBuiltInOptions": true,
+    "options": [%{ for i, m in models }${i > 0 ? "," : ""}
+      {
+        "model": ${jsonencode(m)},
+        "label": ${jsonencode(labels[m])}
+      }%{ endfor }
+    ]
+  }
+}

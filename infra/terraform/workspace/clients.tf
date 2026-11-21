@@ -2,17 +2,29 @@
 # client.json (the pinned ug, harness and CLI versions) and its policy files, in the volume cap_gateway.clients under their repository paths. The developers in model_service_users
 # and cap-probe read it with their own sign-in (databricks fs cat dbfs:/Volumes/...); only cap-ci, which owns it, writes it. The volume is
 # here rather than in bundles/core because the files and grants below need it in the same apply.
+#
+# The policy tiers shared by every environment are repository files. The environment's own files (its Claude Code routing drop-in, MCP
+# allowlist and tracing drop-in, its Codex managed config and model catalog) are rendered from config/<environment>/ by
+# modules/client-files and published under the same paths the per-environment copies used to have.
+module "client_files" {
+  source      = "./modules/client-files"
+  environment = var.environment
+  repo        = local.repo
+  kit_file    = var.kit_file
+}
+
 locals {
   repo = "${path.module}/../../.."
-  client_files = setunion(
-    ["config/${var.environment}/client.json", "clients/install.sh"],
-    fileset(local.repo, "policies/claude/${var.environment}/managed-settings.d/*.json"),
-    fileset(local.repo, "policies/claude/standard/managed-settings.d/*.json"),
-    fileset(local.repo, "policies/claude/strict/managed-settings.d/*.json"),
-    fileset(local.repo, "policies/claude/tracing/managed-settings.d/*.json"),
-    fileset(local.repo, "policies/claude/tracing/${var.environment}/managed-settings.d/*.json"),
-    fileset(local.repo, "policies/codex/${var.environment}/*"),
-    fileset(local.repo, "policies/codex/standard/*"),
+  # Path => content: null for a repository file (published from its source), the text for a rendered one.
+  client_files = merge(
+    { for f in setunion(
+      ["config/${var.environment}/client.json", "clients/install.sh"],
+      fileset(local.repo, "policies/claude/standard/managed-settings.d/*.json"),
+      fileset(local.repo, "policies/claude/strict/managed-settings.d/*.json"),
+      fileset(local.repo, "policies/claude/tracing/managed-settings.d/*.json"),
+      fileset(local.repo, "policies/codex/standard/*"),
+    ) : f => null },
+    module.client_files.files,
   )
 }
 
@@ -24,11 +36,16 @@ resource "databricks_volume" "clients" {
   comment      = "What developer machines install: client.json and the policy files, published by Terraform (infra/terraform/workspace/clients.tf). Developers read it; only cap-ci writes it."
 }
 
+# A rendered file's text is marked sensitive only to keep it out of the text plan (and so the pull request's plan comment): there a
+# change shows as its md5, as a repository file's does. It holds no secrets; the JSON plan and the state carry it as they would anyway.
+# The Codex model catalog is ~117 KB in base64, and one plan line that long cut dflook's plan text off (Go's bufio.Scanner limit of 64 KB
+# per line), hiding the rest of the plan from the pull request and its summary from cap_obs.ci_runs.
 resource "databricks_file" "clients" {
-  for_each = local.client_files
-  source   = "${local.repo}/${each.key}"
-  md5      = filemd5("${local.repo}/${each.key}")
-  path     = "${databricks_volume.clients.volume_path}/${each.key}"
+  for_each       = local.client_files
+  source         = each.value == null ? "${local.repo}/${each.key}" : null
+  md5            = each.value == null ? filemd5("${local.repo}/${each.key}") : md5(each.value)
+  content_base64 = each.value == null ? null : sensitive(base64encode(each.value))
+  path           = "${databricks_volume.clients.volume_path}/${each.key}"
 }
 
 # The change manifest: one file under changes/ named after a digest of what the eval trials get from this repository, so the evals run again
@@ -46,15 +63,15 @@ locals {
   )
   # What the trials read from this volume at run time (the eval Job's --developer-settings and --policy-tier): the Claude Code standard tier
   # and the environment's developer drop-ins (with the key from the Sandbox's own token, evals/harbor/harbor_job.py trial_settings). Keyed
-  # clients:<path> with the md5 of the published content (the repository file today; a rendered template's own md5 if they become
-  # templates), so wait_for_deploy.py compares them with this volume, not the wheel.
-  trial_published = setunion(
-    fileset(local.repo, "policies/claude/standard/managed-settings.d/*.json"),
-    fileset(local.repo, "policies/claude/${var.environment}/managed-settings.d/*.json"),
+  # clients:<path> with the md5 of the published content (the repository file's, or the rendered text's), so wait_for_deploy.py compares
+  # them with this volume, not the wheel.
+  trial_published = merge(
+    { for f in fileset(local.repo, "policies/claude/standard/managed-settings.d/*.json") : f => filemd5("${local.repo}/${f}") },
+    { for f, text in module.client_files.files : f => md5(text) if startswith(f, "policies/claude/${var.environment}/managed-settings.d/") },
   )
   change_manifest = jsonencode(merge(
     { for f in local.trial_inputs : f => filemd5("${local.repo}/${f}") },
-    { for f in local.trial_published : "clients:${f}" => filemd5("${local.repo}/${f}") },
+    { for f, md5 in local.trial_published : "clients:${f}" => md5 },
   ))
 }
 

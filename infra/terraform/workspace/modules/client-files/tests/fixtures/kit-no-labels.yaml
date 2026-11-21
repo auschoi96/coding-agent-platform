@@ -1,0 +1,3 @@
+catalog: "cat"
+workspace_host: "https://example.cloud.databricks.com"
+kit_folder: "/Workspace/Users/someone/kit"
