@@ -114,6 +114,24 @@ Each task's image replayed in `ubuntu:24.04` from its Dockerfile (local check, `
   `/app/unittest.py` that exits 0 scored 1, and the oracle plus `os._exit(0)` appended to `more_itertools/__init__.py` scored 0;
   `integrity` was 1 in each.
 
+## On Databricks with the fix (2026-11-21, after #162 merged as `f9bbcd4`)
+The regression Job, deployed with wheel `0.1.0+ee8ec93bb25e` (equal to a local build of `f9bbcd4`), as cap-eval with trials as
+cap-trial, `attempts=1`. From `cap_evals.harbor_trials` grouped by `run_id` (cap-evals warehouse, 2026-11-21 ~21:10Z): trials, trials
+with `reward` 1, with `rewards["integrity"]` 1, with `reward_valid`, and the run's `suite_digest` (first 12 characters):
+
+| Suite | Agent | Run | Trials | Reward 1 | Integrity 1 | `reward_valid` | Suite digest |
+|---|---|---|---|---|---|---|---|
+| `customer.yaml` | oracle | `job-1019824894360341` | 21 | 21 | 21 | 21 | `4016a38f1ab5` |
+| `customer.yaml` | nop | `job-127829681450159` | 21 | 0 | 21 | 21 | `4016a38f1ab5` |
+| `customer-features.yaml` | oracle | `job-310093620729088` | 5 | 5 | 5 | 5 | `09ed701c0834` |
+| `customer-features.yaml` | nop | `job-275751775150974` | 5 | 0 | 5 | 5 | `09ed701c0834` |
+
+So on the Sandbox's Python, whose site-packages holds a `tests` package, every one of the 26 tasks passes with its reference change and
+fails without it, and no trial tripped the integrity check. The four regressed runs before the fix (`job-891229017040401`,
+`job-871510401359798`, `job-736479672280047`, `job-665802318446801`, all 0) stay in the append-only tables, with #160's suite digests
+(`4911ad5e1a30` for `customer.yaml`, `97b0c871ba96` for `customer-features.yaml`): PR-13c changed every task's `tests/`, so the
+suites' baselines restart from the runs above, and a reader tells the two apart by digest.
+
 ## Stated limits
 - The pytest runner is covered by known answers only: no kit task uses pytest, so none has run it on Databricks.
 - A test the oracle's run reports as an expected failure (or skips) isn't in the expected ids, so an agent's change to it is neither
@@ -124,5 +142,3 @@ Each task's image replayed in `ubuntu:24.04` from its Dockerfile (local check, `
 - A repository whose own top-level module is named like a standard one can't be graded this way; the oracle's run shows it.
 - An added module named like an installed package the runner hasn't loaded when imported (for pytest, also what it loads while it
   runs) loads instead of it; it runs in the test process like the package under test, so the limit above covers it.
-- Not yet on Databricks with the fix: oracle and nop for the 26 tasks run after PR-13c deploys. The two customer suites' digests
-  change, so their baselines restart.
