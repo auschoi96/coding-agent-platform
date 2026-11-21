@@ -1,7 +1,8 @@
 # The environment's values: config/<environment>/kit.yaml, read here instead of a tfvars file (M17 PR-1a).
 #
-# kit.yaml has two parts. The top level holds what more than one layer needs (catalog, workspace, identities). `terraform:` holds what
-# only this module reads.
+# kit.yaml has three parts. The top level holds what more than one layer needs (catalog, workspace, identities). `terraform:` holds what
+# only this module reads. `bundles:` holds the values only one bundle reads, per bundle (modules/bundle-vars maps the rest to each
+# bundle's variables and checks their names against the bundles; here they are checked like every other string).
 #
 # YAML 1.1 reads an unquoted yes/no/on/off as a boolean, and 0x1f, 0123 or 1e5 as a number, so an unquoted ID can come out as a
 # different string with no error. Every string value is therefore quoted in kit.yaml, and the checks below refuse one that isn't. A key
@@ -26,7 +27,9 @@ locals {
   "probe_client_id", "eval_client_id", "trial_client_id"]
   kit_top_optional = ["image_publisher_client_id", "provisioning_client_id"]
   # model_labels: an optional mapping, the picker label of each org model service by short name (the client files render them).
-  kit_labels_src  = try(merge(local.kit_top.model_labels), {})
+  kit_labels_src = try(merge(local.kit_top.model_labels), {})
+  # bundles: an optional mapping of bundle name to a mapping of variable name to value.
+  kit_bundles_src = { for b, m in try(merge(local.kit_top.bundles), {}) : b => try(merge(m), {}) }
   kit_tf_required = ["eval_job_deployers", "obs_readers", "model_service_users", "eval_readers", "trace_table"]
   kit_tf_optional = ["extra_model_services", "developer_owned_model_services", "trace_writers", "trace_row_filter_function", "trace_readers",
   "trace_view_days", "sensitive_tool_pattern", "transcript_readers", "grant_policies", "admin_app_name", "secret_recorders"]
@@ -48,12 +51,14 @@ locals {
     [for k in local.kit_tf_required : "terraform.${k}" if lookup(local.kit_tf, k, null) == null],
   )
   kit_unknown = concat(
-    [for k in keys(local.kit_top) : k if !contains(concat(local.kit_top_required, local.kit_top_optional, ["terraform", "model_labels"]), k)],
+    [for k in keys(local.kit_top) : k if !contains(concat(local.kit_top_required, local.kit_top_optional, ["terraform", "model_labels", "bundles"]), k)],
     [for k in keys(local.kit_tf) : "terraform.${k}" if !contains(concat(local.kit_tf_required, local.kit_tf_optional), k)],
   )
   kit_not_mapping = concat(
     lookup(local.kit_top, "terraform", null) != null && !can(keys(local.kit_top.terraform)) ? ["terraform"] : [],
     lookup(local.kit_top, "model_labels", null) != null && !can(keys(local.kit_top.model_labels)) ? ["model_labels"] : [],
+    lookup(local.kit_top, "bundles", null) != null && !can(keys(local.kit_top.bundles)) ? ["bundles"] : [],
+    [for b, m in try(merge(local.kit_top.bundles), {}) : "bundles.${b}" if !can(keys(m))],
     lookup(local.kit_tf, "grant_policies", null) != null && !can(keys(local.kit_tf.grant_policies)) ? ["terraform.grant_policies"] : [],
     [for name, p in local.kit_policies_src : "terraform.grant_policies.${name}" if !can(keys(p))],
   )
@@ -68,6 +73,7 @@ locals {
     flatten([for name, p in local.kit_policies_raw : [for i, x in try([for y in p.to_principals : y], []) :
     { label = "terraform.grant_policies.${name}.to_principals[${i}]", value = x }]]),
     [for name, label in local.kit_labels_src : { label = "model_labels.${name}", value = label }],
+    flatten([for b, m in local.kit_bundles_src : [for k, v in m : { label = "bundles.${b}.${k}", value = v }]]),
   )
   kit_not_string = [for v in local.kit_strings : v.label if !startswith(jsonencode(v.value), "\"")]
   kit_blank      = [for v in local.kit_strings : v.label if try(trimspace(v.value) == "", false)]

@@ -32,7 +32,7 @@ start) and come back when the admin reports it done. Say so when you hand the ru
 ## 1. Where things stand
 Read-only, before asking anything:
 - `.kit-admin/evals-$KIT_ENV.md`: an earlier session's decisions. If it exists, show its summary and ask whether to continue from it.
-- The suite this environment runs: `yq ".targets.$KIT_ENV.variables.eval_suite // \"suites/calibrated.yaml\"" bundles/evals/databricks.yml`.
+- The suite this environment runs: `yq ".bundles.evals.eval_suite // \"suites/calibrated.yaml\"" config/$KIT_ENV/kit.yaml`.
   Anything other than `suites/calibrated.yaml` means a suite was built before: offer `evals-adjust.md` instead.
 - Whether the eval Jobs exist: `databricks jobs list --name cap-harbor-regression -p P -o json | jq 'length > 0'`. If `false`, say the
   suite can be written now and proved once `bundles/evals` is deployed.
@@ -136,8 +136,8 @@ far more tokens or minutes than the others. Keep the suite's minutes inside the 
 checks, commit.
 
 ## 8. Make it the environment's suite
-Say again that this starts a new baseline. After a yes, set `eval_suite: suites/<name>.yaml` under `variables:` in the environment's
-`bundles/evals` target, commit, and ship it as in step 6. Done when both Jobs' `suite` parameter defaults to the new suite
+Say again that this starts a new baseline. After a yes, set `eval_suite: "suites/<name>.yaml"` under `bundles.evals` in the environment's
+`kit.yaml`, commit, and ship it as in step 6. Done when both Jobs' `suite` parameter defaults to the new suite
 (`evals-reference.md`, "Wired"). Then offer to turn on the nightly run and the after-change run, with the cost per night from step 4
 (`change.md`, "the nightly run and the after-change run"). Off is a fine answer; say what it means: no verdicts until someone starts a run.
 

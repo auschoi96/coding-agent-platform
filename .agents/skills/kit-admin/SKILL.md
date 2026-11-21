@@ -95,7 +95,7 @@ The reply that hands a step over has this shape, every time:
 > **Step 6b: deploy `bundles/core` (your cap-ci terminal).** It creates the schemas, the model services and the warehouse; nothing is
 > billed until something runs. Undo: quickstart section 10.
 > ```bash
-> (cd bundles/core && databricks bundle deploy -t $KIT_ENV) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy exit: $?"
+> (cd bundles/core && . "$KIT_OUT/bundle-vars/core.env" && databricks bundle deploy -t kit) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy exit: $?"
 > for s in coding_default coding_fast coding_codex; do echo "$s is owned by cap-ci: $(databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.$s -o json | jq --arg a "$CAP_CI_APP_ID" '.effective_owner == $a')"; done
 > ```
 > Tell me the exit line and the three owner lines. I'll then read the output file and check the step.
@@ -151,8 +151,9 @@ profile, and report in a few lines. If their pasted output shows an error, fix t
    together (the handoff file, an unattended run), a prose line between the plan's block and the deploy's block says **Stop here and tell
    me**, so the admin reads the plan first. Stop on any delete or
    recreate in a plan (playbook section 2): the worst are a schema, the `harbor_runs` volume (eval history), the `cap-tfstate` project,
-   and the app (a recreate gives it a new service principal). Order: core, then the command center (its target looks up core's
-   warehouse), then Terraform, then telemetry and evals. Never touch the `dev` target or `dev` folders.
+   and the app (a recreate gives it a new service principal). Order: core, then the command center (it looks up core's
+   warehouse), then Terraform, then telemetry and evals. Every bundle command deploys target `kit` with the environment's values
+   (quickstart step 3's block); never touch the `dev` target or `dev` folders.
 6. **Stay inside the kit.** The kit owns the `cap_*` schemas in the kit catalog, the coding-agent config, its service principals and their
    grants. Previews, IP access lists, metastore settings and grants on `system.ai` belong to the admin: explain what's needed and prepare
    it.

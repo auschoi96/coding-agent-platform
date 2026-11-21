@@ -104,7 +104,8 @@ download anything at run time, and the agent's image must not contain the hidden
 
 ## Step 6: Prove it measures something (on Databricks)
 List the tasks in the suite file (`tasks:` entries with `path: tasks/<repo>/pr-<number>`), deploy, and run the eval Job:
-- **Record the expected ids:** `databricks bundle run cap_harbor_regression --params suite=suites/<suite>.yaml,agent=oracle,attempts=1`.
+- **Record the expected ids:** `databricks bundle run cap_harbor_regression -t kit --params suite=suites/<suite>.yaml,agent=oracle,attempts=1`
+  (in the cap-ci terminal, with the environment's values loaded: quickstart step 3).
   Without `tests/expected_tests.json` each task scores 0, but its verifier writes `verifier/test-results.json` in the run's trial
   folder (the `harbor_runs` volume). Copy the ids whose outcome is `passed` into `tests/expected_tests.json`. Every hidden test must
   pass with the oracle; if one fails or errors, fix the task (a test the pull request didn't fix doesn't belong in `tests/hidden/`).

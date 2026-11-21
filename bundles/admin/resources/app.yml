@@ -40,7 +40,7 @@ resources:
           - name: CAP_KIT_FOLDER
             value: ${var.kit_folder}
           - name: CAP_BUNDLE_TARGET
-            value: ${bundle.target}
+            value: ${var.environment}
           - name: CAP_PROBE_APP_ID
             value: ${var.probe_application_id}
           - name: DISABLE_APPKIT_INTERNAL_TELEMETRY

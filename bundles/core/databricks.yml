@@ -12,6 +12,8 @@ variables:
       replacing the deploying SP doesn't move (or re-create) kit objects.
   catalog:
     description: Catalog that holds the kit's cap_* schemas.
+  environment:
+    description: The environment, config/<environment>/ (target kit's state path names it).
   ci_application_id:
     description: Application ID of SP cap-ci (output service_principals.ci of infra/terraform/workspace).
   user_requests_per_minute:
@@ -31,17 +33,19 @@ variables:
 
 targets:
   dev:
+    # Default, so a databricks command run in this folder resolves auth; dev's host is the kit's own, so a bundle command that leaves out
+    # -t fails for any other workspace instead of deploying there.
     default: true
     # CI deploys as cap-ci with DATABRICKS_CLIENT_ID/SECRET; locally, pass --profile harness-deployment.
     workspace:
       host: https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com
       root_path: ${var.kit_folder}/.bundle/${bundle.name}/${bundle.target}
-    variables:
-      # cap-ci's home, so only cap-ci and workspace admins can write the bundles' files: a root under /Workspace/Shared is writable by
-      # every workspace user (bundle validate --strict warns, 2026-11-14).
-      kit_folder: /Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
-      catalog: austin_choi_coding_agent_sandbox
-      ci_application_id: 78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2
-      probe_application_id: d9b79295-978f-42ea-b193-67709b4e42b8
-      eval_application_id: 6928a414-d702-4592-8a7a-d52d0b5cbae7
-      trial_application_id: 579e6b2f-0e06-4181-8433-6b0409faeeee
+    # Its values come from config/dev/kit.yaml, as every environment's do (see target kit).
+
+  # Every other environment: the same bundle, with the environment's values from config/<environment>/kit.yaml
+  # (infra/terraform/workspace/modules/bundle-vars, passed as BUNDLE_VAR_<name>) and the workspace of the deploying identity
+  # (DATABRICKS_HOST; the bundle values check that it is kit.yaml's workspace_host). The state path names the environment, so two
+  # environments in one workspace never share state, and the command center finds it (CAP_BUNDLE_TARGET, bundles/admin).
+  kit:
+    workspace:
+      root_path: ${var.kit_folder}/.bundle/${bundle.name}/${var.environment}

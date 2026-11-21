@@ -51,7 +51,7 @@ catalog, Lakebase or admin right stops the install until fixed. A missing model 
 | Skills | `change.md`, "Skills" | none now: publishing needs customer storage (gap 41), and MDM machines get no skills (gap 62) | later: `change.md` |
 | Policy tiers | standard for everyone (always); strict for whom; MLflow tracing of Claude Code sessions (prompts and replies in full) | standard only | `client.json`'s `policy_tiers` (without MDM); tracing also needs Terraform values (`change.md`) |
 | Command center | the read-only app (`bundles/admin`): one screen for evals, deploys, models and access, read with the admin's own rights. Its compute runs while it's started (quickstart, "What it costs") | yes | `admin_app_name` in `kit.yaml`, the `bundles/admin` target |
-| Usage alerts | on now or later. About 146 DBU a day on a Small warehouse in the kit's own workspace | later: they ship paused | `alert_pause_status` (`bundles/telemetry` target) |
+| Usage alerts | on now or later. About 146 DBU a day on a Small warehouse in the kit's own workspace | later: they ship paused | `alert_pause_status` (`bundles.telemetry` in `kit.yaml`) |
 | The eval layer | Whether to deploy `bundles/evals` at all. It needs Sandboxes (pre-flight check 10). Say now that install step 8 builds a suite from the organization's own work with them, and that the nightly and after-change runs ship paused: turning them on is a choice at the end of step 8, with its cost | on if check 10 answers | `KIT_EVALS` |
 | Task images | your own eval task images | no (needs `cap-image-publisher`, a runner, Artifact Registry; versions can't be deleted) | quickstart step 7 |
 | Rollout | MDM (macOS), or without MDM the kit's installer (macOS and Linux) | the admin's | `KIT_ROLLOUT`; quickstart step 8 |
@@ -110,11 +110,12 @@ values file loaded. The choices apply as follows:
   grants it to `KIT_DEVELOPERS`: say so, and that closing it means listing it in the kill switch.
 - **Models, MCP servers, skills:** `change.md`'s recipes. For MCP servers, the Codex files and the shared `requirements.toml` change too,
   which allows the server in every environment.
-- **Rate limit and alerts:** quickstart step 2's variables block of each target. Usage alerts stay paused unless the admin turns them on
-  after the checks (install step 7).
-- **Evals:** keep the evals target even without evals; quickstart step 5 skips its deploy.
+- **Rate limit and alerts:** a bundle variable with a default, set under `bundles.<bundle>` in `kit.yaml` (quickstart step 2). Usage
+  alerts stay paused unless the admin turns them on after the checks (install step 7).
+- **Evals:** keep `bundles.evals` in `kit.yaml` even without evals (the values check reads every bundle); quickstart step 5 skips its
+  deploy.
 - **Commit:** run the static checks, show `git status --short` and the main changes, and ask to commit. Stage by name. With
-  `KIT_CI=github`, also make the workflow edits in quickstart step 2's "CI" list (each workflow's deploy must pass `-t $KIT_ENV`); the repository
+  `KIT_CI=github`, also make the workflow edits in quickstart step 2's "CI" list (`bundles.yml`'s `KIT_ENVIRONMENT` among them); the repository
   secrets and the runner go to whoever administers the repository.
 
 ## 6. Deploys (quickstart steps 3 to 5), in the admin's cap-ci terminal

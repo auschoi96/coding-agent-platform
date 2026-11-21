@@ -56,7 +56,7 @@ The admin creates these before the first deploy (quickstart step 1); Terraform t
 |---|---|---|
 | Databricks CLI 1.26 or later (the latest release; `config/<env>/client.json` pins it), Terraform 1.17.x (`terraform init` downloads its providers from registry.terraform.io), `jq`, `perl`, `git`, `python3` 3.9 or later, bash or zsh | Required | Bundle resources `model_services`, `mcp_services` and `postgres_*` need CLI 1.23; the command center's settings (`bundles/admin`, `config.env`) need 1.24, or every plan shows an app update and every deploy restarts the app (`docs/toolchain.md`). The evals deploy builds the eval Jobs' wheel with `python3` and the standard library only (`evals/harbor/build_wheel.py`, which lists files with `git`); macOS's `/usr/bin/python3` is enough. |
 | Docker | If you run the client container tests | `clients/`. |
-| `yq` (v4) | Required | Quickstart step 2 checks the bundle targets with it, and `.github/workflows/config-check.yml` parses the bundle files with it; GitHub's hosted runners have it. |
+| `yq` (v4) | Required | Quickstart step 2 reads `kit.yaml` with it, and `.github/workflows/config-check.yml` parses the bundle files with it; GitHub's hosted runners have it. |
 | Claude Code or Codex | If an agent installs and runs the kit with you | The admin skill (`.agents/skills/kit-admin`); it runs as you, so it can do only what your profile can. |
 
 ## Developers' machines
