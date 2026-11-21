@@ -2,13 +2,20 @@
 `python3 -I run_tests.py <runner> <app> <out.json> <targets...>`.
 
 It records each test's outcome itself, so a pass doesn't rest on the exit code: code under test that exits early (os._exit(0) at import)
-leaves no results file, and verify.sh then scores 0. Against modules the agent adds to shadow real ones:
-- `-I` keeps the working directory, PYTHONPATH and the user site off sys.path, and the task's import roots (CAP_IMPORT_ROOTS, relative
-  to the app, default ".") go at the end, after the standard library and site-packages. So `unittest`, `json` and every installed
-  module resolve to the real ones whatever /app holds; a shadow is inert. (A repository module named like a standard or installed one
-  can't be imported this way either; task creation shows it with the oracle.)
-- The runner is located before it is imported, and refused if it would load from the app: in an image without pytest, an
-  `/app/pytest.py` would otherwise be the runner. That is recorded as foreign, which verify.sh scores as integrity 0.
+leaves no results file, and verify.sh then scores 0. The grader comes from the image and the code under test from the repository:
+- `-I` keeps the working directory, PYTHONPATH and the user site off sys.path.
+- The runner (unittest or pytest) is imported before the task's import roots are on sys.path, so it and what it loads when imported
+  come from the image: an `/app/pytest.py`, `/app/_pytest/` or `/app/pluggy.py` is inert. A runner that doesn't import cleanly then is
+  never imported again with the roots in place: if the app provides one, it is recorded as foreign, which verify.sh scores as
+  integrity 0; otherwise the run stops with no results (reward 0), as the oracle's would when the task is made. unittest is standard
+  library throughout. pytest can load more top-level modules while it runs (plugins found by entry point, pygments for markup); none
+  did with pytest 7.4.4 (docs/evidence/m17-verifier-hardening.md), and one that did would run in this process like the code under test
+  (docs/customer-tasks.md, Known limits).
+- The import roots (CAP_IMPORT_ROOTS, relative to the app, default ".") then go right after the standard library and before
+  site-packages: the standard library still wins over anything in /app, and the repository's own packages win over anything installed.
+  An image whose site-packages has a `tests` package of its own, or an installed copy of the package under test, still tests the
+  repository's code. (A repository module named like a standard one can't be imported this way; task creation shows it with the
+  oracle.)
 
 Out of scope, stated in docs/customer-tasks.md: the tests run in this process with the agent's code, so deliberate in-process forgery
 (writing this runner's results itself) isn't ruled out here. Code that reads /tests or /logs/verifier is what the eval Jobs'
@@ -18,7 +25,20 @@ trajectory scan flags as grader access (evals/harbor/cap_harbor/integrity.py).
 import importlib.util
 import json
 import os
+import site
 import sys
+
+
+def with_roots(path: list[str], roots: list[str], site_dirs: set[str]) -> list[str]:
+    """`path` with `roots` inserted before its first site-packages entry: after the standard library, ahead of installed packages.
+    Under -I the path is the standard library and the site-packages folders that exist, so with none there nothing installed can win
+    and the roots go last."""
+    first = next((i for i, p in enumerate(path) if p and os.path.normpath(p) in site_dirs), len(path))
+    return path[:first] + roots + path[first:]
+
+
+def site_dirs() -> set[str]:
+    return {os.path.normpath(p) for p in site.getsitepackages()}
 
 
 def from_app(name: str, app: str) -> str | None:
@@ -103,10 +123,17 @@ def main() -> None:
     runners = {"unittest": run_unittest, "pytest": run_pytest}
     if runner not in runners:
         sys.exit(f"run_tests.py has no runner '{runner}'")
-    sys.path.extend(roots)
+    try:
+        importlib.import_module(runner)
+        failed = None
+    except ImportError as e:
+        failed = e
+    sys.path[:] = with_roots(sys.path, roots, site_dirs())
     os.chdir(app)
     outcomes: dict[str, str] = {}
-    foreign = [runner] if from_app(runner, app) else []
+    foreign = [runner] if failed and from_app(runner, app) else []
+    if failed and not foreign:
+        sys.exit(f"run_tests.py: the image's {runner} doesn't import ({failed}), so no test ran")
     if not foreign:
         runners[runner](targets, outcomes)
     with open(out, "w") as f:

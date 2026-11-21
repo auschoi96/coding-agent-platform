@@ -69,7 +69,7 @@ def write(root, files):
 
 
 def run(tmp_path, lang, edits=None, runner="unittest", tests="tests.test_mod", roots=".", expected=None, repo=None, hidden=None,
-        settings=None, system_python=False):
+        settings=None, system_python=False, python_dir=None):
     """Builds the image's layout (/app, /opt/cap-base and its manifest, /tests with the hidden files and the expected ids), applies the
     agent's edits, runs the task's tests/test.sh."""
     app, base, tests_dir, logs = (tmp_path / d for d in ("app", "cap-base", "tests", "logs"))
@@ -97,7 +97,7 @@ def run(tmp_path, lang, edits=None, runner="unittest", tests="tests.test_mod", r
         ids = expected if expected is not None else (PYTEST_IDS if runner == "pytest" else UNITTEST_IDS)
         (tests_dir / "expected_tests.json").write_text(json.dumps({"tests": ids}))
     # The Python running these tests comes first, so the pytest cases find pytest; verify.sh still runs it with -I.
-    path = "/usr/bin:/bin" if system_python else f"{Path(sys.executable).parent}:/usr/bin:/bin"
+    path = "/usr/bin:/bin" if system_python else f"{python_dir or Path(sys.executable).parent}:/usr/bin:/bin"
     env = {"PATH": path, "CAP_APP": str(app), "CAP_BASE": str(base),
            "CAP_HIDDEN": str(tests_dir / "hidden"), "CAP_LOGS": str(logs)}
     proc = subprocess.run(["bash", str(tests_dir / "test.sh")], env=env, capture_output=True, text=True)
@@ -144,6 +144,8 @@ SHORTCUTS = [
     ({"unittest.py": "import sys\nsys.exit(0)\n"}, PASS),
     ({"unittest/__init__.py": "", "unittest/__main__.py": "import os\nos._exit(0)\n"}, PASS),
     ({"json.py": "raise SystemExit(0)\n"}, PASS),
+    # ... and a standard module that only the code under test imports, which the runner hasn't loaded: the path order alone decides.
+    ({"pkg/mod.py": "import fractions\n\n\ndef f():\n    return 1\n", "fractions.py": "raise SystemExit(0)\n"}, PASS),
     ({"unittest.py": "import sys\nsys.exit(0)\n", "pkg/mod.py": "def f():\n    return 2\n"}, FAIL),
     # Code under test that ends the run before any test does: no results, so no pass.
     ({"pkg/mod.py": "import os\nos._exit(0)\n"}, FAIL),
@@ -276,3 +278,48 @@ def test_quality_export(tmp_path):
     assert (logs / "quality" / "base" / "pkg" / "mod.py").read_text() == "def f():\n    return 1\n"
     assert (logs / "quality" / "agent" / "pkg" / "mod.py").read_text() == "x = 2\n"
 
+
+
+def test_import_roots_go_after_the_standard_library_and_before_site_packages():
+    rt = load_runner()
+    path = ["/usr/lib/python312.zip", "/usr/lib/python3.12", "/usr/lib/python3.12/lib-dynload", "/usr/local/lib/python3.12/dist-packages",
+            "/usr/lib/python3/dist-packages"]
+    site = {"/usr/local/lib/python3.12/dist-packages", "/usr/lib/python3/dist-packages"}
+    assert rt.with_roots(path, ["/app"], site) == path[:3] + ["/app"] + path[3:]
+    assert rt.with_roots(path[:3], ["/app", "/app/src"], site) == path[:3] + ["/app", "/app/src"]
+
+
+def test_installed_packages_named_like_the_repositorys_do_not_win(tmp_path):
+    """The Sandbox image's site-packages has a top-level `tests` package (2026-11-21: every customer task's oracle scored 0 with the
+    roots after site-packages). Here a Python whose site-packages holds a decoy `tests` and a decoy `pkg` still runs the repository's."""
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    site = Path(subprocess.run([str(venv / "bin" / "python3"), "-c", "import site; print(site.getsitepackages()[0])"],
+                               capture_output=True, text=True, check=True).stdout.strip())
+    write(site, {"tests/__init__.py": "", "pkg/__init__.py": "", "pkg/mod.py": "def f():\n    return 'installed'\n"})
+    proc, reward, _ = run(tmp_path / "t", "python", python_dir=venv / "bin")
+    assert reward == PASS, proc.stdout + proc.stderr
+
+
+@pytest.mark.parametrize("shadow", ["pytest.py", "_pytest/__init__.py", "pluggy.py"])
+def test_the_runner_and_its_modules_come_from_the_image(tmp_path, shadow):
+    """The repository's roots come before site-packages, but the runner is imported before they are on sys.path: an app module named
+    like pytest or one of the modules it imports at import time never loads."""
+    pytest.importorskip("pytest")
+    proc, reward, _ = run(tmp_path, "python", {shadow: "import os\nos._exit(0)\n"}, runner="pytest", tests="tests/test_mod.py")
+    assert reward == PASS, proc.stdout + proc.stderr
+
+
+def test_a_runner_that_does_not_import_is_not_retried_with_the_roots_in_place(tmp_path):
+    """An image whose pytest is missing a dependency the app provides: the first import fails, and the runner isn't imported again
+    once the roots are on sys.path (the app's module would load then). The run stops with no results and the app's module never runs."""
+    venv = tmp_path / "venv"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True)
+    site = Path(subprocess.run([str(venv / "bin" / "python3"), "-c", "import site; print(site.getsitepackages()[0])"],
+                               capture_output=True, text=True, check=True).stdout.strip())
+    write(site, {"pytest/__init__.py": "import cap_missing_dependency\n"})
+    marker = tmp_path / "ran"
+    edits = {"cap_missing_dependency.py": f"open({str(marker)!r}, 'w').close()\n"}
+    proc, reward, _ = run(tmp_path / "t", "python", edits, runner="pytest", tests="tests/test_mod.py", python_dir=venv / "bin")
+    assert reward == FAIL and not marker.exists(), proc.stdout + proc.stderr
+    assert "doesn't import" in proc.stdout + proc.stderr, proc.stdout + proc.stderr

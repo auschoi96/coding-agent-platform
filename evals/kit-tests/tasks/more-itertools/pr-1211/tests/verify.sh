@@ -12,7 +12,8 @@
 #    copies, then tests/run_tests.py runs them in full with the interpreter's own test runner, and records each test's outcome.
 # 3. A pass needs every test id in tests/expected_tests.json (the oracle's passing run, recorded when the task was made) reported
 #    passed, and no test failed. The exit code doesn't count: code that exits early leaves no results, which scores 0. Modules the
-#    agent adds can't shadow real ones (run_tests.py), and a test runner that would load from the app scores 0 with integrity 0.
+#    agent adds can't stand in for the runner or the standard library (run_tests.py), and a runner the image lacks and the app
+#    provides scores 0 with integrity 0.
 export LC_ALL=C
 here=$(cd "$(dirname "$0")" && pwd)
 # The integrity rules per language: the test modules the agent may change, and the setup files it may not change anywhere. A language
