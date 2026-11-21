@@ -127,15 +127,15 @@ has no error-code column), or the budget block (its response is undocumented). T
 ## 6. Rolling out a change: staging, evals, production
 - **One installation per environment.** Install the kit once per workspace from the same repository (`docs/quickstart.md` with
   `KIT_ENV=staging` in the staging workspace, then `KIT_ENV=prod`). Each has its own `config/<env>/` (client versions included),
-  `policies/*/<env>/`, `config/<env>/kit.yaml` and bundle targets. A change lands in staging first, by pull request, and reaches production
+  `config/<env>/kit.yaml` and bundle targets (its client files are rendered from that folder). A change lands in staging first, by pull request, and reaches production
   in a second pull request that makes the same change in the `prod` files. Roll back by reverting the pull request. The coding-agent config is one per
   workspace, so there are no cohorts inside a workspace: the staging workspace is the canary.
 - **What a change touches:**
 
   | Component | Version | Where it's defined | What ships it |
   |---|---|---|---|
-  | Model | the model service and its routing | `bundles/core` (`model_services`; your own services under your target, as in `resources/model_services_dev.yml`, with their names in `terraform.extra_model_services` in `config/<env>/kit.yaml` so the grants follow) and `config/<env>/coding-agent-config.json` (`enabled_agents[].config.models`); without MDM also `policies/claude/<env>/.../50-cap-gateway.json` and `policies/codex/<env>/model-catalog.json` | bundles and Terraform CI |
-  | MCP server | its Unity Catalog name (gap 63) | the MCP service (a `system.ai` one, or yours in `bundles/core` `mcp_services`); `mcp_servers.names` in the config; the allowlists `policies/claude/<env>/.../55-cap-mcp.json`, `policies/codex/<env>/managed_config.toml` and `policies/codex/standard/requirements.toml` | Terraform CI; the allowlists by MDM package, or without MDM the installer, after each developer's `sudo` |
+  | Model | the model service and its routing | `bundles/core` (`model_services`; your own services under your target, as in `resources/model_services_dev.yml`, with their names in `terraform.extra_model_services` in `config/<env>/kit.yaml` so the grants follow) and `config/<env>/coding-agent-config.json` (`enabled_agents[].config.models`; the Claude Code drop-in and the Codex catalog follow it, rendered by Terraform, with labels from `kit.yaml`'s `model_labels`) | bundles and Terraform CI |
+  | MCP server | its Unity Catalog name (gap 63) | the MCP service (a `system.ai` one, or yours in `bundles/core` `mcp_services`); `mcp_servers.names` in the config (Claude Code's allowlist and Codex's server table follow it, rendered by Terraform); the shared allowlist `policies/codex/standard/requirements.toml` | Terraform CI; the allowlists by MDM package, or without MDM the installer, after each developer's `sudo` |
   | Skill | a folder, `skills/<name>/v<N>`, published as the Unity Catalog skill `<name>-v<N>` (`skills/README.md`) | `skills/`; `skills.names` in the config | Terraform CI (publishing to Unity Catalog is blocked in the kit's own workspace, gap 41) |
   | Policy tier | the files | `policies/claude/<tier>`, `policies/codex/standard`; without MDM, `policy_tiers` in `config/<env>/client.json` picks the Claude Code tiers | an MDM package, or without MDM Terraform CI and the installer, after each developer's `sudo`; `policy-accept.yml` checks it |
   | Harness or `ug` version | the pin | `config/<env>/client.json`, plus the copies config-check names (the environment's `bundles/evals` target: `claude_code_version`, `codex_version`) | bundles CI for the eval Jobs; the MDM package and policy, or without MDM Terraform CI (it publishes `client.json`) and the updater |

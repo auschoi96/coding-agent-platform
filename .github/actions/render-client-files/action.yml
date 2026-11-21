@@ -1,0 +1,45 @@
+# Renders each environment's client files (infra/terraform/workspace/modules/client-files: the Claude Code routing, MCP allowlist and
+# tracing drop-ins, the Codex managed config and model catalog) into a folder, in the repository's own layout, for the checks and image
+# builds that read them before Terraform publishes them to the clients volume. The module has no providers and no state, so init
+# downloads nothing. Needs terraform (hashicorp/setup-terraform) and jq on the runner.
+name: Render the client files
+description: Render each environment's client files from config/<env>/ into a folder.
+inputs:
+  environments:
+    description: Space-separated environment names. Empty means every environment with a config/<env>/kit.yaml.
+    required: false
+    default: ""
+  out:
+    description: The folder to write into; created if missing.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Render
+      shell: bash
+      env:
+        ENVS: ${{ inputs.environments }}
+        OUT: ${{ inputs.out }}
+      run: |
+        m=infra/terraform/workspace/modules/client-files
+        terraform -chdir="$m" init -backend=false -input=false -no-color > /dev/null
+        [ -n "$ENVS" ] || ENVS=$(for f in config/*/kit.yaml; do basename "$(dirname "$f")"; done)
+        mkdir -p "$OUT"
+        for env in $ENVS; do
+          # What the module can't render (a Codex service without a catalog entry, an MCP name Codex's TOML can't hold) fails here, as
+          # Terraform's plan would, rather than leave the files out.
+          problems=$(echo 'jsonencode(concat(local.codex_uncovered, local.mcp_problems))' \
+            | terraform -chdir="$m" console -no-color -var "environment=$env" -var "repo=$GITHUB_WORKSPACE" | jq -r 'fromjson | .[]')
+          if [ -n "$problems" ]; then
+            printf '::error::config/%s/ has client files that cannot be rendered: %s\n' "$env" "$(echo "$problems" | paste -sd ';' -)"
+            exit 1
+          fi
+          files="$RUNNER_TEMP/client-files-$env.json"
+          # console prints the JSON text as a quoted string: fromjson decodes it, and -j writes each file's bytes as rendered.
+          echo 'jsonencode(local.files)' | terraform -chdir="$m" console -no-color -var "environment=$env" -var "repo=$GITHUB_WORKSPACE" > "$files"
+          jq -r 'fromjson | keys[]' "$files" | while IFS= read -r p; do
+            mkdir -p "$OUT/$(dirname "$p")"
+            jq -j --arg p "$p" 'fromjson | .[$p]' "$files" > "$OUT/$p"
+          done
+          echo "$env: rendered $(jq -r 'fromjson | length' "$files") client files into $OUT"
+        done

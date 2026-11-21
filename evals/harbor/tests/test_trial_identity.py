@@ -3,6 +3,7 @@ config's headersHelper (run in a real shell against a stand-in credential file),
 credential, the MCP servers recorded per trial, and harbor_job's refusals before it touches the workspace."""
 
 import json
+from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -13,7 +14,8 @@ from cap_harbor.databricks_sandbox import SANDBOX_TOKEN_COMMAND, managed_mcp
 from cap_harbor.results import mcp_servers
 from conftest import REPO
 
-DEV = REPO / "policies" / "claude" / "dev" / "managed-settings.d"
+# Dev's developer drop-ins as rendered (infra/terraform/workspace/modules/client-files); a sample input for the trial settings.
+DEV = Path(__file__).parent / "fixtures" / "developer-drop-ins"
 CFG = "/run/lakebox/databrickscfg"
 
 
@@ -144,3 +146,6 @@ def test_no_kit_drop_in_sets_the_model_variables_58_pins():
     for f in sorted((REPO / "policies" / "claude").rglob("*.json")):
         env = json.loads(f.read_text()).get("env") or {}
         assert not {"ANTHROPIC_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"} & set(env), f
+    # The environments' own drop-ins are rendered from templates: none may name either variable.
+    for f in sorted((REPO / "infra" / "terraform" / "workspace" / "modules" / "client-files" / "templates").glob("*.json.tftpl")):
+        assert "ANTHROPIC_MODEL\"" not in f.read_text() and "CLAUDE_CODE_SUBAGENT_MODEL" not in f.read_text(), f

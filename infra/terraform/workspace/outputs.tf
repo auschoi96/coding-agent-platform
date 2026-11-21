@@ -20,6 +20,16 @@ output "killed_model_services" {
     error_message = "kill-switch.json names a model service this module doesn't grant on: a typo would leave the service live."
   }
 
+  # The environment's client files (modules/client-files).
+  precondition {
+    condition     = length(module.client_files.mcp_problems) == 0
+    error_message = "config/${var.environment}/coding-agent-config.json names MCP servers the Codex managed config can't hold: ${join(", ", module.client_files.mcp_problems)}."
+  }
+  precondition {
+    condition     = length(module.client_files.codex_uncovered) == 0
+    error_message = "config/${var.environment}/coding-agent-config.json gives Codex a model service whose backing model has no Codex catalog entry here (infra/terraform/workspace/modules/client-files/templates/codex-models/<model>.json.tftpl): ${join(", ", module.client_files.codex_uncovered)}."
+  }
+
   # kit.yaml's shape.
   precondition {
     condition     = fileexists(local.kit_path)

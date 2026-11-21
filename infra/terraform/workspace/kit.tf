@@ -22,10 +22,12 @@ locals {
   kit_tf  = try(merge(local.kit_top.terraform), {})
 
   # Which keys exist, and their types.
-  kit_top_required = ["catalog", "workspace_host", "workspace_id", "account_id", "warehouse_id", "ci_client_id", "probe_client_id",
-  "eval_client_id", "trial_client_id"]
+  kit_top_required = ["catalog", "workspace_host", "workspace_id", "account_id", "warehouse_id", "kit_folder", "ci_client_id",
+  "probe_client_id", "eval_client_id", "trial_client_id"]
   kit_top_optional = ["image_publisher_client_id", "provisioning_client_id"]
-  kit_tf_required  = ["eval_job_deployers", "obs_readers", "model_service_users", "eval_readers", "trace_table"]
+  # model_labels: an optional mapping, the picker label of each org model service by short name (the client files render them).
+  kit_labels_src  = try(merge(local.kit_top.model_labels), {})
+  kit_tf_required = ["eval_job_deployers", "obs_readers", "model_service_users", "eval_readers", "trace_table"]
   kit_tf_optional = ["extra_model_services", "developer_owned_model_services", "trace_writers", "trace_row_filter_function", "trace_readers",
   "trace_view_days", "sensitive_tool_pattern", "transcript_readers", "grant_policies", "admin_app_name", "secret_recorders"]
   kit_tf_strings = ["trace_table", "trace_row_filter_function", "sensitive_tool_pattern", "admin_app_name"]
@@ -46,11 +48,12 @@ locals {
     [for k in local.kit_tf_required : "terraform.${k}" if lookup(local.kit_tf, k, null) == null],
   )
   kit_unknown = concat(
-    [for k in keys(local.kit_top) : k if !contains(concat(local.kit_top_required, local.kit_top_optional, ["terraform"]), k)],
+    [for k in keys(local.kit_top) : k if !contains(concat(local.kit_top_required, local.kit_top_optional, ["terraform", "model_labels"]), k)],
     [for k in keys(local.kit_tf) : "terraform.${k}" if !contains(concat(local.kit_tf_required, local.kit_tf_optional), k)],
   )
   kit_not_mapping = concat(
     lookup(local.kit_top, "terraform", null) != null && !can(keys(local.kit_top.terraform)) ? ["terraform"] : [],
+    lookup(local.kit_top, "model_labels", null) != null && !can(keys(local.kit_top.model_labels)) ? ["model_labels"] : [],
     lookup(local.kit_tf, "grant_policies", null) != null && !can(keys(local.kit_tf.grant_policies)) ? ["terraform.grant_policies"] : [],
     [for name, p in local.kit_policies_src : "terraform.grant_policies.${name}" if !can(keys(p))],
   )
@@ -64,6 +67,7 @@ locals {
     { label = "terraform.grant_policies.${name}.${a}", value = p[a] } if lookup(p, a, null) != null]]),
     flatten([for name, p in local.kit_policies_raw : [for i, x in try([for y in p.to_principals : y], []) :
     { label = "terraform.grant_policies.${name}.to_principals[${i}]", value = x }]]),
+    [for name, label in local.kit_labels_src : { label = "model_labels.${name}", value = label }],
   )
   kit_not_string = [for v in local.kit_strings : v.label if !startswith(jsonencode(v.value), "\"")]
   kit_blank      = [for v in local.kit_strings : v.label if try(trimspace(v.value) == "", false)]
@@ -101,6 +105,7 @@ locals {
   )
   kit_list = { for k in local.kit_tf_lists : k => try([for x in lookup(local.kit_tf, k, null) : tostring(x) if x != null], []) }
   kit = merge(local.kit_str, local.kit_list, {
+    model_labels              = { for name, label in local.kit_labels_src : name => try(tostring(label), "") }
     trace_table               = coalesce(try(tostring(lookup(local.kit_tf, "trace_table", null)), ""), "missing.trace.table")
     trace_row_filter_function = try(tostring(lookup(local.kit_tf, "trace_row_filter_function", null)), null)
     admin_app_name            = try(tostring(lookup(local.kit_tf, "admin_app_name", null)), null)

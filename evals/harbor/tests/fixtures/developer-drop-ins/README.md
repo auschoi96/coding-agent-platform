@@ -1,0 +1,1 @@
+Dev's developer drop-ins as Terraform renders them (infra/terraform/workspace/modules/client-files; byte for byte the policies/claude/dev/ files of 80907a9), a realistic sample for harbor_job's trial settings. The module's tests pin the real render.

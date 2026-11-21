@@ -21,6 +21,9 @@ on:
     paths:
       - clients/**
       - policies/**
+      # Dev's own drop-ins and Codex files are rendered from these (infra/terraform/workspace/modules/client-files).
+      - infra/terraform/workspace/modules/client-files/**
+      - .github/actions/render-client-files/**
       - .github/workflows/probes.yml
 
 permissions:
@@ -47,6 +50,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.1
+          terraform_wrapper: false
+      # The image copies dev's own client files, rendered from config/dev/ (infra/terraform/workspace/modules/client-files).
+      - uses: ./.github/actions/render-client-files
+        with:
+          environments: dev
+          out: clients/rendered
       - name: Build the client image
         run: docker build -f clients/Dockerfile -t cap/client-e2e:probe ${NPM_REGISTRY:+--build-arg NPM_REGISTRY=$NPM_REGISTRY} .
 

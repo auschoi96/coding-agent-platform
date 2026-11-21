@@ -57,9 +57,11 @@ The live reads recipes name (`sha` is the recorded commit: `sha=$(cat .kit-admin
   Quote every value (`config/dev/kit.yaml` has a comment on each key).
 - `bundles/core/resources/model_services.yml`: the kit's three org services, shared by every environment.
   `bundles/core/resources/model_services_<env>.yml`: an environment's own services.
-- `policies/claude/<env>/managed-settings.d/50-cap-gateway.json` (routing and the model list without MDM) and `55-cap-mcp.json` (the MCP
-  allowlist); `policies/codex/<env>/managed_config.toml` (MCP servers) and `model-catalog.json` (Codex's model list);
-  `policies/codex/standard/requirements.toml` (Codex's MCP allowlist, shared by every environment).
+- The developers' client files aren't edited by hand: Terraform renders them from the config and `kit.yaml`
+  (`infra/terraform/workspace/modules/client-files`) and publishes them under `policies/claude/<env>/` (routing and the model list without
+  MDM, the MCP allowlist), `policies/claude/tracing/<env>/` and `policies/codex/<env>/` (MCP servers, Codex's model catalog). Picker labels
+  are `kit.yaml`'s `model_labels`. `policies/codex/standard/requirements.toml` (Codex's MCP allowlist) is a file, shared by every
+  environment.
 - `bundles/admin/`: the command center (its target, its permissions in `resources/app.yml`, its code in `app/`).
 
 ## Models
@@ -94,22 +96,26 @@ and say the repository needs the change that added `extra_model_services` first.
   once `databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.<name> -p P` answers (the service live).
 
 **Half 2, access and the client lists.** Only after half 1's Ship check is `true`.
-- **Edit:** add the short name to `terraform.extra_model_services` in `kit.yaml`. Add `$KIT_CATALOG.cap_gateway.<name>` to the harness's
-  `models.model_services` in the config, and to its defaults if chosen. For Claude Code, add it to `availableModels` and
-  `modelPicker.options` (a label that names the backing model) in `50-cap-gateway.json`, and change `model` or the
-  `ANTHROPIC_DEFAULT_*_MODEL` values if a default changed. For Codex, copy an existing entry in `model-catalog.json` and change `slug` and
-  `display_name`; the admin checks the reasoning levels against the backing model. Done when: `true` once those files name `<name>`.
+- **Edit:** add the short name to `terraform.extra_model_services` in `kit.yaml`, and a picker label that names the backing model to
+  `model_labels` (`<name>: "…"`; without one the pickers show the name). Add `$KIT_CATALOG.cap_gateway.<name>` to the harness's
+  `models.model_services` in the config, and to its defaults if chosen: the Claude Code drop-in and the Codex catalog follow the config.
+  For Codex, the service's backing model needs a catalog entry in `infra/terraform/workspace/modules/client-files/templates/codex-models/`
+  (`<model>.json.tftpl`; the kit ships `databricks-gpt-6-1-sol`). Without one, Terraform's plan stops and names the service: copy an
+  existing entry for the new model (a repository change, so git mode), and the admin checks its reasoning levels. Done when: `true` once
+  the config and `kit.yaml` name `<name>`.
 - **Ship:** Terraform (config and grants). Without MDM, the volume then publishes the drop-in and the catalog. With MDM, they go in a new
   package (see "Machines" in the recipe shape): MDM machines don't read the volume, so a new Codex model reaches `model-catalog.json` only
-  through that package. Done when: `true` once the config check prints `no drift` and, without MDM, the volume diffs for
-  `policies/claude/<env>/managed-settings.d/50-cap-gateway.json` and `policies/codex/<env>/model-catalog.json` print nothing. With MDM, the
-  admin confirms the package's contents (no read).
+  through that package. Done when: `true` once the config check prints `no drift` and, without MDM, the volume's
+  `policies/claude/<env>/managed-settings.d/50-cap-gateway.json` and `policies/codex/<env>/model-catalog.json` name `<name>`
+  (`databricks fs cat dbfs:/Volumes/$KIT_CATALOG/cap_gateway/clients/<path> -p P | grep -qF <name>`). With MDM, the admin confirms the
+  package's contents (no read).
 - **Check:** the admin's gateway call to `<name>` as a member of `KIT_DEVELOPERS` (a fraction of a cent). No read shows the EXECUTE grants,
   so this call is the only proof developers can use it. For an eval before half 2, offer `operate.md`, "Run an eval".
 
 ### Recipe: change an org service's backing model
-- **Edit:** the service's destinations and `comment` in `model_services.yml`, and the labels that name the model (the picker `label` in
-  `50-cap-gateway.json`, the Codex `display_name`). Done when: `true` once `grep` finds the new model in those files.
+- **Edit:** the service's destinations and `comment` in `model_services.yml`, and its label in `kit.yaml`'s `model_labels` if it names
+  the model. A Codex service's new backing model needs its catalog entry (the recipe above). Done when: `true` once `grep` finds the new
+  model in those files.
 - **Say:** the change reaches every environment at its next `bundles/core` deploy, because the file is shared. To stage it, add a new
   service for staging instead (the recipe above), and ship this when every environment should change.
 - **Ship:** a bundle handoff for `bundles/core` (`SKILL.md` rule 5). The service must update in place, not be deleted and recreated (a
@@ -125,11 +131,11 @@ Warn first: the kill switch can't stop it, it has no kit rate limit, every accou
 the kit hasn't tested a direct entry in a client list. The static checks skip direct entries. Ask before doing it; the default is no.
 
 ### Recipe: change what a harness shows, or its defaults
-- **Edit:** the agent's `models.model_services` and `default_models` in the config; for Claude Code, `50-cap-gateway.json`'s
-  `availableModels`, picker and defaults in step; for Codex, the catalog. The static checks compare them. Done when: `true` once the
-  files match what the admin wants.
+- **Edit:** the agent's `models.model_services` and `default_models` in the config (labels in `kit.yaml`'s `model_labels`); Claude Code's
+  drop-in and Codex's catalog follow the config when Terraform renders them. Done when: `true` once the config matches what the admin
+  wants.
 - **Ship:** Terraform (config), then, without MDM, the volume; with MDM, a package (see "Machines"). Done when: `true` once the config check
-  prints `no drift` and, without MDM, the volume diffs for the drop-in and the catalog print nothing. The list is applied by the client only; it limits nothing on the server (playbook section 3, gap 45).
+  prints `no drift` and, without MDM, the volume's drop-in and catalog list the same models as the config. The list is applied by the client only; it limits nothing on the server (playbook section 3, gap 45).
 - **Check:** the same reads, and `ug configure` has run on a test machine since the change (`operate.md`, "When something breaks").
 
 ### Recipe: remove a model
@@ -195,13 +201,11 @@ Terraform, then run the config check.
 ## MCP servers
 
 ### Recipe: add one
-- **Edit:** the config's `mcp_servers.names` (the full name); `55-cap-mcp.json` (`{"serverName": "<dashed>"}` in `allowedMcpServers`; leave
-  `web_search` there, `ug`'s own server, which the static checks exempt); `policies/codex/<env>/managed_config.toml` (a
-  `[mcp_servers.<dashed>]` table like the existing one, with `--url` `<host>/ai-gateway/mcp-services/<full name>`);
-  `policies/codex/standard/requirements.toml` (`[mcp_servers.<dashed>.identity]` with `command = "ug"`, shared by every environment, so it
-  allows the server everywhere: say so). `<dashed>` is the full name with dots replaced by dashes (`system.ai.genie_one_mcp` becomes
-  `system-ai-genie_one_mcp`). Done when: `true` once the config holds the dotted name (`grep -qF "<full name>"`), and `grep -qF "<dashed>"`
-  finds the dashed name in `55-cap-mcp.json`, `managed_config.toml` and `requirements.toml`. The config keeps the dotted name only.
+- **Edit:** the config's `mcp_servers.names` (the full name); Claude Code's allowlist and Codex's server table follow the config when
+  Terraform renders them. And `policies/codex/standard/requirements.toml` (`[mcp_servers.<dashed>.identity]` with `command = "ug"`, shared
+  by every environment, so it allows the server everywhere: say so). `<dashed>` is the full name with dots replaced by dashes
+  (`system.ai.genie_one_mcp` becomes `system-ai-genie_one_mcp`). Done when: `true` once the config holds the dotted name
+  (`grep -qF "<full name>"`) and `grep -qF "<dashed>"` finds the dashed name in `requirements.toml`. The config keeps the dotted name only.
 - **Before editing, ask, with the menu:** `databricks ai-gateway list-mcp-services --parent schemas/system.ai -p P -o json | jq -r '.[].name'`,
   and the admin's own schemas (`--parent schemas/<catalog>.<schema>`). Confirm the pick with `databricks ai-gateway get-mcp-service
   mcp-services/<full name> -p P`. The kit makes no MCP grants, so a `system.ai` server is open to every account user unless `system.ai` is
@@ -210,16 +214,17 @@ Terraform, then run the config check.
   some `system.ai` servers are third-party connectors (Slack, Gmail, Google Calendar and Drive, Microsoft 365, Atlassian, GitHub) that
   each developer signs in to with their own account, which may need the organization's compliance review. Offer to measure it first
   (playbook section 6; `operate.md`, "Run an eval"), and run it only after a yes.
-- **Ship:** Terraform, then the volume. Done when: `true` once the config check prints `no drift` (`mcp_servers`) and the volume diffs for
-  `55-cap-mcp.json`, `managed_config.toml` and `requirements.toml` print nothing. With MDM, a package whose `requirements.toml` points at
+- **Ship:** Terraform, then the volume. Done when: `true` once the config check prints `no drift` (`mcp_servers`), the volume's
+  `55-cap-mcp.json` and `managed_config.toml` name the server, and its `requirements.toml` matches the repository's. With MDM, a package whose `requirements.toml` points at
   the shared `ug` (`perl -pe 's#^command = "ug"$#command = "/usr/local/bin/ug"#'`, quickstart step 8's MDM table), or Codex disables the
   servers. On the MDM path Claude Code gets only servers backed by a connection (gap 59).
 - **Check:** the same reads, after the wait.
 
 ### Recipe: remove one (the MCP kill)
-- **Edit:** take it out of the config, `55-cap-mcp.json` and `managed_config.toml` (and the shared `requirements.toml` if no environment
-  needs it). The static checks fail until all of them agree. Done when: `true` once `grep` finds none of them.
-- **Ship:** Terraform, then the volume. Done when: `true` once the config check prints `no drift` and the volume diffs print nothing. Without
+- **Edit:** take it out of the config (and the shared `requirements.toml` if no environment needs it); the allowlist and Codex's server
+  table follow the config. Done when: `true` once `grep` finds it in neither.
+- **Ship:** Terraform, then the volume. Done when: `true` once the config check prints `no drift` and the volume's `55-cap-mcp.json` and
+  `managed_config.toml` no longer name it. Without
   MDM, the updater runs `ug configure` within 15 minutes; the allowlists wait for each developer's `sudo`.
 - **Check:** the same reads.
 

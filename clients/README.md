@@ -2,8 +2,16 @@
 
 `Dockerfile` is the E2E "developer machine": stock `ubuntu:24.04`, Claude Code, Codex and the Databricks CLI pre-installed at the versions
 in `config/dev/client.json` (what MDM packages do on a real fleet; config-check fails when the `Dockerfile` differs from it), and the
-kit's Claude Code drop-ins: routing from `policies/claude/<env>/managed-settings.d/` and the standard policy tier from
+kit's Claude Code drop-ins: dev's routing, rendered from `config/dev/` into `clients/rendered/` (below), and the standard policy tier from
 `policies/claude/standard/managed-settings.d/` (see `policies/claude/README.md`).
+
+Before a local build, render dev's client files into `clients/rendered/` (the workflows use `.github/actions/render-client-files`):
+```bash
+m=infra/terraform/workspace/modules/client-files
+terraform -chdir=$m init -backend=false -input=false >/dev/null
+echo 'jsonencode(local.files)' | terraform -chdir=$m console -var environment=dev -var repo=$PWD > /tmp/client-files.json
+jq -r 'fromjson | keys[]' /tmp/client-files.json | while IFS= read -r p; do mkdir -p clients/rendered/$(dirname $p); jq -j --arg p "$p" 'fromjson | .[$p]' /tmp/client-files.json > clients/rendered/$p; done
+```
 `ug` is provisioned at run time by ug's official MDM bootstrap (`databricks/unity-gateway` at `config/dev/client.json`'s `ug.tag`;
 `scripts/mdm-bootstrap.sh`, checksum-pinned) and used unchanged.
 

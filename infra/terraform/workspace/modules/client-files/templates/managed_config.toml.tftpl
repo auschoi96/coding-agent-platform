@@ -1,4 +1,4 @@
-# Codex managed config for the dev workspace. On Linux it goes to /etc/codex/managed_config.toml; on macOS it goes in the
+# Codex managed config for the ${environment} workspace. On Linux it goes to /etc/codex/managed_config.toml; on macOS it goes in the
 # com.openai.codex profile as config_toml_base64. Codex applies it over user config and -c flags (verified with Codex 0.166.0).
 #
 # Model metadata for the org model services comes from model-catalog.json in this folder (installed at /etc/codex/model-catalog.json
@@ -12,7 +12,8 @@ enabled = false
 # The MCP servers the coding-agent config delivers, as ug defines them but with command = "ug" (resolved on PATH) instead of ug's
 # per-user absolute path, so the standard tier's requirements allowlist can match them. Keep this list in step with the config's
 # mcp_servers: removing a server from the config (the MCP kill) also means removing it here.
-[mcp_servers.system-ai-genie_one_mcp]
+%{ for i, s in servers }${i > 0 ? "\n" : ""}[mcp_servers.${s.name}]
 command = "ug"
-args = ["mcp-proxy", "--url", "https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com/ai-gateway/mcp-services/system.ai.genie_one_mcp", "--host", "https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com"]
+args = ["mcp-proxy", "--url", ${jsonencode("${host}/ai-gateway/mcp-services/${s.uc_name}")}, "--host", ${jsonencode(host)}]
 env_vars = ["DATABRICKS_BEARER", "DATABRICKS_BEARER_COMMAND", "DATABRICKS_CONFIG_FILE"]
+%{ endfor }

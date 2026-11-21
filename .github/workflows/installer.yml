@@ -18,6 +18,7 @@ on:
       - clients/install.sh
       - clients/Dockerfile.installer
       - infra/terraform/workspace/clients.tf
+      - infra/terraform/workspace/modules/client-files/**
       # A pin or policy change reaches every machine through the updater, so it's tested first.
       - config/**
       - policies/**

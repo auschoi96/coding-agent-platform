@@ -1,0 +1,10 @@
+{
+  "allowedMcpServers": [%{ for s in servers }
+    {
+      "serverName": ${jsonencode(s)}
+    },%{ endfor }
+    {
+      "serverName": "web_search"
+    }
+  ]
+}
