@@ -17,7 +17,7 @@ locals {
 }
 
 resource "databricks_volume" "clients" {
-  catalog_name = var.catalog
+  catalog_name = local.kit.catalog
   schema_name  = "cap_gateway"
   name         = "clients"
   volume_type  = "MANAGED"
@@ -72,7 +72,7 @@ resource "databricks_grant" "clients_eval" {
 }
 
 resource "databricks_grant" "clients_users" {
-  for_each   = toset(var.model_service_users)
+  for_each   = toset(local.kit.model_service_users)
   volume     = databricks_volume.clients.id
   principal  = each.key
   privileges = ["READ_VOLUME"]

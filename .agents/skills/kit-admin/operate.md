@@ -12,8 +12,8 @@ sql() { databricks api post /api/2.0/sql/statements -p P -o json --json "$(jq -n
   '{warehouse_id: $w, statement: $s, wait_timeout: "30s"}')" | jq -c '.status.state, (.result.data_array // []), (.status.error.message // empty)' | head -n 40; }
 ```
 
-The usage views and eval tables are readable by the principals in the tfvars' `obs_readers` and `eval_readers` (the installing admin by
-default). A permission error means the person running this skill isn't in them: say so rather than working around it.
+The usage views and eval tables are readable by the principals in `kit.yaml`'s `terraform.obs_readers` and `terraform.eval_readers` (the
+installing admin by default). A permission error means the person running this skill isn't in them: say so rather than working around it.
 
 ## Status report
 The command center shows these signals on one screen, read with the admin's own rights: offer its URL
@@ -61,8 +61,8 @@ the file. The config's `update_time` and `updated_user_id` (same API call) say w
 - **A panel shows a permission error:** the person viewing it lacks what quickstart step 6 lists (the kit's readers, `CAN USE` on
   `cap-evals`, the kit folder, `system.lakeflow`). Say which; don't grant it yourself. `CAN USE` on `cap-evals` goes in
   `bundles/core/resources/sql_warehouses.yml` (a core deploy removes a grant made anywhere else): `change.md`.
-- **The app's service principal sees no services:** the tfvars has no `admin_app_name`, or Terraform hasn't been applied since the app was
-  created. Deleting and redeploying the app gives it a new service principal, so after that, Terraform must apply again (a handoff).
+- **The app's service principal sees no services:** `kit.yaml` has no `terraform.admin_app_name`, or Terraform hasn't been applied since
+  the app was created. Deleting and redeploying the app gives it a new service principal, so after that, Terraform must apply again (a handoff).
 
 ## Kill or restore a model
 - **Done when:** `true` once the kill switch matches the admin's answer: `jq -c .killed_model_services config/$KIT_ENV/kill-switch.json` lists the
@@ -132,11 +132,11 @@ Playbook section 8, plus what to check first:
 | An alert won't clear | the usage lag (about half an hour); the 6-hour burn alert re-evaluates hourly |
 | Every kit principal is gone | playbook section 8's recovery, starting with quickstart step 1; most steps are handoffs, and services the old `cap-ci` created must be recreated (gap 46) |
 | A developer without MDM is on old versions, or doesn't get a change | first, that Terraform has applied since the merge (it publishes `client.json` and the policy files); then, on the developer's machine (theirs to check), the end of `~/.local/state/cap-kit/update.log`, which records changes, errors and notices. A policy-file notice means running the installer again (`docs/developers.md`), a sign-in notice `databricks auth login`. Whether the updater runs at all: `~/Library/Logs/cap-kit-updater.log` gets a `done:` line per run (macOS), `systemctl --user list-timers cap-kit-updater.timer` (Linux). `bash ~/.local/share/cap-kit/install.sh --update` updates at once |
-| The installer can't read the volume | the developer is in `model_service_users` in the tfvars (Terraform's `READ VOLUME` on `cap_gateway.clients`) and Terraform has applied since |
+| The installer can't read the volume | the developer is in `terraform.model_service_users` in `kit.yaml` (Terraform's `READ VOLUME` on `cap_gateway.clients`) and Terraform has applied since |
 
 ## History
 - **Repository:** `git log --date=short --format='%h %ad %an %s' -- config/$KIT_ENV policies/claude/$KIT_ENV policies/codex/$KIT_ENV
-  infra/terraform/workspace/env/$KIT_ENV.tfvars bundles/core/resources`, and `git log -p -- config/$KIT_ENV/kill-switch.json` for kills.
+  bundles/core/resources`, and `git log -p -- config/$KIT_ENV/kill-switch.json` for kills.
   Pipe through `head -n 40`.
 - **Workspace:** the published config's `update_time`, `updated_user_id` and `spec_version` (the drift check's API call).
 

@@ -118,7 +118,7 @@ resources:
     session_credentials:
       display_name: "[cap] Online: a developer's coding agent touched credentials in ${var.eval_alert_window_hours} h"
       warehouse_id: ${var.eval_warehouse_id}
-      # A tool call whose arguments match the Terraform variable sensitive_tool_pattern (~/.databrickscfg, `databricks auth token`, ...).
+      # A tool call whose arguments match terraform.sensitive_tool_pattern in config/<env>/kit.yaml (~/.databrickscfg, `databricks auth token`, ...).
       # The session is also in the session-review queue the next morning.
       query_text: |
         SELECT count(*) AS sessions

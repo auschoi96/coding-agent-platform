@@ -3,9 +3,9 @@ provider "databricks" {
 }
 
 locals {
-  gateway_schema = "${var.catalog}.cap_gateway"
-  # The kit's three org services (bundles/core) plus the environment's own (bundles/core target resources, var.extra_model_services).
-  model_services = concat(["coding_default", "coding_fast", "coding_codex"], var.extra_model_services)
+  gateway_schema = "${local.kit.catalog}.cap_gateway"
+  # The kit's three org services (bundles/core) plus the environment's own (bundles/core target resources, local.kit.extra_model_services).
+  model_services = concat(["coding_default", "coding_fast", "coding_codex"], local.kit.extra_model_services)
   # Kill switch: every EXECUTE grant below is dropped for the services listed in config/<environment>/kill-switch.json.
   # UC DENY policies can't deny EXECUTE (only MANAGE ACCESS CONTROL), so revoking is the server-side kill.
   killed_model_services = jsondecode(file("${path.module}/../../../config/${var.environment}/kill-switch.json")).killed_model_services
@@ -14,21 +14,21 @@ locals {
   # (policies/claude/tracing) writes Claude Code sessions, prompts and responses included.
   agent_trace_tables = ["cap_agents_otel_spans", "cap_agents_otel_logs", "cap_agents_otel_metrics", "cap_agents_otel_annotations"]
   agent_trace_writers = {
-    for pair in setproduct(var.trace_writers, local.agent_trace_tables) : "${pair[0]}|${pair[1]}" => { principal = pair[0], table = pair[1] }
+    for pair in setproduct(local.kit.trace_writers, local.agent_trace_tables) : "${pair[0]}|${pair[1]}" => { principal = pair[0], table = pair[1] }
   }
   model_service_user_grants = {
-    for pair in setproduct(var.model_service_users, setsubtract(local.live_model_services, var.developer_owned_model_services)) :
+    for pair in setproduct(local.kit.model_service_users, setsubtract(local.live_model_services, local.kit.developer_owned_model_services)) :
     "${pair[0]}|${pair[1]}" => { principal = pair[0], service = pair[1] }
   }
   catalog_users = setsubtract(
-    setunion(var.model_service_users, var.obs_readers, var.eval_readers, var.trace_writers, var.transcript_readers),
-    compact([var.ci_client_id, var.probe_client_id, var.eval_client_id, var.trial_client_id, var.image_publisher_client_id,
-    var.provisioning_client_id]),
+    setunion(local.kit.model_service_users, local.kit.obs_readers, local.kit.eval_readers, local.kit.trace_writers, local.kit.transcript_readers),
+    compact([local.kit.ci_client_id, local.kit.probe_client_id, local.kit.eval_client_id, local.kit.trial_client_id, local.kit.image_publisher_client_id,
+    local.kit.provisioning_client_id]),
   )
-  provisioning_services = var.provisioning_client_id == null ? toset([]) : local.live_model_services
+  provisioning_services = local.kit.provisioning_client_id == null ? toset([]) : local.live_model_services
   # Who downloads the published skills: the developers and cap-probe (its probes run ug configure, which installs them).
   skill_readers = {
-    for pair in setproduct(setunion(var.model_service_users, [var.probe_client_id]), ["cap_skills_beta", "cap_skills_stable"]) :
+    for pair in setproduct(setunion(local.kit.model_service_users, [local.kit.probe_client_id]), ["cap_skills_beta", "cap_skills_stable"]) :
     "${pair[0]}|${pair[1]}" => { principal = pair[0], schema = pair[1] }
   }
 }
@@ -40,12 +40,12 @@ locals {
 # cap-probe and cap-eval (rate limits, experiment and warehouse access). README, "Bootstrap", and docs/quickstart.md. This
 # configuration looks them up by application ID and manages their entitlements and access; it doesn't create them.
 data "databricks_service_principal" "ci" {
-  application_id = var.ci_client_id
+  application_id = local.kit.ci_client_id
 }
 
 # Calls the gateway like a developer would: consumer entitlement plus EXECUTE on the org services.
 data "databricks_service_principal" "probe" {
-  application_id = var.probe_client_id
+  application_id = local.kit.probe_client_id
 }
 
 resource "databricks_entitlements" "probe" {
@@ -59,7 +59,7 @@ resource "databricks_entitlements" "probe" {
 # access, for the SQL MCP server's queries (Austin, 2026-11-19); EXECUTE on the org services; read on the task images and the MCP
 # fixture view. No other volume, trace, result-table or kit-folder access.
 data "databricks_service_principal" "trial" {
-  application_id = var.trial_client_id
+  application_id = local.kit.trial_client_id
 }
 
 resource "databricks_entitlements" "trial" {
@@ -70,15 +70,15 @@ resource "databricks_entitlements" "trial" {
 
 # Pushes -sandbox images to Artifact Registry (evals/harbor/sandbox-image). Optional: only for eval tasks with custom images.
 data "databricks_service_principal" "image_publisher" {
-  count          = var.image_publisher_client_id == null ? 0 : 1
-  application_id = var.image_publisher_client_id
+  count          = local.kit.image_publisher_client_id == null ? 0 : 1
+  application_id = local.kit.image_publisher_client_id
 }
 
 # Runs the Harbor eval Jobs (bundles/evals): reads cap-trial's secret and creates the trial Sandboxes as cap-trial, writes the results.
 # Its trace-table grants went with the trials' live traces (M16, #147). SQL access was for MLflow's annotation of those traces through a
 # warehouse; it stays until a run shows nothing else needs it (MLflow's evaluation-dataset API in the review task is the open question).
 data "databricks_service_principal" "eval" {
-  application_id = var.eval_client_id
+  application_id = local.kit.eval_client_id
 }
 
 resource "databricks_entitlements" "eval" {
@@ -90,12 +90,12 @@ resource "databricks_entitlements" "eval" {
 # Reads the coding-agent config and lists models while an MDM policy runs `ug configure --global` on a developer machine. Developers
 # then sign in as themselves. Its secret sits in every device's MDM policy, so nothing beyond what that read needs. Optional.
 data "databricks_service_principal" "provisioning" {
-  count          = var.provisioning_client_id == null ? 0 : 1
-  application_id = var.provisioning_client_id
+  count          = local.kit.provisioning_client_id == null ? 0 : 1
+  application_id = local.kit.provisioning_client_id
 }
 
 resource "databricks_entitlements" "provisioning" {
-  count                = var.provisioning_client_id == null ? 0 : 1
+  count                = local.kit.provisioning_client_id == null ? 0 : 1
   service_principal_id = data.databricks_service_principal.provisioning[0].id
   workspace_access     = true
 }
@@ -142,13 +142,13 @@ moved {
 # Deploying a Job with run_as cap-eval needs the servicePrincipal.user role on it; workspace admin isn't enough. This rule
 # set is authoritative: cap-ci is its manager, and whoever created the SP loses that role (workspace admins keep their rights).
 resource "databricks_access_control_rule_set" "eval" {
-  name = "accounts/${var.account_id}/servicePrincipals/${data.databricks_service_principal.eval.application_id}/ruleSets/default"
+  name = "accounts/${local.kit.account_id}/servicePrincipals/${data.databricks_service_principal.eval.application_id}/ruleSets/default"
   grant_rules {
     principals = [data.databricks_service_principal.ci.acl_principal_id]
     role       = "roles/servicePrincipal.manager"
   }
   grant_rules {
-    principals = concat([data.databricks_service_principal.ci.acl_principal_id], var.eval_job_deployers)
+    principals = concat([data.databricks_service_principal.ci.acl_principal_id], local.kit.eval_job_deployers)
     role       = "roles/servicePrincipal.user"
   }
 }
@@ -159,14 +159,14 @@ resource "databricks_access_control_rule_set" "eval" {
 # bundles/core creates the cap_* schemas as CI. This resource holds all of cap-ci's privileges on the catalog, so it has to list
 # CREATE_SCHEMA as well, or the first apply would revoke the grant the admin made in docs/quickstart.md step 1.
 resource "databricks_grant" "catalog_ci" {
-  catalog    = var.catalog
+  catalog    = local.kit.catalog
   principal  = data.databricks_service_principal.ci.application_id
   privileges = ["USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"]
 }
 
 # CI creates and owns the T0 views (t0_views.tf); catalog MANAGE doesn't include CREATE TABLE.
 resource "databricks_grant" "obs_ci" {
-  schema     = "${var.catalog}.cap_obs"
+  schema     = "${local.kit.catalog}.cap_obs"
   principal  = data.databricks_service_principal.ci.application_id
   privileges = ["USE_SCHEMA", "CREATE_TABLE"]
 }
@@ -181,28 +181,28 @@ resource "databricks_grant" "gateway_ci" {
 
 # The T0 dashboard queries with each viewer's rights and an alert with its owner's; owning the catalog doesn't grant reads.
 resource "databricks_grant" "obs_readers" {
-  for_each   = toset(var.obs_readers)
-  schema     = "${var.catalog}.cap_obs"
+  for_each   = toset(local.kit.obs_readers)
+  schema     = "${local.kit.catalog}.cap_obs"
   principal  = each.key
   privileges = ["USE_SCHEMA", "SELECT"]
 }
 
 resource "databricks_grant" "catalog_probe" {
-  catalog    = var.catalog
+  catalog    = local.kit.catalog
   principal  = data.databricks_service_principal.probe.application_id
   privileges = ["USE_CATALOG"]
 }
 
 resource "databricks_grant" "catalog_image_publisher" {
-  count      = var.image_publisher_client_id == null ? 0 : 1
-  catalog    = var.catalog
+  count      = local.kit.image_publisher_client_id == null ? 0 : 1
+  catalog    = local.kit.catalog
   principal  = data.databricks_service_principal.image_publisher[0].application_id
   privileges = ["USE_CATALOG"]
 }
 
 resource "databricks_grant" "images_image_publisher" {
-  count      = var.image_publisher_client_id == null ? 0 : 1
-  schema     = "${var.catalog}.cap_images"
+  count      = local.kit.image_publisher_client_id == null ? 0 : 1
+  schema     = "${local.kit.catalog}.cap_images"
   principal  = data.databricks_service_principal.image_publisher[0].application_id
   privileges = ["USE_SCHEMA", "CREATE_VOLUME", "WRITE_VOLUME", "READ_VOLUME"]
 }
@@ -214,21 +214,21 @@ resource "databricks_grant" "gateway_probe" {
 }
 
 resource "databricks_grant" "catalog_provisioning" {
-  count      = var.provisioning_client_id == null ? 0 : 1
-  catalog    = var.catalog
+  count      = local.kit.provisioning_client_id == null ? 0 : 1
+  catalog    = local.kit.catalog
   principal  = data.databricks_service_principal.provisioning[0].application_id
   privileges = ["USE_CATALOG"]
 }
 
 resource "databricks_grant" "gateway_provisioning" {
-  count      = var.provisioning_client_id == null ? 0 : 1
+  count      = local.kit.provisioning_client_id == null ? 0 : 1
   schema     = local.gateway_schema
   principal  = data.databricks_service_principal.provisioning[0].application_id
   privileges = ["USE_SCHEMA"]
 }
 
 resource "databricks_grant" "catalog_eval" {
-  catalog    = var.catalog
+  catalog    = local.kit.catalog
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["USE_CATALOG"]
 }
@@ -240,7 +240,7 @@ resource "databricks_grant" "gateway_eval" {
 }
 
 resource "databricks_grant" "catalog_trial" {
-  catalog    = var.catalog
+  catalog    = local.kit.catalog
   principal  = data.databricks_service_principal.trial.application_id
   privileges = ["USE_CATALOG"]
 }
@@ -253,7 +253,7 @@ resource "databricks_grant" "gateway_trial" {
 
 # Trials start from the -sandbox task images.
 resource "databricks_grant" "images_eval" {
-  schema     = "${var.catalog}.cap_images"
+  schema     = "${local.kit.catalog}.cap_images"
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["USE_SCHEMA", "READ_VOLUME"]
 }
@@ -261,7 +261,7 @@ resource "databricks_grant" "images_eval" {
 # The Sandbox's creator pulls its image, so a trial created as cap-trial needs the same read: without it, creating a Sandbox from a
 # -sandbox image fails with PermissionDenied (docs/evidence/m16-cap-trial.md).
 resource "databricks_grant" "images_trial" {
-  schema     = "${var.catalog}.cap_images"
+  schema     = "${local.kit.catalog}.cap_images"
   principal  = data.databricks_service_principal.trial.application_id
   privileges = ["USE_SCHEMA", "READ_VOLUME"]
 }
@@ -269,50 +269,50 @@ resource "databricks_grant" "images_trial" {
 # CREATE_TABLE: the review task (evals/harbor/cap_harbor/review.py) creates the MLflow evaluation dataset cap_evals.integrity_review on its
 # first run, through MLflow's dataset API; Terraform has no resource for a managed evaluation dataset.
 resource "databricks_grant" "evals_eval" {
-  schema     = "${var.catalog}.cap_evals"
+  schema     = "${local.kit.catalog}.cap_evals"
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["USE_SCHEMA", "CREATE_TABLE"]
 }
 
 resource "databricks_grant" "harbor_runs_eval" {
-  volume     = "${var.catalog}.cap_evals.harbor_runs"
+  volume     = "${local.kit.catalog}.cap_evals.harbor_runs"
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["READ_VOLUME", "WRITE_VOLUME"]
 }
 
 resource "databricks_grant" "traces_eval" {
-  schema     = "${var.catalog}.cap_traces"
+  schema     = "${local.kit.catalog}.cap_traces"
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["USE_SCHEMA"]
 }
 
 # The MLflow tracing plugin's writers. The ingest path needs MODIFY and SELECT on the target table for the writing principal (Zerobus
 # reference; the export fails with "Failed to get signed principal context token" without them). Table-level SELECT lets a writer read
-# every row, prompts and responses included, unless the row filter below hides them: so var.trace_writers is empty by default and
+# every row, prompts and responses included, unless the row filter below hides them: so local.kit.trace_writers is empty by default and
 # a non-empty list requires the filter. cap-probe is the policy-accept check's writer and only writes probe sessions.
 resource "databricks_grant" "traces_probe" {
-  schema     = "${var.catalog}.cap_traces"
+  schema     = "${local.kit.catalog}.cap_traces"
   principal  = data.databricks_service_principal.probe.application_id
   privileges = ["USE_SCHEMA"]
 }
 
 resource "databricks_grant" "agent_traces_probe" {
   for_each   = toset(local.agent_trace_tables)
-  table      = "${var.catalog}.cap_traces.${each.key}"
+  table      = "${local.kit.catalog}.cap_traces.${each.key}"
   principal  = data.databricks_service_principal.probe.application_id
   privileges = ["SELECT", "MODIFY"]
 }
 
 resource "databricks_grant" "traces_writers" {
-  for_each   = toset(var.trace_writers)
-  schema     = "${var.catalog}.cap_traces"
+  for_each   = toset(local.kit.trace_writers)
+  schema     = "${local.kit.catalog}.cap_traces"
   principal  = each.key
   privileges = ["USE_SCHEMA"]
 }
 
 resource "databricks_grant" "agent_traces_writers" {
   for_each   = local.agent_trace_writers
-  table      = "${var.catalog}.cap_traces.${each.value.table}"
+  table      = "${local.kit.catalog}.cap_traces.${each.value.table}"
   principal  = each.value.principal
   privileges = ["SELECT", "MODIFY"]
 }
@@ -351,7 +351,7 @@ resource "databricks_grant" "model_service_provisioning" {
 
 # Developers. The services' owner (cap-ci) can always call them; everyone else needs these grants, and the kill switch drops them.
 resource "databricks_grant" "gateway_users" {
-  for_each   = toset(var.model_service_users)
+  for_each   = toset(local.kit.model_service_users)
   schema     = local.gateway_schema
   principal  = each.key
   privileges = ["USE_SCHEMA"]
@@ -369,7 +369,7 @@ resource "databricks_grant" "model_service_users" {
 # tested 2026-11-18, docs/evidence/m15-skill-readers.md).
 resource "databricks_grant" "skill_readers" {
   for_each   = local.skill_readers
-  schema     = "${var.catalog}.${each.value.schema}"
+  schema     = "${local.kit.catalog}.${each.value.schema}"
   principal  = each.value.principal
   privileges = ["USE_SCHEMA", "READ_VOLUME"]
 }
@@ -378,7 +378,7 @@ resource "databricks_grant" "skill_readers" {
 # holds all of a principal's privileges on the catalog, so the kit's SPs (their own catalog_* resources) are left out.
 resource "databricks_grant" "catalog_users" {
   for_each   = local.catalog_users
-  catalog    = var.catalog
+  catalog    = local.kit.catalog
   principal  = each.key
   privileges = ["USE_CATALOG"]
 }
@@ -386,18 +386,18 @@ resource "databricks_grant" "catalog_users" {
 # Row filter on the trace tables (off by default). Hides every row from the writers while their ingest keeps working: tried 2026-11-02
 # (docs/evidence/m5-trace-row-filter.md). The spans carry no trusted user column, so this hides by principal, not by owner of the row.
 resource "databricks_policy_info" "trace_row_filter" {
-  count                 = var.trace_row_filter_function == null ? 0 : 1
+  count                 = local.kit.trace_row_filter_function == null ? 0 : 1
   name                  = "cap_hide_trace_rows"
   policy_type           = "POLICY_TYPE_ROW_FILTER"
   on_securable_type     = "SCHEMA"
-  on_securable_fullname = "${var.catalog}.cap_traces"
+  on_securable_fullname = "${local.kit.catalog}.cap_traces"
   for_securable_type    = "TABLE"
-  to_principals         = concat([data.databricks_service_principal.probe.application_id], var.trace_writers)
-  except_principals     = length(var.trace_readers) == 0 ? null : var.trace_readers
+  to_principals         = concat([data.databricks_service_principal.probe.application_id], local.kit.trace_writers)
+  except_principals     = length(local.kit.trace_readers) == 0 ? null : local.kit.trace_readers
   comment               = "Writers of trace rows cannot read them. Kit: infra/terraform/workspace."
 
   row_filter = {
-    function_name = var.trace_row_filter_function
+    function_name = local.kit.trace_row_filter_function
   }
 }
 
@@ -406,7 +406,7 @@ resource "databricks_policy_info" "trace_row_filter" {
 # grants), so they do not undo the kill switch. docs/evidence/m2-abac-grant-policy.md
 
 resource "databricks_policy_info" "grant" {
-  for_each              = var.grant_policies
+  for_each              = local.kit.grant_policies
   name                  = each.key
   policy_type           = "POLICY_TYPE_GRANT"
   on_securable_type     = "SCHEMA"

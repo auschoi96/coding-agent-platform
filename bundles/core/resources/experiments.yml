@@ -8,7 +8,7 @@ resources:
           schema: ${resources.schemas.cap_traces.name}
           table_prefix: cap_agents
       # Who may write Claude Code sessions here through the MLflow tracing plugin (policies/claude/tracing). cap-probe is the
-      # policy-accept check's writer; add your developers' group, and list it in the Terraform variable trace_writers too.
+      # policy-accept check's writer; add your developers' group, and list it in terraform.trace_writers in config/<env>/kit.yaml too.
       permissions:
         - level: CAN_EDIT
           service_principal_name: ${var.probe_application_id}

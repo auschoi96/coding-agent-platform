@@ -1,0 +1,34 @@
+catalog: "cat"
+workspace_host: "https://example.cloud.databricks.com"
+workspace_id: "1234567890123456"
+account_id: "00000000-0000-0000-0000-000000000000"
+warehouse_id: "abcdef0123456789"
+ci_client_id: "11111111-1111-1111-1111-111111111111"
+probe_client_id: "22222222-2222-2222-2222-222222222222"
+eval_client_id: "33333333-3333-3333-3333-333333333333"
+trial_client_id: "44444444-4444-4444-4444-444444444444"
+image_publisher_client_id: "55555555-5555-5555-5555-555555555555"
+provisioning_client_id: "66666666-6666-6666-6666-666666666666"
+terraform:
+  eval_job_deployers: ["users/admin@example.com"]
+  obs_readers: ["admin@example.com"]
+  eval_readers: ["admin@example.com"]
+  model_service_users: ["developers"]
+  trace_table: "cat.default.unity_gateway_otel_spans"
+  extra_model_services: ["coding_opus"]
+  developer_owned_model_services: []
+  trace_writers: ["writers"]
+  trace_row_filter_function: "cat.cap_traces.cap_trace_hide_rows"
+  trace_readers: ["readers"]
+  trace_view_days: 7
+  sensitive_tool_pattern: "(?i)[.]netrc"
+  transcript_readers: ["reviewers"]
+  secret_recorders: ["admin@example.com"]
+  admin_app_name: "cap-admin"
+  grant_policies:
+    devs-can-call:
+      schema: "cat.cap_gateway"
+      for_securable_type: "MODEL_SERVICE"
+      to_principals: ["developers"]
+      when_condition: "hasTag('tier', 'approved')"
+      comment: "approved services"

@@ -15,7 +15,8 @@ on:
       - "policies/**"
       - "skills/**"
       - "bundles/core/**"
-      - "infra/terraform/workspace/env/**"
+      # kit.yaml's checks (kit.tf, outputs.tf, tests/).
+      - "infra/terraform/workspace/**"
       - ".agents/skills/**"
       - ".claude/skills/**"
       # Copies of client.json's versions.
@@ -62,8 +63,26 @@ jobs:
           done
           [ "$bad" = 0 ] && echo "$(echo "$files" | wc -l | tr -d ' ') drop-ins and $(echo "$toml" | grep -c . || true) Codex files parse"
           exit $bad
+      # config/<env>/kit.yaml, the environment's values (infra/terraform/workspace/kit.tf): Terraform's known answers with fixtures, then
+      # each environment's own file. Mock providers and no backend, so it needs no workspace access. The rules live in one place, kit.tf
+      # and its preconditions in outputs.tf.
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.1
+          terraform_wrapper: false
+      - name: kit.yaml passes Terraform's checks (fixtures, then every environment)
+        shell: bash
+        working-directory: infra/terraform/workspace
+        run: |
+          terraform init -backend=false -input=false -no-color -lockfile=readonly
+          terraform test -no-color -filter=tests/kit.tftest.hcl
+          for f in ../../../config/*/kit.yaml; do
+            env=$(basename "$(dirname "$f")")
+            echo "== config/$env/kit.yaml"
+            terraform test -no-color -filter=tests/env_kit.tftest.hcl -var "environment=$env"
+          done
       # Every org service (<catalog>.cap_gateway.<name>) the config names is in the environment's catalog, is created by bundles/core
-      # for that target, and gets Terraform's EXECUTE grants (the kit's three, or extra_model_services in env/<env>.tfvars); every
+      # for that target, and gets Terraform's EXECUTE grants (the kit's three, or terraform.extra_model_services in config/<env>/kit.yaml); every
       # extra service exists; the kill switch names only org services, so a typo can't kill nothing; and the Codex catalog lists exactly
       # Codex's models. Direct system.ai entries are skipped: the kit neither creates nor grants them. Uses jq, yq (v4) and perl, which
       # GitHub's ubuntu-latest image has.
@@ -75,23 +94,24 @@ jobs:
           kit="coding_default coding_fast coding_codex"
           for cfg in config/*/coding-agent-config.json; do
             env=$(basename "$(dirname "$cfg")")
-            tfvars="infra/terraform/workspace/env/$env.tfvars"
-            if [ ! -f "$tfvars" ]; then fail "$cfg" "$env: no $tfvars, so nothing grants EXECUTE on its services"; continue; fi
-            catalog=$(perl -ne 'print $1 if /^\s*catalog\s*=\s*"([^"]+)"/' "$tfvars")
-            extra=$(perl -0777 -ne 'if (/^\s*extra_model_services\s*=\s*\[(.*?)\]/ms) { my $l = $1; print "$1\n" while $l =~ /"([^"]+)"/g }' "$tfvars")
+            kitfile="config/$env/kit.yaml"
+            if [ ! -f "$kitfile" ]; then fail "$cfg" "$env: no $kitfile, so nothing grants EXECUTE on its services"; continue; fi
+            # kit.yaml quotes every string (kit.tf refuses an unquoted one), so yq and Terraform read the same values.
+            catalog=$(yq -r '.catalog' "$kitfile")
+            extra=$(yq -r '.terraform.extra_model_services[]?' "$kitfile")
             granted=" $kit $(echo $extra) "
             defined=$(for f in bundles/core/databricks.yml bundles/core/resources/*.yml; do
               E="$env" yq -r '((.resources.model_services // {}), (.targets[env(E)].resources.model_services // {})) | to_entries | .[] | (.value.model_service_id // .key)' "$f"
             done | sort -u)
             for svc in $(jq -r '[(.enabled_agents[].config | (.models.model_services[]?, (.default_models // {} | .[]))), (.smart_defaults.tiers[]?.recommended_model // empty)] | unique | .[]' "$cfg"); do
               case "$svc" in *.cap_gateway.*) ;; *) continue ;; esac
-              [ "${svc%%.cap_gateway.*}" = "$catalog" ] || fail "$cfg" "$env: $svc isn't in this environment's catalog $catalog ($tfvars)"
+              [ "${svc%%.cap_gateway.*}" = "$catalog" ] || fail "$cfg" "$env: $svc isn't in this environment's catalog $catalog ($kitfile)"
               short=${svc##*.}
               grep -qxF "$short" <<< "$defined" || fail "$cfg" "$env: $svc isn't a model service bundles/core creates for target $env"
-              case "$granted" in *" $short "*) ;; *) fail "$cfg" "$env: $svc gets no EXECUTE grants: add \"$short\" to extra_model_services in $tfvars" ;; esac
+              case "$granted" in *" $short "*) ;; *) fail "$cfg" "$env: $svc gets no EXECUTE grants: add \"$short\" to terraform.extra_model_services in $kitfile" ;; esac
             done
             for short in $extra; do
-              grep -qxF "$short" <<< "$defined" || fail "$tfvars" "$env: extra_model_services lists $short, which bundles/core doesn't create for target $env"
+              grep -qxF "$short" <<< "$defined" || fail "$kitfile" "$env: terraform.extra_model_services lists $short, which bundles/core doesn't create for target $env"
             done
             ks="config/$env/kill-switch.json"
             for short in $(jq -r '.killed_model_services[]?' "$ks" 2>/dev/null); do
@@ -103,7 +123,7 @@ jobs:
               have=$(jq -c '[.models[]?.slug] | sort' "$cat_file")
               [ "$have" = "$want" ] || fail "$cat_file" "$env: the Codex catalog's models $have differ from Codex's model_services in $cfg $want"
             fi
-            echo "$env: checked $(wc -w <<< "$granted" | tr -d ' ') org services against bundles/core, $tfvars and the kill switch"
+            echo "$env: checked $(wc -w <<< "$granted" | tr -d ' ') org services against bundles/core, $kitfile and the kill switch"
           done
           exit $status
       # Admin skills live in .agents/skills (Codex and others); Claude Code reads .claude/skills, where each has a short entry point that

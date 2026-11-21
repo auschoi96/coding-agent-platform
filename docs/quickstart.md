@@ -293,49 +293,20 @@ step; the usual ones are the admins membership of the wrong `cap-ci` (compare ID
 ## 2. Put your values in the repository
 **Runs as:** you, in a branch of your clone and the terminal from step 0. No workspace calls.
 
-**Changes, costs, undo:** adds `infra/terraform/workspace/env/$KIT_ENV.tfvars`, the environment folders under `config/` and `policies/`, and
+**Changes, costs, undo:** adds the environment folders under `config/` (your values in `config/$KIT_ENV/kit.yaml`) and `policies/`, and
 one target per bundle, all in your clone; nothing in the workspace, nothing costs anything. Undo: `git switch main`, delete the branch,
 and remove the new files (`git clean -n` lists them first).
 
 **Done when** (read-only, in the clone):
 ```bash
 source ~/cap-values.sh && cd "$KIT_REPO"
-echo "tfvars for $KIT_ENV: $(test -f infra/terraform/workspace/env/$KIT_ENV.tfvars && echo true || echo false)"
+echo "kit.yaml for $KIT_ENV names your catalog: $(test "$(yq -r .catalog config/$KIT_ENV/kit.yaml 2>/dev/null)" = "$KIT_CATALOG" && echo true || echo false)"
 for d in config policies/claude policies/claude/tracing policies/codex; do echo "$d/$KIT_ENV: $(test -d $d/$KIT_ENV && echo true || echo false)"; done
 echo "tracing file named for $KIT_ENV: $(test -f policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-$KIT_ENV.json && echo true || echo false)"
 for b in core admin telemetry evals; do echo "bundles/$b has target $KIT_ENV: $(yq -r ".targets | has(\"$KIT_ENV\")" bundles/$b/databricks.yml)"; done
 ```
 
 **Do.** Run each block once; to redo one, first delete what it made (the `$KIT_ENV` file or folders, or the target it appended).
-
-```bash
-cat > infra/terraform/workspace/env/$KIT_ENV.tfvars <<EOF
-catalog             = "$KIT_CATALOG"
-environment         = "$KIT_ENV"
-workspace_id        = "$KIT_WORKSPACE_ID"
-account_id          = "$KIT_ACCOUNT_ID"
-workspace_host      = "$KIT_HOST"
-warehouse_id        = "$KIT_WAREHOUSE_ID"
-ci_client_id        = "$CAP_CI_APP_ID"
-probe_client_id     = "$CAP_PROBE_APP_ID"
-eval_client_id      = "$CAP_EVAL_APP_ID"
-trial_client_id     = "$CAP_TRIAL_APP_ID"
-eval_job_deployers  = []
-obs_readers         = ["$KIT_ADMIN_EMAIL"]
-eval_readers        = ["$KIT_ADMIN_EMAIL"]
-model_service_users = ["$KIT_DEVELOPERS"]
-trace_table         = "$KIT_TRACE_TABLE"
-secret_recorders    = ["$KIT_ADMIN_EMAIL"]
-admin_app_name      = "cap-admin"
-EOF
-```
-
-`admin_app_name` gives the command center's service principal its read-only grants in step 4. To skip the app, leave that line out,
-and skip its bundle target below and its deploy in step 3. If you created `cap-image-publisher`, also run
-`echo "image_publisher_client_id = \"$CAP_IMAGE_PUBLISHER_APP_ID\"" >> infra/terraform/workspace/env/$KIT_ENV.tfvars`, and for
-`cap-provisioning`, `echo "provisioning_client_id = \"$CAP_PROVISIONING_APP_ID\"" >> infra/terraform/workspace/env/$KIT_ENV.tfvars`. If you add eval
-reviewers later, add each one to `eval_readers` and to the evals target's `integrity_reviewers` or `session_reviewers` (the online review:
-they read developers' prompts and replies there).
 
 The coding-agent config, the client versions and the developers' managed files: copy the kit's `dev` folders and swap in your catalog,
 host and kit folder.
@@ -347,6 +318,39 @@ for d in config policies/claude policies/claude/tracing policies/codex; do
 done
 mv policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-dev.json policies/claude/tracing/$KIT_ENV/managed-settings.d/66-cap-mlflow-tracing-$KIT_ENV.json
 ```
+
+The copy brought the kit workspace's `kit.yaml` along: replace it with your values. Terraform reads this file in step 4
+(`infra/terraform/workspace/kit.tf`), and the comments in `config/dev/kit.yaml` say what each key is for. Keep every value in quotes:
+YAML reads an unquoted `yes`, `0x1f` or `1e5` as a boolean or a number, and Terraform's plan refuses one.
+
+```bash
+cat > config/$KIT_ENV/kit.yaml <<EOF
+catalog: "$KIT_CATALOG"
+workspace_host: "$KIT_HOST"
+workspace_id: "$KIT_WORKSPACE_ID"
+account_id: "$KIT_ACCOUNT_ID"
+warehouse_id: "$KIT_WAREHOUSE_ID"
+ci_client_id: "$CAP_CI_APP_ID"
+probe_client_id: "$CAP_PROBE_APP_ID"
+eval_client_id: "$CAP_EVAL_APP_ID"
+trial_client_id: "$CAP_TRIAL_APP_ID"
+terraform:
+  eval_job_deployers: []
+  obs_readers: ["$KIT_ADMIN_EMAIL"]
+  eval_readers: ["$KIT_ADMIN_EMAIL"]
+  model_service_users: ["$KIT_DEVELOPERS"]
+  trace_table: "$KIT_TRACE_TABLE"
+  secret_recorders: ["$KIT_ADMIN_EMAIL"]
+  admin_app_name: "cap-admin"
+EOF
+```
+
+`admin_app_name` gives the command center's service principal its read-only grants in step 4. To skip the app, leave that line out,
+and skip its bundle target below and its deploy in step 3. If you created `cap-image-publisher`, also run
+`echo "image_publisher_client_id: \"$CAP_IMAGE_PUBLISHER_APP_ID\"" >> config/$KIT_ENV/kit.yaml`, and for
+`cap-provisioning`, `echo "provisioning_client_id: \"$CAP_PROVISIONING_APP_ID\"" >> config/$KIT_ENV/kit.yaml` (both are top-level
+keys). If you add eval reviewers later, add each one to `terraform.eval_readers` and to the evals target's `integrity_reviewers` or
+`session_reviewers` (the online review: they read developers' prompts and replies there).
 
 The `dev` files also list the kit workspace's own extra services (`bundles/core/resources/model_services_dev.yml`), which your target
 doesn't create. Keep only the kit's three. In the config, a default that names another model is removed; in the drop-in it goes back to the kit's
@@ -441,8 +445,8 @@ installation's configuration.
 **CI** is your git provider's, so adapting it is up to you; for a first install, skip it and run steps 3 to 5 from your machine. The
 workflows under `.github/workflows/` carry the kit's own workspace values in their `env:` blocks. To adapt them:
 - replace the host, `cap-ci`'s and `cap-probe`'s client IDs, and the catalog in the probe model names (`MCP_PROBE_MODEL`, `ACCEPT_MODEL`);
-- set the Terraform state connection (`PG_CONN_STR`, available after step 3) and the var file in `terraform-workspace.yml`
-  (`env/<env>.tfvars`);
+- set the Terraform state connection (`PG_CONN_STR`, available after step 3) and `TF_VAR_environment` (the kit's is `dev`) in
+  `terraform-workspace.yml`;
 - replace the registry, the image schema and `PUBLISHER_CLIENT_ID` in `sandbox-images.yml`;
 - pass `-t <env>` to the bundle commands in `bundles.yml`, `bundle run cap_admin` included, before its first run: without it, the
   workflow plans and deploys the `dev` target. Without the command center, take `admin` out of its `BUNDLES` and remove that step and
@@ -453,10 +457,10 @@ workflows under `.github/workflows/` carry the kit's own workspace values in the
 - `probes.yml` runs on a schedule as soon as it's on the default branch: disable it until its runner and `CAP_PROBE_CLIENT_SECRET` exist.
 
 **Check:** the kit workspace's own names and IDs must not be left in your copies. The markers are the dev host, the dev catalog and every ID
-in `infra/terraform/workspace/env/dev.tfvars` (its own file, so the list stays current). The output lists the files that still have one, then
+in `config/dev/kit.yaml` (its own file, so the list stays current). The output lists the files that still have one, then
 `dev leftovers: none`:
 ```bash
-DEV=$(perl -ne 'print "$1|" if /^\s*(?:catalog|workspace_host)\s*=\s*"(?:https:\/\/)?([^"\/]+)/; print "$1|" while /"([0-9a-f]{8}-[0-9a-f-]{27}|[0-9]{10,}|[0-9a-f]{16})"/g' infra/terraform/workspace/env/dev.tfvars)
+DEV=$(perl -ne 'print "$1|" if /^\s*(?:catalog|workspace_host):\s*"(?:https:\/\/)?([^"\/]+)/; print "$1|" while /"([0-9a-f]{8}-[0-9a-f-]{27}|[0-9]{10,}|[0-9a-f]{16})"/g' config/dev/kit.yaml)
 DEV=${DEV%|}
 if grep -rlE "$DEV" config/$KIT_ENV policies/claude/$KIT_ENV policies/claude/tracing/$KIT_ENV policies/codex/$KIT_ENV; then echo "dev leftovers: listed above"; else echo "dev leftovers: none"; fi
 ```
@@ -564,6 +568,7 @@ PG_HOST=$(databricks postgres get-endpoint $EP -o json | jq -r .status.hosts.hos
 export PGPASSWORD=$(databricks postgres generate-database-credential $EP -o json | jq -r .token)
 export PG_CONN_STR="postgres://$CAP_CI_APP_ID@$PG_HOST:5432/databricks_postgres?sslmode=verify-full"
 export TF_VAR_ci_client_secret="$DATABRICKS_CLIENT_SECRET"
+export TF_VAR_environment=$KIT_ENV
 terraform -chdir=infra/terraform/workspace init -no-color > "$KIT_OUT/step4-init.txt" 2>&1; echo "init exit: $?"
 ```
 
@@ -571,14 +576,15 @@ Only if a config was already published (above), import it:
 
 ```bash
 CONFIG_ID=$(jq -r '.coding_agent_configs[0].name | split("/") | last' ~/coding-agent-config-before.json)
-terraform -chdir=infra/terraform/workspace import -no-color -var-file=env/$KIT_ENV.tfvars restful_resource.coding_agent_config "{\"id\": \"/api/ai-gateway/v2/coding-agent-configs/$CONFIG_ID\", \"path\": \"/api/ai-gateway/v2/coding-agent-configs\"}"; echo "import exit: $?"
+terraform -chdir=infra/terraform/workspace import -no-color restful_resource.coding_agent_config "{\"id\": \"/api/ai-gateway/v2/coding-agent-configs/$CONFIG_ID\", \"path\": \"/api/ai-gateway/v2/coding-agent-configs\"}"; echo "import exit: $?"
 ```
 
-Plan, outside the repository. A saved plan holds the other variable values. `ci_client_secret` is ephemeral, so Terraform never writes
-it to the plan or to state, and the apply below reads it again from `TF_VAR_ci_client_secret`. Run the plan and the apply in this same shell:
+Plan, outside the repository. `TF_VAR_environment` selects `config/$KIT_ENV/kit.yaml`, and a saved plan holds that value.
+`ci_client_secret` is ephemeral, so Terraform never writes it to the plan or to state, and the apply below reads it again from
+`TF_VAR_ci_client_secret`. Run the plan and the apply in this same shell:
 
 ```bash
-terraform -chdir=infra/terraform/workspace plan -no-color -var-file=env/$KIT_ENV.tfvars -out=$HOME/cap-tfplan > $HOME/cap-tfplan-output.txt 2>&1; echo "plan exit: $?"
+terraform -chdir=infra/terraform/workspace plan -no-color -out=$HOME/cap-tfplan > $HOME/cap-tfplan-output.txt 2>&1; echo "plan exit: $?"
 terraform -chdir=infra/terraform/workspace show -no-color $HOME/cap-tfplan > $HOME/cap-tfplan.txt; echo "show exit: $?"
 grep -E 'Plan:|No changes' $HOME/cap-tfplan-output.txt
 ```
@@ -588,7 +594,7 @@ Read `~/cap-tfplan.txt` before you apply it: a first install only creates. Then 
 
 ```bash
 terraform -chdir=infra/terraform/workspace apply -no-color $HOME/cap-tfplan > $HOME/cap-tfapply-output.txt 2>&1; echo "apply exit: $?"
-terraform -chdir=infra/terraform/workspace plan -no-color -var-file=env/$KIT_ENV.tfvars -detailed-exitcode > $HOME/cap-tfplan2-output.txt 2>&1; echo "second plan exit: $?"
+terraform -chdir=infra/terraform/workspace plan -no-color -detailed-exitcode > $HOME/cap-tfplan2-output.txt 2>&1; echo "second plan exit: $?"
 ```
 
 The `PGPASSWORD` token lasts an hour; if more has passed, run its line from the first block again. If the apply fails creating a table,
@@ -730,7 +736,7 @@ without a reward are the ones the dashboard's Reliability page shows as excluded
 ## 7. Optional: task images for the evals
 `.github/workflows/sandbox-images.yml` builds `-sandbox` images from the public task images and pushes them to your workspace's
 Artifact Registry as `cap-image-publisher` (manual dispatch; `push=true` publishes). It needs:
-- `cap-image-publisher` and its secret (step 1), and its application ID in your tfvars;
+- `cap-image-publisher` and its secret (step 1), and its application ID in `config/<env>/kit.yaml` (`image_publisher_client_id`);
 - your registry and image schema in the workflow;
 - a runner that matches the workflow's `runs-on` label and can pull from Docker Hub.
 
@@ -914,7 +920,7 @@ model change.
   ```
   It prints `SUCCEEDED`. The table is append-only: a secret recorded twice just has two rows, and the command center reads the latest per secret.
 - **No other long-lived credentials:** Jobs mint their own runtime tokens, and developers' `ug` sessions use OAuth.
-- **If an SP is deleted:** create it again (step 1), put the new application ID in `env/<env>.tfvars` and the bundle targets, and
+- **If an SP is deleted:** create it again (step 1), put the new application ID in `config/<env>/kit.yaml` and the bundle targets, and
   redeploy in the order above. A deleted `cap-ci` takes the model services' owner with it, so re-create the services as the new `cap-ci`
   (gap 46). The new `cap-ci` also needs a Lakebase role on `cap-tfstate` and ownership of the state tables
   (`databricks postgres create-role`, then `infra/terraform/workspace/state-owner.sql`). This path hasn't been tested outside the kit's
@@ -929,9 +935,9 @@ model change.
 Export anything you want to keep first. Without MDM, have each developer remove the installer and its updater first (`docs/developers.md`,
 "Remove it"): once the volume is gone, an updater left behind shows a sign-in notice every 6 hours.
 
-Work backwards through the install, in the `cap-ci` terminal from step 3. For step 2 below, also set `PGPASSWORD`, `PG_CONN_STR` and
-`TF_VAR_ci_client_secret` as in step 4. A plain destroy doesn't remove everything: Terraform protects the coding-agent config (it has no
-delete API, gap 1), the four eval tables and the command center's two feed tables, and `bundles/core` protects the state project.
+Work backwards through the install, in the `cap-ci` terminal from step 3. For step 2 below, also set `PGPASSWORD`, `PG_CONN_STR`,
+`TF_VAR_ci_client_secret` and `TF_VAR_environment` as in step 4. A plain destroy doesn't remove everything: Terraform protects the
+coding-agent config (it has no delete API, gap 1), the four eval tables and the command center's two feed tables, and `bundles/core` protects the state project.
 
 1. **Evals and telemetry:**
    ```bash
@@ -944,10 +950,10 @@ delete API, gap 1), the four eval tables and the command center's two feed table
      databricks_grant.catalog_ci databricks_grant.obs_ci databricks_grant.gateway_ci databricks_grant.evals_ci \
      databricks_sql_table.harbor_trials databricks_sql_table.harbor_gate_results databricks_sql_table.harbor_integrity databricks_sql_table.harbor_quality \
      databricks_sql_table.ci_runs databricks_sql_table.secret_expiry
-   terraform -chdir=infra/terraform/workspace destroy -var-file=env/$KIT_ENV.tfvars
+   terraform -chdir=infra/terraform/workspace destroy
    ```
    The destroy looks the command center app up by name, so it comes before the app's; if the app is already gone, delete the
-   `admin_app_name` line from `env/$KIT_ENV.tfvars` first. The coding-agent config stays published and
+   `admin_app_name` line from `config/$KIT_ENV/kit.yaml` first. The coding-agent config stays published and
    points at services that step 3 deletes. If you saved one in step 4, restore it by
    PATCHing it back with the API (`infra/terraform/workspace/coding_agent_config.tf` shows the request; not tested).
 3. **The command center and core.** Destroy the app, then unbind core's protected state project, destroy the rest, and delete the

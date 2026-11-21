@@ -1,0 +1,59 @@
+# The dev environment's values: the kit's own workspace. Terraform (infra/terraform/workspace/kit.tf) reads this file; an adopter copies
+# it to config/<environment>/kit.yaml and changes the values. Quote every string: YAML reads an unquoted yes/no/on/off as a boolean and
+# 0x1f, 0123 or 1e5 as a number, and Terraform refuses such a value (outputs.tf).
+#
+# Top level: what more than one layer needs. `terraform:` below: what only Terraform reads.
+
+# Catalog that holds the kit's cap_* schemas (created by bundles/core).
+catalog: "austin_choi_coding_agent_sandbox"
+# Workspace URL, used by the restful provider for the coding-agent config.
+workspace_host: "https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com"
+# Workspace ID: the T0 views keep only this workspace's rows of the account-wide system tables.
+workspace_id: "7474652437380126"
+# Account ID of the workspace: names the service principal rule sets.
+account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"
+# SQL warehouse that creates the T0 views.
+warehouse_id: "c51258c6910dccd9"
+
+# Application IDs of the kit service principals, which the admin creates before the first deploy (README, Bootstrap).
+# cap-ci deploys and publishes the coding-agent config; cap-probe calls the gateway like a developer; cap-eval runs the eval Jobs;
+# cap-trial is the identity eval trials and their Sandboxes run as (it can call the org model services and nothing else, gap 76).
+ci_client_id: "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+probe_client_id: "d9b79295-978f-42ea-b193-67709b4e42b8"
+eval_client_id: "6928a414-d702-4592-8a7a-d52d0b5cbae7"
+trial_client_id: "579e6b2f-0e06-4181-8433-6b0409faeeee"
+# Optional. cap-image-publisher pushes -sandbox task images to Artifact Registry; leave it out to skip its grants.
+image_publisher_client_id: "e27f1726-03bc-4a34-8e37-72436628a07f"
+# Optional. cap-provisioning is the SP an MDM policy uses to run `ug configure --global` on developer machines (docs/quickstart.md step
+# 8); it gets only workspace access and what ug configure reads. Mint its secret with only the ai-gateway:read and unity-catalog:read
+# scopes. Leave it out to skip it.
+provisioning_client_id: "cc63f8c8-b32c-41ff-87fa-8b4c7c31ffc0"
+
+terraform:
+  # Principals that deploy bundles/evals besides cap-ci, as ACL principal IDs (users/<email>, groups/<name>,
+  # servicePrincipals/<application id>). They get servicePrincipal.user on cap-eval.
+  eval_job_deployers: ["users/austin.choi@databricks.com"]
+  # Principals that read the T0 views in cap_obs (dashboard viewers, alert owners): account groups, users or SP application IDs.
+  obs_readers: ["austin.choi@databricks.com"]
+  # Principals that read the eval results in cap_evals (the six eval tables and views; the eval dashboard's viewers).
+  eval_readers: ["austin.choi@databricks.com"]
+  # Who may call the org model services through the gateway: your developers' account group, or users. They get EXECUTE on each
+  # service the kill switch doesn't list (except developer_owned_model_services), the skills schemas, the clients volume and USE_CATALOG.
+  # The kit's SPs have their own grants; don't list them.
+  model_service_users: ["austin.choi@databricks.com"]
+  # Your own org model services in cap_gateway beyond coding_default, coding_fast and coding_codex: short names of services your
+  # bundles/core target creates. Add a name only after the bundle has deployed the service. Optional (default []).
+  extra_model_services: ["coding_opus"]
+  # Org services owned by a person rather than cap-ci (gap 46). Leave empty in a fresh install. Optional (default []).
+  developer_owned_model_services: []
+  # The workspace's unified trace table, <catalog>.<schema>.<prefix>_otel_spans (AI Gateway > Govern > Traces; quickstart step 1).
+  # cap-ci needs SELECT on it. Here: Austin's own table in the kit catalog (2026-11-15), as quickstart step 1 has its owner grant.
+  trace_table: "austin_choi_coding_agent_sandbox.default.unity_gateway_otel_spans"
+  # Admins who mint the kit SPs' OAuth secrets and record each expiry in cap_obs.secret_expiry (quickstart section 9). Every entry must
+  # also be in obs_readers. Optional (default []).
+  secret_recorders: ["austin.choi@databricks.com"]
+  # The command center app (bundles/admin): its SP gets read-only grants on cap_gateway. Optional: leave it out until the app's first
+  # deploy.
+  admin_app_name: "cap-admin"
+  # Optional keys left at their defaults here (infra/terraform/workspace/kit.tf and its README list them): trace_writers,
+  # trace_row_filter_function, trace_readers, trace_view_days (30), sensitive_tool_pattern, transcript_readers, grant_policies.

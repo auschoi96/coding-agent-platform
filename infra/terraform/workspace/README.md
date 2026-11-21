@@ -17,19 +17,27 @@ export PGPASSWORD=$(databricks postgres generate-database-credential $EP --profi
 # The role is your Databricks user name (URL-encode @ as %40), or the SP's application ID in CI.
 export PG_CONN_STR="postgres://<role>@$HOST:5432/databricks_postgres?sslmode=verify-full"
 export TF_VAR_databricks_profile=<your CLI profile>
-terraform init && terraform plan -var-file=env/<environment>.tfvars
+export TF_VAR_environment=<environment>
+terraform init && terraform plan
 ```
 
-**Per-environment values** (catalog, workspace and account IDs, warehouse, host, `cap-ci`'s application ID, deployers and readers) have no
-defaults: each environment has a file `env/<environment>.tfvars`, passed with `-var-file` to every `plan` and `apply` (CI passes
-`env/dev.tfvars`). Copy `env/dev.tfvars`, the kit's own dev workspace, and replace every value; `environment` also selects
-`config/<environment>/`.
+**Per-environment values** (catalog, workspace and account IDs, warehouse, host, the kit SPs' application IDs, deployers and readers) are
+in `config/<environment>/kit.yaml`, which `kit.tf` reads with `yamldecode`. The variable `environment` picks the folder (CI sets
+`TF_VAR_environment=dev`). The file's top level holds what more than one layer needs, `terraform:` what only this module reads, and
+`bundles:` is the bundles' and skipped here. Copy `config/dev/kit.yaml`, the kit's own dev workspace, and replace every value. Quote each
+one: YAML 1.1 reads an unquoted `yes`, `0x1f` or `1e5` as a boolean or a number, which would change an ID without an error.
+Below, `terraform.<key>` is a key under `terraform:` in that file.
+
+The plan fails, naming the file and the key, when a required key is missing, a key is unknown (a typo), a value is unquoted or has the
+wrong type, or one of the rules on `trace_writers`, `trace_table`, `sensitive_tool_pattern`, `grant_policies` and `secret_recorders` breaks
+(the preconditions in `outputs.tf`). `terraform test -filter=tests/kit.tftest.hcl` checks each case against the files in `tests/fixtures/`
+with mock providers (after `terraform init -backend=false`), and config-check also plans every `config/*/kit.yaml` that way.
 
 **Bootstrap.** The kit's service principals come first, from the admin (`cap-ci`, `cap-probe`, `cap-eval`, `cap-trial`, and
 `cap-image-publisher` if eval tasks use custom images). `cap-ci` deploys `bundles/core`, which creates the schemas this module grants
 on, the org model services (owned by their creator for good, gap 46) and the Lakebase project that holds this state, and core refers to
 `cap-probe` and `cap-eval` (rate limits, experiment and warehouse access), so all of them exist before any of it. The steps are in `docs/quickstart.md`. This module
-looks the SPs up by application ID (`*_client_id` variables), sets their entitlements (`databricks_entitlements`) and grants their
+looks the SPs up by application ID (the `*_client_id` keys in `kit.yaml`), sets their entitlements (`databricks_entitlements`) and grants their
 access. Until 2026-11-04 it created them; `removed` blocks keep the dev workspace's SPs when those resources leave the state.
 
 **Only if more than one identity runs Terraform:** after the first `terraform init`, run `state-owner.sql` (with your own names in it) as
@@ -49,31 +57,31 @@ The SPs are the admin's (Bootstrap, above): this module looks them up and grants
 |---|---|---|
 | `cap-ci` | Deploys everything: `bundles/core` (so it owns the schemas, model services and the state project), Terraform and the other bundles, from CI | The access listed under CI, below. Lakebase role on `cap-tfstate` (it creates the project in `bundles/core`; see CI, below). In the kit's own workspace its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`; in an installation, keep it where `docs/quickstart.md` step 1 says (a password manager or the CI secret store). |
 | `cap-probe` | Calls the gateway like a developer | Consumer entitlement; `USE_CATALOG`, `USE_SCHEMA` on `cap_gateway`, `EXECUTE` on `coding_default`, `coding_fast`, `coding_codex` and the environment's `extra_model_services` (unless killed, see Kill switch); `USE_SCHEMA` and `READ_VOLUME` on the skills schemas `cap_skills_beta` and `cap_skills_stable`; `USE_SCHEMA` on `cap_traces` and `SELECT` plus `MODIFY` on the four `cap_agents_*` tables, as the writer for the optional MLflow tracing plugin's policy check (`policies/claude/README.md`); `READ_VOLUME` on `cap_gateway.clients` (`clients.tf`) |
-| `var.trace_writers` (default none) | Developers whose sessions the optional MLflow tracing plugin writes | `USE_SCHEMA` on `cap_traces`, `SELECT` and `MODIFY` on the `cap_agents_*` tables. The ingest path needs both, so each writer can read every row (everyone's prompts) unless the trace row filter below hides them; a non-empty list requires it. They also need `USE_CATALOG`, the `workspace-access` entitlement and `CAN_EDIT` on the experiment (`bundles/core`) |
+| `terraform.trace_writers` (default none) | Developers whose sessions the optional MLflow tracing plugin writes | `USE_SCHEMA` on `cap_traces`, `SELECT` and `MODIFY` on the `cap_agents_*` tables. The ingest path needs both, so each writer can read every row (everyone's prompts) unless the trace row filter below hides them; a non-empty list requires it. They also need `USE_CATALOG`, the `workspace-access` entitlement and `CAN_EDIT` on the experiment (`bundles/core`) |
 | `cap-image-publisher` | Pushes `-sandbox` images to Artifact Registry | `USE_CATALOG`; `USE_SCHEMA`, `CREATE_VOLUME`, `WRITE_VOLUME`, `READ_VOLUME` on `cap_images`. The admin creates it like the others (`docs/quickstart.md` step 1, only for your own task images). In the kit's own workspace its OAuth secret is UC secret `cap_secrets.cap_image_publisher_oauth`; in an installation, keep it where step 1 says. |
-| `cap-eval` | Runs the Harbor regression eval Job (`bundles/evals`) | Workspace access and SQL access (once for MLflow's trace annotation; kept until a run shows nothing else needs it); `USE_CATALOG`; `USE_SCHEMA` + `EXECUTE` on the gateway services; `USE_SCHEMA`, `READ_VOLUME` on `cap_images`; `READ_VOLUME`, `WRITE_VOLUME` on volume `cap_evals.harbor_runs`; `SELECT`/`MODIFY` on the results table `cap_evals.harbor_trials`, `SELECT` on the view `harbor_trial_usage` (the regression gate reads it) `SELECT`/`MODIFY` on the gate's table `harbor_gate_results` on the integrity task's table `harbor_integrity` and on the quality task's table `harbor_quality`; `SELECT` on `cap_obs.agent_sessions`, `cap_traces.agent_turns` and `cap_evals.harbor_trial_sessions` (the online review Job, `trace_views.tf`); `CREATE_TABLE` on `cap_evals` (the review task creates the MLflow evaluation dataset `cap_evals.integrity_review` on its first run). No OAuth secret: the Job uses its runtime token. Its rule set keeps `cap-ci` as manager and gives `servicePrincipal.user` (needed to deploy a Job with `run_as` cap-eval) to `cap-ci` and `var.eval_job_deployers`. |
+| `cap-eval` | Runs the Harbor regression eval Job (`bundles/evals`) | Workspace access and SQL access (once for MLflow's trace annotation; kept until a run shows nothing else needs it); `USE_CATALOG`; `USE_SCHEMA` + `EXECUTE` on the gateway services; `USE_SCHEMA`, `READ_VOLUME` on `cap_images`; `READ_VOLUME`, `WRITE_VOLUME` on volume `cap_evals.harbor_runs`; `SELECT`/`MODIFY` on the results table `cap_evals.harbor_trials`, `SELECT` on the view `harbor_trial_usage` (the regression gate reads it) `SELECT`/`MODIFY` on the gate's table `harbor_gate_results` on the integrity task's table `harbor_integrity` and on the quality task's table `harbor_quality`; `SELECT` on `cap_obs.agent_sessions`, `cap_traces.agent_turns` and `cap_evals.harbor_trial_sessions` (the online review Job, `trace_views.tf`); `CREATE_TABLE` on `cap_evals` (the review task creates the MLflow evaluation dataset `cap_evals.integrity_review` on its first run). No OAuth secret: the Job uses its runtime token. Its rule set keeps `cap-ci` as manager and gives `servicePrincipal.user` (needed to deploy a Job with `run_as` cap-eval) to `cap-ci` and `terraform.eval_job_deployers`. |
 | `cap-trial` | The identity eval trials and their Sandboxes run as: a Sandbox carries its creator's credential and mounts, so an agent under test could use them (gap 76) | Workspace access, because the Sandbox API refuses a consumer (`docs/evidence/m16-cap-trial.md`), and SQL access; `USE_CATALOG`; `USE_SCHEMA` on `cap_gateway`; `EXECUTE` on the org services (unless killed); `USE_SCHEMA` and `READ_VOLUME` on `cap_images` (a Sandbox's creator pulls its image); `USE_SCHEMA` on `cap_evals` and `SELECT` on the SQL MCP eval's fixture view `eval_fixture_discounts`. `CAN_USE` on the `cap-evals` warehouse comes from `bundles/core` (`trial_application_id`). Nothing else: no other volume, trace, result-table or kit-folder grants. If `account users` has `BROWSE` on the kit catalog, it still sees every object's name and metadata. Its OAuth secret is a Unity Catalog secret in a schema the admin owns (`cap_secrets.cap_trial_oauth`, `docs/quickstart.md` step 1), which the eval Jobs read as `cap-eval`: the admin grants `cap-eval` `USE_SCHEMA` on the schema and `READ_SECRET` on the secret, because `cap-ci` can't grant on a secret it doesn't own. |
-| `cap-provisioning` (optional, `var.provisioning_client_id`) | Read the coding-agent config and list models while an MDM policy runs `ug configure --global` on a developer machine (`docs/quickstart.md` step 8) | The workspace-access entitlement only; `USE_CATALOG`; `USE_SCHEMA` on `cap_gateway`; `EXECUTE` on the org services (unless killed), without which `ug` finds no models and configures no agent. Its secret is in every device's MDM policy, so mint it with only the `ai-gateway:read` and `unity-catalog:read` scopes: those read the config and list models, and inference fails with 403 (`docs/evidence/m7-mdm-rollout.md`). In the kit's workspace the developer owns the three kit services, so the developer applied its `EXECUTE` grants on those (gap 46); CI applies them on the `extra_model_services`, which `cap-ci` owns. |
-| `var.obs_readers` (dev: the developer) | Read the T0 views and the session views (`agent_requests`, `agent_sessions`: no prompts): dashboard viewers and alert owners | `USE_SCHEMA`, `SELECT` on `cap_obs` (`databricks_grant.obs_readers`). In production, use a platform-admin account group. |
-| `var.transcript_readers` (default none) | Read `cap_traces.agent_turns`: every coding-agent request's prompt, tool calls, tool results and reply | `USE_SCHEMA` on `cap_traces`, `SELECT` on the view (`trace_views.tf`). |
-| `var.eval_readers` (dev: the developer) | Read the eval results: the eval dashboard's viewers | `USE_SCHEMA` on `cap_evals`; `SELECT` on `harbor_trials`, `harbor_trial_usage`, `harbor_trial_sessions`, `harbor_gate_results`, `harbor_integrity` and `harbor_quality` only, not the `harbor_runs` volume (trajectories hold prompts and code; `harbor_integrity` holds only the text a rule matched, at most 300 characters per finding). |
+| `cap-provisioning` (optional, `provisioning_client_id`) | Read the coding-agent config and list models while an MDM policy runs `ug configure --global` on a developer machine (`docs/quickstart.md` step 8) | The workspace-access entitlement only; `USE_CATALOG`; `USE_SCHEMA` on `cap_gateway`; `EXECUTE` on the org services (unless killed), without which `ug` finds no models and configures no agent. Its secret is in every device's MDM policy, so mint it with only the `ai-gateway:read` and `unity-catalog:read` scopes: those read the config and list models, and inference fails with 403 (`docs/evidence/m7-mdm-rollout.md`). In the kit's workspace the developer owns the three kit services, so the developer applied its `EXECUTE` grants on those (gap 46); CI applies them on the `extra_model_services`, which `cap-ci` owns. |
+| `terraform.obs_readers` (dev: the developer) | Read the T0 views and the session views (`agent_requests`, `agent_sessions`: no prompts): dashboard viewers and alert owners | `USE_SCHEMA`, `SELECT` on `cap_obs` (`databricks_grant.obs_readers`). In production, use a platform-admin account group. |
+| `terraform.transcript_readers` (default none) | Read `cap_traces.agent_turns`: every coding-agent request's prompt, tool calls, tool results and reply | `USE_SCHEMA` on `cap_traces`, `SELECT` on the view (`trace_views.tf`). |
+| `terraform.eval_readers` (dev: the developer) | Read the eval results: the eval dashboard's viewers | `USE_SCHEMA` on `cap_evals`; `SELECT` on `harbor_trials`, `harbor_trial_usage`, `harbor_trial_sessions`, `harbor_gate_results`, `harbor_integrity` and `harbor_quality` only, not the `harbor_runs` volume (trajectories hold prompts and code; `harbor_integrity` holds only the text a rule matched, at most 300 characters per finding). |
 
 ## Trace views (`trace_views.tf`)
 
-The gateway logs every request to the workspace's unified trace table (`var.trace_table`, required; a metastore admin sets it up and
+The gateway logs every request to the workspace's unified trace table (`terraform.trace_table`, required; a metastore admin sets it up and
 `cap-ci` must read it). Three views over it (and `agent_session_costs`, from the usage rows), for the coding-agent requests only (joined to `cap_obs.gateway_requests` on the request ID
-for the session and harness, which the spans don't carry, gap 68), last `var.trace_view_days` days:
+for the session and harness, which the spans don't carry, gap 68), last `terraform.trace_view_days` days:
 
 | View | One row per | Readers |
 |---|---|---|
-| `cap_traces.agent_turns` | request: its new prompt or tool results, the tool calls (with arguments) or reply it got, each cut to 4,000 characters, and the flags below | `var.transcript_readers` (empty by default), `cap-eval` (the online review Job) |
-| `cap_obs.agent_requests` | request, without the text: tool names, argument hashes, skill, MCP and credential flags; tool results' error, denial and unknown-tool flags | `var.obs_readers` |
-| `cap_obs.agent_session_costs` | session, from the usage rows only (no trace text): tokens, the model that served most of them, and an estimated list cost priced like a Harbor trial (`harbor_trial_usage`) | `var.obs_readers` |
-| `cap_obs.agent_sessions` | session (`client_session_id`): requests, tokens, tools, MCP calls, skills, tool errors and denials, credential touches, `looped` (the same non-polling call 4+ times in a row), `tool_hallucinations` (calls to a tool the harness doesn't have) | `var.obs_readers`, `cap-eval` |
+| `cap_traces.agent_turns` | request: its new prompt or tool results, the tool calls (with arguments) or reply it got, each cut to 4,000 characters, and the flags below | `terraform.transcript_readers` (empty by default), `cap-eval` (the online review Job) |
+| `cap_obs.agent_requests` | request, without the text: tool names, argument hashes, skill, MCP and credential flags; tool results' error, denial and unknown-tool flags | `terraform.obs_readers` |
+| `cap_obs.agent_session_costs` | session, from the usage rows only (no trace text): tokens, the model that served most of them, and an estimated list cost priced like a Harbor trial (`harbor_trial_usage`) | `terraform.obs_readers` |
+| `cap_obs.agent_sessions` | session (`client_session_id`): requests, tokens, tools, MCP calls, skills, tool errors and denials, credential touches, `looped` (the same non-polling call 4+ times in a row), `tool_hallucinations` (calls to a tool the harness doesn't have) | `terraform.obs_readers`, `cap-eval` |
 
 `agent_session_costs` reads only the usage rows, so it doesn't parse any text. `cap_evals.harbor_trial_sessions` (`eval_results.tf`)
 joins each Harbor trial to its sessions, so the evals get the same signals.
-`var.sensitive_tool_pattern` is the credential rule (a Spark regular expression with no quotes or backslashes). The error, denial and
+`terraform.sensitive_tool_pattern` is the credential rule (a Spark regular expression with no quotes or backslashes). The error, denial and
 loop rules are in `local.trace_vars`, measured on the kit's own traffic (`docs/evidence/m13-trace-table-evals.md`).
 
 ## Eval results (`eval_results.tf`)
@@ -101,7 +109,7 @@ The admin command center's feeds (`command_center.tf`) are two more append-only 
 through `obs_readers`' schema-level `SELECT`. `ci_runs` has one row per target per run of `bundles.yml` and `terraform-workspace.yml`, written
 by their last step (`.github/actions/record-ci-run`, as `cap-ci`): the commit, the result and the plan's counts. Not the scheduled probes,
 whose health is already in the usage rows, because every write wakes a SQL warehouse. `secret_expiry` has one row per kit service
-principal's OAuth secret, never a value: the admin who mints a secret (`var.secret_recorders`, `MODIFY` on the table) records its expiry
+principal's OAuth secret, never a value: the admin who mints a secret (`terraform.secret_recorders`, `MODIFY` on the table) records its expiry
 from the mint response. `cap-ci` can't list secrets: that needs the SP manager role, which only the admin holds. With `admin_app_name` set, the command center app's own service principal gets `USE_CATALOG` and `USE_SCHEMA` plus
 `READ_METADATA` on `cap_gateway`: enough to list the org model services and read their grants, and nothing more (no `EXECUTE`, no `MANAGE`).
 Leave it null until the app exists, or every plan would fail looking it up.
@@ -156,18 +164,17 @@ A name that isn't one of the module's services fails the plan, so a typo can't l
 
 ## ABAC GRANT policies (off by default)
 
-`var.grant_policies` is a map of tag-keyed `EXECUTE` policies (`databricks_policy_info`, `POLICY_TYPE_GRANT`). It is empty, so the plan
+`terraform.grant_policies` is a map of tag-keyed `EXECUTE` policies (`databricks_policy_info`, `POLICY_TYPE_GRANT`). It is empty, so the plan
 creates nothing. Example (values are yours):
 
-```hcl
-grant_policies = {
-  grant_approved_mcp_services = {
-    schema             = "system.ai"
-    for_securable_type = "MCP_SERVICE"
-    to_principals      = ["account users"]
-    when_condition     = "has_tag_value('access_status', 'approved')"
-  }
-}
+```yaml
+terraform:
+  grant_policies:
+    grant_approved_mcp_services:
+      schema: "system.ai"
+      for_securable_type: "MCP_SERVICE"
+      to_principals: ["account users"]
+      when_condition: "has_tag_value('access_status', 'approved')"
 ```
 
 - **Tried on a kit-owned schema, not on `system.ai`.** On 2026-11-02 a policy on `cap_gateway` gave a service principal a tagged model service
@@ -180,13 +187,14 @@ grant_policies = {
 ## Trace row filter (off by default)
 
 The MLflow tracing plugin's writers need `SELECT` and `MODIFY` on the `cap_agents_*` tables, so they could read everyone's prompts.
-`var.trace_row_filter_function` turns on an ABAC row filter policy (`databricks_policy_info`, `POLICY_TYPE_ROW_FILTER`) on schema `cap_traces`
-that hides every row from `cap-probe` and `var.trace_writers`, except `var.trace_readers`. Writers still write.
+`terraform.trace_row_filter_function` turns on an ABAC row filter policy (`databricks_policy_info`, `POLICY_TYPE_ROW_FILTER`) on schema `cap_traces`
+that hides every row from `cap-probe` and `terraform.trace_writers`, except `terraform.trace_readers`. Writers still write.
 
-```hcl
-trace_row_filter_function = "<catalog>.cap_traces.cap_trace_hide_rows"
-trace_readers             = ["<your trace analysts group>"]
-trace_writers             = ["<your developers group>"]   # a non-empty list fails the plan without the function
+```yaml
+terraform:
+  trace_row_filter_function: "<catalog>.cap_traces.cap_trace_hide_rows"
+  trace_readers: ["<your trace analysts group>"]
+  trace_writers: ["<your developers group>"]   # a non-empty list fails the plan without the function
 ```
 
 Create the function once, as a user who can create functions in the schema (Terraform has no resource for a SQL function):

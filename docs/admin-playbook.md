@@ -54,7 +54,7 @@ verified runbook:
    runs with its owner's rights.
 2. Grant `EXECUTE` to your user group on any `system.ai` service you want to keep, for example `system.ai.genie_one_mcp`, which the kit's
    Genie One MCP server uses. GRANT policies do not cover UC functions, so AI Functions need direct grants.
-3. Create ABAC `GRANT` policies matched on governed tags for the models users may call: the kit's `grant_policies` Terraform variable, SQL on
+3. Create ABAC `GRANT` policies matched on governed tags for the models users may call: the kit's `terraform.grant_policies` in `config/<env>/kit.yaml`, SQL on
    Runtime 18 LTS or above, or the policies API (no compute needed). Create or choose the governed tag first; the account has a hard limit on tag
    policies, and a brand-new tag may take a few seconds to become visible to the policy. The mechanism was tried on a kit-owned schema
    (grant after 56 to 83 s, removal on the next call); a policy adds access, so it does not undo the kill switch (`m2-abac-grant-policy.md`).
@@ -77,7 +77,7 @@ matches because it identifies the service by name (`m2-model-service-owner.md`).
 | Usage, spend, adoption, performance | The **built-in** Unity Gateway usage dashboard | Needs an account admin to create it. The T0 dashboard's usage and cost pages stand in until then (`m5-observability-review.md`) |
 | End-to-end check per harness | Scheduled probes (`.github/workflows/probes.yml`) | Rejected requests (403, 404, 429) are not reliably logged, so the usage table alone cannot show them |
 | Eval drift: a regression verdict, a missing nightly canary, eval infra errors | SQL alerts in `bundles/evals` (`resources/alerts.yml`) | Once a day at 11:00 UTC (`eval_alert_cron`), after the canary has finished at the latest. Regression: the gate's latest verdict on any as-shipped run in the last 24 hours is `regression` or `incomplete`. Canary missing: Claude Code, with a nightly run in the last 7 days, has no gated nightly run in 24 hours (paused with `canary_pause_status`; Codex evals are paused). Infra errors: more than 10% of a harness's as-shipped trials excluded in 24 hours, at least 10 trials (`infra_error_rate_max`; it fired at the 2026-11-03 rate of 14%). Each email lists what tripped it: the runs with their verdict and first reasons, the harness with its last gated run, or the harness with its excluded rate. Separately, any failed run of `cap-harbor-regression`, `cap-harbor-codex`, `cap-harbor-terminus`, `cap-record-trials`, `cap-session-review` or `cap-evals-on-change` emails `alert_email` with a link to the run |
-| Eval trends: verdicts, pass rate per slot, task grid, excluded trials, cost and time per trial | Dashboard "Coding-agent evals" (`bundles/evals/src/evals.lvdash.json`) | Viewers need `SELECT` from Terraform `var.eval_readers` and `CAN_USE` on the `cap-evals` warehouse |
+| Eval trends: verdicts, pass rate per slot, task grid, excluded trials, cost and time per trial | Dashboard "Coding-agent evals" (`bundles/evals/src/evals.lvdash.json`) | Viewers need `SELECT` from `terraform.eval_readers` in `config/<env>/kit.yaml` and `CAN_USE` on the `cap-evals` warehouse |
 
 **When the success-rate alert fires:** open the Gateway health page. Failures by status code show the cause; the version table shows
 whether one agent version is the source. In dev, apart from the faults injected for testing, every `400` that counted against the budget was a client or config defect (a
@@ -127,14 +127,14 @@ has no error-code column), or the budget block (its response is undocumented). T
 ## 6. Rolling out a change: staging, evals, production
 - **One installation per environment.** Install the kit once per workspace from the same repository (`docs/quickstart.md` with
   `KIT_ENV=staging` in the staging workspace, then `KIT_ENV=prod`). Each has its own `config/<env>/` (client versions included),
-  `policies/*/<env>/`, `env/<env>.tfvars` and bundle targets. A change lands in staging first, by pull request, and reaches production
+  `policies/*/<env>/`, `config/<env>/kit.yaml` and bundle targets. A change lands in staging first, by pull request, and reaches production
   in a second pull request that makes the same change in the `prod` files. Roll back by reverting the pull request. The coding-agent config is one per
   workspace, so there are no cohorts inside a workspace: the staging workspace is the canary.
 - **What a change touches:**
 
   | Component | Version | Where it's defined | What ships it |
   |---|---|---|---|
-  | Model | the model service and its routing | `bundles/core` (`model_services`; your own services under your target, as in `resources/model_services_dev.yml`, with their names in `extra_model_services` in `env/<env>.tfvars` so the grants follow) and `config/<env>/coding-agent-config.json` (`enabled_agents[].config.models`); without MDM also `policies/claude/<env>/.../50-cap-gateway.json` and `policies/codex/<env>/model-catalog.json` | bundles and Terraform CI |
+  | Model | the model service and its routing | `bundles/core` (`model_services`; your own services under your target, as in `resources/model_services_dev.yml`, with their names in `terraform.extra_model_services` in `config/<env>/kit.yaml` so the grants follow) and `config/<env>/coding-agent-config.json` (`enabled_agents[].config.models`); without MDM also `policies/claude/<env>/.../50-cap-gateway.json` and `policies/codex/<env>/model-catalog.json` | bundles and Terraform CI |
   | MCP server | its Unity Catalog name (gap 63) | the MCP service (a `system.ai` one, or yours in `bundles/core` `mcp_services`); `mcp_servers.names` in the config; the allowlists `policies/claude/<env>/.../55-cap-mcp.json`, `policies/codex/<env>/managed_config.toml` and `policies/codex/standard/requirements.toml` | Terraform CI; the allowlists by MDM package, or without MDM the installer, after each developer's `sudo` |
   | Skill | a folder, `skills/<name>/v<N>`, published as the Unity Catalog skill `<name>-v<N>` (`skills/README.md`) | `skills/`; `skills.names` in the config | Terraform CI (publishing to Unity Catalog is blocked in the kit's own workspace, gap 41) |
   | Policy tier | the files | `policies/claude/<tier>`, `policies/codex/standard`; without MDM, `policy_tiers` in `config/<env>/client.json` picks the Claude Code tiers | an MDM package, or without MDM Terraform CI and the installer, after each developer's `sudo`; `policy-accept.yml` checks it |
@@ -248,7 +248,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   verifier errors, or no reward) is not an agent failure: re-run it. A non-zero agent exit, a timeout and an unlisted error are the
   agent's failures, graded. Runs of two Harbor versions aren't compared or mixed: the gate's slot includes the version, and
   `cap-record-trials` skips a run another version made. After a Harbor upgrade, a run from before it can't be resumed (`harbor job
-  resume` refuses it): start a new run. Readers come from Terraform `var.eval_readers`. Job `cap-record-trials` records runs that are
+  resume` refuses it): start a new run. Readers come from `terraform.eval_readers` in `config/<env>/kit.yaml`. Job `cap-record-trials` records runs that are
   already in the volume (empty `run_ids` records them all; recorded trials are skipped). The harbor task itself refuses to write a run
   that already has rows in `harbor_trials`, so a row inserted ahead of it can't stand for a trial: if its error says so and the rows are
   genuine (an earlier attempt of the same run wrote them), record the run with `cap-record-trials` instead. Each Harbor job is also one MLflow run in the
@@ -346,7 +346,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   The Jobs' `review` task puts every suspicious trial that passed in the `cap-evals` experiment's review queue `integrity-review`
   (Reviews page; a shortcut in a failed trial earned nothing) as a record of the dataset `cap_evals.integrity_review`, with its findings and the tool calls around them; reviewers are the bundle variable
   `integrity_reviewers` (the task grants them `SELECT` and `MODIFY` on the dataset; they also need `USE_SCHEMA` on `cap_evals`, through
-  `var.eval_readers`). Answer `integrity_verdict` (hack, not_hack, unsure), then repair the run's `gate` task: a trial marked hack counts
+  `terraform.eval_readers` in `kit.yaml`). Answer `integrity_verdict` (hack, not_hack, unsure), then repair the run's `gate` task: a trial marked hack counts
   as failed. The dashboard's Integrity page shows the hack and suspicious rates. Expect about 20 items a night on the default suite:
   agents install packages and fetch pages on about a third of its trials (`docs/evidence/m15-calibration.md`).
 - **Online evals: developers' sessions.** The gateway logs every request to the workspace's unified trace table, for any harness.

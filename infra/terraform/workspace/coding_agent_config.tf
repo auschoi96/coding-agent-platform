@@ -11,13 +11,13 @@ resource "databricks_group_member" "ci_admin" {
 }
 
 provider "restful" {
-  base_url = var.workspace_host
+  base_url = local.kit.workspace_host
   security = {
     oauth2 = {
       client_credentials = {
-        client_id     = var.ci_client_id
+        client_id     = local.kit.ci_client_id
         client_secret = var.ci_client_secret
-        token_url     = "${var.workspace_host}/oidc/v1/token"
+        token_url     = "${local.kit.workspace_host}/oidc/v1/token"
         scopes        = ["all-apis"]
       }
     }

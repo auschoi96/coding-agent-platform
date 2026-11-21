@@ -46,7 +46,7 @@ variables:
     description: Application ID of SP cap-eval (output service_principals.eval of infra/terraform/workspace).
   trial_application_id:
     description: >-
-      Application ID of SP cap-trial, which the eval Jobs create every trial's Sandbox as (infra/terraform/workspace var.trial_client_id).
+      Application ID of SP cap-trial, which the eval Jobs create every trial's Sandbox as (trial_client_id in config/<env>/kit.yaml).
   trial_secret:
     description: >-
       Full name of the Unity Catalog secret holding cap-trial's OAuth secret, <catalog>.<schema>.<name>. The admin creates the schema and

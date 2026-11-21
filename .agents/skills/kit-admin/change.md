@@ -53,7 +53,8 @@ The live reads recipes name (`sha` is the recorded commit: `sha=$(cat .kit-admin
 - `config/<env>/kill-switch.json`: org services whose grants are cut.
 - `config/<env>/client.json`: the versions developer machines get (`ug`, Claude Code, Codex, the Databricks CLI) and, without MDM, the
   Claude Code tiers (`policy_tiers`, default `["standard"]`). Terraform publishes it to `cap_gateway.clients`.
-- `infra/terraform/workspace/env/<env>.tfvars`: who gets access, extra org services, tracing.
+- `config/<env>/kit.yaml`: the environment's IDs at the top, and under `terraform:` who gets access, extra org services and tracing.
+  Quote every value (`config/dev/kit.yaml` has a comment on each key).
 - `bundles/core/resources/model_services.yml`: the kit's three org services, shared by every environment.
   `bundles/core/resources/model_services_<env>.yml`: an environment's own services.
 - `policies/claude/<env>/managed-settings.d/50-cap-gateway.json` (routing and the model list without MDM) and `55-cap-mcp.json` (the MCP
@@ -74,14 +75,14 @@ The live reads recipes name (`sha` is the recorded commit: `sha=$(cat .kit-admin
 
 ### Recipe: add a governed model (a new org service)
 An org service wraps a backing model with a fallback, the kit's rate limits, the kill switch and Terraform's grants. First check that the
-repository supports environment services: `grep -q 'variable "extra_model_services"' infra/terraform/workspace/variables.tf`. If not, stop
+repository supports environment services: `grep -q '"extra_model_services"' infra/terraform/workspace/kit.tf`. If not, stop
 and say the repository needs the change that added `extra_model_services` first.
 - **Ask:** the harness (Claude Code or Codex); the primary backing model, from the menu; a fallback (recommended: yes, from the same
   family; without one, requests fail when the primary is unavailable, as in the kit's `coding_opus` in dev, which has none by choice); the
   short name (`coding_<something>`: lowercase letters, digits, underscores); a one-line description; whether it's a default (Claude Code
   has `default_model` and the per-family slots `default_opus_model`, `default_sonnet_model`, `default_haiku_model`).
 - **Say:** the service is created and owned by `cap-ci`, for good (gap 46). Its grants come from Terraform. It costs nothing until used.
-  Undo: remove the access half first (the tfvars, the config, the drop-in and the catalog), then delete the service, which is final: a new
+  Undo: remove the access half first (`kit.yaml`, the config, the drop-in and the catalog), then delete the service, which is final: a new
   one under the same name needs every grant again. To stop it now without deleting, use the kill switch (`operate.md`).
 
 **Half 1, the service.**
@@ -93,7 +94,7 @@ and say the repository needs the change that added `extra_model_services` first.
   once `databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.<name> -p P` answers (the service live).
 
 **Half 2, access and the client lists.** Only after half 1's Ship check is `true`.
-- **Edit:** add the short name to `extra_model_services` in the tfvars. Add `$KIT_CATALOG.cap_gateway.<name>` to the harness's
+- **Edit:** add the short name to `terraform.extra_model_services` in `kit.yaml`. Add `$KIT_CATALOG.cap_gateway.<name>` to the harness's
   `models.model_services` in the config, and to its defaults if chosen. For Claude Code, add it to `availableModels` and
   `modelPicker.options` (a label that names the backing model) in `50-cap-gateway.json`, and change `model` or the
   `ANTHROPIC_DEFAULT_*_MODEL` values if a default changed. For Codex, copy an existing entry in `model-catalog.json` and change `slug` and
@@ -151,8 +152,8 @@ switch (`operate.md`).
 ## Access
 
 ### Recipe: who may call the models
-- **Edit:** `model_service_users` in the tfvars (account groups or users). Each gets `EXECUTE` on every org service the kill switch doesn't
-  list. Done when: `true` once the tfvars list equals the admin's answer (`grep` the file).
+- **Edit:** `terraform.model_service_users` in `kit.yaml` (account groups or users). Each gets `EXECUTE` on every org service the kill
+  switch doesn't list. Done when: `true` once that list equals the admin's answer (`yq` the file).
 - **Ship:** Terraform (`install.md`, step 6, item 4). Done when: `true` once the grant is live. Read it with
   `databricks grants get-effective model_service $KIT_CATALOG.cap_gateway.<name> -p P -o json` (the securable type is `model_service`):
   it lists EXECUTE for each principal, so the change's group or user must appear there. It is read-only.
@@ -160,10 +161,10 @@ switch (`operate.md`).
   can't pass for someone who already had access. Name the member and both results.
 
 ### Recipe: who reads the results
-- **Edit:** `obs_readers` and `eval_readers` in the tfvars: who sees the dashboards, alerts and eval results. Add an account group of
-  platform admins for production (`infra/terraform/workspace/README.md`, "Identities"). Eval reviewers (`integrity_reviewers`,
-  `session_reviewers` in the bundle's `evals` target) read developers' prompts, so ask before adding one. Done when: `true` once the tfvars
-  list equals the admin's answer.
+- **Edit:** `terraform.obs_readers` and `terraform.eval_readers` in `kit.yaml`: who sees the dashboards, alerts and eval results. Add an
+  account group of platform admins for production (`infra/terraform/workspace/README.md`, "Identities"). Eval reviewers
+  (`integrity_reviewers`, `session_reviewers` in the bundle's `evals` target) read developers' prompts, so ask before adding one. Done
+  when: `true` once the lists equal the admin's answer.
 - **Ship:** Terraform. Done when: `true` once `databricks grants get-effective table $KIT_CATALOG.cap_obs.gateway_requests --principal <group> -p P`
   shows `SELECT` for the group.
 - **Not here:** different models for different groups. The kit's Terraform grants every listed principal every service, so it can't yet.
@@ -171,7 +172,7 @@ switch (`operate.md`).
 
 ### Restrict direct calls to `system.ai`
 A metastore admin's job (playbook section 3, steps 1 to 5). Not tested on `system.ai` itself. Prepare the steps for the admin to rehearse,
-offer the kit's `grant_policies` variable for step 3, and warn that the revoke also removes the Genie One MCP server's access unless it's
+offer the kit's `terraform.grant_policies` (in `kit.yaml`) for step 3, and warn that the revoke also removes the Genie One MCP server's access unless it's
 re-granted (playbook section 3, step 2). No Done when: it's the admin's, and there's no read the kit can run. Ask before preparing anything.
 
 ## Harnesses
@@ -295,8 +296,8 @@ the row filter or the readers, so the admin confirms each step.
    `CREATE FUNCTION $KIT_CATALOG.cap_traces.cap_trace_hide_rows() RETURNS BOOLEAN RETURN FALSE` through the SQL statements API, then give
    `cap-ci` `EXECUTE` on it (the README asks for that grant; catalog `MANAGE` doesn't include it). This is one of the setup grants rule 4
    allows.
-2. In the tfvars: `trace_row_filter_function`, `trace_readers` (who may read every session; owners and admins aren't exempt), and
-   `trace_writers` (whose sessions are traced). A non-empty `trace_writers` fails the plan without the function.
+2. In `kit.yaml`, under `terraform:`: `trace_row_filter_function`, `trace_readers` (who may read every session; owners and admins aren't
+   exempt), and `trace_writers` (whose sessions are traced). A non-empty `trace_writers` fails the plan without the function.
 3. Ship Terraform, then the tracing drop-ins from `policies/claude/tracing/` to those people's machines (its README covers the plugin
    fetch). Without MDM, `"tracing"` in `client.json`'s `policy_tiers` puts the drop-ins on every machine of the environment, not only the
    writers'; the installer doesn't fetch the plugin.
@@ -358,9 +359,9 @@ app's checks (`admin-app.yml`).
 - **Your own tasks**, for what the admin's coding agents do (their merged pull requests, a public benchmark for a work type, their own MCP
   servers and skills): `evals.md`. It builds the suite and its profile with the admin and sets the environment's `eval_suite`; changes
   to an existing suite are `evals-adjust.md`. Don't improvise tasks here.
-- **Reviewers:** `integrity_reviewers` and `session_reviewers` in the `bundles/evals` target, and `eval_readers` in the tfvars. Ask first:
-  reviewers read developers' prompts and replies. Done when: the admin's saved bundle plan after the deploy shows no change (no read exists
-  for the variable itself).
+- **Reviewers:** `integrity_reviewers` and `session_reviewers` in the `bundles/evals` target, and `terraform.eval_readers` in `kit.yaml`.
+  Ask first: reviewers read developers' prompts and replies. Done when: the admin's saved bundle plan after the deploy shows no change (no
+  read exists for the variable itself).
 
 ### Recipe: harness and `ug` versions
 Playbook section 6, "Change a harness or `ug` version". **Edit:** `config/<env>/client.json` (staging first), and the copies the static

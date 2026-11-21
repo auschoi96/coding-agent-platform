@@ -6,7 +6,8 @@ reads /Workspace at run time (docs/evidence/m15-evals-from-volume.md).
 
 The wheel holds cap_kit_evals/__init__.py and cap_kit_evals/tree.zip: every file of these repository folders that git doesn't ignore
 (tracked, or untracked and not ignored, as a bundle sync picks them), with its repository path and mode: evals/harbor, config,
-bundles/core/resources and skills. Not policies/claude: trials read the Claude Code drop-ins from the clients volume Terraform publishes. They're zipped inside the wheel because pip byte-compiles every .py file a wheel installs,
+bundles/core/resources and skills. Not config/<env>/kit.yaml, which holds identities and emails and which no eval task reads. Not
+policies/claude: trials read the Claude Code drop-ins from the clients volume Terraform publishes. They're zipped inside the wheel because pip byte-compiles every .py file a wheel installs,
 which would add __pycache__ folders to the eval tasks' own files; cap_kit_evals.run unpacks the archive at the task's start. --kit-tests adds evals/kit-tests, the kit's own test tasks (the dev target
 only). The version is 0.1.0 plus a hash of the contents, so the same files give the same wheel byte for byte, and a change
 gives a new file name, which serverless installs fresh.
@@ -16,6 +17,7 @@ gives a new file name, which serverless installs fresh.
 
 import argparse
 import base64
+import fnmatch
 import hashlib
 import io
 import os
@@ -29,6 +31,9 @@ BASE_VERSION = "0.1.0"
 ROOTS = ["evals/harbor", "config", "bundles/core/resources", "skills"]
 KIT_TEST_ROOTS = ["evals/kit-tests"]
 SKIP_PARTS = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "dist", ".DS_Store"}
+# Terraform's and the bundles' input file: workspace IDs, client IDs and people's emails. No eval task reads it, and cap-eval and every
+# trial Sandbox can read the wheel, so it stays out.
+SKIP_PATTERNS = ["config/*/kit.yaml"]
 FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 
 
@@ -44,7 +49,8 @@ def repo_files(repo: Path, roots: list[str]) -> list[str]:
         detail = e.stderr.decode(errors="replace").strip() if isinstance(e, subprocess.CalledProcessError) and e.stderr else str(e)
         sys.exit(f"build_wheel: git can't list the repository's files ({detail}); the eval wheel is built from tracked files only")
     paths = sorted({p for p in out.decode().split("\0") if p})
-    return [p for p in paths if (repo / p).is_file() and not SKIP_PARTS & set(Path(p).parts) and not p.endswith(".pyc")]
+    return [p for p in paths if (repo / p).is_file() and not SKIP_PARTS & set(Path(p).parts) and not p.endswith(".pyc")
+            and not any(fnmatch.fnmatchcase(p, pattern) for pattern in SKIP_PATTERNS)]
 
 
 def entry(name: str, data: bytes, executable: bool = False) -> tuple[zipfile.ZipInfo, bytes]:
