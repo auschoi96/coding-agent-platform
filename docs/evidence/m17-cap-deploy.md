@@ -127,3 +127,28 @@ They don't prove the trust chain, which needs the value from a release page.
     - `afd0588f0c0e4b7d` `cap_kit_ops/tools.json`
 
     COMMIT and the version differ by construction.
+
+## Before PR-2a-2: Terraform's restful provider takes a bearer token as well as cap-ci's secret
+cap-deploy runs where no cap-ci secret exists: its Job holds only its own runtime token. The `restful` provider, which publishes the
+coding-agent config as cap-ci, authenticated only with cap-ci's OAuth secret (`ci_client_secret`, ephemeral since #157).
+- **The change:**
+  - a new ephemeral, sensitive `ci_token` (default null), with a validation that exactly one of `ci_token` and `ci_client_secret` is set;
+  - `ci_client_secret` defaults to null;
+  - the provider uses `security.http.token` when `ci_token` is set, and `security.oauth2.client_credentials` otherwise.
+
+  CI, the admin's machine and the quickstart keep the secret path as it was. Spike S-A ran the token path on a patched tree
+  (`terraform plan` "No changes", no token in the saved plan, its local state or `show -json`).
+- **Tests** (`tests/kit.tftest.hcl`, mock providers, Terraform 1.17.1, the pin): 44 pass (41 before). The three new runs:
+  - `a_token_instead_of_the_secret_plans`;
+  - `both_the_secret_and_a_token_are_refused`;
+  - `neither_the_secret_nor_a_token_is_refused`.
+
+  The validation reads two ephemeral variables, which 1.17.1 allows: a condition may reference other variables, and only error
+  messages refuse ephemeral values (hashicorp/terraform `internal/configs/named_values.go` and `internal/terraform/eval_variable.go`
+  at v1.17.1), so the message is static. The two refusal runs catch any later Terraform that differs.
+
+  `terraform validate` passes against restful 0.25.2's real schema. At v0.25.2 `populateSecurity` treats a null `http` or `oauth2`
+  as unset; with neither set it configures no auth, and with both set HTTP wins silently. Hence "exactly one" is enforced.
+- **The plan:** the `security` block is provider configuration and changes no resource, so dflook's plan on the pull request runs the
+  secret path for real against dev and must say "No changes". Any resource change there would mean the provider change touched
+  something it shouldn't. The token path is proven by cap-deploy's Terraform stage on dev (PR-2a-2, run 3).
