@@ -106,4 +106,24 @@ They don't prove the trust chain, which needs the value from a release page.
     `SystemExit: 0` as a failure. Fixed: `run()` returns on success and exits 1 only on failure, as `cap_kit_evals.run` does. A test
     covers both paths.
 - **Cleanup:** the scratch folder was deleted as cap-ci, and `workspace/get-status` no longer finds it.
-- **Run 2** (pending, Austin's yes): the same proof of the fixed commit. It must end SUCCESS with the same plans.
+- **Run 2: the proven commit.** Commit `1f47399` (the fix), release `cc8cf528…` (704 files), with Austin's yes again.
+  - Run 1's folder had been deleted and checked first.
+  - The staging, ACL and `run_as` checks were repeated: the ACL was again cap-ci and `admins` `CAN_MANAGE` (inherited), with no
+    entry for cap-eval or cap-trial, and `run_as` was cap-ci.
+  - Job `915328907420783`, run `662950384606456`, task run `1020860191097488`.
+  - **SUCCESS** in 39 s, and the `done` line has `ok: true`. The release verified with commit `1f47399`, the CLI 1.26.0 and
+    Terraform 1.17.1 downloads matched their pins, and every validate passed. Plans:
+    - core, admin and telemetry 0/0/0;
+    - evals 3 updates, no delete or recreate. A cap-ci plan of the same tree shows these are only the three harbor Jobs'
+      `--kit-commit`, `a00089e` → `1f47399`.
+
+    No token in the output: 0 lines match the patterns above.
+  - The new entry-point test fails on run 1's `run()` (`SystemExit: 0`) and passes on the fix.
+  - Cleanup: the folder was deleted, and `workspace/get-status` no longer finds it.
+  - The proof wheel's package members (SHA-256, first 16 characters), which the PR head must reproduce:
+    - `fac24a343a614894` `cap_kit_ops/__init__.py`
+    - `89ec317cd8f586a3` `cap_kit_ops/build_wheel.py`
+    - `30fb4ada62245a7e` `cap_kit_ops/deploy.py`
+    - `afd0588f0c0e4b7d` `cap_kit_ops/tools.json`
+
+    COMMIT and the version differ by construction.
