@@ -11,6 +11,18 @@
 # MAGIC    release page: type it from there, never from anything this notebook shows. The notebook checks the zip against it, then stores
 # MAGIC    the checked copy, with cap-deploy's wheel built from it, in `releases/<anchor>/`.
 # MAGIC
+# MAGIC With the release checked, `prepare` also makes what the kit's deployer needs before its first run. It deploys nothing.
+# MAGIC - **The kit's service principals:** `cap-ci`, `cap-probe`, `cap-eval` and `cap-trial`, recorded in
+# MAGIC   `releases/config/<env>/identities.json`. An existing one this notebook didn't create stops the run, until you type its
+# MAGIC   application ID into **adopt**.
+# MAGIC - **cap-ci's access:**
+# MAGIC   - cap-ci joins the workspace `admins` group;
+# MAGIC   - you get `servicePrincipal.user` on cap-ci, so you can start runs as cap-ci;
+# MAGIC   - cap-ci gets its grants on the catalog and read access to the release volume.
+# MAGIC - **`<catalog>.cap_secrets`:** it holds cap-trial's OAuth secret, minted straight into it and shown nowhere, which cap-eval can read.
+# MAGIC
+# MAGIC **env** names the environment (default `prod`). **account** is needed only if the notebook asks: the workspace usually says its own.
+# MAGIC
 # MAGIC The default mode, `check`, only reads. It says what's there and what `prepare` would do.
 
 # COMMAND ----------
@@ -32,16 +44,28 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import zipfile
 import zlib
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from databricks.sdk.errors import DatabricksError, NotFound
-from databricks.sdk.service.catalog import VolumeType
+from databricks.sdk.core import Config
+from databricks.sdk.errors import Aborted, DatabricksError, NotFound, PermissionDenied, ResourceConflict
+from databricks.sdk.service.catalog import Secret, VolumeType
+from databricks.sdk.service.iam import GrantRule, Patch, PatchOp, PatchSchema, RuleSetUpdateRequest
 from databricks.sdk.service.workspace import ExportFormat
+from google.protobuf.timestamp_pb2 import Timestamp
 
 SCHEMA, VOLUME = "cap_ops", "releases"
+SECRETS, TRIAL_SECRET = "cap_secrets", "cap_trial_oauth"
+SERVICE_PRINCIPALS = ["cap-ci", "cap-probe", "cap-eval", "cap-trial"]
+CI_CATALOG_GRANTS = ["USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"]  # dev's, read 2026-11-22
+RUN_AS_ROLE = "roles/servicePrincipal.user"
+SECRET_DAYS, SECRET_WARN_DAYS = 90, 14
+ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # cap-deploy's, which is infra/terraform/workspace's
+ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 MODES = ["check", "prepare"]
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MANIFEST = "MANIFEST"
@@ -66,22 +90,31 @@ def step(rows: list, name: str, result: str, detail: str, fix: str = "") -> None
 
 def owned_by(owner: str | None, what: str, admin: str) -> None:
     if owner != admin:
-        raise Stop(f"{what} exists and is owned by {owner}, not you: the release volume must be yours. Ask its owner to hand it over, "
-                   "or pick another catalog")
+        raise Stop(f"{what} exists and is owned by {owner}, not you: the kit's release volume and secrets must be yours. Ask its owner "
+                   "to hand it over, or pick another catalog")
+
+
+def admin_schema(client, catalog: str, name: str, admin: str, write: bool, rows: list, label: str) -> bool:
+    """<catalog>.<name>, the admin's own, created through the API (never SQL, which sets an owner property no API clears). check only
+    reads; prepare creates it. True once it exists."""
+    schema = f"{catalog}.{name}"
+    try:
+        owned_by(client.schemas.get(schema).owner, f"Schema {schema}", admin)
+        step(rows, label, "ALREADY", schema)
+    except NotFound:
+        if not write:
+            step(rows, label, "TODO", f"{schema} doesn't exist yet", "Run with mode prepare: it creates it.")
+            return False
+        client.schemas.create(name=name, catalog_name=catalog, comment=COMMENT)
+        step(rows, label, "DONE", f"created {schema}")
+    return True
 
 
 def release_volume(client, catalog: str, admin: str, write: bool, rows: list) -> bool:
     """<catalog>.cap_ops.releases, the admin's own. check only reads; prepare creates what's missing. True once the volume exists."""
-    schema, volume = f"{catalog}.{SCHEMA}", f"{catalog}.{SCHEMA}.{VOLUME}"
-    try:
-        owned_by(client.schemas.get(schema).owner, f"Schema {schema}", admin)
-        step(rows, "schema", "ALREADY", schema)
-    except NotFound:
-        if not write:
-            step(rows, "schema", "TODO", f"{schema} doesn't exist yet", "Run with mode prepare: it creates the schema and the volume.")
-            return False
-        client.schemas.create(name=SCHEMA, catalog_name=catalog, comment=COMMENT)
-        step(rows, "schema", "DONE", f"created {schema}")
+    volume = f"{catalog}.{SCHEMA}.{VOLUME}"
+    if not admin_schema(client, catalog, SCHEMA, admin, write, rows, "schema"):
+        return False
     try:
         owned_by(client.volumes.read(volume).owner, f"Volume {volume}", admin)
         step(rows, "volume", "ALREADY", volume)
@@ -223,7 +256,304 @@ def store(folder: Path, name: str, data: bytes, write: bool) -> str:
     return "REPLACED" if replaced else "DONE"
 
 
-def intake(client, me, write: bool, catalog: str, anchor: str, volumes: Path, own_source, rows: list, result: dict) -> None:
+def instant(text: str | None) -> datetime:
+    """An API time ("2026-12-15T12:00:00Z", maybe with fractions) as UTC. fromisoformat reads a "Z" only from Python 3.11."""
+    found = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)", text or "")
+    if not found:
+        raise Stop(f"can't read the time {text!r}")
+    return datetime.strptime(found[1], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+
+
+def workspace_account(client) -> tuple[str | None, str]:
+    """The account ID the workspace names in its /.well-known/databricks-config, and why not when it can't be read. SDK 0.168.0's
+    Config() fills config.account_id from it at init when it has the host then, but on a serverless notebook it was empty with no
+    warning logged (2026-11-22), so the endpoint is read here too, through the client: the workspace's own host, which gets the
+    notebook's credentials on every call anyway. (The SDK's unauthenticated get_host_metadata is marked experimental.)"""
+    if client.config.account_id:
+        return client.config.account_id, ""
+    try:
+        return client.api_client.do("GET", "/.well-known/databricks-config").get("account_id"), ""
+    except Exception as error:  # the widget is the fallback; the row names the error's class
+        return None, type(error).__name__
+
+
+def account_of(found: str | None, typed: str, recorded: str | None, why: str = "") -> tuple[str, str]:
+    """The account ID and where it came from: the workspace's host metadata (workspace_account), else the account widget. Two that
+    disagree, or one other than the recorded, stop the run."""
+    found, typed = (found or "").strip(), typed.strip()
+    if found and typed and found != typed:
+        raise Stop(f"the account widget says {typed}, and the workspace says its account is {found}: clear the widget, or check it")
+    account, source = (found, "the workspace's host metadata") if found else (typed, "the account widget")
+    if not account:
+        raise Stop(f"the workspace's account ID wasn't read ({why or 'its host metadata names none'}): type it in the account widget "
+                   "(the account console shows it)")
+    if not ACCOUNT_ID.fullmatch(account):
+        raise Stop(f"{account!r} isn't an account ID (a lowercase UUID)")
+    if recorded and recorded != account:
+        raise Stop(f"this environment's identities record names account {recorded}, not {account}: it's another account's record")
+    return account, source
+
+
+def read_record(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        record = json.loads(path.read_text())
+    except ValueError:
+        raise Stop(f"{path} isn't JSON: it's this notebook's record of the kit's service principals, which only you write") from None
+    if not isinstance(record, dict) or not isinstance(record.get("service_principals", {}), dict):
+        raise Stop(f"{path} isn't the identities record this notebook writes")
+    return record
+
+
+def write_record(path: Path, record: dict) -> None:
+    data = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
+    if path.is_file() and path.read_bytes() == data:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    if path.read_bytes() != data:
+        raise Stop(f"{path} reads back differently from what was written: run prepare again")
+
+
+def service_principals(client, write: bool, adopt: set[str], record: dict, save, rows: list) -> dict:
+    """The kit's four SPs, found by exact display name. One the record names is ALREADY. One that's absent is created and recorded.
+    One of that name that the record doesn't name (someone else's, or a lost record) stops the run, until the admin types its
+    application ID into the adopt widget: an SP is never adopted silently."""
+    known = record.setdefault("service_principals", {})
+    for name in SERVICE_PRINCIPALS:
+        found = list(client.service_principals.list(filter=f'displayName eq "{name}"'))
+        mine = known.get(name)
+        if len(found) > 1:
+            raise Stop(f"{len(found)} service principals are named {name} (application IDs "
+                       f"{', '.join(sp.application_id for sp in found)}): delete or rename all but the kit's, then run again")
+        if found:
+            sp = found[0]
+            if mine and mine["application_id"] == sp.application_id and mine.get("id") == sp.id:
+                step(rows, f"sp {name}", "ALREADY", f"application ID {sp.application_id}")
+            elif mine and mine["application_id"] == sp.application_id:
+                raise Stop(f"the record gives {name} the SCIM ID {mine.get('id')}, and the workspace's {name} is {sp.id}: the record "
+                           "was changed, so nothing that uses it runs. Fix the record (or delete it and adopt), then run again")
+            elif mine:
+                raise Stop(f"the record names {mine['application_id']} as {name}, and the service principal named {name} is "
+                           f"{sp.application_id}: fix the record or the workspace, then run again")
+            elif sp.application_id in adopt:
+                if not write:
+                    step(rows, f"sp {name}", "TODO", f"application ID {sp.application_id}", "Run with mode prepare to adopt it.")
+                    continue
+                known[name] = {"application_id": sp.application_id, "id": sp.id}
+                save()
+                step(rows, f"sp {name}", "ADOPTED", f"application ID {sp.application_id}, as you typed in the adopt widget")
+            else:
+                raise Stop(f"a service principal named {name} exists that this notebook didn't create (application ID "
+                           f"{sp.application_id}). If it's the kit's, type that ID in the adopt widget and run again; if not, rename it")
+        elif mine:
+            raise Stop(f"the record names {mine['application_id']} as {name}, and no service principal of that name exists: it was "
+                       "deleted or renamed. Remove its entry from the record to create a new one, then run again")
+        elif not write:
+            step(rows, f"sp {name}", "TODO", "doesn't exist yet", "Run with mode prepare: it creates it.")
+        else:
+            sp = client.service_principals.create(display_name=name, active=True)
+            known[name] = {"application_id": sp.application_id, "id": sp.id}
+            save()
+            step(rows, f"sp {name}", "DONE", f"created, application ID {sp.application_id}")
+    return {n: known[n] for n in SERVICE_PRINCIPALS if n in known}
+
+
+def in_admins(client, ci: dict, write: bool, rows: list, save) -> None:
+    """cap-ci in the workspace admins group: Terraform's coding-agent config PATCH and its grants need it, as on dev. A real privilege,
+    by design (M17: the admin is the trigger). The record says whether this notebook added it ("added") or found it there ("found":
+    only an adopted cap-ci can already be a member), and a found membership is shown as FOUND on every run, never as ALREADY."""
+    def admins():
+        groups = list(client.groups.list(filter='displayName eq "admins"', attributes="id,displayName,members"))
+        if len(groups) != 1:
+            raise Stop(f"this workspace has {len(groups)} groups named admins, not one")
+        return groups[0]
+
+    group = admins()
+    if any(m.value == ci["id"] for m in group.members or []):
+        if ci.get("admins") == "added":
+            step(rows, "admins", "ALREADY", "cap-ci is in admins (this notebook added it)")
+        else:
+            if write:
+                ci["admins"] = "found"
+            step(rows, "admins", "FOUND", "cap-ci was already in admins when this notebook first looked; it didn't add it",
+                 "Expected only for a cap-ci you adopted: check that its membership is the kit's.")
+        return
+    if not write:
+        step(rows, "admins", "TODO", "cap-ci isn't in admins", "Run with mode prepare: it adds it.")
+        return
+    ci["admins"] = "added"  # recorded before the change: a run that stops after the patch still says who added it
+    save()
+    client.groups.patch(group.id, operations=[Patch(op=PatchOp.ADD, path="members", value=[{"value": ci["id"]}])],
+                        schemas=[PatchSchema.URN_IETF_PARAMS_SCIM_API_MESSAGES_2_0_PATCH_OP])
+    if not any(m.value == ci["id"] for m in admins().members or []):
+        raise Stop("cap-ci was added to admins, and the group doesn't show it: run prepare again")
+    step(rows, "admins", "DONE", "added cap-ci to admins")
+
+
+def run_as_rule(client, account: str, ci: dict, admin: str, write: bool, rows: list) -> None:
+    """The admin's servicePrincipal.user on cap-ci, so the admin can submit a run as cap-ci: in 4a, the admin's run_as is the approval
+    (plan, "PR-2 splits"), until PR-2b's approvals table. The rule set is read, merged and written back by its etag, so every rule
+    already there (the Manager rule) stays, and a change in between is retried. The principal is users/<email>, as dev's Terraform
+    applies it on cap-eval's rule set (infra/terraform/workspace/main.tf, eval_job_deployers). No Terraform manages cap-ci's."""
+    name = f"accounts/{account}/servicePrincipals/{ci['application_id']}/ruleSets/default"
+    principal = f"users/{admin}"
+    proxy = client.account_access_control_proxy
+    for _ in range(3):
+        try:
+            current = proxy.get_rule_set(name=name, etag="")
+        except PermissionDenied:
+            raise Stop("you can't read cap-ci's rule set: a service principal's manager or an account admin can") from None
+        rules = list(current.grant_rules or [])
+        if any(r.role == RUN_AS_ROLE and principal in (r.principals or []) for r in rules):
+            step(rows, "run as", "ALREADY", f"you hold {RUN_AS_ROLE} on cap-ci")
+            return
+        if not write:
+            step(rows, "run as", "TODO", f"you don't hold {RUN_AS_ROLE} on cap-ci", "Run with mode prepare: it grants it.")
+            return
+        merged = [GrantRule(role=r.role, principals=list(r.principals or []) + ([principal] if r.role == RUN_AS_ROLE else []))
+                  for r in rules]
+        if not any(r.role == RUN_AS_ROLE for r in rules):
+            merged.append(GrantRule(role=RUN_AS_ROLE, principals=[principal]))
+        try:
+            proxy.update_rule_set(name=name, rule_set=RuleSetUpdateRequest(name=name, etag=current.etag, grant_rules=merged))
+        except (ResourceConflict, Aborted):  # most likely a moved etag (409 covers other conflicts too): read it again, three times
+            continue
+        except PermissionDenied:
+            raise Stop("you can't change cap-ci's rule set: a service principal's manager or an account admin can") from None
+        step(rows, "run as", "DONE", f"granted you {RUN_AS_ROLE} on cap-ci, keeping its {len(rules)} rule(s)")
+        return
+    raise Stop("cap-ci's rule set changed three times while this step ran: run prepare again")
+
+
+def privileges(client, securable: str, full_name: str, principal: str) -> set[str]:
+    """A principal's direct privileges on a securable. The raw permissions API: SDK 0.168.0's Privilege has no READ_SECRET."""
+    reply = client.api_client.do("GET", f"/api/2.1/unity-catalog/permissions/{securable}/{full_name}", query={"principal": principal})
+    return {p for a in reply.get("privilege_assignments") or [] if a.get("principal") == principal for p in a.get("privileges") or []}
+
+
+def grant(client, securable: str, full_name: str, principal: str, who: str, wanted: list[str], write: bool, rows: list) -> None:
+    missing = [p for p in wanted if p not in privileges(client, securable, full_name, principal)]
+    label = f"grant {securable}"
+    if not missing:
+        step(rows, label, "ALREADY", f"{who}: {', '.join(wanted)} on {full_name}")
+        return
+    if not write:
+        step(rows, label, "TODO", f"{who} lacks {', '.join(missing)} on {full_name}", "Run with mode prepare: it grants them.")
+        return
+    client.api_client.do("PATCH", f"/api/2.1/unity-catalog/permissions/{securable}/{full_name}",
+                         body={"changes": [{"principal": principal, "add": missing}]})
+    still = [p for p in missing if p not in privileges(client, securable, full_name, principal)]
+    if still:
+        raise Stop(f"{who} was granted {', '.join(missing)} on {full_name}, and still lacks {', '.join(still)}: run prepare again")
+    step(rows, label, "DONE", f"{who}: granted {', '.join(missing)} on {full_name}")
+
+
+def trial_secret(client, catalog: str, trial: dict, write: bool, rows: list, token_check, now: datetime) -> bool:
+    """cap-trial's OAuth secret, minted straight into <catalog>.cap_secrets.cap_trial_oauth: its value is in this function's locals
+    and the one create_secret call, never in a row, the output or the result. The SP secret's ID and expiry go in the UC secret's
+    comment. A secret already there is kept while it's live: the comment's SP secret ID must be among cap-trial's secrets, more than
+    SECRET_WARN_DAYS from expiry; otherwise a FIX row (rotation is a later cell), never a silent skip. True if the secret exists."""
+    full = f"{catalog}.{SECRETS}.{TRIAL_SECRET}"
+    proxy = client.service_principal_secrets_proxy
+    try:
+        existing = client.secrets_uc.get_secret(full, include_value=False)
+    except NotFound:
+        existing = None
+    if existing is not None:
+        named = re.search(r"SP secret id ([0-9A-Za-z-]+)", existing.comment or "")
+        live = {s.id: s.expire_time for s in proxy.list(trial["id"])}
+        if not named or named[1] not in live:
+            step(rows, "secret", "FIX", f"{full} exists, and cap-trial has no SP secret its comment names",
+                 "Rotate it: delete the UC secret, then run prepare again, which mints a new one.")
+            return True
+        expires = instant(live[named[1]])
+        left = expires - now
+        if left <= timedelta(0):
+            step(rows, "secret", "FIX", f"{full}: cap-trial's secret expired at {expires:%Y-%m-%d %H:%M}Z",
+                 "Rotate it: delete the UC secret, then run prepare again, which mints a new one.")
+        elif left <= timedelta(days=SECRET_WARN_DAYS):
+            step(rows, "secret", "FIX", f"{full}: cap-trial's secret expires at {expires:%Y-%m-%d %H:%M}Z, in {left.days} days",
+                 "Rotate it before then: delete the UC secret, then run prepare again, which mints a new one.")
+        else:
+            step(rows, "secret", "ALREADY", f"{full}, expires {expires:%Y-%m-%d %H:%M}Z")
+        return True
+    if not write:
+        step(rows, "secret", "TODO", f"{full} doesn't exist yet", "Run with mode prepare: it mints cap-trial's secret into it.")
+        return False
+    before = {s.id for s in proxy.list(trial["id"])}
+    created = None
+    try:
+        created = proxy.create(service_principal_id=trial["id"], lifetime=f"{SECRET_DAYS * 86400}s")
+        token_check(trial["application_id"], created.secret)
+        expire = Timestamp()
+        expire.FromJsonString(created.expire_time)
+        client.secrets_uc.create_secret(Secret(
+            name=TRIAL_SECRET, catalog_name=catalog, schema_name=SECRETS, value=created.secret, expire_time=expire,
+            comment=f"OAuth M2M client secret of SP cap-trial (application ID {trial['application_id']}); SP secret id {created.id}, "
+                    f"expires {created.expire_time}. The eval Job reads it to create trial Sandboxes as cap-trial. Written by the kit's "
+                    "bootstrap notebook."))
+    except Exception as error:  # whatever went wrong, the create included (it may have minted before failing), no minted SP secret
+        # outlives it: every one of cap-trial's secrets that wasn't there before is deleted. Only the error's class is shown, since an
+        # SDK error can carry the response body, which holds the value.
+        why = str(error) if isinstance(error, Stop) else type(error).__name__
+        try:
+            new = sorted({s.id for s in proxy.list(trial["id"])} - before)
+            for secret_id in new:
+                proxy.delete(service_principal_id=trial["id"], secret_id=secret_id)
+        except Exception as cleanup:
+            raise Stop(f"minting or storing cap-trial's new secret failed ({why}), and deleting what was minted failed too "
+                       f"({type(cleanup).__name__}): delete cap-trial's secrets created just now, then run again") from None
+        raise Stop(f"minting or storing cap-trial's new secret failed ({why}); {len(new)} minted SP secret(s) deleted again: run "
+                   "prepare again") from None
+    step(rows, "secret", "DONE", f"minted cap-trial's secret into {full}, expires {created.expire_time} (its value is shown nowhere)")
+    return True
+
+
+def identities(client, me, write: bool, catalog: str, env: str, typed_account: str, adopt: set[str], inbox: Path, token_check,
+               now: datetime, rows: list, result: dict) -> None:
+    """PR-4a-2: the kit's service principals and the access they need before cap-deploy's first run, recorded in
+    releases/config/<env>/identities.json, which only the admin writes. It deploys nothing."""
+    if not ENVIRONMENT.fullmatch(env):
+        raise Stop(f"environment {env!r}: a lowercase letter, then lowercase letters, digits and hyphens, at most 40 characters")
+    path = inbox / "config" / env / "identities.json"
+    record = read_record(path)
+    found, why = workspace_account(client)
+    account, source = account_of(found, typed_account, record.get("account_id"), why)
+    step(rows, "account", "OK", f"{account}, from {source}")
+    record.update(environment=env, account_id=account, account_id_source=source)
+
+    def save() -> None:
+        write_record(path, record)
+
+    sps = service_principals(client, write, adopt, record, save, rows)
+    result["identities"] = {"account_id": account, "account_id_source": source, "service_principals": sps}
+    if len(sps) < len(SERVICE_PRINCIPALS):
+        step(rows, "access", "TODO", "the rest waits for the service principals", "Run with mode prepare.")
+        return
+    ci = record["service_principals"]["cap-ci"]  # the record's own entry: in_admins notes in it how the membership came about
+    in_admins(client, ci, write, rows, save)
+    if write:
+        save()  # a found membership is recorded too
+    run_as_rule(client, account, ci, me.user_name, write, rows)
+    grant(client, "catalog", catalog, ci["application_id"], "cap-ci", CI_CATALOG_GRANTS, write, rows)
+    if admin_schema(client, catalog, SECRETS, me.user_name, write, rows, "secrets schema"):
+        secret = trial_secret(client, catalog, sps["cap-trial"], write, rows, token_check, now)
+        grant(client, "schema", f"{catalog}.{SECRETS}", sps["cap-eval"]["application_id"], "cap-eval", ["USE_SCHEMA"], write, rows)
+        if secret:
+            grant(client, "secret", f"{catalog}.{SECRETS}.{TRIAL_SECRET}", sps["cap-eval"]["application_id"], "cap-eval",
+                  ["READ_SECRET"], write, rows)
+    # cap-ci reads the release volume. Its catalog-wide USE_SCHEMA reaches cap_ops. Its catalog MANAGE could grant it more, so this is
+    # a guard against mistakes, not a boundary; cap-deploy checks the release against the anchor at run time.
+    grant(client, "volume", f"{catalog}.{SCHEMA}.{VOLUME}", ci["application_id"], "cap-ci", ["READ_VOLUME"], write, rows)
+    if write:
+        save()
+
+
+def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, token_check, now: datetime, rows: list,
+           result: dict) -> None:
+    catalog, anchor = widgets["catalog"], widgets["release"]
     if not any(g.display == "admins" for g in me.groups or []):
         raise Stop(f"{me.user_name} isn't a workspace admin: a workspace admin runs this notebook")
     step(rows, "you", "OK", f"{me.user_name}, a workspace admin")
@@ -274,6 +604,8 @@ def intake(client, me, write: bool, catalog: str, anchor: str, volumes: Path, ow
             result["stored"][name] = {"sha256": sha256(payload), **({"record_sha256": content} if name == wheel.name else {})}
             step(rows, "store", outcome, str(folder / name) + (f" (its RECORD's SHA-256: {content})" if name == wheel.name else ""),
                  "Run with mode prepare to store it." if outcome == "TODO" else "")
+    adopt = {a.strip() for a in widgets["adopt"].split(",") if a.strip()}
+    identities(client, me, write, catalog, widgets["env"], widgets["account"], adopt, inbox, token_check, now, rows, result)
 
 
 def show(rows: list) -> None:
@@ -283,7 +615,7 @@ def show(rows: list) -> None:
             print(f"{'':9}-> {row['fix']}")
 
 
-def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: None) -> dict:
+def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: None, token_check=None, now=None) -> dict:
     rows: list = []
     result = {"mode": None, "catalog": None, "release": None, "commit": None, "stored": {}, "rows": rows,
               "python": sys.version.split()[0], "zlib": zlib.ZLIB_RUNTIME_VERSION}
@@ -292,20 +624,44 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
         dbutils.widgets.dropdown("mode", "check", MODES, "Mode")
         dbutils.widgets.text("catalog", client.metastores.current().default_catalog_name or "", "Kit catalog")
         dbutils.widgets.text("release", "", "Release anchor (the SHA-256 on the release page)")
-        mode, catalog, anchor = (dbutils.widgets.get(k).strip() for k in ("mode", "catalog", "release"))
-        result.update(mode=mode, catalog=catalog, release=anchor or None)
+        dbutils.widgets.text("env", "prod", "Environment name")
+        dbutils.widgets.text("account", "", "Account ID (only if the notebook asks)")
+        dbutils.widgets.text("adopt", "", "Adopt these existing SPs (application IDs, comma-separated)")
+        widgets = {k: dbutils.widgets.get(k).strip() for k in ("mode", "catalog", "release", "env", "account", "adopt")}
+        mode = widgets["mode"]
+        result.update(mode=mode, catalog=widgets["catalog"], release=widgets["release"] or None, env=widgets["env"])
         if mode not in MODES:
             raise Stop(f"mode {mode!r}: it's one of {', '.join(MODES)}")
-        intake(client, me, mode == "prepare", catalog, anchor, volumes, own_source, rows, result)
+        intake(client, me, mode == "prepare", widgets, volumes, own_source, token_check or m2m_check(client.config.host),
+               now or datetime.now(timezone.utc), rows, result)
     except Stop as stopped:
         step(rows, "stopped", "STOP", str(stopped))
     except DatabricksError as error:
         step(rows, "stopped", "STOP", f"a workspace call failed ({type(error).__name__}): {str(error).splitlines()[0][:300]}")
     except OSError as error:  # the volume, read or written through its /Volumes path
         step(rows, "stopped", "STOP", f"{type(error).__name__}: {error}")
+    except Exception as error:  # anything else: its class only, since an SDK error's text can carry a response body
+        step(rows, "stopped", "STOP", f"an unexpected {type(error).__name__} stopped the notebook")
     finally:
-        show(rows)  # on every path, an unexpected error included: what was done comes before its traceback
+        show(rows)  # on every path: what was done, then why it stopped
     return result
+
+
+def m2m_check(host: str):
+    """A new secret is checked by minting one token with it before it's stored: a bare SP has no workspace entitlements yet, so an API
+    call would be refused even with a good secret. A new secret can take a few seconds to work."""
+    def check(client_id: str, secret: str) -> None:
+        failed = ""
+        for _ in range(12):
+            try:
+                Config(host=host, client_id=client_id, client_secret=secret, auth_type="oauth-m2m").authenticate()
+                return
+            except Exception as error:  # only its class is kept: nothing about a credential is shown
+                failed = type(error).__name__
+                time.sleep(5)
+        raise Stop(f"no token could be minted with cap-trial's new secret within 60 s ({failed})")
+
+    return check
 
 
 def own_source(dbutils, client) -> str | None:

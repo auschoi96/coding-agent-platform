@@ -3,8 +3,10 @@
 The bootstrap is the notebook a workspace admin runs, on serverless, to install the kit from a release (PR-0,
 `docs/evidence/m17-release.md`). It prepares everything cap-deploy (`docs/evidence/m17-cap-deploy.md`) needs, and deploys nothing
 itself. It's built in steps:
-- **4a-1:** the release intake and its check (this file, so far);
-- **4a-2:** the prerequisites: the kit SPs, cap-ci's grants, cap-trial's secret, kit.yaml;
+- **4a-1:** the release intake and its check (#172);
+- **4a-2:** the kit's identities and access: the SPs, cap-ci in admins, the admin's run-as role, the grants, cap-trial's secret;
+- **4a-3:** the environment's inputs (`config/<env>/`: kit.yaml, the coding-agent config, the kill switch and the client pins), and
+  the first plan as cap-ci. It follows PR-2a-1b, which makes cap-deploy take that folder (`--config`) in place of `--kit-yaml`;
 - **4b:** starting cap-deploy and watching it.
 
 The code is `ops/bootstrap.py` (Databricks notebook source), under the "kit operations" custom-code exception, with tests in
@@ -166,3 +168,167 @@ with zlib 1.2.11.
    PR-2a-1's dev runs did (`environment_version` 4).
 7. **Afterwards:** the uploads, the stored copies of all three releases, the tampered zips and the imported notebook were deleted, and
    the deletion checked. Only `cap_ops.releases`, empty and the admin's, stays for 4a-2.
+
+## PR-4a-2: the kit's identities and access
+With the release checked, `prepare` makes what cap-deploy's first run needs, and deploys nothing. `check` reads the same state, and
+says what `prepare` would do.
+
+**The account ID** names cap-ci's rule set.
+- Its source is the workspace's `/.well-known/databricks-config`. SDK 0.168.0's `Config()` fills `config.account_id` from it at
+  init, when it has the host then (databricks-sdk-py `config.py:329`, `639-680`; a failure is logged as a warning).
+  - **On a serverless notebook, `WorkspaceClient().config.account_id` was empty** (the proof's first run, 2026-11-22), though the
+    same SDK filled it on a laptop.
+  - The run's exported output holds no "Failed to automatically resolve config from host metadata" warning. So the SDK's fetch most
+    likely never ran: the notebook's client gets its host from the runtime only after init. That's inferred, not shown.
+  - So the notebook reads the endpoint itself through the client when the SDK's value is empty. It's the workspace's own host,
+    which gets the notebook's credentials on every call anyway; the SDK's unauthenticated `get_host_metadata` is marked
+    experimental. The scratch workspace's endpoint answered `account_id`.
+  - When it can't be read, the STOP names the error's class, and the widget takes over.
+- The account widget is the fallback. A widget value that disagrees with the workspace's, or a record from another account, stops the
+  run.
+- The source used is recorded.
+
+**The record:** `releases/config/<env>/identities.json` holds the account ID and its source, plus each SP's application ID and SCIM ID.
+- Only the admin writes there.
+- It's written as each SP is made, so a stopped run keeps what it created.
+- It's rewritten only when it changes.
+
+**The service principals** `cap-ci`, `cap-probe`, `cap-eval` and `cap-trial` are found by exact display name.
+- **One the record names:** ALREADY. Both its application ID and its SCIM ID must match the workspace's. The record sits in a volume
+  that cap-ci's catalog MANAGE could change, and the SCIM ID is what the admins add and the secret mint act on.
+- **None of that name:** it's created and recorded. The creator becomes its Manager.
+- **One of that name the record doesn't name** (someone else's, or a lost record): the run stops, showing its application ID. It's
+  adopted only when the admin types that ID into the adopt widget.
+- **Stops for a mismatch:** two of a name, a recorded one that's gone, or a recorded ID that isn't the named one.
+- **Races:** SCIM can lag a create, and two prepares can run at once. Either way the next run stops on "2 named" or "exists that this
+  notebook didn't create", or, with the record intact, on "deleted or renamed". So a duplicate is never silent, but it's cleaned up by
+  hand.
+
+**cap-ci's access:**
+- **The admins group:** SCIM PATCH add, then read back. Terraform's coding-agent config PATCH and grants need this, as on dev.
+  - The record notes whether this notebook added cap-ci ("added", saved before the PATCH) or found it already there ("found").
+  - Only an adopted cap-ci can already be a member. That membership shows as FOUND on every run, never as ALREADY, so it's never
+    silently taken over.
+- **The admin's `roles/servicePrincipal.user` on cap-ci**, so the admin can submit runs as cap-ci. In 4a, the admin's `run_as` is the
+  approval, until PR-2b's approvals table.
+  - The rule set is read, merged and written back with its etag, so every rule already there (the creator's Manager rule) stays.
+  - The principal is `users/<email>`, the form dev's Terraform already applies on cap-eval's rule set
+    (`infra/terraform/workspace/main.tf`, `eval_job_deployers`). No Terraform manages cap-ci's rule set.
+  - A moved etag is retried, up to three times.
+  - A refusal is a named STOP.
+- **Catalog grants:** USE_CATALOG, USE_SCHEMA, CREATE_SCHEMA and MANAGE, as on dev.
+- **READ_VOLUME on `cap_ops.releases`:** cap-ci's catalog-wide USE_SCHEMA already reaches `cap_ops`. Its catalog MANAGE could grant
+  it more, so this is a guard against mistakes, not a boundary. cap-deploy checks the release against the anchor at run time.
+- **All grants use the raw permissions API** (`GET`/`PATCH /api/2.1/unity-catalog/permissions/<securable>/<name>`, privileges as
+  strings), and each is read back. SDK 0.168.0's `Privilege` enum has no READ_SECRET, and its `PermissionsChange` refuses strings.
+
+**cap-trial's secret**, in `<catalog>.cap_secrets` (admin-owned, created through the API):
+- **Minting:** `service_principal_secrets_proxy.create` on cap-trial's SCIM ID, lifetime 90 days. One token is minted with the new
+  secret (M2M, retried for up to 60 s) before `secrets_uc.create_secret` stores it.
+  - The UC secret's comment carries the SP secret's ID and expiry.
+  - **If anything fails**, the create included (it may mint before it fails), every one of cap-trial's SP secrets that wasn't there
+    before is deleted. The STOP names only the error's class, since an SDK error can carry the response body.
+  - Any unexpected error anywhere in the notebook is a STOP showing only its class.
+  - **Two residuals**, both narrow and never silent:
+    - the cleanup deletes every new secret it sees, so a second prepare running at the same time can lose its own; that run then
+      reports a FIX or a STOP;
+    - the list after a failed create can lag, so a secret minted just before the failure can be missed and left live, unrecorded. The
+      STOP says to delete cap-trial's secrets created just then, by hand.
+- **The value** sits only in that function's locals and the one `create_secret` call: no row, printed output, exit value or record
+  holds it.
+- **A secret already there is kept while it's live:** the SP secret its comment names must be among cap-trial's, with more than 14 days
+  left. Otherwise it's a FIX row naming the rotation (delete the UC secret, and the next prepare mints a new one), never a silent skip.
+- **cap-eval** gets USE_SCHEMA on `cap_secrets` and READ_SECRET on the secret (`secret` securable). That's the permanent grant since
+  M16 PR-G2b. On dev only `grant-cap-eval-trial-secret.sh` (the CLI) has made it before.
+- **Unverified:** whether cap-ci's catalog MANAGE lets it grant itself READ_SECRET on the secret. Source doesn't say, so it's assumed
+  possible. cap-ci is a workspace admin, as on dev.
+- **Who acts on expiry:** nothing alerts on this secret yet; the command center's "needs you" queue and the rotation cell come later.
+  The reminder is the FIX row that a `check` run shows from 14 days before expiry. The admin acts on it by deleting the UC secret and
+  running `prepare`.
+  - On the scratch workspace, the proof's secret expires 90 days after minting. It's removed with the rest after PR-2a-3c, well
+    before that.
+
+**What a removal takes away** (written down now, so the removal after PR-2a-3c can be checked against it):
+1. **The four SPs**, by the SCIM IDs in `releases/config/<env>/identities.json`. Deleting cap-trial also deletes its SP secrets.
+2. **cap-ci's membership of `admins`**, if the record says "added".
+3. **The admin's `roles/servicePrincipal.user` rule** on cap-ci's rule set. It goes with cap-ci.
+4. **cap-ci's catalog grants:** USE_CATALOG, USE_SCHEMA, CREATE_SCHEMA and MANAGE.
+5. **`<catalog>.cap_secrets`**, with `cap_trial_oauth`. cap-eval's USE_SCHEMA and READ_SECRET go with them.
+6. **cap-ci's READ_VOLUME on `cap_ops.releases`**, then `cap_ops` itself, with the releases and the record.
+
+### Tests (`ops/tests/test_bootstrap.py`, 52 in all, 23 of them for 4a-2)
+They use the same faked workspace, extended with SCIM, the rule sets, the permissions API, UC secrets and the SP secrets proxy. A new SP
+gets its creator as Manager. They cover:
+- **The first prepare:** every step DONE, with the rule set keeping the Manager rule; each grant exactly as listed; the secret stored
+  once, with its expiry and SP secret ID in its comment; the record equal to the SPs made.
+- **Idempotence:** a second prepare writes nothing, record file included, and check writes nothing in either state.
+- **The secret shows nowhere:** not in the printed output, the exit value or the record, and stored only in `create_secret`. A probe
+  that put the value into a row made this test fail.
+- **Failure around the mint:** a token check that fails, a store that fails, or a create that fails after minting (the last two with
+  an error text holding the value) each delete what was minted and show nothing. The next prepare mints anew. An unexpected error
+  holding the value shows only its class.
+- **A changed record:** a SCIM ID that isn't the workspace's stops the run before any step uses it.
+- **The admins mark:** it's saved before the PATCH, so a PATCH that fails once leaves "added" behind, and the next prepare finishes.
+- **A kept secret:** 60 days left is ALREADY; 10 days or expired is FIX; a named SP secret that's gone is FIX, and its grant is still
+  checked.
+- **Adoption:** someone else's SP stops the run, and SPs created before the stop are kept. Typing its ID adopts it without a duplicate.
+  A recorded SP that's gone, two of one name, or another one in the recorded one's place each stop the run. An adopted cap-ci already
+  in admins shows FOUND on every run.
+- **The account ID:** with the SDK's value empty (as on serverless), the endpoint's is used and recorded. A widget that disagrees stops
+  before any SP is made. No ID anywhere stops. The widget alone is used and recorded.
+  A record from another account stops.
+- **The rule set:** another user rule is kept, the admin is appended, and one moved etag is retried. A refused update stops.
+- A bad environment name stops, and API times parse with or without fractions.
+
+All 52 also run on Python 3.10.
+
+### Proof on the PR head (2026-11-22, `harness-deployment-v4`, as Austin, with his go; PR #173)
+**Setup.** Each run was a one-time serverless notebook task (Python 3.10.12), on the release of the head named. The state was read
+before and after with a read-only SDK snapshot as Austin: the SPs, the admins membership, cap-ci's rule set and etag, the four
+grants, the UC secret's metadata (never its value) and cap-trial's SP secret list.
+
+**Before:** no `cap-*` SP, grant or secret existed. `cap-probe` was then created by hand (SCIM `72063026075902`), outside the
+notebook, so the adoption rule had an SP it didn't make.
+
+1. **Head `91bbba8`** (run `178096800442925`): STOP, "the workspace didn't say its account ID", before any SP step. On a serverless
+   notebook `config.account_id` is empty, which led to the endpoint read above (`5a06642`, then `323d440`).
+2. **Run A, head `5a06642`** (`950720343400020`):
+   - account OK, from the workspace's host metadata;
+   - `cap-ci` DONE;
+   - then STOP: "a service principal named cap-probe exists that this notebook didn't create (application ID f6b2b6b1-…)".
+
+   cap-ci's rule set then held one rule, the creator's (Austin's) `servicePrincipal.manager` (etag `1795371494872000`).
+3. **Run B, same head, adopt = cap-probe's ID** (`670286990390216`): `cap-probe` ADOPTED; then DONE for `cap-eval`, `cap-trial`,
+   admins, run as, the catalog grants, `cap_secrets`, the secret, and cap-eval's two grants and cap-ci's READ_VOLUME.
+4. **Run C, head `323d440`, prepare again** (`528900398823855`): every identity step ALREADY. The record and the state carried over
+   a code change.
+5. **Run D, same head, check** (`728991340999174`): no TODO, DONE, FIX, FOUND or STOP row.
+
+**Writes nothing, shown by state:** the snapshots after B, after C and after D are equal: the SPs, membership, rule set with its
+etag, grants, secret metadata and SP secret list.
+
+**The state read back:**
+- **SPs:** one each, cap-ci `77399973645824`, cap-probe `72063026075902`, cap-eval `77271662492013`, cap-trial `73572619788382`.
+  Only cap-ci is in admins.
+- **cap-ci's rule set:** Austin's Manager rule kept, and Austin's `servicePrincipal.user` added (etag `1795371634753000`).
+- **Grants:**
+  - cap-ci: CREATE_SCHEMA, MANAGE, USE_CATALOG and USE_SCHEMA on the catalog, and READ_VOLUME on `cap_ops.releases`;
+  - cap-eval: USE_SCHEMA on `cap_secrets`, and READ_SECRET on `cap_trial_oauth`. This is the first READ_SECRET grant made outside
+    the CLI script.
+- **The UC secret** `cap_secrets.cap_trial_oauth` expires 2027-02-20T18:20:35Z, and the read returned no value. Its comment carries
+  only cap-trial's application ID, the SP secret's ID and that expiry.
+- **cap-trial's SP secrets:** exactly one, ACTIVE, with that ID and expiry.
+
+**The value shows nowhere:** Databricks documents OAuth secret values as starting with `dose`, a string that appears nowhere in the
+notebook, its tests or SDK 0.168.0. That prefix appears in none of the exported outputs of runs A, B,
+C and D (`jobs export-run --views-to-export ALL`, with the notebook model decoded, about 170 KB each). It's also absent from their exit
+values and from every snapshot.
+
+**Afterwards:**
+- Removed, and the removal checked: the uploads, the four stored releases and the imported notebook.
+- Left for 4a-3 and PR-2a-3:
+  - the four SPs, cap-ci's admins membership and the run-as rule;
+  - the grants;
+  - `cap_secrets` with the secret;
+  - `cap_ops.releases`, holding `config/prod/identities.json`.
+- These go after PR-2a-3c, by the removal list above, by these SCIM IDs.
