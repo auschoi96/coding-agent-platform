@@ -287,8 +287,8 @@ All 52 also run on Python 3.10.
 before and after with a read-only SDK snapshot as Austin: the SPs, the admins membership, cap-ci's rule set and etag, the four
 grants, the UC secret's metadata (never its value) and cap-trial's SP secret list.
 
-**Before:** no `cap-*` SP, grant or secret existed. `cap-probe` was then created by hand (SCIM `72063026075902`), as someone else's
-SP would be.
+**Before:** no `cap-*` SP, grant or secret existed. `cap-probe` was then created by hand (SCIM `72063026075902`), outside the
+notebook, so the adoption rule had an SP it didn't make.
 
 1. **Head `91bbba8`** (run `178096800442925`): STOP, "the workspace didn't say its account ID", before any SP step. On a serverless
    notebook `config.account_id` is empty, which led to the endpoint read above (`5a06642`, then `323d440`).
@@ -319,7 +319,8 @@ etag, grants, secret metadata and SP secret list.
   only cap-trial's application ID, the SP secret's ID and that expiry.
 - **cap-trial's SP secrets:** exactly one, ACTIVE, with that ID and expiry.
 
-**The value shows nowhere:** OAuth secret values start with `dose`. That prefix appears in none of the exported outputs of runs A, B,
+**The value shows nowhere:** Databricks documents OAuth secret values as starting with `dose`, a string that appears nowhere in the
+notebook, its tests or SDK 0.168.0. That prefix appears in none of the exported outputs of runs A, B,
 C and D (`jobs export-run --views-to-export ALL`, with the notebook model decoded, about 170 KB each). It's also absent from their exit
 values and from every snapshot.
 
