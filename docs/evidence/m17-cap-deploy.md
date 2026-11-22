@@ -193,7 +193,7 @@ cap-deploy's environment names follow Terraform's own rule (`^[a-z][a-z0-9-]*$`)
 - an environment name with `_` refused.
 
 ### On dev (plan only, as cap-ci)
-Pending: run 3, with Austin's yes, after #170's main apply finished (2026-11-22: "No changes", 0/0/0; `clients/changes/` unchanged).
+Run 3, with Austin's yes, after #170's main apply finished (2026-11-22: "No changes", 0/0/0; `clients/changes/` unchanged).
 Acceptance:
 - **State:** `terraform_state` is `ok: true` with the endpoint's host. The Job's own identity, cap-ci, reads `get-endpoint`; a
   check with the developer's profile doesn't prove that. The schema is `cap_workspace_dev`.
@@ -207,3 +207,27 @@ Acceptance:
   this run's commit.
 - No secret in the output. Only the plan's summary line is printed.
 - The new environment line `DATABRICKS_AUTH_TYPE=pat` reaches the databricks provider 1.140.0 for the first time; S-A ran it without.
+
+**Run 3, the proven commit.**
+- Commit `f05e1c1`, release `6e99f1f8…` (704 files). Job `799670484286527`, run `203483802011989`, task run `329291319625917`.
+- Submitted as cap-ci with `run_as` cap-ci. The run's identity, in its `start` line, was cap-ci.
+- The scratch folder's ACL was again cap-ci and `admins` `CAN_MANAGE` (inherited), with no entry for cap-eval or cap-trial.
+- No Terraform run was in progress before the submit.
+- **SUCCESS** in 52 s, and `done` has `ok: true`:
+  - **State:** `terraform_state` was `ok: true`, host `ep-plain-credit-d2la1t94.database.us-east-1.cloud.databricks.com`, schema
+    `cap_workspace_dev`. The Job's own identity read `get-endpoint`.
+  - **Terraform:**
+    - `terraform_init` was ok: the providers installed against the read-only lock file, and the databricks provider took
+      `DATABRICKS_AUTH_TYPE=pat`;
+    - `terraform_plan` showed `changes: false` (`-detailed-exitcode` 0), summary "No changes. Your infrastructure matches the
+      configuration.";
+    - `terraform_summary` was `{"plan": {}, "destructive": []}`: no resource change of any kind, recorded in full.
+  - **The bundles:** core and admin 0/0/0 before Terraform, and telemetry 0/0/0 after it. Evals showed 3 updates, no delete or
+    recreate. A cap-ci plan of the same tree shows they are only the three harbor Jobs' `--kit-commit`, `a00089e` → `f05e1c1`.
+  - No secret in the output: 0 lines match `dkea`, `dapi…`, `eyJ…`, `Bearer …`, `DATABRICKS_TOKEN=` or `PGPASSWORD=`.
+- **Cleanup:** the folder was deleted, and `workspace/get-status` no longer finds it.
+- The proof wheel's package members (SHA-256, first 16 characters), which the PR head must reproduce:
+  - `fac24a343a614894` `cap_kit_ops/__init__.py`
+  - `89ec317cd8f586a3` `cap_kit_ops/build_wheel.py`
+  - `9bc87a92240f1e8e` `cap_kit_ops/deploy.py`
+  - `afd0588f0c0e4b7d` `cap_kit_ops/tools.json`
