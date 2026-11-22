@@ -1,0 +1,91 @@
+# M17 PR-2a: cap-deploy (2026-11-22)
+
+cap-deploy is the kit's deployer: a serverless Job, running as cap-ci, that deploys one environment from a hash-checked release
+(PR-0, `docs/evidence/m17-release.md`). It's built in steps:
+- **2a-1:** plan mode for the four bundles (this file, so far);
+- **2a-2:** the Terraform stage;
+- **2a-3a to 2a-3c:** bootstrap mode.
+
+The code is in `ops/`, under the "kit operations" custom-code exception, with tests in `ops/tests` run by `ops-tests.yml`.
+
+## PR-2a-1: plan mode for the bundles
+`ops/cap_kit_ops/deploy.py`, run as python_wheel_task `cap_kit_ops` / `run` with `--release-zip`, `--release` (the anchor),
+`--env`, optional `--stages`, and optional `--kit-yaml` (a new environment's, from the bootstrap). In order:
+1. **The unpack folder:** a new temporary folder, refused if it or any folder above it has a `.git`. DABs looks for `.git` by
+   walking up (cli `libs/folders/folders.go` FindDirWithLeaf, `libs/git/info.go`, v1.26.0), so a release inside a checkout would
+   record that checkout's commit and branch.
+2. **The release:** unpacked and checked against the anchor by the package's own `build_wheel.py`. Then refused if its COMMIT isn't
+   the one the wheel was built for, or if its `evals/harbor/build_wheel.py` isn't byte for byte that vendored copy (one verifier).
+3. **kit.yaml:** `--kit-yaml`, if given, goes to `config/<env>/kit.yaml`, after the check. kit.yaml never ships in the eval wheel.
+4. **Tools:** the CLI 1.26.0 and Terraform 1.17.1 from their official zips, each checked against the SHA-256 in
+   `cap_kit_ops/tools.json`. Those are the values in the vendors' `SHA256SUMS`, and spike S-A downloaded both on serverless. A test
+   keeps the versions equal to `config/dev/client.json`'s CLI and the workflows' `terraform_version`.
+5. **Bundle values:** `terraform console` on `modules/bundle-vars`, with `-var kit_commit=<COMMIT>`, gives the problems, values,
+   target and host. Any problem refuses the run.
+6. **Identity and host:** the run's identity must be kit.yaml's cap-ci, and its workspace (from the Job's own SDK config) kit.yaml's
+   `workspace_host`.
+7. **The bundles:** for core, admin, telemetry and evals, in that order whatever `--stages` says, `bundle validate --strict`, then
+   `bundle plan -t <target>`.
+   - Each command's whole environment is an allowlist:
+     - PATH: the tools, and the Job's Python, because the evals plan builds its wheel with `python3`;
+     - HOME and the host;
+     - the Job credential's current token, with `DATABRICKS_AUTH_TYPE=pat` and `DATABRICKS_CONFIG_FILE=/dev/null`;
+     - vendor telemetry off: `DATABRICKS_CLI_DISABLE_TELEMETRY=1` (CLI 1.26.0 otherwise uploads to the workspace's telemetry
+       endpoint, `libs/telemetry`) and Terraform's `CHECKPOINT_DISABLE=1`;
+     - that bundle's `BUNDLE_VAR_*`.
+
+     Nothing comes from the Job's own environment.
+   - The token is asked for again before each command. The SDK returns its cached token and refreshes it near expiry, and spike S-A
+     saw one token last a 65-minute run.
+   - The token never goes into argv, and an output line holding it is dropped before printing.
+   - The CLI passes its environment, token included, to the evals bundle's wheel build. That runs `python3` on the verified tree's
+     `build_wheel.py`, the same bytes as the vendored verifier, which makes no network calls.
+   - A failed command stops the run, and the exit code is 1.
+   - `bootstrap` mode is refused until PR-2a-3, and `apply` until PR-2b.
+
+`ops/build_ops_wheel.py` builds the wheel from a verified release folder:
+- `ops/cap_kit_ops/*`;
+- `evals/harbor/build_wheel.py` as `cap_kit_ops/build_wheel.py`;
+- the release's COMMIT.
+
+Every file but COMMIT and the metadata is a file MANIFEST lists, read through `build_wheel.repo_files` in manifest mode. The same
+release gives the same wheel. release.yml builds it from the verified release, and publishes it with the release on a tag.
+
+### Tests (`ops/tests`, 24)
+They run on a real release of this tree, and import `cap_kit_ops` from the unpacked wheel, so the verifier they run is the
+package's own. The workspace, the CLI and the downloads are faked. They cover:
+- the order and the commands;
+- every command's exact environment keys, telemetry off;
+- a token asked for before each command, never in argv;
+- the Job's environment never leaking (`BUNDLE_VAR_kit_commit=""` and `DATABRICKS_CLIENT_ID` set in it);
+- a failed command stopping the run with its token unprinted;
+- the kit.yaml overlay;
+- 9 refusals: bootstrap mode, a bad environment name, an unknown stage, a wrong anchor, another release's wheel, not cap-ci, another
+  workspace, kit.yaml problems, a tool checksum;
+- a `.git` above the unpack folder;
+- a release whose `build_wheel.py` differs;
+- a copy with no built commit;
+- the verifier being the package's own and byte-identical;
+- the plan summary, with the action names CLI 1.26.0 prints (`cmd/bundle/plan.go:98`, `bundle/deployplan/action.go`: create, update,
+  resize, recreate, delete);
+- the tool pins;
+- the entry point's exit code;
+- the wheel's files against MANIFEST, its determinism, and its refusal to build from a checkout;
+- the real module read with the real `terraform console` from the unpacked release: dev's values, target `dev`, the dev host,
+  `kit_commit` = the release's commit.
+
+Runs:
+- macOS (Python 3.12.5, Terraform 1.17.1): 24 pass.
+- A local Ubuntu 24.04 container (Python 3.12.3): 23 pass. The module test skips, because that image's `terraform` is the kit-admin
+  task's stub. The test probes for a working `console`, not only the version, because the stub answers the version check like
+  Terraform 1.17.1.
+- ops-tests.yml on the pull request installs the pinned Terraform, so all 24 run there (see the PR's checks).
+- Ruff is 0.15.0, both pinned in CI and the one AGENTS.md names.
+
+### On dev (plan only, as cap-ci)
+Pending: one one-time submit as cap-ci, with Austin's yes, of a release of this change. Acceptance:
+- core, admin and telemetry 0/0/0;
+- evals only the three harbor Jobs' `--kit-commit` updates (the release is of this change's commit; the eval wheel is unchanged,
+  because `ops/` isn't in its roots);
+- every validate passes, the evals plan builds its wheel from the release, and no token appears in the output;
+- the CLI runs with its telemetry off.
