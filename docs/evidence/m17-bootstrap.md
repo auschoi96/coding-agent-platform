@@ -282,5 +282,52 @@ gets its creator as Manager. They cover:
 
 All 52 also run on Python 3.10.
 
-### Proof on the PR head
-(To come, on `harness-deployment-v4`: prepare twice, then the state read back.)
+### Proof on the PR head (2026-11-22, `harness-deployment-v4`, as Austin, with his go; PR #173)
+**Setup.** Each run was a one-time serverless notebook task (Python 3.10.12), on the release of the head named. The state was read
+before and after with a read-only SDK snapshot as Austin: the SPs, the admins membership, cap-ci's rule set and etag, the four
+grants, the UC secret's metadata (never its value) and cap-trial's SP secret list.
+
+**Before:** no `cap-*` SP, grant or secret existed. `cap-probe` was then created by hand (SCIM `72063026075902`), as someone else's
+SP would be.
+
+1. **Head `91bbba8`** (run `178096800442925`): STOP, "the workspace didn't say its account ID", before any SP step. On a serverless
+   notebook `config.account_id` is empty, which led to the endpoint read above (`5a06642`, then `323d440`).
+2. **Run A, head `5a06642`** (`950720343400020`):
+   - account OK, from the workspace's host metadata;
+   - `cap-ci` DONE;
+   - then STOP: "a service principal named cap-probe exists that this notebook didn't create (application ID f6b2b6b1-…)".
+
+   cap-ci's rule set then held one rule, the creator's (Austin's) `servicePrincipal.manager` (etag `1795371494872000`).
+3. **Run B, same head, adopt = cap-probe's ID** (`670286990390216`): `cap-probe` ADOPTED; then DONE for `cap-eval`, `cap-trial`,
+   admins, run as, the catalog grants, `cap_secrets`, the secret, and cap-eval's two grants and cap-ci's READ_VOLUME.
+4. **Run C, head `323d440`, prepare again** (`528900398823855`): every identity step ALREADY. The record and the state carried over
+   a code change.
+5. **Run D, same head, check** (`728991340999174`): no TODO, DONE, FIX, FOUND or STOP row.
+
+**Writes nothing, shown by state:** the snapshots after B, after C and after D are equal: the SPs, membership, rule set with its
+etag, grants, secret metadata and SP secret list.
+
+**The state read back:**
+- **SPs:** one each, cap-ci `77399973645824`, cap-probe `72063026075902`, cap-eval `77271662492013`, cap-trial `73572619788382`.
+  Only cap-ci is in admins.
+- **cap-ci's rule set:** Austin's Manager rule kept, and Austin's `servicePrincipal.user` added (etag `1795371634753000`).
+- **Grants:**
+  - cap-ci: CREATE_SCHEMA, MANAGE, USE_CATALOG and USE_SCHEMA on the catalog, and READ_VOLUME on `cap_ops.releases`;
+  - cap-eval: USE_SCHEMA on `cap_secrets`, and READ_SECRET on `cap_trial_oauth`. This is the first READ_SECRET grant made outside
+    the CLI script.
+- **The UC secret** `cap_secrets.cap_trial_oauth` expires 2027-02-20T18:20:35Z, and the read returned no value. Its comment carries
+  only cap-trial's application ID, the SP secret's ID and that expiry.
+- **cap-trial's SP secrets:** exactly one, ACTIVE, with that ID and expiry.
+
+**The value shows nowhere:** OAuth secret values start with `dose`. That prefix appears in none of the exported outputs of runs A, B,
+C and D (`jobs export-run --views-to-export ALL`, with the notebook model decoded, about 170 KB each). It's also absent from their exit
+values and from every snapshot.
+
+**Afterwards:**
+- Removed, and the removal checked: the uploads, the four stored releases and the imported notebook.
+- Left for 4a-3 and PR-2a-3:
+  - the four SPs, cap-ci's admins membership and the run-as rule;
+  - the grants;
+  - `cap_secrets` with the secret;
+  - `cap_ops.releases`, holding `config/prod/identities.json`.
+- These go after PR-2a-3c, by the removal list above, by these SCIM IDs.
