@@ -1,4 +1,4 @@
-"""cap-deploy in plan mode for the four bundles (M17 PR-2a-1). The Terraform stage (PR-2a-2) and bootstrap mode (PR-2a-3) come next.
+"""cap-deploy in plan mode: the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2). Bootstrap mode (PR-2a-3) comes next.
 
 A run, as cap-ci on serverless:
 1. Unpack the release zip into a new folder with no .git at or above it (DABs looks for .git by walking up, so a release inside a
@@ -11,11 +11,19 @@ A run, as cap-ci on serverless:
 5. Read the bundle values with terraform console from infra/terraform/workspace/modules/bundle-vars, passing the release's commit as
    kit_commit, and refuse any problem it names.
 6. Refuse unless the run's identity is the environment's cap-ci and its workspace is kit.yaml's workspace_host.
-7. For core, admin, telemetry and evals, in that order: `bundle validate --strict`, then `bundle plan`. Each command runs in a clean
+7. Run the stages in deploy order, core, admin, terraform, telemetry, evals (--stages picks among them; the order never changes).
+   A bundle stage is `bundle validate --strict`, then `bundle plan`. Each command runs in a clean
    environment, holding the host, the Job credential's current token, the CLI's telemetry switched off and that bundle's
    BUNDLE_VAR_* values and nothing inherited, with -t <target>. A plan builds the evals bundle's wheel from the release
    (bundles/evals' artifact runs python3, the verified build_wheel.py, which inherits the CLI's environment), so the Job's own Python
    is on PATH. Proxy variables aren't passed (serverless needs none; spike S-A).
+8. The terraform stage plans infra/terraform/workspace against the environment's state in Lakebase.
+   - The state endpoint (bundles/core's project cap-tfstate) has its host read from the API, never written down.
+   - A Lakebase credential is asked for before each terraform command and passed only as PGPASSWORD.
+   - Init always names the environment's state schema, cap_workspace_<env>: versions.tf's default is dev's, so a missing override
+     would read dev's state.
+   - The restful provider takes the Job's token as the ephemeral ci_token, so no cap-ci secret exists here.
+   - `show -json` is summarised over every action Terraform names, and an action it doesn't know stops the run.
 
 Nothing it prints holds a token. The exit code is 0 when every stage validated and planned, otherwise 1.
 """
@@ -38,8 +46,19 @@ from . import build_wheel  # this package's own copy of evals/harbor/build_wheel
 
 HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
+STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart's order: telemetry reads Terraform's views
 MODULE = "infra/terraform/workspace/modules/bundle-vars"
-ENVIRONMENT = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+TERRAFORM = "infra/terraform/workspace"
+TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
+ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # infra/terraform/workspace's own rule for var.environment
+# show -json's resource_changes[].change.actions, as Terraform names them (internal/command/jsonplan/plan.go actionString @v1.17.1).
+# None: nothing happens to the object. Anything not listed stops the run.
+TF_ACTIONS = {
+    ("no-op",): None, ("read",): "read", ("create",): "create", ("update",): "update", ("delete",): "delete",
+    ("delete", "create"): "replace", ("create", "delete"): "replace", ("forget",): "forget",
+    ("forget", "create"): "forget_and_create", ("create", "forget"): "forget_and_create",
+}
+DESTRUCTIVE = {"delete", "replace", "forget", "forget_and_create"}
 PLAN = re.compile(r"^Plan: (\d+) to add, (\d+) to change, (\d+) to delete", re.MULTILINE)
 # `bundle plan` prints "<action> <key>" per resource, the action's short name (cli cmd/bundle/plan.go:98, bundle/deployplan/action.go
 # @v1.26.0: create, update, resize, recreate, delete).
@@ -137,13 +156,86 @@ def plan_summary(text: str) -> tuple[dict | None, list[str]]:
     return counts, [f"{verb} {key}" for verb, key in ACTION.findall(text) if verb in ("delete", "recreate")]
 
 
+def parsed(out: str, what: str) -> dict:
+    """A command's JSON reply, or a named refusal: a reply that can't be read stops the run."""
+    try:
+        reply = json.loads(out)
+    except json.JSONDecodeError:
+        refuse(f"{what} gave no JSON, so the run stops")
+    if not isinstance(reply, dict):
+        refuse(f"{what} gave JSON that isn't an object, so the run stops")
+    return reply
+
+
+def terraform_summary(show: dict) -> tuple[dict[str, int], list[str]]:
+    """A saved plan's counts per action, and the deletes, replaces and forgets by address (the bootstrap refuses those)."""
+    counts: dict[str, int] = {}
+    destructive = []
+    for change in show.get("resource_changes", []):
+        actions = tuple(change.get("change", {}).get("actions", []))
+        if actions not in TF_ACTIONS:
+            refuse(f"terraform plan: {change.get('address')} has actions {list(actions)}, which cap-deploy doesn't know: stopping, not guessing")
+        kind = TF_ACTIONS[actions]
+        if kind:
+            counts[kind] = counts.get(kind, 0) + 1
+        if kind in DESTRUCTIVE:
+            destructive.append(f"{kind} {change['address']}")
+    return counts, sorted(destructive)
+
+
+def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner) -> bool:
+    token = mint(client)
+    rc, out, err = runner(["databricks", "postgres", "get-endpoint", TFSTATE_ENDPOINT, "-o", "json"], clean_env(bindir, home, host, token), kit)
+    if rc:
+        say("terraform_state", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:])
+        return False
+    state_host = parsed(out, "postgres get-endpoint").get("status", {}).get("hosts", {}).get("host")
+    if not state_host:
+        refuse(f"the state endpoint {TFSTATE_ENDPOINT} has no host: has bundles/core created the cap-tfstate project?")
+    say("terraform_state", ok=True, host=state_host, schema=f"cap_workspace_{environment}")
+    plugins, plan_file = work / "plugins", work / "tfplan"
+    plugins.mkdir()
+    for step, cmd in (
+        ("init", ["terraform", "init", "-input=false", "-no-color", "-lockfile=readonly",
+                  f"-backend-config=schema_name=cap_workspace_{environment}"]),
+        ("plan", ["terraform", "plan", "-input=false", "-no-color", "-lock-timeout=120s", "-detailed-exitcode", f"-out={plan_file}"]),
+        ("show", ["terraform", "show", "-json", "-no-color", str(plan_file)]),
+    ):
+        token = mint(client)
+        rc, out, err = runner(["databricks", "postgres", "generate-database-credential", TFSTATE_ENDPOINT, "-o", "json"],
+                              clean_env(bindir, home, host, token), kit)
+        credential = parsed(out, "postgres generate-database-credential").get("token") if rc == 0 else None
+        if not credential:
+            say(f"terraform_{step}", ok=False, reason="no Lakebase credential", tail=scrub(out + err, [token])[-10:])
+            return False
+        env = {**clean_env(bindir, home, host, token), "TF_VAR_environment": environment, "TF_VAR_ci_token": token,
+               "PGPASSWORD": credential, "PG_CONN_STR": f"postgres://{ci}@{state_host}:5432/databricks_postgres?sslmode=verify-full",
+               "TF_PLUGIN_CACHE_DIR": str(plugins)}
+        rc, out, err = runner(cmd, env, kit / TERRAFORM)
+        secrets = [token, credential]
+        if step == "plan" and rc in (0, 2):  # -detailed-exitcode: 0 no changes, 2 changes, 1 error
+            # Only the summary line: a plan's text shows changed resources' attributes, the part of its output most likely to grow.
+            summary = [line for line in scrub(out, secrets) if line.startswith(("Plan: ", "No changes"))]
+            say("terraform_plan", ok=True, changes=rc == 2, summary=summary[-1:])
+            continue
+        if rc:
+            say(f"terraform_{step}", ok=False, rc=rc, tail=scrub(out + err, secrets)[-30:])
+            return False
+        if step == "show":  # parsed, never printed: a plan's JSON holds the values it would write
+            counts, destructive = terraform_summary(parsed(out, "terraform show -json (the plan can't be read)"))
+            say("terraform_summary", plan=counts, destructive=destructive)
+        else:
+            say(f"terraform_{step}", ok=True)
+    return True
+
+
 def parse(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="cap-deploy", description=__doc__.split("\n\n")[0])
     p.add_argument("--release-zip", required=True, help="The release zip (cap_ops.releases), written by build_wheel.py --write-release")
     p.add_argument("--release", required=True, help="Its published MANIFEST SHA-256, the release's anchor")
     p.add_argument("--env", required=True, help="The environment: config/<env>/kit.yaml")
     p.add_argument("--mode", default="plan", help="plan (bootstrap arrives with PR-2a-3)")
-    p.add_argument("--stages", default=",".join(BUNDLES), help="Bundles to run, comma-separated; they always run in deploy order")
+    p.add_argument("--stages", default=",".join(STAGES), help="Stages to run, comma-separated; they always run in deploy order")
     p.add_argument("--kit-yaml", help="The environment's kit.yaml, put at config/<env>/kit.yaml (a new environment's, from the bootstrap)")
     return p.parse_args(argv)
 
@@ -154,10 +246,10 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
     if a.mode != "plan":
         refuse(f"--mode {a.mode}: only plan exists yet; bootstrap mode arrives with PR-2a-3, and apply with PR-2b's approvals")
     if not ENVIRONMENT.fullmatch(a.env):
-        refuse(f"--env {a.env!r} isn't an environment name (lowercase letters, digits, - and _)")
+        refuse(f"--env {a.env!r} isn't an environment name (a lowercase letter, then letters, digits and hyphens)")
     stages = a.stages.split(",")
-    if not stages or any(s not in BUNDLES for s in stages):
-        refuse(f"--stages {a.stages!r}: each must be one of {', '.join(BUNDLES)}")
+    if not stages or any(s not in STAGES for s in stages):
+        refuse(f"--stages {a.stages!r}: each must be one of {', '.join(STAGES)}")
     built_for = built_for or package_commit()
     if not built_for:
         refuse("this copy of cap-deploy has no COMMIT: run the wheel ops/build_ops_wheel.py built for the release")
@@ -167,7 +259,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         client = WorkspaceClient()
     identity = client.current_user.me().user_name
     host = client.config.host
-    say("start", release=a.release, env=a.env, mode=a.mode, stages=[b for b in BUNDLES if b in stages], identity=identity)
+    say("start", release=a.release, env=a.env, mode=a.mode, stages=[s for s in STAGES if s in stages], identity=identity)
 
     work = Path(tempfile.mkdtemp(prefix="cap-deploy-", dir=work_root)).resolve()
     try:
@@ -202,7 +294,12 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         target = values["target"]
         say("values", target=target, bundles={b: sorted(v) for b, v in values["vars"].items()})
 
-        for bundle in [b for b in BUNDLES if b in stages]:
+        for bundle in [s for s in STAGES if s in stages]:
+            if bundle == "terraform":
+                if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner):
+                    say("done", ok=False, failed="terraform")
+                    return 1
+                continue
             for verb in (["validate", "--strict"], ["plan"]):
                 token = mint(client)
                 rc, out, err = runner(["databricks", "bundle", *verb, "-t", target],
