@@ -262,9 +262,12 @@ def test_the_bundle_values_come_from_the_release(kit):
     assert got["vars"]["evals"]["kit_commit"] == kit["commit"] and got["vars"]["core"]["ci_application_id"] == CI
 
 
-def test_the_wheels_entry_point_exits_with_the_runs_code(kit, monkeypatch):
+def test_the_wheels_entry_point_fails_the_task_only_for_a_failed_run(kit, monkeypatch):
+    """The wheel task's runner counts any SystemExit as a failure, 0 included: success returns."""
     import cap_kit_ops
 
+    monkeypatch.setattr(kit["deploy"], "main", lambda: 0)
+    assert cap_kit_ops.run() is None
     monkeypatch.setattr(kit["deploy"], "main", lambda: 1)
     with pytest.raises(SystemExit) as stop:
         cap_kit_ops.run()

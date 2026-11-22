@@ -82,10 +82,28 @@ Runs:
 - ops-tests.yml on the pull request installs the pinned Terraform, so all 24 run there (see the PR's checks).
 - Ruff is 0.15.0, both pinned in CI and the one AGENTS.md names.
 
-### On dev (plan only, as cap-ci)
-Pending: one one-time submit as cap-ci, with Austin's yes, of a release of this change. Acceptance:
-- core, admin and telemetry 0/0/0;
-- evals only the three harbor Jobs' `--kit-commit` updates (the release is of this change's commit; the eval wheel is unchanged,
-  because `ops/` isn't in its roots);
-- every validate passes, the evals plan builds its wheel from the release, and no token appears in the output;
-- the CLI runs with its telemetry off.
+### On dev (plan only, as cap-ci, with Austin's yes)
+**The anchor was computed locally.** No GitHub release exists yet, so `--release` was the hash the developer's checkout wrote for the
+release of the commit. These runs prove the plumbing: the unpack, the check, the module, the identity and host checks, and the plans.
+They don't prove the trust chain, which needs the value from a release page.
+
+- **Staging.** As cap-ci (`~/.cap-dev/tmp/m17/ops-proof.sh`), the release zip and the wheel went to
+  `/Workspace/Users/<cap-ci>/cap-scratch-m17-ops/` as workspace files (`format: RAW`; `AUTO` tried to unpack the zip as an archive).
+  - The folder's ACL: cap-ci `CAN_MANAGE` (inherited from its home) and `admins` `CAN_MANAGE` (inherited). cap-eval
+    (`6928a414…`) and cap-trial (`579e6b2f…`) have no entry, so no access.
+- **Run 1**: commit `07313b6`, release `8249077c…` (704 files), Job `1096650627731761`, run `828875348839126`, task run
+  `210353151054569`, `run_as` cap-ci, 39 s.
+  - The identity is cap-ci. The release verified with commit `07313b6`, 704 files. The CLI 1.26.0 and Terraform 1.17.1 downloads
+    matched their pins. Target `dev`.
+  - Every validate passed. Plans:
+    - core, admin and telemetry: 0/0/0 (21, 2 and 8 unchanged);
+    - evals: 3 updates (`cap_harbor_codex`, `cap_harbor_regression`, `cap_harbor_terminus`), no delete or recreate.
+
+    A cap-ci plan of the same tree shows those three updates are only `--kit-commit`, `a00089e` → `07313b6`, with the eval wheel
+    unchanged.
+  - No token in the output: 0 lines match `dkea`, `dapi…`, `eyJ…`, `Bearer …` or `DATABRICKS_TOKEN=`.
+  - **The task still ended FAILED.** `run()` ended with `sys.exit(main())`, and the wheel task's runner (IPython) counts
+    `SystemExit: 0` as a failure. Fixed: `run()` returns on success and exits 1 only on failure, as `cap_kit_evals.run` does. A test
+    covers both paths.
+- **Cleanup:** the scratch folder was deleted as cap-ci, and `workspace/get-status` no longer finds it.
+- **Run 2** (pending, Austin's yes): the same proof of the fixed commit. It must end SUCCESS with the same plans.
