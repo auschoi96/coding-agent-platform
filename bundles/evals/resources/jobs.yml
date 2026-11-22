@@ -202,7 +202,7 @@ resources:
               - --results-table
               - ${var.catalog}.cap_evals.harbor_trials
               - --kit-commit
-              - ${bundle.git.commit}
+              - ${var.kit_commit}
         # The run record that Harbor would otherwise send to PostHog (HARBOR_TELEMETRY=0), as an MLflow run in the eval experiment.
         - task_key: mlflow_run
           depends_on:
@@ -471,7 +471,7 @@ resources:
               - --results-table
               - ${var.catalog}.cap_evals.harbor_trials
               - --kit-commit
-              - ${bundle.git.commit}
+              - ${var.kit_commit}
         # The run record that Harbor would otherwise send to PostHog (HARBOR_TELEMETRY=0), as an MLflow run in the eval experiment.
         - task_key: mlflow_run
           depends_on:
@@ -628,7 +628,7 @@ resources:
               - --results-table
               - ${var.catalog}.cap_evals.harbor_trials
               - --kit-commit
-              - ${bundle.git.commit}
+              - ${var.kit_commit}
         - task_key: mlflow_run
           depends_on:
             - task_key: harbor

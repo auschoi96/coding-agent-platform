@@ -17,6 +17,15 @@ variable "repo" {
   type        = string
 }
 
+variable "kit_commit" {
+  description = <<-EOT
+    The commit a release was made from, which bundles/evals records with each trial. cap-deploy passes it: a release has no .git, so
+    the bundle's default ($${bundle.git.commit}) would be empty. A checkout's bundles use their own commit and need nothing here.
+  EOT
+  type        = string
+  default     = null
+}
+
 variable "kit_file" {
   description = "Tests only: read this kit.yaml instead of config/<environment>/kit.yaml."
   type        = string
@@ -62,11 +71,17 @@ locals {
   }
   shared = merge({ for v, k in local.shared_keys : v => lookup(local.kit, k, null) }, {
     environment = var.environment
+    kit_commit  = var.kit_commit
     # The UC secret the bootstrap writes cap-trial's OAuth secret to.
     trial_secret = try("${tostring(local.kit.catalog)}.cap_secrets.cap_trial_oauth", null)
   })
-  # Derived here, never set per bundle: one environment has one name.
-  reserved = ["environment"]
+  # Derived here or by the deploy, never set in kit.yaml.
+  reserved = {
+    environment = "set from the environment's name, not per bundle"
+    kit_commit  = "set by the deploy (the checkout's or the release's commit), not in kit.yaml"
+  }
+  # A checkout (a worktree's .git is a file) has a commit DABs reads itself; a release has no .git (build_wheel.py's rule too).
+  checkout = try(fileexists("${var.repo}/.git/HEAD"), false) || try(fileexists("${var.repo}/.git"), false)
 
   # Each declared variable's value: the environment's bundles.<b>.<k>, else the shared key, else none (its default applies).
   raw = { for b, d in local.declared : b => {
@@ -126,8 +141,10 @@ locals {
       "bundles/${b} needs ${k}: set ${contains(keys(local.shared_keys), k) ? local.shared_keys[k] : "bundles.${b}.${k}"} in ${local.kit_file}"
       if !contains(v, "default") && !contains(v, "lookup") && !contains(keys(local.vars[b]), k)
     ]]),
-    flatten([for b, m in local.own : [for k in local.reserved : "bundles.${b}.${k}: set from the environment's name, not per bundle"
-    if can(keys(m)) && contains(keys(m), k)]]),
+    flatten([for b, m in local.own : [for k, why in local.reserved : "bundles.${b}.${k}: ${why}" if can(keys(m)) && contains(keys(m), k)]]),
+    var.kit_commit == null || can(regex("^[0-9a-f]{40}$", var.kit_commit)) ? [] : ["kit_commit \"${var.kit_commit}\": a full 40-character commit SHA"],
+    contains(keys(try(local.declared.evals, {})), "kit_commit") && var.kit_commit == null && !local.checkout ? [
+    "bundles/evals needs kit_commit: ${var.repo} has no .git (a release), so pass the release's commit to this module (-var kit_commit=<sha>), whose vars give it to the bundle as BUNDLE_VAR_kit_commit"] : [],
     flatten([for b, m in local.raw : [for k, v in m : "bundles/${b} ${k}: a string, not a list or mapping" if v != null && !can(tostring(v))]]),
     flatten([for b, m in local.vars : [for k, v in m : "bundles/${b} ${k}: a value can't span lines" if strcontains(v, "\n")]]),
     fileexists(local.config_file) ? [] : ["config/${var.environment}/coding-agent-config.json doesn't exist: the environment's coding-agent config"],

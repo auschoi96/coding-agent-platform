@@ -139,3 +139,42 @@ target, `kit`, so a new environment no longer adds four `targets:` blocks to rel
   hold these answers (15 runs: the created rule for both environments, the catalog and grant rules, odd shapes, a missing config
   and kill switch, a config that isn't JSON, a kill switch that is unreadable or holds a number), and
   dev's problems stay empty.
+
+## The kit commit a release records (2026-11-22, the second small PR before PR-2a)
+The eval Jobs pass `--kit-commit` to the harbor task, which writes it into `cap_evals.harbor_trials.kit_commit` and the MLflow run.
+It was `${bundle.git.commit}`. A release has no `.git`, and as cap-ci `bundle validate -o json` of a release of `a99224d` resolved
+all three to `""`, so every trial cap-deploy runs would record no commit. That validate differed from the checkout's in those three
+values only.
+
+- **The change:**
+  - `bundles/evals` gets a variable `kit_commit`, default `${bundle.git.commit}`, and the three Jobs pass `${var.kit_commit}`.
+  - The bundle-vars module takes an optional `kit_commit`: cap-deploy will pass the release's commit, the full SHA
+    `build_wheel.py --write-manifest` prints. The module refuses:
+    - a value that isn't a full 40-character SHA, the empty string included;
+    - a repository with no `.git` (a release) whose evals bundle declares `kit_commit` but gets no value;
+    - `bundles.evals.kit_commit` in kit.yaml, which is the deploy's to set, like `environment`.
+  - Without a value, the module's `vars` leave `kit_commit` out, so a checkout gets no `BUNDLE_VAR_kit_commit` and the bundle's
+    default applies. An empty `BUNDLE_VAR_kit_commit` would replace the default and record `""`.
+  - **What the module doesn't guard:** a `bundle deploy` run by hand from a release folder skips the module and gets `""`. So
+    `harbor_job.py` refuses a `--kit-commit` that isn't a full SHA at the argument (exit 2, before Harbor runs or a row is written;
+    the verifier's finding): an empty value can't reach the append-only table by any path. Without a commit (a one-time scratch
+    submit), leave the flag out and the column is null.
+- **Git mode is unchanged:** as cap-ci, `bundle validate --strict -o json` (target `dev`) before and after gives identical resources.
+  The only difference is the new variable, whose value is the checkout's commit (`a99224d`).
+- **A release:** `bundle validate --strict` of a release copy of this change gives `""` in all three Jobs without a value. With
+  `BUNDLE_VAR_kit_commit=a99224d…`, all three get the SHA.
+- **The module:**
+  - In a normal checkout (`.git` a folder) and in a worktree (`.git` a file), dev's problems stay empty.
+  - In a release, the missing value is named; with `-var kit_commit=<sha>`, problems are empty and evals' `kit_commit` is the SHA.
+  - Tests: 18 runs (3 new, and the bad-values run gains `kit_commit`).
+  - `harbor_job.py`: `commit_sha` refuses `""`, a short SHA, uppercase and a label; `main()` exits 2 on `--kit-commit ""` (5 tests).
+  - Who passes `--kit-commit`:
+    - only the harbor tasks of `cap_harbor_regression`, `cap_harbor_codex` and `cap_harbor_terminus`, each with `${var.kit_commit}`;
+    - `cap-evals-on-change` starts the regression Job and passes no task arguments;
+    - `cap-record-trials` (`results.py`) records `kit_commit` null;
+    - config-check only reads `harbor_job.py` for pins.
+
+    The flag stays optional: left out, the column is null.
+- **What a plan shows:** the three Jobs' `--kit-commit` changes whenever the deployed commit differs from the plan's. A PR's commit
+  is never the deployed one, so every PR's bundles plan lists these three updates (#166's did, right after #165 had deployed). They
+  record which commit deployed the Jobs; a PR body names them, and a reviewer reads them as expected.

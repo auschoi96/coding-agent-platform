@@ -18,4 +18,5 @@ bundles:
     integrity_reviewers: "a@example.invalid\nb@example.invalid"
     session_reviewers: "c@example.invalid"
     environment: "staging"
+    kit_commit: "abc"
     nope: "x"

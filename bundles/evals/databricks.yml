@@ -57,6 +57,11 @@ variables:
       warehouse: cap-evals
   environment:
     description: The environment, config/<environment>/ (trials install its developer drop-ins from the clients volume).
+  kit_commit:
+    description: >-
+      The kit commit the eval Jobs record with each trial (harbor_trials.kit_commit). A checkout's own commit by default; a release has
+      no .git, so cap-deploy sets the release's commit (modules/bundle-vars refuses anything but a full SHA).
+    default: ${bundle.git.commit}
   claude_code_version:
     description: Claude Code version Harbor installs in each trial. Must equal claude_code in config/<target>/client.json (config-check).
     default: "2.1.312"

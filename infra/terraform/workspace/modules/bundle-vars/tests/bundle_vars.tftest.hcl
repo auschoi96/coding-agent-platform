@@ -15,6 +15,10 @@ run "dev_gets_the_values_its_targets_had" {
     error_message = "Dev's kit.yaml gives every bundle what it needs: ${join("; ", output.problems)}"
   }
   assert {
+    condition     = !contains(keys(output.vars.evals), "kit_commit")
+    error_message = "A checkout gets no kit_commit from here, so the bundle's default (its own commit) applies."
+  }
+  assert {
     condition     = output.target == "dev" && output.workspace_host == "https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com"
     error_message = "Dev deploys its own target, in its own workspace."
   }
@@ -163,6 +167,7 @@ run "bad_bundle_values_are_refused" {
       "bundles/evals alert_email: a string, not a list or mapping",
       "bundles/evals integrity_reviewers: a value can't span lines",
       "bundles.evals.environment: set from the environment's name",
+      "bundles.evals.kit_commit: set by the deploy",
     ] : anytrue([for p in output.problems : strcontains(p, want)])])
     error_message = "Each bad value is named: ${join("; ", output.problems)}"
   }
@@ -311,5 +316,49 @@ run "a_kill_switch_entry_that_is_not_a_name_is_named" {
   assert {
     condition     = contains(output.problems, "config/prod/kill-switch.json is missing or isn't {\"killed_model_services\": [<service names>]}")
     error_message = "A number in the kill switch is named (tolist would have turned it into \"7\"): ${join("; ", output.problems)}"
+  }
+}
+
+# kit_commit: a release has no .git, so bundles/evals' default (${bundle.git.commit}) would record "" with every trial. The fixture repo
+# has no .git, like a release; the repository's own checkout (dev's run above) needs no value and gets none.
+run "a_release_needs_the_commit_it_was_made_from" {
+  command = plan
+  variables {
+    environment = "prod"
+    repo        = "tests/fixtures/repo-models"
+  }
+  assert {
+    condition     = contains(output.problems, "bundles/evals needs kit_commit: tests/fixtures/repo-models has no .git (a release), so pass the release's commit to this module (-var kit_commit=<sha>), whose vars give it to the bundle as BUNDLE_VAR_kit_commit")
+    error_message = "A release without kit_commit is named before any deploy: ${join("; ", output.problems)}"
+  }
+  assert {
+    condition     = !contains(keys(output.vars.evals), "kit_commit")
+    error_message = "No value means no BUNDLE_VAR_kit_commit at all (an empty one would replace the bundle's default): ${jsonencode(output.vars.evals)}"
+  }
+}
+
+run "a_release_commit_goes_to_the_evals_bundle" {
+  command = plan
+  variables {
+    environment = "prod"
+    repo        = "tests/fixtures/repo-models"
+    kit_commit  = "a99224da3c0aa16c99e5e843ff9f52fe0219d6b3"
+  }
+  assert {
+    condition     = output.vars.evals.kit_commit == "a99224da3c0aa16c99e5e843ff9f52fe0219d6b3" && length([for p in output.problems : p if strcontains(p, "kit_commit")]) == 0
+    error_message = "The release's commit is the evals bundle's kit_commit: ${join("; ", output.problems)}"
+  }
+}
+
+run "a_commit_that_is_not_a_full_sha_is_refused" {
+  command = plan
+  variables {
+    environment = "prod"
+    repo        = "tests/fixtures/repo-models"
+    kit_commit  = "a99224d"
+  }
+  assert {
+    condition     = contains(output.problems, "kit_commit \"a99224d\": a full 40-character commit SHA")
+    error_message = "A short or empty commit is refused: ${join("; ", output.problems)}"
   }
 }
