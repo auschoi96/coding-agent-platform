@@ -119,20 +119,30 @@ Each release was written locally by the reviewed checkout's `build_wheel.py --wr
 release, and its zip was uploaded with the Files API. Every run was a one-time notebook task on serverless, which ran Python 3.10.12
 with zlib 1.2.11.
 
-1. **Intake, on the release of head `9a84048`** (anchor `8bfe93b0…`, 707 files). Run `1030603586997793`: check, prepare, prepare.
+1. **Intake, on the release of head `9a84048`** (anchor `8bfe93b0064d865503e126be5558404ca3d6631a875f11edfa33fb50218d6bbc`,
+   707 files). Run `1030603586997793`: check, prepare, prepare.
    - check: release OK, notebook OK, both stores TODO.
-   - The first prepare: both stores DONE.
+   - The first prepare: both stores DONE, in `releases/8bfe93b0…/`.
    - The second prepare: both ALREADY. It rebuilt the wheel, and got the same bytes.
-2. **Two refusals.** Each was the head's release with the original MANIFEST and one file changed, alone in the volume.
+2. **Two refusals.** Each was the head's release with the original MANIFEST and one file changed. It was the only upload in the
+   volume's top level: the good upload had been removed. Item 1's stored copies stayed in `releases/8bfe93b0…/`.
    - A changed `ops/cap_kit_ops/deploy.py` (run `1104604828919271`): STOP, "the release doesn't check out: build_wheel:
      ops/cap_kit_ops/deploy.py doesn't match MANIFEST's SHA-256: the file changed after the release was made".
-   - A changed `evals/harbor/build_wheel.py` (run `48332268354414`): STOP, "the release's evals/harbor/build_wheel.py isn't the one its
-     MANIFEST lists". The planted first line would have stopped the run with "the planted verifier ran", and it never appeared.
-   - Neither stored anything, and the stored copies' SHA-256s were the same before and after.
-3. **Intake again, on the release of head `6a24577`**, which differs from `9a84048` only in ops-tests.yml and release.yml; the notebook
-   is byte-identical. Run `92909548721561`: check, prepare, prepare gave TODO, then DONE, then ALREADY.
+   - A changed `evals/harbor/build_wheel.py`, with `raise SystemExit('the planted verifier ran')` as its new first line (run
+     `48332268354414`): STOP, "the release's evals/harbor/build_wheel.py isn't the one its MANIFEST lists".
+     - What's observed: the run returned its exit value, ending in that STOP.
+     - What's inferred from the code path: had the planted line run, its SystemExit would have escaped main() (the exec sits outside
+       check_release's `except SystemExit`). The run would then have ended after the printed rows, with no exit value. So the line
+       never ran.
+   - Neither stored anything.
+   - `releases/8bfe93b0…/` was downloaded before the first refusal and after the second (`databricks fs cp -r`, then `shasum -a 256`
+     on each file). The two lists were equal: zip `abd493dc…`, wheel `2fb82836…`.
+3. **Intake again, on the release of head `6a24577`** (anchor `568a7897eb866bea982af2a9a8b4c0aa4e1a1b20b2830e9d8392ec26b3eafc43`,
+   707 files). It differs from `9a84048` only in ops-tests.yml and release.yml: the notebook is byte-identical, and the anchor differs
+   because those files are in the release. Run `92909548721561`: check, prepare, prepare gave TODO, then DONE, then ALREADY.
 4. **The wheel against release.yml's build.** On a pull request, release.yml builds the merge commit (`826f270`), not the head, so
-   the comparable release is that commit's. The notebook ran prepare on it (run `504326148287379`):
+   the comparable release is that commit's. The notebook ran prepare on it (run `504326148287379`). CI's side is release.yml's check
+   job on `6a24577`'s pull_request run, GitHub Actions run `45013629723`, read from its Summary step's log line:
 
    | | the bootstrap (serverless) | release.yml's check job |
    |---|---|---|
@@ -141,7 +151,18 @@ with zlib 1.2.11.
    | wheel RECORD SHA-256 | `2e14c98e99268c7dc828882455d9f364b404c4406e00d2f54a947583d703c4a5` | the same |
    | wheel file SHA-256 | `53afb336d57b061726676a93e9991b0ad279c26e4e94a121c58a08eb79a3d8f1` | the same |
 
-   The RECORD hashes are equal, which is the pass condition. The file bytes are equal too, across both Python and zlib versions. A
-   local build on macOS (Python 3.12.5, zlib 1.2.13) gave the same wheel for `9a84048`.
-5. **Afterwards:** the uploads, the stored copies of all three releases, the tampered zips and the imported notebook were deleted, and
+   - The RECORD hashes are equal, which is the pass condition.
+   - The file bytes were equal too, in this one observation (zlib 1.2.11 against 1.3). That's not a guarantee: file bytes depend on
+     zlib, which is why RECORD is the comparison.
+   - A second pair, for `9a84048`: the serverless build (item 1) and a local build on macOS (Python 3.12.5, zlib 1.2.13) gave the same
+     file (`2fb82836…`) and RECORD (`e9c1c1d2…`).
+5. **CI at the final head `bb0aa75`:**
+   - ops-tests run `45014039642`: both jobs passed, `test` (Python 3.12) and `bootstrap-on-python-3-10`. The 3.10 job also passed at
+     `6a24577` (run `45013629623`).
+   - release: run `45014039676` (pull_request) and run `45014035572` (workflow_dispatch on the branch) passed.
+   - config-check: run `45014039632` passed.
+6. **Not shown here: cap-deploy's own Python.** The notebook builds cap-deploy's wheel on Python 3.10, but the wheel declares
+   `Requires-Python: >=3.12`. So the cap-deploy Job that PR-4b creates must pin a serverless environment with Python 3.12, as
+   PR-2a-1's dev runs did (`environment_version` 4).
+7. **Afterwards:** the uploads, the stored copies of all three releases, the tampered zips and the imported notebook were deleted, and
    the deletion checked. Only `cap_ops.releases`, empty and the admin's, stays for 4a-2.
