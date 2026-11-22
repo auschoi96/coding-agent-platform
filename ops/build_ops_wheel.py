@@ -7,8 +7,9 @@ The wheel holds:
 - the release's COMMIT as cap_kit_ops/COMMIT, so cap-deploy refuses any other release.
 
 Every file but COMMIT and the metadata is byte for byte a file the release's MANIFEST lists. The files come through
-build_wheel.repo_files in manifest mode, which checks each against MANIFEST, so the bootstrap can check the wheel against the
-release it came with. Run it from the reviewed checkout (release.yml), on a release folder that --verify-release has checked.
+build_wheel.repo_files in manifest mode, which checks each against MANIFEST. Run it on a release folder that --verify-release has
+checked: release.yml runs it from the reviewed checkout, as a build test, and the bootstrap notebook (ops/bootstrap.py) runs the
+release's own copy, once it has checked that release against the anchor the admin typed. The wheel isn't published.
 
     python3 ops/build_ops_wheel.py --release <verified release folder> --out <dir>
 """

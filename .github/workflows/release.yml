@@ -1,7 +1,8 @@
 # The kit's release (M17 PR-0): a zip of one commit's files plus COMMIT and MANIFEST, and MANIFEST's SHA-256, the release's only anchor
 # (evals/harbor/build_wheel.py). cap-deploy checks a release against that hash before anything in it runs. Hosted runner, no workspace
 # access. A pull request that changes the writer builds and checks a release; a v* tag on a commit of main publishes one; a manual run
-# builds and checks the ref it's dispatched on, and never publishes.
+# builds and checks the ref it's dispatched on, and never publishes. A release is the zip and its anchor only: the bootstrap notebook
+# (ops/bootstrap.py) builds cap-deploy's wheel from the release it has verified, so no second artifact needs its own check.
 name: release
 
 on:
@@ -22,7 +23,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       manifest_sha256: ${{ steps.write.outputs.manifest_sha256 }}
-      ops_wheel_sha256: ${{ steps.ops.outputs.sha256 }}
     steps:
       # Full history, so a tag's commit can be checked against main; no stored credential, since nothing here pushes.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -56,12 +56,16 @@ jobs:
             python3 evals/harbor/build_wheel.py --out "$RUNNER_TEMP/checkout-wheel$kt" $kt
             cmp "$RUNNER_TEMP"/release-wheel$kt/*.whl "$RUNNER_TEMP"/checkout-wheel$kt/*.whl
           done
-      # cap-deploy's wheel, from the verified release: its files are the release's own, plus its COMMIT (ops/build_ops_wheel.py).
+      # cap-deploy's wheel builds from the verified release, as the bootstrap builds it: its files are the release's own, plus its COMMIT
+      # (ops/build_ops_wheel.py). Not published. The summary shows its RECORD's SHA-256, which the bootstrap shows for its own build: the
+      # wheel's bytes depend on zlib, its RECORD (every member's SHA-256) doesn't.
       - name: Build cap-deploy's wheel from it
         id: ops
         run: |
           python3 ops/build_ops_wheel.py --release "$RUNNER_TEMP/unpacked" --out "$RUNNER_TEMP/ops"
           echo "sha256=$(sha256sum "$RUNNER_TEMP"/ops/cap_kit_ops-*.whl | cut -c1-64)" >> "$GITHUB_OUTPUT"
+          echo "record=$(unzip -p "$RUNNER_TEMP"/ops/cap_kit_ops-*.whl '*.dist-info/RECORD' | sha256sum | cut -c1-64)" >> "$GITHUB_OUTPUT"
+          echo "python=$(python3 -c 'import sys, zlib; print(sys.version.split()[0], "zlib", zlib.ZLIB_RUNTIME_VERSION)')" >> "$GITHUB_OUTPUT"
       - name: A changed release is refused
         env:
           ANCHOR: ${{ steps.write.outputs.manifest_sha256 }}
@@ -77,7 +81,14 @@ jobs:
       - name: Summary
         env:
           ANCHOR: ${{ steps.write.outputs.manifest_sha256 }}
-        run: echo "Release of $(git rev-parse HEAD), MANIFEST SHA-256 \`$ANCHOR\`" >> "$GITHUB_STEP_SUMMARY"
+          OPS: ${{ steps.ops.outputs.sha256 }}
+          RECORD: ${{ steps.ops.outputs.record }}
+          PY: ${{ steps.ops.outputs.python }}
+        run: |
+          {
+            echo "Release of $(git rev-parse HEAD), MANIFEST SHA-256 \`$ANCHOR\`."
+            echo "cap-deploy's wheel built from it (Python $PY): RECORD SHA-256 \`$RECORD\`, file SHA-256 \`$OPS\`."
+          } | tee -a "$GITHUB_STEP_SUMMARY"  # in the log too, which the API can read: a job summary it can't
 
   publish:
     if: github.ref_type == 'tag'
@@ -100,7 +111,6 @@ jobs:
         id: write
         env:
           CHECKED: ${{ needs.check.outputs.manifest_sha256 }}
-          CHECKED_OPS: ${{ needs.check.outputs.ops_wheel_sha256 }}
         run: |
           sha=$(git rev-parse HEAD)
           out="$RUNNER_TEMP/release" && mkdir -p "$out"
@@ -108,14 +118,10 @@ jobs:
           anchor=$(cut -c1-64 "$out/cap-kit-${sha:0:12}.manifest.sha256")
           [ "$anchor" = "$CHECKED" ] || { echo "::error::MANIFEST SHA-256 $anchor isn't the checked $CHECKED"; exit 1; }
           python3 evals/harbor/build_wheel.py --verify-release "$out/cap-kit-${sha:0:12}.zip" --expect "$anchor" --into "$RUNNER_TEMP/unpacked"
-          python3 ops/build_ops_wheel.py --release "$RUNNER_TEMP/unpacked" --out "$out"
-          ops=$(sha256sum "$out/cap_kit_ops-0.1.0+${sha:0:12}-py3-none-any.whl" | cut -c1-64)
-          [ "$ops" = "$CHECKED_OPS" ] || { echo "::error::cap-deploy's wheel $ops isn't the checked $CHECKED_OPS"; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "anchor=$anchor" >> "$GITHUB_OUTPUT"
           echo "zip=$out/cap-kit-${sha:0:12}.zip" >> "$GITHUB_OUTPUT"
           echo "anchor_file=$out/cap-kit-${sha:0:12}.manifest.sha256" >> "$GITHUB_OUTPUT"
-          echo "ops_wheel=$out/cap_kit_ops-0.1.0+${sha:0:12}-py3-none-any.whl" >> "$GITHUB_OUTPUT"
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -123,7 +129,6 @@ jobs:
           ANCHOR: ${{ steps.write.outputs.anchor }}
           ZIP: ${{ steps.write.outputs.zip }}
           ANCHOR_FILE: ${{ steps.write.outputs.anchor_file }}
-          OPS_WHEEL: ${{ steps.write.outputs.ops_wheel }}
         run: |
-          gh release create "$GITHUB_REF_NAME" "$ZIP" "$ANCHOR_FILE" "$OPS_WHEEL" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+          gh release create "$GITHUB_REF_NAME" "$ZIP" "$ANCHOR_FILE" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
             --notes "Commit $SHA. MANIFEST SHA-256, the release's anchor (cap-deploy's \`release\` parameter): $ANCHOR"

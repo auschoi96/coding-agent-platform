@@ -1,6 +1,6 @@
-# Tests for cap-deploy (ops/), the kit-operations custom-code exception's condition (AGENTS.md, Rules): pytest on a release of this
-# tree with the workspace and the CLI faked, plus the real bundle-vars module read with the pinned Terraform, and ruff. Hosted runner,
-# no workspace access.
+# Tests for cap-deploy and the bootstrap notebook (ops/), the kit-operations custom-code exception's condition (AGENTS.md, Rules):
+# pytest on a release of this tree with the workspace and the CLI faked, plus the real bundle-vars module read with the pinned
+# Terraform, and ruff. Hosted runner, no workspace access.
 name: ops-tests
 
 on:
@@ -28,7 +28,7 @@ permissions:
 
 jobs:
   test:
-    # Ubuntu 24.04's python3 is 3.12, the serverless environment's.
+    # Ubuntu 24.04's python3 is 3.12, the serverless Job environment's (cap-deploy's).
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,8 +43,26 @@ jobs:
           PIP_DISABLE_PIP_VERSION_CHECK: "1"
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install -q pytest==8.4.2 ruff==0.15.0
+          # The SDK is the one ops/bootstrap.py installs (its %pip cell).
+          .venv/bin/pip install -q pytest==8.4.2 ruff==0.15.0 databricks-sdk==0.168.0
       - name: Ruff
         run: .venv/bin/ruff check ops/
       - name: Tests
         run: .venv/bin/python -m pytest -q -p no:cacheprovider ops/tests
+
+  bootstrap-on-python-3-10:
+    # Serverless notebooks ran the bootstrap on Python 3.10.12 (docs/evidence/m17-bootstrap.md): Ubuntu 22.04's python3.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the test tools
+        env:
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+        run: |
+          python3 --version
+          python3 -m venv .venv
+          .venv/bin/pip install -q pytest==8.4.2 databricks-sdk==0.168.0
+      - name: The bootstrap's tests
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider ops/tests/test_bootstrap.py
