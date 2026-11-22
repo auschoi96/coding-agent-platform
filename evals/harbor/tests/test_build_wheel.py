@@ -1,5 +1,6 @@
-"""build_wheel's file list: what the eval wheel's tree.zip carries from a git checkout or from a release (MANIFEST), and what it leaves
-out. A release of a commit must build the wheel its checkout builds, byte for byte: cap-deploy builds from releases, which have no .git."""
+"""build_wheel: what the eval wheel's tree.zip carries from a git checkout or from a release (MANIFEST), and what it leaves out; and the
+release itself (M17 PR-0): written from a commit, checked against its anchor, unpacked safely. A release of a commit must build the wheel
+its checkout builds, byte for byte: cap-deploy builds from releases, which have no .git."""
 
 import hashlib
 import io
@@ -69,10 +70,16 @@ def extract(tar: bytes, dest, strip_bits: bool):
 
 
 def release(repo, dest, commit="HEAD"):
-    """What PR-0's release carries: `git archive` of the commit, with every executable bit lost, plus the commit's MANIFEST."""
-    out = extract(git(repo, "archive", "--format=tar", commit), dest, strip_bits=True)
-    build_wheel.write_manifest(repo, out / build_wheel.MANIFEST, commit)
-    return out
+    """A release as cap-deploy gets it: the zip written from the commit and unpacked by unpack_release, which keeps no executable bit
+    (the bit must come from MANIFEST)."""
+    archive = dest.with_name(dest.name + ".zip")
+    build_wheel.write_release(repo, archive, commit)
+    build_wheel.unpack_release(archive, dest)
+    return dest
+
+
+def anchor(rel) -> str:
+    return hashlib.sha256((rel / build_wheel.MANIFEST).read_bytes()).hexdigest()
 
 
 def manifest_lines(rel):
@@ -122,7 +129,7 @@ def test_a_release_builds_the_same_wheel_as_its_commit(tmp_path):
         from_git = build_wheel.build(repo, tmp_path / f"git-{kit_tests}", kit_tests)
         from_release = build_wheel.build(rel, tmp_path / f"rel-{kit_tests}", kit_tests)
         assert from_git.name == from_release.name and from_git.read_bytes() == from_release.read_bytes()
-    assert tree_modes(from_release)[SOLVE] == 0o755 and (rel / SOLVE).stat().st_mode & 0o777 == 0o644
+    assert tree_modes(from_release)[SOLVE] == 0o755 and (rel / SOLVE).stat().st_mode & 0o111 == 0
 
 
 def test_a_checkout_takes_the_executable_bit_from_the_index(tmp_path):
@@ -243,20 +250,21 @@ def test_the_manifest_describes_the_commit_and_nothing_else(tmp_path):
     repo = committed(tmp_path / "repo")
     (repo / JOB).write_text("print('an uncommitted edit')\n")
     git(repo, "add", JOB)  # staged too: neither the index nor the working tree reaches MANIFEST
-    one, two = tmp_path / "one", tmp_path / "two"
 
-    sha, count = build_wheel.write_manifest(repo, one, "HEAD")
-    build_wheel.write_manifest(repo, two, sha)
+    sha, files, one = build_wheel.release_files(repo, "HEAD")
+    _, _, two = build_wheel.release_files(repo, sha)
 
-    assert one.read_bytes() == two.read_bytes() and count == len(BASE) and sha == git(repo, "rev-parse", "HEAD").decode().strip()
-    lines = one.read_text().split("\n")[:-1]
+    assert one == two and len(files) == len(BASE) + 1 and sha == git(repo, "rev-parse", "HEAD").decode().strip()
+    lines = one.decode().split("\n")[:-1]
     assert lines == sorted(lines, key=lambda line: line.split(" ", 2)[2])
     assert f"100644 {hashlib.sha256(BASE[JOB].encode()).hexdigest()} {JOB}" in lines
     assert f"100755 {hashlib.sha256(BASE[SOLVE].encode()).hexdigest()} {SOLVE}" in lines
-    assert "config/dev/kit.yaml" in one.read_text()  # every tracked file: the roots and filters apply when a release is built
+    commit_sha256 = hashlib.sha256((sha + "\n").encode()).hexdigest()
+    assert f"100644 {commit_sha256} COMMIT" in lines  # COMMIT is bound to the anchor
+    assert "config/dev/kit.yaml" in one.decode()  # every tracked file: the roots and filters apply when a release is built
 
 
-@pytest.mark.parametrize("case", ["symlink", "submodule", "root MANIFEST"])
+@pytest.mark.parametrize("case", ["symlink", "submodule", "root MANIFEST", "root COMMIT"])
 def test_the_manifest_writer_refuses_what_a_release_cant_carry(tmp_path, case):
     repo = committed(tmp_path / "repo")
     if case == "symlink":
@@ -266,18 +274,20 @@ def test_the_manifest_writer_refuses_what_a_release_cant_carry(tmp_path, case):
         head = git(repo, "rev-parse", "HEAD").decode().strip()
         git(repo, "update-index", "--add", "--cacheinfo", f"160000,{head},skills/vendored")
     else:
-        (repo / "MANIFEST").write_text("tracked\n")
-        git(repo, "add", "MANIFEST")
+        name = case.split()[1]
+        (repo / name).write_text("tracked\n")
+        git(repo, "add", name)
     git(repo, "commit", "-qm", case)
 
-    with pytest.raises(SystemExit, match={"symlink": "is a symlink", "submodule": "is a submodule", "root MANIFEST": "rename it"}[case]):
-        build_wheel.write_manifest(repo, tmp_path / "MANIFEST", "HEAD")
+    with pytest.raises(SystemExit, match={"symlink": "is a symlink", "submodule": "is a submodule"}.get(case, "rename it")):
+        build_wheel.write_release(repo, tmp_path / "r.zip", "HEAD")
+    assert not (tmp_path / "r.zip").exists()  # refused before anything is written
 
 
-def test_commit_goes_with_write_manifest_only(tmp_path):
+def test_commit_goes_with_write_release_only(tmp_path):
     run = subprocess.run([sys.executable, build_wheel.__file__, "--out", str(tmp_path), "--commit", "HEAD"], capture_output=True, text=True)
 
-    assert run.returncode == 2 and "--commit goes with --write-manifest" in run.stderr
+    assert run.returncode == 2 and "--commit goes with --write-release" in run.stderr
 
 
 def test_the_kit_builds_the_same_wheel_from_a_release_of_head(tmp_path):
@@ -287,9 +297,10 @@ def test_the_kit_builds_the_same_wheel_from_a_release_of_head(tmp_path):
     checkout = extract(tar, tmp_path / "checkout", strip_bits=False)
     subprocess.run(["git", "init", "-q", str(checkout)], check=True)
     git(checkout, "add", "-A", "-f")
-    rel = extract(tar, tmp_path / "release", strip_bits=True)
-    build_wheel.write_manifest(REPO, rel / build_wheel.MANIFEST, "HEAD")
+    rel = release(REPO, tmp_path / "release")
+    sha, count = build_wheel.verify_release(rel, anchor(rel))
     paths = [line.split(" ", 2)[2] for line in manifest_lines(rel)]
+    assert sha == git(REPO, "rev-parse", "HEAD").decode().strip() and count == len(paths)
 
     for kit_tests in (False, True):
         roots = build_wheel.ROOTS + (build_wheel.KIT_TEST_ROOTS if kit_tests else [])
@@ -297,3 +308,130 @@ def test_the_kit_builds_the_same_wheel_from_a_release_of_head(tmp_path):
         from_release = build_wheel.build(rel, tmp_path / f"rel-{kit_tests}", kit_tests)
         assert from_git.read_bytes() == from_release.read_bytes()
         assert tree_files(from_release) == {p for p in paths if build_wheel.wanted(p, roots)}
+
+
+def test_a_release_verifies_against_its_published_anchor(tmp_path):
+    repo = committed(tmp_path / "repo")
+    archive = tmp_path / "cap-kit.zip"
+    sha, published, count = build_wheel.write_release(repo, archive, "HEAD")
+
+    assert (tmp_path / "cap-kit.manifest.sha256").read_text() == f"{published}  MANIFEST\n"
+    rel = tmp_path / "unpacked"
+    build_wheel.unpack_release(archive, rel)
+    assert build_wheel.verify_release(rel, published) == (sha, count) and count == len(BASE) + 1
+    again = tmp_path / "again.zip"
+    build_wheel.write_release(repo, again, sha)
+    assert again.read_bytes() == archive.read_bytes()  # fixed times and order: the same commit gives the same zip
+
+
+def tampered(rel, how):
+    """Each way a release in the volume could differ from what was published; returns the anchor to check against."""
+    published = anchor(rel)
+    if how == "wrong anchor":
+        return "0" * 64
+    if how == "changed file":
+        (rel / JOB).write_text("print('changed')\n")
+    elif how == "missing file":
+        (rel / JOB).unlink()
+    elif how == "extra file":
+        (rel / "evals/harbor/extra.py").write_text("print('not released')\n")
+    elif how == "symlink":
+        os.symlink("harbor_job.py", rel / "evals/harbor/link.py")
+    elif how == "empty folder":
+        (rel / "evals/harbor/empty").mkdir()
+    elif how == "other commit":  # a 40-hex value, but not the writer's: COMMIT's line in MANIFEST no longer matches
+        (rel / "COMMIT").write_text("0" * 40 + "\n")
+    elif how in ("COMMIT not listed", "COMMIT not a SHA"):  # MANIFEST rewritten consistently: the anchor would have to be the new one
+        lines = [line for line in manifest_lines(rel) if not line.endswith(" COMMIT")]
+        if how == "COMMIT not a SHA":
+            (rel / "COMMIT").write_text("main\n")
+            line = "100644 " + hashlib.sha256(b"main\n").hexdigest() + " COMMIT"
+            lines = sorted(lines + [line], key=lambda entry: entry.split(" ", 2)[2])
+        else:
+            (rel / "COMMIT").unlink()
+        (rel / build_wheel.MANIFEST).write_text("\n".join(lines) + "\n")
+        return anchor(rel)
+    return published
+
+
+RELEASE_REFUSALS = {
+    "wrong anchor": "isn't the release's published",
+    "changed file": "doesn't match MANIFEST's SHA-256",
+    "missing file": "the release doesn't have it",
+    "extra file": "isn't in MANIFEST",
+    "symlink": "is a symlink",
+    "empty folder": "holds no file MANIFEST lists",
+    "other commit": "COMMIT doesn't match MANIFEST's SHA-256",
+    "COMMIT not listed": "doesn't list COMMIT",
+    "COMMIT not a SHA": "isn't a full commit SHA",
+}
+
+
+@pytest.mark.parametrize("how", RELEASE_REFUSALS)
+def test_a_release_that_differs_from_what_was_published_is_refused(tmp_path, how):
+    rel = release(committed(tmp_path / "repo"), tmp_path / "release")
+    expect = tampered(rel, how)
+
+    with pytest.raises(SystemExit, match=RELEASE_REFUSALS[how]):
+        build_wheel.verify_release(rel, expect)
+
+
+@pytest.mark.filterwarnings("ignore:Duplicate name")
+@pytest.mark.parametrize("names, message", [
+    (["a.txt", "a.txt"], "holds a.txt twice"),
+    (["../x"], "isn't a plain path"),
+    (["/etc/x"], "isn't a plain path"),
+    (["a\\b"], "isn't a plain path"),
+    (["a//b"], "isn't a plain path"),
+    (["a/\x01b"], "has a control character"),
+    (["a\x00b"], "has a control character"),  # zipfile's filename would read "a"; the raw name keeps the NUL
+    (["a", "a/"], "holds a twice"),
+    (["a/", "a"], "holds a twice"),
+    (["a", "a/b"], "holds a as both a file and a folder"),
+])
+def test_a_zip_with_an_unsafe_name_is_refused_before_anything_is_unpacked(tmp_path, names, message):
+    archive = tmp_path / "bad.zip"
+    with zipfile.ZipFile(archive, "w") as z:
+        for name in names:
+            z.writestr(zipfile.ZipInfo(name.replace("\x00", "Q")), b"x")  # zipfile's writer would cut the name at a NUL
+    archive.write_bytes(archive.read_bytes().replace(b"aQb", b"a\x00b"))  # so it goes into the stored names byte for byte
+
+    with pytest.raises(SystemExit, match=message):
+        build_wheel.unpack_release(archive, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_release_unpacks_only_into_a_new_folder(tmp_path):
+    repo = committed(tmp_path / "repo")
+    build_wheel.write_release(repo, tmp_path / "r.zip", "HEAD")
+    (tmp_path / "taken").mkdir()
+
+    with pytest.raises(SystemExit, match="exists: a release unpacks into a new folder"):
+        build_wheel.unpack_release(tmp_path / "r.zip", tmp_path / "taken")
+
+
+def test_a_folder_the_check_cannot_read_is_refused_not_skipped(tmp_path):
+    """Search permission without read lets listed files open while the walk can't list the folder: an extra file there must not
+    pass unseen. (As root the folder stays readable, and the extra file is refused for itself.)"""
+    rel = release(committed(tmp_path / "repo"), tmp_path / "release")
+    (rel / "evals/harbor/extra.py").write_text("print('hidden')\n")
+    folder = rel / "evals/harbor"
+    folder.chmod(0o311)
+    try:
+        with pytest.raises(SystemExit, match="can't read|isn't in MANIFEST"):
+            build_wheel.verify_release(rel, anchor(rel))
+    finally:
+        folder.chmod(0o755)
+
+
+def test_the_cli_verifies_a_zip_and_refuses_the_wrong_anchor(tmp_path):
+    repo = committed(tmp_path / "repo")
+    archive = tmp_path / "cap-kit.zip"
+    sha, published, count = build_wheel.write_release(repo, archive, "HEAD")
+    cli = [sys.executable, build_wheel.__file__, "--verify-release", str(archive), "--expect"]
+
+    ok = subprocess.run([*cli, published], capture_output=True, text=True)
+    bad = subprocess.run([*cli, "0" * 64], capture_output=True, text=True)
+
+    assert ok.returncode == 0 and f"commit {sha}, {count} files" in ok.stdout
+    assert bad.returncode == 1 and "isn't the release's published" in bad.stderr

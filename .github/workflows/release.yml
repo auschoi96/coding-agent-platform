@@ -1,0 +1,115 @@
+# The kit's release (M17 PR-0): a zip of one commit's files plus COMMIT and MANIFEST, and MANIFEST's SHA-256, the release's only anchor
+# (evals/harbor/build_wheel.py). cap-deploy checks a release against that hash before anything in it runs. Hosted runner, no workspace
+# access. A pull request that changes the writer builds and checks a release; a v* tag on a commit of main publishes one; a manual run
+# builds and checks the ref it's dispatched on, and never publishes.
+name: release
+
+on:
+  pull_request:
+    paths:
+      - "evals/harbor/build_wheel.py"
+      - ".github/workflows/release.yml"
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      manifest_sha256: ${{ steps.write.outputs.manifest_sha256 }}
+    steps:
+      # Full history, so a tag's commit can be checked against main; no stored credential, since nothing here pushes.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The writer and the verifier below are this commit's own build_wheel.py, so they must be reviewed code: a release is cut only
+      # from a commit on main, never from a tag on an unreviewed commit.
+      - name: A tag names a commit on main
+        if: github.ref_type == 'tag'
+        run: |
+          git merge-base --is-ancestor HEAD origin/main \
+            || { echo "::error::$GITHUB_REF_NAME isn't a commit on main: a release is built from reviewed code only"; exit 1; }
+      - name: Write the release
+        id: write
+        run: |
+          sha=$(git rev-parse HEAD)
+          out="$RUNNER_TEMP/release" && mkdir -p "$out"
+          python3 evals/harbor/build_wheel.py --write-release "$out/cap-kit-${sha:0:12}.zip" --commit "$sha"
+          echo "manifest_sha256=$(cut -c1-64 "$out/cap-kit-${sha:0:12}.manifest.sha256")" >> "$GITHUB_OUTPUT"
+          echo "zip=$out/cap-kit-${sha:0:12}.zip" >> "$GITHUB_OUTPUT"
+      - name: It verifies against its anchor
+        env:
+          ZIP: ${{ steps.write.outputs.zip }}
+          ANCHOR: ${{ steps.write.outputs.manifest_sha256 }}
+        run: python3 evals/harbor/build_wheel.py --verify-release "$ZIP" --expect "$ANCHOR" --into "$RUNNER_TEMP/unpacked"
+      - name: Its eval wheels equal this checkout's
+        run: |
+          for kt in "" --kit-tests; do
+            python3 evals/harbor/build_wheel.py --repo "$RUNNER_TEMP/unpacked" --out "$RUNNER_TEMP/release-wheel$kt" $kt
+            python3 evals/harbor/build_wheel.py --out "$RUNNER_TEMP/checkout-wheel$kt" $kt
+            cmp "$RUNNER_TEMP"/release-wheel$kt/*.whl "$RUNNER_TEMP"/checkout-wheel$kt/*.whl
+          done
+      - name: A changed release is refused
+        env:
+          ANCHOR: ${{ steps.write.outputs.manifest_sha256 }}
+        run: |
+          cp -R "$RUNNER_TEMP/unpacked" "$RUNNER_TEMP/changed"
+          echo "changed after the release" >> "$RUNNER_TEMP/changed/README.md"
+          if python3 evals/harbor/build_wheel.py --verify-release "$RUNNER_TEMP/changed" --expect "$ANCHOR" 2> "$RUNNER_TEMP/refusal"; then
+            echo "::error::a changed release verified"; exit 1
+          fi
+          cat "$RUNNER_TEMP/refusal"
+          grep -q "README.md doesn't match MANIFEST's SHA-256" "$RUNNER_TEMP/refusal" \
+            || { echo "::error::the changed release failed for another reason"; exit 1; }
+      - name: Summary
+        env:
+          ANCHOR: ${{ steps.write.outputs.manifest_sha256 }}
+        run: echo "Release of $(git rev-parse HEAD), MANIFEST SHA-256 \`$ANCHOR\`" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Again here, since this job holds contents: write: a shallow checkout fails it, so fetch-depth stays 0.
+      - name: A tag names a commit on main
+        run: |
+          git merge-base --is-ancestor HEAD origin/main \
+            || { echo "::error::$GITHUB_REF_NAME isn't a commit on main: a release is built from reviewed code only"; exit 1; }
+      # The same commit gives the same MANIFEST, so this is the release the check job verified, or the run stops.
+      - name: Write the release again
+        id: write
+        env:
+          CHECKED: ${{ needs.check.outputs.manifest_sha256 }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          out="$RUNNER_TEMP/release" && mkdir -p "$out"
+          python3 evals/harbor/build_wheel.py --write-release "$out/cap-kit-${sha:0:12}.zip" --commit "$sha"
+          anchor=$(cut -c1-64 "$out/cap-kit-${sha:0:12}.manifest.sha256")
+          [ "$anchor" = "$CHECKED" ] || { echo "::error::MANIFEST SHA-256 $anchor isn't the checked $CHECKED"; exit 1; }
+          python3 evals/harbor/build_wheel.py --verify-release "$out/cap-kit-${sha:0:12}.zip" --expect "$anchor"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "anchor=$anchor" >> "$GITHUB_OUTPUT"
+          echo "zip=$out/cap-kit-${sha:0:12}.zip" >> "$GITHUB_OUTPUT"
+          echo "anchor_file=$out/cap-kit-${sha:0:12}.manifest.sha256" >> "$GITHUB_OUTPUT"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.write.outputs.sha }}
+          ANCHOR: ${{ steps.write.outputs.anchor }}
+          ZIP: ${{ steps.write.outputs.zip }}
+          ANCHOR_FILE: ${{ steps.write.outputs.anchor_file }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$ZIP" "$ANCHOR_FILE" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "Commit $SHA. MANIFEST SHA-256, the release's anchor (cap-deploy's \`release\` parameter): $ANCHOR"
