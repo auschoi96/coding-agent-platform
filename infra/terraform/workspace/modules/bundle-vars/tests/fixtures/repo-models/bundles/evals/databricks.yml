@@ -5,6 +5,9 @@ variables:
     description: x
   environment:
     description: x
+  kit_commit:
+    description: x
+    default: ${bundle.git.commit}
 targets:
   kit:
     workspace:

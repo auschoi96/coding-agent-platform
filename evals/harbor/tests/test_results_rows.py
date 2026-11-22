@@ -1,8 +1,10 @@
 """cap_harbor.results.trial_rows (one harbor_trials row per trial, from Harbor's own TrialResult model) and harbor_job's to_rerun and scrub,
 on a synthetic run directory: <run>/<job>/<trial>/result.json, plus <run>/excluded/<trial>/ for a replaced attempt."""
 
+import argparse
 import hashlib
 import json
+import sys
 from datetime import datetime, timedelta, timezone
 
 import harbor_job
@@ -188,3 +190,19 @@ def test_model_mismatches_compare_each_trial_with_the_model_its_row_records(tmp_
     assert model_mismatches(run) == [
         "2026-01-01__00-00-00/suffix__1: asked cat.cap_gateway.coding_codex, ran cat.cap_gateway.coding_codex[1m]",
         "2026-01-01__00-00-00/wrong__1: asked cat.cap_gateway.coding_codex, ran cat.cap_gateway.coding_default"]
+
+
+@pytest.mark.parametrize("value", ["", "a99224d", "A99224DA3C0AA16C99E5E843FF9F52FE0219D6B3", "m6-regression-gate-test"])
+def test_kit_commit_must_be_a_full_sha(value):
+    with pytest.raises(argparse.ArgumentTypeError):
+        harbor_job.commit_sha(value)
+    assert harbor_job.commit_sha("a99224da3c0aa16c99e5e843ff9f52fe0219d6b3") == "a99224da3c0aa16c99e5e843ff9f52fe0219d6b3"
+
+
+def test_an_empty_kit_commit_stops_the_job_before_anything_runs(monkeypatch, capsys):
+    """A release deployed without kit_commit gives the Job "" (bundles/evals' default has no git to read): refused at the argument,
+    before Harbor runs or a row reaches the append-only table."""
+    monkeypatch.setattr(sys, "argv", ["harbor_job.py", "--code-dir", "x", "--volume", "y", "--kit-commit", ""])
+    with pytest.raises(SystemExit) as stop:
+        harbor_job.main()
+    assert stop.value.code == 2 and "isn't a full 40-character commit SHA" in capsys.readouterr().err

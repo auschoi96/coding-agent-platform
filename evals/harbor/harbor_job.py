@@ -22,6 +22,14 @@ HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
 VARIANT = re.compile(r"[a-z0-9][a-z0-9._:@/+-]{0,79}")
 
 
+def commit_sha(value: str) -> str:
+    """--kit-commit: the full SHA the deploy names (bundles/evals' kit_commit). harbor_trials is append-only, so a "" (a release with no
+    commit passed) or a label would stay there for good; without a commit, leave the flag out and the column is null."""
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise argparse.ArgumentTypeError(f"{value!r} isn't a full 40-character commit SHA")
+    return value
+
+
 AGENT_IDS = {"claude-code": "CODING_AGENT_CLAUDE_CODE", "codex": "CODING_AGENT_CODEX"}
 # A skill version in Unity Catalog is <catalog>.<schema>.<name>-v<N>, and its folder in the repository skills/<name>/v<N> (skills/README.md).
 SKILL_VERSION = re.compile(r"(.+)-v([0-9]+)")
@@ -230,7 +238,7 @@ def main() -> int:
     p.add_argument("--volume", required=True, help="Volume path that gets each run directory (cap_evals/harbor_runs)")
     p.add_argument("--run-id", default=f"job-{int(time.time())}", help="Output directory name in --volume")
     p.add_argument("--results-table", help="UC table that gets one row per trial (cap_evals.harbor_trials)")
-    p.add_argument("--kit-commit", help="Git commit of the deployed bundle, recorded with each trial")
+    p.add_argument("--kit-commit", type=commit_sha, help="Git commit of the deployed bundle (a full SHA), recorded with each trial")
     p.add_argument("--rerun-excluded", action=argparse.BooleanOptionalAction, default=True,
                    help="Re-run excluded trials once with `harbor job resume`, keeping the excluded attempts under <run>/excluded/")
     a = p.parse_args()
