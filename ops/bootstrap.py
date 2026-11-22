@@ -264,18 +264,20 @@ def instant(text: str | None) -> datetime:
     return datetime.strptime(found[1], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
 
 
-def workspace_account(client) -> str | None:
-    """The account ID the workspace names in its /.well-known/databricks-config. SDK 0.168.0's Config() fills config.account_id from
-    it at init when it has the host then, but on a serverless notebook it was empty (2026-11-22), so the endpoint is read here too."""
+def workspace_account(client) -> tuple[str | None, str]:
+    """The account ID the workspace names in its /.well-known/databricks-config, and why not when it can't be read. SDK 0.168.0's
+    Config() fills config.account_id from it at init when it has the host then, but on a serverless notebook it was empty with no
+    warning logged (2026-11-22), so the endpoint is read here too, through the client: the workspace's own host, which gets the
+    notebook's credentials on every call anyway. (The SDK's unauthenticated get_host_metadata is marked experimental.)"""
     if client.config.account_id:
-        return client.config.account_id
+        return client.config.account_id, ""
     try:
-        return client.api_client.do("GET", "/.well-known/databricks-config").get("account_id")
-    except Exception:  # the widget is the fallback, and the row says which source was used
-        return None
+        return client.api_client.do("GET", "/.well-known/databricks-config").get("account_id"), ""
+    except Exception as error:  # the widget is the fallback; the row names the error's class
+        return None, type(error).__name__
 
 
-def account_of(found: str | None, typed: str, recorded: str | None) -> tuple[str, str]:
+def account_of(found: str | None, typed: str, recorded: str | None, why: str = "") -> tuple[str, str]:
     """The account ID and where it came from: the workspace's host metadata (workspace_account), else the account widget. Two that
     disagree, or one other than the recorded, stop the run."""
     found, typed = (found or "").strip(), typed.strip()
@@ -283,7 +285,8 @@ def account_of(found: str | None, typed: str, recorded: str | None) -> tuple[str
         raise Stop(f"the account widget says {typed}, and the workspace says its account is {found}: clear the widget, or check it")
     account, source = (found, "the workspace's host metadata") if found else (typed, "the account widget")
     if not account:
-        raise Stop("the workspace didn't say its account ID: type it in the account widget (the account console shows it)")
+        raise Stop(f"the workspace's account ID wasn't read ({why or 'its host metadata names none'}): type it in the account widget "
+                   "(the account console shows it)")
     if not ACCOUNT_ID.fullmatch(account):
         raise Stop(f"{account!r} isn't an account ID (a lowercase UUID)")
     if recorded and recorded != account:
@@ -516,7 +519,8 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
         raise Stop(f"environment {env!r}: a lowercase letter, then lowercase letters, digits and hyphens, at most 40 characters")
     path = inbox / "config" / env / "identities.json"
     record = read_record(path)
-    account, source = account_of(workspace_account(client), typed_account, record.get("account_id"))
+    found, why = workspace_account(client)
+    account, source = account_of(found, typed_account, record.get("account_id"), why)
     step(rows, "account", "OK", f"{account}, from {source}")
     record.update(environment=env, account_id=account, account_id_source=source)
 

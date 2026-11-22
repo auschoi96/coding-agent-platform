@@ -641,7 +641,7 @@ def test_the_account_id_comes_from_the_workspace_or_the_widget_and_they_must_agr
     assert results["stopped"] == "STOP" and "the account widget says" in out["rows"][-1]["detail"] and "sp cap-ci" not in results
     unknown = Workspace(tmp_path / "other", account=None)
     out, results = prepared(unknown, kit)
-    assert results["stopped"] == "STOP" and "type it in the account widget" in out["rows"][-1]["detail"]
+    assert results["stopped"] == "STOP" and "wasn't read (NotFound): type it in the account widget" in out["rows"][-1]["detail"]
     out, results = prepared(unknown, kit, account=ACCOUNT)
     assert results["sp cap-ci"] == "DONE" and record_of(unknown)["account_id_source"] == "the account widget"
     unknown.config.account_id = "22222222-0000-4000-8000-000000000000"

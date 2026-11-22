@@ -178,8 +178,12 @@ says what `prepare` would do.
   init, when it has the host then (databricks-sdk-py `config.py:329`, `639-680`; a failure is logged as a warning).
   - **On a serverless notebook, `WorkspaceClient().config.account_id` was empty** (the proof's first run, 2026-11-22), though the
     same SDK filled it on a laptop.
-  - So the notebook reads the endpoint itself through the client when the SDK's value is empty. The scratch workspace's endpoint
-    answered `account_id`.
+  - The run's exported output holds no "Failed to automatically resolve config from host metadata" warning. So the SDK's fetch most
+    likely never ran: the notebook's client gets its host from the runtime only after init. That's inferred, not shown.
+  - So the notebook reads the endpoint itself through the client when the SDK's value is empty. It's the workspace's own host,
+    which gets the notebook's credentials on every call anyway; the SDK's unauthenticated `get_host_metadata` is marked
+    experimental. The scratch workspace's endpoint answered `account_id`.
+  - When it can't be read, the STOP names the error's class, and the widget takes over.
 - The account widget is the fallback. A widget value that disagrees with the workspace's, or a record from another account, stops the
   run.
 - The source used is recorded.
