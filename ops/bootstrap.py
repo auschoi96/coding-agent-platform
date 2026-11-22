@@ -264,9 +264,20 @@ def instant(text: str | None) -> datetime:
     return datetime.strptime(found[1], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
 
 
+def workspace_account(client) -> str | None:
+    """The account ID the workspace names in its /.well-known/databricks-config. SDK 0.168.0's Config() fills config.account_id from
+    it at init when it has the host then, but on a serverless notebook it was empty (2026-11-22), so the endpoint is read here too."""
+    if client.config.account_id:
+        return client.config.account_id
+    try:
+        return client.api_client.do("GET", "/.well-known/databricks-config").get("account_id")
+    except Exception:  # the widget is the fallback, and the row says which source was used
+        return None
+
+
 def account_of(found: str | None, typed: str, recorded: str | None) -> tuple[str, str]:
-    """The account ID and where it came from: the workspace's host metadata (SDK 0.168.0's Config() reads it from
-    /.well-known/databricks-config), else the account widget. Two that disagree, or one other than the recorded, stop the run."""
+    """The account ID and where it came from: the workspace's host metadata (workspace_account), else the account widget. Two that
+    disagree, or one other than the recorded, stop the run."""
     found, typed = (found or "").strip(), typed.strip()
     if found and typed and found != typed:
         raise Stop(f"the account widget says {typed}, and the workspace says its account is {found}: clear the widget, or check it")
@@ -505,7 +516,7 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
         raise Stop(f"environment {env!r}: a lowercase letter, then lowercase letters, digits and hyphens, at most 40 characters")
     path = inbox / "config" / env / "identities.json"
     record = read_record(path)
-    account, source = account_of(client.config.account_id, typed_account, record.get("account_id"))
+    account, source = account_of(workspace_account(client), typed_account, record.get("account_id"))
     step(rows, "account", "OK", f"{account}, from {source}")
     record.update(environment=env, account_id=account, account_id_source=source)
 

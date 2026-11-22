@@ -174,9 +174,12 @@ With the release checked, `prepare` makes what cap-deploy's first run needs, and
 says what `prepare` would do.
 
 **The account ID** names cap-ci's rule set.
-- Its source is `client.config.account_id`: SDK 0.168.0's `Config()` fills it from the workspace's `/.well-known/databricks-config`
-  (databricks-sdk-py `config.py:329`, `639-680`). A failure there is logged as a warning. The scratch workspace's endpoint answered
-  `account_id` (2026-11-22).
+- Its source is the workspace's `/.well-known/databricks-config`. SDK 0.168.0's `Config()` fills `config.account_id` from it at
+  init, when it has the host then (databricks-sdk-py `config.py:329`, `639-680`; a failure is logged as a warning).
+  - **On a serverless notebook, `WorkspaceClient().config.account_id` was empty** (the proof's first run, 2026-11-22), though the
+    same SDK filled it on a laptop.
+  - So the notebook reads the endpoint itself through the client when the SDK's value is empty. The scratch workspace's endpoint
+    answered `account_id`.
 - The account widget is the fallback. A widget value that disagrees with the workspace's, or a record from another account, stops the
   run.
 - The source used is recorded.
@@ -249,7 +252,7 @@ says what `prepare` would do.
 5. **`<catalog>.cap_secrets`**, with `cap_trial_oauth`. cap-eval's USE_SCHEMA and READ_SECRET go with them.
 6. **cap-ci's READ_VOLUME on `cap_ops.releases`**, then `cap_ops` itself, with the releases and the record.
 
-### Tests (`ops/tests/test_bootstrap.py`, 51 in all, 22 of them for 4a-2)
+### Tests (`ops/tests/test_bootstrap.py`, 52 in all, 23 of them for 4a-2)
 They use the same faked workspace, extended with SCIM, the rule sets, the permissions API, UC secrets and the SP secrets proxy. A new SP
 gets its creator as Manager. They cover:
 - **The first prepare:** every step DONE, with the rule set keeping the Manager rule; each grant exactly as listed; the secret stored
@@ -267,12 +270,13 @@ gets its creator as Manager. They cover:
 - **Adoption:** someone else's SP stops the run, and SPs created before the stop are kept. Typing its ID adopts it without a duplicate.
   A recorded SP that's gone, two of one name, or another one in the recorded one's place each stop the run. An adopted cap-ci already
   in admins shows FOUND on every run.
-- **The account ID:** a widget that disagrees stops before any SP is made. No ID anywhere stops. The widget alone is used and recorded.
+- **The account ID:** with the SDK's value empty (as on serverless), the endpoint's is used and recorded. A widget that disagrees stops
+  before any SP is made. No ID anywhere stops. The widget alone is used and recorded.
   A record from another account stops.
 - **The rule set:** another user rule is kept, the admin is appended, and one moved etag is retried. A refused update stops.
 - A bad environment name stops, and API times parse with or without fractions.
 
-All 51 also run on Python 3.10.
+All 52 also run on Python 3.10.
 
 ### Proof on the PR head
 (To come, on `harness-deployment-v4`: prepare twice, then the state read back.)

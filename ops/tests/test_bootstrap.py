@@ -52,12 +52,13 @@ class Workspace:
     """The calls the notebook makes, answered from a few dicts, with every write recorded. volumes.create makes the folder. A new SP
     gets its creator as Manager in its rule set, as the admin's create does."""
 
-    def __init__(self, root: Path, admin=True, schema_owner=None, volume_owner=None, account=ACCOUNT):
+    def __init__(self, root: Path, admin=True, schema_owner=None, volume_owner=None, account=ACCOUNT, well_known=None):
         self.root, self.writes = root, []
         self.owners = {f"{CATALOG}.cap_ops": schema_owner} if schema_owner else {}
         self.volume_owner = volume_owner
         groups = [SimpleNamespace(display="admins")] if admin else [SimpleNamespace(display="users")]
         self.config = SimpleNamespace(host="https://ws.example.invalid", account_id=account)
+        self.well_known = well_known  # what /.well-known/databricks-config says the account is (None: it doesn't answer)
         self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=ADMIN, groups=groups))
         self.metastores = SimpleNamespace(current=lambda: SimpleNamespace(default_catalog_name=CATALOG))
         self.catalogs = SimpleNamespace(get=self.catalog)
@@ -145,6 +146,10 @@ class Workspace:
         self.writes.append(("rule set", name))
 
     def api(self, method, path, query=None, body=None):
+        if path == "/.well-known/databricks-config":
+            if self.well_known is None:
+                raise NotFound(path)
+            return {"account_id": self.well_known, "workspace_id": "1"}
         securable, full = re.fullmatch(r"/api/2.1/unity-catalog/permissions/(\w+)/(.+)", path).groups()
         if method == "GET":
             have = sorted(self.grants.get((securable, full, query["principal"]), set()))
@@ -742,3 +747,10 @@ def test_cap_ci_is_recorded_as_added_before_the_patch(ws, kit):
     assert results["admins"] == "DONE"
     _, results = prepared(ws, kit)
     assert results["admins"] == "ALREADY"
+
+
+def test_the_account_id_is_read_from_the_endpoint_when_the_sdk_has_none(ws, kit, tmp_path):
+    serverless = Workspace(tmp_path / "serverless", account=None, well_known=ACCOUNT)  # as a serverless notebook's client was
+    out, results = prepared(serverless, kit)
+    assert results["account"] == "OK" and results["sp cap-ci"] == "DONE"
+    assert record_of(serverless)["account_id"] == ACCOUNT and record_of(serverless)["account_id_source"] == "the workspace's host metadata"
