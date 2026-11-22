@@ -17,10 +17,23 @@ variable "databricks_profile" {
 }
 
 variable "ci_client_secret" {
-  description = "OAuth secret of cap-ci: GitHub secret DATABRICKS_CLIENT_SECRET in CI; for a run from the admin's machine, wherever docs/quickstart.md step 1 keeps it (the kit's own workspace uses UC secret cap_secrets.cap_ci_oauth). Ephemeral: Terraform never writes it to a saved plan or to state, so applying a saved plan needs it set again (TF_VAR_ci_client_secret in the same shell)."
+  description = "OAuth secret of cap-ci: GitHub secret DATABRICKS_CLIENT_SECRET in CI; for a run from the admin's machine, wherever docs/quickstart.md step 1 keeps it (the kit's own workspace uses UC secret cap_secrets.cap_ci_oauth). Ephemeral: Terraform never writes it to a saved plan or to state, so applying a saved plan needs it set again (TF_VAR_ci_client_secret in the same shell). Leave it unset where ci_token is set."
   type        = string
   sensitive   = true
   ephemeral   = true
+  default     = null
+}
+
+variable "ci_token" {
+  description = "A bearer token of cap-ci's, used instead of ci_client_secret: cap-deploy (M17) passes its Job's own runtime token, so no cap-ci secret is needed where it runs. Ephemeral, like the secret. Set exactly one of the two."
+  type        = string
+  sensitive   = true
+  ephemeral   = true
+  default     = null
+  validation {
+    condition     = (var.ci_token == null) != (var.ci_client_secret == null)
+    error_message = "Set exactly one of ci_client_secret (CI and the admin's machine: cap-ci's OAuth secret) and ci_token (cap-deploy: its Job's runtime token)."
+  }
 }
 
 variable "kit_file" {

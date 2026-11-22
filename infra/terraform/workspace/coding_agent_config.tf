@@ -10,10 +10,17 @@ resource "databricks_group_member" "ci_admin" {
   member_id = data.databricks_service_principal.ci.id
 }
 
+# As cap-ci, either way: with a bearer token where cap-deploy runs (its Job's own runtime token, so no cap-ci secret exists there), and
+# with cap-ci's OAuth secret everywhere else (CI, the admin's machine). The variables' validation makes exactly one of them set.
 provider "restful" {
   base_url = local.kit.workspace_host
   security = {
-    oauth2 = {
+    http = var.ci_token == null ? null : {
+      token = {
+        token = var.ci_token
+      }
+    }
+    oauth2 = var.ci_token != null ? null : {
       client_credentials = {
         client_id     = local.kit.ci_client_id
         client_secret = var.ci_client_secret

@@ -366,3 +366,31 @@ run "quoted_keys_stay_distinct" {
     error_message = "Keys that differ only in their quotes are different keys."
   }
 }
+
+# cap-ci's credential: its OAuth secret (CI, the admin's machine) or a bearer token (cap-deploy, its Job's runtime token), exactly one.
+run "a_token_instead_of_the_secret_plans" {
+  command = plan
+  variables {
+    kit_file         = "tests/fixtures/good-minimal.yaml"
+    ci_client_secret = null
+    ci_token         = "test-only-token"
+  }
+}
+
+run "both_the_secret_and_a_token_are_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+    ci_token = "test-only-token"
+  }
+  expect_failures = [var.ci_token]
+}
+
+run "neither_the_secret_nor_a_token_is_refused" {
+  command = plan
+  variables {
+    kit_file         = "tests/fixtures/good-minimal.yaml"
+    ci_client_secret = null
+  }
+  expect_failures = [var.ci_token]
+}
