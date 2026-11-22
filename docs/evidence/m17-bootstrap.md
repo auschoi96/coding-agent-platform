@@ -69,7 +69,12 @@ version, and a test keeps the two equal.
 
 ### Tests (`ops/tests/test_bootstrap.py`, 29)
 They run against a release of this tree (ops/tests' `kit` fixture), with the workspace faked: the volume is a folder, and every
-client write is recorded. They cover:
+client write is recorded. ops-tests.yml runs them twice:
+- on Ubuntu 24.04's Python 3.12, with the rest of `ops/tests`;
+- on Ubuntu 22.04's Python 3.10, because serverless notebooks ran the bootstrap on Python 3.10.12 (the proof below), not on the
+  3.12 of cap-deploy's Job environment.
+
+They cover:
 - check writes nothing;
 - prepare makes exactly the schema and the volume, then stores the release and a wheel equal, member for member, to
   build_ops_wheel's, with the RECORD SHA-256 release.yml computes;
@@ -109,5 +114,34 @@ Run before the review, to answer what the code assumes about serverless notebook
 - These answers hold for this one workspace; clean room 4a is the next fresh one they meet.
 - The upload and the imported notebook were deleted afterwards, and the deletion checked.
 
-### Proof on the PR head
-(To come: prepare twice, the wheel's SHA-256 against release.yml's, and two refusals.)
+### Proof on the PR head (2026-11-22, `harness-deployment-v4`, as Austin; PR #172)
+Each release was written locally by the reviewed checkout's `build_wheel.py --write-release`. Its notebook was imported from that
+release, and its zip was uploaded with the Files API. Every run was a one-time notebook task on serverless, which ran Python 3.10.12
+with zlib 1.2.11.
+
+1. **Intake, on the release of head `9a84048`** (anchor `8bfe93b0…`, 707 files). Run `1030603586997793`: check, prepare, prepare.
+   - check: release OK, notebook OK, both stores TODO.
+   - The first prepare: both stores DONE.
+   - The second prepare: both ALREADY. It rebuilt the wheel, and got the same bytes.
+2. **Two refusals.** Each was the head's release with the original MANIFEST and one file changed, alone in the volume.
+   - A changed `ops/cap_kit_ops/deploy.py` (run `1104604828919271`): STOP, "the release doesn't check out: build_wheel:
+     ops/cap_kit_ops/deploy.py doesn't match MANIFEST's SHA-256: the file changed after the release was made".
+   - A changed `evals/harbor/build_wheel.py` (run `48332268354414`): STOP, "the release's evals/harbor/build_wheel.py isn't the one its
+     MANIFEST lists". The planted first line would have stopped the run with "the planted verifier ran", and it never appeared.
+   - Neither stored anything, and the stored copies' SHA-256s were the same before and after.
+3. **Intake again, on the release of head `6a24577`**, which differs from `9a84048` only in ops-tests.yml and release.yml; the notebook
+   is byte-identical. Run `92909548721561`: check, prepare, prepare gave TODO, then DONE, then ALREADY.
+4. **The wheel against release.yml's build.** On a pull request, release.yml builds the merge commit (`826f270`), not the head, so
+   the comparable release is that commit's. The notebook ran prepare on it (run `504326148287379`):
+
+   | | the bootstrap (serverless) | release.yml's check job |
+   |---|---|---|
+   | Python, zlib | 3.10.12, 1.2.11 | 3.12.3, 1.3 |
+   | release anchor | `bab65fa3d7b6af2d10fbf931f78326765b0eb32b7766a68467cfcf1c7a8e19fb` | the same |
+   | wheel RECORD SHA-256 | `2e14c98e99268c7dc828882455d9f364b404c4406e00d2f54a947583d703c4a5` | the same |
+   | wheel file SHA-256 | `53afb336d57b061726676a93e9991b0ad279c26e4e94a121c58a08eb79a3d8f1` | the same |
+
+   The RECORD hashes are equal, which is the pass condition. The file bytes are equal too, across both Python and zlib versions. A
+   local build on macOS (Python 3.12.5, zlib 1.2.13) gave the same wheel for `9a84048`.
+5. **Afterwards:** the uploads, the stored copies of all three releases, the tampered zips and the imported notebook were deleted, and
+   the deletion checked. Only `cap_ops.releases`, empty and the admin's, stays for 4a-2.
