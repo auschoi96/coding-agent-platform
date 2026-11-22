@@ -49,7 +49,8 @@ The code is in `ops/`, under the "kit operations" custom-code exception, with te
 - the release's COMMIT.
 
 Every file but COMMIT and the metadata is a file MANIFEST lists, read through `build_wheel.repo_files` in manifest mode. The same
-release gives the same wheel. release.yml builds it from the verified release, and publishes it with the release on a tag.
+release gives the same wheel. release.yml builds it from the verified release. Since PR-4a-1 it isn't published: the bootstrap
+notebook builds it from the release it has checked (`docs/evidence/m17-bootstrap.md`).
 
 ### Tests (`ops/tests`, 24)
 They run on a real release of this tree, and import `cap_kit_ops` from the unpacked wheel, so the verifier they run is the

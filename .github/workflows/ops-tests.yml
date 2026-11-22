@@ -1,6 +1,6 @@
-# Tests for cap-deploy (ops/), the kit-operations custom-code exception's condition (AGENTS.md, Rules): pytest on a release of this
-# tree with the workspace and the CLI faked, plus the real bundle-vars module read with the pinned Terraform, and ruff. Hosted runner,
-# no workspace access.
+# Tests for cap-deploy and the bootstrap notebook (ops/), the kit-operations custom-code exception's condition (AGENTS.md, Rules):
+# pytest on a release of this tree with the workspace and the CLI faked, plus the real bundle-vars module read with the pinned
+# Terraform, and ruff. Hosted runner, no workspace access.
 name: ops-tests
 
 on:
@@ -43,7 +43,8 @@ jobs:
           PIP_DISABLE_PIP_VERSION_CHECK: "1"
         run: |
           python3 -m venv .venv
-          .venv/bin/pip install -q pytest==8.4.2 ruff==0.15.0
+          # The SDK is the one ops/bootstrap.py installs (its %pip cell).
+          .venv/bin/pip install -q pytest==8.4.2 ruff==0.15.0 databricks-sdk==0.168.0
       - name: Ruff
         run: .venv/bin/ruff check ops/
       - name: Tests

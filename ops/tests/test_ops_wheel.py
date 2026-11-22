@@ -1,5 +1,5 @@
-"""ops/build_ops_wheel.py: cap-deploy's wheel holds the release's own files and commit, so the bootstrap can check it against the
-release it came with."""
+"""ops/build_ops_wheel.py: cap-deploy's wheel holds the release's own files and commit, and the same release builds the same wheel,
+so the bootstrap builds it from the release it has checked."""
 
 import hashlib
 import zipfile
