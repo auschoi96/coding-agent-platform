@@ -1,0 +1,50 @@
+# Tests for cap-deploy (ops/), the kit-operations custom-code exception's condition (AGENTS.md, Rules): pytest on a release of this
+# tree with the workspace and the CLI faked, plus the real bundle-vars module read with the pinned Terraform, and ruff. Hosted runner,
+# no workspace access.
+name: ops-tests
+
+on:
+  pull_request:
+    paths:
+      - "ops/**"
+      - "evals/harbor/build_wheel.py"
+      - "infra/terraform/workspace/modules/bundle-vars/**"
+      - "bundles/*/databricks.yml"
+      - "config/dev/**"
+      - ".github/workflows/ops-tests.yml"
+  push:
+    branches: [main]
+    paths:
+      - "ops/**"
+      - "evals/harbor/build_wheel.py"
+      - "infra/terraform/workspace/modules/bundle-vars/**"
+      - "bundles/*/databricks.yml"
+      - "config/dev/**"
+      - ".github/workflows/ops-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # Ubuntu 24.04's python3 is 3.12, the serverless environment's.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.1
+          terraform_wrapper: false
+      - name: Install the test tools
+        env:
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q pytest==8.4.2 ruff==0.15.0
+      - name: Ruff
+        run: .venv/bin/ruff check ops/
+      - name: Tests
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider ops/tests

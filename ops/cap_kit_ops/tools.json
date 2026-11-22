@@ -1,0 +1,12 @@
+{
+  "databricks": {
+    "version": "1.26.0",
+    "url": "https://github.com/databricks/cli/releases/download/v1.26.0/databricks_cli_1.26.0_linux_amd64.zip",
+    "sha256": "ce3dad5ab0aa3f33ba5954ad4f00a33495da0da4891c9b8ad438bc4137a0cc50"
+  },
+  "terraform": {
+    "version": "1.17.1",
+    "url": "https://releases.hashicorp.com/terraform/1.17.1/terraform_1.17.1_linux_amd64.zip",
+    "sha256": "4638628058e71a55212b1c563712eac03b902128f40740f3dc8174df12135061"
+  }
+}
