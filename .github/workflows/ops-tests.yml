@@ -49,3 +49,20 @@ jobs:
         run: .venv/bin/ruff check ops/
       - name: Tests
         run: .venv/bin/python -m pytest -q -p no:cacheprovider ops/tests
+
+  bootstrap-on-python-3-10:
+    # Serverless notebooks ran the bootstrap on Python 3.10.12 (docs/evidence/m17-bootstrap.md): Ubuntu 22.04's python3.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the test tools
+        env:
+          PIP_DISABLE_PIP_VERSION_CHECK: "1"
+        run: |
+          python3 --version
+          python3 -m venv .venv
+          .venv/bin/pip install -q pytest==8.4.2 databricks-sdk==0.168.0
+      - name: The bootstrap's tests
+        run: .venv/bin/python -m pytest -q -p no:cacheprovider ops/tests/test_bootstrap.py

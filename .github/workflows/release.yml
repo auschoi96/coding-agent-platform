@@ -88,7 +88,7 @@ jobs:
           {
             echo "Release of $(git rev-parse HEAD), MANIFEST SHA-256 \`$ANCHOR\`."
             echo "cap-deploy's wheel built from it (Python $PY): RECORD SHA-256 \`$RECORD\`, file SHA-256 \`$OPS\`."
-          } >> "$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"  # in the log too, which the API can read: a job summary it can't
 
   publish:
     if: github.ref_type == 'tag'
