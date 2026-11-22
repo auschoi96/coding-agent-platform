@@ -152,3 +152,58 @@ coding-agent config as cap-ci, authenticated only with cap-ci's OAuth secret (`c
 - **The plan:** the `security` block is provider configuration and changes no resource, so dflook's plan on the pull request runs the
   secret path for real against dev and must say "No changes". Any resource change there would mean the provider change touched
   something it shouldn't. The token path is proven by cap-deploy's Terraform stage on dev (PR-2a-2, run 3).
+
+## PR-2a-2: the Terraform stage, plan mode
+cap-deploy's stages are now core, admin, terraform, telemetry, evals, the quickstart's order (telemetry reads Terraform's views).
+`--stages` picks among them, and the order never changes. The terraform stage, in `kit/infra/terraform/workspace`:
+1. **The state's host:** the endpoint `projects/cap-tfstate/branches/production/endpoints/primary` (bundles/core's `tfstate.yml`),
+   with its host read from `databricks postgres get-endpoint … -o json` → `.status.hosts.host` (SDK `EndpointHosts.Host`, the
+   read-write host), never written down.
+2. **Before each of init, plan and show,** a Lakebase credential (`generate-database-credential`, a 3599 s JWT), passed only as
+   `PGPASSWORD`. Each command's environment:
+   - the bundle commands' allowlist;
+   - `TF_VAR_environment`;
+   - `TF_VAR_ci_token` = the Job's token, the restful path from #170, so there's no `TF_VAR_ci_client_secret` at all;
+   - `PG_CONN_STR=postgres://<cap-ci>@<host>:5432/databricks_postgres?sslmode=verify-full`;
+   - a plugin cache in the work folder.
+3. **`init -lockfile=readonly -backend-config=schema_name=cap_workspace_<env>`.** The override is always passed. versions.tf's
+   `schema_name` is dev's, and without the override a run would read dev's state. The CLI's value wins over the block's (terraform
+   `internal/command/meta_backend.go`, `configs.MergeBodies`, v1.17.1). The pg backend quotes the name (`pq.QuoteIdentifier`), so a
+   hyphen in the environment's name is safe. A new environment's first init creates its schema, which needs `CREATE` on the
+   database (4a).
+4. **`plan -detailed-exitcode -lock-timeout=120s -out=<file>`:** 0 and 2 (changes) pass in plan mode, 1 fails the run.
+5. **`show -json <file>`,** parsed and never printed (a plan's JSON holds the values it would write). It's counted per action, with
+   every action Terraform names (`internal/command/jsonplan/plan.go` actionString, v1.17.1): no-op, read, create, update, delete,
+   both replace orders, forget, and forget with create in both orders. Deletes, replaces and forgets are listed by address. An
+   action not in that list stops the run.
+
+cap-deploy's environment names follow Terraform's own rule (`^[a-z][a-z0-9-]*$`), so a name Terraform would refuse fails first.
+
+### Tests (`ops/tests`, 30; 6 new)
+- the stage order, admin → terraform → telemetry;
+- init's schema override and read-only lock file;
+- plan's detailed exit code, and every command in the workspace folder;
+- each command's credential asked for afresh, and its environment: `TF_VAR_ci_token` = the Job's token, no client secret, the
+  discovered host;
+- no secret in argv or output, including an error line holding the credential;
+- a plan with changes passes, and an error stops the run before telemetry;
+- every action counted, and an unknown action refused;
+- an endpoint without a host refused;
+- a `show -json` that isn't JSON refused;
+- an environment name with `_` refused.
+
+### On dev (plan only, as cap-ci)
+Pending: run 3, with Austin's yes, after #170's main apply finished (2026-11-22: "No changes", 0/0/0; `clients/changes/` unchanged).
+Acceptance:
+- **State:** `terraform_state` is `ok: true` with the endpoint's host. The Job's own identity, cap-ci, reads `get-endpoint`; a
+  check with the developer's profile doesn't prove that. The schema is `cap_workspace_dev`.
+- **Terraform:**
+  - `terraform_init` passes;
+  - `terraform_plan` (`-detailed-exitcode`) shows `changes: false`, so it exited 0, not 2;
+  - `terraform_summary`'s plan map is empty, or holds only `read` (a data source read during apply), and its destructive list is
+    empty, recorded in full.
+- **The bundles:** core and admin 0/0/0 before Terraform, and telemetry 0/0/0 after it (it reads Terraform's views). Evals shows
+  only the three harbor Jobs' `--kit-commit` updates, from the deployed `a00089e` (#169 and #170 didn't redeploy the bundles) to
+  this run's commit.
+- No secret in the output. Only the plan's summary line is printed.
+- The new environment line `DATABRICKS_AUTH_TYPE=pat` reaches the databricks provider 1.140.0 for the first time; S-A ran it without.

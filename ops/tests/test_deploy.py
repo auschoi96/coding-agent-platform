@@ -36,16 +36,38 @@ class Client:
         return {"Authorization": f"Bearer {self.minted[-1]}"}
 
 
-class Runner:
-    """Answers terraform console with fixed bundle values and the CLI with a 0-change plan, and records every call."""
+STATE_HOST = "ep-test.database.example.invalid"
+SHOW = {"resource_changes": [
+    {"address": "databricks_grant.a", "change": {"actions": ["no-op"]}},
+    {"address": "data.databricks_group.admins", "change": {"actions": ["read"]}},
+]}
 
-    def __init__(self, values, fail=None, stderr=""):
+
+class Runner:
+    """Answers terraform console with fixed bundle values, the CLI with a 0-change plan, Lakebase with its endpoint and a new credential
+    each time, and Terraform's init, plan and show; records every call."""
+
+    def __init__(self, values, fail=None, stderr="", tf_plan_rc=0, show=None, endpoint=None):
         self.values, self.fail, self.stderr, self.calls = values, fail, stderr, []
+        self.tf_plan_rc, self.show, self.credentials = tf_plan_rc, show or SHOW, []
+        self.endpoint = endpoint if endpoint is not None else {"status": {"hosts": {"host": STATE_HOST}}}
 
     def __call__(self, cmd, env, cwd, stdin=""):
         self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
-        if cmd[0] == "terraform":
+        if cmd[0] == "terraform" and "console" in cmd:
             return 0, json.dumps(json.dumps(self.values)) + "\n", ""
+        if cmd[:3] == ["databricks", "postgres", "get-endpoint"]:
+            return 0, json.dumps(self.endpoint), ""
+        if cmd[:3] == ["databricks", "postgres", "generate-database-credential"]:
+            self.credentials.append(f"pg-{len(self.credentials) + 1}-{'y' * 20}")
+            return 0, json.dumps({"token": self.credentials[-1]}), ""
+        if cmd[0] == "terraform":
+            if cmd[1] == "plan":
+                return self.tf_plan_rc, "Plan: 0 to add, 0 to change, 0 to destroy.\n" if self.tf_plan_rc != 1 else "", \
+                    f"Error: boom {env.get('PGPASSWORD')}\n" if self.tf_plan_rc == 1 else ""
+            if cmd[1] == "show":
+                return 0, json.dumps(self.show), ""
+            return 0, "Terraform has been successfully initialized!\n", ""
         if self.fail and self.fail == (Path(cwd).name, cmd[2]):
             token = env.get("DATABRICKS_TOKEN", "")
             return 1, "", f"Error: something broke\nAuthorization: Bearer {token}\n{self.stderr}"
@@ -89,6 +111,7 @@ def test_plan_mode_validates_then_plans_each_bundle_in_deploy_order(kit, tools, 
 
     assert rc == 0
     console, *bundle_calls = runner.calls
+    assert not any(c["cmd"][0] == "terraform" and "console" not in c["cmd"] for c in runner.calls)  # no terraform stage asked for
     assert console["cmd"][:3] == ["terraform", console["cmd"][1], "console"] and f"-var=kit_commit={kit['commit']}" in console["cmd"]
     assert "DATABRICKS_TOKEN" not in console["env"]
     assert [(c["cwd"].name, c["cmd"][2]) for c in bundle_calls] == [
@@ -111,7 +134,7 @@ def test_the_job_environment_never_reaches_a_command(kit, tools, tmp_path, monke
     monkeypatch.setenv("DATABRICKS_CLIENT_ID", "someone-else")
     _, runner, _ = deploy_run(kit, tools, work_root=tmp_path)
 
-    assert all("DATABRICKS_CLIENT_ID" not in c["env"] for c in runner.calls)
+    assert all("DATABRICKS_CLIENT_ID" not in c["env"] and "TF_VAR_ci_client_secret" not in c["env"] for c in runner.calls)
     evals_env = [c["env"] for c in runner.calls if c["cwd"].name == "evals"][0]
     assert evals_env["BUNDLE_VAR_kit_commit"] == kit["commit"]
 
@@ -131,7 +154,7 @@ def test_the_environments_kit_yaml_is_put_in_place(kit, tools, tmp_path):
 
     class Reading(Runner):
         def __call__(self, cmd, env, cwd, stdin=""):
-            if cmd[0] == "terraform":
+            if cmd[0] == "terraform" and "console" in cmd:
                 seen["kit.yaml"] = (Path(cwd) / "config/dev/kit.yaml").read_text()
             return super().__call__(cmd, env, cwd, stdin)
 
@@ -146,6 +169,7 @@ def test_the_environments_kit_yaml_is_put_in_place(kit, tools, tmp_path):
 @pytest.mark.parametrize("case, message", [
     ("bootstrap mode", "only plan exists yet"),
     ("bad environment", "isn't an environment name"),
+    ("underscore environment", "isn't an environment name"),
     ("unknown stage", "each must be one of"),
     ("wrong anchor", "isn't the release's published"),
     ("another release's wheel", "this cap-deploy wheel was built for"),
@@ -162,8 +186,10 @@ def test_plan_mode_refuses(kit, tools, tmp_path, case, message):
         args = ["--mode", "bootstrap"]
     elif case == "bad environment":
         args = ["--env", "../prod"]
+    elif case == "underscore environment":
+        args = ["--env", "my_env"]  # infra/terraform/workspace refuses it, so cap-deploy does first
     elif case == "unknown stage":
-        args = ["--stages", "core,terraform"]
+        args = ["--stages", "core,apply"]
     elif case == "wrong anchor":
         kwargs["release"] = "0" * 64
     elif case == "another release's wheel":
@@ -272,3 +298,77 @@ def test_the_wheels_entry_point_fails_the_task_only_for_a_failed_run(kit, monkey
     with pytest.raises(SystemExit) as stop:
         cap_kit_ops.run()
     assert stop.value.code == 1
+
+
+def test_the_terraform_stage_plans_against_the_environments_own_state(kit, tools, tmp_path, capsys):
+    rc, runner, client = deploy_run(kit, tools, work_root=tmp_path)
+
+    assert rc == 0
+    stages = [c["cwd"].name if c["cmd"][0] == "databricks" and c["cmd"][1] == "bundle" else " ".join(c["cmd"][:3]) for c in runner.calls]
+    first_tf = stages.index("databricks postgres get-endpoint")
+    assert stages[first_tf - 1] == "admin" and stages[-1] == "evals" and "telemetry" in stages[first_tf:]  # admin → terraform → telemetry
+    tf = [c for c in runner.calls if c["cmd"][0] == "terraform" and "console" not in c["cmd"]]
+    assert [c["cmd"][1] for c in tf] == ["init", "plan", "show"]
+    assert "-backend-config=schema_name=cap_workspace_dev" in tf[0]["cmd"] and "-lockfile=readonly" in tf[0]["cmd"]
+    assert "-detailed-exitcode" in tf[1]["cmd"] and all(c["cwd"] == tf[0]["cwd"] and c["cwd"].name == "workspace" for c in tf)
+    for call, credential in zip(tf, runner.credentials):  # a Lakebase credential asked for before each command
+        env = call["env"]
+        assert env["PGPASSWORD"] == credential and env["TF_VAR_environment"] == "dev"
+        assert env["TF_VAR_ci_token"] == env["DATABRICKS_TOKEN"] and "TF_VAR_ci_client_secret" not in env
+        assert env["PG_CONN_STR"] == f"postgres://{CI}@{STATE_HOST}:5432/databricks_postgres?sslmode=verify-full"
+        assert not any(secret in " ".join(call["cmd"]) for secret in (credential, env["DATABRICKS_TOKEN"]))
+    assert len(set(runner.credentials)) == 3
+    out = capsys.readouterr().out
+    assert not any(secret in out for secret in runner.credentials + client.minted)
+    assert '"step": "terraform_summary", "t"' in out and '"plan": {"read": 1}' in out
+    assert '"summary": ["Plan: 0 to add, 0 to change, 0 to destroy."]' in out  # the plan's text beyond its summary isn't printed
+
+
+def test_a_terraform_plan_with_changes_is_reported_and_an_error_stops_the_run(kit, tools, tmp_path, capsys):
+    rc, _, _ = deploy_run(kit, tools, "--stages", "terraform", runner=Runner(values(kit["commit"]), tf_plan_rc=2), work_root=tmp_path)
+    assert rc == 0 and '"changes": true' in capsys.readouterr().out
+
+    runner = Runner(values(kit["commit"]), tf_plan_rc=1)
+    rc, runner, _ = deploy_run(kit, tools, runner=runner, work_root=tmp_path)
+    out = capsys.readouterr().out
+    assert rc == 1 and '"failed": "terraform"' in out and not any(c in out for c in runner.credentials)  # the error held one
+    assert not any(c["cwd"].name in ("telemetry", "evals") for c in runner.calls)
+
+
+def test_every_action_terraform_names_is_counted_and_an_unknown_one_stops_the_run(kit):
+    show = {"resource_changes": [{"address": f"r.{i}", "change": {"actions": list(a)}} for i, a in enumerate([
+        ("no-op",), ("read",), ("create",), ("update",), ("delete",), ("delete", "create"), ("create", "delete"), ("forget",),
+        ("forget", "create"), ("create", "forget")])]}
+    counts, destructive = kit["deploy"].terraform_summary(show)
+
+    assert counts == {"read": 1, "create": 1, "update": 1, "delete": 1, "replace": 2, "forget": 1, "forget_and_create": 2}
+    assert destructive == ["delete r.4", "forget r.7", "forget_and_create r.8", "forget_and_create r.9", "replace r.5", "replace r.6"]
+    with pytest.raises(SystemExit, match="which cap-deploy doesn't know"):
+        kit["deploy"].terraform_summary({"resource_changes": [{"address": "r.x", "change": {"actions": ["move"]}}]})
+
+
+def test_a_state_endpoint_without_a_host_is_refused(kit, tools, tmp_path):
+    with pytest.raises(SystemExit, match="has no host"):
+        deploy_run(kit, tools, "--stages", "terraform", runner=Runner(values(kit["commit"]), endpoint={"status": {}}), work_root=tmp_path)
+
+
+def test_a_reply_that_cannot_be_read_stops_the_run(kit, tools, tmp_path):
+    class Garbled(Runner):
+        def __call__(self, cmd, env, cwd, stdin=""):
+            if cmd[:2] == ["terraform", "show"]:
+                self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
+                return 0, "not json", ""
+            return super().__call__(cmd, env, cwd, stdin)
+
+    with pytest.raises(SystemExit, match="the plan can't be read"):
+        deploy_run(kit, tools, "--stages", "terraform", runner=Garbled(values(kit["commit"])), work_root=tmp_path)
+
+    class GarbledEndpoint(Runner):
+        def __call__(self, cmd, env, cwd, stdin=""):
+            if cmd[:3] == ["databricks", "postgres", "get-endpoint"]:
+                return 0, "<html>sign in</html>", ""
+            return super().__call__(cmd, env, cwd, stdin)
+
+    (tmp_path / "w2").mkdir()
+    with pytest.raises(SystemExit, match="postgres get-endpoint gave no JSON"):
+        deploy_run(kit, tools, "--stages", "terraform", runner=GarbledEndpoint(values(kit["commit"])), work_root=tmp_path / "w2")
