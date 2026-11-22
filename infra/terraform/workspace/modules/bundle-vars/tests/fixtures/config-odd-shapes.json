@@ -1,0 +1,1 @@
+{"enabled_agents": [{"agent": "CODING_AGENT_CLAUDE_CODE", "config": {"models": {"model_services": "cat.cap_gateway.svc_base"}, "default_models": ["cat.cap_gateway.svc_base", {"nested": "x"}]}}]}

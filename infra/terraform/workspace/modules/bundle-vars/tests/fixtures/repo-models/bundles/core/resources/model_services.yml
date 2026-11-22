@@ -1,0 +1,6 @@
+resources:
+  model_services:
+    svc_base:
+      name: svc_base
+    svc_alias:
+      model_service_id: svc_named

@@ -87,3 +87,55 @@ target, `kit`, so a new environment no longer adds four `targets:` blocks to rel
   target can't include an environment's file (gap 78). config-check names a configured service `bundles/core` doesn't create.
 - The kit's own CI deploys only `dev` (`KIT_ENVIRONMENT: dev` in `bundles.yml`); target `kit` is proven by validate, not yet by a
   deploy. Its first deploy is cap-deploy's on a fresh workspace (PR-2a, clean room 4a).
+
+## Model-service rule (2026-11-21, the small PR before PR-2a)
+- **Why:** cap-deploy (PR-2a) has no config-check until PR-11, so config-check's model rules must hold before any of its deploys.
+  Written again in Python they'd be a second copy; in the module, CI's bundle values step, config-check's bundle-values step and
+  cap-deploy all read one. config-check keeps its own copy for now (coach): a later PR drops it once this one has been green there.
+- **The rules in the module**, for every `*.cap_gateway.*` name the environment's coding-agent config names (model lists, defaults
+  as a mapping or a list, smart-default tiers), read from the config whatever its shape (a shape that isn't a list of names is named,
+  rather than failing the module), and a missing or unparseable `coding-agent-config.json` is named too:
+  - **catalog:** it is in kit.yaml's catalog;
+  - **created:** `bundles/core` creates it for the target that deploys the environment (`databricks.yml` and `resources/*.yml`: base
+    `resources.model_services` plus `targets.<target>`, by `model_service_id` or key), and so every `terraform.extra_model_services`
+    entry;
+  - **granted:** it is one Terraform grants EXECUTE on, the kit's three or `extra_model_services` (`main.tf` `local.model_services`).
+  - **Not repeated:** the kill switch. Terraform's plan already refuses one that names a service it doesn't grant on, with the same set
+    (`outputs.tf`, precondition on `killed_model_services`), and fails on a missing `kill-switch.json` (`main.tf`, `file()`); cap-deploy
+    runs that plan before any Terraform apply, and the bundle stages before it don't read the kill switch. The module checks only that
+    `kill-switch.json` exists and holds a `killed_model_services` list, so a run stops before its first stage instead of at
+    Terraform's, after core and admin (coach).
+- **Parity, run on all of it:** the fixture repo `modules/bundle-vars/tests/fixtures/repo-models` (a base service, one named by
+  `model_service_id`, one under `targets.prod`, a missing default, a missing smart-default tier, one in another catalog, a missing
+  extra, a `system.ai` service, a kill-switch entry; environment `prod` with its own target, `staging` without). config-check's model
+  step, extracted from the workflow and run in the fixture repo, reported these 22 findings (reduced to environment, rule, service):
+  ```
+  prod catalog other.cap_gateway.svc_base
+  prod created cat.cap_gateway.svc_missing
+  prod created cat.cap_gateway.svc_tier_missing
+  prod extra svc_gone
+  prod granted cat.cap_gateway.svc_base
+  prod granted cat.cap_gateway.svc_missing
+  prod granted cat.cap_gateway.svc_named
+  prod granted cat.cap_gateway.svc_tier_missing
+  prod granted other.cap_gateway.svc_base
+  prod killswitch svc_base
+  staging catalog other.cap_gateway.svc_base
+  staging created cat.cap_gateway.svc_missing
+  staging created cat.cap_gateway.svc_prod
+  staging created cat.cap_gateway.svc_tier_missing
+  staging extra svc_gone
+  staging extra svc_prod
+  staging granted cat.cap_gateway.svc_base
+  staging granted cat.cap_gateway.svc_missing
+  staging granted cat.cap_gateway.svc_named
+  staging granted cat.cap_gateway.svc_tier_missing
+  staging granted other.cap_gateway.svc_base
+  staging killswitch svc_base
+  ```
+  The module's problems, reduced the same way, are the same 20 findings minus the two kill-switch lines (Terraform's rule): `diff`
+  prints nothing. Neither flags the `system.ai` service, and both resolve `model_service_id`. The wording differs on purpose:
+  config-check names "target staging", which doesn't exist; the module names `kit`, the target that deploys it. The module's tests
+  hold these answers (15 runs: the created rule for both environments, the catalog and grant rules, odd shapes, a missing config
+  and kill switch, a config that isn't JSON, a kill switch that is unreadable or holds a number), and
+  dev's problems stay empty.
