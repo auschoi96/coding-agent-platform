@@ -411,6 +411,37 @@ nothing.
 
 All 71 also run on Python 3.10 (the real-Terraform one only where Terraform is on PATH).
 
-### Proof on the PR head
-(To come, on `harness-deployment-v4`, with Austin's go: prepare to the confirm stop, `confirm=yes`, prepare again, then one plan-only
-cap-deploy run as cap-ci, `--stages core --config /Volumes/<catalog>/cap_ops/releases/config/prod`.)
+### Proof on the PR head (2026-11-23, `harness-deployment-v4`, as Austin, with his go; PR #176)
+This was the release of head `8d87c62` (anchor `4361b38a…`, 708 files), on top of 4a-2's identities.
+
+**1. The notebook** (run `914111707048544`, three prepares in a row; serverless, Python 3.10.12):
+- **No confirm:** the account ID was found, every identity was ALREADY, and then the run stopped. It listed "CODING_AGENT_CLAUDE_CODE no
+  longer lists …cap_gateway.coding_opus" and the remap of `default_opus_model`. Nothing was written.
+- **`confirm=yes`:** the changes row was OK, and the four inputs were DONE in `cap_ops.releases/config/prod/`.
+- **Again:** all four were ALREADY.
+- **Every run:**
+  - the trace table was FIX, naming the detected `uaigw_shared_traces.traces.unity_gateway_otel_spans`, and kit.yaml left the key out;
+  - the client-pins row listed dev's `ug` v0.2.1 and the others.
+
+**2. One plan-only cap-deploy run of core as cap-ci** (run `771082523422053`): Austin submitted it with `run_as` cap-ci, in serverless
+environment 4, with the wheel and zip the bootstrap stored in `releases/<anchor>/`. It ran
+`--env prod --mode plan --stages core --config /Volumes/<catalog>/cap_ops/releases/config/prod`, and ended SUCCESS.
+- **The path it took:** `--config` (PR-2a-1b's first real use).
+- **Its rows, in order:**
+  1. `start`, identity cap-ci (`316c2876-…`);
+  2. `release` 708 files, commit `8d87c62`;
+  3. `config`, the four files from the folder;
+  4. `tools`: CLI 1.26.0 and Terraform 1.17.1, each checked against `cap_kit_ops/tools.json` (`ce3dad5ab0aa…`, `4638628058e7…`) before
+     use. A mismatch stops the run with "<tool> <version>: the download from <url> doesn't match the pinned SHA-256";
+  5. `values`, target `kit`, with problems empty (any problem would have refused the run here);
+  6. `core_validate` ok;
+  7. `core_plan`: **20 to add, 0 to change, 0 to delete, 0 unchanged**, and no delete or recreate. The resources include the Lakebase
+     project `cap_tfstate_project`, the `cap_*` schemas, the `cap-evals` warehouse and its permissions, and the volumes and their
+     grants.
+- There's no `cap-evals` lookup in core, as expected.
+- **No token-like string** (JWT, dapi, dkea, dose) is anywhere in the run's output.
+- **Afterwards:** the validate had made `/Users/<cap-ci>/.bundle/cap-core/prod/files`, empty. It was deleted and the deletion checked.
+  cap-ci's home keeps only the platform's own `.db_internal` and `.conversations`, made at its first use.
+
+**Left for PR-2a-3a:** the identities (4a-2) and `cap_ops.releases/config/prod/` with the four inputs and `identities.json`. The release
+copies and the imported notebook are removed in a separate step after this record.
