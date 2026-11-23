@@ -304,20 +304,42 @@ action, and every change but `skip` as `<action> <key>`, never a value (a plan h
      spaces and a few more (`bundle/phases/deploy.go:31-78`);
    - an update, `update_id` or resize: the workspace differs from the release, which a bootstrap doesn't settle.
 3. With nothing to create, nothing is deployed and nothing re-planned.
-4. Otherwise **that saved plan is deployed**, `bundle deploy --plan <file>`, without `--auto-approve`:
+4. Otherwise **that saved plan is deployed**, `bundle deploy --plan <file>`, without `--auto-approve`. The file is the plan
+   command's stdout as it was read, written as UTF-8: the CLI's loader (`deployplan.LoadPlanFromFile`, `bundle/deployplan/plan.go:95-110`)
+   decodes one JSON value with unknown fields refused and requires `plan_version` 2, which `plan -o json` writes (the same struct,
+   `json.MarshalIndent` then `Fprintln`, `cmd/bundle/plan.go`). The trailing newline is past the value. The first real run confirms it.
    - the CLI refuses a plan the state has moved past, by its features, lineage or serial (`bundle/direct/bundle_plan.go:46-69`);
    - unable to prompt (stdin isn't a terminal), it refuses any destructive action in its tracked groups;
    - `deploy --plan` skips the build and the pre-deploy checks (`cmd/bundle/utils/process.go:277-283`), and uploads files from the
      release folder, which nothing changes during a run.
 5. **The re-plan must be all `skip`;** anything else fails the stage, listing each key and action.
-- **What the CLI doesn't guarantee:** it checks the saved plan when it loads it, before it takes the deployment lock
-  (`bundle/phases/deploy.go:164`), and nothing re-checks under the lock. A deploy finishing inside that gap would be overwritten
+- **What the CLI doesn't guarantee (gap 79):** it checks the saved plan when it loads it (`cmd/bundle/utils/process.go:486-502`,
+  `bundle/direct/bundle_plan.go:46-69`), before it takes the deployment lock (`bundle/phases/deploy.go:164`), and nothing re-checks under
+  the lock. A deploy finishing inside that gap would be overwritten
   unseen. So one bootstrap runs at a time (one-time admin submits now; 2a-3c's Job has one run at a time), and cap-deploy never passes
   `--force-lock`. A lock it can't take fails the deploy; whether the CLI waits or retries first isn't checked.
 - **Any other stage in bootstrap mode is refused up front:** admin's bootstrap (its deploy and `bundle run cap_admin`, which needs
   Terraform's grants) is 2a-3a-2, the terraform stage's is 2a-3b, and telemetry and evals read objects that stage creates.
+- **What "only creates" promises, and what it doesn't:** it's read against the bundle's state, not the workspace. A create of an object
+  that already exists outside the state fails for the types whose names are unique (schemas, volumes, experiments, model services, the
+  Lakebase project: an "already exists" error, before or during the deploy), but SQL warehouse names aren't unique, so a second
+  `cap-evals` warehouse would be created beside one made by hand. The proof's workspace has none: pre-flight check 3 found no `cap_*`
+  schema, check 7 no Lakebase project, and the listing before run 1 checks for a `cap-evals` warehouse.
+- **What a failed command prints:** its last 30 lines of CLI text, scrubbed of the token. A deploy's error text can name resource values,
+  as the CLI's own output does; the plan itself is never printed.
 - **No one-shot rule yet:** that needs Terraform's state ("installed"), so it's 2a-3c's. Until then bootstrap mode runs only by a
   one-time submit as cap-ci, which needs `servicePrincipal.user` on cap-ci, the admin's alone. No standing Job exists.
+
+**What the proof creates, and what it costs while it stays** (core's resources, `bundles/core/resources/`): the 7 `cap_*` schemas,
+the volumes, the 2 experiments, the kit's 3 model services (billed only when called), the `cap-evals` warehouse (2X-Small serverless
+PRO, `auto_stop_mins: 5`: it may start when created and stops itself), and the `cap-tfstate` Lakebase project (0.5 to 1 CU, suspended
+after 300 s idle). They stay for PR-2a-3a-2 and 2a-3b, until the cleanup after 2a-3c, which has its own go. **`cap-tfstate` has
+`lifecycle.prevent_destroy: true`,** so a core `bundle destroy` refuses it: the cleanup deletes it separately, after Terraform's state
+in it is no longer needed.
+
+**The token check:** the Job's output (its logs and the run output's JSON) is searched for `eyJ…` (a JWT, 20+ characters after it),
+`dkea`, `dapi` and `dose` followed by hex. The saved plan and the work folder are gone with the task's `/tmp`, which can't be read
+afterwards.
 
 ### Tests (`ops/tests/test_deploy.py`, 61 in all, 25 more than before; the text-plan test replaced by the reader's)
 - **The reader:** counts and changes by key, state-only deletes marked, a first plan; six replies refused (not JSON, not an object,

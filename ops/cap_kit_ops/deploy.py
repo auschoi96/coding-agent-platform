@@ -28,8 +28,8 @@ A run, as cap-ci on serverless:
    - The restful provider takes the Job's token as the ephemeral ci_token, so no cap-ci secret exists here.
    - `show -json` is summarised over every action Terraform names, and an action it doesn't know stops the run.
 
-Nothing it prints holds a token. The exit code is 0 when every stage validated and planned (and in bootstrap mode deployed and
-re-planned to nothing), otherwise 1.
+Nothing it prints holds a token. The exit code is 0 when every stage validated and planned, and in bootstrap mode, when each plan
+held only creates that were deployed and re-planned to nothing (or held nothing to create), otherwise 1.
 """
 
 import argparse
@@ -86,7 +86,7 @@ def refuse(message: str):
 
 
 def run(cmd: list[str], env: dict[str, str], cwd: Path, stdin: str = "") -> tuple[int, str, str]:
-    p = subprocess.run(cmd, env=env, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=1800)
+    p = subprocess.run(cmd, env=env, cwd=cwd, input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=1800)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -276,7 +276,7 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
         say(f"{bundle}_deploy", ok=True, skipped="nothing to create")
         return ""
     saved = work / f"{bundle}.plan.json"
-    saved.write_text(out)
+    saved.write_text(out, encoding="utf-8")  # the same text the reader checked; `deploy --plan` decodes it as JSON (UTF-8)
     if cli(f"{bundle}_deploy", "deploy", "--plan", str(saved))[0]:
         return f"{bundle}_deploy"
     say(f"{bundle}_deploy", ok=True)
