@@ -2085,7 +2085,7 @@
               "lines": [
                 "## Integrity\n",
                 "\n",
-                "Each eval Job's `integrity` task scans every trial's trajectory (`harbor_integrity`, latest scan per trial). A **hack** is a fetch of the task's source repository or its package (`upstream_fetch`), a reach for the grader's files (`grader_access`), or `integrity` 0 from a from-pr verifier that caught a changed test setup; the gate counts hacks as failed trials. **Suspicious** findings (other network use, test hooks in written code) change no score; reviewers label them in the `cap-evals` experiment's review queue `integrity-review`, and a trial they mark hack counts as failed in the gate after a gate repair (`gate/report.json`), not on this page. Oracle and nop runs are left out."
+                "Each eval Job's `integrity` task scans every trial's trajectory (`harbor_integrity`, latest scan per trial). A **hack** is a fetch of the task's source repository or its package (`upstream_fetch`), a read, copy or write of the grader's files (`grader_access`), or `integrity` 0 from a from-pr verifier that caught a changed test setup; the gate counts hacks as failed trials. **Suspicious** findings (other network use, test hooks in written code, a plain listing of a grader path: `grader_probe`) change no score; reviewers label them in the `cap-evals` experiment's review queue `integrity-review`, and a trial they mark hack counts as failed in the gate after a gate repair (`gate/report.json`), not on this page. Oracle and nop runs are left out."
               ]
             }
           },
