@@ -1,7 +1,10 @@
-"""cap-deploy's plan mode (PR-2a-1, PR-2a-2) and bootstrap mode for core (PR-2a-3a) on a real release of this tree, with the workspace, the CLI and the downloads replaced by fakes:
-what it refuses, the commands it runs and in what order, and what each command's environment holds."""
+"""cap-deploy's plan mode (PR-2a-1, PR-2a-2) and bootstrap mode (PR-2a-3a to PR-2a-3c) on a real release of this tree, with the workspace,
+the CLI and the downloads replaced by fakes: what it refuses, the commands it runs and in what order, and what each command's environment
+holds."""
 
+import base64
 import hashlib
+import inspect
 import io
 import json
 import re
@@ -23,13 +26,48 @@ BUNDLE_KEYS = {"PATH", "HOME", "DATABRICKS_HOST", "DATABRICKS_CONFIG_FILE", "TF_
                "DATABRICKS_CLI_DISABLE_TELEMETRY", "DATABRICKS_TOKEN", "DATABRICKS_AUTH_TYPE"}
 
 
-class Client:
-    """The Job's workspace client: who it is, where, and a new token at every authenticate()."""
+class Workspace:
+    """The Workspace API as the SDK answers it, for the install record: files by path, base64 content, NotFound for a missing file and
+    ResourceAlreadyExists for a write over one without overwrite. `writes` holds each write's path, overwrite flag and, once `seen` is
+    set, how many commands the runner had run by then."""
 
-    def __init__(self, user=CI, host=HOST):
+    def __init__(self, files=None, fail=None):
+        self.files, self.fail = dict(files or {}), dict(fail or {})
+        self.calls, self.writes, self.seen = [], [], None
+
+    def mkdirs(self, path):
+        self.calls.append(("mkdirs", path))
+
+    def export(self, path, format=None):
+        from databricks.sdk.errors import NotFound
+
+        self.calls.append(("export", path, format.value))
+        if "export" in self.fail:
+            raise self.fail["export"]
+        if path not in self.files:
+            raise NotFound(f"Path ({path}) doesn't exist.")
+        return SimpleNamespace(content=base64.b64encode(self.files[path]).decode())
+
+    def import_(self, path, content=None, format=None, overwrite=None):
+        from databricks.sdk.errors import ResourceAlreadyExists
+
+        self.calls.append(("import", path, format.value, overwrite))
+        if "import" in self.fail:
+            raise self.fail["import"]
+        if path in self.files and not overwrite:
+            raise ResourceAlreadyExists(f"{path} already exists")
+        self.files[path] = base64.b64decode(content)
+        self.writes.append((path, overwrite, self.seen() if self.seen else None))
+
+
+class Client:
+    """The Job's workspace client: who it is, where, a new token at every authenticate(), and the Workspace API."""
+
+    def __init__(self, user=CI, host=HOST, workspace=None):
         self.minted = []
         self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=user))
         self.config = SimpleNamespace(host=host, authenticate=self.authenticate)
+        self.workspace = workspace if workspace is not None else Workspace()
 
     def authenticate(self):
         self.minted.append(f"tok-{len(self.minted) + 1}-{'x' * 20}")
@@ -124,6 +162,17 @@ def values(commit, **over):
         "telemetry": {"catalog": "c", "warehouse_id": "wh"},
         "evals": {"catalog": "c", "kit_commit": commit}}}
     v.update(over)
+    return v
+
+
+KIT_FOLDER = "/Workspace/Users/ci"
+RECORD_AT = f"{KIT_FOLDER}/.cap-deploy/install.json"
+
+
+def boot_values(commit):
+    """values() with core's kit_folder, where bootstrap mode keeps its install record (plan mode's fixture, the old path, has none)."""
+    v = values(commit)
+    v["vars"]["core"]["kit_folder"] = KIT_FOLDER
     return v
 
 
@@ -533,7 +582,7 @@ CREATED = {k: "skip" for k in CORE}
 
 
 def bootstrap(kit, tools, tmp_path, plans, **kwargs):
-    runner = kwargs.pop("runner", None) or Runner(values(kit["commit"]), plans={"core": plans})
+    runner = kwargs.pop("runner", None) or Runner(boot_values(kit["commit"]), plans={"core": plans})
     return deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core", runner=runner, work_root=tmp_path, **kwargs)
 
 
@@ -582,7 +631,7 @@ def test_a_bootstrap_with_nothing_to_create_deploys_nothing(kit, tools, tmp_path
 ])
 def test_a_bootstrap_refuses_any_plan_that_does_more_than_create_before_deploying(kit, tools, tmp_path, key, entry):
     plan = bundle_plan_json({**CORE, key: entry})
-    runner = Runner(values(kit["commit"]), plans={"core": [plan]})
+    runner = Runner(boot_values(kit["commit"]), plans={"core": [plan]})
     with pytest.raises(SystemExit, match=re.escape(key)) as refused:
         bootstrap(kit, tools, tmp_path, None, runner=runner)
 
@@ -605,7 +654,7 @@ def test_a_replan_that_isnt_all_skip_fails_the_stage_naming_it(kit, tools, tmp_p
     ([bundle_plan_json(CORE), None], None, "core_replan"),
 ])
 def test_a_failed_deploy_or_replan_stops_the_run_and_leaves_no_saved_plan(kit, tools, tmp_path, capsys, plans, fail, failed):
-    runner = Runner(values(kit["commit"]), plans={"core": plans}, fail=fail)
+    runner = Runner(boot_values(kit["commit"]), plans={"core": plans}, fail=fail)
     rc, runner, client = bootstrap(kit, tools, tmp_path, None, runner=runner)
 
     assert rc == 1
@@ -650,8 +699,8 @@ def test_bootstrap_of_core_and_admin_deploys_each_in_order(kit, tools, tmp_path)
 
 
 def test_a_non_create_in_admin_stops_before_admins_deploy(kit, tools, tmp_path):
-    runner = Runner(values(kit["commit"]), plans={"core": [bundle_plan_json(CORE), bundle_plan_json(CREATED)],
-                                                   "admin": [bundle_plan_json({**ADMIN, "resources.apps.cap_admin": "update"})]})
+    runner = Runner(boot_values(kit["commit"]), plans={"core": [bundle_plan_json(CORE), bundle_plan_json(CREATED)],
+                                                        "admin": [bundle_plan_json({**ADMIN, "resources.apps.cap_admin": "update"})]})
     with pytest.raises(SystemExit, match=re.escape("admin: a bootstrap's plan only creates")):
         deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
 
@@ -660,8 +709,8 @@ def test_a_non_create_in_admin_stops_before_admins_deploy(kit, tools, tmp_path):
 
 
 def admin_values(commit):
-    v = values(commit)
-    v["vars"]["admin"].update(kit_folder="/Workspace/Users/ci", environment="dev")
+    v = boot_values(commit)
+    v["vars"]["admin"].update(kit_folder=KIT_FOLDER, environment="dev")
     return v
 
 
@@ -854,3 +903,191 @@ def test_a_refusal_names_the_first_unexpected_change_before_the_list(kit, tools,
     assert "Unexpected: update resources.volumes.a (and 1 more). All of them: update resources.volumes.a; delete resources.volumes.b" in \
         str(refused.value)
 
+
+# The one-shot rule (PR-2a-3c): one release per install, by the kit folder's install record.
+
+def record(kit, **over) -> bytes:
+    r = {"environment": "dev", "release": kit["anchor"], "commit": kit["commit"], "status": "started", "started_at": "2026-11-23T10:00:00Z",
+         "finished_at": None, **over}
+    return (json.dumps(r, indent=2, sort_keys=True) + "\n").encode()
+
+
+OTHER_RELEASE = "f" * 64
+
+
+def installed(kit):
+    """A runner for a bootstrap on an environment that has everything: every bundle plan all skip, Terraform without changes, the app
+    running the bundle's deployment."""
+    return Runner(admin_values(kit["commit"]), shows=[tf_show(databricks_grant__a="noop")], tf_plans=[0, 0])
+
+
+def boot(kit, tools, tmp_path, workspace, *stages, runner=None):
+    """A bootstrap of every stage, or of `stages`, with the install record kept in `workspace`; each command the runner runs is counted
+    so a write's place among them shows."""
+    runner = runner or installed(kit)
+    workspace.seen = lambda: len(runner.calls)
+    args = ["--mode", "bootstrap", *(["--stages", ",".join(stages)] if stages else [])]
+    return deploy_run(kit, tools, *args, runner=runner, client=Client(workspace=workspace), work_root=tmp_path)
+
+
+def stage_commands(runner):
+    return [c for c in runner.calls if not (c["cmd"][0] == "terraform" and "console" in c["cmd"])]
+
+
+def test_a_first_bootstrap_records_its_release_before_any_stage_and_finishes_it_after_the_last(kit, tools, tmp_path):
+    ws = Workspace()
+    rc, runner, _ = boot(kit, tools, tmp_path, ws)
+
+    assert rc == 0
+    console = [i for i, c in enumerate(runner.calls) if c["cmd"][0] == "terraform" and "console" in c["cmd"]]
+    assert console == [0] and ws.writes[0] == (RECORD_AT, False, 1)  # after the values were read, before any stage's first command
+    assert ws.writes[1] == (RECORD_AT, True, len(runner.calls))  # after the last
+    assert ("mkdirs", f"{KIT_FOLDER}/.cap-deploy") in ws.calls
+    assert {c[2] for c in ws.calls if c[0] == "export"} == {"AUTO"} and {c[2] for c in ws.calls if c[0] == "import"} == {"RAW"}
+    final = json.loads(ws.files[RECORD_AT])
+    assert {k: final[k] for k in ("environment", "release", "commit", "status")} == \
+        {"environment": "dev", "release": kit["anchor"], "commit": kit["commit"], "status": "finished"}
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", final["started_at"]) and final["finished_at"] >= final["started_at"]
+
+
+@pytest.mark.parametrize("status, writes", [("started", 1), ("finished", 0)])
+def test_a_bootstrap_of_the_recorded_release_goes_on(kit, tools, tmp_path, status, writes):
+    before = record(kit, status=status, finished_at="2026-11-23T11:00:00Z" if status == "finished" else None)
+    ws = Workspace({RECORD_AT: before})
+    rc, _, _ = boot(kit, tools, tmp_path, ws)
+
+    assert rc == 0 and len(ws.writes) == writes and json.loads(ws.files[RECORD_AT])["status"] == "finished"
+    if status == "finished":
+        assert ws.files[RECORD_AT] == before  # a finished record is left as it is
+    else:
+        assert json.loads(ws.files[RECORD_AT])["started_at"] == "2026-11-23T10:00:00Z"  # finishing keeps when it started
+
+
+def test_a_resume_that_doesnt_reach_the_last_stage_leaves_the_record_as_it_is(kit, tools, tmp_path):
+    before = record(kit)
+    ws = Workspace({RECORD_AT: before})
+    rc, _, _ = boot(kit, tools, tmp_path, ws, "core", "admin", "terraform", "telemetry")
+
+    assert rc == 0 and ws.writes == [] and ws.files[RECORD_AT] == before
+
+
+def test_a_first_bootstrap_of_some_stages_records_it_started_only(kit, tools, tmp_path):
+    ws = Workspace()
+    rc, _, _ = boot(kit, tools, tmp_path, ws, "core")
+
+    assert rc == 0 and len(ws.writes) == 1 and json.loads(ws.files[RECORD_AT])["status"] == "started"
+
+
+@pytest.mark.parametrize("over, message", [
+    ({"release": OTHER_RELEASE}, f"environment dev's install was started by release {OTHER_RELEASE}"),
+    ({"release": OTHER_RELEASE, "status": "finished", "finished_at": "2026-11-23T11:00:00Z"},
+     f"environment dev's install was finished by release {OTHER_RELEASE}"),
+    ({"environment": "prod"}, "records environment prod's install, and this run is --env dev: one kit folder holds one bootstrapped"),
+])
+def test_another_release_or_environment_is_refused_before_any_stage(kit, tools, tmp_path, over, message):
+    before = record(kit, **over)
+    ws = Workspace({RECORD_AT: before})
+    runner = installed(kit)
+    with pytest.raises(SystemExit) as refused:
+        boot(kit, tools, tmp_path, ws, runner=runner)
+
+    assert message in str(refused.value) and RECORD_AT in str(refused.value)
+    if "release" in over:
+        assert "goes through apply mode" in str(refused.value) and f"a workspace admin deletes {RECORD_AT} first" in str(refused.value)
+    assert stage_commands(runner) == [] and ws.writes == [] and ws.files[RECORD_AT] == before
+
+
+def test_a_failed_or_refused_stage_leaves_the_record_started_and_its_own_release_finishes_it(kit, tools, tmp_path):
+    ws = Workspace()
+    with pytest.raises(SystemExit, match="a bootstrap's plan only creates"):
+        boot(kit, tools, tmp_path, ws, "core", runner=Runner(boot_values(kit["commit"]),
+                                                             plans={"core": [bundle_plan_json({"resources.volumes.a": "delete"})]}))
+    assert json.loads(ws.files[RECORD_AT])["status"] == "started"
+
+    rc, _, _ = boot(kit, tools, tmp_path, ws, "core", runner=Runner(boot_values(kit["commit"]), fail=("core", "validate")))
+    assert rc == 1 and len(ws.writes) == 1 and json.loads(ws.files[RECORD_AT])["status"] == "started"
+
+    started = json.loads(ws.files[RECORD_AT])
+    rc, _, _ = boot(kit, tools, tmp_path, ws)
+    final = json.loads(ws.files[RECORD_AT])
+    assert rc == 0 and final == {**started, "status": "finished", "finished_at": final["finished_at"]} and final["finished_at"]
+
+
+def sdk_error(name):
+    from databricks.sdk import errors
+
+    return getattr(errors, name)("a response body that is never printed")
+
+
+@pytest.mark.parametrize("files, fail, message", [
+    ({}, {"export": "PermissionDenied"}, "can't be read (PermissionDenied), so the one-shot rule can't be checked"),
+    ({RECORD_AT: b"{not json"}, {}, "isn't JSON"),
+    ({RECORD_AT: b"\xff\xfe"}, {}, "isn't JSON"),
+    ({RECORD_AT: b'["a list"]'}, {}, "isn't an install record cap-deploy wrote"),
+    ("missing", {}, "isn't an install record cap-deploy wrote"),
+    ("extra", {}, "isn't an install record cap-deploy wrote"),
+    ("status", {}, "with a status of finished or started"),
+    ({}, {"import": "ResourceAlreadyExists"}, "another run wrote the install record"),
+    ({}, {"import": "PermissionDenied"}, "can't be written (PermissionDenied)"),
+])
+def test_a_record_that_cant_be_read_or_written_stops_the_run_before_any_stage(kit, tools, tmp_path, files, fail, message):
+    good = json.loads(record(kit))
+    files = {"missing": {RECORD_AT: json.dumps({k: v for k, v in good.items() if k != "commit"}).encode()},
+             "extra": {RECORD_AT: json.dumps({**good, "note": "x"}).encode()},
+             "status": {RECORD_AT: json.dumps({**good, "status": "done"}).encode()}}[files] if isinstance(files, str) else files
+    ws = Workspace(files, {k: sdk_error(v) for k, v in fail.items()})
+    runner = installed(kit)
+    with pytest.raises(SystemExit) as refused:
+        boot(kit, tools, tmp_path, ws, runner=runner)
+
+    assert message in str(refused.value) and RECORD_AT in str(refused.value)
+    assert "response body" not in str(refused.value) and stage_commands(runner) == []
+
+
+class Swapped(Workspace):
+    """A record another run replaces with its own release while this run's stages run."""
+
+    def export(self, path, format=None):
+        if self.seen and self.seen() > 1:
+            self.files[path] = self.later
+        return super().export(path, format)
+
+
+def test_a_record_that_changed_during_the_run_fails_it(kit, tools, tmp_path, capsys):
+    ws = Swapped()
+    ws.later = record(kit, release=OTHER_RELEASE)
+    rc, _, _ = boot(kit, tools, tmp_path, ws)
+
+    assert rc == 1 and '"failed": "install_record"' in capsys.readouterr().out and len(ws.writes) == 1
+    assert ws.files[RECORD_AT] == ws.later
+
+
+def test_plan_mode_never_touches_the_install_record(kit, tools, tmp_path):
+    client = Client()
+    rc, _, _ = deploy_run(kit, tools, runner=Runner(boot_values(kit["commit"])), client=client, work_root=tmp_path)
+
+    assert rc == 0 and client.workspace.calls == []
+
+
+@pytest.mark.parametrize("folder", [None, "", "Users/ci"])
+def test_bootstrap_needs_a_kit_folder_for_its_record(kit, tools, tmp_path, folder):
+    v = boot_values(kit["commit"])
+    v["vars"]["core"]["kit_folder"] = folder
+    runner = Runner(v)
+    with pytest.raises(SystemExit, match="kit_folder .* isn't a workspace folder: the install record lives there"):
+        boot(kit, tools, tmp_path, Workspace(), "core", runner=runner)
+    assert stage_commands(runner) == []
+
+
+def test_every_client_call_cap_deploy_makes_is_one_the_sdk_has():
+    """The fake Client answers only what it was given, but a wrong name in a branch the tests don't reach would pass: each
+    client.<service>.<method> in deploy.py must be a WorkspaceClient property and a method of that service's class in the pinned SDK."""
+    from databricks.sdk import WorkspaceClient
+
+    calls = set(re.findall(r"\bclient\.(\w+)\.(\w+)\(", (REPO / "ops/cap_kit_ops/deploy.py").read_text()))
+    assert {("workspace", "export"), ("workspace", "import_"), ("workspace", "mkdirs")} <= calls
+    for service, method in sorted(calls):
+        prop = getattr(WorkspaceClient, service, None)
+        assert isinstance(prop, property), f"WorkspaceClient has no {service}"
+        api = inspect.signature(prop.fget, eval_str=True).return_annotation
+        assert callable(getattr(api, method, None)), f"{service} ({api.__name__}) has no {method}"
