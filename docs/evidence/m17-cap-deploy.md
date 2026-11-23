@@ -762,27 +762,29 @@ Release A is head `c53b190` (anchor `03401a84…`, 716 files), stored by the boo
 the two store rows were DONE, `kit.yaml` was KEPT (the session-review pause, as #186's record predicted), and pre-flight 3 showed its
 two known FIX rows. Before run 1 there was no record (`record-before.json`: "doesn't exist"). Release B is A plus this evidence-only
 commit. Raw outputs: `~/.cap-dev/tmp/m17/oneshot-proof/`.
-- **Run 1**, A, every stage (run `548062377431581`):
+- **Run 1**, A, every stage (run `548062377431581`, FAILED: the refusal):
   - the record was written (`install_record`: started, written), the first write in cap-ci's `.cap-deploy` folder;
   - core 20 skip, admin 2 skip, Terraform 100 unchanged with no changes on the final plan, telemetry 8 skip;
-  - **evals was refused**: 21 skip and 3 `update` (`cap_harbor_codex`, `cap_harbor_regression`, `cap_harbor_terminus`, the
-    `--kit-commit` parameter); the refusal named the first. Nothing deployed; 0 token-like strings.
+  - **evals was refused**: 21 skip and 3 `update` (`cap_harbor_codex`, `cap_harbor_regression`, `cap_harbor_terminus`); the refusal
+    named the first. The run prints keys only; that the change is the `--kit-commit` parameter comes from the bundle (the three Jobs
+    are the ones that pass `${var.kit_commit}`) and the release's new commit, not from this output. Nothing deployed; 0 token-like
+    strings.
   - The record afterwards (`record-after-1.json`, read as the admin): `environment` prod, `release` A's anchor, `commit` A's,
-    `status` started, `started_at` 18:41:09Z, `finished_at` null; the folder holds that one FILE.
-- **Run 2**, A, `--stages core,admin,terraform,telemetry` (run `951566123229754`): `install_record` started, not written; every
+    `status` started, `started_at` 18:41:09Z (the run ran 18:40:34Z to 18:41:40Z), `finished_at` null.
+- **Run 2**, A, `--stages core,admin,terraform,telemetry` (run `951566123229754`, SUCCESS): `install_record` started, not written; every
   stage unchanged; done ok; 0 token-like strings. The record is byte-identical to run 1's (SHA-256 `4f20368c…`).
 - **Release B** = `1a1ef0c` (anchor `f31e76b0…`), whose diff from A is only this file; stored by prepare (run `1060260791094334`:
   both store rows DONE, `kit.yaml` KEPT).
-- **Run 3**, B, every stage (run `728516272801089`): **refused by the record** after the values were read. Its steps were `start`,
+- **Run 3**, B, every stage (run `728516272801089`, FAILED: the refusal): **refused by the record** after the values were read. Its steps were `start`,
   `release`, `config`, `tools`, `values`, `refused`, with no stage. The refusal named A's release and commit, `started` and
   18:41:09Z, and ended "To bootstrap another release on purpose, a workspace admin deletes …/.cap-deploy/install.json first". The
   record is byte-identical; 0 token-like strings.
 - **The re-open**, as the admin (`out-reopen.txt`): the record read (run 1's bytes), deleted, then "doesn't exist".
-- **Run 4**, B, run 2's stages (run `819283993655250`): no record, so a new one was written (started, written); every stage
+- **Run 4**, B, run 2's stages (run `819283993655250`, SUCCESS): no record, so a new one was written (started, written); every stage
   unchanged; done ok; 0 token-like strings. The record afterwards (`record-after-4.json`): `release` B's anchor, `commit` B's,
-  `status` started, `started_at` 18:47:38Z (the run ran 18:47:08Z to 18:48:02Z).
-- **Afterwards:** both releases' copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only
-  `config`, and `config/prod/` the four inputs and `identities.json`.
+  `status` started, `started_at` 18:47:38Z (the run ran 18:47:08Z to 18:48:02Z). The folder holds that one FILE (`folder-after-4.txt`).
+- **Afterwards:** both releases' copies and the notebook removed in two passes, one per release, checked by listing (`after-tidy.txt`):
+  the volume holds only `config`, and `config/prod/` the four inputs and `identities.json`.
 - **The scratch workspace now holds the install record** `/Users/<cap-ci>/.cap-deploy/install.json` (B, started). It goes with cap-ci's
   home at the cleanup, or before PR-4b's fresh install there.
 - **`finished`** isn't reachable here, as above: PR-4b's proof after the cleanup, and clean room 4a.
