@@ -757,5 +757,17 @@ release, and any other release plans updates there, because `bundles.evals.kit_c
 (`bundles/evals/resources/jobs.yml:214, 483, 640`). So no run of every stage of this PR's release can succeed there, and only the unit
 tests cover `finished` until a fresh install: PR-4b's proof after the scratch workspace's cleanup, and clean room 4a.
 
-### Proof (harness-deployment-v4, as cap-ci; under Austin's approval of PR proofs there)
-Pending.
+### Proof (harness-deployment-v4, as cap-ci; under Austin's approval of PR proofs there; PR #187)
+Release A is head `c53b190` (anchor `03401a84…`, 716 files), stored by the bootstrap's prepare (run `225294479839956`, as Austin):
+the two store rows were DONE, `kit.yaml` was KEPT (the session-review pause, as #186's record predicted), and pre-flight 3 showed its
+two known FIX rows. Before run 1 there was no record (`record-before.json`: "doesn't exist"). Release B is A plus this evidence-only
+commit. Raw outputs: `~/.cap-dev/tmp/m17/oneshot-proof/`.
+- **Run 1**, A, every stage (run `548062377431581`):
+  - the record was written (`install_record`: started, written), the first write in cap-ci's `.cap-deploy` folder;
+  - core 20 skip, admin 2 skip, Terraform 100 unchanged with no changes on the final plan, telemetry 8 skip;
+  - **evals was refused**: 21 skip and 3 `update` (`cap_harbor_codex`, `cap_harbor_regression`, `cap_harbor_terminus`, the
+    `--kit-commit` parameter); the refusal named the first. Nothing deployed; 0 token-like strings.
+  - The record afterwards (`record-after-1.json`, read as the admin): `environment` prod, `release` A's anchor, `commit` A's,
+    `status` started, `started_at` 18:41:09Z, `finished_at` null; the folder holds that one FILE.
+- **Run 2**, A, `--stages core,admin,terraform,telemetry` (run `951566123229754`): `install_record` started, not written; every
+  stage unchanged; done ok; 0 token-like strings. The record is byte-identical to run 1's (SHA-256 `4f20368c…`).
