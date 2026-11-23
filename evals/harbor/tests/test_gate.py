@@ -462,3 +462,153 @@ def test_a_named_baseline_on_another_model_skips_the_token_checks_through_main(m
     assert writes == [] and report["verdict"] != "incomplete"
     assert any(r.startswith("token checks skipped: the named baseline runs anthropic/c.cap_gateway.coding_fast") for r in report["reasons"])
     assert "compared with job-1, which differs in model" in report["reasons"] and not report["context"]
+
+
+# The statistics (M16 PR-J J1): one level over tasks. Known answers from scipy 1.18.1 (permutation_test, t.ppf).
+def test_differences_are_per_task_pass_rates_on_shared_tasks():
+    assert gate.differences({"a": (4, 5), "b": (5, 5), "x": (1, 1)}, {"a": (15, 15), "b": (10, 15), "y": (1, 1)}) == {
+        "a": pytest.approx(-0.2), "b": pytest.approx(1 / 3)}
+
+
+def test_interval_is_a_t_interval_over_tasks():
+    s = gate.interval([-0.2, -0.4, -0.2, -0.6, -0.2])
+    assert s["tasks"] == 5 and s["delta"] == pytest.approx(-0.32) and s["se"] == pytest.approx(0.08)
+    assert s["ci_low"] == pytest.approx(-0.32 - 2.776445 * 0.08) and s["ci_high"] == pytest.approx(-0.32 + 2.776445 * 0.08)
+    assert s["mde"] == pytest.approx((2.776445 + 0.841621) * 0.08)
+    assert gate.interval([0.0] * 4) == {"tasks": 4, "delta": 0.0, "ci_low": 0.0, "ci_high": 0.0, "se": 0.0, "mde": 0.0}
+    assert gate.interval([0.3]) == {} and gate.interval([]) == {}
+    assert gate.interval([-1.0, -1.0, -0.9])["ci_low"] >= -1.0
+
+
+def test_t975_matches_scipy_and_falls_back_to_the_normal():
+    assert gate.t975(1) == 12.706205 and gate.t975(10) == 2.228139 and gate.t975(30) == 2.042272 and gate.t975(100) == 1.983972
+    assert gate.t975(101) == gate.Z_95 == 1.959964
+
+
+@pytest.mark.parametrize("d, p", [
+    ([-0.2, -0.4, -0.2, -0.6, -0.2], 0.031250),
+    ([-0.2, 0.2, -0.4, -0.2, 0.0, -0.6, -0.2], 0.078125),
+    ([0.2, 0.4, 0.2], 1.0),
+    ([-0.4, -0.2, -0.2, -0.2, 0.2, -0.4], 0.078125),
+])
+def test_signflip_p_matches_scipy(d, p):
+    assert gate.signflip_p(d, seed=1) == pytest.approx(p)
+
+
+def test_signflip_p_draws_above_the_exact_limit_are_seeded_and_close(monkeypatch):
+    d = [-0.2, -0.4, -0.2, 0.2, -0.6, -0.2, -0.4, 0.2, -0.2, -0.2]
+    exact = gate.signflip_p(d, seed=1)
+    monkeypatch.setattr(gate, "SIGNFLIP_EXACT_MAX", 5)
+    drawn = gate.signflip_p(d, seed=9)
+    assert drawn == gate.signflip_p(d, seed=9) and abs(drawn - exact) < 0.005
+    assert gate.signflip_p([0.0, 0.0], seed=1) == 1.0
+
+
+# The stable-task rule, now Broken on the ladder (same rule as before J1).
+BASE15 = {t: (15, 15) for t in "abcd"}
+DROP4 = {"a": (4, 5), "b": (5, 5), "c": (5, 5), "d": (5, 5)}
+
+
+def test_stable_task_needs_two_failures_of_five():
+    assert gate.stable_failures(DROP4, BASE15) == []
+    assert gate.stable_failures({**DROP4, "a": (3, 5)}, BASE15) == ["a"]
+
+
+def test_short_runs_break_on_every_attempt_failing():
+    one = {"a": (0, 1), "b": (1, 1), "c": (1, 1), "d": (1, 1)}
+    assert gate.stable_failures(one, BASE15) == ["a"]
+    two = {"a": (1, 2), "b": (2, 2), "c": (2, 2), "d": (2, 2)}
+    assert gate.stable_failures(two, BASE15) == []
+    assert gate.stable_failures({**two, "a": (0, 2)}, BASE15) == ["a"]
+
+
+def test_unstable_or_thin_baselines_are_not_stable_breaks():
+    assert gate.stable_failures(DROP4, {**BASE15, "a": (14, 15)}) == []
+    assert gate.stable_failures(DROP4, {t: (2, 2) for t in "abcd"}) == []
+
+
+def test_anchors_two_bars():
+    c, b = {"a": (3, 5), "b": (3, 5)}, {"a": (15, 15), "b": (15, 15)}
+    assert gate.stable_failures(c, b) == ["a", "b"]
+    assert gate.stable_failures(c, b, anchors={"a"}) == ["a"]
+    assert gate.stable_failures({"a": (3, 5), "b": (0, 5)}, b, anchors={"a"}) == ["a", "b"]
+    assert gate.stable_failures({"a": (5, 5), "b": (1, 5)}, b, anchors={"a"}) == []
+    assert gate.stable_failures({"a": (5, 5), "b": (0, 1)}, b, anchors={"a"}) == []
+    assert gate.stable_failures({"a": (3, 5), "b": (0, 5)}, b, anchors=set()) == ["b"]
+
+
+# The ladder (M16 §3.2), first match wins, and the verdict column it maps to.
+BASE40 = {f"t{i}": (15, 15) for i in range(40)}
+DROP40 = {f"t{i}": (2, 5) if i < 20 else (5, 5) for i in range(40)}
+
+
+def card(cand, base, **kw):
+    args = dict(gaps=[], has_baseline=bool(base), hack_trials=0, stable_broken=gate.stable_failures(cand, base) if base else [],
+                d=gate.differences(cand, base) if base else {}, seed=1, margin=0.10)
+    return gate.ladder(**{**args, **kw})
+
+
+def test_ladder_incomplete_rungs():
+    c = card(DROP4, {})
+    assert c["rung"] == "incomplete" and gate.legacy_verdict(c) == "no_baseline"
+    c = card(DROP4, {}, gaps=["incomplete: 3 of 20 planned trials are valid"])
+    assert c["rung"] == "incomplete" and gate.legacy_verdict(c) == "incomplete"
+    c = card(DROP4, BASE15, gaps=["incomplete: named baseline job-1 has no trials"])
+    assert gate.legacy_verdict(c) == "incomplete" and c["reasons"] == ["incomplete: named baseline job-1 has no trials"]
+    c = card({"a": (4, 5)}, {"a": (15, 15)})
+    assert c["rung"] == "incomplete" and "the interval needs 2" in c["reasons"][0]
+
+
+def test_ladder_broken_on_a_hack_or_a_stable_task():
+    c = card(DROP4, BASE15, hack_trials=2)
+    assert c["rung"] == "broken" and gate.legacy_verdict(c) == "regression" and "a hack in 2 trials" in c["reasons"][0]
+    c = card({**DROP4, "a": (3, 5)}, BASE15)
+    assert c["rung"] == "broken" and c["reasons"] == ["stable tasks failed: a"]
+
+
+def test_ladder_worse_on_the_sign_flip_test():
+    c = card(DROP40, BASE40, stable_broken=[])
+    assert c["rung"] == "worse" and gate.legacy_verdict(c) == "regression" and c["signflip_p"] < 0.05
+    # 20 of 40 tasks drop from 15/15 to 2/5 (-0.6 each): a -30% mean; 20 differ, so the p is drawn, about 2^-20.
+    assert c["reasons"][0].startswith("pass@1 -30.0% on 40 tasks: worse (sign-flip p = 1e-05, 20 tasks differ;")
+
+
+def test_ladder_worse_when_the_interval_is_wholly_below_zero():
+    # The verifier's case: 4 of 10 tasks go from passing to failing (not stable: 2 baseline trials each), 6 unchanged. The sign-flip test
+    # can't reach p < 0.05 on 4 differing tasks, but the interval (about -0.77 to -0.03) is below 0, so the verdict is Worse.
+    base = {f"t{i}": (2, 2) for i in range(10)}
+    cand = {f"t{i}": (0, 2) if i < 4 else (2, 2) for i in range(10)}
+    for margin in (None, 0.10):
+        c = card(cand, base, margin=margin)
+        assert c["rung"] == "worse" and gate.legacy_verdict(c) == "regression" and c["stats"]["ci_high"] < 0
+        assert "the whole 95% interval is below 0; sign-flip p = 0.0625, 4 tasks differ" in c["reasons"][0]
+
+
+def test_ladder_cannot_show_worse_on_fewer_than_five_differing_tasks():
+    c = card(DROP4, BASE15)
+    assert c["rung"] == "inconclusive" and gate.legacy_verdict(c) == "no_detectable_change"
+    assert any("can't reach p < 0.05 on fewer than 5" in r for r in c["reasons"])
+
+
+def test_ladder_no_breakage_without_a_margin_or_on_a_regression_suite():
+    c = card(DROP4, BASE15, margin=None)
+    assert c["rung"] == "no_breakage" and gate.legacy_verdict(c) == "no_detectable_change"
+    assert any("amber: no margin set, so Safe can't be shown" in r for r in c["reasons"])
+    assert card(DROP4, BASE15, kind="regression")["rung"] == "no_breakage"
+    assert card(DROP40, BASE40, stable_broken=[], margin=None)["rung"] == "worse"
+
+
+def test_ladder_safe_and_better():
+    same = {f"t{i}": (5, 5) for i in range(40)}
+    c = card(same, BASE40)
+    assert c["rung"] == "safe" and not c["better"] and gate.legacy_verdict(c) == "no_detectable_change"
+    c = card(same, DROP40)
+    assert c["rung"] == "safe" and c["better"] and gate.legacy_verdict(c) == "improvement"
+    assert c["reasons"][-1].endswith("better: the whole interval is above 0")
+
+
+def test_legacy_verdict_maps_every_rung():
+    for rung, word in (("not_tested", "incomplete"), ("incomplete", "incomplete"), ("broken", "regression"), ("worse", "regression"),
+                       ("inconclusive", "no_detectable_change"), ("no_breakage", "no_detectable_change"), ("safe", "no_detectable_change")):
+        assert gate.legacy_verdict({"rung": rung, "better": False}) == word
+    assert set(gate.RUNGS) == {"not_tested", "incomplete", "broken", "worse", "inconclusive", "no_breakage", "safe"}

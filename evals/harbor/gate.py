@@ -60,6 +60,22 @@ STABLE_MIN = 3
 STABLE_FAILS = 2
 MIN_VALID = 0.8
 Z_95, Z_80 = 1.959964, 0.841621
+# The 97.5% quantile of Student's t for 1 to 100 degrees of freedom, from scipy 1.18.1 (scipy.stats.t.ppf(0.975, df)), so the eval
+# environments need no scipy; past 100 the normal quantile is within 0.025.
+T975 = (
+    12.706205, 4.302653, 3.182446, 2.776445, 2.570582, 2.446912, 2.364624, 2.306004, 2.262157, 2.228139, 2.200985, 2.178813, 2.160369,
+    2.144787, 2.131450, 2.119905, 2.109816, 2.100922, 2.093024, 2.085963, 2.079614, 2.073873, 2.068658, 2.063899, 2.059539, 2.055529,
+    2.051831, 2.048407, 2.045230, 2.042272, 2.039513, 2.036933, 2.034515, 2.032245, 2.030108, 2.028094, 2.026192, 2.024394, 2.022691,
+    2.021075, 2.019541, 2.018082, 2.016692, 2.015368, 2.014103, 2.012896, 2.011741, 2.010635, 2.009575, 2.008559, 2.007584, 2.006647,
+    2.005746, 2.004879, 2.004045, 2.003241, 2.002465, 2.001717, 2.000995, 2.000298, 1.999624, 1.998972, 1.998341, 1.997730, 1.997138,
+    1.996564, 1.996008, 1.995469, 1.994945, 1.994437, 1.993943, 1.993464, 1.992997, 1.992543, 1.992102, 1.991673, 1.991254, 1.990847,
+    1.990450, 1.990063, 1.989686, 1.989319, 1.988960, 1.988610, 1.988268, 1.987934, 1.987608, 1.987290, 1.986979, 1.986675, 1.986377,
+    1.986086, 1.985802, 1.985523, 1.985251, 1.984984, 1.984723, 1.984467, 1.984217, 1.983972,
+)
+SIGNFLIP_EXACT_MAX, SIGNFLIP_DRAWS, ALPHA = 16, 100_000, 0.05
+# The ladder's rungs (docs/plan.md M16 §3.2), first match wins, and the harbor_gate_results.verdict word each maps to until the alerts,
+# the dashboard and the command center read the card (labels card.*) instead.
+RUNGS = ("not_tested", "incomplete", "broken", "worse", "inconclusive", "no_breakage", "safe")
 
 
 def pass_hat_k(rates: dict[str, tuple[int, int]], k: int) -> float:
@@ -78,6 +94,116 @@ def strata(tasks: list[str], work_types: dict[str, tuple[float, list[str]]] | No
 def weighted(strata_: list[tuple[float, list[str]]], value) -> float:
     """The weighted mean over work types of the mean of value(task) within each."""
     return sum(w * statistics.fmean(value(t) for t in ts) for w, ts in strata_) / sum(w for w, _ in strata_)
+
+
+def t975(df: int) -> float:
+    return T975[df - 1] if df <= len(T975) else Z_95
+
+
+def differences(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]]) -> dict[str, float]:
+    """Each shared task's pass rate in the run minus its pass rate in the baseline: one value per task, so attempts aren't resampled."""
+    return {t: cand[t][0] / cand[t][1] - base[t][0] / base[t][1] for t in sorted(set(cand) & set(base)) if cand[t][1] and base[t][1]}
+
+
+def signflip_p(d: list[float], seed: int) -> float:
+    """One-sided p that the run is worse: the share of sign patterns of |d| whose sum is at most the observed one (an exact permutation
+    test of paired differences; scipy.stats.permutation_test(..., permutation_type="samples", alternative="less") gives the same). Exact
+    up to 2^16 patterns of the nonzero differences, else SIGNFLIP_DRAWS seeded draws."""
+    mags = [abs(x) for x in d if x != 0]
+    if not mags:
+        return 1.0
+    observed, eps = sum(x for x in d if x != 0), 1e-12
+    if len(mags) <= SIGNFLIP_EXACT_MAX:
+        hits = 0
+        for mask in range(2 ** len(mags)):
+            if sum(-m if mask >> i & 1 else m for i, m in enumerate(mags)) <= observed + eps:
+                hits += 1
+        return hits / 2 ** len(mags)
+    rng = random.Random(seed)
+    hits = sum(sum(m if rng.random() < 0.5 else -m for m in mags) <= observed + eps for _ in range(SIGNFLIP_DRAWS))
+    return (hits + 1) / (SIGNFLIP_DRAWS + 1)
+
+
+def interval(d: list[float]) -> dict:
+    """The mean per-task difference with its 95% t-interval, standard error and MDE (the drop a two-sided 5% test detects with 80% power
+    at this standard error); {} with fewer than 2 tasks."""
+    if len(d) < 2:
+        return {}
+    mean, se = statistics.fmean(d), statistics.stdev(d) / len(d) ** 0.5
+    t = t975(len(d) - 1)
+    return {"tasks": len(d), "delta": mean, "ci_low": max(-1.0, mean - t * se), "ci_high": min(1.0, mean + t * se), "se": se,
+            "mde": (t + Z_80) * se}
+
+
+def stable_failures(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], anchors: set[str] | None = None) -> list[str]:
+    """The stable tasks that broke: every valid baseline trial passed (at least STABLE_MIN of them), and at least STABLE_FAILS valid trials of
+    the run failed (all of them, if it has fewer). With anchors (the profile's), that bar holds for the anchors only; any other stable task
+    breaks only when every valid trial of the run failed (at least STABLE_FAILS): on a task that passes 90 to 97% of the time, 15 baseline
+    passes in a row are common and 2 failures of 5 aren't rare, but 5 of 5 are. Provisional (M16 §3.2: must-pass tasks set from each task's
+    record, once it has 15 clean trials)."""
+    def broke(t):
+        failed, n = cand[t][1] - cand[t][0], cand[t][1]
+        return failed >= min(STABLE_FAILS, n) if anchors is None or t in anchors else failed == n and failed >= STABLE_FAILS
+    return sorted(t for t in set(cand) & set(base) if base[t][1] >= STABLE_MIN and base[t][0] == base[t][1] and broke(t))
+
+
+def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_broken: list[str], d: dict[str, float], seed: int,
+           margin: float | None, kind: str = "capability") -> dict:
+    """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested, a
+    canary passing, component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
+    stats = interval(list(d.values()))
+    nonzero = sum(1 for x in d.values() if x != 0)
+    p = signflip_p(list(d.values()), seed) if d else None
+    card = {"rung": None, "better": False, "stats": stats, "signflip_p": p, "nonzero": nonzero, "margin": margin, "reasons": []}
+
+    def done(rung, *reasons):
+        card["rung"] = rung
+        card["reasons"] += list(reasons)
+        return card
+
+    if gaps:
+        return done("incomplete", *gaps)
+    if not has_baseline:
+        card["no_baseline"] = True
+        return done("incomplete", "no baseline: no earlier run in its slot to compare with")
+    if len(d) < 2:
+        return done("incomplete", f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2")
+    broken = ([f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"] if hack_trials else []) + \
+             ([f"stable tasks failed: {', '.join(stable_broken)}"] if stable_broken else [])
+    if broken:
+        return done("broken", *broken)
+    span = f"95% interval {stats['ci_low']:+.1%} to {stats['ci_high']:+.1%}; MDE {stats['mde']:.1%}"
+    if nonzero >= 5 and p < ALPHA:
+        return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (sign-flip p = {p:.3g}, {nonzero} tasks differ; {span})")
+    # The interval and the verdict must agree (the PR-J statistics notes): a 95% interval wholly below zero is Worse, which also covers a
+    # drop on fewer than 5 tasks that the sign-flip test can't reach.
+    if stats["ci_high"] < 0:
+        return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (the whole 95% interval is below 0; sign-flip p = "
+                             f"{p:.3g}, {nonzero} tasks differ; {span})")
+    if nonzero < 5:
+        card["reasons"].append(f"only {nonzero} task{'s' if nonzero != 1 else ''} differ: a sign-flip test can't reach p < {ALPHA} on fewer "
+                               "than 5, so Worse can't be shown")
+    if kind == "regression":
+        return done("no_breakage", f"no breakage: a regression suite, so quality isn't judged (pass@1 {stats['delta']:+.1%}; {span})")
+    if margin is None:
+        return done("no_breakage", "no breakage, and amber: no margin set, so Safe can't be shown (the suite's profile sets margin; "
+                                   f"pass@1 {stats['delta']:+.1%}; {span})")
+    if stats["ci_low"] < -margin:
+        return done("inconclusive", f"inconclusive: can't rule out a drop larger than the margin {margin:.0%} (pass@1 {stats['delta']:+.1%}; "
+                                    f"{span})")
+    card["better"] = stats["ci_low"] > 0
+    return done("safe", f"safe: no drop larger than the margin {margin:.0%} (pass@1 {stats['delta']:+.1%}; {span})"
+                + ("; better: the whole interval is above 0" if card["better"] else ""))
+
+
+def legacy_verdict(card: dict) -> str:
+    """harbor_gate_results.verdict as before the ladder, which the alerts, the eval dashboard and the command center read: an incomplete
+    run stays incomplete even without a baseline, and a run that is only missing one reads no_baseline."""
+    if card.get("no_baseline"):
+        return "no_baseline"
+    return {"not_tested": "incomplete", "incomplete": "incomplete", "broken": "regression", "worse": "regression",
+            "inconclusive": "no_detectable_change", "no_breakage": "no_detectable_change",
+            "safe": "improvement" if card["better"] else "no_detectable_change"}[card["rung"]]
 
 
 def paired(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], seed: int, draws: int = 10_000,
