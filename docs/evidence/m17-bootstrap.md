@@ -735,3 +735,47 @@ One prepare run of head `770b73e` (anchor `23e42b72…`), run `289234427879474`.
   `oneshot-proof/record-after-4.json`): prepare only reads it.
 - **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
   and `config/prod/` the four inputs and `identities.json`.
+
+## PR-4b-1: install makes the cap-deploy Job
+The notebook's new mode `install` makes the Job that runs cap-deploy, so the install no longer needs a one-time submit from a laptop.
+This part makes the Job and starts nothing: starting it, watching the run and reattaching to one already running are PR-4b-2, with
+their own review and proof (the coach split 4b, because the start is the only write that runs cap-deploy). Design:
+`~/.cap-dev/tmp/m17/pr4b-design.md` rev 2.
+
+**What install does:**
+- **It checks first, as `check` does** (read only): the release, pre-flight, the stored copies, the identities and access, and the
+  inputs. Any TODO, FIX or STOP row stops it ("run prepare, and fix what it shows"), naming each. It never makes what prepare makes.
+- **The Job `cap-deploy-<env>`** (`deploy_job()`, data, tested):
+  - runs as cap-ci (the admin holds `servicePrincipal.user` on it since PR-4a-2);
+  - one `python_wheel_task`, `cap_kit_ops` / `run`, with `disable_auto_optimization`;
+  - serverless environment 4 (Python 3.12, which cap-deploy's wheel needs), with the stored wheel from `releases/<anchor>/` and
+    `databricks-sdk==0.168.0` (`SDK_PIN`, the `%pip` cell's; a test keeps them equal);
+  - cap-deploy's parameters: the stored zip, the anchor, the environment, `--mode bootstrap` and `--config releases/config/<env>`;
+  - `max_concurrent_runs: 1` with the queue on (gap 79: one deploy at a time);
+  - `timeout_seconds: 3600`, queue time included, against about 10 min for a fresh install of every stage (every recorded run on the
+    scratch workspace took at most 255 s per stage);
+  - tags `cap_kit: bootstrap` and `cap_env: <env>`.
+- **Made or reset:** no Job of that name means one is made. One this notebook made (its creator is you, tagged `cap_kit: bootstrap`)
+  is reset to this release's spec. Anyone else's, an untagged one, or two of that name stop it, and nothing is written. The Jobs API
+  calls are the raw 2.2 ones (`jobs/list` by name, `jobs/create`, `jobs/reset`, `jobs/get`), so the spec stays plain data.
+- **Read back:** `jobs/get` must hold every field of the spec (`holds()`: the API's own defaults are allowed, nothing less). The
+  Job's direct permissions must be only you as `IS_OWNER` (workspace admins' inherited `CAN_MANAGE` is every Job's); anything else
+  stops it, naming it. No app SP and no other principal, until apply mode's approvals.
+- **Then one INFO row:** the start comes with the next release of the notebook.
+
+### Tests (`ops/tests/test_bootstrap.py`, 138 in all, 10 more)
+- **install after prepare** makes the Job with every field above and starts nothing: no `run-now` or `runs/submit` call.
+- **A second install** resets the same Job to the spec, after a field was changed by hand.
+- **install before prepare has made everything** stops (the store's TODO is named) and makes no Job.
+- **These stop install, and nothing is written:** a Job of that name made by someone else, an untagged one of yours, two of that name
+  (matched without case, as the API does), and a Job that doesn't read back as the spec.
+- **Someone else's direct permission** on the Job stops install, naming it.
+- `holds()` takes extra defaults and refuses a missing field, a shorter list or another value. The SDK pin is the `%pip` cell's.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/job-proof/mutants.txt`), each caught:
+  - the adoption check removed: 2 tests fail;
+  - the "prepare first" check removed: 1 fails;
+  - the read-back removed: 1 fails;
+  - the permissions check removed: 1 fails.
+
+### Proof (harness-deployment-v4, as the admin; under Austin's approval of PR proofs there)
+Pending: prepare, then install twice, on this PR's release. The Job is made, then reset, and never run.
