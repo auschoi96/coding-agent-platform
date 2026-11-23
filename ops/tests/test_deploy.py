@@ -292,9 +292,9 @@ def test_an_environment_the_release_doesnt_carry_needs_config(kit, tools, tmp_pa
 
 @pytest.mark.parametrize("case, message", [
     ("apply mode", "it's plan or bootstrap; apply arrives"),
-    ("bootstrap of all stages", "--mode bootstrap runs --stages core, or core,admin"),
-    ("bootstrap of admin alone", "--mode bootstrap runs --stages core, or core,admin"),
-    ("bootstrap of core and terraform", "--mode bootstrap runs --stages core, or core,admin"),
+    ("bootstrap of admin alone", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
+    ("bootstrap of core and terraform", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
+    ("bootstrap without terraform", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
     ("bad environment", "isn't an environment name"),
     ("underscore environment", "isn't an environment name"),
     ("unknown stage", "each must be one of"),
@@ -311,8 +311,8 @@ def test_plan_mode_refuses(kit, tools, tmp_path, case, message):
     args = []
     if case == "apply mode":
         args = ["--mode", "apply"]
-    elif case == "bootstrap of all stages":
-        args = ["--mode", "bootstrap"]
+    elif case == "bootstrap without terraform":
+        args = ["--mode", "bootstrap", "--stages", "core,admin,telemetry,evals"]
     elif case == "bootstrap of admin alone":
         args = ["--mode", "bootstrap", "--stages", "admin"]
     elif case == "bootstrap of core and terraform":
@@ -586,7 +586,7 @@ def test_a_bootstrap_refuses_any_plan_that_does_more_than_create_before_deployin
     with pytest.raises(SystemExit, match=re.escape(key)) as refused:
         bootstrap(kit, tools, tmp_path, None, runner=runner)
 
-    assert "a bootstrap's plan only creates" in str(refused.value)
+    assert "a bootstrap's plan only creates. Unexpected: " in str(refused.value)
     assert "resources.schemas.cap_gateway" not in str(refused.value)  # only what isn't a create is named
     assert runner.deployed == [] and [c["cmd"][2] for c in core_calls(runner)] == ["validate", "plan"]
     assert not list(tmp_path.iterdir())
@@ -827,4 +827,30 @@ def test_a_retry_with_nothing_left_to_create_applies_nothing(kit, tools, tmp_pat
     retry = tf_show(databricks_sql_table__harbor_trials="noop", data__databricks_group__admins="read")
     rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, retry], tf_plans=[2, 0, 0], applies=[1])
     assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)].count("apply") == 1
+
+
+# PR-2a-3b-2: telemetry and evals after Terraform.
+
+def test_bootstrap_of_every_stage_runs_each_in_order(kit, tools, tmp_path):
+    tele = {"resources.dashboards.t0": "create", "resources.alerts.freshness": "create"}
+    ev = {"resources.jobs.cap_harbor_regression": "create", "resources.dashboards.evals": "create"}
+    runner = Runner(admin_values(kit["commit"]), shows=[tf_show(databricks_grant__a="noop")], tf_plans=[0, 0],
+                    plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})],
+                           "telemetry": [bundle_plan_json(tele), bundle_plan_json({k: "skip" for k in tele})],
+                           "evals": [bundle_plan_json(ev), bundle_plan_json({k: "skip" for k in ev})]})
+    rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", runner=runner, work_root=tmp_path)  # the default: every stage
+
+    assert rc == 0
+    order = [c["cwd"].name if c["cmd"][0] == "databricks" else "terraform" for c in runner.calls
+             if c["cmd"][:2] == ["databricks", "bundle"] or (c["cmd"][0] == "terraform" and "console" not in c["cmd"])]
+    assert [o for i, o in enumerate(order) if i == 0 or o != order[i - 1]] == ["core", "admin", "terraform", "telemetry", "evals"]
+    assert [b for b, _ in runner.deployed] == ["telemetry", "evals"]  # core, admin and Terraform had nothing to create
+
+
+def test_a_refusal_names_the_first_unexpected_change_before_the_list(kit, tools, tmp_path):
+    plan = bundle_plan_json({**CORE, "resources.volumes.a": "update", "resources.volumes.b": "delete"})
+    with pytest.raises(SystemExit) as refused:
+        bootstrap(kit, tools, tmp_path, [plan])
+    assert "Unexpected: update resources.volumes.a (and 1 more). All of them: update resources.volumes.a; delete resources.volumes.b" in \
+        str(refused.value)
 

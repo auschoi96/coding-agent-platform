@@ -604,3 +604,89 @@ plan **100 to add, 0 to change, 0 to destroy**, `show -json` exactly 100 `create
 
 **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`, and
 `config/prod/` the four inputs and `identities.json`.
+
+## PR-2a-3b-2: telemetry and evals after Terraform
+`--mode bootstrap` now takes the stages from core up to any one, with none skipped (`BOOTSTRAP_STAGES` is every prefix of the deploy
+order): each stage reads what the ones before it made. telemetry's and evals' stages are core's: create-only, that saved plan
+deployed, the re-plan all `skip`. A refused plan now names its first unexpected change before the full list (-27's idea), in every
+stage. Design: `~/.cap-dev/tmp/m17/pr2a3b2-design.md`, reviewed by the coach and, against the CLI v1.26.0 source, by the verifier.
+
+**No read-back is needed here** (by source; the app was the exception):
+- jobs (`dresources/job.go:154-165`), alerts (`alert.go:40-50`) and Genie spaces (`genie_space.go:127-170`) are one create call each,
+  with no post-create step. A failed create saves nothing, and the next plan shows a create.
+- A dashboard publishes inside its create call (`dashboard.go`, DoCreate). A failed publish moves the draft to the trash and saves
+  nothing. A stale publish later reads as unpublished (`DoRead`: `Published` only when the published revision is at least the
+  draft's, `dashboard.go:70-80, 163-176`), so it plans as an update, which the create-only rule refuses. Two caveats, by source:
+  unparseable timestamps read as current; and if the trash also fails, the draft is orphaned and the next run makes a second
+  dashboard, so that recovery is by hand.
+- Permission children (telemetry's Genie space has two) are plan keys of their own: a failed one shows as a create on the next plan.
+- A Job's `run_as` cap-eval is checked by the server at create: Terraform's rule set gives cap-ci `servicePrincipal.user` on cap-eval
+  (#185), and a missing grant fails the create, closed.
+
+**The evals wheel:** `build_wheel.py` names it `0.1.0+<hash of its contents>` and writes fixed zip times, so one release builds the
+same wheel, and the re-plan's rebuild matches. `deploy --plan` uploads what the artifact's glob (`dist/cap_kit_evals-*.whl`) matches at
+deploy time (`bundle/libraries/remote_path.go:25-110`), not a path the plan fixes. That's the plan's wheel only because each run's work
+folder is new and holds the one build the plan made: an inference from cap-deploy's workflow, not a CLI guarantee. The evals proof
+records the deployed wheel's name and RECORD SHA-256.
+
+**What runs on a schedule once it's deployed** (the scratch environment's values): the canary and the on-change trigger stay PAUSED
+(`canary_pause_status` and `change_eval_pause_status` default to PAUSED, and the scratch kit.yaml doesn't set them), and so do telemetry's
+alerts (`alert_pause_status`). **Four eval alerts are UNPAUSED in the bundle** (`eval_regression`, `eval_infra_errors`,
+`session_credentials`, `session_loops`; `bundles/evals/resources/alerts.yml`, not a variable). Each runs once a day at 11:00 UTC on the
+`cap-evals` warehouse until the cleanup, and mails `alert_email`, which is Austin on the scratch environment.
+
+**No eval run is started** by this PR: an oracle run there (no tokens, print-only, no table rows) would be its own step, with its own go.
+
+### Tests (`ops/tests/test_deploy.py`, 90 in all, 2 more)
+- the default (every stage) bootstraps core, admin, terraform, telemetry and evals in that order, deploying only what has creates;
+- a refusal names its first unexpected change before the full list;
+- refused up front: admin alone, core and terraform, and every stage but terraform (a gap);
+- **mutation probes**, each caught: bootstrap stopping before evals; a stage list with a gap allowed.
+
+### Proofs on the PR head (2026-11-23, `harness-deployment-v4`, as cap-ci; under Austin's approval of PR proofs there; PR #186)
+The release of head `a7854c1` (anchor `380bce56…`, 716 files), stored by the bootstrap's prepare (run `128884845982457`, as Austin: the
+two store rows DONE, the rest ALREADY but pre-flight 3's two known FIX rows). Raw outputs: `~/.cap-dev/tmp/m17/te-proof/`.
+
+**telemetry**
+- **Step 0**, plan mode through telemetry (run `644578123768851`): core 20, admin 2 and Terraform's 100 unchanged; telemetry **exactly 8
+  `create`** (`t-step0-changes.txt`): the five alerts `gateway_success_fast_burn`, `gateway_success_slow_burn`, `gateway_ttfb`,
+  `usage_freshness` and `usage_runaway`, the dashboard `t0`, and the Genie space `gateway_debug` with its `.permissions`.
+- **Run 1**, the bootstrap through telemetry (run `42583461333421`): the same 8 creates, the deploy ok, the **re-plan 8 `skip`** (the
+  dashboard's publish round-trips), done ok, 0 token-like strings.
+- **Run 2**, identical (run `5488664429387`): telemetry 8 `skip`, nothing deployed, done ok.
+- Afterwards (read-only, `t-after.txt`): the five alerts PAUSED, the dashboard "Coding-agent gateway (T0)" ACTIVE, the Genie space
+  "[cap] Gateway: debug a session".
+
+**evals**
+- **Step 0**, plan mode through evals (run `367581859589253`): every earlier stage unchanged; evals **exactly 24 `create`**
+  (`e-step0-changes.txt`): the six Jobs `cap_harbor_regression`, `cap_harbor_codex`, `cap_harbor_terminus`, `cap_record_trials`,
+  `cap_session_review` and `cap_evals_on_change`, the dashboard `evals`, and the five alerts `eval_regression`, `eval_infra_errors`,
+  `eval_canary_missing`, `session_credentials` and `session_loops`, each with its `.permissions`.
+- **Before run 1, one input change, made by Austin** (session -27 caught it): `cap-session-review` runs daily at 06:00 UTC by default
+  (`session_review_pause_status`), so `bundles.evals.session_review_pause_status: "PAUSED"` was added to the scratch environment's
+  `kit.yaml`. The auto-mode classifier refused my overwrite of that file, so Austin ran `pause-session-review.sh` himself (a diff of
+  one line, read back). It doesn't change any plan key, only the Job's schedule state, so step 0's keys stand. One consequence: the
+  stored `kit.yaml` now differs from what the bootstrap rendered, so the next `prepare` shows it KEPT, not ALREADY (PR-4a-3's rule for
+  an edited input), and keeps the pause.
+- **Run 1**, the bootstrap of every stage (run `747939887100726`): the same 24 creates, the deploy ok, the **re-plan 24 `skip`**, done
+  ok, 0 token-like strings. The re-plan rebuilds the wheel, so this is also where a nondeterministic wheel would have shown.
+- **Run 2**, identical (run `543246526403802`): evals 24 `skip`, nothing deployed, done ok.
+- **Afterwards** (read-only, `e-after.txt`):
+  - `run_as` cap-eval for the five eval Jobs. `cap-evals-on-change` runs as cap-ci (`on_change.yml:21-22`), by design: it only starts
+    the eval Jobs.
+  - **Nothing scheduled runs an eval:** the canary (`cap-harbor-regression`'s schedule) PAUSED, `cap-session-review`'s schedule PAUSED,
+    and the on-change trigger PAUSED.
+  - The alerts (`alerts-check.txt`, all ten kit alerts read again at 18:00Z, because `e-after.txt`'s listing missed
+    `session_credentials`): `eval_canary_missing` PAUSED (it follows the canary); `eval_regression`, `eval_infra_errors`,
+    `session_credentials` and `session_loops` UNPAUSED (hard-coded). All five run at `0 0 11 * * ?` UTC on the `cap-evals` warehouse,
+    and each one's only recipient is kit.yaml's `alert_email`, which is the admin who ran the bootstrap (compared, not printed).
+    Telemetry's five are PAUSED.
+  - **The wheel:** the Jobs reference `cap_kit_evals-0.1.0+9a60f2157f61-py3-none-any.whl`. The admin has no READ VOLUME on
+    `cap_evals.evals_code` (`evals-code-ls.txt`), so the deployed file's bytes weren't read. Instead the wheel was rebuilt locally
+    from the same release zip with its own `build_wheel.py`: the rebuild has the same name, and its RECORD SHA-256 is
+    `78fc4296c36de0ea…`. The name's version is a hash of the wheel's contents, so the deployed wheel being the release's is an
+    inference from the name, not a byte comparison.
+- **The removal list gains** telemetry's 8 keys and evals' 24 (`t-step0-changes.txt`, `e-step0-changes.txt`), in the order this file's
+  removal list gives.
+- **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
+  and `config/prod/` the four inputs and `identities.json` (its `kit.yaml` now with the session-review pause).
