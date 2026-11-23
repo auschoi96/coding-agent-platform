@@ -421,18 +421,30 @@ terraform arrives with 2a-3b, and telemetry and evals read objects it creates. D
 reviewed by the coach and, against the CLI v1.26.0 source, by the verifier.
 - **admin's stage is core's:** the plan may only create, that saved plan is deployed, and the re-plan must be all `skip`.
 - **What a first deploy does to the app** (`bundles/admin/resources/app.yml`: `cap-admin`, `lifecycle.started: true`): it creates the
-  app, starts its compute and deploys its code, then waits for the deployment (`bundle/direct/dresources/app.go`, `bundle/appdeploy`).
+  app with its compute (`NoCompute = !started`, `bundle/direct/dresources/app.go:125-133`), then `WaitAfterCreate` runs `manageLifecycle`,
+  which deploys the code and waits for the deployment (`app.go:221-250, 345-355`; `bundle/appdeploy/app.go:82`).
   So no `bundle run cap_admin` is needed for it. That run ships later code-only changes, and bundles.yml's order doesn't change.
 - **The app is read back after the stage** (`app_ready`), even with nothing to create. The CLI saves the app's state before the code
   deploy (`bundle/direct/apply.go:93-108`), so a first deploy whose code failed leaves an app in state with no deployment, and every later
   plan is all `skip`. The run fails unless `apps get cap-admin` shows compute ACTIVE and an active deployment SUCCEEDED from the bundle's
   own synced source, `<kit_folder>/.bundle/cap-admin/<env>/files/app`. Only bootstrap mode reads it.
 - **A stopped app** plans an update against `started: true`, which the create-only rule refuses, and the read-back fails as well.
-- **The re-plan is the round trip's first test:** after the deploy it compares `config.command`, `config.env`, `source_code_path` and
-  `git_source` with what the deploy sent. A mismatch fails the stage, and the fix would be in `bundles/admin`.
+- **The re-plan is the round trip's first test:** after the deploy it compares `config.command`, `source_code_path` and `git_source`
+  with what the deploy sent (`config.env` values aren't compared from CLI 1.24.0 on, `docs/evidence/m11-command-center.md`). A mismatch
+  fails the stage, and the fix would be in `bundles/admin`.
+- **The recovery, one path for every failure:** if the read-back fails or the re-plan isn't all `skip`, the app is deleted (under its own
+  go, recorded), and the bootstrap runs again. A bundle resource that's gone remotely plans as a `create`
+  (`bundle/direct/bundle_plan.go:372-376`), which the bootstrap allows. The failure message names this. Nothing is fixed in place.
+- **Cost:** the app runs from its deploy until it's removed. `app.yml` sets no `compute_size`, so it's the default Medium: 0.5 DBU an
+  hour, about 12 DBU a day (Databricks Apps compute sizes, docs.databricks.com). It isn't stopped in between: a stopped app is an
+  update the bootstrap refuses. 2a-3b's proof follows straight after. `system.billing.usage` lags by hours, so its actual usage is read
+  after that proof, filtered to this workspace and the app.
+- **What the app is given:** its env is the catalog, the kit folder, the warehouse ID, the environment, cap-probe's application ID and
+  AppKit's telemetry switch (`app.yml`), so its build and run logs have no secret to show. The proof's token check covers cap-deploy's
+  Job output, not the app's own logs.
 - 2a-3b depends on this: Terraform's `data "databricks_app" "admin"` (`command_center.tf:7-13`) needs the app.
 
-### Tests (`ops/tests/test_deploy.py`, 72 in all, 11 more)
+### Tests (`ops/tests/test_deploy.py`, 74 in all, 13 more)
 - `core,admin` in either order on the command line runs core, then admin (validate, plan, deploy, re-plan), each with its own bundle's
   values;
 - a non-create in admin (the stopped-app update among them) stops before admin's deploy, after core deployed;

@@ -695,3 +695,15 @@ def test_the_apps_name_and_source_are_the_admin_bundles(kit):
     root = (REPO / "bundles/admin/databricks.yml").read_text()
     assert "root_path: ${var.kit_folder}/.bundle/${bundle.name}/${var.environment}" in root and "name: cap-admin" in root
 
+
+@pytest.mark.parametrize("env, reported, ok", [("prod", "prod", True), ("prod", "dev", False)])
+def test_the_read_back_expects_the_environments_own_bundle_root(kit, tools, tmp_path, env, reported, ok):
+    """A kit environment's root path ends in its own name (bundles/admin's kit target), so prod's app must run prod's source."""
+    v = admin_values(kit["commit"])
+    v["vars"]["admin"]["environment"] = env
+    app = {**APP, "active_deployment": {"status": {"state": "SUCCEEDED"},
+                                        "source_code_path": f"/Workspace/Users/ci/.bundle/cap-admin/{reported}/files/app"}}
+    runner = Runner(v, app=app, plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]})
+    rc, _, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
+    assert rc == (0 if ok else 1)
+

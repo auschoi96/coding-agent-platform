@@ -314,8 +314,9 @@ def app_ready(client, host: str, bindir: Path, home: Path, kit: Path, variables:
     say("admin_app", ok=ok, **found)
     if not ok:
         say("admin_app_fix", reason=f"{ADMIN_APP} isn't running a deployment of the bundle's own source ({expected}): its first code deploy "
-                                     "failed, or it was stopped. Read the app's deployment logs; `bundle run cap_admin` deploys the code "
-                                     "again (the bootstrap does it after the terraform stage from PR-2a-3b on)")
+                                     "failed, or it was stopped. Read its deployment logs, then delete the app and run the bootstrap again: "
+                                     "a bundle resource that's gone remotely plans as a create (bundle/direct/bundle_plan.go:372-376 "
+                                     "@v1.26.0), which the bootstrap allows")
     return "" if ok else "admin_app"
 
 
