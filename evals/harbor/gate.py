@@ -16,18 +16,27 @@ Integrity: a trial whose latest integrity scan (cap_evals.harbor_integrity) is a
 (cap_evals.integrity_review, cap_harbor/review.py), counts as failed, in the run and in its baseline; a verifier that reports integrity 0 has
 already scored the trial 0.
 
-Verdict: a regression when the 95% interval of the paired per-task difference in pass@1 lies below zero, or when a stable task (every valid baseline
-trial passed, at least 3) fails at least 2 valid trials (1 if the run has only 1). One failure of 5 isn't enough: at the canary's ~99% pass rate it
-would flag roughly one night in four by chance across its 6 tasks. Advisory: the Job never fails on it.
+The verdict is the ladder (docs/plan.md M16 §3.2), first match wins, over one level: each shared task's difference in pass rate, unweighted
+(work types are a breakdown only):
+- Incomplete: under MIN_VALID (80%) of the planned trials (--attempts × the tasks in the run or its baseline) valid (a crashing harness or an
+  outage), no task shared with the baseline, fewer than 2 shared tasks, a named baseline that doesn't match, or no baseline at all;
+- Broken: a hack in any of the run's trials (the integrity scan, a reviewer, or the verifier's integrity 0), or a stable task failing (every
+  valid baseline trial passed, at least 3, and at least 2 valid trials of the run failed, 1 if it has only 1; provisional until must-pass
+  tasks come from each task's record). One failure of 5 isn't enough: at the canary's ~99% pass rate it would flag roughly one night in
+  four by chance across its 6 tasks;
+- Worse: the exact sign-flip test of the per-task differences gives p < 0.05 (one-sided; it needs 5 tasks that differ), or the whole 95%
+  t-interval is below 0, so the interval and the verdict always agree;
+- Inconclusive: the 95% t-interval can't rule out a drop larger than the suite profile's margin;
+- No breakage (amber): a regression suite (profile kind: regression), or no margin set, so quality isn't judged;
+- Safe: the interval rules out a drop larger than the margin; Better when the whole interval is above 0.
+The card (the rung, Better and its lines) goes into the row's labels as card.*. harbor_gate_results.verdict keeps its words, which the alerts,
+the dashboard and the command center read: Broken and Worse are regression, Incomplete is incomplete (no_baseline when the baseline alone is
+missing), Inconclusive, No breakage and Safe are no_detectable_change, and Safe with Better is improvement. An incomplete or regression run
+never becomes a baseline, and a run with a hack in any trial is never accepted into one. Advisory: the Job never fails on it.
 
-Incomplete (checked last, so it replaces any other verdict; the other reasons stay): fewer than MIN_VALID (80%) of the planned trials
-(--attempts × the tasks in the run or its baseline) are valid, which is what a crashing harness or an outage looks like, or the run and
-its baseline share no task with valid trials. Such a run says nothing about the change, so it never reads as safe, and like a regression
-it never becomes a baseline.
-
-Token volume is a regression too, unless pass@1 rose (its interval above zero): a harness change mostly moves cost, not success (HarnessTax,
+Token volume is the card's Costs more line, report-only, not a verdict: a harness change mostly moves cost, not success (HarnessTax,
 docs/evidence/m15-eval-research.md). The input tokens per trial (cached ones included; Harbor's count equals the gateway's) are compared per task
-as a ratio of means, geometric mean over tasks, with a two-level bootstrap; a regression when the whole 95% interval is above
+as a ratio of means, geometric mean over tasks, with a two-level bootstrap; the line flags a rise when the whole 95% interval is above
 --max-context-increase. The initial context (harbor_trials.initial_context_tokens, the first request's input) doesn't vary between trials of a
 task when nothing changed (4 Claude Code and 2 Codex nightly runs, 2026-11-15 to 17), so its per-task median ratio is compared directly with
 --max-initial-context-increase. Tool hallucinations and failed commands are reported, not gated. Dollar cost isn't judged here: billing lands
@@ -206,73 +215,6 @@ def legacy_verdict(card: dict) -> str:
             "safe": "improvement" if card["better"] else "no_detectable_change"}[card["rung"]]
 
 
-def paired(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], seed: int, draws: int = 10_000,
-           work_types: dict[str, tuple[float, list[str]]] | None = None) -> dict:
-    """Mean per-task difference in pass rate, with a two-level bootstrap: tasks are resampled, then each task's passes are redrawn.
-
-    Each redraw uses the task's Jeffreys rate (c + 1/2) / (n + 1), so a task at 5 of 5 still carries sampling noise; a plain bootstrap would
-    claim no uncertainty for saturated tasks. The interval is centred on the observed difference; the MDE is the effect a two-sided 5% test
-    detects with 80% power at this standard error. With work types (the suite's profile), tasks are resampled within each and the difference
-    is the weighted mean of the work types' means; without them every task weighs the same.
-    """
-    tasks = sorted(set(cand) & set(base))
-    if not tasks:
-        return {}
-    groups = strata(tasks, work_types)
-    observed = weighted(groups, lambda t: cand[t][0] / cand[t][1] - base[t][0] / base[t][1])
-    rng = random.Random(seed)
-    smooth = {t: ((cand[t][0] + 0.5) / (cand[t][1] + 1), (base[t][0] + 0.5) / (base[t][1] + 1)) for t in tasks}
-    weight = sum(w for w, _ in groups)
-    deltas = []
-    for _ in range(draws):
-        total = 0.0
-        for w, ts in groups:
-            part = 0.0
-            for t in (rng.choice(ts) for _ in ts):
-                (pc, pb), nc, nb = smooth[t], cand[t][1], base[t][1]
-                part += rng.binomialvariate(nc, pc) / nc - rng.binomialvariate(nb, pb) / nb
-            total += w * part / len(ts)
-        deltas.append(total / weight)
-    shift = observed - statistics.fmean(deltas)
-    deltas = sorted(d + shift for d in deltas)
-    se = statistics.stdev(deltas)
-    return {
-        "tasks": len(tasks),
-        "delta": observed,
-        # Centring can push a bound past what a difference of rates can be.
-        "ci_low": max(-1.0, deltas[int(0.025 * draws)]),
-        "ci_high": min(1.0, deltas[int(0.975 * draws) - 1]),
-        "se": se,
-        "mde": (Z_95 + Z_80) * se,
-    }
-
-
-def decide(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int, int]], stats: dict,
-           anchors: set[str] | None = None) -> tuple[str, list[str], list[str]]:
-    """The verdict, its reasons, and the stable tasks that broke: every valid baseline trial passed (at least STABLE_MIN of them), and at least
-    STABLE_FAILS valid trials of the run failed (all of them, if it has fewer). With anchors (the profile's), that bar holds for the anchors
-    only; any other stable task breaks only when every valid trial of the run failed (at least STABLE_FAILS): on a task that passes 90 to 97%
-    of the time, 15 baseline passes in a row are common and 2 failures of 5 aren't rare, but 5 of 5 are."""
-    def broke(t):
-        failed, n = cand[t][1] - cand[t][0], cand[t][1]
-        return failed >= min(STABLE_FAILS, n) if anchors is None or t in anchors else failed == n and failed >= STABLE_FAILS
-    stable_broken = sorted(t for t in set(cand) & set(base) if base[t][1] >= STABLE_MIN and base[t][0] == base[t][1] and broke(t))
-    if not base:
-        return "no_baseline", [], []
-    reasons = []
-    if stats and stats["ci_high"] < 0:
-        reasons.append(f"pass@1 down {-stats['delta']:.1%} (95% interval {stats['ci_low']:+.1%} to {stats['ci_high']:+.1%})")
-    if stable_broken:
-        reasons.append(f"stable tasks failed: {', '.join(stable_broken)}")
-    if reasons:
-        return "regression", reasons, stable_broken
-    if stats and stats["ci_low"] > 0:
-        return "improvement", [f"pass@1 up {stats['delta']:.1%} (95% interval {stats['ci_low']:+.1%} to {stats['ci_high']:+.1%})"], []
-    if stats:
-        reasons.append(f"pass@1 {stats['delta']:+.1%} (95% interval {stats['ci_low']:+.1%} to {stats['ci_high']:+.1%}; MDE {stats['mde']:.1%})")
-    return "no_detectable_change", reasons, []
-
-
 def token_ratio(cand: dict[str, list[float]], base: dict[str, list[float]], seed: int, draws: int = 10_000,
                 work_types: dict[str, tuple[float, list[str]]] | None = None) -> dict:
     """A per-trial count (input tokens) against the baseline: per task the ratio of the means, geometric mean over tasks (weighted by work
@@ -353,12 +295,19 @@ def load_profile(path: Path) -> dict:
         raise ValueError(f"{path.name}: not valid YAML ({e})") from None
     if not isinstance(profile, dict):
         raise ValueError(f"{path.name}: a profile is a mapping of work_types, anchors and thresholds")
-    if unknown := sorted(set(profile) - {"work_types", "anchors", "max_context_increase", "max_initial_context_increase"}):
+    if unknown := sorted(set(profile) - {"work_types", "anchors", "max_context_increase", "max_initial_context_increase", "margin", "kind"}):
         raise ValueError(f"{path.name}: unknown keys {', '.join(unknown)}")
     for key in ("max_context_increase", "max_initial_context_increase"):
         value = profile.get(key, 0)
         if isinstance(value, bool) or not (isinstance(value, (int, float)) and isfinite(value) and value >= 0):
             raise ValueError(f"{path.name}: {key} must be a number, 0 or more (0.10 = +10%)")
+    # The non-inferiority margin, in points of pass rate (0.10 = a 10-point drop): with none, a run can read Broken or Worse but not
+    # Safe (it reads No breakage). Set per suite by the admin; M16 PR-K measures what it should be.
+    if "margin" in profile and (isinstance(profile["margin"], bool) or not isinstance(profile["margin"], (int, float))
+                                or not isfinite(profile["margin"]) or not 0 < profile["margin"] < 1):
+        raise ValueError(f"{path.name}: margin must be a number between 0 and 1 (0.10 = a 10-point drop)")
+    if profile.get("kind", "capability") not in ("capability", "regression"):
+        raise ValueError(f"{path.name}: kind is capability (the default) or regression (a run can't read Safe: No breakage at best)")
     work_types_of(profile, [])
     anchors_of(profile, [])
     return profile
@@ -455,6 +404,13 @@ def models_differ(run: list[dict], found: list[dict]) -> str | None:
         return (f"token checks skipped: the named baseline runs {', '.join(sorted(json.loads(v) or 'none' for v in _values(found, 'model')))}, "
                 f"this run {', '.join(sorted(json.loads(v) or 'none' for v in _values(run, 'model')))}")
     return None
+
+
+def accepted_runs(regressions) -> set[str]:
+    """The regression runs the admin accepted (MLflow tag gate.accepted = true), each starting a new baseline. Never a run with a hack in any
+    trial (its gate/hack_trials metric): accepting it would make hacked trials the next runs' baseline."""
+    return {r.data.tags["harbor.run"] for r in regressions
+            if r.data.tags.get("gate.accepted", "").lower() == "true" and not (r.data.metrics or {}).get("gate/hack_trials")}
 
 
 def pick_baseline(earlier: list[str], flagged: set[str], accepted: set[str], n: int = 3) -> list[str]:
@@ -565,7 +521,7 @@ def main() -> None:
     # A flagged run the admin accepted (MLflow tag gate.accepted = true: the change was intended, such as a new MCP server's larger context)
     # starts a new baseline: it and the runs after it, never the runs before it, or the next run would still be pooled with the old setup.
     regressions = mlflow.search_runs([experiment.experiment_id], filter_string="tags.`gate.verdict` = 'regression'", output_format="list")
-    accepted = {r.data.tags["harbor.run"] for r in regressions if r.data.tags.get("gate.accepted", "").lower() == "true"}
+    accepted = accepted_runs(regressions)
     # An incomplete run is never a baseline, accepted or not: it measured too little.
     unjudged = mlflow.search_runs([experiment.experiment_id], filter_string="tags.`gate.verdict` = 'incomplete'", output_format="list")
     flagged = ({r.data.tags["harbor.run"] for r in regressions} - accepted) | {r.data.tags["harbor.run"] for r in unjudged}
@@ -641,13 +597,16 @@ def main() -> None:
     max_context = next(v for v in (a.max_context_increase, profile.get("max_context_increase"), 0.10) if v is not None)
     max_initial = next(v for v in (a.max_initial_context_increase, profile.get("max_initial_context_increase"), 0.02) if v is not None)
     seed = int(hashlib.sha256(a.run_id.encode()).hexdigest(), 16) % 2**32
-    stats = paired(cand, base, seed=seed, work_types=work_types) if base else {}
+    # One level over tasks (M16 §3.2): each shared task's difference in pass rate, unweighted; work types are a breakdown only.
+    d = differences(cand, base) if base else {}
+    stats = interval(list(d.values()))
     anchors = anchors_of(profile, set(cand) | set(base))
-    verdict, reasons, stable_broken = decide(cand, base, stats, anchors=anchors)
+    stable_broken = stable_failures(cand, base, anchors) if base else []
+    reasons = []
     if unassigned and work_types:
-        reasons.append(f"the profile assigns no work type to {', '.join(unassigned)} (counted as 'unassigned', weight 1)")
+        reasons.append(f"the profile assigns no work type to {', '.join(unassigned)} (counted as 'unassigned' in the breakdown)")
     if profile.get("work_types") and not work_types:
-        reasons.append(f"the profile's work types match none of the suite's tasks ({profile_path.name}): every task weighs the same")
+        reasons.append(f"the profile's work types match none of the suite's tasks ({profile_path.name}): no breakdown by work type")
     if anchors is not None and not anchors:
         reasons.append(f"the profile's anchors match none of the suite's tasks ({profile_path.name}): a stable task breaks only when all its trials fail")
 
@@ -666,15 +625,32 @@ def main() -> None:
     context = token_ratio(cand_input, base_input, seed=seed, work_types=work_types) if base and not skip_tokens else {}
     cand_initial, base_initial = by_task(counted(rows), initial), by_task(counted(baseline), initial)
     initial_ratio = median_ratio(cand_initial, base_initial, work_types) if base and not skip_tokens else None
+    # Token volume is the card's Costs more line, report-only (M16 §3.2: a separate line on every card, not a verdict); J2's cost line at a
+    # fixed price list replaces it.
     token_regressions, token_notes = decide_tokens(context, initial_ratio, stats, max_context, max_initial)
-    if token_regressions:
-        verdict = "regression"
-    reasons += token_regressions + token_notes + ([skip_tokens] if skip_tokens else []) + named_notes
+    costs_more = [f"costs more: {line}" for line in token_regressions] + token_notes + ([skip_tokens] if skip_tokens else [])
     tasks = {r.task_name for r in rows + baseline}
     excluded = sum(not r.reward_valid or r.reward is None for r in rows)
+    planned = (int(a.attempts) if a.attempts.strip() else 0) * len(tasks)
     gaps = named_gaps + incomplete(cand, base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows))
-    if gaps:
-        verdict, reasons = "incomplete", gaps + reasons
+    margin, kind = profile.get("margin"), profile.get("kind", "capability")
+    card = ladder(gaps=gaps, has_baseline=bool(base), hack_trials=sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
+                  stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind)
+    verdict = legacy_verdict(card)
+    reasons = card["reasons"] + costs_more + named_notes + reasons
+    stats = card["stats"]
+    valid = sum(n for _, n in cand.values())
+    card_labels = {
+        "card.verdict": card["rung"], "card.better": "true" if card["better"] else "false",
+        "card.broken": "; ".join(r for r in card["reasons"] if card["rung"] == "broken") or "no",
+        "card.worse": next((r for r in card["reasons"] if card["rung"] == "worse"), None)
+        or (f"not shown (sign-flip p = {card['signflip_p']:.3g}; the 95% interval's lower bound is {stats['ci_low']:+.1%})"
+            if stats and card["signflip_p"] is not None else "not judged"),
+        "card.costs_more": "; ".join(costs_more) or "no rise in input tokens per trial",
+        "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
+        "card.margin": f"{margin}" if margin is not None else "none",
+        **({"card.signflip_p": f"{card['signflip_p']:.3g}"} if card["signflip_p"] is not None else {}),
+    }
 
     def rate(part, whole):
         rs = [extra.get(r.trial_id) for r in counted(rows)]
@@ -707,7 +683,7 @@ def main() -> None:
         metrics["gate/tokens_per_success"] = sum((r.input_tokens or 0) + (r.output_tokens or 0) for r in rows) / passes
         if costs and None not in costs:
             metrics["gate/est_list_cost_per_success"] = sum(costs) / passes
-    metrics.update({f"gate/{name}": value for name, value in stats.items()})
+    metrics.update({f"gate/{name}": value for name, value in (stats or {}).items()})
     trials = counted(rows)
     if context:
         metrics.update({"gate/context_ratio": context["ratio"], "gate/context_ratio_ci_low": context["ci_low"],
@@ -736,7 +712,7 @@ def main() -> None:
         if b:
             entry["baseline_pass_at_1"] = statistics.fmean(x / n for x, n in b.values())
         if c and b:
-            entry.update({k: v for k, v in paired(c, b, seed=seed).items() if k in ("delta", "ci_low", "ci_high", "mde")})
+            entry.update({k: v for k, v in interval(list(differences(c, b).values())).items() if k in ("delta", "ci_low", "ci_high", "mde")})
             tr = token_ratio({t: cand_input[t] for t in ts if t in cand_input}, {t: base_input[t] for t in ts if t in base_input}, seed=seed)
             entry.update({f"context_{k}": v for k, v in tr.items() if k in ("ratio", "ci_low", "ci_high")})
             if (ir := median_ratio({t: cand_initial[t] for t in ts if t in cand_initial}, {t: base_initial[t] for t in ts if t in base_initial})):
@@ -751,6 +727,7 @@ def main() -> None:
         "harbor_version": harbor,
         "verdict": verdict,
         "reasons": reasons,
+        "card": {**card_labels, "nonzero_tasks": card["nonzero"], "differences": d},
         "baseline_run_ids": baseline_ids,
         "stable_tasks_broken": stable_broken,
         "anchors": sorted(anchors) if anchors is not None else None,
@@ -778,7 +755,8 @@ def main() -> None:
         return
     with mlflow.start_run(run_id=logged[0].info.run_id):
         mlflow.log_metrics(metrics)
-        mlflow.set_tags({"gate.verdict": verdict, "gate.reason": "; ".join(reasons)[:5000], "gate.baseline_runs": " ".join(baseline_ids)})
+        mlflow.set_tags({"gate.verdict": verdict, "gate.rung": card["rung"], "gate.reason": "; ".join(reasons)[:5000],
+                         "gate.baseline_runs": " ".join(baseline_ids)})
         mlflow.log_dict(report, "gate/report.json")
     print(json.dumps(report, indent=2, default=str))
 
@@ -790,7 +768,7 @@ def main() -> None:
         "suite": rows[0].suite, **report["slot"], "primary_model": primary.get(a.run_id), "verdict": verdict, "reasons": reasons,
         "baseline_run_ids": baseline_ids, "stable_tasks_broken": stable_broken, "k": k if cand else None, "pass_hat_k": metrics.get(f"gate/pass_hat_{k}"),
         "change_ref": a.change_ref or None, "work_types": json.dumps(by_work_type) if by_work_type else None,
-        "labels": {"harbor_version": harbor} if harbor else None,
+        "labels": {**({"harbor_version": harbor} if harbor else {}), **card_labels},
     })
     schema = spark.table(a.results_table).schema
     if missing := set(row) - set(schema.fieldNames()):

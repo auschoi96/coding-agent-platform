@@ -152,3 +152,33 @@ code:
 
 The script and the queries are kept with the session's notes (`~/.cap-dev/tmp/m16-lane/j1-expect/`: `expect.py`, `queries.sql`,
 `expected.jsonl`). A mismatch in the re-gate is explained, or the design changes; the expectations never change.
+
+### Policy changes, for Austin's yes before merge
+J1 changes what the gate decides. Each item is a product decision; the commits are split so the statistics (commit 1) can stay if the
+switch to the ladder (commit 2) is rejected.
+1. **"Regression" now means Broken or Worse.**
+   - Worse: the exact sign-flip test (p < 0.05, which needs 5 differing tasks), or a 95% t-interval wholly below 0. Before, it was a
+     two-level bootstrap interval below 0.
+   - The t-interval is wider than the old bootstrap at 10 tasks, so the morning alert fires less often on borderline drops.
+   - The "or the interval is below 0" half isn't in §3.2. The lead added it after the verifier showed a run with 4 of 10 tasks failing
+     (interval -0.77 to -0.03) that the sign-flip test alone would read as no change. The interval and the verdict now always agree, as
+     the PR-J statistics notes ask.
+2. **A hack in any trial is Broken, so `regression`.** Before, a hacked trial only counted as failed.
+   - Of the five recorded runs, `job-366351286066440` changes from `no_detectable_change` to `regression` for this reason.
+   - A run with hack trials can't be accepted into a baseline (`accepted_runs`).
+3. **No margin means No breakage (amber), not Safe.** Safe needs the suite profile's `margin`.
+   - The calibrated canary's profile has none, so until Austin sets one it reads No breakage (`no_detectable_change`) unless Broken or
+     Worse.
+   - Component suites have no profile at all, so a skill candidate can't reach Safe. The playbook says to decide on the card's interval
+     until a margin is set.
+4. **Token volume no longer sets the verdict.** It's the card's report-only Costs more line, until J2's cost line replaces it.
+5. **The MDE is now (t + z₈₀) × the t standard error**, not (z₉₅ + z₈₀) × the bootstrap's. The dashboard's MDE series has a step at the
+   merge.
+
+**What `verdict` readers see:** the alerts, the dashboard and the command center read the same words through the fixed mapping. The command
+center's text for `no_detectable_change` ("no drop seen", `bundles/admin/app/client/src/lib/format.ts`) now also covers Inconclusive and
+No breakage. That's M17's lane, and it's noted to M17. The rung and its lines are in `labels` (`card.*`).
+
+### Note on the expectations
+The "interval wholly below 0" half of Worse came after the expectations were committed (0604cdd). It changes none of the five expected
+rungs: every one has an interval upper bound above 0 (+0.045 to +0.106).
