@@ -31,9 +31,26 @@ class Workspace:
     ResourceAlreadyExists for a write over one without overwrite. `writes` holds each write's path, overwrite flag and, once `seen` is
     set, how many commands the runner had run by then."""
 
-    def __init__(self, files=None, fail=None):
+    def __init__(self, files=None, fail=None, folders=()):
         self.files, self.fail = dict(files or {}), dict(fail or {})
         self.calls, self.writes, self.seen = [], [], None
+        self.folders = set(folders)  # folders that exist (a bundle root a destroy didn't remove)
+
+    def get_status(self, path):
+        from databricks.sdk.errors import NotFound
+
+        self.calls.append(("get_status", path))
+        if path not in self.files and path not in self.folders:
+            raise NotFound(f"Path ({path}) doesn't exist.")
+        return SimpleNamespace(path=path)
+
+    def delete(self, path, recursive=False):
+        from databricks.sdk.errors import NotFound
+
+        self.calls.append(("delete", path))
+        if path not in self.files:
+            raise NotFound(f"Path ({path}) doesn't exist.")
+        del self.files[path]
 
     def mkdirs(self, path):
         self.calls.append(("mkdirs", path))
@@ -70,10 +87,35 @@ class Client:
         self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=user))
         self.config = SimpleNamespace(host=host, authenticate=self.authenticate)
         self.workspace = workspace if workspace is not None else Workspace()
+        self.postgres = Postgres()
 
     def authenticate(self):
         self.minted.append(f"tok-{len(self.minted) + 1}-{'x' * 20}")
         return {"Authorization": f"Bearer {self.minted[-1]}"}
+
+
+class Postgres:
+    """The Lakebase projects API: delete_project (purged or not) and get_project."""
+
+    def __init__(self, projects=("projects/cap-tfstate",), keep=False):
+        self.projects, self.keep, self.deletes = set(projects), keep, []
+
+    def delete_project(self, name, purge=None):
+        from databricks.sdk.errors import NotFound
+
+        self.deletes.append((name, purge))
+        if name not in self.projects:
+            raise NotFound(f"project {name} not found")
+        if not self.keep:
+            self.projects.discard(name)
+        return SimpleNamespace(result=lambda: None)
+
+    def get_project(self, name):
+        from databricks.sdk.errors import NotFound
+
+        if name not in self.projects:
+            raise NotFound(f"project {name} not found")
+        return SimpleNamespace(name=name)
 
 
 STATE_HOST = "ep-test.database.example.invalid"
@@ -116,6 +158,11 @@ class Runner:
         # The coding-agent configs the API lists (none published by default), the addresses `terraform state list` prints, and the
         # import's exit code
         self.configs, self.state, self.import_rc = list(configs or []), list(state), import_rc
+        # remove mode: what each bundle's destroy lists, what's destroyed and unbound, and the addresses a destroy leaves in state
+        self.destroy_lists: dict[str, list] = {}
+        self.destroyed: list[str] = []
+        self.unbound: list[tuple[str, str]] = []
+        self.destroying, self.survives = False, set()
 
     def __call__(self, cmd, env, cwd, stdin=""):
         self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
@@ -130,11 +177,15 @@ class Runner:
             return 0, json.dumps({"coding_agent_configs": self.configs}), ""
         if cmd[0] == "terraform" and cmd[1:3] == ["state", "list"]:
             return 0, "".join(f"{a}\n" for a in self.state), ""
+        if cmd[0] == "terraform" and cmd[1:3] == ["state", "rm"]:
+            self.state = [a for a in self.state if a != cmd[-1]]
+            return 0, f"Removed {cmd[-1]}\nSuccessfully removed 1 resource instance(s).\n", ""
         if cmd[0] == "terraform" and cmd[1] == "import":
             return (0, "Import successful!\n", "") if self.import_rc == 0 else \
                 (self.import_rc, "", f"Error: import failed\nPGPASSWORD={env.get('PGPASSWORD')}\n")
         if cmd[0] == "terraform":
             if cmd[1] == "plan":
+                self.destroying = "-destroy" in cmd
                 if not self.sequenced:
                     return self.tf_plan_rc, "Plan: 0 to add, 0 to change, 0 to destroy.\n" if self.tf_plan_rc != 1 else "", \
                         f"Error: boom {env.get('PGPASSWORD')}\n" if self.tf_plan_rc == 1 else ""
@@ -143,6 +194,11 @@ class Runner:
                 return rc, text.get(rc, ""), f"Error: boom {env.get('PGPASSWORD')}\n" if rc == 1 else ""
             if cmd[1] == "show":
                 return 0, json.dumps(self.shows.pop(0) if self.shows else self.show), ""
+            if cmd[1] == "apply" and self.destroying:
+                rc = self.applies.pop(0) if self.applies else 0
+                if rc == 0:
+                    self.state = [a for a in self.state if a in self.survives]
+                return (rc, "Apply complete! Resources: 0 added, 0 changed, 9 destroyed.\n", "") if rc == 0 else (rc, "", "Error: delete failed\n")
             if cmd[1] == "apply":
                 rc = self.applies.pop(0) if self.applies else 0
                 return (rc, "Apply complete! Resources: 3 added, 0 changed, 0 destroyed.\n", "") if rc == 0 else \
@@ -160,6 +216,14 @@ class Runner:
             return 0, reply + "\n", ""
         if cmd[:3] == ["databricks", "apps", "get"]:
             return (0, json.dumps(self.app), "") if self.app is not None else (1, "", "Error: App with name cap-admin does not exist\n")
+        if cmd[2:4] == ["deployment", "unbind"]:
+            self.unbound.append((bundle, cmd[4]))
+            return 0, "", f"Unbound {cmd[4]}\n"
+        if cmd[2] == "destroy":
+            self.destroyed.append(bundle)
+            listed = "".join(f"  delete resources.{k}\n" for k in self.destroy_lists.get(bundle, [f"jobs.{bundle}_thing"]))
+            return 0, "", f"The following resources will be deleted:\n{listed}\nAll files and directories at the following location will be " \
+                          f"deleted: /x\n\nDestroy: {len(self.destroy_lists.get(bundle, [1]))} deleted\n"
         if cmd[2] == "deploy":
             saved = Path(cmd[cmd.index("--plan") + 1])
             self.deployed.append((bundle, saved.read_text()))
@@ -352,7 +416,7 @@ def test_an_environment_the_release_doesnt_carry_needs_config(kit, tools, tmp_pa
 
 
 @pytest.mark.parametrize("case, message", [
-    ("apply mode", "it's plan or bootstrap; apply arrives"),
+    ("apply mode", "it's plan, bootstrap or remove; apply arrives"),
     ("bootstrap of admin alone", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
     ("bootstrap of core and terraform", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
     ("bootstrap without terraform", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
@@ -1240,3 +1304,138 @@ def test_the_retry_allows_the_configs_update_and_nothing_more(kit, tools, tmp_pa
     (tmp_path / "2").mkdir()
     with pytest.raises(SystemExit, match=r"the retry's plan does more than create what the first plan created: update databricks_grant.b$"):
         tf_bootstrap(kit, tools, tmp_path / "2", configs=[PUBLISHED], shows=[first, again], tf_plans=[2, 2], applies=[1])
+
+
+# remove mode (PR-2a-4): every stage destroyed in reverse, Terraform's kept addresses out of state, the project purged, the record gone.
+
+def remove_values(commit):
+    v = values(commit, target="kit")
+    for b in v["vars"].values():
+        b.update(kit_folder=KIT_FOLDER, environment="dev")
+    return v
+
+
+IN_STATE = ["data.databricks_group.admins", "databricks_grant.gateway_eval", "databricks_entitlements.eval",
+            "databricks_access_control_rule_set.eval"] + sorted(["restful_resource.coding_agent_config", "databricks_sql_table.harbor_trials",
+                                                                 "databricks_group_member.ci_admin", "databricks_grant.catalog_ci"])
+DESTROY = tf_show(databricks_grant__gateway_eval="delete", databricks_entitlements__eval="delete",
+                  databricks_access_control_rule_set__eval="delete", data__databricks_group__admins="read")
+
+
+def removal(kit, tools, tmp_path, *args, runner=None, client=None, show=DESTROY):
+    runner = runner or Runner(remove_values(kit["commit"]), state=IN_STATE, shows=[show], tf_plans=[2])
+    client = client or Client(workspace=Workspace({RECORD_AT: record(kit)}))
+    return deploy_run(kit, tools, "--mode", "remove", "--discard-history", *args, runner=runner, client=client, work_root=tmp_path)
+
+
+def test_remove_runs_every_stage_in_reverse_then_purges_the_project_and_deletes_the_record(kit, tools, tmp_path, capsys):
+    rc, runner, client = removal(kit, tools, tmp_path)
+
+    assert rc == 0
+    order = [c["cwd"].name if c["cmd"][0] == "databricks" else "terraform" for c in runner.calls
+             if c["cmd"][:2] == ["databricks", "bundle"] or (c["cmd"][0] == "terraform" and "console" not in c["cmd"])]
+    assert [o for i, o in enumerate(order) if i == 0 or o != order[i - 1]] == ["evals", "telemetry", "terraform", "admin", "core"]
+    assert runner.destroyed == ["evals", "telemetry", "admin", "core"] and runner.unbound == [("core", "postgres_projects.cap_tfstate_project")]
+    core = [c["cmd"][2:4] for c in runner.calls if c["cwd"].name == "core"]
+    assert core.index(["deployment", "unbind"]) < core.index(["destroy", "--auto-approve"])
+    tf = [c["cmd"] for c in tf_calls(runner)]
+    removed = [c[-1] for c in tf if c[1:3] == ["state", "rm"]]
+    assert removed == sorted(["restful_resource.coding_agent_config", "databricks_sql_table.harbor_trials",
+                              "databricks_group_member.ci_admin", "databricks_grant.catalog_ci"])
+    plans = [c for c in tf if c[1] == "plan"]
+    assert len(plans) == 1 and "-destroy" in plans[0] and [c[1] for c in tf].count("apply") == 1
+    assert client.postgres.deletes == [("projects/cap-tfstate", True)] and RECORD_AT not in client.workspace.files
+    roots = [c[1] for c in client.workspace.calls if c[0] == "get_status"]
+    assert roots[:4] == [f"{KIT_FOLDER}/.bundle/cap-{b}/dev" for b in ("evals", "telemetry", "admin", "core")]
+    out = capsys.readouterr().out
+    assert '"deleted": ["delete resources.jobs.core_thing"]' in out and '"done", ' in out and '"removed": ["evals"' in out
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--mode", "remove"], "Pass --discard-history to say you mean it"),
+    (["--mode", "remove", "--discard-history", "--stages", "core"], "--mode remove removes every stage"),
+    (["--mode", "bootstrap", "--discard-history"], "--discard-history belongs to --mode remove"),
+])
+def test_remove_is_refused_without_its_flag_or_with_some_stages(kit, tools, tmp_path, args, message):
+    runner = Runner(remove_values(kit["commit"]))
+    with pytest.raises(SystemExit, match=re.escape(message)):
+        deploy_run(kit, tools, *args, runner=runner, work_root=tmp_path)
+    assert runner.calls == []  # refused before anything ran
+
+
+def test_remove_never_runs_on_dev(kit, tools, tmp_path):
+    runner = Runner(values(kit["commit"]))  # target dev
+    with pytest.raises(SystemExit, match="never runs on the kit's own dev environment"):
+        deploy_run(kit, tools, "--mode", "remove", "--discard-history", runner=runner, work_root=tmp_path)
+    assert runner.destroyed == [] and not [c for c in runner.calls if c["cmd"][0] == "terraform" and "console" not in c["cmd"]]
+
+
+@pytest.mark.parametrize("kind", ["update", "create", "replace", "forget"])
+def test_a_destroy_plan_that_does_more_than_delete_is_refused_and_nothing_after_it_runs(kit, tools, tmp_path, kind):
+    show = tf_show(databricks_grant__gateway_eval="delete", databricks_grant__other=kind)
+    runner = Runner(remove_values(kit["commit"]), state=IN_STATE, shows=[show], tf_plans=[2])
+    with pytest.raises(SystemExit, match=re.escape("a removal's plan only deletes. Unexpected:")):
+        removal(kit, tools, tmp_path, runner=runner)
+    assert runner.destroyed == ["evals", "telemetry"] and "apply" not in [c["cmd"][1] for c in tf_calls(runner)]
+
+
+def test_a_bundle_root_left_behind_stops_the_removal(kit, tools, tmp_path, capsys):
+    ws = Workspace({RECORD_AT: record(kit)}, folders=[f"{KIT_FOLDER}/.bundle/cap-telemetry/dev"])
+    rc, runner, client = removal(kit, tools, tmp_path, client=Client(workspace=ws))
+    assert rc == 1 and runner.destroyed == ["evals", "telemetry"] and '"failed": "telemetry_root"' in capsys.readouterr().out
+    assert client.postgres.deletes == [] and RECORD_AT in ws.files
+
+
+def test_a_resource_left_in_terraforms_state_stops_the_removal(kit, tools, tmp_path, capsys):
+    runner = Runner(remove_values(kit["commit"]), state=IN_STATE, shows=[DESTROY], tf_plans=[2])
+    runner.survives = {"databricks_grant.gateway_eval"}
+    rc, runner, _ = removal(kit, tools, tmp_path, runner=runner)
+    out = capsys.readouterr().out
+    assert rc == 1 and '"left": ["databricks_grant.gateway_eval"]' in out and runner.destroyed == ["evals", "telemetry"]
+
+
+def test_a_data_source_left_in_state_isnt_a_resource(kit, tools, tmp_path):
+    runner = Runner(remove_values(kit["commit"]), state=IN_STATE, shows=[DESTROY], tf_plans=[2])
+    runner.survives = {"data.databricks_group.admins"}
+    rc, _, _ = removal(kit, tools, tmp_path, runner=runner)
+    assert rc == 0
+
+
+@pytest.mark.parametrize("projects, keep, rc, said", [
+    ((), False, 0, '"skipped": "already gone"'),
+    (("projects/cap-tfstate",), True, 1, '"reason": "still there after a purged delete"'),
+])
+def test_the_state_project_is_purged_or_the_removal_fails(kit, tools, tmp_path, capsys, projects, keep, rc, said):
+    client = Client(workspace=Workspace({RECORD_AT: record(kit)}))
+    client.postgres = Postgres(projects=projects, keep=keep)
+    got, _, _ = removal(kit, tools, tmp_path, client=client)
+    out = capsys.readouterr().out
+    assert got == rc and said in out and (RECORD_AT in client.workspace.files) == (rc == 1)  # the record goes only after the project
+
+
+def test_no_record_is_fine_and_the_removal_still_finishes(kit, tools, tmp_path):
+    rc, _, client = removal(kit, tools, tmp_path, client=Client(workspace=Workspace()))
+    assert rc == 0 and client.postgres.deletes == [("projects/cap-tfstate", True)]
+
+
+def test_the_kept_addresses_are_terraforms_prevent_destroy_plus_the_notebooks_two(kit):
+    deploy = kit["deploy"]
+    protected = set()
+    for tf in (REPO / "infra/terraform/workspace").glob("*.tf"):
+        text = tf.read_text()
+        for m in re.finditer(r'^resource "(\w+)" "(\w+)" \{(.*?)^\}', text, re.M | re.S):
+            if "prevent_destroy = true" in m[3]:
+                protected.add(f"{m[1]}.{m[2]}")
+    kept = set(deploy.KEPT_IN_PLACE)
+    assert protected and protected <= kept and kept - protected == {"databricks_group_member.ci_admin", "databricks_grant.catalog_ci"}
+    every = "".join(tf.read_text() for tf in (REPO / "infra/terraform/workspace").glob("*.tf"))
+    for address in kept:
+        kind, name = address.split(".")
+        assert f'resource "{kind}" "{name}"' in every
+
+
+def test_the_unbound_key_is_cores_only_prevent_destroy_resource(kit):
+    text = (REPO / "bundles/core/resources/tfstate.yml").read_text()
+    assert re.search(r"^  postgres_projects:\n    cap_tfstate_project:$", text, re.M) and "prevent_destroy: true" in text
+    others = [f for f in (REPO / "bundles").glob("*/resources/*.yml") if "prevent_destroy" in f.read_text() and f.name != "tfstate.yml"]
+    assert kit["deploy"].UNBIND_BEFORE_DESTROY == {"core": ["postgres_projects.cap_tfstate_project"]} and others == []

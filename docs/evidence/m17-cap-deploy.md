@@ -834,3 +834,91 @@ config and leaves it published), and to any adopter whose admin published one fi
 **No live run here.** On the scratch workspace the config is in Terraform's state (#185 created it), and a bootstrap of a new release
 there is refused by #187's record. The first live import is #190's fresh install after the cleanup, which `state rm`s the config and
 leaves it published. That proof records the import, then the plan's no-op or update for this address.
+
+## PR-2a-4: remove mode
+The scratch workspace's cleanup has to run before #190's fresh install, and every destroy in it runs as cap-ci. cap-ci has no secret
+on that workspace (by design), so the destroys run in cap-deploy, a Job as cap-ci. The coach chose this over an admin script (which
+would bypass bundle and Terraform state for about 150 objects) and over an untested one-time destroy script. Austin, 2026-11-23: run
+it on the scratch workspace with `--discard-history` once the verifier and coach pass it ("Yes, after review"). Design:
+`~/.cap-dev/tmp/m17/remove-design.md` rev 2, reviewed twice by the coach and, against CLI v1.26.0's and Terraform 1.17.1's source, by
+the verifier.
+
+**Facts it rests on** (CLI v1.26.0 and Terraform v1.17.1 source, saved under `~/.cap-dev/tmp/m17/cli-src/` and `tf1171/`):
+- **`bundle destroy`:**
+  - it has no saved plan (no `--plan`), and `--auto-approve` skips the prompt (`cmd/bundle/destroy.go:30-35`);
+  - it refuses any resource with `prevent_destroy` (`bundle/phases/destroy.go:98`), and deletes the root's files (`:184`);
+  - **it deletes a schema with `Force: true`** (`direct/dresources/schema.go:92-98`), so core's destroy drops every table and view in
+    the `cap_*` schemas;
+  - an app is deleted asynchronously, and DELETING can last about 20 min (`app.go:330-337`);
+  - a Lakebase project's delete is soft unless purged (`postgres_project.go:198-203`).
+- **`bundle deployment unbind`** removes the key and its children from state only, with no workspace call
+  (`direct/bind.go:244-277`).
+- **Terraform's `plan -destroy`** checks `prevent_destroy` per state instance (`internal/terraform/node_res.go:208-230`), so a
+  `state rm` is enough.
+
+**What `--mode remove --discard-history` does** (every stage; refused on target `dev`; refused without `--discard-history`, since
+core's destroy deletes the eval history with its schema):
+1. **The stages, in reverse** (`REMOVE_ORDER`): evals, telemetry, Terraform, admin, core. Each goes before what it reads: evals runs as
+   cap-eval, whose rule set is Terraform's; telemetry reads Terraform's views; Terraform reads the app and grants on core's objects.
+2. **A bundle:**
+   - `validate`;
+   - for core, `deployment unbind postgres_projects.cap_tfstate_project` first, the one `prevent_destroy` in the bundles;
+   - `bundle destroy --auto-approve`, with the CLI's own list of what it deletes printed (keys, never values);
+   - then the root `<kit_folder>/.bundle/<name>/<env>` must be gone.
+3. **Terraform:**
+   - `state rm` of `KEPT_IN_PLACE`'s addresses that the state holds, with their reasons:
+     - the seven `prevent_destroy` ones. The coding-agent config stays published, since the API has no DELETE, and the next install
+       imports it (#192). The six tables go with core's schemas;
+     - two that the bootstrap notebook also makes: cap-ci's `admins` membership and its catalog grant, which core's destroy needs;
+   - then `plan -destroy`, which may only delete (or read a data source); anything else is refused by address before the apply;
+   - that saved plan applied, after which the state holds no resource.
+4. **Then:** the Lakebase project `projects/cap-tfstate` deleted with `purge` and read back as NotFound; then the install record
+   deleted, which re-opens the bootstrap.
+
+A failure at any step stops the run, with nothing after it run.
+
+**What it doesn't remove** (the admin's, and #190's fresh install needs them):
+- the kit SPs, cap-ci's `admins` membership, its catalog grant, cap-eval's secret grants and the rule-set rules the notebook makes;
+- `cap_ops` with the release volume, the identities and the inputs, and `cap_secrets`;
+- the cap-deploy Job;
+- the published coding-agent config.
+
+**Cost:** billing for the warehouse, the app and the Lakebase compute stops as each is destroyed. The project's storage is freed by
+the purge.
+
+### Tests (`ops/tests/test_deploy.py`, 146 in all, 17 more)
+- **A full removal:**
+  - the stages in reverse;
+  - core's unbind before its destroy;
+  - Terraform's `state rm` of exactly the kept addresses the state holds;
+  - one `plan -destroy` and one apply;
+  - the roots checked in order;
+  - the project deleted with `purge`;
+  - the record gone.
+- **Refused before anything runs:** without `--discard-history`, with some stages, `--discard-history` outside remove mode, and
+  target `dev`.
+- **A destroy plan with an update, create, replace or forget** is refused by address, with no apply and no later stage.
+- **These stop the run before the project and the record:** a bundle root left behind, a resource left in Terraform's state (a data
+  source left there isn't one), and a project still there after a purged delete. A project already gone is fine, and so is no record.
+- **Kept in step:**
+  - `KEPT_IN_PLACE` holds exactly `infra/terraform/workspace`'s `prevent_destroy` resources, parsed from the `.tf` files, plus the
+    notebook's two, each of which exists there;
+  - the unbound key is core's only `prevent_destroy` resource. That test caught my first key (`postgres_projects.tfstate`), which
+    isn't the resource's name.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/remove-proof/mutants.txt`), each caught:
+  - no `state rm`: 1 test fails;
+  - any destroy plan accepted: 4 fail;
+  - Terraform last: 6 fail;
+  - no purge: 2 fail;
+  - no root check: 2 fail;
+  - no history gate: 1 fails;
+  - no unbind: 1 fails.
+
+### Proof (harness-deployment-v4, as cap-ci; Austin's go: after review, with `--discard-history`)
+Pending: one remove run of this PR's release by a one-time submit, then the completion listing as the admin. The listing covers:
+- the four bundle roots;
+- the seven schemas, two volumes, two experiments, three model services, the warehouse, the app (DELETING allowed), six Jobs, ten
+  alerts, two dashboards and the Genie space;
+- the project and the record;
+- the kept objects still there (the config, cap-ci's `admins` membership and catalog grant);
+- `cap_ops` and `cap_secrets` untouched.

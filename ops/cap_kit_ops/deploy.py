@@ -32,6 +32,10 @@ A run, as cap-ci on serverless:
    - The restful provider takes the Job's token as the ephemeral ci_token, so no cap-ci secret exists here.
    - `show -json` is summarised over every action Terraform names, and an action it doesn't know stops the run.
 
+In remove mode (`--mode remove --discard-history`, every stage) it runs the stages in reverse (REMOVE_ORDER): each bundle destroyed
+(core's cap-tfstate unbound first), Terraform's KEPT_IN_PLACE addresses taken out of state and the rest destroyed by a plan that may
+only delete, then the Lakebase project purged and the install record deleted. It never runs on target dev.
+
 Nothing it prints holds a token. The exit code is 0 when every stage validated and planned, and in bootstrap mode, when each plan
 held only creates that were deployed and re-planned to nothing (or held nothing to create), otherwise 1.
 """
@@ -57,7 +61,27 @@ from . import build_wheel  # this package's own copy of evals/harbor/build_wheel
 HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
 STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart's order: telemetry reads Terraform's views
-MODES = ["plan", "bootstrap"]
+MODES = ["plan", "bootstrap", "remove"]
+# remove mode's order: each stage goes before what it reads (evals runs as cap-eval, whose rule set is Terraform's; telemetry reads
+# Terraform's views; Terraform reads the admin app and grants on core's objects).
+REMOVE_ORDER = ["evals", "telemetry", "terraform", "admin", "core"]
+# Terraform addresses remove mode takes out of state instead of destroying, and why. A test keeps the prevent_destroy ones equal to
+# infra/terraform/workspace's. The two the bootstrap notebook also makes stay, so cap-ci keeps the rights core's destroy needs.
+KEPT_IN_PLACE = {
+    "restful_resource.coding_agent_config": "prevent_destroy, and the API has no DELETE: it stays published, and the next install imports it",
+    "databricks_sql_table.harbor_trials": "prevent_destroy (append-only): core's schema delete takes it",
+    "databricks_sql_table.harbor_gate_results": "prevent_destroy (append-only): core's schema delete takes it",
+    "databricks_sql_table.harbor_integrity": "prevent_destroy (append-only): core's schema delete takes it",
+    "databricks_sql_table.harbor_quality": "prevent_destroy (append-only): core's schema delete takes it",
+    "databricks_sql_table.ci_runs": "prevent_destroy: core's schema delete takes it",
+    "databricks_sql_table.secret_expiry": "prevent_destroy: core's schema delete takes it",
+    "databricks_group_member.ci_admin": "the bootstrap notebook's too: cap-ci stays in admins",
+    "databricks_grant.catalog_ci": "the bootstrap notebook's too: cap-ci keeps its catalog grants, which core's destroy needs",
+}
+# A bundle resource with prevent_destroy, unbound before its bundle's destroy (bundle/direct/bind.go:244-277 @v1.26.0 removes the state
+# only) and deleted last: core's Lakebase project holds Terraform's state.
+UNBIND_BEFORE_DESTROY = {"core": ["postgres_projects.cap_tfstate_project"]}  # bundles/core/resources/tfstate.yml
+TFSTATE_PROJECT = "projects/cap-tfstate"
 # What bootstrap mode deploys, in deploy order, as a prefix of STAGES: each stage reads what the ones before it made (admin core's
 # cap-evals warehouse, Terraform the app, telemetry Terraform's T0 views, evals Terraform's grants and rule set and the clients volume).
 BOOTSTRAP_STAGES = [STAGES[:n] for n in range(1, len(STAGES) + 1)]
@@ -405,9 +429,9 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         rc, out, err = runner(cmd, env, kit / TERRAFORM)
         return rc, out, err, [token, credential]
 
-    def plan(step: str, out_file: Path | None) -> int | None:
+    def plan(step: str, out_file: Path | None, destroy: bool = False) -> int | None:
         """plan -detailed-exitcode: 0 no changes, 2 changes, None an error (reported)."""
-        cmd = ["terraform", "plan", "-input=false", "-no-color", "-lock-timeout=120s", "-detailed-exitcode"]
+        cmd = ["terraform", "plan", "-input=false", "-no-color", "-lock-timeout=120s", "-detailed-exitcode"] + (["-destroy"] if destroy else [])
         done = tf("plan", cmd + ([f"-out={out_file}"] if out_file else []))
         if done is None:
             return None
@@ -444,6 +468,50 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         say(f"terraform_{step}", ok=rc == 0, **({} if rc == 0 else {"rc": rc, "tail": scrub(out + err, secrets)[-30:]}))
         return rc == 0
 
+    def state_addresses(step: str) -> set[str] | None:
+        listed = tf(step, ["terraform", "state", "list", "-no-color"])
+        if listed is None:
+            return None
+        if listed[0]:
+            say(f"terraform_{step}", ok=False, rc=listed[0], tail=scrub(listed[1] + listed[2], listed[3])[-30:])
+            return None
+        return set(listed[1].split())
+
+    def terraform_remove() -> bool:
+        """remove mode: KEPT_IN_PLACE's addresses out of state (`state rm`, which leaves the objects), then `plan -destroy`, which may
+        only delete (or read a data source); that saved plan applied; then the state holds no resource."""
+        present = state_addresses("state_list")
+        if present is None:
+            return False
+        for address in sorted(present & set(KEPT_IN_PLACE)):
+            done = tf("state_rm", ["terraform", "state", "rm", "-no-color", "-lock-timeout=120s", address])
+            if done is None:
+                return False
+            say("terraform_state_rm", ok=done[0] == 0, address=address, why=KEPT_IN_PLACE[address],
+                **({} if done[0] == 0 else {"rc": done[0], "tail": scrub(done[1] + done[2], done[3])[-30:]}))
+            if done[0]:
+                return False
+        if plan("destroy_plan", plan_file, destroy=True) is None:
+            return False
+        changes = show("destroy_summary", plan_file)
+        if changes is None:
+            return False
+        others = sorted(f"{kind} {address}" for address, kind in changes.items() if kind not in (None, "delete", "read"))
+        if others:
+            refuse(f"terraform: a removal's plan only deletes. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
+                   + f". All of them: {'; '.join(others)}")
+        if any(kind == "delete" for kind in changes.values()):
+            if not apply("destroy_apply", plan_file):
+                return False
+        else:
+            say("terraform_destroy_apply", ok=True, skipped="nothing to delete")
+        left = state_addresses("state_after")
+        if left is None:
+            return False
+        left = sorted(a for a in left if not a.startswith("data.") and ".data." not in a)
+        say("terraform_state_after", ok=not left, left=left)
+        return not left
+
     def import_config() -> bool | None:
         """The published coding-agent config into this state, if there's one and the state doesn't hold it: True if imported, False if
         nothing to do, None on an error (reported). Only its ID is printed: the config itself names the workspace's models and servers."""
@@ -460,13 +528,10 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         config_id = str(published[0].get("name") or "").rsplit("/", 1)[-1]
         if not config_id:
             refuse("the published coding-agent config has no name to import it by")
-        listed = tf("state_list", ["terraform", "state", "list", "-no-color"])
-        if listed is None:
+        present = state_addresses("state_list")
+        if present is None:
             return None
-        if listed[0]:
-            say("terraform_state_list", ok=False, rc=listed[0], tail=scrub(listed[1] + listed[2], listed[3])[-30:])
-            return None
-        if CONFIG_ADDRESS in listed[1].split():
+        if CONFIG_ADDRESS in present:
             return False
         done = tf("import", ["terraform", "import", "-input=false", "-no-color", "-lock-timeout=120s", CONFIG_ADDRESS,
                              json.dumps({"id": f"{CONFIG_API}/{config_id}", "path": CONFIG_API})])
@@ -485,6 +550,8 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         say("terraform_init", ok=False, rc=done[0], tail=scrub(done[1] + done[2], done[3])[-30:])
         return False
     say("terraform_init", ok=True)
+    if mode == "remove":
+        return terraform_remove()
     imported = False
     if mode == "bootstrap":
         imported = import_config()
@@ -533,6 +600,102 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         say("terraform_final_plan", ok=False, reason="the plan after the apply isn't empty")
         return False
     return True
+
+def bundle_root(kit: Path, bundle: str, variables: dict) -> str:
+    """The kit target's root for a bundle: <kit_folder>/.bundle/<bundle name>/<environment> (bundles/*/databricks.yml)."""
+    text = (kit / "bundles" / bundle / "databricks.yml").read_text(encoding="utf-8")
+    name = re.search(r"^bundle:\n  name: (\S+)$", text, re.M)
+    if not name or not variables.get("kit_folder") or not variables.get("environment"):
+        refuse(f"{bundle}: its bundle name, kit_folder or environment can't be read, so its root can't be checked")
+    return f"{variables['kit_folder'].rstrip('/')}/.bundle/{name[1]}/{variables['environment']}"
+
+
+def gone(client, path: str) -> bool:
+    """Whether a workspace path no longer exists (an error other than NotFound is a stop: the check can't be made)."""
+    from databricks.sdk.errors import NotFound
+
+    try:
+        client.workspace.get_status(path)
+    except NotFound:
+        return True
+    except Exception as error:  # the class only
+        refuse(f"{path} can't be checked ({type(error).__name__})")
+    return False
+
+
+def bundle_remove(bundle: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, runner) -> str:
+    """remove mode, one bundle: validated, its prevent_destroy resources unbound (state only), then `bundle destroy --auto-approve`,
+    which deletes every resource its state holds and the bundle root's files (bundle/phases/destroy.go:89-184 @v1.26.0); then the root
+    must be gone. The CLI lists what it deletes before it does, and that list is printed: keys and names, never values. Returns the
+    failed step, or ""."""
+    folder = kit / "bundles" / bundle
+
+    def cli(step: str, *args: str) -> tuple[int, str]:
+        token = mint(client)
+        rc, out, err = runner(["databricks", "bundle", *args, "-t", target], clean_env(bindir, home, host, token, variables), folder)
+        if rc:
+            say(step, ok=False, rc=rc, tail=scrub(out + err, [token])[-30:])
+        return rc, scrub(out + err, [token])
+
+    root = bundle_root(kit, bundle, variables)
+    if cli(f"{bundle}_validate", "validate", "--strict")[0]:
+        return f"{bundle}_validate"
+    say(f"{bundle}_validate", ok=True)
+    for key in UNBIND_BEFORE_DESTROY.get(bundle, []):
+        if cli(f"{bundle}_unbind", "deployment", "unbind", key)[0]:
+            return f"{bundle}_unbind"
+        say(f"{bundle}_unbind", ok=True, key=key, why="prevent_destroy: deleted on its own, last")
+    rc, lines = cli(f"{bundle}_destroy", "destroy", "--auto-approve")
+    if rc:
+        return f"{bundle}_destroy"
+    listed = [line.strip() for line in lines if line.startswith(("  ", "\t")) and line.strip()][:200]
+    summary = [line for line in lines if line.startswith("Destroy: ")][-1:]
+    say(f"{bundle}_destroy", ok=True, deleted=listed, summary=summary)
+    removed = gone(client, root)
+    say(f"{bundle}_root", ok=removed, path=root)
+    return "" if removed else f"{bundle}_root"
+
+
+def remove_state_project(client) -> bool:
+    """remove mode's last deletion: core's Lakebase project, which held Terraform's state, purged (a plain delete is soft,
+    bundle/direct/dresources/postgres_project.go:198-203 @v1.26.0, and would keep its name), then read back as gone."""
+    from databricks.sdk.errors import NotFound
+
+    try:
+        client.postgres.delete_project(TFSTATE_PROJECT, purge=True).result()
+    except NotFound:
+        say("state_project", ok=True, name=TFSTATE_PROJECT, skipped="already gone")
+        return True
+    except Exception as error:  # the class only
+        say("state_project", ok=False, name=TFSTATE_PROJECT, error=type(error).__name__)
+        return False
+    try:
+        client.postgres.get_project(TFSTATE_PROJECT)
+    except NotFound:
+        say("state_project", ok=True, name=TFSTATE_PROJECT, purged=True)
+        return True
+    except Exception as error:  # the class only
+        say("state_project", ok=False, name=TFSTATE_PROJECT, error=type(error).__name__)
+        return False
+    say("state_project", ok=False, name=TFSTATE_PROJECT, reason="still there after a purged delete")
+    return False
+
+
+def remove_record(client, kit_folder: str | None) -> bool:
+    """remove mode's last step: the install record, so the bootstrap is open again."""
+    if not kit_folder:
+        return True
+    path = f"{kit_folder.rstrip('/')}/{RECORD}"
+    try:
+        client.workspace.delete(path)
+    except Exception as error:  # NotFound included: checked below
+        if type(error).__name__ not in ("NotFound", "ResourceDoesNotExist"):
+            say("install_record", ok=False, path=path, error=type(error).__name__)
+            return False
+    removed = gone(client, path)
+    say("install_record", ok=removed, path=path, removed=removed)
+    return removed
+
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -627,6 +790,9 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--mode", default="plan", help="plan, or bootstrap (the stages from core up to any one, in order): deploy what the "
                                                   "plan creates, then re-plan to 0")
     p.add_argument("--stages", default=",".join(STAGES), help="Stages to run, comma-separated; they always run in deploy order")
+    p.add_argument("--discard-history", action="store_true",
+                   help="remove mode: core's destroy deletes its schemas with every table in them (the eval results, the traces' views): "
+                        "say so")
     p.add_argument("--config", help="The environment's inputs (kit.yaml, coding-agent-config.json, kill-switch.json, client.json), put at "
                                     "config/<env>/: the folder the bootstrap wrote. Leave it out for an environment the release carries (dev)")
     return p.parse_args(argv)
@@ -636,12 +802,19 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
          work_root: Path | None = None, built_for: str | None = None) -> int:
     a = parse(argv)
     if a.mode not in MODES:
-        refuse(f"--mode {a.mode}: it's plan or bootstrap; apply arrives with PR-2b's approvals")
+        refuse(f"--mode {a.mode}: it's plan, bootstrap or remove; apply arrives with PR-2b's approvals")
     if not ENVIRONMENT.fullmatch(a.env):
         refuse(f"--env {a.env!r} isn't an environment name (a lowercase letter, then letters, digits and hyphens)")
     stages = a.stages.split(",")
     if not stages or any(s not in STAGES for s in stages):
         refuse(f"--stages {a.stages!r}: each must be one of {', '.join(STAGES)}")
+    if a.mode == "remove" and [s for s in STAGES if s in stages] != STAGES:
+        refuse(f"--mode remove removes every stage, in reverse ({', '.join(REMOVE_ORDER)}); asked: {a.stages}")
+    if a.mode == "remove" and not a.discard_history:
+        refuse("--mode remove deletes core's schemas with every table in them: the eval results (append-only), the integrity and "
+               "quality rows, the command center's tables and the traces' views. Pass --discard-history to say you mean it")
+    if a.mode != "remove" and a.discard_history:
+        refuse("--discard-history belongs to --mode remove")
     if a.mode == "bootstrap" and [s for s in STAGES if s in stages] not in BOOTSTRAP_STAGES:
         refuse(f"--mode bootstrap runs the stages from core up to any one, with none skipped ({', '.join(STAGES)}; asked: {a.stages}): "
                "each reads what the ones before it made")
@@ -683,7 +856,26 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         if host_of(host) != host_of(values["host"]):
             refuse(f"this run's workspace is {host}, and config/{a.env}/kit.yaml's workspace_host is {values['host']}")
         target = values["target"]
+        if a.mode == "remove" and target == "dev":
+            refuse("--mode remove never runs on the kit's own dev environment (target dev): it removes an adopter's install")
         say("values", target=target, bundles={b: sorted(v) for b, v in values["vars"].items()})
+        if a.mode == "remove":
+            for stage in REMOVE_ORDER:
+                if stage == "terraform":
+                    failed = "" if terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, "remove") else "terraform"
+                else:
+                    failed = bundle_remove(stage, kit, target, values["vars"].get(stage, {}), client, host, bindir, home, runner)
+                if failed:
+                    say("done", ok=False, failed=failed)
+                    return 1
+            if not remove_state_project(client):
+                say("done", ok=False, failed="state_project")
+                return 1
+            if not remove_record(client, values["vars"].get("core", {}).get("kit_folder")):
+                say("done", ok=False, failed="install_record")
+                return 1
+            say("done", ok=True, commit=commit, target=target, removed=REMOVE_ORDER)
+            return 0
         record_at = install_record(client, values["vars"].get("core", {}).get("kit_folder"), a.env, a.release, commit) \
             if a.mode == "bootstrap" else None
 
