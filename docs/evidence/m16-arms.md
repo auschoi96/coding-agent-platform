@@ -55,7 +55,7 @@ Design note: `~/.cap-dev/tmp/m16-lane/pr-i1-design.md` (v1 plus the v2 section).
 
 **Not in PR-I1:**
 - candidate drop-ins and config (PR-I2);
-- a verdict across arms (PR-J);
+- a verdict across arms: the gate judges only `current`, so a candidate arm's run has no verdict, and its card shouldn't be read as one, until PR-J's J2 pairs it with `current`;
 - resume after a killed run (deferred until qualification runs exist).
 
 A candidate whose harbor task didn't record it has no backfill path, by design. Re-run it instead.
