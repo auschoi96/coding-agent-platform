@@ -7,6 +7,7 @@ itself. It's built in steps:
 - **4a-2:** the kit's identities and access: the SPs, cap-ci in admins, the admin's run-as role, the grants, cap-trial's secret;
 - **4a-3:** the environment's inputs (`config/<env>/`: kit.yaml, the coding-agent config, the kill switch and the client pins), and
   the first plan as cap-ci. It follows PR-2a-1b, which makes cap-deploy take that folder (`--config`) in place of `--kit-yaml`;
+- **4a-4:** the pre-flight checks, and quickstart step 1's grants that a metastore admin makes, the trace table's included;
 - **4b:** starting cap-deploy and watching it.
 
 The code is `ops/bootstrap.py` (Databricks notebook source), under the "kit operations" custom-code exception, with tests in
@@ -456,3 +457,134 @@ environment 4, with the wheel and zip the bootstrap stored in `releases/<anchor>
 - the identities (4a-2) and `cap_ops.releases/config/prod/`, with the four inputs and `identities.json`;
 - the release copies and the imported notebook were removed after this record (checked). PR-2a-3a's proof re-runs `prepare` on its own
   release, which stores that release and its wheel again in `releases/<anchor>/`.
+
+## PR-4a-4: the pre-flight checks and step 1's grants
+With the release checked, the notebook runs `docs/prerequisites.md`'s pre-flight checks, in `check` and `prepare` alike, and reads
+only. After the identities step, `prepare` makes the grants of quickstart step 1 that a metastore admin makes, each only where it's
+missing. It deploys nothing.
+
+**The checks** (`preflight`):
+- **The words come from the release's doc.** The table's "good answer" and "if the answer is wrong" columns are read at run time from
+  the verified release's `docs/prerequisites.md`, its "Pre-flight checks" section only. The first line of a check that isn't good shows
+  them, once per check. A table whose checks aren't 1 to 16 stops the run: the notebook and the doc are the same release's.
+- **One row per line the doc's block prints** (a loop's line once per item: 36 rows with a trace table typed), each judged as the
+  block's jq judges it, with the block's own lists (6 previews, 6 models, the 2 system schemas). A refused call is a FIX row naming the
+  error's class and its first line, never a stop.
+- **Where the notebook differs from the block, and why** (the doc's table says so where it matters):
+  - **1:** the notebook has already stopped for a non-admin, so this row is always OK.
+  - **2:** each preview with its title from `list_workspace_settings_metadata` (clean-room row 4), whose pages stop once the six are
+    found; the key when there's no title.
+  - **3:** the notebook's own `cap_ops` and `cap_secrets`, owned by the admin, aren't counted: they must exist before the release can be
+    uploaded. Every other schema counts, a `cap_*` one of this install's cap-ci included. The doc now does the same: its block's two
+    schema lines exempt those two when `KIT_ADMIN_EMAIL` owns them, and its row says so; a test runs those two jq programs on the
+    notebook's listing and requires the notebook's answers. Before, the block run after the notebook would have listed them. A catalog
+    without a `default` schema has no tables in it. A re-run after cap-deploy's first deploy will count the kit's own schemas: that's for PR-2a-3a
+    or PR-4b to settle, not decided here.
+  - **INFO, not FIX:** check 5, which the doc's row calls informational; check 6's `published`, which the doc's good-answer column allows
+    with a note; check 16's `false`, which the doc treats as a branch (a metastore admin makes the grants); and check 9. The doc's row 9
+    now says an allow list doesn't block the bootstrap notebook or cap-deploy's plan, which run on serverless in the workspace. 4a-3's
+    proof ran both there with the FE-managed `ALLOW` list on: the notebook (run `914111707048544`) and cap-deploy's plan-only run as
+    cap-ci (run `771082523422053`), whose CLI calls reached the workspace's API. The list's `created_at` and `updated_at` are both
+    `1795340708702`, before those runs started (`1795410751651`, `1795410891927`), and it's enabled. An apply hasn't run yet; that's
+    PR-2a-3a's, and the row says only "plan" until then.
+  - **8 and 14:** cap-ci's own access once the record names it, `account users`' before then, as the block does. Otherwise a grant
+    made to cap-ci would leave the check false forever. Like the block's jq, these ask for SELECT (or ALL_PRIVILEGES), and so does 15.
+    The grants step uses quickstart step 1's fuller list, so a pre-flight OK can still be followed by a DONE that adds USE_SCHEMA.
+  - **10:** `sandbox.list_sandboxes(page_size=1)`, one page (`GET /api/2.0/sandboxes`). The S-G prototype's `/api/2.0/lakebox/...`
+    path is not used.
+  - **14:** the trace table is the one typed in `trace_table`, never the detected one (4a-3). Its four rows are the block's: the name,
+    the table found, cap-ci reads it, and the `cap_*` count in its catalog.
+  - **The pre-flight reads the state before the grants**, as the doc's step 0 does. In a prepare that grants, check 8's FIX comes before
+    the DONE that settles it, and the next run shows OK.
+- **A fact found while porting it** (read-only, `harness-deployment-v4`, 2026-11-23): `GET /api/2.1/unity-catalog/effective-permissions/
+  <type>/<name>?principal=<cap-ci>` counts the principal's groups. Asked about cap-ci, it answered with `account users`' grants (the
+  rows name `account users`), and cap-ci has no direct grant there. So the notebook asks about cap-ci directly.
+
+**The grants** (`step1_access`), each read first by the effective-permissions API, made only for what's missing, and read back:
+- cap-ci: USE_SCHEMA and SELECT on `system.ai_gateway` and `system.billing`, which the T0 views read. **These are metastore-wide:**
+  cap-ci reads every workspace's rows in them, not only this one's, and the row says so.
+- cap-ci: USE_CATALOG, USE_SCHEMA and SELECT on the typed trace table's catalog, schema and table.
+- the admin: USE_SCHEMA and SELECT on `system.lakeflow`, for the command center's Job runs (quickstart step 6).
+- **A grant the admin can't make, or whose state the admin can't read,** is a FIX row with the exact `databricks grants update` for a
+  metastore admin or the owner. The run goes on.
+- **A trace table in another catalog waits for confirm**, since the kit's views copy that table's prompts and replies (this workspace's
+  requests only) into kit views others read.
+  - Its grants are TODO, "waits for confirm"; the others are still made.
+  - The run then stops once, before any input is written, listing those grants with 4a-3's config changes when there are any. So a
+    `yes` is never given for a change no stop listed, and a stop leaves `releases/config/<env>/` as it was.
+  - `check` shows the same listing as INFO. With nothing to grant, nothing is asked.
+  - The confirm widget is 4a-3's, now labelled for any change the notebook lists. A `yes` left in it from an earlier run accepts both
+    without a stop, and the DONE rows show what was granted.
+- **Never system.ai.** `grant` refuses `system.ai` and anything under it, in any case (`System.AI` too: Unity Catalog names are
+  case-insensitive).
+- **A new refusal, decided here:** a trace table anywhere in the `system` catalog, not only `system.ai`, stops the run before anything
+  reads it, whether or not a grant is needed. The trace table is the one the workspace's tracing writes to, which is never a system
+  table, so this only turns a typo into a stop.
+- **A typed trace table that doesn't exist** stops the run before any grant on it: "check the trace_table widget".
+
+**The shared trace table on `harness-deployment-v4`** (Austin, 2026-11-23: "we can access it. this is at an account level so it's going
+to be constantly changing but we can give access to it ourselves", then "yes use that trace table and continue the PR"):
+- The workspace's tracing writes to `uaigw_shared_traces.traces.unity_gateway_otel_spans`, an account-level table owned by another
+  team. Austin's exception lets the kit use it there and grant access to it, with the grants revoked at cleanup.
+- **Why it's safe for the kit's views:** `agent_turns` inner-joins every span to `cap_obs.gateway_requests`
+  (`infra/terraform/workspace/traces/agent_turns.sql.tftpl:65`), which keeps only this workspace's requests (`WHERE workspace_id =
+  '${workspace_id}'`, `infra/terraform/workspace/t0/gateway_requests.sql.tftpl:28`). Other workspaces' spans never reach a kit view.
+  `agent_turns` is the only template that reads the trace table.
+- **The grants aren't the boundary.** This metastore's owner is `account users` (read live), and a metastore's owner holds its admin
+  rights, so every account user, cap-ci included, is a metastore admin there and could grant itself any of these. That's inferred, not
+  tried. The guard for another team's rows is the views' join filter, not the grants.
+- **No grant is needed there** (read-only, 2026-11-23): `account users` holds `SELECT`, `USE_CATALOG` and `USE_SCHEMA` on
+  `uaigw_shared_traces` directly, and the `system` catalog's grants cover `system.ai_gateway`, `system.billing` and `system.lakeflow`.
+  So the notebook should show ALREADY for all six access rows there, and grant nothing.
+- **The removal list** (for the cleanup after PR-2a-3c) names every grant a proof run makes, from its DONE rows, each revoked and read
+  back. If the proof shows only ALREADY, there's nothing of the kit's to revoke on that table, and that is recorded.
+
+### Tests (`ops/tests/test_bootstrap.py`, 107 in all, 36 for 4a-4)
+- **Drift against the doc:**
+  - the checks the notebook makes, the table's numbers and the block's `echo "N.` lines are the same 1 to 16;
+  - each check has one row per line the block prints, a loop's line once per item (counts per check, not each row's label);
+  - check 3's two schema lines: the block's own jq, run on the fake's listing, answers what the notebook's rows answer;
+  - the notebook's preview, model and system-schema lists equal the block's three `for` loops.
+- **Every SDK name exists.** The fake answers whatever it's asked, so a test reads each `client.<service>.<method>(` in the notebook and
+  requires a `WorkspaceClient` property and a method of that service's class in SDK 0.168.0. It found `settings_v2`, the account-level
+  API, where the notebook needs `workspace_settings_v2`. It checks names, not keyword arguments; the verifier checked those by reading.
+- **Each answer that isn't good** (14 cases across checks 2, 3, 4, 6, 8, 9, 10, 11, 12, 15 and 16): the row's result (FIX or INFO), the
+  doc's words as its fix, and every other check unchanged.
+- **Check 3:** the notebook's own two schemas aren't counted, and every other is, this install's cap-ci's included. The doc's words show
+  once per check.
+- **The grants:**
+  - a good workspace gets none it already has, and ALL_PRIVILEGES counts as every privilege;
+  - missing ones are made, read back, then ALREADY, with the metastore-wide note;
+  - check 8 asks for SELECT as the block does, while the grant adds USE_SCHEMA;
+  - `check` after `prepare` leaves every grant as it was (the fake's grant state compared, and no write);
+  - another catalog's trace table: its grants wait, in the same stop as the config's changes, while the others are made; `check`
+    shows INFO; `confirm=yes` grants them; then no confirm is asked;
+  - a trace grant waiting alone stops before any input is written;
+  - a table `account users` already reads needs no grant and no confirm (the scratch workspace's case);
+  - a grant you can't make, or whose state you can't read, is a FIX with the command, and the run goes on;
+  - system.ai is refused in any case, and a trace table in the `system` catalog stops before anything reads it, even when nothing
+    would need granting;
+  - a trace table that doesn't exist stops before any grant.
+- **A table that isn't the notebook's** (check 17) stops `preflight_table`.
+- **Mutation probes**, each caught by a test:
+  - first round: no confirm gate; granting what's already held; no system.ai guard; check 12 dropped; `check` writing grants; cap-ci's
+    access read as `account users`'; `settings_v2`; `list_project`;
+  - after the review: a case-sensitive guard; no `system`-catalog refusal; the config stop leaving out the waiting grants; no stop for
+    a grant waiting alone; the confirm stop moved after the writes; granting another catalog's without confirm; check 3's fourth line dropped; check 8 asking USE_SCHEMA too;
+    ALL_PRIVILEGES ignored; an unreadable grant stopping the run; check 14's name line dropped; the block's jq or the notebook
+    ignoring the schemas' owner (21 in all).
+
+All 107 also run on Python 3.10. The edited block parses in bash and zsh (`-n`), and its two check-3 lines, run for real in both on
+the scratch workspace (read-only), printed `[]` and `0`, as the notebook does.
+
+### A read-only run of the checks (2026-11-23, `harness-deployment-v4`, as Austin; not the proof)
+`preflight()` alone, from the laptop through the SDK (U2M, the developer profile), on the scratch catalog, with
+`trace_table=uaigw_shared_traces.traces.unity_gateway_otel_spans`. Reads only: the same calls the doc's block makes from a terminal.
+- **Every check answered, 36 rows,** with no refused call. Results: 1 to 4, 6 to 8 and 10 to 16 OK; 5 INFO (account users may call
+  `system.ai` directly, the default); 9 INFO (the FE-managed allow list `fevm-managed-allowlist-DoNotModify`).
+- **2:** all six previews on, with their titles ("Unity Gateway Managed Configuration", "Unity AI Gateway", "Unity Gateway Service
+  Policies", "Governed agentic app-building", "Production Monitoring for MLflow", "Unity Gateway skills in Genie").
+- **3:** the admin's `cap_ops` and `cap_secrets` weren't counted, 0 other `cap_*` schemas, and there's no `default` schema in the catalog.
+- **12:** `mcp-services/system.ai.genie_one_mcp` is the name form the API takes.
+- **14:** the table was found, cap-ci reads it (through `account users`), and `uaigw_shared_traces` has 0 `cap_*` schemas.
+- **No table content was read:** metadata and grants only.
