@@ -1174,19 +1174,21 @@ def install_job(client, me, catalog: str, env: str, inbox: Path, rows: list, res
     record_at = f"{kit_folder_of(inbox, env, ci_app).rstrip('/')}/{INSTALL_RECORD}"
     record, why = install_of(client, record_at, env)
     if record is None:
-        step(rows, "install record", "FIX", why)
+        recorded = "FIX"
+        step(rows, "install record", recorded, why)
     elif record["release"] != result["release"]:
-        step(rows, "install record", "FIX", f"{record_at}: release {record['release'][:12]}, {record['status']}, not this install's "
+        recorded = "FIX"
+        step(rows, "install record", recorded, f"{record_at}: release {record['release'][:12]}, {record['status']}, not this install's "
              f"release {result['release'][:12]}: cap-deploy's one-shot rule refuses another release on an installed environment")
     else:
         finished = record["status"] == "finished"
-        step(rows, "install record", "OK" if finished or not ok else "FIX",
-             f"{record_at}: release {record['release'][:12]}, {record['status']}"
+        recorded = "OK" if finished or not ok else "FIX"
+        step(rows, "install record", recorded, f"{record_at}: release {record['release'][:12]}, {record['status']}"
              + ("" if finished or not ok else ": the run succeeded but didn't finish the record"))
     if not ok:
         raise Stop(f"cap-deploy's run {result['deploy_run']} didn't deploy this release: the rows above say why. Fix that, then run "
                    "install again")
-    if rows[-1]["result"] != "OK":  # the run succeeded, but the install record doesn't say this release's install is finished
+    if recorded != "OK":  # the run succeeded, but the install record doesn't say this release's install is finished
         raise Stop(f"cap-deploy's run {result['deploy_run']} succeeded, and the install record isn't this release's, finished: the row "
                    "above says why")
 
@@ -1258,12 +1260,15 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
     if output.get("logs_truncated"):
         step(rows, "deploy log", "INFO", f"the Jobs API cut run {run_id}'s log, so its last steps may be missing here: open the run")
     deployed = next((o.get("release") for o in steps if o["step"] == "start"), None)
-    if deployed and deployed != result["release"]:
+    if deployed is None:
+        step(rows, "deploy release", "FIX", f"run {run_id}'s log has no start step, so which release it deployed can't be told: open "
+             "the run")
+    elif deployed != result["release"]:
         step(rows, "deploy release", "FIX", f"run {run_id} deployed release {deployed[:12]}, not the one typed here "
              f"({result['release'][:12]}): it was going before install reset the Job. Run install again once it has ended")
     result["deploy_result"] = how or state
     step(rows, "deploy result", "OK" if how == "SUCCESS" else "FIX", f"run {run_id}: {how or state}, after {round(clock() - began)} s")
-    return how == "SUCCESS" and not (deployed and deployed != result["release"])  # another release's run doesn't install this one
+    return how == "SUCCESS" and deployed == result["release"]  # another release's run, or one that can't be told, doesn't install this
 
 
 def show(rows: list) -> None:

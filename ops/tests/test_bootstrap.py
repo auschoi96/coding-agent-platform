@@ -1873,6 +1873,17 @@ def test_a_record_of_another_release_after_a_good_run_stops_install(ws, kit):
     assert results["stopped"] == "STOP" and "the install record isn't this release's, finished" in out["rows"][-1]["detail"]
 
 
+def test_a_good_run_whose_log_has_no_start_step_stops_install(ws, kit):
+    ws.next_run["logs"] = "\n".join(line for line in DONE_LOGS.splitlines() if '"step": "start"' not in line)
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    record_for(ws, "finished", kit["anchor"])
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+    assert results["deploy result"] == "OK" and results["deploy release"] == "FIX" and results["stopped"] == "STOP"
+    assert "has no start step" in next(r for r in out["rows"] if r["step"] == "deploy release")["detail"]
+
+
 def test_a_run_going_is_watched_before_one_queued_behind_it(ws, kit):
     installed_job(ws, kit)
     for run_id in (4000, 4002):

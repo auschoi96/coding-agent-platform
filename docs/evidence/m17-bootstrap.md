@@ -821,6 +821,7 @@ After 4b-1's Job is ready, `install` runs it. Design: `~/.cap-dev/tmp/m17/pr4b-d
     already scrubbed of the token and the Lakebase credential), which can name resource values. Rows are capped at 600 characters.
 - **The run's release:** cap-deploy's `start` step names the release it deployed. If that isn't the one typed here, it's a FIX row,
   and **install stops**, even when the run succeeded: the run was going before install reset the Job, so this release isn't installed.
+  A log with no `start` step (cut, or a crash before cap-deploy's first line) stops it too: which release ran can't be told.
 - **The result:** one row with the run's termination code and how long it took. Anything but SUCCESS stops install, after the steps
   and the record row are shown. So does a success for another release (above).
 - **The install record row:** read as the admin, by PR-4a-6's `install_of`. A record of another release is a FIX row (the one-shot
@@ -829,7 +830,7 @@ After 4b-1's Job is ready, `install` runs it. Design: `~/.cap-dev/tmp/m17/pr4b-d
   install ends with this release's record `finished`. A successful run that leaves it `started` is a FIX row. A
   missing or unreadable record is a FIX row naming the path.
 
-### Tests (`ops/tests/test_bootstrap.py`, 153 in all, 10 more; 4b-1's tests now see the run start)
+### Tests (`ops/tests/test_bootstrap.py`, 154 in all, 11 more; 4b-1's tests now see the run start)
 - **install starts the Job** and shows the rows in order (run, cap-deploy's steps, result, record). The change keys are cut to five
   plus a count, pip's line isn't shown, and the waits are 10 s each in the first minute.
 - **A run already going** is watched, and no second run is started.
@@ -838,7 +839,8 @@ After 4b-1's Job is ready, `install` runs it. Design: `~/.cap-dev/tmp/m17/pr4b-d
   run.
 - **A reattached run of another release** (TERMINATING) and **a record of another release** are FIX rows, and install stops though
   the run succeeded. A record of another release after a good run of this one stops it too.
-- **A successful run that leaves the record `started`** stops install.
+- **A successful run that leaves the record `started`** stops install, and so does **a successful run whose log has no `start`
+  step**.
 - **A run going** is watched before one waiting behind it (WAITING_FOR_RETRY, whose start time is 0).
 - **A cut log** gets its INFO row.
 - `step_row`, `run_state`'s older fields, and `deploy_steps` dropping non-step JSON.
@@ -849,7 +851,8 @@ After 4b-1's Job is ready, `install` runs it. Design: `~/.cap-dev/tmp/m17/pr4b-d
   - the record's release not compared, or the run's release not compared: 1 fails each;
   - runs ordered by start time alone: 1 fails;
   - another release's successful run not stopping install: 1 fails;
-  - a record FIX after a good run not stopping it: 2 fail.
+  - a record FIX after a good run not stopping it: 2 fail;
+  - a run whose log has no `start` step accepted: 1 fails.
   - The deadline isn't probed: removing it hangs its test rather than failing it.
 
 ### Proof (needs Austin's go for each step, in order)
