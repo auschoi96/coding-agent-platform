@@ -251,3 +251,25 @@ table exactly.
   re-scanned trials (`job-366351286066440` and `job-1067036409569633`), so the baseline's pass rate rose.
 - The other two: the same numbers. No Better, since every interval's low end is below 0.
 - Safe on all five is what the margin promises for unchanged nights. The low ends are -3.6 to -8.2 points, all within the margin.
+
+### Second proof (2026-11-23 23:32 UTC, harness-deployment, as cap-eval, session -27)
+- The wheel `cap_kit_evals-0.1.0+cf460952e2fe`, built at 15ae1ab (main merged in, plus `margin: 0.10`), sat in a scratch folder under
+  the evals bundle root (`.bundle/cap-evals/dev/scratch-m16-ladder2`; cap-eval CAN_READ, cap-ci and admins CAN_MANAGE, so cap-trial
+  can't read it). This replaces J1's first proof's `cap_images` volume, which cap-trial can read.
+- One-time submit, run `1052013675915164`: the same five `gate.py --print-only` tasks against the same baselines. No `--results-table`.
+
+**Every number matches the second expectations (5ecef61), to six decimals:**
+
+| Run (task run) | Rung | `verdict` | Δ | 95% interval | Sign-flip p | Differing | Safe line |
+|---|---|---|---|---|---|---|---|
+| `job-283276857437889` (`696306013895217`) | safe | no_detectable_change | +0.030000 | -0.045781 to +0.105781 | 0.875 | 3 | no drop larger than 10% (MDE 10.4%) |
+| `job-442183493571206` (`704346941165818`) | safe | no_detectable_change | +0.020000 | -0.061214 to +0.101214 | 0.875 | 3 | MDE 11.1% |
+| `job-458371583714171` (`94498427348740`) | safe | no_detectable_change | -0.007143 | -0.068779 to +0.054493 | 0.438 | 4 | MDE 8.5% |
+| `job-366351286066440` (`356730571655810`) | safe | no_detectable_change | -0.014286 | -0.081978 to +0.053407 | 0.375 | 4 | MDE 9.3% |
+| `job-873699650065537` (`727327149876436`) | safe | no_detectable_change | +0.025000 | -0.036375 to +0.086375 | 0.875 | 3 | MDE 8.4% |
+
+`card.margin` reads 0.1 on all five, `card.broken` "no", `card.better` false. The comparison took the per-task differences from each
+card and recomputed the mean and the t-interval with scipy.
+
+**Nothing written:** each run still has its one original `harbor_gate_results` row. **Cleanup:** the scratch folder held the one wheel
+and was deleted at 23:36 UTC (a read afterwards: "doesn't exist"). The only Job run in its window (23:31 to 23:36) was this proof.
