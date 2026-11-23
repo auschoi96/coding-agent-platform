@@ -53,6 +53,28 @@ def stamp(when: datetime) -> str:
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class Clock:
+    """The watch's clock: sleep() moves it on, and records each wait."""
+
+    def __init__(self):
+        self.t, self.waits = 0.0, []
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.waits.append(s)
+        self.t += s
+
+
+DONE_LOGS = "\n".join([
+    '{"step": "start", "t": 0.0, "release": "x", "env": "prod", "mode": "bootstrap"}',
+    "Collecting databricks-sdk==0.168.0 (not cap-deploy's: never shown)",
+    '{"step": "core_plan", "t": 1.0, "ok": true, "plan": {"create": 7}, "changes": ' + json.dumps([f"create resources.schemas.s{i}" for i in range(7)]) + "}",
+    '{"step": "core_deploy", "t": 2.0, "ok": true}',
+    '{"step": "done", "t": 3.0, "ok": true, "commit": "c", "target": "kit"}', ""])
+
+
 class Workspace:
     """The calls the notebook makes, answered from a few dicts, with every write recorded. volumes.create makes the folder. A new SP
     gets its creator as Manager in its rule set, as the admin's create does."""
@@ -88,6 +110,10 @@ class Workspace:
         self.api_paths: list[str] = []
         self.jobs_page_size = 0  # when set, jobs/list answers that many a page
         self.fail_reset = False
+        self.job_runs: dict[int, dict] = {}  # run ID -> the states runs/get answers in turn, the task's run ID and its logs
+        self.active_runs: list[dict] = []  # what runs/list with active_only answers
+        self.next_run = {"states": [("PENDING", None), ("RUNNING", None), ("TERMINATED", "SUCCESS")], "logs": DONE_LOGS}
+        self.clock = Clock()
         self.workspace = SimpleNamespace(export=self.export_file)
         self.tables = SimpleNamespace(list=self.list_tables, get=self.table)
         self.missing_models: set[str] = set()
@@ -261,6 +287,20 @@ class Workspace:
             self.deploy_jobs[body["job_id"]]["settings"] = {**json.loads(json.dumps(body["new_settings"])), "format": "MULTI_TASK"}
             self.writes.append(("job reset", body["job_id"]))
             return {}
+        if path == "/api/2.2/jobs/runs/list":
+            return {"runs": [r for r in self.active_runs if r["job_id"] == query["job_id"]]}
+        if path == "/api/2.2/jobs/run-now":
+            run_id = 5000 + 2 * len(self.job_runs)
+            self.job_runs[run_id] = {"states": list(self.next_run["states"]), "logs": self.next_run["logs"], "task": run_id + 1}
+            self.writes.append(("run now", body["job_id"]))
+            return {"run_id": run_id}
+        if path == "/api/2.2/jobs/runs/get":
+            r = self.job_runs[query["run_id"]]
+            state, code = r["states"].pop(0) if len(r["states"]) > 1 else r["states"][0]
+            return {"run_id": query["run_id"], "tasks": [{"run_id": r["task"]}],
+                    "status": {"state": state, **({"termination_details": {"code": code}} if code else {})}}
+        if path == "/api/2.2/jobs/runs/get-output":
+            return {"logs": next(r["logs"] for r in self.job_runs.values() if r["task"] == query["run_id"])}
         if path == "/api/2.2/jobs/get":
             job = json.loads(json.dumps(self.deploy_jobs[query["job_id"]]))
             job["settings"].pop(self.drop_on_read, None)
@@ -348,7 +388,7 @@ def inbox(ws) -> Path:
 def run(ws, mode="prepare", release="", source=None, token_check=lambda client_id, secret: None, now=NOW, **widgets):
     """One run of the notebook. source is what the Workspace export of the notebook returns (None: it couldn't be read)."""
     out = bootstrap.main(SimpleNamespace(widgets=Widgets({"mode": mode, "release": release, **widgets})), ws, volumes=ws.root,
-                         own_source=lambda: source, token_check=token_check, now=now)
+                         own_source=lambda: source, token_check=token_check, now=now, clock=ws.clock.now, sleep=ws.clock.sleep)
     return out, {row["step"]: row["result"] for row in out["rows"]}
 
 
@@ -1607,11 +1647,11 @@ def installed_job(ws, kit, **widgets):
     return run(ws, mode="install", release=kit["anchor"], source=notebook(kit), **widgets)
 
 
-def test_install_makes_the_deploy_job_from_the_stored_release_and_starts_nothing(ws, kit):
+def test_install_makes_the_deploy_job_from_the_stored_release(ws, kit):
     out, results = installed_job(ws, kit)
 
-    assert results["deploy job"] == "DONE" and results["deploy job access"] == "OK" and results["deploy start"] == "INFO"
-    assert "stopped" not in results and [w for w in ws.writes if w[0].startswith("job")] == [("job create", 1000)]
+    assert results["deploy job"] == "DONE" and results["deploy job access"] == "OK"
+    assert [w for w in ws.writes if w[0].startswith("job")] == [("job create", 1000)]
     settings = ws.deploy_jobs[1000]["settings"]
     releases = f"{ws.root}/{CATALOG}/cap_ops/releases".replace(str(ws.root), "/Volumes")
     folder = f"{releases}/{kit['anchor']}"
@@ -1627,7 +1667,7 @@ def test_install_makes_the_deploy_job_from_the_stored_release_and_starts_nothing
         "--release-zip", f"{folder}/cap-kit-{kit['commit'][:12]}.zip", "--release", kit["anchor"], "--env", "prod", "--mode", "bootstrap",
         "--config", f"{releases}/config/prod"]}
     assert wheel == f"cap_kit_ops-0.1.0+{kit['commit'][:12]}-py3-none-any.whl"
-    assert not any("run-now" in p or "runs/submit" in p for p in ws.api_paths)  # nothing is started
+    assert not any("runs/submit" in p for p in ws.api_paths)  # the Job, never a one-time submit
 
 
 def test_install_again_resets_the_job_it_made_to_the_spec(ws, kit):
@@ -1639,6 +1679,7 @@ def test_install_again_resets_the_job_it_made_to_the_spec(ws, kit):
     assert results["deploy job"] == "DONE" and "reset to this release's spec" in next(r for r in out["rows"] if r["step"] == "deploy job")["detail"]
     assert list(ws.deploy_jobs) == [1000] and ws.deploy_jobs[1000]["settings"]["max_concurrent_runs"] == 1
     assert [w for w in ws.writes if w[0].startswith("job")] == [("job create", 1000), ("job reset", 1000)]
+    assert [w for w in ws.writes if w[0] == "run now"] == [("run now", 1000), ("run now", 1000)]  # nothing was going: a new run each
 
 
 def test_install_before_prepare_has_made_everything_stops_and_makes_no_job(ws, kit):
@@ -1692,12 +1733,13 @@ def test_anyone_but_you_on_the_jobs_permissions_stops_install(ws, kit, entry, na
 
     assert results["deploy job"] == "DONE" and results["stopped"] == "STOP"
     assert "only you may manage or run it" in out["rows"][-1]["detail"] and named in out["rows"][-1]["detail"]
+    assert not [w for w in ws.writes if w[0] == "run now"]  # never started
 
 
 def test_an_inherited_permission_isnt_counted(ws, kit):
     ws.job_acl_extra = [{"group_name": "ops", "all_permissions": [{"permission_level": "CAN_VIEW", "inherited": True}]}]
     _, results = installed_job(ws, kit)
-    assert results["deploy job access"] == "OK" and "stopped" not in results
+    assert results["deploy job access"] == "OK" and results["deploy result"] == "OK"
 
 
 def test_a_refused_reset_stops_install_with_the_errors_class(ws, kit):
@@ -1719,3 +1761,86 @@ def test_holds_takes_the_apis_defaults_and_nothing_less():
 def test_the_jobs_sdk_pin_is_the_notebooks():
     text = (OPS / "bootstrap.py").read_text()
     assert re.findall(r"^# MAGIC %pip install -q (databricks-sdk==[0-9.]+)$", text, re.M) == [bootstrap.SDK_PIN]
+
+
+# install, part two (PR-4b-2): start the Job, or watch the run already going, and show cap-deploy's steps.
+
+def record_for(ws, status):
+    """cap-deploy's install record at cap-ci's home, which the notebook's kit.yaml names."""
+    ws.files[f"/Workspace/Users/{app(ws, 'cap-ci')}/.cap-deploy/install.json"] = json.dumps({
+        "environment": "prod", "release": "f" * 64, "commit": "c" * 40, "status": status, "started_at": "2026-11-23T20:00:00Z",
+        "finished_at": "2026-11-23T20:10:00Z" if status == "finished" else None}).encode()
+
+
+def test_install_starts_the_job_waits_for_its_run_and_shows_cap_deploys_steps(ws, kit):
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    record_for(ws, "finished")
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+
+    steps = [r["step"] for r in out["rows"]]
+    assert steps[steps.index("deploy job access") + 1:] == ["deploy run", "deploy start", "deploy core_plan", "deploy core_deploy",
+                                                            "deploy done", "deploy result", "install record"]
+    assert results["deploy run"] == "DONE" and results["deploy result"] == "OK" and results["install record"] == "OK"
+    assert out["deploy_run"] == 5000 and out["deploy_result"] == "SUCCESS" and [w for w in ws.writes if w[0] == "run now"] == [("run now", 1000)]
+    plan = next(r for r in out["rows"] if r["step"] == "deploy core_plan")
+    assert json.loads(plan["detail"])["changes"] == [f"create resources.schemas.s{i}" for i in range(5)] + ["... 2 more"]
+    assert "Collecting" not in json.dumps(out["rows"])  # only cap-deploy's own JSON steps
+    assert next(r for r in out["rows"] if r["step"] == "install record")["detail"].endswith(": release ffffffffffff, finished")
+    assert ws.clock.waits == [10, 10]  # every 10 s for the first minute
+
+
+def test_a_run_already_going_is_watched_and_no_second_one_started(ws, kit):
+    installed_job(ws, kit)  # a first install: job 1000, run 5000
+    ws.job_runs[4000] = {"states": [("RUNNING", None), ("TERMINATED", "SUCCESS")], "logs": DONE_LOGS, "task": 4001}
+    ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": "RUNNING"}}]
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+
+    assert results["deploy run"] == "INFO" and "run 4000 is already RUNNING: watching it, not starting another" in next(
+        r for r in out["rows"] if r["step"] == "deploy run")["detail"]
+    assert out["deploy_run"] == 4000 and [w for w in ws.writes if w[0] == "run now"] == [("run now", 1000)]  # the first install's only
+
+
+def test_a_refused_run_shows_cap_deploys_reason_and_stops_install(ws, kit):
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": "\n".join([
+        '{"step": "start", "t": 0}', '{"step": "install_record", "t": 1, "status": "started", "written": false}',
+        '{"step": "refused", "t": 2, "reason": "/Workspace/Users/x/.cap-deploy/install.json: environment prod\'s install was started by release aaa"}'])}
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    record_for(ws, "started")
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+
+    assert results["deploy refused"] == "STOP" and "install was started by release aaa" in next(
+        r for r in out["rows"] if r["step"] == "deploy refused")["detail"]
+    assert results["deploy result"] == "FIX" and results["install record"] == "OK" and results["stopped"] == "STOP"
+    assert "cap-deploy's run 5000 didn't succeed" in out["rows"][-1]["detail"]
+
+
+def test_a_run_that_outlasts_the_watch_stops_install_without_a_second_run(ws, kit):
+    ws.next_run = {"states": [("RUNNING", None)], "logs": ""}
+    out, results = installed_job(ws, kit)
+
+    assert results["stopped"] == "STOP" and "run 5000 is still RUNNING after 75 min of watching: run install again" in out["rows"][-1]["detail"]
+    assert ws.clock.t >= bootstrap.DEPLOY_JOB_TIMEOUT + bootstrap.WATCH_MARGIN and set(ws.clock.waits[6:]) == {30}
+    assert [w for w in ws.writes if w[0] == "run now"] == [("run now", 1000)] and "deploy result" not in results
+
+
+def test_a_successful_run_that_leaves_the_record_started_is_a_fix(ws, kit):
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    record_for(ws, "started")
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+
+    assert results["deploy result"] == "OK" and results["install record"] == "FIX" and "stopped" not in results
+    assert "the run succeeded but didn't finish the record" in next(r for r in out["rows"] if r["step"] == "install record")["detail"]
+
+
+def test_a_failed_step_is_a_fix_row_and_an_older_run_state_is_read(ws, kit):
+    assert bootstrap.step_row({"step": "core_validate", "t": 1, "ok": False, "rc": 1})[0] == "FIX"
+    assert bootstrap.step_row({"step": "core_plan", "ok": True})[0] == "OK"
+    assert bootstrap.run_state({"state": {"life_cycle_state": "TERMINATED", "result_state": "SUCCESS"}}) == ("TERMINATED", "SUCCESS")
+    assert bootstrap.deploy_steps('not json\n["a list"]\n{"no": "step"}\n{"step": "done"}') == [{"step": "done"}]
