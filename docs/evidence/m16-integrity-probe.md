@@ -129,6 +129,8 @@ runs can't hide the result: the two runs above; the other 18 runs on Harbor v0.2
 - A difference not listed here gets explained below. The expectations don't change.
 
 ## A quadratic pattern on main, fixed here
+This section is about main's behaviour, not the probe rule: commit c5ae85d fixes a stall main's scan has on long runs of blank lines.
+
 The lead's timing check of rev 8 hung for four hours on 1 MB of newlines. The cause was on main, not in this PR: `CREDENTIAL`
 (the `credential_access` rule) starts a match at any line start (`re.M`) and then took `\s*`, which also eats newlines. So each of
 the n line starts in a blank-line run scanned to its end: 20k newlines took 2.4 s, 40k more than 5 s, and 1 MB didn't finish in
@@ -144,7 +146,9 @@ A sweep of every pattern in the module (each searched on 10k and 20k repeats of 
 ## Scratch folder
 `/Workspace/Users/<cap-ci>/.bundle/cap-evals/dev/scratch-m16-probe/`, created 16:32 UTC, holding only the wheels. Its parent's
 permissions, read before use (`permissions get directories`, the bundle's `dev` folder): cap-eval CAN_READ; cap-ci CAN_MANAGE
-(direct and inherited); `admins` CAN_MANAGE (inherited). No other principal, so cap-trial can't read it.
+(direct and inherited); `admins` CAN_MANAGE (inherited). No other principal, so cap-trial can't read it. It held the eight proof
+wheels only. Deleted 2026-11-23 22:19 UTC (a read afterwards: "doesn't exist"). Between 16:32 and 22:19 the workspace's Job runs
+(`jobs list-runs`) were the seven proof submits above and nothing else: no kit eval Job ran.
 
 ## First proof run, on rev 2 (2026-11-23 16:33 UTC, run `664786395482240`)
 Wheels `cap_kit_evals-0.1.0+9161d40a5237` (main, `51c9293`) and `+c55c30f55149` (rev 2, `c08404e`); their trees differ only in
@@ -165,3 +169,5 @@ Each compares the branch's three tasks with the first run's main output (main's 
 - rev 5, run `490617609033735` (wheel `+96afb1a775cc`, b99c22b): three SUCCESS; identical to rev 2 line for line.
 - rev 6, run `721265863757406` (wheel `+9b3ab283597c`, 86b635d): three SUCCESS; identical to rev 2 line for line.
 - rev 7, run `947866597438025` (wheel `+e06a3344a9db`, 067bfe9): three SUCCESS; identical to rev 2 line for line.
+- final, run `906212412555690` (wheel `+b0530841ab40`, c5ae85d, rev 8 plus the CREDENTIAL fix): three SUCCESS; identical to rev 2
+  line for line. Against main: exactly the three extract-elf trials, hack with `grader_access` to suspicious with `grader_probe`.
