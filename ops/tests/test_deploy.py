@@ -149,21 +149,102 @@ def test_a_failed_command_stops_the_run_and_its_token_is_not_printed(kit, tools,
     assert "something broke" in out and not any(t in out for t in client.minted)
 
 
-def test_the_environments_kit_yaml_is_put_in_place(kit, tools, tmp_path):
-    seen = {}
+class Reading(Runner):
+    """A Runner that also reads config/<env>/ as the module's console call sees it: each file's name and SHA-256."""
 
-    class Reading(Runner):
-        def __call__(self, cmd, env, cwd, stdin=""):
-            if cmd[0] == "terraform" and "console" in cmd:
-                seen["kit.yaml"] = (Path(cwd) / "config/dev/kit.yaml").read_text()
-            return super().__call__(cmd, env, cwd, stdin)
+    def __init__(self, *args, env="dev", **kwargs):
+        super().__init__(*args, **kwargs)
+        self.environment, self.seen = env, None
 
-    own = tmp_path / "kit.yaml"
-    own.write_text('catalog: "from-the-bootstrap"\n')
+    def __call__(self, cmd, env, cwd, stdin=""):
+        if cmd[0] == "terraform" and "console" in cmd:
+            folder = Path(cwd) / "config" / self.environment
+            self.seen = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(folder.iterdir())}
+        return super().__call__(cmd, env, cwd, stdin)
+
+
+def test_the_old_path_is_unchanged(kit, tools, tmp_path):
+    """Without --config, a dev run gives the same commands, working folders, environment keys and stdin as the merged PR-2a-2 code
+    (fixtures/old-path.json, written from it before --config replaced --kit-yaml), and plans with the release's own config/dev."""
+    golden = json.loads((Path(__file__).parent / "fixtures/old-path.json").read_text())
+    runner = Reading(values(kit["commit"]))
+    rc, runner, _ = deploy_run(kit, tools, runner=runner, work_root=tmp_path)
+    assert rc == 0
+    work = str(runner.calls[0]["cwd"].parent)
+
+    def norm(text: str) -> str:
+        return text.replace(work, "<work>").replace(kit["commit"], "<commit>")
+
+    calls = [{"cmd": [norm(c) for c in call["cmd"]], "cwd": norm(str(call["cwd"])), "env": sorted(call["env"]), "stdin": call["stdin"]}
+             for call in runner.calls]
+    assert calls == golden["calls"]
+    release = kit["release"] / "config/dev"
+    assert runner.seen == {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in sorted(release.iterdir())}
+    assert sorted(runner.seen) == golden["config_dev"]
+
+
+def inputs(folder: Path, **change) -> Path:
+    """An environment's inputs, as the bootstrap writes them: the four files, plus its identities record."""
+    folder.mkdir(parents=True)
+    for name in ("kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json", "identities.json"):
+        (folder / name).write_text(f"{name} of prod\n")
+    for name, how in change.items():
+        name = name.replace("_", "-").replace("-json", ".json").replace("-yaml", ".yaml")
+        if how is None:
+            (folder / name).unlink()
+        elif how == "folder":
+            (folder / name).mkdir()
+        elif how == "link":
+            (folder / name).unlink()
+            (folder / name).symlink_to(folder / "identities.json")
+        else:
+            (folder / name).write_text(how)
+    return folder
+
+
+def test_config_puts_the_environments_four_inputs_in_place(kit, tools, tmp_path):
+    source = inputs(tmp_path / "config" / "prod")
+    runner = Reading(values(kit["commit"], target="kit"), env="prod")
     (tmp_path / "w").mkdir()
-    deploy_run(kit, tools, "--kit-yaml", str(own), runner=Reading(values(kit["commit"])), work_root=tmp_path / "w")
+    rc, runner, _ = deploy_run(kit, tools, "--env", "prod", "--config", str(source), runner=runner, work_root=tmp_path / "w")
+    assert rc == 0
+    assert runner.seen == {name: hashlib.sha256(f"{name} of prod\n".encode()).hexdigest()
+                           for name in ("client.json", "coding-agent-config.json", "kill-switch.json", "kit.yaml")}
+    assert "-var=environment=prod" in runner.calls[0]["cmd"]
 
-    assert seen["kit.yaml"] == 'catalog: "from-the-bootstrap"\n'
+
+@pytest.mark.parametrize("env, change, message", [
+    ("prod", {"kill_switch_json": None}, "lacks kill-switch.json"),
+    ("prod", {"client_json": None, "kit_yaml": None}, "lacks kit.yaml, client.json"),
+    ("prod", {"notes.txt": "x"}, "also holds notes.txt, which nothing reads"),
+    ("prod", {"old": "folder"}, "also holds old, which nothing reads"),
+    ("prod", {"client_json": "link"}, "client.json isn't a regular file"),
+    ("dev", {}, "the release carries config/dev/ already"),
+])
+def test_config_refuses(kit, tools, tmp_path, env, change, message):
+    source = inputs(tmp_path / "config" / env, **change)
+    (tmp_path / "w").mkdir()
+    with pytest.raises(SystemExit, match=re.escape(message)):
+        deploy_run(kit, tools, "--env", env, "--config", str(source), work_root=tmp_path / "w")
+
+
+def test_a_config_folder_that_cant_be_read_is_a_named_refusal(kit, tools, tmp_path, monkeypatch):
+    source = inputs(tmp_path / "config" / "prod")
+    (tmp_path / "w").mkdir()
+
+    def unreadable(src, dst):
+        raise PermissionError(13, "Permission denied", str(src))
+
+    monkeypatch.setattr(kit["deploy"].shutil, "copyfile", unreadable)
+    with pytest.raises(SystemExit, match=re.escape("kit.yaml can't be read (PermissionError: Permission denied)")):
+        deploy_run(kit, tools, "--env", "prod", "--config", str(source), work_root=tmp_path / "w")
+
+
+def test_an_environment_the_release_doesnt_carry_needs_config(kit, tools, tmp_path):
+    with pytest.raises(SystemExit, match=re.escape("the release carries no config/prod/: pass --config")):
+        deploy_run(kit, tools, "--env", "prod", work_root=tmp_path)
+    with pytest.raises(SystemExit, match="isn't a folder"):
+        deploy_run(kit, tools, "--env", "prod", "--config", str(tmp_path / "nowhere"), work_root=tmp_path)
 
 
 @pytest.mark.parametrize("case, message", [

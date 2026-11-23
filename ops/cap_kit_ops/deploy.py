@@ -6,7 +6,8 @@ A run, as cap-ci on serverless:
    SHA-256. The check is this package's own copy of build_wheel.py, never the one inside the release.
 2. Refuse a release whose COMMIT isn't the one this wheel was built for, or whose evals/harbor/build_wheel.py isn't byte for byte
    the copy that just checked it: one verifier, shared by the release and this wheel.
-3. Put the environment's kit.yaml in place if --kit-yaml names one (the bootstrap writes it for a new environment).
+3. Put the environment's inputs in place: --config names the folder the bootstrap wrote (releases/config/<env>/), whose four files
+   go to config/<env>/. Without it, the release must carry config/<env>/ itself (dev's).
 4. Download the pinned CLI and Terraform (tools.json), each checked against its SHA-256.
 5. Read the bundle values with terraform console from infra/terraform/workspace/modules/bundle-vars, passing the release's commit as
    kit_commit, and refuse any problem it names.
@@ -51,6 +52,11 @@ MODULE = "infra/terraform/workspace/modules/bundle-vars"
 TERRAFORM = "infra/terraform/workspace"
 TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
 ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # infra/terraform/workspace's own rule for var.environment
+# An environment's inputs, config/<env>/: what modules/bundle-vars and Terraform read (kit.tf, coding_agent_config.tf, main.tf,
+# clients.tf). The bootstrap's record of the kit's SPs sits beside them in its folder; it's allowed there unchecked, and never copied
+# or read.
+INPUTS = ["kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json"]
+NOT_INPUTS = {"identities.json"}
 # show -json's resource_changes[].change.actions, as Terraform names them (internal/command/jsonplan/plan.go actionString @v1.17.1).
 # None: nothing happens to the object. Anything not listed stops the run.
 TF_ACTIONS = {
@@ -138,6 +144,47 @@ def mint(client) -> str:
     """The Job credential's current token, asked for again before each command (the SDK returns its cached token and refreshes it near
     expiry; spike S-A saw one token last a 65-minute run). It goes into that command's environment only, never argv."""
     return client.config.authenticate()["Authorization"].split(" ", 1)[1]
+
+
+def environment_inputs(kit: Path, environment: str, folder: str | None) -> None:
+    """config/<env>/ for this run. Without --config the release must carry it (dev's), so a run for another environment can't plan
+    with nothing, or with dev's. With --config, the release must not carry it (a release's own folder isn't replaced), and the folder
+    must hold the four inputs, each a regular file, and nothing else but the bootstrap's record.
+
+    The inputs aren't bound to a hash here: they're the environment's own values, written by the admin (the bootstrap), in a volume
+    cap-ci can also change through its catalog MANAGE. cap-ci deploys them anyway, and is a workspace admin, so a binding here would
+    guard against nobody new. The binding that matters, the inputs an admin approved, is PR-2b's (the change set's digest in its
+    approval)."""
+    target = kit / "config" / environment
+    if folder is None:
+        if not target.is_dir():
+            refuse(f"the release carries no config/{environment}/: pass --config, the folder the bootstrap wrote "
+                   f"(/Volumes/<catalog>/cap_ops/releases/config/{environment})")
+        return
+    if target.exists():
+        refuse(f"the release carries config/{environment}/ already, which --config would replace: leave --config out for this environment")
+    source = Path(folder)
+    try:
+        if not source.is_dir():
+            refuse(f"--config {folder} isn't a folder")
+        present = {p.name for p in source.iterdir()}
+    except OSError as error:  # the folder is read through /Volumes in the Job
+        refuse(f"--config {folder} can't be listed ({type(error).__name__}: {error.strerror})")
+    missing = [name for name in INPUTS if name not in present]
+    if missing:
+        refuse(f"--config {folder} lacks {', '.join(missing)}: an environment's inputs are {', '.join(INPUTS)}")
+    extra = sorted(present - set(INPUTS) - NOT_INPUTS)
+    if extra:
+        refuse(f"--config {folder} also holds {', '.join(extra)}, which nothing reads: an environment's inputs are {', '.join(INPUTS)}")
+    target.mkdir(parents=True)
+    for name in INPUTS:
+        if (source / name).is_symlink() or not (source / name).is_file():
+            refuse(f"--config {folder}: {name} isn't a regular file")
+        try:
+            shutil.copyfile(source / name, target / name)
+        except OSError as error:
+            refuse(f"--config {folder}: {name} can't be read ({type(error).__name__}: {error.strerror})")
+    say("config", source=folder, files=INPUTS)
 
 
 def module_values(kit: Path, environment: str, commit: str, env: dict[str, str], runner) -> dict:
@@ -236,7 +283,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--env", required=True, help="The environment: config/<env>/kit.yaml")
     p.add_argument("--mode", default="plan", help="plan (bootstrap arrives with PR-2a-3)")
     p.add_argument("--stages", default=",".join(STAGES), help="Stages to run, comma-separated; they always run in deploy order")
-    p.add_argument("--kit-yaml", help="The environment's kit.yaml, put at config/<env>/kit.yaml (a new environment's, from the bootstrap)")
+    p.add_argument("--config", help="The environment's inputs (kit.yaml, coding-agent-config.json, kill-switch.json, client.json), put at "
+                                    "config/<env>/: the folder the bootstrap wrote. Leave it out for an environment the release carries (dev)")
     return p.parse_args(argv)
 
 
@@ -273,11 +321,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         ours = hashlib.sha256(Path(build_wheel.__file__).read_bytes()).hexdigest()
         if ours != hashlib.sha256((kit / "evals/harbor/build_wheel.py").read_bytes()).hexdigest():
             refuse("this wheel's verifier isn't the release's evals/harbor/build_wheel.py: use the wheel from the same release")
-        if a.kit_yaml:
-            target_file = kit / "config" / a.env / "kit.yaml"
-            target_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(a.kit_yaml, target_file)
-            say("kit_yaml", source=a.kit_yaml)
+        environment_inputs(kit, a.env, a.config)
         bindir, home = work / "bin", work / "home"
         bindir.mkdir()
         home.mkdir()

@@ -1,0 +1,406 @@
+{
+ "calls": [
+  {
+   "cmd": [
+    "terraform",
+    "-chdir=<work>/kit/infra/terraform/workspace/modules/bundle-vars",
+    "console",
+    "-no-color",
+    "-var=environment=dev",
+    "-var=repo=<work>/kit",
+    "-var=kit_commit=<commit>"
+   ],
+   "cwd": "<work>/kit",
+   "env": [
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": "jsonencode({problems = local.problems, vars = local.vars, target = local.target, host = local.workspace_host})"
+  },
+  {
+   "cmd": [
+    "databricks",
+    "bundle",
+    "validate",
+    "--strict",
+    "-t",
+    "dev"
+   ],
+   "cwd": "<work>/kit/bundles/core",
+   "env": [
+    "BUNDLE_VAR_catalog",
+    "BUNDLE_VAR_ci_application_id",
+    "BUNDLE_VAR_environment",
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "databricks",
+    "bundle",
+    "plan",
+    "-t",
+    "dev"
+   ],
+   "cwd": "<work>/kit/bundles/core",
+   "env": [
+    "BUNDLE_VAR_catalog",
+    "BUNDLE_VAR_ci_application_id",
+    "BUNDLE_VAR_environment",
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "databricks",
+    "bundle",
+    "validate",
+    "--strict",
+    "-t",
+    "dev"
+   ],
+   "cwd": "<work>/kit/bundles/admin",
+   "env": [
+    "BUNDLE_VAR_admin_user",
+    "BUNDLE_VAR_catalog",
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "databricks",
+    "bundle",
+    "plan",
+    "-t",
+    "dev"
+   ],
+   "cwd": "<work>/kit/bundles/admin",
+   "env": [
+    "BUNDLE_VAR_admin_user",
+    "BUNDLE_VAR_catalog",
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "databricks",
+    "postgres",
+    "get-endpoint",
+    "projects/cap-tfstate/branches/production/endpoints/primary",
+    "-o",
+    "json"
+   ],
+   "cwd": "<work>/kit",
+   "env": [
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "databricks",
+    "postgres",
+    "generate-database-credential",
+    "projects/cap-tfstate/branches/production/endpoints/primary",
+    "-o",
+    "json"
+   ],
+   "cwd": "<work>/kit",
+   "env": [
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "terraform",
+    "init",
+    "-input=false",
+    "-no-color",
+    "-lockfile=readonly",
+    "-backend-config=schema_name=cap_workspace_dev"
+   ],
+   "cwd": "<work>/kit/infra/terraform/workspace",
+   "env": [
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "PGPASSWORD",
+    "PG_CONN_STR",
+    "TF_IN_AUTOMATION",
+    "TF_PLUGIN_CACHE_DIR",
+    "TF_VAR_ci_token",
+    "TF_VAR_environment"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "databricks",
+    "postgres",
+    "generate-database-credential",
+    "projects/cap-tfstate/branches/production/endpoints/primary",
+    "-o",
+    "json"
+   ],
+   "cwd": "<work>/kit",
+   "env": [
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "terraform",
+    "plan",
+    "-input=false",
+    "-no-color",
+    "-lock-timeout=120s",
+    "-detailed-exitcode",
+    "-out=<work>/tfplan"
+   ],
+   "cwd": "<work>/kit/infra/terraform/workspace",
+   "env": [
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "PGPASSWORD",
+    "PG_CONN_STR",
+    "TF_IN_AUTOMATION",
+    "TF_PLUGIN_CACHE_DIR",
+    "TF_VAR_ci_token",
+    "TF_VAR_environment"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "databricks",
+    "postgres",
+    "generate-database-credential",
+    "projects/cap-tfstate/branches/production/endpoints/primary",
+    "-o",
+    "json"
+   ],
+   "cwd": "<work>/kit",
+   "env": [
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "terraform",
+    "show",
+    "-json",
+    "-no-color",
+    "<work>/tfplan"
+   ],
+   "cwd": "<work>/kit/infra/terraform/workspace",
+   "env": [
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "PGPASSWORD",
+    "PG_CONN_STR",
+    "TF_IN_AUTOMATION",
+    "TF_PLUGIN_CACHE_DIR",
+    "TF_VAR_ci_token",
+    "TF_VAR_environment"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "databricks",
+    "bundle",
+    "validate",
+    "--strict",
+    "-t",
+    "dev"
+   ],
+   "cwd": "<work>/kit/bundles/telemetry",
+   "env": [
+    "BUNDLE_VAR_catalog",
+    "BUNDLE_VAR_warehouse_id",
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "databricks",
+    "bundle",
+    "plan",
+    "-t",
+    "dev"
+   ],
+   "cwd": "<work>/kit/bundles/telemetry",
+   "env": [
+    "BUNDLE_VAR_catalog",
+    "BUNDLE_VAR_warehouse_id",
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "databricks",
+    "bundle",
+    "validate",
+    "--strict",
+    "-t",
+    "dev"
+   ],
+   "cwd": "<work>/kit/bundles/evals",
+   "env": [
+    "BUNDLE_VAR_catalog",
+    "BUNDLE_VAR_kit_commit",
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  },
+  {
+   "cmd": [
+    "databricks",
+    "bundle",
+    "plan",
+    "-t",
+    "dev"
+   ],
+   "cwd": "<work>/kit/bundles/evals",
+   "env": [
+    "BUNDLE_VAR_catalog",
+    "BUNDLE_VAR_kit_commit",
+    "CHECKPOINT_DISABLE",
+    "DATABRICKS_AUTH_TYPE",
+    "DATABRICKS_CLI_DISABLE_TELEMETRY",
+    "DATABRICKS_CONFIG_FILE",
+    "DATABRICKS_HOST",
+    "DATABRICKS_TOKEN",
+    "HOME",
+    "PATH",
+    "TF_IN_AUTOMATION"
+   ],
+   "stdin": ""
+  }
+ ],
+ "config_dev": [
+  "client.json",
+  "coding-agent-config.json",
+  "kill-switch.json",
+  "kit.yaml"
+ ]
+}
