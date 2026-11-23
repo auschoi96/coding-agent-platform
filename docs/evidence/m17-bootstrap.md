@@ -588,3 +588,43 @@ the scratch workspace (read-only), printed `[]` and `0`, as the notebook does.
 - **12:** `mcp-services/system.ai.genie_one_mcp` is the name form the API takes.
 - **14:** the table was found, cap-ci reads it (through `account users`), and `uaigw_shared_traces` has 0 `cap_*` schemas.
 - **No table content was read:** metadata and grants only.
+
+### Proof on the PR head (2026-11-23, `harness-deployment-v4`, as Austin, with his go; PR #177)
+This was the release of head `869962e` (anchor `89765bab…`, 708 files), on top of 4a-2's identities and 4a-3's inputs, with
+`trace_table=uaigw_shared_traces.traces.unity_gateway_otel_spans` typed and `confirm` left empty in every run. Serverless, Python 3.10.12.
+The steps and pass rules were set before the run, with the coach.
+
+**(a) check** (run `1101051069761076`):
+- **36 pre-flight rows: 34 OK, 2 INFO** (5: account users may call `system.ai` directly; 9: the FE-managed allow list). Check 14's four
+  rows were OK: the name as typed, the table found, cap-ci reads it, and 0 `cap_*` schemas in its catalog.
+- **All six access rows ALREADY:** cap-ci on `system.ai_gateway`, `system.billing`, `uaigw_shared_traces`, `uaigw_shared_traces.traces`
+  and the table, and the admin on `system.lakeflow`.
+- `kit.yaml` was KEPT: 4a-3's copy, written without a trace table, isn't what the notebook renders now. The other three inputs were
+  ALREADY. (The KEPT row says "it was edited", which is wrong here: a widget changed. A wording fix for the next change on that line.)
+
+**(b) the named step:** 4a-3's `releases/config/prod/kit.yaml` had no `trace_table` line, and was deleted. The folder kept the other
+three inputs and `identities.json`.
+
+**(c) prepare, then (d) check** (run `607775495820924`):
+- **(c):** the six access rows ALREADY again, with no DONE and no TODO, so nothing was granted and no confirm was asked. The release
+  and its wheel were DONE in `releases/89765bab…/` (the wheel's RECORD SHA-256 starts `bcf5`), `kit.yaml` DONE, the other three inputs
+  ALREADY. No stop, and no FIX row in either run.
+- **(d):** the trace-table row is OK where 4a-3's was FIX, `kit.yaml` is ALREADY, and pre-flight 14 is OK.
+- The stored `kit.yaml` has `  trace_table: "uaigw_shared_traces.traces.unity_gateway_otel_spans"` (line 25).
+
+**(e) the grants read-back after (d):** cap-ci's direct and effective privileges on `uaigw_shared_traces`, its `traces` schema, the table,
+`system.ai_gateway` and `system.billing`, and the admin's on `system.lakeflow`, were byte for byte the snapshot taken before (a).
+- Direct: none, on all six.
+- Effective: what `account users` hold.
+
+**The removal list for the shared table:** empty. The proof made no grant there or on the system schemas, so there's nothing of the
+kit's to revoke. The cleanup after PR-2a-3c reads the same six back to confirm it.
+
+**(f) afterwards:** the release copies (`releases/89765bab…/`), the uploaded zip and the imported notebook were removed, and the
+listing confirmed it. The volume holds only `config/prod/`: the four inputs (`kit.yaml` now with the trace table) and
+`identities.json`, for PR-2a-3a. No table content was read at any step.
+
+**What the record rests on:** the runs' rows are the two runs' saved output. The `kit.yaml` line and the state after (f) were read again
+afterwards, read-only, and saved (2026-11-23 07:06Z): the volume lists only `config`, `config/prod/` the five files, and the notebook
+folder doesn't exist. (b)'s own output (no `trace_table` line, then the listing without `kit.yaml`) was seen at the time and not saved;
+its file can't be read again, since (b) deleted it.
