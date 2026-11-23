@@ -87,7 +87,7 @@ Locally, in a clean env with Harbor v0.26.0: **311 passed, 49 skipped** (the GNU
 | design | verifier | facts | the fields right; must-fix: the token checks across models (M1) and a named run judged incomplete (M2); should-fix: the partial-run digest, the alert text, docs, tests. All in this PR |
 | code | verifier | the implementation | must-fix: `--print-only` created a missing experiment through `set_experiment`, and the test didn't prove "writes nothing" end to end. Should-fix: say that print-only waits for usage rows. Fixed, with the end-to-end test and two mutation probes |
 | code, second pass | verifier | the fix | the harness isn't vacuous (its own probe ran the gate through it), but the test didn't assert the verdict. Go once the verdict, suite-mismatch and model cases assert through main: done, plus two more mutation probes |
-| proof | verifier | the proof section | go on the conclusions; must-fix: four wording fixes (the window check cited, the wait loop stated as observed, every path the proof didn't run listed, the matching case's reasons quoted), made here |
+| proof | verifier | the proof section | go on the conclusions; must-fix: four wording fixes (the window check cited, the wait loop stated as observed, every path the proof didn't run listed, the matching case's reasons quoted), which the lead made in 78e4cb7 |
 
 ### Proof on the PR head (2026-11-23, harness-deployment, as cap-eval, session -27 under Austin's overnight approval; PR #179)
 **Setup:**
