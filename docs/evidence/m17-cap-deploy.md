@@ -604,3 +604,41 @@ plan **100 to add, 0 to change, 0 to destroy**, `show -json` exactly 100 `create
 
 **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`, and
 `config/prod/` the four inputs and `identities.json`.
+
+## PR-2a-3b-2: telemetry and evals after Terraform
+`--mode bootstrap` now takes the stages from core up to any one, with none skipped (`BOOTSTRAP_STAGES` is every prefix of the deploy
+order): each stage reads what the ones before it made. telemetry's and evals' stages are core's: create-only, that saved plan
+deployed, the re-plan all `skip`. A refused plan now names its first unexpected change before the full list (-27's idea), in every
+stage. Design: `~/.cap-dev/tmp/m17/pr2a3b2-design.md`, reviewed by the coach and, against the CLI v1.26.0 source, by the verifier.
+
+**No read-back is needed here** (by source; the app was the exception):
+- jobs (`dresources/job.go:154-165`), alerts (`alert.go:40-50`) and Genie spaces (`genie_space.go:127-170`) are one create call each,
+  with no post-create step. A failed create saves nothing, and the next plan shows a create.
+- A dashboard publishes inside its create call (`dashboard.go`, DoCreate). A failed publish moves the draft to the trash and saves
+  nothing. A stale publish later reads as unpublished (`DoRead`: `Published` only when the published revision is at least the
+  draft's, `dashboard.go:70-80, 163-176`), so it plans as an update, which the create-only rule refuses. Two caveats, by source:
+  unparseable timestamps read as current; and if the trash also fails, the draft is orphaned and the next run makes a second
+  dashboard, so that recovery is by hand.
+- Permission children (telemetry's Genie space has two) are plan keys of their own: a failed one shows as a create on the next plan.
+- A Job's `run_as` cap-eval is checked by the server at create: Terraform's rule set gives cap-ci `servicePrincipal.user` on cap-eval
+  (#185), and a missing grant fails the create, closed.
+
+**The evals wheel:** `build_wheel.py` names it `0.1.0+<hash of its contents>` and writes fixed zip times, so one release builds the
+same wheel, and the re-plan's rebuild matches. `deploy --plan` uploads what the artifact's glob (`dist/cap_kit_evals-*.whl`) matches at
+deploy time (`bundle/libraries/remote_path.go:25-110`), not a path the plan fixes. That's the plan's wheel only because each run's work
+folder is new and holds the one build the plan made: an inference from cap-deploy's workflow, not a CLI guarantee. The evals proof
+records the deployed wheel's name and RECORD SHA-256.
+
+**What runs on a schedule once it's deployed** (the scratch environment's values): the canary and the on-change trigger stay PAUSED
+(`canary_pause_status` and `change_eval_pause_status` default to PAUSED, and the scratch kit.yaml doesn't set them), and so do telemetry's
+alerts (`alert_pause_status`). **Four eval alerts are UNPAUSED in the bundle** (`eval_regression`, `eval_infra_errors`,
+`session_credentials`, `session_loops`; `bundles/evals/resources/alerts.yml`, not a variable). Each runs once a day at 11:00 UTC on the
+`cap-evals` warehouse until the cleanup, and mails `alert_email`, which is Austin on the scratch environment.
+
+**No eval run is started** by this PR: an oracle run there (no tokens, print-only, no table rows) would be its own step, with its own go.
+
+### Tests (`ops/tests/test_deploy.py`, 90 in all, 2 more)
+- the default (every stage) bootstraps core, admin, terraform, telemetry and evals in that order, deploying only what has creates;
+- a refusal names its first unexpected change before the full list;
+- refused up front: admin alone, core and terraform, and every stage but terraform (a gap);
+- **mutation probes**, each caught: bootstrap stopping before evals; a stage list with a gap allowed.
