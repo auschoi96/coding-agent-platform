@@ -642,3 +642,44 @@ alerts (`alert_pause_status`). **Four eval alerts are UNPAUSED in the bundle** (
 - a refusal names its first unexpected change before the full list;
 - refused up front: admin alone, core and terraform, and every stage but terraform (a gap);
 - **mutation probes**, each caught: bootstrap stopping before evals; a stage list with a gap allowed.
+
+### Proofs on the PR head (2026-11-23, `harness-deployment-v4`, as cap-ci; under Austin's approval of PR proofs there; PR #186)
+The release of head `a7854c1` (anchor `380bce56…`, 716 files), stored by the bootstrap's prepare (run `128884845982457`, as Austin: the
+two store rows DONE, the rest ALREADY but pre-flight 3's two known FIX rows). Raw outputs: `~/.cap-dev/tmp/m17/te-proof/`.
+
+**telemetry**
+- **Step 0**, plan mode through telemetry (run `644578123768851`): core 20, admin 2 and Terraform's 100 unchanged; telemetry **exactly 8
+  `create`** (`t-step0-changes.txt`): the five alerts `gateway_success_fast_burn`, `gateway_success_slow_burn`, `gateway_ttfb`,
+  `usage_freshness` and `usage_runaway`, the dashboard `t0`, and the Genie space `gateway_debug` with its `.permissions`.
+- **Run 1**, the bootstrap through telemetry (run `42583461333421`): the same 8 creates, the deploy ok, the **re-plan 8 `skip`** (the
+  dashboard's publish round-trips), done ok, 0 token-like strings.
+- **Run 2**, identical (run `5488664429387`): telemetry 8 `skip`, nothing deployed, done ok.
+- Afterwards (read-only, `t-after.txt`): the five alerts PAUSED, the dashboard "Coding-agent gateway (T0)" ACTIVE, the Genie space
+  "[cap] Gateway: debug a session".
+
+**evals**
+- **Step 0**, plan mode through evals (run `367581859589253`): every earlier stage unchanged; evals **exactly 24 `create`**
+  (`e-step0-changes.txt`): the six Jobs `cap_harbor_regression`, `cap_harbor_codex`, `cap_harbor_terminus`, `cap_record_trials`,
+  `cap_session_review` and `cap_evals_on_change`, the dashboard `evals`, and the five alerts `eval_regression`, `eval_infra_errors`,
+  `eval_canary_missing`, `session_credentials` and `session_loops`, each with its `.permissions`.
+- **Before run 1, one input change, made by Austin** (session -27 caught it): `cap-session-review` runs daily at 06:00 UTC by default
+  (`session_review_pause_status`), so `bundles.evals.session_review_pause_status: "PAUSED"` was added to the scratch environment's
+  `kit.yaml`. The auto-mode classifier refused my overwrite of that file, so Austin ran `pause-session-review.sh` himself (a diff of
+  one line, read back). It doesn't change any plan key, only the Job's schedule state, so step 0's keys stand.
+- **Run 1**, the bootstrap of every stage (run `747939887100726`): the same 24 creates, the deploy ok, the **re-plan 24 `skip`**, done
+  ok, 0 token-like strings. The re-plan rebuilds the wheel, so this is also where a nondeterministic wheel would have shown.
+- **Run 2**, identical (run `543246526403802`): evals 24 `skip`, nothing deployed, done ok.
+- **Afterwards** (read-only, `e-after.txt`):
+  - `run_as` cap-eval for the five eval Jobs. `cap-evals-on-change` runs as cap-ci (`on_change.yml:21-22`), by design: it only starts
+    the eval Jobs.
+  - **Nothing scheduled runs an eval:** the canary (`cap-harbor-regression`'s schedule) PAUSED, `cap-session-review`'s schedule PAUSED,
+    and the on-change trigger PAUSED.
+  - The alerts: `eval_canary_missing` PAUSED (it follows the canary); `eval_regression`, `eval_infra_errors`, `session_credentials` and
+    `session_loops` UNPAUSED (hard-coded), daily at 11:00 UTC on the `cap-evals` warehouse, mailing Austin.
+  - **The wheel:** the Jobs reference `cap_kit_evals-0.1.0+9a60f2157f61-py3-none-any.whl`. The admin can't read `cap_evals.evals_code`,
+    so the wheel was rebuilt locally from the same release zip with its own `build_wheel.py`. The rebuild has the same name, whose
+    version is a hash of the wheel's contents, so the deployed wheel is the release's. Its RECORD SHA-256 is `78fc4296c36de0ea…`.
+- **The removal list gains** telemetry's 8 keys and evals' 24 (`t-step0-changes.txt`, `e-step0-changes.txt`), in the order this file's
+  removal list gives.
+- **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
+  and `config/prod/` the four inputs and `identities.json` (its `kit.yaml` now with the session-review pause).
