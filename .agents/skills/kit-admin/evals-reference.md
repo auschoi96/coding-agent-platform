@@ -11,11 +11,21 @@ and the coding-agent config, so developers never get it.
 - **A profile** is `<suite>.profile.yaml` beside the suite, data only: `work_types` (each a `weight` and task-name patterns, fnmatch,
   first match wins), optional `anchors`, optional `max_context_increase` and `max_initial_context_increase`. The gate weighs pass@1 and
   the token ratios by work type and reports each work type's numbers. A profile change keeps the baseline.
-- **The gate** is advisory. It flags a regression when pass@1's 95% interval is below zero; when a stable task breaks (an anchor on 2
-  failed trials of 5; any other task that always passed, only when every trial fails); when input tokens per trial rise past
-  `max_context_increase` (default +10%) across the whole interval; or when the initial context rises past `max_initial_context_increase`
-  (default +2%). A token rise doesn't count while pass@1 rose. Every verdict reports its minimum detectable effect (MDE): about 10 tasks
-  see drops of 16 to 19 points; 20 or more see smaller ones.
+- **The gate** is advisory, and its verdict is a ladder, first match wins:
+  - Incomplete;
+  - Broken: a hack, or a stable task breaking (an anchor on 2 failed trials of 5; any other task that always passed, only when every
+    trial fails);
+  - Worse: the sign-flip test of the per-task pass rates gives p < 0.05 (it needs at least 5 tasks that differ), or the whole 95%
+    interval is below 0;
+  - Inconclusive: the interval can't rule out a drop larger than the profile's `margin`;
+  - No breakage: no `margin` set, or `kind: regression`;
+  - Safe: Better when the whole interval is above 0.
+
+  The `verdict` column maps them: Broken and Worse are `regression`; Inconclusive, No breakage and Safe are `no_detectable_change`;
+  Safe with Better is `improvement`. The rung is `labels['card.verdict']`. Token volume is the card's Costs more line, not a verdict:
+  input tokens per trial past `max_context_increase` (default +10%) across the whole interval, or the initial context past
+  `max_initial_context_increase` (default +2%). Every verdict reports its minimum detectable effect (MDE): about 10 tasks see drops of
+  16 to 19 points; 20 or more see smaller ones.
 - **Proving a task:** the oracle (the reference solution) must score 1 and nop (does nothing) 0, on Databricks. Neither spends model
   tokens.
 - **Calibration:** real agents, 5 attempts per task per harness, under a `variant`, so it never becomes the shipped baseline.
