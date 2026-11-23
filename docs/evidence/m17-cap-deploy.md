@@ -523,7 +523,7 @@ After plan mode's init, `plan -out` and `show -json`, the stage goes on (`terraf
 **What its proof changes beyond the kit's own objects:** the workspace's coding-agent config (none was published, pre-flight check 6),
 so the kit's model services, MCP servers, skills, managed settings and kill switch go live for that workspace's coding agents; and
 cap-eval's rule set, which becomes Terraform's (the admin's manager rule goes). **Austin's go for the publication, asked separately
-(2026-11-23): "Yes, publish it".**
+in this session (2026-11-23): "Yes, publish it".**
 
 **Printed for each plan** (`terraform_summary`, `retry_summary`): counts per action, the number unchanged, and every change as
 `<action> <address>` (addresses only, never values). Run 1's create addresses are the removal list, and run 2's unchanged count is
@@ -531,14 +531,17 @@ checked against them.
 
 **The removal list after 2a-3c, in order, each step with its own go** (from the coach's review; nothing here is removed by this PR):
 1. **The four eval tables** (`harbor_trials`, `harbor_gate_results`, `harbor_integrity`, `harbor_quality`; `prevent_destroy`): **Austin
-   chose to drop them at the cleanup (2026-11-23)**: they'll hold only the scratch workspace's proof rows. `terraform state rm` first,
+   chose to drop them at the cleanup (in this session, 2026-11-23)**: they'll hold only the scratch workspace's proof rows. `terraform state rm` first,
    while the state still exists, then the drop.
 2. The other `prevent_destroy` objects: the coding-agent config restored through the API to what it was before (none published), and
    the two command-center objects (`command_center.tf:105, 148`), each `state rm`'d.
 3. `terraform destroy` as cap-ci for everything else in state (`ci_runs` and `secret_expiry` among them), while the state exists.
-4. The bundles: telemetry and evals (once 3b-2 deploys them), then admin, then core. Core includes the 12 trace tables in
-   `cap_traces` that its two experiments made when #181 created them (`cap_agents_otel_*`, `cap_evals_otel_*` and their trace views:
-   seen in this PR's pre-check). `cap-tfstate` goes last of all (its own `prevent_destroy`).
+4. The bundles: telemetry and evals (once 3b-2 deploys them), then admin, then core. `cap-tfstate` goes last of all (its own
+   `prevent_destroy`).
+5. **Objects in no state:** the 12 in `cap_traces` that the experiments' trace destination made (8 tables, 4 views; see "Before").
+   No bundle or Terraform destroy names them. They go with the `cap_traces` schema if core's destroy deletes it with its contents (as
+   clean room 3's core destroy did with its schemas, R4), or they're dropped by hand first. The cleanup lists `cap_traces` afterwards
+   to check.
 
 ### Tests (`ops/tests/test_deploy.py`, 88 in all, 14 more)
 - the stage's commands in order: init, plan, show, apply of the same saved plan, then `plan -detailed-exitcode` with no `-out`. A
@@ -560,8 +563,11 @@ The release of head `f171d10` (anchor `e7e5aa76…`, 716 files), stored by the b
 two store rows DONE, the rest ALREADY but pre-flight 3's two known FIX rows). Raw outputs: `~/.cap-dev/tmp/m17/terraform-proof/`.
 
 **Before** (read-only, 16:11Z, `pre-check.txt`, `ruleset-before.json`): no coding-agent config published; no tables in `cap_obs`,
-`cap_evals` or `cap_gateway`, and no volume in `cap_gateway` (`cap_traces` held only core's experiment tables); cap-eval's rule set
-manager = [cap-ci, the admin] (PR-4a-5).
+`cap_evals` or `cap_gateway`, and no volume in `cap_gateway`; cap-eval's rule set manager = [cap-ci, the admin] (PR-4a-5). `cap_traces`
+already held 12 objects, none of them a bundle or Terraform resource: 8 `cap_agents_otel_*` / `cap_evals_otel_*` tables and 4
+`*_trace_metadata` / `*_trace_unified` views. cap-ci created them at 15:02:11-17Z, during #181's core run 1 (started 15:01:02Z), and the
+two experiments carry MLflow's trace-storage tags naming such tables (`mlflow.experiment.databricksTraceSpanStorageTable` and the like).
+So they're the experiments' trace destination, made when core created the experiments (`cap-traces-origin.txt`).
 
 **Step 0, plan mode `--stages core,admin,terraform`** (run `271885669470066`): SUCCESS. core 20 `skip`, admin 2 `skip`; Terraform's
 plan **100 to add, 0 to change, 0 to destroy**, `show -json` exactly 100 `create` and nothing else, listed by address
@@ -580,15 +586,16 @@ plan **100 to add, 0 to change, 0 to destroy**, `show -json` exactly 100 `create
 100 creates), nothing applied, and the final plan "No changes". core and admin nothing to create; the app read back ok.
 
 **What it changed, read afterwards** (read-only, as Austin, `after-checks.txt`, `clients-volume.txt`, `ruleset-after.json`):
-- **The coding-agent config is published**, one config, and its `default_agent`, `enabled_agents`, `mcp_servers`, `skills` and
-  `smart_defaults` equal `config/prod/coding-agent-config.json` (compared as JSON, keys sorted); only server fields (`name`,
-  `spec_version`, the times and user IDs) are extra.
+- **The coding-agent config is published**, one config. `config/prod/coding-agent-config.json` has three keys, `default_agent`,
+  `enabled_agents` and `mcp_servers`, and each equals the published one's (compared as JSON with sorted keys, `config-compare.txt`). The
+  published object's other fields are the server's: `name`, `spec_version`, the times and user IDs.
 - **cap-eval's rule set is Terraform's:** manager = [cap-ci], user = [cap-ci] (`eval_job_deployers` is empty here). The admin's manager rule
   is gone, as quickstart step 1 says, and the admin could still read the set as a workspace admin, so the cleanup's checks work as Austin.
 - **The six managed tables**, with their columns as Terraform made them (for -27's PR-J): `cap_evals.harbor_trials`, `harbor_gate_results`,
   `harbor_integrity` and `harbor_quality`; `cap_obs.ci_runs` and `cap_obs.secret_expiry` (`after-checks.txt` lists every column and
-  type). Also 6 views in `cap_obs`, and `agent_turns` with the trace views in `cap_traces`.
-- **The clients volume** `cap_gateway.clients`: `install.sh`, `config/prod/client.json`, the change manifest under `changes/`, and every
+  type). The other 10 `databricks_sql_table` addresses are views: 6 in `cap_obs`, `agent_turns` in `cap_traces`, and the rest. The four
+  other views in `cap_traces` (`*_trace_metadata`, `*_trace_unified`) predate the apply and aren't Terraform's (see "Before").
+- **The clients volume** `cap_gateway.clients` (`clients-volume.txt`): `install.sh`, `config/prod/client.json`, the change manifest under `changes/`, and every
   rendered drop-in: `policies/claude/prod/managed-settings.d/` (`50-cap-gateway.json`, `55-cap-mcp.json`), the standard, strict and
   tracing tiers, `tracing/prod/…/66-cap-mlflow-tracing-prod.json`, and Codex's `managed_config.toml`, `model-catalog.json` and
   `requirements.toml`.
