@@ -1821,7 +1821,7 @@ def test_a_refused_run_shows_cap_deploys_reason_and_stops_install(ws, kit):
     assert results["deploy refused"] == "STOP" and "install was started by release aaa" in next(
         r for r in out["rows"] if r["step"] == "deploy refused")["detail"]
     assert results["deploy result"] == "FIX" and results["install record"] == "OK" and results["stopped"] == "STOP"
-    assert "cap-deploy's run 5000 didn't succeed" in out["rows"][-1]["detail"]
+    assert "cap-deploy's run 5000 didn't deploy this release" in out["rows"][-1]["detail"]
 
 
 def test_a_run_that_outlasts_the_watch_stops_install_without_a_second_run(ws, kit):
@@ -1840,7 +1840,7 @@ def test_a_successful_run_that_leaves_the_record_started_is_a_fix(ws, kit):
     out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
                        trace_table=INSTALL_TRACE)
 
-    assert results["deploy result"] == "OK" and results["install record"] == "FIX" and "stopped" not in results
+    assert results["deploy result"] == "OK" and results["install record"] == "FIX" and results["stopped"] == "STOP"
     assert "the run succeeded but didn't finish the record" in next(r for r in out["rows"] if r["step"] == "install record")["detail"]
 
 
@@ -1859,6 +1859,18 @@ def test_a_reattached_run_of_another_release_and_a_record_of_one_are_fix_rows(ws
     assert results["deploy release"] == "FIX" and f"deployed release {old[:12]}, not the one typed here ({kit['anchor'][:12]})" in \
         row["deploy release"]["detail"]
     assert results["install record"] == "FIX" and f"not this install's release {kit['anchor'][:12]}" in row["install record"]["detail"]
+    assert results["deploy result"] == "OK" and results["stopped"] == "STOP"  # the run succeeded, but not for this release
+    assert "run 4000 didn't deploy this release" in out["rows"][-1]["detail"]
+
+
+def test_a_record_of_another_release_after_a_good_run_stops_install(ws, kit):
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    record_for(ws, "finished")  # another release's
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+    assert results["deploy result"] == "OK" and "deploy release" not in results and results["install record"] == "FIX"
+    assert results["stopped"] == "STOP" and "the install record isn't this release's, finished" in out["rows"][-1]["detail"]
 
 
 def test_a_run_going_is_watched_before_one_queued_behind_it(ws, kit):
@@ -1866,7 +1878,7 @@ def test_a_run_going_is_watched_before_one_queued_behind_it(ws, kit):
     for run_id in (4000, 4002):
         ws.job_runs[run_id] = {"states": [("TERMINATED", "SUCCESS")], "logs": DONE_LOGS.replace("RELEASE", kit["anchor"]),
                                "task": run_id + 1}
-    ws.active_runs = [{"run_id": 4002, "job_id": 1000, "start_time": 0, "status": {"state": "QUEUED"}},
+    ws.active_runs = [{"run_id": 4002, "job_id": 1000, "start_time": 0, "status": {"state": "WAITING_FOR_RETRY"}},
                       {"run_id": 4000, "job_id": 1000, "start_time": 5, "status": {"state": "RUNNING"}}]
     out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
                        trace_table=INSTALL_TRACE)

@@ -1184,7 +1184,11 @@ def install_job(client, me, catalog: str, env: str, inbox: Path, rows: list, res
              f"{record_at}: release {record['release'][:12]}, {record['status']}"
              + ("" if finished or not ok else ": the run succeeded but didn't finish the record"))
     if not ok:
-        raise Stop(f"cap-deploy's run {result['deploy_run']} didn't succeed: its steps above say why. Fix that, then run install again")
+        raise Stop(f"cap-deploy's run {result['deploy_run']} didn't deploy this release: the rows above say why. Fix that, then run "
+                   "install again")
+    if rows[-1]["result"] != "OK":  # the run succeeded, but the install record doesn't say this release's install is finished
+        raise Stop(f"cap-deploy's run {result['deploy_run']} succeeded, and the install record isn't this release's, finished: the row "
+                   "above says why")
 
 
 def run_state(run: dict) -> tuple[str, str | None]:
@@ -1223,9 +1227,9 @@ def step_row(o: dict) -> tuple[str, str]:
 def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep) -> bool:
     """install, part two (PR-4b-2): start the Job, unless a run of it is already going, which is watched instead (a second run would
     plan and deploy the same release again), then wait for it to end and show cap-deploy's steps. True if the run succeeded."""
-    waiting = ("QUEUED", "PENDING", "BLOCKED", "WAITING")  # a run going is watched before one queued behind it
+    waiting = ("QUEUED", "PENDING", "BLOCKED", "WAITING")  # a run going is watched before one queued behind it (WAITING_FOR_RETRY too)
     active = sorted((client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "active_only": "true"}) or {})
-                    .get("runs") or [], key=lambda r: (run_state(r)[0] in waiting, r.get("start_time") or float("inf")))
+                    .get("runs") or [], key=lambda r: (run_state(r)[0].startswith(waiting), r.get("start_time") or float("inf")))
     if active:
         run_id = active[0]["run_id"]
         step(rows, "deploy run", "INFO", f"run {run_id} is already {run_state(active[0])[0]}: watching it, not starting another")
@@ -1257,10 +1261,9 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
     if deployed and deployed != result["release"]:
         step(rows, "deploy release", "FIX", f"run {run_id} deployed release {deployed[:12]}, not the one typed here "
              f"({result['release'][:12]}): it was going before install reset the Job. Run install again once it has ended")
-    ok = how == "SUCCESS"
     result["deploy_result"] = how or state
-    step(rows, "deploy result", "OK" if ok else "FIX", f"run {run_id}: {how or state}, after {round(clock() - began)} s")
-    return ok
+    step(rows, "deploy result", "OK" if how == "SUCCESS" else "FIX", f"run {run_id}: {how or state}, after {round(clock() - began)} s")
+    return how == "SUCCESS" and not (deployed and deployed != result["release"])  # another release's run doesn't install this one
 
 
 def show(rows: list) -> None:
