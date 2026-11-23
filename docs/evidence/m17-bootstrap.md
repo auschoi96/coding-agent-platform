@@ -721,5 +721,14 @@ the one-shot rule refuses B when cap-deploy runs (PR-2a-3c). Pre-flight reports,
   - another environment's record accepted: 1 fails.
 
 ### Proof (harness-deployment-v4, as the admin; under Austin's approval of PR proofs there)
-Pending: one prepare run of this PR's release. The workspace holds PR-2a-3c's record (release B, started) and core's seven cap-ci
-schemas.
+One prepare run of head `770b73e` (anchor `23e42b72…`), run `289234427879474`. The workspace held PR-2a-3c's record (release
+`f31e76b0…`, started) and core's seven cap-ci schemas. Raw outputs: `~/.cap-dev/tmp/m17/rerun-proof/`.
+- **Check 3: all four rows OK** (`check3-rows.txt`, from the run's output). Both schema lines read "left out as this install's,
+  cap-ci's: cap_evals, cap_gateway, cap_images, cap_obs, cap_skills_beta, cap_skills_stable, cap_traces; its record
+  /Workspace/Users/<cap-ci>/.cap-deploy/install.json: release f31e76b08eac, started".
+- **So the admin can read cap-ci's home** on this workspace (the coach's question; clean room 4a checks it again on a fresh one).
+- **Nothing else changed** against PR-2a-3c's prepare (`oneshot-proof/out-prepare-A.txt`), by result counts per row: its two check-3
+  FIX rows are now OK, the two store rows DONE, `kit.yaml` KEPT, the rest ALREADY or OK as before. 0 token-like strings.
+- The record is byte-identical afterwards (prepare only reads it).
+- **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
+  and `config/prod/` the four inputs and `identities.json`.
