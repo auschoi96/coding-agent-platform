@@ -1175,6 +1175,9 @@ def install_job(client, me, catalog: str, env: str, inbox: Path, rows: list, res
     record, why = install_of(client, record_at, env)
     if record is None:
         step(rows, "install record", "FIX", why)
+    elif record["release"] != result["release"]:
+        step(rows, "install record", "FIX", f"{record_at}: release {record['release'][:12]}, {record['status']}, not this install's "
+             f"release {result['release'][:12]}: cap-deploy's one-shot rule refuses another release on an installed environment")
     else:
         finished = record["status"] == "finished"
         step(rows, "install record", "OK" if finished or not ok else "FIX",
@@ -1220,8 +1223,9 @@ def step_row(o: dict) -> tuple[str, str]:
 def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep) -> bool:
     """install, part two (PR-4b-2): start the Job, unless a run of it is already going, which is watched instead (a second run would
     plan and deploy the same release again), then wait for it to end and show cap-deploy's steps. True if the run succeeded."""
+    waiting = ("QUEUED", "PENDING", "BLOCKED", "WAITING")  # a run going is watched before one queued behind it
     active = sorted((client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "active_only": "true"}) or {})
-                    .get("runs") or [], key=lambda r: r.get("start_time") or 0)
+                    .get("runs") or [], key=lambda r: (run_state(r)[0] in waiting, r.get("start_time") or float("inf")))
     if active:
         run_id = active[0]["run_id"]
         step(rows, "deploy run", "INFO", f"run {run_id} is already {run_state(active[0])[0]}: watching it, not starting another")
@@ -1240,12 +1244,19 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
                        "again to keep watching it (it never starts a second run while one is going)")
         sleep(10 if clock() - began < 60 else 30)
     task = next((t.get("run_id") for t in run.get("tasks") or []), None)
-    logs = ""
+    output = {}
     if task:  # the output belongs to the task's run, not the Job's
-        logs = (client.api_client.do("GET", "/api/2.2/jobs/runs/get-output", query={"run_id": task}) or {}).get("logs") or ""
-    for o in deploy_steps(logs):
+        output = client.api_client.do("GET", "/api/2.2/jobs/runs/get-output", query={"run_id": task}) or {}
+    steps = deploy_steps(output.get("logs") or "")
+    for o in steps:
         outcome, detail = step_row(o)
         step(rows, f"deploy {o['step']}", outcome, detail)
+    if output.get("logs_truncated"):
+        step(rows, "deploy log", "INFO", f"the Jobs API cut run {run_id}'s log, so its last steps may be missing here: open the run")
+    deployed = next((o.get("release") for o in steps if o["step"] == "start"), None)
+    if deployed and deployed != result["release"]:
+        step(rows, "deploy release", "FIX", f"run {run_id} deployed release {deployed[:12]}, not the one typed here "
+             f"({result['release'][:12]}): it was going before install reset the Job. Run install again once it has ended")
     ok = how == "SUCCESS"
     result["deploy_result"] = how or state
     step(rows, "deploy result", "OK" if ok else "FIX", f"run {run_id}: {how or state}, after {round(clock() - began)} s")

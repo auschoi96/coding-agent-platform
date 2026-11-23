@@ -799,23 +799,34 @@ real API (the verifier's list):
 After 4b-1's Job is ready, `install` runs it. Design: `~/.cap-dev/tmp/m17/pr4b-design.md` rev 2, with the coach's required items.
 
 **What install now does:**
-- **Start, or reattach:** `jobs/runs/list` with `active_only` first. A run already going (the earliest by start time) is watched, and
-  no second one is started. The coach required this: a notebook that stopped while watching must not lead to two deploys of the same
-  plan. With none going, `jobs/run-now`.
+- **Start, or reattach:** `jobs/runs/list` with `active_only` first. A run already going is watched, and no second one is started:
+  one running or ending before one queued behind it, then the earliest. The coach required this: a notebook that stopped while
+  watching must not lead to two deploys of the same plan. With none going, `jobs/run-now`.
+  - A run that's TERMINATING is watched to its end, not followed by a new one: install reports that run, and the admin runs install
+    again for another.
+  - `runs/list` then `run-now` isn't atomic. Two installs at once could both start a run; the second queues (one run at a time) and
+    plans the same release, so it deploys nothing.
+  - Only `runs/list`'s first page is read. With one run at a time and the rest queued, more than a page of active runs isn't
+    expected.
 - **Watch:** `jobs/runs/get` every 10 s for the first minute, then every 30 s, until the run has ended (TERMINATED, SKIPPED or
   INTERNAL_ERROR), for at most the Job's timeout plus 15 min (`WATCH_MARGIN`), so a run the Job itself times out is seen to end. Past
   that, install stops and says to run it again, which reattaches.
 - **cap-deploy's steps:** read from the task run's `jobs/runs/get-output` logs, one row per JSON line that has a `step`. Nothing else
   in the log is shown (pip's lines, for example). Each row's fields are cap-deploy's own (counts and keys, never values), with
   `changes` and `tail` cut to five and the rest counted. `refused` is a STOP row with cap-deploy's reason, and a step with `ok: false`
-  is a FIX row.
+  is a FIX row. A log the Jobs API cut (`logs_truncated`) gets an INFO row.
+  - **What can reach a row besides counts and keys:** the identity and the anchor (`start`), bundle variable names (`values`), the
+    Lakebase endpoint's host (`terraform_state`, not a secret), and a failed command's last five lines (`tail`, which cap-deploy has
+    already scrubbed of the token and the Lakebase credential), which can name resource values. Rows are capped at 600 characters.
+- **The run's release:** cap-deploy's `start` step names the release it deployed. If that isn't the one typed here, it's a FIX row:
+  the run was going before install reset the Job.
 - **The result:** one row with the run's termination code and how long it took. Anything but SUCCESS stops install, after the steps
   and the record row are shown.
-- **The install record row:** read as the admin, by PR-4a-6's `install_of`. It's OK when the record names this environment's install
-  and is `finished`, or is anything after a failed run (it says which). A successful run that leaves it `started` is a FIX row. A
+- **The install record row:** read as the admin, by PR-4a-6's `install_of`. A record of another release is a FIX row (the one-shot
+  rule refuses it). Otherwise it's OK when the record is `finished`, or is anything after a failed run (it says which). A successful run that leaves it `started` is a FIX row. A
   missing or unreadable record is a FIX row naming the path.
 
-### Tests (`ops/tests/test_bootstrap.py`, 149 in all, 6 more; 4b-1's tests now see the run start)
+### Tests (`ops/tests/test_bootstrap.py`, 152 in all, 9 more; 4b-1's tests now see the run start)
 - **install starts the Job** and shows the rows in order (run, cap-deploy's steps, result, record). The change keys are cut to five
   plus a count, pip's line isn't shown, and the waits are 10 s each in the first minute.
 - **A run already going** is watched, and no second run is started.
@@ -823,11 +834,16 @@ After 4b-1's Job is ready, `install` runs it. Design: `~/.cap-dev/tmp/m17/pr4b-d
 - **A run that outlasts the watch:** install stops after 75 min of fake time, with 30 s waits after the first minute and no second
   run.
 - **A successful run that leaves the record `started`** is a FIX row.
+- **A reattached run of another release** (TERMINATING) and **a record of another release** are FIX rows.
+- **A run going** is watched before one queued behind it (whose start time is 0).
+- **A cut log** gets its INFO row.
 - `step_row`, `run_state`'s older fields, and `deploy_steps` dropping non-step JSON.
 - **Mutation probes** (`~/.cap-dev/tmp/m17/job-proof/mutants-4b2.txt`), each caught:
   - the reattach removed: 1 test fails;
   - success assumed: 1 fails;
-  - every JSON line shown: 1 fails.
+  - every JSON line shown: 1 fails;
+  - the record's release not compared, or the run's release not compared: 1 fails each;
+  - runs ordered by start time alone: 1 fails.
   - The deadline isn't probed: removing it hangs its test rather than failing it.
 
 ### Proof (needs Austin's go for each step, in order)
@@ -835,4 +851,11 @@ After 4b-1's Job is ready, `install` runs it. Design: `~/.cap-dev/tmp/m17/pr4b-d
 2. `install` on a fresh install there: every stage creates and re-plans to nothing, and the record becomes `finished` (the first live
    `finished` write). Then `install` again: all skip, a new run, the record unchanged.
 3. The acceptance run (-27's spec), with Austin's choice on its rows in the append-only eval tables.
-Pending.
+
+The proof confirms on the real API (the verifier's list):
+- `runs/list` with `job_id` and `active_only`;
+- `run-now`'s `run_id`;
+- `runs/get`'s `tasks[].run_id` and `status.termination_details.code` (SUCCESS, RUN_EXECUTION_ERROR);
+- `runs/get-output`'s `logs` holding the wheel task's stdout.
+
+It also reattaches once, to a run started before a reset, and checks the release rows. Pending.
