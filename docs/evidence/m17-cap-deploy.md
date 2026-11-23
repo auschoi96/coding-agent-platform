@@ -490,3 +490,67 @@ The app runs until then, through 2a-3b's proof.
 
 **Afterwards:** the release copies, the uploaded zip and the imported notebook were removed. The listing (`after-tidy.txt`) shows the
 volume holding only `config`, and `config/prod/` holding the four inputs and `identities.json`.
+
+## PR-2a-3b: the terraform stage's bootstrap
+`--mode bootstrap` now runs `--stages core,admin,terraform` too. Telemetry and evals are PR-2a-3b-2, each with its own proof; 2a-3c
+(the one-shot rule and the entry point) comes after both. Design rev 2 (`~/.cap-dev/tmp/m17/pr2a3b-design.md`), reviewed by the coach.
+After plan mode's init, `plan -out` and `show -json`, the stage goes on (`terraform_stage`):
+- **The plan may only create** (or read a data source, or leave a resource alone). The state is a new environment's
+  (`cap_workspace_<env>`), so an update, delete, replace or forget means it isn't: they're refused before the apply, by address. An
+  action cap-deploy doesn't know still stops the run.
+- **That saved plan is applied:** `terraform apply -input=false -no-color -lock-timeout=120s <tfplan>`. Terraform refuses a saved plan the
+  state has moved past. The plan holds no ephemeral value, so the token comes from the environment again (`TF_VAR_ci_token`), with a
+  fresh Lakebase credential, as for every command.
+- **One creates-only retry** if the apply fails. Clean room 3's first apply created 79 objects, then all six managed tables failed with
+  only "cannot create sql table: statement failed to execute: FAILED", and a second apply made them
+  (`~/.cap-dev/tmp/cleanroom3-records/clean-room-log.md`, row 19). So: a new `plan -out` and `show -json`, applied only if every change is
+  a `create`, or a `replace`, at an address the first plan created (compared by address), else the run stops naming the extras. One
+  retry at most.
+  - The replace is the case where a provider saved a partial object on the failed create: Terraform taints it, and the next plan replaces
+    it (terraform v1.17.1 `node_resource_apply_instance.go:293-338`, `node_res.go:1343-1355`). At an address the first plan created, that's
+    this run's own object, so nothing that existed before the run can be deleted. Clean room 3's failures left no state, so its retry
+    was all creates.
+  - A retry plan with nothing left to create applies nothing.
+  - The failed apply's last 30 lines are printed, scrubbed of the token and the credential, since the provider's error is all there is.
+- **Then the plan must show no changes** (`plan -detailed-exitcode` exits 0). That holds on every path: with nothing to create,
+  nothing is applied, but the final plan still runs.
+- **Terraform facts behind it** (the verifier, by v1.17.1 source): `apply <plan>` refuses a plan whose state lineage or serial moved
+  (`internal/backend/local/backend_local.go:313-341`; the pg backend gives that metadata); an ephemeral variable set at plan time must be
+  set again at apply (`backend_apply.go:292-333`), from `TF_VAR_*`; the pg backend's lock is a non-blocking advisory lock, retried by the
+  CLI's locker up to `-lock-timeout`.
+- `show -json` is parsed from stdout alone, never printed: a plan's JSON holds the values it would write.
+
+**What its proof changes beyond the kit's own objects:** the workspace's coding-agent config (none was published, pre-flight check 6),
+so the kit's model services, MCP servers, skills, managed settings and kill switch go live for that workspace's coding agents; and
+cap-eval's rule set, which becomes Terraform's (the admin's manager rule goes). **Austin's go for the publication, asked separately
+(2026-11-23): "Yes, publish it".**
+
+**Printed for each plan** (`terraform_summary`, `retry_summary`): counts per action, the number unchanged, and every change as
+`<action> <address>` (addresses only, never values). Run 1's create addresses are the removal list, and run 2's unchanged count is
+checked against them.
+
+**The removal list after 2a-3c, in order, each step with its own go** (from the coach's review; nothing here is removed by this PR):
+1. **The four eval tables** (`harbor_trials`, `harbor_gate_results`, `harbor_integrity`, `harbor_quality`; `prevent_destroy`): **Austin
+   chose to drop them at the cleanup (2026-11-23)**: they'll hold only the scratch workspace's proof rows. `terraform state rm` first,
+   while the state still exists, then the drop.
+2. The other `prevent_destroy` objects: the coding-agent config restored through the API to what it was before (none published), and
+   the two command-center objects (`command_center.tf:105, 148`), each `state rm`'d.
+3. `terraform destroy` as cap-ci for everything else in state (`ci_runs` and `secret_expiry` among them), while the state exists.
+4. The bundles: telemetry and evals (once 3b-2 deploys them), then admin, then core. Core includes the 12 trace tables in
+   `cap_traces` that its two experiments made when #181 created them (`cap_agents_otel_*`, `cap_evals_otel_*` and their trace views:
+   seen in this PR's pre-check). `cap-tfstate` goes last of all (its own `prevent_destroy`).
+
+### Tests (`ops/tests/test_deploy.py`, 88 in all, 14 more)
+- the stage's commands in order: init, plan, show, apply of the same saved plan, then `plan -detailed-exitcode` with no `-out`. A
+  credential per command; the apply gets the ephemeral token; no secret in any argv;
+- the plan's changes printed by address;
+- refused before the apply: an update, a delete, a replace and a forget, each named by address and nothing else;
+- nothing to create: no apply, but the final plan still runs and must show no changes;
+- a failed apply, then a retry of a subset of the first creates, applied from its own saved plan. The provider's error is shown, without
+  the credential;
+- a retry with a new address, or with an update, is refused; a replace only at an address the first plan created (this run's own
+  tainted object) is applied, and a replace elsewhere is refused; a retry with nothing left to create applies nothing;
+- a second failed apply fails the run (one retry only), and so does a final plan with changes;
+- plan mode's commands unchanged (the old-path golden).
+- **Mutation probes**, each caught: updates let through; no retry; the retry not limited to the first creates; no final plan; a fresh
+  plan applied instead of the saved one; the terraform stage refused in bootstrap.
