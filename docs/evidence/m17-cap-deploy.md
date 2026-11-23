@@ -665,7 +665,9 @@ two store rows DONE, the rest ALREADY but pre-flight 3's two known FIX rows). Ra
 - **Before run 1, one input change, made by Austin** (session -27 caught it): `cap-session-review` runs daily at 06:00 UTC by default
   (`session_review_pause_status`), so `bundles.evals.session_review_pause_status: "PAUSED"` was added to the scratch environment's
   `kit.yaml`. The auto-mode classifier refused my overwrite of that file, so Austin ran `pause-session-review.sh` himself (a diff of
-  one line, read back). It doesn't change any plan key, only the Job's schedule state, so step 0's keys stand.
+  one line, read back). It doesn't change any plan key, only the Job's schedule state, so step 0's keys stand. One consequence: the
+  stored `kit.yaml` now differs from what the bootstrap rendered, so the next `prepare` shows it KEPT, not ALREADY (PR-4a-3's rule for
+  an edited input), and keeps the pause.
 - **Run 1**, the bootstrap of every stage (run `747939887100726`): the same 24 creates, the deploy ok, the **re-plan 24 `skip`**, done
   ok, 0 token-like strings. The re-plan rebuilds the wheel, so this is also where a nondeterministic wheel would have shown.
 - **Run 2**, identical (run `543246526403802`): evals 24 `skip`, nothing deployed, done ok.
@@ -674,11 +676,16 @@ two store rows DONE, the rest ALREADY but pre-flight 3's two known FIX rows). Ra
     the eval Jobs.
   - **Nothing scheduled runs an eval:** the canary (`cap-harbor-regression`'s schedule) PAUSED, `cap-session-review`'s schedule PAUSED,
     and the on-change trigger PAUSED.
-  - The alerts: `eval_canary_missing` PAUSED (it follows the canary); `eval_regression`, `eval_infra_errors`, `session_credentials` and
-    `session_loops` UNPAUSED (hard-coded), daily at 11:00 UTC on the `cap-evals` warehouse, mailing Austin.
-  - **The wheel:** the Jobs reference `cap_kit_evals-0.1.0+9a60f2157f61-py3-none-any.whl`. The admin can't read `cap_evals.evals_code`,
-    so the wheel was rebuilt locally from the same release zip with its own `build_wheel.py`. The rebuild has the same name, whose
-    version is a hash of the wheel's contents, so the deployed wheel is the release's. Its RECORD SHA-256 is `78fc4296c36de0ea…`.
+  - The alerts (`alerts-check.txt`, all ten kit alerts read again at 18:00Z, because `e-after.txt`'s listing missed
+    `session_credentials`): `eval_canary_missing` PAUSED (it follows the canary); `eval_regression`, `eval_infra_errors`,
+    `session_credentials` and `session_loops` UNPAUSED (hard-coded). All five run at `0 0 11 * * ?` UTC on the `cap-evals` warehouse,
+    and each one's only recipient is kit.yaml's `alert_email`, which is the admin who ran the bootstrap (compared, not printed).
+    Telemetry's five are PAUSED.
+  - **The wheel:** the Jobs reference `cap_kit_evals-0.1.0+9a60f2157f61-py3-none-any.whl`. The admin has no READ VOLUME on
+    `cap_evals.evals_code` (`evals-code-ls.txt`), so the deployed file's bytes weren't read. Instead the wheel was rebuilt locally
+    from the same release zip with its own `build_wheel.py`: the rebuild has the same name, and its RECORD SHA-256 is
+    `78fc4296c36de0ea…`. The name's version is a hash of the wheel's contents, so the deployed wheel being the release's is an
+    inference from the name, not a byte comparison.
 - **The removal list gains** telemetry's 8 keys and evals' 24 (`t-step0-changes.txt`, `e-step0-changes.txt`), in the order this file's
   removal list gives.
 - **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
