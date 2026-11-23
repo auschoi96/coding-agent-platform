@@ -11,11 +11,21 @@ and the coding-agent config, so developers never get it.
 - **A profile** is `<suite>.profile.yaml` beside the suite, data only: `work_types` (each a `weight` and task-name patterns, fnmatch,
   first match wins), optional `anchors`, optional `max_context_increase` and `max_initial_context_increase`. The gate weighs pass@1 and
   the token ratios by work type and reports each work type's numbers. A profile change keeps the baseline.
-- **The gate** is advisory. It flags a regression when pass@1's 95% interval is below zero; when a stable task breaks (an anchor on 2
-  failed trials of 5; any other task that always passed, only when every trial fails); when input tokens per trial rise past
-  `max_context_increase` (default +10%) across the whole interval; or when the initial context rises past `max_initial_context_increase`
-  (default +2%). A token rise doesn't count while pass@1 rose. Every verdict reports its minimum detectable effect (MDE): about 10 tasks
-  see drops of 16 to 19 points; 20 or more see smaller ones.
+- **The gate** is advisory, and its verdict is a ladder, first match wins:
+  - Incomplete;
+  - Broken: a hack, or a stable task breaking (an anchor on 2 failed trials of 5; any other task that always passed, only when every
+    trial fails);
+  - Worse: the sign-flip test of the per-task pass rates gives p < 0.05 (it needs at least 5 tasks that differ), or the whole 95%
+    interval is below 0;
+  - Inconclusive: the interval can't rule out a drop larger than the profile's `margin`;
+  - No breakage: no `margin` set, or `kind: regression`;
+  - Safe: Better when the whole interval is above 0.
+
+  The `verdict` column maps them: Broken and Worse are `regression`; Inconclusive, No breakage and Safe are `no_detectable_change`;
+  Safe with Better is `improvement`. The rung is `labels['card.verdict']`. Token volume is the card's Costs more line, not a verdict:
+  input tokens per trial past `max_context_increase` (default +10%) across the whole interval, or the initial context past
+  `max_initial_context_increase` (default +2%). Every verdict reports its minimum detectable effect (MDE): about 10 tasks see drops of
+  16 to 19 points; 20 or more see smaller ones.
 - **Proving a task:** the oracle (the reference solution) must score 1 and nop (does nothing) 0, on Databricks. Neither spends model
   tokens.
 - **Calibration:** real agents, 5 attempts per task per harness, under a `variant`, so it never becomes the shipped baseline.
@@ -169,6 +179,11 @@ for j in cap-harbor-regression cap-harbor-codex; do databricks jobs list --name 
 - **The default suite's tasks, if kept, weigh what the admin gave them in total**: put them in one work type with that weight, or split
   it across its three types (a third each). Three types at weight 1 each would count it three times.
 - `anchors`: the anchors from the calibration.
+- `margin`: the largest drop in pass rate a change may cause and still read Safe. The default suite uses 0.10. Safe needs the 95%
+  interval's low end at or above minus the margin. At 10 tasks an unchanged run's interval is about ±6 to 8 points wide (low ends of
+  -4 to -8 on the default suite's recorded runs), so a 5-point margin needs about 20 to 25 tasks. A noisier harness needs more: the one
+  Codex run on the default suite was ±17. Without a margin a run reads No breakage at best; say so. `kind: regression` is for a suite that only checks for
+  breakage.
 - Leave out the thresholds unless the admin asked for another bar; a lower one means more flagged runs that need a look.
 
 Check it (Python 3.10 or newer with PyYAML; otherwise say so and rely on the Job's start check):

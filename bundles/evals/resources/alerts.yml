@@ -24,8 +24,10 @@ resources:
       # HTML with {{...}} placeholders (QUERY_RESULT_TABLE: the first 100 rows); the kit's subscriptions are email, which renders it.
       custom_template_format: HTML
       custom_description: >-
-        <p>The gate flagged these as-shipped runs (latest verdict per run). <b>regression</b>: worse than its baseline, in pass rate or
-        tokens (the reason says which).
+        <p>The gate flagged these as-shipped runs (latest verdict per run). <b>regression</b>: Broken (a hack, or a stable task failing) or
+        Worse (the sign-flip test of the per-task pass rates, or an interval wholly below 0; the reason says which). Token volume is the
+        card's Costs more line, not a
+        regression.
         <b>incomplete</b>: nothing to judge. Read the reason: too few valid trials (see why trials were excluded, then run it again), or a
         named baseline that doesn't share its suite, harness, effort or Harbor version (name one that does).</p>
         {{QUERY_RESULT_TABLE}}

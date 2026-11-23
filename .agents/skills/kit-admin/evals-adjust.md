@@ -98,7 +98,7 @@ verifier fix, run the suite again; the fixed task's checksum changes, so the sui
 ## Explain a verdict
 Read-only. The latest gate row per harness for the environment's suite:
 ```bash
-sql "SELECT harness, run_id, gated_at, trigger, change_ref, verdict, reasons, pass_at_1, baseline_pass_at_1, ci_low, ci_high, mde,
+sql "SELECT harness, run_id, gated_at, trigger, change_ref, verdict, labels['card.verdict'] AS rung, labels, reasons, pass_at_1, baseline_pass_at_1, ci_low, ci_high, mde,
   context_ratio, initial_context_ratio, stable_tasks_broken, valid_trials, excluded_trials, mlflow_run_id
   FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE suite = 'suites/<suite>.yaml' AND variant IS NULL
   QUALIFY row_number() OVER (PARTITION BY harness ORDER BY gated_at DESC) = 1"
@@ -107,8 +107,12 @@ Then, per work type, from the same row: `from_json(work_types, 'MAP<STRING, STRU
 DOUBLE, baseline_pass_at_1: DOUBLE, delta: DOUBLE, ci_low: DOUBLE, ci_high: DOUBLE, mde: DOUBLE, context_ratio: DOUBLE, context_ci_low:
 DOUBLE, context_ci_high: DOUBLE, initial_context_ratio: DOUBLE>>')`. The column is empty when the suite has no profile. A work type
 missing from the candidate or the baseline has only the fields it could compute. Explain it in this order:
-1. **The verdict and its reasons**, in plain words. `regression` stops a rollout; `improvement` and `no_detectable_change` let it go on, though `no_detectable_change` doesn't rule out a drop smaller than its MDE (amber in the command center);
-   `no_baseline` means there was nothing to compare (a new suite or slot); `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again. The gate is advisory.
+1. **The rung (`labels['card.verdict']`) and its reasons**, in plain words, then the card's other lines: `card.broken`, `card.worse`,
+   `card.costs_more`, `card.tested` and `card.margin`.
+   - `broken` and `worse` (`regression`) stop a rollout.
+   - `safe` lets it go on; `improvement` is Safe and Better.
+   - `inconclusive` and `no_breakage` (both `no_detectable_change`) aren't a pass: quality wasn't shown. With no `margin` in the suite's profile, Safe can't be reached; say so.
+   - `no_baseline` means there was nothing to compare (a new suite or slot); `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again. The gate is advisory.
 2. **What it could see:** the MDE. "No detectable change" with an MDE of 17 points means a drop smaller than that could still be there.
 3. **What changed:** for a run started after a change, `change_ref` is the trigger's run. Compare the run's `kit_commit`,
    `policy_digest`, `harness_version`, `skills` and `mcp_servers` in `harbor_trials` with the baseline runs' (`baseline_run_ids`).

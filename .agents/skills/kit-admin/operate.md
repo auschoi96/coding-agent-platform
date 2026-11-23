@@ -103,8 +103,12 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
   published config's MCP servers and skills, so a candidate is measured on top of what developers have. To measure it alone, add
   `shipped_components=none` to both runs, the candidate's and its baseline's.
 - **The verdict:** follow the run with `databricks jobs get-run <run id> -p P`, then
-  `sql "SELECT verdict, gated_at FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE run_id = 'job-<run id>' ORDER BY gated_at DESC LIMIT 1"`.
-  `improvement` or `no_detectable_change` lets a change go on, though `no_detectable_change` doesn't rule out a drop smaller than its MDE (amber in the command center); `regression` stops it; `no_baseline` means there was nothing to compare;
+  `sql "SELECT verdict, labels['card.verdict'] AS rung, gated_at FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE run_id = 'job-<run id>' ORDER BY gated_at DESC LIMIT 1"`.
+  The rung decides:
+  - `safe` (verdict `improvement` when it's also better) lets a change go on;
+  - `no_breakage` and `inconclusive` both read `no_detectable_change`, and neither is a pass: quality wasn't shown (no `margin` in the suite's profile, or an interval that can't rule out a drop larger than it). Say so, and give the card's interval;
+  - `broken` and `worse` (verdict `regression`) stop it;
+  - `no_baseline` means there was nothing to compare;
   `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again.
   The gate is advisory, and with few tasks it sees only big drops (playbook section 7).
 - **Your own use case:** the default suite measures the harness on general work, not the admin's coding agents' work. To build or tune
