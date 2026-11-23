@@ -628,3 +628,31 @@ listing confirmed it. The volume holds only `config/prod/`: the four inputs (`ki
 afterwards, read-only, and saved (2026-11-23 07:06Z): the volume lists only `config`, `config/prod/` the five files, and the notebook
 folder doesn't exist. (b)'s own output (no `trace_table` line, then the listing without `kit.yaml`) was seen at the time and not saved;
 its file can't be read again, since (b) deleted it.
+
+## PR-4a-5: cap-ci manages cap-eval
+Quickstart step 1 has the admin make cap-ci a manager of cap-eval. The bootstrap didn't, so it was found while designing PR-2a-3b:
+Terraform's `databricks_access_control_rule_set.eval` (`infra/terraform/workspace/main.tf`) takes cap-eval's rule set over, and cap-ci
+can only write it as one of cap-eval's managers. So 2a-3b's apply would have failed there.
+- **The step** (`eval_manager_rule`, in the identities step after the run-as rule): `roles/servicePrincipal.manager` for
+  `servicePrincipals/<cap-ci's application ID>` on cap-eval's rule set. That's the form Terraform writes: dev's Terraform-managed rule
+  set holds exactly `servicePrincipals/<cap-ci's application ID>` as manager and user (read-only, 2026-11-23), and the SDK's `GrantRule`
+  documents the same form.
+- **A deliberate trust:** as cap-eval's manager, cap-ci can grant `servicePrincipal.user` on cap-eval, which is what Terraform's rule set
+  does (cap-ci and `eval_job_deployers` as users, so the eval Jobs can run as cap-eval). cap-ci is a workspace admin already.
+- **Merged by etag:** the run-as rule's code is now one function (`sp_role`) for both. The rule set is read, merged and written back by
+  its etag, so every rule already there stays, and a moved etag is retried, three times. cap-eval's creator (the admin) keeps its
+  Manager rule until Terraform's authoritative rule set replaces the whole set at 2a-3b's apply. That rests on dev's run (its set
+  holds cap-ci alone as manager now), not on the provider's code, which wasn't read.
+- **After that apply the set is Terraform's,** so a refused read or write of it is a FIX row naming Terraform as its owner, and the rest
+  of the identities step still runs. (The admin, a workspace admin, could read dev's Terraform-managed set as a non-manager.) The
+  run-as rule still stops on a refusal, as before.
+- `check` says TODO and writes nothing; a second prepare is ALREADY.
+
+### Tests (`ops/tests/test_bootstrap.py`, 112 in all, 5 more)
+- prepare makes cap-ci a manager of cap-eval beside its creator, in Terraform's principal form, then ALREADY with no write;
+- the merge keeps every rule already there and retries a moved etag;
+- check shows TODO and leaves the rule set as it was;
+- the identities test now pins cap-eval's rule set too;
+- a refused read of cap-eval's set is a FIX naming Terraform, and the grants and the secret still run;
+- the rows read as sentences ("you hold …", "cap-ci holds …").
+- **Mutation probes**, each caught: no manager rule; a `users/` principal; the rules replaced instead of merged.
