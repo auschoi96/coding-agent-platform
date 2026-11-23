@@ -37,6 +37,8 @@ class Workspace:
 
     def mkdirs(self, path):
         self.calls.append(("mkdirs", path))
+        if "mkdirs" in self.fail:
+            raise self.fail["mkdirs"]
 
     def export(self, path, format=None):
         from databricks.sdk.errors import NotFound
@@ -1021,14 +1023,15 @@ def sdk_error(name):
 
 @pytest.mark.parametrize("files, fail, message", [
     ({}, {"export": "PermissionDenied"}, "can't be read (PermissionDenied), so the one-shot rule can't be checked"),
-    ({RECORD_AT: b"{not json"}, {}, "isn't JSON"),
-    ({RECORD_AT: b"\xff\xfe"}, {}, "isn't JSON"),
+    ({RECORD_AT: b"{not json"}, {}, "doesn't decode as JSON"),
+    ({RECORD_AT: b"\xff\xfe"}, {}, "doesn't decode as JSON"),
     ({RECORD_AT: b'["a list"]'}, {}, "isn't an install record cap-deploy wrote"),
     ("missing", {}, "isn't an install record cap-deploy wrote"),
     ("extra", {}, "isn't an install record cap-deploy wrote"),
     ("status", {}, "with a status of finished or started"),
     ({}, {"import": "ResourceAlreadyExists"}, "another run wrote the install record"),
     ({}, {"import": "PermissionDenied"}, "can't be written (PermissionDenied)"),
+    ({}, {"mkdirs": "PermissionDenied"}, "can't be written (PermissionDenied)"),
 ])
 def test_a_record_that_cant_be_read_or_written_stops_the_run_before_any_stage(kit, tools, tmp_path, files, fail, message):
     good = json.loads(record(kit))
@@ -1091,3 +1094,48 @@ def test_every_client_call_cap_deploy_makes_is_one_the_sdk_has():
         assert isinstance(prop, property), f"WorkspaceClient has no {service}"
         api = inspect.signature(prop.fget, eval_str=True).return_annotation
         assert callable(getattr(api, method, None)), f"{service} ({api.__name__}) has no {method}"
+
+
+class NotBase64(Workspace):
+    """An export whose content isn't base64."""
+
+    def export(self, path, format=None):
+        super().export(path, format)
+        return SimpleNamespace(content="not base64!")
+
+
+class Mangled(Workspace):
+    """A write that reads back as something else."""
+
+    def import_(self, path, content=None, format=None, overwrite=None):
+        super().import_(path, content, format, overwrite)
+        self.files[path] = self.files[path].replace(b'"started"', b'"finished"')
+
+
+class Deleted(Workspace):
+    """A record an admin deletes while this run's stages run."""
+
+    def export(self, path, format=None):
+        if self.seen and self.seen() > 1:
+            self.files.pop(path, None)
+        return super().export(path, format)
+
+
+def test_content_that_isnt_base64_is_refused(kit, tools, tmp_path):
+    with pytest.raises(SystemExit, match="doesn't decode as JSON"):
+        boot(kit, tools, tmp_path, NotBase64({RECORD_AT: record(kit)}))
+
+
+def test_a_record_that_doesnt_read_back_as_written_is_refused_before_any_stage(kit, tools, tmp_path):
+    runner = installed(kit)
+    with pytest.raises(SystemExit, match="doesn't read back as written"):
+        boot(kit, tools, tmp_path, Mangled(), runner=runner)
+    assert stage_commands(runner) == []
+
+
+def test_a_record_deleted_during_the_run_fails_it_and_isnt_written_again(kit, tools, tmp_path, capsys):
+    ws = Deleted()
+    rc, _, _ = boot(kit, tools, tmp_path, ws)
+
+    assert rc == 1 and '"failed": "install_record"' in capsys.readouterr().out
+    assert len(ws.writes) == 1 and RECORD_AT not in ws.files

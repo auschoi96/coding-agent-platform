@@ -500,7 +500,7 @@ def read_record(client, path: str) -> dict | None:
     try:
         record = json.loads(base64.b64decode(content or "", validate=True).decode("utf-8"))
     except ValueError:
-        refuse(f"the install record {path} isn't JSON")
+        refuse(f"the install record {path} doesn't decode as JSON")
     if not isinstance(record, dict) or set(record) != RECORD_FIELDS or record["status"] not in RECORD_STATUSES:
         refuse(f"{path} isn't an install record cap-deploy wrote: it needs exactly {', '.join(sorted(RECORD_FIELDS))}, with a status of "
                f"{' or '.join(sorted(RECORD_STATUSES))}")

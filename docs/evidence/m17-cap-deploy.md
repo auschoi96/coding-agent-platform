@@ -718,6 +718,12 @@ against cap-ci, which writes its own kit folder, or against workspace admins, wh
 catalog aren't something the bootstrap supports, and nothing here checks for it. The errors name the record's path, and so the kit
 folder; other kit errors already name it.
 
+**Installs made before this PR have no record** (the scratch workspace is the only one). The rule can't tell them from a first install,
+so their first bootstrap after this PR writes `started` with whatever release it runs, even though another release installed it. There,
+the record names the wrong release, and that first run's creates in the stages before evals go in under no rule. Evals' create-only
+refusal still stops it, because a new release updates the harbor Jobs' `--kit-commit`. Accepted for the scratch workspace only. Every
+install from this PR on starts with a record.
+
 **The API, checked on the scratch workspace first** (`~/.cap-dev/tmp/m17/oneshot-proof/apicheck/`, as the admin in their own home, a
 throwaway folder deleted afterwards and checked):
 - `mkdirs` makes the folder and is idempotent.
@@ -726,7 +732,7 @@ throwaway folder deleted afterwards and checked):
 - A second import without overwrite raises `ResourceAlreadyExists`, and with overwrite it replaces the file.
 - A missing file raises `ResourceDoesNotExist`, which is a `NotFound`.
 
-### Tests (`ops/tests/test_deploy.py`, 114 in all, 24 more)
+### Tests (`ops/tests/test_deploy.py`, 118 in all, 28 more)
 - **A first bootstrap** writes `started` after the values' `terraform console` and before any stage's first command, then `finished`
   after the last command. The formats are AUTO and RAW, and the folder is made.
 - **The same release** goes on: a `started` record is finished, keeping its `started_at`, and a `finished` record is left
@@ -734,14 +740,16 @@ throwaway folder deleted afterwards and checked):
 - **A resume** through telemetry writes nothing, and the record stays byte-identical. A first bootstrap of core alone leaves `started`.
 - **Another release** (started or finished) and **another environment** are refused with no stage command run and nothing written.
 - **A refused plan and a failed stage** both leave `started`, and the same release then finishes it.
-- **Unreadable, not JSON, not UTF-8, a list, a missing field, an extra field, an unknown status, a lost first-write race and a refused
-  write** are all refused before any stage, and the SDK error's text is never shown.
-- **A record replaced by another release during the run** fails it, and the other release's record is kept.
+- **Unreadable, not base64, not JSON, not UTF-8, a list, a missing field, an extra field, an unknown status, a lost first-write race, a
+  refused write, a refused `mkdirs` and a write that reads back as something else** are all refused before any stage, and the SDK
+  error's text is never shown.
+- **A record replaced by another release during the run** fails it, and the other release's record is kept. **A record deleted during
+  the run** fails it, and it isn't written again.
 - **Plan mode** never touches the Workspace API. **A kit folder** that's missing, empty or relative is refused.
 - **Every `client.<service>.<method>` in deploy.py** exists in the pinned SDK, by name.
-- **Mutation probes** (`~/.cap-dev/tmp/m17/oneshot-proof/mutate.py`), each caught:
+- **Mutation probes** (`~/.cap-dev/tmp/m17/oneshot-proof/mutate.py`, over the whole file, `mutants.txt`), each caught:
   - any record refused, including the same release's: 4 tests fail;
-  - the record written only at the end: 6 tests fail;
+  - the record written only at the end: 10 tests fail;
   - a prefix of the stages finishing the record: 2 tests fail.
 
 **Not covered on a real workspace by this PR's proof:** the `finished` write. The scratch workspace was installed by `a7854c1`'s
