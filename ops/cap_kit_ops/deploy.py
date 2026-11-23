@@ -103,7 +103,7 @@ def scrub(text: str, secrets: list[str]) -> list[str]:
 def package_commit() -> str | None:
     """The release commit this wheel was built for (ops/build_ops_wheel.py writes it); none in a source checkout."""
     path = HERE / "COMMIT"
-    return path.read_text().strip() if path.is_file() else None
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else None
 
 
 def no_git_above(path: Path) -> None:
@@ -402,7 +402,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         bindir, home = work / "bin", work / "home"
         bindir.mkdir()
         home.mkdir()
-        say("tools", **fetch_tools(bindir, tools or json.loads((HERE / "tools.json").read_text()), downloader))
+        say("tools", **fetch_tools(bindir, tools or json.loads((HERE / "tools.json").read_text(encoding="utf-8")), downloader))
 
         values = module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
         if values["problems"]:
