@@ -1,4 +1,5 @@
-"""cap-deploy: plan mode for the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2), and bootstrap mode for core (PR-2a-3a).
+"""cap-deploy: plan mode for the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2), and bootstrap mode for core (PR-2a-3a) and admin
+(PR-2a-3a-2).
 
 A run, as cap-ci on serverless:
 1. Unpack the release zip into a new folder with no .git at or above it (DABs looks for .git by walking up, so a release inside a
@@ -52,6 +53,12 @@ HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
 STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart's order: telemetry reads Terraform's views
 MODES = ["plan", "bootstrap"]
+# What bootstrap mode deploys so far, in deploy order. admin needs core first (its warehouse lookup is core's cap-evals); the terraform
+# stage, then `bundle run cap_admin` (the app's code, which needs Terraform's grants to read anything), arrive with PR-2a-3b.
+BOOTSTRAP_STAGES = [["core"], ["core", "admin"]]
+# bundles/admin/resources/app.yml's app: its name, and where a deploy syncs its source_code_path (../app) under the bundle root
+# (bundles/admin/databricks.yml's kit target: <kit_folder>/.bundle/cap-admin/<environment>). A test keeps them equal.
+ADMIN_APP, ADMIN_APP_SOURCE = "cap-admin", "files/app"
 MODULE = "infra/terraform/workspace/modules/bundle-vars"
 TERRAFORM = "infra/terraform/workspace"
 TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
@@ -288,6 +295,31 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
     return f"{bundle}_replan" if changes else ""
 
 
+def app_ready(client, host: str, bindir: Path, home: Path, kit: Path, variables: dict, runner) -> str:
+    """After admin's bootstrap stage, the app read back: its compute ACTIVE and its active deployment SUCCEEDED from the bundle's own
+    synced source. A first deploy creates the app, starts it and deploys its code (`lifecycle.started: true`), but the CLI saves the
+    app's state before the code deploy runs (bundle/direct/apply.go:93-108 @v1.26.0). So a first deploy whose code failed leaves an app
+    in state with no deployment, and every later plan is all skip: the plan can't show it. Returns the failed step, or ""."""
+    token = mint(client)
+    rc, out, err = runner(["databricks", "apps", "get", ADMIN_APP, "-o", "json"], clean_env(bindir, home, host, token), kit)
+    if rc:
+        say("admin_app", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:])
+        return "admin_app"
+    app = parsed(out, f"apps get {ADMIN_APP}")
+    deployment = app.get("active_deployment") or {}
+    expected = f"{variables.get('kit_folder')}/.bundle/{ADMIN_APP}/{variables.get('environment')}/{ADMIN_APP_SOURCE}"
+    found = {"compute": (app.get("compute_status") or {}).get("state"), "deployment": (deployment.get("status") or {}).get("state"),
+             "source_is_the_bundles": deployment.get("source_code_path") == expected}
+    ok = found == {"compute": "ACTIVE", "deployment": "SUCCEEDED", "source_is_the_bundles": True}
+    say("admin_app", ok=ok, **found)
+    if not ok:
+        say("admin_app_fix", reason=f"{ADMIN_APP} isn't running a deployment of the bundle's own source ({expected}): its first code deploy "
+                                     "failed, or it was stopped. Read its deployment logs, then delete the app and run the bootstrap again: "
+                                     "a bundle resource that's gone remotely plans as a create (bundle/direct/bundle_plan.go:372-376 "
+                                     "@v1.26.0), which the bootstrap allows")
+    return "" if ok else "admin_app"
+
+
 def terraform_summary(show: dict) -> tuple[dict[str, int], list[str]]:
     """A saved plan's counts per action, and the deletes, replaces and forgets by address (the bootstrap refuses those)."""
     counts: dict[str, int] = {}
@@ -355,7 +387,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--release-zip", required=True, help="The release zip (cap_ops.releases), written by build_wheel.py --write-release")
     p.add_argument("--release", required=True, help="Its published MANIFEST SHA-256, the release's anchor")
     p.add_argument("--env", required=True, help="The environment: config/<env>/kit.yaml")
-    p.add_argument("--mode", default="plan", help="plan, or bootstrap (core only, for now): deploy what the plan shows, then re-plan to 0")
+    p.add_argument("--mode", default="plan", help="plan, or bootstrap (core, or core and admin, for now): deploy what the plan creates, then "
+                                                  "re-plan to 0")
     p.add_argument("--stages", default=",".join(STAGES), help="Stages to run, comma-separated; they always run in deploy order")
     p.add_argument("--config", help="The environment's inputs (kit.yaml, coding-agent-config.json, kill-switch.json, client.json), put at "
                                     "config/<env>/: the folder the bootstrap wrote. Leave it out for an environment the release carries (dev)")
@@ -372,9 +405,9 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
     stages = a.stages.split(",")
     if not stages or any(s not in STAGES for s in stages):
         refuse(f"--stages {a.stages!r}: each must be one of {', '.join(STAGES)}")
-    if a.mode == "bootstrap" and stages != ["core"]:
-        refuse(f"--mode bootstrap runs --stages core only, for now (asked: {a.stages}): admin's bootstrap arrives with PR-2a-3a-2, the "
-               "terraform stage's with PR-2a-3b, and telemetry and evals read objects that stage creates")
+    if a.mode == "bootstrap" and [s for s in STAGES if s in stages] not in BOOTSTRAP_STAGES:
+        refuse(f"--mode bootstrap runs --stages core, or core,admin, for now (asked: {a.stages}): the terraform stage's bootstrap arrives "
+               "with PR-2a-3b, telemetry and evals read objects that stage creates, and admin needs core first")
     built_for = built_for or package_commit()
     if not built_for:
         refuse("this copy of cap-deploy has no COMMIT: run the wheel ops/build_ops_wheel.py built for the release")
@@ -422,6 +455,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                     return 1
                 continue
             failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner)
+            if not failed and a.mode == "bootstrap" and bundle == "admin":
+                failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
             if failed:
                 say("done", ok=False, failed=failed)
                 return 1

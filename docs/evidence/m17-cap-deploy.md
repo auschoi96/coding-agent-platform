@@ -414,3 +414,79 @@ separately if `prevent_destroy` holds it), then the bundle root.
 stop on a failure (`|| true`), so the listings are the check (`after-tidy.txt`, `after-owners.txt`): the volume holds only `config`,
 `config/prod/` the four inputs and `identities.json`, and the notebook folder doesn't exist. Core's objects stay for 2a-3a-2 and
 2a-3b.
+
+## PR-2a-3a-2: admin's bootstrap
+`--mode bootstrap` now runs `--stages core,admin` as well as `--stages core`, in deploy order. Any other set is still refused up front:
+terraform arrives with 2a-3b, and telemetry and evals read objects it creates. Design rev 3 (`~/.cap-dev/tmp/m17/pr2a3a2-design.md`),
+reviewed by the coach and, against the CLI v1.26.0 source, by the verifier.
+- **admin's stage is core's:** the plan may only create, that saved plan is deployed, and the re-plan must be all `skip`.
+- **What a first deploy does to the app** (`bundles/admin/resources/app.yml`: `cap-admin`, `lifecycle.started: true`): it creates the
+  app with its compute (`NoCompute = !started`, `bundle/direct/dresources/app.go:125-133`), then `WaitAfterCreate` runs `manageLifecycle`,
+  which deploys the code and waits for the deployment (`app.go:221-250, 345-355`; `bundle/appdeploy/app.go:82`).
+  So no `bundle run cap_admin` is needed for it. That run ships later code-only changes, and bundles.yml's order doesn't change.
+- **The app is read back after the stage** (`app_ready`), even with nothing to create. The CLI saves the app's state before the code
+  deploy (`bundle/direct/apply.go:93-108`), so a first deploy whose code failed leaves an app in state with no deployment, and every later
+  plan is all `skip`. The run fails unless `apps get cap-admin` shows compute ACTIVE and an active deployment SUCCEEDED from the bundle's
+  own synced source, `<kit_folder>/.bundle/cap-admin/<env>/files/app`. Only bootstrap mode reads it.
+- **A stopped app** plans an update against `started: true`, which the create-only rule refuses, and the read-back fails as well.
+- **The re-plan is the round trip's first test:** after the deploy it compares `config.command`, `source_code_path` and `git_source`
+  with what the deploy sent (`config.env` values aren't compared from CLI 1.24.0 on, `docs/evidence/m11-command-center.md`). A mismatch
+  fails the stage, and the fix would be in `bundles/admin`.
+- **The recovery, one path for every failure:** if the read-back fails or the re-plan isn't all `skip`, the app is deleted (under its own
+  go, recorded), and the bootstrap runs again. A bundle resource that's gone remotely plans as a `create`
+  (`bundle/direct/bundle_plan.go:372-376`), which the bootstrap allows. The failure message names this. Nothing is fixed in place.
+- **Cost:** the app runs from its deploy until it's removed. `app.yml` sets no `compute_size`, so it's the default Medium: 0.5 DBU an
+  hour, about 12 DBU a day (Databricks Apps compute sizes, docs.databricks.com). It isn't stopped in between: a stopped app is an
+  update the bootstrap refuses. 2a-3b's proof follows straight after. `system.billing.usage` lags by hours, so its actual usage is read
+  after that proof, filtered to this workspace and the app.
+- **What the app is given:** its env is the catalog, the kit folder, the warehouse ID, the environment, cap-probe's application ID and
+  AppKit's telemetry switch (`app.yml`), so its build and run logs have no secret to show. The proof's token check covers cap-deploy's
+  Job output, not the app's own logs.
+- 2a-3b depends on this: Terraform's `data "databricks_app" "admin"` (`command_center.tf:7-13`) needs the app.
+
+### Tests (`ops/tests/test_deploy.py`, 74 in all, 13 more)
+- `core,admin` in either order on the command line runs core, then admin (validate, plan, deploy, re-plan), each with its own bundle's
+  values;
+- a non-create in admin (the stopped-app update among them) stops before admin's deploy, after core deployed;
+- the read-back: one `apps get cap-admin` with the token and no bundle values. The run fails, with nothing deployed, when the app has
+  no deployment, is stopped, has a failed deployment, runs someone else's source, or doesn't exist;
+- plan mode never reads the app;
+- the app's name, its `source_code_path` and the bundle's root path are `bundles/admin`'s (a drift test);
+- refused up front: admin alone, core and terraform, and all stages.
+- **Mutation probes**, each caught: no read-back; the source not checked; the read-back in plan mode too.
+
+### Proof on the PR head (2026-11-23, `harness-deployment-v4`, as cap-ci; under Austin's approval of PR proofs there; PR #182)
+The release of head `9edb843` (anchor `bdc6abe1…`, 716 files), stored by the bootstrap's prepare (run `24798120253638`, as Austin): the two
+store rows DONE, every identity, access row and input ALREADY. Raw outputs: `~/.cap-dev/tmp/m17/admin-proof/`.
+- **Pre-flight check 3 now shows FIX** (`["cap_evals", "cap_gateway", "cap_images", "cap_obs", "cap_skills_beta", "cap_skills_stable",
+  "cap_traces"]`, 7): core's own schemas, which #181's proof showed are owned by cap-ci (`~/.cap-dev/tmp/m17/core-proof/after-owners.txt`);
+  their owners weren't read again here. That's the re-run case PR-4a-4 left open ("a re-run after
+  cap-deploy's first deploy will count the kit's own schemas"). The row doesn't block. Settling it is a follow-up for the bootstrap,
+  before PR-4b.
+
+**Before** (read-only, 15:20Z, `pre-check.txt`): no app `cap-admin`, no apps at all, and only core's bundle root under cap-ci's home.
+
+**Step 0, a plan-mode run of `core,admin`** (run `996730767845327`): SUCCESS. core planned 20 `skip`. admin's plan, by key: **exactly 2
+`create`**, `resources.apps.cap_admin` and `resources.apps.cap_admin.permissions`. Those were run 1's pass rule. It's also plan mode's
+first reading of real `bundle plan -o json` output. The admin bundle root exists afterwards (`after-list.txt`); it's the first
+command that could have made it, since `bundle validate` creates a bundle's root. It's on the removal list.
+
+**Run 1, the bootstrap of `core,admin`** (run `277468578035285`): SUCCESS, every rule met.
+- core: 20 `skip`, nothing to create, no deploy;
+- admin: exactly the 2 creates from step 0; the deploy of that saved plan ok; the **re-plan 2 `skip`** (the deploy's command and source
+  round-trip);
+- **the read-back ok:** compute ACTIVE, deployment SUCCEEDED, source the bundle's own;
+- done ok; 0 token-like strings.
+
+**Run 2, identical** (run `785350414890327`): SUCCESS. Both stages planned all `skip` and deployed nothing; the read-back ok; done ok; 0
+token-like strings.
+
+**The app afterwards** (read-only, 15:33Z, `after-list.txt`): `cap-admin`, created by cap-ci, compute ACTIVE, app RUNNING, its active
+deployment SUCCEEDED from `…/.bundle/cap-admin/prod/files/app`, compute size MEDIUM (0.5 DBU an hour). Its permissions: CAN_USE for the
+admin, CAN_MANAGE for its creator and for `admins`. cap-ci's bundle roots are `cap-core` and `cap-admin`.
+
+**The removal list gains** `resources.apps.cap_admin` and its `.permissions`, and the bundle root `/Users/<cap-ci>/.bundle/cap-admin`.
+The app runs until then, through 2a-3b's proof.
+
+**Afterwards:** the release copies, the uploaded zip and the imported notebook were removed. The listing (`after-tidy.txt`) shows the
+volume holding only `config`, and `config/prod/` holding the four inputs and `identities.json`.

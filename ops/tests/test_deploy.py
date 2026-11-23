@@ -51,6 +51,10 @@ def bundle_plan_json(actions: dict, first=False) -> str:
 
 
 UNCHANGED = {"resources.schemas.cap_gateway": "skip", "resources.volumes.clients": "skip"}
+# `apps get cap-admin` of an app running a deployment of the admin bundle's synced source (dev's shape, read 2026-11-23), for
+# admin_values()'s kit_folder and environment.
+APP = {"name": "cap-admin", "compute_status": {"state": "ACTIVE"}, "app_status": {"state": "RUNNING"},
+       "active_deployment": {"status": {"state": "SUCCEEDED"}, "source_code_path": "/Workspace/Users/ci/.bundle/cap-admin/dev/files/app"}}
 
 
 class Runner:
@@ -58,12 +62,13 @@ class Runner:
     plan call in turn), Lakebase with its endpoint and a new credential each time, and Terraform's init, plan and show; records every
     call, and the saved plan each `bundle deploy --plan` was given."""
 
-    def __init__(self, values, fail=None, stderr="", tf_plan_rc=0, show=None, endpoint=None, plans=None):
+    def __init__(self, values, fail=None, stderr="", tf_plan_rc=0, show=None, endpoint=None, plans=None, app="default"):
         self.values, self.fail, self.stderr, self.calls = values, fail, stderr, []
         self.tf_plan_rc, self.show, self.credentials = tf_plan_rc, show or SHOW, []
         self.endpoint = endpoint if endpoint is not None else {"status": {"hosts": {"host": STATE_HOST}}}
         self.plans = {b: list(p) for b, p in (plans or {}).items()}
         self.deployed: list[tuple[str, str]] = []
+        self.app = app if app != "default" else APP
 
     def __call__(self, cmd, env, cwd, stdin=""):
         self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
@@ -91,6 +96,8 @@ class Runner:
             if reply is None:  # this plan call fails
                 return 1, "", f"Error: plan failed\nAuthorization: Bearer {env.get('DATABRICKS_TOKEN', '')}\n"
             return 0, reply + "\n", ""
+        if cmd[:3] == ["databricks", "apps", "get"]:
+            return (0, json.dumps(self.app), "") if self.app is not None else (1, "", "Error: App with name cap-admin does not exist\n")
         if cmd[2] == "deploy":
             saved = Path(cmd[cmd.index("--plan") + 1])
             self.deployed.append((bundle, saved.read_text()))
@@ -273,8 +280,9 @@ def test_an_environment_the_release_doesnt_carry_needs_config(kit, tools, tmp_pa
 
 @pytest.mark.parametrize("case, message", [
     ("apply mode", "it's plan or bootstrap; apply arrives"),
-    ("bootstrap of all stages", "--mode bootstrap runs --stages core only"),
-    ("bootstrap of core and admin", "--mode bootstrap runs --stages core only"),
+    ("bootstrap of all stages", "--mode bootstrap runs --stages core, or core,admin"),
+    ("bootstrap of admin alone", "--mode bootstrap runs --stages core, or core,admin"),
+    ("bootstrap of core and terraform", "--mode bootstrap runs --stages core, or core,admin"),
     ("bad environment", "isn't an environment name"),
     ("underscore environment", "isn't an environment name"),
     ("unknown stage", "each must be one of"),
@@ -293,8 +301,10 @@ def test_plan_mode_refuses(kit, tools, tmp_path, case, message):
         args = ["--mode", "apply"]
     elif case == "bootstrap of all stages":
         args = ["--mode", "bootstrap"]
-    elif case == "bootstrap of core and admin":
-        args = ["--mode", "bootstrap", "--stages", "core,admin"]
+    elif case == "bootstrap of admin alone":
+        args = ["--mode", "bootstrap", "--stages", "admin"]
+    elif case == "bootstrap of core and terraform":
+        args = ["--mode", "bootstrap", "--stages", "core,terraform"]
     elif case == "bad environment":
         args = ["--env", "../prod"]
     elif case == "underscore environment":
@@ -605,4 +615,95 @@ def test_a_plan_is_never_printed_only_its_keys_and_actions(kit, tools, tmp_path,
     with pytest.raises(SystemExit) as refused:
         bootstrap(kit, tools, tmp_path, [plan])
     assert secret not in str(refused.value) + capsys.readouterr().out
+
+
+# PR-2a-3a-2: admin's bootstrap, after core.
+
+ADMIN = {"resources.apps.cap_admin": "create", "resources.apps.cap_admin.permissions": "create"}
+
+
+def test_bootstrap_of_core_and_admin_deploys_each_in_order(kit, tools, tmp_path):
+    runner = Runner(admin_values(kit["commit"]), plans={"core": [bundle_plan_json(CREATED)],
+                                                   "admin": [bundle_plan_json(ADMIN), bundle_plan_json({k: "skip" for k in ADMIN})]})
+    rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "admin,core", runner=runner, work_root=tmp_path)
+
+    assert rc == 0
+    assert [(c["cwd"].name, c["cmd"][2]) for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]] == [
+        ("core", "validate"), ("core", "plan"),  # core has nothing to create: no deploy
+        ("admin", "validate"), ("admin", "plan"), ("admin", "deploy"), ("admin", "plan")]
+    assert runner.deployed == [("admin", bundle_plan_json(ADMIN) + "\n")]
+    admin = [c for c in runner.calls if c["cwd"].name == "admin"]
+    assert set(admin[0]["env"]) == BUNDLE_KEYS | {f"BUNDLE_VAR_{k}" for k in admin_values(kit["commit"])["vars"]["admin"]}
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_non_create_in_admin_stops_before_admins_deploy(kit, tools, tmp_path):
+    runner = Runner(values(kit["commit"]), plans={"core": [bundle_plan_json(CORE), bundle_plan_json(CREATED)],
+                                                   "admin": [bundle_plan_json({**ADMIN, "resources.apps.cap_admin": "update"})]})
+    with pytest.raises(SystemExit, match=re.escape("admin: a bootstrap's plan only creates")):
+        deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
+
+    assert [b for b, _ in runner.deployed] == ["core"]  # core went first and deployed; admin's deploy never ran
+    assert not list(tmp_path.iterdir())
+
+
+def admin_values(commit):
+    v = values(commit)
+    v["vars"]["admin"].update(kit_folder="/Workspace/Users/ci", environment="dev")
+    return v
+
+
+def test_bootstrap_reads_the_app_back_after_admins_stage(kit, tools, tmp_path, capsys):
+    runner = Runner(admin_values(kit["commit"]), plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]})
+    rc, runner, client = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
+
+    assert rc == 0
+    get = [c for c in runner.calls if c["cmd"][:3] == ["databricks", "apps", "get"]]
+    assert len(get) == 1 and get[0]["cmd"] == ["databricks", "apps", "get", "cap-admin", "-o", "json"]
+    assert get[0]["env"]["DATABRICKS_TOKEN"] == client.minted[-1] and not any(k.startswith("BUNDLE_VAR_") for k in get[0]["env"])
+    assert '"step": "admin_app", "t"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("app, why", [
+    ({**APP, "active_deployment": None}, "no deployment: its first code deploy failed, and the plan is all skip"),
+    ({**APP, "compute_status": {"state": "STOPPED"}}, "stopped"),
+    ({**APP, "active_deployment": {"status": {"state": "FAILED"}, "source_code_path": APP["active_deployment"]["source_code_path"]}},
+     "its deployment failed"),
+    ({**APP, "active_deployment": {"status": {"state": "SUCCEEDED"}, "source_code_path": "/Workspace/Users/someone/app"}},
+     "running someone else's source"),
+    (None, "no app"),
+])
+def test_an_app_not_running_the_bundles_deployment_fails_the_bootstrap_even_with_nothing_to_create(kit, tools, tmp_path, capsys, app, why):
+    runner = Runner(admin_values(kit["commit"]), app=app,
+                    plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]})
+    rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
+
+    assert rc == 1, why
+    out = capsys.readouterr().out
+    assert '"failed": "admin_app"' in out and runner.deployed == []
+
+
+def test_plan_mode_never_reads_the_app(kit, tools, tmp_path):
+    _, runner, _ = deploy_run(kit, tools, "--stages", "core,admin", runner=Runner(values(kit["commit"]), app=None), work_root=tmp_path)
+    assert not any(c["cmd"][:2] == ["databricks", "apps"] for c in runner.calls)
+
+
+def test_the_apps_name_and_source_are_the_admin_bundles(kit):
+    app = (REPO / "bundles/admin/resources/app.yml").read_text()
+    assert f"\n      name: {kit['deploy'].ADMIN_APP}\n" in app and "\n      source_code_path: ../app\n" in app
+    assert kit["deploy"].ADMIN_APP_SOURCE == "files/app"
+    root = (REPO / "bundles/admin/databricks.yml").read_text()
+    assert "root_path: ${var.kit_folder}/.bundle/${bundle.name}/${var.environment}" in root and "name: cap-admin" in root
+
+
+@pytest.mark.parametrize("env, reported, ok", [("prod", "prod", True), ("prod", "dev", False)])
+def test_the_read_back_expects_the_environments_own_bundle_root(kit, tools, tmp_path, env, reported, ok):
+    """A kit environment's root path ends in its own name (bundles/admin's kit target), so prod's app must run prod's source."""
+    v = admin_values(kit["commit"])
+    v["vars"]["admin"]["environment"] = env
+    app = {**APP, "active_deployment": {"status": {"state": "SUCCEEDED"},
+                                        "source_code_path": f"/Workspace/Users/ci/.bundle/cap-admin/{reported}/files/app"}}
+    runner = Runner(v, app=app, plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]})
+    rc, _, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
+    assert rc == (0 if ok else 1)
 
