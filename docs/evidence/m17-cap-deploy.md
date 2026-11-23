@@ -372,3 +372,41 @@ cap-deploy removes in `finally`; the task's disk can't be read afterwards, so th
 - **Mutation probes**, each caught: deploying a fresh plan instead of the saved one; `--auto-approve`; updates allowed; no re-plan;
   the re-plan's changes ignored; deploying with nothing to create; bootstrap of any stage; an unknown action accepted; a state-only
   delete let through.
+
+### Proof on the PR head (2026-11-23, `harness-deployment-v4`, as cap-ci; under Austin's approval of PR proofs there; PR #181)
+The release of head `2db7e39` (anchor `0233fec8…`, 708 files). The bootstrap's prepare (run `590493496284115`, as Austin) stored it and
+cap-deploy's wheel in `releases/0233fec8…/`. Every identity, access row and input was ALREADY, and there was no FIX or STOP. Then two
+one-time submits as cap-ci (`run_as`, serverless environment 4), each `--mode bootstrap --stages core --config …/config/prod`.
+
+**Before run 1** (read-only, as Austin, 14:59Z; `pre-check.txt`): only the Starter warehouse, stopped; no Lakebase project; schemas
+`cap_ops`, `cap_secrets`, `information_schema`; cap-ci's home holds only the platform's own `.db_internal` and `.conversations`; no `cap-`
+experiment. So none of core's objects existed, and the proof could start.
+
+**Run 1** (run `722194593393626`): SUCCESS, every pass rule met.
+- identity cap-ci; the release checked (708 files, commit `2db7e39`); the four inputs from the folder; CLI 1.26.0 and Terraform 1.17.1
+  checked against `tools.json`; target `kit`, no problems; core validated.
+- **The plan: exactly 20 `create`, nothing else,** by key (the four children as the files predicted):
+  - `resources.schemas.`: `cap_gateway`, `cap_obs`, `cap_traces`, `cap_skills_beta`, `cap_skills_stable`, `cap_evals_schema`,
+    `cap_images`;
+  - `resources.volumes.harbor_runs`, `resources.volumes.evals_code` and `resources.volumes.evals_code.grants`;
+  - `resources.experiments.cap_coding_agents` and `resources.experiments.cap_evals`, each with `.permissions`;
+  - `resources.model_services.`: `coding_default`, `coding_fast`, `coding_codex`;
+  - `resources.sql_warehouses.cap_evals_warehouse` and its `.permissions`;
+  - `resources.postgres_projects.cap_tfstate_project`.
+- **The deploy of that saved plan succeeded,** so the CLI's loader took the file as cap-deploy wrote it (newline included).
+- **The re-plan: exactly 20 `skip`.** Done ok.
+- 0 token-like strings in the Job's logs and output.
+
+**Run 2, the same release and inputs** (run `206768239712927`): SUCCESS. The plan was exactly 20 `skip`, so "nothing to create": no
+deploy and no re-plan ran. Done ok, 0 token-like strings.
+
+**What core made** (read-only listing afterwards, `after-list.txt`): the 7 schemas (owner cap-ci); `cap_evals.harbor_runs` and
+`cap_evals.evals_code`; the experiments `/Users/<cap-ci>/cap-coding-agents` and `/Users/<cap-ci>/cap-evals`; the model services
+`cap_gateway.coding_default`, `coding_fast` and `coding_codex`; the `cap-evals` warehouse (created RUNNING, as the cost note expected,
+`auto_stop_mins: 5`); `projects/cap-tfstate`; and the bundle root `/Users/<cap-ci>/.bundle/cap-core`.
+
+**The removal list, for the cleanup after 2a-3c (its own go):** the 20 keys above, as a core `bundle destroy` as cap-ci (`cap-tfstate`
+separately if `prevent_destroy` holds it), then the bundle root.
+
+**Afterwards:** the release copies (`releases/0233fec8…/`), the uploaded zip and the imported notebook were removed, and the listing
+confirmed it. `config/prod/` keeps the four inputs and `identities.json`. Core's objects stay for 2a-3a-2 and 2a-3b.
