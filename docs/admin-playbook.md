@@ -170,6 +170,13 @@ has no error-code column), or the budget block (its response is undocumented). T
      `regression` stops it, and so does `incomplete` until a rerun gives a verdict. (Codex evals are paused, section 7, so don't measure it with `cap_harbor_codex`.) Then run the as-shipped suite
      (`suite=suites/calibrated.yaml`) with the candidate and `baseline_run_ids` set to the last canary, so a skill that helps its own tasks
      doesn't hurt the rest.
+
+     Steps 2 and 3 can also run side by side in one Job run, with the parameter `arms`:
+     - for example, step 2's parameters plus `arms=[{"name": "next", "skills": "skills/<name>/v<N+1>"}]`;
+     - each arm is its own run, with its own rows (`labels.arm`, `labels.comparison`): `job-<run ID>` for the setup you passed,
+       `job-<run ID>-next` for the candidate;
+     - for now the `gate` task judges only the first, so step 3's run is still the verdict;
+     - arms run local-task suites only, not the calibrated one yet.
   4. **Stage it:** a pull request that puts the new name in `config/staging/` (and, for an MCP server, the allowlists in the staging
      files). CI publishes the config; staging machines without MDM get it within 15 minutes (the updater runs `ug configure`; a new
      MCP server's allowlists wait for each developer's `sudo`), MDM devices at the next daily run (where Claude Code takes

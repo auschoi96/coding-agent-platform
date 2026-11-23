@@ -3,6 +3,7 @@
 Harbor's own job telemetry goes to PostHog, so the Jobs turn it off (HARBOR_TELEMETRY=0) and keep the record on Databricks instead: the
 variant as params, outcome counts, rewards, Harbor's pass@k and tokens as metrics, and Harbor's job config, lock and result files as
 artifacts. Counts come from cap_evals.harbor_trials, so they match the results table. One run per Harbor job: a Job repair doesn't log twice.
+A Job run with arms (cap_harbor/arms.py) is one Harbor job per arm, so it gets one MLflow run per arm, tagged with the arm and the comparison.
 """
 
 import argparse
@@ -11,6 +12,7 @@ from collections import Counter
 from pathlib import Path
 
 import mlflow
+from cap_harbor.arms import CURRENT, expand
 from pyspark.sql import SparkSession
 
 
@@ -23,22 +25,35 @@ def main() -> None:
     a = p.parse_args()
 
     spark = SparkSession.builder.getOrCreate()
-    rows = spark.sql(f"SELECT * FROM {a.table} WHERE run_id = :run", args={"run": a.run_id}).collect()
-    if not rows:
-        raise RuntimeError(f"No rows for {a.run_id} in {a.table}: the harbor task recorded nothing (see its output)")
-
     mlflow.set_tracking_uri("databricks")
     experiment = mlflow.set_experiment(a.experiment)
-    if done := mlflow.search_runs([experiment.experiment_id], filter_string=f"tags.`harbor.run` = '{a.run_id}'", output_format="list"):
-        print(a.run_id, "already logged as MLflow run", done[0].info.run_id)
-        return
+    run_ids = expand(Path(a.volume), [a.run_id])
+    # Every arm is logged before any missing one fails the task, so one arm that recorded nothing doesn't hide the others.
+    missing = [run_id for run_id in run_ids
+               if not log_one(spark, experiment, a, run_id, {} if len(run_ids) == 1 else arm_tags(a.run_id, run_id))]
+    if missing:
+        raise RuntimeError(f"No rows for {', '.join(missing)} in {a.table}: the harbor task recorded nothing for them (see its output)")
+
+
+def arm_tags(comparison: str, run_id: str) -> dict:
+    return {"arms.comparison": comparison, "arms.arm": CURRENT if run_id == comparison else run_id.removeprefix(f"{comparison}-")}
+
+
+def log_one(spark, experiment, a, run_id: str, extra_tags: dict) -> bool:
+    """One Harbor job as one MLflow run; False when the table has no rows for it."""
+    rows = spark.sql(f"SELECT * FROM {a.table} WHERE run_id = :run", args={"run": run_id}).collect()
+    if not rows:
+        return False
+    if done := mlflow.search_runs([experiment.experiment_id], filter_string=f"tags.`harbor.run` = '{run_id}'", output_format="list"):
+        print(run_id, "already logged as MLflow run", done[0].info.run_id)
+        return True
 
     first = rows[0]
     valid = [r for r in rows if r.reward_valid]
     passed = [r for r in valid if (r.reward or 0) >= 1]
     tasks = {r.task_name for r in rows}
     # The run directory also holds excluded/ (trials a resume replaced).
-    job_dir = next((d for d in sorted((Path(a.volume) / a.run_id).iterdir()) if (d / "config.json").exists()), None)
+    job_dir = next((d for d in sorted((Path(a.volume) / run_id).iterdir()) if (d / "config.json").exists()), None)
     lock = json.loads((job_dir / "lock.json").read_text()) if job_dir and (job_dir / "lock.json").exists() else {}
     stats = json.loads((job_dir / "result.json").read_text()).get("stats", {}) if job_dir and (job_dir / "result.json").exists() else {}
 
@@ -82,18 +97,19 @@ def main() -> None:
         "attempts_per_task": max(Counter(t["task"]["name"] for t in lock["trials"]).values()) if lock.get("trials") else None,
     }
     tags = {
-        "harbor.run": a.run_id,
+        "harbor.run": run_id,
         "harbor.version": (lock.get("harbor") or {}).get("version"),
         "harbor.commit": (lock.get("harbor") or {}).get("git_commit_hash"),
         "exception_types": ",".join(sorted({r.exception_type for r in rows if r.exception_type})),
     }
-    with mlflow.start_run(run_name=a.run_id, tags={k: v for k, v in tags.items() if v}) as run:
+    with mlflow.start_run(run_name=run_id, tags={k: v for k, v in {**tags, **extra_tags}.items() if v}) as run:
         mlflow.log_params({k: v for k, v in params.items() if v is not None})
         mlflow.log_metrics(metrics)
         for name in ("config.json", "lock.json", "result.json"):
             if job_dir and (job_dir / name).exists():
                 mlflow.log_artifact(str(job_dir / name), "harbor")
-    print(a.run_id, "logged as MLflow run", run.info.run_id, json.dumps(metrics))
+    print(run_id, "logged as MLflow run", run.info.run_id, json.dumps(metrics))
+    return True
 
 
 if __name__ == "__main__":

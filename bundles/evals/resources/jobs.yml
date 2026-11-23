@@ -64,6 +64,13 @@ resources:
         # replaces its shipped version); none: only the candidates above. A change to the published set is judged like a policy change.
         - name: shipped_components
           default: config
+        # Candidate setups run beside this one in the same Job run (M16 PR-I1, evals/harbor/cap_harbor/arms.py), as a JSON list such as
+        # [{"name": "v2", "skills": "skills/release-notes/v2"}]: each has a name ([a-z][a-z0-9-]*) and any of model, skills, mcp_servers
+        # (overriding the parameters above) and variant (default arm:<name>, after this run's variant as <variant>+arm:<name>). This setup
+        # stays the run job-<run id>, the one the gate judges; each candidate is the run job-<run id>-<name>, with its own rows and MLflow
+        # run. At most 3; local-task suites only for now (not the calibrated default). Empty: no candidates.
+        - name: arms
+          default: ""
       environments:
         # Every environment installs the kit's wheel (artifact kit_evals in databricks.yml) from the evals_code volume: each task runs its
         # script from the installed copy (cap_kit_evals.run), so no task reads /Workspace, where serverless reads can fail for hours on a
@@ -195,6 +202,8 @@ resources:
               - "{{job.parameters.mcp_servers}}"
               - --shipped-components
               - "{{job.parameters.shipped_components}}"
+              - --arms
+              - "{{job.parameters.arms}}"
               - --run-id
               - job-{{job.run_id}}
               - --volume
