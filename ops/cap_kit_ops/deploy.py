@@ -55,7 +55,7 @@ STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart'
 MODES = ["plan", "bootstrap"]
 # What bootstrap mode deploys so far, in deploy order. admin needs core first (its warehouse lookup is core's cap-evals); the terraform
 # stage, then `bundle run cap_admin` (the app's code, which needs Terraform's grants to read anything), arrive with PR-2a-3b.
-BOOTSTRAP_STAGES = [["core"], ["core", "admin"]]
+BOOTSTRAP_STAGES = [["core"], ["core", "admin"], ["core", "admin", "terraform"]]
 # bundles/admin/resources/app.yml's app: its name, and where a deploy syncs its source_code_path (../app) under the bundle root
 # (bundles/admin/databricks.yml's kit target: <kit_folder>/.bundle/cap-admin/<environment>). A test keeps them equal.
 ADMIN_APP, ADMIN_APP_SOURCE = "cap-admin", "files/app"
@@ -320,23 +320,45 @@ def app_ready(client, host: str, bindir: Path, home: Path, kit: Path, variables:
     return "" if ok else "admin_app"
 
 
-def terraform_summary(show: dict) -> tuple[dict[str, int], list[str]]:
-    """A saved plan's counts per action, and the deletes, replaces and forgets by address (the bootstrap refuses those)."""
-    counts: dict[str, int] = {}
-    destructive = []
+def terraform_changes(show: dict) -> dict[str, str | None]:
+    """A saved plan's action per address (None: nothing happens to it). An action Terraform names that cap-deploy doesn't know stops the
+    run."""
+    changes: dict[str, str | None] = {}
     for change in show.get("resource_changes", []):
         actions = tuple(change.get("change", {}).get("actions", []))
         if actions not in TF_ACTIONS:
             refuse(f"terraform plan: {change.get('address')} has actions {list(actions)}, which cap-deploy doesn't know: stopping, not guessing")
-        kind = TF_ACTIONS[actions]
+        changes[change["address"]] = TF_ACTIONS[actions]
+    return changes
+
+
+def terraform_summary(show: dict) -> tuple[dict[str, int], list[str]]:
+    """A saved plan's counts per action, and the deletes, replaces and forgets by address (the bootstrap refuses those)."""
+    return change_counts(terraform_changes(show))
+
+
+def change_counts(changes: dict[str, str | None]) -> tuple[dict[str, int], list[str]]:
+    counts: dict[str, int] = {}
+    for kind in changes.values():
         if kind:
             counts[kind] = counts.get(kind, 0) + 1
-        if kind in DESTRUCTIVE:
-            destructive.append(f"{kind} {change['address']}")
-    return counts, sorted(destructive)
+    return counts, sorted(f"{kind} {address}" for address, kind in changes.items() if kind in DESTRUCTIVE)
 
 
-def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner) -> bool:
+def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner,
+                    mode: str = "plan") -> bool:
+    """infra/terraform/workspace against the environment's state: init, plan -out, show -json. In bootstrap mode it goes on:
+    - **the plan may only create** (or read a data source, or leave a resource alone): the state is a new environment's, so an update,
+      delete, replace or forget means it isn't. They're refused before the apply, by address;
+    - **that saved plan is applied** (`apply <planfile>`: Terraform refuses a saved plan the state has moved past). The plan holds no
+      ephemeral value, so the token comes from the environment again;
+    - **one creates-only retry** if the apply fails (clean room 3: the six managed tables failed with only "statement failed to execute",
+      and a second apply made them): a new plan, applied only if every change is a create, or a replace, at an address the first plan
+      created. A replace there is this run's own partial object, which Terraform taints when a provider saved one on a failed create
+      (terraform v1.17.1 node_resource_apply_instance.go:293-338): nothing that existed before the run can be deleted. A retry plan with
+      nothing to create applies nothing;
+    - **then the plan must show no changes** (`plan -detailed-exitcode` exits 0), whatever happened before, a run with nothing to
+      create included."""
     token = mint(client)
     rc, out, err = runner(["databricks", "postgres", "get-endpoint", TFSTATE_ENDPOINT, "-o", "json"], clean_env(bindir, home, host, token), kit)
     if rc:
@@ -348,37 +370,105 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
     say("terraform_state", ok=True, host=state_host, schema=f"cap_workspace_{environment}")
     plugins, plan_file = work / "plugins", work / "tfplan"
     plugins.mkdir()
-    for step, cmd in (
-        ("init", ["terraform", "init", "-input=false", "-no-color", "-lockfile=readonly",
-                  f"-backend-config=schema_name=cap_workspace_{environment}"]),
-        ("plan", ["terraform", "plan", "-input=false", "-no-color", "-lock-timeout=120s", "-detailed-exitcode", f"-out={plan_file}"]),
-        ("show", ["terraform", "show", "-json", "-no-color", str(plan_file)]),
-    ):
+
+    def tf(step: str, cmd: list[str]) -> tuple[int, str, str, list[str]] | None:
+        """One terraform command with a token and a Lakebase credential asked for just before it: its exit code, stdout, stderr and
+        the secrets to scrub from anything printed. None if there's no credential."""
         token = mint(client)
         rc, out, err = runner(["databricks", "postgres", "generate-database-credential", TFSTATE_ENDPOINT, "-o", "json"],
                               clean_env(bindir, home, host, token), kit)
         credential = parsed(out, "postgres generate-database-credential").get("token") if rc == 0 else None
         if not credential:
             say(f"terraform_{step}", ok=False, reason="no Lakebase credential", tail=scrub(out + err, [token])[-10:])
-            return False
+            return None
         env = {**clean_env(bindir, home, host, token), "TF_VAR_environment": environment, "TF_VAR_ci_token": token,
                "PGPASSWORD": credential, "PG_CONN_STR": f"postgres://{ci}@{state_host}:5432/databricks_postgres?sslmode=verify-full",
                "TF_PLUGIN_CACHE_DIR": str(plugins)}
         rc, out, err = runner(cmd, env, kit / TERRAFORM)
-        secrets = [token, credential]
-        if step == "plan" and rc in (0, 2):  # -detailed-exitcode: 0 no changes, 2 changes, 1 error
-            # Only the summary line: a plan's text shows changed resources' attributes, the part of its output most likely to grow.
-            summary = [line for line in scrub(out, secrets) if line.startswith(("Plan: ", "No changes"))]
-            say("terraform_plan", ok=True, changes=rc == 2, summary=summary[-1:])
-            continue
+        return rc, out, err, [token, credential]
+
+    def plan(step: str, out_file: Path | None) -> int | None:
+        """plan -detailed-exitcode: 0 no changes, 2 changes, None an error (reported)."""
+        cmd = ["terraform", "plan", "-input=false", "-no-color", "-lock-timeout=120s", "-detailed-exitcode"]
+        done = tf("plan", cmd + ([f"-out={out_file}"] if out_file else []))
+        if done is None:
+            return None
+        rc, out, err, secrets = done
+        if rc not in (0, 2):
+            say(f"terraform_{step}", ok=False, rc=rc, tail=scrub(out + err, secrets)[-30:])
+            return None
+        # Only the summary line: a plan's text shows changed resources' attributes, the part of its output most likely to grow.
+        summary = [line for line in scrub(out, secrets) if line.startswith(("Plan: ", "No changes"))][-1:]
+        say(f"terraform_{step}", ok=True, changes=rc == 2, summary=summary)
+        return rc
+
+    def show(step: str, out_file: Path) -> dict | None:
+        done = tf("show", ["terraform", "show", "-json", "-no-color", str(out_file)])
+        if done is None:
+            return None
+        rc, out, err, secrets = done
         if rc:
             say(f"terraform_{step}", ok=False, rc=rc, tail=scrub(out + err, secrets)[-30:])
+            return None
+        # stdout parsed, never printed: a plan's JSON holds the values it would write
+        changes = terraform_changes(parsed(out, "terraform show -json (the plan can't be read)"))
+        counts, destructive = change_counts(changes)
+        # Addresses and actions only, never values; "unchanged" counts the resources the state already holds as planned.
+        say(f"terraform_{step}", plan=counts, unchanged=sum(1 for kind in changes.values() if kind is None), destructive=destructive,
+            changes=sorted(f"{kind} {address}" for address, kind in changes.items() if kind))
+        return changes
+
+    def apply(step: str, out_file: Path) -> bool:
+        done = tf("apply", ["terraform", "apply", "-input=false", "-no-color", "-lock-timeout=120s", str(out_file)])
+        if done is None:
             return False
-        if step == "show":  # parsed, never printed: a plan's JSON holds the values it would write
-            counts, destructive = terraform_summary(parsed(out, "terraform show -json (the plan can't be read)"))
-            say("terraform_summary", plan=counts, destructive=destructive)
-        else:
-            say(f"terraform_{step}", ok=True)
+        rc, out, err, secrets = done
+        say(f"terraform_{step}", ok=rc == 0, **({} if rc == 0 else {"rc": rc, "tail": scrub(out + err, secrets)[-30:]}))
+        return rc == 0
+
+    done = tf("init", ["terraform", "init", "-input=false", "-no-color", "-lockfile=readonly",
+                       f"-backend-config=schema_name=cap_workspace_{environment}"])
+    if done is None:
+        return False
+    if done[0]:
+        say("terraform_init", ok=False, rc=done[0], tail=scrub(done[1] + done[2], done[3])[-30:])
+        return False
+    say("terraform_init", ok=True)
+    if plan("plan", plan_file) is None:
+        return False
+    changes = show("summary", plan_file)
+    if changes is None:
+        return False
+    if mode == "plan":
+        return True
+    others = sorted(f"{kind} {address}" for address, kind in changes.items() if kind not in (None, "create", "read"))
+    if others:
+        refuse(f"terraform: a bootstrap's plan only creates, and this one would also: {'; '.join(others)}. The state isn't a new "
+               f"environment's (cap_workspace_{environment})")
+    creates = {address for address, kind in changes.items() if kind == "create"}
+    if not creates:
+        say("terraform_apply", ok=True, skipped="nothing to create")
+    elif not apply("apply", plan_file):
+        retry_file = work / "tfplan-retry"
+        if plan("retry_plan", retry_file) is None:
+            return False
+        again = show("retry_summary", retry_file)
+        if again is None:
+            return False
+        extra = sorted(f"{kind} {address}" for address, kind in again.items()
+                       if kind not in (None, "read") and not (kind in ("create", "replace") and address in creates))
+        if extra:
+            refuse(f"terraform: the retry's plan does more than create what the first plan created: {'; '.join(extra)}")
+        retry = sorted(f"{kind} {address}" for address, kind in again.items() if kind in ("create", "replace"))
+        say("terraform_retry", changes=retry)
+        if retry and not apply("retry_apply", retry_file):
+            return False
+    rc = plan("final_plan", None)
+    if rc is None:
+        return False
+    if rc != 0:
+        say("terraform_final_plan", ok=False, reason="the plan after the apply isn't empty")
+        return False
     return True
 
 
@@ -450,7 +540,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
 
         for bundle in [s for s in STAGES if s in stages]:
             if bundle == "terraform":
-                if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner):
+                if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode):
                     say("done", ok=False, failed="terraform")
                     return 1
                 continue

@@ -62,13 +62,17 @@ class Runner:
     plan call in turn), Lakebase with its endpoint and a new credential each time, and Terraform's init, plan and show; records every
     call, and the saved plan each `bundle deploy --plan` was given."""
 
-    def __init__(self, values, fail=None, stderr="", tf_plan_rc=0, show=None, endpoint=None, plans=None, app="default"):
+    def __init__(self, values, fail=None, stderr="", tf_plan_rc=0, show=None, endpoint=None, plans=None, app="default", tf_plans=None,
+                 shows=None, applies=None):
         self.values, self.fail, self.stderr, self.calls = values, fail, stderr, []
         self.tf_plan_rc, self.show, self.credentials = tf_plan_rc, show or SHOW, []
         self.endpoint = endpoint if endpoint is not None else {"status": {"hosts": {"host": STATE_HOST}}}
         self.plans = {b: list(p) for b, p in (plans or {}).items()}
         self.deployed: list[tuple[str, str]] = []
         self.app = app if app != "default" else APP
+        # Terraform in turn: each plan's -detailed-exitcode, each show's JSON, each apply's exit code (else tf_plan_rc, show, 0)
+        self.tf_plans, self.shows, self.applies = list(tf_plans or []), list(shows or []), list(applies or [])
+        self.sequenced = bool(tf_plans or shows or applies)  # without them, plan mode's tests see the plan text they always have
 
     def __call__(self, cmd, env, cwd, stdin=""):
         self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
@@ -81,10 +85,18 @@ class Runner:
             return 0, json.dumps({"token": self.credentials[-1]}), ""
         if cmd[0] == "terraform":
             if cmd[1] == "plan":
-                return self.tf_plan_rc, "Plan: 0 to add, 0 to change, 0 to destroy.\n" if self.tf_plan_rc != 1 else "", \
-                    f"Error: boom {env.get('PGPASSWORD')}\n" if self.tf_plan_rc == 1 else ""
+                if not self.sequenced:
+                    return self.tf_plan_rc, "Plan: 0 to add, 0 to change, 0 to destroy.\n" if self.tf_plan_rc != 1 else "", \
+                        f"Error: boom {env.get('PGPASSWORD')}\n" if self.tf_plan_rc == 1 else ""
+                rc = self.tf_plans.pop(0)
+                text = {0: "No changes. Your infrastructure matches the configuration.\n", 2: "Plan: 3 to add, 0 to change, 0 to destroy.\n"}
+                return rc, text.get(rc, ""), f"Error: boom {env.get('PGPASSWORD')}\n" if rc == 1 else ""
             if cmd[1] == "show":
-                return 0, json.dumps(self.show), ""
+                return 0, json.dumps(self.shows.pop(0) if self.shows else self.show), ""
+            if cmd[1] == "apply":
+                rc = self.applies.pop(0) if self.applies else 0
+                return (rc, "Apply complete! Resources: 3 added, 0 changed, 0 destroyed.\n", "") if rc == 0 else \
+                    (rc, "", f"Error: cannot create sql table: statement failed to execute: FAILED\nPGPASSWORD={env.get('PGPASSWORD')}\n")
             return 0, "Terraform has been successfully initialized!\n", ""
         bundle = Path(cwd).name
         if self.fail and self.fail == (bundle, cmd[2]):
@@ -706,4 +718,113 @@ def test_the_read_back_expects_the_environments_own_bundle_root(kit, tools, tmp_
     runner = Runner(v, app=app, plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]})
     rc, _, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
     assert rc == (0 if ok else 1)
+
+
+# PR-2a-3b: the terraform stage's bootstrap.
+
+def tf_show(**actions):
+    """A `terraform show -json` with each address's actions (create, read, no-op, update, delete, ...)."""
+    names = {"create": ["create"], "read": ["read"], "noop": ["no-op"], "update": ["update"], "delete": ["delete"],
+             "replace": ["delete", "create"], "forget": ["forget"]}
+    return {"resource_changes": [{"address": a.replace("__", "."), "change": {"actions": names[k]}} for a, k in actions.items()]}
+
+
+FIRST = tf_show(databricks_sql_table__harbor_trials="create", databricks_sql_table__ci_runs="create", databricks_grant__catalog_ci="create",
+                data__databricks_group__admins="read")
+
+
+def tf_bootstrap(kit, tools, tmp_path, **runner):
+    r = Runner(admin_values(kit["commit"]), plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]},
+               **runner)
+    return deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin,terraform", runner=r, work_root=tmp_path)
+
+
+def tf_calls(runner):
+    return [c for c in runner.calls if c["cmd"][0] == "terraform" and "console" not in c["cmd"]]
+
+
+def test_bootstrap_applies_the_terraform_plan_it_checked_then_plans_to_nothing(kit, tools, tmp_path, capsys):
+    rc, runner, client = tf_bootstrap(kit, tools, tmp_path, shows=[FIRST], tf_plans=[2, 0])
+
+    assert rc == 0
+    calls = tf_calls(runner)
+    assert [c["cmd"][1] for c in calls] == ["init", "plan", "show", "apply", "plan"]
+    saved = next(a for a in calls[1]["cmd"] if a.startswith("-out=")).removeprefix("-out=")
+    assert calls[3]["cmd"][-1] == saved and calls[2]["cmd"][-1] == saved  # the saved plan it showed is the one applied
+    assert not any(a.startswith("-out=") for a in calls[4]["cmd"]) and "-detailed-exitcode" in calls[4]["cmd"]
+    assert len({c["env"]["PGPASSWORD"] for c in calls}) == len(calls)  # a Lakebase credential per command
+    assert all(c["env"]["TF_VAR_ci_token"] == c["env"]["DATABRICKS_TOKEN"] for c in calls)  # the apply gets the ephemeral token again
+    assert not any(secret in " ".join(c["cmd"]) for c in calls for secret in [*client.minted, *runner.credentials])
+    out = capsys.readouterr().out
+    assert '"step": "terraform_apply", "t"' in out and '"step": "terraform_final_plan", "t"' in out and not list(tmp_path.iterdir())
+    assert ('"changes": ["create databricks_grant.catalog_ci", "create databricks_sql_table.ci_runs", '
+            '"create databricks_sql_table.harbor_trials", "read data.databricks_group.admins"]') in out  # by address, for the removal list
+
+
+@pytest.mark.parametrize("kind", ["update", "delete", "replace", "forget"])
+def test_a_terraform_plan_that_does_more_than_create_is_refused_before_the_apply(kit, tools, tmp_path, kind):
+    show = tf_show(databricks_grant__catalog_ci="create", databricks_sql_table__harbor_trials=kind)
+    with pytest.raises(SystemExit, match=re.escape("databricks_sql_table.harbor_trials")) as refused:
+        tf_bootstrap(kit, tools, tmp_path, shows=[show], tf_plans=[2])
+    assert "a bootstrap's plan only creates" in str(refused.value) and "catalog_ci" not in str(refused.value)
+
+
+def test_a_terraform_plan_with_nothing_to_create_applies_nothing(kit, tools, tmp_path, capsys):
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, shows=[tf_show(data__databricks_group__admins="read", databricks_grant__a="noop")],
+                                 tf_plans=[0, 0])
+    assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)] == ["init", "plan", "show", "plan"]  # still the final plan
+    assert '"skipped": "nothing to create"' in capsys.readouterr().out
+
+
+def test_nothing_to_create_still_needs_a_final_plan_with_no_changes(kit, tools, tmp_path):
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, shows=[tf_show(data__databricks_group__admins="read")], tf_plans=[2, 2])
+    assert rc == 1
+
+
+def test_a_failed_apply_gets_one_creates_only_retry(kit, tools, tmp_path, capsys):
+    retry = tf_show(databricks_sql_table__harbor_trials="create", databricks_sql_table__ci_runs="create", databricks_grant__catalog_ci="noop",
+                    data__databricks_group__admins="read")
+    rc, runner, client = tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, retry], tf_plans=[2, 2, 0], applies=[1, 0])
+
+    assert rc == 0
+    calls = tf_calls(runner)
+    assert [c["cmd"][1] for c in calls] == ["init", "plan", "show", "apply", "plan", "show", "apply", "plan"]
+    retry_file = next(a for a in calls[4]["cmd"] if a.startswith("-out=")).removeprefix("-out=")
+    assert calls[6]["cmd"][-1] == retry_file != calls[3]["cmd"][-1]  # the retry applies its own saved plan
+    out = capsys.readouterr().out
+    assert '"changes": ["create databricks_sql_table.ci_runs", "create databricks_sql_table.harbor_trials"]' in out
+    assert "statement failed to execute" in out and not any(c in out for c in runner.credentials)  # the error shown, no credential
+
+
+@pytest.mark.parametrize("retry, named", [
+    (tf_show(databricks_sql_table__harbor_trials="create", databricks_sql_table__other="create"), "create databricks_sql_table.other"),
+    (tf_show(databricks_sql_table__harbor_trials="update"), "update databricks_sql_table.harbor_trials"),
+])
+def test_a_retry_that_does_more_than_the_first_plans_creates_is_refused(kit, tools, tmp_path, retry, named):
+    with pytest.raises(SystemExit, match=re.escape(named)):
+        tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, retry], tf_plans=[2, 2], applies=[1])
+
+
+@pytest.mark.parametrize("plans, applies, why", [([2, 2, 2], [1, 1], "a second failed apply: one retry only"),
+                                                  ([2, 2], [0], "a final plan with changes")])
+def test_the_terraform_bootstrap_fails_after_one_retry_or_on_a_final_plan_with_changes(kit, tools, tmp_path, plans, applies, why):
+    shows = [FIRST, tf_show(databricks_sql_table__harbor_trials="create")]
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, shows=shows, tf_plans=plans, applies=applies)
+    assert rc == 1, why
+    assert [c["cmd"][1] for c in tf_calls(runner)].count("apply") == len(applies)
+
+
+def test_a_retry_replaces_only_this_runs_own_tainted_creates(kit, tools, tmp_path, capsys):
+    """A provider that saved a partial object on a failed create leaves it tainted, and the retry plans a replace at that address."""
+    retry = tf_show(databricks_sql_table__harbor_trials="replace", databricks_sql_table__ci_runs="noop")
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, retry], tf_plans=[2, 2, 0], applies=[1, 0])
+    assert rc == 0 and '"changes": ["replace databricks_sql_table.harbor_trials"]' in capsys.readouterr().out
+    with pytest.raises(SystemExit, match=re.escape("replace databricks_grant.other")):
+        tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, tf_show(databricks_grant__other="replace")], tf_plans=[2, 2], applies=[1])
+
+
+def test_a_retry_with_nothing_left_to_create_applies_nothing(kit, tools, tmp_path):
+    retry = tf_show(databricks_sql_table__harbor_trials="noop", data__databricks_group__admins="read")
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, retry], tf_plans=[2, 0, 0], applies=[1])
+    assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)].count("apply") == 1
 

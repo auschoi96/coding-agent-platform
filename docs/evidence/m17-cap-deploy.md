@@ -490,3 +490,117 @@ The app runs until then, through 2a-3b's proof.
 
 **Afterwards:** the release copies, the uploaded zip and the imported notebook were removed. The listing (`after-tidy.txt`) shows the
 volume holding only `config`, and `config/prod/` holding the four inputs and `identities.json`.
+
+## PR-2a-3b: the terraform stage's bootstrap
+`--mode bootstrap` now runs `--stages core,admin,terraform` too. Telemetry and evals are PR-2a-3b-2, each with its own proof; 2a-3c
+(the one-shot rule and the entry point) comes after both. Design rev 2 (`~/.cap-dev/tmp/m17/pr2a3b-design.md`), reviewed by the coach.
+After plan mode's init, `plan -out` and `show -json`, the stage goes on (`terraform_stage`):
+- **The plan may only create** (or read a data source, or leave a resource alone). The state is a new environment's
+  (`cap_workspace_<env>`), so an update, delete, replace or forget means it isn't: they're refused before the apply, by address. An
+  action cap-deploy doesn't know still stops the run.
+- **That saved plan is applied:** `terraform apply -input=false -no-color -lock-timeout=120s <tfplan>`. Terraform refuses a saved plan the
+  state has moved past. The plan holds no ephemeral value, so the token comes from the environment again (`TF_VAR_ci_token`), with a
+  fresh Lakebase credential, as for every command.
+- **One creates-only retry** if the apply fails. Clean room 3's first apply created 79 objects, then all six managed tables failed with
+  only "cannot create sql table: statement failed to execute: FAILED", and a second apply made them
+  (`~/.cap-dev/tmp/cleanroom3-records/clean-room-log.md`, row 19). So: a new `plan -out` and `show -json`, applied only if every change is
+  a `create`, or a `replace`, at an address the first plan created (compared by address), else the run stops naming the extras. One
+  retry at most.
+  - The replace is the case where a provider saved a partial object on the failed create: Terraform taints it, and the next plan replaces
+    it (terraform v1.17.1 `node_resource_apply_instance.go:293-338`, `node_res.go:1343-1355`). At an address the first plan created, that's
+    this run's own object, so nothing that existed before the run can be deleted. Clean room 3's failures left no state, so its retry
+    was all creates.
+  - A retry plan with nothing left to create applies nothing.
+  - The failed apply's last 30 lines are printed, scrubbed of the token and the credential, since the provider's error is all there is.
+- **Then the plan must show no changes** (`plan -detailed-exitcode` exits 0). That holds on every path: with nothing to create,
+  nothing is applied, but the final plan still runs.
+- **Terraform facts behind it** (the verifier, by v1.17.1 source): `apply <plan>` refuses a plan whose state lineage or serial moved
+  (`internal/backend/local/backend_local.go:313-341`; the pg backend gives that metadata); an ephemeral variable set at plan time must be
+  set again at apply (`backend_apply.go:292-333`), from `TF_VAR_*`; the pg backend's lock is a non-blocking advisory lock, retried by the
+  CLI's locker up to `-lock-timeout`.
+- `show -json` is parsed from stdout alone, never printed: a plan's JSON holds the values it would write.
+
+**What its proof changes beyond the kit's own objects:** the workspace's coding-agent config (none was published, pre-flight check 6),
+so the kit's model services, MCP servers, skills, managed settings and kill switch go live for that workspace's coding agents; and
+cap-eval's rule set, which becomes Terraform's (the admin's manager rule goes). **Austin's go for the publication, asked separately
+in this session (2026-11-23): "Yes, publish it".**
+
+**Printed for each plan** (`terraform_summary`, `retry_summary`): counts per action, the number unchanged, and every change as
+`<action> <address>` (addresses only, never values). Run 1's create addresses are the removal list, and run 2's unchanged count is
+checked against them.
+
+**The removal list after 2a-3c, in order, each step with its own go** (from the coach's review; nothing here is removed by this PR):
+1. **The four eval tables** (`harbor_trials`, `harbor_gate_results`, `harbor_integrity`, `harbor_quality`; `prevent_destroy`): **Austin
+   chose to drop them at the cleanup (in this session, 2026-11-23)**: they'll hold only the scratch workspace's proof rows. `terraform state rm` first,
+   while the state still exists, then the drop.
+2. The other `prevent_destroy` objects: the coding-agent config restored through the API to what it was before (none published), and
+   the two command-center objects (`command_center.tf:105, 148`), each `state rm`'d.
+3. `terraform destroy` as cap-ci for everything else in state (`ci_runs` and `secret_expiry` among them), while the state exists.
+4. The bundles: telemetry and evals (once 3b-2 deploys them), then admin, then core. `cap-tfstate` goes last of all (its own
+   `prevent_destroy`).
+5. **Objects in no state:** the 12 in `cap_traces` that the experiments' trace destination made (8 tables, 4 views; see "Before").
+   No bundle or Terraform destroy names them. They go with the `cap_traces` schema if core's destroy deletes it with its contents (as
+   clean room 3's core destroy did with its schemas, R4), or they're dropped by hand first. The cleanup lists `cap_traces` afterwards
+   to check.
+
+### Tests (`ops/tests/test_deploy.py`, 88 in all, 14 more)
+- the stage's commands in order: init, plan, show, apply of the same saved plan, then `plan -detailed-exitcode` with no `-out`. A
+  credential per command; the apply gets the ephemeral token; no secret in any argv;
+- the plan's changes printed by address;
+- refused before the apply: an update, a delete, a replace and a forget, each named by address and nothing else;
+- nothing to create: no apply, but the final plan still runs and must show no changes;
+- a failed apply, then a retry of a subset of the first creates, applied from its own saved plan. The provider's error is shown, without
+  the credential;
+- a retry with a new address, or with an update, is refused; a replace only at an address the first plan created (this run's own
+  tainted object) is applied, and a replace elsewhere is refused; a retry with nothing left to create applies nothing;
+- a second failed apply fails the run (one retry only), and so does a final plan with changes;
+- plan mode's commands unchanged (the old-path golden).
+- **Mutation probes**, each caught: updates let through; no retry; the retry not limited to the first creates; no final plan; a fresh
+  plan applied instead of the saved one; the terraform stage refused in bootstrap.
+
+### Proof on the PR head (2026-11-23, `harness-deployment-v4`, as cap-ci; under Austin's approval of PR proofs there, and his go for the publication; PR #185)
+The release of head `f171d10` (anchor `e7e5aa76…`, 716 files), stored by the bootstrap's prepare (run `234536499816966`, as Austin: the
+two store rows DONE, the rest ALREADY but pre-flight 3's two known FIX rows). Raw outputs: `~/.cap-dev/tmp/m17/terraform-proof/`.
+
+**Before** (read-only, 16:11Z, `pre-check.txt`, `ruleset-before.json`): no coding-agent config published; no tables in `cap_obs`,
+`cap_evals` or `cap_gateway`, and no volume in `cap_gateway`; cap-eval's rule set manager = [cap-ci, the admin] (PR-4a-5). `cap_traces`
+already held 12 objects, none of them a bundle or Terraform resource: 8 `cap_agents_otel_*` / `cap_evals_otel_*` tables and 4
+`*_trace_metadata` / `*_trace_unified` views. cap-ci created them at 15:02:11-17Z, during #181's core run 1 (started 15:01:02Z), and the
+two experiments carry MLflow's trace-storage tags naming such tables (`mlflow.experiment.databricksTraceSpanStorageTable` and the like).
+So they're the experiments' trace destination, made when core created the experiments (`cap-traces-origin.txt`).
+
+**Step 0, plan mode `--stages core,admin,terraform`** (run `271885669470066`): SUCCESS. core 20 `skip`, admin 2 `skip`; Terraform's
+plan **100 to add, 0 to change, 0 to destroy**, `show -json` exactly 100 `create` and nothing else, listed by address
+(`step0-changes.txt`): 65 `databricks_grant`, 16 `databricks_sql_table` (the six managed tables and the views), 12 `databricks_file`
+(the clients volume's files), 3 `databricks_entitlements`, and one each of `restful_resource.coding_agent_config`,
+`databricks_volume`, `databricks_group_member` and `databricks_access_control_rule_set.eval`. No data source appeared in
+`resource_changes`. 0 token-like strings.
+
+**Run 1, the bootstrap of the three stages** (run `676895362242406`): SUCCESS, every rule met.
+- core and admin: nothing to create; the app read back ACTIVE with its deployment SUCCEEDED;
+- Terraform's plan: the **same 100 addresses, all `create`**, as step 0 (`run1-changes.txt` equals `step0-changes.txt`);
+- **the apply succeeded the first time:** no retry was needed, so clean room 3's six-table failure didn't recur here;
+- the final plan: "No changes. Your infrastructure matches the configuration."; done ok; 0 token-like strings.
+
+**Run 2, identical** (run `102133008164466`): SUCCESS. Terraform's plan "No changes", **100 unchanged** (the state holds exactly run 1's
+100 creates), nothing applied, and the final plan "No changes". core and admin nothing to create; the app read back ok.
+
+**What it changed, read afterwards** (read-only, as Austin, `after-checks.txt`, `clients-volume.txt`, `ruleset-after.json`):
+- **The coding-agent config is published**, one config. `config/prod/coding-agent-config.json` has three keys, `default_agent`,
+  `enabled_agents` and `mcp_servers`, and each equals the published one's (compared as JSON with sorted keys, `config-compare.txt`). The
+  published object's other fields are the server's: `name`, `spec_version`, the times and user IDs.
+- **cap-eval's rule set is Terraform's:** manager = [cap-ci], user = [cap-ci] (`eval_job_deployers` is empty here). The admin's manager rule
+  is gone, as quickstart step 1 says, and the admin could still read the set as a workspace admin, so the cleanup's checks work as Austin.
+- **The six managed tables**, with their columns as Terraform made them (for -27's PR-J): `cap_evals.harbor_trials`, `harbor_gate_results`,
+  `harbor_integrity` and `harbor_quality`; `cap_obs.ci_runs` and `cap_obs.secret_expiry` (`after-checks.txt` lists every column and
+  type). The other 10 `databricks_sql_table` addresses are views: 6 in `cap_obs`, `agent_turns` in `cap_traces`, and the rest. The four
+  other views in `cap_traces` (`*_trace_metadata`, `*_trace_unified`) predate the apply and aren't Terraform's (see "Before").
+- **The clients volume** `cap_gateway.clients` (`clients-volume.txt`): `install.sh`, `config/prod/client.json`, the change manifest under `changes/`, and every
+  rendered drop-in: `policies/claude/prod/managed-settings.d/` (`50-cap-gateway.json`, `55-cap-mcp.json`), the standard, strict and
+  tracing tiers, `tracing/prod/…/66-cap-mlflow-tracing-prod.json`, and Codex's `managed_config.toml`, `model-catalog.json` and
+  `requirements.toml`.
+
+**The removal list gains** the 100 addresses in `run1-changes.txt`, in the order this section's removal list gives.
+
+**Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`, and
+`config/prod/` the four inputs and `identities.json`.
