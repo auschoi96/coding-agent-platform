@@ -169,7 +169,7 @@ def environment_inputs(kit: Path, environment: str, folder: str | None) -> None:
             refuse(f"--config {folder} isn't a folder")
         present = {p.name for p in source.iterdir()}
     except OSError as error:  # the folder is read through /Volumes in the Job
-        refuse(f"--config {folder} can't be listed ({type(error).__name__}: {error.strerror})")
+        refuse(f"--config {folder} can't be listed ({type(error).__name__}: {error.strerror or error})")
     missing = [name for name in INPUTS if name not in present]
     if missing:
         refuse(f"--config {folder} lacks {', '.join(missing)}: an environment's inputs are {', '.join(INPUTS)}")
@@ -183,7 +183,7 @@ def environment_inputs(kit: Path, environment: str, folder: str | None) -> None:
         try:
             shutil.copyfile(source / name, target / name)
         except OSError as error:
-            refuse(f"--config {folder}: {name} can't be read ({type(error).__name__}: {error.strerror})")
+            refuse(f"--config {folder}: {name} can't be read ({type(error).__name__}: {error.strerror or error})")
     say("config", source=folder, files=INPUTS)
 
 

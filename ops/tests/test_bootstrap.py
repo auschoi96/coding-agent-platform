@@ -4,6 +4,8 @@ against a release of this tree with the workspace faked: the volume is a folder,
 import importlib.util
 import json
 import re
+import shutil
+import subprocess
 import warnings
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -16,6 +18,7 @@ from databricks.sdk.errors import InternalError, NotFound, PermissionDenied, Res
 from databricks.sdk.service.iam import GrantRule
 
 from conftest import OPS, REPO
+from test_deploy import real_terraform
 
 _spec = importlib.util.spec_from_file_location("bootstrap", OPS / "bootstrap.py")
 bootstrap = importlib.util.module_from_spec(_spec)
@@ -58,6 +61,9 @@ class Workspace:
         self.volume_owner = volume_owner
         groups = [SimpleNamespace(display="admins")] if admin else [SimpleNamespace(display="users")]
         self.config = SimpleNamespace(host="https://ws.example.invalid", account_id=account)
+        self.get_workspace_id = lambda: 1234
+        self.tracing = None  # the workspace's tracing config (None: it doesn't answer)
+        self.warehouses = SimpleNamespace(list=lambda: [SimpleNamespace(id="wh1", name="Starter")], get=self.warehouse)
         self.well_known = well_known  # what /.well-known/databricks-config says the account is (None: it doesn't answer)
         self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=ADMIN, groups=groups))
         self.metastores = SimpleNamespace(current=lambda: SimpleNamespace(default_catalog_name=CATALOG))
@@ -145,7 +151,16 @@ class Workspace:
         self.rule_sets[name] = (current + "'", rule_set.grant_rules)
         self.writes.append(("rule set", name))
 
+    def warehouse(self, id):
+        if id != "wh1":
+            raise NotFound(f"no warehouse {id}")
+        return SimpleNamespace(id=id)
+
     def api(self, method, path, query=None, body=None):
+        if path == "/api/ai-gateway/v2/tracing-config/workspace/1234":
+            if self.tracing is None:
+                raise NotFound(path)
+            return self.tracing
         if path == "/.well-known/databricks-config":
             if self.well_known is None:
                 raise NotFound(path)
@@ -502,6 +517,8 @@ IDENTITY_STEPS = ["sp cap-ci", "sp cap-probe", "sp cap-eval", "sp cap-trial", "a
 
 def prepared(ws, kit, **widgets):
     ready(ws, kit)
+    widgets.setdefault("confirm", "yes")  # PR-4a-3's config confirm; its own tests leave it out
+    widgets.setdefault("warehouse", "wh1")  # typed, never defaulted
     return run(ws, release=kit["anchor"], source=notebook(kit), **widgets)
 
 
@@ -754,3 +771,184 @@ def test_the_account_id_is_read_from_the_endpoint_when_the_sdk_has_none(ws, kit,
     out, results = prepared(serverless, kit)
     assert results["account"] == "OK" and results["sp cap-ci"] == "DONE"
     assert record_of(serverless)["account_id"] == ACCOUNT and record_of(serverless)["account_id_source"] == "the workspace's host metadata"
+
+
+# PR-4a-3: the environment's inputs.
+
+QUICKSTART_BLOCKS = ["cp -R config/dev config/$KIT_ENV", "cat > config/$KIT_ENV/kit.yaml <<EOF",
+                     "c=config/$KIT_ENV/coding-agent-config.json", "printf '{\\n  \"killed_model_services\": []\\n}\\n' > config/$KIT_ENV/kill-switch.json"]
+
+
+def quickstart_blocks() -> list[str]:
+    """docs/quickstart.md step 2's four bash blocks that make config/<env>/, each found by its first line, which must occur once."""
+    text = (REPO / "docs/quickstart.md").read_text()
+    blocks = re.findall(r"```bash\n(.*?)```", text, re.DOTALL)
+    found = []
+    for first in QUICKSTART_BLOCKS:
+        matches = [b for b in blocks if b.startswith(first + "\n") or b == first + "\n"]
+        assert len(matches) == 1, f"the quickstart has {len(matches)} bash blocks starting {first!r}, not one"
+        found.append(matches[0])
+    return found
+
+
+def values_for(ws, trace="kit_catalog.default.unity_gateway_otel_spans") -> dict:
+    ids = {n: ws.sps[n][0].application_id for n in bootstrap.SERVICE_PRINCIPALS}
+    return {"catalog": CATALOG, "host": "https://ws.example.invalid", "workspace_id": "1234", "account_id": ACCOUNT,
+            "warehouse_id": "wh1", "kit_folder": f"/Workspace/Users/{ids['cap-ci']}", "ci": ids["cap-ci"], "probe": ids["cap-probe"],
+            "eval": ids["cap-eval"], "trial": ids["cap-trial"], "admin": ADMIN, "developers": "developers", "trace_table": trace}
+
+
+def test_the_render_is_the_quickstarts_step_2(ws, kit, tmp_path):
+    """The notebook's four files equal what the quickstart's own blocks make, run with jq and perl the way an admin runs them."""
+    for tool in ("jq", "perl", "bash"):
+        assert shutil.which(tool), f"{tool} is needed to run the quickstart's blocks (ops-tests.yml prints its version)"
+    for name in bootstrap.SERVICE_PRINCIPALS:
+        ws.add_sp(name)
+    v = values_for(ws)
+    repo = tmp_path / "repo"
+    shutil.copytree(kit["release"] / "config/dev", repo / "config/dev")
+    env = {"PATH": "/usr/bin:/bin:" + str(Path(shutil.which("jq")).parent), "HOME": str(tmp_path), "KIT_ENV": "prod",
+           "KIT_CATALOG": v["catalog"], "KIT_HOST": v["host"], "KIT_WORKSPACE_ID": v["workspace_id"], "KIT_ACCOUNT_ID": v["account_id"],
+           "KIT_WAREHOUSE_ID": v["warehouse_id"], "KIT_FOLDER": v["kit_folder"], "CAP_CI_APP_ID": v["ci"], "CAP_PROBE_APP_ID": v["probe"],
+           "CAP_EVAL_APP_ID": v["eval"], "CAP_TRIAL_APP_ID": v["trial"], "KIT_ADMIN_EMAIL": v["admin"], "KIT_DEVELOPERS": v["developers"],
+           "KIT_TRACE_TABLE": v["trace_table"]}
+    for block in quickstart_blocks():
+        subprocess.run(["bash", "-eo", "pipefail", "-c", block], cwd=repo, env=env, check=True, capture_output=True, text=True)
+    files, changes = bootstrap.render_inputs(kit["release"], v)
+    made = repo / "config/prod"
+    assert sorted(p.name for p in made.iterdir()) == sorted(bootstrap.INPUT_FILES)
+    assert files["kit.yaml"] == (made / "kit.yaml").read_bytes()
+    assert json.loads(files["coding-agent-config.json"]) == json.loads((made / "coding-agent-config.json").read_text())
+    assert files["kill-switch.json"] == (made / "kill-switch.json").read_bytes()
+    assert files["client.json"] == (made / "client.json").read_bytes()
+    assert CATALOG in files["coding-agent-config.json"].decode() and "austin_choi" not in files["coding-agent-config.json"].decode()
+    assert changes  # dev's own extra service and the default naming it
+
+
+@pytest.mark.skipif(not real_terraform(), reason="needs Terraform 1.17 on PATH (ops-tests.yml installs the pinned one)")
+def test_the_rendered_inputs_give_every_bundle_its_values(ws, kit, tmp_path):
+    """bundle-vars, read with the real terraform console the way cap-deploy reads it, finds no problem in a rendered environment."""
+    for name in bootstrap.SERVICE_PRINCIPALS:
+        ws.add_sp(name)
+    files, _ = bootstrap.render_inputs(kit["release"], values_for(ws, trace=""))
+    release = tmp_path / "release"
+    shutil.copytree(kit["release"], release)
+    (release / "config/prod").mkdir()
+    for name, data in files.items():
+        (release / "config/prod" / name).write_bytes(data)
+    env = {"PATH": f"{Path(shutil.which('terraform')).parent}:/usr/bin:/bin", "HOME": str(tmp_path), "TF_IN_AUTOMATION": "1",
+           "CHECKPOINT_DISABLE": "1"}
+    got = kit["deploy"].module_values(release, "prod", kit["commit"], env, kit["deploy"].run)
+    assert got["problems"] == [] and got["target"] == "kit" and got["host"] == "https://ws.example.invalid"
+    assert got["vars"]["core"]["ci_application_id"] == ws.sps["cap-ci"][0].application_id
+
+
+def test_prepare_renders_the_inputs_after_the_admin_confirms_the_changes(ws, kit):
+    ready(ws, kit)
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert results["stopped"] == "STOP" and "differs from dev's" in out["rows"][-1]["detail"]
+    assert "no longer lists" in out["rows"][-1]["detail"] and "default_opus_model" in out["rows"][-1]["detail"]
+    folder = inbox(ws) / "config/prod"
+    assert not any((folder / n).exists() for n in bootstrap.INPUT_FILES)
+    out, results = prepared(ws, kit)
+    assert results["config changes"] == "OK" and [results[f"input {n}"] for n in bootstrap.INPUT_FILES] == ["DONE"] * 4
+    kit_yaml = (folder / "kit.yaml").read_text()
+    assert f'ci_client_id: "{ws.sps["cap-ci"][0].application_id}"' in kit_yaml and 'warehouse_id: "wh1"' in kit_yaml
+    assert f'kit_folder: "/Workspace/Users/{ws.sps["cap-ci"][0].application_id}"' in kit_yaml and "trace_table" not in kit_yaml
+    assert (folder / "kill-switch.json").read_bytes() == bootstrap.KILL_SWITCH
+    assert (folder / "client.json").read_bytes() == (kit["release"] / "config/dev/client.json").read_bytes()
+    assert out["inputs"]["sha256"]["kit.yaml"] == bootstrap.sha256(kit_yaml.encode())
+    _, results = run(ws, release=kit["anchor"], source=notebook(kit), warehouse="wh1")  # no confirm needed once the config is there
+    assert [results[f"input {n}"] for n in bootstrap.INPUT_FILES] == ["ALREADY"] * 4 and "stopped" not in results
+
+
+def test_an_edited_input_is_kept_not_overwritten(ws, kit):
+    prepared(ws, kit)
+    edited = inbox(ws) / "config/prod/kit.yaml"
+    edited.write_text(edited.read_text().replace('admin_app_name: "cap-admin"', 'admin_app_name: "my-admin"'))
+    out, results = prepared(ws, kit)
+    assert results["input kit.yaml"] == "KEPT" and 'admin_app_name: "my-admin"' in edited.read_text()
+    assert out["inputs"]["sha256"]["kit.yaml"] == bootstrap.sha256(edited.read_bytes())  # what cap-deploy reads, not the render
+    assert [results[f"input {n}"] for n in bootstrap.INPUT_FILES[1:]] == ["ALREADY"] * 3
+
+
+def test_the_trace_table_is_written_only_when_typed(ws, kit):
+    ws.tracing = {"enabled": True, "catalog_name": "someone_elses", "schema_name": "traces", "table_name_prefix": "unity_gateway"}
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "trace table")
+    assert row["result"] == "FIX" and "someone_elses.traces.unity_gateway_otel_spans" in row["detail"]
+    assert "trace_table" not in (inbox(ws) / "config/prod/kit.yaml").read_text()
+    (inbox(ws) / "config/prod/kit.yaml").unlink()
+    out, results = prepared(ws, kit, trace_table=f"{CATALOG}.default.unity_gateway_otel_spans")
+    assert results["trace table"] == "OK" and results["input kit.yaml"] == "DONE"
+    assert f'  trace_table: "{CATALOG}.default.unity_gateway_otel_spans"\n' in (inbox(ws) / "config/prod/kit.yaml").read_text()
+
+
+@pytest.mark.parametrize("widgets, message", [({"trace_table": "not-a-table"}, "trace_table 'not-a-table'"),
+                                              ({"warehouse": "nope"}, "there's no SQL warehouse 'nope'")])
+def test_a_bad_input_value_stops_it(ws, kit, widgets, message):
+    out, results = prepared(ws, kit, **widgets)
+    assert results["stopped"] == "STOP" and message in out["rows"][-1]["detail"]
+    assert not (inbox(ws) / "config/prod/kit.yaml").exists()
+
+
+def test_check_shows_the_inputs_and_writes_none(ws, kit):
+    prepared(ws, kit, confirm="")  # identities made; the inputs stop on the confirm
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert [results[f"input {n}"] for n in bootstrap.INPUT_FILES] == ["TODO"] * 4 and results["config changes"] == "INFO"
+    assert not (inbox(ws) / "config/prod/kit.yaml").exists()
+
+
+def test_the_model_filter_is_the_quickstarts_jq_on_every_branch(tmp_path):
+    """Dev's config doesn't reach every branch (its Haiku default is already the kit's), so a config that does goes through the
+    quickstart's own jq block and through kit_services_only, and the two must agree."""
+    assert shutil.which("jq"), "jq is needed to run the quickstart's block"
+    c = "kit_catalog.cap_gateway"
+    config = {"default_agent": "claude", "enabled_agents": [
+        {"agent": "claude", "config": {
+            "models": {"model_services": [f"{c}.coding_default", f"{c}.coding_opus", f"{c}.coding_fast", "other.schema.mine",
+                                          f"{c}.coding_codex"]},
+            "default_models": {"default_opus_model": f"{c}.coding_opus", "default_sonnet_model": f"{c}.coding_default",
+                               "default_haiku_model": f"{c}.custom_small", "default_model": "bare_name"}}},
+        {"agent": "codex", "config": {"models": {"model_services": []}, "default_models": {}}},
+        {"agent": "none"}]}
+    repo = tmp_path / "repo"
+    (repo / "config/prod").mkdir(parents=True)
+    (repo / "config/prod/coding-agent-config.json").write_text(json.dumps(config))
+    jq_block = quickstart_blocks()[2]
+    subprocess.run(["bash", "-eo", "pipefail", "-c", jq_block], cwd=repo, check=True, capture_output=True, text=True,
+                   env={"PATH": "/usr/bin:/bin:" + str(Path(shutil.which("jq")).parent), "KIT_ENV": "prod"})
+    ours, changes = bootstrap.kit_services_only(json.loads(json.dumps(config)))
+    assert ours == json.loads((repo / "config/prod/coding-agent-config.json").read_text())
+    assert ours["enabled_agents"][0]["config"]["default_models"]["default_haiku_model"] == f"{c}.coding_fast"
+    assert ours["enabled_agents"][0]["config"]["default_models"]["default_model"] == "coding_default"
+    assert len(changes) == 5  # two models dropped, three defaults remapped
+
+
+def test_the_warehouse_is_typed_never_defaulted(ws, kit):
+    out, results = prepared(ws, kit, warehouse="")
+    assert results["stopped"] == "STOP" and "type the SQL warehouse" in out["rows"][-1]["detail"]
+    assert "Starter (wh1)" in out["rows"][-1]["detail"] and not (inbox(ws) / "config/prod/kit.yaml").exists()
+
+
+@pytest.mark.parametrize("value", ['a"b', "a\\b", "a\nb", "a\rb", "a\tb", "a\x7fb"])
+def test_kit_yaml_refuses_a_quote_a_backslash_or_a_control_character(value):
+    v = {k: "x" for k in ("catalog", "host", "workspace_id", "account_id", "warehouse_id", "kit_folder", "ci", "probe", "eval", "trial",
+                          "admin", "developers", "trace_table")}
+    with pytest.raises(bootstrap.Stop, match="can't go in kit.yaml"):
+        bootstrap.kit_yaml({**v, "developers": value})
+
+
+@pytest.mark.parametrize("config", [
+    {"enabled_agents": [{"agent": "x", "config": {"models": {"model_services": ["a.cap_gateway.coding_fast", 7]}}}]},
+    {"enabled_agents": [{"agent": "x", "config": {"default_models": {"default_model": None}}}]},
+])
+def test_a_model_entry_that_isnt_a_name_stops_the_render(config):
+    with pytest.raises(bootstrap.Stop, match="isn't"):
+        bootstrap.kit_services_only(config)
+
+
+def test_an_unreadable_tracing_config_is_named_in_the_row(ws, kit):
+    out, results = prepared(ws, kit)  # the fake's tracing config doesn't answer
+    row = next(r for r in out["rows"] if r["step"] == "trace table")
+    assert row["result"] == "FIX" and "the tracing config couldn't be read (NotFound)" in row["detail"]
