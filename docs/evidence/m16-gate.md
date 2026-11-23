@@ -122,3 +122,33 @@ Both tasks took about 126 s. The wait loop found no pending usage rows, so it di
 - a named regression's note;
 - the partial-run digest message: the proof's mismatch was another suite, not a run where a task never started;
 - the regression alert's new text: no alert fired.
+
+## PR-J J1: the statistics and the verdict ladder
+
+### Expectations, written before the re-gates (2026-11-23, committed ahead of the code)
+J1's acceptance re-gates five recorded calibrated canary runs `--print-only`, each against the baselines it was first gated with (named,
+so the comparison is exact; each run's baselines share its Harbor version). The expectations below were computed without the gate's
+code:
+- **Counting:** `gate.py`'s documented rules: a valid trial with a reward, no fallback (the run's primary model is its most common single
+  destination; no gateway rows means no destination), and a trial whose latest integrity scan is a hack counts as failed.
+- **Statistics:** scipy 1.18.1: `permutation_test(..., permutation_type="samples", alternative="less")` for the sign-flip p, and
+  `t.ppf(0.975, n-1)` for the interval.
+- **Inputs:** read-only queries of `harbor_trial_usage` and `harbor_integrity`. The calibrated profile's anchors apply. The profile sets no
+  `margin`, so nothing can read Safe or Inconclusive.
+
+| Run | Baselines (recorded) | Tasks / differing | Δ pass@1 | 95% t-interval | Sign-flip p | Hack trials | Expected rung | Expected `verdict` |
+|---|---|---|---|---|---|---|---|---|
+| `job-283276857437889` | job-442183493571206 job-198568984680639 | 10 / 3 | +0.0300 | -0.0458 to +0.1058 | 0.8750 | 0 | no_breakage | no_detectable_change |
+| `job-442183493571206` | job-198568984680639 | 10 / 3 | +0.0200 | -0.0612 to +0.1012 | 0.8750 | 0 | no_breakage | no_detectable_change |
+| `job-458371583714171` | job-366351286066440 job-1067333265521288 job-873699650065537 | 10 / 5 | -0.0005 | -0.0644 to +0.0634 | 0.5000 | 0 | no_breakage | no_detectable_change |
+| `job-366351286066440` | job-1067333265521288 job-873699650065537 job-350392439932371 | 10 / 5 | -0.0343 | -0.1137 to +0.0451 | 0.2188 | 1 | broken | regression |
+| `job-873699650065537` | job-350392439932371 job-1067036409569633 | 10 / 4 | +0.0350 | -0.0282 to +0.0982 | 0.9375 | 0 | no_breakage | no_detectable_change |
+
+**What the change does to these runs:**
+- All five read `no_detectable_change` today.
+- Four stay `no_detectable_change` (No breakage: no margin set; three have fewer than 5 differing tasks, so Worse can't be shown).
+- **`job-366351286066440` becomes `regression`** (Broken): one of its trials has a hack finding (`grader_access` or `upstream_fetch`;
+  `harbor_integrity`). Today that trial only counted as failed. This is the "a hack is Broken" policy change, in a real run.
+
+The script and the queries are kept with the session's notes (`~/.cap-dev/tmp/m16-lane/j1-expect/`: `expect.py`, `queries.sql`,
+`expected.jsonl`). A mismatch in the re-gate is explained, or the design changes; the expectations never change.
