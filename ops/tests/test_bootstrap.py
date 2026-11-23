@@ -1,6 +1,7 @@
 """ops/bootstrap.py, the bootstrap notebook (M17 PR-4a-1: the release intake and its check; PR-4a-2: the kit's identities and access),
 against a release of this tree with the workspace faked: the volume is a folder, and the client records every write."""
 
+import base64
 import importlib.util
 import inspect
 import json
@@ -80,6 +81,8 @@ class Workspace:
             get_public_workspace_setting=lambda name: SimpleNamespace(effective_boolean_val=SimpleNamespace(value=self.previews[name])))
         self.known_tables = {"other_catalog.traces.unity_gateway_otel_spans"}  # a test adds one in the kit's catalog
         self.extra_schemas: dict[str, list] = {}  # catalog -> [(name, owner)], besides the ones the notebook made
+        self.files: dict[str, bytes] = {}  # workspace files by path (cap-deploy's install record), read with workspace.export
+        self.workspace = SimpleNamespace(export=self.export_file)
         self.tables = SimpleNamespace(list=self.list_tables, get=self.table)
         self.missing_models: set[str] = set()
         self.registered_models = SimpleNamespace(get=self.model)
@@ -120,6 +123,13 @@ class Workspace:
         if name != CATALOG:
             raise NotFound(f"no catalog {name}")
         return SimpleNamespace(name=name, owner="catalog-owner", storage_root=self.storage, storage_location=self.storage)
+
+    def export_file(self, path, format=None):
+        if "workspace" in self.refused:
+            raise PermissionDenied(f"a response body about {path}")
+        if path not in self.files:
+            raise NotFound(f"Path ({path}) doesn't exist.")
+        return SimpleNamespace(content=base64.b64encode(self.files[path]).decode())
 
     def list_schemas(self, catalog_name):
         made = [(k.split(".")[1], v) for k, v in self.owners.items() if k.startswith(catalog_name + ".")]
@@ -1121,11 +1131,11 @@ def test_each_answer_that_isnt_good_shows_the_docs_words_for_it(ws, kit, n, spoi
 def test_check_3_doesnt_count_the_notebooks_own_schemas_and_counts_every_other(ws, kit):
     out, _ = prepared(ws, kit)  # cap_ops and cap_secrets, yours
     assert out["preflight"]["3"] == "OK" and preflight_rows(out, 3)[3]["detail"].endswith("(0 expected): 0")
-    ws.extra_schemas[CATALOG] = [("cap_gateway", app(ws, "cap-ci"))]  # even cap-ci's: the doc's rule, until a re-run needs another
+    ws.extra_schemas[CATALOG] = [("cap_gateway", app(ws, "cap-ci"))]  # even cap-ci's, with no install record (PR-4a-6's re-run rule)
     out, _ = prepared(ws, kit)
     rows = preflight_rows(out, 3)
-    assert out["preflight"]["3"] == "FIX" and rows[1]["detail"].endswith('own: ["cap_gateway"]')
-    assert rows[3]["result"] == "FIX" and rows[3]["detail"].endswith("(0 expected): 1")
+    assert out["preflight"]["3"] == "FIX" and 'own: ["cap_gateway"] (cap-ci\'s cap_gateway counted: no install record at' in rows[1]["detail"]
+    assert rows[3]["result"] == "FIX" and "(0 expected): 1 (cap-ci's cap_gateway counted:" in rows[3]["detail"]
     assert rows[1]["fix"] and not rows[3]["fix"]  # the doc's words once per check
 
 
@@ -1401,3 +1411,109 @@ def test_a_refused_write_of_cap_evals_rule_set_is_a_fix_too(ws, kit):
     ws.account_access_control_proxy = SimpleNamespace(get_rule_set=ws.get_rule_set, update_rule_set=refused)
     out, results = prepared(ws, kit)
     assert results["manages cap-eval"] == "FIX" and "stopped" not in results and ws.rule_sets[ev] == ("e5", [MANAGER])
+
+
+# Check 3 on a re-run (PR-4a-6): bundles/core's schemas, cap-ci's, left out when this environment's install record exists.
+
+def install_record(release="03401a84ccc74e62954ffe5d2f5d86d5da11566c3ecbbc2b4ca6bcc669edd10d", env="prod", status="started") -> bytes:
+    return json.dumps({"environment": env, "release": release, "commit": "c" * 40, "status": status,
+                       "started_at": "2026-11-23T18:41:09Z", "finished_at": None}).encode()
+
+
+def reinstalled(ws, kit, extra=(), owner=None):
+    """A prepare run, then core's seven schemas as cap-deploy's first deploy leaves them (cap-ci's, unless owner says otherwise)."""
+    prepared(ws, kit)
+    ci = app(ws, "cap-ci")
+    ws.extra_schemas[CATALOG] = [(s, owner or ci) for s in bootstrap.KIT_SCHEMAS] + list(extra)
+    return ci, f"/Workspace/Users/{ci}/.cap-deploy/install.json"
+
+
+def test_a_rerun_of_this_install_doesnt_count_cores_schemas_cap_ci_owns(ws, kit):
+    ci, at = reinstalled(ws, kit)
+    ws.files[at] = install_record()
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "OK"
+    assert rows[1]["detail"].startswith("schemas besides information_schema, default and the bootstrap's own: []")
+    left_out = f"(left out as this install's, cap-ci's: {', '.join(sorted(bootstrap.KIT_SCHEMAS))}; its record {at}: release 03401a84ccc7, started)"
+    assert rows[1]["detail"].endswith(left_out) and rows[3]["detail"] == f"cap_* schemas besides the bootstrap's own (0 expected): 0 {left_out}"
+
+
+@pytest.mark.parametrize("case, why", [
+    ("no record", "no install record at"),
+    ("another environment", "is environment dev's install record, not prod's"),
+    ("unreadable", "can't be read (PermissionDenied)"),
+    ("not JSON", "isn't an install record"),
+    ("not a record", "isn't an install record"),
+])
+def test_without_this_environments_install_record_cores_schemas_still_count(ws, kit, case, why):
+    ci, at = reinstalled(ws, kit)
+    if case == "another environment":
+        ws.files[at] = install_record(env="dev")
+    elif case == "unreadable":
+        ws.files[at] = install_record()
+        ws.refused.add("workspace")
+    elif case == "not JSON":
+        ws.files[at] = b"{nope"
+    elif case == "not a record":
+        ws.files[at] = json.dumps({"environment": "prod"}).encode()
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and rows[3]["detail"].startswith("cap_* schemas besides the bootstrap's own (0 expected): 7 ")
+    assert f"(cap-ci's {', '.join(sorted(bootstrap.KIT_SCHEMAS))} counted: " in rows[1]["detail"] and why in rows[1]["detail"]
+    assert at in rows[1]["detail"] and "response body" not in json.dumps(out)
+
+
+def test_only_cores_schemas_that_cap_ci_owns_are_left_out(ws, kit):
+    ci, at = reinstalled(ws, kit, extra=[("cap_extra", None), ("cap_gateway", "someone")])
+    ws.extra_schemas[CATALOG][-2] = ("cap_extra", ci)  # cap-ci's, but not one of core's
+    ws.files[at] = install_record()
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and rows[1]["detail"].startswith('schemas besides information_schema, default and the '
+                                                                            'bootstrap\'s own: ["cap_extra", "cap_gateway"]')
+    assert rows[3]["detail"].startswith("cap_* schemas besides the bootstrap's own (0 expected): 2 ")
+
+
+def test_someone_elses_schemas_of_cores_names_are_counted_with_no_record_read(ws, kit):
+    _, at = reinstalled(ws, kit, owner="another-installs-ci")
+    ws.files[at] = install_record()
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and "left out" not in rows[1]["detail"] and "counted" not in rows[1]["detail"]
+
+
+def test_the_record_is_looked_for_in_the_stored_kit_yamls_kit_folder_or_else_cap_cis_home(ws, kit):
+    ci, home = reinstalled(ws, kit)
+    stored = inbox(ws) / "config" / "prod" / "kit.yaml"
+    assert f'kit_folder: "/Workspace/Users/{ci}"' in stored.read_text()  # what the notebook renders: cap-ci's home
+    elsewhere = "/Workspace/Users/kit-admin/kit"
+    stored.write_text(stored.read_text().replace(f'kit_folder: "/Workspace/Users/{ci}"', f'kit_folder: "{elsewhere}"'))
+    ws.files[home] = install_record()  # at cap-ci's home, which this kit.yaml doesn't name: not this install's
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "FIX" and f"no install record at {elsewhere}/.cap-deploy/install.json" in preflight_rows(out, 3)[1]["detail"]
+
+    ws.files[f"{elsewhere}/.cap-deploy/install.json"] = install_record()
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "OK"
+
+    stored.unlink()  # no stored kit.yaml (it's rendered after pre-flight): cap-ci's home, which the render names
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "OK" and f"its record {home}" in preflight_rows(out, 3)[1]["detail"]
+
+
+def test_a_first_run_reads_no_install_record(ws, kit):
+    calls = []
+    ws.workspace = SimpleNamespace(export=lambda path, format=None: calls.append(path))
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "OK" and calls == []
+
+
+def test_the_kits_schemas_and_the_record_are_cores_and_cap_deploys():
+    core = re.findall(r"^\s+name: (cap_\w+)$", (REPO / "bundles/core/resources/schemas.yml").read_text(), re.M)
+    assert sorted(core) == sorted(bootstrap.KIT_SCHEMAS) and len(core) == 7
+    assert re.search(r'^RECORD = "(.*)"$', (OPS / "cap_kit_ops/deploy.py").read_text(), re.M)[1] == bootstrap.INSTALL_RECORD

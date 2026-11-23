@@ -674,3 +674,46 @@ FIX rows (core's own schemas, the re-run case 4a-4 left open).
 - **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
   and `config/prod/` the four inputs and `identities.json`.
 - 2a-3b's apply will replace this set with Terraform's (cap-ci as manager and user), and the admin's manager rule goes then.
+
+## PR-4a-6: pre-flight check 3 on a re-run
+**The problem.** Since cap-deploy's first core deploy (#181), every prepare on `harness-deployment-v4` has shown two FIX rows for
+check 3, listing core's seven `cap_*` schemas, all cap-ci's (most recently in PR-2a-3c's proof,
+`~/.cap-dev/tmp/m17/oneshot-proof/out-prepare-A.txt`). Their words say "another install or other data is there", which is wrong for
+a re-run of this install, and a resumed install in clean room 4a would open on it. This is #177's known follow-up. Design:
+`~/.cap-dev/tmp/m17/pr4a6-design.md`, reviewed by the coach (its own PR; both conditions kept; the kit-folder lookup tested both ways).
+
+**The rule:** check 3's two schema lines also leave out `bundles/core`'s seven schemas (`KIT_SCHEMAS`) when both of these hold:
+- **cap-ci owns them**, by the identities record's application ID. On a first run there's no record, so nothing is left out.
+- **This environment's install record exists:** `<kit_folder>/.cap-deploy/install.json`, which cap-deploy writes before its first
+  stage (PR-2a-3c, #187). The notebook reads it as the admin and checks that it names this environment. `kit_folder` is the stored
+  `kit.yaml`'s line, or cap-ci's home, which is what the notebook renders, when there's no stored `kit.yaml` yet.
+
+**Anything else still counts:** another `cap_*` schema, a core-named schema someone else owns, or any schema when there's no record.
+A record that's missing, unreadable (its error's class only), not a record, or another environment's means nothing is left out, and
+the row says why and which path it tried. When schemas are left out, the rows name them and the record (its path, its release's first
+12 characters, its status). The record is read only when cap-ci owns one of core's schemas.
+
+**Kept in step:**
+- `KIT_SCHEMAS` equals `bundles/core/resources/schemas.yml`, and `INSTALL_RECORD` equals cap-deploy's `RECORD` (a test each).
+- The doc's row 3 gains the re-run sentence. The block is unchanged: it's the CLI path's check before an install. The block's-jq test
+  still holds, since it runs with no cap-ci and no record.
+
+### Tests (`ops/tests/test_bootstrap.py`, 124 in all, 11 more)
+- **A re-run** with this environment's record and core's seven cap-ci-owned schemas: check 3 OK, and the rows name the seven and the
+  record.
+- **Without this environment's record** (none, another environment's, unreadable, not JSON, not a record): the seven still count
+  (FIX, 7), the row naming the reason and the path, and the SDK error's text never shown.
+- **Only core's, only cap-ci's:** a cap-ci-owned `cap_extra` and someone else's `cap_gateway` both count. Core's names owned by
+  someone else count, and no record is read.
+- **The kit folder:** taken from the stored `kit.yaml`. A record at cap-ci's home isn't used when kit.yaml names another folder; one
+  at the named folder is. With no stored kit.yaml, it's cap-ci's home.
+- **A first run** reads no record.
+- The existing first-run test now also checks the reason on a cap-ci-owned schema with no record.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/rerun-proof/mutants.txt`), each caught:
+  - core's names left out whoever owns them: 1 test fails;
+  - no record needed: 8 fail;
+  - another environment's record accepted: 1 fails.
+
+### Proof (harness-deployment-v4, as the admin; under Austin's approval of PR proofs there)
+Pending: one prepare run of this PR's release. The workspace holds PR-2a-3c's record (release B, started) and core's seven cap-ci
+schemas.
