@@ -592,7 +592,8 @@ def test_any_other_workspace_error_is_a_stop_and_the_rows_are_shown(ws, capsys):
 
 # PR-4a-2: the kit's identities and access.
 
-IDENTITY_STEPS = ["sp cap-ci", "sp cap-probe", "sp cap-eval", "sp cap-trial", "admins", "run as", "grant catalog", "secrets schema",
+IDENTITY_STEPS = ["sp cap-ci", "sp cap-probe", "sp cap-eval", "sp cap-trial", "admins", "run as", "manages cap-eval", "grant catalog",
+                  "secrets schema",
                   "secret", "grant schema", "grant secret", "grant volume"]
 
 
@@ -620,6 +621,8 @@ def test_prepare_makes_the_identities_and_their_access_and_records_them(ws, kit)
     _, rules = ws.rule_sets[rule_set_of(ci)]
     assert [(r.role, r.principals) for r in rules] == [(MANAGER.role, MANAGER.principals),
                                                        ("roles/servicePrincipal.user", [f"users/{ADMIN}"])]
+    _, rules = ws.rule_sets[rule_set_of(ev)]  # cap-ci joins cap-eval's managers, beside its creator: Terraform takes the set over later
+    assert [(r.role, r.principals) for r in rules] == [(MANAGER.role, [f"users/{ADMIN}", f"servicePrincipals/{ci}"])]
     assert ws.grants[("catalog", CATALOG, ci)] == {"USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"}
     assert ws.grants[("schema", f"{CATALOG}.cap_secrets", ev)] == {"USE_SCHEMA"}
     assert ws.grants[("secret", f"{CATALOG}.cap_secrets.cap_trial_oauth", ev)] == {"READ_SECRET"}
@@ -1315,3 +1318,86 @@ def test_check_8_asks_for_select_as_the_block_does_and_the_grant_adds_use_schema
     assert out["preflight"]["8"] == "OK"  # the block's jq: SELECT
     assert results["access system.billing"] == "DONE"  # quickstart step 1's grant: USE_SCHEMA and SELECT
     assert ws.grants[("schema", "system.billing", app(ws, "cap-ci"))] == {"USE_SCHEMA"}
+
+
+# PR-4a-5: cap-ci manages cap-eval, so Terraform can take cap-eval's rule set over.
+
+def test_cap_ci_becomes_a_manager_of_cap_eval_in_terraforms_principal_form(ws, kit):
+    out, results = prepared(ws, kit)
+    assert results["manages cap-eval"] == "DONE"
+    ci, ev = app(ws, "cap-ci"), app(ws, "cap-eval")
+    _, rules = ws.rule_sets[rule_set_of(ev)]
+    assert {(r.role, p) for r in rules for p in r.principals} == {(MANAGER.role, f"users/{ADMIN}"), (MANAGER.role, f"servicePrincipals/{ci}")}
+    # main.tf's rule set names cap-ci by data.databricks_service_principal.ci.acl_principal_id, which is this form
+    assert "data.databricks_service_principal.ci.acl_principal_id" in (REPO / "infra/terraform/workspace/main.tf").read_text()
+    writes = list(ws.writes)
+    out, results = prepared(ws, kit)
+    assert results["manages cap-eval"] == "ALREADY" and ws.writes == writes
+
+
+def test_the_manager_rule_keeps_every_rule_and_retries_a_moved_etag(ws, kit):
+    ev = ws.add_sp("cap-eval")
+    other = GrantRule(role="roles/servicePrincipal.user", principals=["groups/eval-runners"])
+    ws.rule_sets[rule_set_of(ev.application_id)] = ("e0", [MANAGER, other])
+    for name in ("cap-ci", "cap-probe", "cap-trial"):
+        ws.add_sp(name)
+    ws.conflicts = 1
+    out, results = prepared(ws, kit, adopt=",".join(app(ws, n) for n in bootstrap.SERVICE_PRINCIPALS))
+    _, rules = ws.rule_sets[rule_set_of(ev.application_id)]
+    assert {(r.role, tuple(r.principals)) for r in rules} == {
+        (MANAGER.role, (f"users/{ADMIN}", f"servicePrincipals/{app(ws, 'cap-ci')}")), (other.role, tuple(other.principals))}
+    assert results["manages cap-eval"] == "DONE"
+
+
+def test_check_says_what_the_manager_rule_would_do_and_writes_nothing(ws, kit):
+    prepared(ws, kit)
+    ev = app(ws, "cap-eval")
+    ws.rule_sets[rule_set_of(ev)] = ("e9", [MANAGER])  # cap-ci's manager rule gone again (Terraform not applied, someone removed it)
+    writes = list(ws.writes)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert results["manages cap-eval"] == "TODO" and ws.writes == writes
+    assert ws.rule_sets[rule_set_of(ev)] == ("e9", [MANAGER])
+
+
+def test_a_refused_read_of_cap_evals_rule_set_is_a_fix_and_the_run_goes_on(ws, kit):
+    """After 2a-3b's apply, cap-eval's rule set is Terraform's. The admin, a workspace admin, can usually still read it, but if not,
+    the identities step mustn't stop before the grants and the secret."""
+    prepared(ws, kit)
+    ev = rule_set_of(app(ws, "cap-eval"))
+    get = ws.get_rule_set
+
+    def refused(name, etag):
+        if name == ev:
+            raise PermissionDenied("not a manager")
+        return get(name, etag)
+
+    ws.account_access_control_proxy = SimpleNamespace(get_rule_set=refused, update_rule_set=ws.update_rule_set)
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "manages cap-eval")
+    assert row["result"] == "FIX" and "Terraform's" in row["fix"] and "main.tf" in row["fix"]
+    assert results["run as"] == "ALREADY" and results["grant catalog"] == "ALREADY" and results["secret"] == "ALREADY"
+    assert "stopped" not in results
+
+
+def test_the_rule_rows_read_as_sentences(ws, kit):
+    out, _ = prepared(ws, kit)
+    out, _ = prepared(ws, kit)
+    details = {r["step"]: r["detail"] for r in out["rows"]}
+    assert details["run as"] == "you hold roles/servicePrincipal.user on cap-ci"
+    assert details["manages cap-eval"] == "cap-ci holds roles/servicePrincipal.manager on cap-eval"
+
+
+def test_a_refused_write_of_cap_evals_rule_set_is_a_fix_too(ws, kit):
+    prepared(ws, kit)
+    ev = rule_set_of(app(ws, "cap-eval"))
+    ws.rule_sets[ev] = ("e5", [MANAGER])  # cap-ci not a manager yet
+    update = ws.update_rule_set
+
+    def refused(name, rule_set):
+        if name == ev:
+            raise PermissionDenied("not a manager")
+        return update(name, rule_set)
+
+    ws.account_access_control_proxy = SimpleNamespace(get_rule_set=ws.get_rule_set, update_rule_set=refused)
+    out, results = prepared(ws, kit)
+    assert results["manages cap-eval"] == "FIX" and "stopped" not in results and ws.rule_sets[ev] == ("e5", [MANAGER])
