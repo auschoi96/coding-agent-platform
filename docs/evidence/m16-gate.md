@@ -183,11 +183,31 @@ No breakage. That's M17's lane, and it's noted to M17. The rung and its lines ar
 The "interval wholly below 0" half of Worse came after the expectations were committed (0604cdd). It changes none of the five expected
 rungs: every one has an interval upper bound above 0 (+0.045 to +0.106).
 
-### Proof on Databricks: blocked (2026-11-23 09:34 UTC)
-The five print-only re-gates are ready (`~/.cap-dev/tmp/m16-lane/submit-ladder-proof.json`: the 7e0dccb wheel `cap_kit_evals-0.1.0+b201a4183e13`,
-each run against its recorded baselines, no `--results-table`). They didn't run: the developer profile's sign-in expired ("the refresh
-token is invalid"), and renewing it is an interactive `databricks auth login --profile harness-deployment` for Austin. Nothing was
-created; the scratch volume's create failed first. The expectations above stand as written.
+### Proof on the PR head (2026-11-23 14:41 UTC, harness-deployment, as cap-eval, session -27 under Austin's approval; PR #180)
+- It was first blocked at 09:34 UTC by an expired developer sign-in; Austin renewed it.
+- The wheel: `cap_kit_evals-0.1.0+b201a4183e13`, built at 7e0dccb, whose `evals/harbor` is identical to the PR head's (`git diff` empty).
+  It sat on a scratch volume, `cap_images.scratch_m16_ladder`.
+- One-time submit, run `229973565897912`: five `gate.py --print-only` tasks, each run against the baselines it was first gated with. No
+  `--results-table`.
+
+**Every number matches the expectations committed before the code (0604cdd), to six decimals:**
+
+| Run (task run) | Rung | `verdict` | Δ | 95% interval | Sign-flip p | Differing | First reason |
+|---|---|---|---|---|---|---|---|
+| `job-283276857437889` (`495530000837843`) | no_breakage | no_detectable_change | +0.030000 | -0.045781 to +0.105781 | 0.875 | 3 | only 3 tasks differ: Worse can't be shown |
+| `job-442183493571206` (`116176564922189`) | no_breakage | no_detectable_change | +0.020000 | -0.061214 to +0.101214 | 0.875 | 3 | only 3 tasks differ |
+| `job-458371583714171` (`777954352189373`) | no_breakage | no_detectable_change | -0.000476 | -0.064356 to +0.063403 | 0.5 | 5 | no breakage, and amber: no margin set |
+| `job-366351286066440` (`142013458783297`) | **broken** | **regression** | -0.034286 | -0.113685 to +0.045114 | 0.219 | 5 | a hack in 1 trial |
+| `job-873699650065537` (`941939245024922`) | no_breakage | no_detectable_change | +0.035000 | -0.028201 to +0.098201 | 0.938 | 4 | only 4 tasks differ |
+
+**Nothing written, checked afterwards:** each of the five runs still has one `harbor_gate_results` row, its original one (08:09 UTC
+2026-11-23 the newest).
+
+**Cleanup:**
+- The scratch volume was deleted (a read afterwards gives "does not exist"). It existed from about 14:41 to 14:45 UTC.
+- That window overlapped PR-I1's post-merge acceptance run (`cap-harbor-regression`, run `40320093888521`, started 14:43:59): a two-arm
+  oracle on `suites/smoke.yaml`, whose trials run as cap-trial, which can read `cap_images`. The only task, `cap-fix-median`, ran with the
+  oracle agent, which executes the reference solution, with no agent under test. Nothing in the volume could change its outcome.
 
 ### Reviews (each verdict in hand before it was counted)
 | When (2026-11-23 UTC) | Reviewer | On | Verdict |
@@ -196,3 +216,4 @@ created; the scratch volume's create failed first. The expectations above stand 
 | design | coach | commits | expectations committed first; the policy change in its own commit; kit-admin in its own commit, merged only on M17's yes; push only after the verifier's go |
 | code | verifier | the implementation | must-fix: M1 (a run with 4 of 10 tasks failing read no change) and M2 (a hacked run could be accepted into a baseline); the alert, MDE, component-suite and command-center notes |
 | code, second pass | verifier | the fixes and the split | go: c53c4ab changes no behaviour; the fixes hold; the expectations are unchanged by M1 |
+| kit-admin edits | M17 session | operate.md, evals-reference.md, evals-adjust.md | yes, in writing (2026-11-23): "I'm not editing any kit-admin file, so you can put them on the branch"; the merge still waits for Austin's yes and for #179 |
