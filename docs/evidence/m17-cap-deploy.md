@@ -2,7 +2,8 @@
 
 cap-deploy is the kit's deployer: a serverless Job, running as cap-ci, that deploys one environment from a hash-checked release
 (PR-0, `docs/evidence/m17-release.md`). It's built in steps:
-- **2a-1:** plan mode for the four bundles (this file, so far);
+- **2a-1:** plan mode for the four bundles;
+- **2a-1b:** an environment's inputs from a folder (`--config`), in place of `--kit-yaml`;
 - **2a-2:** the Terraform stage;
 - **2a-3a to 2a-3c:** bootstrap mode.
 
@@ -10,7 +11,8 @@ The code is in `ops/`, under the "kit operations" custom-code exception, with te
 
 ## PR-2a-1: plan mode for the bundles
 `ops/cap_kit_ops/deploy.py`, run as python_wheel_task `cap_kit_ops` / `run` with `--release-zip`, `--release` (the anchor),
-`--env`, optional `--stages`, and optional `--kit-yaml` (a new environment's, from the bootstrap). In order:
+`--env`, optional `--stages`, and optional `--kit-yaml` (a new environment's, from the bootstrap; `--config` since PR-2a-1b). In
+order:
 1. **The unpack folder:** a new temporary folder, refused if it or any folder above it has a `.git`. DABs looks for `.git` by
    walking up (cli `libs/folders/folders.go` FindDirWithLeaf, `libs/git/info.go`, v1.26.0), so a release inside a checkout would
    record that checkout's commit and branch.
@@ -232,3 +234,51 @@ Acceptance:
   - `89ec317cd8f586a3` `cap_kit_ops/build_wheel.py`
   - `9bc87a92240f1e8e` `cap_kit_ops/deploy.py`
   - `afd0588f0c0e4b7d` `cap_kit_ops/tools.json`
+
+## PR-2a-1b: an environment's inputs from a folder (`--config`)
+A new environment needs four input files in `config/<env>/`, not one:
+- `kit.yaml`;
+- `coding-agent-config.json` and `kill-switch.json`, which `modules/bundle-vars` reads, and whose absence it names as a problem;
+- `client.json`, which Terraform's `clients.tf` reads. Its absence fails only at Terraform's plan.
+
+A release carries only `config/dev/`. So `--kit-yaml` gave way to `--config <folder>`: the folder the bootstrap writes for the
+environment, `/Volumes/<catalog>/cap_ops/releases/config/<env>/` (PR-4a-3).
+
+**The rules** (`environment_inputs`):
+- **With `--config`:** the folder must hold the four files, each a regular file, and nothing else but the bootstrap's
+  `identities.json`, which isn't copied. They're copied into `config/<env>/` after the release check and before any command.
+  - A missing file, any other file or folder, or a symlink: refused, naming it.
+  - A release that already carries `config/<env>/` (dev's): refused, since a release's own inputs aren't replaced.
+- **Without `--config`:** the release must carry `config/<env>/`. A run for an environment it doesn't carry is refused, so it can't
+  plan with nothing, or with dev's.
+
+**The old path is pinned.** `ops/tests/fixtures/old-path.json` was written from the merged PR-2a-2 code before the change: every
+command's argv (the work folder and commit normalised), its working folder, environment keys and stdin, for a dev run of all five
+stages, plus the `config/dev` files the module sees.
+- The test runs the new code the same way, and compares.
+- Three probes made it fail:
+  - changing one Terraform flag (`-lock-timeout`);
+  - running each bundle's plan before its validate;
+  - swapping two flags within the plan's argv.
+- The restored code passes.
+
+**No dev run:** dev deploys through `bundles.yml`, not cap-deploy, so a dev run would prove a path nothing depends on (coach). The
+first real use of `--config` is PR-4a-3's plan as cap-ci on the scratch workspace.
+
+**Not bound to a hash, by decision:**
+- The inputs are the environment's own values, written by the admin through the bootstrap, in a volume that cap-ci's catalog MANAGE
+  could also change.
+- cap-ci deploys them anyway, and it's a workspace admin, so a hash check here would guard against nobody new.
+- The binding that matters is PR-2b's: the digest of the inputs an admin approved, carried in the approval.
+- The bootstrap's `identities.json` is allowed in the folder unchecked, and it's never copied or read.
+- A folder or file that can't be read is a named refusal.
+
+**Not here:** the two stale descriptions the review found move to PR-4a-3 (coach), so this PR changes code only and deploys
+nothing: `variables.tf`'s mention of `policies/*/<environment>/`, and `bundles/admin/databricks.yml`'s `environment`.
+
+### Tests (`ops/tests/test_deploy.py`, 36 in all; 10 new, 1 replaced)
+- the old path's golden;
+- `--config` puts the four files in place, byte for byte, without `identities.json`, and the module is read for that environment;
+- six refusals: a missing file, two missing, an extra file, an extra folder, a symlink, and a release that carries the environment;
+- an environment the release doesn't carry, without `--config`;
+- a `--config` that isn't a folder, and one whose file can't be read.
