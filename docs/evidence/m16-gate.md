@@ -87,6 +87,7 @@ Locally, in a clean env with Harbor v0.26.0: **311 passed, 49 skipped** (the GNU
 | design | verifier | facts | the fields right; must-fix: the token checks across models (M1) and a named run judged incomplete (M2); should-fix: the partial-run digest, the alert text, docs, tests. All in this PR |
 | code | verifier | the implementation | must-fix: `--print-only` created a missing experiment through `set_experiment`, and the test didn't prove "writes nothing" end to end. Should-fix: say that print-only waits for usage rows. Fixed, with the end-to-end test and two mutation probes |
 | code, second pass | verifier | the fix | the harness isn't vacuous (its own probe ran the gate through it), but the test didn't assert the verdict. Go once the verdict, suite-mismatch and model cases assert through main: done, plus two more mutation probes |
+| proof | verifier | the proof section | go on the conclusions; must-fix: four wording fixes (the window check cited, the wait loop stated as observed, every path the proof didn't run listed, the matching case's reasons quoted), made here |
 
 ### Proof on the PR head (2026-11-23, harness-deployment, as cap-eval, session -27 under Austin's overnight approval; PR #179)
 **Setup:**
@@ -98,7 +99,7 @@ Locally, in a clean env with Harbor v0.26.0: **311 passed, 49 skipped** (the GNU
 | Task (task run) | Named baseline | Verdict printed | Reasons from slice 0 |
 |---|---|---|---|
 | `gate_other_suite` (`306671735548084`) | `job-275751775150974`: `nop` on `../kit-tests/suites/customer-features.yaml` | `incomplete` | Led by "named baseline job-275751775150974 differs from this run in suite_digest (5 tasks vs 10 here …); harness ("nop" vs "claude-code") …". The note: "compared with …, which differs in policy_digest, harness_version, mcp_servers". |
-| `gate_matching` (`895417716365128`) | `job-442183493571206`: yesterday's canary | `no_detectable_change`, "pass@1 +1.7% (95% interval -11.2% to +15.4%; MDE 18.4%)" | none: same suite, harness, effort and Harbor version, and nothing under test differs |
+| `gate_matching` (`895417716365128`) | `job-442183493571206`: yesterday's canary | `no_detectable_change` | none. Its only reason is "pass@1 +1.7% (95% interval -11.2% to +15.4%; MDE 18.4%)": no named-baseline gap and no under-test note |
 
 `gate_other_suite` also carried the existing Incomplete reasons: valid trials under 80% of planned, and no shared task.
 
@@ -107,10 +108,17 @@ Locally, in a clean env with Harbor v0.26.0: **311 passed, 49 skipped** (the GNU
 - its MLflow run `784e0f81b4c9460283c7a79311f2b478` still has `gate.verdict` `no_detectable_change` and `gate.baseline_runs`
   `job-442183493571206 job-198568984680639`, its automatic baselines, not the runs the re-gates named.
 
-Both tasks took about 126 s. Neither waited for usage rows: a recorded run's rows have landed.
+Both tasks took about 126 s. The wait loop found no pending usage rows, so it didn't sleep.
 
-**Cleanup:** the scratch volume was deleted (a read afterwards gives "does not exist"). It existed from about 08:54 to 08:57 UTC, and no
-`cap-*` Job ran then.
+**Cleanup:**
+- The scratch volume was deleted (a read afterwards gives "does not exist"). It existed from about 08:54 to 08:57 UTC.
+- No `cap-*` Job run overlapped 08:54 to 08:58 UTC: `jobs list-runs` over every `cap-*` Job, keeping runs that started before 08:58 and
+  ended after 08:54, found none. So no trial (cap-trial could read the volume) ran while it existed.
 
-**Not exercised on Databricks:** the token skip across models. Neither re-gate named a run on another model service; it's covered by the
-end-to-end test.
+**Not exercised on Databricks** (covered by the known-answer and end-to-end tests only):
+- the token skip across models: neither re-gate named a run on another model service;
+- the "judged incomplete" gap;
+- the pre-labels message (a null `harbor_version`);
+- a named regression's note;
+- the partial-run digest message: the proof's mismatch was another suite, not a run where a task never started;
+- the regression alert's new text: no alert fired.
