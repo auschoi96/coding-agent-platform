@@ -422,6 +422,10 @@ This was the release of head `8d87c62` (anchor `4361b38a…`, 708 files), on top
 - **Every run:**
   - the trace table was FIX, naming the detected `uaigw_shared_traces.traces.unity_gateway_otel_spans`, and kit.yaml left the key out;
   - the client-pins row listed dev's `ug` v0.2.1 and the others.
+- **The tracing config's shape**, the open question in design rev 4, is confirmed live. The notebook's
+  `GET /api/ai-gateway/v2/tracing-config/workspace/<id>` (run `914111707048544`) answered `enabled`, `catalog_name`, `schema_name` and
+  `table_name_prefix`, which built that table name. A read-only CLI read of the same endpoint (2026-11-22) gave `enabled: true`,
+  `catalog_name: uaigw_shared_traces`, `schema_name: traces`, `table_name_prefix: unity_gateway` and `inherited: false`.
 
 **2. One plan-only cap-deploy run of core as cap-ci** (run `771082523422053`): Austin submitted it with `run_as` cap-ci, in serverless
 environment 4, with the wheel and zip the bootstrap stored in `releases/<anchor>/`. It ran
@@ -443,5 +447,12 @@ environment 4, with the wheel and zip the bootstrap stored in `releases/<anchor>
 - **Afterwards:** the validate had made `/Users/<cap-ci>/.bundle/cap-core/prod/files`, empty. It was deleted and the deletion checked.
   cap-ci's home keeps only the platform's own `.db_internal` and `.conversations`, made at its first use.
 
-**Left for PR-2a-3a:** the identities (4a-2) and `cap_ops.releases/config/prod/` with the four inputs and `identities.json`. The release
-copies and the imported notebook are removed in a separate step after this record.
+**What this run doesn't show:** `--stages core` plans core only, so it's not an install check.
+- The terraform stage would fail its plan on this environment by design, naming `terraform.trace_table` (kit.tf:51, outputs.tf:51-52),
+  until a trace table is typed: the FIX above, decided in PR-4a-4 before PR-2a-3b.
+- admin, telemetry and evals need core deployed first (the `cap-evals` lookups, the Lakebase project).
+
+**Left for PR-2a-3a:**
+- the identities (4a-2) and `cap_ops.releases/config/prod/`, with the four inputs and `identities.json`;
+- the release copies and the imported notebook were removed after this record (checked). PR-2a-3a's proof re-runs `prepare` on its own
+  release, which stores that release and its wheel again in `releases/<anchor>/`.
