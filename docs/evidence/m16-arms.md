@@ -109,7 +109,7 @@ pytest 8.4.2: **356 passed, 49 skipped, about 19 s**.
 | code | verifier | the implementation | must-fix: a candidate as `no-policy-tier` (M1); record-trials mislabelling candidates (M2); 4 should-fixes |
 | code, second pass | verifier | the fixes | go |
 | code | plan keeper | scope | no creep; the plan.md edits go |
-| delta 46083dc, 642aac7 | verifier | the CI fix, NO_COLOR, the proof section | code go; 4 evidence wording fixes (the run vs task ids, NO_COLOR not in the proof, the cache race not exercised, no rate from 2 trials), made here |
+| delta 46083dc, 642aac7 | verifier | the CI fix, NO_COLOR, the proof section | code go; asked for 4 evidence wording fixes (the run vs task ids, NO_COLOR not in the proof, the cache race not exercised, no rate from 2 trials), which the lead made in 09439fb |
 | merge plan | coach | steps to merge | go on the PR leaving draft and asking M17; it asked for Austin's yes before post-merge acceptance rows. The lead disagreed (these are real runs of the deployed Job, as PR-H3's oracle acceptance was, not unproven writer code), and the agent-cost run waits until after the 11:00 UTC alerts |
 
 ### Proof on the PR head (2026-11-23, harness-deployment, as cap-eval, session -27 under Austin's overnight approval; PR #178)
