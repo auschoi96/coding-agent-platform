@@ -1446,6 +1446,8 @@ def test_a_rerun_of_this_install_doesnt_count_cores_schemas_cap_ci_owns(ws, kit)
     ("unreadable", "can't be read (PermissionDenied)"),
     ("not JSON", "isn't an install record"),
     ("not a record", "isn't an install record"),
+    ("not base64", "isn't an install record"),
+    ("unknown status", "isn't an install record"),
 ])
 def test_without_this_environments_install_record_cores_schemas_still_count(ws, kit, case, why):
     ci, at = reinstalled(ws, kit)
@@ -1458,6 +1460,10 @@ def test_without_this_environments_install_record_cores_schemas_still_count(ws, 
         ws.files[at] = b"{nope"
     elif case == "not a record":
         ws.files[at] = json.dumps({"environment": "prod"}).encode()
+    elif case == "not base64":
+        ws.workspace = SimpleNamespace(export=lambda path, format=None: SimpleNamespace(content="not base64!"))
+    elif case == "unknown status":
+        ws.files[at] = install_record(status="done")
     out, _ = prepared(ws, kit)
 
     rows = preflight_rows(out, 3)
@@ -1506,11 +1512,40 @@ def test_the_record_is_looked_for_in_the_stored_kit_yamls_kit_folder_or_else_cap
     assert out["preflight"]["3"] == "OK" and f"its record {home}" in preflight_rows(out, 3)[1]["detail"]
 
 
-def test_a_first_run_reads_no_install_record(ws, kit):
+def test_a_first_run_reads_no_install_record_even_with_cores_schemas_there(ws, kit):
+    """Before the identities step has run there's no cap-ci to own anything, so nothing is left out and no record is read."""
     calls = []
     ws.workspace = SimpleNamespace(export=lambda path, format=None: calls.append(path))
+    ws.extra_schemas[CATALOG] = [(s, "someones-ci") for s in bootstrap.KIT_SCHEMAS]
     out, _ = prepared(ws, kit)
-    assert out["preflight"]["3"] == "OK" and calls == []
+    assert out["preflight"]["3"] == "FIX" and preflight_rows(out, 3)[3]["detail"] == "cap_* schemas besides the bootstrap's own (0 expected): 7"
+    assert calls == []
+
+
+def test_a_stored_kit_yaml_without_a_kit_folder_line_looks_in_cap_cis_home(ws, kit):
+    ci, home = reinstalled(ws, kit)
+    stored = inbox(ws) / "config" / "prod" / "kit.yaml"
+    stored.write_text("\n".join(line for line in stored.read_text().splitlines() if not line.startswith("kit_folder:")) + "\n")
+    ws.files[home] = install_record()
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "OK" and f"its record {home}" in preflight_rows(out, 3)[1]["detail"]
+
+
+def test_a_schema_listing_that_fails_reads_no_record_and_the_lines_name_the_error(ws, kit):
+    _, at = reinstalled(ws, kit)
+    ws.files[at] = install_record()
+    calls = []
+    ws.workspace = SimpleNamespace(export=lambda path, format=None: calls.append(path))
+
+    def refused(catalog_name):
+        raise PermissionDenied("a response body that is never shown in full")
+    ws.schemas = SimpleNamespace(get=ws.schemas.get, create=ws.schemas.create, list=refused)
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and rows[1]["detail"].startswith("schemas besides information_schema, default and the "
+                                                                            "bootstrap's own: PermissionDenied")
+    assert "left out" not in json.dumps(rows) and "counted:" not in json.dumps(rows) and calls == []
 
 
 def test_the_kits_schemas_and_the_record_are_cores_and_cap_deploys():

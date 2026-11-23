@@ -693,21 +693,27 @@ A record that's missing, unreadable (its error's class only), not a record, or a
 the row says why and which path it tried. When schemas are left out, the rows name them and the record (its path, its release's first
 12 characters, its status). The record is read only when cap-ci owns one of core's schemas.
 
+**Check 3 doesn't gate the release.** With A's record there and prepare running B, check 3 is OK. Its note shows A's release, and
+the one-shot rule refuses B when cap-deploy runs (PR-2a-3c). Pre-flight reports, and cap-deploy decides.
+
 **Kept in step:**
 - `KIT_SCHEMAS` equals `bundles/core/resources/schemas.yml`, and `INSTALL_RECORD` equals cap-deploy's `RECORD` (a test each).
-- The doc's row 3 gains the re-run sentence. The block is unchanged: it's the CLI path's check before an install. The block's-jq test
-  still holds, since it runs with no cap-ci and no record.
+- The doc's row 3 gains the re-run sentence, and says that the block doesn't leave them out, so after an install its check-3 lines list
+  the seven. The block is unchanged: it's the CLI path's check before an install. The block's-jq test still holds, since it runs with
+  no cap-ci and no record.
 
-### Tests (`ops/tests/test_bootstrap.py`, 124 in all, 11 more)
+### Tests (`ops/tests/test_bootstrap.py`, 128 in all, 15 more)
 - **A re-run** with this environment's record and core's seven cap-ci-owned schemas: check 3 OK, and the rows name the seven and the
   record.
-- **Without this environment's record** (none, another environment's, unreadable, not JSON, not a record): the seven still count
+- **Without this environment's record** (none, another environment's, unreadable, not base64, not JSON, not a record, an unknown
+  status): the seven still count
   (FIX, 7), the row naming the reason and the path, and the SDK error's text never shown.
 - **Only core's, only cap-ci's:** a cap-ci-owned `cap_extra` and someone else's `cap_gateway` both count. Core's names owned by
   someone else count, and no record is read.
 - **The kit folder:** taken from the stored `kit.yaml`. A record at cap-ci's home isn't used when kit.yaml names another folder; one
-  at the named folder is. With no stored kit.yaml, it's cap-ci's home.
-- **A first run** reads no record.
+  at the named folder is. With no stored kit.yaml, or one without a `kit_folder` line, it's cap-ci's home.
+- **A first run** reads no record, even with core's seven schemas already there (no cap-ci yet to own them).
+- **A schema listing that fails:** no record is read, and the lines name the error's class.
 - The existing first-run test now also checks the reason on a cap-ci-owned schema with no record.
 - **Mutation probes** (`~/.cap-dev/tmp/m17/rerun-proof/mutants.txt`), each caught:
   - core's names left out whoever owns them: 1 test fails;
