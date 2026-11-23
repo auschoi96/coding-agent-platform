@@ -5,7 +5,8 @@ cap-deploy is the kit's deployer: a serverless Job, running as cap-ci, that depl
 - **2a-1:** plan mode for the four bundles;
 - **2a-1b:** an environment's inputs from a folder (`--config`), in place of `--kit-yaml`;
 - **2a-2:** the Terraform stage;
-- **2a-3a to 2a-3c:** bootstrap mode.
+- **2a-3a to 2a-3c:** bootstrap mode: 2a-3a the bundle deploy, core only (admin's bootstrap is 2a-3a-2); 2a-3b the Terraform apply;
+  2a-3c the one-shot rule and the bootstrap entry point.
 
 The code is in `ops/`, under the "kit operations" custom-code exception, with tests in `ops/tests` run by `ops-tests.yml`.
 
@@ -282,3 +283,55 @@ nothing: `variables.tf`'s mention of `policies/*/<environment>/`, and `bundles/a
 - six refusals: a missing file, two missing, an extra file, an extra folder, a symlink, and a release that carries the environment;
 - an environment the release doesn't carry, without `--config`;
 - a `--config` that isn't a folder, and one whose file can't be read.
+
+## PR-2a-3a: bootstrap mode for core
+`--mode bootstrap --stages core` deploys core from the release: the first real deploy cap-deploy makes. Design rev 2
+(`~/.cap-dev/tmp/m17/pr2a3a-design.md`), reviewed by the verifier against the CLI v1.26.0 source and by the coach.
+
+**Plan mode reads JSON now** (its own commit, `a592e91`). Both modes run `bundle plan -o json` and read only its `plan`: counts per
+action, and every change but `skip` as `<action> <key>`, never a value (a plan holds the resources' remote state).
+- The text plan hides a state-only delete (`gone` or `state_only`), so plan mode could have reported ok on a plan the bootstrap refuses.
+- An action the CLI doesn't name (`bundle/deployplan/action.go:46-53`), an empty one included, stops the run.
+- A first plan has no `lineage` or `serial` (both omitempty), and `plan: {}` is valid.
+- `ops/tests/fixtures/old-path.json` changes by exactly `-o json` on its four `bundle plan` calls; nothing else in the old path moved.
+
+**Bootstrap, per stage** (`bundle_stage`; source citations are to the CLI at v1.26.0):
+1. `bundle validate --strict`.
+2. `bundle plan -o json`. **The plan may only create** (or leave a resource alone). Anything else is refused before the deploy, naming
+   each key and action:
+   - a delete or recreate of any type, a state-only one included. For jobs, apps, SQL warehouses, experiments, model services and
+     alerts this is the only guard: the CLI's approval check covers schemas, volumes, pipelines, dashboards, Postgres objects, Genie
+     spaces and a few more (`bundle/phases/deploy.go:31-78`);
+   - an update, `update_id` or resize: the workspace differs from the release, which a bootstrap doesn't settle.
+3. With nothing to create, nothing is deployed and nothing re-planned.
+4. Otherwise **that saved plan is deployed**, `bundle deploy --plan <file>`, without `--auto-approve`:
+   - the CLI refuses a plan the state has moved past, by its features, lineage or serial (`bundle/direct/bundle_plan.go:46-69`);
+   - unable to prompt (stdin isn't a terminal), it refuses any destructive action in its tracked groups;
+   - `deploy --plan` skips the build and the pre-deploy checks (`cmd/bundle/utils/process.go:277-283`), and uploads files from the
+     release folder, which nothing changes during a run.
+5. **The re-plan must be all `skip`;** anything else fails the stage, listing each key and action.
+- **What the CLI doesn't guarantee:** it checks the saved plan when it loads it, before it takes the deployment lock
+  (`bundle/phases/deploy.go:164`), and nothing re-checks under the lock. A deploy finishing inside that gap would be overwritten
+  unseen. So one bootstrap runs at a time (one-time admin submits now; 2a-3c's Job has one run at a time), and cap-deploy never passes
+  `--force-lock`. A lock it can't take fails the deploy; whether the CLI waits or retries first isn't checked.
+- **Any other stage in bootstrap mode is refused up front:** admin's bootstrap (its deploy and `bundle run cap_admin`, which needs
+  Terraform's grants) is 2a-3a-2, the terraform stage's is 2a-3b, and telemetry and evals read objects that stage creates.
+- **No one-shot rule yet:** that needs Terraform's state ("installed"), so it's 2a-3c's. Until then bootstrap mode runs only by a
+  one-time submit as cap-ci, which needs `servicePrincipal.user` on cap-ci, the admin's alone. No standing Job exists.
+
+### Tests (`ops/tests/test_deploy.py`, 61 in all, 25 more than before; the text-plan test replaced by the reader's)
+- **The reader:** counts and changes by key, state-only deletes marked, a first plan; six replies refused (not JSON, not an object,
+  no plan, and an empty, missing or unknown action).
+- **Bootstrap:**
+  - validate, plan, `deploy --plan` with that same saved plan byte for byte, then the re-plan; one environment for all four commands,
+    a token per command, no `--auto-approve` or `--force-lock` in any argv; the work folder, saved plan included, removed;
+  - nothing to create: no deploy and no re-plan;
+  - 11 refusals before any deploy, one per kit type for delete or recreate (jobs, apps, warehouses, experiments, model services,
+    alerts), state-only deletes of a schema and a volume, and an update, an `update_id` and a resize;
+  - a re-plan that isn't all `skip` fails the stage, naming the change;
+  - a failed deploy (no re-plan after it) and a failed re-plan stop the run, with no token printed and no saved plan left;
+  - no plan value is ever printed, in plan mode or in a refusal;
+  - bootstrap of all stages, or of core and admin, refused up front; `--mode apply` refused.
+- **Mutation probes**, each caught: deploying a fresh plan instead of the saved one; `--auto-approve`; updates allowed; no re-plan;
+  the re-plan's changes ignored; deploying with nothing to create; bootstrap of any stage; an unknown action accepted; a state-only
+  delete let through.

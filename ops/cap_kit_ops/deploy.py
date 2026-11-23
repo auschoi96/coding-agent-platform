@@ -1,4 +1,4 @@
-"""cap-deploy in plan mode: the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2). Bootstrap mode (PR-2a-3) comes next.
+"""cap-deploy: plan mode for the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2), and bootstrap mode for core (PR-2a-3a).
 
 A run, as cap-ci on serverless:
 1. Unpack the release zip into a new folder with no .git at or above it (DABs looks for .git by walking up, so a release inside a
@@ -14,7 +14,8 @@ A run, as cap-ci on serverless:
 6. Refuse unless the run's identity is the environment's cap-ci and its workspace is kit.yaml's workspace_host.
 7. Run the stages in deploy order, core, admin, terraform, telemetry, evals (--stages picks among them; the order never changes).
    A bundle stage is `bundle validate --strict`, then `bundle plan -o json`, read for its changes by resource key and action (never
-   printed: a plan holds the resources' remote state). Each command runs in a clean
+   printed: a plan holds the resources' remote state). In bootstrap mode it goes on (see bundle_stage): the plan must hold no delete
+   or recreate, that saved plan is deployed, and a re-plan must show nothing to do. Each command runs in a clean
    environment, holding the host, the Job credential's current token, the CLI's telemetry switched off and that bundle's
    BUNDLE_VAR_* values and nothing inherited, with -t <target>. A plan builds the evals bundle's wheel from the release
    (bundles/evals' artifact runs python3, the verified build_wheel.py, which inherits the CLI's environment), so the Job's own Python
@@ -27,7 +28,8 @@ A run, as cap-ci on serverless:
    - The restful provider takes the Job's token as the ephemeral ci_token, so no cap-ci secret exists here.
    - `show -json` is summarised over every action Terraform names, and an action it doesn't know stops the run.
 
-Nothing it prints holds a token. The exit code is 0 when every stage validated and planned, otherwise 1.
+Nothing it prints holds a token. The exit code is 0 when every stage validated and planned (and in bootstrap mode deployed and
+re-planned to nothing), otherwise 1.
 """
 
 import argparse
@@ -49,6 +51,7 @@ from . import build_wheel  # this package's own copy of evals/harbor/build_wheel
 HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
 STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart's order: telemetry reads Terraform's views
+MODES = ["plan", "bootstrap"]
 MODULE = "infra/terraform/workspace/modules/bundle-vars"
 TERRAFORM = "infra/terraform/workspace"
 TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
@@ -67,7 +70,7 @@ TF_ACTIONS = {
 }
 DESTRUCTIVE = {"delete", "replace", "forget", "forget_and_create"}
 # `bundle plan -o json`'s plan[<key>].action (bundle/deployplan/action.go:46-53 @v1.26.0). Anything else, "" (Undefined) included,
-# stops the run. A state-only delete (gone, state_only) is a delete here: the text plan hides it.
+# stops the run. A state-only delete (gone, state_only) is a delete here: the text plan hides it, and a bootstrap refuses every one.
 BUNDLE_ACTIONS = {"skip", "resize", "update", "update_id", "create", "recreate", "delete"}
 BUNDLE_DESTRUCTIVE = {"recreate", "delete"}
 T0 = time.monotonic()
@@ -228,7 +231,23 @@ def bundle_plan(out: str, what: str) -> tuple[dict[str, int], list[str]]:
 
 def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, work: Path,
                  runner) -> str:
-    """One bundle, validated and planned. Returns the failed step, or ""."""
+    """One bundle, validated and planned; in bootstrap mode also deployed and re-planned. Returns the failed step, or "".
+
+    Bootstrap mode, after the plan:
+    - **The plan may only create** (or leave a resource as it is): a first deploy creates, and the same release deployed again leaves
+      everything alone. Anything else is refused before the deploy, naming each key and action:
+      - a delete or recreate, whatever the resource type, a state-only one included. For jobs, apps, SQL warehouses, experiments,
+        model services and alerts this is the only guard: the CLI's own approval check covers schemas, volumes, pipelines, dashboards,
+        Postgres objects, Genie spaces and a few more (bundle/phases/deploy.go:31-78 @v1.26.0);
+      - an update, update_id or resize: the workspace differs from the release, which a bootstrap doesn't settle.
+    - **Nothing to create, nothing deployed:** no deploy and no re-plan run.
+    - **Otherwise that saved plan is deployed** (`deploy --plan`), never a new one, and without --auto-approve: the CLI then refuses a
+      plan the state has moved past (its lineage or serial, bundle/direct/bundle_plan.go:46-69) and, unable to prompt, any destructive
+      action in its tracked groups. It checks the plan before it takes the deployment lock, not under it, so one bootstrap runs at a
+      time, and cap-deploy never passes --force-lock (a lock it can't take fails the deploy).
+    - `deploy --plan` skips the build and the pre-deploy checks (cmd/bundle/utils/process.go:277-283); files are uploaded from the
+      release folder, which nothing changes during a run.
+    - **The re-plan must be all skip;** anything else fails the stage, listing it."""
     folder = kit / "bundles" / bundle
 
     def cli(step: str, *args: str) -> tuple[int, str]:
@@ -247,7 +266,26 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
     counts, changes = bundle_plan(out, f"{bundle}'s plan")
     destructive = [c for c in changes if c.split(" ", 1)[0] in BUNDLE_DESTRUCTIVE]
     say(f"{bundle}_plan", ok=True, plan=counts, changes=changes, destructive=destructive)
-    return ""
+    if mode == "plan":
+        return ""
+    others = [c for c in changes if c.split(" ", 1)[0] != "create"]
+    if others:
+        refuse(f"{bundle}: a bootstrap's plan only creates, and this one would also: {'; '.join(others)}. A delete or recreate is never "
+               "expected from a first deploy or the same release again, and an update means the workspace differs from the release")
+    if not changes:
+        say(f"{bundle}_deploy", ok=True, skipped="nothing to create")
+        return ""
+    saved = work / f"{bundle}.plan.json"
+    saved.write_text(out)
+    if cli(f"{bundle}_deploy", "deploy", "--plan", str(saved))[0]:
+        return f"{bundle}_deploy"
+    say(f"{bundle}_deploy", ok=True)
+    rc, out = cli(f"{bundle}_replan", "plan", "-o", "json")
+    if rc:
+        return f"{bundle}_replan"
+    counts, changes = bundle_plan(out, f"{bundle}'s re-plan")
+    say(f"{bundle}_replan", ok=not changes, plan=counts, changes=changes)
+    return f"{bundle}_replan" if changes else ""
 
 
 def terraform_summary(show: dict) -> tuple[dict[str, int], list[str]]:
@@ -317,7 +355,7 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--release-zip", required=True, help="The release zip (cap_ops.releases), written by build_wheel.py --write-release")
     p.add_argument("--release", required=True, help="Its published MANIFEST SHA-256, the release's anchor")
     p.add_argument("--env", required=True, help="The environment: config/<env>/kit.yaml")
-    p.add_argument("--mode", default="plan", help="plan (bootstrap arrives with PR-2a-3)")
+    p.add_argument("--mode", default="plan", help="plan, or bootstrap (core only, for now): deploy what the plan shows, then re-plan to 0")
     p.add_argument("--stages", default=",".join(STAGES), help="Stages to run, comma-separated; they always run in deploy order")
     p.add_argument("--config", help="The environment's inputs (kit.yaml, coding-agent-config.json, kill-switch.json, client.json), put at "
                                     "config/<env>/: the folder the bootstrap wrote. Leave it out for an environment the release carries (dev)")
@@ -327,13 +365,16 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=download, tools: dict | None = None,
          work_root: Path | None = None, built_for: str | None = None) -> int:
     a = parse(argv)
-    if a.mode != "plan":
-        refuse(f"--mode {a.mode}: only plan exists yet; bootstrap mode arrives with PR-2a-3, and apply with PR-2b's approvals")
+    if a.mode not in MODES:
+        refuse(f"--mode {a.mode}: it's plan or bootstrap; apply arrives with PR-2b's approvals")
     if not ENVIRONMENT.fullmatch(a.env):
         refuse(f"--env {a.env!r} isn't an environment name (a lowercase letter, then letters, digits and hyphens)")
     stages = a.stages.split(",")
     if not stages or any(s not in STAGES for s in stages):
         refuse(f"--stages {a.stages!r}: each must be one of {', '.join(STAGES)}")
+    if a.mode == "bootstrap" and stages != ["core"]:
+        refuse(f"--mode bootstrap runs --stages core only, for now (asked: {a.stages}): admin's bootstrap arrives with PR-2a-3a-2, the "
+               "terraform stage's with PR-2a-3b, and telemetry and evals read objects that stage creates")
     built_for = built_for or package_commit()
     if not built_for:
         refuse("this copy of cap-deploy has no COMMIT: run the wheel ops/build_ops_wheel.py built for the release")

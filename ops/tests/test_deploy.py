@@ -1,4 +1,4 @@
-"""cap-deploy's plan mode (PR-2a-1, PR-2a-2) on a real release of this tree, with the workspace, the CLI and the downloads replaced by fakes:
+"""cap-deploy's plan mode (PR-2a-1, PR-2a-2) and bootstrap mode for core (PR-2a-3a) on a real release of this tree, with the workspace, the CLI and the downloads replaced by fakes:
 what it refuses, the commands it runs and in what order, and what each command's environment holds."""
 
 import hashlib
@@ -272,7 +272,9 @@ def test_an_environment_the_release_doesnt_carry_needs_config(kit, tools, tmp_pa
 
 
 @pytest.mark.parametrize("case, message", [
-    ("bootstrap mode", "only plan exists yet"),
+    ("apply mode", "it's plan or bootstrap; apply arrives"),
+    ("bootstrap of all stages", "--mode bootstrap runs --stages core only"),
+    ("bootstrap of core and admin", "--mode bootstrap runs --stages core only"),
     ("bad environment", "isn't an environment name"),
     ("underscore environment", "isn't an environment name"),
     ("unknown stage", "each must be one of"),
@@ -287,8 +289,12 @@ def test_plan_mode_refuses(kit, tools, tmp_path, case, message):
     pins, downloader = tools
     kwargs = {"work_root": tmp_path}
     args = []
-    if case == "bootstrap mode":
+    if case == "apply mode":
+        args = ["--mode", "apply"]
+    elif case == "bootstrap of all stages":
         args = ["--mode", "bootstrap"]
+    elif case == "bootstrap of core and admin":
+        args = ["--mode", "bootstrap", "--stages", "core,admin"]
     elif case == "bad environment":
         args = ["--env", "../prod"]
     elif case == "underscore environment":
@@ -496,4 +502,107 @@ def test_a_reply_that_cannot_be_read_stops_the_run(kit, tools, tmp_path):
     (tmp_path / "w2").mkdir()
     with pytest.raises(SystemExit, match="postgres get-endpoint gave no JSON"):
         deploy_run(kit, tools, "--stages", "terraform", runner=GarbledEndpoint(values(kit["commit"])), work_root=tmp_path / "w2")
+
+
+# PR-2a-3a: bootstrap mode, core only.
+
+CORE = {"resources.schemas.cap_gateway": "create", "resources.volumes.clients": "create", "resources.postgres_projects.tfstate": "create"}
+CREATED = {k: "skip" for k in CORE}
+
+
+def bootstrap(kit, tools, tmp_path, plans, **kwargs):
+    runner = kwargs.pop("runner", None) or Runner(values(kit["commit"]), plans={"core": plans})
+    return deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core", runner=runner, work_root=tmp_path, **kwargs)
+
+
+def core_calls(runner):
+    return [c for c in runner.calls if c["cwd"].name == "core"]
+
+
+def test_bootstrap_deploys_the_plan_it_checked_then_replans_to_nothing(kit, tools, tmp_path, capsys):
+    first = bundle_plan_json(CORE, first=True)
+    rc, runner, client = bootstrap(kit, tools, tmp_path, [first, bundle_plan_json(CREATED)])
+
+    assert rc == 0
+    calls = core_calls(runner)
+    assert [c["cmd"][2:-2] for c in calls] == [["validate", "--strict"], ["plan", "-o", "json"],
+                                               ["deploy", "--plan", calls[2]["cmd"][4]], ["plan", "-o", "json"]]
+    assert all(c["cmd"][-2:] == ["-t", "dev"] for c in calls)
+    assert runner.deployed == [("core", first + "\n")]  # the saved plan it checked, byte for byte, not a new one
+    assert not any(flag in c["cmd"] for c in runner.calls for flag in ("--auto-approve", "--force-lock"))
+    assert len({tuple(sorted((k, v) for k, v in c["env"].items() if k != "DATABRICKS_TOKEN")) for c in calls}) == 1  # one environment
+    assert [c["env"]["DATABRICKS_TOKEN"] for c in calls] == client.minted  # a token per command
+    out = capsys.readouterr().out
+    assert '"step": "core_replan", "t"' in out and '"plan": {"skip": 3}, "changes": []' in out
+    assert '"plan": {"create": 3}' in out and not list(tmp_path.iterdir())  # the work folder, saved plan included, is removed
+
+
+def test_a_bootstrap_with_nothing_to_create_deploys_nothing(kit, tools, tmp_path, capsys):
+    rc, runner, _ = bootstrap(kit, tools, tmp_path, [bundle_plan_json(CREATED)])
+
+    assert rc == 0 and runner.deployed == []
+    assert [c["cmd"][2] for c in core_calls(runner)] == ["validate", "plan"]  # no deploy, no re-plan
+    assert '"step": "core_deploy", "t"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("key, entry", [
+    ("resources.jobs.cap_harbor_regression", "delete"),
+    ("resources.apps.cap_admin", "recreate"),
+    ("resources.sql_warehouses.cap_evals", "delete"),
+    ("resources.experiments.cap_evals", "recreate"),  # gap 33's recreate
+    ("resources.model_services.coding_default", "delete"),
+    ("resources.alerts.canary_missing", "recreate"),
+    ("resources.schemas.cap_evals", {"action": "delete", "state_only": True}),
+    ("resources.volumes.clients", {"action": "delete", "gone": True}),
+    ("resources.model_services.coding_fast", "update"),
+    ("resources.sql_warehouses.cap_evals", "update_id"),
+    ("resources.apps.cap_admin", "resize"),
+])
+def test_a_bootstrap_refuses_any_plan_that_does_more_than_create_before_deploying(kit, tools, tmp_path, key, entry):
+    plan = bundle_plan_json({**CORE, key: entry})
+    runner = Runner(values(kit["commit"]), plans={"core": [plan]})
+    with pytest.raises(SystemExit, match=re.escape(key)) as refused:
+        bootstrap(kit, tools, tmp_path, None, runner=runner)
+
+    assert "a bootstrap's plan only creates" in str(refused.value)
+    assert "resources.schemas.cap_gateway" not in str(refused.value)  # only what isn't a create is named
+    assert runner.deployed == [] and [c["cmd"][2] for c in core_calls(runner)] == ["validate", "plan"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_replan_that_isnt_all_skip_fails_the_stage_naming_it(kit, tools, tmp_path, capsys):
+    rc, runner, _ = bootstrap(kit, tools, tmp_path, [bundle_plan_json(CORE), bundle_plan_json({**CREATED, "resources.volumes.clients": "update"})])
+
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert '"changes": ["update resources.volumes.clients"]' in out and '"failed": "core_replan"' in out
+
+
+@pytest.mark.parametrize("plans, fail, failed", [
+    ([bundle_plan_json(CORE)], ("core", "deploy"), "core_deploy"),
+    ([bundle_plan_json(CORE), None], None, "core_replan"),
+])
+def test_a_failed_deploy_or_replan_stops_the_run_and_leaves_no_saved_plan(kit, tools, tmp_path, capsys, plans, fail, failed):
+    runner = Runner(values(kit["commit"]), plans={"core": plans}, fail=fail)
+    rc, runner, client = bootstrap(kit, tools, tmp_path, None, runner=runner)
+
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert f'"failed": "{failed}"' in out and not any(t in out for t in client.minted)
+    assert not list(tmp_path.iterdir())
+    if failed == "core_deploy":
+        assert [c["cmd"][2] for c in core_calls(runner)] == ["validate", "plan", "deploy"]  # no re-plan after a failed deploy
+
+
+def test_a_plan_is_never_printed_only_its_keys_and_actions(kit, tools, tmp_path, capsys):
+    secret = "remote-state-VALUE-never-shown"
+    plan = bundle_plan_json({"resources.schemas.cap_gateway": {"action": "update", "remote_state": {"comment": secret},
+                                                                "changes": {"comment": {"action": "update", "old": secret, "new": "x"}}}})
+    rc, _, _ = deploy_run(kit, tools, "--stages", "core", runner=Runner(values(kit["commit"]), plans={"core": [plan]}), work_root=tmp_path)
+
+    out = capsys.readouterr().out
+    assert rc == 0 and secret not in out and '"changes": ["update resources.schemas.cap_gateway"]' in out
+    with pytest.raises(SystemExit) as refused:
+        bootstrap(kit, tools, tmp_path, [plan])
+    assert secret not in str(refused.value) + capsys.readouterr().out
 
