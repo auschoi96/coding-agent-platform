@@ -86,7 +86,7 @@ ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # cap-deploy's, which is infr
 ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 MODES = ["check", "prepare", "install"]
 SDK_PIN = "databricks-sdk==0.168.0"  # the %pip cell's, which cap-deploy's Job installs too (a test keeps them equal)
-DEPLOY_JOB_TIMEOUT = 3600  # s, queue time included: a fresh install of every stage took about 10 min on the scratch workspace
+DEPLOY_JOB_TIMEOUT = 3600  # s, queue time included: each stage's first deploy took at most 255 s on the scratch workspace (PR-4b-1)
 # An environment's inputs: cap-deploy's --config takes exactly these from releases/config/<env>/ (ops/cap_kit_ops/deploy.py INPUTS).
 INPUT_FILES = ["kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json"]
 KIT_SERVICES = re.compile(r"[.]cap_gateway[.]coding_(default|fast|codex)$")  # the quickstart's jq filter: the kit's three services
@@ -1118,7 +1118,9 @@ def holds(actual, wanted) -> bool:
 
 def install_job(client, me, catalog: str, env: str, rows: list, result: dict) -> None:
     """install, part one (PR-4b-1): the Job cap-deploy-<env>, made, or reset to this release's spec if this notebook made it, then read
-    back. It starts nothing. Only after a check of everything prepare makes found it all in place: anything still to do stops it."""
+    back. It starts nothing. Only after a check of everything prepare makes found it all in place: any TODO, FIX or STOP stops it,
+    whatever the row. install is the step that deploys, so a row that can't be confirmed (cap-eval's rule set unreadable, cap-trial's
+    secret about to expire) waits for the admin, as prepare's own FIX rows say."""
     waiting = [f"{r['step']} ({r['result']})" for r in rows if r["result"] in ("TODO", "FIX", "STOP")]
     if waiting:
         raise Stop("install needs everything prepare makes, in place: run prepare, and fix what it shows. Not ready: " + "; ".join(waiting))
@@ -1130,7 +1132,13 @@ def install_job(client, me, catalog: str, env: str, rows: list, result: dict) ->
         raise Stop("install needs the checked release, its two stored copies and cap-ci's identity: run prepare first")
     spec = deploy_job(catalog, result["release"], env, ci_app, zip_name, wheel_name)
     name = spec["name"]
-    found = (client.api_client.do("GET", "/api/2.2/jobs/list", query={"name": name}) or {}).get("jobs") or []
+    found, token = [], None
+    while True:  # every page: a second Job of the name on a later one still stops install
+        page = client.api_client.do("GET", "/api/2.2/jobs/list", query={"name": name, **({"page_token": token} if token else {})}) or {}
+        found += page.get("jobs") or []
+        token = page.get("next_page_token")
+        if not (page.get("has_more") and token):
+            break
     if len(found) > 1:
         raise Stop(f"{len(found)} Jobs are named {name}: delete the ones this notebook didn't make, then run install again")
     if found:

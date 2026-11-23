@@ -86,6 +86,8 @@ class Workspace:
         self.job_acl_extra: list = []  # direct permissions someone added to a Job, besides its owner's
         self.drop_on_read: str | None = None  # a settings field the Jobs API leaves out when read back
         self.api_paths: list[str] = []
+        self.jobs_page_size = 0  # when set, jobs/list answers that many a page
+        self.fail_reset = False
         self.workspace = SimpleNamespace(export=self.export_file)
         self.tables = SimpleNamespace(list=self.list_tables, get=self.table)
         self.missing_models: set[str] = set()
@@ -240,7 +242,13 @@ class Workspace:
     def api(self, method, path, query=None, body=None):
         self.api_paths.append(f"{method} {path}")
         if path == "/api/2.2/jobs/list":
-            return {"jobs": [j for j in self.deploy_jobs.values() if j["settings"]["name"].lower() == query["name"].lower()]}
+            named = [j for j in self.deploy_jobs.values() if j["settings"]["name"].lower() == query["name"].lower()]
+            if not self.jobs_page_size:
+                return {"jobs": named}
+            start = int(query.get("page_token") or 0)
+            more = start + self.jobs_page_size < len(named)
+            return {"jobs": named[start:start + self.jobs_page_size], "has_more": more,
+                    **({"next_page_token": str(start + self.jobs_page_size)} if more else {})}
         if path == "/api/2.2/jobs/create":
             job_id = 1000 + len(self.deploy_jobs)
             self.deploy_jobs[job_id] = {"job_id": job_id, "creator_user_name": ADMIN, "settings": {**json.loads(json.dumps(body)),
@@ -248,6 +256,8 @@ class Workspace:
             self.writes.append(("job create", job_id))
             return {"job_id": job_id}
         if path == "/api/2.2/jobs/reset":
+            if self.fail_reset:
+                raise PermissionDenied("User is not allowed to reset job")
             self.deploy_jobs[body["job_id"]]["settings"] = {**json.loads(json.dumps(body["new_settings"])), "format": "MULTI_TASK"}
             self.writes.append(("job reset", body["job_id"]))
             return {}
@@ -1651,7 +1661,9 @@ def test_a_job_of_that_name_this_notebook_didnt_make_stops_install(ws, kit, crea
     assert not [w for w in ws.writes if w[0].startswith("job")] and ws.deploy_jobs[7]["settings"] == {"name": "cap-deploy-prod", "tags": tags}
 
 
-def test_two_jobs_of_that_name_stop_install(ws, kit):
+@pytest.mark.parametrize("page_size", [0, 1])
+def test_two_jobs_of_that_name_stop_install(ws, kit, page_size):
+    ws.jobs_page_size = page_size  # 1: the second is on the next page
     for i in (7, 8):
         ws.deploy_jobs[i] = {"job_id": i, "creator_user_name": ADMIN, "settings": {"name": "CAP-deploy-prod", "tags": {"cap_kit": "bootstrap"}}}
     out, results = installed_job(ws, kit)
@@ -1668,12 +1680,33 @@ def test_a_job_that_doesnt_read_back_as_the_spec_stops_install(ws, kit):
     assert "deploy job" not in results
 
 
-def test_anyone_but_you_on_the_jobs_permissions_stops_install(ws, kit):
-    ws.job_acl_extra = [{"group_name": "users", "all_permissions": [{"permission_level": "CAN_MANAGE_RUN", "inherited": False}]}]
+@pytest.mark.parametrize("entry, named", [
+    ({"group_name": "users", "all_permissions": [{"permission_level": "CAN_MANAGE_RUN", "inherited": False}]}, "users: CAN_MANAGE_RUN"),
+    ({"service_principal_name": "app-sp", "all_permissions": [{"permission_level": "CAN_VIEW", "inherited": False}]}, "app-sp: CAN_VIEW"),
+    ({"user_name": "dev@example.invalid", "all_permissions": [{"permission_level": "CAN_MANAGE", "inherited": False}]},
+     "dev@example.invalid: CAN_MANAGE"),
+])
+def test_anyone_but_you_on_the_jobs_permissions_stops_install(ws, kit, entry, named):
+    ws.job_acl_extra = [entry]
     out, results = installed_job(ws, kit)
 
     assert results["deploy job"] == "DONE" and results["stopped"] == "STOP"
-    assert f"grants {ADMIN}: IS_OWNER, users: CAN_MANAGE_RUN: only you may manage or run it" in out["rows"][-1]["detail"]
+    assert "only you may manage or run it" in out["rows"][-1]["detail"] and named in out["rows"][-1]["detail"]
+
+
+def test_an_inherited_permission_isnt_counted(ws, kit):
+    ws.job_acl_extra = [{"group_name": "ops", "all_permissions": [{"permission_level": "CAN_VIEW", "inherited": True}]}]
+    _, results = installed_job(ws, kit)
+    assert results["deploy job access"] == "OK" and "stopped" not in results
+
+
+def test_a_refused_reset_stops_install_with_the_errors_class(ws, kit):
+    installed_job(ws, kit)
+    ws.fail_reset = True
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+    assert results["stopped"] == "STOP" and "a workspace call failed (PermissionDenied)" in out["rows"][-1]["detail"]
+    assert "deploy job" not in results and [w for w in ws.writes if w[0].startswith("job")] == [("job create", 1000)]
 
 
 def test_holds_takes_the_apis_defaults_and_nothing_less():
