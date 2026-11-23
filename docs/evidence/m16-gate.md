@@ -88,7 +88,29 @@ Locally, in a clean env with Harbor v0.26.0: **311 passed, 49 skipped** (the GNU
 | code | verifier | the implementation | must-fix: `--print-only` created a missing experiment through `set_experiment`, and the test didn't prove "writes nothing" end to end. Should-fix: say that print-only waits for usage rows. Fixed, with the end-to-end test and two mutation probes |
 | code, second pass | verifier | the fix | the harness isn't vacuous (its own probe ran the gate through it), but the test didn't assert the verdict. Go once the verdict, suite-mismatch and model cases assert through main: done, plus two more mutation probes |
 
-### Proof on Databricks
-Pending: a one-time `--print-only` re-gate, as cap-eval, of a recorded run:
-- against a named baseline from another suite (expected: Incomplete, "differs in suite_digest");
-- against a matching one (expected: no gap).
+### Proof on the PR head (2026-11-23, harness-deployment, as cap-eval, session -27 under Austin's overnight approval; PR #179)
+**Setup:**
+- The PR's wheel at `cadc0d2` (`cap_kit_evals-0.1.0+1ac179bf851b`) sat on a scratch volume, `cap_images.scratch_m16_gate`. No grant was
+  made: cap-eval already holds schema-wide read there.
+- One-time submit, run `825255093874304`, with two `gate.py --print-only` tasks re-judging today's canary, `job-283276857437889`
+  (calibrated suite, Claude Code; the run itself read `no_detectable_change` at 08:09 UTC). No `--results-table` was passed.
+
+| Task (task run) | Named baseline | Verdict printed | Reasons from slice 0 |
+|---|---|---|---|
+| `gate_other_suite` (`306671735548084`) | `job-275751775150974`: `nop` on `../kit-tests/suites/customer-features.yaml` | `incomplete` | Led by "named baseline job-275751775150974 differs from this run in suite_digest (5 tasks vs 10 here …); harness ("nop" vs "claude-code") …". The note: "compared with …, which differs in policy_digest, harness_version, mcp_servers". |
+| `gate_matching` (`895417716365128`) | `job-442183493571206`: yesterday's canary | `no_detectable_change`, "pass@1 +1.7% (95% interval -11.2% to +15.4%; MDE 18.4%)" | none: same suite, harness, effort and Harbor version, and nothing under test differs |
+
+`gate_other_suite` also carried the existing Incomplete reasons: valid trials under 80% of planned, and no shared task.
+
+**Nothing written, checked afterwards:**
+- `harbor_gate_results` still has one row for the canary (08:09:07, `no_detectable_change`);
+- its MLflow run `784e0f81b4c9460283c7a79311f2b478` still has `gate.verdict` `no_detectable_change` and `gate.baseline_runs`
+  `job-442183493571206 job-198568984680639`, its automatic baselines, not the runs the re-gates named.
+
+Both tasks took about 126 s. Neither waited for usage rows: a recorded run's rows have landed.
+
+**Cleanup:** the scratch volume was deleted (a read afterwards gives "does not exist"). It existed from about 08:54 to 08:57 UTC, and no
+`cap-*` Job ran then.
+
+**Not exercised on Databricks:** the token skip across models. Neither re-gate named a run on another model service; it's covered by the
+end-to-end test.
