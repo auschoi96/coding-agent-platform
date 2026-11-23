@@ -167,3 +167,22 @@ so it didn't check them.
 - Terraform not triggered.
 
 **After merge:** the acceptance runs in docs/plan.md M16 PR-I, through the deployed Job.
+
+### After merge (2026-11-23; #178 merged as `86dd51b` at 14:40 UTC, with the M17 session's yes)
+**The deploy:** bundles.yml run 45196752741. evals deployed 0/6/0, then the required re-plan read 0/0/0 in all four bundles. Terraform
+wasn't triggered. The deployed regression Job has the `arms` parameter, and its harbor task passes `--arms`.
+
+**Acceptance through the deployed Job**, both runs as cap-eval (the Job's `run_as`):
+
+| Run | What | Result |
+|---|---|---|
+| 40320093888521 | Two-arm oracle on `suites/smoke.yaml`, `arms=[{"name": "b"}]`; no tokens | Run state SUCCESS (14:43:59 to 14:50:18); both trials succeeded (one task, two arms). `job-40320093888521` (`current`, as shipped) and `job-40320093888521-b` (variant `arm:b`) each hold their trial (reward 1), labelled `arm` and `comparison`. Integrity has a row for each, and there are two MLflow runs tagged `arms.arm` and `arms.comparison`. The gate judged `current` only (`no_baseline`). |
+| 727174414021925 | Two arms on `../kit-tests/suites/components/release-notes.yaml`, `shipped_components=none`, variant `acceptance:pr-i1-skill` (keeping both out of as-shipped baselines). `current` had no skill; `v2` had `skills/release-notes/v2`. | Run state SUCCESS (14:57:52 to 15:28:41). **`current` passed 0 of 3; `v2` passed 3 of 3.** The three release-notes tasks are built to fail without the skill (admin-playbook.md section 6, step 2: "tasks whose verifier needs the component, so that a run without it fails"), so this shows the arms carry the skill difference. It's not a gate verdict on v2, which the gate didn't judge. The skills are recorded per arm (`[]` vs `release-notes@sha256:baaec667…`), and the variants are `acceptance:pr-i1-skill` and `acceptance:pr-i1-skill+arm:v2`. The gate judged `current` only. Cost: about 295k input and 3.4k output tokens an arm, an estimated $0.40 at list price for both. |
+
+**The two after-merge runs in docs/plan.md's PR-I acceptance ran as specified:** a two-arm oracle run that labels every trial, and a
+two-arm skill run on `release-notes`. The pre-merge items (wall time, copy time, the Sandbox error rate) are in the proof section above;
+cache hits weren't exercised, as it says. Still open:
+- the acceptance's model-list clause (a candidate whose model is off the published list is refused at the model check) wasn't
+  exercised: no arm changed its model;
+- PR-I2, the inputs zip;
+- a verdict across arms, which is PR-J's J2.
