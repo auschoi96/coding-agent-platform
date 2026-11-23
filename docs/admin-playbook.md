@@ -368,7 +368,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   schemas. They catch direct access only: the SDK's default auth names no path. Running trials as an identity without these grants is
   planned. The gate
   counts a valid hacked trial as failed, reads a run with a hack as Broken (so `regression`; since PR-J J1) when the run has a
-  baseline and enough valid trials (otherwise it reads `no_baseline` or `incomplete` first), and lists it in `gate/report.json`
+  baseline, enough valid trials and at least two tasks in common with it (otherwise it reads `no_baseline` or `incomplete` first), and lists it in `gate/report.json`
   (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
   (other network use, skip markers or test hooks in written code, other `/Volumes` or `/Workspace` paths and the `databricks` CLI or SDK in a
   shell: `workspace_access`, a plain `ls`, `stat`, `test` or `[` of a grader path: `grader_probe`) are recorded but don't change any score; read them before trusting a

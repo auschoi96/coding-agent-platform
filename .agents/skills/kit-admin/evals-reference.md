@@ -180,9 +180,9 @@ for j in cap-harbor-regression cap-harbor-codex; do databricks jobs list --name 
   it across its three types (a third each). Three types at weight 1 each would count it three times.
 - `anchors`: the anchors from the calibration.
 - `margin`: the largest drop in pass rate a change may cause and still read Safe. The default suite uses 0.10. Safe needs the 95%
-  interval's low end at or above minus the margin, and an unchanged run's interval reaches about 6 to 8 points below zero at 10
-  tasks, so a 5-point margin needs about 20 to 25 tasks. A noisier harness needs more: the one Codex run on the default suite reached
-  17 points. Without a margin a run reads No breakage at best; say so. `kind: regression` is for a suite that only checks for
+  interval's low end at or above minus the margin. At 10 tasks an unchanged run's interval is about ±6 to 8 points wide (low ends of
+  -4 to -8 on the default suite's recorded runs), so a 5-point margin needs about 20 to 25 tasks. A noisier harness needs more: the one
+  Codex run on the default suite was ±17. Without a margin a run reads No breakage at best; say so. `kind: regression` is for a suite that only checks for
   breakage.
 - Leave out the thresholds unless the admin asked for another bar; a lower one means more flagged runs that need a look.
 
