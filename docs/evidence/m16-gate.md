@@ -273,3 +273,27 @@ card and recomputed the mean and the t-interval with scipy.
 
 **Nothing written:** each run still has its one original `harbor_gate_results` row. **Cleanup:** the scratch folder held the one wheel
 and was deleted at 23:36 UTC (a read afterwards: "doesn't exist"). The only Job run in its window (23:31 to 23:36) was this proof.
+
+### Third expectations: every other gated calibrated run (written before its re-gate; the coach's review)
+The coach asked for every recorded calibrated canary, not five. `harbor_gate_results` has ten calibrated runs gated so far. The five
+above, and five more:
+- `job-350392439932371` (Claude Code, baseline `job-1067036409569633`) and `job-889432075316487` (Codex, baseline
+  `job-135268428468063`): `~/.cap-dev/tmp/m16-lane/j1c-expect/`, the second script with these two runs, after the re-scan (0 hack
+  verdicts). Script SHA-256 prefixes: `j1b-expect/expect.py` 8974f8b579d9, `j1c-expect/expect.py` 3debf8c9673a; outputs `j1b` e0b929049e39, `j1c` 3df8f292baad.
+- `job-135268428468063`, `job-1067036409569633` and `job-198568984680639`, each the first run of its slot (no earlier run with the
+  same suite digest, harness, model, variant and Harbor version in `harbor_trials`, checked). Each is re-gated with no named
+  baseline, so the gate's own slot search runs.
+
+| Run | Harness | Baselines | Tasks / differing | Δ pass@1 | 95% t-interval | Sign-flip p | Expected rung | Expected `verdict` | Recorded |
+|---|---|---|---|---|---|---|---|---|---|
+| `job-350392439932371` | claude-code | job-1067036409569633 | 10 / 2 | +0.040000 | -0.020324 to +0.100324 | 1.0 | safe | no_detectable_change | no_detectable_change |
+| `job-889432075316487` | codex | job-135268428468063 | 10 / 4 | -0.020000 | -0.191288 to +0.151288 | 0.5 | **inconclusive** | no_detectable_change | no_detectable_change |
+| `job-135268428468063` | codex | none | | | | | incomplete | no_baseline | no_baseline |
+| `job-1067036409569633` | claude-code | none | | | | | incomplete | no_baseline | no_baseline |
+| `job-198568984680639` | claude-code | none | | | | | incomplete | no_baseline | no_baseline |
+
+**What the ten show, before the re-gate:** no recorded calibrated run's `verdict` flips. The first proof's one flip
+(`job-366351286066440`, to `regression`) came from the grader listing, which is a probe now. With the margin, the six Claude
+Code runs with a baseline read Safe. The one Codex run reads Inconclusive: its interval is about ±17 points, wider than the margin,
+so a 10-point margin fits Claude Code's nights but not Codex's. Codex evals are paused, so this doesn't fire anything today. It's a
+revisit item for when they resume.
