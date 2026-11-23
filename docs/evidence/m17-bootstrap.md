@@ -735,3 +735,80 @@ One prepare run of head `770b73e` (anchor `23e42b72…`), run `289234427879474`.
   `oneshot-proof/record-after-4.json`): prepare only reads it.
 - **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
   and `config/prod/` the four inputs and `identities.json`.
+
+## PR-4b-1: install makes the cap-deploy Job
+The notebook's new mode `install` makes the Job that runs cap-deploy, so the install no longer needs a one-time submit from a laptop.
+This part makes the Job and starts nothing: starting it, watching the run and reattaching to one already running are PR-4b-2, with
+their own review and proof (the coach split 4b, because the start is the only write that runs cap-deploy). Design:
+`~/.cap-dev/tmp/m17/pr4b-design.md` rev 2.
+
+**What install does:**
+- **It checks first, as `check` does** (read only): the release, pre-flight, the stored copies, the identities and access, and the
+  inputs. Any TODO, FIX or STOP row stops it ("run prepare, and fix what it shows"), naming each. It never makes what prepare makes.
+  - **Every FIX row blocks it, whichever row it is** (the verifier asked for this decision). install is the step that deploys, so a
+    row that can't be confirmed waits for the admin. Two cases that can come up on an otherwise good install:
+    - "manages cap-eval" turns FIX when the admin can't read cap-eval's rule set after Terraform has taken it over;
+    - cap-trial's secret turns FIX with 14 days or less left (rotate it first).
+  - On the scratch workspace, the last prepare after Terraform took cap-eval's rule set (#188's, run `289234427879474`) had no FIX row.
+    Clean room 4a shows whether a fresh workspace differs.
+- **The Job `cap-deploy-<env>`** (`deploy_job()`, data, tested):
+  - runs as cap-ci (the admin holds `servicePrincipal.user` on it since PR-4a-2);
+  - one `python_wheel_task`, `cap_kit_ops` / `run`, with `disable_auto_optimization`;
+  - serverless environment 4 (Python 3.12, which cap-deploy's wheel needs), with the stored wheel from `releases/<anchor>/` and
+    `databricks-sdk==0.168.0` (`SDK_PIN`, the `%pip` cell's; a test keeps them equal);
+  - cap-deploy's parameters: the stored zip, the anchor, the environment, `--mode bootstrap` and `--config releases/config/<env>`;
+  - `max_concurrent_runs: 1` with the queue on (gap 79: one deploy at a time);
+  - `timeout_seconds: 3600`, queue time included. Each stage's first deploy on the scratch workspace took at most 255 s: core 80 s,
+    admin 255 s (the app), Terraform 85 s, telemetry 63 s and evals 66 s. That's from the proofs' saved runs
+    (`~/.cap-dev/tmp/m17/job-proof/durations.txt`), and a full re-run took about 60 s. So a fresh install of every stage should take
+    about 10 min, an estimate from those runs;
+  - tags `cap_kit: bootstrap` and `cap_env: <env>`.
+- **Made or reset:** `jobs/list` is read by name, every page. No Job of that name means one is made. One this notebook made (its creator is you, tagged `cap_kit: bootstrap`)
+  is reset to this release's spec. Anyone else's, an untagged one, or two of that name stop it, and nothing is written. The Jobs API
+  calls are the raw 2.2 ones (`jobs/list` by name, `jobs/create`, `jobs/reset`, `jobs/get`), so the spec stays plain data.
+- **Read back:** `jobs/get` must hold every field of the spec (`holds()`: the API's own defaults are allowed, nothing less). The
+  Job's direct permissions must be only you as `IS_OWNER` (workspace admins' inherited `CAN_MANAGE` is every Job's); anything else
+  stops it, naming it. No app SP and no other principal, until apply mode's approvals.
+- **Then one INFO row:** the start comes with the next release of the notebook.
+
+### Tests (`ops/tests/test_bootstrap.py`, 143 in all, 15 more)
+- **install after prepare** makes the Job with every field above and starts nothing: no `run-now` or `runs/submit` call.
+- **A second install** resets the same Job to the spec, after a field was changed by hand.
+- **install before prepare has made everything** stops (the store's TODO is named) and makes no Job.
+- **These stop install, and nothing is written:** a Job of that name made by someone else, an untagged one of yours, two of that name
+  (matched without case, as the API does, on one page or the second on the next), and a Job that doesn't read back as the spec.
+- **A direct permission for anyone else** (a group, a service principal, another user) stops install, naming it. An inherited one
+  isn't counted.
+- **A refused reset** stops install with the error's class, and nothing more is written.
+- `holds()` takes extra defaults and refuses a missing field, a shorter list or another value. The SDK pin is the `%pip` cell's.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/job-proof/mutants.txt`), each caught:
+  - the adoption check removed: 2 tests fail;
+  - the "prepare first" check removed: 1 fails;
+  - the read-back removed: 1 fails;
+  - the permissions check removed: 1 fails;
+  - `jobs/list` read one page only: 1 fails (the second Job on the next page).
+
+### Proof (harness-deployment-v4, as the admin; under Austin's approval of PR proofs there)
+Release of head `e346d82` (anchor `8798f1a9…`). Before it, no Job was named `cap-deploy-prod`: `proof.sh job before` printed `jobs/list`
+count 0. That was printed, not saved to a file; install 1's "made" row agrees. Raw outputs: `~/.cap-dev/tmp/m17/installjob-proof/`.
+- **prepare** (run `79854725662706`): the two store rows DONE, `kit.yaml` KEPT, the rest OK, ALREADY or INFO. No TODO, FIX or STOP,
+  so install's readiness check had nothing to stop on.
+- **install 1** (run `941654870143248`): "cap-deploy-prod: job 512965621890758, made", the access row OK, the start row INFO. The Job,
+  read back (`job-512965621890758-after-1.json`):
+  - `run_as` cap-ci's application ID, `max_concurrent_runs` 1, the queue on, `timeout_seconds` 3600, the tags;
+  - environment 4 with the stored wheel's path and `databricks-sdk==0.168.0`;
+  - one task with `disable_auto_optimization` and cap-deploy's parameters, exactly as `deploy_job()` builds them.
+- **The real API confirms what the code assumes** (the verifier's list):
+  - the direct permissions are exactly the creator as `IS_OWNER` (`inherited: false`), plus `admins` with `CAN_MANAGE` inherited from
+    `/jobs/`. There's no entry for the `run_as` principal;
+  - `jobs/list` by name found the Job (count 1, creator the admin, both tags);
+  - **0 runs:** nothing was started.
+- **A hand edit, then install 2** (run `493048780485884`): I set `max_concurrent_runs` to 5 with a `jobs/update` call (`new_settings`
+  holding only that field). `hand-edit.txt` holds its read-back, 5.
+  install said "job 512965621890758, reset to this release's spec". Afterwards the settings are identical to install 1's (the two
+  read-backs, compared after sorting), `max_concurrent_runs` is 1 again, there's still one Job, and it has 0 runs.
+- The ACL, the count and the run count are also saved from a read after install 2 and the tidy (`job-acl-runs.txt`).
+- 0 token-like strings in any output or read-back.
+- **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
+  and `config/prod/` the four inputs and `identities.json`. **The Job stays** for PR-4b-2's proof, which resets and starts it. It goes
+  on the scratch workspace's removal list.

@@ -33,6 +33,10 @@
 # MAGIC **env** names the environment (default `prod`). **account** is needed only if the notebook asks: the workspace usually says its own.
 # MAGIC
 # MAGIC The default mode, `check`, only reads. It says what's there and what `prepare` would do.
+# MAGIC
+# MAGIC Once `prepare` has made everything, mode `install` makes the Job `cap-deploy-<env>`, which runs cap-deploy as cap-ci from the
+# MAGIC stored release, and only you may manage or run. It first checks, as `check` does, that everything `prepare` makes is in place,
+# MAGIC and stops if anything isn't. Starting the Job, and watching its run, come with the next release of this notebook.
 
 # COMMAND ----------
 
@@ -80,7 +84,9 @@ MANAGER_ROLE = "roles/servicePrincipal.manager"
 SECRET_DAYS, SECRET_WARN_DAYS = 90, 14
 ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # cap-deploy's, which is infra/terraform/workspace's
 ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-MODES = ["check", "prepare"]
+MODES = ["check", "prepare", "install"]
+SDK_PIN = "databricks-sdk==0.168.0"  # the %pip cell's, which cap-deploy's Job installs too (a test keeps them equal)
+DEPLOY_JOB_TIMEOUT = 3600  # s, queue time included: each stage's first deploy took at most 255 s on the scratch workspace (PR-4b-1)
 # An environment's inputs: cap-deploy's --config takes exactly these from releases/config/<env>/ (ops/cap_kit_ops/deploy.py INPUTS).
 INPUT_FILES = ["kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json"]
 KIT_SERVICES = re.compile(r"[.]cap_gateway[.]coding_(default|fast|codex)$")  # the quickstart's jq filter: the kit's three services
@@ -1079,6 +1085,89 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
             env_inputs(client, me, write, catalog, env, record, widgets, checked["kit"], inbox, rows, result, waiting)
 
 
+def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, wheel_name: str) -> dict:
+    """The cap-deploy Job's settings (Jobs API 2.2), from the stored release: cap-deploy's wheel from releases/<anchor>/ on serverless
+    environment 4 (Python 3.12, which the wheel needs), run as cap-ci in bootstrap mode with the environment's inputs from
+    releases/config/<env>/. One run at a time, the rest queued: two deploys at once could interleave their saved plans (gap 79)."""
+    releases = f"/Volumes/{catalog}/{SCHEMA}/{VOLUME}"
+    return {
+        "name": f"cap-deploy-{env}",
+        "tags": {"cap_kit": "bootstrap", "cap_env": env},
+        "run_as": {"service_principal_name": ci_app},
+        "max_concurrent_runs": 1,
+        "queue": {"enabled": True},
+        "timeout_seconds": DEPLOY_JOB_TIMEOUT,
+        "environments": [{"environment_key": "deploy", "spec": {
+            "environment_version": "4", "dependencies": [f"{releases}/{anchor}/{wheel_name}", SDK_PIN]}}],
+        "tasks": [{"task_key": "cap_deploy", "environment_key": "deploy", "disable_auto_optimization": True,
+                   "timeout_seconds": DEPLOY_JOB_TIMEOUT,
+                   "python_wheel_task": {"package_name": "cap_kit_ops", "entry_point": "run", "parameters": [
+                       "--release-zip", f"{releases}/{anchor}/{zip_name}", "--release", anchor, "--env", env,
+                       "--mode", "bootstrap", "--config", f"{releases}/config/{env}"]}}],
+    }
+
+
+def holds(actual, wanted) -> bool:
+    """Whether the Jobs API's settings hold every field the spec sets (the API adds its own defaults)."""
+    if isinstance(wanted, dict):
+        return isinstance(actual, dict) and all(k in actual and holds(actual[k], v) for k, v in wanted.items())
+    if isinstance(wanted, list):
+        return isinstance(actual, list) and len(actual) == len(wanted) and all(holds(a, w) for a, w in zip(actual, wanted))
+    return actual == wanted
+
+
+def install_job(client, me, catalog: str, env: str, rows: list, result: dict) -> None:
+    """install, part one (PR-4b-1): the Job cap-deploy-<env>, made, or reset to this release's spec if this notebook made it, then read
+    back. It starts nothing. Only after a check of everything prepare makes found it all in place: any TODO, FIX or STOP stops it,
+    whatever the row. install is the step that deploys, so a row that can't be confirmed (cap-eval's rule set unreadable, cap-trial's
+    secret about to expire) waits for the admin, as prepare's own FIX rows say."""
+    waiting = [f"{r['step']} ({r['result']})" for r in rows if r["result"] in ("TODO", "FIX", "STOP")]
+    if waiting:
+        raise Stop("install needs everything prepare makes, in place: run prepare, and fix what it shows. Not ready: " + "; ".join(waiting))
+    ci_app = ((result.get("identities") or {}).get("service_principals", {}).get("cap-ci") or {}).get("application_id")
+    names = sorted(result["stored"])
+    zip_name = next((n for n in names if n.endswith(".zip")), None)
+    wheel_name = next((n for n in names if n.endswith(".whl")), None)
+    if not (ci_app and zip_name and wheel_name and result.get("release")):
+        raise Stop("install needs the checked release, its two stored copies and cap-ci's identity: run prepare first")
+    spec = deploy_job(catalog, result["release"], env, ci_app, zip_name, wheel_name)
+    name = spec["name"]
+    found, token = [], None
+    while True:  # every page: a second Job of the name on a later one still stops install
+        page = client.api_client.do("GET", "/api/2.2/jobs/list", query={"name": name, **({"page_token": token} if token else {})}) or {}
+        found += page.get("jobs") or []
+        token = page.get("next_page_token")
+        if not (page.get("has_more") and token):
+            break
+    if len(found) > 1:
+        raise Stop(f"{len(found)} Jobs are named {name}: delete the ones this notebook didn't make, then run install again")
+    if found:
+        job = found[0]
+        tags = (job.get("settings") or {}).get("tags") or {}
+        if job.get("creator_user_name") != me.user_name or tags.get("cap_kit") != "bootstrap":
+            raise Stop(f"a Job named {name} exists (job {job['job_id']}, made by {job.get('creator_user_name')}), and this notebook "
+                       "didn't make it: rename or delete it, then run install again")
+        job_id = job["job_id"]
+        client.api_client.do("POST", "/api/2.2/jobs/reset", body={"job_id": job_id, "new_settings": spec})
+        done = f"job {job_id}, reset to this release's spec"
+    else:
+        job_id = client.api_client.do("POST", "/api/2.2/jobs/create", body=spec)["job_id"]
+        done = f"job {job_id}, made"
+    settings = (client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": job_id}) or {}).get("settings") or {}
+    if not holds(settings, spec):
+        raise Stop(f"{name} (job {job_id}) doesn't read back as this release's spec: run install again")
+    result["deploy_job"] = {"job_id": job_id, "name": name}
+    step(rows, "deploy job", "DONE", f"{name}: {done}; runs cap-deploy {zip_name} as cap-ci ({ci_app}), bootstrap mode, one run at a time")
+    acl = (client.api_client.do("GET", f"/api/2.0/permissions/jobs/{job_id}") or {}).get("access_control_list") or []
+    direct = sorted(f"{a.get('user_name') or a.get('group_name') or a.get('service_principal_name')}: {p['permission_level']}"
+                    for a in acl for p in a.get("all_permissions") or [] if not p.get("inherited"))
+    if direct != [f"{me.user_name}: IS_OWNER"]:
+        raise Stop(f"{name} (job {job_id}) grants {', '.join(direct) or 'nobody'}: only you may manage or run it (workspace admins "
+                   "can, as on every Job). Remove the others' permissions, then run install again")
+    step(rows, "deploy job access", "OK", f"only you ({me.user_name}, its owner) and workspace admins")
+    step(rows, "deploy start", "INFO", "starting the Job and watching its run come with the next release of this notebook")
+
+
 def show(rows: list) -> None:
     for row in rows:
         print(f"{row['result']:8} {row['step']}: {row['detail']}")
@@ -1110,6 +1199,8 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
             raise Stop(f"mode {mode!r}: it's one of {', '.join(MODES)}")
         intake(client, me, mode == "prepare", widgets, volumes, own_source, token_check or m2m_check(client.config.host),
                now or datetime.now(timezone.utc), rows, result)
+        if mode == "install":
+            install_job(client, me, widgets["catalog"], widgets["env"], rows, result)
     except Stop as stopped:
         step(rows, "stopped", "STOP", str(stopped))
     except DatabricksError as error:

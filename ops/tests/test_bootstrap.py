@@ -82,6 +82,12 @@ class Workspace:
         self.known_tables = {"other_catalog.traces.unity_gateway_otel_spans"}  # a test adds one in the kit's catalog
         self.extra_schemas: dict[str, list] = {}  # catalog -> [(name, owner)], besides the ones the notebook made
         self.files: dict[str, bytes] = {}  # workspace files by path (cap-deploy's install record), read with workspace.export
+        self.deploy_jobs: dict[int, dict] = {}  # the Jobs API 2.2's jobs, by ID (install's cap-deploy Job)
+        self.job_acl_extra: list = []  # direct permissions someone added to a Job, besides its owner's
+        self.drop_on_read: str | None = None  # a settings field the Jobs API leaves out when read back
+        self.api_paths: list[str] = []
+        self.jobs_page_size = 0  # when set, jobs/list answers that many a page
+        self.fail_reset = False
         self.workspace = SimpleNamespace(export=self.export_file)
         self.tables = SimpleNamespace(list=self.list_tables, get=self.table)
         self.missing_models: set[str] = set()
@@ -234,6 +240,38 @@ class Workspace:
         return SimpleNamespace(id=id)
 
     def api(self, method, path, query=None, body=None):
+        self.api_paths.append(f"{method} {path}")
+        if path == "/api/2.2/jobs/list":
+            named = [j for j in self.deploy_jobs.values() if j["settings"]["name"].lower() == query["name"].lower()]
+            if not self.jobs_page_size:
+                return {"jobs": named}
+            start = int(query.get("page_token") or 0)
+            more = start + self.jobs_page_size < len(named)
+            return {"jobs": named[start:start + self.jobs_page_size], "has_more": more,
+                    **({"next_page_token": str(start + self.jobs_page_size)} if more else {})}
+        if path == "/api/2.2/jobs/create":
+            job_id = 1000 + len(self.deploy_jobs)
+            self.deploy_jobs[job_id] = {"job_id": job_id, "creator_user_name": ADMIN, "settings": {**json.loads(json.dumps(body)),
+                                                                                                  "format": "MULTI_TASK"}}
+            self.writes.append(("job create", job_id))
+            return {"job_id": job_id}
+        if path == "/api/2.2/jobs/reset":
+            if self.fail_reset:
+                raise PermissionDenied("User is not allowed to reset job")
+            self.deploy_jobs[body["job_id"]]["settings"] = {**json.loads(json.dumps(body["new_settings"])), "format": "MULTI_TASK"}
+            self.writes.append(("job reset", body["job_id"]))
+            return {}
+        if path == "/api/2.2/jobs/get":
+            job = json.loads(json.dumps(self.deploy_jobs[query["job_id"]]))
+            job["settings"].pop(self.drop_on_read, None)
+            return job
+        found = re.fullmatch(r"/api/2.0/permissions/jobs/(\d+)", path)
+        if found:
+            owner = self.deploy_jobs[int(found[1])]["creator_user_name"]
+            return {"access_control_list": [
+                {"user_name": owner, "all_permissions": [{"permission_level": "IS_OWNER", "inherited": False}]},
+                {"group_name": "admins", "all_permissions": [{"permission_level": "CAN_MANAGE", "inherited": True,
+                                                              "inherited_from_object": ["/jobs/"]}]}] + self.job_acl_extra}
         if path == "/api/ai-gateway/v2/tracing-config/workspace/1234":
             if self.tracing is None:
                 raise NotFound(path)
@@ -343,7 +381,7 @@ def test_the_notebook_is_databricks_notebook_source_and_installs_the_sdk_these_t
     text = (OPS / "bootstrap.py").read_text()
     assert text.startswith("# Databricks notebook source\n")
     pins = re.findall(r"databricks-sdk==[0-9.]+", text)
-    assert pins == [f"databricks-sdk=={databricks.sdk.version.__version__}"]
+    assert set(pins) == {f"databricks-sdk=={databricks.sdk.version.__version__}"} and len(pins) == 2  # the %pip cell and SDK_PIN
     assert pins[0] in (REPO / ".github/workflows/ops-tests.yml").read_text()
 
 
@@ -1552,3 +1590,132 @@ def test_the_kits_schemas_and_the_record_are_cores_and_cap_deploys():
     core = re.findall(r"^\s+name: (cap_\w+)$", (REPO / "bundles/core/resources/schemas.yml").read_text(), re.M)
     assert sorted(core) == sorted(bootstrap.KIT_SCHEMAS) and len(core) == 7
     assert re.search(r'^RECORD = "(.*)"$', (OPS / "cap_kit_ops/deploy.py").read_text(), re.M)[1] == bootstrap.INSTALL_RECORD
+
+
+# install, part one (PR-4b-1): the cap-deploy Job, made or reset from the stored release, never started.
+
+INSTALL_TRACE = f"{CATALOG}.default.unity_gateway_otel_spans"
+
+
+def installed_job(ws, kit, **widgets):
+    """prepare with a trace table typed (so nothing is left to fix), then install with the same widgets."""
+    ws.known_tables.add(INSTALL_TRACE)
+    widgets.setdefault("trace_table", INSTALL_TRACE)
+    prepared(ws, kit, **widgets)
+    widgets.setdefault("confirm", "yes")
+    widgets.setdefault("warehouse", "wh1")
+    return run(ws, mode="install", release=kit["anchor"], source=notebook(kit), **widgets)
+
+
+def test_install_makes_the_deploy_job_from_the_stored_release_and_starts_nothing(ws, kit):
+    out, results = installed_job(ws, kit)
+
+    assert results["deploy job"] == "DONE" and results["deploy job access"] == "OK" and results["deploy start"] == "INFO"
+    assert "stopped" not in results and [w for w in ws.writes if w[0].startswith("job")] == [("job create", 1000)]
+    settings = ws.deploy_jobs[1000]["settings"]
+    releases = f"{ws.root}/{CATALOG}/cap_ops/releases".replace(str(ws.root), "/Volumes")
+    folder = f"{releases}/{kit['anchor']}"
+    wheel = next(n for n in out["stored"] if n.endswith(".whl"))
+    assert settings["name"] == "cap-deploy-prod" and settings["tags"] == {"cap_kit": "bootstrap", "cap_env": "prod"}
+    assert settings["run_as"] == {"service_principal_name": app(ws, "cap-ci")}
+    assert settings["max_concurrent_runs"] == 1 and settings["queue"] == {"enabled": True} and settings["timeout_seconds"] == 3600
+    assert settings["environments"] == [{"environment_key": "deploy", "spec": {
+        "environment_version": "4", "dependencies": [f"{folder}/{wheel}", "databricks-sdk==0.168.0"]}}]
+    task = settings["tasks"][0]
+    assert len(settings["tasks"]) == 1 and task["disable_auto_optimization"] is True and task["timeout_seconds"] == 3600
+    assert task["python_wheel_task"] == {"package_name": "cap_kit_ops", "entry_point": "run", "parameters": [
+        "--release-zip", f"{folder}/cap-kit-{kit['commit'][:12]}.zip", "--release", kit["anchor"], "--env", "prod", "--mode", "bootstrap",
+        "--config", f"{releases}/config/prod"]}
+    assert wheel == f"cap_kit_ops-0.1.0+{kit['commit'][:12]}-py3-none-any.whl"
+    assert not any("run-now" in p or "runs/submit" in p for p in ws.api_paths)  # nothing is started
+
+
+def test_install_again_resets_the_job_it_made_to_the_spec(ws, kit):
+    installed_job(ws, kit)
+    ws.deploy_jobs[1000]["settings"]["max_concurrent_runs"] = 5  # changed by hand since
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+
+    assert results["deploy job"] == "DONE" and "reset to this release's spec" in next(r for r in out["rows"] if r["step"] == "deploy job")["detail"]
+    assert list(ws.deploy_jobs) == [1000] and ws.deploy_jobs[1000]["settings"]["max_concurrent_runs"] == 1
+    assert [w for w in ws.writes if w[0].startswith("job")] == [("job create", 1000), ("job reset", 1000)]
+
+
+def test_install_before_prepare_has_made_everything_stops_and_makes_no_job(ws, kit):
+    ready(ws, kit)
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1")
+
+    assert results["stopped"] == "STOP" and "install needs everything prepare makes, in place: run prepare" in out["rows"][-1]["detail"]
+    assert "store (TODO)" in out["rows"][-1]["detail"] and ws.deploy_jobs == {}
+
+
+@pytest.mark.parametrize("creator, tags, message", [
+    ("someone@example.invalid", {"cap_kit": "bootstrap"}, "made by someone@example.invalid), and this notebook didn't make it"),
+    (ADMIN, {}, f"made by {ADMIN}), and this notebook didn't make it"),
+])
+def test_a_job_of_that_name_this_notebook_didnt_make_stops_install(ws, kit, creator, tags, message):
+    ws.deploy_jobs[7] = {"job_id": 7, "creator_user_name": creator, "settings": {"name": "cap-deploy-prod", "tags": tags}}
+    out, results = installed_job(ws, kit)
+
+    assert results["stopped"] == "STOP" and message in out["rows"][-1]["detail"]
+    assert not [w for w in ws.writes if w[0].startswith("job")] and ws.deploy_jobs[7]["settings"] == {"name": "cap-deploy-prod", "tags": tags}
+
+
+@pytest.mark.parametrize("page_size", [0, 1])
+def test_two_jobs_of_that_name_stop_install(ws, kit, page_size):
+    ws.jobs_page_size = page_size  # 1: the second is on the next page
+    for i in (7, 8):
+        ws.deploy_jobs[i] = {"job_id": i, "creator_user_name": ADMIN, "settings": {"name": "CAP-deploy-prod", "tags": {"cap_kit": "bootstrap"}}}
+    out, results = installed_job(ws, kit)
+
+    assert results["stopped"] == "STOP" and "2 Jobs are named cap-deploy-prod" in out["rows"][-1]["detail"]
+    assert not [w for w in ws.writes if w[0].startswith("job")]
+
+
+def test_a_job_that_doesnt_read_back_as_the_spec_stops_install(ws, kit):
+    ws.drop_on_read = "run_as"
+    out, results = installed_job(ws, kit)
+
+    assert results["stopped"] == "STOP" and "doesn't read back as this release's spec" in out["rows"][-1]["detail"]
+    assert "deploy job" not in results
+
+
+@pytest.mark.parametrize("entry, named", [
+    ({"group_name": "users", "all_permissions": [{"permission_level": "CAN_MANAGE_RUN", "inherited": False}]}, "users: CAN_MANAGE_RUN"),
+    ({"service_principal_name": "app-sp", "all_permissions": [{"permission_level": "CAN_VIEW", "inherited": False}]}, "app-sp: CAN_VIEW"),
+    ({"user_name": "dev@example.invalid", "all_permissions": [{"permission_level": "CAN_MANAGE", "inherited": False}]},
+     "dev@example.invalid: CAN_MANAGE"),
+])
+def test_anyone_but_you_on_the_jobs_permissions_stops_install(ws, kit, entry, named):
+    ws.job_acl_extra = [entry]
+    out, results = installed_job(ws, kit)
+
+    assert results["deploy job"] == "DONE" and results["stopped"] == "STOP"
+    assert "only you may manage or run it" in out["rows"][-1]["detail"] and named in out["rows"][-1]["detail"]
+
+
+def test_an_inherited_permission_isnt_counted(ws, kit):
+    ws.job_acl_extra = [{"group_name": "ops", "all_permissions": [{"permission_level": "CAN_VIEW", "inherited": True}]}]
+    _, results = installed_job(ws, kit)
+    assert results["deploy job access"] == "OK" and "stopped" not in results
+
+
+def test_a_refused_reset_stops_install_with_the_errors_class(ws, kit):
+    installed_job(ws, kit)
+    ws.fail_reset = True
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+    assert results["stopped"] == "STOP" and "a workspace call failed (PermissionDenied)" in out["rows"][-1]["detail"]
+    assert "deploy job" not in results and [w for w in ws.writes if w[0].startswith("job")] == [("job create", 1000)]
+
+
+def test_holds_takes_the_apis_defaults_and_nothing_less():
+    spec = {"a": 1, "b": {"c": [1, {"d": 2}]}}
+    assert bootstrap.holds({"a": 1, "x": 0, "b": {"c": [1, {"d": 2, "e": 3}], "y": 1}}, spec)
+    assert not bootstrap.holds({"a": 1, "b": {"c": [1]}}, spec) and not bootstrap.holds({"b": {"c": [1, {"d": 2}]}}, spec)
+    assert not bootstrap.holds({"a": "1", "b": {"c": [1, {"d": 2}]}}, spec)
+
+
+def test_the_jobs_sdk_pin_is_the_notebooks():
+    text = (OPS / "bootstrap.py").read_text()
+    assert re.findall(r"^# MAGIC %pip install -q (databricks-sdk==[0-9.]+)$", text, re.M) == [bootstrap.SDK_PIN]
