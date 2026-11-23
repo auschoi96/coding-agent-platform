@@ -454,3 +454,37 @@ reviewed by the coach and, against the CLI v1.26.0 source, by the verifier.
 - the app's name, its `source_code_path` and the bundle's root path are `bundles/admin`'s (a drift test);
 - refused up front: admin alone, core and terraform, and all stages.
 - **Mutation probes**, each caught: no read-back; the source not checked; the read-back in plan mode too.
+
+### Proof on the PR head (2026-11-23, `harness-deployment-v4`, as cap-ci; under Austin's approval of PR proofs there; PR #182)
+The release of head `9edb843` (anchor `bdc6abe1…`, 716 files), stored by the bootstrap's prepare (run `24798120253638`, as Austin): the two
+store rows DONE, every identity, access row and input ALREADY. Raw outputs: `~/.cap-dev/tmp/m17/admin-proof/`.
+- **Pre-flight check 3 now shows FIX** (`["cap_evals", "cap_gateway", "cap_images", "cap_obs", "cap_skills_beta", "cap_skills_stable",
+  "cap_traces"]`, 7): core's own schemas, owned by cap-ci, since #181's proof. That's the re-run case PR-4a-4 left open ("a re-run after
+  cap-deploy's first deploy will count the kit's own schemas"). The row doesn't block. Settling it is a follow-up for the bootstrap,
+  before PR-4b.
+
+**Before** (read-only, 15:20Z, `pre-check.txt`): no app `cap-admin`, no apps at all, and only core's bundle root under cap-ci's home.
+
+**Step 0, a plan-mode run of `core,admin`** (run `996730767845327`): SUCCESS. core planned 20 `skip`. admin's plan, by key: **exactly 2
+`create`**, `resources.apps.cap_admin` and `resources.apps.cap_admin.permissions`. Those were run 1's pass rule. It's also plan mode's
+first reading of real `bundle plan -o json` output, and its validate made the admin bundle root (on the removal list).
+
+**Run 1, the bootstrap of `core,admin`** (run `277468578035285`): SUCCESS, every rule met.
+- core: 20 `skip`, nothing to create, no deploy;
+- admin: exactly the 2 creates from step 0; the deploy of that saved plan ok; the **re-plan 2 `skip`** (the deploy's command and source
+  round-trip);
+- **the read-back ok:** compute ACTIVE, deployment SUCCEEDED, source the bundle's own;
+- done ok; 0 token-like strings.
+
+**Run 2, identical** (run `785350414890327`): SUCCESS. Both stages planned all `skip` and deployed nothing; the read-back ok; done ok; 0
+token-like strings.
+
+**The app afterwards** (read-only, 15:33Z, `after-list.txt`): `cap-admin`, created by cap-ci, compute ACTIVE, app RUNNING, its active
+deployment SUCCEEDED from `…/.bundle/cap-admin/prod/files/app`, compute size MEDIUM (0.5 DBU an hour). Its permissions: CAN_USE for the
+admin, CAN_MANAGE for its creator and for `admins`. cap-ci's bundle roots are `cap-core` and `cap-admin`.
+
+**The removal list gains** `resources.apps.cap_admin` and its `.permissions`, and the bundle root `/Users/<cap-ci>/.bundle/cap-admin`.
+The app runs until then, through 2a-3b's proof.
+
+**Afterwards:** the release copies, the uploaded zip and the imported notebook were removed. The listing (`after-tidy.txt`) shows the
+volume holding only `config`, and `config/prod/` holding the four inputs and `identities.json`.
