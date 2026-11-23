@@ -108,7 +108,7 @@ class Postgres:
             raise NotFound(f"project {name} not found")
         if not self.keep:
             self.projects.discard(name)
-        return SimpleNamespace(result=lambda: None)
+        return SimpleNamespace(wait=lambda: None)  # SDK 0.168.0's DeleteProjectOperation: wait(), no result()
 
     def get_project(self, name):
         from databricks.sdk.errors import NotFound
@@ -1311,21 +1311,32 @@ def test_the_retry_allows_the_configs_update_and_nothing_more(kit, tools, tmp_pa
 def remove_values(commit):
     v = values(commit, target="kit")
     for b in v["vars"].values():
-        b.update(kit_folder=KIT_FOLDER, environment="dev")
+        b.update(kit_folder=KIT_FOLDER, environment="prod")
     return v
 
 
-IN_STATE = ["data.databricks_group.admins", "databricks_grant.gateway_eval", "databricks_entitlements.eval",
-            "databricks_access_control_rule_set.eval"] + sorted(["restful_resource.coding_agent_config", "databricks_sql_table.harbor_trials",
-                                                                 "databricks_group_member.ci_admin", "databricks_grant.catalog_ci"])
-DESTROY = tf_show(databricks_grant__gateway_eval="delete", databricks_entitlements__eval="delete",
-                  databricks_access_control_rule_set__eval="delete", data__databricks_group__admins="read")
+CORE_INSTALLED = {**UNCHANGED, "resources.postgres_projects.cap_tfstate_project": "skip"}
+
+
+def remover(kit, **kw):
+    """A runner for a removal of an install that has everything: core's plan holds the state project (so it's unbound)."""
+    kw.setdefault("plans", {"core": [bundle_plan_json(CORE_INSTALLED)]})
+    return Runner(remove_values(kit["commit"]), **kw)
+
+
+KEPT_HERE = sorted(["restful_resource.coding_agent_config", "databricks_sql_table.harbor_trials", "databricks_group_member.ci_admin",
+                    "databricks_grant.catalog_ci", "databricks_access_control_rule_set.eval"])
+IN_STATE = ["data.databricks_group.admins", "databricks_grant.gateway_eval", "databricks_entitlements.eval"] + KEPT_HERE
+DESTROY = tf_show(databricks_grant__gateway_eval="delete", databricks_entitlements__eval="delete", data__databricks_group__admins="read")
 
 
 def removal(kit, tools, tmp_path, *args, runner=None, client=None, show=DESTROY):
-    runner = runner or Runner(remove_values(kit["commit"]), state=IN_STATE, shows=[show], tf_plans=[2])
+    """A removal of environment prod (its inputs in a folder, as the bootstrap writes them): never dev, which remove mode refuses."""
+    runner = runner or remover(kit, state=IN_STATE, shows=[show], tf_plans=[2])
     client = client or Client(workspace=Workspace({RECORD_AT: record(kit)}))
-    return deploy_run(kit, tools, "--mode", "remove", "--discard-history", *args, runner=runner, client=client, work_root=tmp_path)
+    cfg = inputs(tmp_path / f"cfg-{len(list(tmp_path.glob('cfg-*')))}")
+    return deploy_run(kit, tools, "--env", "prod", "--config", str(cfg), "--mode", "remove", "--discard-history", *args, runner=runner,
+                      client=client, work_root=tmp_path)
 
 
 def test_remove_runs_every_stage_in_reverse_then_purges_the_project_and_deletes_the_record(kit, tools, tmp_path, capsys):
@@ -1340,13 +1351,12 @@ def test_remove_runs_every_stage_in_reverse_then_purges_the_project_and_deletes_
     assert core.index(["deployment", "unbind"]) < core.index(["destroy", "--auto-approve"])
     tf = [c["cmd"] for c in tf_calls(runner)]
     removed = [c[-1] for c in tf if c[1:3] == ["state", "rm"]]
-    assert removed == sorted(["restful_resource.coding_agent_config", "databricks_sql_table.harbor_trials",
-                              "databricks_group_member.ci_admin", "databricks_grant.catalog_ci"])
+    assert removed == KEPT_HERE
     plans = [c for c in tf if c[1] == "plan"]
     assert len(plans) == 1 and "-destroy" in plans[0] and [c[1] for c in tf].count("apply") == 1
     assert client.postgres.deletes == [("projects/cap-tfstate", True)] and RECORD_AT not in client.workspace.files
     roots = [c[1] for c in client.workspace.calls if c[0] == "get_status"]
-    assert roots[:4] == [f"{KIT_FOLDER}/.bundle/cap-{b}/dev" for b in ("evals", "telemetry", "admin", "core")]
+    assert roots[:4] == [f"{KIT_FOLDER}/.bundle/cap-{b}/prod" for b in ("evals", "telemetry", "admin", "core")]
     out = capsys.readouterr().out
     assert '"deleted": ["delete resources.jobs.core_thing"]' in out and '"done", ' in out and '"removed": ["evals"' in out
 
@@ -1354,7 +1364,8 @@ def test_remove_runs_every_stage_in_reverse_then_purges_the_project_and_deletes_
 @pytest.mark.parametrize("args, message", [
     (["--mode", "remove"], "Pass --discard-history to say you mean it"),
     (["--mode", "remove", "--discard-history", "--stages", "core"], "--mode remove removes every stage"),
-    (["--mode", "bootstrap", "--discard-history"], "--discard-history belongs to --mode remove"),
+    (["--mode", "bootstrap", "--discard-history"], "--discard-history and --dry-run belong to --mode remove"),
+    (["--mode", "plan", "--dry-run"], "--discard-history and --dry-run belong to --mode remove"),
 ])
 def test_remove_is_refused_without_its_flag_or_with_some_stages(kit, tools, tmp_path, args, message):
     runner = Runner(remove_values(kit["commit"]))
@@ -1373,21 +1384,21 @@ def test_remove_never_runs_on_dev(kit, tools, tmp_path):
 @pytest.mark.parametrize("kind", ["update", "create", "replace", "forget"])
 def test_a_destroy_plan_that_does_more_than_delete_is_refused_and_nothing_after_it_runs(kit, tools, tmp_path, kind):
     show = tf_show(databricks_grant__gateway_eval="delete", databricks_grant__other=kind)
-    runner = Runner(remove_values(kit["commit"]), state=IN_STATE, shows=[show], tf_plans=[2])
+    runner = remover(kit, state=IN_STATE, shows=[show], tf_plans=[2])
     with pytest.raises(SystemExit, match=re.escape("a removal's plan only deletes. Unexpected:")):
         removal(kit, tools, tmp_path, runner=runner)
     assert runner.destroyed == ["evals", "telemetry"] and "apply" not in [c["cmd"][1] for c in tf_calls(runner)]
 
 
 def test_a_bundle_root_left_behind_stops_the_removal(kit, tools, tmp_path, capsys):
-    ws = Workspace({RECORD_AT: record(kit)}, folders=[f"{KIT_FOLDER}/.bundle/cap-telemetry/dev"])
+    ws = Workspace({RECORD_AT: record(kit)}, folders=[f"{KIT_FOLDER}/.bundle/cap-telemetry/prod"])
     rc, runner, client = removal(kit, tools, tmp_path, client=Client(workspace=ws))
     assert rc == 1 and runner.destroyed == ["evals", "telemetry"] and '"failed": "telemetry_root"' in capsys.readouterr().out
     assert client.postgres.deletes == [] and RECORD_AT in ws.files
 
 
 def test_a_resource_left_in_terraforms_state_stops_the_removal(kit, tools, tmp_path, capsys):
-    runner = Runner(remove_values(kit["commit"]), state=IN_STATE, shows=[DESTROY], tf_plans=[2])
+    runner = remover(kit, state=IN_STATE, shows=[DESTROY], tf_plans=[2])
     runner.survives = {"databricks_grant.gateway_eval"}
     rc, runner, _ = removal(kit, tools, tmp_path, runner=runner)
     out = capsys.readouterr().out
@@ -1395,7 +1406,7 @@ def test_a_resource_left_in_terraforms_state_stops_the_removal(kit, tools, tmp_p
 
 
 def test_a_data_source_left_in_state_isnt_a_resource(kit, tools, tmp_path):
-    runner = Runner(remove_values(kit["commit"]), state=IN_STATE, shows=[DESTROY], tf_plans=[2])
+    runner = remover(kit, state=IN_STATE, shows=[DESTROY], tf_plans=[2])
     runner.survives = {"data.databricks_group.admins"}
     rc, _, _ = removal(kit, tools, tmp_path, runner=runner)
     assert rc == 0
@@ -1427,7 +1438,8 @@ def test_the_kept_addresses_are_terraforms_prevent_destroy_plus_the_notebooks_tw
             if "prevent_destroy = true" in m[3]:
                 protected.add(f"{m[1]}.{m[2]}")
     kept = set(deploy.KEPT_IN_PLACE)
-    assert protected and protected <= kept and kept - protected == {"databricks_group_member.ci_admin", "databricks_grant.catalog_ci"}
+    assert protected and protected <= kept and kept - protected == {"databricks_group_member.ci_admin", "databricks_grant.catalog_ci",
+                                                                    "databricks_access_control_rule_set.eval"}
     every = "".join(tf.read_text() for tf in (REPO / "infra/terraform/workspace").glob("*.tf"))
     for address in kept:
         kind, name = address.split(".")
@@ -1439,3 +1451,80 @@ def test_the_unbound_key_is_cores_only_prevent_destroy_resource(kit):
     assert re.search(r"^  postgres_projects:\n    cap_tfstate_project:$", text, re.M) and "prevent_destroy: true" in text
     others = [f for f in (REPO / "bundles").glob("*/resources/*.yml") if "prevent_destroy" in f.read_text() and f.name != "tfstate.yml"]
     assert kit["deploy"].UNBIND_BEFORE_DESTROY == {"core": ["postgres_projects.cap_tfstate_project"]} and others == []
+
+
+def test_a_dry_run_lists_what_each_stage_would_delete_and_deletes_nothing(kit, tools, tmp_path, capsys):
+    ws = Workspace({RECORD_AT: record(kit)}, folders=[f"{KIT_FOLDER}/.bundle/cap-core/prod"])
+    rc, runner, client = removal(kit, tools, tmp_path, "--dry-run", client=Client(workspace=ws))
+
+    assert rc == 0 and runner.destroyed == [] and runner.unbound == []
+    tf = [c["cmd"][1:3] for c in tf_calls(runner)]
+    assert tf == [["init", "-input=false"], ["state", "list"]]  # no state rm, no destroy plan, no apply
+    assert client.postgres.deletes == [] and RECORD_AT in ws.files and not [c for c in ws.calls if c[0] == "delete"]
+    out = capsys.readouterr().out
+    steps = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    would = {s["step"]: s for s in steps if s["step"].endswith("_would_delete")}
+    assert list(would) == ["evals_would_delete", "telemetry_would_delete", "admin_would_delete", "core_would_delete"]
+    assert would["core_would_delete"]["keys"] == sorted(CORE_INSTALLED) and would["core_would_delete"]["unbind_first"] == \
+        ["postgres_projects.cap_tfstate_project"] and would["core_would_delete"]["root_exists"] is True
+    tfw = next(s for s in steps if s["step"] == "terraform_would")
+    assert tfw["state_rm"] == sorted(a for a in IN_STATE if a in kit["deploy"].KEPT_IN_PLACE)
+    assert tfw["destroy"] == ["databricks_entitlements.eval", "databricks_grant.gateway_eval"]
+    assert next(s for s in steps if s["step"] == "state_project")["exists"] is True
+    assert next(s for s in steps if s["step"] == "install_record")["exists"] is True and steps[-1]["dry_run"] is True
+
+
+def test_remove_modes_sdk_calls_and_the_operation_it_waits_on_are_the_sdks():
+    """The fakes answer whatever they're given, so a wrong name passes every test above (`.result()` did once): the Lakebase delete
+    returns an operation with wait(), and get_project exists."""
+    from databricks.sdk.service.postgres import PostgresAPI
+
+    op = inspect.signature(PostgresAPI.delete_project, eval_str=True).return_annotation
+    assert callable(getattr(op, "wait", None)) and "purge" in inspect.signature(PostgresAPI.delete_project).parameters
+    assert callable(getattr(PostgresAPI, "get_project", None))
+    text = (REPO / "ops/cap_kit_ops/deploy.py").read_text()
+    assert ".delete_project(TFSTATE_PROJECT, purge=True).wait()" in text and ".result()" not in text
+
+
+def test_a_bundle_with_no_deployment_is_done_only_if_its_root_is_gone(kit, tools, tmp_path, capsys):
+    class NoDeployment(Runner):
+        def __call__(self, cmd, env, cwd, stdin=""):
+            if cmd[:3] == ["databricks", "bundle", "destroy"] and Path(cwd).name == "evals":
+                self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
+                return 0, "", "No active deployment found to destroy!\n"
+            return super().__call__(cmd, env, cwd, stdin)
+
+    runner = NoDeployment(remove_values(kit["commit"]), state=IN_STATE, shows=[DESTROY], tf_plans=[2], plans={"core": [bundle_plan_json(CORE_INSTALLED)]})
+    rc, _, _ = removal(kit, tools, tmp_path, runner=runner)  # a re-run: evals was removed before, its root gone
+    assert rc == 0 and '"skipped": "no active deployment"' in capsys.readouterr().out
+
+    runner = NoDeployment(remove_values(kit["commit"]), state=IN_STATE, shows=[DESTROY], tf_plans=[2], plans={"core": [bundle_plan_json(CORE_INSTALLED)]})
+    ws = Workspace({RECORD_AT: record(kit)}, folders=[f"{KIT_FOLDER}/.bundle/cap-evals/prod"])
+    (tmp_path / "2").mkdir()
+    rc, runner, _ = removal(kit, tools, tmp_path / "2", runner=runner, client=Client(workspace=ws))
+    assert rc == 1 and "its state isn't where this run looked" in capsys.readouterr().out and runner.destroyed == []
+
+
+def test_a_destroy_with_no_summary_fails_the_stage(kit, tools, tmp_path, capsys):
+    class Quiet(Runner):
+        def __call__(self, cmd, env, cwd, stdin=""):
+            if cmd[:3] == ["databricks", "bundle", "destroy"]:
+                self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
+                return 0, "", "something else\n"
+            return super().__call__(cmd, env, cwd, stdin)
+
+    rc, _, _ = removal(kit, tools, tmp_path, runner=Quiet(remove_values(kit["commit"]), state=IN_STATE, shows=[DESTROY], tf_plans=[2], plans={"core": [bundle_plan_json(CORE_INSTALLED)]}))
+    assert rc == 1 and "the destroy printed no summary" in capsys.readouterr().out
+
+
+def test_an_unbound_project_isnt_unbound_again(kit, tools, tmp_path, capsys):
+    runner = remover(kit, state=IN_STATE, shows=[DESTROY], tf_plans=[2],
+                     plans={"core": [bundle_plan_json({"resources.schemas.cap_gateway": "skip"})]})  # the project's key isn't in state
+    rc, runner, _ = removal(kit, tools, tmp_path, runner=runner)
+    assert rc == 0 and runner.unbound == [] and '"skipped": "not in state"' in capsys.readouterr().out
+
+
+def test_remove_never_runs_for_the_dev_environment_whatever_its_target(kit, tools, tmp_path):
+    runner = Runner(remove_values(kit["commit"]))  # target kit, and deploy_run's --env dev
+    with pytest.raises(SystemExit, match="never runs on the kit's own dev environment"):
+        deploy_run(kit, tools, "--mode", "remove", "--discard-history", runner=runner, work_root=tmp_path)

@@ -77,6 +77,8 @@ KEPT_IN_PLACE = {
     "databricks_sql_table.secret_expiry": "prevent_destroy: core's schema delete takes it",
     "databricks_group_member.ci_admin": "the bootstrap notebook's too: cap-ci stays in admins",
     "databricks_grant.catalog_ci": "the bootstrap notebook's too: cap-ci keeps its catalog grants, which core's destroy needs",
+    # The provider's delete of a rule set sends it with no rules at all (permissions/resource_access_control_rule_set.go @1.140.0)
+    "databricks_access_control_rule_set.eval": "holds the bootstrap notebook's rule too (cap-ci manages cap-eval): a destroy would empty it",
 }
 # A bundle resource with prevent_destroy, unbound before its bundle's destroy (bundle/direct/bind.go:244-277 @v1.26.0 removes the state
 # only) and deleted last: core's Lakebase project holds Terraform's state.
@@ -385,7 +387,7 @@ def change_counts(changes: dict[str, str | None]) -> tuple[dict[str, int], list[
 
 
 def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner,
-                    mode: str = "plan") -> bool:
+                    mode: str = "plan", dry_run: bool = False) -> bool:
     """infra/terraform/workspace against the environment's state: init, plan -out, show -json. In bootstrap mode it goes on:
     - **the plan may only create** (or read a data source, or leave a resource alone): the state is a new environment's, so an update,
       delete, replace or forget means it isn't. They're refused before the apply, by address;
@@ -479,10 +481,16 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
 
     def terraform_remove() -> bool:
         """remove mode: KEPT_IN_PLACE's addresses out of state (`state rm`, which leaves the objects), then `plan -destroy`, which may
-        only delete (or read a data source); that saved plan applied; then the state holds no resource."""
+        only delete (or read a data source); that saved plan applied; then the state holds no resource. A dry run lists what each
+        would take and changes nothing (a destroy plan can't be made before the state rm: prevent_destroy refuses it)."""
         present = state_addresses("state_list")
         if present is None:
             return False
+        if dry_run:
+            resources = sorted(a for a in present if not a.startswith("data.") and ".data." not in a)
+            say("terraform_would", state_rm=sorted(present & set(KEPT_IN_PLACE)),
+                destroy=[a for a in resources if a not in KEPT_IN_PLACE], destroy_count=sum(1 for a in resources if a not in KEPT_IN_PLACE))
+            return True
         for address in sorted(present & set(KEPT_IN_PLACE)):
             done = tf("state_rm", ["terraform", "state", "rm", "-no-color", "-lock-timeout=120s", address])
             if done is None:
@@ -623,37 +631,74 @@ def gone(client, path: str) -> bool:
     return False
 
 
-def bundle_remove(bundle: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, runner) -> str:
+def bundle_remove(bundle: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, runner,
+                  dry_run: bool = False) -> str:
     """remove mode, one bundle: validated, its prevent_destroy resources unbound (state only), then `bundle destroy --auto-approve`,
     which deletes every resource its state holds and the bundle root's files (bundle/phases/destroy.go:89-184 @v1.26.0); then the root
     must be gone. The CLI lists what it deletes before it does, and that list is printed: keys and names, never values. Returns the
     failed step, or ""."""
     folder = kit / "bundles" / bundle
 
-    def cli(step: str, *args: str) -> tuple[int, str]:
+    def cli(step: str, *args: str) -> tuple[int, list[str], str]:
         token = mint(client)
         rc, out, err = runner(["databricks", "bundle", *args, "-t", target], clean_env(bindir, home, host, token, variables), folder)
         if rc:
             say(step, ok=False, rc=rc, tail=scrub(out + err, [token])[-30:])
-        return rc, scrub(out + err, [token])
+        return rc, scrub(out + err, [token]), out
 
     root = bundle_root(kit, bundle, variables)
     if cli(f"{bundle}_validate", "validate", "--strict")[0]:
         return f"{bundle}_validate"
     say(f"{bundle}_validate", ok=True)
-    for key in UNBIND_BEFORE_DESTROY.get(bundle, []):
-        if cli(f"{bundle}_unbind", "deployment", "unbind", key)[0]:
-            return f"{bundle}_unbind"
-        say(f"{bundle}_unbind", ok=True, key=key, why="prevent_destroy: deleted on its own, last")
-    rc, lines = cli(f"{bundle}_destroy", "destroy", "--auto-approve")
+    if dry_run:  # what the destroy would delete: every key the state holds, which the plan shows as anything but a create
+        rc, _, out = cli(f"{bundle}_plan", "plan", "-o", "json")
+        if rc:
+            return f"{bundle}_plan"
+        plan = parsed(out, f"{bundle}'s plan").get("plan") or {}
+        keys = sorted(k for k, v in plan.items() if (v or {}).get("action") != "create")
+        say(f"{bundle}_would_delete", count=len(keys), keys=keys, unbind_first=UNBIND_BEFORE_DESTROY.get(bundle, []), root=root,
+            root_exists=not gone(client, root))
+        return ""
+    if UNBIND_BEFORE_DESTROY.get(bundle):  # only a key the state still holds: a re-run after a failed destroy finds it unbound
+        rc, _, out = cli(f"{bundle}_plan", "plan", "-o", "json")
+        if rc:
+            return f"{bundle}_plan"
+        plan = parsed(out, f"{bundle}'s plan").get("plan") or {}
+        for key in UNBIND_BEFORE_DESTROY[bundle]:
+            if (plan.get(f"resources.{key}") or {}).get("action") in (None, "create"):
+                say(f"{bundle}_unbind", ok=True, key=key, skipped="not in state")
+                continue
+            if cli(f"{bundle}_unbind", "deployment", "unbind", key)[0]:
+                return f"{bundle}_unbind"
+            say(f"{bundle}_unbind", ok=True, key=key, why="prevent_destroy: deleted on its own, last")
+    rc, lines, _ = cli(f"{bundle}_destroy", "destroy", "--auto-approve")
     if rc:
         return f"{bundle}_destroy"
+    # Each deleted resource is "  <action> <key>" (deployplan/action.go:20-22 @v1.26.0), then "Destroy: N deleted" (destroy.go:226-228)
     listed = [line.strip() for line in lines if line.startswith(("  ", "\t")) and line.strip()][:200]
     summary = [line for line in lines if line.startswith("Destroy: ")][-1:]
-    say(f"{bundle}_destroy", ok=True, deleted=listed, summary=summary)
+    nothing = any("No active deployment found to destroy" in line for line in lines)  # exit 0 (destroy.go:289-291)
     removed = gone(client, root)
+    if nothing:
+        say(f"{bundle}_destroy", ok=removed, skipped="no active deployment", root=root, root_gone=removed,
+            **({} if removed else {"reason": "nothing was destroyed, yet the bundle's root is there: its state isn't where this run looked"}))
+        return "" if removed else f"{bundle}_destroy"
+    if not summary:
+        say(f"{bundle}_destroy", ok=False, reason="the destroy printed no summary, so what it deleted can't be told", deleted=listed)
+        return f"{bundle}_destroy"
+    say(f"{bundle}_destroy", ok=True, deleted=listed, summary=summary)
     say(f"{bundle}_root", ok=removed, path=root)
     return "" if removed else f"{bundle}_root"
+
+
+def project_exists(client) -> bool:
+    from databricks.sdk.errors import NotFound
+
+    try:
+        client.postgres.get_project(TFSTATE_PROJECT)
+    except NotFound:
+        return False
+    return True
 
 
 def remove_state_project(client) -> bool:
@@ -662,7 +707,7 @@ def remove_state_project(client) -> bool:
     from databricks.sdk.errors import NotFound
 
     try:
-        client.postgres.delete_project(TFSTATE_PROJECT, purge=True).result()
+        client.postgres.delete_project(TFSTATE_PROJECT, purge=True).wait()  # a DeleteProjectOperation (SDK 0.168.0)
     except NotFound:
         say("state_project", ok=True, name=TFSTATE_PROJECT, skipped="already gone")
         return True
@@ -790,6 +835,7 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--mode", default="plan", help="plan, or bootstrap (the stages from core up to any one, in order): deploy what the "
                                                   "plan creates, then re-plan to 0")
     p.add_argument("--stages", default=",".join(STAGES), help="Stages to run, comma-separated; they always run in deploy order")
+    p.add_argument("--dry-run", action="store_true", help="remove mode: list what each stage would delete, and delete nothing")
     p.add_argument("--discard-history", action="store_true",
                    help="remove mode: core's destroy deletes its schemas with every table in them (the eval results, the traces' views): "
                         "say so")
@@ -811,10 +857,11 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
     if a.mode == "remove" and [s for s in STAGES if s in stages] != STAGES:
         refuse(f"--mode remove removes every stage, in reverse ({', '.join(REMOVE_ORDER)}); asked: {a.stages}")
     if a.mode == "remove" and not a.discard_history:
-        refuse("--mode remove deletes core's schemas with every table in them: the eval results (append-only), the integrity and "
-               "quality rows, the command center's tables and the traces' views. Pass --discard-history to say you mean it")
-    if a.mode != "remove" and a.discard_history:
-        refuse("--discard-history belongs to --mode remove")
+        refuse("--mode remove deletes core's schemas with every table in them (the eval results, append-only, the integrity and "
+               "quality rows, the command center's tables, the traces' views) and its experiments with their runs. Pass "
+               "--discard-history to say you mean it")
+    if a.mode != "remove" and (a.discard_history or a.dry_run):
+        refuse("--discard-history and --dry-run belong to --mode remove")
     if a.mode == "bootstrap" and [s for s in STAGES if s in stages] not in BOOTSTRAP_STAGES:
         refuse(f"--mode bootstrap runs the stages from core up to any one, with none skipped ({', '.join(STAGES)}; asked: {a.stages}): "
                "each reads what the ones before it made")
@@ -856,18 +903,26 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         if host_of(host) != host_of(values["host"]):
             refuse(f"this run's workspace is {host}, and config/{a.env}/kit.yaml's workspace_host is {values['host']}")
         target = values["target"]
-        if a.mode == "remove" and target == "dev":
+        if a.mode == "remove" and (target == "dev" or a.env == "dev"):
             refuse("--mode remove never runs on the kit's own dev environment (target dev): it removes an adopter's install")
         say("values", target=target, bundles={b: sorted(v) for b, v in values["vars"].items()})
         if a.mode == "remove":
             for stage in REMOVE_ORDER:
                 if stage == "terraform":
-                    failed = "" if terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, "remove") else "terraform"
+                    ok = terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, "remove", a.dry_run)
+                    failed = "" if ok else "terraform"
                 else:
-                    failed = bundle_remove(stage, kit, target, values["vars"].get(stage, {}), client, host, bindir, home, runner)
+                    failed = bundle_remove(stage, kit, target, values["vars"].get(stage, {}), client, host, bindir, home, runner, a.dry_run)
                 if failed:
                     say("done", ok=False, failed=failed)
                     return 1
+            if a.dry_run:
+                kit_folder = values["vars"].get("core", {}).get("kit_folder")
+                record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
+                say("state_project", would_purge=TFSTATE_PROJECT, exists=project_exists(client))
+                say("install_record", would_delete=record_at, exists=bool(record_at) and not gone(client, record_at))
+                say("done", ok=True, dry_run=True, commit=commit, target=target)
+                return 0
             if not remove_state_project(client):
                 say("done", ok=False, failed="state_project")
                 return 1
