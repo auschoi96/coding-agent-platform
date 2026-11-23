@@ -56,6 +56,9 @@ MODES = ["plan", "bootstrap"]
 # What bootstrap mode deploys so far, in deploy order. admin needs core first (its warehouse lookup is core's cap-evals); the terraform
 # stage, then `bundle run cap_admin` (the app's code, which needs Terraform's grants to read anything), arrive with PR-2a-3b.
 BOOTSTRAP_STAGES = [["core"], ["core", "admin"]]
+# bundles/admin/resources/app.yml's app: its name, and where a deploy syncs its source_code_path (../app) under the bundle root
+# (bundles/admin/databricks.yml's kit target: <kit_folder>/.bundle/cap-admin/<environment>). A test keeps them equal.
+ADMIN_APP, ADMIN_APP_SOURCE = "cap-admin", "files/app"
 MODULE = "infra/terraform/workspace/modules/bundle-vars"
 TERRAFORM = "infra/terraform/workspace"
 TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
@@ -292,6 +295,30 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
     return f"{bundle}_replan" if changes else ""
 
 
+def app_ready(client, host: str, bindir: Path, home: Path, kit: Path, variables: dict, runner) -> str:
+    """After admin's bootstrap stage, the app read back: its compute ACTIVE and its active deployment SUCCEEDED from the bundle's own
+    synced source. A first deploy creates the app, starts it and deploys its code (`lifecycle.started: true`), but the CLI saves the
+    app's state before the code deploy runs (bundle/direct/apply.go:93-108 @v1.26.0). So a first deploy whose code failed leaves an app
+    in state with no deployment, and every later plan is all skip: the plan can't show it. Returns the failed step, or ""."""
+    token = mint(client)
+    rc, out, err = runner(["databricks", "apps", "get", ADMIN_APP, "-o", "json"], clean_env(bindir, home, host, token), kit)
+    if rc:
+        say("admin_app", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:])
+        return "admin_app"
+    app = parsed(out, f"apps get {ADMIN_APP}")
+    deployment = app.get("active_deployment") or {}
+    expected = f"{variables.get('kit_folder')}/.bundle/{ADMIN_APP}/{variables.get('environment')}/{ADMIN_APP_SOURCE}"
+    found = {"compute": (app.get("compute_status") or {}).get("state"), "deployment": (deployment.get("status") or {}).get("state"),
+             "source_is_the_bundles": deployment.get("source_code_path") == expected}
+    ok = found == {"compute": "ACTIVE", "deployment": "SUCCEEDED", "source_is_the_bundles": True}
+    say("admin_app", ok=ok, **found)
+    if not ok:
+        say("admin_app_fix", reason=f"{ADMIN_APP} isn't running a deployment of the bundle's own source ({expected}): its first code deploy "
+                                     "failed, or it was stopped. Read the app's deployment logs; `bundle run cap_admin` deploys the code "
+                                     "again (the bootstrap does it after the terraform stage from PR-2a-3b on)")
+    return "" if ok else "admin_app"
+
+
 def terraform_summary(show: dict) -> tuple[dict[str, int], list[str]]:
     """A saved plan's counts per action, and the deletes, replaces and forgets by address (the bootstrap refuses those)."""
     counts: dict[str, int] = {}
@@ -427,6 +454,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                     return 1
                 continue
             failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner)
+            if not failed and a.mode == "bootstrap" and bundle == "admin":
+                failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
             if failed:
                 say("done", ok=False, failed=failed)
                 return 1

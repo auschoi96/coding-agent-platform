@@ -414,3 +414,31 @@ separately if `prevent_destroy` holds it), then the bundle root.
 stop on a failure (`|| true`), so the listings are the check (`after-tidy.txt`, `after-owners.txt`): the volume holds only `config`,
 `config/prod/` the four inputs and `identities.json`, and the notebook folder doesn't exist. Core's objects stay for 2a-3a-2 and
 2a-3b.
+
+## PR-2a-3a-2: admin's bootstrap
+`--mode bootstrap` now runs `--stages core,admin` as well as `--stages core`, in deploy order. Any other set is still refused up front:
+terraform arrives with 2a-3b, and telemetry and evals read objects it creates. Design rev 3 (`~/.cap-dev/tmp/m17/pr2a3a2-design.md`),
+reviewed by the coach and, against the CLI v1.26.0 source, by the verifier.
+- **admin's stage is core's:** the plan may only create, that saved plan is deployed, and the re-plan must be all `skip`.
+- **What a first deploy does to the app** (`bundles/admin/resources/app.yml`: `cap-admin`, `lifecycle.started: true`): it creates the
+  app, starts its compute and deploys its code, then waits for the deployment (`bundle/direct/dresources/app.go`, `bundle/appdeploy`).
+  So no `bundle run cap_admin` is needed for it. That run ships later code-only changes, and bundles.yml's order doesn't change.
+- **The app is read back after the stage** (`app_ready`), even with nothing to create. The CLI saves the app's state before the code
+  deploy (`bundle/direct/apply.go:93-108`), so a first deploy whose code failed leaves an app in state with no deployment, and every later
+  plan is all `skip`. The run fails unless `apps get cap-admin` shows compute ACTIVE and an active deployment SUCCEEDED from the bundle's
+  own synced source, `<kit_folder>/.bundle/cap-admin/<env>/files/app`. Only bootstrap mode reads it.
+- **A stopped app** plans an update against `started: true`, which the create-only rule refuses, and the read-back fails as well.
+- **The re-plan is the round trip's first test:** after the deploy it compares `config.command`, `config.env`, `source_code_path` and
+  `git_source` with what the deploy sent. A mismatch fails the stage, and the fix would be in `bundles/admin`.
+- 2a-3b depends on this: Terraform's `data "databricks_app" "admin"` (`command_center.tf:7-13`) needs the app.
+
+### Tests (`ops/tests/test_deploy.py`, 72 in all, 11 more)
+- `core,admin` in either order on the command line runs core, then admin (validate, plan, deploy, re-plan), each with its own bundle's
+  values;
+- a non-create in admin (the stopped-app update among them) stops before admin's deploy, after core deployed;
+- the read-back: one `apps get cap-admin` with the token and no bundle values. The run fails, with nothing deployed, when the app has
+  no deployment, is stopped, has a failed deployment, runs someone else's source, or doesn't exist;
+- plan mode never reads the app;
+- the app's name, its `source_code_path` and the bundle's root path are `bundles/admin`'s (a drift test);
+- refused up front: admin alone, core and terraform, and all stages.
+- **Mutation probes**, each caught: no read-back; the source not checked; the read-back in plan mode too.
