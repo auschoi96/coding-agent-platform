@@ -789,8 +789,8 @@ their own review and proof (the coach split 4b, because the start is the only wr
   - `jobs/list` read one page only: 1 fails (the second Job on the next page).
 
 ### Proof (harness-deployment-v4, as the admin; under Austin's approval of PR proofs there)
-Release of head `e346d82` (anchor `8798f1a9…`). Before it, no Job was named `cap-deploy-prod` (`jobs/list` count 0). Raw outputs:
-`~/.cap-dev/tmp/m17/installjob-proof/`.
+Release of head `e346d82` (anchor `8798f1a9…`). Before it, no Job was named `cap-deploy-prod`: `proof.sh job before` printed `jobs/list`
+count 0. That was printed, not saved to a file; install 1's "made" row agrees. Raw outputs: `~/.cap-dev/tmp/m17/installjob-proof/`.
 - **prepare** (run `79854725662706`): the two store rows DONE, `kit.yaml` KEPT, the rest OK, ALREADY or INFO. No TODO, FIX or STOP,
   so install's readiness check had nothing to stop on.
 - **install 1** (run `941654870143248`): "cap-deploy-prod: job 512965621890758, made", the access row OK, the start row INFO. The Job,
@@ -803,9 +803,11 @@ Release of head `e346d82` (anchor `8798f1a9…`). Before it, no Job was named `c
     `/jobs/`. There's no entry for the `run_as` principal;
   - `jobs/list` by name found the Job (count 1, creator the admin, both tags);
   - **0 runs:** nothing was started.
-- **A hand edit, then install 2** (run `493048780485884`): `max_concurrent_runs` was set to 5 through `jobs/update` (`hand-edit.txt`).
+- **A hand edit, then install 2** (run `493048780485884`): I set `max_concurrent_runs` to 5 with a `jobs/update` call (`new_settings`
+  holding only that field). `hand-edit.txt` holds its read-back, 5.
   install said "job 512965621890758, reset to this release's spec". Afterwards the settings are identical to install 1's (the two
   read-backs, compared after sorting), `max_concurrent_runs` is 1 again, there's still one Job, and it has 0 runs.
+- The ACL, the count and the run count are also saved from a read after install 2 and the tidy (`job-acl-runs.txt`).
 - 0 token-like strings in any output or read-back.
 - **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
   and `config/prod/` the four inputs and `identities.json`. **The Job stays** for PR-4b-2's proof, which resets and starts it. It goes
