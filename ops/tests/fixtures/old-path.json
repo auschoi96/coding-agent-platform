@@ -53,6 +53,8 @@
     "databricks",
     "bundle",
     "plan",
+    "-o",
+    "json",
     "-t",
     "dev"
    ],
@@ -103,6 +105,8 @@
     "databricks",
     "bundle",
     "plan",
+    "-o",
+    "json",
     "-t",
     "dev"
    ],
@@ -328,6 +332,8 @@
     "databricks",
     "bundle",
     "plan",
+    "-o",
+    "json",
     "-t",
     "dev"
    ],
@@ -377,6 +383,8 @@
     "databricks",
     "bundle",
     "plan",
+    "-o",
+    "json",
     "-t",
     "dev"
    ],

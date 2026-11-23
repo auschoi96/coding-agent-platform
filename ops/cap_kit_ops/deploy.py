@@ -1,4 +1,4 @@
-"""cap-deploy in plan mode: the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2). Bootstrap mode (PR-2a-3) comes next.
+"""cap-deploy: plan mode for the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2), and bootstrap mode for core (PR-2a-3a).
 
 A run, as cap-ci on serverless:
 1. Unpack the release zip into a new folder with no .git at or above it (DABs looks for .git by walking up, so a release inside a
@@ -13,7 +13,9 @@ A run, as cap-ci on serverless:
    kit_commit, and refuse any problem it names.
 6. Refuse unless the run's identity is the environment's cap-ci and its workspace is kit.yaml's workspace_host.
 7. Run the stages in deploy order, core, admin, terraform, telemetry, evals (--stages picks among them; the order never changes).
-   A bundle stage is `bundle validate --strict`, then `bundle plan`. Each command runs in a clean
+   A bundle stage is `bundle validate --strict`, then `bundle plan -o json`, read for its changes by resource key and action (never
+   printed: a plan holds the resources' remote state). In bootstrap mode it goes on (see bundle_stage): the plan must hold no delete
+   or recreate, that saved plan is deployed, and a re-plan must show nothing to do. Each command runs in a clean
    environment, holding the host, the Job credential's current token, the CLI's telemetry switched off and that bundle's
    BUNDLE_VAR_* values and nothing inherited, with -t <target>. A plan builds the evals bundle's wheel from the release
    (bundles/evals' artifact runs python3, the verified build_wheel.py, which inherits the CLI's environment), so the Job's own Python
@@ -26,7 +28,8 @@ A run, as cap-ci on serverless:
    - The restful provider takes the Job's token as the ephemeral ci_token, so no cap-ci secret exists here.
    - `show -json` is summarised over every action Terraform names, and an action it doesn't know stops the run.
 
-Nothing it prints holds a token. The exit code is 0 when every stage validated and planned, otherwise 1.
+Nothing it prints holds a token. The exit code is 0 when every stage validated and planned, and in bootstrap mode, when each plan
+held only creates that were deployed and re-planned to nothing (or held nothing to create), otherwise 1.
 """
 
 import argparse
@@ -48,6 +51,7 @@ from . import build_wheel  # this package's own copy of evals/harbor/build_wheel
 HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
 STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart's order: telemetry reads Terraform's views
+MODES = ["plan", "bootstrap"]
 MODULE = "infra/terraform/workspace/modules/bundle-vars"
 TERRAFORM = "infra/terraform/workspace"
 TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
@@ -65,10 +69,10 @@ TF_ACTIONS = {
     ("forget", "create"): "forget_and_create", ("create", "forget"): "forget_and_create",
 }
 DESTRUCTIVE = {"delete", "replace", "forget", "forget_and_create"}
-PLAN = re.compile(r"^Plan: (\d+) to add, (\d+) to change, (\d+) to delete", re.MULTILINE)
-# `bundle plan` prints "<action> <key>" per resource, the action's short name (cli cmd/bundle/plan.go:98, bundle/deployplan/action.go
-# @v1.26.0: create, update, resize, recreate, delete).
-ACTION = re.compile(r"^(create|update|resize|recreate|delete) (\S+)$", re.MULTILINE)
+# `bundle plan -o json`'s plan[<key>].action (bundle/deployplan/action.go:46-53 @v1.26.0). Anything else, "" (Undefined) included,
+# stops the run. A state-only delete (gone, state_only) is a delete here: the text plan hides it, and a bootstrap refuses every one.
+BUNDLE_ACTIONS = {"skip", "resize", "update", "update_id", "create", "recreate", "delete"}
+BUNDLE_DESTRUCTIVE = {"recreate", "delete"}
 T0 = time.monotonic()
 
 
@@ -82,7 +86,7 @@ def refuse(message: str):
 
 
 def run(cmd: list[str], env: dict[str, str], cwd: Path, stdin: str = "") -> tuple[int, str, str]:
-    p = subprocess.run(cmd, env=env, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=1800)
+    p = subprocess.run(cmd, env=env, cwd=cwd, input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=1800)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -99,7 +103,7 @@ def scrub(text: str, secrets: list[str]) -> list[str]:
 def package_commit() -> str | None:
     """The release commit this wheel was built for (ops/build_ops_wheel.py writes it); none in a source checkout."""
     path = HERE / "COMMIT"
-    return path.read_text().strip() if path.is_file() else None
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else None
 
 
 def no_git_above(path: Path) -> None:
@@ -196,13 +200,6 @@ def module_values(kit: Path, environment: str, commit: str, env: dict[str, str],
     return json.loads(json.loads(out))
 
 
-def plan_summary(text: str) -> tuple[dict | None, list[str]]:
-    """A bundle plan's counts, and the deletes and recreates it lists (the bootstrap refuses those; plan mode reports them)."""
-    found = PLAN.search(text)
-    counts = {"add": int(found[1]), "change": int(found[2]), "delete": int(found[3])} if found else None
-    return counts, [f"{verb} {key}" for verb, key in ACTION.findall(text) if verb in ("delete", "recreate")]
-
-
 def parsed(out: str, what: str) -> dict:
     """A command's JSON reply, or a named refusal: a reply that can't be read stops the run."""
     try:
@@ -212,6 +209,83 @@ def parsed(out: str, what: str) -> dict:
     if not isinstance(reply, dict):
         refuse(f"{what} gave JSON that isn't an object, so the run stops")
     return reply
+
+
+def bundle_plan(out: str, what: str) -> tuple[dict[str, int], list[str]]:
+    """A `bundle plan -o json`'s counts per action, and every change (each action but skip) as "<action> <key>". Only `plan` is read:
+    a first plan has no lineage or serial, and its `plan` may be {}. Keys and actions only, never values."""
+    plan = parsed(out, what).get("plan")
+    if not isinstance(plan, dict):
+        refuse(f"{what} has no plan, so the run stops")
+    counts: dict[str, int] = {}
+    changes = []
+    for key, entry in sorted(plan.items()):
+        action = entry.get("action") if isinstance(entry, dict) else None
+        if action not in BUNDLE_ACTIONS:
+            refuse(f"{what}: {key} has action {action!r}, which cap-deploy doesn't know: stopping, not guessing")
+        counts[action] = counts.get(action, 0) + 1
+        if action != "skip":
+            changes.append(f"{action} {key}" + (" (state only)" if entry.get("gone") or entry.get("state_only") else ""))
+    return counts, changes
+
+
+def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, work: Path,
+                 runner) -> str:
+    """One bundle, validated and planned; in bootstrap mode also deployed and re-planned. Returns the failed step, or "".
+
+    Bootstrap mode, after the plan:
+    - **The plan may only create** (or leave a resource as it is): a first deploy creates, and the same release deployed again leaves
+      everything alone. Anything else is refused before the deploy, naming each key and action:
+      - a delete or recreate, whatever the resource type, a state-only one included. For jobs, apps, SQL warehouses, experiments,
+        model services and alerts this is the only guard: the CLI's own approval check covers schemas, volumes, pipelines, dashboards,
+        Postgres objects, Genie spaces and a few more (bundle/phases/deploy.go:31-78 @v1.26.0);
+      - an update, update_id or resize: the workspace differs from the release, which a bootstrap doesn't settle.
+    - **Nothing to create, nothing deployed:** no deploy and no re-plan run.
+    - **Otherwise that saved plan is deployed** (`deploy --plan`), never a new one, and without --auto-approve: the CLI then refuses a
+      plan the state has moved past (its lineage or serial, bundle/direct/bundle_plan.go:46-69) and, unable to prompt, any destructive
+      action in its tracked groups. It checks the plan before it takes the deployment lock, not under it, so one bootstrap runs at a
+      time, and cap-deploy never passes --force-lock (a lock it can't take fails the deploy).
+    - `deploy --plan` skips the build and the pre-deploy checks (cmd/bundle/utils/process.go:277-283); files are uploaded from the
+      release folder, which nothing changes during a run.
+    - **The re-plan must be all skip;** anything else fails the stage, listing it."""
+    folder = kit / "bundles" / bundle
+
+    def cli(step: str, *args: str) -> tuple[int, str]:
+        token = mint(client)
+        rc, out, err = runner(["databricks", "bundle", *args, "-t", target], clean_env(bindir, home, host, token, variables), folder)
+        if rc:
+            say(step, ok=False, rc=rc, tail=scrub(out + err, [token])[-30:])
+        return rc, out
+
+    if cli(f"{bundle}_validate", "validate", "--strict")[0]:
+        return f"{bundle}_validate"
+    say(f"{bundle}_validate", ok=True)
+    rc, out = cli(f"{bundle}_plan", "plan", "-o", "json")
+    if rc:
+        return f"{bundle}_plan"
+    counts, changes = bundle_plan(out, f"{bundle}'s plan")
+    destructive = [c for c in changes if c.split(" ", 1)[0] in BUNDLE_DESTRUCTIVE]
+    say(f"{bundle}_plan", ok=True, plan=counts, changes=changes, destructive=destructive)
+    if mode == "plan":
+        return ""
+    others = [c for c in changes if c.split(" ", 1)[0] != "create"]
+    if others:
+        refuse(f"{bundle}: a bootstrap's plan only creates, and this one would also: {'; '.join(others)}. A delete or recreate is never "
+               "expected from a first deploy or the same release again, and an update means the workspace differs from the release")
+    if not changes:
+        say(f"{bundle}_deploy", ok=True, skipped="nothing to create")
+        return ""
+    saved = work / f"{bundle}.plan.json"
+    saved.write_text(out, encoding="utf-8")  # the same text the reader checked; `deploy --plan` decodes it as JSON (UTF-8)
+    if cli(f"{bundle}_deploy", "deploy", "--plan", str(saved))[0]:
+        return f"{bundle}_deploy"
+    say(f"{bundle}_deploy", ok=True)
+    rc, out = cli(f"{bundle}_replan", "plan", "-o", "json")
+    if rc:
+        return f"{bundle}_replan"
+    counts, changes = bundle_plan(out, f"{bundle}'s re-plan")
+    say(f"{bundle}_replan", ok=not changes, plan=counts, changes=changes)
+    return f"{bundle}_replan" if changes else ""
 
 
 def terraform_summary(show: dict) -> tuple[dict[str, int], list[str]]:
@@ -281,7 +355,7 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--release-zip", required=True, help="The release zip (cap_ops.releases), written by build_wheel.py --write-release")
     p.add_argument("--release", required=True, help="Its published MANIFEST SHA-256, the release's anchor")
     p.add_argument("--env", required=True, help="The environment: config/<env>/kit.yaml")
-    p.add_argument("--mode", default="plan", help="plan (bootstrap arrives with PR-2a-3)")
+    p.add_argument("--mode", default="plan", help="plan, or bootstrap (core only, for now): deploy what the plan shows, then re-plan to 0")
     p.add_argument("--stages", default=",".join(STAGES), help="Stages to run, comma-separated; they always run in deploy order")
     p.add_argument("--config", help="The environment's inputs (kit.yaml, coding-agent-config.json, kill-switch.json, client.json), put at "
                                     "config/<env>/: the folder the bootstrap wrote. Leave it out for an environment the release carries (dev)")
@@ -291,13 +365,16 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=download, tools: dict | None = None,
          work_root: Path | None = None, built_for: str | None = None) -> int:
     a = parse(argv)
-    if a.mode != "plan":
-        refuse(f"--mode {a.mode}: only plan exists yet; bootstrap mode arrives with PR-2a-3, and apply with PR-2b's approvals")
+    if a.mode not in MODES:
+        refuse(f"--mode {a.mode}: it's plan or bootstrap; apply arrives with PR-2b's approvals")
     if not ENVIRONMENT.fullmatch(a.env):
         refuse(f"--env {a.env!r} isn't an environment name (a lowercase letter, then letters, digits and hyphens)")
     stages = a.stages.split(",")
     if not stages or any(s not in STAGES for s in stages):
         refuse(f"--stages {a.stages!r}: each must be one of {', '.join(STAGES)}")
+    if a.mode == "bootstrap" and stages != ["core"]:
+        refuse(f"--mode bootstrap runs --stages core only, for now (asked: {a.stages}): admin's bootstrap arrives with PR-2a-3a-2, the "
+               "terraform stage's with PR-2a-3b, and telemetry and evals read objects that stage creates")
     built_for = built_for or package_commit()
     if not built_for:
         refuse("this copy of cap-deploy has no COMMIT: run the wheel ops/build_ops_wheel.py built for the release")
@@ -325,7 +402,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         bindir, home = work / "bin", work / "home"
         bindir.mkdir()
         home.mkdir()
-        say("tools", **fetch_tools(bindir, tools or json.loads((HERE / "tools.json").read_text()), downloader))
+        say("tools", **fetch_tools(bindir, tools or json.loads((HERE / "tools.json").read_text(encoding="utf-8")), downloader))
 
         values = module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
         if values["problems"]:
@@ -344,20 +421,10 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                     say("done", ok=False, failed="terraform")
                     return 1
                 continue
-            for verb in (["validate", "--strict"], ["plan"]):
-                token = mint(client)
-                rc, out, err = runner(["databricks", "bundle", *verb, "-t", target],
-                                      clean_env(bindir, home, host, token, values["vars"].get(bundle, {})), kit / "bundles" / bundle)
-                step = f"{bundle}_{verb[0]}"
-                if rc:
-                    say(step, ok=False, rc=rc, tail=scrub(out + err, [token])[-30:])
-                    say("done", ok=False, failed=step)
-                    return 1
-                if verb[0] == "plan":
-                    counts, destructive = plan_summary(out)
-                    say(step, ok=True, plan=counts, destructive=destructive, tail=scrub(out, [token])[-15:])
-                else:
-                    say(step, ok=True)
+            failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner)
+            if failed:
+                say("done", ok=False, failed=failed)
+                return 1
         say("done", ok=True, commit=commit, target=target)
         return 0
     finally:

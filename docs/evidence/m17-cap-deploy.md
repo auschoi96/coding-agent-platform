@@ -5,7 +5,8 @@ cap-deploy is the kit's deployer: a serverless Job, running as cap-ci, that depl
 - **2a-1:** plan mode for the four bundles;
 - **2a-1b:** an environment's inputs from a folder (`--config`), in place of `--kit-yaml`;
 - **2a-2:** the Terraform stage;
-- **2a-3a to 2a-3c:** bootstrap mode.
+- **2a-3a to 2a-3c:** bootstrap mode: 2a-3a the bundle deploy, core only (admin's bootstrap is 2a-3a-2); 2a-3b the Terraform apply;
+  2a-3c the one-shot rule and the bootstrap entry point.
 
 The code is in `ops/`, under the "kit operations" custom-code exception, with tests in `ops/tests` run by `ops-tests.yml`.
 
@@ -282,3 +283,134 @@ nothing: `variables.tf`'s mention of `policies/*/<environment>/`, and `bundles/a
 - six refusals: a missing file, two missing, an extra file, an extra folder, a symlink, and a release that carries the environment;
 - an environment the release doesn't carry, without `--config`;
 - a `--config` that isn't a folder, and one whose file can't be read.
+
+## PR-2a-3a: bootstrap mode for core
+`--mode bootstrap --stages core` deploys core from the release: the first real deploy cap-deploy makes. Design rev 2
+(`~/.cap-dev/tmp/m17/pr2a3a-design.md`), reviewed by the verifier against the CLI v1.26.0 source and by the coach.
+
+**Plan mode reads JSON now** (its own commit, `a592e91`). Both modes run `bundle plan -o json` and read only its `plan`: counts per
+action, and every change but `skip` as `<action> <key>`, never a value (a plan holds the resources' remote state).
+- The text plan hides a state-only delete (`gone` or `state_only`), so plan mode could have reported ok on a plan the bootstrap refuses.
+- An action the CLI doesn't name (`bundle/deployplan/action.go:46-53`), an empty one included, stops the run.
+- A first plan has no `lineage` or `serial` (both omitempty), and `plan: {}` is valid.
+- `ops/tests/fixtures/old-path.json` changes by exactly `-o json` on its four `bundle plan` calls; nothing else in the old path moved.
+
+**Bootstrap, per stage** (`bundle_stage`; source citations are to the CLI at v1.26.0):
+1. `bundle validate --strict`.
+2. `bundle plan -o json`. **The plan may only create** (or leave a resource alone). Anything else is refused before the deploy, naming
+   each key and action:
+   - a delete or recreate of any type, a state-only one included. For jobs, apps, SQL warehouses, experiments, model services and
+     alerts this is the only guard: the CLI's approval check covers schemas, volumes, pipelines, dashboards, Postgres objects, Genie
+     spaces and a few more (`bundle/phases/deploy.go:31-78`);
+   - an update, `update_id` or resize: the workspace differs from the release, which a bootstrap doesn't settle.
+3. With nothing to create, nothing is deployed and nothing re-planned.
+4. Otherwise **that saved plan is deployed**, `bundle deploy --plan <file>`, without `--auto-approve`. The file is the plan
+   command's stdout as it was read, written as UTF-8: the CLI's loader (`deployplan.LoadPlanFromFile`, `bundle/deployplan/plan.go:95-119`,
+   the version check at 108-111) decodes one JSON value with unknown fields refused and requires `plan_version` 2, which `plan -o json`
+   writes (the same struct, `json.MarshalIndent` then `Fprintln`, `cmd/bundle/plan.go`). The trailing newline is past the value, by Go's
+   decoder's documented behaviour, not tried. A non-JSON line on stdout would fail the reader, or the loader, before any change. The
+   first real run confirms it.
+   - the CLI refuses a plan the state has moved past, by its features, lineage or serial (`bundle/direct/bundle_plan.go:46-69`);
+   - unable to prompt (stdin isn't a terminal), it refuses any destructive action in its tracked groups;
+   - `deploy --plan` skips the build and the pre-deploy checks (`cmd/bundle/utils/process.go:277-283`), and uploads files from the
+     release folder, which nothing changes during a run.
+5. **The re-plan must be all `skip`;** anything else fails the stage, listing each key and action.
+- **What the CLI doesn't guarantee (gap 79):** it checks the saved plan when it loads it (`cmd/bundle/utils/process.go:486-502`,
+  `bundle/direct/bundle_plan.go:46-69`), before it takes the deployment lock (`bundle/phases/deploy.go:164`), and nothing re-checks under
+  the lock. A deploy finishing inside that gap would be overwritten
+  unseen. So one bootstrap runs at a time (one-time admin submits now; 2a-3c's Job has one run at a time), and cap-deploy never passes
+  `--force-lock`. A lock it can't take fails the deploy; whether the CLI waits or retries first isn't checked.
+- **Any other stage in bootstrap mode is refused up front:** admin's bootstrap (its deploy and `bundle run cap_admin`, which needs
+  Terraform's grants) is 2a-3a-2, the terraform stage's is 2a-3b, and telemetry and evals read objects that stage creates.
+- **What "only creates" promises, and what it doesn't:** it's read against the bundle's state, not the workspace. An object that
+  already exists outside the state isn't seen. Schemas, volumes and model services are Unity Catalog objects, unique by name, so a create
+  of one that exists fails. For experiments (unique by path, by assumption), the Lakebase project (its `project_id`, by assumption) and
+  SQL warehouses (names aren't unique, by assumption: a second `cap-evals` would sit beside a hand-made one), this isn't checked here. So
+  the proof's read-only listing before run 1 looks for every type that could collide: no `cap-evals` warehouse, no Lakebase project, no
+  `cap_*` schema besides the bootstrap's two (so no volume or model service under one), no `cap-` experiment, and no bundle root under
+  cap-ci's home (2026-11-23, `~/.cap-dev/tmp/m17/core-proof/pre-check.txt`; 4a-4's pre-flight on the same workspace found the same).
+- **What a failed command prints:** its last 30 lines of CLI text, scrubbed of the token. A deploy's error text can name resource values,
+  as the CLI's own output does; the plan itself is never printed.
+- **No one-shot rule yet:** that needs Terraform's state ("installed"), so it's 2a-3c's. Until then bootstrap mode runs only by a
+  one-time submit as cap-ci, which needs `servicePrincipal.user` on cap-ci, the admin's alone. No standing Job exists.
+
+**What the proof creates, and what it costs while it stays** (core's resources, `bundles/core/resources/`), 20 creates expected, as 4a-3's
+plan counted:
+- 16 resources: the 7 `cap_*` schemas, the volumes `harbor_runs` and `evals_code`, the experiments `cap-coding-agents` and `cap-evals`,
+  the kit's 3 model services (billed only when called), the `cap-evals` warehouse (2X-Small serverless PRO, `auto_stop_mins: 5`: it may
+  start when created and stops itself) and the `cap-tfstate` Lakebase project (0.5 to 1 CU, suspended after 300 s idle);
+- 4 children, by hypothesis from the files (the plan names them as `<resource key>.permissions` or `.grants`, `bundle/deployplan/action.go`'s
+  comment): the permissions of both experiments and of the warehouse, and the grants on `evals_code`. Run 1's keys settle it, and the
+  cleanup list is those 20 keys plus the bundle root.
+- They stay for PR-2a-3a-2 and 2a-3b, until the cleanup after 2a-3c, which has its own go.
+- **`cap-tfstate` has `lifecycle.prevent_destroy: true`.** A deploy that would delete it is refused (`checkForPreventDestroy`,
+  `bundle/phases/deploy.go:55-58`). The destroy path wasn't read: the cleanup checks what `bundle destroy` does with it, and deletes it
+  separately if needed, once Terraform's state in it is no longer needed.
+
+**The proof's rules, set with the coach before the run:**
+- the read-only listing before run 1 must show none of the objects above; if any exists, the proof doesn't start;
+- run 1's stop is the whole proof's stop: run 2 runs only if run 1 passed, and anything run 1 created goes on the removal list first.
+
+**The token check is the proof's, not cap-deploy's:** the proof script (`~/.cap-dev/tmp/m17/core-proof/proof.sh output`, scratch, not kit
+code) searches the Job's logs and its run output's JSON for `eyJ` followed by 20 or more token characters (a JWT), and for `dkea`,
+`dapi` and `dose` followed by hex. cap-deploy itself scrubs the token from what it prints. The saved plan is in the work folder, which
+cap-deploy removes in `finally`; the task's disk can't be read afterwards, so that isn't checked.
+
+### Tests (`ops/tests/test_deploy.py`, 61 in all, 25 more than before; the text-plan test replaced by the reader's)
+- **The reader:** counts and changes by key, state-only deletes marked, a first plan; six replies refused (not JSON, not an object,
+  no plan, and an empty, missing or unknown action).
+- **Bootstrap:**
+  - validate, plan, `deploy --plan` with that same saved plan byte for byte, then the re-plan; one environment for all four commands,
+    a token per command, no `--auto-approve` or `--force-lock` in any argv; the work folder, saved plan included, removed;
+  - nothing to create: no deploy and no re-plan;
+  - 11 refusals before any deploy, one per kit type for delete or recreate (jobs, apps, warehouses, experiments, model services,
+    alerts), state-only deletes of a schema and a volume, and an update, an `update_id` and a resize;
+  - a re-plan that isn't all `skip` fails the stage, naming the change;
+  - a failed deploy (no re-plan after it) and a failed re-plan stop the run, with no token printed and no saved plan left;
+  - no plan value is ever printed, in plan mode or in a refusal;
+  - bootstrap of all stages, or of core and admin, refused up front; `--mode apply` refused.
+- **Mutation probes**, each caught: deploying a fresh plan instead of the saved one; `--auto-approve`; updates allowed; no re-plan;
+  the re-plan's changes ignored; deploying with nothing to create; bootstrap of any stage; an unknown action accepted; a state-only
+  delete let through.
+
+### Proof on the PR head (2026-11-23, `harness-deployment-v4`, as cap-ci; under Austin's approval of PR proofs there; PR #181)
+The release of head `2db7e39` (anchor `0233fec8…`, 708 files). The bootstrap's prepare (run `590493496284115`, as Austin) stored it and
+cap-deploy's wheel in `releases/0233fec8…/` (the two store rows DONE). Every identity, access row and input was ALREADY, and there was
+no FIX or STOP. Then two
+one-time submits as cap-ci (`run_as`, serverless environment 4), each `--mode bootstrap --stages core --config …/config/prod`.
+
+**Before run 1** (read-only, as Austin, 14:59Z; `pre-check.txt`): only the Starter warehouse, stopped; no Lakebase project; schemas
+`cap_ops`, `cap_secrets`, `information_schema`; cap-ci's home holds only the platform's own `.db_internal` and `.conversations`; no `cap-`
+experiment. So none of core's objects existed, and the proof could start.
+
+**Run 1** (run `722194593393626`): SUCCESS, every pass rule met.
+- identity cap-ci; the release checked (708 files, commit `2db7e39`); the four inputs from the folder; CLI 1.26.0 and Terraform 1.17.1
+  checked against `tools.json`; target `kit`, no problems; core validated.
+- **The plan: exactly 20 `create`, nothing else,** by key (the four children as the files predicted):
+  - `resources.schemas.`: `cap_gateway`, `cap_obs`, `cap_traces`, `cap_skills_beta`, `cap_skills_stable`, `cap_evals_schema`,
+    `cap_images`;
+  - `resources.volumes.harbor_runs`, `resources.volumes.evals_code` and `resources.volumes.evals_code.grants`;
+  - `resources.experiments.cap_coding_agents` and `resources.experiments.cap_evals`, each with `.permissions`;
+  - `resources.model_services.`: `coding_default`, `coding_fast`, `coding_codex`;
+  - `resources.sql_warehouses.cap_evals_warehouse` and its `.permissions`;
+  - `resources.postgres_projects.cap_tfstate_project`.
+- **The deploy of that saved plan succeeded,** so the CLI's loader took the file as cap-deploy wrote it (newline included).
+- **The re-plan: exactly 20 `skip`.** Done ok.
+- 0 token-like strings in the Job's logs and output.
+
+**Run 2, the same release and inputs** (run `206768239712927`): SUCCESS. The plan was exactly 20 `skip`, so "nothing to create": no
+deploy and no re-plan ran. Done ok, 0 token-like strings.
+
+**What core made** (read-only listings afterwards, `after-list.txt` and `after-owners.txt`): the 7 schemas, each owned by cap-ci (the
+saved check compares each owner with cap-ci's application ID: all `true`); `cap_evals.harbor_runs` and
+`cap_evals.evals_code`; the experiments `/Users/<cap-ci>/cap-coding-agents` and `/Users/<cap-ci>/cap-evals`; the model services
+`cap_gateway.coding_default`, `coding_fast` and `coding_codex`; the `cap-evals` warehouse, created by cap-ci (RUNNING after create, as the
+cost note expected, `auto_stop_mins: 5`); `projects/cap-tfstate`; and the bundle root `/Users/<cap-ci>/.bundle/cap-core`.
+
+**The removal list, for the cleanup after 2a-3c (its own go):** the 20 keys above, as a core `bundle destroy` as cap-ci (`cap-tfstate`
+separately if `prevent_destroy` holds it), then the bundle root.
+
+**Afterwards:** the release copies (`releases/0233fec8…/`), the uploaded zip and the imported notebook were removed. The removals don't
+stop on a failure (`|| true`), so the listings are the check (`after-tidy.txt`, `after-owners.txt`): the volume holds only `config`,
+`config/prod/` the four inputs and `identities.json`, and the notebook folder doesn't exist. Core's objects stay for 2a-3a-2 and
+2a-3b.
