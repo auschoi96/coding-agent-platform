@@ -2,6 +2,7 @@
 against a release of this tree with the workspace faked: the volume is a folder, and the client records every write."""
 
 import importlib.util
+import inspect
 import json
 import re
 import shutil
@@ -66,9 +67,38 @@ class Workspace:
         self.warehouses = SimpleNamespace(list=lambda: [SimpleNamespace(id="wh1", name="Starter")], get=self.warehouse)
         self.well_known = well_known  # what /.well-known/databricks-config says the account is (None: it doesn't answer)
         self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=ADMIN, groups=groups))
-        self.metastores = SimpleNamespace(current=lambda: SimpleNamespace(default_catalog_name=CATALOG))
+        self.metastore_owner = "account users"  # an FE metastore's: every account user is a metastore admin
+        self.metastores = SimpleNamespace(current=lambda: SimpleNamespace(default_catalog_name=CATALOG),
+                                          summary=lambda: SimpleNamespace(owner=self.metastore_owner))
+        self.storage = "s3://bucket/kit"
         self.catalogs = SimpleNamespace(get=self.catalog)
-        self.schemas = SimpleNamespace(get=self.schema, create=self.create_schema)
+        self.schemas = SimpleNamespace(get=self.schema, create=self.create_schema, list=self.list_schemas)
+        # PR-4a-4's pre-flight reads: a workspace where every check is good, unless a test says otherwise
+        self.previews = {k: True for k in bootstrap.PREVIEWS}
+        self.workspace_settings_v2 = SimpleNamespace(
+            list_workspace_settings_metadata=lambda: [SimpleNamespace(name=k, display_name=f"Title of {k}") for k in self.previews],
+            get_public_workspace_setting=lambda name: SimpleNamespace(effective_boolean_val=SimpleNamespace(value=self.previews[name])))
+        self.known_tables = {"other_catalog.traces.unity_gateway_otel_spans"}  # a test adds one in the kit's catalog
+        self.extra_schemas: dict[str, list] = {}  # catalog -> [(name, owner)], besides the ones the notebook made
+        self.tables = SimpleNamespace(list=self.list_tables, get=self.table)
+        self.missing_models: set[str] = set()
+        self.registered_models = SimpleNamespace(get=self.model)
+        self.refused: set[str] = set()  # API families that answer PermissionDenied
+        self.ai_gateway = SimpleNamespace(list_model_services=lambda parent: iter([]), get_mcp_service=self.mcp)
+        self.postgres = SimpleNamespace(list_projects=lambda: [SimpleNamespace(name="projects/other")])
+        self.ip_lists: list = []
+        self.ip_access_lists = SimpleNamespace(list=lambda: list(self.ip_lists))
+        self.sandbox = SimpleNamespace(list_sandboxes=self.sandboxes)
+        self.users = SimpleNamespace(list=lambda filter: [SimpleNamespace()] if filter == f'userName eq "{ADMIN}"' else [])
+        self.alerts_v2 = SimpleNamespace(list_alerts=lambda: iter([SimpleNamespace(), SimpleNamespace()]))
+        self.genie = SimpleNamespace(list_spaces=lambda: SimpleNamespace(spaces=None))
+        self.apps = SimpleNamespace(list=lambda: iter([]))
+        self.coding_agent_configs: dict = {}
+        # what account users hold, which every principal inherits (an FE metastore's system schemas)
+        self.everyone = {"system.ai": {"EXECUTE", "USE_SCHEMA"}, "system.ai_gateway": {"USE_SCHEMA", "SELECT"},
+                         "system.billing": {"USE_SCHEMA", "SELECT"}, "system.lakeflow": {"USE_SCHEMA", "SELECT"}}
+        self.refuse_grants: set[str] = set()  # securables whose grants you can't change
+        self.refuse_reads: set[str] = set()  # securables whose grants you can't even read
         self.volumes = SimpleNamespace(read=self.volume, create=self.create_volume)
         self.sps: dict[str, list] = {}
         self.service_principals = SimpleNamespace(list=self.list_sps, create=self.create_sp)
@@ -89,7 +119,44 @@ class Workspace:
     def catalog(self, name):
         if name != CATALOG:
             raise NotFound(f"no catalog {name}")
+        return SimpleNamespace(name=name, owner="catalog-owner", storage_root=self.storage, storage_location=self.storage)
+
+    def list_schemas(self, catalog_name):
+        made = [(k.split(".")[1], v) for k, v in self.owners.items() if k.startswith(catalog_name + ".")]
+        listed = [("information_schema", "System user"), ("default", "catalog-owner")] + made + self.extra_schemas.get(catalog_name, [])
+        return [SimpleNamespace(name=n, owner=o) for n, o in listed]
+
+    def list_tables(self, catalog_name, schema_name):
+        return [SimpleNamespace(full_name=t) for t in sorted(self.known_tables) if t.startswith(f"{catalog_name}.{schema_name}.")]
+
+    def table(self, full_name):
+        if full_name not in self.known_tables:
+            raise NotFound(f"no table {full_name}")
+        return SimpleNamespace(full_name=full_name)
+
+    def model(self, full_name):
+        if full_name.removeprefix("system.ai.databricks-") in self.missing_models:
+            raise NotFound(f"Routine or Model '{full_name}' does not exist.")
+
+    def mcp(self, name):
+        if "mcp" in self.refused:
+            raise NotFound(name)
         return SimpleNamespace(name=name)
+
+    def sandboxes(self, page_size):
+        if "sandbox" in self.refused:
+            raise PermissionDenied("Sandboxes aren't enabled")
+        return iter([])
+
+    def effective(self, securable, full, principal):
+        """Direct grants on the securable and its parents, plus what account users hold there."""
+        parts = full.split(".")
+        have = set()
+        for i in range(1, len(parts) + 1):
+            prefix = ".".join(parts[:i])
+            have |= self.everyone.get(prefix, set())
+            have |= set().union(*[v for (_, f, p), v in self.grants.items() if f == prefix and p == principal])
+        return have
 
     def schema(self, full_name):
         if full_name not in self.owners:
@@ -161,6 +228,18 @@ class Workspace:
             if self.tracing is None:
                 raise NotFound(path)
             return self.tracing
+        if path == "/api/ai-gateway/v2/coding-agent-configs":
+            return self.coding_agent_configs
+        found = re.fullmatch(r"/api/2.1/unity-catalog/(?:effective-)?permissions/(\w+)/(.+)", path)
+        if found and found[2] in self.refuse_reads:
+            raise PermissionDenied(f"User does not have MANAGE on '{found[2]}'")
+        found = re.fullmatch(r"/api/2.1/unity-catalog/effective-permissions/(\w+)/(.+)", path)
+        if found:
+            securable, full = found.groups()
+            if securable == "table" and full not in self.known_tables:
+                raise NotFound(f"no table {full}")
+            have = sorted(self.effective(securable, full, query["principal"]))
+            return {"privilege_assignments": [{"principal": "account users", "privileges": [{"privilege": p} for p in have]}]}
         if path == "/.well-known/databricks-config":
             if self.well_known is None:
                 raise NotFound(path)
@@ -169,6 +248,8 @@ class Workspace:
         if method == "GET":
             have = sorted(self.grants.get((securable, full, query["principal"]), set()))
             return {"privilege_assignments": [{"principal": query["principal"], "privileges": have}] if have else []}
+        if full in self.refuse_grants:
+            raise PermissionDenied(f"User does not have MANAGE on {securable} '{full}'")
         for change in body["changes"]:
             self.grants.setdefault((securable, full, change["principal"]), set()).update(change["add"])
             self.writes.append(("grant", securable, full, change["principal"], tuple(change["add"])))
@@ -873,6 +954,7 @@ def test_an_edited_input_is_kept_not_overwritten(ws, kit):
 
 
 def test_the_trace_table_is_written_only_when_typed(ws, kit):
+    ws.known_tables.add(f"{CATALOG}.default.unity_gateway_otel_spans")
     ws.tracing = {"enabled": True, "catalog_name": "someone_elses", "schema_name": "traces", "table_name_prefix": "unity_gateway"}
     out, results = prepared(ws, kit)
     row = next(r for r in out["rows"] if r["step"] == "trace table")
@@ -952,3 +1034,284 @@ def test_an_unreadable_tracing_config_is_named_in_the_row(ws, kit):
     out, results = prepared(ws, kit)  # the fake's tracing config doesn't answer
     row = next(r for r in out["rows"] if r["step"] == "trace table")
     assert row["result"] == "FIX" and "the tracing config couldn't be read (NotFound)" in row["detail"]
+
+
+# PR-4a-4: the pre-flight checks and quickstart step 1's grants.
+
+OTHER_TRACE = "other_catalog.traces.unity_gateway_otel_spans"
+
+
+def preflight_block() -> str:
+    """docs/prerequisites.md's pre-flight block, the one bash block in its section."""
+    section = (REPO / "docs/prerequisites.md").read_text().split("## Pre-flight checks", 1)[1].split("\n## ", 1)[0]
+    blocks = re.findall(r"```bash\n(.*?)```", section, re.DOTALL)
+    assert len(blocks) == 1
+    return blocks[0]
+
+
+def preflight_rows(out, n=None) -> list:
+    return [r for r in out["rows"] if r["step"].startswith("pre-flight ") and (n is None or r["step"] == f"pre-flight {n}")]
+
+
+def checked(ws, kit, **widgets):
+    """A check run on an uploaded release: the pre-flight, and nothing written."""
+    ready(ws, kit)
+    return run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1", **widgets)
+
+
+GOOD = {**{str(n): "OK" for n in bootstrap.CHECKS}, "5": "INFO", "14": "FIX"}  # 5 is informational; no trace table typed
+
+
+def test_the_notebook_makes_every_check_the_docs_table_and_block_list(ws, kit):
+    table = bootstrap.preflight_table(REPO)
+    printed = sorted({int(n) for n in re.findall(r'^\s*echo "(\d+)\. ', preflight_block(), re.MULTILINE)})
+    out, _ = prepared(ws, kit)
+    made = sorted({int(r["step"].split()[1]) for r in preflight_rows(out)})
+    assert sorted(table) == printed == made == list(bootstrap.CHECKS)
+
+
+def test_the_notebooks_lists_are_the_blocks():
+    loops = {name: values.split() for name, values in re.findall(r"^for (\w+) in (.*?); do$", preflight_block(), re.MULTILINE)}
+    assert loops == {"k": bootstrap.PREVIEWS, "m": bootstrap.MODELS, "s": bootstrap.SYSTEM_SCHEMAS}
+
+
+def test_a_good_workspace_passes_every_check_and_gets_no_grant_it_already_has(ws, kit):
+    out, results = prepared(ws, kit)
+    assert out["preflight"] == GOOD
+    assert [r["fix"] != "" for r in preflight_rows(out) if r["result"] != "OK"] == [True, True]  # 5 and 14, each with the doc's words
+    table = bootstrap.preflight_table(REPO)
+    assert table[14][1] in preflight_rows(out, 14)[0]["fix"]
+    assert [results[f"access {s}"] for s in ("system.ai_gateway", "system.billing", "system.lakeflow")] == ["ALREADY"] * 3
+    assert not [w for w in ws.writes if w[0] == "grant" and w[2].startswith("system.")]
+
+
+def allow_list(ws):
+    ws.ip_lists = [SimpleNamespace(label="office", list_type=SimpleNamespace(value="ALLOW"), enabled=True)]
+
+
+@pytest.mark.parametrize("n, spoil, says, result", [
+    (2, lambda ws: ws.previews.update(agent_monitoring=False), "preview 'Title of agent_monitoring' (agent_monitoring) on: false", "FIX"),
+    (3, lambda ws: setattr(ws, "storage", None), '"storage_root": null, "storage_location": null', "FIX"),
+    (3, lambda ws: ws.extra_schemas.update({CATALOG: [("sales", "someone")]}), 'own: ["sales"]', "FIX"),
+    (3, lambda ws: ws.extra_schemas.update({CATALOG: [("cap_gateway", "another-installs-ci")]}), '["cap_gateway"]', "FIX"),
+    (3, lambda ws: ws.known_tables.add(f"{CATALOG}.default.orders"), "(0 expected): 1", "FIX"),
+    (4, lambda ws: ws.missing_models.add("gpt-6-sol"), "gpt-6-sol: MISSING (NotFound)", "FIX"),
+    (6, lambda ws: ws.coding_agent_configs.update(coding_agent_configs=[{}]), "published: step 4 replaces it", "INFO"),
+    (8, lambda ws: ws.everyone.pop("system.billing"), "system.billing readable by account users: false", "FIX"),
+    (9, allow_list, '[{"name": "office", "type": "ALLOW", "enabled": true}]', "INFO"),
+    (10, lambda ws: ws.refused.add("sandbox"), "Sandboxes answer: PermissionDenied: Sandboxes aren't enabled", "FIX"),
+    (11, lambda ws: setattr(ws, "users", SimpleNamespace(list=lambda filter: [])), f"users named {ADMIN}: 0", "FIX"),
+    (12, lambda ws: ws.refused.add("mcp"), "Genie MCP server: NotFound", "FIX"),
+    (15, lambda ws: ws.everyone.pop("system.lakeflow"), f"{ADMIN} reads system.lakeflow: false", "FIX"),
+    (16, lambda ws: setattr(ws, "metastore_owner", "metastore-admins"), "owner metastore-admins; you hold it: false", "INFO"),
+])
+def test_each_answer_that_isnt_good_shows_the_docs_words_for_it(ws, kit, n, spoil, says, result):
+    spoil(ws)
+    out, results = checked(ws, kit)
+    row = next(r for r in preflight_rows(out, n) if says in r["detail"])
+    good, fix = bootstrap.preflight_table(REPO)[n]
+    assert row["result"] == result and row["fix"] == f"{fix} (Good: {good}.)"
+    assert out["preflight"] == {**GOOD, str(n): result}  # every other check as before, and the run went on
+    assert results["sp cap-ci"] == "TODO"
+
+
+def test_check_3_doesnt_count_the_notebooks_own_schemas_and_counts_every_other(ws, kit):
+    out, _ = prepared(ws, kit)  # cap_ops and cap_secrets, yours
+    assert out["preflight"]["3"] == "OK" and preflight_rows(out, 3)[3]["detail"].endswith("(0 expected): 0")
+    ws.extra_schemas[CATALOG] = [("cap_gateway", app(ws, "cap-ci"))]  # even cap-ci's: the doc's rule, until a re-run needs another
+    out, _ = prepared(ws, kit)
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and rows[1]["detail"].endswith('own: ["cap_gateway"]')
+    assert rows[3]["result"] == "FIX" and rows[3]["detail"].endswith("(0 expected): 1")
+    assert rows[1]["fix"] and not rows[3]["fix"]  # the doc's words once per check
+
+
+def test_check_3s_schema_lines_are_the_blocks_jq(ws, kit):
+    """The block's two schema lines, run with jq on the fake's schema listing, answer what the notebook's rows answer."""
+    assert shutil.which("jq"), "jq is needed to run the block's lines"
+    ws.extra_schemas[CATALOG] = [("cap_gateway", "someone"), ("sales", ADMIN), ("cap_obs", ADMIN)]
+    prepared(ws, kit)  # the notebook's cap_ops and cap_secrets, yours
+    ws.extra_schemas[CATALOG].append(("cap_secrets", "someone"))  # a second listing of the name, not yours: counted by both
+    listing = json.dumps([{"name": x.name, "owner": x.owner} for x in ws.list_schemas(CATALOG)])
+    answers = []
+    for line in [line for line in preflight_block().splitlines() if line.startswith('echo "3. ') and "schemas besides" in line]:
+        flag, program = re.search(r"""\| jq (-c )?--arg me "\$KIT_ADMIN_EMAIL" '(.*)'\)"$""", line).groups()
+        answers.append(json.loads(subprocess.run(["jq"] + (["-c"] if flag else []) + ["--arg", "me", ADMIN, program], input=listing,
+                                                 capture_output=True, text=True, check=True).stdout))
+    rows = []
+    bootstrap.preflight(ws, SimpleNamespace(user_name=ADMIN, groups=[]), CATALOG, "", None, bootstrap.preflight_table(REPO), rows, {})
+    schemas_line, cap_line = [r["detail"].split(": ", 1)[1] for r in rows if r["step"] == "pre-flight 3"][1::2]
+    assert sorted(answers[0]) == json.loads(schemas_line) == ["cap_gateway", "cap_obs", "cap_secrets", "sales"]
+    assert answers[1] == int(cap_line) == 3
+
+
+def test_each_check_has_one_row_per_line_the_block_prints(ws, kit):
+    """A loop's line counts once per item. With a trace table typed, every line of check 14 is there too."""
+    expected, loop = {}, 1
+    for line in preflight_block().splitlines():
+        line = line.strip()
+        found = re.match(r"for \w+ in (.*); do$", line)
+        loop = len(found[1].split()) if found else (1 if line == "done" else loop)
+        n = re.match(r'echo "(\d+)\. ', line)
+        if n:
+            expected[int(n[1])] = expected.get(int(n[1]), 0) + loop
+    ws.known_tables.add(f"{CATALOG}.default.unity_gateway_otel_spans")
+    out, _ = checked(ws, kit, trace_table=f"{CATALOG}.default.unity_gateway_otel_spans")
+    made = {}
+    for r in preflight_rows(out):
+        made[int(r["step"].split()[1])] = made.get(int(r["step"].split()[1]), 0) + 1
+    assert made == expected and expected[2] == expected[4] == 6 and expected[3] == expected[14] == 4
+
+
+def test_step_1s_grants_are_made_only_where_needed_and_read_back(ws, kit):
+    for s in ("system.ai_gateway", "system.billing", "system.lakeflow"):
+        ws.everyone.pop(s)
+    out, results = prepared(ws, kit)
+    ci = app(ws, "cap-ci")
+    assert ws.grants[("schema", "system.ai_gateway", ci)] == ws.grants[("schema", "system.billing", ci)] == {"USE_SCHEMA", "SELECT"}
+    assert ws.grants[("schema", "system.lakeflow", ADMIN)] == {"USE_SCHEMA", "SELECT"}
+    row = next(r for r in out["rows"] if r["step"] == "access system.billing")
+    assert row["result"] == "DONE" and "metastore-wide" in row["detail"]
+    assert out["preflight"]["8"] == "FIX"  # read before the grants, as the doc's step 0 does
+    writes = list(ws.writes)
+    out, results = prepared(ws, kit)
+    assert ws.writes == writes and out["preflight"]["8"] == out["preflight"]["15"] == "OK"
+    assert [results[f"access {s}"] for s in ("system.ai_gateway", "system.billing", "system.lakeflow")] == ["ALREADY"] * 3
+    assert "system.ai_gateway readable by cap-ci: true" in preflight_rows(out, 8)[0]["detail"]  # cap-ci's own, once it exists
+
+
+def test_check_after_prepare_leaves_every_grant_as_it_was(ws, kit):
+    trace = f"{CATALOG}.default.unity_gateway_otel_spans"
+    ws.known_tables.add(trace)
+    ws.everyone.pop("system.billing")
+    out, results = prepared(ws, kit, trace_table=trace)
+    assert results[f"access {trace}"] == "DONE" and ws.grants[("table", trace, app(ws, "cap-ci"))] == {"SELECT"}
+    grants, writes = {k: set(v) for k, v in ws.grants.items()}, list(ws.writes)
+    out, results = checked(ws, kit, trace_table=trace)
+    assert ws.grants == grants and ws.writes == writes
+    assert results[f"access {trace}"] == results["access system.billing"] == "ALREADY"
+    assert out["preflight"] == {**GOOD, "14": "OK"}
+
+
+def test_a_trace_table_in_another_catalog_waits_for_confirm_in_the_same_stop_as_the_config(ws, kit):
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")
+    stop = out["rows"][-1]["detail"]
+    assert results["stopped"] == "STOP" and "differs from dev's" in stop and "no longer lists" in stop  # the config's changes
+    assert "is in another catalog" in stop and "copy that table's prompts and replies" in stop  # and the grants, in one stop
+    assert not (inbox(ws) / "config/prod").exists() or not any((inbox(ws) / "config/prod" / n).exists() for n in bootstrap.INPUT_FILES)
+    assert not [k for k in ws.grants if k[1].startswith("other_catalog")]
+    assert results[f"access {OTHER_TRACE}"] == "TODO" and "waits for confirm" in next(
+        r["detail"] for r in out["rows"] if r["step"] == f"access {OTHER_TRACE}")
+    assert results["access system.lakeflow"] == "ALREADY"  # what needs no confirm isn't held back
+    assert [r["result"] for r in preflight_rows(out, 14)] == ["OK", "OK", "FIX", "OK"]
+    out, results = checked(ws, kit, trace_table=OTHER_TRACE)
+    assert results["trace access"] == "INFO" and "prepare will ask you to confirm" in next(
+        r["detail"] for r in out["rows"] if r["step"] == "trace access")
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE)
+    ci = app(ws, "cap-ci")
+    assert [results[f"access {n}"] for n in ("other_catalog", "other_catalog.traces", OTHER_TRACE)] == ["DONE"] * 3
+    assert ws.grants[("catalog", "other_catalog", ci)] == {"USE_CATALOG"} and ws.grants[("table", OTHER_TRACE, ci)] == {"SELECT"}
+    out, _ = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")  # nothing left to grant: no confirm asked
+    assert out["preflight"]["14"] == "OK" and "stopped" not in {r["step"] for r in out["rows"]}
+
+
+def test_a_trace_grant_waiting_alone_stops_before_any_input_is_written(ws, kit):
+    prepared(ws, kit)  # the config is there: no change of its own waits
+    (inbox(ws) / "config/prod/kit.yaml").unlink()
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")
+    assert not (inbox(ws) / "config/prod/kit.yaml").exists() and "input kit.yaml" not in results
+    assert results["stopped"] == "STOP" and out["rows"][-1]["detail"].startswith("cap-ci gets USE_CATALOG on other_catalog")
+    assert "differs from dev's" not in out["rows"][-1]["detail"]
+    assert not [k for k in ws.grants if k[1].startswith("other_catalog")]
+
+
+def test_a_trace_table_that_account_users_already_read_needs_no_grant_and_no_confirm(ws, kit):
+    """The scratch workspace's shared table: account users hold USE_CATALOG, USE_SCHEMA and SELECT on its catalog."""
+    ws.everyone["other_catalog"] = {"USE_CATALOG", "USE_SCHEMA", "SELECT"}
+    prepared(ws, kit)
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")
+    assert [results[f"access {n}"] for n in ("other_catalog", "other_catalog.traces", OTHER_TRACE)] == ["ALREADY"] * 3
+    assert not [k for k in ws.grants if k[1].startswith("other_catalog")] and out["preflight"]["14"] == "OK"
+
+
+def test_a_grant_you_cant_make_is_a_fix_with_the_command_for_who_can(ws, kit):
+    ws.everyone.pop("system.billing")
+    ws.refuse_grants.add("system.billing")
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "access system.billing")
+    assert row["result"] == "FIX" and "databricks grants update schema system.billing" in row["fix"]
+    assert f'"principal": "{app(ws, "cap-ci")}", "add": ["USE_SCHEMA", "SELECT"]' in row["fix"]
+    assert results["input kit.yaml"] == "DONE"  # the run went on
+
+
+def test_the_kit_never_grants_on_system_ai(ws, kit):
+    for securable, name in (("schema", "system.ai"), ("table", "system.ai.anything"), ("function", "system.ai.databricks-x"),
+                            ("schema", "System.AI"), ("table", "SYSTEM.AI.spans")):
+        with pytest.raises(bootstrap.Stop, match="never grants on system.ai"):
+            bootstrap.grant(ws, securable, name, "someone", "cap-ci", ["EXECUTE"], True, [])
+    assert ws.writes == []
+    rows = []
+    bootstrap.grant(ws, "schema", "system.ai_gateway", "someone", "cap-ci", ["SELECT"], False, rows)  # another schema
+    assert rows[0]["result"] == "TODO"
+
+
+@pytest.mark.parametrize("trace", ["system.ai.spans", "SYSTEM.ai.spans", "system.ai_gateway.spans"])
+def test_a_trace_table_in_the_system_catalog_stops_before_anything_reads_it(ws, kit, trace):
+    ws.known_tables.add(trace)
+    ws.everyone[trace] = {"SELECT"}  # even when nothing would need granting
+    out, results = prepared(ws, kit, trace_table=trace)
+    assert results["stopped"] == "STOP" and "is in the system catalog" in out["rows"][-1]["detail"]
+    assert "release" not in results and not [w for w in ws.writes if w[0] == "grant"]
+
+
+def test_a_typed_trace_table_that_doesnt_exist_stops_before_any_grant_on_it(ws, kit):
+    out, results = prepared(ws, kit, trace_table=f"{CATALOG}.default.nope")
+    assert "table found: NotFound" in preflight_rows(out, 14)[1]["detail"]
+    assert results["stopped"] == "STOP" and "check the trace_table widget" in out["rows"][-1]["detail"]
+    assert not [k for k in ws.grants if k[1].endswith(".nope")]
+
+
+def test_a_release_whose_preflight_table_isnt_this_notebooks_stops(tmp_path):
+    (tmp_path / "docs").mkdir()
+    text = (REPO / "docs/prerequisites.md").read_text()
+    assert text.count("\n| 16 |") == 1
+    (tmp_path / "docs/prerequisites.md").write_text(text.replace("\n| 16 |", "\n| 17 |"))
+    with pytest.raises(bootstrap.Stop, match=r"pre-flight table has checks \[1, .*17\]"):
+        bootstrap.preflight_table(tmp_path)
+
+
+def test_every_client_call_the_notebook_makes_is_one_the_sdk_has():
+    """The fake answers whatever it's asked, so a wrong name would pass every test above: each client.<service>.<method> in the notebook
+    must be a WorkspaceClient property and a method of that service's class in the pinned SDK."""
+    from databricks.sdk import WorkspaceClient
+
+    calls = set(re.findall(r"\bclient\.(\w+)\.(\w+)\(", (OPS / "bootstrap.py").read_text()))
+    assert len(calls) > 20
+    for service, method in sorted(calls):
+        prop = getattr(WorkspaceClient, service, None)
+        assert isinstance(prop, property), f"WorkspaceClient has no {service}"
+        api = inspect.signature(prop.fget, eval_str=True).return_annotation
+        assert callable(getattr(api, method, None)), f"{service} ({api.__name__}) has no {method}"
+
+
+def test_a_grant_whose_state_you_cant_read_is_a_fix_with_the_command(ws, kit):
+    ws.refuse_reads.add("system.billing")
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "access system.billing")
+    assert row["result"] == "FIX" and "databricks grants update schema system.billing" in row["fix"]
+    assert "PermissionDenied" in preflight_rows(out, 8)[1]["detail"] and results["input kit.yaml"] == "DONE"
+
+
+def test_all_privileges_counts_as_every_privilege(ws, kit):
+    ws.everyone["system.billing"] = {"ALL_PRIVILEGES"}
+    out, results = prepared(ws, kit)
+    assert results["access system.billing"] == "ALREADY" and out["preflight"]["8"] == "OK"
+    assert not [w for w in ws.writes if w[0] == "grant" and w[2] == "system.billing"]
+
+
+def test_check_8_asks_for_select_as_the_block_does_and_the_grant_adds_use_schema(ws, kit):
+    ws.everyone["system.billing"] = {"SELECT"}
+    out, results = prepared(ws, kit)
+    assert out["preflight"]["8"] == "OK"  # the block's jq: SELECT
+    assert results["access system.billing"] == "DONE"  # quickstart step 1's grant: USE_SCHEMA and SELECT
+    assert ws.grants[("schema", "system.billing", app(ws, "cap-ci"))] == {"USE_SCHEMA"}

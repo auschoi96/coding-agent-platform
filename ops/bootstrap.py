@@ -11,7 +11,10 @@
 # MAGIC    release page: type it from there, never from anything this notebook shows. The notebook checks the zip against it, then stores
 # MAGIC    the checked copy, with cap-deploy's wheel built from it, in `releases/<anchor>/`.
 # MAGIC
-# MAGIC With the release checked, `prepare` also makes what the kit's deployer needs before its first run. It deploys nothing.
+# MAGIC With the release checked, the notebook runs the pre-flight checks of the release's `docs/prerequisites.md` (it only reads), and
+# MAGIC shows the doc's own words for each answer that isn't good.
+# MAGIC
+# MAGIC `prepare` then makes what the kit's deployer needs before its first run. It deploys nothing.
 # MAGIC - **The kit's service principals:** `cap-ci`, `cap-probe`, `cap-eval` and `cap-trial`, recorded in
 # MAGIC   `releases/config/<env>/identities.json`. An existing one this notebook didn't create stops the run, until you type its
 # MAGIC   application ID into **adopt**.
@@ -20,6 +23,11 @@
 # MAGIC   - you get `servicePrincipal.user` on cap-ci, so you can start runs as cap-ci;
 # MAGIC   - cap-ci gets its grants on the catalog and read access to the release volume.
 # MAGIC - **`<catalog>.cap_secrets`:** it holds cap-trial's OAuth secret, minted straight into it and shown nowhere, which cap-eval can read.
+# MAGIC - **The grants a metastore admin makes** (quickstart step 1), each only if it's missing: cap-ci reads `system.ai_gateway`,
+# MAGIC   `system.billing` and the trace table you type in **trace_table**, and you read `system.lakeflow`. A grant you can't make is shown
+# MAGIC   with the command for whoever can. A trace table in another catalog waits for **confirm**: the kit's views copy its prompts and
+# MAGIC   replies (this workspace's requests only) into views others read.
+# MAGIC - **The environment's inputs** in `releases/config/<env>/`, which cap-deploy takes with `--config`.
 # MAGIC
 # MAGIC **env** names the environment (default `prod`). **account** is needed only if the notebook asks: the workspace usually says its own.
 # MAGIC
@@ -73,6 +81,12 @@ KIT_SERVICES = re.compile(r"[.]cap_gateway[.]coding_(default|fast|codex)$")  # t
 KILL_SWITCH = b'{\n  "killed_model_services": []\n}\n'  # dev's file, empty: no service of a new environment is killed
 TABLE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+# docs/prerequisites.md's pre-flight block: its checks, and the lists it loops over (a test keeps these equal to the block's)
+CHECKS = tuple(range(1, 17))
+PREVIEWS = ["unity_gateway_managed_config", "ai_gateway_ga_ws", "unity_ai_gateway_service_policies", "governed_vibe_coding",
+            "agent_monitoring", "genie_uc_skills"]
+MODELS = ["claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-haiku-4-5", "gpt-6-1-sol", "gpt-6-sol"]
+SYSTEM_SCHEMAS = ["system.ai_gateway", "system.billing"]
 MANIFEST = "MANIFEST"
 VERIFIER = "evals/harbor/build_wheel.py"  # the release's own verifier: it runs only once the anchor vouches for its bytes
 WHEEL_BUILDER = "ops/build_ops_wheel.py"
@@ -438,9 +452,12 @@ def privileges(client, securable: str, full_name: str, principal: str) -> set[st
     return {p for a in reply.get("privilege_assignments") or [] if a.get("principal") == principal for p in a.get("privileges") or []}
 
 
-def grant(client, securable: str, full_name: str, principal: str, who: str, wanted: list[str], write: bool, rows: list) -> None:
+def grant(client, securable: str, full_name: str, principal: str, who: str, wanted: list[str], write: bool, rows: list,
+          label: str = "") -> None:
+    if full_name.lower() == "system.ai" or full_name.lower().startswith("system.ai."):  # system.ai_gateway is another schema
+        raise Stop(f"the kit never grants on system.ai ({full_name}): its model access is the org's own decision")
     missing = [p for p in wanted if p not in privileges(client, securable, full_name, principal)]
-    label = f"grant {securable}"
+    label = label or f"grant {securable}"
     if not missing:
         step(rows, label, "ALREADY", f"{who}: {', '.join(wanted)} on {full_name}")
         return
@@ -520,8 +537,6 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
                now: datetime, rows: list, result: dict) -> dict | None:
     """PR-4a-2: the kit's service principals and the access they need before cap-deploy's first run, recorded in
     releases/config/<env>/identities.json, which only the admin writes. It deploys nothing."""
-    if not ENVIRONMENT.fullmatch(env):
-        raise Stop(f"environment {env!r}: a lowercase letter, then lowercase letters, digits and hyphens, at most 40 characters")
     path = inbox / "config" / env / "identities.json"
     record = read_record(path)
     found, why = workspace_account(client)
@@ -642,11 +657,11 @@ def traced_table(client, workspace_id: str) -> tuple[str | None, str]:
 
 
 def env_inputs(client, me, write: bool, catalog: str, env: str, record: dict, widgets: dict, kit: Path, inbox: Path, rows: list,
-               result: dict) -> None:
+               result: dict, waiting: list[str]) -> None:
     """PR-4a-3: releases/config/<env>/, the four files cap-deploy's --config takes. A file already there is never overwritten: one
     with the render's bytes is ALREADY, one the admin edited is KEPT. Before the coding-agent config is first written, the run stops
     on every change the render makes to dev's (a model dropped, a default remapped), with the client pins it keeps, until confirm is
-    yes."""
+    yes. That one stop also lists what else waits for confirm (step1_access's grants), before any input is written."""
     sps = record["service_principals"]
     warehouse = widgets["warehouse"]
     if not warehouse:
@@ -657,8 +672,6 @@ def env_inputs(client, me, write: bool, catalog: str, env: str, record: dict, wi
     except DatabricksError:
         raise Stop(f"there's no SQL warehouse {warehouse!r} you can use: type one in the warehouse widget") from None
     trace = widgets["trace_table"]
-    if trace and not TABLE.fullmatch(trace):
-        raise Stop(f"trace_table {trace!r}: it's <catalog>.<schema>.<table>")
     workspace_id = str(client.get_workspace_id())
     host = client.config.host.rstrip("/")
     v = {"catalog": catalog, "host": host if host.startswith("https://") else f"https://{host}", "workspace_id": workspace_id,
@@ -680,15 +693,17 @@ def env_inputs(client, me, write: bool, catalog: str, env: str, record: dict, wi
          + ", ".join(f"{k} {json.dumps(x, sort_keys=True)}" for k, x in pins.items()))
     folder = inbox / "config" / env
     stored = {n: (folder / n).read_bytes() for n in INPUT_FILES if (folder / n).is_file()}
+    pending = list(waiting)  # what confirm must accept, listed in one stop before any input is written
     if changes and "coding-agent-config.json" not in stored:
         listed = "; ".join(changes)
         if not write:
             step(rows, "config changes", "INFO", f"prepare will ask you to confirm: {listed}")
-        elif widgets["confirm"] != "yes":
-            raise Stop(f"this environment's coding-agent config differs from dev's: {listed}. client.json keeps dev's pins (above). "
-                       "If that's what you want, set confirm to yes and run again")
-        else:
+        elif widgets["confirm"] == "yes":
             step(rows, "config changes", "OK", f"confirmed: {listed}")
+        else:
+            pending.insert(0, f"this environment's coding-agent config differs from dev's: {listed}. client.json keeps dev's pins (above)")
+    if pending:
+        raise Stop(". Also, ".join(pending) + ". If that's what you want, set confirm to yes and run again")
     for name in INPUT_FILES:
         path, data = folder / name, files[name]
         if name in stored:
@@ -709,9 +724,223 @@ def env_inputs(client, me, write: bool, catalog: str, env: str, record: dict, wi
     result["inputs"] = {"folder": str(folder), "sha256": {n: sha256(stored.get(n, files[n])) for n in INPUT_FILES}}
 
 
+def preflight_table(kit: Path) -> dict[int, tuple[str, str]]:
+    """docs/prerequisites.md's pre-flight table, from the verified release: each check's good answer and what to do otherwise. The
+    notebook decides each answer in code; the words the admin reads come from the doc, so there's one source for them. A table whose
+    checks aren't the ones this notebook makes stops the run: the notebook and the doc come from the same release."""
+    text = (kit / "docs/prerequisites.md").read_text().split("## Pre-flight checks", 1)[-1].split("\n## ", 1)[0]
+    rows = {int(n): (good.strip(), fix.strip()) for n, good, fix in re.findall(r"^\| (\d+) \| (.*?) \| (.*?) \|$", text, re.MULTILINE)}
+    if sorted(rows) != list(CHECKS):
+        raise Stop(f"the release's pre-flight table has checks {sorted(rows)}, and this notebook makes {CHECKS[0]} to {CHECKS[-1]}: "
+                   "not a release this notebook can check")
+    return rows
+
+
+def failed(error: DatabricksError) -> str:
+    return f"{type(error).__name__}: {(str(error).splitlines() or [''])[0][:200]}"
+
+
+def effective(client, securable: str, full_name: str, principal: str) -> set[str]:
+    """A principal's privileges on a securable, its groups' and the securable's parents' included: asked about cap-ci, the API answers
+    with account users' grants too (harness-deployment-v4, 2026-11-23)."""
+    reply = client.api_client.do("GET", f"/api/2.1/unity-catalog/effective-permissions/{securable}/{full_name}",
+                                 query={"principal": principal})
+    return {p.get("privilege") for a in reply.get("privilege_assignments") or [] for p in a.get("privileges") or []}
+
+
+def lacks(client, securable: str, full_name: str, principal: str, wanted: list[str]) -> list[str]:
+    have = effective(client, securable, full_name, principal)
+    return [] if "ALL_PRIVILEGES" in have else [p for p in wanted if p not in have]
+
+
+def preflight(client, me, catalog: str, trace: str, ci_app: str | None, table: dict, rows: list, result: dict) -> None:
+    """docs/prerequisites.md's pre-flight checks, read only: one row per line its block prints (a loop's line once per item), each
+    judged as the block's jq judges it. Each check that isn't good shows the doc's own words for it, once. Where they differ from the
+    block, and the doc's table says so: check 3 doesn't count this notebook's own cap_ops and cap_secrets, which must exist before the
+    release can be uploaded; and checks 8 and 14 read cap-ci's own access once the record names it (account users' before then, as
+    the block does), so a grant made to cap-ci shows. Checks 8, 14 and 15 ask for SELECT, as the block does; step1_access grants
+    quickstart step 1's fuller list."""
+    found: dict[int, str] = {}
+
+    def row(n: int, outcome: str, detail: str) -> None:
+        explain = outcome != "OK" and found.get(n, "OK") == "OK"  # the doc's words once per check, on its first line that isn't good
+        step(rows, f"pre-flight {n}", outcome, detail, f"{table[n][1]} (Good: {table[n][0]}.)" if explain else "")
+        found[n] = max(found.get(n, "OK"), outcome, key=["OK", "INFO", "FIX"].index)
+
+    def answer(n: int, what: str, ask, good=lambda a: True, otherwise="FIX") -> None:
+        """One line of the doc's block: what ask() answers, OK when good, else otherwise. A refused call is FIX, naming the error."""
+        try:
+            a = ask()
+        except DatabricksError as error:
+            row(n, "FIX", f"{what}: {failed(error)}")
+            return
+        row(n, "OK" if good(a) else otherwise, f"{what}: {json.dumps(a) if isinstance(a, (bool, list, dict)) else a}")
+
+    who = "cap-ci" if ci_app else "account users"
+    reader = ci_app or "account users"
+    row(1, "OK", f"{me.user_name} is a workspace admin")
+
+    titles: dict = {}
+    try:
+        for m in client.workspace_settings_v2.list_workspace_settings_metadata():
+            titles.update({m.name: m.display_name} if m.name in PREVIEWS else {})
+            if len(titles) == len(PREVIEWS):
+                break  # the rest of the pages aren't needed
+    except DatabricksError:
+        pass  # the keys are shown instead
+    for key in PREVIEWS:
+        def on(k=key):
+            v = client.workspace_settings_v2.get_public_workspace_setting(k).effective_boolean_val
+            return bool(v and v.value)
+        answer(2, f"preview '{titles.get(key) or key}' ({key}) on", on, bool)
+
+    def catalog_storage():
+        c = client.catalogs.get(catalog)
+        return {"owner": c.owner, "storage_root": c.storage_root, "storage_location": c.storage_location}
+    answer(3, f"catalog {catalog}", catalog_storage, lambda c: bool(c["storage_root"] or c["storage_location"]))
+    def schemas():  # besides this notebook's own: cap_ops and cap_secrets, yours (admin_schema stops on anyone else's)
+        return sorted(s.name for s in client.schemas.list(catalog_name=catalog)
+                      if not (s.name in (SCHEMA, SECRETS) and s.owner == me.user_name))
+    answer(3, "schemas besides information_schema, default and the bootstrap's own",
+           lambda: [n for n in schemas() if n not in ("information_schema", "default")], lambda s: not s)
+    detected, _ = traced_table(client, str(client.get_workspace_id()))
+    spans = [t[: -len("spans")] for t in (detected, trace) if t and t.endswith("_otel_spans")]
+
+    def default_tables():
+        try:
+            names = [t.full_name for t in client.tables.list(catalog_name=catalog, schema_name="default")]
+        except NotFound:
+            return 0  # no default schema: nothing in it
+        return sum(1 for n in names if not any(n.startswith(p) for p in spans))
+    answer(3, "tables in default other than the trace table (0 expected)", default_tables, lambda n: n == 0)
+    answer(3, "cap_* schemas besides the bootstrap's own (0 expected)", lambda: sum(1 for n in schemas() if n.startswith("cap_")),
+           lambda n: n == 0)
+
+    for m in MODELS:
+        try:
+            client.registered_models.get(f"system.ai.databricks-{m}")
+            row(4, "OK", f"{m}: ok")
+        except DatabricksError as error:
+            row(4, "FIX", f"{m}: MISSING ({type(error).__name__})")
+    answer(5, "account users may call system.ai models directly",
+           lambda: not lacks(client, "schema", "system.ai", "account users", ["EXECUTE"]), lambda a: False, "INFO")  # read, never granted
+
+    answer(6, "Unity Gateway API answers", lambda: sum(1 for _ in client.ai_gateway.list_model_services(
+        parent=f"schemas/{catalog}.information_schema")))
+    answer(6, "coding-agent config", lambda: "published: step 4 replaces it" if (client.api_client.do(
+        "GET", "/api/ai-gateway/v2/coding-agent-configs") or {}).get("coding_agent_configs") else "none published",
+        lambda a: a == "none published", "INFO")
+    answer(7, "Lakebase projects", lambda: [p.name for p in client.postgres.list_projects()])
+    for s in SYSTEM_SCHEMAS:
+        answer(8, f"{s} readable by {who}", lambda s=s: not lacks(client, "schema", s, reader, ["SELECT"]), bool)
+    answer(9, "IP access lists", lambda: [{"name": a.label, "type": a.list_type.value if a.list_type else None, "enabled": a.enabled}
+                                         for a in client.ip_access_lists.list()],
+           lambda lists: not any(a["enabled"] and a["type"] == "ALLOW" for a in lists), "INFO")
+
+    def sandboxes():
+        next(iter(client.sandbox.list_sandboxes(page_size=1)), None)  # one page: the call answering is the check
+        return "yes"
+    answer(10, "Sandboxes answer", sandboxes)
+    answer(11, f"users named {me.user_name}", lambda: sum(1 for _ in client.users.list(filter=f'userName eq "{me.user_name}"')),
+           lambda n: n == 1)
+    answer(12, "Genie MCP server", lambda: client.ai_gateway.get_mcp_service("mcp-services/system.ai.genie_one_mcp").name)
+    answer(13, "SQL alerts", lambda: sum(1 for _ in client.alerts_v2.list_alerts()))
+    answer(13, "Genie spaces", lambda: len(client.genie.list_spaces().spaces or []))
+
+    if not trace:
+        row(14, "FIX", "trace table: none typed in trace_table" + (f" (tracing writes to {detected})" if detected else ""))
+    else:
+        trace_catalog = trace.split(".")[0]
+        row(14, "OK", f"trace table: {trace}, as typed")
+        answer(14, "table found", lambda: client.tables.get(trace).full_name)
+        answer(14, f"{who} reads it", lambda: not lacks(client, "table", trace, reader, ["SELECT"]), bool)
+        answer(14, f"cap_* schemas in its catalog {trace_catalog}", lambda: sum(
+            1 for s in client.schemas.list(catalog_name=trace_catalog) if s.name.startswith("cap_")),
+            lambda n: n == 0 or trace_catalog == catalog)
+    answer(15, "apps", lambda: sum(1 for _ in client.apps.list()))
+    answer(15, f"{me.user_name} reads system.lakeflow", lambda: not lacks(client, "schema", "system.lakeflow", me.user_name, ["SELECT"]),
+           bool)
+
+    try:
+        owner = client.metastores.summary().owner
+        holds = owner in (me.user_name, "account users") or any(g.display == owner for g in me.groups or [])
+        row(16, "OK" if holds else "INFO", f"metastore owner {owner}; you hold it: {json.dumps(holds)}")
+    except DatabricksError as error:
+        row(16, "FIX", f"metastore: {failed(error)}")
+    result["preflight"] = {str(n): found.get(n, "OK") for n in CHECKS}
+
+
+def grant_or_fix(client, securable: str, full_name: str, principal: str, who: str, wanted: list[str], write: bool, rows: list,
+                 label: str) -> None:
+    """A grant quickstart step 1 has a metastore admin make. Made here when the admin may, read back as every grant is; one the admin
+    can't make is a FIX row with the exact grant for whoever can, never a stop."""
+    try:
+        grant(client, securable, full_name, principal, who, wanted, write, rows, label)
+    except PermissionDenied:
+        step(rows, label, "FIX", f"you can't grant {who} {', '.join(wanted)} on {full_name}",
+             f"A metastore admin or its owner runs: databricks grants update {securable} {full_name} --json "
+             f"'{{\"changes\": [{{\"principal\": \"{principal}\", \"add\": {json.dumps(wanted)}}}]}}'")
+
+
+def step1_access(client, me, write: bool, catalog: str, ci_app: str, trace: str, confirm: str, rows: list) -> list[str]:
+    """Quickstart step 1's grants that a metastore admin makes (and step 6's for the admin), each only where it's needed: what the
+    principal already has, through its groups or a parent, isn't granted again (pre-flight checks 8, 14 and 15).
+    - cap-ci: USE_SCHEMA and SELECT on system.ai_gateway and system.billing, which the kit's T0 views read. A grant there is
+      metastore-wide: cap-ci reads every workspace's rows in them, not only this one's.
+    - cap-ci: SELECT on the typed trace table, with USE_CATALOG and USE_SCHEMA on its catalog and schema. The table is never
+      auto-filled. On a table in another catalog, a grant waits for confirm: the kit's views copy its prompts and replies into kit
+      views (only this workspace's requests: agent_turns joins every span to cap_obs.gateway_requests, which keeps this workspace's).
+    - the admin: USE_SCHEMA and SELECT on system.lakeflow, for the command center's Job runs.
+    Never system.ai (grant refuses it). Returns what still waits for confirm: intake stops on it with everything else confirm accepts,
+    so a yes never covers a change no stop listed."""
+    needs = [("cap-ci", ci_app, "schema", s, ["USE_SCHEMA", "SELECT"]) for s in SYSTEM_SCHEMAS]
+    if trace:
+        c, s = trace.split(".")[:2]
+        needs += [("cap-ci", ci_app, "catalog", c, ["USE_CATALOG"]), ("cap-ci", ci_app, "schema", f"{c}.{s}", ["USE_SCHEMA"]),
+                  ("cap-ci", ci_app, "table", trace, ["SELECT"])]
+    needs.append((me.user_name, me.user_name, "schema", "system.lakeflow", ["USE_SCHEMA", "SELECT"]))
+    todo = []
+    for who, principal, securable, name, wanted in needs:
+        try:
+            missing = lacks(client, securable, name, principal, wanted)
+        except PermissionDenied:
+            missing = wanted  # can't read its grants: grant_or_fix says who can make them
+        except NotFound:
+            raise Stop(f"{securable} {name} doesn't exist, or you can't see it: " + (
+                "an account admin enables the system schema" if name.startswith("system.") else "check the trace_table widget")) from None
+        label = f"access {name}"
+        if not missing:
+            step(rows, label, "ALREADY", f"{who} has {', '.join(wanted)} on {name} (directly, through a group or a parent)")
+        else:
+            todo.append((who, principal, securable, name, missing, label))
+    def outside(name: str) -> bool:
+        return bool(trace) and name.split(".")[0] == trace.split(".")[0] != catalog
+    waiting = [f"{', '.join(m)} on {n}" for _, _, _, n, m, _ in todo if outside(n)]
+    if waiting and not write:
+        step(rows, "trace access", "INFO", f"prepare will ask you to confirm: cap-ci gets {'; '.join(waiting)} in another catalog")
+    for who, principal, securable, name, missing, label in todo:
+        if write and outside(name) and confirm != "yes":
+            step(rows, label, "TODO", f"{who} lacks {', '.join(missing)} on {name}: waits for confirm")
+            continue
+        grant_or_fix(client, securable, name, principal, who, missing, write, rows, label)
+        if name.startswith("system.") and rows[-1]["result"] in ("TODO", "DONE"):
+            rows[-1]["detail"] += " (metastore-wide: every workspace's rows in it, not only this one's)"
+    if not waiting or not write or confirm == "yes":
+        return []
+    return [f"cap-ci gets {'; '.join(waiting)}: the trace table {trace} is in another catalog, and the kit's views copy that table's "
+            "prompts and replies (this workspace's requests only) into kit views others read"]
+
+
 def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, token_check, now: datetime, rows: list,
            result: dict) -> None:
-    catalog, anchor = widgets["catalog"], widgets["release"]
+    catalog, anchor, env, trace = widgets["catalog"], widgets["release"], widgets["env"], widgets["trace_table"]
+    if not ENVIRONMENT.fullmatch(env):
+        raise Stop(f"environment {env!r}: a lowercase letter, then lowercase letters, digits and hyphens, at most 40 characters")
+    if trace and not TABLE.fullmatch(trace):
+        raise Stop(f"trace_table {trace!r}: it's <catalog>.<schema>.<table>")
+    if trace and trace.split(".")[0].lower() == "system":
+        raise Stop(f"trace_table {trace!r} is in the system catalog: it's the table the workspace's tracing writes to, in a catalog of yours "
+                   "or your org's")
     if not any(g.display == "admins" for g in me.groups or []):
         raise Stop(f"{me.user_name} isn't a workspace admin: a workspace admin runs this notebook")
     step(rows, "you", "OK", f"{me.user_name}, a workspace admin")
@@ -754,6 +983,8 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
             raise Stop(f"this notebook isn't this release's {NOTEBOOK}: import the notebook from the same release zip, and run that")
         else:
             step(rows, "notebook", "OK", f"this notebook is the release's {NOTEBOOK}")
+        ci = read_record(inbox / "config" / env / "identities.json").get("service_principals", {}).get("cap-ci") or {}
+        preflight(client, me, catalog, trace, ci.get("application_id"), preflight_table(checked["kit"]), rows, result)
         folder = inbox / anchor
         wheel = checked["wheel"]
         content = wheel_content(wheel)
@@ -763,9 +994,11 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
             step(rows, "store", outcome, str(folder / name) + (f" (its RECORD's SHA-256: {content})" if name == wheel.name else ""),
                  "Run with mode prepare to store it." if outcome == "TODO" else "")
         adopt = {a.strip() for a in widgets["adopt"].split(",") if a.strip()}
-        record = identities(client, me, write, catalog, widgets["env"], widgets["account"], adopt, inbox, token_check, now, rows, result)
+        record = identities(client, me, write, catalog, env, widgets["account"], adopt, inbox, token_check, now, rows, result)
         if record is not None:
-            env_inputs(client, me, write, catalog, widgets["env"], record, widgets, checked["kit"], inbox, rows, result)
+            waiting = step1_access(client, me, write, catalog, record["service_principals"]["cap-ci"]["application_id"], trace,
+                                   widgets["confirm"], rows)
+            env_inputs(client, me, write, catalog, env, record, widgets, checked["kit"], inbox, rows, result, waiting)
 
 
 def show(rows: list) -> None:
@@ -790,7 +1023,7 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
         dbutils.widgets.text("warehouse", "", "SQL warehouse ID for the kit's views and alerts")
         dbutils.widgets.text("developers", "", "Developers: an account group or a user (default: you)")
         dbutils.widgets.text("trace_table", "", "Trace table the kit's views read (catalog.schema.table)")
-        dbutils.widgets.text("confirm", "", "Type yes to accept the config changes the notebook lists")
+        dbutils.widgets.text("confirm", "", "Type yes to accept the changes the notebook lists")
         widgets = {k: dbutils.widgets.get(k).strip() for k in ("mode", "catalog", "release", "env", "account", "adopt", "warehouse",
                                                                "developers", "trace_table", "confirm")}
         mode = widgets["mode"]
