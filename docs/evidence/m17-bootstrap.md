@@ -644,15 +644,33 @@ can only write it as one of cap-eval's managers. So 2a-3b's apply would have fai
   Manager rule until Terraform's authoritative rule set replaces the whole set at 2a-3b's apply. That rests on dev's run (its set
   holds cap-ci alone as manager now), not on the provider's code, which wasn't read.
 - **After that apply the set is Terraform's,** so a refused read or write of it is a FIX row naming Terraform as its owner, and the rest
-  of the identities step still runs. (The admin, a workspace admin, could read dev's Terraform-managed set as a non-manager.) The
-  run-as rule still stops on a refusal, as before.
+  of the identities step still runs. (On dev, Austin could read the Terraform-managed set without being its manager, 2026-11-23.)
+  The run-as rule still stops on a refusal, as before. Since a refusal before that apply is a FIX too, a proof's pass rule requires this
+  row to be DONE or ALREADY.
 - `check` says TODO and writes nothing; a second prepare is ALREADY.
 
-### Tests (`ops/tests/test_bootstrap.py`, 112 in all, 5 more)
+### Tests (`ops/tests/test_bootstrap.py`, 113 in all, 6 more)
 - prepare makes cap-ci a manager of cap-eval beside its creator, in Terraform's principal form, then ALREADY with no write;
 - the merge keeps every rule already there and retries a moved etag;
 - check shows TODO and leaves the rule set as it was;
 - the identities test now pins cap-eval's rule set too;
-- a refused read of cap-eval's set is a FIX naming Terraform, and the grants and the secret still run;
+- a refused read, or a refused write, of cap-eval's set is a FIX naming Terraform, and the grants and the secret still run;
 - the rows read as sentences ("you hold …", "cap-ci holds …").
 - **Mutation probes**, each caught: no manager rule; a `users/` principal; the rules replaced instead of merged.
+
+### Proof on the PR head (2026-11-23, `harness-deployment-v4`, as Austin; under his approval of PR proofs there; PR #184)
+The release of head `0e23750` (anchor `e303d19e…`, 716 files), two prepares in a row. Raw outputs: `~/.cap-dev/tmp/m17/manager-proof/`.
+Pass rules, set with the coach and the verifier: "manages cap-eval" DONE, then ALREADY; cap-eval's whole rule set compared before and
+after (every rule and principal; the etag apart); every other identity, access and input row ALREADY except pre-flight 3's two known
+FIX rows (core's own schemas, the re-run case 4a-4 left open).
+- **Before** (read-only, `snap-0-before.json`): cap-eval's rule set is one rule, manager = the admin.
+- **Prepare 1** (run `746315871775820`): SUCCESS. "manages cap-eval" DONE ("granted cap-ci roles/servicePrincipal.manager on cap-eval,
+  keeping its 1 rule(s)"); "run as" ALREADY; the release and wheel stored (DONE); the only FIX rows are pre-flight 3's two.
+- **After it** (`snap-1-after.json`): one rule, manager = [`servicePrincipals/<cap-ci>`, the admin]. Nothing else in the set changed;
+  its etag moved, as a write does.
+- **Prepare 2** (run `608386858268802`): SUCCESS, "manages cap-eval" ALREADY ("cap-ci holds roles/servicePrincipal.manager on
+  cap-eval"), the same two FIX rows, nothing else changed. **The rule set and its etag are exactly as after prepare 1**
+  (`snap-2-after.json`), so it wrote nothing.
+- **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
+  and `config/prod/` the four inputs and `identities.json`.
+- 2a-3b's apply will replace this set with Terraform's (cap-ci as manager and user), and the admin's manager rule goes then.

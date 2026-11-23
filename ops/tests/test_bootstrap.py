@@ -1385,3 +1385,19 @@ def test_the_rule_rows_read_as_sentences(ws, kit):
     details = {r["step"]: r["detail"] for r in out["rows"]}
     assert details["run as"] == "you hold roles/servicePrincipal.user on cap-ci"
     assert details["manages cap-eval"] == "cap-ci holds roles/servicePrincipal.manager on cap-eval"
+
+
+def test_a_refused_write_of_cap_evals_rule_set_is_a_fix_too(ws, kit):
+    prepared(ws, kit)
+    ev = rule_set_of(app(ws, "cap-eval"))
+    ws.rule_sets[ev] = ("e5", [MANAGER])  # cap-ci not a manager yet
+    update = ws.update_rule_set
+
+    def refused(name, rule_set):
+        if name == ev:
+            raise PermissionDenied("not a manager")
+        return update(name, rule_set)
+
+    ws.account_access_control_proxy = SimpleNamespace(get_rule_set=ws.get_rule_set, update_rule_set=refused)
+    out, results = prepared(ws, kit)
+    assert results["manages cap-eval"] == "FIX" and "stopped" not in results and ws.rule_sets[ev] == ("e5", [MANAGER])
