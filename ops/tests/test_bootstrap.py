@@ -1538,13 +1538,13 @@ def test_a_schema_listing_that_fails_reads_no_record_and_the_lines_name_the_erro
     ws.workspace = SimpleNamespace(export=lambda path, format=None: calls.append(path))
 
     def refused(catalog_name):
-        raise PermissionDenied("a response body that is never shown in full")
+        raise PermissionDenied("User does not have USE_CATALOG on the catalog")  # every pre-flight line names its error's first line (failed())
     ws.schemas = SimpleNamespace(get=ws.schemas.get, create=ws.schemas.create, list=refused)
     out, _ = prepared(ws, kit)
 
     rows = preflight_rows(out, 3)
     assert out["preflight"]["3"] == "FIX" and rows[1]["detail"].startswith("schemas besides information_schema, default and the "
-                                                                            "bootstrap's own: PermissionDenied")
+                                                                            "bootstrap's own: PermissionDenied: User does not have")
     assert "left out" not in json.dumps(rows) and "counted:" not in json.dumps(rows) and calls == []
 
 

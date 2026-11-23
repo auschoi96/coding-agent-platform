@@ -713,9 +713,11 @@ the one-shot rule refuses B when cap-deploy runs (PR-2a-3c). Pre-flight reports,
 - **The kit folder:** taken from the stored `kit.yaml`. A record at cap-ci's home isn't used when kit.yaml names another folder; one
   at the named folder is. With no stored kit.yaml, or one without a `kit_folder` line, it's cap-ci's home.
 - **A first run** reads no record, even with core's seven schemas already there (no cap-ci yet to own them).
-- **A schema listing that fails:** no record is read, and the lines name the error's class.
+- **A schema listing that fails:** no record is read, and the lines name the error as every pre-flight line does since #177: its
+  class and first line (`failed()`). The record's own read shows the class only.
 - The existing first-run test now also checks the reason on a cap-ci-owned schema with no record.
-- **Mutation probes** (`~/.cap-dev/tmp/m17/rerun-proof/mutants.txt`), each caught:
+- **Mutation probes** (`~/.cap-dev/tmp/m17/rerun-proof/mutants.txt`, run at `8732e6e`; `ops/bootstrap.py` hasn't changed since),
+  each caught:
   - core's names left out whoever owns them: 1 test fails;
   - no record needed: 8 fail;
   - another environment's record accepted: 1 fails.
@@ -729,6 +731,7 @@ One prepare run of head `770b73e` (anchor `23e42b72…`), run `289234427879474`.
 - **So the admin can read cap-ci's home** on this workspace (the coach's question; clean room 4a checks it again on a fresh one).
 - **Nothing else changed** against PR-2a-3c's prepare (`oneshot-proof/out-prepare-A.txt`), by result counts per row: its two check-3
   FIX rows are now OK, the two store rows DONE, `kit.yaml` KEPT, the rest ALREADY or OK as before. 0 token-like strings.
-- The record is byte-identical afterwards (prepare only reads it).
+- The record afterwards is byte-identical to its last saved read, after PR-2a-3c's run 4 (`record-after.json`,
+  `oneshot-proof/record-after-4.json`): prepare only reads it.
 - **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
   and `config/prod/` the four inputs and `identities.json`.
