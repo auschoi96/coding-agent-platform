@@ -789,11 +789,29 @@ their own review and proof (the coach split 4b, because the start is the only wr
   - `jobs/list` read one page only: 1 fails (the second Job on the next page).
 
 ### Proof (harness-deployment-v4, as the admin; under Austin's approval of PR proofs there)
-Pending: prepare, then install twice, on this PR's release. The Job is made, then reset, and never run. The proof confirms these on the
-real API (the verifier's list):
-- the Job's direct permissions are exactly its creator as `IS_OWNER` (no `run_as` principal, no group);
-- `jobs/list` by name finds it;
-- `run_as`, `tags`, `queue` and `max_concurrent_runs` read back after a create and after a reset.
+Release of head `e346d82` (anchor `8798f1a9…`). Before it, no Job was named `cap-deploy-prod`: `proof.sh job before` printed `jobs/list`
+count 0. That was printed, not saved to a file; install 1's "made" row agrees. Raw outputs: `~/.cap-dev/tmp/m17/installjob-proof/`.
+- **prepare** (run `79854725662706`): the two store rows DONE, `kit.yaml` KEPT, the rest OK, ALREADY or INFO. No TODO, FIX or STOP,
+  so install's readiness check had nothing to stop on.
+- **install 1** (run `941654870143248`): "cap-deploy-prod: job 512965621890758, made", the access row OK, the start row INFO. The Job,
+  read back (`job-512965621890758-after-1.json`):
+  - `run_as` cap-ci's application ID, `max_concurrent_runs` 1, the queue on, `timeout_seconds` 3600, the tags;
+  - environment 4 with the stored wheel's path and `databricks-sdk==0.168.0`;
+  - one task with `disable_auto_optimization` and cap-deploy's parameters, exactly as `deploy_job()` builds them.
+- **The real API confirms what the code assumes** (the verifier's list):
+  - the direct permissions are exactly the creator as `IS_OWNER` (`inherited: false`), plus `admins` with `CAN_MANAGE` inherited from
+    `/jobs/`. There's no entry for the `run_as` principal;
+  - `jobs/list` by name found the Job (count 1, creator the admin, both tags);
+  - **0 runs:** nothing was started.
+- **A hand edit, then install 2** (run `493048780485884`): I set `max_concurrent_runs` to 5 with a `jobs/update` call (`new_settings`
+  holding only that field). `hand-edit.txt` holds its read-back, 5.
+  install said "job 512965621890758, reset to this release's spec". Afterwards the settings are identical to install 1's (the two
+  read-backs, compared after sorting), `max_concurrent_runs` is 1 again, there's still one Job, and it has 0 runs.
+- The ACL, the count and the run count are also saved from a read after install 2 and the tidy (`job-acl-runs.txt`).
+- 0 token-like strings in any output or read-back.
+- **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
+  and `config/prod/` the four inputs and `identities.json`. **The Job stays** for PR-4b-2's proof, which resets and starts it. It goes
+  on the scratch workspace's removal list.
 
 ## PR-4b-2: install starts cap-deploy and watches it
 After 4b-1's Job is ready, `install` runs it. Design: `~/.cap-dev/tmp/m17/pr4b-design.md` rev 2, with the coach's required items.
@@ -827,8 +845,7 @@ After 4b-1's Job is ready, `install` runs it. Design: `~/.cap-dev/tmp/m17/pr4b-d
 - **The install record row:** read as the admin, by PR-4a-6's `install_of`. A record of another release is a FIX row (the one-shot
   rule refuses it). Otherwise it's OK when the record is `finished`, or is anything after a failed run (it says which). **After a
   successful run, any FIX here stops install:** the record missing or unreadable, another release's, or still `started`. A good
-  install ends with this release's record `finished`. A successful run that leaves it `started` is a FIX row. A
-  missing or unreadable record is a FIX row naming the path.
+  install ends with this release's record `finished`.
 
 ### Tests (`ops/tests/test_bootstrap.py`, 154 in all, 11 more; 4b-1's tests now see the run start)
 - **install starts the Job** and shows the rows in order (run, cap-deploy's steps, result, record). The change keys are cut to five
