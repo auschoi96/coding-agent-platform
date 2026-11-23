@@ -869,7 +869,10 @@ core's destroy deletes the eval history with its schema):
    - `state rm` of `KEPT_IN_PLACE`'s addresses that the state holds, with their reasons:
      - the seven `prevent_destroy` ones. The coding-agent config stays published, since the API has no DELETE, and the next install
        imports it (#192). The six tables go with core's schemas;
-     - two that the bootstrap notebook also makes: cap-ci's `admins` membership and its catalog grant, which core's destroy needs;
+     - three that hold what the bootstrap notebook also makes: cap-ci's `admins` membership and its catalog grant (core's destroy
+       needs both), and cap-eval's rule set. The provider deletes a rule set by writing it with no rules
+       (`permissions/resource_access_control_rule_set.go` @1.140.0), which would also strip the notebook's rule making cap-ci manager
+       of cap-eval;
    - then `plan -destroy`, which may only delete (or read a data source); anything else is refused by address before the apply;
    - that saved plan applied, after which the state holds no resource.
 4. **Then:** the Lakebase project `projects/cap-tfstate` deleted with `purge` and read back as NotFound; then the install record
@@ -877,8 +880,27 @@ core's destroy deletes the eval history with its schema):
 
 A failure at any step stops the run, with nothing after it run.
 
+**A dry run first** (`--dry-run`, the coach's requirement): every stage lists what it would delete, and nothing is written.
+- each bundle's keys in state, from a read-only `bundle plan`, plus the key it would unbind and whether its root exists;
+- Terraform's state, split into what it would `state rm` and what it would destroy. A destroy plan can't be made before the `state rm`,
+  because `prevent_destroy` refuses it;
+- whether the project and the record exist.
+
+**Against silent no-ops** (the verifier's review):
+- a destroy that finds no active deployment exits 0 (`destroy.go:289-291`), so it passes only when the bundle's root is gone too, as on a
+  re-run;
+- a destroy that prints no summary line fails the stage;
+- core's project is unbound only when the state still holds it.
+
+**Austin, 2026-11-23, for the scratch run:**
+- the coding-agent config stays published until the fresh install replaces it. Until then it names model services core's destroy
+  removes;
+- the project may be purged;
+- cap-ci stays in `admins` with its catalog grant.
+
 **What it doesn't remove** (the admin's, and #190's fresh install needs them):
-- the kit SPs, cap-ci's `admins` membership, its catalog grant, cap-eval's secret grants and the rule-set rules the notebook makes;
+- the kit SPs, cap-ci's `admins` membership, its catalog grant, cap-eval's secret grants and cap-eval's rule set;
+- the MLflow experiments' runs aren't kept: core's destroy deletes the experiments, and `--discard-history`'s message says so;
 - `cap_ops` with the release volume, the identities and the inputs, and `cap_secrets`;
 - the cap-deploy Job;
 - the published coding-agent config.
@@ -886,7 +908,7 @@ A failure at any step stops the run, with nothing after it run.
 **Cost:** billing for the warehouse, the app and the Lakebase compute stops as each is destroyed. The project's storage is freed by
 the purge.
 
-### Tests (`ops/tests/test_deploy.py`, 146 in all, 17 more)
+### Tests (`ops/tests/test_deploy.py`, 153 in all, 24 more)
 - **A full removal:**
   - the stages in reverse;
   - core's unbind before its destroy;
@@ -900,25 +922,39 @@ the purge.
 - **A destroy plan with an update, create, replace or forget** is refused by address, with no apply and no later stage.
 - **These stop the run before the project and the record:** a bundle root left behind, a resource left in Terraform's state (a data
   source left there isn't one), and a project still there after a purged delete. A project already gone is fine, and so is no record.
+- **A dry run** deletes nothing (no destroy, unbind, `state rm`, destroy plan, apply, purge or delete) and lists each stage's keys,
+  Terraform's split, and the project and record.
+- **A bundle with no active deployment** passes only when its root is gone; **a destroy with no summary** fails; **a project already
+  unbound** isn't unbound again; **`--env dev`** is refused whatever the target.
+- **The SDK calls:** the Lakebase delete returns an operation with `wait()` (not `result()`, which an earlier version called and the
+  fakes didn't catch), with `purge`, and `get_project` exists.
 - **Kept in step:**
   - `KEPT_IN_PLACE` holds exactly `infra/terraform/workspace`'s `prevent_destroy` resources, parsed from the `.tf` files, plus the
-    notebook's two, each of which exists there;
+    three for what the notebook also makes, each of which exists there;
   - the unbound key is core's only `prevent_destroy` resource. That test caught my first key (`postgres_projects.tfstate`), which
     isn't the resource's name.
-- **Mutation probes** (`~/.cap-dev/tmp/m17/remove-proof/mutants.txt`), each caught:
+- **Mutation probes** (`~/.cap-dev/tmp/m17/remove-proof/mutants.txt`; each probe restored by `git checkout`), each caught:
   - no `state rm`: 1 test fails;
   - any destroy plan accepted: 4 fail;
   - Terraform last: 6 fail;
-  - no purge: 2 fail;
-  - no root check: 2 fail;
+  - no purge: 3 fail;
+  - `.result()` instead of `.wait()`: 7 fail;
+  - no root check: 3 fail;
   - no history gate: 1 fails;
-  - no unbind: 1 fails.
+  - no unbind: 1 fails;
+  - a no-deployment destroy always passing: 1 fails;
+  - no summary check: 1 fails;
+  - the rule set not kept: 3 fail;
+  - `--env dev` allowed: 1 fails;
+  - a dry run that destroys: 1 fails.
 
 ### Proof (harness-deployment-v4, as cap-ci; Austin's go: after review, with `--discard-history`)
-Pending: one remove run of this PR's release by a one-time submit, then the completion listing as the admin. The listing covers:
+Pending: the dry run first, which Austin reads; then one remove run of this PR's release by a one-time submit; then the completion
+listing as the admin, before and after. The listing covers:
 - the four bundle roots;
 - the seven schemas, two volumes, two experiments, three model services, the warehouse, the app (DELETING allowed), six Jobs, ten
   alerts, two dashboards and the Genie space;
 - the project and the record;
-- the kept objects still there (the config, cap-ci's `admins` membership and catalog grant);
+- the kept objects still there: the config, cap-ci's `admins` membership and catalog grant, cap-eval's rule set, the four SPs and
+  the cap-deploy Job;
 - `cap_ops` and `cap_secrets` untouched.
