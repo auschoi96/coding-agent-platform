@@ -17,7 +17,8 @@ resources:
           WHERE gated_at >= current_timestamp() - INTERVAL ${var.eval_alert_window_hours} HOURS AND variant IS NULL
           QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1
         )
-        -- An incomplete run (too few valid trials, or nothing shared with its baseline) is as much news as a regression: it measured nothing.
+        -- An incomplete run (too few valid trials, nothing shared with its baseline, or a named baseline that doesn't match it) is as much news
+        -- as a regression: it measured nothing.
         WHERE verdict IN ('regression', 'incomplete')
         ORDER BY gated_at DESC
       # HTML with {{...}} placeholders (QUERY_RESULT_TABLE: the first 100 rows); the kit's subscriptions are email, which renders it.
@@ -25,7 +26,8 @@ resources:
       custom_description: >-
         <p>The gate flagged these as-shipped runs (latest verdict per run). <b>regression</b>: worse than its baseline, in pass rate or
         tokens (the reason says which).
-        <b>incomplete</b>: too few valid trials to judge; read why trials were excluded, then run it again.</p>
+        <b>incomplete</b>: nothing to judge. Read the reason: too few valid trials (see why trials were excluded, then run it again), or a
+        named baseline that doesn't share its suite, harness, effort or Harbor version (name one that does).</p>
         {{QUERY_RESULT_TABLE}}
         <p>Details: the command center's Evals page, or cap_evals.harbor_gate_results.</p>
       evaluation:
