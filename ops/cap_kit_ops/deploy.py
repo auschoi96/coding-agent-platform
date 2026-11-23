@@ -1,5 +1,5 @@
-"""cap-deploy: plan mode for the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2), and bootstrap mode for core (PR-2a-3a) and admin
-(PR-2a-3a-2).
+"""cap-deploy: plan mode for the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2), and bootstrap mode for every stage (core PR-2a-3a,
+admin PR-2a-3a-2, terraform PR-2a-3b, telemetry and evals PR-2a-3b-2).
 
 A run, as cap-ci on serverless:
 1. Unpack the release zip into a new folder with no .git at or above it (DABs looks for .git by walking up, so a release inside a
@@ -53,9 +53,9 @@ HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
 STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart's order: telemetry reads Terraform's views
 MODES = ["plan", "bootstrap"]
-# What bootstrap mode deploys so far, in deploy order. admin needs core first (its warehouse lookup is core's cap-evals); the terraform
-# stage, then `bundle run cap_admin` (the app's code, which needs Terraform's grants to read anything), arrive with PR-2a-3b.
-BOOTSTRAP_STAGES = [["core"], ["core", "admin"], ["core", "admin", "terraform"]]
+# What bootstrap mode deploys, in deploy order, as a prefix of STAGES: each stage reads what the ones before it made (admin core's
+# cap-evals warehouse, Terraform the app, telemetry Terraform's T0 views, evals Terraform's grants and rule set and the clients volume).
+BOOTSTRAP_STAGES = [STAGES[:n] for n in range(1, len(STAGES) + 1)]
 # bundles/admin/resources/app.yml's app: its name, and where a deploy syncs its source_code_path (../app) under the bundle root
 # (bundles/admin/databricks.yml's kit target: <kit_folder>/.bundle/cap-admin/<environment>). A test keeps them equal.
 ADMIN_APP, ADMIN_APP_SOURCE = "cap-admin", "files/app"
@@ -277,8 +277,9 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
         return ""
     others = [c for c in changes if c.split(" ", 1)[0] != "create"]
     if others:
-        refuse(f"{bundle}: a bootstrap's plan only creates, and this one would also: {'; '.join(others)}. A delete or recreate is never "
-               "expected from a first deploy or the same release again, and an update means the workspace differs from the release")
+        refuse(f"{bundle}: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
+               + f". All of them: {'; '.join(others)}. A delete or recreate is never expected from a first deploy or the same release "
+               "again, and an update means the workspace differs from the release")
     if not changes:
         say(f"{bundle}_deploy", ok=True, skipped="nothing to create")
         return ""
@@ -443,8 +444,8 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         return True
     others = sorted(f"{kind} {address}" for address, kind in changes.items() if kind not in (None, "create", "read"))
     if others:
-        refuse(f"terraform: a bootstrap's plan only creates, and this one would also: {'; '.join(others)}. The state isn't a new "
-               f"environment's (cap_workspace_{environment})")
+        refuse(f"terraform: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
+               + f". All of them: {'; '.join(others)}. The state isn't a new environment's (cap_workspace_{environment})")
     creates = {address for address, kind in changes.items() if kind == "create"}
     if not creates:
         say("terraform_apply", ok=True, skipped="nothing to create")
@@ -477,8 +478,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--release-zip", required=True, help="The release zip (cap_ops.releases), written by build_wheel.py --write-release")
     p.add_argument("--release", required=True, help="Its published MANIFEST SHA-256, the release's anchor")
     p.add_argument("--env", required=True, help="The environment: config/<env>/kit.yaml")
-    p.add_argument("--mode", default="plan", help="plan, or bootstrap (core, or core and admin, for now): deploy what the plan creates, then "
-                                                  "re-plan to 0")
+    p.add_argument("--mode", default="plan", help="plan, or bootstrap (the stages from core up to any one, in order): deploy what the "
+                                                  "plan creates, then re-plan to 0")
     p.add_argument("--stages", default=",".join(STAGES), help="Stages to run, comma-separated; they always run in deploy order")
     p.add_argument("--config", help="The environment's inputs (kit.yaml, coding-agent-config.json, kill-switch.json, client.json), put at "
                                     "config/<env>/: the folder the bootstrap wrote. Leave it out for an environment the release carries (dev)")
@@ -496,8 +497,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
     if not stages or any(s not in STAGES for s in stages):
         refuse(f"--stages {a.stages!r}: each must be one of {', '.join(STAGES)}")
     if a.mode == "bootstrap" and [s for s in STAGES if s in stages] not in BOOTSTRAP_STAGES:
-        refuse(f"--mode bootstrap runs --stages core, or core,admin, for now (asked: {a.stages}): the terraform stage's bootstrap arrives "
-               "with PR-2a-3b, telemetry and evals read objects that stage creates, and admin needs core first")
+        refuse(f"--mode bootstrap runs the stages from core up to any one, with none skipped ({', '.join(STAGES)}; asked: {a.stages}): "
+               "each reads what the ones before it made")
     built_for = built_for or package_commit()
     if not built_for:
         refuse("this copy of cap-deploy has no COMMIT: run the wheel ops/build_ops_wheel.py built for the release")
