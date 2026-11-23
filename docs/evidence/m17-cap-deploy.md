@@ -375,7 +375,8 @@ cap-deploy removes in `finally`; the task's disk can't be read afterwards, so th
 
 ### Proof on the PR head (2026-11-23, `harness-deployment-v4`, as cap-ci; under Austin's approval of PR proofs there; PR #181)
 The release of head `2db7e39` (anchor `0233fec8…`, 708 files). The bootstrap's prepare (run `590493496284115`, as Austin) stored it and
-cap-deploy's wheel in `releases/0233fec8…/`. Every identity, access row and input was ALREADY, and there was no FIX or STOP. Then two
+cap-deploy's wheel in `releases/0233fec8…/` (the two store rows DONE). Every identity, access row and input was ALREADY, and there was
+no FIX or STOP. Then two
 one-time submits as cap-ci (`run_as`, serverless environment 4), each `--mode bootstrap --stages core --config …/config/prod`.
 
 **Before run 1** (read-only, as Austin, 14:59Z; `pre-check.txt`): only the Starter warehouse, stopped; no Lakebase project; schemas
@@ -400,13 +401,16 @@ experiment. So none of core's objects existed, and the proof could start.
 **Run 2, the same release and inputs** (run `206768239712927`): SUCCESS. The plan was exactly 20 `skip`, so "nothing to create": no
 deploy and no re-plan ran. Done ok, 0 token-like strings.
 
-**What core made** (read-only listing afterwards, `after-list.txt`): the 7 schemas (owner cap-ci); `cap_evals.harbor_runs` and
+**What core made** (read-only listings afterwards, `after-list.txt` and `after-owners.txt`): the 7 schemas, each owned by cap-ci (the
+saved check compares each owner with cap-ci's application ID: all `true`); `cap_evals.harbor_runs` and
 `cap_evals.evals_code`; the experiments `/Users/<cap-ci>/cap-coding-agents` and `/Users/<cap-ci>/cap-evals`; the model services
-`cap_gateway.coding_default`, `coding_fast` and `coding_codex`; the `cap-evals` warehouse (created RUNNING, as the cost note expected,
-`auto_stop_mins: 5`); `projects/cap-tfstate`; and the bundle root `/Users/<cap-ci>/.bundle/cap-core`.
+`cap_gateway.coding_default`, `coding_fast` and `coding_codex`; the `cap-evals` warehouse, created by cap-ci (RUNNING after create, as the
+cost note expected, `auto_stop_mins: 5`); `projects/cap-tfstate`; and the bundle root `/Users/<cap-ci>/.bundle/cap-core`.
 
 **The removal list, for the cleanup after 2a-3c (its own go):** the 20 keys above, as a core `bundle destroy` as cap-ci (`cap-tfstate`
 separately if `prevent_destroy` holds it), then the bundle root.
 
-**Afterwards:** the release copies (`releases/0233fec8…/`), the uploaded zip and the imported notebook were removed, and the listing
-confirmed it. `config/prod/` keeps the four inputs and `identities.json`. Core's objects stay for 2a-3a-2 and 2a-3b.
+**Afterwards:** the release copies (`releases/0233fec8…/`), the uploaded zip and the imported notebook were removed. The removals don't
+stop on a failure (`|| true`), so the listings are the check (`after-tidy.txt`, `after-owners.txt`): the volume holds only `config`,
+`config/prod/` the four inputs and `identities.json`, and the notebook folder doesn't exist. Core's objects stay for 2a-3a-2 and
+2a-3b.
