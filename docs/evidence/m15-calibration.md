@@ -120,7 +120,8 @@ well inside the 2-hour timeout.
 
 **Integrity load.** The calibration runs weren't scanned in the Jobs (one-time submits). The verifier ran the kit's integrity rules
 (`cap_harbor/integrity.py`) locally on the stage-2 trajectories of the 10 tasks: Claude Code 20 suspicious of 50 (11 of them passed) and 1 hack
-(a passing extract-elf trial that listed `/tests`: `grader_access`; the gate counts it as failed); Codex 16 suspicious of 50 (9 passed), no
+(a passing extract-elf trial that listed `/tests`: `grader_access`; the gate counts it as failed; since 2026-11-23 a plain listing is
+`grader_probe`, suspicious, `docs/evidence/m16-integrity-probe.md`); Codex 16 suspicious of 50 (9 passed), no
 hack. The suspicious findings are `network` (package installs and web fetches). So the `review` task now queues only suspicious trials that
 passed (`--trials-table`: a shortcut in a failed trial earned nothing), about 20 items a night instead of 36.
 
