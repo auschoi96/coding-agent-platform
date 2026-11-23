@@ -103,7 +103,7 @@ class Runner:
     call, and the saved plan each `bundle deploy --plan` was given."""
 
     def __init__(self, values, fail=None, stderr="", tf_plan_rc=0, show=None, endpoint=None, plans=None, app="default", tf_plans=None,
-                 shows=None, applies=None):
+                 shows=None, applies=None, configs=None, state=(), import_rc=0):
         self.values, self.fail, self.stderr, self.calls = values, fail, stderr, []
         self.tf_plan_rc, self.show, self.credentials = tf_plan_rc, show or SHOW, []
         self.endpoint = endpoint if endpoint is not None else {"status": {"hosts": {"host": STATE_HOST}}}
@@ -113,6 +113,9 @@ class Runner:
         # Terraform in turn: each plan's -detailed-exitcode, each show's JSON, each apply's exit code (else tf_plan_rc, show, 0)
         self.tf_plans, self.shows, self.applies = list(tf_plans or []), list(shows or []), list(applies or [])
         self.sequenced = bool(tf_plans or shows or applies)  # without them, plan mode's tests see the plan text they always have
+        # The coding-agent configs the API lists (none published by default), the addresses `terraform state list` prints, and the
+        # import's exit code
+        self.configs, self.state, self.import_rc = list(configs or []), list(state), import_rc
 
     def __call__(self, cmd, env, cwd, stdin=""):
         self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
@@ -123,6 +126,13 @@ class Runner:
         if cmd[:3] == ["databricks", "postgres", "generate-database-credential"]:
             self.credentials.append(f"pg-{len(self.credentials) + 1}-{'y' * 20}")
             return 0, json.dumps({"token": self.credentials[-1]}), ""
+        if cmd[:3] == ["databricks", "api", "get"] and cmd[3] == "/api/ai-gateway/v2/coding-agent-configs":
+            return 0, json.dumps({"coding_agent_configs": self.configs}), ""
+        if cmd[0] == "terraform" and cmd[1:3] == ["state", "list"]:
+            return 0, "".join(f"{a}\n" for a in self.state), ""
+        if cmd[0] == "terraform" and cmd[1] == "import":
+            return (0, "Import successful!\n", "") if self.import_rc == 0 else \
+                (self.import_rc, "", f"Error: import failed\nPGPASSWORD={env.get('PGPASSWORD')}\n")
         if cmd[0] == "terraform":
             if cmd[1] == "plan":
                 if not self.sequenced:
@@ -1139,3 +1149,77 @@ def test_a_record_deleted_during_the_run_fails_it_and_isnt_written_again(kit, to
 
     assert rc == 1 and '"failed": "install_record"' in capsys.readouterr().out
     assert len(ws.writes) == 1 and RECORD_AT not in ws.files
+
+
+# A published coding-agent config (PR-2a-3d): imported before the bootstrap's plan, as the quickstart's step 4 does, and replaced.
+
+PUBLISHED = {"name": "coding-agent-configs/cfg-123", "default_agent": "CODING_AGENT_CLAUDE_CODE", "secret-ish": "a model name never printed"}
+CONFIG = "restful_resource.coding_agent_config"
+
+
+def test_a_published_config_not_in_state_is_imported_before_the_plan(kit, tools, tmp_path, capsys):
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, configs=[PUBLISHED], shows=[tf_show(restful_resource__coding_agent_config="noop")],
+                                 tf_plans=[0, 0])
+
+    assert rc == 0
+    tf = [c["cmd"][1:3] for c in tf_calls(runner)]
+    assert tf[:4] == [["init", "-input=false"], ["state", "list"], ["import", "-input=false"], ["plan", "-input=false"]]
+    imp = next(c for c in tf_calls(runner) if c["cmd"][1] == "import")
+    assert imp["cmd"][-2:] == [CONFIG, json.dumps({"id": "/api/ai-gateway/v2/coding-agent-configs/cfg-123",
+                                                  "path": "/api/ai-gateway/v2/coding-agent-configs"})]
+    assert imp["env"]["TF_VAR_ci_token"] and imp["env"]["PGPASSWORD"]  # the same token and credential as every terraform command
+    out = capsys.readouterr().out
+    assert '"step": "terraform_import", "t"' in out and '"id": "cfg-123"' in out and "never printed" not in out
+
+
+def test_the_imported_config_is_replaced_and_nothing_else_may_be_updated(kit, tools, tmp_path, capsys):
+    show = tf_show(restful_resource__coding_agent_config="update", databricks_grant__a="create")
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, configs=[PUBLISHED], shows=[show], tf_plans=[2, 0])
+    assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)].count("apply") == 1
+    assert '"replaces": "the published coding-agent config with the kit\'s", "imported_now": true' in capsys.readouterr().out
+
+    show = tf_show(restful_resource__coding_agent_config="update", databricks_grant__a="update")
+    (tmp_path / "2").mkdir()
+    with pytest.raises(SystemExit, match=r"Unexpected: update databricks_grant.a\. All of them: update databricks_grant.a\."):
+        tf_bootstrap(kit, tools, tmp_path / "2", configs=[PUBLISHED], shows=[show], tf_plans=[2])
+
+
+def test_a_config_already_in_state_isnt_imported_again_and_its_update_still_goes(kit, tools, tmp_path, capsys):
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, configs=[PUBLISHED], state=[CONFIG, "databricks_grant.a"],
+                                 shows=[tf_show(restful_resource__coding_agent_config="update")], tf_plans=[2, 0])
+    assert rc == 0 and "import" not in [c["cmd"][1] for c in tf_calls(runner)]
+    assert '"imported_now": false' in capsys.readouterr().out  # a run that imported it and failed before the apply left it there
+
+
+def test_no_published_config_means_no_state_list_and_no_import(kit, tools, tmp_path):
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, shows=[tf_show(restful_resource__coding_agent_config="create")], tf_plans=[2, 0])
+    assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)] == ["init", "plan", "show", "apply", "plan"]
+
+
+def test_without_an_import_the_configs_update_is_still_the_only_exception(kit, tools, tmp_path):
+    with pytest.raises(SystemExit, match=r"Unexpected: delete restful_resource.coding_agent_config"):
+        tf_bootstrap(kit, tools, tmp_path, configs=[PUBLISHED], shows=[tf_show(restful_resource__coding_agent_config="delete")],
+                     tf_plans=[2])
+
+
+@pytest.mark.parametrize("configs, message", [
+    ([PUBLISHED, {**PUBLISHED, "name": "coding-agent-configs/cfg-456"}], "2 coding-agent configs are published"),
+    ([{"default_agent": "x"}], "has no name to import it by"),
+])
+def test_a_config_listing_cap_deploy_doesnt_know_is_refused(kit, tools, tmp_path, configs, message):
+    with pytest.raises(SystemExit, match=message):
+        tf_bootstrap(kit, tools, tmp_path, configs=configs, shows=[SHOW], tf_plans=[0, 0])
+
+
+def test_a_failed_import_stops_the_stage_and_its_credential_isnt_printed(kit, tools, tmp_path, capsys):
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, configs=[PUBLISHED], import_rc=1, shows=[SHOW], tf_plans=[0, 0])
+    out = capsys.readouterr().out
+    assert rc == 1 and '"failed": "terraform"' in out and not any(c in out for c in runner.credentials)
+    assert "plan" not in [c["cmd"][1] for c in tf_calls(runner)]
+
+
+def test_plan_mode_never_imports(kit, tools, tmp_path):
+    runner = Runner(admin_values(kit["commit"]), configs=[PUBLISHED])
+    rc, runner, _ = deploy_run(kit, tools, "--stages", "terraform", runner=runner, work_root=tmp_path)
+    assert rc == 0 and not [c for c in runner.calls if c["cmd"][:2] in (["terraform", "import"], ["terraform", "state"])]
+    assert not [c for c in runner.calls if c["cmd"][:3] == ["databricks", "api", "get"]]

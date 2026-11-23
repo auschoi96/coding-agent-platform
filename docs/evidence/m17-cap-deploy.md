@@ -788,3 +788,46 @@ commit. Raw outputs: `~/.cap-dev/tmp/m17/oneshot-proof/`.
 - **The scratch workspace now holds the install record** `/Users/<cap-ci>/.cap-deploy/install.json` (B, started). It goes with cap-ci's
   home at the cleanup, or before PR-4b's fresh install there.
 - **`finished`** isn't reachable here, as above: PR-4b's proof after the cleanup, and clean room 4a.
+
+## PR-2a-3d: a published coding-agent config is imported, then replaced
+**The gap.** The workspace keeps one coding-agent config, created with POST, changed with PATCH, and with no DELETE (the product docs,
+"Configure coding agents": "The workspace supports one published configuration"). The quickstart's CLI path imports an existing one
+before Terraform's apply (`docs/quickstart.md:555-559`), and pre-flight check 6 says "published: step 4 replaces it". cap-deploy's
+bootstrap had no import, so on a workspace with a config already published, Terraform's create of
+`restful_resource.coding_agent_config` would fail. That applies to the scratch workspace after its cleanup (remove mode `state rm`s the
+config and leaves it published), and to any adopter whose admin published one first.
+
+**Austin, 2026-11-23:** a published config that differs from the kit's is replaced ("Replace it").
+
+**What the bootstrap's Terraform stage now does, after `init` and before the plan:**
+- **Read** `GET /api/ai-gateway/v2/coding-agent-configs` as cap-ci. With none published, nothing changes: no `state list`, no import,
+  the stage's commands as before.
+- **One published:** if `terraform state list` doesn't hold the config's address, import it with the quickstart's ID,
+  `{"id": "/api/ai-gateway/v2/coding-agent-configs/<id>", "path": "/api/ai-gateway/v2/coding-agent-configs"}`, using the same token
+  and credential as every Terraform command. Only the config's ID is printed: the config names the workspace's models and servers.
+- **More than one, or one with no name:** refused, since the API keeps one per workspace.
+- **The plan may then hold one `update` besides its creates:** the config's, whichever run imported it, because a run that imported it
+  and failed before the apply leaves it in state, and the next must still finish. A `terraform_config` step says it replaces the
+  published config. Any other update, delete or replace is still refused, and so is a delete of the config itself. The retry allows
+  the same one update. The final plan must still show no changes.
+- **Plan mode never imports** (it writes no state) and doesn't read the config.
+
+### Tests (`ops/tests/test_deploy.py`, 127 in all, 9 more)
+- **A published config not in state** is imported between init and the plan, with the quickstart's ID, the token and the credential.
+  Its ID is printed and its content isn't.
+- **The imported config's update goes**, and an update of anything else is refused, named alone.
+- **A config already in state** isn't imported again, and its update still goes (`imported_now: false`).
+- **No published config:** the stage's commands are as before (init, plan, show, apply, plan).
+- **A delete of the config** is refused.
+- **Two published, or one with no name:** refused.
+- **A failed import** stops the stage before the plan, and the credential isn't printed.
+- **Plan mode** neither reads nor imports.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/import-proof/mutants.txt`), each caught:
+  - the import removed: 5 tests fail;
+  - the update exception removed: 2 fail;
+  - the exception widened to any update: 1 fails.
+
+### Proof
+**No live run here.** On the scratch workspace the config is in Terraform's state (#185 created it), and a bootstrap of a new release
+there is refused by #187's record. The first live import is #190's fresh install after the cleanup, which `state rm`s the config and
+leaves it published. That proof records the import, then the plan's no-op or update for this address.
