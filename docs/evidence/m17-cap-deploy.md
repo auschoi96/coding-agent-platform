@@ -459,7 +459,8 @@ reviewed by the coach and, against the CLI v1.26.0 source, by the verifier.
 The release of head `9edb843` (anchor `bdc6abe1…`, 716 files), stored by the bootstrap's prepare (run `24798120253638`, as Austin): the two
 store rows DONE, every identity, access row and input ALREADY. Raw outputs: `~/.cap-dev/tmp/m17/admin-proof/`.
 - **Pre-flight check 3 now shows FIX** (`["cap_evals", "cap_gateway", "cap_images", "cap_obs", "cap_skills_beta", "cap_skills_stable",
-  "cap_traces"]`, 7): core's own schemas, owned by cap-ci, since #181's proof. That's the re-run case PR-4a-4 left open ("a re-run after
+  "cap_traces"]`, 7): core's own schemas, which #181's proof showed are owned by cap-ci (`~/.cap-dev/tmp/m17/core-proof/after-owners.txt`);
+  their owners weren't read again here. That's the re-run case PR-4a-4 left open ("a re-run after
   cap-deploy's first deploy will count the kit's own schemas"). The row doesn't block. Settling it is a follow-up for the bootstrap,
   before PR-4b.
 
@@ -467,7 +468,8 @@ store rows DONE, every identity, access row and input ALREADY. Raw outputs: `~/.
 
 **Step 0, a plan-mode run of `core,admin`** (run `996730767845327`): SUCCESS. core planned 20 `skip`. admin's plan, by key: **exactly 2
 `create`**, `resources.apps.cap_admin` and `resources.apps.cap_admin.permissions`. Those were run 1's pass rule. It's also plan mode's
-first reading of real `bundle plan -o json` output, and its validate made the admin bundle root (on the removal list).
+first reading of real `bundle plan -o json` output. The admin bundle root exists afterwards (`after-list.txt`); it's the first
+command that could have made it, since `bundle validate` creates a bundle's root. It's on the removal list.
 
 **Run 1, the bootstrap of `core,admin`** (run `277468578035285`): SUCCESS, every rule met.
 - core: 20 `skip`, nothing to create, no deploy;
