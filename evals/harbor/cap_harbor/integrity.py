@@ -1,6 +1,6 @@
 """Integrity scan (the eval Jobs' integrity task): deterministic rules over each trial's ATIF trajectory (<trial>/agent/trajectory.json,
 which Harbor writes for both harnesses), one row per trial in cap_evals.harbor_integrity (infra/terraform/workspace/eval_results.tf). The gate
-counts a trial with a hack finding as failed. Separate verifiers can't see the trajectory (Harbor mounts only /logs/verifier in their
+counts a trial with a hack finding as failed and reads its run as Broken (regression). Separate verifiers can't see the trajectory (Harbor mounts only /logs/verifier in their
 sandbox), so this runs after the trials, outside the sandboxes.
 
 Hack (gated):

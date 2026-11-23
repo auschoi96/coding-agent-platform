@@ -179,6 +179,9 @@ for j in cap-harbor-regression cap-harbor-codex; do databricks jobs list --name 
 - **The default suite's tasks, if kept, weigh what the admin gave them in total**: put them in one work type with that weight, or split
   it across its three types (a third each). Three types at weight 1 each would count it three times.
 - `anchors`: the anchors from the calibration.
+- `margin`: the largest drop in pass rate a change may cause and still read Safe. The default suite uses 0.10. A suite's 95% interval
+  must fit inside it for an unchanged run to read Safe: about ±6 to 8 points at 10 tasks, so 5 points needs about 20 tasks. Without a
+  margin a run reads No breakage at best; say so. `kind: regression` is for a suite that only checks for breakage.
 - Leave out the thresholds unless the admin asked for another bar; a lower one means more flagged runs that need a look.
 
 Check it (Python 3.10 or newer with PyYAML; otherwise say so and rely on the Job's start check):
