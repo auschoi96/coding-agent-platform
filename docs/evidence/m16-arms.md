@@ -109,10 +109,18 @@ pytest 8.4.2: **356 passed, 49 skipped, about 19 s**.
 | code | verifier | the implementation | must-fix: a candidate as `no-policy-tier` (M1); record-trials mislabelling candidates (M2); 4 should-fixes |
 | code, second pass | verifier | the fixes | go |
 | code | plan keeper | scope | no creep; the plan.md edits go |
+| delta 46083dc, 642aac7 | verifier | the CI fix, NO_COLOR, the proof section | code go; 4 evidence wording fixes (the run vs task ids, NO_COLOR not in the proof, the cache race not exercised, no rate from 2 trials), made here |
+| merge plan | coach | steps to merge | go on the PR leaving draft and asking M17; it asked for Austin's yes before post-merge acceptance rows. The lead disagreed (these are real runs of the deployed Job, as PR-H3's oracle acceptance was, not unproven writer code), and the agent-cost run waits until after the 11:00 UTC alerts |
 
 ### Proof on the PR head (2026-11-23, harness-deployment, as cap-eval, session -27 under Austin's overnight approval; PR #178)
-The PR's wheel at `48ce5ed` (`cap_kit_evals-0.1.0+a1048ce5db75`) ran as a one-time submit, run `932156967529748`
-(`~/.cap-dev/tmp/m16-lane/submit-arms-proof.json`).
+The PR's wheel at `48ce5ed` (`cap_kit_evals-0.1.0+a1048ce5db75`) ran as a one-time submit
+(`~/.cap-dev/tmp/m16-lane/submit-arms-proof.json`):
+- run `932156967529748`, which also names the output folders;
+- its tasks: `harbor` is task run `732031319140691`, `integrity` is task run `234679442349192`. `jobs get-run-output` takes a task run
+  id.
+
+The lead read the numbers below from those task outputs (token-shaped strings redacted). The verifier's brief has no Databricks access,
+so it didn't check them.
 
 **Setup:**
 - The wheel sat on a scratch volume, `cap_images.scratch_m16_arms`. Austin's account can create volumes only in `cap_images`; cap-eval
@@ -137,16 +145,19 @@ The PR's wheel at `48ce5ed` (`cap_kit_evals-0.1.0+a1048ce5db75`) ran as a one-ti
   digests.
 - **The integrity task, print-only, expanded the comparison to both arms** (one row each, `no_trajectory`, as an oracle trial has none).
   That's the manifest path on Databricks.
-- No Sandbox 429 or healthcheck error: 0 errored trials and 0 retries in both arms.
-- Cache hits don't apply here: `cap-fix-median` is a local task, which Harbor doesn't cache. Registry suites are refused with arms.
-- One finding, fixed in this PR: the printed log tail carried Harbor's colour codes. Logged arms now run with `NO_COLOR=1`; a single run
-  is unchanged.
+- Sandbox 429 and healthcheck errors: none observed, in 2 trials (0 errored trials, 0 retries). That isn't a rate.
+- **Not exercised on Databricks: the registry-cache race the stagger guards against.** `cap-fix-median` is a local task, which Harbor
+  doesn't cache, so the arms never shared a download. Only the fake-Harbor tests cover that path. Registry suites stay refused with arms
+  until a two-arm run on one is measured.
+- One finding: the printed log tail carried Harbor's colour codes. The fix (logged arms run with `NO_COLOR=1`; a single run is
+  unchanged) is in `642aac7`, after the proof wheel, so it's unit-tested only. The post-merge two-arm oracle runs it.
 
 **Cleanup:**
 - The scratch volume was deleted, and a read afterwards gives "does not exist".
 - For the roughly 7 minutes it existed (about 08:10 to 08:17 UTC), cap-trial could also read it, since it holds `READ_VOLUME` on
-  `cap_images`. It held only this wheel: the kit's eval code and its own tasks' solutions. No kit Job ran in that window: checked with
-  `jobs list-runs` over every `cap-*` Job, which shows no run started after 07:30 UTC.
+  `cap_images`. It held only this wheel: the kit's eval code and its own tasks' solutions. No kit Job ran in that window, checked with
+  `jobs list-runs` over every `cap-*` Job: today's canary (`cap-harbor-regression` run `283276857437889`) ran from 07:00:06 to
+  08:09:14 UTC, ending before the volume existed, and no other `cap-*` run started today after it.
 - The `precheck-arms-*` folders and the manifest stay in `harbor_runs` under the precheck convention. They have no table rows, and
   nothing records `precheck-*` folders.
 
