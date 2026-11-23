@@ -20,7 +20,7 @@ from test_harbor_job_golden import CASES, COMMON, DEVELOPER, FIXTURE, FakeWorksp
 def fake_harbor(calls: list, lock: bool = True, returncode: int = 0):
     """subprocess.run as `harbor run` would leave its job folder: config.json and lock.json, no trials."""
     def run(cmd, env=None, cwd=None, stdout=None, **_):
-        calls.append({"cmd": list(cmd), "stdout": stdout})
+        calls.append({"cmd": list(cmd), "stdout": stdout, "no_color": (env or {}).get("NO_COLOR")})
         out = Path(cmd[cmd.index("-o") + 1])
         job = out / "2026-01-01__00-00-00"
         job.mkdir(parents=True, exist_ok=True)
@@ -72,7 +72,7 @@ def test_two_arms_run_as_two_runs_and_current_runs_exactly_the_single_run(monkey
     # Each arm's drop-ins are its own: 58-trial-model.json pins the arm's model.
     assert f"claude_settings_dirs=/tmp/harbor-jobs/{run_id}-fast/trial-settings" in fast
     # Harbor's output goes to a log per arm: several processes would interleave in the task output.
-    assert all(c["stdout"] is not None for c in calls)
+    assert all(c["stdout"] is not None and c["no_color"] == "1" for c in calls)
     assert sorted(p.name for p in volume.iterdir()) == sorted([run_id, f"{run_id}-v1", f"{run_id}-fast", f"{run_id}.arms.json"])
     manifest = json.loads((volume / f"{run_id}.arms.json").read_text())
     assert [(a["name"], a["run_id"], a["variant"]) for a in manifest["arms"]] == [
@@ -85,7 +85,7 @@ def test_two_arms_run_as_two_runs_and_current_runs_exactly_the_single_run(monkey
 def test_a_single_run_writes_no_manifest_and_keeps_harbors_output(monkeypatch, tmp_path):
     calls = []
     code, run_id, volume = main_with(monkeypatch, tmp_path, SKILL_ARGS, fake_harbor(calls))
-    assert code == 0 and len(calls) == 1 and calls[0]["stdout"] is None
+    assert code == 0 and len(calls) == 1 and calls[0]["stdout"] is None and calls[0]["no_color"] is None
     assert [p.name for p in volume.iterdir()] == [run_id]
 
 

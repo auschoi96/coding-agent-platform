@@ -352,8 +352,9 @@ def run_arm(plan: ArmPlan, a, env: dict, secrets: tuple[str, ...], model_mismatc
     def harbor(cmd: list[str], mode: str) -> int:
         if plan.log is None:
             return subprocess.run(cmd, env=env, cwd=a.code_dir).returncode
+        # The log's tail is printed in the task output, where Harbor's colour codes would show as text.
         with plan.log.open(mode) as out:
-            return subprocess.run(cmd, env=env, cwd=a.code_dir, stdout=out, stderr=subprocess.STDOUT).returncode
+            return subprocess.run(cmd, env={**env, "NO_COLOR": "1"}, cwd=a.code_dir, stdout=out, stderr=subprocess.STDOUT).returncode
 
     started = time.time()
     # Suite task paths are relative to the code directory.

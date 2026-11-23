@@ -110,7 +110,49 @@ pytest 8.4.2: **356 passed, 49 skipped, about 19 s**.
 | code, second pass | verifier | the fixes | go |
 | code | plan keeper | scope | no creep; the plan.md edits go |
 
-### Proof on Databricks
-Not run yet: a one-time two-arm oracle run on `suites/smoke.yaml` as cap-eval, with the PR's wheel and its output on a scratch volume,
-print-only. It will record the wall time, the per-arm copy time, the Sandbox 429 and healthcheck rate, and each arm's cache hits. After
-merge: the acceptance runs in docs/plan.md M16 PR-I.
+### Proof on the PR head (2026-11-23, harness-deployment, as cap-eval, session -27 under Austin's overnight approval; PR #178)
+The PR's wheel at `48ce5ed` (`cap_kit_evals-0.1.0+a1048ce5db75`) ran as a one-time submit, run `932156967529748`
+(`~/.cap-dev/tmp/m16-lane/submit-arms-proof.json`).
+
+**Setup:**
+- The wheel sat on a scratch volume, `cap_images.scratch_m16_arms`. Austin's account can create volumes only in `cap_images`; cap-eval
+  already holds schema-wide `USE_SCHEMA` and `READ_VOLUME` there, so no grant was made.
+- The output went to `harbor_runs` as `precheck-arms-932156967529748`, the precheck convention for runs with no table rows.
+- The submit had two tasks, Harbor and the integrity scan, and **no table write**: no `--results-table`, no `--table`, no MLflow task.
+
+**The run** (`suites/smoke.yaml`, `cap-fix-median`, agent `oracle`, 1 attempt, `n_concurrent` 2, `arms=[{"name": "b"}]`):
+
+| | current | b |
+|---|---|---|
+| Run | `precheck-arms-932156967529748` | `precheck-arms-932156967529748-b` |
+| Variant | as shipped | `arm:b` |
+| Job folder | `2026-11-23__08-13-45` | `2026-11-23__08-13-51` (started about 6 s later, once current's `lock.json` existed) |
+| Harbor time | 107 s | 70 s (they ran at the same time) |
+| Reward | 1 | 1 |
+| Errors and retries | 0 errored trials, 0 retries | 0, 0 |
+| Copy to the volume | 15 files in 2 s | 15 files in 2 s |
+
+- The harbor task took 214 s, and 4 s to set up.
+- The manifest `precheck-arms-932156967529748.arms.json` reads back as schema 1, with both arms, their run ids and variants, and distinct
+  digests.
+- **The integrity task, print-only, expanded the comparison to both arms** (one row each, `no_trajectory`, as an oracle trial has none).
+  That's the manifest path on Databricks.
+- No Sandbox 429 or healthcheck error: 0 errored trials and 0 retries in both arms.
+- Cache hits don't apply here: `cap-fix-median` is a local task, which Harbor doesn't cache. Registry suites are refused with arms.
+- One finding, fixed in this PR: the printed log tail carried Harbor's colour codes. Logged arms now run with `NO_COLOR=1`; a single run
+  is unchanged.
+
+**Cleanup:**
+- The scratch volume was deleted, and a read afterwards gives "does not exist".
+- For the roughly 7 minutes it existed (about 08:10 to 08:17 UTC), cap-trial could also read it, since it holds `READ_VOLUME` on
+  `cap_images`. It held only this wheel: the kit's eval code and its own tasks' solutions. No kit Job ran in that window: checked with
+  `jobs list-runs` over every `cap-*` Job, which shows no run started after 07:30 UTC.
+- The `precheck-arms-*` folders and the manifest stay in `harbor_runs` under the precheck convention. They have no table rows, and
+  nothing records `precheck-*` folders.
+
+**The plans** on the PR (bundles CI, 46083dc):
+- core, admin and telemetry 0/0/0;
+- evals 0 to add, 6 to change, 0 to delete: the six Jobs' wheel, the three harbor Jobs' `--kit-commit`, and the regression Job's `arms`.
+- Terraform not triggered.
+
+**After merge:** the acceptance runs in docs/plan.md M16 PR-I, through the deployed Job.
