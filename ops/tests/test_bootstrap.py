@@ -1,6 +1,7 @@
 """ops/bootstrap.py, the bootstrap notebook (M17 PR-4a-1: the release intake and its check; PR-4a-2: the kit's identities and access),
 against a release of this tree with the workspace faked: the volume is a folder, and the client records every write."""
 
+import base64
 import importlib.util
 import inspect
 import json
@@ -80,6 +81,14 @@ class Workspace:
             get_public_workspace_setting=lambda name: SimpleNamespace(effective_boolean_val=SimpleNamespace(value=self.previews[name])))
         self.known_tables = {"other_catalog.traces.unity_gateway_otel_spans"}  # a test adds one in the kit's catalog
         self.extra_schemas: dict[str, list] = {}  # catalog -> [(name, owner)], besides the ones the notebook made
+        self.files: dict[str, bytes] = {}  # workspace files by path (cap-deploy's install record), read with workspace.export
+        self.deploy_jobs: dict[int, dict] = {}  # the Jobs API 2.2's jobs, by ID (install's cap-deploy Job)
+        self.job_acl_extra: list = []  # direct permissions someone added to a Job, besides its owner's
+        self.drop_on_read: str | None = None  # a settings field the Jobs API leaves out when read back
+        self.api_paths: list[str] = []
+        self.jobs_page_size = 0  # when set, jobs/list answers that many a page
+        self.fail_reset = False
+        self.workspace = SimpleNamespace(export=self.export_file)
         self.tables = SimpleNamespace(list=self.list_tables, get=self.table)
         self.missing_models: set[str] = set()
         self.registered_models = SimpleNamespace(get=self.model)
@@ -120,6 +129,13 @@ class Workspace:
         if name != CATALOG:
             raise NotFound(f"no catalog {name}")
         return SimpleNamespace(name=name, owner="catalog-owner", storage_root=self.storage, storage_location=self.storage)
+
+    def export_file(self, path, format=None):
+        if "workspace" in self.refused:
+            raise PermissionDenied(f"a response body about {path}")
+        if path not in self.files:
+            raise NotFound(f"Path ({path}) doesn't exist.")
+        return SimpleNamespace(content=base64.b64encode(self.files[path]).decode())
 
     def list_schemas(self, catalog_name):
         made = [(k.split(".")[1], v) for k, v in self.owners.items() if k.startswith(catalog_name + ".")]
@@ -224,6 +240,38 @@ class Workspace:
         return SimpleNamespace(id=id)
 
     def api(self, method, path, query=None, body=None):
+        self.api_paths.append(f"{method} {path}")
+        if path == "/api/2.2/jobs/list":
+            named = [j for j in self.deploy_jobs.values() if j["settings"]["name"].lower() == query["name"].lower()]
+            if not self.jobs_page_size:
+                return {"jobs": named}
+            start = int(query.get("page_token") or 0)
+            more = start + self.jobs_page_size < len(named)
+            return {"jobs": named[start:start + self.jobs_page_size], "has_more": more,
+                    **({"next_page_token": str(start + self.jobs_page_size)} if more else {})}
+        if path == "/api/2.2/jobs/create":
+            job_id = 1000 + len(self.deploy_jobs)
+            self.deploy_jobs[job_id] = {"job_id": job_id, "creator_user_name": ADMIN, "settings": {**json.loads(json.dumps(body)),
+                                                                                                  "format": "MULTI_TASK"}}
+            self.writes.append(("job create", job_id))
+            return {"job_id": job_id}
+        if path == "/api/2.2/jobs/reset":
+            if self.fail_reset:
+                raise PermissionDenied("User is not allowed to reset job")
+            self.deploy_jobs[body["job_id"]]["settings"] = {**json.loads(json.dumps(body["new_settings"])), "format": "MULTI_TASK"}
+            self.writes.append(("job reset", body["job_id"]))
+            return {}
+        if path == "/api/2.2/jobs/get":
+            job = json.loads(json.dumps(self.deploy_jobs[query["job_id"]]))
+            job["settings"].pop(self.drop_on_read, None)
+            return job
+        found = re.fullmatch(r"/api/2.0/permissions/jobs/(\d+)", path)
+        if found:
+            owner = self.deploy_jobs[int(found[1])]["creator_user_name"]
+            return {"access_control_list": [
+                {"user_name": owner, "all_permissions": [{"permission_level": "IS_OWNER", "inherited": False}]},
+                {"group_name": "admins", "all_permissions": [{"permission_level": "CAN_MANAGE", "inherited": True,
+                                                              "inherited_from_object": ["/jobs/"]}]}] + self.job_acl_extra}
         if path == "/api/ai-gateway/v2/tracing-config/workspace/1234":
             if self.tracing is None:
                 raise NotFound(path)
@@ -333,7 +381,7 @@ def test_the_notebook_is_databricks_notebook_source_and_installs_the_sdk_these_t
     text = (OPS / "bootstrap.py").read_text()
     assert text.startswith("# Databricks notebook source\n")
     pins = re.findall(r"databricks-sdk==[0-9.]+", text)
-    assert pins == [f"databricks-sdk=={databricks.sdk.version.__version__}"]
+    assert set(pins) == {f"databricks-sdk=={databricks.sdk.version.__version__}"} and len(pins) == 2  # the %pip cell and SDK_PIN
     assert pins[0] in (REPO / ".github/workflows/ops-tests.yml").read_text()
 
 
@@ -592,7 +640,8 @@ def test_any_other_workspace_error_is_a_stop_and_the_rows_are_shown(ws, capsys):
 
 # PR-4a-2: the kit's identities and access.
 
-IDENTITY_STEPS = ["sp cap-ci", "sp cap-probe", "sp cap-eval", "sp cap-trial", "admins", "run as", "grant catalog", "secrets schema",
+IDENTITY_STEPS = ["sp cap-ci", "sp cap-probe", "sp cap-eval", "sp cap-trial", "admins", "run as", "manages cap-eval", "grant catalog",
+                  "secrets schema",
                   "secret", "grant schema", "grant secret", "grant volume"]
 
 
@@ -620,6 +669,8 @@ def test_prepare_makes_the_identities_and_their_access_and_records_them(ws, kit)
     _, rules = ws.rule_sets[rule_set_of(ci)]
     assert [(r.role, r.principals) for r in rules] == [(MANAGER.role, MANAGER.principals),
                                                        ("roles/servicePrincipal.user", [f"users/{ADMIN}"])]
+    _, rules = ws.rule_sets[rule_set_of(ev)]  # cap-ci joins cap-eval's managers, beside its creator: Terraform takes the set over later
+    assert [(r.role, r.principals) for r in rules] == [(MANAGER.role, [f"users/{ADMIN}", f"servicePrincipals/{ci}"])]
     assert ws.grants[("catalog", CATALOG, ci)] == {"USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"}
     assert ws.grants[("schema", f"{CATALOG}.cap_secrets", ev)] == {"USE_SCHEMA"}
     assert ws.grants[("secret", f"{CATALOG}.cap_secrets.cap_trial_oauth", ev)] == {"READ_SECRET"}
@@ -1118,11 +1169,11 @@ def test_each_answer_that_isnt_good_shows_the_docs_words_for_it(ws, kit, n, spoi
 def test_check_3_doesnt_count_the_notebooks_own_schemas_and_counts_every_other(ws, kit):
     out, _ = prepared(ws, kit)  # cap_ops and cap_secrets, yours
     assert out["preflight"]["3"] == "OK" and preflight_rows(out, 3)[3]["detail"].endswith("(0 expected): 0")
-    ws.extra_schemas[CATALOG] = [("cap_gateway", app(ws, "cap-ci"))]  # even cap-ci's: the doc's rule, until a re-run needs another
+    ws.extra_schemas[CATALOG] = [("cap_gateway", app(ws, "cap-ci"))]  # even cap-ci's, with no install record (PR-4a-6's re-run rule)
     out, _ = prepared(ws, kit)
     rows = preflight_rows(out, 3)
-    assert out["preflight"]["3"] == "FIX" and rows[1]["detail"].endswith('own: ["cap_gateway"]')
-    assert rows[3]["result"] == "FIX" and rows[3]["detail"].endswith("(0 expected): 1")
+    assert out["preflight"]["3"] == "FIX" and 'own: ["cap_gateway"] (cap-ci\'s cap_gateway counted: no install record at' in rows[1]["detail"]
+    assert rows[3]["result"] == "FIX" and "(0 expected): 1 (cap-ci's cap_gateway counted:" in rows[3]["detail"]
     assert rows[1]["fix"] and not rows[3]["fix"]  # the doc's words once per check
 
 
@@ -1315,3 +1366,356 @@ def test_check_8_asks_for_select_as_the_block_does_and_the_grant_adds_use_schema
     assert out["preflight"]["8"] == "OK"  # the block's jq: SELECT
     assert results["access system.billing"] == "DONE"  # quickstart step 1's grant: USE_SCHEMA and SELECT
     assert ws.grants[("schema", "system.billing", app(ws, "cap-ci"))] == {"USE_SCHEMA"}
+
+
+# PR-4a-5: cap-ci manages cap-eval, so Terraform can take cap-eval's rule set over.
+
+def test_cap_ci_becomes_a_manager_of_cap_eval_in_terraforms_principal_form(ws, kit):
+    out, results = prepared(ws, kit)
+    assert results["manages cap-eval"] == "DONE"
+    ci, ev = app(ws, "cap-ci"), app(ws, "cap-eval")
+    _, rules = ws.rule_sets[rule_set_of(ev)]
+    assert {(r.role, p) for r in rules for p in r.principals} == {(MANAGER.role, f"users/{ADMIN}"), (MANAGER.role, f"servicePrincipals/{ci}")}
+    # main.tf's rule set names cap-ci by data.databricks_service_principal.ci.acl_principal_id, which is this form
+    assert "data.databricks_service_principal.ci.acl_principal_id" in (REPO / "infra/terraform/workspace/main.tf").read_text()
+    writes = list(ws.writes)
+    out, results = prepared(ws, kit)
+    assert results["manages cap-eval"] == "ALREADY" and ws.writes == writes
+
+
+def test_the_manager_rule_keeps_every_rule_and_retries_a_moved_etag(ws, kit):
+    ev = ws.add_sp("cap-eval")
+    other = GrantRule(role="roles/servicePrincipal.user", principals=["groups/eval-runners"])
+    ws.rule_sets[rule_set_of(ev.application_id)] = ("e0", [MANAGER, other])
+    for name in ("cap-ci", "cap-probe", "cap-trial"):
+        ws.add_sp(name)
+    ws.conflicts = 1
+    out, results = prepared(ws, kit, adopt=",".join(app(ws, n) for n in bootstrap.SERVICE_PRINCIPALS))
+    _, rules = ws.rule_sets[rule_set_of(ev.application_id)]
+    assert {(r.role, tuple(r.principals)) for r in rules} == {
+        (MANAGER.role, (f"users/{ADMIN}", f"servicePrincipals/{app(ws, 'cap-ci')}")), (other.role, tuple(other.principals))}
+    assert results["manages cap-eval"] == "DONE"
+
+
+def test_check_says_what_the_manager_rule_would_do_and_writes_nothing(ws, kit):
+    prepared(ws, kit)
+    ev = app(ws, "cap-eval")
+    ws.rule_sets[rule_set_of(ev)] = ("e9", [MANAGER])  # cap-ci's manager rule gone again (Terraform not applied, someone removed it)
+    writes = list(ws.writes)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert results["manages cap-eval"] == "TODO" and ws.writes == writes
+    assert ws.rule_sets[rule_set_of(ev)] == ("e9", [MANAGER])
+
+
+def test_a_refused_read_of_cap_evals_rule_set_is_a_fix_and_the_run_goes_on(ws, kit):
+    """After 2a-3b's apply, cap-eval's rule set is Terraform's. The admin, a workspace admin, can usually still read it, but if not,
+    the identities step mustn't stop before the grants and the secret."""
+    prepared(ws, kit)
+    ev = rule_set_of(app(ws, "cap-eval"))
+    get = ws.get_rule_set
+
+    def refused(name, etag):
+        if name == ev:
+            raise PermissionDenied("not a manager")
+        return get(name, etag)
+
+    ws.account_access_control_proxy = SimpleNamespace(get_rule_set=refused, update_rule_set=ws.update_rule_set)
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "manages cap-eval")
+    assert row["result"] == "FIX" and "Terraform's" in row["fix"] and "main.tf" in row["fix"]
+    assert results["run as"] == "ALREADY" and results["grant catalog"] == "ALREADY" and results["secret"] == "ALREADY"
+    assert "stopped" not in results
+
+
+def test_the_rule_rows_read_as_sentences(ws, kit):
+    out, _ = prepared(ws, kit)
+    out, _ = prepared(ws, kit)
+    details = {r["step"]: r["detail"] for r in out["rows"]}
+    assert details["run as"] == "you hold roles/servicePrincipal.user on cap-ci"
+    assert details["manages cap-eval"] == "cap-ci holds roles/servicePrincipal.manager on cap-eval"
+
+
+def test_a_refused_write_of_cap_evals_rule_set_is_a_fix_too(ws, kit):
+    prepared(ws, kit)
+    ev = rule_set_of(app(ws, "cap-eval"))
+    ws.rule_sets[ev] = ("e5", [MANAGER])  # cap-ci not a manager yet
+    update = ws.update_rule_set
+
+    def refused(name, rule_set):
+        if name == ev:
+            raise PermissionDenied("not a manager")
+        return update(name, rule_set)
+
+    ws.account_access_control_proxy = SimpleNamespace(get_rule_set=ws.get_rule_set, update_rule_set=refused)
+    out, results = prepared(ws, kit)
+    assert results["manages cap-eval"] == "FIX" and "stopped" not in results and ws.rule_sets[ev] == ("e5", [MANAGER])
+
+
+# Check 3 on a re-run (PR-4a-6): bundles/core's schemas, cap-ci's, left out when this environment's install record exists.
+
+def install_record(release="03401a84ccc74e62954ffe5d2f5d86d5da11566c3ecbbc2b4ca6bcc669edd10d", env="prod", status="started") -> bytes:
+    return json.dumps({"environment": env, "release": release, "commit": "c" * 40, "status": status,
+                       "started_at": "2026-11-23T18:41:09Z", "finished_at": None}).encode()
+
+
+def reinstalled(ws, kit, extra=(), owner=None):
+    """A prepare run, then core's seven schemas as cap-deploy's first deploy leaves them (cap-ci's, unless owner says otherwise)."""
+    prepared(ws, kit)
+    ci = app(ws, "cap-ci")
+    ws.extra_schemas[CATALOG] = [(s, owner or ci) for s in bootstrap.KIT_SCHEMAS] + list(extra)
+    return ci, f"/Workspace/Users/{ci}/.cap-deploy/install.json"
+
+
+def test_a_rerun_of_this_install_doesnt_count_cores_schemas_cap_ci_owns(ws, kit):
+    ci, at = reinstalled(ws, kit)
+    ws.files[at] = install_record()
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "OK"
+    assert rows[1]["detail"].startswith("schemas besides information_schema, default and the bootstrap's own: []")
+    left_out = f"(left out as this install's, cap-ci's: {', '.join(sorted(bootstrap.KIT_SCHEMAS))}; its record {at}: release 03401a84ccc7, started)"
+    assert rows[1]["detail"].endswith(left_out) and rows[3]["detail"] == f"cap_* schemas besides the bootstrap's own (0 expected): 0 {left_out}"
+
+
+@pytest.mark.parametrize("case, why", [
+    ("no record", "no install record at"),
+    ("another environment", "is environment dev's install record, not prod's"),
+    ("unreadable", "can't be read (PermissionDenied)"),
+    ("not JSON", "isn't an install record"),
+    ("not a record", "isn't an install record"),
+    ("not base64", "isn't an install record"),
+    ("unknown status", "isn't an install record"),
+])
+def test_without_this_environments_install_record_cores_schemas_still_count(ws, kit, case, why):
+    ci, at = reinstalled(ws, kit)
+    if case == "another environment":
+        ws.files[at] = install_record(env="dev")
+    elif case == "unreadable":
+        ws.files[at] = install_record()
+        ws.refused.add("workspace")
+    elif case == "not JSON":
+        ws.files[at] = b"{nope"
+    elif case == "not a record":
+        ws.files[at] = json.dumps({"environment": "prod"}).encode()
+    elif case == "not base64":
+        ws.workspace = SimpleNamespace(export=lambda path, format=None: SimpleNamespace(content="not base64!"))
+    elif case == "unknown status":
+        ws.files[at] = install_record(status="done")
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and rows[3]["detail"].startswith("cap_* schemas besides the bootstrap's own (0 expected): 7 ")
+    assert f"(cap-ci's {', '.join(sorted(bootstrap.KIT_SCHEMAS))} counted: " in rows[1]["detail"] and why in rows[1]["detail"]
+    assert at in rows[1]["detail"] and "response body" not in json.dumps(out)
+
+
+def test_only_cores_schemas_that_cap_ci_owns_are_left_out(ws, kit):
+    ci, at = reinstalled(ws, kit, extra=[("cap_extra", None), ("cap_gateway", "someone")])
+    ws.extra_schemas[CATALOG][-2] = ("cap_extra", ci)  # cap-ci's, but not one of core's
+    ws.files[at] = install_record()
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and rows[1]["detail"].startswith('schemas besides information_schema, default and the '
+                                                                            'bootstrap\'s own: ["cap_extra", "cap_gateway"]')
+    assert rows[3]["detail"].startswith("cap_* schemas besides the bootstrap's own (0 expected): 2 ")
+
+
+def test_someone_elses_schemas_of_cores_names_are_counted_with_no_record_read(ws, kit):
+    _, at = reinstalled(ws, kit, owner="another-installs-ci")
+    ws.files[at] = install_record()
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and "left out" not in rows[1]["detail"] and "counted" not in rows[1]["detail"]
+
+
+def test_the_record_is_looked_for_in_the_stored_kit_yamls_kit_folder_or_else_cap_cis_home(ws, kit):
+    ci, home = reinstalled(ws, kit)
+    stored = inbox(ws) / "config" / "prod" / "kit.yaml"
+    assert f'kit_folder: "/Workspace/Users/{ci}"' in stored.read_text()  # what the notebook renders: cap-ci's home
+    elsewhere = "/Workspace/Users/kit-admin/kit"
+    stored.write_text(stored.read_text().replace(f'kit_folder: "/Workspace/Users/{ci}"', f'kit_folder: "{elsewhere}"'))
+    ws.files[home] = install_record()  # at cap-ci's home, which this kit.yaml doesn't name: not this install's
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "FIX" and f"no install record at {elsewhere}/.cap-deploy/install.json" in preflight_rows(out, 3)[1]["detail"]
+
+    ws.files[f"{elsewhere}/.cap-deploy/install.json"] = install_record()
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "OK"
+
+    stored.unlink()  # no stored kit.yaml (it's rendered after pre-flight): cap-ci's home, which the render names
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "OK" and f"its record {home}" in preflight_rows(out, 3)[1]["detail"]
+
+
+def test_a_first_run_reads_no_install_record_even_with_cores_schemas_there(ws, kit):
+    """Before the identities step has run there's no cap-ci to own anything, so nothing is left out and no record is read."""
+    calls = []
+    ws.workspace = SimpleNamespace(export=lambda path, format=None: calls.append(path))
+    ws.extra_schemas[CATALOG] = [(s, "someones-ci") for s in bootstrap.KIT_SCHEMAS]
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "FIX" and preflight_rows(out, 3)[3]["detail"] == "cap_* schemas besides the bootstrap's own (0 expected): 7"
+    assert calls == []
+
+
+def test_a_stored_kit_yaml_without_a_kit_folder_line_looks_in_cap_cis_home(ws, kit):
+    ci, home = reinstalled(ws, kit)
+    stored = inbox(ws) / "config" / "prod" / "kit.yaml"
+    stored.write_text("\n".join(line for line in stored.read_text().splitlines() if not line.startswith("kit_folder:")) + "\n")
+    ws.files[home] = install_record()
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "OK" and f"its record {home}" in preflight_rows(out, 3)[1]["detail"]
+
+
+def test_a_schema_listing_that_fails_reads_no_record_and_the_lines_name_the_error(ws, kit):
+    _, at = reinstalled(ws, kit)
+    ws.files[at] = install_record()
+    calls = []
+    ws.workspace = SimpleNamespace(export=lambda path, format=None: calls.append(path))
+
+    def refused(catalog_name):
+        raise PermissionDenied("User does not have USE_CATALOG on the catalog")  # every pre-flight line names its error's first line (failed())
+    ws.schemas = SimpleNamespace(get=ws.schemas.get, create=ws.schemas.create, list=refused)
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and rows[1]["detail"].startswith("schemas besides information_schema, default and the "
+                                                                            "bootstrap's own: PermissionDenied: User does not have")
+    assert "left out" not in json.dumps(rows) and "counted:" not in json.dumps(rows) and calls == []
+
+
+def test_the_kits_schemas_and_the_record_are_cores_and_cap_deploys():
+    core = re.findall(r"^\s+name: (cap_\w+)$", (REPO / "bundles/core/resources/schemas.yml").read_text(), re.M)
+    assert sorted(core) == sorted(bootstrap.KIT_SCHEMAS) and len(core) == 7
+    assert re.search(r'^RECORD = "(.*)"$', (OPS / "cap_kit_ops/deploy.py").read_text(), re.M)[1] == bootstrap.INSTALL_RECORD
+
+
+# install, part one (PR-4b-1): the cap-deploy Job, made or reset from the stored release, never started.
+
+INSTALL_TRACE = f"{CATALOG}.default.unity_gateway_otel_spans"
+
+
+def installed_job(ws, kit, **widgets):
+    """prepare with a trace table typed (so nothing is left to fix), then install with the same widgets."""
+    ws.known_tables.add(INSTALL_TRACE)
+    widgets.setdefault("trace_table", INSTALL_TRACE)
+    prepared(ws, kit, **widgets)
+    widgets.setdefault("confirm", "yes")
+    widgets.setdefault("warehouse", "wh1")
+    return run(ws, mode="install", release=kit["anchor"], source=notebook(kit), **widgets)
+
+
+def test_install_makes_the_deploy_job_from_the_stored_release_and_starts_nothing(ws, kit):
+    out, results = installed_job(ws, kit)
+
+    assert results["deploy job"] == "DONE" and results["deploy job access"] == "OK" and results["deploy start"] == "INFO"
+    assert "stopped" not in results and [w for w in ws.writes if w[0].startswith("job")] == [("job create", 1000)]
+    settings = ws.deploy_jobs[1000]["settings"]
+    releases = f"{ws.root}/{CATALOG}/cap_ops/releases".replace(str(ws.root), "/Volumes")
+    folder = f"{releases}/{kit['anchor']}"
+    wheel = next(n for n in out["stored"] if n.endswith(".whl"))
+    assert settings["name"] == "cap-deploy-prod" and settings["tags"] == {"cap_kit": "bootstrap", "cap_env": "prod"}
+    assert settings["run_as"] == {"service_principal_name": app(ws, "cap-ci")}
+    assert settings["max_concurrent_runs"] == 1 and settings["queue"] == {"enabled": True} and settings["timeout_seconds"] == 3600
+    assert settings["environments"] == [{"environment_key": "deploy", "spec": {
+        "environment_version": "4", "dependencies": [f"{folder}/{wheel}", "databricks-sdk==0.168.0"]}}]
+    task = settings["tasks"][0]
+    assert len(settings["tasks"]) == 1 and task["disable_auto_optimization"] is True and task["timeout_seconds"] == 3600
+    assert task["python_wheel_task"] == {"package_name": "cap_kit_ops", "entry_point": "run", "parameters": [
+        "--release-zip", f"{folder}/cap-kit-{kit['commit'][:12]}.zip", "--release", kit["anchor"], "--env", "prod", "--mode", "bootstrap",
+        "--config", f"{releases}/config/prod"]}
+    assert wheel == f"cap_kit_ops-0.1.0+{kit['commit'][:12]}-py3-none-any.whl"
+    assert not any("run-now" in p or "runs/submit" in p for p in ws.api_paths)  # nothing is started
+
+
+def test_install_again_resets_the_job_it_made_to_the_spec(ws, kit):
+    installed_job(ws, kit)
+    ws.deploy_jobs[1000]["settings"]["max_concurrent_runs"] = 5  # changed by hand since
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+
+    assert results["deploy job"] == "DONE" and "reset to this release's spec" in next(r for r in out["rows"] if r["step"] == "deploy job")["detail"]
+    assert list(ws.deploy_jobs) == [1000] and ws.deploy_jobs[1000]["settings"]["max_concurrent_runs"] == 1
+    assert [w for w in ws.writes if w[0].startswith("job")] == [("job create", 1000), ("job reset", 1000)]
+
+
+def test_install_before_prepare_has_made_everything_stops_and_makes_no_job(ws, kit):
+    ready(ws, kit)
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1")
+
+    assert results["stopped"] == "STOP" and "install needs everything prepare makes, in place: run prepare" in out["rows"][-1]["detail"]
+    assert "store (TODO)" in out["rows"][-1]["detail"] and ws.deploy_jobs == {}
+
+
+@pytest.mark.parametrize("creator, tags, message", [
+    ("someone@example.invalid", {"cap_kit": "bootstrap"}, "made by someone@example.invalid), and this notebook didn't make it"),
+    (ADMIN, {}, f"made by {ADMIN}), and this notebook didn't make it"),
+])
+def test_a_job_of_that_name_this_notebook_didnt_make_stops_install(ws, kit, creator, tags, message):
+    ws.deploy_jobs[7] = {"job_id": 7, "creator_user_name": creator, "settings": {"name": "cap-deploy-prod", "tags": tags}}
+    out, results = installed_job(ws, kit)
+
+    assert results["stopped"] == "STOP" and message in out["rows"][-1]["detail"]
+    assert not [w for w in ws.writes if w[0].startswith("job")] and ws.deploy_jobs[7]["settings"] == {"name": "cap-deploy-prod", "tags": tags}
+
+
+@pytest.mark.parametrize("page_size", [0, 1])
+def test_two_jobs_of_that_name_stop_install(ws, kit, page_size):
+    ws.jobs_page_size = page_size  # 1: the second is on the next page
+    for i in (7, 8):
+        ws.deploy_jobs[i] = {"job_id": i, "creator_user_name": ADMIN, "settings": {"name": "CAP-deploy-prod", "tags": {"cap_kit": "bootstrap"}}}
+    out, results = installed_job(ws, kit)
+
+    assert results["stopped"] == "STOP" and "2 Jobs are named cap-deploy-prod" in out["rows"][-1]["detail"]
+    assert not [w for w in ws.writes if w[0].startswith("job")]
+
+
+def test_a_job_that_doesnt_read_back_as_the_spec_stops_install(ws, kit):
+    ws.drop_on_read = "run_as"
+    out, results = installed_job(ws, kit)
+
+    assert results["stopped"] == "STOP" and "doesn't read back as this release's spec" in out["rows"][-1]["detail"]
+    assert "deploy job" not in results
+
+
+@pytest.mark.parametrize("entry, named", [
+    ({"group_name": "users", "all_permissions": [{"permission_level": "CAN_MANAGE_RUN", "inherited": False}]}, "users: CAN_MANAGE_RUN"),
+    ({"service_principal_name": "app-sp", "all_permissions": [{"permission_level": "CAN_VIEW", "inherited": False}]}, "app-sp: CAN_VIEW"),
+    ({"user_name": "dev@example.invalid", "all_permissions": [{"permission_level": "CAN_MANAGE", "inherited": False}]},
+     "dev@example.invalid: CAN_MANAGE"),
+])
+def test_anyone_but_you_on_the_jobs_permissions_stops_install(ws, kit, entry, named):
+    ws.job_acl_extra = [entry]
+    out, results = installed_job(ws, kit)
+
+    assert results["deploy job"] == "DONE" and results["stopped"] == "STOP"
+    assert "only you may manage or run it" in out["rows"][-1]["detail"] and named in out["rows"][-1]["detail"]
+
+
+def test_an_inherited_permission_isnt_counted(ws, kit):
+    ws.job_acl_extra = [{"group_name": "ops", "all_permissions": [{"permission_level": "CAN_VIEW", "inherited": True}]}]
+    _, results = installed_job(ws, kit)
+    assert results["deploy job access"] == "OK" and "stopped" not in results
+
+
+def test_a_refused_reset_stops_install_with_the_errors_class(ws, kit):
+    installed_job(ws, kit)
+    ws.fail_reset = True
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+    assert results["stopped"] == "STOP" and "a workspace call failed (PermissionDenied)" in out["rows"][-1]["detail"]
+    assert "deploy job" not in results and [w for w in ws.writes if w[0].startswith("job")] == [("job create", 1000)]
+
+
+def test_holds_takes_the_apis_defaults_and_nothing_less():
+    spec = {"a": 1, "b": {"c": [1, {"d": 2}]}}
+    assert bootstrap.holds({"a": 1, "x": 0, "b": {"c": [1, {"d": 2, "e": 3}], "y": 1}}, spec)
+    assert not bootstrap.holds({"a": 1, "b": {"c": [1]}}, spec) and not bootstrap.holds({"b": {"c": [1, {"d": 2}]}}, spec)
+    assert not bootstrap.holds({"a": "1", "b": {"c": [1, {"d": 2}]}}, spec)
+
+
+def test_the_jobs_sdk_pin_is_the_notebooks():
+    text = (OPS / "bootstrap.py").read_text()
+    assert re.findall(r"^# MAGIC %pip install -q (databricks-sdk==[0-9.]+)$", text, re.M) == [bootstrap.SDK_PIN]

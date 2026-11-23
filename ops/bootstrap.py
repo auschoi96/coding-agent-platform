@@ -21,6 +21,7 @@
 # MAGIC - **cap-ci's access:**
 # MAGIC   - cap-ci joins the workspace `admins` group;
 # MAGIC   - you get `servicePrincipal.user` on cap-ci, so you can start runs as cap-ci;
+# MAGIC   - cap-ci gets `servicePrincipal.manager` on cap-eval, whose rule set Terraform takes over;
 # MAGIC   - cap-ci gets its grants on the catalog and read access to the release volume.
 # MAGIC - **`<catalog>.cap_secrets`:** it holds cap-trial's OAuth secret, minted straight into it and shown nowhere, which cap-eval can read.
 # MAGIC - **The grants a metastore admin makes** (quickstart step 1), each only if it's missing: cap-ci reads `system.ai_gateway`,
@@ -32,6 +33,10 @@
 # MAGIC **env** names the environment (default `prod`). **account** is needed only if the notebook asks: the workspace usually says its own.
 # MAGIC
 # MAGIC The default mode, `check`, only reads. It says what's there and what `prepare` would do.
+# MAGIC
+# MAGIC Once `prepare` has made everything, mode `install` makes the Job `cap-deploy-<env>`, which runs cap-deploy as cap-ci from the
+# MAGIC stored release, and only you may manage or run. It first checks, as `check` does, that everything `prepare` makes is in place,
+# MAGIC and stops if anything isn't. Starting the Job, and watching its run, come with the next release of this notebook.
 
 # COMMAND ----------
 
@@ -68,13 +73,20 @@ from google.protobuf.timestamp_pb2 import Timestamp
 
 SCHEMA, VOLUME = "cap_ops", "releases"
 SECRETS, TRIAL_SECRET = "cap_secrets", "cap_trial_oauth"
+# bundles/core/resources/schemas.yml's schemas, and cap-deploy's install record under the kit folder (ops/cap_kit_ops/deploy.py RECORD),
+# which cap-deploy writes before its first stage: on a re-run, pre-flight check 3 doesn't count the install's own. Tests keep both equal.
+KIT_SCHEMAS = ("cap_gateway", "cap_obs", "cap_traces", "cap_skills_beta", "cap_skills_stable", "cap_evals", "cap_images")
+INSTALL_RECORD = ".cap-deploy/install.json"
 SERVICE_PRINCIPALS = ["cap-ci", "cap-probe", "cap-eval", "cap-trial"]
 CI_CATALOG_GRANTS = ["USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"]  # dev's, read 2026-11-22
 RUN_AS_ROLE = "roles/servicePrincipal.user"
+MANAGER_ROLE = "roles/servicePrincipal.manager"
 SECRET_DAYS, SECRET_WARN_DAYS = 90, 14
 ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # cap-deploy's, which is infra/terraform/workspace's
 ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-MODES = ["check", "prepare"]
+MODES = ["check", "prepare", "install"]
+SDK_PIN = "databricks-sdk==0.168.0"  # the %pip cell's, which cap-deploy's Job installs too (a test keeps them equal)
+DEPLOY_JOB_TIMEOUT = 3600  # s, queue time included: each stage's first deploy took at most 255 s on the scratch workspace (PR-4b-1)
 # An environment's inputs: cap-deploy's --config takes exactly these from releases/config/<env>/ (ops/cap_kit_ops/deploy.py INPUTS).
 INPUT_FILES = ["kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json"]
 KIT_SERVICES = re.compile(r"[.]cap_gateway[.]coding_(default|fast|codex)$")  # the quickstart's jq filter: the kit's three services
@@ -411,39 +423,64 @@ def in_admins(client, ci: dict, write: bool, rows: list, save) -> None:
     step(rows, "admins", "DONE", "added cap-ci to admins")
 
 
-def run_as_rule(client, account: str, ci: dict, admin: str, write: bool, rows: list) -> None:
-    """The admin's servicePrincipal.user on cap-ci, so the admin can submit a run as cap-ci: in 4a, the admin's run_as is the approval
-    (plan, "PR-2 splits"), until PR-2b's approvals table. The rule set is read, merged and written back by its etag, so every rule
-    already there (the Manager rule) stays, and a change in between is retried. The principal is users/<email>, as dev's Terraform
-    applies it on cap-eval's rule set (infra/terraform/workspace/main.tf, eval_job_deployers). No Terraform manages cap-ci's."""
-    name = f"accounts/{account}/servicePrincipals/{ci['application_id']}/ruleSets/default"
-    principal = f"users/{admin}"
+def sp_role(client, account: str, sp: dict, sp_name: str, role: str, principal: str, who: str, label: str, write: bool, rows: list,
+            denied: str = "") -> None:
+    """A role on one of the kit's SPs for a principal, merged into the SP's rule set: read, merged and written back by its etag, so
+    every rule already there stays (the creator's Manager rule), and a change in between is retried. A refused read or write stops
+    the run, unless `denied` gives the FIX row's words for it instead."""
+    name = f"accounts/{account}/servicePrincipals/{sp['application_id']}/ruleSets/default"
     proxy = client.account_access_control_proxy
+    holds, lacks = ("hold", "don't hold") if who == "you" else ("holds", "doesn't hold")
+
+    def refused(what: str) -> None:
+        if not denied:
+            raise Stop(f"you can't {what} {sp_name}'s rule set: a service principal's manager or an account admin can")
+        step(rows, label, "FIX", f"you can't {what} {sp_name}'s rule set, so whether {who} {holds} {role} on it isn't known", denied)
+
     for _ in range(3):
         try:
             current = proxy.get_rule_set(name=name, etag="")
         except PermissionDenied:
-            raise Stop("you can't read cap-ci's rule set: a service principal's manager or an account admin can") from None
+            return refused("read")
         rules = list(current.grant_rules or [])
-        if any(r.role == RUN_AS_ROLE and principal in (r.principals or []) for r in rules):
-            step(rows, "run as", "ALREADY", f"you hold {RUN_AS_ROLE} on cap-ci")
+        if any(r.role == role and principal in (r.principals or []) for r in rules):
+            step(rows, label, "ALREADY", f"{who} {holds} {role} on {sp_name}")
             return
         if not write:
-            step(rows, "run as", "TODO", f"you don't hold {RUN_AS_ROLE} on cap-ci", "Run with mode prepare: it grants it.")
+            step(rows, label, "TODO", f"{who} {lacks} {role} on {sp_name}", "Run with mode prepare: it grants it.")
             return
-        merged = [GrantRule(role=r.role, principals=list(r.principals or []) + ([principal] if r.role == RUN_AS_ROLE else []))
-                  for r in rules]
-        if not any(r.role == RUN_AS_ROLE for r in rules):
-            merged.append(GrantRule(role=RUN_AS_ROLE, principals=[principal]))
+        merged = [GrantRule(role=r.role, principals=list(r.principals or []) + ([principal] if r.role == role else [])) for r in rules]
+        if not any(r.role == role for r in rules):
+            merged.append(GrantRule(role=role, principals=[principal]))
         try:
             proxy.update_rule_set(name=name, rule_set=RuleSetUpdateRequest(name=name, etag=current.etag, grant_rules=merged))
         except (ResourceConflict, Aborted):  # most likely a moved etag (409 covers other conflicts too): read it again, three times
             continue
         except PermissionDenied:
-            raise Stop("you can't change cap-ci's rule set: a service principal's manager or an account admin can") from None
-        step(rows, "run as", "DONE", f"granted you {RUN_AS_ROLE} on cap-ci, keeping its {len(rules)} rule(s)")
+            return refused("change")
+        step(rows, label, "DONE", f"granted {who} {role} on {sp_name}, keeping its {len(rules)} rule(s)")
         return
-    raise Stop("cap-ci's rule set changed three times while this step ran: run prepare again")
+    raise Stop(f"{sp_name}'s rule set changed three times while this step ran: run prepare again")
+
+
+def run_as_rule(client, account: str, ci: dict, admin: str, write: bool, rows: list) -> None:
+    """The admin's servicePrincipal.user on cap-ci, so the admin can submit a run as cap-ci: in 4a, the admin's run_as is the approval
+    (plan, "PR-2 splits"), until PR-2b's approvals table. The principal is users/<email>, as dev's Terraform applies it on cap-eval's
+    rule set (infra/terraform/workspace/main.tf, eval_job_deployers). No Terraform manages cap-ci's."""
+    sp_role(client, account, ci, "cap-ci", RUN_AS_ROLE, f"users/{admin}", "you", "run as", write, rows)
+
+
+def eval_manager_rule(client, account: str, ci: dict, eval_sp: dict, write: bool, rows: list) -> None:
+    """cap-ci's servicePrincipal.manager on cap-eval: quickstart step 1's "make cap-ci a manager of cap-eval". Terraform's
+    databricks_access_control_rule_set.eval (infra/terraform/workspace/main.tf) takes cap-eval's rule set over, and cap-ci can only
+    write it as one of its managers. That resource is authoritative: its apply sets the rules to Terraform's (cap-ci as manager and
+    user), so the creator's Manager rule this keeps goes then, as on dev. The principal is the form Terraform writes for an SP
+    (dev's Terraform-managed rule set holds servicePrincipals/<cap-ci's application ID>, read 2026-11-23). After that apply the set is
+    Terraform's, so a refused read or write is a FIX row, not a stop: the rest of the identities step still runs."""
+    sp_role(client, account, eval_sp, "cap-eval", MANAGER_ROLE, f"servicePrincipals/{ci['application_id']}", "cap-ci", "manages cap-eval",
+            write, rows, denied="After Terraform's apply, cap-eval's rule set is Terraform's (infra/terraform/workspace/main.tf, "
+                                "databricks_access_control_rule_set.eval: cap-ci manages it). Before that apply, an account admin or "
+                                "a manager of cap-eval makes cap-ci its manager.")
 
 
 def privileges(client, securable: str, full_name: str, principal: str) -> set[str]:
@@ -557,6 +594,7 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
     if write:
         save()  # a found membership is recorded too
     run_as_rule(client, account, ci, me.user_name, write, rows)
+    eval_manager_rule(client, account, ci, sps["cap-eval"], write, rows)
     grant(client, "catalog", catalog, ci["application_id"], "cap-ci", CI_CATALOG_GRANTS, write, rows)
     if admin_schema(client, catalog, SECRETS, me.user_name, write, rows, "secrets schema"):
         secret = trial_secret(client, catalog, sps["cap-trial"], write, rows, token_check, now)
@@ -753,11 +791,40 @@ def lacks(client, securable: str, full_name: str, principal: str, wanted: list[s
     return [] if "ALL_PRIVILEGES" in have else [p for p in wanted if p not in have]
 
 
-def preflight(client, me, catalog: str, trace: str, ci_app: str | None, table: dict, rows: list, result: dict) -> None:
+def kit_folder_of(inbox: Path, env: str, ci_app: str) -> str:
+    """The environment's kit folder: the stored kit.yaml's line (this notebook renders every string quoted), or cap-ci's home, which is
+    what it renders, when there's no stored kit.yaml yet."""
+    kit = inbox / "config" / env / "kit.yaml"
+    found = re.search(r'^kit_folder: "([^"]+)"$', kit.read_text(encoding="utf-8"), re.M) if kit.is_file() else None
+    return found[1] if found else f"/Workspace/Users/{ci_app}"
+
+
+def install_of(client, path: str, env: str) -> tuple[dict | None, str]:
+    """This environment's install record, read as you, or None and why not (an error's class only)."""
+    try:
+        content = client.workspace.export(path, format=ExportFormat.AUTO).content
+    except NotFound:
+        return None, f"no install record at {path}"
+    except DatabricksError as error:
+        return None, f"{path} can't be read ({type(error).__name__})"
+    try:
+        record = json.loads(base64.b64decode(content or "", validate=True).decode("utf-8"))
+    except ValueError:
+        return None, f"{path} isn't an install record"
+    if not isinstance(record, dict) or not isinstance(record.get("release"), str) or record.get("status") not in ("started", "finished"):
+        return None, f"{path} isn't an install record"
+    if record.get("environment") != env:
+        return None, f"{path} is environment {record.get('environment')}'s install record, not {env}'s"
+    return record, ""
+
+
+def preflight(client, me, catalog: str, trace: str, ci_app: str | None, table: dict, rows: list, result: dict, env: str = "",
+              record_at: str | None = None) -> None:
     """docs/prerequisites.md's pre-flight checks, read only: one row per line its block prints (a loop's line once per item), each
     judged as the block's jq judges it. Each check that isn't good shows the doc's own words for it, once. Where they differ from the
     block, and the doc's table says so: check 3 doesn't count this notebook's own cap_ops and cap_secrets, which must exist before the
-    release can be uploaded; and checks 8 and 14 read cap-ci's own access once the record names it (account users' before then, as
+    release can be uploaded, nor, on a re-run, bundles/core's schemas when cap-ci owns them and this environment's install record (at
+    record_at) exists; and checks 8 and 14 read cap-ci's own access once the record names it (account users' before then, as
     the block does), so a grant made to cap-ci shows. Checks 8, 14 and 15 ask for SELECT, as the block does; step1_access grants
     quickstart step 1's fuller list."""
     found: dict[int, str] = {}
@@ -767,14 +834,14 @@ def preflight(client, me, catalog: str, trace: str, ci_app: str | None, table: d
         step(rows, f"pre-flight {n}", outcome, detail, f"{table[n][1]} (Good: {table[n][0]}.)" if explain else "")
         found[n] = max(found.get(n, "OK"), outcome, key=["OK", "INFO", "FIX"].index)
 
-    def answer(n: int, what: str, ask, good=lambda a: True, otherwise="FIX") -> None:
+    def answer(n: int, what: str, ask, good=lambda a: True, otherwise="FIX", note: str = "") -> None:
         """One line of the doc's block: what ask() answers, OK when good, else otherwise. A refused call is FIX, naming the error."""
         try:
             a = ask()
         except DatabricksError as error:
             row(n, "FIX", f"{what}: {failed(error)}")
             return
-        row(n, "OK" if good(a) else otherwise, f"{what}: {json.dumps(a) if isinstance(a, (bool, list, dict)) else a}")
+        row(n, "OK" if good(a) else otherwise, f"{what}: {json.dumps(a) if isinstance(a, (bool, list, dict)) else a}{note}")
 
     who = "cap-ci" if ci_app else "account users"
     reader = ci_app or "account users"
@@ -798,11 +865,26 @@ def preflight(client, me, catalog: str, trace: str, ci_app: str | None, table: d
         c = client.catalogs.get(catalog)
         return {"owner": c.owner, "storage_root": c.storage_root, "storage_location": c.storage_location}
     answer(3, f"catalog {catalog}", catalog_storage, lambda c: bool(c["storage_root"] or c["storage_location"]))
+    installed, note = [], ""  # a re-run: bundles/core's schemas that cap-ci owns, left out when this environment's install record exists
+    if ci_app and record_at:
+        try:
+            ci_owned = sorted(s.name for s in client.schemas.list(catalog_name=catalog) if s.name in KIT_SCHEMAS and s.owner == ci_app)
+        except DatabricksError:
+            ci_owned = []  # the lines below name the error
+        if ci_owned:
+            record, why = install_of(client, record_at, env)
+            if record:
+                installed = ci_owned
+                note = (f" (left out as this install's, cap-ci's: {', '.join(ci_owned)}; its record {record_at}: release "
+                        f"{record['release'][:12]}, {record['status']})")
+            else:
+                note = f" (cap-ci's {', '.join(ci_owned)} counted: {why})"
+
     def schemas():  # besides this notebook's own: cap_ops and cap_secrets, yours (admin_schema stops on anyone else's)
         return sorted(s.name for s in client.schemas.list(catalog_name=catalog)
-                      if not (s.name in (SCHEMA, SECRETS) and s.owner == me.user_name))
+                      if not (s.name in (SCHEMA, SECRETS) and s.owner == me.user_name) and not (s.name in installed and s.owner == ci_app))
     answer(3, "schemas besides information_schema, default and the bootstrap's own",
-           lambda: [n for n in schemas() if n not in ("information_schema", "default")], lambda s: not s)
+           lambda: [n for n in schemas() if n not in ("information_schema", "default")], lambda s: not s, note=note)
     detected, _ = traced_table(client, str(client.get_workspace_id()))
     spans = [t[: -len("spans")] for t in (detected, trace) if t and t.endswith("_otel_spans")]
 
@@ -814,7 +896,7 @@ def preflight(client, me, catalog: str, trace: str, ci_app: str | None, table: d
         return sum(1 for n in names if not any(n.startswith(p) for p in spans))
     answer(3, "tables in default other than the trace table (0 expected)", default_tables, lambda n: n == 0)
     answer(3, "cap_* schemas besides the bootstrap's own (0 expected)", lambda: sum(1 for n in schemas() if n.startswith("cap_")),
-           lambda n: n == 0)
+           lambda n: n == 0, note=note)
 
     for m in MODELS:
         try:
@@ -984,7 +1066,9 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
         else:
             step(rows, "notebook", "OK", f"this notebook is the release's {NOTEBOOK}")
         ci = read_record(inbox / "config" / env / "identities.json").get("service_principals", {}).get("cap-ci") or {}
-        preflight(client, me, catalog, trace, ci.get("application_id"), preflight_table(checked["kit"]), rows, result)
+        ci_app = ci.get("application_id")
+        record_at = f"{kit_folder_of(inbox, env, ci_app).rstrip('/')}/{INSTALL_RECORD}" if ci_app else None
+        preflight(client, me, catalog, trace, ci_app, preflight_table(checked["kit"]), rows, result, env, record_at)
         folder = inbox / anchor
         wheel = checked["wheel"]
         content = wheel_content(wheel)
@@ -999,6 +1083,89 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
             waiting = step1_access(client, me, write, catalog, record["service_principals"]["cap-ci"]["application_id"], trace,
                                    widgets["confirm"], rows)
             env_inputs(client, me, write, catalog, env, record, widgets, checked["kit"], inbox, rows, result, waiting)
+
+
+def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, wheel_name: str) -> dict:
+    """The cap-deploy Job's settings (Jobs API 2.2), from the stored release: cap-deploy's wheel from releases/<anchor>/ on serverless
+    environment 4 (Python 3.12, which the wheel needs), run as cap-ci in bootstrap mode with the environment's inputs from
+    releases/config/<env>/. One run at a time, the rest queued: two deploys at once could interleave their saved plans (gap 79)."""
+    releases = f"/Volumes/{catalog}/{SCHEMA}/{VOLUME}"
+    return {
+        "name": f"cap-deploy-{env}",
+        "tags": {"cap_kit": "bootstrap", "cap_env": env},
+        "run_as": {"service_principal_name": ci_app},
+        "max_concurrent_runs": 1,
+        "queue": {"enabled": True},
+        "timeout_seconds": DEPLOY_JOB_TIMEOUT,
+        "environments": [{"environment_key": "deploy", "spec": {
+            "environment_version": "4", "dependencies": [f"{releases}/{anchor}/{wheel_name}", SDK_PIN]}}],
+        "tasks": [{"task_key": "cap_deploy", "environment_key": "deploy", "disable_auto_optimization": True,
+                   "timeout_seconds": DEPLOY_JOB_TIMEOUT,
+                   "python_wheel_task": {"package_name": "cap_kit_ops", "entry_point": "run", "parameters": [
+                       "--release-zip", f"{releases}/{anchor}/{zip_name}", "--release", anchor, "--env", env,
+                       "--mode", "bootstrap", "--config", f"{releases}/config/{env}"]}}],
+    }
+
+
+def holds(actual, wanted) -> bool:
+    """Whether the Jobs API's settings hold every field the spec sets (the API adds its own defaults)."""
+    if isinstance(wanted, dict):
+        return isinstance(actual, dict) and all(k in actual and holds(actual[k], v) for k, v in wanted.items())
+    if isinstance(wanted, list):
+        return isinstance(actual, list) and len(actual) == len(wanted) and all(holds(a, w) for a, w in zip(actual, wanted))
+    return actual == wanted
+
+
+def install_job(client, me, catalog: str, env: str, rows: list, result: dict) -> None:
+    """install, part one (PR-4b-1): the Job cap-deploy-<env>, made, or reset to this release's spec if this notebook made it, then read
+    back. It starts nothing. Only after a check of everything prepare makes found it all in place: any TODO, FIX or STOP stops it,
+    whatever the row. install is the step that deploys, so a row that can't be confirmed (cap-eval's rule set unreadable, cap-trial's
+    secret about to expire) waits for the admin, as prepare's own FIX rows say."""
+    waiting = [f"{r['step']} ({r['result']})" for r in rows if r["result"] in ("TODO", "FIX", "STOP")]
+    if waiting:
+        raise Stop("install needs everything prepare makes, in place: run prepare, and fix what it shows. Not ready: " + "; ".join(waiting))
+    ci_app = ((result.get("identities") or {}).get("service_principals", {}).get("cap-ci") or {}).get("application_id")
+    names = sorted(result["stored"])
+    zip_name = next((n for n in names if n.endswith(".zip")), None)
+    wheel_name = next((n for n in names if n.endswith(".whl")), None)
+    if not (ci_app and zip_name and wheel_name and result.get("release")):
+        raise Stop("install needs the checked release, its two stored copies and cap-ci's identity: run prepare first")
+    spec = deploy_job(catalog, result["release"], env, ci_app, zip_name, wheel_name)
+    name = spec["name"]
+    found, token = [], None
+    while True:  # every page: a second Job of the name on a later one still stops install
+        page = client.api_client.do("GET", "/api/2.2/jobs/list", query={"name": name, **({"page_token": token} if token else {})}) or {}
+        found += page.get("jobs") or []
+        token = page.get("next_page_token")
+        if not (page.get("has_more") and token):
+            break
+    if len(found) > 1:
+        raise Stop(f"{len(found)} Jobs are named {name}: delete the ones this notebook didn't make, then run install again")
+    if found:
+        job = found[0]
+        tags = (job.get("settings") or {}).get("tags") or {}
+        if job.get("creator_user_name") != me.user_name or tags.get("cap_kit") != "bootstrap":
+            raise Stop(f"a Job named {name} exists (job {job['job_id']}, made by {job.get('creator_user_name')}), and this notebook "
+                       "didn't make it: rename or delete it, then run install again")
+        job_id = job["job_id"]
+        client.api_client.do("POST", "/api/2.2/jobs/reset", body={"job_id": job_id, "new_settings": spec})
+        done = f"job {job_id}, reset to this release's spec"
+    else:
+        job_id = client.api_client.do("POST", "/api/2.2/jobs/create", body=spec)["job_id"]
+        done = f"job {job_id}, made"
+    settings = (client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": job_id}) or {}).get("settings") or {}
+    if not holds(settings, spec):
+        raise Stop(f"{name} (job {job_id}) doesn't read back as this release's spec: run install again")
+    result["deploy_job"] = {"job_id": job_id, "name": name}
+    step(rows, "deploy job", "DONE", f"{name}: {done}; runs cap-deploy {zip_name} as cap-ci ({ci_app}), bootstrap mode, one run at a time")
+    acl = (client.api_client.do("GET", f"/api/2.0/permissions/jobs/{job_id}") or {}).get("access_control_list") or []
+    direct = sorted(f"{a.get('user_name') or a.get('group_name') or a.get('service_principal_name')}: {p['permission_level']}"
+                    for a in acl for p in a.get("all_permissions") or [] if not p.get("inherited"))
+    if direct != [f"{me.user_name}: IS_OWNER"]:
+        raise Stop(f"{name} (job {job_id}) grants {', '.join(direct) or 'nobody'}: only you may manage or run it (workspace admins "
+                   "can, as on every Job). Remove the others' permissions, then run install again")
+    step(rows, "deploy job access", "OK", f"only you ({me.user_name}, its owner) and workspace admins")
+    step(rows, "deploy start", "INFO", "starting the Job and watching its run come with the next release of this notebook")
 
 
 def show(rows: list) -> None:
@@ -1032,6 +1199,8 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
             raise Stop(f"mode {mode!r}: it's one of {', '.join(MODES)}")
         intake(client, me, mode == "prepare", widgets, volumes, own_source, token_check or m2m_check(client.config.host),
                now or datetime.now(timezone.utc), rows, result)
+        if mode == "install":
+            install_job(client, me, widgets["catalog"], widgets["env"], rows, result)
     except Stop as stopped:
         step(rows, "stopped", "STOP", str(stopped))
     except DatabricksError as error:

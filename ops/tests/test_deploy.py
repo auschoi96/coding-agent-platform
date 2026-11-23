@@ -1,7 +1,10 @@
-"""cap-deploy's plan mode (PR-2a-1) on a real release of this tree, with the workspace, the CLI and the downloads replaced by fakes:
-what it refuses, the commands it runs and in what order, and what each command's environment holds."""
+"""cap-deploy's plan mode (PR-2a-1, PR-2a-2) and bootstrap mode (PR-2a-3a to PR-2a-3c) on a real release of this tree, with the workspace,
+the CLI and the downloads replaced by fakes: what it refuses, the commands it runs and in what order, and what each command's environment
+holds."""
 
+import base64
 import hashlib
+import inspect
 import io
 import json
 import re
@@ -23,13 +26,50 @@ BUNDLE_KEYS = {"PATH", "HOME", "DATABRICKS_HOST", "DATABRICKS_CONFIG_FILE", "TF_
                "DATABRICKS_CLI_DISABLE_TELEMETRY", "DATABRICKS_TOKEN", "DATABRICKS_AUTH_TYPE"}
 
 
-class Client:
-    """The Job's workspace client: who it is, where, and a new token at every authenticate()."""
+class Workspace:
+    """The Workspace API as the SDK answers it, for the install record: files by path, base64 content, NotFound for a missing file and
+    ResourceAlreadyExists for a write over one without overwrite. `writes` holds each write's path, overwrite flag and, once `seen` is
+    set, how many commands the runner had run by then."""
 
-    def __init__(self, user=CI, host=HOST):
+    def __init__(self, files=None, fail=None):
+        self.files, self.fail = dict(files or {}), dict(fail or {})
+        self.calls, self.writes, self.seen = [], [], None
+
+    def mkdirs(self, path):
+        self.calls.append(("mkdirs", path))
+        if "mkdirs" in self.fail:
+            raise self.fail["mkdirs"]
+
+    def export(self, path, format=None):
+        from databricks.sdk.errors import NotFound
+
+        self.calls.append(("export", path, format.value))
+        if "export" in self.fail:
+            raise self.fail["export"]
+        if path not in self.files:
+            raise NotFound(f"Path ({path}) doesn't exist.")
+        return SimpleNamespace(content=base64.b64encode(self.files[path]).decode())
+
+    def import_(self, path, content=None, format=None, overwrite=None):
+        from databricks.sdk.errors import ResourceAlreadyExists
+
+        self.calls.append(("import", path, format.value, overwrite))
+        if "import" in self.fail:
+            raise self.fail["import"]
+        if path in self.files and not overwrite:
+            raise ResourceAlreadyExists(f"{path} already exists")
+        self.files[path] = base64.b64decode(content)
+        self.writes.append((path, overwrite, self.seen() if self.seen else None))
+
+
+class Client:
+    """The Job's workspace client: who it is, where, a new token at every authenticate(), and the Workspace API."""
+
+    def __init__(self, user=CI, host=HOST, workspace=None):
         self.minted = []
         self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=user))
         self.config = SimpleNamespace(host=host, authenticate=self.authenticate)
+        self.workspace = workspace if workspace is not None else Workspace()
 
     def authenticate(self):
         self.minted.append(f"tok-{len(self.minted) + 1}-{'x' * 20}")
@@ -43,14 +83,36 @@ SHOW = {"resource_changes": [
 ]}
 
 
-class Runner:
-    """Answers terraform console with fixed bundle values, the CLI with a 0-change plan, Lakebase with its endpoint and a new credential
-    each time, and Terraform's init, plan and show; records every call."""
+def bundle_plan_json(actions: dict, first=False) -> str:
+    """A `bundle plan -o json` reply (bundle/deployplan/plan.go @v1.26.0): a first plan has no lineage or serial (omitempty)."""
+    head = {} if first else {"lineage": "lin-1", "serial": 3}
+    return json.dumps({"plan_version": 2, "cli_version": "1.26.0", **head,
+                       "plan": {k: ({"action": a} if isinstance(a, str) else a) for k, a in actions.items()}}, indent=2)
 
-    def __init__(self, values, fail=None, stderr="", tf_plan_rc=0, show=None, endpoint=None):
+
+UNCHANGED = {"resources.schemas.cap_gateway": "skip", "resources.volumes.clients": "skip"}
+# `apps get cap-admin` of an app running a deployment of the admin bundle's synced source (dev's shape, read 2026-11-23), for
+# admin_values()'s kit_folder and environment.
+APP = {"name": "cap-admin", "compute_status": {"state": "ACTIVE"}, "app_status": {"state": "RUNNING"},
+       "active_deployment": {"status": {"state": "SUCCEEDED"}, "source_code_path": "/Workspace/Users/ci/.bundle/cap-admin/dev/files/app"}}
+
+
+class Runner:
+    """Answers terraform console with fixed bundle values, the CLI with a 0-change plan (or, per bundle, the plans in `plans`, one per
+    plan call in turn), Lakebase with its endpoint and a new credential each time, and Terraform's init, plan and show; records every
+    call, and the saved plan each `bundle deploy --plan` was given."""
+
+    def __init__(self, values, fail=None, stderr="", tf_plan_rc=0, show=None, endpoint=None, plans=None, app="default", tf_plans=None,
+                 shows=None, applies=None):
         self.values, self.fail, self.stderr, self.calls = values, fail, stderr, []
         self.tf_plan_rc, self.show, self.credentials = tf_plan_rc, show or SHOW, []
         self.endpoint = endpoint if endpoint is not None else {"status": {"hosts": {"host": STATE_HOST}}}
+        self.plans = {b: list(p) for b, p in (plans or {}).items()}
+        self.deployed: list[tuple[str, str]] = []
+        self.app = app if app != "default" else APP
+        # Terraform in turn: each plan's -detailed-exitcode, each show's JSON, each apply's exit code (else tf_plan_rc, show, 0)
+        self.tf_plans, self.shows, self.applies = list(tf_plans or []), list(shows or []), list(applies or [])
+        self.sequenced = bool(tf_plans or shows or applies)  # without them, plan mode's tests see the plan text they always have
 
     def __call__(self, cmd, env, cwd, stdin=""):
         self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
@@ -63,15 +125,36 @@ class Runner:
             return 0, json.dumps({"token": self.credentials[-1]}), ""
         if cmd[0] == "terraform":
             if cmd[1] == "plan":
-                return self.tf_plan_rc, "Plan: 0 to add, 0 to change, 0 to destroy.\n" if self.tf_plan_rc != 1 else "", \
-                    f"Error: boom {env.get('PGPASSWORD')}\n" if self.tf_plan_rc == 1 else ""
+                if not self.sequenced:
+                    return self.tf_plan_rc, "Plan: 0 to add, 0 to change, 0 to destroy.\n" if self.tf_plan_rc != 1 else "", \
+                        f"Error: boom {env.get('PGPASSWORD')}\n" if self.tf_plan_rc == 1 else ""
+                rc = self.tf_plans.pop(0)
+                text = {0: "No changes. Your infrastructure matches the configuration.\n", 2: "Plan: 3 to add, 0 to change, 0 to destroy.\n"}
+                return rc, text.get(rc, ""), f"Error: boom {env.get('PGPASSWORD')}\n" if rc == 1 else ""
             if cmd[1] == "show":
-                return 0, json.dumps(self.show), ""
+                return 0, json.dumps(self.shows.pop(0) if self.shows else self.show), ""
+            if cmd[1] == "apply":
+                rc = self.applies.pop(0) if self.applies else 0
+                return (rc, "Apply complete! Resources: 3 added, 0 changed, 0 destroyed.\n", "") if rc == 0 else \
+                    (rc, "", f"Error: cannot create sql table: statement failed to execute: FAILED\nPGPASSWORD={env.get('PGPASSWORD')}\n")
             return 0, "Terraform has been successfully initialized!\n", ""
-        if self.fail and self.fail == (Path(cwd).name, cmd[2]):
+        bundle = Path(cwd).name
+        if self.fail and self.fail == (bundle, cmd[2]):
             token = env.get("DATABRICKS_TOKEN", "")
             return 1, "", f"Error: something broke\nAuthorization: Bearer {token}\n{self.stderr}"
-        return 0, "Plan: 0 to add, 0 to change, 0 to delete, 5 unchanged\n" if cmd[2] == "plan" else "Validation OK!\n", ""
+        if cmd[2] == "plan":
+            queue = self.plans.get(bundle)
+            reply = queue.pop(0) if queue else bundle_plan_json(UNCHANGED)
+            if reply is None:  # this plan call fails
+                return 1, "", f"Error: plan failed\nAuthorization: Bearer {env.get('DATABRICKS_TOKEN', '')}\n"
+            return 0, reply + "\n", ""
+        if cmd[:3] == ["databricks", "apps", "get"]:
+            return (0, json.dumps(self.app), "") if self.app is not None else (1, "", "Error: App with name cap-admin does not exist\n")
+        if cmd[2] == "deploy":
+            saved = Path(cmd[cmd.index("--plan") + 1])
+            self.deployed.append((bundle, saved.read_text()))
+            return 0, "", "Deploying resources...\nDeployment complete!\n"
+        return 0, "Validation OK!\n", ""
 
 
 def values(commit, **over):
@@ -81,6 +164,17 @@ def values(commit, **over):
         "telemetry": {"catalog": "c", "warehouse_id": "wh"},
         "evals": {"catalog": "c", "kit_commit": commit}}}
     v.update(over)
+    return v
+
+
+KIT_FOLDER = "/Workspace/Users/ci"
+RECORD_AT = f"{KIT_FOLDER}/.cap-deploy/install.json"
+
+
+def boot_values(commit):
+    """values() with core's kit_folder, where bootstrap mode keeps its install record (plan mode's fixture, the old path, has none)."""
+    v = values(commit)
+    v["vars"]["core"]["kit_folder"] = KIT_FOLDER
     return v
 
 
@@ -248,7 +342,10 @@ def test_an_environment_the_release_doesnt_carry_needs_config(kit, tools, tmp_pa
 
 
 @pytest.mark.parametrize("case, message", [
-    ("bootstrap mode", "only plan exists yet"),
+    ("apply mode", "it's plan or bootstrap; apply arrives"),
+    ("bootstrap of admin alone", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
+    ("bootstrap of core and terraform", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
+    ("bootstrap without terraform", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
     ("bad environment", "isn't an environment name"),
     ("underscore environment", "isn't an environment name"),
     ("unknown stage", "each must be one of"),
@@ -263,8 +360,14 @@ def test_plan_mode_refuses(kit, tools, tmp_path, case, message):
     pins, downloader = tools
     kwargs = {"work_root": tmp_path}
     args = []
-    if case == "bootstrap mode":
-        args = ["--mode", "bootstrap"]
+    if case == "apply mode":
+        args = ["--mode", "apply"]
+    elif case == "bootstrap without terraform":
+        args = ["--mode", "bootstrap", "--stages", "core,admin,telemetry,evals"]
+    elif case == "bootstrap of admin alone":
+        args = ["--mode", "bootstrap", "--stages", "admin"]
+    elif case == "bootstrap of core and terraform":
+        args = ["--mode", "bootstrap", "--stages", "core,terraform"]
     elif case == "bad environment":
         args = ["--env", "../prod"]
     elif case == "underscore environment":
@@ -328,11 +431,30 @@ def test_the_verifier_is_the_packages_own(kit):
     assert vendored.read_bytes() == (REPO / "evals/harbor/build_wheel.py").read_bytes()
 
 
-def test_a_plan_summary_names_deletes_and_recreates(kit):
-    counts, destructive = kit["deploy"].plan_summary(
-        "update jobs.a\ndelete dashboards.b\nrecreate experiments.c\nresize apps.d\n\nPlan: 0 to add, 1 to change, 1 to delete, 4 unchanged\n")
+def test_a_bundle_plan_is_read_for_its_counts_and_changes_by_key(kit):
+    counts, changes = kit["deploy"].bundle_plan(bundle_plan_json({
+        "resources.jobs.a": "update", "resources.dashboards.b": "delete", "resources.experiments.c": "recreate", "resources.apps.d": "resize",
+        "resources.schemas.e": "skip", "resources.volumes.f": {"action": "delete", "state_only": True},
+        "resources.model_services.g": {"action": "delete", "gone": True}, "resources.sql_warehouses.h": "update_id"}), "test plan")
 
-    assert counts == {"add": 0, "change": 1, "delete": 1} and destructive == ["delete dashboards.b", "recreate experiments.c"]
+    assert counts == {"update": 1, "delete": 3, "recreate": 1, "resize": 1, "skip": 1, "update_id": 1}
+    assert changes == ["resize resources.apps.d", "delete resources.dashboards.b", "recreate resources.experiments.c",
+                       "update resources.jobs.a", "delete resources.model_services.g (state only)", "update_id resources.sql_warehouses.h",
+                       "delete resources.volumes.f (state only)"]  # by key, every action but skip; the text plan hides state-only deletes
+    assert kit["deploy"].bundle_plan(bundle_plan_json({}, first=True), "a first plan") == ({}, [])  # no lineage, no serial, plan: {}
+
+
+@pytest.mark.parametrize("reply, message", [
+    ("Plan: 0 to add", "gave no JSON"),
+    ('["plan"]', "isn't an object"),
+    ('{"plan_version": 2}', "has no plan"),
+    (bundle_plan_json({"resources.jobs.a": ""}), "has action ''"),
+    (bundle_plan_json({"resources.jobs.a": {"changes": {}}}), "has action None"),
+    (bundle_plan_json({"resources.jobs.a": "migrate"}), "has action 'migrate'"),
+])
+def test_a_bundle_plan_that_cant_be_read_or_names_an_unknown_action_stops_the_run(kit, reply, message):
+    with pytest.raises(SystemExit, match=re.escape(message)):
+        kit["deploy"].bundle_plan(reply, "test plan")
 
 
 def test_the_pinned_tools_are_the_kits_versions(kit):
@@ -453,3 +575,567 @@ def test_a_reply_that_cannot_be_read_stops_the_run(kit, tools, tmp_path):
     (tmp_path / "w2").mkdir()
     with pytest.raises(SystemExit, match="postgres get-endpoint gave no JSON"):
         deploy_run(kit, tools, "--stages", "terraform", runner=GarbledEndpoint(values(kit["commit"])), work_root=tmp_path / "w2")
+
+
+# PR-2a-3a: bootstrap mode, core only.
+
+CORE = {"resources.schemas.cap_gateway": "create", "resources.volumes.clients": "create", "resources.postgres_projects.tfstate": "create"}
+CREATED = {k: "skip" for k in CORE}
+
+
+def bootstrap(kit, tools, tmp_path, plans, **kwargs):
+    runner = kwargs.pop("runner", None) or Runner(boot_values(kit["commit"]), plans={"core": plans})
+    return deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core", runner=runner, work_root=tmp_path, **kwargs)
+
+
+def core_calls(runner):
+    return [c for c in runner.calls if c["cwd"].name == "core"]
+
+
+def test_bootstrap_deploys_the_plan_it_checked_then_replans_to_nothing(kit, tools, tmp_path, capsys):
+    first = bundle_plan_json(CORE, first=True)
+    rc, runner, client = bootstrap(kit, tools, tmp_path, [first, bundle_plan_json(CREATED)])
+
+    assert rc == 0
+    calls = core_calls(runner)
+    assert [c["cmd"][2:-2] for c in calls] == [["validate", "--strict"], ["plan", "-o", "json"],
+                                               ["deploy", "--plan", calls[2]["cmd"][4]], ["plan", "-o", "json"]]
+    assert all(c["cmd"][-2:] == ["-t", "dev"] for c in calls)
+    assert runner.deployed == [("core", first + "\n")]  # the saved plan it checked, byte for byte, not a new one
+    assert not any(flag in c["cmd"] for c in runner.calls for flag in ("--auto-approve", "--force-lock"))
+    assert len({tuple(sorted((k, v) for k, v in c["env"].items() if k != "DATABRICKS_TOKEN")) for c in calls}) == 1  # one environment
+    assert [c["env"]["DATABRICKS_TOKEN"] for c in calls] == client.minted  # a token per command
+    out = capsys.readouterr().out
+    assert '"step": "core_replan", "t"' in out and '"plan": {"skip": 3}, "changes": []' in out
+    assert '"plan": {"create": 3}' in out and not list(tmp_path.iterdir())  # the work folder, saved plan included, is removed
+
+
+def test_a_bootstrap_with_nothing_to_create_deploys_nothing(kit, tools, tmp_path, capsys):
+    rc, runner, _ = bootstrap(kit, tools, tmp_path, [bundle_plan_json(CREATED)])
+
+    assert rc == 0 and runner.deployed == []
+    assert [c["cmd"][2] for c in core_calls(runner)] == ["validate", "plan"]  # no deploy, no re-plan
+    assert '"step": "core_deploy", "t"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("key, entry", [
+    ("resources.jobs.cap_harbor_regression", "delete"),
+    ("resources.apps.cap_admin", "recreate"),
+    ("resources.sql_warehouses.cap_evals", "delete"),
+    ("resources.experiments.cap_evals", "recreate"),  # gap 33's recreate
+    ("resources.model_services.coding_default", "delete"),
+    ("resources.alerts.canary_missing", "recreate"),
+    ("resources.schemas.cap_evals", {"action": "delete", "state_only": True}),
+    ("resources.volumes.clients", {"action": "delete", "gone": True}),
+    ("resources.model_services.coding_fast", "update"),
+    ("resources.sql_warehouses.cap_evals", "update_id"),
+    ("resources.apps.cap_admin", "resize"),
+])
+def test_a_bootstrap_refuses_any_plan_that_does_more_than_create_before_deploying(kit, tools, tmp_path, key, entry):
+    plan = bundle_plan_json({**CORE, key: entry})
+    runner = Runner(boot_values(kit["commit"]), plans={"core": [plan]})
+    with pytest.raises(SystemExit, match=re.escape(key)) as refused:
+        bootstrap(kit, tools, tmp_path, None, runner=runner)
+
+    assert "a bootstrap's plan only creates. Unexpected: " in str(refused.value)
+    assert "resources.schemas.cap_gateway" not in str(refused.value)  # only what isn't a create is named
+    assert runner.deployed == [] and [c["cmd"][2] for c in core_calls(runner)] == ["validate", "plan"]
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_replan_that_isnt_all_skip_fails_the_stage_naming_it(kit, tools, tmp_path, capsys):
+    rc, runner, _ = bootstrap(kit, tools, tmp_path, [bundle_plan_json(CORE), bundle_plan_json({**CREATED, "resources.volumes.clients": "update"})])
+
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert '"changes": ["update resources.volumes.clients"]' in out and '"failed": "core_replan"' in out
+
+
+@pytest.mark.parametrize("plans, fail, failed", [
+    ([bundle_plan_json(CORE)], ("core", "deploy"), "core_deploy"),
+    ([bundle_plan_json(CORE), None], None, "core_replan"),
+])
+def test_a_failed_deploy_or_replan_stops_the_run_and_leaves_no_saved_plan(kit, tools, tmp_path, capsys, plans, fail, failed):
+    runner = Runner(boot_values(kit["commit"]), plans={"core": plans}, fail=fail)
+    rc, runner, client = bootstrap(kit, tools, tmp_path, None, runner=runner)
+
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert f'"failed": "{failed}"' in out and not any(t in out for t in client.minted)
+    assert not list(tmp_path.iterdir())
+    if failed == "core_deploy":
+        assert [c["cmd"][2] for c in core_calls(runner)] == ["validate", "plan", "deploy"]  # no re-plan after a failed deploy
+
+
+def test_a_plan_is_never_printed_only_its_keys_and_actions(kit, tools, tmp_path, capsys):
+    secret = "remote-state-VALUE-never-shown"
+    plan = bundle_plan_json({"resources.schemas.cap_gateway": {"action": "update", "remote_state": {"comment": secret},
+                                                                "changes": {"comment": {"action": "update", "old": secret, "new": "x"}}}})
+    rc, _, _ = deploy_run(kit, tools, "--stages", "core", runner=Runner(values(kit["commit"]), plans={"core": [plan]}), work_root=tmp_path)
+
+    out = capsys.readouterr().out
+    assert rc == 0 and secret not in out and '"changes": ["update resources.schemas.cap_gateway"]' in out
+    with pytest.raises(SystemExit) as refused:
+        bootstrap(kit, tools, tmp_path, [plan])
+    assert secret not in str(refused.value) + capsys.readouterr().out
+
+
+# PR-2a-3a-2: admin's bootstrap, after core.
+
+ADMIN = {"resources.apps.cap_admin": "create", "resources.apps.cap_admin.permissions": "create"}
+
+
+def test_bootstrap_of_core_and_admin_deploys_each_in_order(kit, tools, tmp_path):
+    runner = Runner(admin_values(kit["commit"]), plans={"core": [bundle_plan_json(CREATED)],
+                                                   "admin": [bundle_plan_json(ADMIN), bundle_plan_json({k: "skip" for k in ADMIN})]})
+    rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "admin,core", runner=runner, work_root=tmp_path)
+
+    assert rc == 0
+    assert [(c["cwd"].name, c["cmd"][2]) for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]] == [
+        ("core", "validate"), ("core", "plan"),  # core has nothing to create: no deploy
+        ("admin", "validate"), ("admin", "plan"), ("admin", "deploy"), ("admin", "plan")]
+    assert runner.deployed == [("admin", bundle_plan_json(ADMIN) + "\n")]
+    admin = [c for c in runner.calls if c["cwd"].name == "admin"]
+    assert set(admin[0]["env"]) == BUNDLE_KEYS | {f"BUNDLE_VAR_{k}" for k in admin_values(kit["commit"])["vars"]["admin"]}
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_non_create_in_admin_stops_before_admins_deploy(kit, tools, tmp_path):
+    runner = Runner(boot_values(kit["commit"]), plans={"core": [bundle_plan_json(CORE), bundle_plan_json(CREATED)],
+                                                        "admin": [bundle_plan_json({**ADMIN, "resources.apps.cap_admin": "update"})]})
+    with pytest.raises(SystemExit, match=re.escape("admin: a bootstrap's plan only creates")):
+        deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
+
+    assert [b for b, _ in runner.deployed] == ["core"]  # core went first and deployed; admin's deploy never ran
+    assert not list(tmp_path.iterdir())
+
+
+def admin_values(commit):
+    v = boot_values(commit)
+    v["vars"]["admin"].update(kit_folder=KIT_FOLDER, environment="dev")
+    return v
+
+
+def test_bootstrap_reads_the_app_back_after_admins_stage(kit, tools, tmp_path, capsys):
+    runner = Runner(admin_values(kit["commit"]), plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]})
+    rc, runner, client = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
+
+    assert rc == 0
+    get = [c for c in runner.calls if c["cmd"][:3] == ["databricks", "apps", "get"]]
+    assert len(get) == 1 and get[0]["cmd"] == ["databricks", "apps", "get", "cap-admin", "-o", "json"]
+    assert get[0]["env"]["DATABRICKS_TOKEN"] == client.minted[-1] and not any(k.startswith("BUNDLE_VAR_") for k in get[0]["env"])
+    assert '"step": "admin_app", "t"' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("app, why", [
+    ({**APP, "active_deployment": None}, "no deployment: its first code deploy failed, and the plan is all skip"),
+    ({**APP, "compute_status": {"state": "STOPPED"}}, "stopped"),
+    ({**APP, "active_deployment": {"status": {"state": "FAILED"}, "source_code_path": APP["active_deployment"]["source_code_path"]}},
+     "its deployment failed"),
+    ({**APP, "active_deployment": {"status": {"state": "SUCCEEDED"}, "source_code_path": "/Workspace/Users/someone/app"}},
+     "running someone else's source"),
+    (None, "no app"),
+])
+def test_an_app_not_running_the_bundles_deployment_fails_the_bootstrap_even_with_nothing_to_create(kit, tools, tmp_path, capsys, app, why):
+    runner = Runner(admin_values(kit["commit"]), app=app,
+                    plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]})
+    rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
+
+    assert rc == 1, why
+    out = capsys.readouterr().out
+    assert '"failed": "admin_app"' in out and runner.deployed == []
+
+
+def test_plan_mode_never_reads_the_app(kit, tools, tmp_path):
+    _, runner, _ = deploy_run(kit, tools, "--stages", "core,admin", runner=Runner(values(kit["commit"]), app=None), work_root=tmp_path)
+    assert not any(c["cmd"][:2] == ["databricks", "apps"] for c in runner.calls)
+
+
+def test_the_apps_name_and_source_are_the_admin_bundles(kit):
+    app = (REPO / "bundles/admin/resources/app.yml").read_text()
+    assert f"\n      name: {kit['deploy'].ADMIN_APP}\n" in app and "\n      source_code_path: ../app\n" in app
+    assert kit["deploy"].ADMIN_APP_SOURCE == "files/app"
+    root = (REPO / "bundles/admin/databricks.yml").read_text()
+    assert "root_path: ${var.kit_folder}/.bundle/${bundle.name}/${var.environment}" in root and "name: cap-admin" in root
+
+
+@pytest.mark.parametrize("env, reported, ok", [("prod", "prod", True), ("prod", "dev", False)])
+def test_the_read_back_expects_the_environments_own_bundle_root(kit, tools, tmp_path, env, reported, ok):
+    """A kit environment's root path ends in its own name (bundles/admin's kit target), so prod's app must run prod's source."""
+    v = admin_values(kit["commit"])
+    v["vars"]["admin"]["environment"] = env
+    app = {**APP, "active_deployment": {"status": {"state": "SUCCEEDED"},
+                                        "source_code_path": f"/Workspace/Users/ci/.bundle/cap-admin/{reported}/files/app"}}
+    runner = Runner(v, app=app, plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]})
+    rc, _, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
+    assert rc == (0 if ok else 1)
+
+
+# PR-2a-3b: the terraform stage's bootstrap.
+
+def tf_show(**actions):
+    """A `terraform show -json` with each address's actions (create, read, no-op, update, delete, ...)."""
+    names = {"create": ["create"], "read": ["read"], "noop": ["no-op"], "update": ["update"], "delete": ["delete"],
+             "replace": ["delete", "create"], "forget": ["forget"]}
+    return {"resource_changes": [{"address": a.replace("__", "."), "change": {"actions": names[k]}} for a, k in actions.items()]}
+
+
+FIRST = tf_show(databricks_sql_table__harbor_trials="create", databricks_sql_table__ci_runs="create", databricks_grant__catalog_ci="create",
+                data__databricks_group__admins="read")
+
+
+def tf_bootstrap(kit, tools, tmp_path, **runner):
+    r = Runner(admin_values(kit["commit"]), plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]},
+               **runner)
+    return deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin,terraform", runner=r, work_root=tmp_path)
+
+
+def tf_calls(runner):
+    return [c for c in runner.calls if c["cmd"][0] == "terraform" and "console" not in c["cmd"]]
+
+
+def test_bootstrap_applies_the_terraform_plan_it_checked_then_plans_to_nothing(kit, tools, tmp_path, capsys):
+    rc, runner, client = tf_bootstrap(kit, tools, tmp_path, shows=[FIRST], tf_plans=[2, 0])
+
+    assert rc == 0
+    calls = tf_calls(runner)
+    assert [c["cmd"][1] for c in calls] == ["init", "plan", "show", "apply", "plan"]
+    saved = next(a for a in calls[1]["cmd"] if a.startswith("-out=")).removeprefix("-out=")
+    assert calls[3]["cmd"][-1] == saved and calls[2]["cmd"][-1] == saved  # the saved plan it showed is the one applied
+    assert not any(a.startswith("-out=") for a in calls[4]["cmd"]) and "-detailed-exitcode" in calls[4]["cmd"]
+    assert len({c["env"]["PGPASSWORD"] for c in calls}) == len(calls)  # a Lakebase credential per command
+    assert all(c["env"]["TF_VAR_ci_token"] == c["env"]["DATABRICKS_TOKEN"] for c in calls)  # the apply gets the ephemeral token again
+    assert not any(secret in " ".join(c["cmd"]) for c in calls for secret in [*client.minted, *runner.credentials])
+    out = capsys.readouterr().out
+    assert '"step": "terraform_apply", "t"' in out and '"step": "terraform_final_plan", "t"' in out and not list(tmp_path.iterdir())
+    assert ('"changes": ["create databricks_grant.catalog_ci", "create databricks_sql_table.ci_runs", '
+            '"create databricks_sql_table.harbor_trials", "read data.databricks_group.admins"]') in out  # by address, for the removal list
+
+
+@pytest.mark.parametrize("kind", ["update", "delete", "replace", "forget"])
+def test_a_terraform_plan_that_does_more_than_create_is_refused_before_the_apply(kit, tools, tmp_path, kind):
+    show = tf_show(databricks_grant__catalog_ci="create", databricks_sql_table__harbor_trials=kind)
+    with pytest.raises(SystemExit, match=re.escape("databricks_sql_table.harbor_trials")) as refused:
+        tf_bootstrap(kit, tools, tmp_path, shows=[show], tf_plans=[2])
+    assert "a bootstrap's plan only creates" in str(refused.value) and "catalog_ci" not in str(refused.value)
+
+
+def test_a_terraform_plan_with_nothing_to_create_applies_nothing(kit, tools, tmp_path, capsys):
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, shows=[tf_show(data__databricks_group__admins="read", databricks_grant__a="noop")],
+                                 tf_plans=[0, 0])
+    assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)] == ["init", "plan", "show", "plan"]  # still the final plan
+    assert '"skipped": "nothing to create"' in capsys.readouterr().out
+
+
+def test_nothing_to_create_still_needs_a_final_plan_with_no_changes(kit, tools, tmp_path):
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, shows=[tf_show(data__databricks_group__admins="read")], tf_plans=[2, 2])
+    assert rc == 1
+
+
+def test_a_failed_apply_gets_one_creates_only_retry(kit, tools, tmp_path, capsys):
+    retry = tf_show(databricks_sql_table__harbor_trials="create", databricks_sql_table__ci_runs="create", databricks_grant__catalog_ci="noop",
+                    data__databricks_group__admins="read")
+    rc, runner, client = tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, retry], tf_plans=[2, 2, 0], applies=[1, 0])
+
+    assert rc == 0
+    calls = tf_calls(runner)
+    assert [c["cmd"][1] for c in calls] == ["init", "plan", "show", "apply", "plan", "show", "apply", "plan"]
+    retry_file = next(a for a in calls[4]["cmd"] if a.startswith("-out=")).removeprefix("-out=")
+    assert calls[6]["cmd"][-1] == retry_file != calls[3]["cmd"][-1]  # the retry applies its own saved plan
+    out = capsys.readouterr().out
+    assert '"changes": ["create databricks_sql_table.ci_runs", "create databricks_sql_table.harbor_trials"]' in out
+    assert "statement failed to execute" in out and not any(c in out for c in runner.credentials)  # the error shown, no credential
+
+
+@pytest.mark.parametrize("retry, named", [
+    (tf_show(databricks_sql_table__harbor_trials="create", databricks_sql_table__other="create"), "create databricks_sql_table.other"),
+    (tf_show(databricks_sql_table__harbor_trials="update"), "update databricks_sql_table.harbor_trials"),
+])
+def test_a_retry_that_does_more_than_the_first_plans_creates_is_refused(kit, tools, tmp_path, retry, named):
+    with pytest.raises(SystemExit, match=re.escape(named)):
+        tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, retry], tf_plans=[2, 2], applies=[1])
+
+
+@pytest.mark.parametrize("plans, applies, why", [([2, 2, 2], [1, 1], "a second failed apply: one retry only"),
+                                                  ([2, 2], [0], "a final plan with changes")])
+def test_the_terraform_bootstrap_fails_after_one_retry_or_on_a_final_plan_with_changes(kit, tools, tmp_path, plans, applies, why):
+    shows = [FIRST, tf_show(databricks_sql_table__harbor_trials="create")]
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, shows=shows, tf_plans=plans, applies=applies)
+    assert rc == 1, why
+    assert [c["cmd"][1] for c in tf_calls(runner)].count("apply") == len(applies)
+
+
+def test_a_retry_replaces_only_this_runs_own_tainted_creates(kit, tools, tmp_path, capsys):
+    """A provider that saved a partial object on a failed create leaves it tainted, and the retry plans a replace at that address."""
+    retry = tf_show(databricks_sql_table__harbor_trials="replace", databricks_sql_table__ci_runs="noop")
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, retry], tf_plans=[2, 2, 0], applies=[1, 0])
+    assert rc == 0 and '"changes": ["replace databricks_sql_table.harbor_trials"]' in capsys.readouterr().out
+    with pytest.raises(SystemExit, match=re.escape("replace databricks_grant.other")):
+        tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, tf_show(databricks_grant__other="replace")], tf_plans=[2, 2], applies=[1])
+
+
+def test_a_retry_with_nothing_left_to_create_applies_nothing(kit, tools, tmp_path):
+    retry = tf_show(databricks_sql_table__harbor_trials="noop", data__databricks_group__admins="read")
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, retry], tf_plans=[2, 0, 0], applies=[1])
+    assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)].count("apply") == 1
+
+
+# PR-2a-3b-2: telemetry and evals after Terraform.
+
+def test_bootstrap_of_every_stage_runs_each_in_order(kit, tools, tmp_path):
+    tele = {"resources.dashboards.t0": "create", "resources.alerts.freshness": "create"}
+    ev = {"resources.jobs.cap_harbor_regression": "create", "resources.dashboards.evals": "create"}
+    runner = Runner(admin_values(kit["commit"]), shows=[tf_show(databricks_grant__a="noop")], tf_plans=[0, 0],
+                    plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})],
+                           "telemetry": [bundle_plan_json(tele), bundle_plan_json({k: "skip" for k in tele})],
+                           "evals": [bundle_plan_json(ev), bundle_plan_json({k: "skip" for k in ev})]})
+    rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", runner=runner, work_root=tmp_path)  # the default: every stage
+
+    assert rc == 0
+    order = [c["cwd"].name if c["cmd"][0] == "databricks" else "terraform" for c in runner.calls
+             if c["cmd"][:2] == ["databricks", "bundle"] or (c["cmd"][0] == "terraform" and "console" not in c["cmd"])]
+    assert [o for i, o in enumerate(order) if i == 0 or o != order[i - 1]] == ["core", "admin", "terraform", "telemetry", "evals"]
+    assert [b for b, _ in runner.deployed] == ["telemetry", "evals"]  # core, admin and Terraform had nothing to create
+
+
+def test_a_refusal_names_the_first_unexpected_change_before_the_list(kit, tools, tmp_path):
+    plan = bundle_plan_json({**CORE, "resources.volumes.a": "update", "resources.volumes.b": "delete"})
+    with pytest.raises(SystemExit) as refused:
+        bootstrap(kit, tools, tmp_path, [plan])
+    assert "Unexpected: update resources.volumes.a (and 1 more). All of them: update resources.volumes.a; delete resources.volumes.b" in \
+        str(refused.value)
+
+
+# The one-shot rule (PR-2a-3c): one release per install, by the kit folder's install record.
+
+def record(kit, **over) -> bytes:
+    r = {"environment": "dev", "release": kit["anchor"], "commit": kit["commit"], "status": "started", "started_at": "2026-11-23T10:00:00Z",
+         "finished_at": None, **over}
+    return (json.dumps(r, indent=2, sort_keys=True) + "\n").encode()
+
+
+OTHER_RELEASE = "f" * 64
+
+
+def installed(kit):
+    """A runner for a bootstrap on an environment that has everything: every bundle plan all skip, Terraform without changes, the app
+    running the bundle's deployment."""
+    return Runner(admin_values(kit["commit"]), shows=[tf_show(databricks_grant__a="noop")], tf_plans=[0, 0])
+
+
+def boot(kit, tools, tmp_path, workspace, *stages, runner=None):
+    """A bootstrap of every stage, or of `stages`, with the install record kept in `workspace`; each command the runner runs is counted
+    so a write's place among them shows."""
+    runner = runner or installed(kit)
+    workspace.seen = lambda: len(runner.calls)
+    args = ["--mode", "bootstrap", *(["--stages", ",".join(stages)] if stages else [])]
+    return deploy_run(kit, tools, *args, runner=runner, client=Client(workspace=workspace), work_root=tmp_path)
+
+
+def stage_commands(runner):
+    return [c for c in runner.calls if not (c["cmd"][0] == "terraform" and "console" in c["cmd"])]
+
+
+def test_a_first_bootstrap_records_its_release_before_any_stage_and_finishes_it_after_the_last(kit, tools, tmp_path):
+    ws = Workspace()
+    rc, runner, _ = boot(kit, tools, tmp_path, ws)
+
+    assert rc == 0
+    console = [i for i, c in enumerate(runner.calls) if c["cmd"][0] == "terraform" and "console" in c["cmd"]]
+    assert console == [0] and ws.writes[0] == (RECORD_AT, False, 1)  # after the values were read, before any stage's first command
+    assert ws.writes[1] == (RECORD_AT, True, len(runner.calls))  # after the last
+    assert ("mkdirs", f"{KIT_FOLDER}/.cap-deploy") in ws.calls
+    assert {c[2] for c in ws.calls if c[0] == "export"} == {"AUTO"} and {c[2] for c in ws.calls if c[0] == "import"} == {"RAW"}
+    final = json.loads(ws.files[RECORD_AT])
+    assert {k: final[k] for k in ("environment", "release", "commit", "status")} == \
+        {"environment": "dev", "release": kit["anchor"], "commit": kit["commit"], "status": "finished"}
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", final["started_at"]) and final["finished_at"] >= final["started_at"]
+
+
+@pytest.mark.parametrize("status, writes", [("started", 1), ("finished", 0)])
+def test_a_bootstrap_of_the_recorded_release_goes_on(kit, tools, tmp_path, status, writes):
+    before = record(kit, status=status, finished_at="2026-11-23T11:00:00Z" if status == "finished" else None)
+    ws = Workspace({RECORD_AT: before})
+    rc, _, _ = boot(kit, tools, tmp_path, ws)
+
+    assert rc == 0 and len(ws.writes) == writes and json.loads(ws.files[RECORD_AT])["status"] == "finished"
+    if status == "finished":
+        assert ws.files[RECORD_AT] == before  # a finished record is left as it is
+    else:
+        assert json.loads(ws.files[RECORD_AT])["started_at"] == "2026-11-23T10:00:00Z"  # finishing keeps when it started
+
+
+def test_a_resume_that_doesnt_reach_the_last_stage_leaves_the_record_as_it_is(kit, tools, tmp_path):
+    before = record(kit)
+    ws = Workspace({RECORD_AT: before})
+    rc, _, _ = boot(kit, tools, tmp_path, ws, "core", "admin", "terraform", "telemetry")
+
+    assert rc == 0 and ws.writes == [] and ws.files[RECORD_AT] == before
+
+
+def test_a_first_bootstrap_of_some_stages_records_it_started_only(kit, tools, tmp_path):
+    ws = Workspace()
+    rc, _, _ = boot(kit, tools, tmp_path, ws, "core")
+
+    assert rc == 0 and len(ws.writes) == 1 and json.loads(ws.files[RECORD_AT])["status"] == "started"
+
+
+@pytest.mark.parametrize("over, message", [
+    ({"release": OTHER_RELEASE}, f"environment dev's install was started by release {OTHER_RELEASE}"),
+    ({"release": OTHER_RELEASE, "status": "finished", "finished_at": "2026-11-23T11:00:00Z"},
+     f"environment dev's install was finished by release {OTHER_RELEASE}"),
+    ({"environment": "prod"}, "records environment prod's install, and this run is --env dev: one kit folder holds one bootstrapped"),
+])
+def test_another_release_or_environment_is_refused_before_any_stage(kit, tools, tmp_path, over, message):
+    before = record(kit, **over)
+    ws = Workspace({RECORD_AT: before})
+    runner = installed(kit)
+    with pytest.raises(SystemExit) as refused:
+        boot(kit, tools, tmp_path, ws, runner=runner)
+
+    assert message in str(refused.value) and RECORD_AT in str(refused.value)
+    if "release" in over:
+        assert "goes through apply mode" in str(refused.value) and f"a workspace admin deletes {RECORD_AT} first" in str(refused.value)
+    assert stage_commands(runner) == [] and ws.writes == [] and ws.files[RECORD_AT] == before
+
+
+def test_a_failed_or_refused_stage_leaves_the_record_started_and_its_own_release_finishes_it(kit, tools, tmp_path):
+    ws = Workspace()
+    with pytest.raises(SystemExit, match="a bootstrap's plan only creates"):
+        boot(kit, tools, tmp_path, ws, "core", runner=Runner(boot_values(kit["commit"]),
+                                                             plans={"core": [bundle_plan_json({"resources.volumes.a": "delete"})]}))
+    assert json.loads(ws.files[RECORD_AT])["status"] == "started"
+
+    rc, _, _ = boot(kit, tools, tmp_path, ws, "core", runner=Runner(boot_values(kit["commit"]), fail=("core", "validate")))
+    assert rc == 1 and len(ws.writes) == 1 and json.loads(ws.files[RECORD_AT])["status"] == "started"
+
+    started = json.loads(ws.files[RECORD_AT])
+    rc, _, _ = boot(kit, tools, tmp_path, ws)
+    final = json.loads(ws.files[RECORD_AT])
+    assert rc == 0 and final == {**started, "status": "finished", "finished_at": final["finished_at"]} and final["finished_at"]
+
+
+def sdk_error(name):
+    from databricks.sdk import errors
+
+    return getattr(errors, name)("a response body that is never printed")
+
+
+@pytest.mark.parametrize("files, fail, message", [
+    ({}, {"export": "PermissionDenied"}, "can't be read (PermissionDenied), so the one-shot rule can't be checked"),
+    ({RECORD_AT: b"{not json"}, {}, "doesn't decode as JSON"),
+    ({RECORD_AT: b"\xff\xfe"}, {}, "doesn't decode as JSON"),
+    ({RECORD_AT: b'["a list"]'}, {}, "isn't an install record cap-deploy wrote"),
+    ("missing", {}, "isn't an install record cap-deploy wrote"),
+    ("extra", {}, "isn't an install record cap-deploy wrote"),
+    ("status", {}, "with a status of finished or started"),
+    ({}, {"import": "ResourceAlreadyExists"}, "another run wrote the install record"),
+    ({}, {"import": "PermissionDenied"}, "can't be written (PermissionDenied)"),
+    ({}, {"mkdirs": "PermissionDenied"}, "can't be written (PermissionDenied)"),
+])
+def test_a_record_that_cant_be_read_or_written_stops_the_run_before_any_stage(kit, tools, tmp_path, files, fail, message):
+    good = json.loads(record(kit))
+    files = {"missing": {RECORD_AT: json.dumps({k: v for k, v in good.items() if k != "commit"}).encode()},
+             "extra": {RECORD_AT: json.dumps({**good, "note": "x"}).encode()},
+             "status": {RECORD_AT: json.dumps({**good, "status": "done"}).encode()}}[files] if isinstance(files, str) else files
+    ws = Workspace(files, {k: sdk_error(v) for k, v in fail.items()})
+    runner = installed(kit)
+    with pytest.raises(SystemExit) as refused:
+        boot(kit, tools, tmp_path, ws, runner=runner)
+
+    assert message in str(refused.value) and RECORD_AT in str(refused.value)
+    assert "response body" not in str(refused.value) and stage_commands(runner) == []
+
+
+class Swapped(Workspace):
+    """A record another run replaces with its own release while this run's stages run."""
+
+    def export(self, path, format=None):
+        if self.seen and self.seen() > 1:
+            self.files[path] = self.later
+        return super().export(path, format)
+
+
+def test_a_record_that_changed_during_the_run_fails_it(kit, tools, tmp_path, capsys):
+    ws = Swapped()
+    ws.later = record(kit, release=OTHER_RELEASE)
+    rc, _, _ = boot(kit, tools, tmp_path, ws)
+
+    assert rc == 1 and '"failed": "install_record"' in capsys.readouterr().out and len(ws.writes) == 1
+    assert ws.files[RECORD_AT] == ws.later
+
+
+def test_plan_mode_never_touches_the_install_record(kit, tools, tmp_path):
+    client = Client()
+    rc, _, _ = deploy_run(kit, tools, runner=Runner(boot_values(kit["commit"])), client=client, work_root=tmp_path)
+
+    assert rc == 0 and client.workspace.calls == []
+
+
+@pytest.mark.parametrize("folder", [None, "", "Users/ci"])
+def test_bootstrap_needs_a_kit_folder_for_its_record(kit, tools, tmp_path, folder):
+    v = boot_values(kit["commit"])
+    v["vars"]["core"]["kit_folder"] = folder
+    runner = Runner(v)
+    with pytest.raises(SystemExit, match="kit_folder .* isn't a workspace folder: the install record lives there"):
+        boot(kit, tools, tmp_path, Workspace(), "core", runner=runner)
+    assert stage_commands(runner) == []
+
+
+def test_every_client_call_cap_deploy_makes_is_one_the_sdk_has():
+    """The fake Client answers only what it was given, but a wrong name in a branch the tests don't reach would pass: each
+    client.<service>.<method> in deploy.py must be a WorkspaceClient property and a method of that service's class in the pinned SDK."""
+    from databricks.sdk import WorkspaceClient
+
+    calls = set(re.findall(r"\bclient\.(\w+)\.(\w+)\(", (REPO / "ops/cap_kit_ops/deploy.py").read_text()))
+    assert {("workspace", "export"), ("workspace", "import_"), ("workspace", "mkdirs")} <= calls
+    for service, method in sorted(calls):
+        prop = getattr(WorkspaceClient, service, None)
+        assert isinstance(prop, property), f"WorkspaceClient has no {service}"
+        api = inspect.signature(prop.fget, eval_str=True).return_annotation
+        assert callable(getattr(api, method, None)), f"{service} ({api.__name__}) has no {method}"
+
+
+class NotBase64(Workspace):
+    """An export whose content isn't base64."""
+
+    def export(self, path, format=None):
+        super().export(path, format)
+        return SimpleNamespace(content="not base64!")
+
+
+class Mangled(Workspace):
+    """A write that reads back as something else."""
+
+    def import_(self, path, content=None, format=None, overwrite=None):
+        super().import_(path, content, format, overwrite)
+        self.files[path] = self.files[path].replace(b'"started"', b'"finished"')
+
+
+class Deleted(Workspace):
+    """A record an admin deletes while this run's stages run."""
+
+    def export(self, path, format=None):
+        if self.seen and self.seen() > 1:
+            self.files.pop(path, None)
+        return super().export(path, format)
+
+
+def test_content_that_isnt_base64_is_refused(kit, tools, tmp_path):
+    with pytest.raises(SystemExit, match="doesn't decode as JSON"):
+        boot(kit, tools, tmp_path, NotBase64({RECORD_AT: record(kit)}))
+
+
+def test_a_record_that_doesnt_read_back_as_written_is_refused_before_any_stage(kit, tools, tmp_path):
+    runner = installed(kit)
+    with pytest.raises(SystemExit, match="doesn't read back as written"):
+        boot(kit, tools, tmp_path, Mangled(), runner=runner)
+    assert stage_commands(runner) == []
+
+
+def test_a_record_deleted_during_the_run_fails_it_and_isnt_written_again(kit, tools, tmp_path, capsys):
+    ws = Deleted()
+    rc, _, _ = boot(kit, tools, tmp_path, ws)
+
+    assert rc == 1 and '"failed": "install_record"' in capsys.readouterr().out
+    assert len(ws.writes) == 1 and RECORD_AT not in ws.files

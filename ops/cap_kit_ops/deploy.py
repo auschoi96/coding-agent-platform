@@ -1,4 +1,5 @@
-"""cap-deploy in plan mode: the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2). Bootstrap mode (PR-2a-3) comes next.
+"""cap-deploy: plan mode for the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2), and bootstrap mode for every stage (core PR-2a-3a,
+admin PR-2a-3a-2, terraform PR-2a-3b, telemetry and evals PR-2a-3b-2), one release per install (PR-2a-3c).
 
 A run, as cap-ci on serverless:
 1. Unpack the release zip into a new folder with no .git at or above it (DABs looks for .git by walking up, so a release inside a
@@ -12,13 +13,18 @@ A run, as cap-ci on serverless:
 5. Read the bundle values with terraform console from infra/terraform/workspace/modules/bundle-vars, passing the release's commit as
    kit_commit, and refuse any problem it names.
 6. Refuse unless the run's identity is the environment's cap-ci and its workspace is kit.yaml's workspace_host.
-7. Run the stages in deploy order, core, admin, terraform, telemetry, evals (--stages picks among them; the order never changes).
-   A bundle stage is `bundle validate --strict`, then `bundle plan`. Each command runs in a clean
+7. In bootstrap mode, the one-shot rule (install_record): the kit folder's install record names the release that started the
+   environment's install. With none, this run writes one naming its own release; a record of another release or environment is
+   refused before any stage. A run of every stage that succeeded marks it finished.
+8. Run the stages in deploy order, core, admin, terraform, telemetry, evals (--stages picks among them; the order never changes).
+   A bundle stage is `bundle validate --strict`, then `bundle plan -o json`, read for its changes by resource key and action (never
+   printed: a plan holds the resources' remote state). In bootstrap mode it goes on (see bundle_stage): the plan must hold no delete
+   or recreate, that saved plan is deployed, and a re-plan must show nothing to do. Each command runs in a clean
    environment, holding the host, the Job credential's current token, the CLI's telemetry switched off and that bundle's
    BUNDLE_VAR_* values and nothing inherited, with -t <target>. A plan builds the evals bundle's wheel from the release
    (bundles/evals' artifact runs python3, the verified build_wheel.py, which inherits the CLI's environment), so the Job's own Python
    is on PATH. Proxy variables aren't passed (serverless needs none; spike S-A).
-8. The terraform stage plans infra/terraform/workspace against the environment's state in Lakebase.
+9. The terraform stage plans infra/terraform/workspace against the environment's state in Lakebase.
    - The state endpoint (bundles/core's project cap-tfstate) has its host read from the API, never written down.
    - A Lakebase credential is asked for before each terraform command and passed only as PGPASSWORD.
    - Init always names the environment's state schema, cap_workspace_<env>: versions.tf's default is dev's, so a missing override
@@ -26,10 +32,12 @@ A run, as cap-ci on serverless:
    - The restful provider takes the Job's token as the ephemeral ci_token, so no cap-ci secret exists here.
    - `show -json` is summarised over every action Terraform names, and an action it doesn't know stops the run.
 
-Nothing it prints holds a token. The exit code is 0 when every stage validated and planned, otherwise 1.
+Nothing it prints holds a token. The exit code is 0 when every stage validated and planned, and in bootstrap mode, when each plan
+held only creates that were deployed and re-planned to nothing (or held nothing to create), otherwise 1.
 """
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -41,6 +49,7 @@ import tempfile
 import time
 import urllib.request
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import build_wheel  # this package's own copy of evals/harbor/build_wheel.py (ops/build_ops_wheel.py puts it here)
@@ -48,6 +57,17 @@ from . import build_wheel  # this package's own copy of evals/harbor/build_wheel
 HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
 STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart's order: telemetry reads Terraform's views
+MODES = ["plan", "bootstrap"]
+# What bootstrap mode deploys, in deploy order, as a prefix of STAGES: each stage reads what the ones before it made (admin core's
+# cap-evals warehouse, Terraform the app, telemetry Terraform's T0 views, evals Terraform's grants and rule set and the clients volume).
+BOOTSTRAP_STAGES = [STAGES[:n] for n in range(1, len(STAGES) + 1)]
+# bundles/admin/resources/app.yml's app: its name, and where a deploy syncs its source_code_path (../app) under the bundle root
+# (bundles/admin/databricks.yml's kit target: <kit_folder>/.bundle/cap-admin/<environment>). A test keeps them equal.
+ADMIN_APP, ADMIN_APP_SOURCE = "cap-admin", "files/app"
+# The install record: one per kit folder, beside the bundles' roots (<kit_folder>/.bundle/...), which no bundle writes.
+RECORD = ".cap-deploy/install.json"
+RECORD_FIELDS = {"environment", "release", "commit", "status", "started_at", "finished_at"}
+RECORD_STATUSES = {"started", "finished"}
 MODULE = "infra/terraform/workspace/modules/bundle-vars"
 TERRAFORM = "infra/terraform/workspace"
 TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
@@ -65,10 +85,10 @@ TF_ACTIONS = {
     ("forget", "create"): "forget_and_create", ("create", "forget"): "forget_and_create",
 }
 DESTRUCTIVE = {"delete", "replace", "forget", "forget_and_create"}
-PLAN = re.compile(r"^Plan: (\d+) to add, (\d+) to change, (\d+) to delete", re.MULTILINE)
-# `bundle plan` prints "<action> <key>" per resource, the action's short name (cli cmd/bundle/plan.go:98, bundle/deployplan/action.go
-# @v1.26.0: create, update, resize, recreate, delete).
-ACTION = re.compile(r"^(create|update|resize|recreate|delete) (\S+)$", re.MULTILINE)
+# `bundle plan -o json`'s plan[<key>].action (bundle/deployplan/action.go:46-53 @v1.26.0). Anything else, "" (Undefined) included,
+# stops the run. A state-only delete (gone, state_only) is a delete here: the text plan hides it, and a bootstrap refuses every one.
+BUNDLE_ACTIONS = {"skip", "resize", "update", "update_id", "create", "recreate", "delete"}
+BUNDLE_DESTRUCTIVE = {"recreate", "delete"}
 T0 = time.monotonic()
 
 
@@ -82,7 +102,7 @@ def refuse(message: str):
 
 
 def run(cmd: list[str], env: dict[str, str], cwd: Path, stdin: str = "") -> tuple[int, str, str]:
-    p = subprocess.run(cmd, env=env, cwd=cwd, input=stdin, capture_output=True, text=True, timeout=1800)
+    p = subprocess.run(cmd, env=env, cwd=cwd, input=stdin, capture_output=True, text=True, encoding="utf-8", timeout=1800)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -99,7 +119,7 @@ def scrub(text: str, secrets: list[str]) -> list[str]:
 def package_commit() -> str | None:
     """The release commit this wheel was built for (ops/build_ops_wheel.py writes it); none in a source checkout."""
     path = HERE / "COMMIT"
-    return path.read_text().strip() if path.is_file() else None
+    return path.read_text(encoding="utf-8").strip() if path.is_file() else None
 
 
 def no_git_above(path: Path) -> None:
@@ -196,13 +216,6 @@ def module_values(kit: Path, environment: str, commit: str, env: dict[str, str],
     return json.loads(json.loads(out))
 
 
-def plan_summary(text: str) -> tuple[dict | None, list[str]]:
-    """A bundle plan's counts, and the deletes and recreates it lists (the bootstrap refuses those; plan mode reports them)."""
-    found = PLAN.search(text)
-    counts = {"add": int(found[1]), "change": int(found[2]), "delete": int(found[3])} if found else None
-    return counts, [f"{verb} {key}" for verb, key in ACTION.findall(text) if verb in ("delete", "recreate")]
-
-
 def parsed(out: str, what: str) -> dict:
     """A command's JSON reply, or a named refusal: a reply that can't be read stops the run."""
     try:
@@ -214,23 +227,148 @@ def parsed(out: str, what: str) -> dict:
     return reply
 
 
-def terraform_summary(show: dict) -> tuple[dict[str, int], list[str]]:
-    """A saved plan's counts per action, and the deletes, replaces and forgets by address (the bootstrap refuses those)."""
+def bundle_plan(out: str, what: str) -> tuple[dict[str, int], list[str]]:
+    """A `bundle plan -o json`'s counts per action, and every change (each action but skip) as "<action> <key>". Only `plan` is read:
+    a first plan has no lineage or serial, and its `plan` may be {}. Keys and actions only, never values."""
+    plan = parsed(out, what).get("plan")
+    if not isinstance(plan, dict):
+        refuse(f"{what} has no plan, so the run stops")
     counts: dict[str, int] = {}
-    destructive = []
+    changes = []
+    for key, entry in sorted(plan.items()):
+        action = entry.get("action") if isinstance(entry, dict) else None
+        if action not in BUNDLE_ACTIONS:
+            refuse(f"{what}: {key} has action {action!r}, which cap-deploy doesn't know: stopping, not guessing")
+        counts[action] = counts.get(action, 0) + 1
+        if action != "skip":
+            changes.append(f"{action} {key}" + (" (state only)" if entry.get("gone") or entry.get("state_only") else ""))
+    return counts, changes
+
+
+def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, work: Path,
+                 runner) -> str:
+    """One bundle, validated and planned; in bootstrap mode also deployed and re-planned. Returns the failed step, or "".
+
+    Bootstrap mode, after the plan:
+    - **The plan may only create** (or leave a resource as it is): a first deploy creates, and the same release deployed again leaves
+      everything alone. Anything else is refused before the deploy, naming each key and action:
+      - a delete or recreate, whatever the resource type, a state-only one included. For jobs, apps, SQL warehouses, experiments,
+        model services and alerts this is the only guard: the CLI's own approval check covers schemas, volumes, pipelines, dashboards,
+        Postgres objects, Genie spaces and a few more (bundle/phases/deploy.go:31-78 @v1.26.0);
+      - an update, update_id or resize: the workspace differs from the release, which a bootstrap doesn't settle.
+    - **Nothing to create, nothing deployed:** no deploy and no re-plan run.
+    - **Otherwise that saved plan is deployed** (`deploy --plan`), never a new one, and without --auto-approve: the CLI then refuses a
+      plan the state has moved past (its lineage or serial, bundle/direct/bundle_plan.go:46-69) and, unable to prompt, any destructive
+      action in its tracked groups. It checks the plan before it takes the deployment lock, not under it, so one bootstrap runs at a
+      time, and cap-deploy never passes --force-lock (a lock it can't take fails the deploy).
+    - `deploy --plan` skips the build and the pre-deploy checks (cmd/bundle/utils/process.go:277-283); files are uploaded from the
+      release folder, which nothing changes during a run.
+    - **The re-plan must be all skip;** anything else fails the stage, listing it."""
+    folder = kit / "bundles" / bundle
+
+    def cli(step: str, *args: str) -> tuple[int, str]:
+        token = mint(client)
+        rc, out, err = runner(["databricks", "bundle", *args, "-t", target], clean_env(bindir, home, host, token, variables), folder)
+        if rc:
+            say(step, ok=False, rc=rc, tail=scrub(out + err, [token])[-30:])
+        return rc, out
+
+    if cli(f"{bundle}_validate", "validate", "--strict")[0]:
+        return f"{bundle}_validate"
+    say(f"{bundle}_validate", ok=True)
+    rc, out = cli(f"{bundle}_plan", "plan", "-o", "json")
+    if rc:
+        return f"{bundle}_plan"
+    counts, changes = bundle_plan(out, f"{bundle}'s plan")
+    destructive = [c for c in changes if c.split(" ", 1)[0] in BUNDLE_DESTRUCTIVE]
+    say(f"{bundle}_plan", ok=True, plan=counts, changes=changes, destructive=destructive)
+    if mode == "plan":
+        return ""
+    others = [c for c in changes if c.split(" ", 1)[0] != "create"]
+    if others:
+        refuse(f"{bundle}: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
+               + f". All of them: {'; '.join(others)}. A delete or recreate is never expected from a first deploy or the same release "
+               "again, and an update means the workspace differs from the release")
+    if not changes:
+        say(f"{bundle}_deploy", ok=True, skipped="nothing to create")
+        return ""
+    saved = work / f"{bundle}.plan.json"
+    saved.write_text(out, encoding="utf-8")  # the same text the reader checked; `deploy --plan` decodes it as JSON (UTF-8)
+    if cli(f"{bundle}_deploy", "deploy", "--plan", str(saved))[0]:
+        return f"{bundle}_deploy"
+    say(f"{bundle}_deploy", ok=True)
+    rc, out = cli(f"{bundle}_replan", "plan", "-o", "json")
+    if rc:
+        return f"{bundle}_replan"
+    counts, changes = bundle_plan(out, f"{bundle}'s re-plan")
+    say(f"{bundle}_replan", ok=not changes, plan=counts, changes=changes)
+    return f"{bundle}_replan" if changes else ""
+
+
+def app_ready(client, host: str, bindir: Path, home: Path, kit: Path, variables: dict, runner) -> str:
+    """After admin's bootstrap stage, the app read back: its compute ACTIVE and its active deployment SUCCEEDED from the bundle's own
+    synced source. A first deploy creates the app, starts it and deploys its code (`lifecycle.started: true`), but the CLI saves the
+    app's state before the code deploy runs (bundle/direct/apply.go:93-108 @v1.26.0). So a first deploy whose code failed leaves an app
+    in state with no deployment, and every later plan is all skip: the plan can't show it. Returns the failed step, or ""."""
+    token = mint(client)
+    rc, out, err = runner(["databricks", "apps", "get", ADMIN_APP, "-o", "json"], clean_env(bindir, home, host, token), kit)
+    if rc:
+        say("admin_app", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:])
+        return "admin_app"
+    app = parsed(out, f"apps get {ADMIN_APP}")
+    deployment = app.get("active_deployment") or {}
+    expected = f"{variables.get('kit_folder')}/.bundle/{ADMIN_APP}/{variables.get('environment')}/{ADMIN_APP_SOURCE}"
+    found = {"compute": (app.get("compute_status") or {}).get("state"), "deployment": (deployment.get("status") or {}).get("state"),
+             "source_is_the_bundles": deployment.get("source_code_path") == expected}
+    ok = found == {"compute": "ACTIVE", "deployment": "SUCCEEDED", "source_is_the_bundles": True}
+    say("admin_app", ok=ok, **found)
+    if not ok:
+        say("admin_app_fix", reason=f"{ADMIN_APP} isn't running a deployment of the bundle's own source ({expected}): its first code deploy "
+                                     "failed, or it was stopped. Read its deployment logs, then delete the app and run the bootstrap again: "
+                                     "a bundle resource that's gone remotely plans as a create (bundle/direct/bundle_plan.go:372-376 "
+                                     "@v1.26.0), which the bootstrap allows")
+    return "" if ok else "admin_app"
+
+
+def terraform_changes(show: dict) -> dict[str, str | None]:
+    """A saved plan's action per address (None: nothing happens to it). An action Terraform names that cap-deploy doesn't know stops the
+    run."""
+    changes: dict[str, str | None] = {}
     for change in show.get("resource_changes", []):
         actions = tuple(change.get("change", {}).get("actions", []))
         if actions not in TF_ACTIONS:
             refuse(f"terraform plan: {change.get('address')} has actions {list(actions)}, which cap-deploy doesn't know: stopping, not guessing")
-        kind = TF_ACTIONS[actions]
+        changes[change["address"]] = TF_ACTIONS[actions]
+    return changes
+
+
+def terraform_summary(show: dict) -> tuple[dict[str, int], list[str]]:
+    """A saved plan's counts per action, and the deletes, replaces and forgets by address (the bootstrap refuses those)."""
+    return change_counts(terraform_changes(show))
+
+
+def change_counts(changes: dict[str, str | None]) -> tuple[dict[str, int], list[str]]:
+    counts: dict[str, int] = {}
+    for kind in changes.values():
         if kind:
             counts[kind] = counts.get(kind, 0) + 1
-        if kind in DESTRUCTIVE:
-            destructive.append(f"{kind} {change['address']}")
-    return counts, sorted(destructive)
+    return counts, sorted(f"{kind} {address}" for address, kind in changes.items() if kind in DESTRUCTIVE)
 
 
-def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner) -> bool:
+def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner,
+                    mode: str = "plan") -> bool:
+    """infra/terraform/workspace against the environment's state: init, plan -out, show -json. In bootstrap mode it goes on:
+    - **the plan may only create** (or read a data source, or leave a resource alone): the state is a new environment's, so an update,
+      delete, replace or forget means it isn't. They're refused before the apply, by address;
+    - **that saved plan is applied** (`apply <planfile>`: Terraform refuses a saved plan the state has moved past). The plan holds no
+      ephemeral value, so the token comes from the environment again;
+    - **one creates-only retry** if the apply fails (clean room 3: the six managed tables failed with only "statement failed to execute",
+      and a second apply made them): a new plan, applied only if every change is a create, or a replace, at an address the first plan
+      created. A replace there is this run's own partial object, which Terraform taints when a provider saved one on a failed create
+      (terraform v1.17.1 node_resource_apply_instance.go:293-338): nothing that existed before the run can be deleted. A retry plan with
+      nothing to create applies nothing;
+    - **then the plan must show no changes** (`plan -detailed-exitcode` exits 0), whatever happened before, a run with nothing to
+      create included."""
     token = mint(client)
     rc, out, err = runner(["databricks", "postgres", "get-endpoint", TFSTATE_ENDPOINT, "-o", "json"], clean_env(bindir, home, host, token), kit)
     if rc:
@@ -242,37 +380,189 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
     say("terraform_state", ok=True, host=state_host, schema=f"cap_workspace_{environment}")
     plugins, plan_file = work / "plugins", work / "tfplan"
     plugins.mkdir()
-    for step, cmd in (
-        ("init", ["terraform", "init", "-input=false", "-no-color", "-lockfile=readonly",
-                  f"-backend-config=schema_name=cap_workspace_{environment}"]),
-        ("plan", ["terraform", "plan", "-input=false", "-no-color", "-lock-timeout=120s", "-detailed-exitcode", f"-out={plan_file}"]),
-        ("show", ["terraform", "show", "-json", "-no-color", str(plan_file)]),
-    ):
+
+    def tf(step: str, cmd: list[str]) -> tuple[int, str, str, list[str]] | None:
+        """One terraform command with a token and a Lakebase credential asked for just before it: its exit code, stdout, stderr and
+        the secrets to scrub from anything printed. None if there's no credential."""
         token = mint(client)
         rc, out, err = runner(["databricks", "postgres", "generate-database-credential", TFSTATE_ENDPOINT, "-o", "json"],
                               clean_env(bindir, home, host, token), kit)
         credential = parsed(out, "postgres generate-database-credential").get("token") if rc == 0 else None
         if not credential:
             say(f"terraform_{step}", ok=False, reason="no Lakebase credential", tail=scrub(out + err, [token])[-10:])
-            return False
+            return None
         env = {**clean_env(bindir, home, host, token), "TF_VAR_environment": environment, "TF_VAR_ci_token": token,
                "PGPASSWORD": credential, "PG_CONN_STR": f"postgres://{ci}@{state_host}:5432/databricks_postgres?sslmode=verify-full",
                "TF_PLUGIN_CACHE_DIR": str(plugins)}
         rc, out, err = runner(cmd, env, kit / TERRAFORM)
-        secrets = [token, credential]
-        if step == "plan" and rc in (0, 2):  # -detailed-exitcode: 0 no changes, 2 changes, 1 error
-            # Only the summary line: a plan's text shows changed resources' attributes, the part of its output most likely to grow.
-            summary = [line for line in scrub(out, secrets) if line.startswith(("Plan: ", "No changes"))]
-            say("terraform_plan", ok=True, changes=rc == 2, summary=summary[-1:])
-            continue
+        return rc, out, err, [token, credential]
+
+    def plan(step: str, out_file: Path | None) -> int | None:
+        """plan -detailed-exitcode: 0 no changes, 2 changes, None an error (reported)."""
+        cmd = ["terraform", "plan", "-input=false", "-no-color", "-lock-timeout=120s", "-detailed-exitcode"]
+        done = tf("plan", cmd + ([f"-out={out_file}"] if out_file else []))
+        if done is None:
+            return None
+        rc, out, err, secrets = done
+        if rc not in (0, 2):
+            say(f"terraform_{step}", ok=False, rc=rc, tail=scrub(out + err, secrets)[-30:])
+            return None
+        # Only the summary line: a plan's text shows changed resources' attributes, the part of its output most likely to grow.
+        summary = [line for line in scrub(out, secrets) if line.startswith(("Plan: ", "No changes"))][-1:]
+        say(f"terraform_{step}", ok=True, changes=rc == 2, summary=summary)
+        return rc
+
+    def show(step: str, out_file: Path) -> dict | None:
+        done = tf("show", ["terraform", "show", "-json", "-no-color", str(out_file)])
+        if done is None:
+            return None
+        rc, out, err, secrets = done
         if rc:
             say(f"terraform_{step}", ok=False, rc=rc, tail=scrub(out + err, secrets)[-30:])
+            return None
+        # stdout parsed, never printed: a plan's JSON holds the values it would write
+        changes = terraform_changes(parsed(out, "terraform show -json (the plan can't be read)"))
+        counts, destructive = change_counts(changes)
+        # Addresses and actions only, never values; "unchanged" counts the resources the state already holds as planned.
+        say(f"terraform_{step}", plan=counts, unchanged=sum(1 for kind in changes.values() if kind is None), destructive=destructive,
+            changes=sorted(f"{kind} {address}" for address, kind in changes.items() if kind))
+        return changes
+
+    def apply(step: str, out_file: Path) -> bool:
+        done = tf("apply", ["terraform", "apply", "-input=false", "-no-color", "-lock-timeout=120s", str(out_file)])
+        if done is None:
             return False
-        if step == "show":  # parsed, never printed: a plan's JSON holds the values it would write
-            counts, destructive = terraform_summary(parsed(out, "terraform show -json (the plan can't be read)"))
-            say("terraform_summary", plan=counts, destructive=destructive)
-        else:
-            say(f"terraform_{step}", ok=True)
+        rc, out, err, secrets = done
+        say(f"terraform_{step}", ok=rc == 0, **({} if rc == 0 else {"rc": rc, "tail": scrub(out + err, secrets)[-30:]}))
+        return rc == 0
+
+    done = tf("init", ["terraform", "init", "-input=false", "-no-color", "-lockfile=readonly",
+                       f"-backend-config=schema_name=cap_workspace_{environment}"])
+    if done is None:
+        return False
+    if done[0]:
+        say("terraform_init", ok=False, rc=done[0], tail=scrub(done[1] + done[2], done[3])[-30:])
+        return False
+    say("terraform_init", ok=True)
+    if plan("plan", plan_file) is None:
+        return False
+    changes = show("summary", plan_file)
+    if changes is None:
+        return False
+    if mode == "plan":
+        return True
+    others = sorted(f"{kind} {address}" for address, kind in changes.items() if kind not in (None, "create", "read"))
+    if others:
+        refuse(f"terraform: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
+               + f". All of them: {'; '.join(others)}. The state isn't a new environment's (cap_workspace_{environment})")
+    creates = {address for address, kind in changes.items() if kind == "create"}
+    if not creates:
+        say("terraform_apply", ok=True, skipped="nothing to create")
+    elif not apply("apply", plan_file):
+        retry_file = work / "tfplan-retry"
+        if plan("retry_plan", retry_file) is None:
+            return False
+        again = show("retry_summary", retry_file)
+        if again is None:
+            return False
+        extra = sorted(f"{kind} {address}" for address, kind in again.items()
+                       if kind not in (None, "read") and not (kind in ("create", "replace") and address in creates))
+        if extra:
+            refuse(f"terraform: the retry's plan does more than create what the first plan created: {'; '.join(extra)}")
+        retry = sorted(f"{kind} {address}" for address, kind in again.items() if kind in ("create", "replace"))
+        say("terraform_retry", changes=retry)
+        if retry and not apply("retry_apply", retry_file):
+            return False
+    rc = plan("final_plan", None)
+    if rc is None:
+        return False
+    if rc != 0:
+        say("terraform_final_plan", ok=False, reason="the plan after the apply isn't empty")
+        return False
+    return True
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_record(client, path: str) -> dict | None:
+    """The install record, or None if there's none. Anything else that isn't a record cap-deploy wrote stops the run. An error shows its
+    class only: an SDK error's text can carry a response body."""
+    from databricks.sdk.errors import NotFound
+    from databricks.sdk.service.workspace import ExportFormat
+
+    try:
+        content = client.workspace.export(path, format=ExportFormat.AUTO).content
+    except NotFound:
+        return None
+    except Exception as error:  # any other answer means the rule can't be checked
+        refuse(f"the install record {path} can't be read ({type(error).__name__}), so the one-shot rule can't be checked")
+    try:
+        record = json.loads(base64.b64decode(content or "", validate=True).decode("utf-8"))
+    except ValueError:
+        refuse(f"the install record {path} doesn't decode as JSON")
+    if not isinstance(record, dict) or set(record) != RECORD_FIELDS or record["status"] not in RECORD_STATUSES:
+        refuse(f"{path} isn't an install record cap-deploy wrote: it needs exactly {', '.join(sorted(RECORD_FIELDS))}, with a status of "
+               f"{' or '.join(sorted(RECORD_STATUSES))}")
+    return record
+
+
+def write_record(client, path: str, record: dict, overwrite: bool) -> None:
+    """Writes the record (its folder first), then reads it back."""
+    from databricks.sdk.errors import ResourceAlreadyExists
+    from databricks.sdk.service.workspace import ImportFormat
+
+    content = base64.b64encode((json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")).decode("ascii")
+    try:
+        client.workspace.mkdirs(path.rsplit("/", 1)[0])
+        client.workspace.import_(path, content=content, format=ImportFormat.RAW, overwrite=overwrite)
+    except ResourceAlreadyExists:
+        refuse(f"another run wrote the install record {path} meanwhile: run again, and the rule reads it")
+    except Exception as error:  # a refused write, or one that can't be made: the class only
+        refuse(f"the install record {path} can't be written ({type(error).__name__})")
+    if read_record(client, path) != record:
+        refuse(f"the install record {path} doesn't read back as written")
+
+
+def install_record(client, kit_folder: str | None, environment: str, release: str, commit: str) -> str:
+    """Bootstrap's one-shot rule, before any stage. Bootstrap mode only creates, so re-running one release is harmless (it creates what's
+    missing, and on a finished install nothing), but another release would bring its new resources in without apply mode's approvals.
+    So the record, written when an install starts, names its release: only that release continues it, finished or not. It guards against
+    a person or a bad run bootstrapping a new release by mistake, not against cap-ci, which writes its own kit folder, or a workspace
+    admin, who can delete the record to re-open the bootstrap on purpose. Returns the record's path."""
+    if not kit_folder or not kit_folder.startswith("/"):
+        refuse(f"config/{environment}/kit.yaml's kit_folder ({kit_folder!r}) isn't a workspace folder: the install record lives there")
+    path = f"{kit_folder.rstrip('/')}/{RECORD}"
+    record = read_record(client, path)
+    if record is None:
+        record = {"environment": environment, "release": release, "commit": commit, "status": "started", "started_at": utc_now(),
+                  "finished_at": None}
+        write_record(client, path, record, overwrite=False)
+        say("install_record", path=path, status="started", written=True)
+        return path
+    if record["environment"] != environment:
+        refuse(f"{path} records environment {record['environment']}'s install, and this run is --env {environment}: one kit folder holds "
+               f"one bootstrapped environment, so give {environment} a kit_folder of its own in its kit.yaml")
+    if record["release"] != release:
+        refuse(f"{path}: environment {environment}'s install was {record['status']} by release {record['release']} (commit "
+               f"{record['commit']}) at {record['started_at']}, and this run's release is {release}. A new release on an installed "
+               "environment goes through apply mode, with its approvals, which isn't built yet. To bootstrap another release on purpose, a "
+               f"workspace admin deletes {path} first")
+    say("install_record", path=path, status=record["status"], written=False)
+    return path
+
+
+def finish_record(client, path: str, release: str) -> bool:
+    """After a run of every stage succeeded: the record says finished. Left as it is if it already does."""
+    record = read_record(client, path)
+    if record is None or record["release"] != release:
+        say("install_record", ok=False, path=path, reason="the record changed during this run: it no longer names this run's release")
+        return False
+    if record["status"] == "finished":
+        say("install_record", path=path, status="finished", written=False)
+        return True
+    write_record(client, path, {**record, "status": "finished", "finished_at": utc_now()}, overwrite=True)
+    say("install_record", path=path, status="finished", written=True)
     return True
 
 
@@ -281,7 +571,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--release-zip", required=True, help="The release zip (cap_ops.releases), written by build_wheel.py --write-release")
     p.add_argument("--release", required=True, help="Its published MANIFEST SHA-256, the release's anchor")
     p.add_argument("--env", required=True, help="The environment: config/<env>/kit.yaml")
-    p.add_argument("--mode", default="plan", help="plan (bootstrap arrives with PR-2a-3)")
+    p.add_argument("--mode", default="plan", help="plan, or bootstrap (the stages from core up to any one, in order): deploy what the "
+                                                  "plan creates, then re-plan to 0")
     p.add_argument("--stages", default=",".join(STAGES), help="Stages to run, comma-separated; they always run in deploy order")
     p.add_argument("--config", help="The environment's inputs (kit.yaml, coding-agent-config.json, kill-switch.json, client.json), put at "
                                     "config/<env>/: the folder the bootstrap wrote. Leave it out for an environment the release carries (dev)")
@@ -291,13 +582,16 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=download, tools: dict | None = None,
          work_root: Path | None = None, built_for: str | None = None) -> int:
     a = parse(argv)
-    if a.mode != "plan":
-        refuse(f"--mode {a.mode}: only plan exists yet; bootstrap mode arrives with PR-2a-3, and apply with PR-2b's approvals")
+    if a.mode not in MODES:
+        refuse(f"--mode {a.mode}: it's plan or bootstrap; apply arrives with PR-2b's approvals")
     if not ENVIRONMENT.fullmatch(a.env):
         refuse(f"--env {a.env!r} isn't an environment name (a lowercase letter, then letters, digits and hyphens)")
     stages = a.stages.split(",")
     if not stages or any(s not in STAGES for s in stages):
         refuse(f"--stages {a.stages!r}: each must be one of {', '.join(STAGES)}")
+    if a.mode == "bootstrap" and [s for s in STAGES if s in stages] not in BOOTSTRAP_STAGES:
+        refuse(f"--mode bootstrap runs the stages from core up to any one, with none skipped ({', '.join(STAGES)}; asked: {a.stages}): "
+               "each reads what the ones before it made")
     built_for = built_for or package_commit()
     if not built_for:
         refuse("this copy of cap-deploy has no COMMIT: run the wheel ops/build_ops_wheel.py built for the release")
@@ -325,7 +619,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         bindir, home = work / "bin", work / "home"
         bindir.mkdir()
         home.mkdir()
-        say("tools", **fetch_tools(bindir, tools or json.loads((HERE / "tools.json").read_text()), downloader))
+        say("tools", **fetch_tools(bindir, tools or json.loads((HERE / "tools.json").read_text(encoding="utf-8")), downloader))
 
         values = module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
         if values["problems"]:
@@ -337,27 +631,25 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             refuse(f"this run's workspace is {host}, and config/{a.env}/kit.yaml's workspace_host is {values['host']}")
         target = values["target"]
         say("values", target=target, bundles={b: sorted(v) for b, v in values["vars"].items()})
+        record_at = install_record(client, values["vars"].get("core", {}).get("kit_folder"), a.env, a.release, commit) \
+            if a.mode == "bootstrap" else None
 
-        for bundle in [s for s in STAGES if s in stages]:
+        stages_run = [s for s in STAGES if s in stages]
+        for bundle in stages_run:
             if bundle == "terraform":
-                if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner):
+                if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode):
                     say("done", ok=False, failed="terraform")
                     return 1
                 continue
-            for verb in (["validate", "--strict"], ["plan"]):
-                token = mint(client)
-                rc, out, err = runner(["databricks", "bundle", *verb, "-t", target],
-                                      clean_env(bindir, home, host, token, values["vars"].get(bundle, {})), kit / "bundles" / bundle)
-                step = f"{bundle}_{verb[0]}"
-                if rc:
-                    say(step, ok=False, rc=rc, tail=scrub(out + err, [token])[-30:])
-                    say("done", ok=False, failed=step)
-                    return 1
-                if verb[0] == "plan":
-                    counts, destructive = plan_summary(out)
-                    say(step, ok=True, plan=counts, destructive=destructive, tail=scrub(out, [token])[-15:])
-                else:
-                    say(step, ok=True)
+            failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner)
+            if not failed and a.mode == "bootstrap" and bundle == "admin":
+                failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
+            if failed:
+                say("done", ok=False, failed=failed)
+                return 1
+        if record_at and stages_run == STAGES and not finish_record(client, record_at, a.release):
+            say("done", ok=False, failed="install_record")
+            return 1
         say("done", ok=True, commit=commit, target=target)
         return 0
     finally:

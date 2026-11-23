@@ -628,3 +628,187 @@ listing confirmed it. The volume holds only `config/prod/`: the four inputs (`ki
 afterwards, read-only, and saved (2026-11-23 07:06Z): the volume lists only `config`, `config/prod/` the five files, and the notebook
 folder doesn't exist. (b)'s own output (no `trace_table` line, then the listing without `kit.yaml`) was seen at the time and not saved;
 its file can't be read again, since (b) deleted it.
+
+## PR-4a-5: cap-ci manages cap-eval
+Quickstart step 1 has the admin make cap-ci a manager of cap-eval. The bootstrap didn't, so it was found while designing PR-2a-3b:
+Terraform's `databricks_access_control_rule_set.eval` (`infra/terraform/workspace/main.tf`) takes cap-eval's rule set over, and cap-ci
+can only write it as one of cap-eval's managers. So 2a-3b's apply would have failed there.
+- **The step** (`eval_manager_rule`, in the identities step after the run-as rule): `roles/servicePrincipal.manager` for
+  `servicePrincipals/<cap-ci's application ID>` on cap-eval's rule set. That's the form Terraform writes: dev's Terraform-managed rule
+  set holds exactly `servicePrincipals/<cap-ci's application ID>` as manager and user (read-only, 2026-11-23), and the SDK's `GrantRule`
+  documents the same form.
+- **A deliberate trust:** as cap-eval's manager, cap-ci can grant `servicePrincipal.user` on cap-eval, which is what Terraform's rule set
+  does (cap-ci and `eval_job_deployers` as users, so the eval Jobs can run as cap-eval). cap-ci is a workspace admin already.
+- **Merged by etag:** the run-as rule's code is now one function (`sp_role`) for both. The rule set is read, merged and written back by
+  its etag, so every rule already there stays, and a moved etag is retried, three times. cap-eval's creator (the admin) keeps its
+  Manager rule until Terraform's authoritative rule set replaces the whole set at 2a-3b's apply. That rests on dev's run (its set
+  holds cap-ci alone as manager now), not on the provider's code, which wasn't read.
+- **After that apply the set is Terraform's,** so a refused read or write of it is a FIX row naming Terraform as its owner, and the rest
+  of the identities step still runs. (On dev, Austin could read the Terraform-managed set without being its manager, 2026-11-23.)
+  The run-as rule still stops on a refusal, as before. Since a refusal before that apply is a FIX too, a proof's pass rule requires this
+  row to be DONE or ALREADY.
+- `check` says TODO and writes nothing; a second prepare is ALREADY.
+
+### Tests (`ops/tests/test_bootstrap.py`, 113 in all, 6 more)
+- prepare makes cap-ci a manager of cap-eval beside its creator, in Terraform's principal form, then ALREADY with no write;
+- the merge keeps every rule already there and retries a moved etag;
+- check shows TODO and leaves the rule set as it was;
+- the identities test now pins cap-eval's rule set too;
+- a refused read, or a refused write, of cap-eval's set is a FIX naming Terraform, and the grants and the secret still run;
+- the rows read as sentences ("you hold …", "cap-ci holds …").
+- **Mutation probes**, each caught: no manager rule; a `users/` principal; the rules replaced instead of merged.
+
+### Proof on the PR head (2026-11-23, `harness-deployment-v4`, as Austin; under his approval of PR proofs there; PR #184)
+The release of head `0e23750` (anchor `e303d19e…`, 716 files), two prepares in a row. Raw outputs: `~/.cap-dev/tmp/m17/manager-proof/`.
+Pass rules, set with the coach and the verifier: "manages cap-eval" DONE, then ALREADY; cap-eval's whole rule set compared before and
+after (every rule and principal; the etag apart); every other identity, access and input row ALREADY except pre-flight 3's two known
+FIX rows (core's own schemas, the re-run case 4a-4 left open).
+- **Before** (read-only, `snap-0-before.json`): cap-eval's rule set is one rule, manager = the admin.
+- **Prepare 1** (run `746315871775820`): SUCCESS. "manages cap-eval" DONE ("granted cap-ci roles/servicePrincipal.manager on cap-eval,
+  keeping its 1 rule(s)"); "run as" ALREADY; the release and wheel stored (DONE); the only FIX rows are pre-flight 3's two.
+- **After it** (`snap-1-after.json`): one rule, manager = [`servicePrincipals/<cap-ci>`, the admin]. Nothing else in the set changed;
+  its etag moved, as a write does.
+- **Prepare 2** (run `608386858268802`): SUCCESS, "manages cap-eval" ALREADY ("cap-ci holds roles/servicePrincipal.manager on
+  cap-eval"), the same two FIX rows, nothing else changed. **The rule set and its etag are exactly as after prepare 1**
+  (`snap-2-after.json`), so it wrote nothing.
+- **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
+  and `config/prod/` the four inputs and `identities.json`.
+- 2a-3b's apply will replace this set with Terraform's (cap-ci as manager and user), and the admin's manager rule goes then.
+
+## PR-4a-6: pre-flight check 3 on a re-run
+**The problem.** Since cap-deploy's first core deploy (#181), every prepare on `harness-deployment-v4` has shown two FIX rows for
+check 3, listing core's seven `cap_*` schemas, all cap-ci's (most recently in PR-2a-3c's proof,
+`~/.cap-dev/tmp/m17/oneshot-proof/out-prepare-A.txt`). Their words say "another install or other data is there", which is wrong for
+a re-run of this install, and a resumed install in clean room 4a would open on it. This is #177's known follow-up. Design:
+`~/.cap-dev/tmp/m17/pr4a6-design.md`, reviewed by the coach (its own PR; both conditions kept; the kit-folder lookup tested both ways).
+
+**The rule:** check 3's two schema lines also leave out `bundles/core`'s seven schemas (`KIT_SCHEMAS`) when both of these hold:
+- **cap-ci owns them**, by the identities record's application ID. On a first run there's no record, so nothing is left out.
+- **This environment's install record exists:** `<kit_folder>/.cap-deploy/install.json`, which cap-deploy writes before its first
+  stage (PR-2a-3c, #187). The notebook reads it as the admin and checks that it names this environment. `kit_folder` is the stored
+  `kit.yaml`'s line, or cap-ci's home, which is what the notebook renders, when there's no stored `kit.yaml` yet.
+
+**Anything else still counts:** another `cap_*` schema, a core-named schema someone else owns, or any schema when there's no record.
+A record that's missing, unreadable (its error's class only), not a record, or another environment's means nothing is left out, and
+the row says why and which path it tried. When schemas are left out, the rows name them and the record (its path, its release's first
+12 characters, its status). The record is read only when cap-ci owns one of core's schemas.
+
+**Check 3 doesn't gate the release.** With A's record there and prepare running B, check 3 is OK. Its note shows A's release, and
+the one-shot rule refuses B when cap-deploy runs (PR-2a-3c). Pre-flight reports, and cap-deploy decides.
+
+**Kept in step:**
+- `KIT_SCHEMAS` equals `bundles/core/resources/schemas.yml`, and `INSTALL_RECORD` equals cap-deploy's `RECORD` (a test each).
+- The doc's row 3 gains the re-run sentence, and says that the block doesn't leave them out, so after an install its check-3 lines list
+  the seven. The block is unchanged: it's the CLI path's check before an install. The block's-jq test still holds, since it runs with
+  no cap-ci and no record.
+
+### Tests (`ops/tests/test_bootstrap.py`, 128 in all, 15 more)
+- **A re-run** with this environment's record and core's seven cap-ci-owned schemas: check 3 OK, and the rows name the seven and the
+  record.
+- **Without this environment's record** (none, another environment's, unreadable, not base64, not JSON, not a record, an unknown
+  status): the seven still count
+  (FIX, 7), the row naming the reason and the path, and the SDK error's text never shown.
+- **Only core's, only cap-ci's:** a cap-ci-owned `cap_extra` and someone else's `cap_gateway` both count. Core's names owned by
+  someone else count, and no record is read.
+- **The kit folder:** taken from the stored `kit.yaml`. A record at cap-ci's home isn't used when kit.yaml names another folder; one
+  at the named folder is. With no stored kit.yaml, or one without a `kit_folder` line, it's cap-ci's home.
+- **A first run** reads no record, even with core's seven schemas already there (no cap-ci yet to own them).
+- **A schema listing that fails:** no record is read, and the lines name the error as every pre-flight line does since #177: its
+  class and first line (`failed()`). The record's own read shows the class only.
+- The existing first-run test now also checks the reason on a cap-ci-owned schema with no record.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/rerun-proof/mutants.txt`, run at `8732e6e`; `ops/bootstrap.py` hasn't changed since),
+  each caught:
+  - core's names left out whoever owns them: 1 test fails;
+  - no record needed: 8 fail;
+  - another environment's record accepted: 1 fails.
+
+### Proof (harness-deployment-v4, as the admin; under Austin's approval of PR proofs there)
+One prepare run of head `770b73e` (anchor `23e42b72…`), run `289234427879474`. The workspace held PR-2a-3c's record (release
+`f31e76b0…`, started) and core's seven cap-ci schemas. Raw outputs: `~/.cap-dev/tmp/m17/rerun-proof/`.
+- **Check 3: all four rows OK** (`check3-rows.txt`, from the run's output). Both schema lines read "left out as this install's,
+  cap-ci's: cap_evals, cap_gateway, cap_images, cap_obs, cap_skills_beta, cap_skills_stable, cap_traces; its record
+  /Workspace/Users/<cap-ci>/.cap-deploy/install.json: release f31e76b08eac, started".
+- **So the admin can read cap-ci's home** on this workspace (the coach's question; clean room 4a checks it again on a fresh one).
+- **Nothing else changed** against PR-2a-3c's prepare (`oneshot-proof/out-prepare-A.txt`), by result counts per row: its two check-3
+  FIX rows are now OK, the two store rows DONE, `kit.yaml` KEPT, the rest ALREADY or OK as before. 0 token-like strings.
+- The record afterwards is byte-identical to its last saved read, after PR-2a-3c's run 4 (`record-after.json`,
+  `oneshot-proof/record-after-4.json`): prepare only reads it.
+- **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
+  and `config/prod/` the four inputs and `identities.json`.
+
+## PR-4b-1: install makes the cap-deploy Job
+The notebook's new mode `install` makes the Job that runs cap-deploy, so the install no longer needs a one-time submit from a laptop.
+This part makes the Job and starts nothing: starting it, watching the run and reattaching to one already running are PR-4b-2, with
+their own review and proof (the coach split 4b, because the start is the only write that runs cap-deploy). Design:
+`~/.cap-dev/tmp/m17/pr4b-design.md` rev 2.
+
+**What install does:**
+- **It checks first, as `check` does** (read only): the release, pre-flight, the stored copies, the identities and access, and the
+  inputs. Any TODO, FIX or STOP row stops it ("run prepare, and fix what it shows"), naming each. It never makes what prepare makes.
+  - **Every FIX row blocks it, whichever row it is** (the verifier asked for this decision). install is the step that deploys, so a
+    row that can't be confirmed waits for the admin. Two cases that can come up on an otherwise good install:
+    - "manages cap-eval" turns FIX when the admin can't read cap-eval's rule set after Terraform has taken it over;
+    - cap-trial's secret turns FIX with 14 days or less left (rotate it first).
+  - On the scratch workspace, the last prepare after Terraform took cap-eval's rule set (#188's, run `289234427879474`) had no FIX row.
+    Clean room 4a shows whether a fresh workspace differs.
+- **The Job `cap-deploy-<env>`** (`deploy_job()`, data, tested):
+  - runs as cap-ci (the admin holds `servicePrincipal.user` on it since PR-4a-2);
+  - one `python_wheel_task`, `cap_kit_ops` / `run`, with `disable_auto_optimization`;
+  - serverless environment 4 (Python 3.12, which cap-deploy's wheel needs), with the stored wheel from `releases/<anchor>/` and
+    `databricks-sdk==0.168.0` (`SDK_PIN`, the `%pip` cell's; a test keeps them equal);
+  - cap-deploy's parameters: the stored zip, the anchor, the environment, `--mode bootstrap` and `--config releases/config/<env>`;
+  - `max_concurrent_runs: 1` with the queue on (gap 79: one deploy at a time);
+  - `timeout_seconds: 3600`, queue time included. Each stage's first deploy on the scratch workspace took at most 255 s: core 80 s,
+    admin 255 s (the app), Terraform 85 s, telemetry 63 s and evals 66 s. That's from the proofs' saved runs
+    (`~/.cap-dev/tmp/m17/job-proof/durations.txt`), and a full re-run took about 60 s. So a fresh install of every stage should take
+    about 10 min, an estimate from those runs;
+  - tags `cap_kit: bootstrap` and `cap_env: <env>`.
+- **Made or reset:** `jobs/list` is read by name, every page. No Job of that name means one is made. One this notebook made (its creator is you, tagged `cap_kit: bootstrap`)
+  is reset to this release's spec. Anyone else's, an untagged one, or two of that name stop it, and nothing is written. The Jobs API
+  calls are the raw 2.2 ones (`jobs/list` by name, `jobs/create`, `jobs/reset`, `jobs/get`), so the spec stays plain data.
+- **Read back:** `jobs/get` must hold every field of the spec (`holds()`: the API's own defaults are allowed, nothing less). The
+  Job's direct permissions must be only you as `IS_OWNER` (workspace admins' inherited `CAN_MANAGE` is every Job's); anything else
+  stops it, naming it. No app SP and no other principal, until apply mode's approvals.
+- **Then one INFO row:** the start comes with the next release of the notebook.
+
+### Tests (`ops/tests/test_bootstrap.py`, 143 in all, 15 more)
+- **install after prepare** makes the Job with every field above and starts nothing: no `run-now` or `runs/submit` call.
+- **A second install** resets the same Job to the spec, after a field was changed by hand.
+- **install before prepare has made everything** stops (the store's TODO is named) and makes no Job.
+- **These stop install, and nothing is written:** a Job of that name made by someone else, an untagged one of yours, two of that name
+  (matched without case, as the API does, on one page or the second on the next), and a Job that doesn't read back as the spec.
+- **A direct permission for anyone else** (a group, a service principal, another user) stops install, naming it. An inherited one
+  isn't counted.
+- **A refused reset** stops install with the error's class, and nothing more is written.
+- `holds()` takes extra defaults and refuses a missing field, a shorter list or another value. The SDK pin is the `%pip` cell's.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/job-proof/mutants.txt`), each caught:
+  - the adoption check removed: 2 tests fail;
+  - the "prepare first" check removed: 1 fails;
+  - the read-back removed: 1 fails;
+  - the permissions check removed: 1 fails;
+  - `jobs/list` read one page only: 1 fails (the second Job on the next page).
+
+### Proof (harness-deployment-v4, as the admin; under Austin's approval of PR proofs there)
+Release of head `e346d82` (anchor `8798f1a9…`). Before it, no Job was named `cap-deploy-prod`: `proof.sh job before` printed `jobs/list`
+count 0. That was printed, not saved to a file; install 1's "made" row agrees. Raw outputs: `~/.cap-dev/tmp/m17/installjob-proof/`.
+- **prepare** (run `79854725662706`): the two store rows DONE, `kit.yaml` KEPT, the rest OK, ALREADY or INFO. No TODO, FIX or STOP,
+  so install's readiness check had nothing to stop on.
+- **install 1** (run `941654870143248`): "cap-deploy-prod: job 512965621890758, made", the access row OK, the start row INFO. The Job,
+  read back (`job-512965621890758-after-1.json`):
+  - `run_as` cap-ci's application ID, `max_concurrent_runs` 1, the queue on, `timeout_seconds` 3600, the tags;
+  - environment 4 with the stored wheel's path and `databricks-sdk==0.168.0`;
+  - one task with `disable_auto_optimization` and cap-deploy's parameters, exactly as `deploy_job()` builds them.
+- **The real API confirms what the code assumes** (the verifier's list):
+  - the direct permissions are exactly the creator as `IS_OWNER` (`inherited: false`), plus `admins` with `CAN_MANAGE` inherited from
+    `/jobs/`. There's no entry for the `run_as` principal;
+  - `jobs/list` by name found the Job (count 1, creator the admin, both tags);
+  - **0 runs:** nothing was started.
+- **A hand edit, then install 2** (run `493048780485884`): I set `max_concurrent_runs` to 5 with a `jobs/update` call (`new_settings`
+  holding only that field). `hand-edit.txt` holds its read-back, 5.
+  install said "job 512965621890758, reset to this release's spec". Afterwards the settings are identical to install 1's (the two
+  read-backs, compared after sorting), `max_concurrent_runs` is 1 again, there's still one Job, and it has 0 runs.
+- The ACL, the count and the run count are also saved from a read after install 2 and the tidy (`job-acl-runs.txt`).
+- 0 token-like strings in any output or read-back.
+- **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
+  and `config/prod/` the four inputs and `identities.json`. **The Job stays** for PR-4b-2's proof, which resets and starts it. It goes
+  on the scratch workspace's removal list.
