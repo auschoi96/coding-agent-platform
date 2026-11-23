@@ -131,7 +131,10 @@ def main() -> None:
     latest = Window.partitionBy("trial_id").orderBy(F.col("scanned_at").desc())
     scans = spark.table(a.integrity_table).withColumn("n", F.row_number().over(latest)).where("n = 1 AND verdict = 'suspicious'")
     if a.run_ids.split():
-        scans = scans.where(F.col("run_id").isin(a.run_ids.split()))
+        from cap_harbor.arms import expand
+
+        # A run with arms is reviewed with all of its arms (cap_harbor/arms.py).
+        scans = scans.where(F.col("run_id").isin(expand(Path(a.volume), a.run_ids.split())))
     if a.trials_table:
         # On the calibrated suite about 1 trial in 3 is suspicious (package and web fetches), half of them failed ones (2026-11-17,
         # docs/evidence/m15-calibration.md).

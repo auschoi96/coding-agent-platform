@@ -8,7 +8,9 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
@@ -204,6 +206,189 @@ def scrub(root: Path, *secrets: str) -> int:
     return changed
 
 
+# How long an arm waits for the arm before it to cache the run's tasks (its job folder's lock.json). Harbor's task cache is a fixed path
+# (~/.cache/harbor/tasks) and a download extracts into it without a lock, so two Harbor processes must never download at once: Job.create
+# caches every task before Job.run writes config.json and lock.json, and before any trial (harbor job.py:187, :1117-1119, :1148), so the
+# next arm starts only on that file. A run with arms takes local tasks only (dataset_source), so this takes seconds.
+STAGGER_CAP_SEC = 600.0
+STAGGER_POLL_SEC = 2.0
+
+
+@dataclass
+class ArmPlan:
+    """One arm's Harbor process: its own output folder, and the command, drop-ins and components it runs with."""
+    arm: object  # cap_harbor.arms.Arm (imported from --code-dir at run time)
+    local_out: Path
+    cmd: list[str]
+    settings_dirs: list[str]
+    agent_kwargs: list[str]
+    skill_dirs: list[Path]
+    mcp: list[str]
+    # Harbor's output, for a run with candidates: several Harbor processes would interleave in the task output.
+    log: Path | None = None
+    prefix: str = ""
+    # The arms' copies share the volume's throughput (about 16 operations a second at 32 workers, copy_out), so they share the workers.
+    copy_workers: int = 32
+
+
+@dataclass
+class ArmOutcome:
+    returncode: int = 0
+    resumed: int = 0
+    mismatches: list[str] = field(default_factory=list)
+    error: str = ""  # not started, or it raised: nothing of it is recorded
+
+
+def dataset_source(code_dir: str, suite: str | None, dataset: str | None) -> bool:
+    """Whether the run's tasks come from a registry dataset: --dataset, or a suite with datasets (the calibrated default)."""
+    if dataset:
+        return True
+    if not suite:
+        return False
+    import yaml
+
+    return bool((yaml.safe_load((Path(code_dir) / suite).read_text()) or {}).get("datasets"))
+
+
+def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, host: str, token_command: str, n_arms: int) -> ArmPlan:
+    """An arm's Harbor command, with its drop-ins written under its own /tmp/harbor-jobs/<run id>."""
+    multi = n_arms > 1
+    local_out = Path("/tmp/harbor-jobs") / arm.run_id
+    settings_dirs = [*a.claude_settings]
+    agent_kwargs = [*a.agent_kwarg, *(a.policy_tier_kwarg if with_tier else [])]
+    if with_tier:
+        settings_dirs.append(str(copy_settings(Path(a.policy_tier), local_out / "policy-tier")))
+    if a.agent == "claude-code":
+        settings_out = write_trial_settings(Path(a.developer_settings), local_out / "trial-settings", token_command,
+                                            tuple(mcp_name(f) for f in mcp), model=arm.model.split("/", 1)[-1])
+        settings_dirs.insert(0, str(settings_out))
+    component_args = [arg for d in skill_dirs for arg in ("--skill", str(d))]
+    if mcp:
+        component_args += ["--ek", f"mcp_servers={json.dumps(trial_mcp(host, mcp))}"]
+        # The standard tier's dontAsk mode runs only the tools it lists; trial-settings/57-trial-mcp.json allows the servers themselves.
+        extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
+        agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
+    # Trials export no live traces (M16): an agent under test could read or forge them, and every signal the kit uses comes from
+    # Harbor's saved trajectory (integrity, quality, results) and the gateway's own usage and trace tables.
+    if a.suite:
+        source = ["-c", a.suite]
+    elif a.dataset:
+        source = ["-d", a.dataset, *[arg for name in a.include for arg in ("-i", name)]]
+    else:
+        source = ["-t", a.task]
+    cmd = [
+        *HARBOR, "run", "-y", *source, "-a", a.agent, "-m", arm.model,
+        # terminus-2 installs nothing in the sandbox and refuses a version kwarg.
+        *([] if a.agent == "terminus-2" else ["--ak", f"version={a.agent_version}"]),
+        *[arg for kv in agent_kwargs for arg in ("--ak", kv)],
+        "-k", str(a.attempts), "-n", str(a.n_concurrent),
+        "-e", "cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment", "-o", str(local_out),
+        *component_args,
+    ]
+    if a.image_schema:
+        cmd += ["--ek", f"image_schema={a.image_schema}"]
+    if settings_dirs:
+        cmd += ["--ek", f"claude_settings_dirs={':'.join(settings_dirs)}"]
+    return ArmPlan(arm, local_out, cmd, settings_dirs, agent_kwargs, skill_dirs, list(mcp),
+                   log=local_out / "harbor.log" if multi else None, prefix=f"[{arm.name}] " if multi else "",
+                   copy_workers=32 // n_arms)
+
+
+def arm_config(a, plan: ArmPlan, digest) -> dict:
+    """What an arm runs, for its digest in the manifest."""
+    return {"agent": a.agent, "agent_version": a.agent_version, "model": plan.arm.model, "variant": plan.arm.variant,
+            "agent_kwargs": plan.agent_kwargs, "skills": digest(plan.skill_dirs), "mcp_servers": plan.mcp,
+            "settings": digest([Path(d) for d in plan.settings_dirs])}
+
+
+def run_arms(plans: list[ArmPlan], run_one, cap: float | None = None, poll: float | None = None) -> dict[str, ArmOutcome]:
+    """Every arm's Harbor process at once, each started only once the one before it has cached the tasks (its lock.json). If that arm
+    exits without one, or the cap passes, the arms after it never start: the next download could race it. Each arm finishes (re-run,
+    scrub, copy to the volume) as soon as its own process exits."""
+    if len(plans) == 1:
+        # A single run, inline as before arms: an exception or an interrupt reaches the task as it always did.
+        return {plans[0].arm.name: run_one(plans[0])}
+    cap = STAGGER_CAP_SEC if cap is None else cap
+    poll = STAGGER_POLL_SEC if poll is None else poll
+
+    def guarded(plan: ArmPlan) -> ArmOutcome:
+        try:
+            return run_one(plan)
+        except Exception:
+            traceback.print_exc()
+            return ArmOutcome(returncode=1, error="raised (traceback above)")
+
+    outcomes: dict[str, ArmOutcome] = {}
+    with ThreadPoolExecutor(max_workers=len(plans)) as pool:
+        running = {}
+        for i, plan in enumerate(plans):
+            if i:
+                before, waited, reason = plans[i - 1], 0.0, ""
+                while not any(before.local_out.glob("*/lock.json")):
+                    if running[before.arm.name].done():
+                        reason = f"{before.arm.name} exited without caching the tasks (no lock.json)"
+                    elif waited >= cap:
+                        reason = f"{before.arm.name} had no lock.json after {cap:.0f} s"
+                    if reason:
+                        break
+                    time.sleep(poll)
+                    waited += poll
+                if reason:
+                    for rest in plans[i:]:
+                        outcomes[rest.arm.name] = ArmOutcome(returncode=1, error=f"not started: {reason}")
+                    print(f"arms {', '.join(r.arm.name for r in plans[i:])} not started: {reason}")
+                    break
+            running[plan.arm.name] = pool.submit(guarded, plan)
+        for name, future in running.items():
+            outcomes[name] = future.result()
+    return {plan.arm.name: outcomes[plan.arm.name] for plan in plans}
+
+
+def run_arm(plan: ArmPlan, a, env: dict, secrets: tuple[str, ...], model_mismatches) -> ArmOutcome:
+    """One arm: Harbor, the one re-run of excluded trials, the scrub and the copy to the volume, then the model check."""
+    def say(*parts) -> None:
+        print(plan.prefix + " ".join(str(p) for p in parts))
+
+    def harbor(cmd: list[str], mode: str) -> int:
+        if plan.log is None:
+            return subprocess.run(cmd, env=env, cwd=a.code_dir).returncode
+        # The log's tail is printed in the task output, where Harbor's colour codes would show as text.
+        with plan.log.open(mode) as out:
+            return subprocess.run(cmd, env={**env, "NO_COLOR": "1"}, cwd=a.code_dir, stdout=out, stderr=subprocess.STDOUT).returncode
+
+    started = time.time()
+    # Suite task paths are relative to the code directory.
+    returncode = harbor(plan.cmd, "w")
+    say(f"harbor exit {returncode} after {time.time() - started:.0f}s")
+    resumed = 0
+    job_dir = next((d for d in sorted(plan.local_out.glob("*")) if (d / "config.json").exists()), None)
+    if a.rerun_excluded and job_dir and (rerun := to_rerun(job_dir)):
+        # Resume deletes the trial directories it re-runs (like --max-retries), so keep the excluded attempts: results.py records them
+        # too, and the infrastructure-error rate stays measurable. Resume also needs config.json as written, so the scrub comes after it.
+        for trial_dir, _ in rerun:
+            shutil.copytree(trial_dir, plan.local_out / "excluded" / trial_dir.name)
+        types = sorted({t for _, t in rerun})
+        say(f"re-running {len(rerun)} excluded trials ({', '.join(types)})")
+        resumed = harbor([*HARBOR, "job", "resume", "-p", str(job_dir), *[arg for t in types for arg in ("-f", t)]], "a")
+        say(f"harbor resume exit {resumed}")
+    # Harbor redacts env by name only; a credential can still land in output files (a kwarg, an agent's own logs).
+    say(f"removed the run's credentials from {scrub(plan.local_out, *secrets)} output files")
+    if plan.log is not None:
+        for line in plan.log.read_text(errors="replace").splitlines()[-40:]:
+            say("|", line)
+
+    dest = Path(a.volume) / plan.arm.run_id
+    copy_started = time.time()
+    say(f"copied {copy_out(plan.local_out, dest, workers=plan.copy_workers)} files to the volume in {time.time() - copy_started:.0f}s")
+    for result in sorted(dest.glob("*/result.json")):
+        summary = json.loads(result.read_text())
+        say("result", result.relative_to(dest), json.dumps(summary.get("stats", summary), default=str)[:1500])
+    say("outputs", dest, "run", plan.arm.run_id)
+    # The model Claude Code ran must be the one each row records (a managed setting once replaced it silently, DEVELOPER_ONLY): nothing
+    # mislabeled reaches the append-only table. The files stay in the volume.
+    return ArmOutcome(returncode, resumed, model_mismatches(plan.local_out))
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--suite", help="Harbor job config with datasets and tasks, relative to --code-dir (evals/harbor/suites)")
@@ -241,6 +426,10 @@ def main() -> int:
     p.add_argument("--kit-commit", type=commit_sha, help="Git commit of the deployed bundle (a full SHA), recorded with each trial")
     p.add_argument("--rerun-excluded", action=argparse.BooleanOptionalAction, default=True,
                    help="Re-run excluded trials once with `harbor job resume`, keeping the excluded attempts under <run>/excluded/")
+    p.add_argument("--arms", default="",
+                   help='Candidate setups run beside this one, as a JSON list, e.g. [{"name": "v2", "skills": "release-notes/v2"}]: each has a '
+                        "name and any of model, skills, mcp_servers (overriding this run's) and variant (default arm:<name>, after this run's "
+                        "own as <variant>+arm:<name>). Each candidate is run <run-id>-<name>; this setup stays <run-id> (cap_harbor/arms.py)")
     a = p.parse_args()
     if a.agent == "codex":
         # Its route put cap-eval's token into the Sandbox (OPENAI_API_KEY, the platform provider's DATABRICKS_BEARER, MCP headers), and on
@@ -266,10 +455,29 @@ def main() -> int:
         print(f"profile {profile.name}: checked")
 
     sys.path.insert(0, a.code_dir)
+    from cap_harbor import arms as arms_
     from cap_harbor.databricks_sandbox import SANDBOX_TOKEN_COMMAND
-    from cap_harbor.results import model_mismatches
+    from cap_harbor.results import digest, model_mismatches
+
+    try:
+        arms = arms_.parse(a.arms, run_id=a.run_id, model=a.model, skills=skills, mcp_servers=mcp, variant=a.variant,
+                           n_concurrent=a.n_concurrent, variant_pattern=VARIANT)
+    except ValueError as e:
+        p.error(f"--arms: {e}")
+    multi = len(arms) > 1
+    if multi:
+        try:
+            datasets = dataset_source(a.code_dir, a.suite, a.dataset)
+        except OSError as e:
+            p.error(f"--suite: {e}")
+        if datasets:
+            # Several arms copy their runs one after the other inside the harbor task's timeout, and the calibrated suite's two-arm copy
+            # time isn't measured yet (M16 PR-I1).
+            p.error("--arms: a registry-dataset suite (the calibrated default) isn't run with arms until its copy time is measured; "
+                    "run a local-task suite such as suites/smoke.yaml or a component suite")
 
     w = WorkspaceClient()
+    shipped = None
     if a.shipped_components == "config" and a.agent not in AGENT_IDS:
         # Harbor refuses MCP servers and skills for an agent without the capability (oracle, nop; trial.py _validate_agent_capabilities).
         print(f"{a.agent} gets no shipped components: only harnesses developers run do")
@@ -281,15 +489,22 @@ def main() -> int:
         except ValueError as e:
             p.error(str(e))
         print(f"published config: MCP servers {shipped_mcp or 'none'}, skills {shipped_skills or 'none'}")
-        mcp = with_candidates(shipped_mcp, mcp, key=lambda f: f)
-        # A skill root holds <name>/SKILL.md, and <name> is what the agent sees, so a candidate replaces the shipped skill of that name.
-        skills = with_candidates(shipped_skills, skills, key=lambda s: skill_names(Path(a.skills_root or "") / s) or s)
-    skill_dirs = [Path(a.skills_root or "") / s for s in skills]
-    if missing := [str(d) for d in skill_dirs if not a.skills_root or not d.is_dir()]:
-        p.error(f"--skills: no such folder under --skills-root: {', '.join(missing)}")
+        shipped = (shipped_mcp, shipped_skills)
+    components = {}
+    for arm in arms:
+        arm_mcp, arm_skills = list(arm.mcp_servers), list(arm.skills)
+        if shipped is not None:
+            arm_mcp = with_candidates(shipped[0], arm_mcp, key=lambda f: f)
+            # A skill root holds <name>/SKILL.md, and <name> is what the agent sees, so a candidate replaces the shipped skill of that name.
+            arm_skills = with_candidates(shipped[1], arm_skills, key=lambda s: skill_names(Path(a.skills_root or "") / s) or s)
+        skill_dirs = [Path(a.skills_root or "") / s for s in arm_skills]
+        where = f" (arm {arm.name})" if multi else ""
+        if missing := [str(d) for d in skill_dirs if not a.skills_root or not d.is_dir()]:
+            p.error(f"--skills{where}: no such folder under --skills-root: {', '.join(missing)}")
+        if arm_mcp and a.agent != "claude-code":
+            p.error(f"MCP servers go to Claude Code trials only (the provider installs them as its managed MCP config), not {a.agent}")
+        components[arm.name] = (arm_mcp, skill_dirs)
     with_tier = a.policy_tier is not None and a.variant != "no-policy-tier"
-    settings_dirs = [*a.claude_settings]
-    agent_kwargs = [*a.agent_kwarg, *(a.policy_tier_kwarg if with_tier else [])]
 
     host = w.config.host.rstrip("/")
     token = w.config.authenticate()["Authorization"].split(" ", 1)[1]
@@ -301,43 +516,13 @@ def main() -> int:
     if (me := trial.current_user.me().user_name) != a.trial_client_id:
         raise RuntimeError(f"the trial secret signs in as {me}, not {a.trial_client_id}")
     print(f"trials' Sandboxes are created as {me}")
-    run_id = a.run_id
-    local_out = Path("/tmp/harbor-jobs") / run_id
-    if with_tier:
-        settings_dirs.append(str(copy_settings(Path(a.policy_tier), local_out / "policy-tier")))
-    if a.agent == "claude-code":
-        settings_out = write_trial_settings(Path(a.developer_settings), local_out / "trial-settings", SANDBOX_TOKEN_COMMAND,
-                                            tuple(mcp_name(f) for f in mcp), model=a.model.split("/", 1)[-1])
-        settings_dirs.insert(0, str(settings_out))
-    component_args = [arg for d in skill_dirs for arg in ("--skill", str(d))]
-    if mcp and a.agent != "claude-code":
-        p.error(f"MCP servers go to Claude Code trials only (the provider installs them as its managed MCP config), not {a.agent}")
-    if mcp:
-        component_args += ["--ek", f"mcp_servers={json.dumps(trial_mcp(host, mcp))}"]
-        # The standard tier's dontAsk mode runs only the tools it lists; trial-settings/57-trial-mcp.json allows the servers themselves.
-        extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
-        agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
-    # Trials export no live traces (M16): an agent under test could read or forge them, and every signal the kit uses comes from
-    # Harbor's saved trajectory (integrity, quality, results) and the gateway's own usage and trace tables.
-    if a.suite:
-        source = ["-c", a.suite]
-    elif a.dataset:
-        source = ["-d", a.dataset, *[arg for name in a.include for arg in ("-i", name)]]
-    else:
-        source = ["-t", a.task]
-    cmd = [
-        *HARBOR, "run", "-y", *source, "-a", a.agent, "-m", a.model,
-        # terminus-2 installs nothing in the sandbox and refuses a version kwarg.
-        *([] if a.agent == "terminus-2" else ["--ak", f"version={a.agent_version}"]),
-        *[arg for kv in agent_kwargs for arg in ("--ak", kv)],
-        "-k", str(a.attempts), "-n", str(a.n_concurrent),
-        "-e", "cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment", "-o", str(local_out),
-        *component_args,
-    ]
-    if a.image_schema:
-        cmd += ["--ek", f"image_schema={a.image_schema}"]
-    if settings_dirs:
-        cmd += ["--ek", f"claude_settings_dirs={':'.join(settings_dirs)}"]
+    if multi:
+        # A run id is used once: an arm's leftover output on this host would satisfy the stagger without caching anything.
+        outputs = [arms_.manifest_path(Path(a.volume), a.run_id),
+                   *[d for arm in arms for d in (Path(a.volume) / arm.run_id, Path("/tmp/harbor-jobs") / arm.run_id)]]
+        if taken := [str(d) for d in outputs if d.exists()]:
+            raise RuntimeError(f"these run folders already exist, so the run id was used before: {taken}")
+    plans = [plan_arm(a, arm, *components[arm.name], with_tier, host, SANDBOX_TOKEN_COMMAND, len(arms)) for arm in arms]
     if a.agent == "terminus-2":
         # terminus-2 calls models from this process through litellm (Harbor's only general client for it), on the gateway's
         # OpenAI-compatible route, which serves every model service the same way. Harbor resolves both from its own environment.
@@ -361,49 +546,36 @@ def main() -> int:
         **gateway,
         "PYTHONPATH": os.pathsep.join([a.code_dir, os.environ.get("PYTHONPATH", "")]),
     }
-    started = time.time()
-    # Suite task paths are relative to the code directory.
-    proc = subprocess.run(cmd, env=env, cwd=a.code_dir)
-    print(f"harbor exit {proc.returncode} after {time.time() - started:.0f}s")
-    resumed = 0
-    job_dir = next((d for d in sorted(local_out.glob("*")) if (d / "config.json").exists()), None)
-    if a.rerun_excluded and job_dir and (rerun := to_rerun(job_dir)):
-        # Resume deletes the trial directories it re-runs (like --max-retries), so keep the excluded attempts: results.py records them
-        # too, and the infrastructure-error rate stays measurable. Resume also needs config.json as written, so the scrub comes after it.
-        for trial_dir, _ in rerun:
-            shutil.copytree(trial_dir, local_out / "excluded" / trial_dir.name)
-        types = sorted({t for _, t in rerun})
-        print(f"re-running {len(rerun)} excluded trials ({', '.join(types)})")
-        resumed = subprocess.run([*HARBOR, "job", "resume", "-p", str(job_dir), *[arg for t in types for arg in ("-f", t)]],
-                                 env=env, cwd=a.code_dir).returncode
-        print(f"harbor resume exit {resumed}")
-    # Harbor redacts env by name only; a credential can still land in output files (a kwarg, an agent's own logs).
-    print(f"removed the run's credentials from {scrub(local_out, token, trial_secret)} output files")
+    if multi:
+        manifest = arms_.write_manifest(Path(a.volume), a.run_id, arms,
+                                        {plan.arm.name: arms_.digest(arm_config(a, plan, digest)) for plan in plans})
+        print(f"arms: {', '.join(f'{plan.arm.name} as {plan.arm.run_id} (variant {plan.arm.variant or 'as shipped'})' for plan in plans)}; "
+              f"manifest {manifest}")
 
-    dest = Path(a.volume) / run_id
-    copy_started = time.time()
-    print(f"copied {copy_out(local_out, dest)} files to the volume in {time.time() - copy_started:.0f}s")
-    for result in sorted(dest.glob("*/result.json")):
-        summary = json.loads(result.read_text())
-        print("result", result.relative_to(dest), json.dumps(summary.get("stats", summary), default=str)[:1500])
-    print("outputs", dest, "run", run_id)
-    # The model Claude Code ran must be the one each row records (a managed setting once replaced it silently, DEVELOPER_ONLY): fail the
-    # task before the results write, so nothing mislabeled reaches the append-only table. The files stay in the volume.
-    if wrong := model_mismatches(local_out):
-        raise RuntimeError(f"{len(wrong)} trials ran another model than the one asked for; not recording the run: {wrong[:5]}")
-
-    if a.results_table:
-        # The Harbor subprocess gets the code directory through PYTHONPATH; this process needs it for cap_harbor too.
-        sys.path.insert(0, a.code_dir)
-        from cap_harbor.results import append, digest, trial_rows
+    outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, (token, trial_secret), model_mismatches))
+    failed = []
+    for plan in plans:
+        if (o := outcomes[plan.arm.name]).error:
+            failed.append(f"{plan.arm.name}: {o.error}")
+        elif o.mismatches:
+            failed.append(f"{plan.arm.name}: {len(o.mismatches)} trials ran another model than the one asked for; not recording it: "
+                          f"{o.mismatches[:5]}")
+    recordable = [plan for plan in plans if not outcomes[plan.arm.name].error and not outcomes[plan.arm.name].mismatches]
+    if a.results_table and recordable:
+        from cap_harbor.results import append, trial_rows
         from pyspark.sql import SparkSession
 
-        policy = [Path(d) for d in settings_dirs]
-        rows = trial_rows(dest, run_id, a.suite or a.dataset or a.task, a.kit_commit, digest(policy), variant=a.variant or None)
-        # fresh: this run's first write, so any row already there for it came from somewhere else (a trial with table access).
-        recorded = append(SparkSession.builder.getOrCreate(), a.results_table, rows, fresh=True)
-        print(f"recorded {recorded} of {len(rows)} trials in {a.results_table}")
-    return proc.returncode or resumed
+        spark = SparkSession.builder.getOrCreate()
+        for plan in recordable:
+            rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task, a.kit_commit,
+                              digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,
+                              labels={"arm": plan.arm.name, "comparison": a.run_id} if multi else None)
+            # fresh: this run's first write, so any row already there for it came from somewhere else (a trial with table access).
+            recorded = append(spark, a.results_table, rows, fresh=True)
+            print(f"{plan.prefix}recorded {recorded} of {len(rows)} trials in {a.results_table}")
+    if failed:
+        raise RuntimeError("; ".join(failed))
+    return next((o.returncode or o.resumed for o in outcomes.values() if o.returncode or o.resumed), 0)
 
 
 if __name__ == "__main__":
