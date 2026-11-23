@@ -67,6 +67,11 @@ SECRET_DAYS, SECRET_WARN_DAYS = 90, 14
 ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # cap-deploy's, which is infra/terraform/workspace's
 ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 MODES = ["check", "prepare"]
+# An environment's inputs: cap-deploy's --config takes exactly these from releases/config/<env>/ (ops/cap_kit_ops/deploy.py INPUTS).
+INPUT_FILES = ["kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json"]
+KIT_SERVICES = re.compile(r"[.]cap_gateway[.]coding_(default|fast|codex)$")  # the quickstart's jq filter: the kit's three services
+KILL_SWITCH = b'{\n  "killed_model_services": []\n}\n'  # dev's file, empty: no service of a new environment is killed
+TABLE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MANIFEST = "MANIFEST"
 VERIFIER = "evals/harbor/build_wheel.py"  # the release's own verifier: it runs only once the anchor vouches for its bytes
@@ -512,7 +517,7 @@ def trial_secret(client, catalog: str, trial: dict, write: bool, rows: list, tok
 
 
 def identities(client, me, write: bool, catalog: str, env: str, typed_account: str, adopt: set[str], inbox: Path, token_check,
-               now: datetime, rows: list, result: dict) -> None:
+               now: datetime, rows: list, result: dict) -> dict | None:
     """PR-4a-2: the kit's service principals and the access they need before cap-deploy's first run, recorded in
     releases/config/<env>/identities.json, which only the admin writes. It deploys nothing."""
     if not ENVIRONMENT.fullmatch(env):
@@ -531,7 +536,7 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
     result["identities"] = {"account_id": account, "account_id_source": source, "service_principals": sps}
     if len(sps) < len(SERVICE_PRINCIPALS):
         step(rows, "access", "TODO", "the rest waits for the service principals", "Run with mode prepare.")
-        return
+        return None
     ci = record["service_principals"]["cap-ci"]  # the record's own entry: in_admins notes in it how the membership came about
     in_admins(client, ci, write, rows, save)
     if write:
@@ -549,6 +554,159 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
     grant(client, "volume", f"{catalog}.{SCHEMA}.{VOLUME}", ci["application_id"], "cap-ci", ["READ_VOLUME"], write, rows)
     if write:
         save()
+    return record
+
+
+def dev_value(kit_yaml: str, key: str) -> str:
+    found = re.search(rf'^{key}: "([^"]*)"$', kit_yaml, re.MULTILINE)
+    if not found:
+        raise Stop(f"the release's config/dev/kit.yaml has no quoted {key}: not a release this notebook can render from")
+    return found[1]
+
+
+def kit_services_only(config: dict) -> tuple[dict, list[str]]:
+    """The quickstart's jq step (docs/quickstart.md, step 2): each agent's model list keeps only the kit's three services, and a default
+    naming another model goes back to the kit's (coding_fast for Haiku, coding_default otherwise), keeping its catalog.schema. Returns
+    the config and every change made, for the admin to confirm."""
+    changes = []
+    for agent in config.get("enabled_agents") or []:
+        if not isinstance(agent, dict):
+            continue
+        agent.setdefault("config", None)  # jq's `.config |= ...` adds a null config to an agent that has none
+        settings = agent["config"]
+        if not isinstance(settings, dict):
+            continue
+        who = agent.get("agent", "an agent")
+        models = settings.get("models")
+        if isinstance(models, dict) and models.get("model_services"):
+            if not isinstance(models["model_services"], list) or not all(isinstance(m, str) for m in models["model_services"]):
+                raise Stop(f"the release's dev config gives {who} a model_services that isn't a list of names")
+            kept = [m for m in models["model_services"] if KIT_SERVICES.search(m)]
+            changes += [f"{who} no longer lists {m}" for m in models["model_services"] if m not in kept]
+            models["model_services"] = kept
+        defaults = settings.get("default_models")
+        if isinstance(defaults, dict):
+            for key, value in defaults.items():
+                if not isinstance(value, str):
+                    raise Stop(f"the release's dev config gives {who} a {key} that isn't a model name")
+                if not KIT_SERVICES.search(value):
+                    defaults[key] = re.sub(r"[^.]+$", "", value) + ("coding_fast" if key == "default_haiku_model" else "coding_default")
+                    changes.append(f"{who}'s {key}: {value} -> {defaults[key]}")
+    return config, changes
+
+
+def kit_yaml(v: dict) -> str:
+    """The quickstart's kit.yaml heredoc (docs/quickstart.md, step 2), line for line. trace_table is left out when it isn't known: an
+    empty value would plan (kit.tf coalesces it to a placeholder) and fail only at apply, while a missing key fails the plan, naming it."""
+    for key, value in v.items():
+        if any(c in '"\\' or ord(c) < 0x20 or ord(c) == 0x7f for c in str(value)):
+            raise Stop(f"{key} {value!r}: a quote, a backslash or a control character can't go in kit.yaml")
+    trace = f'  trace_table: "{v["trace_table"]}"\n' if v["trace_table"] else ""
+    return (f'catalog: "{v["catalog"]}"\nworkspace_host: "{v["host"]}"\nworkspace_id: "{v["workspace_id"]}"\n'
+            f'account_id: "{v["account_id"]}"\nwarehouse_id: "{v["warehouse_id"]}"\nkit_folder: "{v["kit_folder"]}"\n'
+            f'ci_client_id: "{v["ci"]}"\nprobe_client_id: "{v["probe"]}"\neval_client_id: "{v["eval"]}"\ntrial_client_id: "{v["trial"]}"\n'
+            f'bundles:\n  admin:\n    admin_user: "{v["admin"]}"\n  telemetry:\n    alert_email: "{v["admin"]}"\n'
+            f'  evals:\n    alert_email: "{v["admin"]}"\n    integrity_reviewers: "{v["admin"]}"\n    session_reviewers: "{v["admin"]}"\n'
+            f'terraform:\n  eval_job_deployers: []\n  obs_readers: ["{v["admin"]}"]\n  eval_readers: ["{v["admin"]}"]\n'
+            f'  model_service_users: ["{v["developers"]}"]\n{trace}  secret_recorders: ["{v["admin"]}"]\n  admin_app_name: "cap-admin"\n')
+
+
+def render_inputs(kit: Path, v: dict) -> tuple[dict[str, bytes], list[str]]:
+    """The environment's four inputs, from the verified release's config/dev/ by the quickstart's step 2: dev's catalog and host
+    swapped for this workspace's (its perl), the kit's three services only (its jq), an empty kill switch, dev's client pins, and a
+    kit.yaml of this environment's values (its heredoc)."""
+    dev = kit / "config" / "dev"
+    dev_yaml = (dev / "kit.yaml").read_text()
+    dev_catalog, dev_host = dev_value(dev_yaml, "catalog"), dev_value(dev_yaml, "workspace_host")
+
+    def swap(text: str) -> str:
+        return text.replace(dev_catalog, v["catalog"]).replace(dev_host, v["host"])
+
+    config, changes = kit_services_only(json.loads(swap((dev / "coding-agent-config.json").read_text())))
+    return {"kit.yaml": kit_yaml(v).encode(),
+            "coding-agent-config.json": (json.dumps(config, indent=2, ensure_ascii=False) + "\n").encode(),
+            "kill-switch.json": KILL_SWITCH,
+            "client.json": swap((dev / "client.json").read_text()).encode()}, changes
+
+
+def traced_table(client, workspace_id: str) -> tuple[str | None, str]:
+    """The table the workspace's tracing config writes to, or why there's none. Shown only: it may be another team's (on a shared
+    metastore it can name a shared catalog), and the kit's views would copy its prompts and replies into kit views others read."""
+    try:
+        c = client.api_client.do("GET", f"/api/ai-gateway/v2/tracing-config/workspace/{workspace_id}")
+    except Exception as error:  # an unreadable config only means nothing is suggested; the row names the error's class
+        return None, f"the tracing config couldn't be read ({type(error).__name__})"
+    if not isinstance(c, dict) or not c.get("enabled"):
+        return None, "tracing isn't on"
+    return f"{c.get('catalog_name')}.{c.get('schema_name')}.{c.get('table_name_prefix')}_otel_spans", ""
+
+
+def env_inputs(client, me, write: bool, catalog: str, env: str, record: dict, widgets: dict, kit: Path, inbox: Path, rows: list,
+               result: dict) -> None:
+    """PR-4a-3: releases/config/<env>/, the four files cap-deploy's --config takes. A file already there is never overwritten: one
+    with the render's bytes is ALREADY, one the admin edited is KEPT. Before the coding-agent config is first written, the run stops
+    on every change the render makes to dev's (a model dropped, a default remapped), with the client pins it keeps, until confirm is
+    yes."""
+    sps = record["service_principals"]
+    warehouse = widgets["warehouse"]
+    if not warehouse:
+        seen = ", ".join(f"{w.name} ({w.id})" for w in client.warehouses.list()) or "none you can see"
+        raise Stop(f"type the SQL warehouse the kit's views and alerts use in the warehouse widget (yours: {seen})")
+    try:
+        client.warehouses.get(warehouse)
+    except DatabricksError:
+        raise Stop(f"there's no SQL warehouse {warehouse!r} you can use: type one in the warehouse widget") from None
+    trace = widgets["trace_table"]
+    if trace and not TABLE.fullmatch(trace):
+        raise Stop(f"trace_table {trace!r}: it's <catalog>.<schema>.<table>")
+    workspace_id = str(client.get_workspace_id())
+    host = client.config.host.rstrip("/")
+    v = {"catalog": catalog, "host": host if host.startswith("https://") else f"https://{host}", "workspace_id": workspace_id,
+         "account_id": record["account_id"], "warehouse_id": warehouse, "kit_folder": f"/Workspace/Users/{sps['cap-ci']['application_id']}",
+         "ci": sps["cap-ci"]["application_id"], "probe": sps["cap-probe"]["application_id"], "eval": sps["cap-eval"]["application_id"],
+         "trial": sps["cap-trial"]["application_id"], "admin": me.user_name, "developers": widgets["developers"] or me.user_name,
+         "trace_table": trace}
+    files, changes = render_inputs(kit, v)
+    detected, why = traced_table(client, workspace_id)
+    if trace:
+        step(rows, "trace table", "OK", trace + ("" if trace == detected else f" (tracing writes to {detected or why})"))
+    else:
+        step(rows, "trace table", "FIX", "none typed, so kit.yaml leaves terraform.trace_table out"
+             + (f"; tracing writes to {detected}" if detected else f"; {why}"),
+             "Terraform needs it before PR-2a-3b's apply: type the trace table the kit's views should read (yours, not another "
+             "team's: they copy its prompts and replies into kit views), then delete kit.yaml here to re-render it.")
+    pins = json.loads(files["client.json"])
+    step(rows, "client pins", "INFO", "client.json keeps dev's pins, which this environment's developers will run: "
+         + ", ".join(f"{k} {json.dumps(x, sort_keys=True)}" for k, x in pins.items()))
+    folder = inbox / "config" / env
+    stored = {n: (folder / n).read_bytes() for n in INPUT_FILES if (folder / n).is_file()}
+    if changes and "coding-agent-config.json" not in stored:
+        listed = "; ".join(changes)
+        if not write:
+            step(rows, "config changes", "INFO", f"prepare will ask you to confirm: {listed}")
+        elif widgets["confirm"] != "yes":
+            raise Stop(f"this environment's coding-agent config differs from dev's: {listed}. client.json keeps dev's pins (above). "
+                       "If that's what you want, set confirm to yes and run again")
+        else:
+            step(rows, "config changes", "OK", f"confirmed: {listed}")
+    for name in INPUT_FILES:
+        path, data = folder / name, files[name]
+        if name in stored:
+            if stored[name] == data:
+                step(rows, f"input {name}", "ALREADY", str(path))
+            else:
+                step(rows, f"input {name}", "KEPT", f"{path} isn't what this notebook renders: it was edited, and stays as it is",
+                     "To re-render it, delete it and run prepare again.")
+        elif not write:
+            step(rows, f"input {name}", "TODO", f"{path} doesn't exist yet", "Run with mode prepare: it renders it.")
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            if path.read_bytes() != data:
+                raise Stop(f"{path} reads back differently from what was written: run prepare again")
+            step(rows, f"input {name}", "DONE", str(path))
+    # What cap-deploy will read: a kept file's own bytes, not the render's.
+    result["inputs"] = {"folder": str(folder), "sha256": {n: sha256(stored.get(n, files[n])) for n in INPUT_FILES}}
 
 
 def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, token_check, now: datetime, rows: list,
@@ -604,8 +762,10 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
             result["stored"][name] = {"sha256": sha256(payload), **({"record_sha256": content} if name == wheel.name else {})}
             step(rows, "store", outcome, str(folder / name) + (f" (its RECORD's SHA-256: {content})" if name == wheel.name else ""),
                  "Run with mode prepare to store it." if outcome == "TODO" else "")
-    adopt = {a.strip() for a in widgets["adopt"].split(",") if a.strip()}
-    identities(client, me, write, catalog, widgets["env"], widgets["account"], adopt, inbox, token_check, now, rows, result)
+        adopt = {a.strip() for a in widgets["adopt"].split(",") if a.strip()}
+        record = identities(client, me, write, catalog, widgets["env"], widgets["account"], adopt, inbox, token_check, now, rows, result)
+        if record is not None:
+            env_inputs(client, me, write, catalog, widgets["env"], record, widgets, checked["kit"], inbox, rows, result)
 
 
 def show(rows: list) -> None:
@@ -627,7 +787,12 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
         dbutils.widgets.text("env", "prod", "Environment name")
         dbutils.widgets.text("account", "", "Account ID (only if the notebook asks)")
         dbutils.widgets.text("adopt", "", "Adopt these existing SPs (application IDs, comma-separated)")
-        widgets = {k: dbutils.widgets.get(k).strip() for k in ("mode", "catalog", "release", "env", "account", "adopt")}
+        dbutils.widgets.text("warehouse", "", "SQL warehouse ID for the kit's views and alerts")
+        dbutils.widgets.text("developers", "", "Developers: an account group or a user (default: you)")
+        dbutils.widgets.text("trace_table", "", "Trace table the kit's views read (catalog.schema.table)")
+        dbutils.widgets.text("confirm", "", "Type yes to accept the config changes the notebook lists")
+        widgets = {k: dbutils.widgets.get(k).strip() for k in ("mode", "catalog", "release", "env", "account", "adopt", "warehouse",
+                                                               "developers", "trace_table", "confirm")}
         mode = widgets["mode"]
         result.update(mode=mode, catalog=widgets["catalog"], release=widgets["release"] or None, env=widgets["env"])
         if mode not in MODES:

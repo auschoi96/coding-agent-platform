@@ -47,6 +47,12 @@ jobs:
           .venv/bin/pip install -q pytest==8.4.2 ruff==0.15.0 databricks-sdk==0.168.0
       - name: Ruff
         run: .venv/bin/ruff check ops/
+      # The bootstrap's golden runs the quickstart's own blocks with these, the way an admin runs them.
+      - name: The quickstart's tools
+        run: |
+          jq --version
+          perl -e 'print "perl $^V\n"'
+          bash --version | head -1
       - name: Tests
         run: .venv/bin/python -m pytest -q -p no:cacheprovider ops/tests
 
@@ -64,5 +70,10 @@ jobs:
           python3 --version
           python3 -m venv .venv
           .venv/bin/pip install -q pytest==8.4.2 databricks-sdk==0.168.0
+      - name: The quickstart's tools
+        run: |
+          jq --version
+          perl -e 'print "perl $^V\n"'
+          bash --version | head -1
       - name: The bootstrap's tests
         run: .venv/bin/python -m pytest -q -p no:cacheprovider ops/tests/test_bootstrap.py

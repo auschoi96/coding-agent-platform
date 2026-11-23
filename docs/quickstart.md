@@ -379,7 +379,14 @@ grep -rhoE '(cap_gateway|system[.]ai)[.][a-z0-9_-]+' config/$KIT_ENV | sort -u
 ```
 The last line prints the three `cap_gateway.coding_*` names and `system.ai.genie_one_mcp`.
 
-Leave `config/$KIT_ENV/kill-switch.json` with its empty list. `config/$KIT_ENV/client.json` came with the copy: the versions of `ug`,
+The copy also brought the kit workspace's kill switch. Write yours with an empty list, so no service starts out cut off in your
+environment:
+
+```bash
+printf '{\n  "killed_model_services": []\n}\n' > config/$KIT_ENV/kill-switch.json
+```
+
+`config/$KIT_ENV/client.json` came with the copy: the versions of `ug`,
 Claude Code, Codex and the Databricks CLI for your developers' machines (step 8). Keep the kit's for a first install: the eval Jobs install
 the same Claude Code and Codex versions (`bundles/evals`' defaults, or `bundles.evals.claude_code_version` and `codex_version` in your
 `kit.yaml`), and config-check fails a pull request where they differ (`docs/admin-playbook.md`

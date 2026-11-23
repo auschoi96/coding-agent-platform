@@ -332,3 +332,85 @@ values and from every snapshot.
   - `cap_secrets` with the secret;
   - `cap_ops.releases`, holding `config/prod/identities.json`.
 - These go after PR-2a-3c, by the removal list above, by these SCIM IDs.
+
+## PR-4a-3: the environment's inputs
+After the identities step, `prepare` writes `releases/config/<env>/`: the four files cap-deploy's `--config` takes (PR-2a-1b). It deploys
+nothing.
+- **The source:** they're rendered from the verified release's `config/dev/` by the quickstart's step 2 (`docs/quickstart.md`), in
+  Python.
+- **When it runs:** the identities step now runs inside the release check's block, so the verified release is still there, and it
+  hands its record to this step.
+
+**The render:**
+- **`coding-agent-config.json`:**
+  - dev's text, with dev's catalog and host (read from `config/dev/kit.yaml`) swapped for this workspace's: the quickstart's perl;
+  - then its jq: each agent's `models.model_services` keeps only `<catalog>.cap_gateway.coding_(default|fast|codex)`;
+  - a `default_models` value naming another model goes to `coding_fast` (`default_haiku_model`) or `coding_default`, keeping its
+    `catalog.schema.` prefix;
+  - an agent without a config gets a null one, as jq's `|=` does.
+- **`kill-switch.json`:** `{"killed_model_services": []}`, in dev's format. The quickstart now writes it explicitly too, rather than
+  keeping dev's copy: if dev's list were ever non-empty, the copy would kill those services in the new environment. That block is the
+  only change to the quickstart.
+- **`client.json`:** dev's pins as they are. No dev identifier is in the file. A row lists every pin, since this environment's
+  developers will run exactly those.
+- **`kit.yaml`:** the quickstart's heredoc, line for line:
+  - this workspace's catalog, host and workspace ID;
+  - the identities record's account ID and four application IDs, plus `kit_folder` = `/Workspace/Users/<cap-ci application ID>`;
+  - the warehouse widget, which must be typed: an empty one stops the run, listing the warehouses the admin can see, so the kit's
+    views and alerts never land on a warehouse picked for them;
+  - the admin as admin user, alert address and both reviewers, and in `obs_readers`, `eval_readers` and `secret_recorders`;
+  - the developers widget (defaulting to the admin) as `model_service_users`;
+  - `eval_job_deployers: []`;
+  - a quote, a backslash or any control character in a value stops the run;
+  - in dev's config, a model entry that isn't a name stops the render.
+
+**The trace table is never filled in automatically.**
+- A workspace's tracing config can name another team's table. On the scratch workspace it names `uaigw_shared_traces.traces`, a shared
+  FE catalog. The kit's views (`trace_views.tf`) would copy its prompts and replies into kit views that cap-eval and the transcript
+  readers can see.
+- So the detected table is only shown, and `kit.yaml` carries `terraform.trace_table` only when the admin types one. An unreadable
+  tracing config is named in the row by its error's class.
+- With none typed, the key is left out, never written as `""`. An empty value would plan (kit.tf coalesces it to a placeholder) and
+  fail only at apply. A missing key fails Terraform's plan, naming it. A FIX row says so.
+- A core plan doesn't read it. Setting it up is PR-4a-4, before PR-2a-3a.
+
+**Confirming:**
+- Before the coding-agent config is first written, a render that drops a model or remaps a default stops the run. It lists each change
+  (on dev's config: `coding_opus` dropped, and `default_opus_model` remapped to `coding_default`), with the client pins.
+- The run goes on only with `confirm` = `yes`.
+- `check` shows the same list as INFO and writes nothing.
+
+**Storing:**
+- absent: DONE, read back;
+- the same bytes: ALREADY;
+- anything else: KEPT, never overwritten. An admin's edit stays; deleting the file re-renders it.
+- The exit value carries each file's SHA-256: the stored bytes for a KEPT or ALREADY file, since those are what cap-deploy reads.
+
+### Tests (`ops/tests/test_bootstrap.py`, 71 in all, 19 for 4a-3)
+- **The render is the quickstart's step 2.** The test runs the quickstart's own four blocks with bash, jq and perl in a temp folder,
+  each block found by its first line, which must occur exactly once. The notebook's files must equal theirs: kit.yaml, kill-switch.json
+  and client.json byte for byte, and the coding-agent config as JSON.
+- **The model filter is the quickstart's jq on every branch:** a synthetic config through the jq block and through the notebook. Dev's
+  own config doesn't reach the Haiku remap, so this covers it.
+- **Mutation probes.** These failed the goldens: dropping `codex` from the service pattern, remapping Haiku to `coding_default`, losing
+  the `catalog.schema.` prefix, and changing `eval_job_deployers`. A probe on the Haiku remap passed the dev-only golden; that led to
+  the every-branch test.
+- **Real Terraform:** bundle-vars, read with the real `terraform console` as cap-deploy reads it, finds no problems in a rendered
+  `config/prod/` (target `kit`).
+- **The notebook:**
+  - the confirm stop, then DONE with `confirm=yes`, then ALREADY;
+  - an edited kit.yaml KEPT, with the exit value giving the stored file's hash;
+  - the warehouse typed, never defaulted;
+  - control characters refused in kit.yaml values;
+  - a non-name model entry stopping the render;
+  - an unreadable tracing config named in the row;
+  - the trace table: left out with a FIX row naming the detected table, and in when typed;
+  - a bad trace table or an unknown warehouse stops the run;
+  - `check` writes no input.
+- ops-tests.yml prints the jq, perl and bash versions before its tests, on both jobs.
+
+All 71 also run on Python 3.10 (the real-Terraform one only where Terraform is on PATH).
+
+### Proof on the PR head
+(To come, on `harness-deployment-v4`, with Austin's go: prepare to the confirm stop, `confirm=yes`, prepare again, then one plan-only
+cap-deploy run as cap-ci, `--stages core --config /Volumes/<catalog>/cap_ops/releases/config/prod`.)
