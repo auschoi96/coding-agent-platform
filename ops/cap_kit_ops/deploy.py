@@ -13,7 +13,8 @@ A run, as cap-ci on serverless:
    kit_commit, and refuse any problem it names.
 6. Refuse unless the run's identity is the environment's cap-ci and its workspace is kit.yaml's workspace_host.
 7. Run the stages in deploy order, core, admin, terraform, telemetry, evals (--stages picks among them; the order never changes).
-   A bundle stage is `bundle validate --strict`, then `bundle plan`. Each command runs in a clean
+   A bundle stage is `bundle validate --strict`, then `bundle plan -o json`, read for its changes by resource key and action (never
+   printed: a plan holds the resources' remote state). Each command runs in a clean
    environment, holding the host, the Job credential's current token, the CLI's telemetry switched off and that bundle's
    BUNDLE_VAR_* values and nothing inherited, with -t <target>. A plan builds the evals bundle's wheel from the release
    (bundles/evals' artifact runs python3, the verified build_wheel.py, which inherits the CLI's environment), so the Job's own Python
@@ -65,10 +66,10 @@ TF_ACTIONS = {
     ("forget", "create"): "forget_and_create", ("create", "forget"): "forget_and_create",
 }
 DESTRUCTIVE = {"delete", "replace", "forget", "forget_and_create"}
-PLAN = re.compile(r"^Plan: (\d+) to add, (\d+) to change, (\d+) to delete", re.MULTILINE)
-# `bundle plan` prints "<action> <key>" per resource, the action's short name (cli cmd/bundle/plan.go:98, bundle/deployplan/action.go
-# @v1.26.0: create, update, resize, recreate, delete).
-ACTION = re.compile(r"^(create|update|resize|recreate|delete) (\S+)$", re.MULTILINE)
+# `bundle plan -o json`'s plan[<key>].action (bundle/deployplan/action.go:46-53 @v1.26.0). Anything else, "" (Undefined) included,
+# stops the run. A state-only delete (gone, state_only) is a delete here: the text plan hides it.
+BUNDLE_ACTIONS = {"skip", "resize", "update", "update_id", "create", "recreate", "delete"}
+BUNDLE_DESTRUCTIVE = {"recreate", "delete"}
 T0 = time.monotonic()
 
 
@@ -196,13 +197,6 @@ def module_values(kit: Path, environment: str, commit: str, env: dict[str, str],
     return json.loads(json.loads(out))
 
 
-def plan_summary(text: str) -> tuple[dict | None, list[str]]:
-    """A bundle plan's counts, and the deletes and recreates it lists (the bootstrap refuses those; plan mode reports them)."""
-    found = PLAN.search(text)
-    counts = {"add": int(found[1]), "change": int(found[2]), "delete": int(found[3])} if found else None
-    return counts, [f"{verb} {key}" for verb, key in ACTION.findall(text) if verb in ("delete", "recreate")]
-
-
 def parsed(out: str, what: str) -> dict:
     """A command's JSON reply, or a named refusal: a reply that can't be read stops the run."""
     try:
@@ -212,6 +206,48 @@ def parsed(out: str, what: str) -> dict:
     if not isinstance(reply, dict):
         refuse(f"{what} gave JSON that isn't an object, so the run stops")
     return reply
+
+
+def bundle_plan(out: str, what: str) -> tuple[dict[str, int], list[str]]:
+    """A `bundle plan -o json`'s counts per action, and every change (each action but skip) as "<action> <key>". Only `plan` is read:
+    a first plan has no lineage or serial, and its `plan` may be {}. Keys and actions only, never values."""
+    plan = parsed(out, what).get("plan")
+    if not isinstance(plan, dict):
+        refuse(f"{what} has no plan, so the run stops")
+    counts: dict[str, int] = {}
+    changes = []
+    for key, entry in sorted(plan.items()):
+        action = entry.get("action") if isinstance(entry, dict) else None
+        if action not in BUNDLE_ACTIONS:
+            refuse(f"{what}: {key} has action {action!r}, which cap-deploy doesn't know: stopping, not guessing")
+        counts[action] = counts.get(action, 0) + 1
+        if action != "skip":
+            changes.append(f"{action} {key}" + (" (state only)" if entry.get("gone") or entry.get("state_only") else ""))
+    return counts, changes
+
+
+def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, work: Path,
+                 runner) -> str:
+    """One bundle, validated and planned. Returns the failed step, or ""."""
+    folder = kit / "bundles" / bundle
+
+    def cli(step: str, *args: str) -> tuple[int, str]:
+        token = mint(client)
+        rc, out, err = runner(["databricks", "bundle", *args, "-t", target], clean_env(bindir, home, host, token, variables), folder)
+        if rc:
+            say(step, ok=False, rc=rc, tail=scrub(out + err, [token])[-30:])
+        return rc, out
+
+    if cli(f"{bundle}_validate", "validate", "--strict")[0]:
+        return f"{bundle}_validate"
+    say(f"{bundle}_validate", ok=True)
+    rc, out = cli(f"{bundle}_plan", "plan", "-o", "json")
+    if rc:
+        return f"{bundle}_plan"
+    counts, changes = bundle_plan(out, f"{bundle}'s plan")
+    destructive = [c for c in changes if c.split(" ", 1)[0] in BUNDLE_DESTRUCTIVE]
+    say(f"{bundle}_plan", ok=True, plan=counts, changes=changes, destructive=destructive)
+    return ""
 
 
 def terraform_summary(show: dict) -> tuple[dict[str, int], list[str]]:
@@ -344,20 +380,10 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                     say("done", ok=False, failed="terraform")
                     return 1
                 continue
-            for verb in (["validate", "--strict"], ["plan"]):
-                token = mint(client)
-                rc, out, err = runner(["databricks", "bundle", *verb, "-t", target],
-                                      clean_env(bindir, home, host, token, values["vars"].get(bundle, {})), kit / "bundles" / bundle)
-                step = f"{bundle}_{verb[0]}"
-                if rc:
-                    say(step, ok=False, rc=rc, tail=scrub(out + err, [token])[-30:])
-                    say("done", ok=False, failed=step)
-                    return 1
-                if verb[0] == "plan":
-                    counts, destructive = plan_summary(out)
-                    say(step, ok=True, plan=counts, destructive=destructive, tail=scrub(out, [token])[-15:])
-                else:
-                    say(step, ok=True)
+            failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner)
+            if failed:
+                say("done", ok=False, failed=failed)
+                return 1
         say("done", ok=True, commit=commit, target=target)
         return 0
     finally:

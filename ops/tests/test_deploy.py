@@ -1,4 +1,4 @@
-"""cap-deploy's plan mode (PR-2a-1) on a real release of this tree, with the workspace, the CLI and the downloads replaced by fakes:
+"""cap-deploy's plan mode (PR-2a-1, PR-2a-2) on a real release of this tree, with the workspace, the CLI and the downloads replaced by fakes:
 what it refuses, the commands it runs and in what order, and what each command's environment holds."""
 
 import hashlib
@@ -43,14 +43,27 @@ SHOW = {"resource_changes": [
 ]}
 
 
-class Runner:
-    """Answers terraform console with fixed bundle values, the CLI with a 0-change plan, Lakebase with its endpoint and a new credential
-    each time, and Terraform's init, plan and show; records every call."""
+def bundle_plan_json(actions: dict, first=False) -> str:
+    """A `bundle plan -o json` reply (bundle/deployplan/plan.go @v1.26.0): a first plan has no lineage or serial (omitempty)."""
+    head = {} if first else {"lineage": "lin-1", "serial": 3}
+    return json.dumps({"plan_version": 2, "cli_version": "1.26.0", **head,
+                       "plan": {k: ({"action": a} if isinstance(a, str) else a) for k, a in actions.items()}}, indent=2)
 
-    def __init__(self, values, fail=None, stderr="", tf_plan_rc=0, show=None, endpoint=None):
+
+UNCHANGED = {"resources.schemas.cap_gateway": "skip", "resources.volumes.clients": "skip"}
+
+
+class Runner:
+    """Answers terraform console with fixed bundle values, the CLI with a 0-change plan (or, per bundle, the plans in `plans`, one per
+    plan call in turn), Lakebase with its endpoint and a new credential each time, and Terraform's init, plan and show; records every
+    call, and the saved plan each `bundle deploy --plan` was given."""
+
+    def __init__(self, values, fail=None, stderr="", tf_plan_rc=0, show=None, endpoint=None, plans=None):
         self.values, self.fail, self.stderr, self.calls = values, fail, stderr, []
         self.tf_plan_rc, self.show, self.credentials = tf_plan_rc, show or SHOW, []
         self.endpoint = endpoint if endpoint is not None else {"status": {"hosts": {"host": STATE_HOST}}}
+        self.plans = {b: list(p) for b, p in (plans or {}).items()}
+        self.deployed: list[tuple[str, str]] = []
 
     def __call__(self, cmd, env, cwd, stdin=""):
         self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
@@ -68,10 +81,21 @@ class Runner:
             if cmd[1] == "show":
                 return 0, json.dumps(self.show), ""
             return 0, "Terraform has been successfully initialized!\n", ""
-        if self.fail and self.fail == (Path(cwd).name, cmd[2]):
+        bundle = Path(cwd).name
+        if self.fail and self.fail == (bundle, cmd[2]):
             token = env.get("DATABRICKS_TOKEN", "")
             return 1, "", f"Error: something broke\nAuthorization: Bearer {token}\n{self.stderr}"
-        return 0, "Plan: 0 to add, 0 to change, 0 to delete, 5 unchanged\n" if cmd[2] == "plan" else "Validation OK!\n", ""
+        if cmd[2] == "plan":
+            queue = self.plans.get(bundle)
+            reply = queue.pop(0) if queue else bundle_plan_json(UNCHANGED)
+            if reply is None:  # this plan call fails
+                return 1, "", f"Error: plan failed\nAuthorization: Bearer {env.get('DATABRICKS_TOKEN', '')}\n"
+            return 0, reply + "\n", ""
+        if cmd[2] == "deploy":
+            saved = Path(cmd[cmd.index("--plan") + 1])
+            self.deployed.append((bundle, saved.read_text()))
+            return 0, "", "Deploying resources...\nDeployment complete!\n"
+        return 0, "Validation OK!\n", ""
 
 
 def values(commit, **over):
@@ -328,11 +352,30 @@ def test_the_verifier_is_the_packages_own(kit):
     assert vendored.read_bytes() == (REPO / "evals/harbor/build_wheel.py").read_bytes()
 
 
-def test_a_plan_summary_names_deletes_and_recreates(kit):
-    counts, destructive = kit["deploy"].plan_summary(
-        "update jobs.a\ndelete dashboards.b\nrecreate experiments.c\nresize apps.d\n\nPlan: 0 to add, 1 to change, 1 to delete, 4 unchanged\n")
+def test_a_bundle_plan_is_read_for_its_counts_and_changes_by_key(kit):
+    counts, changes = kit["deploy"].bundle_plan(bundle_plan_json({
+        "resources.jobs.a": "update", "resources.dashboards.b": "delete", "resources.experiments.c": "recreate", "resources.apps.d": "resize",
+        "resources.schemas.e": "skip", "resources.volumes.f": {"action": "delete", "state_only": True},
+        "resources.model_services.g": {"action": "delete", "gone": True}, "resources.sql_warehouses.h": "update_id"}), "test plan")
 
-    assert counts == {"add": 0, "change": 1, "delete": 1} and destructive == ["delete dashboards.b", "recreate experiments.c"]
+    assert counts == {"update": 1, "delete": 3, "recreate": 1, "resize": 1, "skip": 1, "update_id": 1}
+    assert changes == ["resize resources.apps.d", "delete resources.dashboards.b", "recreate resources.experiments.c",
+                       "update resources.jobs.a", "delete resources.model_services.g (state only)", "update_id resources.sql_warehouses.h",
+                       "delete resources.volumes.f (state only)"]  # by key, every action but skip; the text plan hides state-only deletes
+    assert kit["deploy"].bundle_plan(bundle_plan_json({}, first=True), "a first plan") == ({}, [])  # no lineage, no serial, plan: {}
+
+
+@pytest.mark.parametrize("reply, message", [
+    ("Plan: 0 to add", "gave no JSON"),
+    ('["plan"]', "isn't an object"),
+    ('{"plan_version": 2}', "has no plan"),
+    (bundle_plan_json({"resources.jobs.a": ""}), "has action ''"),
+    (bundle_plan_json({"resources.jobs.a": {"changes": {}}}), "has action None"),
+    (bundle_plan_json({"resources.jobs.a": "migrate"}), "has action 'migrate'"),
+])
+def test_a_bundle_plan_that_cant_be_read_or_names_an_unknown_action_stops_the_run(kit, reply, message):
+    with pytest.raises(SystemExit, match=re.escape(message)):
+        kit["deploy"].bundle_plan(reply, "test plan")
 
 
 def test_the_pinned_tools_are_the_kits_versions(kit):
@@ -453,3 +496,4 @@ def test_a_reply_that_cannot_be_read_stops_the_run(kit, tools, tmp_path):
     (tmp_path / "w2").mkdir()
     with pytest.raises(SystemExit, match="postgres get-endpoint gave no JSON"):
         deploy_run(kit, tools, "--stages", "terraform", runner=GarbledEndpoint(values(kit["commit"])), work_root=tmp_path / "w2")
+
