@@ -554,3 +554,46 @@ checked against them.
 - plan mode's commands unchanged (the old-path golden).
 - **Mutation probes**, each caught: updates let through; no retry; the retry not limited to the first creates; no final plan; a fresh
   plan applied instead of the saved one; the terraform stage refused in bootstrap.
+
+### Proof on the PR head (2026-11-23, `harness-deployment-v4`, as cap-ci; under Austin's approval of PR proofs there, and his go for the publication; PR #185)
+The release of head `f171d10` (anchor `e7e5aa76…`, 716 files), stored by the bootstrap's prepare (run `234536499816966`, as Austin: the
+two store rows DONE, the rest ALREADY but pre-flight 3's two known FIX rows). Raw outputs: `~/.cap-dev/tmp/m17/terraform-proof/`.
+
+**Before** (read-only, 16:11Z, `pre-check.txt`, `ruleset-before.json`): no coding-agent config published; no tables in `cap_obs`,
+`cap_evals` or `cap_gateway`, and no volume in `cap_gateway` (`cap_traces` held only core's experiment tables); cap-eval's rule set
+manager = [cap-ci, the admin] (PR-4a-5).
+
+**Step 0, plan mode `--stages core,admin,terraform`** (run `271885669470066`): SUCCESS. core 20 `skip`, admin 2 `skip`; Terraform's
+plan **100 to add, 0 to change, 0 to destroy**, `show -json` exactly 100 `create` and nothing else, listed by address
+(`step0-changes.txt`): 65 `databricks_grant`, 16 `databricks_sql_table` (the six managed tables and the views), 12 `databricks_file`
+(the clients volume's files), 3 `databricks_entitlements`, and one each of `restful_resource.coding_agent_config`,
+`databricks_volume`, `databricks_group_member` and `databricks_access_control_rule_set.eval`. No data source appeared in
+`resource_changes`. 0 token-like strings.
+
+**Run 1, the bootstrap of the three stages** (run `676895362242406`): SUCCESS, every rule met.
+- core and admin: nothing to create; the app read back ACTIVE with its deployment SUCCEEDED;
+- Terraform's plan: the **same 100 addresses, all `create`**, as step 0 (`run1-changes.txt` equals `step0-changes.txt`);
+- **the apply succeeded the first time:** no retry was needed, so clean room 3's six-table failure didn't recur here;
+- the final plan: "No changes. Your infrastructure matches the configuration."; done ok; 0 token-like strings.
+
+**Run 2, identical** (run `102133008164466`): SUCCESS. Terraform's plan "No changes", **100 unchanged** (the state holds exactly run 1's
+100 creates), nothing applied, and the final plan "No changes". core and admin nothing to create; the app read back ok.
+
+**What it changed, read afterwards** (read-only, as Austin, `after-checks.txt`, `clients-volume.txt`, `ruleset-after.json`):
+- **The coding-agent config is published**, one config, and its `default_agent`, `enabled_agents`, `mcp_servers`, `skills` and
+  `smart_defaults` equal `config/prod/coding-agent-config.json` (compared as JSON, keys sorted); only server fields (`name`,
+  `spec_version`, the times and user IDs) are extra.
+- **cap-eval's rule set is Terraform's:** manager = [cap-ci], user = [cap-ci] (`eval_job_deployers` is empty here). The admin's manager rule
+  is gone, as quickstart step 1 says, and the admin could still read the set as a workspace admin, so the cleanup's checks work as Austin.
+- **The six managed tables**, with their columns as Terraform made them (for -27's PR-J): `cap_evals.harbor_trials`, `harbor_gate_results`,
+  `harbor_integrity` and `harbor_quality`; `cap_obs.ci_runs` and `cap_obs.secret_expiry` (`after-checks.txt` lists every column and
+  type). Also 6 views in `cap_obs`, and `agent_turns` with the trace views in `cap_traces`.
+- **The clients volume** `cap_gateway.clients`: `install.sh`, `config/prod/client.json`, the change manifest under `changes/`, and every
+  rendered drop-in: `policies/claude/prod/managed-settings.d/` (`50-cap-gateway.json`, `55-cap-mcp.json`), the standard, strict and
+  tracing tiers, `tracing/prod/…/66-cap-mlflow-tracing-prod.json`, and Codex's `managed_config.toml`, `model-catalog.json` and
+  `requirements.toml`.
+
+**The removal list gains** the 100 addresses in `run1-changes.txt`, in the order this section's removal list gives.
+
+**Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`, and
+`config/prod/` the four inputs and `identities.json`.
