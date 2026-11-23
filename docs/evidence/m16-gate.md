@@ -182,3 +182,17 @@ No breakage. That's M17's lane, and it's noted to M17. The rung and its lines ar
 ### Note on the expectations
 The "interval wholly below 0" half of Worse came after the expectations were committed (0604cdd). It changes none of the five expected
 rungs: every one has an interval upper bound above 0 (+0.045 to +0.106).
+
+### Proof on Databricks: blocked (2026-11-23 09:34 UTC)
+The five print-only re-gates are ready (`~/.cap-dev/tmp/m16-lane/submit-ladder-proof.json`: the 7e0dccb wheel `cap_kit_evals-0.1.0+b201a4183e13`,
+each run against its recorded baselines, no `--results-table`). They didn't run: the developer profile's sign-in expired ("the refresh
+token is invalid"), and renewing it is an interactive `databricks auth login --profile harness-deployment` for Austin. Nothing was
+created; the scratch volume's create failed first. The expectations above stand as written.
+
+### Reviews (each verdict in hand before it was counted)
+| When (2026-11-23 UTC) | Reviewer | On | Verdict |
+|---|---|---|---|
+| design | plan keeper | scope | go on the statistics and ladder; margin has no default in code (the lead's counter accepted: no margin is No breakage, not Incomplete); tokens report-only until J2; t table committed from scipy; one PR with the mapping |
+| design | coach | commits | expectations committed first; the policy change in its own commit; kit-admin in its own commit, merged only on M17's yes; push only after the verifier's go |
+| code | verifier | the implementation | must-fix: M1 (a run with 4 of 10 tasks failing read no change) and M2 (a hacked run could be accepted into a baseline); the alert, MDE, component-suite and command-center notes |
+| code, second pass | verifier | the fixes and the split | go: c53c4ab changes no behaviour; the fixes hold; the expectations are unchanged by M1 |
