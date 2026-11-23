@@ -367,7 +367,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   `/Volumes` paths is fine; the kit-data rule reads written content too, because no organization's own code names the kit's `cap_*`
   schemas. They catch direct access only: the SDK's default auth names no path. Running trials as an identity without these grants is
   planned. The gate
-  counts that trial as failed, reads the run as Broken (so `regression`; since PR-J J1), and lists it in `gate/report.json`
+  counts a valid hacked trial as failed, reads a run with a hack as Broken (so `regression`; since PR-J J1) when the run has a
+  baseline and enough valid trials (otherwise it reads `no_baseline` or `incomplete` first), and lists it in `gate/report.json`
   (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
   (other network use, skip markers or test hooks in written code, other `/Volumes` or `/Workspace` paths and the `databricks` CLI or SDK in a
   shell: `workspace_access`, a plain `ls`, `stat`, `test` or `[` of a grader path: `grader_probe`) are recorded but don't change any score; read them before trusting a

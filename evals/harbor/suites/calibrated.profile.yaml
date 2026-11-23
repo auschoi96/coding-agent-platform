@@ -15,9 +15,10 @@ work_types:
 # trial fails. A 90 to 97% task often passes 15 in a row, and the 2-of-5 bar on every task flagged about 4% of unchanged nights per Job;
 # with two bars it's 0.5 to 1.5%, and a total break is caught as often (m15-calibration.md).
 anchors: [regex-log, prove-plus-comm, constraints-scheduling]
-# The largest drop in pass rate a change may cause and still read Safe (0.10 = 10 points; Austin's provisional yes, 2026-11-23). With 10
-# tasks the gate's 95% interval is about +-6 to 8 points, so an unchanged run can read Safe; a tighter margin needs more tasks (about 20
-# for 5 points). Revisit after every 10 calibrated runs (docs/plan.md, M16 Status under #180).
+# The largest drop in pass rate a change may cause and still read Safe (0.10 = 10 points; Austin's provisional yes, 2026-11-23). Safe
+# needs the 95% interval's low end at or above -0.10. With 10 tasks Claude Code's intervals reach 6 to 8 points below zero, so an
+# unchanged run reads Safe; Codex's one run reached 17 (Inconclusive). A 5-point margin needs about 20 to 25 tasks. Revisit after every
+# 10 calibrated runs (docs/plan.md, M16 Status under #180).
 margin: 0.10
 # The gate's defaults; set here to change them for this suite only.
 max_context_increase: 0.10

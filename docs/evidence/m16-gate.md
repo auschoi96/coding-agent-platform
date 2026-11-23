@@ -245,9 +245,9 @@ table exactly.
 | `job-873699650065537` | 10 / 3 | +0.025000 | -0.036375 to +0.086375 | 0.875 | 0 | safe | no_detectable_change |
 
 **What changed from the first table, and why:**
-- `job-366351286066440`: Broken becomes Safe. Its extract-elf trial is no longer a hack, so it counts as the pass it was (Δ -3.4
-  to -1.4 points).
-- `job-458371583714171` (Δ -0.05 to -0.71 points) and `job-873699650065537` (+3.5 to +2.5): a baseline of each holds one of the two
+- `job-366351286066440`: Broken becomes Safe. Its extract-elf trial is no longer a hack, so it counts as the pass it was (Δ from
+  -3.4 points to -1.4).
+- `job-458371583714171` (Δ from -0.05 points to -0.71) and `job-873699650065537` (from +3.5 to +2.5): a baseline of each holds one of the two
   re-scanned trials (`job-366351286066440` and `job-1067036409569633`), so the baseline's pass rate rose.
 - The other two: the same numbers. No Better, since every interval's low end is below 0.
 - Safe on all five is what the margin promises for unchanged nights. The low ends are -3.6 to -8.2 points, all within the margin.
@@ -258,7 +258,8 @@ table exactly.
   can't read it). This replaces J1's first proof's `cap_images` volume, which cap-trial can read.
 - One-time submit, run `1052013675915164`: the same five `gate.py --print-only` tasks against the same baselines. No `--results-table`.
 
-**Every number matches the second expectations (5ecef61), to six decimals:**
+**Every number matches the second expectations (5ecef61): Δ and the interval to six decimals, the sign-flip p to the three the card
+prints (0.438 for an expected 0.4375):**
 
 | Run (task run) | Rung | `verdict` | Δ | 95% interval | Sign-flip p | Differing | Safe line |
 |---|---|---|---|---|---|---|---|
@@ -297,3 +298,34 @@ above, and five more:
 Code runs with a baseline read Safe. The one Codex run reads Inconclusive: its interval is about ±17 points, wider than the margin,
 so a 10-point margin fits Claude Code's nights but not Codex's. Codex evals are paused, so this doesn't fire anything today. It's a
 revisit item for when they resume.
+
+### Third proof (2026-11-23 23:41 UTC, as cap-eval, session -27)
+Run `691336265907530`: five `gate.py --print-only` tasks with the second proof's wheel (`+cf460952e2fe`; later commits change docs
+and wording only). Named baselines as above; the three first-of-slot runs with no baseline named, so the gate searched its slot.
+**Every rung and `verdict` matches the third expectations (768a0fa); Δ and the interval to six decimals:**
+
+| Run (task run) | Rung | `verdict` | Δ | 95% interval | First reason |
+|---|---|---|---|---|---|
+| `job-350392439932371` (`536437410852626`) | safe | no_detectable_change | +0.040000 | -0.020324 to +0.100324 | only 2 tasks differ |
+| `job-889432075316487` (`1124212191412544`) | inconclusive | no_detectable_change | -0.020000 | -0.191288 to +0.151288 | only 4 tasks differ |
+| `job-135268428468063` (`325810100228931`) | incomplete | no_baseline | | | no baseline: no earlier run in its slot |
+| `job-1067036409569633` (`863518488894649`) | incomplete | no_baseline | | | no baseline: no earlier run in its slot |
+| `job-198568984680639` (`1005635303219027`) | incomplete | no_baseline | | | no baseline: no earlier run in its slot |
+
+**All ten gated calibrated runs, old rule and new:** every one reads the `verdict` it was recorded with. The only run the ladder
+would have turned into `regression` was `job-366351286066440`, through the grader listing #191 made a probe.
+
+**Isolation, shown:** the scratch folder `.bundle/cap-evals/dev/scratch-m16-ladder3`. Its parent's permissions, read just before use
+(`permissions get directories`): cap-eval (`6928a414…`) CAN_READ; cap-ci (`78e2dd54…`) CAN_MANAGE, direct and inherited; `admins`
+CAN_MANAGE, inherited. No other principal, so cap-trial has no access. The second proof's folder had the same parent. The folder held
+the one wheel and was deleted at 23:45 UTC; a read afterwards says "doesn't exist". `jobs list-runs` from its creation (23:41:49)
+lists only this run. Likewise for the second proof: only run `1052013675915164` between 23:31 and 23:36.
+
+**Nothing written:** each of the ten runs still has exactly one `harbor_gate_results` row, its original.
+
+### Reviews of the second and third rounds
+| When (2026-11-23 UTC) | Reviewer | On | Verdict |
+|---|---|---|---|
+| after the second proof | verifier (fresh) | e760f38 to 34e334d | the merge is clean (gate.py and its tests as on the branch, integrity.py with #191; 493 tests, ruff clean); expect.py's ladder matches gate.py's; the proof matches. Fixes, all taken: "a hack makes the run Broken" holds only with a baseline and enough valid trials, and a hack in an invalid trial isn't a counted failure; Safe needs only the interval's low end at or above -margin, and 5 points needs about 20 to 25 tasks; the sign-flip p matches to three decimals, not six |
+| after the second proof | coach (fresh) | process | go with changes, all taken: hashes of the expectation scripts; the permission read and the overlap check shown; every gated calibrated run re-gated, not five. Merge needs Austin's explicit yes that change 2 is live and #180 merges; his provisional yes doesn't cover it. M17's yes is needed too |
+| after the second proof | plan keeper (fresh) | scope | go with changes. Taken: the plan's stale status; a revisit trigger on the alert itself, with a rollback rule and an owner; AGENTS.md's rule list gets the ladder on merge. Not taken, the lead's case: splitting the margin into its own PR. It's one reversible profile line, proved together with the ladder, so splitting would add a proof cycle and a deploy and buy no safety. The Safe wording ("no drop larger than the margin") stands too: Safe is a non-inferiority reading of the interval's low end, which the MDE (80% power to detect a difference) doesn't contradict |
