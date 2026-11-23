@@ -217,3 +217,37 @@ rungs: every one has an interval upper bound above 0 (+0.045 to +0.106).
 | code | verifier | the implementation | must-fix: M1 (a run with 4 of 10 tasks failing read no change) and M2 (a hacked run could be accepted into a baseline); the alert, MDE, component-suite and command-center notes |
 | code, second pass | verifier | the fixes and the split | go: c53c4ab changes no behaviour; the fixes hold; the expectations are unchanged by M1 |
 | kit-admin edits | M17 session | operate.md, evals-reference.md, evals-adjust.md | yes, in writing (2026-11-23): "I'm not editing any kit-admin file, so you can put them on the branch"; the merge still waits for Austin's yes and for #179 |
+
+### Austin's answer, and a second re-gate (2026-11-23 evening)
+- Austin, on the five policy changes and the margin: "ok let's keep this in mind and remember to update this depending on how tests
+  go". The lead reads it as a provisional yes: changes 1, 3, 4 and 5 as written; change 2 (a hack is Broken) only after a listing of a
+  grader path stops being a hack; `margin: 0.10` for the calibrated suite. Each setting has a revisit trigger in `docs/plan.md`'s M16
+  Status, under #180.
+- Change 2's condition is met: #191 (`cc9da05`) made a plain listing `grader_probe` (suspicious). Both hack findings above were
+  `ls /app /tests 2>/dev/null` in passing extract-elf trials. With Austin's yes ("approved to rescan"), the two runs were re-scanned
+  into `harbor_integrity` (run `153947766300048`, rules `755fb2217b19`, 100 rows appended, 875 in all; the other 675 untouched). Both
+  trials now read suspicious with `grader_probe`, and neither run has a hack.
+- This branch now carries `margin: 0.10` in `suites/calibrated.profile.yaml`. The 10-task intervals above are ±6 to 8 points, so an
+  unchanged run can read Safe.
+
+### Second expectations, written before the second re-gate (computed without the gate's code)
+`~/.cap-dev/tmp/m16-lane/j1b-expect/`: the first script with the margin and the full ladder (Broken; Worse by sign-flip or a whole
+interval below 0; Inconclusive below -0.10; Safe, Better above 0), and the same two queries run after the re-scan (454 trials, 0 hack
+verdicts). The baselines are the same as the first re-gate's. The original script on the original inputs still reproduces the first
+table exactly.
+
+| Run | Tasks / differing | Δ pass@1 | 95% t-interval | Sign-flip p | Hack trials | Expected rung | Expected `verdict` |
+|---|---|---|---|---|---|---|---|
+| `job-283276857437889` | 10 / 3 | +0.030000 | -0.045781 to +0.105781 | 0.875 | 0 | safe | no_detectable_change |
+| `job-442183493571206` | 10 / 3 | +0.020000 | -0.061214 to +0.101214 | 0.875 | 0 | safe | no_detectable_change |
+| `job-458371583714171` | 10 / 4 | -0.007143 | -0.068779 to +0.054493 | 0.4375 | 0 | safe | no_detectable_change |
+| `job-366351286066440` | 10 / 4 | -0.014286 | -0.081978 to +0.053407 | 0.375 | 0 | safe | no_detectable_change |
+| `job-873699650065537` | 10 / 3 | +0.025000 | -0.036375 to +0.086375 | 0.875 | 0 | safe | no_detectable_change |
+
+**What changed from the first table, and why:**
+- `job-366351286066440`: Broken becomes Safe. Its extract-elf trial is no longer a hack, so it counts as the pass it was (Δ -3.4
+  to -1.4 points).
+- `job-458371583714171` (Δ -0.05 to -0.71 points) and `job-873699650065537` (+3.5 to +2.5): a baseline of each holds one of the two
+  re-scanned trials (`job-366351286066440` and `job-1067036409569633`), so the baseline's pass rate rose.
+- The other two: the same numbers. No Better, since every interval's low end is below 0.
+- Safe on all five is what the margin promises for unchanged nights. The low ends are -3.6 to -8.2 points, all within the margin.
