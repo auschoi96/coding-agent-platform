@@ -1,0 +1,124 @@
+# M16 PR-J: the gate rewrite
+
+PR-J comes in three PRs, each merged before the next (docs/plan.md M16 PR-J; the plan keeper's ruling, 2026-11-23):
+- **slice 0:** named baselines;
+- **J1:** the statistics and the verdict ladder;
+- **J2:** baselines, pairing the arms, and the comparison table.
+
+Session `coding-agent-platform-27` builds it.
+
+## PR-J slice 0: a named baseline must match the run
+
+### Why
+With `baseline_run_ids` set, the gate took the named runs with no check (`gate.py`, the `baseline_run_ids` branch). Problems it could
+pass silently:
+- a named run from another suite, harness, effort or Harbor version was pooled, and the verdict compared unlike runs;
+- a run the gate had judged incomplete could be named, against the rule that an incomplete run is never a baseline;
+- across two models, the token checks compared prompt sizes that differ for reasons other than the change, and a "regression" from them
+  overrode the verdict.
+
+### What changed
+**`gate.py`** gets `MUST_MATCH = (suite_digest, harness, reasoning_effort, harbor_version)`: M16 §3.4's must-match fields, as far as
+`harbor_trials` records them. Nulls compare equal.
+- **Not checked, since nothing records them:** sandbox resources and image digest. A pass doesn't cover them; recording them is a
+  Terraform column change, for another PR.
+- **`UNDER_TEST` = model, variant, policy_digest, harness_version, skills, mcp_servers.** These may differ: naming a baseline is how a
+  candidate is compared. The playbook's section 6 step 3 compares `skill:<name>@v<N+1>` with `@v<N>`, and `kit-admin` operate.md
+  compares "a candidate against the current default" (another model).
+- `named_baseline_notes` returns gaps, each making the verdict Incomplete through the same path as `incomplete(...)`'s:
+  - a named run that differs in a must-match field (the message names the field and both values; a suite difference gives both task
+    counts, since a run where a task never started has another digest; a null `harbor_version` says the run predates the label);
+  - a named run with no trials;
+  - a named run the gate judged incomplete.
+- `named_baseline_notes` also returns notes, which don't change the verdict:
+  - which under-test fields differ (the check `kit-admin`'s evals-adjust.md asks admins to do by hand);
+  - a named run the gate judged a regression, which is the admin's choice and so is said, not silently used.
+- `models_differ`: across model services, the context and initial-context checks are skipped, with a reason naming both models.
+- `--print-only`: computes and prints the verdict and report and writes nothing (no MLflow tags or metrics, no row). It's for re-gating a
+  recorded run, whose own verdict stays. `--results-table` is required without it. It's needed for this proof and for J1's acceptance.
+  - It reads the experiment with `get_experiment_by_name` and fails if it's missing, because `set_experiment` would create one (the
+    verifier's catch).
+  - Like a normal gate run, it first waits for the trials' gateway usage rows, up to `--wait-minutes` (45 by default). That's a read;
+    a recorded run's rows have already landed, so it doesn't wait in practice.
+
+**Docs:**
+- the regression alert's text (`bundles/evals/resources/alerts.yml`): an Incomplete can mean a named baseline that doesn't match;
+- the admin playbook: section 6 step 3, and the gate paragraph in section 7.
+
+`kit-admin` has no edit: operate.md's recipe (the last nightly run as the baseline) shares the must-match fields.
+
+**Exposure:** the eval Jobs' `baseline_run_ids` defaults to empty, so the canary and change runs never set it. Only a manual run naming a
+baseline sees the new rule.
+
+### Tests
+`test_gate.py`, known answers:
+- a matching named run;
+- each must-match field differing, with its message;
+- a suite difference with task counts;
+- nulls equal;
+- a mixed named run;
+- under-test fields differing (a note, no gap);
+- no trials;
+- a run judged incomplete;
+- a run judged a regression (a note);
+- two named runs, one bad;
+- the token skip across models;
+- `--print-only` and `--results-table` handling;
+- end to end, `gate.main` on a fake Spark and MLflow that record every write, with `--print-only` and a named baseline, asserting the
+  printed report each time:
+  - a matching baseline: `no_detectable_change`, the baseline `job-1`, no Incomplete reason, the statistics in the report, no write;
+  - another suite: `incomplete`, led by "named baseline job-1 differs from this run in suite_digest", no write;
+  - another model: the token checks are skipped with their reason, the under-test note names the model, no context ratio, no write.
+- Mutation probes, each failing the test it should, with all passing once restored:
+  - dropping the print-only return;
+  - `set_experiment` in print-only;
+  - gaps without the Incomplete override;
+  - the token checks not skipped across models.
+
+Locally, in a clean env with Harbor v0.26.0: **311 passed, 49 skipped** (the GNU-coreutils verifier tests, which run on CI). Ruff
+0.15.0 is clean.
+
+### Reviews (each verdict in hand before it was counted)
+| When (2026-11-23 UTC) | Reviewer | On | Verdict |
+|---|---|---|---|
+| order | plan keeper | PR-J vs PR-I2 | PR-J first, as slice 0 / J1 / J2; `accepted.yaml` from the checkout |
+| design | plan keeper | the field list | the lead's list (model and variant free); sandbox resources and image digest noted as unchecked; a named regression is a reason |
+| design | coach | the field list | variant free; argued for model, which operate.md's model-candidate recipe settles; shipped components must not pass silently (the under-test note) |
+| design | verifier | facts | the fields right; must-fix: the token checks across models (M1) and a named run judged incomplete (M2); should-fix: the partial-run digest, the alert text, docs, tests. All in this PR |
+| code | verifier | the implementation | must-fix: `--print-only` created a missing experiment through `set_experiment`, and the test didn't prove "writes nothing" end to end. Should-fix: say that print-only waits for usage rows. Fixed, with the end-to-end test and two mutation probes |
+| code, second pass | verifier | the fix | the harness isn't vacuous (its own probe ran the gate through it), but the test didn't assert the verdict. Go once the verdict, suite-mismatch and model cases assert through main: done, plus two more mutation probes |
+| proof | verifier | the proof section | go on the conclusions; must-fix: four wording fixes (the window check cited, the wait loop stated as observed, every path the proof didn't run listed, the matching case's reasons quoted), which the lead made in 78e4cb7 |
+
+### Proof on the PR head (2026-11-23, harness-deployment, as cap-eval, session -27 under Austin's overnight approval; PR #179)
+**Setup:**
+- The PR's wheel at `cadc0d2` (`cap_kit_evals-0.1.0+1ac179bf851b`) sat on a scratch volume, `cap_images.scratch_m16_gate`. No grant was
+  made: cap-eval already holds schema-wide read there.
+- One-time submit, run `825255093874304`, with two `gate.py --print-only` tasks re-judging today's canary, `job-283276857437889`
+  (calibrated suite, Claude Code; the run itself read `no_detectable_change` at 08:09 UTC). No `--results-table` was passed.
+
+| Task (task run) | Named baseline | Verdict printed | Reasons from slice 0 |
+|---|---|---|---|
+| `gate_other_suite` (`306671735548084`) | `job-275751775150974`: `nop` on `../kit-tests/suites/customer-features.yaml` | `incomplete` | Led by "named baseline job-275751775150974 differs from this run in suite_digest (5 tasks vs 10 here …); harness ("nop" vs "claude-code") …". The note: "compared with …, which differs in policy_digest, harness_version, mcp_servers". |
+| `gate_matching` (`895417716365128`) | `job-442183493571206`: yesterday's canary | `no_detectable_change` | none. Its only reason is "pass@1 +1.7% (95% interval -11.2% to +15.4%; MDE 18.4%)": no named-baseline gap and no under-test note |
+
+`gate_other_suite` also carried the existing Incomplete reasons: valid trials under 80% of planned, and no shared task.
+
+**Nothing written, checked afterwards:**
+- `harbor_gate_results` still has one row for the canary (08:09:07, `no_detectable_change`);
+- its MLflow run `784e0f81b4c9460283c7a79311f2b478` still has `gate.verdict` `no_detectable_change` and `gate.baseline_runs`
+  `job-442183493571206 job-198568984680639`, its automatic baselines, not the runs the re-gates named.
+
+Both tasks took about 126 s. The wait loop found no pending usage rows, so it didn't sleep.
+
+**Cleanup:**
+- The scratch volume was deleted (a read afterwards gives "does not exist"). It existed from about 08:54 to 08:57 UTC.
+- No `cap-*` Job run overlapped 08:54 to 08:58 UTC: `jobs list-runs` over every `cap-*` Job, keeping runs that started before 08:58 and
+  ended after 08:54, found none. So no trial (cap-trial could read the volume) ran while it existed.
+
+**Not exercised on Databricks** (covered by the known-answer and end-to-end tests only):
+- the token skip across models: neither re-gate named a run on another model service;
+- the "judged incomplete" gap;
+- the pre-labels message (a null `harbor_version`);
+- a named regression's note;
+- the partial-run digest message: the proof's mismatch was another suite, not a run where a task never started;
+- the regression alert's new text: no alert fired.

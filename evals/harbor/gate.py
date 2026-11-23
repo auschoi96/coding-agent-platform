@@ -4,7 +4,10 @@ and append it to cap_evals.harbor_gate_results, which the eval dashboard and dri
 The slot is suite digest + harness + model service + reasoning effort + variant (harbor_trials.variant: null as shipped, or a deliberate variant
 such as the control row without the kit's policy tier) + Harbor version (labels.harbor_version, null before v0.26.0: Harbor's error policy
 decides which trials count, so runs of two versions aren't compared, and the first runs of a new version have no baseline); what differs between runs in a slot (CLI version, policy files, kit commit) is what is
-under test. The baseline pools the valid trials of the last 3 earlier runs in the slot that the gate didn't flag (or --baseline-run-ids). A
+under test. The baseline pools the valid trials of the last 3 earlier runs in the slot that the gate didn't flag. --baseline-run-ids names the
+baseline instead, and a named run must share the run's suite digest, harness, reasoning effort and Harbor version (MUST_MATCH), or the verdict
+is incomplete; its model, variant and components may differ, which is what naming one compares, and the token checks are skipped across models.
+A run the gate judged incomplete can't be named. A
 flagged run the admin accepted (MLflow tag gate.accepted = true) starts a new baseline: the pool goes back to it and no further. Only
 valid trials count: Harbor's reward_valid, a reward, and no fallback to another model (fallbacks, 4xx and 5xx are reported separately). The gate
 waits until the trials' gateway usage rows have landed (about 25 minutes), so those are known before the verdict.
@@ -273,6 +276,61 @@ def decide_tokens(context: dict, initial: float | None, stats: dict, max_context
     return found, []
 
 
+# What a named baseline (--baseline-run-ids) must share with the run it judges: M16's "must match" fields as far as harbor_trials records them
+# (sandbox resources and image digest aren't recorded, so they aren't checked). The fields under test may differ: naming a baseline is how a
+# candidate model, skill or policy is compared with the current one (admin playbook section 6; kit-admin operate.md). policy_digest is under
+# test on purpose: a policy change is judged against the runs before it.
+MUST_MATCH = ("suite_digest", "harness", "reasoning_effort", "harbor_version")
+UNDER_TEST = ("model", "variant", "policy_digest", "harness_version", "skills", "mcp_servers")
+
+
+def _values(rows: list[dict], field: str) -> frozenset[str]:
+    # As JSON, so lists compare and None equals None.
+    return frozenset(json.dumps(r.get(field), sort_keys=True, default=str) for r in rows)
+
+
+def named_baseline_notes(run: list[dict], found: list[dict], named: list[str], unjudged: set[str],
+                         regressions: set[str]) -> tuple[list[str], list[str]]:
+    """(gaps, notes) for the runs named as the baseline. Each gap makes the verdict incomplete; notes are reasons that don't change it.
+    run and found are harbor_trials rows (run_id, task_name and the MUST_MATCH and UNDER_TEST fields), for this run and the named runs."""
+    gaps, notes = [], []
+    for run_id in named:
+        rows = [r for r in found if r["run_id"] == run_id]
+        if not rows:
+            gaps.append(f"incomplete: named baseline {run_id} has no trials")
+            continue
+        if run_id in unjudged:
+            gaps.append(f"incomplete: named baseline {run_id} was judged incomplete, and an incomplete run is never a baseline")
+        differ = []
+        for field in MUST_MATCH:
+            if _values(rows, field) == _values(run, field):
+                continue
+            if field == "suite_digest":
+                differ.append(f"suite_digest ({len({r['task_name'] for r in rows})} tasks vs {len({r['task_name'] for r in run})} here: another "
+                              "suite, or a run where a task never started)")
+            elif field == "harbor_version" and _values(rows, field) == {"null"}:
+                differ.append("harbor_version (recorded before labels.harbor_version existed)")
+            else:
+                differ.append(f"{field} ({', '.join(sorted(_values(rows, field)))} vs {', '.join(sorted(_values(run, field)))})")
+        if differ:
+            gaps.append(f"incomplete: named baseline {run_id} differs from this run in {'; '.join(differ)}. A named baseline must share the "
+                        "suite's tasks, the harness, the reasoning effort and the Harbor version: name one that does")
+        if changed := [field for field in UNDER_TEST if _values(rows, field) != _values(run, field)]:
+            notes.append(f"compared with {run_id}, which differs in {', '.join(changed)}")
+        if run_id in regressions:
+            notes.append(f"named baseline {run_id} was judged a regression (not accepted); compared with it as asked")
+    return gaps, notes
+
+
+def models_differ(run: list[dict], found: list[dict]) -> str | None:
+    """Why the token checks are skipped: a named baseline on another model service has another initial context and prompt sizes, so a
+    token ratio across them would flag (or hide) a regression that isn't the change's. None when they share the model."""
+    if found and _values(found, "model") != _values(run, "model"):
+        return (f"token checks skipped: the named baseline runs {', '.join(sorted(json.loads(v) or 'none' for v in _values(found, 'model')))}, "
+                f"this run {', '.join(sorted(json.loads(v) or 'none' for v in _values(run, 'model')))}")
+    return None
+
+
 def pick_baseline(earlier: list[str], flagged: set[str], accepted: set[str], n: int = 3) -> list[str]:
     """The baseline runs from the slot's earlier runs, newest first: up to n the gate didn't flag, going back no further than the newest run
     the admin accepted, which starts a new baseline."""
@@ -308,7 +366,10 @@ def main() -> None:
     p.add_argument("--run-id", required=True)
     p.add_argument("--trials-table", required=True, help="cap_evals.harbor_trials")
     p.add_argument("--usage-view", required=True, help="cap_evals.harbor_trial_usage")
-    p.add_argument("--results-table", required=True, help="cap_evals.harbor_gate_results")
+    p.add_argument("--results-table", help="cap_evals.harbor_gate_results (required unless --print-only)")
+    p.add_argument("--print-only", action="store_true",
+                   help="Compute and print the verdict and its report, and write nothing (no MLflow tags or metrics, no results row): for "
+                        "re-gating a recorded run, whose own verdict stays as it was")
     p.add_argument("--integrity-table", help="cap_evals.harbor_integrity; a trial whose latest scan is a hack counts as failed")
     p.add_argument("--review-dataset", help="cap_evals.integrity_review; a trial a reviewer marked hack counts as failed")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
@@ -326,6 +387,8 @@ def main() -> None:
                    "the planned-trials check")
     p.add_argument("--change-ref", default="", help="The cap-evals-on-change run (its Job run ID) that started this run after an applied change")
     a = p.parse_args()
+    if not a.print_only and not a.results_table:
+        p.error("--results-table is required unless --print-only")
 
     spark = SparkSession.builder.getOrCreate()
     # Collected timestamps are naive in the session time zone.
@@ -364,7 +427,12 @@ def main() -> None:
     slot = (suite_digest, harness, model, effort, variant)
 
     mlflow.set_tracking_uri("databricks")
-    experiment = mlflow.set_experiment(a.experiment)
+    if a.print_only:
+        # set_experiment would create a missing experiment: print-only reads, and writes nothing.
+        if (experiment := mlflow.get_experiment_by_name(a.experiment)) is None:
+            raise RuntimeError(f"{a.experiment} doesn't exist; --print-only reads an existing experiment only")
+    else:
+        experiment = mlflow.set_experiment(a.experiment)
     logged = mlflow.search_runs([experiment.experiment_id], filter_string=f"tags.`harbor.run` = '{a.run_id}'", output_format="list")
     if not logged:
         raise RuntimeError(f"{a.run_id} has no MLflow run in {a.experiment}; the mlflow_run task logs it first")
@@ -376,8 +444,20 @@ def main() -> None:
     unjudged = mlflow.search_runs([experiment.experiment_id], filter_string="tags.`gate.verdict` = 'incomplete'", output_format="list")
     flagged = ({r.data.tags["harbor.run"] for r in regressions} - accepted) | {r.data.tags["harbor.run"] for r in unjudged}
 
+    named_gaps, named_notes, skip_tokens = [], [], None
     if a.baseline_run_ids.split():
-        baseline_ids = a.baseline_run_ids.split()
+        baseline_ids = list(dict.fromkeys(a.baseline_run_ids.split()))
+
+        def fields(run_ids):
+            cols = ["run_id", "task_name", *[c for c in (*MUST_MATCH, *UNDER_TEST) if c != "harbor_version"]]
+            return [r.asDict() for r in spark.table(a.trials_table).where(F.col("run_id").isin(list(run_ids)))
+                    .select(*cols, F.col("labels").getItem("harbor_version").alias("harbor_version")).collect()]
+
+        this_run, named_runs = fields([a.run_id]), fields(baseline_ids)
+        named_gaps, named_notes = named_baseline_notes(
+            this_run, named_runs, baseline_ids, {r.data.tags["harbor.run"] for r in unjudged},
+            {r.data.tags["harbor.run"] for r in regressions} - accepted)
+        skip_tokens = models_differ(this_run, named_runs)
     else:
         in_slot = (F.col("suite_digest").eqNullSafe(suite_digest) & F.col("harness").eqNullSafe(harness) & F.col("model").eqNullSafe(model)
                    & F.col("reasoning_effort").eqNullSafe(effort) & F.col("variant").eqNullSafe(variant)
@@ -457,16 +537,17 @@ def main() -> None:
         return getattr(extra.get(r.trial_id), "initial_context_tokens", None)
 
     cand_input, base_input = by_task(counted(rows), lambda r: r.input_tokens), by_task(counted(baseline), lambda r: r.input_tokens)
-    context = token_ratio(cand_input, base_input, seed=seed, work_types=work_types) if base else {}
+    context = token_ratio(cand_input, base_input, seed=seed, work_types=work_types) if base and not skip_tokens else {}
     cand_initial, base_initial = by_task(counted(rows), initial), by_task(counted(baseline), initial)
-    initial_ratio = median_ratio(cand_initial, base_initial, work_types) if base else None
+    initial_ratio = median_ratio(cand_initial, base_initial, work_types) if base and not skip_tokens else None
     token_regressions, token_notes = decide_tokens(context, initial_ratio, stats, max_context, max_initial)
     if token_regressions:
         verdict = "regression"
-    reasons += token_regressions + token_notes
+    reasons += token_regressions + token_notes + ([skip_tokens] if skip_tokens else []) + named_notes
     tasks = {r.task_name for r in rows + baseline}
     excluded = sum(not r.reward_valid or r.reward is None for r in rows)
-    if gaps := incomplete(cand, base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows)):
+    gaps = named_gaps + incomplete(cand, base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows))
+    if gaps:
         verdict, reasons = "incomplete", gaps + reasons
 
     def rate(part, whole):
@@ -565,6 +646,10 @@ def main() -> None:
         by_cause[cause] += 1
     report["excluded_by_cause"] = dict(by_cause)
 
+    if a.print_only:
+        print(json.dumps(report, indent=2, default=str))
+        print(f"print-only: {a.run_id} would read {verdict}; nothing written")
+        return
     with mlflow.start_run(run_id=logged[0].info.run_id):
         mlflow.log_metrics(metrics)
         mlflow.set_tags({"gate.verdict": verdict, "gate.reason": "; ".join(reasons)[:5000], "gate.baseline_runs": " ".join(baseline_ids)})
