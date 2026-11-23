@@ -1,7 +1,7 @@
 # Only what changes per run lives here. Everything about an environment is in config/<environment>/kit.yaml (kit.tf).
 
 variable "environment" {
-  description = "The environment to deploy: selects config/<environment>/ (kit.yaml, coding-agent-config.json, kill-switch.json, client.json) and policies/*/<environment>/."
+  description = "The environment to deploy: selects config/<environment>/ (kit.yaml, coding-agent-config.json, kill-switch.json, client.json)."
   type        = string
 
   validation {
