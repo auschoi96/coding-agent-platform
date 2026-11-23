@@ -812,11 +812,13 @@ config and leaves it published), and to any adopter whose admin published one fi
   the same one update. The final plan must still show no changes.
 - **Plan mode never imports** (it writes no state) and doesn't read the config.
 
-### Tests (`ops/tests/test_deploy.py`, 127 in all, 9 more)
+### Tests (`ops/tests/test_deploy.py`, 129 in all, 11 more)
 - **A published config not in state** is imported between init and the plan, with the quickstart's ID, the token and the credential.
   Its ID is printed and its content isn't.
 - **The imported config's update goes**, and an update of anything else is refused, named alone.
 - **A config already in state** isn't imported again, and its update still goes (`imported_now: false`).
+- **An update-only plan** (the config's, no creates) is still applied.
+- **The retry** allows the config's update and refuses any other, named alone.
 - **No published config:** the stage's commands are as before (init, plan, show, apply, plan).
 - **A delete of the config** is refused.
 - **Two published, or one with no name:** refused.
@@ -825,7 +827,8 @@ config and leaves it published), and to any adopter whose admin published one fi
 - **Mutation probes** (`~/.cap-dev/tmp/m17/import-proof/mutants.txt`), each caught:
   - the import removed: 5 tests fail;
   - the update exception removed: 2 fail;
-  - the exception widened to any update: 1 fails.
+  - the exception widened to any update: 1 fails;
+  - the retry's exception removed: 1 fails.
 
 ### Proof
 **No live run here.** On the scratch workspace the config is in Terraform's state (#185 created it), and a bootstrap of a new release

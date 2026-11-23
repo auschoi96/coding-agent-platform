@@ -1223,3 +1223,20 @@ def test_plan_mode_never_imports(kit, tools, tmp_path):
     rc, runner, _ = deploy_run(kit, tools, "--stages", "terraform", runner=runner, work_root=tmp_path)
     assert rc == 0 and not [c for c in runner.calls if c["cmd"][:2] in (["terraform", "import"], ["terraform", "state"])]
     assert not [c for c in runner.calls if c["cmd"][:3] == ["databricks", "api", "get"]]
+
+
+def test_an_update_only_plan_applies_the_config(kit, tools, tmp_path):
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, configs=[PUBLISHED], shows=[tf_show(restful_resource__coding_agent_config="update")],
+                                 tf_plans=[2, 0])
+    assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)].count("apply") == 1  # no creates, and still applied
+
+
+def test_the_retry_allows_the_configs_update_and_nothing_more(kit, tools, tmp_path):
+    first = tf_show(restful_resource__coding_agent_config="update", databricks_grant__a="create")
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, configs=[PUBLISHED], shows=[first, first], tf_plans=[2, 2, 0], applies=[1, 0])
+    assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)].count("apply") == 2
+
+    again = tf_show(restful_resource__coding_agent_config="update", databricks_grant__b="update")
+    (tmp_path / "2").mkdir()
+    with pytest.raises(SystemExit, match=r"the retry's plan does more than create what the first plan created: update databricks_grant.b$"):
+        tf_bootstrap(kit, tools, tmp_path / "2", configs=[PUBLISHED], shows=[first, again], tf_plans=[2, 2], applies=[1])
