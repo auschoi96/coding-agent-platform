@@ -1,5 +1,5 @@
 """cap-deploy: plan mode for the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2), and bootstrap mode for every stage (core PR-2a-3a,
-admin PR-2a-3a-2, terraform PR-2a-3b, telemetry and evals PR-2a-3b-2).
+admin PR-2a-3a-2, terraform PR-2a-3b, telemetry and evals PR-2a-3b-2), one release per install (PR-2a-3c).
 
 A run, as cap-ci on serverless:
 1. Unpack the release zip into a new folder with no .git at or above it (DABs looks for .git by walking up, so a release inside a
@@ -13,7 +13,10 @@ A run, as cap-ci on serverless:
 5. Read the bundle values with terraform console from infra/terraform/workspace/modules/bundle-vars, passing the release's commit as
    kit_commit, and refuse any problem it names.
 6. Refuse unless the run's identity is the environment's cap-ci and its workspace is kit.yaml's workspace_host.
-7. Run the stages in deploy order, core, admin, terraform, telemetry, evals (--stages picks among them; the order never changes).
+7. In bootstrap mode, the one-shot rule (install_record): the kit folder's install record names the release that started the
+   environment's install. With none, this run writes one naming its own release; a record of another release or environment is
+   refused before any stage. A run of every stage that succeeded marks it finished.
+8. Run the stages in deploy order, core, admin, terraform, telemetry, evals (--stages picks among them; the order never changes).
    A bundle stage is `bundle validate --strict`, then `bundle plan -o json`, read for its changes by resource key and action (never
    printed: a plan holds the resources' remote state). In bootstrap mode it goes on (see bundle_stage): the plan must hold no delete
    or recreate, that saved plan is deployed, and a re-plan must show nothing to do. Each command runs in a clean
@@ -21,7 +24,7 @@ A run, as cap-ci on serverless:
    BUNDLE_VAR_* values and nothing inherited, with -t <target>. A plan builds the evals bundle's wheel from the release
    (bundles/evals' artifact runs python3, the verified build_wheel.py, which inherits the CLI's environment), so the Job's own Python
    is on PATH. Proxy variables aren't passed (serverless needs none; spike S-A).
-8. The terraform stage plans infra/terraform/workspace against the environment's state in Lakebase.
+9. The terraform stage plans infra/terraform/workspace against the environment's state in Lakebase.
    - The state endpoint (bundles/core's project cap-tfstate) has its host read from the API, never written down.
    - A Lakebase credential is asked for before each terraform command and passed only as PGPASSWORD.
    - Init always names the environment's state schema, cap_workspace_<env>: versions.tf's default is dev's, so a missing override
@@ -34,6 +37,7 @@ held only creates that were deployed and re-planned to nothing (or held nothing 
 """
 
 import argparse
+import base64
 import hashlib
 import io
 import json
@@ -45,6 +49,7 @@ import tempfile
 import time
 import urllib.request
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import build_wheel  # this package's own copy of evals/harbor/build_wheel.py (ops/build_ops_wheel.py puts it here)
@@ -59,6 +64,10 @@ BOOTSTRAP_STAGES = [STAGES[:n] for n in range(1, len(STAGES) + 1)]
 # bundles/admin/resources/app.yml's app: its name, and where a deploy syncs its source_code_path (../app) under the bundle root
 # (bundles/admin/databricks.yml's kit target: <kit_folder>/.bundle/cap-admin/<environment>). A test keeps them equal.
 ADMIN_APP, ADMIN_APP_SOURCE = "cap-admin", "files/app"
+# The install record: one per kit folder, beside the bundles' roots (<kit_folder>/.bundle/...), which no bundle writes.
+RECORD = ".cap-deploy/install.json"
+RECORD_FIELDS = {"environment", "release", "commit", "status", "started_at", "finished_at"}
+RECORD_STATUSES = {"started", "finished"}
 MODULE = "infra/terraform/workspace/modules/bundle-vars"
 TERRAFORM = "infra/terraform/workspace"
 TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
@@ -472,6 +481,90 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         return False
     return True
 
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def read_record(client, path: str) -> dict | None:
+    """The install record, or None if there's none. Anything else that isn't a record cap-deploy wrote stops the run. An error shows its
+    class only: an SDK error's text can carry a response body."""
+    from databricks.sdk.errors import NotFound
+    from databricks.sdk.service.workspace import ExportFormat
+
+    try:
+        content = client.workspace.export(path, format=ExportFormat.AUTO).content
+    except NotFound:
+        return None
+    except Exception as error:  # any other answer means the rule can't be checked
+        refuse(f"the install record {path} can't be read ({type(error).__name__}), so the one-shot rule can't be checked")
+    try:
+        record = json.loads(base64.b64decode(content or "", validate=True).decode("utf-8"))
+    except ValueError:
+        refuse(f"the install record {path} doesn't decode as JSON")
+    if not isinstance(record, dict) or set(record) != RECORD_FIELDS or record["status"] not in RECORD_STATUSES:
+        refuse(f"{path} isn't an install record cap-deploy wrote: it needs exactly {', '.join(sorted(RECORD_FIELDS))}, with a status of "
+               f"{' or '.join(sorted(RECORD_STATUSES))}")
+    return record
+
+
+def write_record(client, path: str, record: dict, overwrite: bool) -> None:
+    """Writes the record (its folder first), then reads it back."""
+    from databricks.sdk.errors import ResourceAlreadyExists
+    from databricks.sdk.service.workspace import ImportFormat
+
+    content = base64.b64encode((json.dumps(record, indent=2, sort_keys=True) + "\n").encode("utf-8")).decode("ascii")
+    try:
+        client.workspace.mkdirs(path.rsplit("/", 1)[0])
+        client.workspace.import_(path, content=content, format=ImportFormat.RAW, overwrite=overwrite)
+    except ResourceAlreadyExists:
+        refuse(f"another run wrote the install record {path} meanwhile: run again, and the rule reads it")
+    except Exception as error:  # a refused write, or one that can't be made: the class only
+        refuse(f"the install record {path} can't be written ({type(error).__name__})")
+    if read_record(client, path) != record:
+        refuse(f"the install record {path} doesn't read back as written")
+
+
+def install_record(client, kit_folder: str | None, environment: str, release: str, commit: str) -> str:
+    """Bootstrap's one-shot rule, before any stage. Bootstrap mode only creates, so re-running one release is harmless (it creates what's
+    missing, and on a finished install nothing), but another release would bring its new resources in without apply mode's approvals.
+    So the record, written when an install starts, names its release: only that release continues it, finished or not. It guards against
+    a person or a bad run bootstrapping a new release by mistake, not against cap-ci, which writes its own kit folder, or a workspace
+    admin, who can delete the record to re-open the bootstrap on purpose. Returns the record's path."""
+    if not kit_folder or not kit_folder.startswith("/"):
+        refuse(f"config/{environment}/kit.yaml's kit_folder ({kit_folder!r}) isn't a workspace folder: the install record lives there")
+    path = f"{kit_folder.rstrip('/')}/{RECORD}"
+    record = read_record(client, path)
+    if record is None:
+        record = {"environment": environment, "release": release, "commit": commit, "status": "started", "started_at": utc_now(),
+                  "finished_at": None}
+        write_record(client, path, record, overwrite=False)
+        say("install_record", path=path, status="started", written=True)
+        return path
+    if record["environment"] != environment:
+        refuse(f"{path} records environment {record['environment']}'s install, and this run is --env {environment}: one kit folder holds "
+               f"one bootstrapped environment, so give {environment} a kit_folder of its own in its kit.yaml")
+    if record["release"] != release:
+        refuse(f"{path}: environment {environment}'s install was {record['status']} by release {record['release']} (commit "
+               f"{record['commit']}) at {record['started_at']}, and this run's release is {release}. A new release on an installed "
+               "environment goes through apply mode, with its approvals, which isn't built yet. To bootstrap another release on purpose, a "
+               f"workspace admin deletes {path} first")
+    say("install_record", path=path, status=record["status"], written=False)
+    return path
+
+
+def finish_record(client, path: str, release: str) -> bool:
+    """After a run of every stage succeeded: the record says finished. Left as it is if it already does."""
+    record = read_record(client, path)
+    if record is None or record["release"] != release:
+        say("install_record", ok=False, path=path, reason="the record changed during this run: it no longer names this run's release")
+        return False
+    if record["status"] == "finished":
+        say("install_record", path=path, status="finished", written=False)
+        return True
+    write_record(client, path, {**record, "status": "finished", "finished_at": utc_now()}, overwrite=True)
+    say("install_record", path=path, status="finished", written=True)
+    return True
+
 
 def parse(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="cap-deploy", description=__doc__.split("\n\n")[0])
@@ -538,8 +631,11 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             refuse(f"this run's workspace is {host}, and config/{a.env}/kit.yaml's workspace_host is {values['host']}")
         target = values["target"]
         say("values", target=target, bundles={b: sorted(v) for b, v in values["vars"].items()})
+        record_at = install_record(client, values["vars"].get("core", {}).get("kit_folder"), a.env, a.release, commit) \
+            if a.mode == "bootstrap" else None
 
-        for bundle in [s for s in STAGES if s in stages]:
+        stages_run = [s for s in STAGES if s in stages]
+        for bundle in stages_run:
             if bundle == "terraform":
                 if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode):
                     say("done", ok=False, failed="terraform")
@@ -551,6 +647,9 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             if failed:
                 say("done", ok=False, failed=failed)
                 return 1
+        if record_at and stages_run == STAGES and not finish_record(client, record_at, a.release):
+            say("done", ok=False, failed="install_record")
+            return 1
         say("done", ok=True, commit=commit, target=target)
         return 0
     finally:

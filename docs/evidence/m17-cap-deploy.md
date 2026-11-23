@@ -690,3 +690,101 @@ two store rows DONE, the rest ALREADY but pre-flight 3's two known FIX rows). Ra
   removal list gives.
 - **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
   and `config/prod/` the four inputs and `identities.json` (its `kit.yaml` now with the session-review pause).
+
+## PR-2a-3c: the one-shot rule
+Bootstrap mode only creates, so re-running one release is harmless: it creates what's missing, and on a finished install nothing. A
+**new** release is different: create-only would still let its new resources in without apply mode's approvals (PR-2b). So bootstrap
+mode now keeps one install record per kit folder, `<kit_folder>/.cap-deploy/install.json`, and only the release it names may continue
+the install. Design: `~/.cap-dev/tmp/m17/pr2a3c-design.md` rev 3, reviewed three times by the coach.
+
+**The rule** (`install_record`, `finish_record`; bootstrap mode only, after the values are read and before any stage):
+- **No record:** a first install. This run writes one (`environment`, `release`, `commit`, `status: started`, `started_at`,
+  `finished_at: null`), without overwrite, reads it back, then runs the stages.
+- **The same release,** `started` or `finished`: it goes on, a resume or a re-run, and the record isn't written.
+- **Another release** of either status: refused before any stage. The message names the record's release, commit, status and date, and
+  how to re-open the bootstrap on purpose: a workspace admin deletes the record.
+- **Another environment's record:** refused. One kit folder holds one bootstrapped environment.
+- **A record that can't be read** (any error but NotFound, shown by class only), isn't JSON, lacks a field, has an extra one or an
+  unknown status: refused, naming the file.
+- **Finishing:** only a run of every stage that succeeded marks it `finished`. It re-reads the record first and refuses if it no longer
+  names this release, and a finished record is left as it is. A failure or a refusal leaves `started`, so only the same release, or an
+  admin's delete, continues.
+- **Races:** two first runs both write without overwrite, and the second gets `ResourceAlreadyExists` and is refused. The finishing
+  re-read and write are two calls, so a second run could finish in between. The release check makes that harmless, since both runs
+  would be the same release.
+
+**What it guards against, and what it doesn't:** a person or a bad run bootstrapping a new release by mistake. It doesn't guard
+against cap-ci, which writes its own kit folder, or against workspace admins, who can delete the record. Two environments sharing one
+catalog aren't something the bootstrap supports, and nothing here checks for it. The errors name the record's path, and so the kit
+folder; other kit errors already name it.
+
+**Installs made before this PR have no record** (the scratch workspace is the only one). The rule can't tell them from a first install,
+so their first bootstrap after this PR writes `started` with whatever release it runs, even though another release installed it. There,
+the record names the wrong release, and that first run's creates in the stages before evals go in under no rule. Evals' create-only
+refusal still stops it, because a new release updates the harbor Jobs' `--kit-commit`. Accepted for the scratch workspace only. Every
+install from this PR on starts with a record.
+
+**The API, checked on the scratch workspace first** (`~/.cap-dev/tmp/m17/oneshot-proof/apicheck/`, as the admin in their own home, a
+throwaway folder deleted afterwards and checked):
+- `mkdirs` makes the folder and is idempotent.
+- `import_` with format RAW makes a FILE at the exact path, `.json` kept and `/Workspace/` prefix accepted. `export` with format AUTO
+  returns the same bytes.
+- A second import without overwrite raises `ResourceAlreadyExists`, and with overwrite it replaces the file.
+- A missing file raises `ResourceDoesNotExist`, which is a `NotFound`.
+
+### Tests (`ops/tests/test_deploy.py`, 118 in all, 28 more)
+- **A first bootstrap** writes `started` after the values' `terraform console` and before any stage's first command, then `finished`
+  after the last command. The formats are AUTO and RAW, and the folder is made.
+- **The same release** goes on: a `started` record is finished, keeping its `started_at`, and a `finished` record is left
+  byte-identical.
+- **A resume** through telemetry writes nothing, and the record stays byte-identical. A first bootstrap of core alone leaves `started`.
+- **Another release** (started or finished) and **another environment** are refused with no stage command run and nothing written.
+- **A refused plan and a failed stage** both leave `started`, and the same release then finishes it.
+- **Unreadable, not base64, not JSON, not UTF-8, a list, a missing field, an extra field, an unknown status, a lost first-write race, a
+  refused write, a refused `mkdirs` and a write that reads back as something else** are all refused before any stage, and the SDK
+  error's text is never shown.
+- **A record replaced by another release during the run** fails it, and the other release's record is kept. **A record deleted during
+  the run** fails it, and it isn't written again.
+- **Plan mode** never touches the Workspace API. **A kit folder** that's missing, empty or relative is refused.
+- **Every `client.<service>.<method>` in deploy.py** exists in the pinned SDK, by name.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/oneshot-proof/mutate.py`, over the whole file, `mutants.txt`), each caught:
+  - any record refused, including the same release's: 4 tests fail;
+  - the record written only at the end: 10 tests fail;
+  - a prefix of the stages finishing the record: 2 tests fail.
+
+**Not covered on a real workspace by this PR's proof:** the `finished` write. The scratch workspace was installed by `a7854c1`'s
+release, and any other release plans updates there, because `bundles.evals.kit_commit` is in three harbor Jobs' parameters
+(`bundles/evals/resources/jobs.yml:214, 483, 640`). So no run of every stage of this PR's release can succeed there, and only the unit
+tests cover `finished` until a fresh install: PR-4b's proof after the scratch workspace's cleanup, and clean room 4a.
+
+### Proof (harness-deployment-v4, as cap-ci; under Austin's approval of PR proofs there; PR #187)
+Release A is head `c53b190` (anchor `03401a84…`, 716 files), stored by the bootstrap's prepare (run `225294479839956`, as Austin):
+the two store rows were DONE, `kit.yaml` was KEPT (the session-review pause, as #186's record predicted), and pre-flight 3 showed its
+two known FIX rows. Before run 1 there was no record (`record-before.json`: "doesn't exist"). Release B is A plus this evidence-only
+commit. Raw outputs: `~/.cap-dev/tmp/m17/oneshot-proof/`.
+- **Run 1**, A, every stage (run `548062377431581`, FAILED: the refusal):
+  - the record was written (`install_record`: started, written), the first write in cap-ci's `.cap-deploy` folder;
+  - core 20 skip, admin 2 skip, Terraform 100 unchanged with no changes on the final plan, telemetry 8 skip;
+  - **evals was refused**: 21 skip and 3 `update` (`cap_harbor_codex`, `cap_harbor_regression`, `cap_harbor_terminus`); the refusal
+    named the first. The run prints keys only; that the change is the `--kit-commit` parameter comes from the bundle (the three Jobs
+    are the ones that pass `${var.kit_commit}`) and the release's new commit, not from this output. Nothing deployed; 0 token-like
+    strings.
+  - The record afterwards (`record-after-1.json`, read as the admin): `environment` prod, `release` A's anchor, `commit` A's,
+    `status` started, `started_at` 18:41:09Z (the run ran 18:40:34Z to 18:41:40Z), `finished_at` null.
+- **Run 2**, A, `--stages core,admin,terraform,telemetry` (run `951566123229754`, SUCCESS): `install_record` started, not written; every
+  stage unchanged; done ok; 0 token-like strings. The record is byte-identical to run 1's (SHA-256 `4f20368c…`).
+- **Release B** = `1a1ef0c` (anchor `f31e76b0…`), whose diff from A is only this file; stored by prepare (run `1060260791094334`:
+  both store rows DONE, `kit.yaml` KEPT).
+- **Run 3**, B, every stage (run `728516272801089`, FAILED: the refusal): **refused by the record** after the values were read. Its steps were `start`,
+  `release`, `config`, `tools`, `values`, `refused`, with no stage. The refusal named A's release and commit, `started` and
+  18:41:09Z, and ended "To bootstrap another release on purpose, a workspace admin deletes …/.cap-deploy/install.json first". The
+  record is byte-identical; 0 token-like strings.
+- **The re-open**, as the admin (`out-reopen.txt`): the record read (run 1's bytes), deleted, then "doesn't exist".
+- **Run 4**, B, run 2's stages (run `819283993655250`, SUCCESS): no record, so a new one was written (started, written); every stage
+  unchanged; done ok; 0 token-like strings. The record afterwards (`record-after-4.json`): `release` B's anchor, `commit` B's,
+  `status` started, `started_at` 18:47:38Z (the run ran 18:47:08Z to 18:48:02Z). The folder holds that one FILE (`folder-after-4.txt`).
+- **Afterwards:** both releases' copies and the notebook removed in two passes, one per release, checked by listing (`after-tidy.txt`):
+  the volume holds only `config`, and `config/prod/` the four inputs and `identities.json`.
+- **The scratch workspace now holds the install record** `/Users/<cap-ci>/.cap-deploy/install.json` (B, started). It goes with cap-ci's
+  home at the cleanup, or before PR-4b's fresh install there.
+- **`finished`** isn't reachable here, as above: PR-4b's proof after the cleanup, and clean room 4a.
