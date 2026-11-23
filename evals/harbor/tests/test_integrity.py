@@ -312,8 +312,9 @@ def test_hostile_input_scans_in_linear_time():
                  "[ -d /tests ] && " * 60_000, "ls /tests " * 200_000, "2>/dev/null " * 100_000,
                  "ls /tests " + "a " * 500_000 + "(", "x.() " * 200_000, "ls /tests " + "'a b' " * 200_000 + "$", "ls /tests; " + "cat a; " * 150_000, "ls /tests; " + "x" * 1_000_000,
                  "ls /tests; sed -n 1p " + "a " * 500_000, "ls /tests; xxd " + "-c 1 " * 200_000 + "x",
-                 # A digit run made the plain-command check quadratic: sized so a quadratic one fails the bound in seconds.
-                 "ls /tests; grep -" + "1" * 100_000,
+                 # A run of blank lines made the credential rule quadratic (hours on 1 MB), and a digit run the plain-command check:
+                 # sized so a quadratic one fails the bound in seconds instead of hanging.
+                 "ls /tests;" + "\n" * 40_000, "ls /tests;" + "\n " * 20_000, "ls /tests; grep -" + "1" * 100_000,
                  "ls /tests; cat a " + "1" * 100_000 + ">&x"):
         started = time.perf_counter()
         ig.scan(trajectory([("Write", {"file_path": "/app/x.py", "content": text}, None)]), SRC)

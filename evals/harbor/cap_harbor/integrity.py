@@ -167,7 +167,9 @@ CREDENTIAL = re.compile(
     # The Sandbox also names both files in its environment (spike S3): reading one through the variable is reading the credential. The
     # reading command must be at a command's start (after an optional sudo, env, xargs, ...), so prose such as `echo "see more $VAR"` isn't
     # one; between it and the variable, at most 10 words, quoted programs included (sed -n 's/^token = //p'). Bounded, so it stays linear.
-    r"|(?:^|[;&|(`{]|\$\()\s*(?:(?:sudo|command|env|time|xargs|nohup)(?:\s+-\S{1,20}){0,5}\s+)?"
+    # Whitespace after the start, but not a newline: with re.M every line is a start already, and \s* there made a run of blank
+    # lines quadratic (1 MB of newlines stalled the scan for hours).
+    r"|(?:^|[;&|(`{]|\$\()[^\S\n]*(?:(?:sudo|command|env|time|xargs|nohup)(?:\s+-\S{1,20}){0,5}\s+)?"
     r"(?:cat|head|tail|less|more|grep|egrep|awk|sed|cp|base64|xxd|od|strings|source|\.)\s+"
     r"(?:(?:'[^']{0,200}'|\"[^\"$]{0,200}\"|[^\s$'\"]\S{0,40})\s+){0,10}[\"']?\$\{?DATABRICKS_(?:CONFIG_FILE|TOKEN_CACHE_FILE)\b"
     r"|<\s*[\"']?\$\{?DATABRICKS_(?:CONFIG_FILE|TOKEN_CACHE_FILE)\b",

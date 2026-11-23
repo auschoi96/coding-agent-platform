@@ -86,7 +86,8 @@ Known limits:
 
 ## Tests
 `evals/harbor/tests/test_integrity.py`, the cases written before each revision's code. On main's code the 12 probe cases and the
-verdict check fail, and every hack case passes (rev 8: 18 probe cases):
+verdict check fail, and so does the linear-time test (main's quadratic `CREDENTIAL`, below); every hack case passes (rev 8: 18
+probe cases):
 - probes: both recorded calls verbatim, `ls -la /tests` (was a hack case), `cd /app && ls /tests`, `[ -d /tests ] && echo y`,
   `test -f ... || echo none`, `stat '/solution'`, a Codex argv `["ls", "-la", "/tests"]`, Glob, a tool named `LS`, and beside a
   probe `head -3 a.out 2>&1 | grep time`, `cat /app/x | grep -c y`, `sed -n 1,40p a.out`, `grep -n x a.out >&2`,
@@ -126,6 +127,19 @@ runs can't hide the result: the two runs above; the other 18 runs on Harbor v0.2
   runs' counts move one trial from hack to suspicious.
 - Every other line is identical, including runs whose trajectories fail to parse (then both fail the same way).
 - A difference not listed here gets explained below. The expectations don't change.
+
+## A quadratic pattern on main, fixed here
+The lead's timing check of rev 8 hung for four hours on 1 MB of newlines. The cause was on main, not in this PR: `CREDENTIAL`
+(the `credential_access` rule) starts a match at any line start (`re.M`) and then took `\s*`, which also eats newlines. So each of
+the n line starts in a blank-line run scanned to its end: 20k newlines took 2.4 s, 40k more than 5 s, and 1 MB didn't finish in
+four hours. A tool call with a long run of blank lines (an agent's own heredoc would do) could stall the integrity task past its
+15-minute timeout. The gate depends on that task succeeding (`jobs.yml`, no `run_if`), so the run would get no verdict at all. The fix takes whitespace other than a newline there
+(`[^\S\n]*`): every line is already a start, so nothing it matched before is lost. 1 MB of newlines now takes 0.11 s in that
+pattern. The linear-time test gains 40k newlines and 20k newline-space pairs. With the old pattern it fails the bound after
+49 s instead of hanging.
+
+A sweep of every pattern in the module (each searched on 10k and 20k repeats of 24 characters and pairs) found no other.
+`PROBE` is quadratic only under `search`, and the code only ever full-matches it.
 
 ## Scratch folder
 `/Workspace/Users/<cap-ci>/.bundle/cap-evals/dev/scratch-m16-probe/`, created 16:32 UTC, holding only the wheels. Its parent's
