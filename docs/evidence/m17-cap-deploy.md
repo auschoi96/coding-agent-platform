@@ -771,3 +771,18 @@ commit. Raw outputs: `~/.cap-dev/tmp/m17/oneshot-proof/`.
     `status` started, `started_at` 18:41:09Z, `finished_at` null; the folder holds that one FILE.
 - **Run 2**, A, `--stages core,admin,terraform,telemetry` (run `951566123229754`): `install_record` started, not written; every
   stage unchanged; done ok; 0 token-like strings. The record is byte-identical to run 1's (SHA-256 `4f20368c…`).
+- **Release B** = `1a1ef0c` (anchor `f31e76b0…`), whose diff from A is only this file; stored by prepare (run `1060260791094334`:
+  both store rows DONE, `kit.yaml` KEPT).
+- **Run 3**, B, every stage (run `728516272801089`): **refused by the record** after the values were read. Its steps were `start`,
+  `release`, `config`, `tools`, `values`, `refused`, with no stage. The refusal named A's release and commit, `started` and
+  18:41:09Z, and ended "To bootstrap another release on purpose, a workspace admin deletes …/.cap-deploy/install.json first". The
+  record is byte-identical; 0 token-like strings.
+- **The re-open**, as the admin (`out-reopen.txt`): the record read (run 1's bytes), deleted, then "doesn't exist".
+- **Run 4**, B, run 2's stages (run `819283993655250`): no record, so a new one was written (started, written); every stage
+  unchanged; done ok; 0 token-like strings. The record afterwards (`record-after-4.json`): `release` B's anchor, `commit` B's,
+  `status` started, `started_at` 18:47:38Z (the run ran 18:47:08Z to 18:48:02Z).
+- **Afterwards:** both releases' copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only
+  `config`, and `config/prod/` the four inputs and `identities.json`.
+- **The scratch workspace now holds the install record** `/Users/<cap-ci>/.cap-deploy/install.json` (B, started). It goes with cap-ci's
+  home at the cleanup, or before PR-4b's fresh install there.
+- **`finished`** isn't reachable here, as above: PR-4b's proof after the cleanup, and clean room 4a.
