@@ -273,8 +273,9 @@ def test_an_environment_the_release_doesnt_carry_needs_config(kit, tools, tmp_pa
 
 @pytest.mark.parametrize("case, message", [
     ("apply mode", "it's plan or bootstrap; apply arrives"),
-    ("bootstrap of all stages", "--mode bootstrap runs --stages core only"),
-    ("bootstrap of core and admin", "--mode bootstrap runs --stages core only"),
+    ("bootstrap of all stages", "--mode bootstrap runs --stages core, or core,admin"),
+    ("bootstrap of admin alone", "--mode bootstrap runs --stages core, or core,admin"),
+    ("bootstrap of core and terraform", "--mode bootstrap runs --stages core, or core,admin"),
     ("bad environment", "isn't an environment name"),
     ("underscore environment", "isn't an environment name"),
     ("unknown stage", "each must be one of"),
@@ -293,8 +294,10 @@ def test_plan_mode_refuses(kit, tools, tmp_path, case, message):
         args = ["--mode", "apply"]
     elif case == "bootstrap of all stages":
         args = ["--mode", "bootstrap"]
-    elif case == "bootstrap of core and admin":
-        args = ["--mode", "bootstrap", "--stages", "core,admin"]
+    elif case == "bootstrap of admin alone":
+        args = ["--mode", "bootstrap", "--stages", "admin"]
+    elif case == "bootstrap of core and terraform":
+        args = ["--mode", "bootstrap", "--stages", "core,terraform"]
     elif case == "bad environment":
         args = ["--env", "../prod"]
     elif case == "underscore environment":
@@ -605,4 +608,34 @@ def test_a_plan_is_never_printed_only_its_keys_and_actions(kit, tools, tmp_path,
     with pytest.raises(SystemExit) as refused:
         bootstrap(kit, tools, tmp_path, [plan])
     assert secret not in str(refused.value) + capsys.readouterr().out
+
+
+# PR-2a-3a-2: admin's bootstrap, after core.
+
+ADMIN = {"resources.apps.cap_admin": "create", "resources.apps.cap_admin.permissions": "create"}
+
+
+def test_bootstrap_of_core_and_admin_deploys_each_in_order(kit, tools, tmp_path):
+    runner = Runner(values(kit["commit"]), plans={"core": [bundle_plan_json(CREATED)],
+                                                   "admin": [bundle_plan_json(ADMIN), bundle_plan_json({k: "skip" for k in ADMIN})]})
+    rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "admin,core", runner=runner, work_root=tmp_path)
+
+    assert rc == 0
+    assert [(c["cwd"].name, c["cmd"][2]) for c in runner.calls if c["cmd"][:2] == ["databricks", "bundle"]] == [
+        ("core", "validate"), ("core", "plan"),  # core has nothing to create: no deploy
+        ("admin", "validate"), ("admin", "plan"), ("admin", "deploy"), ("admin", "plan")]
+    assert runner.deployed == [("admin", bundle_plan_json(ADMIN) + "\n")]
+    admin = [c for c in runner.calls if c["cwd"].name == "admin"]
+    assert set(admin[0]["env"]) == BUNDLE_KEYS | {f"BUNDLE_VAR_{k}" for k in values(kit["commit"])["vars"]["admin"]}
+    assert not list(tmp_path.iterdir())
+
+
+def test_a_non_create_in_admin_stops_before_admins_deploy(kit, tools, tmp_path):
+    runner = Runner(values(kit["commit"]), plans={"core": [bundle_plan_json(CORE), bundle_plan_json(CREATED)],
+                                                   "admin": [bundle_plan_json({**ADMIN, "resources.apps.cap_admin": "update"})]})
+    with pytest.raises(SystemExit, match=re.escape("admin: a bootstrap's plan only creates")):
+        deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin", runner=runner, work_root=tmp_path)
+
+    assert [b for b, _ in runner.deployed] == ["core"]  # core went first and deployed; admin's deploy never ran
+    assert not list(tmp_path.iterdir())
 

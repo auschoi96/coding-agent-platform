@@ -1,4 +1,5 @@
-"""cap-deploy: plan mode for the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2), and bootstrap mode for core (PR-2a-3a).
+"""cap-deploy: plan mode for the four bundles (M17 PR-2a-1) and Terraform (PR-2a-2), and bootstrap mode for core (PR-2a-3a) and admin
+(PR-2a-3a-2).
 
 A run, as cap-ci on serverless:
 1. Unpack the release zip into a new folder with no .git at or above it (DABs looks for .git by walking up, so a release inside a
@@ -52,6 +53,9 @@ HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
 STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart's order: telemetry reads Terraform's views
 MODES = ["plan", "bootstrap"]
+# What bootstrap mode deploys so far, in deploy order. admin needs core first (its warehouse lookup is core's cap-evals); the terraform
+# stage, then `bundle run cap_admin` (the app's code, which needs Terraform's grants to read anything), arrive with PR-2a-3b.
+BOOTSTRAP_STAGES = [["core"], ["core", "admin"]]
 MODULE = "infra/terraform/workspace/modules/bundle-vars"
 TERRAFORM = "infra/terraform/workspace"
 TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
@@ -355,7 +359,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--release-zip", required=True, help="The release zip (cap_ops.releases), written by build_wheel.py --write-release")
     p.add_argument("--release", required=True, help="Its published MANIFEST SHA-256, the release's anchor")
     p.add_argument("--env", required=True, help="The environment: config/<env>/kit.yaml")
-    p.add_argument("--mode", default="plan", help="plan, or bootstrap (core only, for now): deploy what the plan shows, then re-plan to 0")
+    p.add_argument("--mode", default="plan", help="plan, or bootstrap (core, or core and admin, for now): deploy what the plan creates, then "
+                                                  "re-plan to 0")
     p.add_argument("--stages", default=",".join(STAGES), help="Stages to run, comma-separated; they always run in deploy order")
     p.add_argument("--config", help="The environment's inputs (kit.yaml, coding-agent-config.json, kill-switch.json, client.json), put at "
                                     "config/<env>/: the folder the bootstrap wrote. Leave it out for an environment the release carries (dev)")
@@ -372,9 +377,9 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
     stages = a.stages.split(",")
     if not stages or any(s not in STAGES for s in stages):
         refuse(f"--stages {a.stages!r}: each must be one of {', '.join(STAGES)}")
-    if a.mode == "bootstrap" and stages != ["core"]:
-        refuse(f"--mode bootstrap runs --stages core only, for now (asked: {a.stages}): admin's bootstrap arrives with PR-2a-3a-2, the "
-               "terraform stage's with PR-2a-3b, and telemetry and evals read objects that stage creates")
+    if a.mode == "bootstrap" and [s for s in STAGES if s in stages] not in BOOTSTRAP_STAGES:
+        refuse(f"--mode bootstrap runs --stages core, or core,admin, for now (asked: {a.stages}): the terraform stage's bootstrap arrives "
+               "with PR-2a-3b, telemetry and evals read objects that stage creates, and admin needs core first")
     built_for = built_for or package_commit()
     if not built_for:
         refuse("this copy of cap-deploy has no COMMIT: run the wheel ops/build_ops_wheel.py built for the release")
