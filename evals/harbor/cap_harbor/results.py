@@ -234,7 +234,9 @@ def model_mismatches(run_dir: Path) -> list[str]:
 
 
 def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | None, policy_digest: str | None,
-               variant: str | None = None) -> list[dict]:
+               variant: str | None = None, labels: dict[str, str] | None = None) -> list[dict]:
+    """One row per trial. labels go into the labels column beside Harbor's version and commit: an arm run's arm and comparison
+    (cap_harbor/arms.py)."""
     # Imported here, so append() works in environments without Harbor (the quality task).
     from harbor.models.trial.result import TrialResult
 
@@ -246,7 +248,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
     suite_digest = hashlib.sha256("\n".join(checksums).encode()).hexdigest() if checksums else None
     recorded_at = datetime.now(timezone.utc)
     skills = run_skills(run_dir)
-    labels = harbor_build(run_dir) or None
+    labels = {**harbor_build(run_dir), **(labels or {})} or None
     rows = []
     for trial_dir, r in found:
         usage = r.agent_result
@@ -324,6 +326,17 @@ def append(spark, table: str, rows: list[dict], same: tuple[str, ...] = (), fres
     return len(new)
 
 
+def arm_runs(volume: Path) -> dict[str, tuple[str, str]]:
+    """The arms the volume's manifests list (cap_harbor/arms.py write_manifest, <volume>/job-<id>.arms.json): run id -> (comparison, arm).
+    Read here, not through cap_harbor.arms: cap-record-trials runs this file as a script, without the package on its path."""
+    found = {}
+    for path in sorted(Path(volume).glob("*.arms.json")):
+        body = json.loads(path.read_text())
+        for arm in body.get("arms") or []:
+            found[arm["run_id"]] = (body["comparison"], arm["name"])
+    return found
+
+
 def main() -> None:
     from databricks.sdk import WorkspaceClient
     from pyspark.sql import SparkSession
@@ -337,7 +350,13 @@ def main() -> None:
     w = WorkspaceClient()
     spark = SparkSession.builder.getOrCreate()
     run_ids = a.run_ids.split() or sorted(d.name for d in Path(a.volume).iterdir() if d.is_dir() and d.name.startswith("job-"))
+    arms = arm_runs(Path(a.volume))
     for run_id in run_ids:
+        comparison, arm = arms.get(run_id, (None, None))
+        if comparison and run_id != comparison:
+            # Its variant and labels are in the manifest, not the Job run's parameters: recorded here it would join the as-shipped slot.
+            print(run_id, f"skipped: candidate arm {arm} of {comparison}; only its harbor task records it")
+            continue
         try:
             run = w.jobs.get_run(int(run_id.removeprefix("job-")))
             params = {x.name: x.value if x.value is not None else x.default for x in run.job_parameters or []}
@@ -356,7 +375,7 @@ def main() -> None:
             continue
         # A control run recorded as shipped would become a later product run's baseline.
         rows = trial_rows(Path(a.volume) / run_id, run_id, suite=params.get("suite"), kit_commit=None, policy_digest=None,
-                          variant=params.get("variant") or None)
+                          variant=params.get("variant") or None, labels={"arm": arm, "comparison": comparison} if comparison else None)
         print(run_id, f"recorded {append(spark, a.table, rows)} of {len(rows)} trials")
 
 

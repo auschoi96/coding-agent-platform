@@ -185,13 +185,16 @@ def main() -> None:
     p.add_argument("--table", help="cap_evals.harbor_quality; without it the rows are printed")
     a = p.parse_args()
     sys.path.insert(0, a.code_dir)
+    from cap_harbor.arms import expand
     from cap_harbor.results import append
 
     spark = None
     if a.table:
         from pyspark.sql import SparkSession
         spark = SparkSession.builder.getOrCreate()
-    run_ids = a.run_ids.split() or sorted(d.name for d in Path(a.volume).iterdir() if d.is_dir() and d.name.startswith("job-"))
+    # A run with arms (cap_harbor/arms.py) is scanned with all of its arms; with none listed, every run folder is.
+    run_ids = expand(Path(a.volume), a.run_ids.split()) or sorted(d.name for d in Path(a.volume).iterdir()
+                                                                  if d.is_dir() and d.name.startswith("job-"))
     for run_id in run_ids:
         rows = trial_rows(Path(a.volume) / run_id, run_id, Path(a.code_dir))
         print(run_id, f"{len(rows)} trials with a quality export")
