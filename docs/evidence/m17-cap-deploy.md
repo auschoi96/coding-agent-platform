@@ -1180,3 +1180,115 @@ Scratch files: `~/.cap-dev/tmp/m17/reopen-proof/` (`proof.sh`, every run's outpu
   - A's and B's stored copies, the uploaded zips and the proof's notebook were removed;
   - the volume holds C's stored release, which the Job's spec names, and `config`;
   - v4 runs release C's install, `finished`.
+
+## PR-2a-6: people get USE_CATALOG on the adopter's catalog additively; Terraform stops managing it
+Clean room 4a's to-do: "settling whether Terraform's `catalog_users` create took over the admin's other privileges". It did. Design:
+`~/.cap-dev/tmp/m17/catalog-access-design.md` rev 1, with the coach's changes ("build with changes"). Austin, 2026-11-24 (asked):
+"Additive step in cap-deploy", and restore v4's admin privileges "after the fix lands".
+
+**What was found:**
+- **The mechanism:** `databricks_grant`'s Create (provider v1.140.0, `catalog/resource_grant.go:19-89`,
+  `replacePermissionsForPrincipal` and `diffPermissionsForPrincipal`) reads the securable's grants. It sends a change that adds the
+  listed privileges and removes every other direct privilege the principal holds.
+  - The plan shows a plain create, so cap-deploy's create-only rule couldn't see the revoke.
+  - Every later plan treats another grant to that principal as drift, which Terraform would revoke.
+- **v4's audit** (`system.access.audit`; UC events carry `workspace_id` 0; masked rows in `~/.cap-dev/tmp/m17/catalog-users-audit.txt`):
+  - **2026-11-22T09:46:13Z:** vending gave the admin `ALL_PRIVILEGES` and `MANAGE` on the catalog;
+  - **2026-11-23T17:20:44Z:** the kit's first apply, `catalog_users["<admin>"]`, sent `add USE_CATALOG`, **`remove ALL_PRIVILEGES,
+    MANAGE`**;
+  - **2026-11-24T02:01:06Z:** #193's destroy removed `USE_CATALOG`, and I restored `USE_CATALOG` only, at Austin's choice (03:31:03Z).
+  - The admin noticed nothing, because FE metastores make everyone a metastore admin.
+- **Dev's audit** (`~/.cap-dev/tmp/m17/catalog-users-audit-dev.txt`): the only removals on dev's catalog are three by the admin's own
+  hand on 2026-11-11, for another SP. None came from cap-ci. Dev's catalog is the admin's own.
+- **The scope:** of every `databricks_grant` in the module, only `catalog_users` puts people and groups on a securable the kit doesn't
+  own. Every other one is on a kit-made schema, table, volume or service, or for a kit SP. `admin_app_catalog` is the kit's own app
+  SP. The kit SPs' catalog grants equal the bootstrap's (`CI_CATALOG_GRANTS` = `catalog_ci`'s four).
+
+**What changed:**
+- **Terraform** (`infra/terraform/workspace/main.tf`):
+  - `resource "databricks_grant" "catalog_users"` becomes `removed { from = databricks_grant.catalog_users; lifecycle { destroy =
+    false } }`. That forgets every old instance and leaves its grant.
+  - At Terraform 1.17.1, `from` takes a configuration address with no instance key (`internal/configs/removed.go:44-54`), so one
+    block covers every `for_each` instance. The plan JSON calls it `["forget"]` (`internal/command/jsonplan/plan.go:992-993`).
+  - **The block stays for good:** without it, a state still holding instances would plan their destroy, which revokes. Apply mode
+    (PR-2b) needs the same forget exception.
+  - `output "catalog_users"` lists the principals, the old local unchanged: kit.yaml's five lists minus the kit SPs' IDs.
+- **cap-deploy** (`ops/cap_kit_ops/deploy.py`):
+  - **`catalog_access`** reads the principals from the saved plan's `planned_values.outputs.catalog_users.value`, which is known at
+    plan time. Anything that isn't a list of non-empty strings is a refusal.
+  - **The catalog** is `bundles/core`'s `catalog` variable, read from the same kit.yaml.
+  - **The check:** for each principal, its effective privileges on the catalog
+    (`GET /api/2.1/unity-catalog/effective-permissions/catalog/<cat>`, which counts groups and parents). `USE_CATALOG` or
+    `ALL_PRIVILEGES` means it's already there.
+  - **Plan mode** only reads (`would_grant`).
+  - **Bootstrap**, after the final plan exits 0 on every path (nothing to apply and a retry included), sends one PATCH whose changes
+    only `add` `USE_CATALOG`, then reads it back. A re-run of the same release finishes a grant a failed run left.
+  - **Errors:** by class only, naming the principal being read.
+  - It runs as cap-ci, which holds `MANAGE` on the catalog.
+  - **Remove mode** sends nothing, and says the grants stay.
+  - **Older states:** bootstrap allows `forget` for exactly `databricks_grant.catalog_users[*]`, the one forget it allows. It's
+    printed as `terraform_forget`, and an apply runs for forgets alone. Remove mode keeps `catalog_users` in `KEPT_IN_PLACE` for those
+    states.
+- **Docs:**
+  - `docs/quickstart.md`'s CLI path: step 4 gains an add-only block over `terraform output -json catalog_users`, read line by line, so
+    a group name with spaces works. The permissions table says who adds it.
+  - `infra/terraform/workspace/README.md`, Identities: why Terraform doesn't grant it.
+  - **Dev:** dev's CI applies Terraform directly. Until PR-6b moves dev to cap-deploy, a new dev principal's `USE_CATALOG` is the
+    admin's to add.
+
+**Limits:**
+- **Groups:** a workspace-local group can't take UC grants. That already failed under Terraform, and the stop names the principal.
+- **Dev:** until PR-6b, as above.
+- **Older partial installs** that reach Terraform again forget their old instances, which is allowed. Their grants were already made
+  by Terraform's create, with whatever it removed.
+
+### Tests
+- **`ops/tests/test_deploy.py`:**
+  - **The fakes:** every fake plan carries the output, and the fake client gets a permissions API (`Permissions`: effective privileges
+    per principal, PATCHes recorded).
+  - **New cases:**
+    - add-only after the final plan, only for the principal lacking it, with the admin's other privileges untouched and the core
+      catalog;
+    - `USE_CATALOG` or `ALL_PRIVILEGES` already held means no PATCH;
+    - plan mode only reads;
+    - the grant runs with nothing to apply, and after a retry;
+    - a failed final plan grants nothing;
+    - a grant that doesn't read back stops the run;
+    - read and PATCH errors by class only;
+    - an older state's forgets are applied and listed, while any other forget, a look-alike address included, is refused;
+    - the output missing, a string, an empty name, or not text;
+    - remove mode and its dry run make no permissions call.
+  - The kept-addresses test now requires the `removed` block with `destroy = false`, and no `catalog_users` resource.
+- **`infra/terraform/workspace/tests/kit.tftest.hcl`:** the output equals the local, isn't empty, and holds no kit SP. Both tftest
+  files pass locally: 43 in `kit.tftest.hcl`, plus `env_kit.tftest.hcl` with `-var environment=dev`, as config-check runs it.
+- The full ops suite passes locally: 422.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/r2a6/mutants.py`, `mutants-run.txt`): **12 of 12 killed**, each restored with
+  `git checkout`:
+  - the PATCH also removing;
+  - `ALL_PRIVILEGES` not counted;
+  - every principal granted;
+  - plan mode writing;
+  - the read-back dropped;
+  - the forget exception widened;
+  - forgets alone applying nothing;
+  - the grant only after a create;
+  - remove mode granting;
+  - the output's type unchecked;
+  - the catalog not from core;
+  - errors printing their text.
+
+### Proof
+Pending, on `harness-deployment-v4`, with a go per destructive step (the coach's changes):
+1. **Remove C's install with C**, after its dry run. Its state holds `catalog_users["<admin>"]`, which is `state rm`'d, so the grant
+   stays.
+2. **Restore the admin's `ALL_PRIVILEGES` and `MANAGE`** by a one-time submit as cap-ci. Since the kit's apply, the admin can't grant
+   them, and cap-ci removed them.
+3. **A scratch SP** in the stored kit.yaml's `terraform.eval_readers`, the least exposure, so the PATCH really runs. It's on v4's
+   removal list.
+4. **Prepare D** (this PR's release), **then the notebook's install of D** to finished. The checks:
+   - no `catalog_users` resource in the plan;
+   - `catalog_access`: the admin already there, the scratch SP granted and read back;
+   - the admin's direct grants afterwards still hold `ALL_PRIVILEGES`, `MANAGE` and `USE_CATALOG`;
+   - the audit shows no `remove` on the catalog after step 2.
+5. **Every grants read and the audit query saved to files.**
+6. **Dev:** the merge's Terraform apply shows only forgets, and its re-plan is 0.
