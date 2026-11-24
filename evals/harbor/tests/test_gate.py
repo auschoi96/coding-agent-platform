@@ -134,6 +134,19 @@ def test_ladder_worse_when_the_interval_is_wholly_below_zero():
         assert "the whole 95% interval is below 0; sign-flip p = 0.0625, 4 tasks differ" in c["reasons"][0]
 
 
+def test_ladder_small_dips_on_near_zero_tasks_are_not_worse():
+    # The replay's false alarm: the 4 tasks that almost never pass each lose their one pass (1/15 to 0/5), the other 6 hold. The
+    # interval is just below 0 (mean -2.7 points), but 4 tasks differ and the drop is under the margin, so it isn't Worse.
+    base = {**{f"low{i}": (1, 15) for i in range(4)}, **{f"ok{i}": (15, 15) for i in range(6)}}
+    cand = {**{f"low{i}": (0, 5) for i in range(4)}, **{f"ok{i}": (5, 5) for i in range(6)}}
+    c = card(cand, base, stable_broken=[])
+    assert c["stats"]["ci_high"] < 0 and c["nonzero"] == 4 and c["stats"]["delta"] > -0.10
+    assert c["rung"] == "safe" and gate.legacy_verdict(c) == "no_detectable_change"
+    assert card(cand, base, stable_broken=[], margin=None)["rung"] == "no_breakage"
+    # The same dip with a 2-point margin is a drop beyond the margin, so it is Worse.
+    assert card(cand, base, stable_broken=[], margin=0.02)["rung"] == "worse"
+
+
 def test_accepted_runs_never_include_a_run_with_hacks():
     def run(name, accepted, hacks):
         return Row(data=Row(tags={"harbor.run": name, "gate.accepted": accepted}, metrics={"gate/hack_trials": hacks} if hacks is not None else {}))

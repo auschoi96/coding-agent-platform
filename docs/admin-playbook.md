@@ -305,7 +305,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   - **Broken**: a hack in any trial, or a task that passed every baseline trial (at least 3) now fails at least 2 trials (1 if the run made
     only one attempt; a single failure in 5 would flag about one night in four by chance across the canary's 6 tasks at a 99% pass rate);
   - **Worse**: the exact sign-flip test of the per-task differences gives p < 0.05 (it needs at least 5 tasks that differ), or the whole
-    95% t-interval is below 0. The interval and the verdict always agree;
+    95% t-interval is below 0 and the drop is at least the margin (10 points without one). The second half keeps the tasks that
+    almost never pass from raising the alert on an unchanged night when they dip together;
   - **Inconclusive**: the 95% t-interval can't rule out a drop larger than the suite profile's `margin`;
   - **No breakage** (amber): no `margin` set, or the profile says `kind: regression`;
   - **Safe**: the interval rules out a drop larger than the margin; Better when it's all above 0.

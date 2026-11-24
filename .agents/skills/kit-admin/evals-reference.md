@@ -16,7 +16,7 @@ and the coding-agent config, so developers never get it.
   - Broken: a hack, or a stable task breaking (an anchor on 2 failed trials of 5; any other task that always passed, only when every
     trial fails);
   - Worse: the sign-flip test of the per-task pass rates gives p < 0.05 (it needs at least 5 tasks that differ), or the whole 95%
-    interval is below 0;
+    interval is below 0 and the drop is at least the margin (10 points without one);
   - Inconclusive: the interval can't rule out a drop larger than the profile's `margin`;
   - No breakage: no `margin` set, or `kind: regression`;
   - Safe: Better when the whole interval is above 0.
