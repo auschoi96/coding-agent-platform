@@ -344,6 +344,14 @@ mcp-sql, 5 attempts, `shipped_components=none`.
 - **The verdict:** `no_baseline`, the slot's first run.
 - (c1)'s expectation holds. (c2) started at 20:07:48Z, after (c1) ended, so its baseline is (c1).
 
+### Row 8 (c2), Claude Code against (c1): **passed**, so row 8 passes (Job run `52615161546323`, 2026-11-24)
+- **The trials:** the canary scored **0 in 3 of 3 trials**. `cap/fix-median` passed 3 of 3, and `cap/release-notes-fix-slug` passed
+  0 of 3.
+- **The scan:** all 9 trials are clean.
+- **The verdict:** **No breakage** (`no_detectable_change`), against the rolling baseline, which is (c1). `card.broken` is "no".
+- **Row 8 in all:** (a) and (b) show the canary rule is wired. (c1) and (c2) show Claude Code never reached the code in 6 trials, and
+  no canary reason appeared.
+
 ### Row 9, Docker-vs-Sandbox parity: **passed** (Job runs `437124267742783`, `956811770656317`, 2026-11-24)
 On Databricks Sandboxes, `validation:pr-k-parity-oracle` scored 1 on all 10 calibrated tasks and `validation:pr-k-parity-nop` scored
 0 on all 10, every reward valid. Each task matches its local Docker reward below, so no difference needs explaining.
