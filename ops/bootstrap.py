@@ -43,6 +43,12 @@
 # MAGIC deploying only what its plan creates. A run that's already going is watched, never started twice: if this notebook stops while
 # MAGIC it watches, run `install` again.
 # MAGIC
+# MAGIC To remove an install, run mode `remove` with the release it names. It runs cap-deploy's removal through `cap-deploy-<env>`:
+# MAGIC first a dry run, which lists what the removal would delete, core's schemas with every table in them (the eval history)
+# MAGIC included, and gives a word naming that dry run. Type the word in **confirm** and run `remove` again, within a day and with
+# MAGIC nothing run since, to remove it. Each run without the word is a new dry run. The rows end with what a removal leaves, for you
+# MAGIC to remove by hand if you mean to.
+# MAGIC
 # MAGIC If an install stopped partway and a fixed release is out, `prepare` that release, then run mode `reopen` with its anchor. It
 # MAGIC re-points the started install to it (cap-deploy runs only the release an install started with) and shows what it would change
 # MAGIC first: type the word it asks for in **confirm** and run it again. The install record keeps what it named before, with who
@@ -1372,6 +1378,18 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
     return how == "SUCCESS" and deployed == result["release"]  # another release's run, or one that can't be told, doesn't install this
 
 
+def removal_ready(rows: list, result: dict) -> None:
+    """remove needs less than install: this release checked and its two copies stored (the Job runs the stored wheel), and the kit's
+    identities (cap-ci's, whose home holds the record). A TODO or FIX elsewhere (a secret near its expiry, a pre-flight row, a trace
+    table not typed) isn't in a removal's way: it's listed, not enforced."""
+    stores = [r for r in rows if r["step"] == "store"]
+    if not result.get("release") or len(stores) != 2 or any(r["result"] != "ALREADY" for r in stores) or not cap_ci_of(result):
+        raise Stop("remove needs this release checked and stored, and the kit's identities: run prepare with this release first")
+    others = [f"{r['step']} ({r['result']})" for r in rows if r["result"] in ("TODO", "FIX")]
+    if others:
+        step(rows, "remove gate", "INFO", "not needed for a removal, so not in its way: " + "; ".join(others))
+
+
 def remove_word(env: str, release: str, dry_run: int) -> str:
     """remove's confirm word: the environment, the release and the dry run the admin read, so neither a yes nor a word from an
     older dry run, another environment or another release counts."""
@@ -1380,9 +1398,11 @@ def remove_word(env: str, release: str, dry_run: int) -> str:
 
 # What a removal leaves, and who removes it (the playbook's manual steps, PR-6): shown after every removal.
 REMOVAL_LEAVES = ("the kit's four service principals and their secrets, and cap_secrets; cap_ops (the stored releases and inputs); the "
-                  "Job cap-deploy-<env>; cap-ci's grants on system.ai_gateway, system.billing and the trace table; the USE_CATALOG "
-                  "cap-deploy added (add-only, never removed); the published coding-agent config (its API has no DELETE: publish the one "
-                  "pre-flight check 6 said to save). You remove these by hand, if you mean to")
+                  "Job cap-deploy-<env>; cap-ci in admins, and its catalog grants (USE_CATALOG, USE_SCHEMA, CREATE_SCHEMA, MANAGE); "
+                  "cap-eval's rule set (cap-ci as its manager); cap-ci's grants on system.ai_gateway, system.billing and the trace table; "
+                  "your system.lakeflow grant and your servicePrincipal.user role on cap-ci; the USE_CATALOG cap-deploy added (add-only, "
+                  "never removed); the published coding-agent config (its API has no DELETE: publish the one pre-flight check 6 said to "
+                  "save). You remove these by hand, if you mean to")
 
 
 def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: dict, now: datetime, clock, sleep) -> None:
@@ -1390,7 +1410,7 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
     of it). A run without the word is a dry run: it lists what the removal deletes, eval history included, and gives a word naming
     it. With that word, and only while that dry run is the Job's latest run, a successful dry run of this release that ended within
     DRY_RUN_HOURS, the removal runs, is watched, and the record is read back as gone. A removal already going is watched again."""
-    not_ready(rows, "remove")
+    removal_ready(rows, result)
     ci_app = cap_ci_of(result)
     record_at = f"{kit_folder_of(inbox, env, ci_app).rstrip('/')}/{INSTALL_RECORD}"
     record, why = install_of(client, record_at, env)

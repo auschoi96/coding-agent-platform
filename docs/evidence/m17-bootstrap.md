@@ -1268,7 +1268,9 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
 `~/.cap-dev/tmp/m17/nb-remove-design.md` rev 1, with the coach's changes ("build with changes").
 
 **What it does (`remove`):**
-- **It checks first**, as install does (`not_ready`). Then it stops, before any run, on:
+- **Its gate is narrower than install's** (the verifier and the plan keeper): this release checked and both copies stored, and the
+  kit's identities. A TODO or FIX elsewhere, such as a secret near its expiry, a pre-flight row or a trace table not typed, doesn't block a
+  teardown: a `remove gate` row lists it. Then it stops, before any run, on:
   - no install record ("nothing to remove");
   - a record of another release (cap-deploy removes only the release its record names, #198);
   - not exactly one Job made by this notebook;
@@ -1288,8 +1290,15 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
   If any fails, the reason shows (a TODO `confirm` row) and a new dry run runs instead. A `yes` counts for nothing.
 - **The removal** starts `{"mode": "remove", "dry_run": "false", "discard_history": "true"}` and is watched to the end. Then the
   record is read back as gone: a failed removal, or one that leaves the record, is a stop. Last comes a row naming what a removal leaves
-  and who removes it: the SPs and their secrets, `cap_secrets`, `cap_ops`, the Job, cap-ci's `system.*` and trace grants, the add-only
-  `USE_CATALOG`, and the published coding-agent config (no DELETE).
+  and who removes it:
+  - the SPs and their secrets, and `cap_secrets`;
+  - `cap_ops` and the Job;
+  - cap-ci in `admins` and its catalog grants;
+  - cap-eval's rule set;
+  - cap-ci's `system.*` and trace grants;
+  - the admin's `system.lakeflow` grant and `servicePrincipal.user` role on cap-ci;
+  - the add-only `USE_CATALOG`;
+  - the published coding-agent config (no DELETE).
 - **Reattach:** if a removal (`dry_run=false`) is already going, remove watches it, then reads the record back. That's how install
   reattaches (#190).
 - **From the coach:**
@@ -1299,6 +1308,11 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
   - **#207's verifier nit:** an unset `max_concurrent_runs` now reads "doesn't say how many runs it allows at once".
 
 **Limits:**
+- **The word guards the notebook only** (the verifier). A terminal `run-now` with `{"mode": "remove", "dry_run": "false",
+  "discard_history": "true"}` removes with no dry run: cap-deploy doesn't require one, and this PR's proof step 1 is exactly that.
+- **A window between the check and the start** (the verifier). A run started between `dry_run_ok` and the removal's run-now isn't seen by
+  the word check. If it runs first in the queue, the removal then starts with nothing else active, and the listing the admin read is
+  stale. It's narrow, since only an admin can start a run of the Job.
 - **The dry run lists keys and counts, not the tables in each schema core deletes.** Counting them (so "with every table in them" is
   visible) is a follow-up for cap-deploy.
 - **Removing the bootstrap's own objects** is the playbook's manual steps (PR-6).
@@ -1323,11 +1337,12 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
   - reattaching to a removal going;
   - four gates stop before any run;
   - `queued_after` is a FIX row.
-- The full ops suite passes locally: 487.
+- **After the reviews:** a FIX a removal doesn't need (a trace table not typed) lists, doesn't block; and a release not stored stops.
+- The full ops suite passes locally: 489.
 - **Mutation probes** (`~/.cap-dev/tmp/m17/r4b4/mutants.py`, `mutants-run.txt` and `mutants-run-2.txt`): **16 of 16 killed**. Four
   survived the first run (the dry run's success and parameters unchecked, the record not read back, a failed removal passed): one
   because the `-k` selection missed its test, and three for want of a test. The tests above were added, and all four were killed on
-  the whole file.
+  the whole file. After the reviews, 2 of 2 more were killed on the narrower gate (`mutants-run-3.txt`).
 
 ### Proof
 Pending, on `harness-deployment-v4`, with a go per step. v4 runs E's install (#207's proof). This PR's release is F, and #198's
@@ -1339,5 +1354,6 @@ release check means F can't remove E's install, so:
    - a stale `yes`, which only makes a new dry run;
    - an older dry run's word, which counts for nothing;
    - the word;
-   - the removal, with the record gone and the roots listing saved (`proof.sh roots`);
+   - the removal, with the notebook's watch cancelled partway and `remove` run again to reattach (the plan keeper);
+   - the record gone, the roots listing saved (`proof.sh roots`), and a listing of what's left, compared with the "what stays" row;
 4. the notebook's install of F again, so v4 is left running F.

@@ -2456,3 +2456,25 @@ def test_a_removal_that_leaves_the_record_stops(ws, kit):
     ws.removal_keeps_record = True
     out, results = remove_run(ws, kit, the_word(out))
     assert results["stopped"] == "STOP" and "still reads as a record" in out["rows"][-1]["detail"] and "remove leaves" not in results
+
+
+def test_remove_isnt_held_up_by_a_fix_a_removal_doesnt_need(ws, kit):
+    """The verifier's and plan keeper's case: a trace table left out of the widget makes pre-flight check 14 a FIX, which install refuses
+    and remove only lists."""
+    installed_for_removal(ws, kit)
+    out, results = run(ws, mode="remove", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table="")
+    assert ws.run_now_params[-1] == bootstrap.REMOVE_DRY and results["remove gate"] == "INFO" and "stopped" not in results
+    assert "not needed for a removal" in next(r["detail"] for r in out["rows"] if r["step"] == "remove gate")
+
+
+def test_remove_needs_the_release_stored(ws, kit):
+    installed_for_removal(ws, kit)
+    for f in [f for f in ws.files if f"/{kit['anchor']}/" in f]:
+        del ws.files[f]
+    stored = [p for p in (inbox(ws) / kit["anchor"]).iterdir()] if (inbox(ws) / kit["anchor"]).exists() else []
+    for p_ in stored:
+        p_.unlink()
+    runs = list(ws.run_now_params)
+    out, results = remove_run(ws, kit)
+    assert results["stopped"] == "STOP" and "remove needs this release checked and stored" in out["rows"][-1]["detail"]
+    assert ws.run_now_params == runs
