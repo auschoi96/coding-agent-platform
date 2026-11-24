@@ -331,3 +331,80 @@ lists only this run. Likewise for the second proof: only run `1052013675915164` 
 | after the second proof | plan keeper (fresh) | scope | go with changes. Taken: the plan's stale status; a revisit trigger on the alert itself, with a rollback rule and an owner; AGENTS.md's rule list gets the ladder on merge. Not taken, the lead's case: splitting the margin into its own PR. It's one reversible profile line, proved together with the ladder, so splitting would add a proof cycle and a deploy and buy no safety. The Safe wording ("no drop larger than the margin") stands too: Safe is a non-inferiority reading of the interval's low end, which the MDE (80% power to detect a difference) doesn't contradict |
 | 2026-11-23 evening | M17 session | the merge | yes, in writing: "My yes on its merge: once your verifier and coach agree and CI is green, and nothing of mine is deploying dev then" |
 | 2026-11-23 after 0dca0bd | coach | push and draft | not yet: Austin's explicit yes on change 2 and the merge comes first, plus a verifier go on the final state. A draft push for CI is fine; leaving draft and merging wait |
+
+## The 14-night watch, replayed, and the interval half of Worse (2026-11-24)
+Austin: "We don't have time to wait 14 nights, let's quickly simulate this to test the evaluations."
+
+### The replay
+`~/.cap-dev/tmp/m16-lane/sim/sim.py` (SHA-256 prefix 959005d63afb; its input `trials.json`, 28bd195940d1, and its output
+`sim-out.json`, 53c1755606c6, which holds every number below) runs gate.py's own `differences`, `stable_failures` and `ladder` on the 404 trials of the 8 gated Claude Code calibrated runs
+(`harbor_trial_usage`; 0 hack verdicts after the re-scan), with the calibrated profile's anchors. It spends no model tokens. It
+compares the gate as merged (`f40f457`) with this branch's (`gate_fix.py`, a copy of this branch's gate.py), at margin 0.10 and with
+no margin, on three seeds. It replays nights two ways:
+- **Whole recorded nights:** each run against every set of 3 others, 280 comparisons, so an effect that hits a whole night stays in.
+- **Drawn nights:** each task's trials come from one recorded night chosen per task. 2,000 watches of 14 nights each, every night
+  against the 3 nights before it that didn't alarm, as the gate picks its baseline. Planted regressions remove passes from one night,
+  compared with 3 unchanged nights, 2,000 draws each.
+
+| (ranges over the three seeds; margin 0.10 and none gave the same numbers) | As merged (`f40f457`) | With the fix |
+|---|---|---|
+| Whole recorded nights: alarms (Broken or Worse) | 3 of 280 | 0 of 280 |
+| Drawn unchanged nights: alarm rate per night | 0.96% to 1.13% | 0% |
+| 14-night watches with at least one false alarm | 10.5% to 12.4% | 0% |
+| A task that always passes failing every trial (an anchor; a stable non-anchor) | 100%; 100% (Broken) | the same |
+| A stable non-anchor losing half its passes | 6.1% to 7.2% (mostly amber) | 6.0% to 7.1% |
+| Three strong tasks losing half their passes | 86.1% to 88.1% | the same |
+| Every task 10% / 20% / 40% worse | 41.5–43.0% / 81.5–84.0% / 99.5–99.8% | 40.5–42.3% / 81.3–83.8% / 99.5–99.8% |
+| Four usual passers mostly failing (the verifier's M1 shape) | 80.8% to 82.7% | the same |
+
+**Every false alarm as merged was Worse by "the whole interval below 0"**, never by the sign-flip test or Broken: 316, 269 and 308
+alarms on the three seeds' watches (`false_alarms_as_merged`). On every one, the same four tasks fell: those the suite almost never
+passes (adaptive-rejection-sampler 10 of 40, dna-insert 2 of 40, polyglot-c-py 3 of 40, polyglot-rust-c 2 of 39). The night's mean
+drop was 3.6 to 3.7 points (2.3 to 8.1): with six unchanged tasks pinning the spread, small dips on those four put the interval
+just below 0.
+
+**Limits.** Per-task draws keep a task's same-night trials together but lose any effect that hits all tasks on one night; the
+whole-night replay keeps it, but it has only 8 nights, so its 280 comparisons aren't independent. The 8 runs span two Harbor
+versions (5 before v0.26.0, with no version label, and 3 on v0.26.0; `harbor_version` in the output), which the gate's slot would keep
+apart, and the replay pools them. Pass rates come from 36 to 40 counted trials per task. Margins 0.10 and none are replayed, on this one suite; no multi-task suite without a margin is.
+
+### The fix (this branch)
+The interval half of Worse now counts with 5 or more differing tasks, as before, or with fewer and a drop of at least the margin
+(`BIG_DROP`, 10 points, without one). **What it gives up:** a drop smaller than the margin on fewer than 5 differing tasks reads Safe
+or Inconclusive by the margin, not Worse. For example, four tasks each losing a pass while six hold. The replay's cost of that is the
+1-point dip on "every task 10% worse". The verifier's two cases are tests:
+- the M1 case (4 of 10 tasks from passing to failing, a 40-point drop) stays Worse
+  (`test_ladder_worse_when_the_interval_is_wholly_below_zero`);
+- 5 differing tasks with a sign-flip p of 0.0625 and the whole interval below 0 stay Worse whatever the drop's size
+  (`test_ladder_worse_on_five_differing_tasks_even_for_a_small_drop`; the first draft of this fix, which required the big drop
+  everywhere, lost it);
+- the replay's false-alarm shape reads Safe (`test_ladder_small_dips_on_near_zero_tasks_are_not_worse`).
+
+### Expectations for the Databricks re-gate, committed before it
+The same ten gated calibrated runs, print-only, with this branch's wheel, against the second and third proofs' baselines. None of
+the ten read Worse under `f40f457`, so every rung, `verdict` and number equals the second and third proofs, line for line in
+each card.
+
+### Proof of the first draft (2026-11-24 03:35 UTC, as cap-eval, session -27)
+This ran the first draft (f1769ea), which required the big drop on any number of differing tasks; the verifier showed it lost a real
+case, and the rule above replaced it. The final rule is re-run in the next section.
+Run `550935587128032`: the ten gated calibrated runs re-gated print-only with this branch's wheel (`+f13e0df0f9b7`, f1769ea) in a
+scratch folder under the evals bundle root (permissions read before use: cap-eval CAN_READ, cap-ci CAN_MANAGE, `admins` CAN_MANAGE
+inherited; nothing else). **Every card equals the second and third proofs' line for line** (the card fields, `verdict`, nonzero
+tasks, Δ and the interval): Safe on the six Claude Code runs with a baseline, Inconclusive on the Codex run, Incomplete
+(`no_baseline`) on the three first-of-slot runs, as committed in fc9690c. Nothing written (each run still has its one
+`harbor_gate_results` row). The folder held the one wheel and was deleted at 03:39 UTC; `jobs list-runs` from its creation lists
+only this run.
+
+### Proof of the final rule (2026-11-24 03:44 UTC, as cap-eval, session -27)
+Run `459591866571797`: the ten gated calibrated runs re-gated print-only with the wheel built at 68ce0d1 (`+bbf9ceb791ce`), in a
+scratch folder under the evals bundle root (permissions read before use: cap-eval CAN_READ, cap-ci CAN_MANAGE, `admins` CAN_MANAGE;
+nothing else). **Every card equals the second and third proofs' line for line**, as committed in fc9690c: Safe on the six Claude Code
+runs with a baseline, Inconclusive on the Codex run, Incomplete (`no_baseline`) on the three first-of-slot runs. Nothing written.
+The folder held the one wheel and was deleted at 03:47 UTC; `jobs list-runs` from its creation lists only this run.
+
+### Reviews
+| When (2026-11-24 UTC) | Reviewer | On | Verdict |
+|---|---|---|---|
+| after f1769ea | verifier (fresh) | the first draft and the replay | wrong: requiring the big drop on any number of tasks lost a real 5-task drop (sign-flip p 0.0625, interval below 0); the evidence's numbers came from several ad-hoc runs, not sim.py; no limits paragraph; BIG_DROP unreplayed without a margin. All taken: the five-or-big rule, a test for the 5-task case, one script and output for every number, the limits, the comment |
+| after 68ce0d1 | verifier | the final rule and evidence | ready: gate_fix.py is byte-identical to the branch's gate.py, every table cell matches sim-out.json, 495 tests and ruff clean. Two claims weren't in the output (which rule raised the false alarms, and the drop's size); added to sim.py and re-run, with the runs' Harbor versions |
