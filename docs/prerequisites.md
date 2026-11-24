@@ -10,7 +10,7 @@ each one came up.
 | A Unity Catalog workspace with serverless compute (SQL warehouse, Jobs) | Required | Everything the kit deploys is a UC object, a Job or a SQL alert; the T0 views, alerts and dashboards need a warehouse (`m1-probes-t0.md`). |
 | A catalog for the kit's `cap_*` schemas, on Default Storage or a managed location | Required | The kit creates its schemas there. Create a Default Storage catalog in Catalog Explorer; the API can't. |
 | Unity Gateway coding-agent previews on: `unity_gateway_managed_config`, `ai_gateway_ga_ws`, `unity_ai_gateway_service_policies`, `governed_vibe_coding`, `agent_monitoring`; `genie_uc_skills` for UC skills | Required (the exact subset is not yet confirmed) | The coding-agent config, model services and service policies (`m0-dais-demo-state.md`, `m1-preflight.md`). |
-| Claude models in `system.ai` in your region (Sonnet 5.5, Haiku 5.5; Sonnet 5 and Haiku 4.5 as fallbacks) and an OpenAI model for Codex | Required | Backing models of the org services `coding_default`, `coding_fast` and `coding_codex` (`m1-core-bundle.md`). |
+| Claude models in `system.ai` in your region (Sonnet 5.5, Haiku 5.5; Sonnet 5 as the fallback of both) and an OpenAI model for Codex | Required | Backing models of the org services `coding_default`, `coding_fast` and `coding_codex` (`m1-core-bundle.md`). |
 | Lakebase (Autoscaling) | Required, if Terraform state stays in Lakebase | `bundles/core` creates the project `cap-tfstate` that holds `infra/terraform/workspace`'s state (`m1-terraform-workspace.md`). |
 | Databricks Apps, with user authorization allowed for the scopes `sql`, `ai-gateway` and `workspace.workspace:read` | If you deploy the command center (`bundles/admin`) | The app reads as the admin who opens it; workspace admins can restrict which scopes apps may request (`m11-command-center.md`). |
 | Customer storage (an external location) for the UC skills schemas | If you use UC skills | Skill files fail on Databricks default storage with a 501 (gap 41, `m3-codex-skills.md`). |
@@ -105,7 +105,7 @@ TC=$(databricks api get /api/ai-gateway/v2/tracing-config/workspace/$KIT_WORKSPA
 echo "3. tables in default other than the trace table (0 expected): $(databricks tables list $KIT_CATALOG default -o json | jq --arg c $KIT_CATALOG --argjson t "${TC:-null}" '[.[]? | .name as $n | select(($t.enabled and $t.catalog_name == $c and $t.schema_name == "default" and ($n | startswith("\($t.table_name_prefix)_otel_"))) | not)] | length')"
 echo "3. cap_* schemas besides the bootstrap's own (0 expected): $(databricks schemas list $KIT_CATALOG -o json | jq --arg me "$KIT_ADMIN_EMAIL" '[.[]? | select((.name == "cap_ops" or .name == "cap_secrets") and .owner == $me | not) | .name | select(startswith("cap_"))] | length')"
 
-for m in claude-sonnet-5-5 claude-sonnet-5 claude-haiku-5-5 claude-haiku-4-5 gpt-6-1-sol gpt-6-sol; do
+for m in claude-sonnet-5-5 claude-sonnet-5 claude-haiku-5-5 gpt-6-1-sol gpt-6-sol; do
   echo "4. $m: $(databricks registered-models get system.ai.databricks-$m -o json >/dev/null 2>&1 && echo ok || echo MISSING)"
 done
 

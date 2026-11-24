@@ -116,7 +116,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 CHECKS = tuple(range(1, 17))
 PREVIEWS = ["unity_gateway_managed_config", "ai_gateway_ga_ws", "unity_ai_gateway_service_policies", "governed_vibe_coding",
             "agent_monitoring", "genie_uc_skills"]
-MODELS = ["claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5", "claude-haiku-4-5", "gpt-6-1-sol", "gpt-6-sol"]
+MODELS = ["claude-sonnet-5-5", "claude-sonnet-5", "claude-haiku-5-5", "gpt-6-1-sol", "gpt-6-sol"]
 SYSTEM_SCHEMAS = ["system.ai_gateway", "system.billing"]
 MANIFEST = "MANIFEST"
 VERIFIER = "evals/harbor/build_wheel.py"  # the release's own verifier: it runs only once the anchor vouches for its bytes
