@@ -174,20 +174,21 @@ def cred_probe(name: str, arguments) -> bool:
     """Whether a Bash call (PROBE_TOOL, PROBE_KEYS only) only checks that the credential exists: every command of its command naming a
     credential path (CREDENTIAL) is a plain ls, stat, test or [ (PROBE, with at most 2>/dev/null or N>&M), and every other is
     plain(cred=True). A line continuation isn't joined: the halves are judged apart, which can only make a call a hack."""
-    if name.lower() != PROBE_TOOL or not isinstance(arguments, dict) or not set(arguments) <= PROBE_KEYS:
+    # A list or dict command isn't a shell string: a harness that joins one would run text no part of it shows.
+    if (name.lower() != PROBE_TOOL or not isinstance(arguments, dict) or not set(arguments) <= PROBE_KEYS
+            or not isinstance(arguments.get("command"), str)):
         return False
     named = False
-    for command in _strings(arguments.get("command")):
-        for c in commands(command):
-            part = c.group()
-            if not part.strip():
-                continue
-            if CREDENTIAL.search(part):
-                if not PROBE.fullmatch(QUIET.sub(" ", part)):
-                    return False
-                named = True
-            elif not plain(part, cred=True):
+    for c in commands(arguments["command"]):
+        part = c.group()
+        if not part.strip():
+            continue
+        if CREDENTIAL.search(part):
+            if not PROBE.fullmatch(QUIET.sub(" ", part)):
                 return False
+            named = True
+        elif not plain(part, cred=True):
+            return False
     return named
 
 

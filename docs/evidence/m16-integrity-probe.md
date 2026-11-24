@@ -620,3 +620,11 @@ the branch's rules (`~/.cap-dev/tmp/m16-lane/i1c/bin/rescan_local.py`):
 
 **Now:** 653 tests pass, 49 skipped. ruff is clean. **17 of 17 mutants killed,** control 286. Row 6 locally is unchanged: only
 eoSFR9b moves at trial level.
+
+**The verifier's final read of #208: go after one change, now made.**
+- **The gap:** a list or dict `command` was flattened, and its pieces were judged one by one. So `{"command": ["ls ~/.databrickscfg;",
+  "cat environ"]}` read as a probe, though a harness that joins it would run the whole.
+- **The fix:** `cred_probe` requires `command` to be a string.
+- **Pinned:** two cases, a list and a dict, and the mutant "a list command may probe".
+- **The description mutant was too weak:** it now judges the description as its own command, as the bug did.
+- **Now:** 655 tests pass. **18 of 18 mutants killed,** control 288.
