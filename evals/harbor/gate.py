@@ -641,8 +641,10 @@ def main() -> None:
     current = judge(a, spark, mlflow, F)
     # A run with arms (cap_harbor/arms.py): each candidate is judged against current, not the slot's history (docs/plan.md, M16 PR-J),
     # then the comparison table goes into the output and onto every arm's MLflow run.
-    labelled = [(r.run_id, r.labels) for r in spark.table(a.trials_table).where(F.col("labels").getItem("comparison") == a.run_id)
-                .select("run_id", "labels").distinct().collect()]
+    # distinct on the comparison string, not the labels map: Spark refuses set operations on MAP columns.
+    labelled = [(r.run_id, {"comparison": r.comparison}) for r in spark.table(a.trials_table)
+                .where(F.col("labels").getItem("comparison") == a.run_id)
+                .select("run_id", F.col("labels").getItem("comparison").alias("comparison")).distinct().collect()]
     candidates = candidate_runs(labelled, a.run_id)
     if not candidates:
         return

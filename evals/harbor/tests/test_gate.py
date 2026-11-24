@@ -480,6 +480,9 @@ class Frame:
 
     def distinct(self):
         import json
+        # As Spark: no set operation on a MAP column (UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE, seen on Databricks 2026-11-24).
+        if any(isinstance(v, dict) for r in self.rows for v in r.values()):
+            raise RuntimeError("UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE: distinct over a MAP column")
         seen, out = set(), []
         for r in self.rows:
             if (key := json.dumps(r, sort_keys=True, default=str)) not in seen:
