@@ -347,14 +347,15 @@ has no error-code column), or the budget block (its response is undocumented). T
     feature-work: {weight: 2, tasks: [polyglot-*, torch-tensor-parallelism]}   # fnmatch patterns on task names; first match wins
     debugging: {weight: 1, tasks: [merge-diff-arc-agi-task, extract-elf]}
   anchors: [regex-log, prove-plus-comm]  # optional: these break on 2 failed trials of 5, other stable tasks only when all fail
+  canaries: [cap/canary-*]              # optional: impossible tasks; any pass reads Broken (the agent reached the grader's answer)
   max_context_increase: 0.10            # optional: replaces the gate's default for this suite
   max_initial_context_increase: 0.02
   ```
   The gate then weighs pass@1, its difference and the token ratios by work type (tasks are resampled within each), reports pass@1, its
   interval and the token and initial-context ratios per work type in `gate/report.json` and in `cap_evals.harbor_gate_results.work_types` (JSON; `from_json` reads it), and names any task the
   profile leaves out (it counts as `unassigned`, weight 1). Per work type the numbers are reported, not judged: a few tasks each give wide
-  intervals. A profile changes no task, so it keeps the suite's baselines; adding or removing a task makes a new suite version and a new
-  baseline. `anchors` matters when tasks pass 90 to 97% of the time: with it, an anchor breaks on 2 failed trials of 5 and any other stable
+  intervals. A profile changes no task, so it keeps the suite's baselines. Adding, editing or removing a task keeps the other tasks'
+  history: each task is compared only with its own earlier trials at the same checksum. `anchors` matters when tasks pass 90 to 97% of the time: with it, an anchor breaks on 2 failed trials of 5 and any other stable
   task only when all of them fail. On the default suite that cuts false alerts from about 4% of unchanged nights per Job to 0.5 to 1.5%,
   while a task that breaks completely is caught as often as before (`docs/evidence/m15-calibration.md`). Without a profile every task weighs the
   same and the rule covers every task. `suites/calibrated.profile.yaml` is the default suite's profile, with equal weights. An

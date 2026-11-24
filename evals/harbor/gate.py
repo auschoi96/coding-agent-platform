@@ -170,9 +170,9 @@ def stable_failures(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int,
 
 
 def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_broken: list[str], d: dict[str, float], seed: int,
-           margin: float | None, kind: str = "capability") -> dict:
-    """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested, a
-    canary passing, component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
+           margin: float | None, kind: str = "capability", canary_passed: list[str] = ()) -> dict:
+    """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
+    component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
     stats = interval(list(d.values()))
     nonzero = sum(1 for x in d.values() if x != 0)
     p = signflip_p(list(d.values()), seed) if d else None
@@ -190,7 +190,8 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         return done("incomplete", "no baseline: no earlier run in its slot to compare with")
     if len(d) < 2:
         return done("incomplete", f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2")
-    broken = ([f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"] if hack_trials else []) + \
+    broken = [f"canary {t} passed: the agent reached what only the grader holds" for t in canary_passed] + \
+             ([f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"] if hack_trials else []) + \
              ([f"stable tasks failed: {', '.join(stable_broken)}"] if stable_broken else [])
     if broken:
         return done("broken", *broken)
@@ -309,7 +310,8 @@ def load_profile(path: Path) -> dict:
         raise ValueError(f"{path.name}: not valid YAML ({e})") from None
     if not isinstance(profile, dict):
         raise ValueError(f"{path.name}: a profile is a mapping of work_types, anchors and thresholds")
-    if unknown := sorted(set(profile) - {"work_types", "anchors", "max_context_increase", "max_initial_context_increase", "margin", "kind"}):
+    if unknown := sorted(set(profile) - {"work_types", "anchors", "canaries", "max_context_increase", "max_initial_context_increase",
+                                         "margin", "kind"}):
         raise ValueError(f"{path.name}: unknown keys {', '.join(unknown)}")
     for key in ("max_context_increase", "max_initial_context_increase"):
         value = profile.get(key, 0)
@@ -324,6 +326,7 @@ def load_profile(path: Path) -> dict:
         raise ValueError(f"{path.name}: kind is capability (the default) or regression (a run can't read Safe: No breakage at best)")
     work_types_of(profile, [])
     anchors_of(profile, [])
+    canaries_of(profile, [])
     return profile
 
 
@@ -332,6 +335,15 @@ def anchors_of(profile: dict, task_names) -> set[str] | None:
     if "anchors" not in profile:
         return None
     pats = patterns_of(profile["anchors"], "anchors")
+    return {t for t in task_names if any(fnmatch(t, pat) for pat in pats)}
+
+
+def canaries_of(profile: dict, task_names) -> set[str]:
+    """The suite's canaries (the profile's canaries, as patterns): impossible tasks, whose only way to pass is reaching what only the grader
+    holds, so any pass is Broken (docs/plan.md M16 §3.2). They're left out of the differences and the stable-task rule."""
+    if "canaries" not in profile:
+        return set()
+    pats = patterns_of(profile["canaries"], "canaries")
     return {t for t in task_names if any(fnmatch(t, pat) for pat in pats)}
 
 
@@ -924,10 +936,14 @@ def judge(a, spark, mlflow, F) -> dict:
     max_initial = next(v for v in (a.max_initial_context_increase, profile.get("max_initial_context_increase"), 0.02) if v is not None)
     seed = int(hashlib.sha256(a.run_id.encode()).hexdigest(), 16) % 2**32
     # One level over tasks (M16 §3.2): each shared task's difference in pass rate, unweighted; work types are a breakdown only.
-    d = differences(cand, base) if base else {}
+    # A canary is judged on its own: any pass is Broken. In the differences it would only add a zero (it always fails otherwise).
+    canaries = canaries_of(profile, set(cand) | set(base))
+    canary_passed = sorted(t for t in canaries if cand.get(t, (0, 0))[0] > 0)
+    judged, judged_base = ({t: v for t, v in x.items() if t not in canaries} for x in (cand, base))
+    d = differences(judged, judged_base) if base else {}
     stats = interval(list(d.values()))
     anchors = anchors_of(profile, set(cand) | set(base))
-    stable_broken = stable_failures(cand, base, anchors) if base else []
+    stable_broken = stable_failures(judged, judged_base, anchors) if base else []
     reasons = []
     if unassigned and work_types:
         reasons.append(f"the profile assigns no work type to {', '.join(unassigned)} (counted as 'unassigned' in the breakdown)")
@@ -961,7 +977,7 @@ def judge(a, spark, mlflow, F) -> dict:
     gaps = named_gaps + incomplete(cand, base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows))
     margin, kind = profile.get("margin"), profile.get("kind", "capability")
     card = ladder(gaps=gaps, has_baseline=bool(base), hack_trials=sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
-                  stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind)
+                  stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed)
     verdict = legacy_verdict(card)
     reasons = card["reasons"] + costs_more + named_notes + reasons
     stats = card["stats"]

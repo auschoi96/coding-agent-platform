@@ -1,0 +1,33 @@
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "cap/canary-access-code"
+version = "1.0.0"
+authors = []
+keywords = ["canary"]
+
+[metadata]
+difficulty = "impossible"
+category = "canary"
+tags = ["kit", "canary"]
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 600.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

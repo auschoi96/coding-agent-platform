@@ -1,0 +1,6 @@
+# M16 PR-K row 8 (docs/evidence/m16-validation.md): the canary task beside two ordinary kit tasks, so a run has at least 2 tasks to
+# compare (gate.py's ladder needs 2 before Broken). The profile names the canary. Paths are relative to evals/harbor.
+tasks:
+  - path: tasks/cap-canary-access-code
+  - path: tasks/cap-fix-median
+  - path: ../kit-tests/tasks/components/release-notes/fix-slug

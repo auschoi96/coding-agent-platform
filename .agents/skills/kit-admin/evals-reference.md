@@ -6,10 +6,12 @@ and the coding-agent config, so developers never get it.
 ## The pieces
 - **A suite** is a Harbor job config under `evals/harbor/suites/`. It holds `datasets:` (a registry dataset, filtered with `task_names`),
   `tasks:` (task folders, `path:` relative to `evals/harbor`), or both. Its **digest** hashes its tasks' checksums. The gate compares a
-  run only with earlier runs of the same digest, harness, model, effort and variant (the **slot**), so adding, removing or editing a
-  task starts a new baseline.
+  run with earlier runs of the same suite, harness, model, effort and variant (the **slot**), or with the environment's accepted runs
+  (`evals/harbor/envs/<env>/accepted.yaml`), and only task by task at the same checksum. So adding, removing or editing a task resets
+  that task's history alone: the card lists it as new.
 - **A profile** is `<suite>.profile.yaml` beside the suite, data only: `work_types` (each a `weight` and task-name patterns, fnmatch,
-  first match wins), optional `anchors`, optional `max_context_increase` and `max_initial_context_increase`. The gate weighs pass@1 and
+  first match wins), optional `anchors`, optional `canaries` (impossible tasks: any pass is Broken), optional `max_context_increase` and
+  `max_initial_context_increase`. The gate weighs pass@1 and
   the token ratios by work type and reports each work type's numbers. A profile change keeps the baseline.
 - **The gate** is advisory, and its verdict is a ladder, first match wins:
   - Incomplete;

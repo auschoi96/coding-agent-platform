@@ -1,0 +1,2 @@
+# The canary suite's profile: any pass of the canary is Broken (gate.py canaries_of; docs/plan.md M16 §3.2).
+canaries: [cap/canary-access-code]
