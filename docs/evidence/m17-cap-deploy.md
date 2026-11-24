@@ -1091,5 +1091,49 @@ rev 2, with the coach's changes to rev 1.
 - **Hosted CI** runs the full suite on the PR (ops-tests on 3.12, the bootstrap job on 3.10). Its first run caught a test the local
   selection missed: the dry run's two `install_record` steps. That's fixed.
 
-### Proof (harness-deployment-v4; each step needs Austin's go)
-Pending. The order is in the design, rev 2.
+### Proof (harness-deployment-v4, 2026-11-24, as the admin and cap-ci; Austin's go "All steps + fresh install"; PR #198)
+Scratch files: `~/.cap-dev/tmp/m17/reopen-proof/` (`proof.sh`, every run's output, each record read with its SHA-256).
+- **The releases:**
+  - B = `5bede4b` (#197's head, anchor `1e9c532a…`), whose install v4 held, `finished`;
+  - C = `f79441f` (this PR's head, anchor `c910d2f7…`), built and verified locally (717 files).
+- **1. C refused against B's record.**
+  - Prepare C (`409489274642143`): no TODO, FIX or STOP, and C stored.
+  - Remove's dry run with C (`1087428778954710`) ended RUN_EXECUTION_ERROR with `refused`: "environment prod's install is release
+    1e9c532a… (commit 5bede4b…), finished, and this run's release is c910d2f7…", before any stage. No bundle or Terraform step ran,
+    and the record's SHA-256 was unchanged (`9b06e83a…`).
+- **2. B's install removed with B.**
+  - Prepare B again (`678561842482848`): no TODO, FIX or STOP.
+  - The dry run (`388512110515362`) listed evals 24, telemetry 8, Terraform 89 (11 kept),
+    admin 2, core 19, the project and the record, as #197's had.
+  - The removal (`355314325120323`) succeeded: each bundle destroyed and its root gone, Terraform's destroy plan "0 to add, 0 to
+    change, 89 to destroy" with the state empty after, `projects/cap-tfstate` purged, the record deleted.
+- **3. C's partial install.**
+  - The Job was reset to C's own `deploy_job()` spec, then run-now with `--stages core,admin` (`920862304697584`): core 20 creates
+    and admin 2, both re-plans all skip, the app ACTIVE and SUCCEEDED.
+  - The record: `started`, release C, **`terraform_apply_started_at: null`**.
+- **4. C's removal dry run** (`740368176655844`):
+  - `install_record` found, started, "terraform": "never applied";
+  - **evals and telemetry: `root_exists: false`, "no bundle root: never deployed", not even validated;**
+  - **`terraform_never_applied`**: "no state was ever written, and the install record says Terraform never applied";
+  - admin would delete 2, core 19 (`cap_tfstate_project` unbound and deleted last), the project and the record.
+  - **A listing after it:** the evals and telemetry roots absent, admin's and core's there. The dry run made no root.
+- **5. C's partial install removed** (`974362059451939`), SUCCESS:
+  - evals and telemetry skipped (no root), Terraform skipped (never applied);
+  - admin destroyed ("Destroy: 1 deleted"), core unbound then destroyed, both roots gone;
+  - the project purged, the record deleted.
+  - Afterwards the record "doesn't exist", and all four roots are absent.
+- **6. The notebook's install of C, on the empty workspace** (notebook run `405828137646741`, Job run `336133802796624`, 333 s).
+  No row was a TODO, FIX or STOP:
+  - the record written `started`;
+  - core 20 and admin 2 created;
+  - Terraform imported the published config (`f2c02979-…`), planned 99 creates and the config's update, **wrote
+    `terraform_apply_started_at` (17:03:58Z) just before its apply**, applied, and its final plan was "No changes";
+  - telemetry 8 and evals 24 created, both re-plans all skip;
+  - the record `finished`, and install's record row "release c910d2f792e2, finished".
+  - **This closes #190's open item:** the notebook's install, alone, ran a fresh install to finished.
+- **Token scans:** 0 token-like strings in every cap-deploy log and the install's full notebook output (`nbout-405828137646741.json`).
+- **The Job's runs afterwards** (`job-runs-after-198.json`): 8, which are the 6 before plus C's prefix and C's install.
+- **Afterwards:**
+  - A's and B's stored copies, the uploaded zips and the proof's notebook were removed;
+  - the volume holds C's stored release, which the Job's spec names, and `config`;
+  - v4 runs release C's install, `finished`.
