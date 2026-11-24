@@ -1028,11 +1028,9 @@ def active_runs(client, job_id: int) -> list[dict]:
 
 def queued_after(client, job_id: int, me: str) -> None:
     """remove mode's last step: a run of the Job queued while it removed will bootstrap afresh, on an empty workspace. Name it."""
-    from databricks.sdk.errors import DatabricksError
-
     try:
         later = [r.get("run_id") for r in active_runs(client, job_id) if str(r.get("run_id")) != me]
-    except DatabricksError as error:
+    except Exception as error:  # the removal is done: report, by class only, and don't fail it
         say("queued_after", ok=False, reason=f"the Job's runs can't be read ({type(error).__name__}): check for a queued run yourself")
         return
     if later:
@@ -1052,7 +1050,7 @@ def job_run_check(client, a) -> int:
     if not a.job_run:
         refuse(f"--mode {a.mode} runs only as a run of the Job {name}, which runs one at a time: start it from the bootstrap notebook "
                "(install), not as a one-time submit")
-    if not a.job_run.isdigit():
+    if not re.fullmatch(r"[0-9]+", a.job_run):
         refuse(f"--job-run {a.job_run!r} isn't a run ID: the Job's {{{{job.run_id}}}} didn't resolve")
     try:
         found, token = [], None
@@ -1073,6 +1071,10 @@ def job_run_check(client, a) -> int:
                "admins, which the bootstrap adds")
     if run.get("job_id") != job_id:
         refuse(f"run {a.job_run} isn't a run of {name} (job {job_id})")
+    concurrent = (job.get("settings") or {}).get("max_concurrent_runs")
+    if concurrent != 1:  # what keeps two write runs apart: a hand edit between installs must not quietly undo it
+        refuse(f"{name} allows {concurrent} runs at once, and a write mode is safe only one at a time: set max_concurrent_runs back to "
+               "1, or run the notebook's install, which resets the Job's spec")
     state = (run.get("status") or {}).get("state") or (run.get("state") or {}).get("life_cycle_state")
     if state != "RUNNING":
         refuse(f"run {a.job_run} of {name} is {state}, not RUNNING: it isn't this run")

@@ -1921,6 +1921,16 @@ def test_install_stops_rather_than_watch_a_removal(ws, kit, listed, state):
     assert [w for w in ws.writes if w[0] == "run now"] == runs_before and "deploy run" not in results
 
 
+def test_install_stops_on_a_removal_dry_run_and_says_it_is_one(ws, kit):
+    installed_job(ws, kit)
+    params = [{"name": "mode", "default": "bootstrap", "value": "remove"}, {"name": "dry_run", "default": "false", "value": "true"}]
+    ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": "RUNNING"}, "job_parameters": params}]
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table=INSTALL_TRACE)
+    detail = out["rows"][-1]["detail"]
+    assert results["stopped"] == "STOP" and "is listing what a removal would delete (a dry run) (RUNNING)" in detail
+    assert "installs afresh" not in detail
+
+
 def test_install_watches_a_bootstrap_run_whatever_its_parameters_say(ws, kit):
     installed_job(ws, kit)
     params = [{"name": "mode", "default": "bootstrap"}]  # the default: a bootstrap

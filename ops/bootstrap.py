@@ -1298,10 +1298,11 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
     for run in active:  # a removal going, or queued: install must not watch it as if it were the install (PR-2a-7)
         got = run if run.get("job_parameters") is not None else (
             client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": run["run_id"]}) or {})
-        mode = next((q.get("value", q.get("default")) for q in got.get("job_parameters") or [] if q.get("name") == "mode"), None)
-        if mode == "remove":
-            raise Stop(f"run {run['run_id']} of job {job_id} is removing this install ({run_state(run)[0]}): wait for it to end, then "
-                       "run install again, which installs afresh")
+        given = {q.get("name"): q.get("value", q.get("default")) for q in got.get("job_parameters") or []}
+        if given.get("mode") == "remove":
+            what = "listing what a removal would delete (a dry run)" if given.get("dry_run") == "true" else "removing this install"
+            raise Stop(f"run {run['run_id']} of job {job_id} is {what} ({run_state(run)[0]}): wait for it to end, then run install "
+                       "again" + ("" if given.get("dry_run") == "true" else ", which installs afresh"))
     if active:
         run_id = active[0]["run_id"]
         step(rows, "deploy run", "INFO", f"run {run_id} is already {run_state(active[0])[0]}: watching it, not starting another")

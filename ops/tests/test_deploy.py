@@ -146,7 +146,8 @@ class Jobs:
                   "--dry-run={{job.parameters.dry_run}}", "--discard-history={{job.parameters.discard_history}}",
                   "--job-run", "{{job.run_id}}"] + (["--config", a.config] if a.config else [])
         self.list = [{"job_id": JOB, "settings": {"name": f"cap-deploy-{a.env}", "tags": {"cap_kit": "bootstrap", "cap_env": a.env}}}]
-        self.job = {"job_id": JOB, "settings": {"name": f"cap-deploy-{a.env}", "tasks": [{"python_wheel_task": {"parameters": params}}]}}
+        self.job = {"job_id": JOB, "settings": {"name": f"cap-deploy-{a.env}", "max_concurrent_runs": 1,
+                                                "tasks": [{"python_wheel_task": {"parameters": params}}]}}
         self.runs = {RUN: {"run_id": RUN, "job_id": JOB, "status": {"state": "RUNNING"}, "job_parameters": [
             {"name": "mode", "default": "bootstrap", "value": a.mode},
             {"name": "dry_run", "default": "false", **({"value": "true"} if a.dry_run else {})},
@@ -2085,8 +2086,10 @@ def write_run(kit, tools, tmp_path, args, bend=None, client=None):
     (lambda j, c: j.list.append(dict(j.list[0], job_id=78)), "2 Jobs named cap-deploy-"),
     (lambda j, c: j.list.clear(), "0 Jobs named cap-deploy-"),
     (lambda j, c: j.list[0]["settings"]["tags"].__setitem__("cap_kit", "other"), "0 Jobs named cap-deploy-"),
+    (lambda j, c: j.job["settings"].__setitem__("max_concurrent_runs", 2), "allows 2 runs at once"),
+    (lambda j, c: j.job["settings"].pop("max_concurrent_runs"), "allows None runs at once"),
 ], ids=["no job run", "another job", "not running", "no such run", "other parameters", "another release", "two jobs", "no job",
-        "untagged"])
+        "untagged", "two at once", "concurrency unset"])
 def test_a_write_mode_outside_its_running_job_run_is_refused_before_anything(kit, tools, tmp_path, mode, args, bend, says):
     rc, runner, _, refused = write_run(kit, tools, tmp_path, args, bend)
     assert refused and says in refused and runner.calls == []
@@ -2105,6 +2108,8 @@ def test_a_jobs_read_error_is_refused_by_class_naming_admins(kit, tools, tmp_pat
 def test_an_unresolved_job_run_or_parameter_fails_closed(kit, tools, tmp_path):
     with pytest.raises(SystemExit, match=re.escape("--job-run '{{job.run_id}}' isn't a run ID")):
         deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core", "--job-run", "{{job.run_id}}", work_root=tmp_path)
+    with pytest.raises(SystemExit, match="isn't a run ID"):  # digits, but not ASCII ones: int() would read the same run
+        deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core", "--job-run", "\u0664\u0662\u0664\u0662", work_root=tmp_path)
     with pytest.raises(SystemExit) as parse_error:  # argparse: not true or false
         deploy_run(kit, tools, "--mode", "bootstrap", "--dry-run={{job.parameters.dry_run}}", work_root=tmp_path)
     assert parse_error.value.code == 2
@@ -2156,3 +2161,19 @@ def test_a_removal_names_a_run_queued_while_it_ran(kit, tools, tmp_path, capsys)
     out = capsys.readouterr().out
     step = next(json.loads(line) for line in out.splitlines() if line.startswith('{"step": "queued_after"'))
     assert refused is None and rc == 0 and step["runs"] == [6161] and "bootstrap afresh" in step["reason"]
+
+
+def test_a_failed_read_after_a_removal_is_reported_and_the_removal_stands(kit, tools, tmp_path, capsys):
+    args = ["--env", "prod", "--mode", "remove", "--discard-history", "--config", "CFG"]
+
+    def later(j, c):
+        real = j.do
+        def do(method, path, query=None, body=None):
+            if path == "/api/2.2/jobs/runs/list" and sum(1 for x in j.calls if x[1] == path) >= 1:
+                raise ValueError("a response that isn't JSON")
+            return real(method, path, query, body)
+        j.do = do
+    rc, _, _, refused = write_run(kit, tools, tmp_path, args, later)
+    out = capsys.readouterr().out
+    step = next(json.loads(line) for line in out.splitlines() if line.startswith('{"step": "queued_after"'))
+    assert refused is None and rc == 0 and step["ok"] is False and "(ValueError)" in step["reason"] and "isn't JSON" not in out
