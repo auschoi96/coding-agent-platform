@@ -989,3 +989,86 @@ Release of head `1313bab` (anchor `d97d6a34…`), stored by prepare (run `188687
     catalog. Whether it also revoked privileges the admin had there beyond `USE_CATALOG` isn't known: #185 saved no grants from
     before. It's recorded in `docs/plan.md` to settle before clean room 4a.
 - **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`.
+
+## PR-2a-5: remove mode clears a partial install, and removes only the install its record names
+#197's re-check found a dead end. An install that stopped partway, whose fixed release changes something already made, can't be
+continued by reopen, and remove mode couldn't clear it: it stopped on Terraform's missing state. #197's proof also removed release
+`8347bd5`'s install with release A, because remove mode took any checked release. Design: `~/.cap-dev/tmp/m17/remove-partial-design.md`
+rev 2, with the coach's changes to rev 1.
+
+**What changed:**
+- **A Terraform state never written is skipped, on the record's word.** A record cap-deploy writes now carries
+  `terraform_apply_started_at`.
+  - **How it's set:** null when the install starts. Bootstrap sets it just before its first `terraform apply`, after the create-only
+    check, by re-reading the record (it must still name this run's release), writing it and reading it back. It's set once, never
+    moved or cleared. A record from before the field gains it at its first apply.
+  - **How remove mode reads it:**
+
+    | The record's field | A missing state, or a missing `cap-tfstate` project |
+    |---|---|
+    | null | skipped (`terraform_never_applied`): Terraform never applied, so nothing has state |
+    | a time | a stop, naming the time. If the run stopped before that apply ran, bootstrap the release through Terraform, then remove; if the state was lost after it, the objects have no state to remove them by |
+    | absent (a record from before), or no record | a stop, as before |
+
+    A state that exists is used as before, whatever the record says. Without the record's word, Terraform's backend can't tell a state
+    never written from one that was deleted.
+  - **The project case:** with the field null and no `cap-tfstate` project (core stopped before it made it), nothing asks Lakebase for
+    the endpoint.
+- **A bundle with no root is skipped before validate** (`no bundle root: never deployed, or removed already`).
+  - This applies the CLI's own rule (`assertRootPathExists`, `bundle/phases/destroy.go` @v1.26.0) earlier, because `bundle validate`
+    would make the root first. The chain is `validate.Validate`, `FilesToSync`, `files.GetSync`, `sync.New`,
+    `EnsureRemotePathIsUsable(dryRun=false)`, then `Workspace.MkdirsByPath(file_path)` (`libs/sync/sync.go:88-90`,
+    `libs/sync/path.go:70-75`).
+  - Before this, a never-deployed bundle passed only by accident: validate made the root, and destroy deleted it with "Destroy: 0
+    deleted". The dry run left `<root>/files` behind.
+  - Rev 1 of this design misread that chain. The coach found it, and `m17-cap-deploy.md` PR-2a-3c's step 0 had seen it live.
+- **The record decides which install is removed.**
+  - The record is read before any stage. A record of another environment, or of another release than `--release`, is refused,
+    naming both, in the dry run too.
+  - No refusal advises deleting the record: "no record goes on", so a delete would be a bypass.
+  - A started install moves to the fixed release with reopen first. For a finished one, deleting the record is a deliberate admin
+    override, outside the tool.
+- **The notebook** accepts and keeps the new field. `cap_deploys_record`, reopen's copy, and the agreement table with `read_record`
+  all cover it. A test keeps the field list equal to cap-deploy's `RECORD_OPTIONAL`.
+- **A downgrade isn't supported:** an older release's `read_record` refuses a record carrying the field.
+
+### Tests
+- **`ops/tests/test_deploy.py`:**
+  - **The fakes:** bundle roots now exist until their bundle's destroy removes them, so "never deployed" is a root that was never
+    there. Removals read environment prod's record.
+  - **Remove:**
+    - a partial install: core and admin destroyed; Terraform's state missing with the field null, so skipped; telemetry and evals
+      with no root, not even validated;
+    - a missing state after an apply started: a stop, nothing after it;
+    - no state project with the field null: skipped without asking Lakebase. With an old record it isn't skipped;
+    - the partial dry run: no root made, and the skip shown;
+    - a record of another release or another environment, refused in both modes;
+    - the existing removal tests, now with roots.
+  - **Bootstrap:**
+    - a new record stays null when nothing is applied;
+    - the marker is written before the first apply's command, once, through a retry;
+    - a refused plan leaves it null;
+    - a record from before the field gains it;
+    - a marker already set is never moved;
+    - a record that changed before the first apply stops the run;
+    - a marker that isn't a time or null is refused.
+- **`ops/tests/test_bootstrap.py`:** the agreement table gains null, a time and a non-string, and reopen keeps the marker.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/r2a5/mutants.py`, each file restored with `git checkout`): **15 of 15 killed**
+  (`mutants-run.txt`). Their selection passes unmutated: 146 tests. Each guard below was dropped or bent in turn:
+  - the root check before validate;
+  - an old record read as never applied, and every record read as never applied;
+  - the no-project skip;
+  - the missing-state skip;
+  - the release check;
+  - the environment check;
+  - the marker before the apply;
+  - the marker moved when set;
+  - a new record without it;
+  - `read_record`'s optional fields;
+  - the marker's type check;
+  - the marker's re-read;
+  - the notebook's optional field and its type.
+- **Hosted CI** runs the full suite on the PR (ops-tests on 3.12, the bootstrap job on 3.10).
+
+### Proof (harness-deployment-v4; each step needs Austin's go)
+Pending. The order is in the design, rev 2.
