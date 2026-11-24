@@ -872,8 +872,8 @@ def install_record(client, kit_folder: str | None, environment: str, release: st
                "environment goes through apply mode, with its approvals, which isn't built yet. "
                + ("To continue this install with another release on purpose, a workspace admin re-points the record to it with the "
                   "bootstrap notebook's reopen mode" if record["status"] == "started" else
-                  "To install another release before then, remove this install first (--mode remove --discard-history, which "
-                  "deletes its eval history), then bootstrap the new one"))
+                  f"To install another release before then, remove this install first with its own release {record['release']} "
+                  "(--mode remove --discard-history, which deletes its eval history), then bootstrap the new one"))
     say("install_record", path=path, status=record["status"], written=False,
         **({"reopened": len(record[REOPENED])} if REOPENED in record else {}))
     return path

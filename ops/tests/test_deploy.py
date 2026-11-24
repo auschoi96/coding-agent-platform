@@ -1102,8 +1102,8 @@ def test_another_release_or_environment_is_refused_before_any_stage(kit, tools, 
     if "release" in over:  # a started install is re-pointed (the notebook's reopen), a finished one deleted on purpose
         assert "goes through apply mode" in str(refused.value)
         assert ("re-points the record to it with the bootstrap notebook's reopen mode" if over.get("status") != "finished" else
-                "remove this install first (--mode remove --discard-history, which deletes its eval history), then bootstrap the new "
-                "one") in str(refused.value)
+                f"remove this install first with its own release {OTHER_RELEASE} (--mode remove --discard-history, which deletes its "
+                "eval history), then bootstrap the new one") in str(refused.value)
         assert f"deletes {RECORD_AT}" not in str(refused.value)  # deleting the record leaves check 3 counting the install's schemas
         assert ("reopen" in str(refused.value)) is (over.get("status") != "finished")
     assert stage_commands(runner) == [] and ws.writes == [] and ws.files[RECORD_AT] == before

@@ -1975,7 +1975,7 @@ def test_reopen_shows_what_it_would_change_and_writes_nothing_without_its_word(w
                                     f"release {kit['anchor'][:12]} (commit {kit['commit'][:12]}), still started")
     assert f"reopened_from with your name ({ADMIN})" in row["detail"] and f"type {word(kit)} in confirm" in row["fix"]
     assert "this release doesn't change plans as skip" in row["fix"] and "any other release once evals' Jobs exist" in row["fix"]
-    assert "remove mode clears an install that reached evals" in row["fix"] and "can't be cleared yet" in row["fix"]
+    assert "remove mode clears the install, run with the release the record names" in row["fix"] and "can't be cleared" not in row["fix"]
     assert ws.files[at] == before and ws.writes[writes:] == []
 
 
@@ -2010,7 +2010,8 @@ def test_a_second_reopen_appends_to_what_the_first_one_recorded(ws, kit):
 
 @pytest.mark.parametrize("case, message", [
     ("finished", f"the install by release {OLD[:12]} (commit cccccccccccc) is finished. reopen re-points only a started install. A "
-                 "new release on a finished one goes through apply mode, which isn't built yet, or cap-deploy's remove mode first"),
+                 "new release on a finished one goes through apply mode, which isn't built yet, or cap-deploy's remove mode first, run "
+                 f"with this install's own release {OLD[:12]}"),
     ("this release", "already names this release, started: run install to continue it"),
     ("no record", "there's none to re-point. Run install, which starts one"),
     ("another environment", "is environment dev's install record, not prod's: reopen won't write over it"),
