@@ -1134,7 +1134,10 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
 def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, wheel_name: str) -> dict:
     """The cap-deploy Job's settings (Jobs API 2.2), from the stored release: cap-deploy's wheel from releases/<anchor>/ on serverless
     environment 4 (Python 3.12, which the wheel needs), run as cap-ci in bootstrap mode with the environment's inputs from
-    releases/config/<env>/. One run at a time, the rest queued: two deploys at once could interleave their saved plans (gap 79)."""
+    releases/config/<env>/. One run at a time, the rest queued: two deploys at once could interleave their saved plans (gap 79).
+    cap-deploy's write modes run only as a run of this Job (PR-2a-7): the task passes its own run ID, and Job parameters pick the mode
+    (a run-now with job_parameters {"mode": "remove", "dry_run": "true", "discard_history": "true"} lists what a removal would delete),
+    so the argv a run gets is always this spec's."""
     releases = f"/Volumes/{catalog}/{SCHEMA}/{VOLUME}"
     return {
         "name": f"cap-deploy-{env}",
@@ -1142,6 +1145,8 @@ def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, 
         "run_as": {"service_principal_name": ci_app},
         "max_concurrent_runs": 1,
         "queue": {"enabled": True},
+        "parameters": [{"name": "mode", "default": "bootstrap"}, {"name": "dry_run", "default": "false"},
+                       {"name": "discard_history", "default": "false"}],
         "timeout_seconds": DEPLOY_JOB_TIMEOUT,
         "environments": [{"environment_key": "deploy", "spec": {
             "environment_version": "4", "dependencies": [f"{releases}/{anchor}/{wheel_name}", SDK_PIN]}}],
@@ -1149,7 +1154,9 @@ def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, 
                    "timeout_seconds": DEPLOY_JOB_TIMEOUT,
                    "python_wheel_task": {"package_name": "cap_kit_ops", "entry_point": "run", "parameters": [
                        "--release-zip", f"{releases}/{anchor}/{zip_name}", "--release", anchor, "--env", env,
-                       "--mode", "bootstrap", "--config", f"{releases}/config/{env}"]}}],
+                       "--mode", "{{job.parameters.mode}}", "--dry-run={{job.parameters.dry_run}}",
+                       "--discard-history={{job.parameters.discard_history}}", "--job-run", "{{job.run_id}}",
+                       "--config", f"{releases}/config/{env}"]}}],
     }
 
 
@@ -1288,6 +1295,13 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
     waiting = ("QUEUED", "PENDING", "BLOCKED", "WAITING")  # a run going is watched before one queued behind it (WAITING_FOR_RETRY too)
     active = sorted((client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "active_only": "true"}) or {})
                     .get("runs") or [], key=lambda r: (run_state(r)[0].startswith(waiting), r.get("start_time") or float("inf")))
+    for run in active:  # a removal going, or queued: install must not watch it as if it were the install (PR-2a-7)
+        got = run if run.get("job_parameters") is not None else (
+            client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": run["run_id"]}) or {})
+        mode = next((q.get("value", q.get("default")) for q in got.get("job_parameters") or [] if q.get("name") == "mode"), None)
+        if mode == "remove":
+            raise Stop(f"run {run['run_id']} of job {job_id} is removing this install ({run_state(run)[0]}): wait for it to end, then "
+                       "run install again, which installs afresh")
     if active:
         run_id = active[0]["run_id"]
         step(rows, "deploy run", "INFO", f"run {run_id} is already {run_state(active[0])[0]}: watching it, not starting another")

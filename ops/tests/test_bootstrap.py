@@ -313,7 +313,7 @@ class Workspace:
         if path == "/api/2.2/jobs/runs/get":
             r = self.job_runs[query["run_id"]]
             state, code = r["states"].pop(0) if len(r["states"]) > 1 else r["states"][0]
-            return {"run_id": query["run_id"], "tasks": [{"run_id": r["task"]}],
+            return {"run_id": query["run_id"], "tasks": [{"run_id": r["task"]}], **({"job_parameters": r["params"]} if "params" in r else {}),
                     "status": {"state": state, **({"termination_details": {"code": code}} if code else {})}}
         if path == "/api/2.2/jobs/runs/get-output":
             return {"logs": next(r["logs"] for r in self.job_runs.values() if r["task"] == query["run_id"]),
@@ -1762,8 +1762,12 @@ def test_install_makes_the_deploy_job_from_the_stored_release(ws, kit):
     task = settings["tasks"][0]
     assert len(settings["tasks"]) == 1 and task["disable_auto_optimization"] is True and task["timeout_seconds"] == 3600
     assert task["python_wheel_task"] == {"package_name": "cap_kit_ops", "entry_point": "run", "parameters": [
-        "--release-zip", f"{folder}/cap-kit-{kit['commit'][:12]}.zip", "--release", kit["anchor"], "--env", "prod", "--mode", "bootstrap",
-        "--config", f"{releases}/config/prod"]}
+        "--release-zip", f"{folder}/cap-kit-{kit['commit'][:12]}.zip", "--release", kit["anchor"], "--env", "prod",
+        "--mode", "{{job.parameters.mode}}", "--dry-run={{job.parameters.dry_run}}", "--discard-history={{job.parameters.discard_history}}",
+        "--job-run", "{{job.run_id}}", "--config", f"{releases}/config/prod"]}
+    # PR-2a-7: Job parameters pick the mode, bootstrap by default, so a run-now never overrides the argv cap-deploy checks.
+    assert settings["parameters"] == [{"name": "mode", "default": "bootstrap"}, {"name": "dry_run", "default": "false"},
+                                      {"name": "discard_history", "default": "false"}]
     assert wheel == f"cap_kit_ops-0.1.0+{kit['commit'][:12]}-py3-none-any.whl"
     assert not any("runs/submit" in p for p in ws.api_paths)  # the Job, never a one-time submit
 
@@ -1900,6 +1904,31 @@ def test_a_run_already_going_is_watched_and_no_second_one_started(ws, kit):
     assert results["deploy run"] == "INFO" and "run 4000 is already RUNNING: watching it, not starting another" in next(
         r for r in out["rows"] if r["step"] == "deploy run")["detail"]
     assert out["deploy_run"] == 4000 and [w for w in ws.writes if w[0] == "run now"] == [("run now", 1000)]  # the first install's only
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["runs/list has the parameters", "read from runs/get"])
+@pytest.mark.parametrize("state", ["RUNNING", "QUEUED"])
+def test_install_stops_rather_than_watch_a_removal(ws, kit, listed, state):
+    """PR-2a-7: a run of the Job whose mode is remove isn't the install: install stops, and starts nothing."""
+    installed_job(ws, kit)
+    params = [{"name": "mode", "default": "bootstrap", "value": "remove"}, {"name": "dry_run", "default": "false"}]
+    ws.job_runs[4000] = {"states": [(state, None)], "logs": "", "task": 4001, "params": params}
+    ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": state},
+                       **({"job_parameters": params} if listed else {})}]
+    runs_before = [w for w in ws.writes if w[0] == "run now"]
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table=INSTALL_TRACE)
+    assert results["stopped"] == "STOP" and f"run 4000 of job 1000 is removing this install ({state})" in out["rows"][-1]["detail"]
+    assert [w for w in ws.writes if w[0] == "run now"] == runs_before and "deploy run" not in results
+
+
+def test_install_watches_a_bootstrap_run_whatever_its_parameters_say(ws, kit):
+    installed_job(ws, kit)
+    params = [{"name": "mode", "default": "bootstrap"}]  # the default: a bootstrap
+    ws.job_runs[4000] = {"states": [("RUNNING", None), ("TERMINATED", "SUCCESS")], "logs": DONE_LOGS.replace("RELEASE", kit["anchor"]),
+                         "task": 4001}
+    ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": "RUNNING"}, "job_parameters": params}]
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table=INSTALL_TRACE)
+    assert results["deploy run"] == "INFO" and out["deploy_run"] == 4000
 
 
 def test_a_refused_run_shows_cap_deploys_reason_and_stops_install(ws, kit):

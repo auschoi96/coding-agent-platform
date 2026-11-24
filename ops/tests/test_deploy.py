@@ -109,8 +109,11 @@ class Permissions:
     def __init__(self, held=None, refuse=None, sticky=()):
         self.held = {p: set(v) for p, v in (HELD if held is None else held).items()}
         self.refuse, self.sticky, self.calls = refuse or {}, set(sticky), []
+        self.jobs = None  # the Jobs API the Job-only check reads (deploy_run sets one matching its argv), its own calls apart
 
     def do(self, method, path, query=None, body=None):
+        if path.startswith("/api/2.2/jobs/"):
+            return self.jobs.do(method, path, query, body)
         self.calls.append((method, path, query, body))
         if method == "GET" and path.startswith("/api/2.1/unity-catalog/effective-permissions/catalog/"):
             if query["principal"] in self.refuse:
@@ -129,6 +132,41 @@ class Permissions:
 
     def patches(self):
         return [c[3] for c in self.calls if c[0] == "PATCH"]
+
+
+JOB, RUN = 77, 4242
+
+
+class Jobs:
+    """The Jobs API cap-deploy's Job-only check reads (PR-2a-7): the one cap-deploy-<env> Job tagged cap_kit: bootstrap, whose spec
+    names the run's release, zip, environment and inputs, and this run, RUNNING, with its parameters. Tests bend any part of it."""
+
+    def __init__(self, a):
+        params = ["--release-zip", a.release_zip, "--release", a.release, "--env", a.env, "--mode", "{{job.parameters.mode}}",
+                  "--dry-run={{job.parameters.dry_run}}", "--discard-history={{job.parameters.discard_history}}",
+                  "--job-run", "{{job.run_id}}"] + (["--config", a.config] if a.config else [])
+        self.list = [{"job_id": JOB, "settings": {"name": f"cap-deploy-{a.env}", "tags": {"cap_kit": "bootstrap", "cap_env": a.env}}}]
+        self.job = {"job_id": JOB, "settings": {"name": f"cap-deploy-{a.env}", "tasks": [{"python_wheel_task": {"parameters": params}}]}}
+        self.runs = {RUN: {"run_id": RUN, "job_id": JOB, "status": {"state": "RUNNING"}, "job_parameters": [
+            {"name": "mode", "default": "bootstrap", "value": a.mode},
+            {"name": "dry_run", "default": "false", **({"value": "true"} if a.dry_run else {})},
+            {"name": "discard_history", "default": "false", **({"value": "true"} if a.discard_history else {})}]}}
+        self.active = [[{"run_id": RUN, "status": {"state": "RUNNING"}}]]  # each runs/list call takes the next; the last repeats
+        self.refuse, self.calls = None, []
+
+    def do(self, method, path, query=None, body=None):
+        self.calls.append((method, path, query))
+        if self.refuse:
+            raise self.refuse
+        if path == "/api/2.2/jobs/list":
+            return {"jobs": [j for j in self.list if j["settings"]["name"] == query["name"]]}
+        if path == "/api/2.2/jobs/get":
+            return self.job if query["job_id"] == self.job["job_id"] else {}
+        if path == "/api/2.2/jobs/runs/get":
+            return self.runs.get(query["run_id"], {})
+        if path == "/api/2.2/jobs/runs/list":
+            return {"runs": self.active.pop(0) if len(self.active) > 1 else self.active[0]}
+        raise AssertionError(f"a Jobs call cap-deploy doesn't make: {method} {path}")
 
 
 class Postgres:
@@ -313,6 +351,11 @@ def deploy_run(kit, tools, *args, runner=None, client=None, built_for=None, work
     runner = runner or Runner(values(kit["commit"]))
     client = client or Client()
     argv = ["--release-zip", str(kit["zip"]), "--release", release or kit["anchor"], "--env", "dev", *args]
+    a = kit["deploy"].parse(argv)
+    if a.mode in ("bootstrap", "remove") and "--job-run" not in args and not getattr(client, "no_job_run", False):
+        argv += ["--job-run", str(RUN)]  # a run of the Job, as the notebook's install starts it (PR-2a-7)
+    if getattr(client.api_client, "jobs", "absent") is None:
+        client.api_client.jobs = Jobs(a)
     rc = kit["deploy"].main(argv, client=client, runner=runner, downloader=downloader, tools=pins, work_root=work_root,
                             built_for=built_for or kit["commit"])
     return rc, runner, client
@@ -2007,3 +2050,109 @@ def test_remove_mode_leaves_use_catalog_as_it_is(kit, tools, tmp_path, capsys, a
     rc, _, client = removal(kit, tools, tmp_path, *args, client=client)
     assert rc == 0 and client.api_client.calls == []
     assert catalog_steps(capsys.readouterr().out)[0]["kept"] is True
+
+
+# PR-2a-7: bootstrap and remove run only as a RUNNING run of this environment's cap-deploy-<env>.
+
+WRITE_MODES = [("bootstrap", ["--mode", "bootstrap", "--stages", "core"]),
+               ("remove", ["--env", "prod", "--mode", "remove", "--discard-history", "--dry-run", "--config", "CFG"])]
+
+
+def write_run(kit, tools, tmp_path, args, bend=None, client=None):
+    """A write-mode run whose Jobs fake `bend` changes first; returns rc, runner, client and the refusal (or None)."""
+    client = client or Client(workspace=Workspace({RECORD_AT: prod_record(kit)} if "remove" in args else {}))
+    args = [str(inputs(tmp_path / "cfg")) if x == "CFG" else x for x in args]
+    a = kit["deploy"].parse(["--release-zip", str(kit["zip"]), "--release", kit["anchor"], "--env", "dev", *args])
+    client.api_client.jobs = Jobs(a)
+    if bend:
+        bend(client.api_client.jobs, client)
+    runner = remover(kit, state=IN_STATE, shows=[DESTROY], tf_plans=[2]) if a.mode == "remove" else installed(kit)
+    try:
+        rc, runner, client = deploy_run(kit, tools, *args, runner=runner, client=client, work_root=tmp_path)
+    except SystemExit as stop:
+        return None, runner, client, str(stop)
+    return rc, runner, client, None
+
+
+@pytest.mark.parametrize("mode, args", WRITE_MODES, ids=[m for m, _ in WRITE_MODES])
+@pytest.mark.parametrize("bend, says", [
+    (lambda j, c: setattr(c, "no_job_run", True), "runs only as a run of the Job cap-deploy-"),
+    (lambda j, c: j.runs.__setitem__(RUN, {**j.runs[RUN], "job_id": 99}), f"run {RUN} isn't a run of cap-deploy-"),
+    (lambda j, c: j.runs[RUN]["status"].__setitem__("state", "TERMINATED"), "is TERMINATED, not RUNNING"),
+    (lambda j, c: j.runs.pop(RUN), "isn't a run of cap-deploy-"),
+    (lambda j, c: j.runs[RUN]["job_parameters"][0].__setitem__("value", "plan"), "parameters are"),
+    (lambda j, c: j.job["settings"]["tasks"][0]["python_wheel_task"]["parameters"].__setitem__(3, "f" * 64), "spec names"),
+    (lambda j, c: j.list.append(dict(j.list[0], job_id=78)), "2 Jobs named cap-deploy-"),
+    (lambda j, c: j.list.clear(), "0 Jobs named cap-deploy-"),
+    (lambda j, c: j.list[0]["settings"]["tags"].__setitem__("cap_kit", "other"), "0 Jobs named cap-deploy-"),
+], ids=["no job run", "another job", "not running", "no such run", "other parameters", "another release", "two jobs", "no job",
+        "untagged"])
+def test_a_write_mode_outside_its_running_job_run_is_refused_before_anything(kit, tools, tmp_path, mode, args, bend, says):
+    rc, runner, _, refused = write_run(kit, tools, tmp_path, args, bend)
+    assert refused and says in refused and runner.calls == []
+
+
+@pytest.mark.parametrize("mode, args", WRITE_MODES, ids=[m for m, _ in WRITE_MODES])
+def test_a_jobs_read_error_is_refused_by_class_naming_admins(kit, tools, tmp_path, mode, args):
+    from databricks.sdk.errors import PermissionDenied
+
+    rc, runner, _, refused = write_run(kit, tools, tmp_path, args,
+                                       lambda j, c: setattr(j, "refuse", PermissionDenied("a body that is never printed")))
+    assert "can't be read as cap-ci (PermissionDenied)" in refused and "member of admins" in refused and "body" not in refused
+    assert runner.calls == []
+
+
+def test_an_unresolved_job_run_or_parameter_fails_closed(kit, tools, tmp_path):
+    with pytest.raises(SystemExit, match=re.escape("--job-run '{{job.run_id}}' isn't a run ID")):
+        deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core", "--job-run", "{{job.run_id}}", work_root=tmp_path)
+    with pytest.raises(SystemExit) as parse_error:  # argparse: not true or false
+        deploy_run(kit, tools, "--mode", "bootstrap", "--dry-run={{job.parameters.dry_run}}", work_root=tmp_path)
+    assert parse_error.value.code == 2
+    with pytest.raises(SystemExit, match=re.escape("--mode {{job.parameters.mode}}: it's plan, bootstrap or remove")):
+        deploy_run(kit, tools, "--mode", "{{job.parameters.mode}}", work_root=tmp_path)
+
+
+@pytest.mark.parametrize("flags, dry, discard", [([], False, False), (["--dry-run"], True, False), (["--dry-run=true"], True, False),
+                                                  (["--dry-run=false"], False, False), (["--discard-history"], False, True),
+                                                  (["--discard-history=false", "--dry-run", "false"], False, False)])
+def test_the_flags_take_true_false_or_nothing(kit, flags, dry, discard):
+    a = kit["deploy"].parse(["--release-zip", "z", "--release", "r", "--env", "dev", *flags])
+    assert (a.dry_run, a.discard_history) == (dry, discard)
+
+
+def test_a_bootstrap_run_of_its_job_passes_and_says_so(kit, tools, tmp_path, capsys):
+    rc, _, client, refused = write_run(kit, tools, tmp_path, ["--mode", "bootstrap", "--stages", "core"])
+    out = capsys.readouterr().out
+    step = next(json.loads(line) for line in out.splitlines() if line.startswith('{"step": "job_run"'))
+    assert refused is None and rc == 0 and step == {**step, "ok": True, "job": JOB, "run": RUN, "state": "RUNNING", "mode": "bootstrap",
+                                                    "dry_run": "false", "discard_history": "false"}
+    start = next(json.loads(line) for line in out.splitlines() if line.startswith('{"step": "start"'))
+    assert start["job_run"] == str(RUN) and start["dry_run"] is False and start["discard_history"] is False
+
+
+def test_plan_mode_reads_no_job(kit, tools, tmp_path):
+    rc, _, client = deploy_run(kit, tools, "--stages", "core", work_root=tmp_path)
+    assert rc == 0 and client.api_client.jobs.calls == []
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "PENDING", "QUEUED", "BLOCKED"])
+def test_a_removal_with_another_run_going_or_queued_is_refused(kit, tools, tmp_path, state):
+    args = ["--env", "prod", "--mode", "remove", "--discard-history", "--config", "CFG"]
+    rc, runner, _, refused = write_run(kit, tools, tmp_path, args, lambda j, c: j.active.__setitem__(
+        0, [{"run_id": RUN, "status": {"state": "RUNNING"}}, {"run_id": 5151, "status": {"state": state}}]))
+    assert refused and f"run 5151 ({state})" in refused and "won't run with other runs" in refused and runner.calls == []
+
+
+def test_a_bootstrap_beside_a_queued_run_goes_on(kit, tools, tmp_path):
+    rc, _, _, refused = write_run(kit, tools, tmp_path, ["--mode", "bootstrap", "--stages", "core"], lambda j, c: j.active.__setitem__(
+        0, [{"run_id": RUN, "status": {"state": "RUNNING"}}, {"run_id": 5151, "status": {"state": "QUEUED"}}]))
+    assert refused is None and rc == 0
+
+
+def test_a_removal_names_a_run_queued_while_it_ran(kit, tools, tmp_path, capsys):
+    args = ["--env", "prod", "--mode", "remove", "--discard-history", "--config", "CFG"]
+    rc, _, _, refused = write_run(kit, tools, tmp_path, args, lambda j, c: j.active.extend(
+        [[{"run_id": RUN, "status": {"state": "RUNNING"}}, {"run_id": 6161, "status": {"state": "QUEUED"}}]]))
+    out = capsys.readouterr().out
+    step = next(json.loads(line) for line in out.splitlines() if line.startswith('{"step": "queued_after"'))
+    assert refused is None and rc == 0 and step["runs"] == [6161] and "bootstrap afresh" in step["reason"]
