@@ -1532,7 +1532,9 @@ def test_a_dry_run_lists_what_each_stage_would_delete_and_deletes_nothing(kit, t
     assert tfw["state_rm"] == KEPT_HERE
     assert tfw["destroy"] == ["databricks_entitlements.eval", "databricks_grant.gateway_eval"]
     assert next(s for s in steps if s["step"] == "state_project")["exists"] is True
-    assert next(s for s in steps if s["step"] == "install_record")["exists"] is True and steps[-1]["dry_run"] is True
+    read = [s for s in steps if s["step"] == "install_record"]  # the record read before any stage, then what the dry run would delete
+    assert read[0]["found"] is True and "would_delete" not in read[0]
+    assert read[-1]["exists"] is True and steps[-1]["dry_run"] is True
 
 
 def test_remove_modes_sdk_calls_and_the_operation_it_waits_on_are_the_sdks():
