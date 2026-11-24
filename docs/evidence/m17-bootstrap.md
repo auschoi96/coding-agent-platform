@@ -884,4 +884,24 @@ The proof confirms on the real API (the verifier's list):
 - `runs/get`'s `tasks[].run_id` and `status.termination_details.code` (SUCCESS, RUN_EXECUTION_ERROR);
 - `runs/get-output`'s `logs` holding the wheel task's stdout.
 
-It also reattaches once, to a run started before a reset, and checks the release rows. Pending.
+It also reattaches once, to a run started before a reset, and checks the release rows.
+
+**Step 1, the cleanup:** done by #193's remove mode (2026-11-24; `docs/evidence/m17-cap-deploy.md`, "PR-2a-4"). Afterwards the
+admin's `USE_CATALOG` was restored, and prepare (run `652231591701241`, on release `ca3c5cb`, anchor `fb0c7e5d…`) showed no FIX, TODO
+or STOP. Pre-flight 3 was OK on all four rows (no `cap_*` schemas). Raw outputs: `~/.cap-dev/tmp/m17/fresh-proof/`.
+
+**Step 2, install 1** (notebook run `381755952316804`, Austin's go with the removal's: "afterwards #190's fresh-install proof"):
+- "cap-deploy-prod: job 512965621890758, reset to this release's spec", access OK, then "run 748581383197573 of job
+  512965621890758 started". So the real API confirmed `run-now`'s `run_id`, `runs/get` until the end, the task's `run_id`, and
+  `runs/get-output`'s `logs` holding cap-deploy's stdout: its steps are the rows.
+- cap-deploy: the release checked (717 files); the install record written `started` (none before: the first install of this record);
+  **core 20 creates**, deployed, re-plan 20 skip; **admin 2 creates**, deployed, re-plan 2 skip, the app ACTIVE and SUCCEEDED from
+  the bundle's source.
+- **Terraform stopped at `terraform_state_list`:** "No state file was found!", exit 1. The kit's coding-agent config was still
+  published, so #192's import listed the state, and on a new pg schema Terraform 1.17.1 answers that way. It was a bug in #192 that
+  its fake runner didn't show (it always answered exit 0), **fixed by #195** (`a53cc27`): only the import reads a missing state as
+  empty.
+- **install then did as designed:** the result row `RUN_EXECUTION_ERROR, after 302 s`, the record row (`started`, this release), and
+  a STOP ("didn't deploy this release"). Termination code `RUN_EXECUTION_ERROR` is confirmed on the real API. 0 token-like strings in
+  the notebook's rows or cap-deploy's output (`output-748581383197573.json`).
+- Left on the workspace: core's 20 objects and the app, from this release, and the record `started` by it.
