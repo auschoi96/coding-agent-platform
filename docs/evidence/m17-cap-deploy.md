@@ -950,15 +950,40 @@ the purge.
   - no summary check: 1 fails;
   - the rule set not kept: 3 fail;
   - `--env dev` allowed: 1 fails;
-  - a dry run that destroys: 1 fails.
+  - a dry run that destroys: 1 fails;
+  - `catalog_users` not kept, or kept only without its index: probed after the run (`mutants.txt`).
 
-### Proof (harness-deployment-v4, as cap-ci; Austin's go: after review, with `--discard-history`)
-Pending: the dry run first, which Austin reads; then one remove run of this PR's release by a one-time submit; then the completion
-listing as the admin, before and after. The listing covers:
-- the four bundle roots;
-- the seven schemas, two volumes, two experiments, three model services, the warehouse, the app (DELETING allowed), six Jobs, ten
-  alerts, two dashboards and the Genie space;
-- the project and the record;
-- the kept objects still there: the config, cap-ci's `admins` membership and catalog grant, cap-eval's rule set, the four SPs and
-  the cap-deploy Job;
-- `cap_ops` and `cap_secrets` untouched.
+### Proof (harness-deployment-v4, as cap-ci; Austin's go: after review, with `--discard-history`; PR #193)
+Release of head `1313bab` (anchor `d97d6a34…`), stored by prepare (run `188687501623310`: no FIX, TODO or STOP). Raw outputs:
+`~/.cap-dev/tmp/m17/remove-proof/`. The admin's completion listing was taken before the run (`listing-before.txt`, 39 lines).
+- **The dry run** (run `797114565455065`, SUCCESS, 0 token-like strings, nothing written; `dryrun-summary.json`):
+  - would delete: evals 24 keys, telemetry 8, admin 2 and core 19, plus core's project, unbound and purged last;
+  - Terraform: 10 addresses `state rm`'d and 90 destroyed. That's exactly the 100 #185 created; the only difference is an ID that
+    #185's saved list masks;
+  - the project and the record exist.
+  - These match the removal lists, and Austin read them and said go ("Yes, run the removal").
+- **The removal** (run `261444012338775`, SUCCESS, 0 token-like strings; `out-remove.txt`):
+  - evals, then telemetry destroyed (telemetry's summary "Destroy: 7 deleted", top-level objects only), each root gone;
+  - Terraform: the 10 `state rm`'d with their reasons, the destroy plan 90 deletes, applied, the state empty;
+  - admin destroyed (the app) and its root gone;
+  - core: `cap_tfstate_project` unbound, then the destroy, its root gone;
+  - `projects/cap-tfstate` purged and read back as gone; the install record deleted.
+- **The completion listing after** (`listing-after.txt`, diffed against before):
+  - **gone:** the seven `cap_*` schemas; `harbor_runs`, `evals_code` and `clients`; both experiments; the `cap-evals` warehouse; the
+    app; the six eval Jobs; all ten alerts; both dashboards; the Genie space; the three model services; the project; the record;
+    and the four bundle roots;
+  - **kept:** `cap_ops` and `cap_secrets`; the release volume and its inputs; the published config (1); cap-ci in `admins`;
+    cap-eval's rule set (`servicePrincipal.user` and `.manager`, cap-ci in both); the four SPs; cap-ci's catalog grant
+    (`CREATE_SCHEMA`, `MANAGE`, `USE_CATALOG`, `USE_SCHEMA`); the `cap-deploy-prod` Job.
+- **Found, and fixed after the run:** Terraform's destroy of `databricks_grant.catalog_users["<admin>"]` revoked the admin's own
+  `USE_CATALOG` on the catalog. A `databricks_grant` is authoritative for its principal, so the destroy took a grant the admin had
+  before the kit. The first listing stopped there ("User does not have USE CATALOG"). Austin chose to restore it: as the admin (a
+  metastore admin there), `USE_CATALOG` only, read back (`admin-catalog-grant-after-restore.txt`), after which the listing completed.
+  - The fix, at the head (commit `025c4be`, after this run): `databricks_grant.catalog_users` joins `KEPT_IN_PLACE` for every
+    instance (`kept()` matches the indexed addresses), so a removal leaves each principal's `USE_CATALOG` in place.
+  - Unit-tested: `test_every_instance_of_a_kept_resource_is_kept_and_nothing_else`, plus the probes below. Its first live run is the
+    next removal.
+  - **Open for the kit, beyond remove mode:** at create, `catalog_users` takes over a principal's existing grant on the adopter's
+    catalog. Whether it also revoked privileges the admin had there beyond `USE_CATALOG` isn't known: #185 saved no grants from
+    before. It's recorded in `docs/plan.md` to settle before clean room 4a.
+- **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`.
