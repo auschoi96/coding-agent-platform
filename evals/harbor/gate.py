@@ -481,7 +481,12 @@ def main() -> None:
     spark = SparkSession.builder.getOrCreate()
     # Collected timestamps are naive in the session time zone.
     spark.conf.set("spark.sql.session.timeZone", "UTC")
+    judge(a, spark, mlflow, F)
 
+
+def judge(a, spark, mlflow, F) -> dict:
+    """Gate one run (a.run_id) against its baseline (a.baseline_run_ids, or the slot's history) and return its report; unless
+    a.print_only, also tag its MLflow run and append its harbor_gate_results row."""
     def usage(run_ids):
         return spark.table(a.usage_view).where(F.col("run_id").isin(list(run_ids))).collect()
 
@@ -758,7 +763,7 @@ def main() -> None:
     if a.print_only:
         print(json.dumps(report, indent=2, default=str))
         print(f"print-only: {a.run_id} would read {verdict}; nothing written")
-        return
+        return report
     with mlflow.start_run(run_id=logged[0].info.run_id):
         mlflow.log_metrics(metrics)
         mlflow.set_tags({"gate.verdict": verdict, "gate.rung": card["rung"], "gate.reason": "; ".join(reasons)[:5000],
@@ -780,6 +785,7 @@ def main() -> None:
     if missing := set(row) - set(schema.fieldNames()):
         raise RuntimeError(f"{a.results_table} has no column for {sorted(missing)}; add it in infra/terraform/workspace/eval_results.tf first")
     spark.createDataFrame([tuple(row.get(name) for name in schema.fieldNames())], schema).write.mode("append").saveAsTable(a.results_table)
+    return report
 
 
 if __name__ == "__main__":
