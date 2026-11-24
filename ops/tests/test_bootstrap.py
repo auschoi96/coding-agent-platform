@@ -2129,6 +2129,7 @@ ENTRY = {"release": OLD, "commit": "c" * 40, "at": "2026-11-24T06:00:00Z", "by":
     {"terraform_apply_started_at": None},
     {"terraform_apply_started_at": "2026-11-24T08:00:00Z"},
     {"terraform_apply_started_at": 1},
+    {"terraform_apply_started_at": ""},
     {"commit": 1},  # the one difference, on purpose: reopen shows the commit's first 12 characters, so it must be text
 ])
 def test_the_notebook_and_cap_deploy_agree_on_which_records_cap_deploy_reads(kit, change):
@@ -2145,9 +2146,11 @@ def test_the_notebook_and_cap_deploy_agree_on_which_records_cap_deploy_reads(kit
     assert bootstrap.cap_deploys_record(record) is (cap_deploy_reads and isinstance(record["commit"], str))
 
 
-def test_reopen_keeps_cap_deploys_terraform_marker(ws, kit):
-    """A record cap-deploy wrote after an apply started: reopen re-points it and keeps terraform_apply_started_at as it was."""
-    at = partway(ws, kit, json.dumps({**json.loads(install_record(release=OLD)), "terraform_apply_started_at": None}).encode())
+@pytest.mark.parametrize("marker", [None, "2026-11-24T08:00:00Z"])
+def test_reopen_keeps_cap_deploys_terraform_marker(ws, kit, marker):
+    """reopen re-points a record and keeps terraform_apply_started_at as it was: a time must never become null, or a removal would
+    take a lost state for one never written."""
+    at = partway(ws, kit, json.dumps({**json.loads(install_record(release=OLD)), "terraform_apply_started_at": marker}).encode())
     _, results = reopen_run(ws, kit, word(kit))
     after = json.loads(ws.files[at])
-    assert results["reopen"] == "DONE" and "terraform_apply_started_at" in after and after["terraform_apply_started_at"] is None
+    assert results["reopen"] == "DONE" and "terraform_apply_started_at" in after and after["terraform_apply_started_at"] == marker

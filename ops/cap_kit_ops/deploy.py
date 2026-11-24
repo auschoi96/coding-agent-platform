@@ -423,7 +423,15 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
     In remove mode `record` is the install record read before any stage: with TF_APPLY null, a missing state, or a missing state
     project, is one Terraform never wrote, and the stage is skipped."""
     never_applied = record is not None and TF_APPLY in record and record[TF_APPLY] is None
-    if mode == "remove" and never_applied and not project_exists(client):
+
+    def fresh() -> dict | None:
+        """The record read again just before a skip: a bootstrap that marked it since main read it has an apply going, or done."""
+        return read_record(client, record_at) if record_at else record
+
+    def says_never_applied(r: dict | None) -> bool:
+        return r is not None and TF_APPLY in r and r[TF_APPLY] is None
+
+    if mode == "remove" and never_applied and not project_exists(client) and says_never_applied(fresh()):
         say("terraform_never_applied", ok=True, reason="no state project (core never made it), and the install record says Terraform "
             "never applied", dry_run=dry_run)
         return True
@@ -516,11 +524,12 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         if listed is None:
             return False
         if listed[0] and "No state file was found!" in listed[1] + listed[2]:
-            if never_applied:
+            now = fresh() if never_applied else record
+            if says_never_applied(now):
                 say("terraform_never_applied", ok=True, reason="no state was ever written, and the install record says Terraform never "
                     "applied", dry_run=dry_run)
                 return True
-            when = (record or {}).get(TF_APPLY)
+            when = (now or {}).get(TF_APPLY)
             say("terraform_state_list", ok=False, tail=scrub(listed[1] + listed[2], listed[3])[-30:], reason=(
                 f"no state, and the install record says an apply started at {when}. If the run stopped before that apply ran, bootstrap "
                 "this release through Terraform, then remove; if the state was lost after it, its objects have no state to remove them by"
@@ -727,7 +736,7 @@ def bundle_remove(bundle: str, kit: Path, target: str, variables: dict, client, 
     rc, lines, _ = cli(f"{bundle}_destroy", "destroy", "--auto-approve")
     if rc:
         return f"{bundle}_destroy"
-    # Each deleted resource is "  <action> <key>" (deployplan/action.go:20-22 @v1.26.0), then "Destroy: N deleted" (destroy.go:226-228)
+    # Each deleted resource is "  <action> <key>" (deployplan/action.go:20-22 @v1.26.0), then "Destroy: N deleted" (destroy.go:200)
     listed = [line.strip() for line in lines if line.startswith(("  ", "\t")) and line.strip()][:200]
     summary = [line for line in lines if line.startswith("Destroy: ")][-1:]
     nothing = any("No active deployment found to destroy" in line for line in lines)  # exit 0 (destroy.go:289-291)
@@ -751,6 +760,8 @@ def project_exists(client) -> bool:
         client.postgres.get_project(TFSTATE_PROJECT)
     except NotFound:
         return False
+    except Exception as error:  # the class only: an SDK error's text can carry a response body
+        refuse(f"the state project {TFSTATE_PROJECT} can't be read ({type(error).__name__})")
     return True
 
 
@@ -810,7 +821,7 @@ def read_record(client, path: str) -> dict | None:
     except NotFound:
         return None
     except Exception as error:  # any other answer means the rule can't be checked
-        refuse(f"the install record {path} can't be read ({type(error).__name__}), so the one-shot rule can't be checked")
+        refuse(f"the install record {path} can't be read ({type(error).__name__}), so which install this is can't be checked")
     try:
         record = json.loads(base64.b64decode(content or "", validate=True).decode("utf-8"))
     except ValueError:
@@ -818,7 +829,7 @@ def read_record(client, path: str) -> dict | None:
     if not isinstance(record, dict) or set(record) - RECORD_OPTIONAL != RECORD_FIELDS or record["status"] not in RECORD_STATUSES:
         refuse(f"{path} isn't an install record cap-deploy wrote: it needs exactly {', '.join(sorted(RECORD_FIELDS))}, with a status of "
                f"{' or '.join(sorted(RECORD_STATUSES))}, and at most {' and '.join(sorted(RECORD_OPTIONAL))}")
-    if TF_APPLY in record and not (record[TF_APPLY] is None or isinstance(record[TF_APPLY], str)):
+    if TF_APPLY in record and not (record[TF_APPLY] is None or isinstance(record[TF_APPLY], str) and record[TF_APPLY]):
         refuse(f"{path}'s {TF_APPLY} isn't a time or null")
     history = record.get(REOPENED)
     if REOPENED in record and not (isinstance(history, list) and history and all(
@@ -1004,7 +1015,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                 f"an apply started at {record[TF_APPLY]}" if record.get(TF_APPLY) else "not recorded"}))
             for stage in REMOVE_ORDER:
                 if stage == "terraform":
-                    ok = terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, "remove", a.dry_run, record=record)
+                    ok = terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, "remove", a.dry_run, record=record,
+                                         record_at=record_at)
                     failed = "" if ok else "terraform"
                 else:
                     failed = bundle_remove(stage, kit, target, values["vars"].get(stage, {}), client, host, bindir, home, runner, a.dry_run)

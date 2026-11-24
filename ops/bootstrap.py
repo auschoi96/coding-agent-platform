@@ -1302,7 +1302,7 @@ def cap_deploys_record(record: dict) -> bool:
     of reopen's entries, and terraform_apply_started_at, if any, a time or null. Stricter in one way: the commit must be text, since reopen shows its first 12 characters."""
     history = record.get(REOPENED)
     return (set(record) - {REOPENED, TF_APPLY} == INSTALL_RECORD_FIELDS and record.get("status") in ("started", "finished")
-            and isinstance(record.get("commit"), str) and (record.get(TF_APPLY) is None or isinstance(record[TF_APPLY], str))
+            and isinstance(record.get("commit"), str) and (record.get(TF_APPLY) is None or isinstance(record[TF_APPLY], str) and bool(record[TF_APPLY]))
             and (REOPENED not in record or isinstance(history, list) and bool(history) and all(
                 isinstance(h, dict) and set(h) == REOPEN_ENTRY and all(isinstance(v, str) for v in h.values()) for h in history)))
 

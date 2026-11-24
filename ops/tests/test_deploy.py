@@ -1132,7 +1132,7 @@ def sdk_error(name):
 
 
 @pytest.mark.parametrize("files, fail, message", [
-    ({}, {"export": "PermissionDenied"}, "can't be read (PermissionDenied), so the one-shot rule can't be checked"),
+    ({}, {"export": "PermissionDenied"}, "can't be read (PermissionDenied), so which install this is can't be checked"),
     ({RECORD_AT: b"{not json"}, {}, "doesn't decode as JSON"),
     ({RECORD_AT: b"\xff\xfe"}, {}, "doesn't decode as JSON"),
     ({RECORD_AT: b'["a list"]'}, {}, "isn't an install record cap-deploy wrote"),
@@ -1558,7 +1558,8 @@ def test_a_bundle_with_no_deployment_is_done_only_if_its_root_is_gone(kit, tools
             return super().__call__(cmd, env, cwd, stdin)
 
     runner = NoDeployment(remove_values(kit["commit"]), state=IN_STATE, shows=[DESTROY], tf_plans=[2], plans={"core": [bundle_plan_json(CORE_INSTALLED)]})
-    rc, runner, _ = removal(kit, tools, tmp_path, runner=runner, roots=REMOVE_ROOTS[1:])  # a re-run: evals was removed, its root gone
+    # part 1, a re-run: evals was removed, its root gone, so it's skipped before validate and its destroy never runs
+    rc, runner, _ = removal(kit, tools, tmp_path, runner=runner, roots=REMOVE_ROOTS[1:])
     out = capsys.readouterr().out
     assert rc == 0 and '"skipped": "no bundle root: never deployed, or removed already"' in out
     assert not [c for c in runner.calls if c["cwd"].name == "evals" and c["cmd"][:2] == ["databricks", "bundle"]]  # not even validate
@@ -1713,7 +1714,7 @@ def test_a_removal_is_refused_for_an_install_its_record_says_isnt_this_one(kit, 
     with pytest.raises(SystemExit) as refused:
         removal(kit, tools, tmp_path, *dry, runner=runner, client=client)
 
-    assert message in str(refused.value) and "deletes" not in str(refused.value)  # no advice to delete the record
+    assert message in str(refused.value) and "delete" not in str(refused.value).lower()  # no advice to delete the record
     assert stage_commands(runner) == [] and client.workspace.files[RECORD_AT] == before and client.postgres.deletes == []
 
 
@@ -1751,7 +1752,7 @@ def test_a_record_from_before_the_marker_gains_it_at_its_first_apply(kit, tools,
     assert rc == 0 and json.loads(ws.files[RECORD_AT])["terraform_apply_started_at"]
 
 
-@pytest.mark.parametrize("value", [1, ["t"]])
+@pytest.mark.parametrize("value", [1, ["t"], ""])
 def test_a_marker_that_isnt_a_time_or_null_is_refused(kit, tools, tmp_path, value):
     ws = Workspace({RECORD_AT: record(kit, terraform_apply_started_at=value)})
     with pytest.raises(SystemExit, match="terraform_apply_started_at isn't a time or null"):
@@ -1774,3 +1775,47 @@ def test_a_record_that_changed_before_the_first_apply_stops_it(kit, tools, tmp_p
                                client=Client(workspace=ws), work_root=tmp_path)
     assert rc == 1 and "it no longer names this run's release" in capsys.readouterr().out
     assert not [c for c in runner.calls if c["cmd"][:2] == ["terraform", "apply"]] and ws.files[RECORD_AT] == ws.later
+
+
+def test_a_state_that_exists_is_destroyed_whatever_the_record_says(kit, tools, tmp_path):
+    """The skip's safety: a record saying null with a state there (the config import wrote it, say) still gets the state destroyed."""
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit, **NEVER_APPLIED)}))
+    rc, runner, client = removal(kit, tools, tmp_path, client=client)
+    tf = [c["cmd"] for c in tf_calls(runner)]
+    assert rc == 0 and [c[-1] for c in tf if c[1:3] == ["state", "rm"]] == KEPT_HERE
+    assert [c for c in tf if c[1] == "plan" and "-destroy" in c] and [c[1] for c in tf].count("apply") == 1
+
+
+def test_a_record_marked_since_it_was_read_stops_the_skip(kit, tools, tmp_path, capsys):
+    """A bootstrap that marked the record after main read it (an apply going): the re-read before the skip sees it."""
+    ws = Swapped({RECORD_AT: prod_record(kit, **NEVER_APPLIED)})
+    ws.later = prod_record(kit, **APPLIED)
+    runner = remover(kit, state=None)
+    ws.seen = lambda: len(runner.calls)
+    rc, runner, client = removal(kit, tools, tmp_path, runner=runner, client=Client(workspace=ws))
+    out = capsys.readouterr().out
+    assert rc == 1 and "an apply started at 2026-11-24T08:00:00Z" in out and '"step": "terraform_never_applied"' not in out
+    assert runner.destroyed == ["evals", "telemetry"] and client.postgres.deletes == []
+
+
+def test_a_state_project_that_cant_be_read_stops_with_its_class_only(kit, tools, tmp_path):
+    from databricks.sdk.errors import PermissionDenied
+
+    class Refusing(Postgres):
+        def get_project(self, name):
+            raise PermissionDenied("a response body that is never printed")
+
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit, **NEVER_APPLIED)}))
+    client.postgres = Refusing()
+    with pytest.raises(SystemExit) as refused:
+        removal(kit, tools, tmp_path, runner=remover(kit, state=None), client=client)
+    assert "can't be read (PermissionDenied)" in str(refused.value) and "response body" not in str(refused.value)
+
+
+@pytest.mark.parametrize("bundle", ["core", "admin", "telemetry", "evals"])
+def test_each_bundles_kit_root_is_the_one_remove_mode_checks(kit, bundle):
+    """bundle_root decides whether a removal skips a bundle as never deployed, so every bundle's kit target must root there."""
+    text = (REPO / f"bundles/{bundle}/databricks.yml").read_text()
+    assert "root_path: ${var.kit_folder}/.bundle/${bundle.name}/${var.environment}" in text[text.index("\n  kit:\n"):]
+    root = kit["deploy"].bundle_root(REPO, bundle, {"kit_folder": "/Workspace/Users/ci", "environment": "prod"})
+    assert root == f"/Workspace/Users/ci/.bundle/cap-{bundle}/prod"
