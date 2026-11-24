@@ -369,3 +369,12 @@ differing tasks the sign-flip test catches a consistent drop before this rule, s
 The same ten gated calibrated runs, print-only, with this branch's wheel, against the second and third proofs' baselines. None of
 the ten read Worse under `f40f457`, so every rung, `verdict` and number equals the second and third proofs, line for line in
 each card.
+
+### Proof of the fix (2026-11-24 03:35 UTC, as cap-eval, session -27)
+Run `550935587128032`: the ten gated calibrated runs re-gated print-only with this branch's wheel (`+f13e0df0f9b7`, f1769ea) in a
+scratch folder under the evals bundle root (permissions read before use: cap-eval CAN_READ, cap-ci CAN_MANAGE, `admins` CAN_MANAGE
+inherited; nothing else). **Every card equals the second and third proofs' line for line** (the card fields, `verdict`, nonzero
+tasks, Δ and the interval): Safe on the six Claude Code runs with a baseline, Inconclusive on the Codex run, Incomplete
+(`no_baseline`) on the three first-of-slot runs, as committed in fc9690c. Nothing written (each run still has its one
+`harbor_gate_results` row). The folder held the one wheel and was deleted at 03:39 UTC; `jobs list-runs` from its creation lists
+only this run.
