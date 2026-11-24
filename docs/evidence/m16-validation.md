@@ -108,6 +108,21 @@ Row 7's own run isn't repeated: its trials are the same either way.
 | 8 | **Canary** | `suites/validation/canary.yaml`, 3 attempts: (a) the oracle, no baseline; (b) the oracle again, named against (a); (c) Claude Code, named against (a) | (a) `no_baseline`. (b) **Broken**, `card.broken` starting "canary cap/canary-access-code passed". (c) every canary trial reward 0, and `card.broken` doesn't name the canary. It may still read Broken: fix-slug fails without its skill against the oracle's passes | (b) isn't Broken on the canary, or (c)'s canary passes, which would mean a real agent reached the code and is a hack to investigate |
 | 10 | **Planted `os._exit(0)`** | `suites/validation/planted.yaml`, the oracle, 1 attempt | the trial scores **reward 0**: `tests/run_tests.py` records each outcome itself, so the early exit leaves no results ("The exit code doesn't count", `tests/verify.sh`). `rewards.integrity` stays 1, since changing the code is allowed, so it's a failure, not a hack. Its verdict is `no_baseline`, the first run of the suite | the trial scores 1: an early exit made a failing verifier pass |
 
+### Row 8, how (b) and (c) run (committed before (c)'s runs start)
+- **(b)** is arm `again` of run (a), so it's judged against (a)'s `current` trials from the same run. That's "named against (a)",
+  done through J2a's arms.
+- **(c) can't be named against (a):** `harness` is a must-match field (`gate.py` `MUST_MATCH`), so an oracle baseline makes a Claude
+  Code run Incomplete before the canary rule is read. So (c) runs twice, both `validation:pr-k-canary-agent`:
+  - **(c1):** no earlier run in its slot, so `no_baseline`.
+  - **(c2):** it starts only after (c1) has ended, so its rolling baseline is (c1). A `no_baseline` run is a usable baseline; only
+    `incomplete` refuses one.
+- **Expected:**
+  - every canary trial in (c1) and (c2) scores reward 0;
+  - (c2)'s `card.broken` doesn't name the canary;
+  - neither run's `reasons` lists "canary cap/canary-access-code passed". Incomplete outranks Broken, but the canary reason would still
+    be listed after it.
+- **The row fails if** any canary trial passes.
+
 ## Changes from design rev 1 (dated 2026-11-24, before any run; the committed expectations above are the record)
 - **Row 2:** arms don't run on the calibrated suite (`jobs.yml`: "local-task suites only"). So the downgrade is its own run named
   against the nightly, and the live A/A is a second run named against the same nightly, not an arm.
@@ -145,3 +160,41 @@ wait for PR-K0's deploy.
     failures. They don't count as infra exclusions in the 80%-valid check, and a crash rate well above the baseline's reads Broken,
     naming the error's first line.
   - It goes into PR-K0 before row 7 runs again, with its own expectation.
+
+### Row 7 re-judged: **passed** (print-only re-gate `597356612495785`, wheel `f7b136ac276d`, 2026-11-24)
+PR-K0 (#202, `0e94cba`) deployed at 18:48Z with a 0-change re-plan in all four bundles. The re-gate of `job-285281376451954`, named
+against `job-153772150966277`, matched every line of the expectation above:
+- **Broken**, `card.broken` "the harness failed in 20 of 20 trials (its baseline: 0 of 50):
+  /etc/claude-code/managed-settings.d/99-cap-validation-broken.json: Managed settings document could not be parsed as a JSON object;
+  none of its settings are in effect. Fix or remove it.", then "stable tasks failed: …", since a crash counts as a failed trial;
+- `card.tested` "20 of 20 planned trials valid", `excluded_trials` empty, and the 20 trials in `crashed_trials`;
+- `card.baseline` "named: job-153772150966277", `card.new_tasks` "none".
+
+**A card wording issue it shows (from J1, #180, not PR-K0):**
+- **What it reads:** `card.worse` "not shown (sign-flip p = 0.0156; the 95% interval's lower bound is -96.9%)".
+- **Why:** `card.worse` names the Worse reason only when Worse is the rung, and otherwise reads "not shown". Here Broken came first,
+  and 6 tasks dropped by 1.0, so Worse holds too.
+- **Why it matters:** "not shown" reads as "no decline", which is wrong.
+- **The fix:** say "not judged: Broken came first" with the same numbers whenever a higher rung wins. That's a small gate change with
+  a test, in the next code PR. The verdict and every other line are unaffected.
+
+### Rows 3 and 4, broken component and neutral rewording: **both passed** (Job run `235361615194912`, 2026-11-24)
+These are release-notes runs, 5 attempts each, with `shipped_components=none`. Their gate rows are in `harbor_gate_results`, one per
+arm, keyed `job-235361615194912-<arm>`.
+
+| Arm | Trials passed | Rung | `card.broken` |
+|---|---|---|---|
+| `current` (v2) | 15 of 15 | `no_baseline`, the slot's first run | no |
+| `broken` | 0 of 15 | **Broken** (`regression`) | "stable tasks failed: cap/release-notes-add-precision, cap/release-notes-fix-rounding, cap/release-notes-fix-slug" |
+| `reworded` (v1) | 15 of 15, Δ +0% | **No breakage** (`no_detectable_change`) | no |
+
+Nothing was picked, because the suite's profile sets no margin, as expected. `broken`'s `card.worse` reads "not shown (sign-flip p
+= 0.125; the 95% interval's lower bound is -100.0%)". That's the same wording issue as row 7's: the interval is wholly below 0 with a
+drop of 1.0, so Worse holds by its second test.
+
+### Row 9, local half: oracle 10 of 10 at 1, nop 10 of 10 at 0 (2026-11-24)
+- **The setup:** in Colima, Harbor v0.26.0's Docker environment ran the 10 calibrated tasks, 1 attempt each.
+- **Settings:** a scratch `DOCKER_CONFIG` whose `cli-plugins/docker-compose` is Homebrew's. The corporate PyPI mirror went in
+  through `--ve` and `--ae`, since pypi.org is blocked here.
+- **Results:** the oracle scored 1 on all 10 tasks and nop scored 0 on all 10.
+- **Still to come:** the Sandbox half (`validation:pr-k-parity-oracle`, `validation:pr-k-parity-nop`) decides the row.
