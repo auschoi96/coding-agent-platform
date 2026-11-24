@@ -29,10 +29,14 @@ had seen Haiku 4.5's `400`s as a fallback in M6, without the cause.
 | `claude-haiku-5-5` | 200, `end_turn` |
 | `claude-haiku-4-5` | 400, "adaptive thinking is not supported on this model" |
 
-The gateway's Anthropic route takes a model service's UC name only. `system.ai.databricks-claude-sonnet-5` doesn't exist as a
-service, and the bare `databricks-claude-sonnet-5` is "no longer available. Use Unity Catalog model services". The `system.ai`
-services are named `claude-*` (`ai-gateway list-model-services --parent schemas/system.ai`). The bundle's destinations name the
-models (`models/system.ai.databricks-claude-*`).
+**The names, observed in this session and not saved to a file.** The gateway's Anthropic route took a model service's UC name. The
+two other forms tried were refused:
+- `system.ai.databricks-claude-sonnet-5`: "does not exist";
+- the bare `databricks-claude-sonnet-5`: "no longer available. Use Unity Catalog model services".
+
+The `system.ai` services are named `claude-*` (`ai-gateway list-model-services --parent schemas/system.ai` listed 61, 13 of them
+Claude). The bundle's destinations name the models (`models/system.ai.databricks-claude-*`). The saved file records each response's
+stop reason or error text, not its HTTP code: the 200s are inferred from a parsed reply, and the 400 matches the usage rows.
 
 ## What changed
 - **Austin's choice** (2026-11-24, to the eval session): "fallback to sonnet 5, haiku 5 or opus 5". There's no Haiku 5 in
@@ -50,10 +54,17 @@ models (`models/system.ai.databricks-claude-*`).
 - **The 52 `400`s from Haiku 5.5 itself** ("`thinking.type.enabled` is not supported … use `thinking.type.adaptive`") come from a
   client sending the older thinking form. That's for the eval session to trace (Harbor's agent settings or the trial's Claude Code), not
   a fallback question.
+- **Shared fallback:** `coding_default` and `coding_fast` now fall back to the same model, so its rate limits are shared. While
+  Haiku 5.5 is rate-limited, small-model calls cost Sonnet 5's price. Austin's three options were all larger models, so that cost was
+  accepted.
 - **Fallback trials:** they're still left out by the gate. A heavily rate-limited run can still read Incomplete, which is the eval
   session's to tune (concurrency).
 
 ## Checks
 - `ops/tests` pass locally (404, the full suite).
-- **Plans:** this PR's dev bundles plan (CI) shows `core` updating `model_services.coding_fast` only. The merge deploys it, followed by the
-  required 0-change re-plan.
+- **Plans:**
+  - This PR's dev bundles plan (CI) shows `core` updating `model_services.coding_fast`, and the usual three harbor Jobs'
+    `--kit-commit` updates in evals.
+  - Its Terraform plan (terraform-workspace #177) replaces `databricks_file.change_manifest`. `model_services*.yml` is named in the
+    change manifest (`clients.tf`), so a model change publishes a new manifest, which starts `cap-evals-on-change`.
+  - The merge deploys both, and each is followed by its required 0-change re-plan.
