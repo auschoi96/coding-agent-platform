@@ -1043,6 +1043,12 @@ rev 2, with the coach's changes to rev 1.
   - **A removal re-run after the purge:** if the project was purged but the record's delete failed, and the field holds a time, a
     re-run stops at the state endpoint for good. That predates this PR, and it's in `docs/plan.md`'s follow-ups.
   - **A malformed record blocks removal:** every record cap-deploy or reopen writes is accepted, so only a hand edit makes one.
+  - **`init` can write, in a dry run too** (found in the coach's proof check; it predates this PR). The pg backend's `init` creates
+    the state schema, `public.global_states_id_seq`, the states table and its index when they're missing
+    (`internal/backend/remote-state/pg/backend.go:105-145` @v1.17.1), and cap-deploy doesn't pass the `skip_*` options. So every
+    stage's `init`, in any mode, can create them in `cap-tfstate`. Remove's "writes nothing" holds for the workspace, not for that
+    database. By that source, step 4's dry run below made them, which wasn't checked. Its `state list` ran after that `init` and still
+    found no state, and the real removal purged the project.
 
 ### Tests
 - **`ops/tests/test_deploy.py`:**
@@ -1095,7 +1101,9 @@ rev 2, with the coach's changes to rev 1.
 Scratch files: `~/.cap-dev/tmp/m17/reopen-proof/` (`proof.sh`, every run's output, each record read with its SHA-256).
 - **The releases:**
   - B = `5bede4b` (#197's head, anchor `1e9c532a…`), whose install v4 held, `finished`;
-  - C = `f79441f` (this PR's head, anchor `c910d2f7…`), built and verified locally (717 files).
+  - C = `f79441f` (this PR's head, anchor `c910d2f7…`), built and verified locally (719 files).
+- **The go:** Austin gave one go for all six steps. Each dry run was read by me, seconds before its removal, not by Austin. Clean room
+  4a gets a go per destructive step.
 - **1. C refused against B's record.**
   - Prepare C (`409489274642143`): no TODO, FIX or STOP, and C stored.
   - Remove's dry run with C (`1087428778954710`) ended RUN_EXECUTION_ERROR with `refused`: "environment prod's install is release
@@ -1116,21 +1124,33 @@ Scratch files: `~/.cap-dev/tmp/m17/reopen-proof/` (`proof.sh`, every run's outpu
   - **evals and telemetry: `root_exists: false`, "no bundle root: never deployed", not even validated;**
   - **`terraform_never_applied`**: "no state was ever written, and the install record says Terraform never applied";
   - admin would delete 2, core 19 (`cap_tfstate_project` unbound and deleted last), the project and the record.
-  - **A listing after it:** the evals and telemetry roots absent, admin's and core's there. The dry run made no root.
+  - **A listing after it** (`workspace get-status` as the admin, run straight after the dry run): the evals and telemetry roots
+    absent, admin's and core's DIRECTORY. The dry run made no root.
+    - This read is in the session's log only; `proof.sh` didn't save it to a file. The loop printed "absent" on any error, so
+      admin's and core's DIRECTORY in the same loop is what shows the read worked.
+    - The empty `.bundle/<name>` parents weren't listed. C's install has since remade the roots, so neither can be read again.
+      Before clean room 4a, `proof.sh` gets a `roots` command that writes its listing to a file.
 - **5. C's partial install removed** (`974362059451939`), SUCCESS:
   - evals and telemetry skipped (no root), Terraform skipped (never applied);
   - admin destroyed ("Destroy: 1 deleted"), core unbound then destroyed, both roots gone;
   - the project purged, the record deleted.
-  - Afterwards the record "doesn't exist", and all four roots are absent.
-- **6. The notebook's install of C, on the empty workspace** (notebook run `405828137646741`, Job run `336133802796624`, 333 s).
-  No row was a TODO, FIX or STOP:
-  - the record written `started`;
-  - core 20 and admin 2 created;
-  - Terraform imported the published config (`f2c02979-…`), planned 99 creates and the config's update, **wrote
-    `terraform_apply_started_at` (17:03:58Z) just before its apply**, applied, and its final plan was "No changes";
-  - telemetry 8 and evals 24 created, both re-plans all skip;
-  - the record `finished`, and install's record row "release c910d2f792e2, finished".
-  - **This closes #190's open item:** the notebook's install, alone, ran a fresh install to finished.
+  - Afterwards the record "doesn't exist" (`record-after-c-remove.json`), and the same `get-status` loop read all four roots as
+    absent (the session's log, as above).
+- **6. The notebook's install of C** (notebook run `405828137646741`, Job run `336133802796624`; 333 s of the notebook's watch, the
+  Job's run 320 s).
+  - **What it started from:** none of the kit's deployed objects. The bootstrap's own stayed, as after #193: the identities,
+    `cap_ops`, `cap_secrets`, the inputs, the published config and the Job.
+  - **The widgets** kept `confirm=yes` and an `adopt` value from earlier runs. Neither changed a row. Install checks without writing,
+    and `confirm` acts only when prepare writes (`step1_access`, `env_inputs`). `adopt` acts only on an SP with no record, and all
+    four had one (ALREADY).
+  - **What it did**, with no row a TODO, FIX or STOP:
+    - the record written `started`;
+    - core 20 and admin 2 created;
+    - Terraform imported the published config (`f2c02979-…`), planned 99 creates and the config's update, **wrote
+      `terraform_apply_started_at` (17:03:58Z) just before its apply**, applied, and its final plan was "No changes";
+    - telemetry 8 and evals 24 created, both re-plans all skip;
+    - the record `finished`, and install's record row "release c910d2f792e2, finished".
+  - **This closes #190's open item:** the notebook's install, alone, ran an install with no kit objects deployed to finished.
 - **Token scans:** 0 token-like strings in every cap-deploy log and the install's full notebook output (`nbout-405828137646741.json`).
 - **The Job's runs afterwards** (`job-runs-after-198.json`): 8, which are the 6 before plus C's prefix and C's install.
 - **Afterwards:**
