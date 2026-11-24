@@ -43,8 +43,8 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 | `cap-trial` | Workspace and SQL access. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the services (the kill switch removes it), `READ VOLUME` on `cap_images`, `SELECT` on `cap_evals.eval_fixture_discounts`, `CAN USE` on the `cap-evals` warehouse. Nothing else. Eval trials run as it, so an agent under test can call the models but can't reach the kit's data (`docs/gaps.md`, gap 76). |
 | `cap-provisioning` (optional, for rollout with MDM, step 8) | Workspace access only. `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services. Its secret is limited to the `ai-gateway:read` and `unity-catalog:read` scopes, which can read the config and list models but can't call a model (checked: inference requests fail with 403). |
 | The command center app's service principal (created with the app in step 3) | `USE CATALOG`, plus `USE SCHEMA` and `READ_METADATA` on `cap_gateway`: enough to list the org services and read who can call them, not to call them. Everything else the app reads, it reads as the admin who opens it. |
-| Your developers (`KIT_DEVELOPERS`) | `USE CATALOG`, `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8), and `USE SCHEMA` and `READ VOLUME` on the skills schemas (to download published skills). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
-| Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG`, plus `SELECT` on the usage and session views and the eval tables (not the transcripts: Terraform `transcript_readers`, empty by default). |
+| Your developers (`KIT_DEVELOPERS`) | `USE CATALOG` (added in step 4 where it's missing, never by Terraform), `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8), and `USE SCHEMA` and `READ VOLUME` on the skills schemas (to download published skills). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
+| Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG` (as for developers), plus `SELECT` on the usage and session views and the eval tables (not the transcripts: Terraform `transcript_readers`, empty by default). |
 
 **What it creates:**
 - In the kit catalog:
@@ -575,6 +575,16 @@ Read `~/cap-tfplan.txt` before you apply it: a first install only creates. Then 
 ```bash
 terraform -chdir=infra/terraform/workspace apply -no-color $HOME/cap-tfplan > $HOME/cap-tfapply-output.txt 2>&1; echo "apply exit: $?"
 terraform -chdir=infra/terraform/workspace plan -no-color -detailed-exitcode > $HOME/cap-tfplan2-output.txt 2>&1; echo "second plan exit: $?"
+```
+
+Then give your developers and readers `USE CATALOG` on the kit catalog where they lack it, in the same terminal. Terraform doesn't grant
+it: a Terraform grant on your catalog would replace whatever else each of them holds there. This block only adds, and never removes:
+
+```bash
+terraform -chdir=infra/terraform/workspace output -json catalog_users | jq -r '.[]' | while IFS= read -r p; do
+  has=$(databricks grants get-effective catalog $KIT_CATALOG --principal "$p" -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("USE_CATALOG") != null or index("ALL_PRIVILEGES") != null')
+  if [ "$has" = true ]; then echo "$p: has USE CATALOG"; else databricks grants update catalog $KIT_CATALOG --json "{\"changes\": [{\"principal\": \"$p\", \"add\": [\"USE_CATALOG\"]}]}" >/dev/null && echo "$p: granted USE CATALOG"; fi
+done
 ```
 
 The `PGPASSWORD` token lasts an hour; if more has passed, run its line from the first block again. If the apply fails creating a table,

@@ -53,6 +53,14 @@ Run with a clean environment: developer shells export `DATABRICKS_*`, which reta
 
 The SPs are the admin's (Bootstrap, above): this module looks them up and grants the access below.
 
+**`USE_CATALOG` for people and groups isn't this module's.** The developers, readers and trace writers it grants something to need
+`USE_CATALOG` on the kit catalog, which is the adopter's. A `databricks_grant` there is authoritative for its principal: its create
+removes every other privilege the principal holds on the catalog, and the plan shows only a create. On the scratch workspace the first
+apply took the admin's `ALL_PRIVILEGES` and `MANAGE` (M17 PR-2a-6). So output `catalog_users` lists them, and cap-deploy adds
+`USE_CATALOG` where it's missing, add-only. On the CLI path that's step 4's block in `docs/quickstart.md`. The old
+`databricks_grant.catalog_users` instances are forgotten by a `removed` block, so their grants stay. Dev's CI applies this module
+directly, so until PR-6b moves dev to cap-deploy, a new dev principal's `USE_CATALOG` is the admin's to add.
+
 | Principal | Purpose | Access |
 |---|---|---|
 | `cap-ci` | Deploys everything: `bundles/core` (so it owns the schemas, model services and the state project), Terraform and the other bundles, from CI | The access listed under CI, below. Lakebase role on `cap-tfstate` (it creates the project in `bundles/core`; see CI, below). In the kit's own workspace its OAuth secret is UC secret `cap_secrets.cap_ci_oauth`; in an installation, keep it where `docs/quickstart.md` step 1 says (a password manager or the CI secret store). |
