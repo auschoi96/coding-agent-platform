@@ -336,8 +336,8 @@ lists only this run. Likewise for the second proof: only run `1052013675915164` 
 Austin: "We don't have time to wait 14 nights, let's quickly simulate this to test the evaluations."
 
 ### The replay
-`~/.cap-dev/tmp/m16-lane/sim/sim.py` (SHA-256 prefix 0905a1258c87; its output `sim-out.json`, 13e15a637178, holds every number
-below) runs gate.py's own `differences`, `stable_failures` and `ladder` on the 404 trials of the 8 gated Claude Code calibrated runs
+`~/.cap-dev/tmp/m16-lane/sim/sim.py` (SHA-256 prefix 959005d63afb; its input `trials.json`, 28bd195940d1, and its output
+`sim-out.json`, 53c1755606c6, which holds every number below) runs gate.py's own `differences`, `stable_failures` and `ladder` on the 404 trials of the 8 gated Claude Code calibrated runs
 (`harbor_trial_usage`; 0 hack verdicts after the re-scan), with the calibrated profile's anchors. It spends no model tokens. It
 compares the gate as merged (`f40f457`) with this branch's (`gate_fix.py`, a copy of this branch's gate.py), at margin 0.10 and with
 no margin, on three seeds. It replays nights two ways:
@@ -357,15 +357,16 @@ no margin, on three seeds. It replays nights two ways:
 | Every task 10% / 20% / 40% worse | 41.5–43.0% / 81.5–84.0% / 99.5–99.8% | 40.5–42.3% / 81.3–83.8% / 99.5–99.8% |
 | Four usual passers mostly failing (the verifier's M1 shape) | 80.8% to 82.7% | the same |
 
-**Every false alarm as merged was Worse by "the whole interval below 0"**, never by the sign-flip test or Broken. On each of those
-nights the same four tasks had dipped: those the suite almost never passes (adaptive-rejection-sampler 25%, dna-insert 5%,
-polyglot-c-py 8%, polyglot-rust-c 5%). Four one-pass dips with six unchanged tasks put the interval just below 0 for a mean drop of
-about 3 points.
+**Every false alarm as merged was Worse by "the whole interval below 0"**, never by the sign-flip test or Broken: 316, 269 and 308
+alarms on the three seeds' watches (`false_alarms_as_merged`). On every one, the same four tasks fell: those the suite almost never
+passes (adaptive-rejection-sampler 10 of 40, dna-insert 2 of 40, polyglot-c-py 3 of 40, polyglot-rust-c 2 of 39). The night's mean
+drop was 3.6 to 3.7 points (2.3 to 8.1): with six unchanged tasks pinning the spread, small dips on those four put the interval
+just below 0.
 
 **Limits.** Per-task draws keep a task's same-night trials together but lose any effect that hits all tasks on one night; the
 whole-night replay keeps it, but it has only 8 nights, so its 280 comparisons aren't independent. The 8 runs span two Harbor
-versions (c23909f and v0.26.0), which the gate's slot would keep apart, and the replay pools them. Pass rates come from 36 to 40
-trials per task. Margins 0.10 and none are replayed, on this one suite; no multi-task suite without a margin is.
+versions (5 before v0.26.0, with no version label, and 3 on v0.26.0; `harbor_version` in the output), which the gate's slot would keep
+apart, and the replay pools them. Pass rates come from 36 to 40 counted trials per task. Margins 0.10 and none are replayed, on this one suite; no multi-task suite without a margin is.
 
 ### The fix (this branch)
 The interval half of Worse now counts with 5 or more differing tasks, as before, or with fewer and a drop of at least the margin
@@ -394,3 +395,16 @@ tasks, Δ and the interval): Safe on the six Claude Code runs with a baseline, I
 (`no_baseline`) on the three first-of-slot runs, as committed in fc9690c. Nothing written (each run still has its one
 `harbor_gate_results` row). The folder held the one wheel and was deleted at 03:39 UTC; `jobs list-runs` from its creation lists
 only this run.
+
+### Proof of the final rule (2026-11-24 03:44 UTC, as cap-eval, session -27)
+Run `459591866571797`: the ten gated calibrated runs re-gated print-only with the wheel built at 68ce0d1 (`+bbf9ceb791ce`), in a
+scratch folder under the evals bundle root (permissions read before use: cap-eval CAN_READ, cap-ci CAN_MANAGE, `admins` CAN_MANAGE;
+nothing else). **Every card equals the second and third proofs' line for line**, as committed in fc9690c: Safe on the six Claude Code
+runs with a baseline, Inconclusive on the Codex run, Incomplete (`no_baseline`) on the three first-of-slot runs. Nothing written.
+The folder held the one wheel and was deleted at 03:47 UTC; `jobs list-runs` from its creation lists only this run.
+
+### Reviews
+| When (2026-11-24 UTC) | Reviewer | On | Verdict |
+|---|---|---|---|
+| after f1769ea | verifier (fresh) | the first draft and the replay | wrong: requiring the big drop on any number of tasks lost a real 5-task drop (sign-flip p 0.0625, interval below 0); the evidence's numbers came from several ad-hoc runs, not sim.py; no limits paragraph; BIG_DROP unreplayed without a margin. All taken: the five-or-big rule, a test for the 5-task case, one script and output for every number, the limits, the comment |
+| after 68ce0d1 | verifier | the final rule and evidence | ready: gate_fix.py is byte-identical to the branch's gate.py, every table cell matches sim-out.json, 495 tests and ruff clean. Two claims weren't in the output (which rule raised the false alarms, and the drop's size); added to sim.py and re-run, with the runs' Harbor versions |
