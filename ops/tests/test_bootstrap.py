@@ -704,7 +704,8 @@ IDENTITY_STEPS = ["sp cap-ci", "sp cap-probe", "sp cap-eval", "sp cap-trial", "a
 
 def prepared(ws, kit, **widgets):
     ready(ws, kit)
-    widgets.setdefault("confirm", "yes")  # PR-4a-3's config confirm; its own tests leave it out
+    widgets.setdefault("confirm", bootstrap.confirm_word(kit["anchor"], widgets.get("env", "prod"), widgets.get("catalog", CATALOG),
+                                                         widgets.get("trace_table", "")))  # this run's word; its own tests pass others
     widgets.setdefault("warehouse", "wh1")  # typed, never defaulted
     return run(ws, release=kit["anchor"], source=notebook(kit), **widgets)
 
@@ -1340,6 +1341,84 @@ def test_a_trace_table_that_account_users_already_read_needs_no_grant_and_no_con
     out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")
     assert [results[f"access {n}"] for n in ("other_catalog", "other_catalog.traces", OTHER_TRACE)] == ["ALREADY"] * 3
     assert not [k for k in ws.grants if k[1].startswith("other_catalog")] and out["preflight"]["14"] == "OK"
+
+
+def accept_word(kit_or_anchor, env="prod", trace="", catalog=CATALOG) -> str:
+    """prepare's confirm word (PR-4a-7) for a release, an environment and a trace table."""
+    anchor = kit_or_anchor if isinstance(kit_or_anchor, str) else kit_or_anchor["anchor"]
+    return bootstrap.confirm_word(anchor, env, catalog, trace)
+
+
+def test_the_word_names_the_release_the_environment_and_a_trace_table_outside_the_kits_catalog():
+    a = "1a2b3c4d5e6f" + "0" * 52
+    assert bootstrap.confirm_word(a, "prod", CATALOG, "") == "accept 1a2b3c4d5e6f for prod"
+    assert bootstrap.confirm_word(a, "prod", CATALOG, f"{CATALOG}.default.spans") == "accept 1a2b3c4d5e6f for prod"
+    assert bootstrap.confirm_word(a, "staging", CATALOG, OTHER_TRACE) == f"accept 1a2b3c4d5e6f for staging and {OTHER_TRACE}"
+
+
+@pytest.mark.parametrize("stale", [
+    "yes",  # left by an earlier run, or typed from habit
+    "accept " + "b" * 12 + " for prod and " + OTHER_TRACE,  # another release's
+    "for staging",  # filled in below: another environment's
+    "and another_catalog.traces.spans",  # filled in below: another table's
+    "without the table",  # filled in below: the word without its trace part
+])
+def test_a_yes_or_another_runs_word_accepts_nothing(ws, kit, stale):
+    stale = {"for staging": accept_word(kit, "staging", OTHER_TRACE), "and another_catalog.traces.spans": accept_word(kit, trace="another_catalog.t.s"),
+             "without the table": accept_word(kit)}.get(stale, stale)
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm=stale)
+    stop = out["rows"][-1]["detail"]
+    assert results["stopped"] == "STOP" and f"type `{accept_word(kit, trace=OTHER_TRACE)}` in confirm" in stop
+    assert "differs from dev's" in stop and "is in another catalog" in stop
+    assert not [k for k in ws.grants if k[1].startswith("other_catalog")] and results[f"access {OTHER_TRACE}"] == "TODO"
+    assert not any((inbox(ws) / "config/prod" / n).exists() for n in bootstrap.INPUT_FILES)
+    row = next(r for r in out["rows"] if r["step"] == "confirm")
+    assert row["result"] == "TODO" and f"`{stale}`" in row["detail"] and ("a yes counts for nothing" in row["detail"]) == (stale == "yes")
+
+
+def test_the_word_accepts_the_grants_and_the_config_and_the_rows_say_so(ws, kit):
+    w = accept_word(kit, trace=OTHER_TRACE)
+    prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")  # identities made; the inputs stop
+    out, results = checked(ws, kit, trace_table=OTHER_TRACE)
+    assert f"type `{w}` in confirm" in next(r["detail"] for r in out["rows"] if r["step"] == "trace access")
+    assert f"type `{w}` in confirm" in next(r["detail"] for r in out["rows"] if r["step"] == "config changes")
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm=w)
+    assert "stopped" not in results and results["config changes"] == "OK"
+    assert next(r["detail"] for r in out["rows"] if r["step"] == "config changes").startswith(f"confirmed by `{w}`: ")
+    for n in ("other_catalog", "other_catalog.traces", OTHER_TRACE):
+        row = next(r for r in out["rows"] if r["step"] == f"access {n}")
+        assert row["result"] == "DONE" and row["detail"].endswith(f"(accepted by `{w}`)")
+    assert results["access system.lakeflow"] == "ALREADY" and results["trace table outside"] == "OK"  # kit.yaml's naming it, too
+    assert next(r["detail"] for r in out["rows"] if r["step"] == "trace table outside").startswith(f"confirmed by `{w}`: ")
+
+
+def test_a_trace_table_outside_the_kits_catalog_waits_for_the_word_even_when_cap_ci_already_reads_it(ws, kit):
+    """The coach's case: cap-ci reads the table through a group or an earlier grant, so no grant waits, but a kit.yaml naming it
+    would still have the kit's views copy another catalog's prompts. Its first write waits for the word."""
+    ws.everyone["other_catalog"] = {"USE_CATALOG", "USE_SCHEMA", "SELECT"}
+    prepared(ws, kit)  # the config stored; no trace table typed
+    (inbox(ws) / "config/prod/kit.yaml").unlink()
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="yes")
+    stop = out["rows"][-1]["detail"]
+    assert results["stopped"] == "STOP" and stop.startswith(f"kit.yaml would name the trace table {OTHER_TRACE}, which is outside")
+    assert f"type `{accept_word(kit, trace=OTHER_TRACE)}` in confirm" in stop and "differs from dev's" not in stop
+    assert not (inbox(ws) / "config/prod/kit.yaml").exists()
+    out, results = checked(ws, kit, trace_table=OTHER_TRACE)
+    assert results["trace table outside"] == "INFO" and f"`{accept_word(kit, trace=OTHER_TRACE)}`" in next(
+        r["detail"] for r in out["rows"] if r["step"] == "trace table outside")
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm=accept_word(kit, trace=OTHER_TRACE))
+    assert "stopped" not in results and results["trace table outside"] == "OK" and results["input kit.yaml"] == "DONE"
+    assert OTHER_TRACE in (inbox(ws) / "config/prod/kit.yaml").read_text() and not [k for k in ws.grants if k[1].startswith("other")]
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")  # stored: nothing waits any more
+    assert "stopped" not in results and "trace table outside" not in results and results["input kit.yaml"] == "ALREADY"
+
+
+def test_a_trace_table_in_the_kits_catalog_needs_no_word_for_itself(ws, kit):
+    prepared(ws, kit)
+    (inbox(ws) / "config/prod/kit.yaml").unlink()
+    ws.known_tables.add(INSTALL_TRACE)
+    out, results = prepared(ws, kit, trace_table=INSTALL_TRACE, confirm="")
+    assert "stopped" not in results and "trace table outside" not in results and results["input kit.yaml"] == "DONE"
 
 
 def test_a_grant_you_cant_make_is_a_fix_with_the_command_for_who_can(ws, kit):
