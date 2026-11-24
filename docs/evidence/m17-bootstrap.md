@@ -812,3 +812,160 @@ count 0. That was printed, not saved to a file; install 1's "made" row agrees. R
 - **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`,
   and `config/prod/` the four inputs and `identities.json`. **The Job stays** for PR-4b-2's proof, which resets and starts it. It goes
   on the scratch workspace's removal list.
+
+## PR-4b-2: install starts cap-deploy and watches it
+After 4b-1's Job is ready, `install` runs it. Design: `~/.cap-dev/tmp/m17/pr4b-design.md` rev 2, with the coach's required items.
+
+**What install now does:**
+- **Start, or reattach:** `jobs/runs/list` with `active_only` first. A run already going is watched, and no second one is started:
+  one running or ending before one queued behind it, then the earliest. The coach required this: a notebook that stopped while
+  watching must not lead to two deploys of the same plan. With none going, `jobs/run-now`. "Queued" covers QUEUED, PENDING, BLOCKED
+  and every WAITING state (WAITING_FOR_RETRY too).
+  - A run that's TERMINATING is watched to its end, not followed by a new one: install reports that run, and the admin runs install
+    again for another.
+  - `runs/list` then `run-now` isn't atomic. Two installs at once could both start a run; the second queues (one run at a time) and
+    plans the same release, so it deploys nothing.
+  - Only `runs/list`'s first page is read. With one run at a time and the rest queued, more than a page of active runs isn't
+    expected.
+- **Watch:** `jobs/runs/get` every 10 s for the first minute, then every 30 s, until the run has ended (TERMINATED, SKIPPED or
+  INTERNAL_ERROR), for at most the Job's timeout plus 15 min (`WATCH_MARGIN`), so a run the Job itself times out is seen to end. Past
+  that, install stops and says to run it again, which reattaches.
+- **cap-deploy's steps:** read from the task run's `jobs/runs/get-output` logs, one row per JSON line that has a `step`. Nothing else
+  in the log is shown (pip's lines, for example). Each row's fields are cap-deploy's own (counts and keys, never values), with
+  `changes` and `tail` cut to five and the rest counted. `refused` is a STOP row with cap-deploy's reason, and a step with `ok: false`
+  is a FIX row. A log the Jobs API cut (`logs_truncated`) gets an INFO row.
+  - **What can reach a row besides counts and keys:** the identity and the anchor (`start`), bundle variable names (`values`), the
+    Lakebase endpoint's host (`terraform_state`, not a secret), and a failed command's last five lines (`tail`, which cap-deploy has
+    already scrubbed of the token and the Lakebase credential), which can name resource values. Rows are capped at 600 characters.
+- **The run's release:** cap-deploy's `start` step names the release it deployed. If that isn't the one typed here, it's a FIX row,
+  and **install stops**, even when the run succeeded: the run was going before install reset the Job, so this release isn't installed.
+  A log with no `start` step (cut, or a crash before cap-deploy's first line) stops it too: which release ran can't be told.
+- **The result:** one row with the run's termination code and how long it took. Anything but SUCCESS stops install, after the steps
+  and the record row are shown. So does a success for another release (above).
+- **The install record row:** read as the admin, by PR-4a-6's `install_of`. A record of another release is a FIX row (the one-shot
+  rule refuses it). Otherwise it's OK when the record is `finished`, or is anything after a failed run (it says which). **After a
+  successful run, any FIX here stops install:** the record missing or unreadable, another release's, or still `started`. A good
+  install ends with this release's record `finished`.
+
+### Tests (`ops/tests/test_bootstrap.py`, 154 in all, 11 more; 4b-1's tests now see the run start)
+- **install starts the Job** and shows the rows in order (run, cap-deploy's steps, result, record). The change keys are cut to five
+  plus a count, pip's line isn't shown, and the waits are 10 s each in the first minute.
+- **A run already going** is watched, and no second run is started.
+- **A refused run** shows cap-deploy's reason as a STOP row, then the result, the record row and the stop.
+- **A run that outlasts the watch:** install stops after 75 min of fake time, with 30 s waits after the first minute and no second
+  run.
+- **A reattached run of another release** (TERMINATING) and **a record of another release** are FIX rows, and install stops though
+  the run succeeded. A record of another release after a good run of this one stops it too.
+- **A successful run that leaves the record `started`** stops install, and so does **a successful run whose log has no `start`
+  step**.
+- **A run going** is watched before one waiting behind it (WAITING_FOR_RETRY, whose start time is 0).
+- **A cut log** gets its INFO row.
+- `step_row`, `run_state`'s older fields, and `deploy_steps` dropping non-step JSON.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/job-proof/mutants-4b2.txt`), each caught:
+  - the reattach removed: 1 test fails;
+  - success assumed: 1 fails;
+  - every JSON line shown: 1 fails;
+  - the record's release not compared, or the run's release not compared: 1 fails each;
+  - runs ordered by start time alone: 1 fails;
+  - another release's successful run not stopping install: 1 fails;
+  - a record FIX after a good run not stopping it: 2 fail;
+  - a run whose log has no `start` step accepted: 1 fails.
+  - The deadline isn't probed: removing it hangs its test rather than failing it.
+
+### Proof (needs Austin's go for each step, in order)
+1. The scratch workspace's cleanup, by the removal lists in `docs/evidence/m17-cap-deploy.md`.
+2. `install` on a fresh install there: every stage creates and re-plans to nothing, and the record becomes `finished` (the first live
+   `finished` write). Then `install` again: all skip, a new run, the record unchanged.
+3. The acceptance run (-27's spec), with Austin's choice on its rows in the append-only eval tables.
+
+The proof confirms on the real API (the verifier's list):
+- `runs/list` with `job_id` and `active_only`;
+- `run-now`'s `run_id`;
+- `runs/get`'s `tasks[].run_id` and `status.termination_details.code` (SUCCESS, RUN_EXECUTION_ERROR);
+- `runs/get-output`'s `logs` holding the wheel task's stdout.
+
+It also reattaches once, to a run started before a reset, and checks the release rows.
+
+**What this proof shows, and what it doesn't (the verifier's reading):**
+- **Shown:** install's Job reset, its start, its watch, its rows from cap-deploy's output, its stop on a failed run, its record row, and
+  its reattach to a run already going (installs 1 to 3).
+- **Shown by cap-deploy's bootstrap from a one-time submit, not by install:** a fresh install's creates after admin, #192's live
+  config import, and #187's first live `finished` write.
+- **Not shown:** install itself running a fresh install, every stage creating, through to the record `finished`. Install 1 stopped at
+  Terraform, and installs 2 and 3 found the install already finished. That's still open, for the re-open follow-up and clean room 4a.
+
+**Step 1, the cleanup:** done by #193's remove mode (2026-11-24; `docs/evidence/m17-cap-deploy.md`, "PR-2a-4"). Afterwards the
+admin's `USE_CATALOG` was restored, and prepare (run `652231591701241`, on release `ca3c5cb`, anchor `fb0c7e5d…`) showed no FIX, TODO
+or STOP. Pre-flight 3 was OK on all four rows (no `cap_*` schemas). Raw outputs: `~/.cap-dev/tmp/m17/fresh-proof/`.
+
+**Step 2, install 1** (notebook run `381755952316804`, Austin's go with the removal's: "afterwards #190's fresh-install proof"):
+- "cap-deploy-prod: job 512965621890758, reset to this release's spec", access OK, then "run 748581383197573 of job
+  512965621890758 started". So the real API confirmed `run-now`'s `run_id`, `runs/get` until the end, the task's `run_id`, and
+  `runs/get-output`'s `logs` holding cap-deploy's stdout: its steps are the rows.
+- cap-deploy: the release checked (717 files); the install record written `started` (none before: the first install of this record);
+  **core 20 creates**, deployed, re-plan 20 skip; **admin 2 creates**, deployed, re-plan 2 skip, the app ACTIVE and SUCCEEDED from
+  the bundle's source.
+- **Terraform stopped at `terraform_state_list`:** "No state file was found!", exit 1. The kit's coding-agent config was still
+  published, so #192's import listed the state, and on a new pg schema Terraform 1.17.1 answers that way. It was a bug in #192 that
+  its fake runner didn't show (it always answered exit 0), **fixed by #195** (`a53cc27`): only the import reads a missing state as
+  empty.
+- **install then did as designed:** the result row `RUN_EXECUTION_ERROR, after 302 s`, the record row (`started`, this release), and
+  a STOP ("didn't deploy this release"). Termination code `RUN_EXECUTION_ERROR` is confirmed on the real API. 0 token-like strings in
+  the notebook's rows or cap-deploy's output (`output-748581383197573.json`).
+- Left on the workspace: core's 20 objects and the app, from this release, and the record `started` by it.
+
+**The unblock, Austin's go (2026-11-24, "Yes, unblock with the submit"):**
+- **The re-open:** the fix is a new release, B = `8347bd5` (#195 merged in, anchor `643e19ef…`). B was refused while A's record
+  stood, so the admin deleted it, as #187 documents (`out-reopen.txt`: A's release, `started`, then gone).
+- **The gap that showed:** prepare B (run `485803024097456`) then showed pre-flight 3 FIX for core's 7 cap-ci schemas: "no install
+  record". `install` refuses on any FIX, so the documented re-open doesn't work through the notebook after a partial install. Remove
+  mode can't clear one either: it stops on a missing Terraform state, and validate can make roots for bundles never deployed. That's a
+  follow-up, needed before clean room 4a (`docs/plan.md`).
+- **The coach's call, with Austin's go:** a one-time cap-deploy bootstrap submit of B as cap-ci (run `787572732610293`), then the
+  notebook's install. **The creates after admin come from that submit, not from the notebook.**
+  - the record written `started` (B), with no record before;
+  - core 20 and admin 2 all `skip` (A's), the app ACTIVE and SUCCEEDED from the bundle's source;
+  - **Terraform:**
+    - **the published config imported** (`terraform_import`, id `f2c02979-…`): #192's first live import;
+    - the plan 99 creates and **1 update, the config's** ("replaces the published coding-agent config with the kit's", Austin's rule);
+    - applied the first time; the final plan "No changes";
+  - telemetry 8 and evals 24 created, both re-plans all `skip`;
+  - **the record `finished`** (`finished_at` 04:28:50Z, release B): #187's first live `finished` write;
+  - 0 token-like strings.
+
+**install 2** (notebook run `1082072355488949`):
+- "job 512965621890758, reset to this release's spec", then "run 816640630034625 … started", with no FIX, TODO or STOP before it.
+- cap-deploy: the record `finished`, not written; core 20, admin 2, Terraform 100, telemetry 8 and evals 24 all unchanged; done ok.
+- "SUCCESS, after 91 s", and the record row "release 643e19efe7ed, finished".
+
+**install 3, the reattach** (notebook run `370309316054829`):
+- The Job was started by hand first (`run-now` as the admin, run `647229958601796`). install then said "run 647229958601796 is
+  already RUNNING: watching it, not starting another", watched it to "SUCCESS, after 21 s", and read the record as finished.
+- The Job's runs afterwards are exactly three (`748581383197573` RUN_EXECUTION_ERROR, `816640630034625` and `647229958601796`
+  SUCCESS), so no second run was started.
+
+**Confirmed on the real Jobs API:** `run-now`'s `run_id`; `runs/list` with `active_only` (the reattach); `runs/get` until TERMINATED;
+the task's `run_id`; `termination_details.code` SUCCESS and RUN_EXECUTION_ERROR; `runs/get-output`'s `logs` holding cap-deploy's
+stdout. 0 token-like strings in every notebook row and cap-deploy output (`~/.cap-dev/tmp/m17/fresh-proof/`).
+
+**Afterwards:** both releases' copies and the notebook removed, checked by listing (`after-tidy.txt`); the volume holds only `config`.
+
+**Step 3, the acceptance run** (Austin's go, "Yes, run it"; -27's spec), on the fresh install:
+- The deployed `cap-harbor-regression` (job `407829930399868`; `job-settings.txt`: `run_as` is cap-eval's application ID, the
+  schedule PAUSED) was run with `suite`
+  `suites/smoke.yaml`, `agent` oracle, `attempts` 1 and `variant` `acceptance:pr-4b-oracle`. Run `484559695082568` SUCCEEDED in 303 s,
+  with every task SUCCESS: deploy_check, harbor, integrity, quality, review, gate and mlflow_run. No model tokens were used.
+- **Its rows** (`~/.cap-dev/tmp/m17/acceptance-proof/rows.txt`, read as the admin; the only rows in each table there; that file's
+  first `harbor_integrity` query named a column the table doesn't have, and the second one, quoted here, is right):
+  - `harbor_trials`: one row, `cap/fix-median`, reward 1.0, `reward_valid` true, `failure_cause` null, variant
+    `acceptance:pr-4b-oracle`, `kit_commit` `8347bd5` (release B), harness `oracle`, `labels.harbor_version` 0.26.0, no tokens;
+  - `harbor_integrity`: one row for that trial, verdict `no_trajectory`, no hack or suspicious rules, `rules_version` `5602c878004d`;
+  - `harbor_gate_results`: verdict `no_baseline`, reason "no baseline: no earlier run in its slot to compare with",
+    `labels['card.verdict']` `incomplete`;
+  - `harbor_quality`: no row (the oracle trial has no from-pr export).
+- **The MLflow run** `0a08cf1f…` (`mlflow-run.txt`) is in `/Users/<cap-ci>/cap-evals`: FINISHED, `harbor.run` `job-484559695082568`,
+  `gate.verdict` `no_baseline`.
+- **Pass:** reward 1, the one real check, holds. `no_trajectory` and `no_baseline` are what an oracle run on a fresh install produces
+  by construction (no agent trajectory, no earlier run in its slot), so they show the integrity and gate tasks ran and wrote their
+  rows, not that anything passed. The MLflow run shows the run was logged. 0 token-like strings.
+- These rows stay in the scratch workspace's append-only tables until the next cleanup drops them (Austin's choice).

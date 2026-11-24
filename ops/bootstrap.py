@@ -36,7 +36,9 @@
 # MAGIC
 # MAGIC Once `prepare` has made everything, mode `install` makes the Job `cap-deploy-<env>`, which runs cap-deploy as cap-ci from the
 # MAGIC stored release, and only you may manage or run. It first checks, as `check` does, that everything `prepare` makes is in place,
-# MAGIC and stops if anything isn't. Starting the Job, and watching its run, come with the next release of this notebook.
+# MAGIC and stops if anything isn't. Then it starts the Job and shows cap-deploy's steps as it runs: every stage, core to evals, each
+# MAGIC deploying only what its plan creates. A run that's already going is watched, never started twice: if this notebook stops while
+# MAGIC it watches, run `install` again.
 
 # COMMAND ----------
 
@@ -87,6 +89,8 @@ ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 MODES = ["check", "prepare", "install"]
 SDK_PIN = "databricks-sdk==0.168.0"  # the %pip cell's, which cap-deploy's Job installs too (a test keeps them equal)
 DEPLOY_JOB_TIMEOUT = 3600  # s, queue time included: each stage's first deploy took at most 255 s on the scratch workspace (PR-4b-1)
+WATCH_MARGIN = 900  # s the watch outlasts the Job's own timeout, so a run the Job times out is seen to end
+SHOWN_CHANGES = 5  # a step's change keys shown, the rest counted
 # An environment's inputs: cap-deploy's --config takes exactly these from releases/config/<env>/ (ops/cap_kit_ops/deploy.py INPUTS).
 INPUT_FILES = ["kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json"]
 KIT_SERVICES = re.compile(r"[.]cap_gateway[.]coding_(default|fast|codex)$")  # the quickstart's jq filter: the kit's three services
@@ -1116,7 +1120,8 @@ def holds(actual, wanted) -> bool:
     return actual == wanted
 
 
-def install_job(client, me, catalog: str, env: str, rows: list, result: dict) -> None:
+def install_job(client, me, catalog: str, env: str, inbox: Path, rows: list, result: dict, clock=time.monotonic,
+                sleep=time.sleep) -> None:
     """install, part one (PR-4b-1): the Job cap-deploy-<env>, made, or reset to this release's spec if this notebook made it, then read
     back. It starts nothing. Only after a check of everything prepare makes found it all in place: any TODO, FIX or STOP stops it,
     whatever the row. install is the step that deploys, so a row that can't be confirmed (cap-eval's rule set unreadable, cap-trial's
@@ -1165,7 +1170,105 @@ def install_job(client, me, catalog: str, env: str, rows: list, result: dict) ->
         raise Stop(f"{name} (job {job_id}) grants {', '.join(direct) or 'nobody'}: only you may manage or run it (workspace admins "
                    "can, as on every Job). Remove the others' permissions, then run install again")
     step(rows, "deploy job access", "OK", f"only you ({me.user_name}, its owner) and workspace admins")
-    step(rows, "deploy start", "INFO", "starting the Job and watching its run come with the next release of this notebook")
+    ok = start_and_watch(client, job_id, rows, result, clock, sleep)
+    record_at = f"{kit_folder_of(inbox, env, ci_app).rstrip('/')}/{INSTALL_RECORD}"
+    record, why = install_of(client, record_at, env)
+    if record is None:
+        recorded = "FIX"
+        step(rows, "install record", recorded, why)
+    elif record["release"] != result["release"]:
+        recorded = "FIX"
+        step(rows, "install record", recorded, f"{record_at}: release {record['release'][:12]}, {record['status']}, not this install's "
+             f"release {result['release'][:12]}: cap-deploy's one-shot rule refuses another release on an installed environment")
+    else:
+        finished = record["status"] == "finished"
+        recorded = "OK" if finished or not ok else "FIX"
+        step(rows, "install record", recorded, f"{record_at}: release {record['release'][:12]}, {record['status']}"
+             + ("" if finished or not ok else ": the run succeeded but didn't finish the record"))
+    if not ok:
+        raise Stop(f"cap-deploy's run {result['deploy_run']} didn't deploy this release: the rows above say why. Fix that, then run "
+                   "install again")
+    if recorded != "OK":  # the run succeeded, but the install record doesn't say this release's install is finished
+        raise Stop(f"cap-deploy's run {result['deploy_run']} succeeded, and the install record isn't this release's, finished: the row "
+                   "above says why")
+
+
+def run_state(run: dict) -> tuple[str, str | None]:
+    """A run's state and, once it has ended, how (Jobs API 2.2's status, or the older state fields)."""
+    status = run.get("status") or {}
+    if status.get("state"):
+        return status["state"], (status.get("termination_details") or {}).get("code")
+    old = run.get("state") or {}
+    return old.get("life_cycle_state") or "UNKNOWN", old.get("result_state")
+
+
+def deploy_steps(logs: str) -> list[dict]:
+    """cap-deploy's own steps from its task's log: one JSON object per line, each with a step. Anything else isn't shown."""
+    found = []
+    for line in logs.splitlines():
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(o, dict) and isinstance(o.get("step"), str):
+            found.append(o)
+    return found
+
+
+def step_row(o: dict) -> tuple[str, str]:
+    """A cap-deploy step as a row: its result, and its fields (never values: cap-deploy prints counts and keys only), the change
+    keys cut to SHOWN_CHANGES."""
+    fields = {k: v for k, v in o.items() if k not in ("step", "t")}
+    for k in ("changes", "tail"):
+        if isinstance(fields.get(k), list) and len(fields[k]) > SHOWN_CHANGES:
+            fields[k] = fields[k][:SHOWN_CHANGES] + [f"... {len(fields[k]) - SHOWN_CHANGES} more"]
+    result = "STOP" if o["step"] == "refused" else "FIX" if fields.get("ok") is False else "OK"
+    return result, json.dumps(fields)[:600]
+
+
+def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep) -> bool:
+    """install, part two (PR-4b-2): start the Job, unless a run of it is already going, which is watched instead (a second run would
+    plan and deploy the same release again), then wait for it to end and show cap-deploy's steps. True if the run succeeded."""
+    waiting = ("QUEUED", "PENDING", "BLOCKED", "WAITING")  # a run going is watched before one queued behind it (WAITING_FOR_RETRY too)
+    active = sorted((client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "active_only": "true"}) or {})
+                    .get("runs") or [], key=lambda r: (run_state(r)[0].startswith(waiting), r.get("start_time") or float("inf")))
+    if active:
+        run_id = active[0]["run_id"]
+        step(rows, "deploy run", "INFO", f"run {run_id} is already {run_state(active[0])[0]}: watching it, not starting another")
+    else:
+        run_id = client.api_client.do("POST", "/api/2.2/jobs/run-now", body={"job_id": job_id})["run_id"]
+        step(rows, "deploy run", "DONE", f"run {run_id} of job {job_id} started")
+    result["deploy_run"] = run_id
+    began = clock()
+    while True:
+        run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": run_id}) or {}
+        state, how = run_state(run)
+        if state in ("TERMINATED", "SKIPPED", "INTERNAL_ERROR"):
+            break
+        if clock() - began >= DEPLOY_JOB_TIMEOUT + WATCH_MARGIN:
+            raise Stop(f"run {run_id} is still {state} after {(DEPLOY_JOB_TIMEOUT + WATCH_MARGIN) // 60} min of watching: run install "
+                       "again to keep watching it (it never starts a second run while one is going)")
+        sleep(10 if clock() - began < 60 else 30)
+    task = next((t.get("run_id") for t in run.get("tasks") or []), None)
+    output = {}
+    if task:  # the output belongs to the task's run, not the Job's
+        output = client.api_client.do("GET", "/api/2.2/jobs/runs/get-output", query={"run_id": task}) or {}
+    steps = deploy_steps(output.get("logs") or "")
+    for o in steps:
+        outcome, detail = step_row(o)
+        step(rows, f"deploy {o['step']}", outcome, detail)
+    if output.get("logs_truncated"):
+        step(rows, "deploy log", "INFO", f"the Jobs API cut run {run_id}'s log, so its last steps may be missing here: open the run")
+    deployed = next((o.get("release") for o in steps if o["step"] == "start"), None)
+    if deployed is None:
+        step(rows, "deploy release", "FIX", f"run {run_id}'s log has no start step, so which release it deployed can't be told: open "
+             "the run")
+    elif deployed != result["release"]:
+        step(rows, "deploy release", "FIX", f"run {run_id} deployed release {deployed[:12]}, not the one typed here "
+             f"({result['release'][:12]}): it was going before install reset the Job. Run install again once it has ended")
+    result["deploy_result"] = how or state
+    step(rows, "deploy result", "OK" if how == "SUCCESS" else "FIX", f"run {run_id}: {how or state}, after {round(clock() - began)} s")
+    return how == "SUCCESS" and deployed == result["release"]  # another release's run, or one that can't be told, doesn't install this
 
 
 def show(rows: list) -> None:
@@ -1175,7 +1278,8 @@ def show(rows: list) -> None:
             print(f"{'':9}-> {row['fix']}")
 
 
-def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: None, token_check=None, now=None) -> dict:
+def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: None, token_check=None, now=None, clock=time.monotonic,
+         sleep=time.sleep) -> dict:
     rows: list = []
     result = {"mode": None, "catalog": None, "release": None, "commit": None, "stored": {}, "rows": rows,
               "python": sys.version.split()[0], "zlib": zlib.ZLIB_RUNTIME_VERSION}
@@ -1200,7 +1304,8 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
         intake(client, me, mode == "prepare", widgets, volumes, own_source, token_check or m2m_check(client.config.host),
                now or datetime.now(timezone.utc), rows, result)
         if mode == "install":
-            install_job(client, me, widgets["catalog"], widgets["env"], rows, result)
+            install_job(client, me, widgets["catalog"], widgets["env"], volumes / widgets["catalog"] / SCHEMA / VOLUME, rows, result,
+                        clock, sleep)
     except Stop as stopped:
         step(rows, "stopped", "STOP", str(stopped))
     except DatabricksError as error:
