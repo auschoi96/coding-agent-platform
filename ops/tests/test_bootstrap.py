@@ -1979,6 +1979,21 @@ def test_reopen_shows_what_it_would_change_and_writes_nothing_without_its_word(w
     assert ws.files[at] == before and ws.writes[writes:] == []
 
 
+@pytest.mark.parametrize("marker", ["absent", None, "2026-11-24T08:00:00Z"])
+def test_reopen_says_when_remove_mode_can_clear_an_older_record(ws, kit, marker):
+    """A record older than terraform_apply_started_at stays without it when re-pointed, so remove mode stops on a missing state until
+    install's first apply marks it: the preview says so, and only for such a record."""
+    record = json.loads(install_record(release=OLD))
+    at = partway(ws, kit, json.dumps(record if marker == "absent" else {**record, bootstrap.TF_APPLY: marker}).encode())
+    before = ws.files[at]
+    out, results = reopen_run(ws, kit)
+
+    row = next(r for r in out["rows"] if r["step"] == "reopen")
+    limit = "Not before Terraform has applied, though: this record is older than terraform_apply_started_at"
+    assert results["reopen"] == "TODO" and (limit in row["fix"]) == (marker == "absent") and ws.files[at] == before
+    assert ("a removal stops on the missing state" in row["fix"]) == (marker == "absent")
+
+
 def test_reopen_re_points_a_started_install_and_keeps_what_it_named(ws, kit):
     at = partway(ws, kit)
     before = json.loads(ws.files[at])

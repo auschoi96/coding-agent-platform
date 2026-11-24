@@ -425,8 +425,14 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
     never_applied = record is not None and TF_APPLY in record and record[TF_APPLY] is None
 
     def fresh() -> dict | None:
-        """The record read again just before a skip: a bootstrap that marked it since main read it has an apply going, or done."""
-        return read_record(client, record_at) if record_at else record
+        """The record read again just before a skip: a bootstrap that marked it since main read it has an apply going, or done. One
+        that names another release or environment now (re-pointed during this run) gives no skip."""
+        now = read_record(client, record_at) if record_at else record
+        if now is not None and (now["release"], now["environment"]) != (record["release"], record["environment"]):
+            say("install_record", ok=False, path=record_at, reason="the record changed during this run: it no longer names this run's "
+                "release and environment, so it can't say Terraform never applied")
+            return None
+        return now
 
     def says_never_applied(r: dict | None) -> bool:
         return r is not None and TF_APPLY in r and r[TF_APPLY] is None

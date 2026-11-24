@@ -1798,6 +1798,39 @@ def test_a_record_marked_since_it_was_read_stops_the_skip(kit, tools, tmp_path, 
     assert runner.destroyed == ["evals", "telemetry"] and client.postgres.deletes == []
 
 
+def test_a_record_marked_since_it_was_read_stops_the_skip_with_no_state_project(kit, tools, tmp_path, capsys):
+    """The same where core never made cap-tfstate: the no-project skip re-reads the record too, so the run goes on to get-endpoint."""
+    ws = Swapped({RECORD_AT: prod_record(kit, **NEVER_APPLIED)})
+    ws.later = prod_record(kit, **APPLIED)
+    runner = remover(kit, state=None)
+    ws.seen = lambda: len(runner.calls)
+    client = Client(workspace=ws)
+    client.postgres = Postgres(projects=())
+    rc, runner, client = removal(kit, tools, tmp_path, runner=runner, client=client)
+    out = capsys.readouterr().out
+    assert rc == 1 and '"step": "terraform_never_applied"' not in out
+    assert [c for c in runner.calls if c["cmd"][:3] == ["databricks", "postgres", "get-endpoint"]]
+    assert runner.destroyed == ["evals", "telemetry"] and client.postgres.deletes == []
+
+
+@pytest.mark.parametrize("projects", [None, ()], ids=["no state", "no state project"])
+@pytest.mark.parametrize("later", [{"release": OTHER_RELEASE}, {"environment": "staging"}], ids=["release", "environment"])
+def test_a_record_re_pointed_during_the_removal_gives_no_skip(kit, tools, tmp_path, capsys, projects, later):
+    """By the time of the skip the record names another release or environment (re-pointed meanwhile): it can't say this install
+    never applied, so nothing is skipped on its word."""
+    ws = Swapped({RECORD_AT: prod_record(kit, **NEVER_APPLIED)})
+    ws.later = record(kit, **{"environment": "prod", **later, **NEVER_APPLIED})
+    runner = remover(kit, state=None)
+    ws.seen = lambda: len(runner.calls)
+    client = Client(workspace=ws)
+    if projects is not None:
+        client.postgres = Postgres(projects=projects)
+    rc, runner, client = removal(kit, tools, tmp_path, runner=runner, client=client)
+    out = capsys.readouterr().out
+    assert rc == 1 and "the record changed during this run" in out and '"step": "terraform_never_applied"' not in out
+    assert runner.destroyed == ["evals", "telemetry"] and client.postgres.deletes == []
+
+
 def test_a_state_project_that_cant_be_read_stops_with_its_class_only(kit, tools, tmp_path):
     from databricks.sdk.errors import PermissionDenied
 

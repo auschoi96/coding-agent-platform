@@ -1350,7 +1350,9 @@ def reopen(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
              f"creates: what {record['release'][:12]} made and this release doesn't change plans as skip, and what's missing is "
              "created. A change to anything it made is refused, and so is any other release once evals' Jobs exist (their --kit-commit "
              "always changes). Then cap-deploy's remove mode clears the install, run with the release the record names (this one, once "
-             "re-pointed) and --discard-history, which deletes its eval history.")
+             "re-pointed) and --discard-history, which deletes its eval history."
+             + ("" if TF_APPLY in record else f" Not before Terraform has applied, though: this record is older than {TF_APPLY}, so "
+                "until install's first Terraform apply, a removal stops on the missing state."))
         return
     entry = {"release": record["release"], "commit": record["commit"], "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "by": me.user_name}
     wanted = {**record, "release": result["release"], "commit": result["commit"], REOPENED: [*record.get(REOPENED, []), entry]}
