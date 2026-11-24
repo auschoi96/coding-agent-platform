@@ -1428,14 +1428,34 @@ The verifier's race from #198's re-check: remove's re-read of the record can't s
   - **After the verifier, 4 of 4 killed** (`mutants-fix.py`, `mutants-fix-run.txt`): the concurrency unchecked, Unicode digits
     accepted, `queued_after` catching only Databricks errors, and a dry run called a removal.
 
-### Proof
-Pending, on `harness-deployment-v4`, with a go per step; E is this PR's release. v4 runs D's install, finished, and #198's release
-check means E can't remove it:
-1. remove D's install with D (D's code still takes a submit), after its dry run;
-2. prepare E, then a one-time submit of E's `--mode remove --dry-run`, which should be refused before any stage as not a Job run;
-3. the notebook's install of E to `finished`: the Job's spec gains its parameters, and the run passes its own check, with
-   `--job-run` resolved;
-4. a `run-now` of E's Job with `job_parameters` `{"mode": "remove", "dry_run": "true", "discard_history": "true"}`, which should pass
-   the check and list what it would delete.
-
-v4 is then left running E. The real removal through the Job, and the notebook's `remove` mode, are PR-4b-4's proof.
+### Proof (harness-deployment-v4, 2026-11-24, as the admin and cap-ci; Austin's go "All four steps"; PR #207)
+Scratch files: `~/.cap-dev/tmp/m17/job-proof/` (`proof.sh`, every run's output, the Job's spec before and after).
+- **The releases:**
+  - D = `61d1705` (anchor `1e642cf0…`), whose install v4 held, `finished`;
+  - E = `d1e1d1d` (this PR's head when the proof ran, anchor `02a76763…`).
+- **1. D's install removed with D**, by one-time submit, which D's code still takes.
+  - The dry run (`801590080453029`, 54 s) listed evals 24, telemetry 8, admin 2 and core 19, the project and the record, plus
+    `catalog_access` kept. There was no `catalog_users` address: D never made one.
+  - The removal (`525580777858739`, 97 s) succeeded: Terraform's destroy plan "96 to destroy" with the state empty after, the project
+    purged, the record deleted, and all four roots absent (`roots-after-d-remove.txt`).
+  - **The admin's `ALL_PRIVILEGES`, `MANAGE` and `USE_CATALOG`, and the scratch SP's add-only `USE_CATALOG`, stayed**
+    (`grants-after-d-remove.json`).
+- **2. E prepared** (`388383888513249`): no TODO, FIX or STOP, and E stored. **Then a one-time submit of E's `--mode remove --dry-run`**
+  (`959288886393417`, 34 s) ended RUN_EXECUTION_ERROR with the refusal "--mode remove runs only as a run of the Job cap-deploy-prod,
+  which runs one at a time: start it from the bootstrap notebook (install), not as a one-time submit". Its log holds only the start
+  step (`job_run: null`) and the refusal: no release, tools or stage step.
+- **3. The notebook's install of E** (notebook run `841074325726786`, Job run `1028463197310991`, 294 s):
+  - **The Job's spec** after it holds the three Job parameters, the task's `{{job.parameters.*}}` and `--job-run {{job.run_id}}`, and
+    `max_concurrent_runs: 1` (`job-after-install.json`).
+  - **The run's check:** `job_run` `{"ok": true, "run": 1028463197310991, "state": "RUNNING", "mode": "bootstrap", "dry_run":
+    "false", "discard_history": "false"}`. `{{job.run_id}}` and the defaults resolved, with no overriding parameters.
+  - **The install:** Terraform's 105 creates and the config's update; `catalog_access` already for both principals; the record E's,
+    `finished`.
+- **4. A run-now of E's Job** with `job_parameters` `{"mode": "remove", "dry_run": "true", "discard_history": "true"}`
+  (`337304199818359`, 44 s), SUCCESS:
+  - the check: `job_run` `{"ok": true, "run": 337304199818359, "state": "RUNNING", "mode": "remove", "dry_run": "true",
+    "discard_history": "true"}`, with no other run going;
+  - then only the would-delete lists (evals 24, telemetry 8, admin 2, core 19, the project, the record) and `done` `dry_run: true`.
+- **Token scans:** 0 token-like strings in every cap-deploy log.
+- **v4 now runs release E's install, `finished`.** The Job's spec names E's stored wheel and takes Job parameters. The volume holds D's
+  and E's stored releases.
