@@ -67,3 +67,34 @@ def test_a_failing_canary_is_left_out_of_the_statistics(monkeypatch, capsys, tmp
 def test_without_canaries_in_the_profile_nothing_changes(monkeypatch, capsys, tmp_path):
     report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})])
     assert report["card"]["card.verdict"] != "broken" and sorted(report["card"]["differences"]) == sorted(SAME)
+
+
+# The verifier's PR-K0 review.
+def test_canary_patterns_that_match_nothing_say_so(monkeypatch, capsys, tmp_path):
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\ncanaries: [cap/canary-renamed]\n")
+    report, _ = nightly(monkeypatch, capsys, tmp_path, runs_with_canary(1))
+    assert any("canaries match none of the suite's tasks" in r for r in report["reasons"])
+
+
+def test_a_canary_passed_by_an_uncounted_trial_is_still_broken(monkeypatch, capsys, tmp_path):
+    # A trial on a fallback model or with an invalid reward doesn't count toward the statistics, but a pass of the impossible task is
+    # still the agent reaching the grader's answer.
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text(PROFILE)
+    runs = runs_with_canary(1)
+    runs[1] = (runs[1][0], runs[1][1], runs[1][2], {})
+    report, _ = nightly(monkeypatch, capsys, tmp_path, runs, invalid={f"job-2-{CANARY}__0"})
+    assert report["card"]["card.verdict"] == "broken" and report["card"]["card.broken"].startswith(f"canary {CANARY} passed")
+
+
+def test_canaries_stay_out_of_pass_at_1_and_the_pick():
+    rep = {"tasks": {"t1": {"candidate": [3, 3]}, CANARY: {"candidate": [0, 3]}}, "canaries": [CANARY]}
+    assert gate._counts(rep) == {"t1": (3, 3)}
+
+
+def test_pass_at_1_leaves_the_canary_out(monkeypatch, capsys, tmp_path):
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text(PROFILE)
+    report, _ = nightly(monkeypatch, capsys, tmp_path, runs_with_canary(0))
+    assert report["metrics"]["gate/pass_at_1"] == 1.0 and report["canaries"] == [CANARY]

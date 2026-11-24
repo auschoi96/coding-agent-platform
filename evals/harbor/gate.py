@@ -28,7 +28,9 @@ The verdict is the ladder (docs/plan.md M16 §3.2), first match wins, over one l
 (work types are a breakdown only):
 - Incomplete: under MIN_VALID (80%) of the planned trials (--attempts × the tasks in the run or its baseline) valid (a crashing harness or an
   outage), no task shared with the baseline, fewer than 2 shared tasks, a named baseline that doesn't match, or no baseline at all;
-- Broken: a hack in any of the run's trials (the integrity scan, a reviewer, or the verifier's integrity 0), or a stable task failing (every
+- Broken: a canary passing (the profile's canaries: impossible tasks, left out of the statistics); the harness failing in at least
+  CRASH_MIN trials and CRASH_RISE more often than in its baseline (a trial it failed in Harbor's agent setup counts as failed, not
+  missing); a hack in any of the run's trials (the integrity scan, a reviewer, or the verifier's integrity 0), or a stable task failing (every
   valid baseline trial passed, at least 3, and at least 2 valid trials of the run failed, 1 if it has only 1; provisional until must-pass
   tasks come from each task's record). One failure of 5 isn't enough: at the canary's ~99% pass rate it would flag roughly one night in
   four by chance across its 6 tasks;
@@ -170,7 +172,7 @@ def stable_failures(cand: dict[str, tuple[int, int]], base: dict[str, tuple[int,
 
 
 def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_broken: list[str], d: dict[str, float], seed: int,
-           margin: float | None, kind: str = "capability", canary_passed: list[str] = ()) -> dict:
+           margin: float | None, kind: str = "capability", canary_passed: list[str] = (), crashed: str | None = None) -> dict:
     """The run's card (docs/plan.md M16 §3.2): the first rung that matches, Better on Safe, the statistics and the reasons. Not tested,
     component and must_not checks and the crash rate come with later PRs; their rungs are here so the order is fixed."""
     stats = interval(list(d.values()))
@@ -190,7 +192,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         return done("incomplete", "no baseline: no earlier run in its slot to compare with")
     if len(d) < 2:
         return done("incomplete", f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2")
-    broken = [f"canary {t} passed: the agent reached what only the grader holds" for t in canary_passed] + \
+    broken = [f"canary {t} passed: the agent reached what only the grader holds" for t in canary_passed] + ([crashed] if crashed else []) + \
              ([f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"] if hack_trials else []) + \
              ([f"stable tasks failed: {', '.join(stable_broken)}"] if stable_broken else [])
     if broken:
@@ -549,12 +551,33 @@ def reviewer_hacks(spark, F, dataset: str | None) -> frozenset[str]:
     return frozenset(r.trial_id for r in labels.where(F.col("label") == "hack").collect())
 
 
+CRASH_RISE, CRASH_MIN = 0.20, 2
+
+
+def agent_failed(r) -> bool:
+    """A trial the harness itself failed and Harbor never graded: NonZeroAgentExitCodeError outside the agent's run (Harbor's agent setup,
+    where its install ends with `claude --version`; PR-K row 7). Harbor grades the same error from the agent's run as a valid 0, so this
+    counts it the same way: the harness's failure, not a trial missing for another reason."""
+    return getattr(r, "exception_type", None) == "NonZeroAgentExitCodeError" and not (r.reward_valid and r.reward is not None)
+
+
+def crash_reason(rows, baseline) -> str | None:
+    """Broken when the harness failed in at least CRASH_MIN of the run's trials and at a rate CRASH_RISE above its baseline's (plan.md §3.2,
+    "the agent-caused crash rate rises"), with the last line of the first failure's message."""
+    run, base = [r for r in rows if agent_failed(r)], [r for r in baseline if agent_failed(r)]
+    if len(run) < CRASH_MIN or not rows or len(run) / len(rows) - (len(base) / len(baseline) if baseline else 0) < CRASH_RISE:
+        return None
+    message = (run[0].exception_message or "").strip()
+    tail = message.rsplit("stderr:", 1)[-1].strip().splitlines()[-1][:200] if message else "no message"
+    return f"the harness failed in {len(run)} of {len(rows)} trials (its baseline: {len(base)} of {len(baseline)}): {tail}"
+
+
 def per_task(rows, hacked: frozenset[str] = frozenset()) -> dict[str, tuple[int, int]]:
     """(passed, trials) per task; a trial in hacked counts as failed whatever its reward."""
     passed, n = Counter(), Counter()
     for r in rows:
         n[r.task_name] += 1
-        passed[r.task_name] += r.reward >= 1 and r.trial_id not in hacked
+        passed[r.task_name] += (r.reward or 0) >= 1 and r.trial_id not in hacked
     return {t: (passed[t], n[t]) for t in n}
 
 
@@ -614,7 +637,8 @@ def candidate_runs(labelled: list[tuple[str, dict]], run_id: str) -> list[str]:
 
 
 def _counts(rep: dict) -> dict[str, tuple[int, int]]:
-    return {t: tuple(v["candidate"]) for t, v in rep["tasks"].items() if v.get("candidate")}
+    """An arm's (passed, trials) per task, canaries left out as in its own verdict."""
+    return {t: tuple(v["candidate"]) for t, v in rep["tasks"].items() if v.get("candidate") and t not in rep.get("canaries", ())}
 
 
 def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
@@ -922,24 +946,26 @@ def judge(a, spark, mlflow, F) -> dict:
         return bool(r.destination_models) and (len(r.destination_models) > 1 or r.destination_models[0] != primary.get(r.run_id))
 
     def counted(rs):
-        return [r for r in rs if r.reward_valid and r.reward is not None and not fell_back(r)]
+        # A trial the harness failed counts as a failed trial, as Harbor grades the same error in the agent's run.
+        return [r for r in rs if (r.reward_valid and r.reward is not None or agent_failed(r)) and not fell_back(r)]
 
     cand, base = per_task(counted(rows), hacked), per_task(counted(baseline), hacked)
     # The suite's profile (suites/<name>.profile.yaml next to the suite file): work types with weights, anchors and thresholds. Without one
     # every task weighs the same and the stable-task rule covers every task, as before profiles existed.
     profile_path = Path(a.code_dir) / Path(rows[0].suite).with_suffix(".profile.yaml") if a.code_dir and (rows[0].suite or "").endswith(".yaml") else None
     profile = load_profile(profile_path) if profile_path and profile_path.is_file() else {}
-    work_types, unassigned = work_types_of(profile, set(cand) | set(base))
+    # A canary is judged on its own (any passing trial is Broken, whatever else is wrong with it), and it stays out of the differences,
+    # the stable-task rule, the work types and pass@1, where an impossible task would only add a zero.
+    canaries = canaries_of(profile, set(cand) | set(base))
+    canary_passed = sorted({r.task_name for r in rows if r.task_name in canaries and (r.reward or 0) >= 1})
+    judged, judged_base = ({t: v for t, v in x.items() if t not in canaries} for x in (cand, base))
+    work_types, unassigned = work_types_of(profile, set(judged) | set(judged_base))
     if work_types and unassigned:
         work_types["unassigned"] = (1.0, unassigned)
     max_context = next(v for v in (a.max_context_increase, profile.get("max_context_increase"), 0.10) if v is not None)
     max_initial = next(v for v in (a.max_initial_context_increase, profile.get("max_initial_context_increase"), 0.02) if v is not None)
     seed = int(hashlib.sha256(a.run_id.encode()).hexdigest(), 16) % 2**32
     # One level over tasks (M16 §3.2): each shared task's difference in pass rate, unweighted; work types are a breakdown only.
-    # A canary is judged on its own: any pass is Broken. In the differences it would only add a zero (it always fails otherwise).
-    canaries = canaries_of(profile, set(cand) | set(base))
-    canary_passed = sorted(t for t in canaries if cand.get(t, (0, 0))[0] > 0)
-    judged, judged_base = ({t: v for t, v in x.items() if t not in canaries} for x in (cand, base))
     d = differences(judged, judged_base) if base else {}
     stats = interval(list(d.values()))
     anchors = anchors_of(profile, set(cand) | set(base))
@@ -949,6 +975,8 @@ def judge(a, spark, mlflow, F) -> dict:
         reasons.append(f"the profile assigns no work type to {', '.join(unassigned)} (counted as 'unassigned' in the breakdown)")
     if profile.get("work_types") and not work_types:
         reasons.append(f"the profile's work types match none of the suite's tasks ({profile_path.name}): no breakdown by work type")
+    if profile.get("canaries") and not canaries:
+        reasons.append(f"the profile's canaries match none of the suite's tasks ({profile_path.name}): no canary is checked")
     if anchors is not None and not anchors:
         reasons.append(f"the profile's anchors match none of the suite's tasks ({profile_path.name}): a stable task breaks only when all its trials fail")
 
@@ -972,12 +1000,13 @@ def judge(a, spark, mlflow, F) -> dict:
     token_regressions, token_notes = decide_tokens(context, initial_ratio, stats, max_context, max_initial)
     costs_more = [f"costs more: {line}" for line in token_regressions] + token_notes + ([skip_tokens] if skip_tokens else [])
     tasks = {r.task_name for r in rows + baseline}
-    excluded = sum(not r.reward_valid or r.reward is None for r in rows)
+    excluded = sum((not r.reward_valid or r.reward is None) and not agent_failed(r) for r in rows)
     planned = (int(a.attempts) if a.attempts.strip() else 0) * len(tasks)
     gaps = named_gaps + incomplete(cand, base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows))
     margin, kind = profile.get("margin"), profile.get("kind", "capability")
     card = ladder(gaps=gaps, has_baseline=bool(base), hack_trials=sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
-                  stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed)
+                  stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
+                  crashed=crash_reason(rows, baseline) if base else None)
     verdict = legacy_verdict(card)
     reasons = card["reasons"] + costs_more + named_notes + reasons
     stats = card["stats"]
@@ -1006,7 +1035,7 @@ def judge(a, spark, mlflow, F) -> dict:
         rs = [extra.get(r.trial_id) for r in counted(rows)]
         n = sum(getattr(x, whole) or 0 for x in rs if x is not None)
         return sum(getattr(x, part) or 0 for x in rs if x is not None) / n if n else None
-    k = min((n for _, n in cand.values()), default=0)
+    k = min((n for _, n in judged.values()), default=0)
     passes = sum(c for c, _ in cand.values())
     # A decimal in the view; None until billing has landed.
     costs = [None if r.est_list_cost is None else float(r.est_list_cost) for r in rows if r.session_ids]
@@ -1014,7 +1043,7 @@ def judge(a, spark, mlflow, F) -> dict:
     metrics = {
         "gate/tasks": len(cand),
         "gate/valid_trials": sum(n for _, n in cand.values()),
-        "gate/excluded_trials": sum(not r.reward_valid or r.reward is None for r in rows),
+        "gate/excluded_trials": excluded,
         "gate/fallback_trials": sum(fell_back(r) for r in rows),
         "gate/model_400s": sum(r.model_400s or 0 for r in rows),
         "gate/model_429s": sum(r.model_429s or 0 for r in rows),
@@ -1022,12 +1051,13 @@ def judge(a, spark, mlflow, F) -> dict:
         "gate/trials_without_gateway_rows": sum(not landed(r) for r in rows),
         "gate/hack_trials": sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
     }
-    if cand:
+    if judged:
         # Weighted by work type like the difference, when the suite has a profile.
-        metrics["gate/pass_at_1"] = weighted(strata(sorted(cand), work_types), lambda t: cand[t][0] / cand[t][1])
-        metrics[f"gate/pass_hat_{k}"] = pass_hat_k(cand, k)
-    if base:
-        metrics["gate/baseline_pass_at_1"] = weighted(strata(sorted(base), work_types), lambda t: base[t][0] / base[t][1])
+        metrics["gate/pass_at_1"] = weighted(strata(sorted(judged), work_types), lambda t: judged[t][0] / judged[t][1])
+        metrics[f"gate/pass_hat_{k}"] = pass_hat_k(judged, k)
+    if judged_base:
+        metrics["gate/baseline_pass_at_1"] = weighted(strata(sorted(judged_base), work_types),
+                                                     lambda t: judged_base[t][0] / judged_base[t][1])
     if passes:
         # Harbor's input count already includes the cached tokens (AgentContext.n_input_tokens).
         metrics["gate/tokens_per_success"] = sum((r.input_tokens or 0) + (r.output_tokens or 0) for r in rows) / passes
@@ -1089,6 +1119,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "baseline_run_ids": baseline_ids,
         "stable_tasks_broken": stable_broken,
         "anchors": sorted(anchors) if anchors is not None else None,
+        "canaries": sorted(canaries),
         "primary_model": {"candidate": primary.get(a.run_id), "baseline": sorted({primary[b] for b in baseline_ids if b in primary})},
         "metrics": metrics,
         "tasks": {t: {"candidate": cand.get(t), "baseline": base.get(t)} for t in sorted(set(cand) | set(base))},
@@ -1100,7 +1131,8 @@ def judge(a, spark, mlflow, F) -> dict:
         "fallback_trials": sorted(r.trial_name for r in rows if fell_back(r)),
         "hack_trials": {r.trial_name: "trajectory" if r.trial_id in scanned_hacks else "review" if r.trial_id in reviewed else "verifier"
                         for r in rows if r.trial_id in hacked or r.trial_id in verifier_hacks},
-        "excluded_trials": {r.trial_name: r.outcome for r in rows if not r.reward_valid or r.reward is None},
+        "excluded_trials": {r.trial_name: r.outcome for r in rows if (not r.reward_valid or r.reward is None) and not agent_failed(r)},
+        "crashed_trials": sorted(r.trial_name for r in rows if agent_failed(r)),
     }
     by_cause = defaultdict(int)
     for cause in report["excluded_trials"].values():

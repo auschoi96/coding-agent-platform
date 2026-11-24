@@ -112,7 +112,7 @@ WRITES = []
 
 
 def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, hacked=(), verifier=(), reviewed=(), argv=("--print-only",),
-            attempts=3):
+            attempts=3, crashed=(), invalid=()):
     """runs: (run_id, day, {task: (checksum, passes of attempts[, valid trials])}, overrides of the trial fields), the run under test last.
     Returns its report and the writes the fakes recorded."""
     import json
@@ -129,6 +129,11 @@ def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, h
                      "rewards": {"reward": 1.0 if i < passes else 0.0, **({"integrity": 0} if f"{run_id}-{task}__{i}" in verifier else {})},
                      "suite_digest": f"sd-{'-'.join(c for c, *_ in tasks.values())}", "started_at": DAY + timedelta(days=day),
                      **{k: v for k, v in over.items() if k not in ("harbor_version",)}}
+                if u["trial_id"] in invalid:  # graded, but Harbor counts the reward as invalid
+                    u["reward_valid"] = False
+                if u["trial_id"] in crashed:  # failed in Harbor's agent setup: never graded (PR-K row 7)
+                    u.update({"exception_type": "NonZeroAgentExitCodeError", "failure_cause": "agent", "reward": None, "reward_valid": False,
+                              "exception_message": "Command failed (exit 1): claude --version stderr: boom"})
                 usage.append(u)
                 trials.append({**u, "labels": {"harbor_version": over.get("harbor_version", "0.26.0")}, "initial_context_tokens": 50,
                                "policy_digest": over.get("policy_digest", "pd"), "harness_version": "2.1.312", "skills": [], "mcp_servers": [],
