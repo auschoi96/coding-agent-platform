@@ -39,6 +39,12 @@
 # MAGIC and stops if anything isn't. Then it starts the Job and shows cap-deploy's steps as it runs: every stage, core to evals, each
 # MAGIC deploying only what its plan creates. A run that's already going is watched, never started twice: if this notebook stops while
 # MAGIC it watches, run `install` again.
+# MAGIC
+# MAGIC If an install stopped partway and a fixed release is out, `prepare` that release, then run mode `reopen` with its anchor. It
+# MAGIC re-points the started install to it (cap-deploy runs only the release an install started with) and shows what it would change
+# MAGIC first: type the word it asks for in **confirm** and run it again. The install record keeps what it named before, with who
+# MAGIC re-pointed it and when. Then run `install`. cap-deploy still only creates: what the earlier release made and this one doesn't
+# MAGIC change is left as it is, and a change to any of it is refused, so reopen helps only before the stage that would change it.
 
 # COMMAND ----------
 
@@ -70,7 +76,7 @@ from databricks.sdk.core import Config
 from databricks.sdk.errors import Aborted, DatabricksError, NotFound, PermissionDenied, ResourceConflict
 from databricks.sdk.service.catalog import Secret, VolumeType
 from databricks.sdk.service.iam import GrantRule, Patch, PatchOp, PatchSchema, RuleSetUpdateRequest
-from databricks.sdk.service.workspace import ExportFormat
+from databricks.sdk.service.workspace import ExportFormat, ImportFormat
 from google.protobuf.timestamp_pb2 import Timestamp
 
 SCHEMA, VOLUME = "cap_ops", "releases"
@@ -79,6 +85,11 @@ SECRETS, TRIAL_SECRET = "cap_secrets", "cap_trial_oauth"
 # which cap-deploy writes before its first stage: on a re-run, pre-flight check 3 doesn't count the install's own. Tests keep both equal.
 KIT_SCHEMAS = ("cap_gateway", "cap_obs", "cap_traces", "cap_skills_beta", "cap_skills_stable", "cap_evals", "cap_images")
 INSTALL_RECORD = ".cap-deploy/install.json"
+NO_RECORD = "no install record at"  # install_of's reason when there's none: the one case where reopen says to run install
+# The record's fields, as cap-deploy reads it (deploy.py RECORD_FIELDS, REOPENED and REOPEN_ENTRY; a test keeps them equal): reopen
+# writes only a record cap-deploy accepts.
+INSTALL_RECORD_FIELDS = {"environment", "release", "commit", "status", "started_at", "finished_at"}
+REOPENED, REOPEN_ENTRY = "reopened_from", {"release", "commit", "at", "by"}
 SERVICE_PRINCIPALS = ["cap-ci", "cap-probe", "cap-eval", "cap-trial"]
 CI_CATALOG_GRANTS = ["USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"]  # dev's, read 2026-11-22
 RUN_AS_ROLE = "roles/servicePrincipal.user"
@@ -86,7 +97,7 @@ MANAGER_ROLE = "roles/servicePrincipal.manager"
 SECRET_DAYS, SECRET_WARN_DAYS = 90, 14
 ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # cap-deploy's, which is infra/terraform/workspace's
 ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-MODES = ["check", "prepare", "install"]
+MODES = ["check", "prepare", "install", "reopen"]
 SDK_PIN = "databricks-sdk==0.168.0"  # the %pip cell's, which cap-deploy's Job installs too (a test keeps them equal)
 DEPLOY_JOB_TIMEOUT = 3600  # s, queue time included: each stage's first deploy took at most 255 s on the scratch workspace (PR-4b-1)
 WATCH_MARGIN = 900  # s the watch outlasts the Job's own timeout, so a run the Job times out is seen to end
@@ -808,7 +819,7 @@ def install_of(client, path: str, env: str) -> tuple[dict | None, str]:
     try:
         content = client.workspace.export(path, format=ExportFormat.AUTO).content
     except NotFound:
-        return None, f"no install record at {path}"
+        return None, f"{NO_RECORD} {path}"
     except DatabricksError as error:
         return None, f"{path} can't be read ({type(error).__name__})"
     try:
@@ -1120,16 +1131,36 @@ def holds(actual, wanted) -> bool:
     return actual == wanted
 
 
+def not_ready(rows: list, mode: str) -> None:
+    """install and reopen go on only once a check of everything prepare makes found it all in place: any TODO, FIX or STOP stops them."""
+    waiting = [f"{r['step']} ({r['result']})" for r in rows if r["result"] in ("TODO", "FIX", "STOP")]
+    if waiting:
+        raise Stop(f"{mode} needs everything prepare makes, in place: run prepare, and fix what it shows. Not ready: " + "; ".join(waiting))
+
+
+def cap_ci_of(result: dict) -> str | None:
+    return ((result.get("identities") or {}).get("service_principals", {}).get("cap-ci") or {}).get("application_id")
+
+
+def jobs_named(client, name: str) -> list[dict]:
+    """Every Job of the name, from every page: a second one on a later page still counts."""
+    found, token = [], None
+    while True:
+        page = client.api_client.do("GET", "/api/2.2/jobs/list", query={"name": name, **({"page_token": token} if token else {})}) or {}
+        found += page.get("jobs") or []
+        token = page.get("next_page_token")
+        if not (page.get("has_more") and token):
+            return found
+
+
 def install_job(client, me, catalog: str, env: str, inbox: Path, rows: list, result: dict, clock=time.monotonic,
                 sleep=time.sleep) -> None:
     """install, part one (PR-4b-1): the Job cap-deploy-<env>, made, or reset to this release's spec if this notebook made it, then read
     back. It starts nothing. Only after a check of everything prepare makes found it all in place: any TODO, FIX or STOP stops it,
     whatever the row. install is the step that deploys, so a row that can't be confirmed (cap-eval's rule set unreadable, cap-trial's
     secret about to expire) waits for the admin, as prepare's own FIX rows say."""
-    waiting = [f"{r['step']} ({r['result']})" for r in rows if r["result"] in ("TODO", "FIX", "STOP")]
-    if waiting:
-        raise Stop("install needs everything prepare makes, in place: run prepare, and fix what it shows. Not ready: " + "; ".join(waiting))
-    ci_app = ((result.get("identities") or {}).get("service_principals", {}).get("cap-ci") or {}).get("application_id")
+    not_ready(rows, "install")
+    ci_app = cap_ci_of(result)
     names = sorted(result["stored"])
     zip_name = next((n for n in names if n.endswith(".zip")), None)
     wheel_name = next((n for n in names if n.endswith(".whl")), None)
@@ -1137,13 +1168,7 @@ def install_job(client, me, catalog: str, env: str, inbox: Path, rows: list, res
         raise Stop("install needs the checked release, its two stored copies and cap-ci's identity: run prepare first")
     spec = deploy_job(catalog, result["release"], env, ci_app, zip_name, wheel_name)
     name = spec["name"]
-    found, token = [], None
-    while True:  # every page: a second Job of the name on a later one still stops install
-        page = client.api_client.do("GET", "/api/2.2/jobs/list", query={"name": name, **({"page_token": token} if token else {})}) or {}
-        found += page.get("jobs") or []
-        token = page.get("next_page_token")
-        if not (page.get("has_more") and token):
-            break
+    found = jobs_named(client, name)
     if len(found) > 1:
         raise Stop(f"{len(found)} Jobs are named {name}: delete the ones this notebook didn't make, then run install again")
     if found:
@@ -1271,6 +1296,79 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
     return how == "SUCCESS" and deployed == result["release"]  # another release's run, or one that can't be told, doesn't install this
 
 
+def cap_deploys_record(record: dict) -> bool:
+    """Whether a record is one cap-deploy reads (deploy.py read_record): its fields exactly, its status, and a reopened_from list, if
+    any, of reopen's entries. Stricter in one way: the commit must be text, since reopen shows its first 12 characters."""
+    history = record.get(REOPENED)
+    return (set(record) - {REOPENED} == INSTALL_RECORD_FIELDS and record.get("status") in ("started", "finished")
+            and isinstance(record.get("commit"), str)
+            and (REOPENED not in record or isinstance(history, list) and bool(history) and all(
+                isinstance(h, dict) and set(h) == REOPEN_ENTRY and all(isinstance(v, str) for v in h.values()) for h in history)))
+
+
+def reopen(client, me, env: str, inbox: Path, typed: str, rows: list, result: dict, now: datetime) -> None:
+    """reopen (PR-4b-3): re-point a started install's record to the release typed here, so that install continues it with this one.
+    cap-deploy runs only the release its record names, and deleting the record would leave pre-flight check 3 counting core's schemas
+    as another install's, which install refuses. The record stays in place and started, and what it named goes on its reopened_from
+    list with who re-pointed it and when. cap-deploy still only creates, so this release's new resources face a first install's plan,
+    and a change it makes to what the earlier release made is refused. The confirm word names both releases, so neither a yes left
+    from prepare nor a word left from another release's preview is one."""
+    not_ready(rows, "reopen")
+    ci_app = cap_ci_of(result)
+    if not (ci_app and result.get("release") and result.get("commit")):
+        raise Stop("reopen needs the checked release and cap-ci's identity: run prepare first")
+    at = f"{kit_folder_of(inbox, env, ci_app).rstrip('/')}/{INSTALL_RECORD}"
+    record, why = install_of(client, at, env)
+    if record is None and why.startswith(NO_RECORD):
+        raise Stop(f"{why}: reopen re-points a started install, and there's none to re-point. Run install, which starts one")
+    if record is None or not cap_deploys_record(record):
+        raise Stop(f"{why or at + ' is not an install record cap-deploy reads'}: reopen won't write over it. Open it")
+    old = f"release {record['release'][:12]} (commit {record['commit'][:12]})"
+    if record["status"] != "started":
+        raise Stop(f"{at}: the install by {old} is {record['status']}. reopen re-points only a started install. A new release on a "
+                   "finished one goes through apply mode, which isn't built yet, or cap-deploy's remove mode first (which deletes the eval "
+                   "history), then a new install")
+    if record["release"] == result["release"]:
+        raise Stop(f"{at} already names this release, started: run install to continue it")
+    name = f"cap-deploy-{env}"
+    try:
+        for job in jobs_named(client, name):  # a run reads the record when it starts and when it finishes
+            going = (client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job["job_id"], "active_only": "true"})
+                     or {}).get("runs") or []
+            if going:
+                raise Stop(f"run {going[0]['run_id']} of {name} (job {job['job_id']}) is {run_state(going[0])[0]}: wait for it to end, "
+                           "then run reopen again")
+    except DatabricksError as error:  # its class only: an SDK error's text can carry a response body
+        raise Stop(f"{name}'s runs can't be listed as you ({type(error).__name__}), so a run going can't be ruled out") from None
+    new = f"release {result['release'][:12]} (commit {result['commit'][:12]})"
+    word = f"reopen {record['release'][:12]} to {result['release'][:12]}"
+    if typed != word:
+        step(rows, "reopen", "TODO", f"{at}: {old}, started {record['started_at']}. reopen would make it {new}, still started, and add "
+             f"{old} to its {REOPENED} with your name ({me.user_name}) and the time. Pre-flight check 3 stays as above: the record stays",
+             f"To re-point it, type {word} in confirm and run reopen again. Then run install with this release's anchor. cap-deploy only "
+             f"creates: what {record['release'][:12]} made and this release doesn't change plans as skip, and what's missing is "
+             "created. A change to anything it made is refused, and so is any other release once evals' Jobs exist (their --kit-commit "
+             "always changes). cap-deploy's remove mode clears an install that reached evals. One refused before that can't be cleared "
+             "yet: remove mode's partial-install gaps have their own PR.")
+        return
+    entry = {"release": record["release"], "commit": record["commit"], "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "by": me.user_name}
+    wanted = {**record, "release": result["release"], "commit": result["commit"], REOPENED: [*record.get(REOPENED, []), entry]}
+    if not cap_deploys_record(wanted):  # a user without a name, say: cap-deploy would refuse the record at install
+        raise Stop(f"reopen's record for {at} wouldn't be one cap-deploy reads, so nothing was written")
+    if install_of(client, at, env)[0] != record:
+        raise Stop(f"{at} changed while reopen read it: run reopen again, and read what it shows")
+    content = base64.b64encode((json.dumps(wanted, indent=2, sort_keys=True) + "\n").encode("utf-8")).decode("ascii")  # as cap-deploy
+    try:
+        client.workspace.import_(at, content=content, format=ImportFormat.RAW, overwrite=True)
+    except DatabricksError as error:  # its class only: an SDK error's text can carry a response body
+        raise Stop(f"{at} can't be written as you ({type(error).__name__}): open it before anything runs install") from None
+    if install_of(client, at, env)[0] != wanted:
+        raise Stop(f"{at} doesn't read back as reopen wrote it: open it before anything runs install")
+    result["reopened"] = {"record": at, "from": record["release"], "to": result["release"]}
+    step(rows, "reopen", "DONE", f"{at}: {new}, started; {old} is on its {REOPENED}, by you at {entry['at']}",
+         "Run install with this release's anchor: it continues the install with this release.")
+
+
 def show(rows: list) -> None:
     for row in rows:
         print(f"{row['result']:8} {row['step']}: {row['detail']}")
@@ -1294,7 +1392,7 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
         dbutils.widgets.text("warehouse", "", "SQL warehouse ID for the kit's views and alerts")
         dbutils.widgets.text("developers", "", "Developers: an account group or a user (default: you)")
         dbutils.widgets.text("trace_table", "", "Trace table the kit's views read (catalog.schema.table)")
-        dbutils.widgets.text("confirm", "", "Type yes to accept the changes the notebook lists")
+        dbutils.widgets.text("confirm", "", "Type yes, or the word reopen asks for, to accept what the notebook lists")
         widgets = {k: dbutils.widgets.get(k).strip() for k in ("mode", "catalog", "release", "env", "account", "adopt", "warehouse",
                                                                "developers", "trace_table", "confirm")}
         mode = widgets["mode"]
@@ -1306,6 +1404,9 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
         if mode == "install":
             install_job(client, me, widgets["catalog"], widgets["env"], volumes / widgets["catalog"] / SCHEMA / VOLUME, rows, result,
                         clock, sleep)
+        if mode == "reopen":
+            reopen(client, me, widgets["env"], volumes / widgets["catalog"] / SCHEMA / VOLUME, widgets["confirm"], rows, result,
+                   now or datetime.now(timezone.utc))
     except Stop as stopped:
         step(rows, "stopped", "STOP", str(stopped))
     except DatabricksError as error:

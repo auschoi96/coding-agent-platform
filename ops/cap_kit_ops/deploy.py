@@ -102,6 +102,9 @@ ADMIN_APP, ADMIN_APP_SOURCE = "cap-admin", "files/app"
 RECORD = ".cap-deploy/install.json"
 RECORD_FIELDS = {"environment", "release", "commit", "status", "started_at", "finished_at"}
 RECORD_STATUSES = {"started", "finished"}
+# The bootstrap notebook's reopen mode re-points a started record to another checked release, and appends what it replaced to this
+# list, which cap-deploy keeps and never writes itself (ops/bootstrap.py REOPENED and REOPEN_ENTRY; a test keeps them equal).
+REOPENED, REOPEN_ENTRY = "reopened_from", {"release", "commit", "at", "by"}
 MODULE = "infra/terraform/workspace/modules/bundle-vars"
 TERRAFORM = "infra/terraform/workspace"
 TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
@@ -776,9 +779,14 @@ def read_record(client, path: str) -> dict | None:
         record = json.loads(base64.b64decode(content or "", validate=True).decode("utf-8"))
     except ValueError:
         refuse(f"the install record {path} doesn't decode as JSON")
-    if not isinstance(record, dict) or set(record) != RECORD_FIELDS or record["status"] not in RECORD_STATUSES:
+    if not isinstance(record, dict) or set(record) - {REOPENED} != RECORD_FIELDS or record["status"] not in RECORD_STATUSES:
         refuse(f"{path} isn't an install record cap-deploy wrote: it needs exactly {', '.join(sorted(RECORD_FIELDS))}, with a status of "
-               f"{' or '.join(sorted(RECORD_STATUSES))}")
+               f"{' or '.join(sorted(RECORD_STATUSES))}, and at most {REOPENED}")
+    history = record.get(REOPENED)
+    if REOPENED in record and not (isinstance(history, list) and history and all(
+            isinstance(h, dict) and set(h) == REOPEN_ENTRY and all(isinstance(v, str) for v in h.values()) for h in history)):
+        refuse(f"{path}'s {REOPENED} isn't what the bootstrap notebook's reopen writes: a list of {', '.join(sorted(REOPEN_ENTRY))}, one "
+               "per re-point")
     return record
 
 
@@ -804,7 +812,9 @@ def install_record(client, kit_folder: str | None, environment: str, release: st
     missing, and on a finished install nothing), but another release would bring its new resources in without apply mode's approvals.
     So the record, written when an install starts, names its release: only that release continues it, finished or not. It guards against
     a person or a bad run bootstrapping a new release by mistake, not against cap-ci, which writes its own kit folder, or a workspace
-    admin, who can delete the record to re-open the bootstrap on purpose. Returns the record's path."""
+    admin, who on purpose can re-point a started record to another release (the bootstrap notebook's reopen, which names who and when
+    in it) or delete the record. Deleting it doesn't make another release installable on its own: pre-flight check 3 then counts the
+    install's schemas, and create-only refuses whatever the new release changes. Returns the record's path."""
     if not kit_folder or not kit_folder.startswith("/"):
         refuse(f"config/{environment}/kit.yaml's kit_folder ({kit_folder!r}) isn't a workspace folder: the install record lives there")
     path = f"{kit_folder.rstrip('/')}/{RECORD}"
@@ -821,9 +831,13 @@ def install_record(client, kit_folder: str | None, environment: str, release: st
     if record["release"] != release:
         refuse(f"{path}: environment {environment}'s install was {record['status']} by release {record['release']} (commit "
                f"{record['commit']}) at {record['started_at']}, and this run's release is {release}. A new release on an installed "
-               "environment goes through apply mode, with its approvals, which isn't built yet. To bootstrap another release on purpose, a "
-               f"workspace admin deletes {path} first")
-    say("install_record", path=path, status=record["status"], written=False)
+               "environment goes through apply mode, with its approvals, which isn't built yet. "
+               + ("To continue this install with another release on purpose, a workspace admin re-points the record to it with the "
+                  "bootstrap notebook's reopen mode" if record["status"] == "started" else
+                  "To install another release before then, remove this install first (--mode remove --discard-history, which "
+                  "deletes its eval history), then bootstrap the new one"))
+    say("install_record", path=path, status=record["status"], written=False,
+        **({"reopened": len(record[REOPENED])} if REOPENED in record else {}))
     return path
 
 

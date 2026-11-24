@@ -969,3 +969,214 @@ stdout. 0 token-like strings in every notebook row and cap-deploy output (`~/.ca
   by construction (no agent trajectory, no earlier run in its slot), so they show the integrity and gate tasks ran and wrote their
   rows, not that anything passed. The MLflow run shows the run was logged. 0 token-like strings.
 - These rows stay in the scratch workspace's append-only tables until the next cleanup drops them (Austin's choice).
+
+## PR-4b-3: reopen, to resume a partial install with a fixed release
+#190's proof found that the documented re-open, a workspace admin deleting the install record, doesn't work through the notebook after
+a partial install: pre-flight check 3 then counts core's 7 cap-ci schemas as another install's, and `install` stops on that FIX.
+Design: `~/.cap-dev/tmp/m17/reopen-design.md` rev 2, with the coach's changes to rev 1. The coach and the verifier then reviewed the
+code. This section is the code after their changes.
+
+**What reopen does** (notebook mode `reopen`, run as the workspace admin, with the new release's anchor typed):
+- **It checks first,** as `check` does. Any TODO, FIX or STOP row stops it, as for install: a release that isn't stored couldn't be
+  installed anyway. Check mode never reads **confirm**, so reopen's word adds no rows.
+- **It re-points only a started install of this environment.** Each refusal is a STOP before anything is written:
+  - **no record:** run install, which starts one;
+  - **a record `install_of` can't use** (another environment's, unreadable, not JSON, an unknown status), or one cap-deploy wouldn't
+    read (other fields, a malformed history): reopen won't write over it, so open it;
+  - **a finished install:** a new release goes through apply mode (PR-2b, not built), or remove mode first (which deletes the eval
+    history), then a new install;
+  - **a record naming this release already:** run install.
+- **No run of `cap-deploy-<env>` may be going.** A run reads the record when it starts and again when it finishes. A Jobs API error
+  here shows its class only.
+- **A preview, then a word.**
+  - Without the word, one TODO row shows the record's release, commit and start time, the release it would name, and the history
+    entry it would add with the admin's name.
+  - The word is `reopen <the record's release, first 12> to <this release, first 12>`, typed in **confirm**. This differs from design
+    rev 2's `confirm=yes`: widgets keep their values between runs. A `yes` left from `prepare`, or a word left from another release's
+    preview (the coach's case: preview B, then type C's anchor), is never this one.
+- **The write.**
+  - The record it would write is checked against cap-deploy's rule first: a user with no name (the SDK's `user_name` is optional)
+    would make the history entry unreadable to cap-deploy, so nothing is written.
+  - The record is read again just before the write, and any change since the first read stops it.
+  - It's then written through the Workspace API as the admin (RAW, overwrite), in cap-deploy's own layout:
+    - `release` and `commit` become the new release's;
+    - `status`, `started_at` and `finished_at` are kept;
+    - `reopened_from` gains `{release, commit, at, by}` for what the record named.
+  - A second reopen appends, so the first entry stays.
+  - It must read back equal, as a parsed record. A refused write shows the error's class only.
+- **Then `install`:** cap-deploy sees its own release in a started record and goes on. The record exists the whole time, so check 3's
+  #188 exemption holds throughout.
+- **Until install resets it,** the Job `cap-deploy-<env>` still holds the earlier release's spec. Any run of it is refused by the
+  record before any stage, so that Job is harmless.
+
+**cap-deploy:**
+- A record may carry `reopened_from` (`REOPENED`): a non-empty list whose entries have exactly `release, commit, at, by`, all
+  strings. Any other extra field is still refused.
+- Finishing keeps the list, and the `install_record` step shows how many re-points it holds.
+- The refusal of another release says what to do, by status:
+  - a started install is re-pointed with reopen;
+  - a finished one is removed first (`--mode remove --discard-history`, which deletes its eval history), then bootstrapped again.
+- The old advice, deleting the record, is gone. Check 3 then counts the install's schemas, and create-only refuses whatever the new
+  release changes, the evals Jobs' `--kit-commit` at least.
+
+**Threat model, in one line:** an admin can re-point a started record to any checked release, and the record names who did it and
+when. That's no more than the delete an admin could always do. cap-deploy's create-only rule still applies, so the new release's
+resources face a first install's plan, and cap-ci never re-points a record.
+
+**What reopen can and can't resume (the verifier, the coach):**
+- **It can:** an install that stopped at a stage boundary, where the new release leaves everything already made unchanged. What it
+  made plans as skip, and what's missing is created.
+- **It can't:**
+  - a change the new release makes to anything already made: that plans as an update, which create-only refuses;
+  - a resource a failed apply left tainted, which plans as a replace;
+  - any other release once evals' Jobs exist: their `--kit-commit` always changes (`bundles/evals/resources/jobs.yml`), so evals'
+    plan is refused.
+
+  cap-deploy's remove mode clears an install that reached evals. One refused before then can't be cleared yet (the verifier):
+  remove mode stops on a Terraform state that was never written, and on the roots `bundle validate` makes for bundles never
+  deployed. Those partial-install gaps are deferred to their own PR. The preview says this.
+- **Other limits:**
+  - Only the Job's runs are checked as going. A one-time submit of cap-deploy needs an admin, outside the notebook's path, and
+    isn't seen.
+  - The re-read before the write narrows the race with another writer but doesn't close it, since the Workspace API has no etag.
+    cap-deploy's `finish_record` re-reads too, and refuses to finish a record that no longer names its release. Create-only bounds
+    what a lost update could do.
+
+**Deferred, to its own later PR (the coach):**
+- remove mode's partial-install gaps, with no `--terraform-never-applied` flag;
+- `prepare`'s own `confirm=yes`, and step 1's cross-catalog confirm, which have the same stale-widget weakness.
+
+### Tests
+- **`ops/tests/test_bootstrap.py`:**
+  - the preview, which writes nothing for: no word, a `yes`, the old release's word alone, a word naming another new release, and a
+    short one;
+  - the re-point: record equality, cap-deploy's layout, check 3 OK afterwards, and a second reopen refused as "already names this
+    release";
+  - a second reopen appends;
+  - twelve refusals, each with its advice. Only the missing record says to run install:
+    - finished, this release, no record, another environment, unreadable;
+    - an extra field, an empty history;
+    - a run going, the Jobs API refused, not prepared;
+    - a refused write, a garbled write;
+  - a record that changes before the write;
+  - a user with no name: nothing written;
+  - **a table of thirteen records run through both the notebook's `cap_deploys_record` and cap-deploy's `read_record`.** They must
+    agree on each: good ones, with one or two entries, then an extra field, an empty history, a history that isn't a list, an entry
+    missing a field, an entry with an extra one, an entry with a value that isn't a string, an entry that isn't a dict, and an unknown
+    status. The one difference is on purpose: a commit that isn't text, which cap-deploy reads and the notebook refuses, since it
+    shows the commit's first 12 characters;
+  - cap-deploy's own `read_record` and `install_record` on what reopen wrote: its release goes on, and the old one is refused;
+  - the record's constants equal cap-deploy's.
+- **`ops/tests/test_deploy.py`:**
+  - a re-pointed record goes on, and finishing keeps its history;
+  - a re-pointed record still refuses another release;
+  - five malformed histories refused;
+  - the refusal's advice per status, never a delete.
+- **Run:**
+  - The PR's hosted CI on `5bede4b` passed: ops-tests (the full suite, Python 3.12), the bootstrap job on Python 3.10, and the release
+    check.
+  - Locally, the mutants' test selections pass on the unmutated final code: 85 tests.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/r4b3/mutants.py`, run by `run-mutants.sh`, each file restored with `git checkout`): **29 of
+  29 killed** on the final code, each by at least one failing test (`mutants-run-29.txt`).
+  - **The design's two:** a finished record re-pointed, and the history append dropped.
+  - **The preview and the word:**
+    - no preview;
+    - the word unbound to the new release (the coach's stale-widget case).
+  - **The gates, each dropped:**
+    - the re-read before the write;
+    - the read-back;
+    - a run going;
+    - not prepared;
+    - the same release;
+    - a record cap-deploy wouldn't read;
+    - the record to write;
+    - "run install" for every reason;
+    - the Jobs API error's class.
+  - **What's written:**
+    - who;
+    - the entry naming the new release;
+    - the commit left old;
+    - status not kept;
+    - `started_at` not kept;
+    - an empty history accepted;
+    - an entry's fields unchecked;
+    - the record check without the status (the verifier's re-check).
+  - **The refactor install shares:** install's `not_ready` dropped, and `jobs_named` reading one page.
+  - **cap-deploy:**
+    - `reopened_from` refused;
+    - its check dropped;
+    - an empty history accepted;
+    - the `reopened` count dropped;
+    - the advice by status;
+    - `finish_record` dropping the history.
+
+### Proof (harness-deployment-v4, 2026-11-24, as the admin; Austin's go "All steps")
+Scratch files: `~/.cap-dev/tmp/m17/reopen-proof/` (`proof.sh`, every run's output, each record read with its SHA-256).
+- **What ran:** release B is `5bede4b`. The verifier's re-check then changed `ca9f3db` and `19ae1e7`: reopen's preview text, two
+  messages, and the status in the record check. The tests and the 29 mutants cover those changes; the workspace didn't re-run them.
+- **The releases:** A = `a7011df` (main, anchor `6a0f8441…`) and B = `5bede4b` (this PR, anchor `1e9c532a…`). Both were built with
+  `build_wheel.py --write-release --commit` and verified (717 files each). `git diff a7011df 5bede4b` touches only `ops/` and
+  `docs/`, so nothing in `bundles/`, `infra/` or `config/` differs.
+- **Before:** the record of release `8347bd5`'s install, `finished` (#190's), and the Job `cap-deploy-prod` (`512965621890758`) on
+  that release's spec. The volume held only `config`.
+- **Prepare A** (A's notebook, run `598347935425707`): no TODO, FIX or STOP. A's zip and cap-deploy's wheel were stored, identities
+  and inputs ALREADY, `kit.yaml` KEPT.
+- **Step 1, remove.**
+  - The dry run as cap-ci (`589630938857096`) wrote nothing. It listed evals 24, telemetry 8, Terraform 89 (11 kept), admin 2 and
+    core 19 (`cap_tfstate_project` unbound, last), the project purge and the record.
+  - Austin read it. The removal (`35611683649497`) then succeeded:
+    - each bundle was destroyed and its root checked gone;
+    - Terraform `state rm`'d the 11 kept addresses, its destroy plan was "0 to add, 0 to change, 89 to destroy", and the state was
+      empty after;
+    - `projects/cap-tfstate` was purged, and the record deleted ("doesn't exist" afterwards).
+
+    This dropped the acceptance run's rows, as Austin chose. 0 token-like strings.
+- **Step 2, A's partial install** (off the notebook's path, as the coach asked).
+  - **The Job reset:** reset as the admin to A's spec, built by A's own `deploy_job()`, so the settings are the ones A's install
+    would make.
+  - **The override check:** a run-now with `python_params: ["--help"]` (`28090984824749`). The run's `overriding_parameters` held it,
+    and its log was cap-deploy's own usage text. It ended RUN_EXECUTION_ERROR, since argparse exits and the wheel runner counts any
+    `SystemExit` as a failure, and it touched nothing. So run-now's `python_params` reaches a wheel task.
+  - **The prefix run:** run-now with A's parameters plus `--stages core,admin` (`905243070286120`), SUCCESS:
+    - the record was written `started`, release A;
+    - core: 20 creates, deployed, re-plan 20 skip;
+    - admin: 2 creates, re-plan 2 skip, the app ACTIVE and SUCCEEDED from the bundle's source;
+    - no Terraform.
+- **Prepare B** (B's notebook, `852537411939942`): B was stored. Check 3 was OK, with core's 7 cap-ci schemas left out "as this
+  install's", because A's record stood. No TODO, FIX or STOP.
+- **Step 3, reopen B.**
+  - **With `confirm=yes`, as prepare leaves it** (`241962404271588`; passed as a notebook parameter, `nbrun-241962404271588.json`):
+    one TODO row, the preview, naming A and B and asking for
+    `reopen 6a0f8441da23 to 1e9c532a9025`. No other row was a TODO, FIX or STOP. The record's SHA-256 was unchanged (`db3c9605…`
+    before and after).
+  - **With the word** (`299511196578196`): DONE. The record read back:
+    - `release` and `commit` B's, `status` `started`;
+    - `started_at` A's (07:45:52Z), `finished_at` null;
+    - `reopened_from` `[{release: A, commit: a7011df…, at: 07:52:58Z, by: <the admin>}]`.
+
+    The admin's write into cap-ci's home folder worked.
+- **Step 4, install B** (B's notebook, `660559444323598`). No row was a TODO, FIX or STOP:
+  - the Job was reset to B's spec and run `811048824728135` started, SUCCESS after 121 s;
+  - cap-deploy's `install_record` step showed `started`, not written, **`reopened: 1`**;
+  - **core 20 and admin 2 all `skip`:** A's objects, unchanged by B;
+  - Terraform imported the published config (`f2c02979-…`), planned 99 creates and 1 update (the config, #192's one exception),
+    applied, and its final plan was "No changes";
+  - telemetry 8 and evals 24 were created, both re-plans all skip;
+  - **the record `finished`, written by cap-ci,** keeping `reopened_from`: cap-ci overwrote a file the admin last wrote;
+  - install's record row read "release 1e9c532a9025, finished";
+  - 0 token-like strings, in the notebook's full output (`nbout-660559444323598.json`) and cap-deploy's log
+    (`out-deploy-811048824728135.txt`).
+- **Step 5, reopen against the finished record**, read only (`876005984303520`): confirm held the A-to-B word
+  (`nbrun-876005984303520.json`), and the run still stopped: "the install by release 1e9c532a9025 (commit 5bede4b4052e) is
+  finished. reopen re-points only a started install…". The record's SHA-256 was unchanged (`9b06e83a…`). The three reopen runs'
+  full outputs (`nbout-*.json`) hold 0 token-like strings.
+- **The Job's runs afterwards** (`job-runs-after.json`): six, which are #190's three plus exactly this proof's three: `--help`, A's
+  prefix and B's install. reopen started none.
+- **#190's open item, partly closed:** here the notebook's install created Terraform's, telemetry's and evals' objects itself and
+  finished the install. Core's and admin's first creates came from the off-path run-now, though, so "install runs a fresh install to
+  finished" stays open for clean room 4a (the coach).
+- **Afterwards:**
+  - both releases' copies and the proof's notebook were removed, and the volume holds only `config`;
+  - the scratch workspace now runs release B's install, `finished`, with its record's history;
+  - the Job's spec names B's stored wheel, now removed, so a run of it would fail until a `prepare` stores B again. That's the same
+    state #190's tidy left.
