@@ -1021,7 +1021,7 @@ rev 2, with the coach's changes to rev 1.
     `libs/sync/path.go:70-75`).
   - Before this, a never-deployed bundle passed only by accident: validate made the root, and destroy deleted it with "Destroy: 0
     deleted". The dry run left `<root>/files` behind.
-  - Rev 1 of this design misread that chain. The coach found it, and `m17-cap-deploy.md` PR-2a-3c's step 0 had seen it live.
+  - Rev 1 of this design misread that chain. The coach found it, and PR-2a-3a-2's step 0 above had seen it live.
 - **The record decides which install is removed.**
   - The record is read before any stage. A record of another environment, or of another release than `--release`, is refused,
     naming both, in the dry run too.
@@ -1031,6 +1031,18 @@ rev 2, with the coach's changes to rev 1.
 - **The notebook** accepts and keeps the new field. `cap_deploys_record`, reopen's copy, and the agreement table with `read_record`
   all cover it. A test keeps the field list equal to cap-deploy's `RECORD_OPTIONAL`.
 - **A downgrade isn't supported:** an older release's `read_record` refuses a record carrying the field.
+- **From the verifier's review:**
+  - **The re-read:** the record is read again just before each skip, so a bootstrap that marked it since the removal first read it
+    (an apply going) stops the skip.
+  - **The state project's error:** `project_exists` refuses with the error's class only.
+  - **No empty time:** an empty `terraform_apply_started_at` is refused, by cap-deploy and the notebook alike.
+- **Limits:**
+  - **Older partial installs:** a partial install started by a release from before this one has no field, so no release removes it.
+    The field absent means a stop, and so does a deleted record. Only installs started by this release or later can be cleared this
+    way.
+  - **A removal re-run after the purge:** if the project was purged but the record's delete failed, and the field holds a time, a
+    re-run stops at the state endpoint for good. That predates this PR, and it's in `docs/plan.md`'s follow-ups.
+  - **A malformed record blocks removal:** every record cap-deploy or reopen writes is accepted, so only a hand edit makes one.
 
 ### Tests
 - **`ops/tests/test_deploy.py`:**
@@ -1042,6 +1054,10 @@ rev 2, with the coach's changes to rev 1.
     - a missing state after an apply started: a stop, nothing after it;
     - no state project with the field null: skipped without asking Lakebase. With an old record it isn't skipped;
     - the partial dry run: no root made, and the skip shown;
+    - the skip's safety: a record saying null with a state that exists still gets the state destroyed;
+    - a record marked since it was first read stops the skip;
+    - a state project that can't be read: its class only;
+    - every bundle's kit root pinned to `bundle_root`;
     - a record of another release or another environment, refused in both modes;
     - the existing removal tests, now with roots.
   - **Bootstrap:**
@@ -1052,7 +1068,8 @@ rev 2, with the coach's changes to rev 1.
     - a marker already set is never moved;
     - a record that changed before the first apply stops the run;
     - a marker that isn't a time or null is refused.
-- **`ops/tests/test_bootstrap.py`:** the agreement table gains null, a time and a non-string, and reopen keeps the marker.
+- **`ops/tests/test_bootstrap.py`:** the agreement table gains null, a time, a non-string and an empty string, and reopen keeps the
+  marker, a time included.
 - **Mutation probes** (`~/.cap-dev/tmp/m17/r2a5/mutants.py`, each file restored with `git checkout`): **15 of 15 killed**
   (`mutants-run.txt`). Their selection passes unmutated: 146 tests. Each guard below was dropped or bent in turn:
   - the root check before validate;
@@ -1068,7 +1085,11 @@ rev 2, with the coach's changes to rev 1.
   - the marker's type check;
   - the marker's re-read;
   - the notebook's optional field and its type.
-- **Hosted CI** runs the full suite on the PR (ops-tests on 3.12, the bootstrap job on 3.10).
+  - These ran on the first revision. The review revision's new guards (the re-read, the project's error, the empty time) and the
+    verifier's suggested mutant (the skip moved above the state list's exit code) wait until the laptop has room for local runs.
+    Its tests run on hosted CI.
+- **Hosted CI** runs the full suite on the PR (ops-tests on 3.12, the bootstrap job on 3.10). Its first run caught a test the local
+  selection missed: the dry run's two `install_record` steps. That's fixed.
 
 ### Proof (harness-deployment-v4; each step needs Austin's go)
 Pending. The order is in the design, rev 2.
