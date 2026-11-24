@@ -178,7 +178,8 @@ class Runner:
         if cmd[0] == "terraform" and cmd[1:3] == ["state", "list"]:
             if self.state is None:  # no state yet: what Terraform 1.17.1 says on a new pg backend schema
                 return 1, "", ("No state file was found!\n\nState management commands require a state file. Run this command\n"
-                               "in a directory where Terraform has been run or use the -state flag to point the command to a file\n")
+                               "in a directory where Terraform has been run or use the -state flag\nto point the command to a specific "
+                               "state location.\n")  # errStateNotFound, internal/command/state_list.go @v1.17.1
             return 0, "".join(f"{a}\n" for a in self.state), ""
         if cmd[0] == "terraform" and cmd[1:3] == ["state", "rm"]:
             self.state = [a for a in self.state if a != cmd[-1]]
@@ -1564,3 +1565,12 @@ def test_any_other_state_list_failure_still_stops_the_stage(kit, tools, tmp_path
                                                                          "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]})
     rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin,terraform", runner=r, work_root=tmp_path)
     assert rc == 1 and '"step": "terraform_state_list", "t"' in capsys.readouterr().out and "plan" not in [c["cmd"][1] for c in tf_calls(runner)]
+
+
+def test_a_removal_stops_on_a_missing_terraform_state(kit, tools, tmp_path, capsys):
+    """A removal can't tell a missing state from one with nothing in it, so it stops rather than report the stage done while its
+    objects stay."""
+    rc, runner, client = removal(kit, tools, tmp_path, runner=remover(kit, state=None, shows=[DESTROY], tf_plans=[2]))
+    out = capsys.readouterr().out
+    assert rc == 1 and '"step": "terraform_state_list", "t"' in out and "No state file was found!" in out
+    assert runner.destroyed == ["evals", "telemetry"] and client.postgres.deletes == [] and RECORD_AT in client.workspace.files
