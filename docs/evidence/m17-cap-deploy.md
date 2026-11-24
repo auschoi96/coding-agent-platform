@@ -1118,7 +1118,11 @@ rev 2, with the coach's changes to rev 1.
 Scratch files: `~/.cap-dev/tmp/m17/reopen-proof/` (`proof.sh`, every run's output, each record read with its SHA-256).
 - **The releases:**
   - B = `5bede4b` (#197's head, anchor `1e9c532a…`), whose install v4 held, `finished`;
-  - C = `f79441f` (this PR's head, anchor `c910d2f7…`), built and verified locally (719 files).
+  - C = `f79441f` (this PR's head when the proof ran, anchor `c910d2f7…`), built and verified locally (719 files).
+  - **What changed after it** (`821d2ea`, the verifier's re-check): the re-read gives no skip on a record that names another release
+    or environment, and reopen's preview gains its sentence for records older than the field. Neither is on the proof's paths.
+    Steps 4 and 5 re-read a record that still named C and prod. Steps 1, 2 and 6 never call the re-read, and the preview isn't on
+    install's path. So no new run is needed.
 - **The go:** Austin gave one go for all six steps. Each dry run was read by me, seconds before its removal, not by Austin. Clean room
   4a gets a go per destructive step.
 - **1. C refused against B's record.**
