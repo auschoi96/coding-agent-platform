@@ -147,6 +147,17 @@ def test_ladder_small_dips_on_near_zero_tasks_are_not_worse():
     assert card(cand, base, stable_broken=[], margin=0.02)["rung"] == "worse"
 
 
+def test_ladder_worse_on_five_differing_tasks_even_for_a_small_drop():
+    # The verifier's case: 5 tasks differ, 4 drop 5 points and one gains a quarter point. The sign-flip p is 0.0625 (not < 0.05), but
+    # the interval is wholly below 0, and with 5 differing tasks that is Worse whatever the drop's size.
+    base = {f"t{i}": (20, 20) for i in range(5)}
+    cand = {**{f"t{i}": (19, 20) for i in range(4)}, "t4": (20, 20)}
+    base["t4"] = (399, 400)
+    c = card(cand, base, stable_broken=[])
+    assert c["nonzero"] == 5 and c["signflip_p"] >= 0.05 and c["stats"]["ci_high"] < 0 and c["stats"]["delta"] > -0.10
+    assert c["rung"] == "worse"
+
+
 def test_accepted_runs_never_include_a_run_with_hacks():
     def run(name, accepted, hacks):
         return Row(data=Row(tags={"harbor.run": name, "gate.accepted": accepted}, metrics={"gate/hack_trials": hacks} if hacks is not None else {}))
