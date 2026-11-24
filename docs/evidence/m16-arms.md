@@ -260,3 +260,26 @@ Nine findings, all taken:
 - the design's A/A label wasn't built.
 Two design items were dropped, not built: a per-arm config digest (the named-baseline must-match fields and the A/A comparison cover
 it), and a dashboard variant filter (the dashboard already groups by slot, variant included).
+
+### Proof on Databricks (2026-11-24, harness-deployment, session -27)
+1. **A two-arm run through the deployed regression Job** (run `542576943546020`, 04:27 to 04:58 UTC):
+   - setup: `suite=../kit-tests/suites/customer.yaml` (21 from-pr tasks), 1 attempt, `variant=proof:j2a`, `n_concurrent=8`, and
+     `arms=[{"name": "fast", "model": "anthropic/<catalog>.cap_gateway.coding_fast"}]`;
+   - every task SUCCESS; harbor 18 minutes, gate 10;
+   - both arms passed 21 of 21: `coding_default` averaged 2.2 minutes a trial, `coding_fast` 3.4.
+   This suite doesn't separate the two models, as the m6 ablation found. So the 5-attempt run the design planned was skipped: it
+   would repeat these numbers. PR-K's model-downgrade row needs a harder suite.
+2. **J2a's gate on it, print-only**, from the branch's wheel in a scratch folder under the evals bundle root (permissions read first:
+   cap-eval CAN_READ, cap-ci CAN_MANAGE, `admins` CAN_MANAGE; deleted afterwards).
+   - The first attempt (run `445279733067047`, wheel at 2ff5a83) failed after judging current. Spark refuses `distinct` over the MAP
+     column `labels` (`UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE`), which the fake Spark had allowed. Fixed in 5002850: the query
+     selects `labels['comparison']` as a string. The fake's `distinct` now refuses MAP columns, and with it the old code fails 6 tests.
+   - The second attempt (run `405508721401770`, wheel at 5002850): SUCCESS, nothing written:
+
+| Arm | Model | PASS / FAIL / ERR | pass@1 [95%] | Δ [95%] | pass^k | MDE | $ per pass | p50 / p95 min | Rung |
+|---|---|---|---|---|---|---|---|---|---|
+| current | coding_default | 21 / 0 / 0 | 100% [100%, 100%] | - | 100% (k=1) | - | unknown | 2.0 / 3.6 | incomplete (`no_baseline`: the first `proof:j2a` run) |
+| fast | coding_fast | 21 / 0 / 0 | 100% [100%, 100%] | +0% [+0%, +0%] vs current | 100% (k=1) | 0% | unknown | 2.8 / 4.7 | no_breakage |
+
+   "no pick: no margin set in the suite's profile". The cost is unknown because `prices.yaml` has no Claude row. The candidate was
+   judged against current as its named baseline: `no_detectable_change`, while current read `no_baseline`.
