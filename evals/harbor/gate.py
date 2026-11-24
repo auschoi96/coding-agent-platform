@@ -489,7 +489,10 @@ def release_runs(accepted: list[str], found: list[dict], run: list[dict], before
 
 def per_task_baseline(run, baseline, order: list[str] | None = None) -> tuple[list, dict[str, str]]:
     """The baseline trials of the run's own tasks at the same checksum (a changed or added task is new; a retired one drops out), and why
-    each new task has none. With order (release runs, newest first), each task's trials come from the newest run that has it."""
+    each new task has none. With order (release runs, newest first), each task's trials come from the newest run that has it. With no
+    baseline at all no task is new: the run has nothing to compare with (no_baseline), and listing every task would only be noise."""
+    if not baseline:
+        return [], {}
     want = {(r.task_name, r.task_checksum) for r in run}
     kept = [b for b in baseline if (b.task_name, b.task_checksum) in want]
     if order:

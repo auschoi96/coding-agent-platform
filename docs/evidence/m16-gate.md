@@ -548,3 +548,32 @@ control passes (109 tests), and 18 of 18 mutants are killed:
   - **The interval:** mean 0.0667, sd 0.1414, se 0.0471, t₀.₉₇₅(8) = 2.306, so it's [−0.042, +0.175]: Safe, not Better.
   - The test asserts exactly that.
 - A difference not listed here gets explained below. The expectations don't change.
+
+**The Databricks proof (2026-11-24, Austin: "a go"; run `1125039422671254`):**
+- **Wheels:** main `c1d45bc` gave `cap_kit_evals-0.1.0+a36a3502e622`, dev's deployed wheel. J2b `2aa5214`, rebased on `c1d45bc`, gave
+  `+bcb085dcdf6d`. Both were built with `--kit-tests` from clean worktrees.
+- **Scratch:** shared with PR-I1b's proof: `scratch-m16-proofs` under the evals bundle root, holding the two wheels and the proof's
+  `accepted.yaml`, which names `job-198568984680639`. It existed from 17:12:52 to 17:23:13 UTC; its permissions are as recorded in
+  `m16-integrity-probe.md`. Deleted afterwards (a read: "doesn't exist").
+- **The run:** 30 print-only gate tasks (the 10 runs × main, J2b without the file, J2b with it), all SUCCESS. Outputs:
+  `~/.cap-dev/tmp/m16-lane/proofs-out/j2b/`, compared by `compare_j2b.py` into `j2b-compare.jsonl`.
+- **Proof 1, met.** For all 10 runs, J2b without the file gives the same verdict, rung and `baseline_run_ids` as main:
+  - the 6 Claude Code runs with a baseline: Safe;
+  - the Codex run: Inconclusive;
+  - the 3 first-of-slot runs: `no_baseline`.
+
+  `card.baseline` reads rolling, or "no earlier run in the slot" for those three.
+- **Proof 2, met:**
+  - **`job-283276857437889`:** release `job-198568984680639` alone. Safe, verdict `no_detectable_change`, delta +0.04, interval
+    [−0.0729, +0.1529], MDE 0.1548. The differences are +0.4 (adaptive-rejection-sampler), −0.2 (dna-insert) and +0.2
+    (polyglot-c-py), and the card says 49 of 50 trials valid, torch 4/4 against 5/5. Every number equals the hand computation.
+    `card.unfiled_change` none.
+  - **`job-442183493571206`:** release `job-198568984680639`, delta +0.02, interval [−0.0612, +0.1012]. Safe, equal to proof 1.
+  - **The five runs before it, and both Codex runs:** rolling, `card.segment` none, the verdicts of proof 1.
+  - **`job-198568984680639` itself:** not its own release (the entry didn't start before it). So it's rolling with no earlier run,
+    `no_baseline`, as in proof 1.
+- **A difference the expectations didn't list:**
+  - For the three runs with no baseline at all, `card.new_tasks` read every task "(added)", where the expectations said none.
+    Verdicts were unaffected; it's noise on a run that has nothing to compare with.
+  - **Fixed after the run:** `per_task_baseline` returns no new tasks when there's no baseline, with a unit test and the
+    `test_rolling_stays_inside_the_suite` assertion. The fix changes only that card line, so the proof wasn't re-run.

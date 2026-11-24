@@ -89,6 +89,10 @@ def test_baseline_trials_are_kept_only_for_the_runs_tasks_at_the_same_checksum()
     assert new == {"t2": "checksum changed", "t5": "added"}
 
 
+def test_with_no_baseline_no_task_is_new():
+    assert gate.per_task_baseline([row("job-9", "t1")], []) == ([], {})
+
+
 def test_a_release_takes_each_task_from_the_newest_accepted_run_that_has_it():
     run = [row("job-9", t) for t in ("t1", "t2", "t3")]
     base = [row("job-2", "t1"), row("job-2", "t2"), row("job-1", "t1"), row("job-1", "t2"), row("job-1", "t3")]
@@ -169,6 +173,8 @@ def test_rolling_judges_the_unchanged_tasks_when_one_task_changed(monkeypatch, c
 def test_rolling_stays_inside_the_suite(monkeypatch, capsys, tmp_path):
     report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {"suite": "suites/smoke.yaml"}), ("job-2", 1, SAME, {})])
     assert report["baseline_run_ids"] == [] and report["verdict"] == "no_baseline"
+    # Found by J2b's Databricks proof: with no baseline, every task read "added".
+    assert report["card"]["card.new_tasks"] == "none" and report["card"]["card.baseline"] == "rolling: no earlier run in the slot"
 
 
 def test_an_added_task_is_new_and_a_retired_one_drops_out_of_the_planned_trials(monkeypatch, capsys, tmp_path):
