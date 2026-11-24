@@ -1112,6 +1112,8 @@ resources face a first install's plan, and cap-ci never re-points a record.
 
 ### Proof (harness-deployment-v4, 2026-11-24, as the admin; Austin's go "All steps")
 Scratch files: `~/.cap-dev/tmp/m17/reopen-proof/` (`proof.sh`, every run's output, each record read with its SHA-256).
+- **What ran:** release B is `5bede4b`. The verifier's re-check then changed `ca9f3db` and `19ae1e7`: reopen's preview text, two
+  messages, and the status in the record check. The tests and the 29 mutants cover those changes; the workspace didn't re-run them.
 - **The releases:** A = `a7011df` (main, anchor `6a0f8441…`) and B = `5bede4b` (this PR, anchor `1e9c532a…`). Both were built with
   `build_wheel.py --write-release --commit` and verified (717 files each). `git diff a7011df 5bede4b` touches only `ops/` and
   `docs/`, so nothing in `bundles/`, `infra/` or `config/` differs.
