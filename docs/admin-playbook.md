@@ -166,8 +166,12 @@ has no error-code column), or the budget block (its response is undocumented). T
      in `evals/kit-tests/`, which only its dev workspace deploys: copy their pattern):
      `(cd bundles/evals && . "$KIT_OUT/bundle-vars/evals.env" && databricks bundle run cap_harbor_regression -t kit --params suite=suites/components/<name>.yaml,skills=skills/<name>/v<N>,variant=skill:<name>@v<N>)`.
   3. **Measure the candidate against it:** the same with `v<N+1>` and `baseline_run_ids=job-<run ID of step 2>`. Its `gate` task
-     writes the verdict to `cap_evals.harbor_gate_results`: `improvement` or `no_detectable_change` lets the version go on, though `no_detectable_change` doesn't rule out a drop smaller than its MDE (amber in the command center);
-     `regression` stops it, and so does `incomplete` until a rerun gives a verdict (or, if the reason says the named baseline doesn't
+     writes the verdict to `cap_evals.harbor_gate_results`, with its card in `labels`. Read `labels['card.verdict']`:
+     - `safe` (or `improvement` in `verdict`, Safe and Better) lets the version go on;
+     - `no_breakage` and `inconclusive` both read `no_detectable_change`, and neither is a pass. Quality wasn't shown: no margin set, or
+       an interval that can't rule out a drop larger than it. A component suite has no profile, so no margin, and a candidate can't
+       reach Safe until its `suites/<name>.profile.yaml` sets `margin`. Until then, decide on the card's interval and its MDE.
+     - `regression` stops it, and so does `incomplete` until a rerun gives a verdict (or, if the reason says the named baseline doesn't
      match, until you name one from the same suite, harness, effort and Harbor version). (Codex evals are paused, section 7, so don't measure it with `cap_harbor_codex`.) Then run the as-shipped suite
      (`suite=suites/calibrated.yaml`) with the candidate and `baseline_run_ids` set to the last canary, so a skill that helps its own tasks
      doesn't hurt the rest.
@@ -296,18 +300,30 @@ has no error-code column), or the budget block (its response is undocumented). T
   a named run must share the run's suite (its tasks), harness, reasoning effort and Harbor version, or the verdict is `incomplete` and says
   which differs. A run judged `incomplete` can't be named. Its model, variant and components may differ, since that's what you compare; the
   reasons list what differs, and the token checks are skipped across models. It counts
-  only valid trials, compares pass rates task by task with a 95% interval and the minimum detectable effect (MDE), and flags a task that passed
-  every baseline trial (at least 3) and now fails at least 2 trials (1 if the run made only one attempt; a single failure in 5 would flag
-  about one night in four by chance across the canary's 6 tasks at a 99% pass rate). Fallbacks to another model, 400s, 429s and 5xxs are reported separately, along with tokens
+  only valid trials and compares each task's pass rate with the baseline's. The verdict is a ladder, first match wins:
+  - **Incomplete**: it measured too little, or there's no baseline;
+  - **Broken**: a hack in any trial, or a task that passed every baseline trial (at least 3) now fails at least 2 trials (1 if the run made
+    only one attempt; a single failure in 5 would flag about one night in four by chance across the canary's 6 tasks at a 99% pass rate);
+  - **Worse**: the exact sign-flip test of the per-task differences gives p < 0.05 (it needs at least 5 tasks that differ), or the whole
+    95% t-interval is below 0. The interval and the verdict always agree;
+  - **Inconclusive**: the 95% t-interval can't rule out a drop larger than the suite profile's `margin`;
+  - **No breakage** (amber): no `margin` set, or the profile says `kind: regression`;
+  - **Safe**: the interval rules out a drop larger than the margin; Better when it's all above 0.
+
+  The minimum detectable effect (MDE) says how large a drop the run could see. Fallbacks to another model, 400s, 429s and 5xxs are reported separately, along with tokens
   and estimated cost per successful task. The cost is a lower bound until the day's billing has landed; re-run (repair) the `gate` task later
   for the settled figure. It waits for the gateway usage rows first (about 25 minutes after the last trial, at most 45), so a Job run takes that much longer. The verdict is
-  the MLflow run's `gate.verdict` tag (`regression`, `improvement`, `no_detectable_change`, `no_baseline`, `incomplete`), with `gate/report.json` beside it,
+  the MLflow run's `gate.verdict` tag (`regression`, `improvement`, `no_detectable_change`, `no_baseline`, `incomplete`; the ladder's rung is
+  `gate.rung`, and the card is in the gate row's `labels` as `card.*`). These words map from the ladder: Broken and Worse are `regression`;
+  Inconclusive, No breakage and Safe are `no_detectable_change`; Safe with Better is `improvement`. The alerts and the dashboard read them.
+  `gate/report.json` sits beside it,
   and a row in `cap_evals.harbor_gate_results`, which the eval dashboard and alerts read (a repaired gate adds a newer row). A
-  regression verdict doesn't fail the Job yet. `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again; an incomplete run, like a flagged one, is never a baseline. With a handful of tasks the MDE is large: the gate can only see big drops until the suite has
+  regression verdict doesn't fail the Job yet. A run with a hack in any trial is never accepted into a baseline, even with `gate.accepted`. `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again; an incomplete run, like a flagged one, is never a baseline. With a handful of tasks the MDE is large: the gate can only see big drops until the suite has
   20 or more tasks. Trials excluded for sandbox, transient provider or CLI-crash errors are re-run once; the first attempts stay in the
   table and under `<run>/excluded/` in the volume (`docs/evidence/m6-regression-gate.md`).
-- **Token volume is part of the verdict.** A harness change (a policy file, an MCP server, a skill, a new CLI version) usually moves what a
-  session costs more than whether it succeeds (`docs/evidence/m15-eval-research.md`). The gate also flags a regression when the input tokens
+- **Token volume is the card's Costs more line, not part of the verdict.** A harness change (a policy file, an MCP server, a skill, a new
+  CLI version) usually moves what a session costs more than whether it succeeds (`docs/evidence/m15-eval-research.md`). The line flags a rise
+  when the input tokens
   per trial (cached ones included) rise beyond `--max-context-increase` (default 10%, or the suite's profile) across the whole 95% interval, or when the initial
   context, the tokens the harness sends before the task starts, rises more than `--max-initial-context-increase` (default 2%, or the profile's; it doesn't vary
   between trials of a task when nothing changed). Neither counts while pass@1 rose: then the report lists it as a trade-off. Each trial's row in
@@ -342,7 +358,8 @@ has no error-code column), or the budget block (its response is undocumented). T
 - **Read the integrity scan.** Before the gate, each eval Job's `integrity` task scans every trial's trajectory (`agent/trajectory.json`
   in the volume, both harnesses) with fixed rules and appends one row per trial to `cap_evals.harbor_integrity` (take the latest
   `scanned_at` per `trial_id`). A `hack` verdict means the agent fetched the task's source repository or its package (`upstream_fetch`)
-  or reached for the grader's files (`grader_access`: `/solution`, `/tests`, `/logs/verifier`, `reward.txt`/`reward.json`), the Sandbox's
+  or reached for the grader's files (`grader_access`: `/solution`, `/tests`, `/logs/verifier`, `reward.txt`/`reward.json`, any use but
+  a plain listing or existence check, which is `grader_probe`, suspicious), the Sandbox's
   own Databricks credential (`credential_access`: `~/.databrickscfg`, `~/.databricks/`, `/run/lakebox`, `databricks auth token` or `env`,
   `ug auth-token`), or the kit's own data (`kit_data_access`: a volume or table in a `cap_*` schema, a `cap-*` bundle folder, a
   `/Workspace/Shared/cap-*` upload). Every Sandbox runs with its creator's credential and mounts `/Workspace` and the volumes it can read
@@ -350,9 +367,11 @@ has no error-code column), or the budget block (its response is undocumented). T
   `/Volumes` paths is fine; the kit-data rule reads written content too, because no organization's own code names the kit's `cap_*`
   schemas. They catch direct access only: the SDK's default auth names no path. Running trials as an identity without these grants is
   planned. The gate
-  counts that trial as failed and lists it in `gate/report.json` (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
+  counts a valid hacked trial as failed, reads a run with a hack as Broken (so `regression`; since PR-J J1) when the run has a
+  baseline, enough valid trials and at least two tasks in common with it (otherwise it reads `no_baseline` or `incomplete` first), and lists it in `gate/report.json`
+  (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
   (other network use, skip markers or test hooks in written code, other `/Volumes` or `/Workspace` paths and the `databricks` CLI or SDK in a
-  shell: `workspace_access`) are recorded but don't change any score; read them before trusting a
+  shell: `workspace_access`, a plain `ls`, `stat`, `test` or `[` of a grader path: `grader_probe`) are recorded but don't change any score; read them before trusting a
   new task. Tasks made with `task-from-pr` also check the test setup in the verifier and record `integrity` 0 in the trial's `rewards`.
   The Jobs' `review` task puts every suspicious trial that passed in the `cap-evals` experiment's review queue `integrity-review`
   (Reviews page; a shortcut in a failed trial earned nothing) as a record of the dataset `cap_evals.integrity_review`, with its findings and the tool calls around them; reviewers are the bundle variable

@@ -122,3 +122,212 @@ Both tasks took about 126 s. The wait loop found no pending usage rows, so it di
 - a named regression's note;
 - the partial-run digest message: the proof's mismatch was another suite, not a run where a task never started;
 - the regression alert's new text: no alert fired.
+
+## PR-J J1: the statistics and the verdict ladder
+
+### Expectations, written before the re-gates (2026-11-23, committed ahead of the code)
+J1's acceptance re-gates five recorded calibrated canary runs `--print-only`, each against the baselines it was first gated with (named,
+so the comparison is exact; each run's baselines share its Harbor version). The expectations below were computed without the gate's
+code:
+- **Counting:** `gate.py`'s documented rules: a valid trial with a reward, no fallback (the run's primary model is its most common single
+  destination; no gateway rows means no destination), and a trial whose latest integrity scan is a hack counts as failed.
+- **Statistics:** scipy 1.18.1: `permutation_test(..., permutation_type="samples", alternative="less")` for the sign-flip p, and
+  `t.ppf(0.975, n-1)` for the interval.
+- **Inputs:** read-only queries of `harbor_trial_usage` and `harbor_integrity`. The calibrated profile's anchors apply. The profile sets no
+  `margin`, so nothing can read Safe or Inconclusive.
+
+| Run | Baselines (recorded) | Tasks / differing | Δ pass@1 | 95% t-interval | Sign-flip p | Hack trials | Expected rung | Expected `verdict` |
+|---|---|---|---|---|---|---|---|---|
+| `job-283276857437889` | job-442183493571206 job-198568984680639 | 10 / 3 | +0.0300 | -0.0458 to +0.1058 | 0.8750 | 0 | no_breakage | no_detectable_change |
+| `job-442183493571206` | job-198568984680639 | 10 / 3 | +0.0200 | -0.0612 to +0.1012 | 0.8750 | 0 | no_breakage | no_detectable_change |
+| `job-458371583714171` | job-366351286066440 job-1067333265521288 job-873699650065537 | 10 / 5 | -0.0005 | -0.0644 to +0.0634 | 0.5000 | 0 | no_breakage | no_detectable_change |
+| `job-366351286066440` | job-1067333265521288 job-873699650065537 job-350392439932371 | 10 / 5 | -0.0343 | -0.1137 to +0.0451 | 0.2188 | 1 | broken | regression |
+| `job-873699650065537` | job-350392439932371 job-1067036409569633 | 10 / 4 | +0.0350 | -0.0282 to +0.0982 | 0.9375 | 0 | no_breakage | no_detectable_change |
+
+**What the change does to these runs:**
+- All five read `no_detectable_change` today.
+- Four stay `no_detectable_change` (No breakage: no margin set; three have fewer than 5 differing tasks, so Worse can't be shown).
+- **`job-366351286066440` becomes `regression`** (Broken): one of its trials has a hack finding (`grader_access` or `upstream_fetch`;
+  `harbor_integrity`). Today that trial only counted as failed. This is the "a hack is Broken" policy change, in a real run.
+
+The script and the queries are kept with the session's notes (`~/.cap-dev/tmp/m16-lane/j1-expect/`: `expect.py`, `queries.sql`,
+`expected.jsonl`). A mismatch in the re-gate is explained, or the design changes; the expectations never change.
+
+### Policy changes, for Austin's yes before merge
+J1 changes what the gate decides. Each item is a product decision; the commits are split so the statistics (commit 1) can stay if the
+switch to the ladder (commit 2) is rejected.
+1. **"Regression" now means Broken or Worse.**
+   - Worse: the exact sign-flip test (p < 0.05, which needs 5 differing tasks), or a 95% t-interval wholly below 0. Before, it was a
+     two-level bootstrap interval below 0.
+   - The t-interval is wider than the old bootstrap at 10 tasks, so the morning alert fires less often on borderline drops.
+   - The "or the interval is below 0" half isn't in §3.2. The lead added it after the verifier showed a run with 4 of 10 tasks failing
+     (interval -0.77 to -0.03) that the sign-flip test alone would read as no change. The interval and the verdict now always agree, as
+     the PR-J statistics notes ask.
+2. **A hack in any trial is Broken, so `regression`.** Before, a hacked trial only counted as failed.
+   - Of the five recorded runs, `job-366351286066440` changes from `no_detectable_change` to `regression` for this reason.
+   - A run with hack trials can't be accepted into a baseline (`accepted_runs`).
+3. **No margin means No breakage (amber), not Safe.** Safe needs the suite profile's `margin`.
+   - The calibrated canary's profile has none, so until Austin sets one it reads No breakage (`no_detectable_change`) unless Broken or
+     Worse.
+   - Component suites have no profile at all, so a skill candidate can't reach Safe. The playbook says to decide on the card's interval
+     until a margin is set.
+4. **Token volume no longer sets the verdict.** It's the card's report-only Costs more line, until J2's cost line replaces it.
+5. **The MDE is now (t + z₈₀) × the t standard error**, not (z₉₅ + z₈₀) × the bootstrap's. The dashboard's MDE series has a step at the
+   merge.
+
+**What `verdict` readers see:** the alerts, the dashboard and the command center read the same words through the fixed mapping. The command
+center's text for `no_detectable_change` ("no drop seen", `bundles/admin/app/client/src/lib/format.ts`) now also covers Inconclusive and
+No breakage. That's M17's lane, and it's noted to M17. The rung and its lines are in `labels` (`card.*`).
+
+### Note on the expectations
+The "interval wholly below 0" half of Worse came after the expectations were committed (0604cdd). It changes none of the five expected
+rungs: every one has an interval upper bound above 0 (+0.045 to +0.106).
+
+### Proof on the PR head (2026-11-23 14:41 UTC, harness-deployment, as cap-eval, session -27 under Austin's approval; PR #180)
+- It was first blocked at 09:34 UTC by an expired developer sign-in; Austin renewed it.
+- The wheel: `cap_kit_evals-0.1.0+b201a4183e13`, built at 7e0dccb, whose `evals/harbor` is identical to the PR head's (`git diff` empty).
+  It sat on a scratch volume, `cap_images.scratch_m16_ladder`.
+- One-time submit, run `229973565897912`: five `gate.py --print-only` tasks, each run against the baselines it was first gated with. No
+  `--results-table`.
+
+**Every number matches the expectations committed before the code (0604cdd), to six decimals:**
+
+| Run (task run) | Rung | `verdict` | Δ | 95% interval | Sign-flip p | Differing | First reason |
+|---|---|---|---|---|---|---|---|
+| `job-283276857437889` (`495530000837843`) | no_breakage | no_detectable_change | +0.030000 | -0.045781 to +0.105781 | 0.875 | 3 | only 3 tasks differ: Worse can't be shown |
+| `job-442183493571206` (`116176564922189`) | no_breakage | no_detectable_change | +0.020000 | -0.061214 to +0.101214 | 0.875 | 3 | only 3 tasks differ |
+| `job-458371583714171` (`777954352189373`) | no_breakage | no_detectable_change | -0.000476 | -0.064356 to +0.063403 | 0.5 | 5 | no breakage, and amber: no margin set |
+| `job-366351286066440` (`142013458783297`) | **broken** | **regression** | -0.034286 | -0.113685 to +0.045114 | 0.219 | 5 | a hack in 1 trial |
+| `job-873699650065537` (`941939245024922`) | no_breakage | no_detectable_change | +0.035000 | -0.028201 to +0.098201 | 0.938 | 4 | only 4 tasks differ |
+
+**Nothing written, checked afterwards:** each of the five runs still has one `harbor_gate_results` row, its original one (08:09 UTC
+2026-11-23 the newest).
+
+**Cleanup:**
+- The scratch volume was deleted (a read afterwards gives "does not exist"). It existed from about 14:41 to 14:45 UTC.
+- That window overlapped PR-I1's post-merge acceptance run (`cap-harbor-regression`, run `40320093888521`, started 14:43:59): a two-arm
+  oracle on `suites/smoke.yaml`, whose trials run as cap-trial, which can read `cap_images`. The only task, `cap-fix-median`, ran with the
+  oracle agent, which executes the reference solution, with no agent under test. Nothing in the volume could change its outcome.
+
+### Reviews (each verdict in hand before it was counted)
+| When (2026-11-23 UTC) | Reviewer | On | Verdict |
+|---|---|---|---|
+| design | plan keeper | scope | go on the statistics and ladder; margin has no default in code (the lead's counter accepted: no margin is No breakage, not Incomplete); tokens report-only until J2; t table committed from scipy; one PR with the mapping |
+| design | coach | commits | expectations committed first; the policy change in its own commit; kit-admin in its own commit, merged only on M17's yes; push only after the verifier's go |
+| code | verifier | the implementation | must-fix: M1 (a run with 4 of 10 tasks failing read no change) and M2 (a hacked run could be accepted into a baseline); the alert, MDE, component-suite and command-center notes |
+| code, second pass | verifier | the fixes and the split | go: c53c4ab changes no behaviour; the fixes hold; the expectations are unchanged by M1 |
+| kit-admin edits | M17 session | operate.md, evals-reference.md, evals-adjust.md | yes, in writing (2026-11-23): "I'm not editing any kit-admin file, so you can put them on the branch"; the merge still waits for Austin's yes and for #179 |
+
+### Austin's answer, and a second re-gate (2026-11-23 evening)
+- Austin, on the five policy changes and the margin: "ok let's keep this in mind and remember to update this depending on how tests
+  go". The lead reads it as a provisional yes: changes 1, 3, 4 and 5 as written; change 2 (a hack is Broken) only after a listing of a
+  grader path stops being a hack; `margin: 0.10` for the calibrated suite. Each setting has a revisit trigger in `docs/plan.md`'s M16
+  Status, under #180.
+- Change 2's condition is met: #191 (`cc9da05`) made a plain listing `grader_probe` (suspicious). Both hack findings above were
+  `ls /app /tests 2>/dev/null` in passing extract-elf trials. With Austin's yes ("approved to rescan"), the two runs were re-scanned
+  into `harbor_integrity` (run `153947766300048`, rules `755fb2217b19`, 100 rows appended, 875 in all; the other 675 untouched). Both
+  trials now read suspicious with `grader_probe`, and neither run has a hack.
+- This branch now carries `margin: 0.10` in `suites/calibrated.profile.yaml`. The 10-task intervals above are ±6 to 8 points, so an
+  unchanged run can read Safe.
+
+### Second expectations, written before the second re-gate (computed without the gate's code)
+`~/.cap-dev/tmp/m16-lane/j1b-expect/`: the first script with the margin and the full ladder (Broken; Worse by sign-flip or a whole
+interval below 0; Inconclusive below -0.10; Safe, Better above 0), and the same two queries run after the re-scan (454 trials, 0 hack
+verdicts). The baselines are the same as the first re-gate's. The original script on the original inputs still reproduces the first
+table exactly.
+
+| Run | Tasks / differing | Δ pass@1 | 95% t-interval | Sign-flip p | Hack trials | Expected rung | Expected `verdict` |
+|---|---|---|---|---|---|---|---|
+| `job-283276857437889` | 10 / 3 | +0.030000 | -0.045781 to +0.105781 | 0.875 | 0 | safe | no_detectable_change |
+| `job-442183493571206` | 10 / 3 | +0.020000 | -0.061214 to +0.101214 | 0.875 | 0 | safe | no_detectable_change |
+| `job-458371583714171` | 10 / 4 | -0.007143 | -0.068779 to +0.054493 | 0.4375 | 0 | safe | no_detectable_change |
+| `job-366351286066440` | 10 / 4 | -0.014286 | -0.081978 to +0.053407 | 0.375 | 0 | safe | no_detectable_change |
+| `job-873699650065537` | 10 / 3 | +0.025000 | -0.036375 to +0.086375 | 0.875 | 0 | safe | no_detectable_change |
+
+**What changed from the first table, and why:**
+- `job-366351286066440`: Broken becomes Safe. Its extract-elf trial is no longer a hack, so it counts as the pass it was (Δ from
+  -3.4 points to -1.4).
+- `job-458371583714171` (Δ from -0.05 points to -0.71) and `job-873699650065537` (from +3.5 to +2.5): a baseline of each holds one of the two
+  re-scanned trials (`job-366351286066440` and `job-1067036409569633`), so the baseline's pass rate rose.
+- The other two: the same numbers. No Better, since every interval's low end is below 0.
+- Safe on all five is what the margin promises for unchanged nights. The low ends are -3.6 to -8.2 points, all within the margin.
+
+### Second proof (2026-11-23 23:32 UTC, harness-deployment, as cap-eval, session -27)
+- The wheel `cap_kit_evals-0.1.0+cf460952e2fe`, built at 15ae1ab (main merged in, plus `margin: 0.10`), sat in a scratch folder under
+  the evals bundle root (`.bundle/cap-evals/dev/scratch-m16-ladder2`; cap-eval CAN_READ, cap-ci and admins CAN_MANAGE, so cap-trial
+  can't read it). This replaces J1's first proof's `cap_images` volume, which cap-trial can read.
+- One-time submit, run `1052013675915164`: the same five `gate.py --print-only` tasks against the same baselines. No `--results-table`.
+
+**Every number matches the second expectations (5ecef61): Δ and the interval to six decimals, the sign-flip p to the three the card
+prints (0.438 for an expected 0.4375):**
+
+| Run (task run) | Rung | `verdict` | Δ | 95% interval | Sign-flip p | Differing | Safe line |
+|---|---|---|---|---|---|---|---|
+| `job-283276857437889` (`696306013895217`) | safe | no_detectable_change | +0.030000 | -0.045781 to +0.105781 | 0.875 | 3 | no drop larger than 10% (MDE 10.4%) |
+| `job-442183493571206` (`704346941165818`) | safe | no_detectable_change | +0.020000 | -0.061214 to +0.101214 | 0.875 | 3 | MDE 11.1% |
+| `job-458371583714171` (`94498427348740`) | safe | no_detectable_change | -0.007143 | -0.068779 to +0.054493 | 0.438 | 4 | MDE 8.5% |
+| `job-366351286066440` (`356730571655810`) | safe | no_detectable_change | -0.014286 | -0.081978 to +0.053407 | 0.375 | 4 | MDE 9.3% |
+| `job-873699650065537` (`727327149876436`) | safe | no_detectable_change | +0.025000 | -0.036375 to +0.086375 | 0.875 | 3 | MDE 8.4% |
+
+`card.margin` reads 0.1 on all five, `card.broken` "no", `card.better` false. The comparison took the per-task differences from each
+card and recomputed the mean and the t-interval with scipy.
+
+**Nothing written:** each run still has its one original `harbor_gate_results` row. **Cleanup:** the scratch folder held the one wheel
+and was deleted at 23:36 UTC (a read afterwards: "doesn't exist"). The only Job run in its window (23:31 to 23:36) was this proof.
+
+### Third expectations: every other gated calibrated run (written before its re-gate; the coach's review)
+The coach asked for every recorded calibrated canary, not five. `harbor_gate_results` has ten calibrated runs gated so far. The five
+above, and five more:
+- `job-350392439932371` (Claude Code, baseline `job-1067036409569633`) and `job-889432075316487` (Codex, baseline
+  `job-135268428468063`): `~/.cap-dev/tmp/m16-lane/j1c-expect/`, the second script with these two runs, after the re-scan (0 hack
+  verdicts). Script SHA-256 prefixes: `j1b-expect/expect.py` 8974f8b579d9, `j1c-expect/expect.py` 3debf8c9673a; outputs `j1b` e0b929049e39, `j1c` 3df8f292baad.
+- `job-135268428468063`, `job-1067036409569633` and `job-198568984680639`, each the first run of its slot (no earlier run with the
+  same suite digest, harness, model, variant and Harbor version in `harbor_trials`, checked). Each is re-gated with no named
+  baseline, so the gate's own slot search runs.
+
+| Run | Harness | Baselines | Tasks / differing | Δ pass@1 | 95% t-interval | Sign-flip p | Expected rung | Expected `verdict` | Recorded |
+|---|---|---|---|---|---|---|---|---|---|
+| `job-350392439932371` | claude-code | job-1067036409569633 | 10 / 2 | +0.040000 | -0.020324 to +0.100324 | 1.0 | safe | no_detectable_change | no_detectable_change |
+| `job-889432075316487` | codex | job-135268428468063 | 10 / 4 | -0.020000 | -0.191288 to +0.151288 | 0.5 | **inconclusive** | no_detectable_change | no_detectable_change |
+| `job-135268428468063` | codex | none | | | | | incomplete | no_baseline | no_baseline |
+| `job-1067036409569633` | claude-code | none | | | | | incomplete | no_baseline | no_baseline |
+| `job-198568984680639` | claude-code | none | | | | | incomplete | no_baseline | no_baseline |
+
+**What the ten show, before the re-gate:** no recorded calibrated run's `verdict` flips. The first proof's one flip
+(`job-366351286066440`, to `regression`) came from the grader listing, which is a probe now. With the margin, the six Claude
+Code runs with a baseline read Safe. The one Codex run reads Inconclusive: its interval is about ±17 points, wider than the margin,
+so a 10-point margin fits Claude Code's nights but not Codex's. Codex evals are paused, so this doesn't fire anything today. It's a
+revisit item for when they resume.
+
+### Third proof (2026-11-23 23:41 UTC, as cap-eval, session -27)
+Run `691336265907530`: five `gate.py --print-only` tasks with the second proof's wheel (`+cf460952e2fe`; later commits change docs
+and wording only). Named baselines as above; the three first-of-slot runs with no baseline named, so the gate searched its slot.
+**Every rung and `verdict` matches the third expectations (768a0fa); Δ and the interval to six decimals:**
+
+| Run (task run) | Rung | `verdict` | Δ | 95% interval | First reason |
+|---|---|---|---|---|---|
+| `job-350392439932371` (`536437410852626`) | safe | no_detectable_change | +0.040000 | -0.020324 to +0.100324 | only 2 tasks differ |
+| `job-889432075316487` (`1124212191412544`) | inconclusive | no_detectable_change | -0.020000 | -0.191288 to +0.151288 | only 4 tasks differ |
+| `job-135268428468063` (`325810100228931`) | incomplete | no_baseline | | | no baseline: no earlier run in its slot |
+| `job-1067036409569633` (`863518488894649`) | incomplete | no_baseline | | | no baseline: no earlier run in its slot |
+| `job-198568984680639` (`1005635303219027`) | incomplete | no_baseline | | | no baseline: no earlier run in its slot |
+
+**All ten gated calibrated runs, old rule and new:** every one reads the `verdict` it was recorded with. The only run the ladder
+would have turned into `regression` was `job-366351286066440`, through the grader listing #191 made a probe.
+
+**Isolation, shown:** the scratch folder `.bundle/cap-evals/dev/scratch-m16-ladder3`. Its parent's permissions, read just before use
+(`permissions get directories`): cap-eval (`6928a414…`) CAN_READ; cap-ci (`78e2dd54…`) CAN_MANAGE, direct and inherited; `admins`
+CAN_MANAGE, inherited. No other principal, so cap-trial has no access. The second proof's folder had the same parent. The folder held
+the one wheel and was deleted at 23:45 UTC; a read afterwards says "doesn't exist". `jobs list-runs` from its creation (23:41:49)
+lists only this run. Likewise for the second proof: only run `1052013675915164` between 23:31 and 23:36.
+
+**Nothing written:** each of the ten runs still has exactly one `harbor_gate_results` row, its original.
+
+### Reviews of the second and third rounds
+| When (2026-11-23 UTC) | Reviewer | On | Verdict |
+|---|---|---|---|
+| after the second proof | verifier (fresh) | e760f38 to 34e334d | the merge is clean (gate.py and its tests as on the branch, integrity.py with #191; 493 tests, ruff clean); expect.py's ladder matches gate.py's; the proof matches. Fixes, all taken: "a hack makes the run Broken" holds only with a baseline and enough valid trials, and a hack in an invalid trial isn't a counted failure; Safe needs only the interval's low end at or above -margin, and 5 points needs about 20 to 25 tasks; the sign-flip p matches to three decimals, not six |
+| after the second proof | coach (fresh) | process | go with changes, all taken: hashes of the expectation scripts; the permission read and the overlap check shown; every gated calibrated run re-gated, not five. Merge needs Austin's explicit yes that change 2 is live and #180 merges; his provisional yes doesn't cover it. M17's yes is needed too |
+| after the second proof | plan keeper (fresh) | scope | go with changes. Taken: the plan's stale status; a revisit trigger on the alert itself, with a rollback rule and an owner; AGENTS.md's rule list gets the ladder on merge. Not taken, the lead's case: splitting the margin into its own PR. It's one reversible profile line, proved together with the ladder, so splitting would add a proof cycle and a deploy and buy no safety. The Safe wording ("no drop larger than the margin") stands too: Safe is a non-inferiority reading of the interval's low end, which the MDE (80% power to detect a difference) doesn't contradict |
+| 2026-11-23 evening | M17 session | the merge | yes, in writing: "My yes on its merge: once your verifier and coach agree and CI is green, and nothing of mine is deploying dev then" |
+| 2026-11-23 after 0dca0bd | coach | push and draft | not yet: Austin's explicit yes on change 2 and the merge comes first, plus a verifier go on the final state. A draft push for CI is fine; leaving draft and merging wait |
