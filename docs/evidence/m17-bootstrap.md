@@ -1180,3 +1180,84 @@ Scratch files: `~/.cap-dev/tmp/m17/reopen-proof/` (`proof.sh`, every run's outpu
   - the scratch workspace now runs release B's install, `finished`, with its record's history;
   - the Job's spec names B's stored wheel, now removed, so a run of it would fail until a `prepare` stores B again. That's the same
     state #190's tidy left.
+
+## PR-4a-7: prepare's confirm is a word naming what it accepts
+Clean room 4a's to-do list, raised by the coach and the plan keeper during #197. Widgets keep their values between runs, so a `yes`
+left from an earlier run accepted whatever the next prepare listed. Design: `~/.cap-dev/tmp/m17/confirm-word-design.md` rev 1, with
+the coach's changes ("build with changes"). Austin, 2026-11-24: "good to go".
+
+**What a stale `yes` accepted before:**
+- **grants on another catalog's trace table** (step 1's cross-catalog confirm). Change the trace_table widget, and prepare granted
+  cap-ci USE_CATALOG, USE_SCHEMA and SELECT on it at once, with no new stop. The kit's views then copy that table's prompts and replies
+  into kit views others read;
+- **another release's config changes**, before the coding-agent config is first stored;
+- **an outside table cap-ci could already read** (the coach's case). `lacks` counts groups and parents, so no grant waited, no confirm
+  was asked, and kit.yaml named the table silently. #177's proof on v4 was this case: the shared table, all six access rows ALREADY.
+
+**What changed:**
+- **The word** (`confirm_word`) is `accept <anchor12> for <env>`, plus ` and <trace_table>` when the typed table's catalog isn't the
+  kit's.
+  - It's built from widgets only, not from grant state. So a word read in `check` still holds in `prepare`, even if someone grants or
+    revokes in between, and a run that made the grants and then stopped on something else keeps its word.
+  - The release decides which models the render drops or remaps (`render_inputs` takes them from its `config/dev/`). The environment
+    is there to make the word readable. The table is named because the risk is the kit's views copying it, not the grant itself.
+  - It's readable, not a digest, so the admin sees what they accept. The comparison is exact, as reopen's is.
+- **What waits for it:**
+  - step 1's grants on an outside table. Their DONE rows end "(accepted by `<word>`)", so a re-grant shows;
+  - the config's changes, until the coding-agent config is stored (the OK row: "confirmed by `<word>`");
+  - **the first kit.yaml naming an outside table**, even when cap-ci already reads it (row `trace table outside`).
+- **A `yes`, or another run's word, accepts nothing.** A TODO row `confirm` says so ("a yes counts for nothing, since it may be left
+  from an earlier run"). The one stop names the word in backticks, and so do check's INFO rows.
+- Install doesn't write, so confirm is still ignored there. Reopen keeps its own word.
+- **The KEPT row** now says "it was edited, or a widget changed since it was written". That's #177's carried nit, since this is the
+  next change to `env_inputs`, and it's the row limit 2's case shows.
+- The notebook's header cell and the confirm widget's help text say so. The quickstart, the prerequisites and kit-admin don't mention
+  the notebook's confirm (grepped).
+
+**Limits:**
+- **Revoke, then re-grant:** if the table's owners revoke cap-ci's access, a later prepare of the same release with the word still in
+  the widget grants it again. The DONE row says the word accepted it.
+- **The widget against a stored kit.yaml** (predates this PR): `step1_access` takes the table from the widget, even when the stored
+  kit.yaml is KEPT naming another one. So grants can go to a table kit.yaml never uses. The word now makes that visible, not silent.
+- **The word doesn't name the catalog** (the verifier). The listed changes carry the catalog's name, since the render swaps it in
+  before it lists them. So a word read for catalog A also accepts catalog B's list for the same release, environment and outside
+  table. The models dropped or remapped are the same, and another catalog is another inbox, with its own identities and inputs.
+- **Case:** the four places that decide "outside" (the word, the kit.yaml gate, `outside()` and pre-flight check 14) compare the
+  table's catalog with the kit's case-sensitively. A kit-catalog table typed in another case counts as outside and asks for the longer
+  word. That's the safe side. A fix would change all four together.
+- **Check shows two INFO rows** for an outside table whose grants are missing (`trace access` and `trace table outside`). In check,
+  step1_access returns nothing waiting, so the gate can't see the grant row. In prepare there's one item in the stop.
+
+### Tests (`ops/tests/test_bootstrap.py`)
+- The `prepared` helper's default confirm is the run's own word, no longer `yes`.
+- **The word:** it names the release and the environment, and a trace table only when it's outside the kit's catalog.
+- **Stale confirms accept nothing**, with an outside table and the config both waiting:
+  - `yes`;
+  - another release's word, another environment's, another table's, and the word without its table.
+
+  Each leaves no grant, no input written, a TODO `confirm` row and a stop naming the word.
+- **The word accepts:**
+  - check's INFO rows name it;
+  - prepare grants and writes, and its rows say "confirmed by" and "accepted by".
+- **An outside table cap-ci already reads:** kit.yaml waits for the word, with `yes` refused, check's INFO row naming it, and nothing
+  granted; then the word writes kit.yaml; then a stored kit.yaml asks nothing.
+- **A table in the kit's catalog** needs no word for itself.
+- The full ops suite passes locally: 404 tests.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/r4a7/mutants.py`, `mutants-run.txt`): **12 of 12 killed**. Each was restored with
+  `git checkout`. The mutants:
+  - a `yes` accepted by the grants, by their return, by the config and by the kit.yaml gate;
+  - the word without its trace part, without the release, or without the environment;
+  - the trace part on every typed table;
+  - the outside kit.yaml gate dropped, which is what keying the part on a waiting grant would lose;
+  - the stop, or check's grant row, naming no word;
+  - the DONE row saying nothing.
+
+### Proof
+**No workspace proof** (the coach's option 1, and my lean under Austin's go):
+- **v4 asks for nothing:** its inputs are stored and the shared table's grants are ALREADY.
+- **A scratch table is a write:** a scratch catalog and table on v4 would be writes to the shared FE metastore, and real grants there
+  would gain little.
+- **No new API call:** the change adds none (`lacks`, the grants and the volume writes are as before), so #160's Sandbox lesson
+  doesn't apply.
+- **Clean room 4a runs it:** it sets a stale `yes` on purpose before its first prepare. That should give the TODO row and a stop naming
+  the word. If 4a's trace table is in the kit's catalog, the outside-table paths stay covered by the fakes only (the plan keeper).
