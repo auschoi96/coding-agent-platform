@@ -102,6 +102,9 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
   `variant` naming it, so it never becomes the as-shipped baseline). By default (`shipped_components=config`) the trials also get the
   published config's MCP servers and skills, so a candidate is measured on top of what developers have. To measure it alone, add
   `shipped_components=none` to both runs, the candidate's and its baseline's.
+- **A run with `arms`:** each candidate has its own verdict, `run_id = 'job-<run id>-<name>'`, judged against the first arm of the same
+  run. The comparison table is `gate/comparison.md` on any arm's MLflow run, and in the `gate` task's output. Show it as it is, and
+  say the pick is provisional and the admin's to make.
 - **The verdict:** follow the run with `databricks jobs get-run <run id> -p P`, then
   `sql "SELECT verdict, labels['card.verdict'] AS rung, gated_at FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE run_id = 'job-<run id>' ORDER BY gated_at DESC LIMIT 1"`.
   The rung decides:

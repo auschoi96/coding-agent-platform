@@ -186,3 +186,101 @@ cache hits weren't exercised, as it says. Still open:
   exercised: no arm changed its model;
 - PR-I2, the inputs zip;
 - a verdict across arms, which is PR-J's J2.
+
+## PR-J J2a: candidate arms judged against current, and the comparison table (2026-11-24, session -27)
+Austin agreed to J2 on 2026-11-24. J2a is the part that needs no new baseline rules. J2b (per-task release baselines, must-match
+segments and `accepted.yaml`) comes next, designed with the M17 session, because `accepted.yaml` sits beside their PR-11 template. The
+design and its review are in `~/.cap-dev/tmp/m16-lane/pr-j2a-design.md` (rev 2).
+
+### What changed
+- `gate.py`'s main body moved into `judge(a, spark, mlflow, F)`, which gates one run and returns its report (9086cd7; no behaviour
+  change, all 495 tests passed unchanged).
+- **Candidates judged against current** (ab6702d). After the gate judges a run as before, it finds the run's candidate arms
+  (`labels.comparison` equal to its run ID). It judges each one against it with the same ladder and the suite profile's margin, as a
+  named baseline, so slice 0's must-match fields apply: the suite digest, harness, reasoning effort and Harbor version. Model,
+  variant, skills, MCP servers and policy are what's under test, so they're noted, not refused. Each candidate gets its own
+  `harbor_gate_results` row and MLflow tags. The regression alert reads as-shipped runs only (`variant IS NULL`), so a candidate's
+  `regression` pages no one. The dashboard groups by slot, variant included, so candidates show as their own slots, as calibration
+  variants have since #78.
+- **The comparison table**, in the gate's output and on every arm's MLflow run (`gate/comparison.json`, `.md`). Per arm: PASS / FAIL /
+  ERR, pass@1 with its 95% interval over tasks, the change against current (current's against its own baseline) with its interval,
+  pass^k, the MDE, $ per pass, p50 / p95 trial minutes and the rung.
+- **$ per pass** prices every trial's tokens by type at `evals/harbor/prices.yaml` (data only, per destination model), fallbacks
+  included, over the counted passes. PASS and FAIL count the trials the gate counts (valid, with a reward, no fallback); ERR and
+  fallback trials are shown apart. The usage view has no cache-write count, so cache writes are priced as uncached input, which reads
+  low for a model whose cache writes cost more. An arm with any unpriced trial shows "unknown", never a partial sum or $0, and an arm
+  with no passes shows "no passes". The file holds only the fitted Codex row (`gpt-6-1-sol`, fitted in m15-calibration.md, `kind:
+  fitted`; with cache writes at the input rate it reads below that fit). Austin, 2026-11-24: "don't ship list price", so the
+  Claude services have no row, and their cost shows as unknown until an admin adds a cited price. Prices load before anything is
+  written, so a malformed file stops the task before current's row.
+- **The provisional pick:** among the arms whose own card isn't Broken or Worse and that passed something, the cheapest that's Safe
+  against the best one. Safe means no drop beyond the margin, no hack, and no stable task broken by the profile's anchors. It's
+  offered only when the suite has a margin, every arm is complete and priced, and all share the suite digest and Harbor version.
+  It's labelled provisional until PR-K's model-downgrade row passes, and it's never applied.
+- **A/A:** an arm with current's model, skills, MCP servers, policy and harness version is labelled A/A in the table. It measures noise,
+  and never counts toward PR-K's A/A row.
+- **Print-only previews the real run:** each candidate takes current's verdict from this task's own result, not from MLflow, so an
+  incomplete current makes its candidates incomplete in both modes. A candidate the gate can't judge, such as one with no MLflow run,
+  is listed under the table as not judged, and current's verdict stands.
+- **Waiting:** each arm waits for its gateway rows until the same deadline, the last trial's end plus `--wait-minutes`, so arms don't
+  add up to more than one wait.
+
+### Tests
+`evals/harbor/tests/test_gate_arms.py`:
+- pricing by token type, and unknown for an unpriced model, a missing count or no destination;
+- PASS / FAIL / ERR, p50 / p95 and $ per pass, with one unknown price making the arm's cost unknown;
+- finding a comparison's candidates;
+- the pick: the cheapest Safe arm wins, and a Worse arm is listed as not safe. There's no pick without a margin, with an unknown cost,
+  an incomplete arm, a different suite digest or Harbor version, or one arm alone;
+- the table's order (current first), unknown costs, and no pick line when nothing is offered;
+- end to end through `gate.main` on the fake Spark: a two-arm print-only run judges both arms, names the candidate's baseline
+  (current), prints the table, and writes nothing.
+The fake Spark gained `==`, `!=`, `distinct`, a writer, an MLflow `start_run` context and a results table whose columns are read from
+`eval_results.tf` (so the write path also checks every key is a column), and the fake usage rows `cache_tokens`, which the real view
+has. End to end:
+- the real write path writes a row and tags per arm and the table on both arms' MLflow runs;
+- an incomplete current makes its candidate incomplete in print-only;
+- a candidate with no MLflow run is listed and current's row stands;
+- an arm with current's setup is labelled A/A.
+Mutation probes, each dropping one guard: the pick taking Broken arms, passless arms, no in-memory verdicts, no skip on error,
+catching every error instead of `NotJudged`, no A/A, no fallback split, a partial cost, and a negative uncached count each fail a
+test. 508 tests pass; ruff is clean. The verifier's re-check (43bf716): all nine fixed. Its one new point, that the candidate skip
+caught every `RuntimeError`, is fixed: only `NotJudged` (no trials, or no MLflow run, raised before anything is written for the arm) is
+skipped, and any other error fails the task.
+
+### The verifier's review (2026-11-24)
+Nine findings, all taken:
+- the pick ignored each arm's own card (a Broken or hacked arm could be picked or be the best);
+- print-only didn't preview the real run when current was incomplete;
+- PASS and FAIL counted fallback trials that pass@1 drops;
+- the write path had no test;
+- a candidate without an MLflow run failed the task after current was written;
+- zero passes showed as an unknown cost;
+- the Codex row was labelled `measured` although it can't reproduce its fit here;
+- kit-admin overstated what a candidate's difference isolates;
+- the design's A/A label wasn't built.
+Two design items were dropped, not built: a per-arm config digest (the named-baseline must-match fields and the A/A comparison cover
+it), and a dashboard variant filter (the dashboard already groups by slot, variant included).
+
+### Proof on Databricks (2026-11-24, harness-deployment, session -27)
+1. **A two-arm run through the deployed regression Job** (run `542576943546020`, 04:27 to 04:58 UTC):
+   - setup: `suite=../kit-tests/suites/customer.yaml` (21 from-pr tasks), 1 attempt, `variant=proof:j2a`, `n_concurrent=8`, and
+     `arms=[{"name": "fast", "model": "anthropic/<catalog>.cap_gateway.coding_fast"}]`;
+   - every task SUCCESS; harbor 18 minutes, gate 10;
+   - both arms passed 21 of 21: `coding_default` averaged 2.2 minutes a trial, `coding_fast` 3.4.
+   This suite doesn't separate the two models, as the m6 ablation found. So the 5-attempt run the design planned was skipped: it
+   would repeat these numbers. PR-K's model-downgrade row needs a harder suite.
+2. **J2a's gate on it, print-only**, from the branch's wheel in a scratch folder under the evals bundle root (permissions read first:
+   cap-eval CAN_READ, cap-ci CAN_MANAGE, `admins` CAN_MANAGE; deleted afterwards).
+   - The first attempt (run `445279733067047`, wheel at 2ff5a83) failed after judging current. Spark refuses `distinct` over the MAP
+     column `labels` (`UNSUPPORTED_FEATURE.SET_OPERATION_ON_MAP_TYPE`), which the fake Spark had allowed. Fixed in 5002850: the query
+     selects `labels['comparison']` as a string. The fake's `distinct` now refuses MAP columns, and with it the old code fails 6 tests.
+   - The second attempt (run `405508721401770`, wheel at 5002850): SUCCESS, nothing written:
+
+| Arm | Model | PASS / FAIL / ERR | pass@1 [95%] | Δ [95%] | pass^k | MDE | $ per pass | p50 / p95 min | Rung |
+|---|---|---|---|---|---|---|---|---|---|
+| current | coding_default | 21 / 0 / 0 | 100% [100%, 100%] | - | 100% (k=1) | - | unknown | 2.0 / 3.6 | incomplete (`no_baseline`: the first `proof:j2a` run) |
+| fast | coding_fast | 21 / 0 / 0 | 100% [100%, 100%] | +0% [+0%, +0%] vs current | 100% (k=1) | 0% | unknown | 2.8 / 4.7 | no_breakage |
+
+   "no pick: no margin set in the suite's profile". The cost is unknown because `prices.yaml` has no Claude row. The candidate was
+   judged against current as its named baseline: `no_detectable_change`, while current read `no_baseline`.
