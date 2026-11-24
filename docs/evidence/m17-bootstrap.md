@@ -1199,8 +1199,8 @@ the coach's changes ("build with changes"). Austin, 2026-11-24: "good to go".
   kit's.
   - It's built from widgets only, not from grant state. So a word read in `check` still holds in `prepare`, even if someone grants or
     revokes in between, and a run that made the grants and then stopped on something else keeps its word.
-  - The release decides the render's changes (`render_inputs` reads only its `config/dev/`). The environment is there to make the word
-    readable. The table is named because the risk is the kit's views copying it, not the grant itself.
+  - The release decides which models the render drops or remaps (`render_inputs` takes them from its `config/dev/`). The environment
+    is there to make the word readable. The table is named because the risk is the kit's views copying it, not the grant itself.
   - It's readable, not a digest, so the admin sees what they accept. The comparison is exact, as reopen's is.
 - **What waits for it:**
   - step 1's grants on an outside table. Their DONE rows end "(accepted by `<word>`)", so a re-grant shows;
@@ -1209,6 +1209,8 @@ the coach's changes ("build with changes"). Austin, 2026-11-24: "good to go".
 - **A `yes`, or another run's word, accepts nothing.** A TODO row `confirm` says so ("a yes counts for nothing, since it may be left
   from an earlier run"). The one stop names the word in backticks, and so do check's INFO rows.
 - Install doesn't write, so confirm is still ignored there. Reopen keeps its own word.
+- **The KEPT row** now says "it was edited, or a widget changed since it was written". That's #177's carried nit, since this is the
+  next change to `env_inputs`, and it's the row limit 2's case shows.
 - The notebook's header cell and the confirm widget's help text say so. The quickstart, the prerequisites and kit-admin don't mention
   the notebook's confirm (grepped).
 
@@ -1217,6 +1219,14 @@ the coach's changes ("build with changes"). Austin, 2026-11-24: "good to go".
   the widget grants it again. The DONE row says the word accepted it.
 - **The widget against a stored kit.yaml** (predates this PR): `step1_access` takes the table from the widget, even when the stored
   kit.yaml is KEPT naming another one. So grants can go to a table kit.yaml never uses. The word now makes that visible, not silent.
+- **The word doesn't name the catalog** (the verifier). The listed changes carry the catalog's name, since the render swaps it in
+  before it lists them. So a word read for catalog A also accepts catalog B's list for the same release, environment and outside
+  table. The models dropped or remapped are the same, and another catalog is another inbox, with its own identities and inputs.
+- **Case:** the four places that decide "outside" (the word, the kit.yaml gate, `outside()` and pre-flight check 14) compare the
+  table's catalog with the kit's case-sensitively. A kit-catalog table typed in another case counts as outside and asks for the longer
+  word. That's the safe side. A fix would change all four together.
+- **Check shows two INFO rows** for an outside table whose grants are missing (`trace access` and `trace table outside`). In check,
+  step1_access returns nothing waiting, so the gate can't see the grant row. In prepare there's one item in the stop.
 
 ### Tests (`ops/tests/test_bootstrap.py`)
 - The `prepared` helper's default confirm is the run's own word, no longer `yes`.
@@ -1250,4 +1260,4 @@ the coach's changes ("build with changes"). Austin, 2026-11-24: "good to go".
 - **No new API call:** the change adds none (`lacks`, the grants and the volume writes are as before), so #160's Sandbox lesson
   doesn't apply.
 - **Clean room 4a runs it:** it sets a stale `yes` on purpose before its first prepare. That should give the TODO row and a stop naming
-  the word.
+  the word. If 4a's trace table is in the kit's catalog, the outside-table paths stay covered by the fakes only (the plan keeper).

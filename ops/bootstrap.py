@@ -782,7 +782,8 @@ def env_inputs(client, me, write: bool, catalog: str, env: str, record: dict, wi
             if stored[name] == data:
                 step(rows, f"input {name}", "ALREADY", str(path))
             else:
-                step(rows, f"input {name}", "KEPT", f"{path} isn't what this notebook renders: it was edited, and stays as it is",
+                step(rows, f"input {name}", "KEPT", f"{path} isn't what this notebook renders: it was edited, or a widget "
+                     "changed since it was written, and stays as it is",
                      "To re-render it, delete it and run prepare again.")
         elif not write:
             step(rows, f"input {name}", "TODO", f"{path} doesn't exist yet", "Run with mode prepare: it renders it.")

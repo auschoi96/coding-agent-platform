@@ -1334,8 +1334,10 @@ def test_a_trace_grant_waiting_alone_stops_before_any_input_is_written(ws, kit):
     assert not [k for k in ws.grants if k[1].startswith("other_catalog")]
 
 
-def test_a_trace_table_that_account_users_already_read_needs_no_grant_and_no_confirm(ws, kit):
-    """The scratch workspace's shared table: account users hold USE_CATALOG, USE_SCHEMA and SELECT on its catalog."""
+def test_a_trace_table_that_account_users_already_read_needs_no_grant(ws, kit):
+    """The scratch workspace's shared table: account users hold USE_CATALOG, USE_SCHEMA and SELECT on its catalog. kit.yaml is
+    already stored here, so nothing asks for the word. A first kit.yaml naming it would: see
+    test_a_trace_table_outside_the_kits_catalog_waits_for_the_word_even_when_cap_ci_already_reads_it."""
     ws.everyone["other_catalog"] = {"USE_CATALOG", "USE_SCHEMA", "SELECT"}
     prepared(ws, kit)
     out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")
@@ -1360,11 +1362,11 @@ def test_the_word_names_the_release_the_environment_and_a_trace_table_outside_th
     "yes",  # left by an earlier run, or typed from habit
     "accept " + "b" * 12 + " for prod and " + OTHER_TRACE,  # another release's
     "for staging",  # filled in below: another environment's
-    "and another_catalog.traces.spans",  # filled in below: another table's
+    "and another_catalog.t.s",  # filled in below: another table's
     "without the table",  # filled in below: the word without its trace part
 ])
 def test_a_yes_or_another_runs_word_accepts_nothing(ws, kit, stale):
-    stale = {"for staging": accept_word(kit, "staging", OTHER_TRACE), "and another_catalog.traces.spans": accept_word(kit, trace="another_catalog.t.s"),
+    stale = {"for staging": accept_word(kit, "staging", OTHER_TRACE), "and another_catalog.t.s": accept_word(kit, trace="another_catalog.t.s"),
              "without the table": accept_word(kit)}.get(stale, stale)
     out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm=stale)
     stop = out["rows"][-1]["detail"]
