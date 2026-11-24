@@ -80,8 +80,9 @@ The live reads recipes name (`sha` is the recorded commit: `sha=$(cat .kit-admin
 An org service wraps a backing model with a fallback, the kit's rate limits, the kill switch and Terraform's grants. First check that the
 repository supports environment services: `grep -q '"extra_model_services"' infra/terraform/workspace/kit.tf`. If not, stop
 and say the repository needs the change that added `extra_model_services` first.
-- **Ask:** the harness (Claude Code or Codex); the primary backing model, from the menu; a fallback (recommended: yes, from the same
-  family; without one, requests fail when the primary is unavailable, as in the kit's `coding_opus` in dev, which has none by choice); the
+- **Ask:** the harness (Claude Code or Codex); the primary backing model, from the menu; a fallback (recommended: yes, a model of the same API generation, so it
+  accepts what clients send the primary: an older model of the same family can refuse Claude Code's adaptive thinking, gap 80. Prove it
+  first with one adaptive-thinking request to its `system.ai` service. Without one, requests fail when the primary is unavailable, as in the kit's `coding_opus` in dev, which has none by choice); the
   short name (`coding_<something>`: lowercase letters, digits, underscores); a one-line description; whether it's a default (Claude Code
   has `default_model` and the per-family slots `default_opus_model`, `default_sonnet_model`, `default_haiku_model`).
 - **Say:** the service is created and owned by `cap-ci`, for good (gap 46). Its grants come from Terraform. It costs nothing until used.
