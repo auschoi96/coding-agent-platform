@@ -1354,10 +1354,14 @@ The verifier's race from #198's re-check: remove's re-read of the record can't s
     another release or mode is refused.
   - **This guards against mistakes, not spoofing.** A submit given a running run's ID and the same values would pass. Only admins can
     run as cap-ci.
+  - **The Job runs one at a time** (`max_concurrent_runs: 1` in `jobs/get`), or the write mode is refused. That's the rule's premise,
+    and a hand edit between installs could undo it (the verifier). The notebook's install resets the spec.
   - **A Jobs read error** is refused by class, saying that cap-ci reads the Job as a member of admins, which the bootstrap adds.
+  - `--job-run` must be ASCII digits: some Unicode digits convert to the same run.
 - **Remove's intent** (the coach):
   - at its start it refuses with any other run of the Job RUNNING, PENDING, QUEUED or BLOCKED, and names each;
-  - at its end it names any run queued while it ran (`queued_after`), which will bootstrap afresh;
+  - at its end it names any run queued while it ran (`queued_after`), which will bootstrap afresh. Any error there is reported by
+    class and doesn't fail the finished removal;
   - bootstrap goes on beside a queued run, because the queue orders them.
 - **The flags:**
   - `--dry-run` and `--discard-history` take `true` or `false`, or nothing for true (older argv parses as before);
@@ -1371,13 +1375,15 @@ The verifier's race from #198's re-check: remove's re-read of the record can't s
     and never overrides argv: it isn't known whether `{{job.run_id}}` resolves inside a `python_params` override, and in task
     parameters it's what `bundles/evals` already uses. install's field-by-field read-back covers the new fields.
   - **`start_and_watch` stops rather than watching** an active run whose `mode` is `remove`, read from `runs/list` or else
-    `runs/get`. It starts nothing.
+    `runs/get`. It starts nothing, and its message says when that run is a dry run.
 - **One-time submits** of a write mode are refused from now on. Until PR-4b-4's notebook `remove` mode, a removal is a `run-now` with
   `job_parameters` `{"mode": "remove", "dry_run": "true", "discard_history": "true"}`, then `dry_run` `false`. Plan mode by submit
   still works.
 
 **Limits:**
 - Two one-time submits of plan mode can run at once. They only read.
+- **A Job run can't pick `--stages`** (the verifier): a bootstrap through the Job runs every stage. A deliberate prefix install, like
+  #198's proof step 3, needs another way, such as a `stages` Job parameter, when a proof needs one.
 - A cap-deploy from a release before this one has no check: v4's Job today runs D's.
 
 ### Tests
@@ -1397,7 +1403,12 @@ The verifier's race from #198's re-check: remove's re-read of the record can't s
     - a removal names a run queued while it ran.
 - **`ops/tests/test_bootstrap.py`:** the Job's parameters and task argv; install stops on a removal, RUNNING or QUEUED, with the
   parameters from `runs/list` or from `runs/get`; and install still watches a bootstrap run.
-- The full ops suite passes locally: 462.
+- **After the verifier** (`eec4c03`):
+  - a Job allowing two runs at once, or not saying, is refused;
+  - Unicode digits as a run ID are refused;
+  - an error naming the runs queued since is reported and the removal stands;
+  - install says a dry run is one.
+- The full ops suite passes locally: 468.
 - **Mutation probes** (`~/.cap-dev/tmp/m17/r2a7/mutants.py`, `mutants-run.txt`): **15 of 15 killed**, each restored with
   `git checkout`:
   - no `--job-run` accepted;
@@ -1414,6 +1425,8 @@ The verifier's race from #198's re-check: remove's re-read of the record can't s
   - errors printing their text;
   - the Job passing no run ID;
   - install watching a removal.
+  - **After the verifier, 4 of 4 killed** (`mutants-fix.py`, `mutants-fix-run.txt`): the concurrency unchecked, Unicode digits
+    accepted, `queued_after` catching only Databricks errors, and a dry run called a removal.
 
 ### Proof
 Pending, on `harness-deployment-v4`, with a go per step; E is this PR's release. v4 runs D's install, finished, and #198's release
