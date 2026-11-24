@@ -1325,7 +1325,8 @@ def remover(kit, **kw):
 
 
 KEPT_HERE = sorted(["restful_resource.coding_agent_config", "databricks_sql_table.harbor_trials", "databricks_group_member.ci_admin",
-                    "databricks_grant.catalog_ci", "databricks_access_control_rule_set.eval"])
+                    "databricks_grant.catalog_ci", "databricks_access_control_rule_set.eval",
+                    'databricks_grant.catalog_users["admin@example.invalid"]', 'databricks_grant.catalog_users["devs"]'])
 IN_STATE = ["data.databricks_group.admins", "databricks_grant.gateway_eval", "databricks_entitlements.eval"] + KEPT_HERE
 DESTROY = tf_show(databricks_grant__gateway_eval="delete", databricks_entitlements__eval="delete", data__databricks_group__admins="read")
 
@@ -1439,7 +1440,7 @@ def test_the_kept_addresses_are_terraforms_prevent_destroy_plus_the_notebooks_tw
                 protected.add(f"{m[1]}.{m[2]}")
     kept = set(deploy.KEPT_IN_PLACE)
     assert protected and protected <= kept and kept - protected == {"databricks_group_member.ci_admin", "databricks_grant.catalog_ci",
-                                                                    "databricks_access_control_rule_set.eval"}
+                                                                    "databricks_access_control_rule_set.eval", "databricks_grant.catalog_users"}
     every = "".join(tf.read_text() for tf in (REPO / "infra/terraform/workspace").glob("*.tf"))
     for address in kept:
         kind, name = address.split(".")
@@ -1468,7 +1469,7 @@ def test_a_dry_run_lists_what_each_stage_would_delete_and_deletes_nothing(kit, t
     assert would["core_would_delete"]["keys"] == sorted(UNCHANGED) and would["core_would_delete"]["unbind_then_delete_last"] == \
         ["resources.postgres_projects.cap_tfstate_project"] and would["core_would_delete"]["root_exists"] is True
     tfw = next(s for s in steps if s["step"] == "terraform_would")
-    assert tfw["state_rm"] == sorted(a for a in IN_STATE if a in kit["deploy"].KEPT_IN_PLACE)
+    assert tfw["state_rm"] == KEPT_HERE
     assert tfw["destroy"] == ["databricks_entitlements.eval", "databricks_grant.gateway_eval"]
     assert next(s for s in steps if s["step"] == "state_project")["exists"] is True
     assert next(s for s in steps if s["step"] == "install_record")["exists"] is True and steps[-1]["dry_run"] is True
@@ -1528,3 +1529,11 @@ def test_remove_never_runs_for_the_dev_environment_whatever_its_target(kit, tool
     runner = Runner(remove_values(kit["commit"]))  # target kit, and deploy_run's --env dev
     with pytest.raises(SystemExit, match="never runs on the kit's own dev environment"):
         deploy_run(kit, tools, "--mode", "remove", "--discard-history", runner=runner, work_root=tmp_path)
+
+
+def test_every_instance_of_a_kept_resource_is_kept_and_nothing_else(kit):
+    kept = kit["deploy"].kept
+    assert kept('databricks_grant.catalog_users["someone"]') == "databricks_grant.catalog_users"
+    assert kept("databricks_grant.catalog_users") == "databricks_grant.catalog_users"
+    assert kept('databricks_grant.catalog_users_extra["x"]') is None and kept("databricks_grant.catalog_ci2") is None
+    assert kept("databricks_grant.gateway_users[\"x\"]") is None

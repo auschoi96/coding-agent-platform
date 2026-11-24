@@ -79,7 +79,15 @@ KEPT_IN_PLACE = {
     "databricks_grant.catalog_ci": "the bootstrap notebook's too: cap-ci keeps its catalog grants, which core's destroy needs",
     # The provider's delete of a rule set sends it with no rules at all (permissions/resource_access_control_rule_set.go @1.140.0)
     "databricks_access_control_rule_set.eval": "holds the bootstrap notebook's rule too (cap-ci manages cap-eval): a destroy would empty it",
+    # Every instance (catalog_users["<principal>"]). The catalog is the adopter's, and a databricks_grant is authoritative for its principal:
+    # its destroy revoked the admin's own USE_CATALOG on the scratch workspace (PR-2a-4's proof), a grant from before the kit.
+    "databricks_grant.catalog_users": "USE_CATALOG on the adopter's own catalog: a destroy would revoke what the principal had there before the kit",
 }
+
+
+def kept(address: str) -> str | None:
+    """The KEPT_IN_PLACE entry an address falls under (its resource, whatever its index), or None."""
+    return next((k for k in KEPT_IN_PLACE if address == k or address.startswith(k + "[")), None)
 # A bundle resource with prevent_destroy, unbound before its bundle's destroy (bundle/direct/bind.go:244-277 @v1.26.0 removes the state
 # only) and deleted last: core's Lakebase project holds Terraform's state.
 UNBIND_BEFORE_DESTROY = {"core": ["postgres_projects.cap_tfstate_project"]}  # bundles/core/resources/tfstate.yml
@@ -488,14 +496,14 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
             return False
         if dry_run:
             resources = sorted(a for a in present if not a.startswith("data.") and ".data." not in a)
-            say("terraform_would", state_rm=sorted(present & set(KEPT_IN_PLACE)),
-                destroy=[a for a in resources if a not in KEPT_IN_PLACE], destroy_count=sum(1 for a in resources if a not in KEPT_IN_PLACE))
+            say("terraform_would", state_rm=sorted(a for a in present if kept(a)),
+                destroy=[a for a in resources if not kept(a)], destroy_count=sum(1 for a in resources if not kept(a)))
             return True
-        for address in sorted(present & set(KEPT_IN_PLACE)):
+        for address in sorted(a for a in present if kept(a)):
             done = tf("state_rm", ["terraform", "state", "rm", "-no-color", "-lock-timeout=120s", address])
             if done is None:
                 return False
-            say("terraform_state_rm", ok=done[0] == 0, address=address, why=KEPT_IN_PLACE[address],
+            say("terraform_state_rm", ok=done[0] == 0, address=address, why=KEPT_IN_PLACE[kept(address)],
                 **({} if done[0] == 0 else {"rc": done[0], "tail": scrub(done[1] + done[2], done[3])[-30:]}))
             if done[0]:
                 return False
