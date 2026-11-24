@@ -312,6 +312,9 @@ has no error-code column), or the budget block (its response is undocumented). T
   - **Incomplete**: it measured too little, or there's no baseline;
   - **Broken**: a hack in any trial, or a task that passed every baseline trial (at least 3) now fails at least 2 trials (1 if the run made
     only one attempt; a single failure in 5 would flag about one night in four by chance across the canary's 6 tasks at a 99% pass rate);
+    or a canary task (the profile's `canaries`) passed; or the harness failed in at least 2 trials and in a share at least 20 points
+    over its baseline's (a harness that can't start, such as Claude Code refusing a malformed drop-in, which Harbor never grades, counts
+    as failed trials, not as missing ones);
   - **Worse**: the exact sign-flip test of the per-task differences gives p < 0.05 (it needs at least 5 tasks that differ), or the whole
     95% t-interval is below 0 with at least 5 tasks that differ, or with fewer and a drop of at least the margin (10 points without
     one). That keeps the tasks that almost never pass from raising the alert on an unchanged night when they dip together. A drop
@@ -347,14 +350,15 @@ has no error-code column), or the budget block (its response is undocumented). T
     feature-work: {weight: 2, tasks: [polyglot-*, torch-tensor-parallelism]}   # fnmatch patterns on task names; first match wins
     debugging: {weight: 1, tasks: [merge-diff-arc-agi-task, extract-elf]}
   anchors: [regex-log, prove-plus-comm]  # optional: these break on 2 failed trials of 5, other stable tasks only when all fail
+  canaries: [cap/canary-*]              # optional: impossible tasks; a pass reads Broken once the run has a baseline to compare
   max_context_increase: 0.10            # optional: replaces the gate's default for this suite
   max_initial_context_increase: 0.02
   ```
   The gate then weighs pass@1, its difference and the token ratios by work type (tasks are resampled within each), reports pass@1, its
   interval and the token and initial-context ratios per work type in `gate/report.json` and in `cap_evals.harbor_gate_results.work_types` (JSON; `from_json` reads it), and names any task the
   profile leaves out (it counts as `unassigned`, weight 1). Per work type the numbers are reported, not judged: a few tasks each give wide
-  intervals. A profile changes no task, so it keeps the suite's baselines; adding or removing a task makes a new suite version and a new
-  baseline. `anchors` matters when tasks pass 90 to 97% of the time: with it, an anchor breaks on 2 failed trials of 5 and any other stable
+  intervals. A profile changes no task, so it keeps the suite's baselines. Adding, editing or removing a task keeps the other tasks'
+  history: each task is compared only with its own earlier trials at the same checksum. `anchors` matters when tasks pass 90 to 97% of the time: with it, an anchor breaks on 2 failed trials of 5 and any other stable
   task only when all of them fail. On the default suite that cuts false alerts from about 4% of unchanged nights per Job to 0.5 to 1.5%,
   while a task that breaks completely is caught as often as before (`docs/evidence/m15-calibration.md`). Without a profile every task weighs the
   same and the rule covers every task. `suites/calibrated.profile.yaml` is the default suite's profile, with equal weights. An

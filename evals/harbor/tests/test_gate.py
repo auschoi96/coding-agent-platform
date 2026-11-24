@@ -565,7 +565,7 @@ def usage_row(run_id, trial, task, reward):
             "reward": reward, "reward_valid": True, "rewards": {"reward": reward}, "started_at": t, "finished_at": t, "recorded_at": t,
             "session_ids": [], "model_requests": 1, "output_tokens": 10, "gateway_output_tokens": 10, "input_tokens": 100, "cache_tokens": 0,
             "destination_models": ["m"], "outcome": "passed" if reward else "failed", "model_400s": 0, "model_429s": 0, "model_5xxs": 0,
-            "est_list_cost": 0.01}
+            "est_list_cost": 0.01, "exception_type": None, "failure_cause": None, "exception_message": None}
 
 
 def print_only(monkeypatch, capsys, profile=None, tmp_path=None, **baseline):

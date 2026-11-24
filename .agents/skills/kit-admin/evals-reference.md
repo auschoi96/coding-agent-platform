@@ -6,15 +6,17 @@ and the coding-agent config, so developers never get it.
 ## The pieces
 - **A suite** is a Harbor job config under `evals/harbor/suites/`. It holds `datasets:` (a registry dataset, filtered with `task_names`),
   `tasks:` (task folders, `path:` relative to `evals/harbor`), or both. Its **digest** hashes its tasks' checksums. The gate compares a
-  run only with earlier runs of the same digest, harness, model, effort and variant (the **slot**), so adding, removing or editing a
-  task starts a new baseline.
+  run with earlier runs of the same suite, harness, model, effort and variant (the **slot**), or with the environment's accepted runs
+  (`evals/harbor/envs/<env>/accepted.yaml`), and only task by task at the same checksum. So adding, removing or editing a task resets
+  that task's history alone: the card lists it as new.
 - **A profile** is `<suite>.profile.yaml` beside the suite, data only: `work_types` (each a `weight` and task-name patterns, fnmatch,
-  first match wins), optional `anchors`, optional `max_context_increase` and `max_initial_context_increase`. The gate weighs pass@1 and
+  first match wins), optional `anchors`, optional `canaries` (impossible tasks: a pass is Broken; they stay out of the differences, pass@1 and the work types), optional `max_context_increase` and
+  `max_initial_context_increase`. The gate weighs pass@1 and
   the token ratios by work type and reports each work type's numbers. A profile change keeps the baseline.
 - **The gate** is advisory, and its verdict is a ladder, first match wins:
   - Incomplete;
-  - Broken: a hack, or a stable task breaking (an anchor on 2 failed trials of 5; any other task that always passed, only when every
-    trial fails);
+  - Broken: a hack, a stable task breaking (an anchor on 2 failed trials of 5; any other task that always passed, only when every
+    trial fails), a canary passing, or the harness failing in at least 2 trials and 20 points more often than in its baseline;
   - Worse: the sign-flip test of the per-task pass rates gives p < 0.05 (it needs at least 5 tasks that differ), or the whole 95%
     interval is below 0 with at least 5 tasks that differ, or with fewer and a drop of at least the margin (10 points without one);
   - Inconclusive: the interval can't rule out a drop larger than the profile's `margin`;
