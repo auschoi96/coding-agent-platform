@@ -464,8 +464,12 @@ class Col:
 
 
 class Frame:
-    def __init__(self, rows):
-        self.rows = rows
+    def __init__(self, rows, columns=None):
+        self.rows, self.columns = rows, columns
+
+    @property
+    def schema(self):
+        return Row(fieldNames=lambda: list(self.columns or []))
 
     def where(self, pred):
         return Frame([r for r in self.rows if pred.test(r)])
@@ -487,14 +491,34 @@ class Frame:
         return [Row(**r, asDict=lambda r=r: dict(r)) for r in self.rows]
 
 
+def _results_columns() -> list[str]:
+    """harbor_gate_results' columns as Terraform makes them (infra/terraform/workspace/eval_results.tf), so a test of the write path also
+    checks every key the gate writes is a column."""
+    import re
+    from pathlib import Path
+    tf = (Path(__file__).resolve().parents[3] / "infra" / "terraform" / "workspace" / "eval_results.tf").read_text()
+    block = tf[tf.index('name               = "harbor_gate_results"'):]
+    block = block[:block.index('resource "databricks_sql_table"') if 'resource "databricks_sql_table"' in block else len(block)]
+    return re.findall(r'^\s*name\s*=\s*"([a-z_0-9]+)"', block, re.M)[1:]
+
+
+RESULTS_COLUMNS = _results_columns()
+
+
 def fake_gate_env(monkeypatch, tables, logged_runs):
     import sys
     import types
 
     writes = []
-    spark = types.SimpleNamespace(table=lambda name: Frame(tables[name]), conf=types.SimpleNamespace(set=lambda *a: None),
-                                  catalog=types.SimpleNamespace(tableExists=lambda name: False),
-                                  createDataFrame=lambda *a, **k: writes.append("createDataFrame"))
+    import contextlib
+
+    def create(*a, **k):
+        writes.append("createDataFrame")
+        return types.SimpleNamespace(write=types.SimpleNamespace(
+            mode=lambda m: types.SimpleNamespace(saveAsTable=lambda t: writes.append(f"saveAsTable {t}"))))
+    spark = types.SimpleNamespace(table=lambda name: Frame(tables[name], RESULTS_COLUMNS if name == "r" else None),
+                                  conf=types.SimpleNamespace(set=lambda *a: None),
+                                  catalog=types.SimpleNamespace(tableExists=lambda name: False), createDataFrame=create)
     sql = types.ModuleType("pyspark.sql")
     sql.SparkSession = types.SimpleNamespace(builder=types.SimpleNamespace(getOrCreate=lambda: spark))
     functions = types.ModuleType("pyspark.sql.functions")
@@ -509,8 +533,14 @@ def fake_gate_env(monkeypatch, tables, logged_runs):
         return [types.SimpleNamespace(info=types.SimpleNamespace(run_id=f"mlflow-{run}"), data=types.SimpleNamespace(tags={"harbor.run": run}))] if run else []
 
     mlflow.search_runs = search_runs
-    for name in ("set_experiment", "start_run", "log_metrics", "set_tags", "log_dict", "log_text"):
+    for name in ("log_metrics", "set_tags", "log_dict", "log_text"):
         setattr(mlflow, name, lambda *a, _n=name, **k: writes.append(_n))
+    mlflow.set_experiment = lambda name: writes.append("set_experiment") or types.SimpleNamespace(experiment_id="e1")
+
+    def start_run(run_id=None, **k):
+        writes.append(f"start_run {run_id}")
+        return contextlib.nullcontext()
+    mlflow.start_run = start_run
     for name, module in (("mlflow", mlflow), ("pyspark", types.ModuleType("pyspark")), ("pyspark.sql", sql),
                          ("pyspark.sql.functions", functions)):
         monkeypatch.setitem(sys.modules, name, module)

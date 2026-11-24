@@ -446,14 +446,15 @@ def utc(dt: datetime) -> datetime:
 
 
 def load_prices(path: Path) -> dict:
-    """prices.yaml, checked: each model a mapping with numeric input, cache_read and output ($ per million tokens), a kind and a source."""
+    """prices.yaml, checked: each model a mapping with numeric input, cache_read and output ($ per million tokens), a kind (fitted on
+    billing, or a published list price) and a source."""
     import yaml
     prices = yaml.safe_load(path.read_text()) or {}
     for model, p in prices.items():
         if not isinstance(p, dict) or any(not isinstance(p.get(k), (int, float)) or isinstance(p.get(k), bool) or p[k] < 0
-                                          for k in ("input", "cache_read", "output")) or p.get("kind") not in ("measured", "list") \
+                                          for k in ("input", "cache_read", "output")) or p.get("kind") not in ("fitted", "list") \
                 or not p.get("source"):
-            raise ValueError(f"{path.name}: {model} needs numeric input, cache_read and output, kind measured or list, and a source")
+            raise ValueError(f"{path.name}: {model} needs numeric input, cache_read and output, kind fitted or list, and a source")
     return prices
 
 
@@ -466,20 +467,23 @@ def trial_cost(t: dict, prices: dict) -> float | None:
     inp, cache, out = t.get("input_tokens"), t.get("cache_tokens") or 0, t.get("output_tokens")
     if price is None or inp is None or out is None:
         return None
-    return ((inp - cache) * price["input"] + cache * price["cache_read"] + out * price["output"]) / 1e6
+    return (max(0, inp - cache) * price["input"] + cache * price["cache_read"] + out * price["output"]) / 1e6
 
 
 def trial_summary(trials: list[dict], prices: dict) -> dict:
-    """PASS / FAIL / ERR trial counts, p50 and p95 trial minutes (nearest rank), and list cost per pass: None if any trial's cost is
-    unknown, so an arm's cost is never a partial sum."""
+    """PASS / FAIL over the trials the gate counts (valid, a reward, no fallback; "counted", default true), ERR (no valid reward) and
+    FALLBACK (valid, but on another model), p50 and p95 trial minutes, and cost per pass: every trial's spend (fallbacks included) over
+    the counted passes. The cost is None if any trial's price is unknown, never a partial sum; cost_per_pass is None with no passes."""
     ok = [t for t in trials if t["reward_valid"] and t["reward"] is not None]
-    passes = sum(t["reward"] >= 1 for t in ok)
+    used = [t for t in ok if t.get("counted", True)]
+    passes = sum(t["reward"] >= 1 for t in used)
     minutes = sorted(t["minutes"] for t in trials if t.get("minutes") is not None)
     costs = [trial_cost(t, prices) for t in trials]
-    return {"pass": passes, "fail": len(ok) - passes, "err": len(trials) - len(ok),
+    cost = sum(costs) if costs and None not in costs else None
+    return {"pass": passes, "fail": len(used) - passes, "err": len(trials) - len(ok), "fallback": len(ok) - len(used),
             "p50_minutes": statistics.median(minutes) if minutes else None,
             "p95_minutes": minutes[max(0, -(-95 * len(minutes) // 100) - 1)] if minutes else None,
-            "cost_per_pass": sum(costs) / passes if passes and costs and None not in costs else None}
+            "cost": cost, "cost_per_pass": cost / passes if cost is not None and passes else None}
 
 
 def candidate_runs(labelled: list[tuple[str, dict]], run_id: str) -> list[str]:
@@ -492,9 +496,10 @@ def _counts(rep: dict) -> dict[str, tuple[int, int]]:
 
 
 def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
-    """The cheapest arm that's Safe against the best one (non-inferior by the margin, nothing stable broken), offered only when every arm
-    is complete, all share the suite digest and Harbor version, the suite has a margin and every cost is known. Provisional until PR-K's
-    model-downgrade row passes (docs/plan.md, M16 PR-J), and never automatic."""
+    """The cheapest arm that's Safe against the best one, among the arms whose own card isn't Broken or Worse and that passed something:
+    the best has the highest pass@1, and Safe means no drop beyond the margin, no hack and nothing stable broken (the profile's anchors)
+    against it. Offered only when every arm is complete, all share the suite digest and Harbor version, the suite has a margin and every
+    cost is known. Provisional until PR-K's model-downgrade row passes (docs/plan.md, M16 PR-J), and never applied."""
     def none(why):
         return {"arm": None, "why": why, "provisional": True, "not_safe": []}
     if len(arms) < 2:
@@ -505,43 +510,58 @@ def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
         return none("an arm is incomplete")
     if len({r["slot"]["suite_digest"] for r in arms}) > 1 or len({r["harbor_version"] for r in arms}) > 1:
         return none("the arms differ in suite digest or Harbor version")
-    if any(r["summary"]["cost_per_pass"] is None for r in arms):
+    if any(r["summary"]["cost"] is None for r in arms):
         return none("an arm's cost is unknown (prices.yaml)")
-    best = max(arms, key=lambda r: r["metrics"].get("gate/pass_at_1") or 0)
-    safe, not_safe = [best], []
-    for r in arms:
+    eligible = [r for r in arms if r["card"]["card.verdict"] not in ("broken", "worse") and r["summary"]["pass"]]
+    not_safe = [r["run_id"] for r in arms if r not in eligible]
+    if not eligible:
+        return {**none("every arm is Broken, Worse or passed nothing"), "not_safe": not_safe}
+    best = max(eligible, key=lambda r: _pass_at_1(r))
+    safe = [best]
+    for r in eligible:
         if r is best:
             continue
         cand, base = _counts(r), _counts(best)
-        card = ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=stable_failures(cand, base), d=differences(cand, base),
-                      seed=seed, margin=margin)
-        (safe if card["rung"] == "safe" else not_safe).append(r if card["rung"] == "safe" else r["run_id"])
+        anchors = set(r["anchors"]) if r.get("anchors") is not None else None
+        card = ladder(gaps=[], has_baseline=True, hack_trials=int(r["metrics"].get("gate/hack_trials") or 0),
+                      stable_broken=stable_failures(cand, base, anchors), d=differences(cand, base), seed=seed, margin=margin)
+        if card["rung"] == "safe":
+            safe.append(r)
+        else:
+            not_safe.append(r["run_id"])
     chosen = min(safe, key=lambda r: r["summary"]["cost_per_pass"])
-    return {"arm": chosen["run_id"], "why": f"the cheapest arm with no drop larger than {margin:.0%} against the best "
-            f"({best['run_id']})", "provisional": True, "not_safe": not_safe}
+    return {"arm": chosen["run_id"], "why": f"the cheapest arm with no drop larger than {margin:.0%} against the best ({best['run_id']})",
+            "provisional": True, "not_safe": not_safe}
 
 
-def comparison_table(arms: list[dict], margin: float | None, seed: int) -> dict:
-    """Every arm of one comparison, current first: the Lens-style table (docs/plan.md, M16 PR-J) plus the pick."""
+def _pass_at_1(rep: dict) -> float:
+    """pass@1 as the table shows it: the mean of the per-task pass rates, unweighted, so it matches its interval."""
+    rates = [x / n for x, n in _counts(rep).values() if n]
+    return statistics.fmean(rates) if rates else 0.0
+
+
+def comparison_table(arms: list[dict], margin: float | None, seed: int, skipped: dict | None = None) -> dict:
+    """Every arm of one comparison, current first: the Lens-style table (docs/plan.md, M16 PR-J), the pick, and any arm the gate
+    couldn't judge (skipped: run ID -> why)."""
     current = next((r for r in arms if r.get("current")), arms[0])
     rows = []
     for r in sorted(arms, key=lambda r: (not r.get("current"), r["run_id"])):
-        rates = [x / n for x, n in _counts(r).values() if n]
-        own = interval(rates)
+        own = interval([x / n for x, n in _counts(r).values() if n])
         m = r["metrics"]
         k = next((key for key in m if key.startswith("gate/pass_hat_")), None)
         rows.append({
             "arm": "current" if r is current else r["run_id"].removeprefix(current["run_id"] + "-"), "run_id": r["run_id"],
-            "model": r["slot"]["model"], **{x: r["summary"][x] for x in ("pass", "fail", "err")},
-            "pass_at_1": m.get("gate/pass_at_1"), "pass_at_1_ci": [own.get("ci_low"), own.get("ci_high")] if own else None,
+            "model": r["slot"]["model"], "aa": bool(r.get("aa")), **{x: r["summary"][x] for x in ("pass", "fail", "err", "fallback")},
+            "pass_at_1": _pass_at_1(r) if _counts(r) else None, "pass_at_1_ci": [own.get("ci_low"), own.get("ci_high")] if own else None,
             "delta": m.get("gate/delta"), "delta_ci": [m.get("gate/ci_low"), m.get("gate/ci_high")],
             "delta_against": ("baseline " + " ".join(r.get("baseline_run_ids") or []) if r.get("baseline_run_ids") else "no baseline")
             if r is current else "current",
             "pass_hat_k": [int(k.removeprefix("gate/pass_hat_")), m[k]] if k else None, "mde": m.get("gate/mde"),
-            "cost_per_pass": r["summary"]["cost_per_pass"], "p50_minutes": r["summary"]["p50_minutes"],
-            "p95_minutes": r["summary"]["p95_minutes"], "rung": r["card"]["card.verdict"]})
-    return {"comparison": current["run_id"], "margin": margin, "rows": rows, "pick": pick(arms, margin, seed),
-            "cost_note": "list prices from prices.yaml; cache writes priced as uncached input; unknown when a model has no price"}
+            "cost_per_pass": r["summary"]["cost_per_pass"], "cost_known": r["summary"]["cost"] is not None,
+            "p50_minutes": r["summary"]["p50_minutes"], "p95_minutes": r["summary"]["p95_minutes"], "rung": r["card"]["card.verdict"]})
+    return {"comparison": current["run_id"], "margin": margin, "rows": rows, "pick": pick(arms, margin, seed), "skipped": skipped or {},
+            "cost_note": "prices from prices.yaml (fitted on billing, or published list prices); cache writes are priced as uncached "
+                         "input, which understates a model whose cache writes cost more; unknown when a model has no price"}
 
 
 def comparison_markdown(table: dict) -> str:
@@ -558,13 +578,19 @@ def comparison_markdown(table: dict) -> str:
         own = span(r["pass_at_1_ci"]).replace("+", "")
         delta = "-" if r["delta"] is None else f"{r['delta']:+.0%}{span(r['delta_ci'])} vs {r['delta_against']}"
         hk = "-" if not r["pass_hat_k"] else f"{r['pass_hat_k'][1]:.0%} (k={r['pass_hat_k'][0]})"
-        cost = "unknown" if r["cost_per_pass"] is None else f"${r['cost_per_pass']:.2f}"
+        cost = "unknown" if not r["cost_known"] else "no passes" if r["cost_per_pass"] is None else f"${r['cost_per_pass']:.2f}"
         mins = "-" if r["p50_minutes"] is None else f"{r['p50_minutes']:.1f} / {r['p95_minutes']:.1f}"
-        lines.append(f"| {r['arm']} | {r['model']} | {r['pass']} / {r['fail']} / {r['err']} | {pct(r['pass_at_1'])}{own} | {delta} | {hk} "
+        counts = f"{r['pass']} / {r['fail']} / {r['err']}" + (f" (+{r['fallback']} on a fallback model)" if r["fallback"] else "")
+        lines.append(f"| {r['arm']}{' (A/A)' if r['aa'] else ''} | {r['model']} | {counts} | {pct(r['pass_at_1'])}{own} | {delta} | {hk} "
                      f"| {pct(r['mde'])} | {cost} | {mins} | {r['rung']} |")
     p = table["pick"]
     lines += ["", f"provisional pick: {p['arm']} ({p['why']}; provisional until PR-K's model-downgrade row passes)" if p["arm"]
-              else f"no pick: {p['why']}", "", table["cost_note"]]
+              else f"no pick: {p['why']}"]
+    lines += [f"not judged: {run} ({why})" for run, why in table["skipped"].items()]
+    if any(r["aa"] for r in table["rows"]):
+        lines.append("A/A: an arm with current's model, skills, MCP servers and policy; it measures noise, and never counts toward the "
+                     "validation's A/A row")
+    lines += ["", table["cost_note"]]
     return "\n".join(lines)
 
 
@@ -604,6 +630,9 @@ def main() -> None:
     spark = SparkSession.builder.getOrCreate()
     # Collected timestamps are naive in the session time zone.
     spark.conf.set("spark.sql.session.timeZone", "UTC")
+    # Before anything is written: a malformed price list stops the task, not the comparison after current's row.
+    prices_path = Path(a.code_dir) / "prices.yaml" if a.code_dir else None
+    a.prices = load_prices(prices_path) if prices_path and prices_path.is_file() else {}
     current = judge(a, spark, mlflow, F)
     # A run with arms (cap_harbor/arms.py): each candidate is judged against current, not the slot's history (docs/plan.md, M16 PR-J),
     # then the comparison table goes into the output and onto every arm's MLflow run.
@@ -612,11 +641,23 @@ def main() -> None:
     candidates = candidate_runs(labelled, a.run_id)
     if not candidates:
         return
-    arms = [{**current, "current": True}]
+    # An arm with current's model, skills, MCP servers, policy and harness version measures noise (A/A).
+    tested = defaultdict(set)
+    for r in (spark.table(a.trials_table).where(F.col("run_id").isin([a.run_id, *candidates]))
+              .select("run_id", *[f for f in UNDER_TEST if f != "variant"]).collect()):
+        tested[r.run_id].add(json.dumps([r.asDict().get(f) for f in UNDER_TEST if f != "variant"], sort_keys=True, default=str))
+    arms, skipped = [{**current, "current": True}], {}
     for run_id in candidates:
-        arms.append(judge(argparse.Namespace(**{**vars(a), "run_id": run_id, "baseline_run_ids": a.run_id, "trigger": a.trigger}),
-                          spark, mlflow, F))
-    table = comparison_table(arms, margin=current["margin"], seed=int(hashlib.sha256(a.run_id.encode()).hexdigest(), 16) % 2**32)
+        try:
+            rep = judge(argparse.Namespace(**{**vars(a), "run_id": run_id, "baseline_run_ids": a.run_id,
+                                              "known_verdicts": {a.run_id: current["verdict"]}}), spark, mlflow, F)
+        except RuntimeError as e:  # e.g. no MLflow run for the arm: current's verdict stands, the table says why
+            skipped[run_id] = str(e)
+            print(f"{run_id}: not judged: {e}")
+            continue
+        arms.append({**rep, "aa": tested[run_id] == tested[a.run_id]})
+    table = comparison_table(arms, margin=current["margin"], seed=int(hashlib.sha256(a.run_id.encode()).hexdigest(), 16) % 2**32,
+                             skipped=skipped)
     md = comparison_markdown(table)
     print(md)
     if a.print_only:
@@ -690,9 +731,12 @@ def judge(a, spark, mlflow, F) -> dict:
                     .select(*cols, F.col("labels").getItem("harbor_version").alias("harbor_version")).collect()]
 
         this_run, named_runs = fields([a.run_id]), fields(baseline_ids)
+        # Runs judged earlier in this task (current, for its candidates) count by the verdict just computed, so a print-only run judges
+        # its candidates exactly as the real run would.
+        known = getattr(a, "known_verdicts", {}) or {}
         named_gaps, named_notes = named_baseline_notes(
-            this_run, named_runs, baseline_ids, {r.data.tags["harbor.run"] for r in unjudged},
-            {r.data.tags["harbor.run"] for r in regressions} - accepted)
+            this_run, named_runs, baseline_ids, {r.data.tags["harbor.run"] for r in unjudged} | {r for r, v in known.items() if v == "incomplete"},
+            ({r.data.tags["harbor.run"] for r in regressions} - accepted) | {r for r, v in known.items() if v == "regression"})
         skip_tokens = models_differ(this_run, named_runs)
     else:
         in_slot = (F.col("suite_digest").eqNullSafe(suite_digest) & F.col("harness").eqNullSafe(harness) & F.col("model").eqNullSafe(model)
@@ -872,12 +916,11 @@ def judge(a, spark, mlflow, F) -> dict:
             if (ir := median_ratio({t: cand_initial[t] for t in ts if t in cand_initial}, {t: base_initial[t] for t in ts if t in base_initial})):
                 entry["initial_context_ratio"] = ir
         by_work_type[name] = entry
-    prices_path = Path(a.code_dir) / "prices.yaml" if a.code_dir else None
-    prices = load_prices(prices_path) if prices_path and prices_path.is_file() else {}
-    summary = trial_summary([{"task_name": r.task_name, "reward": r.reward, "reward_valid": r.reward_valid,
+    counted_ids = {r.trial_id for r in counted(rows)}
+    summary = trial_summary([{"task_name": r.task_name, "reward": r.reward, "reward_valid": r.reward_valid, "counted": r.trial_id in counted_ids,
                               "minutes": (utc(r.finished_at) - utc(r.started_at)).total_seconds() / 60 if r.started_at and r.finished_at else None,
                               "destination_models": list(r.destination_models or []), "input_tokens": r.input_tokens,
-                              "cache_tokens": r.cache_tokens, "output_tokens": r.output_tokens} for r in rows], prices)
+                              "cache_tokens": r.cache_tokens, "output_tokens": r.output_tokens} for r in rows], getattr(a, "prices", {}) or {})
     report = {
         "run_id": a.run_id,
         "mlflow_run_id": logged[0].info.run_id,

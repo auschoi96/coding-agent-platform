@@ -180,7 +180,15 @@ has no error-code column), or the budget block (its response is undocumented). T
      - for example, step 2's parameters plus `arms=[{"name": "next", "skills": "skills/<name>/v<N+1>"}]`;
      - each arm is its own run, with its own rows (`labels.arm`, `labels.comparison`): `job-<run ID>` for the setup you passed,
        `job-<run ID>-next` for the candidate;
-     - for now the `gate` task judges only the first, so step 3's run is still the verdict;
+     - the `gate` task judges the first against the slot's history, as any run, and each candidate against the first: its own
+       `harbor_gate_results` row (`baseline_run_ids` is the first's run) with the same ladder and margin. The regression alert reads
+       as-shipped runs only, so a worse candidate pages no one; its card says so;
+     - the gate's output, and every arm's MLflow run (`gate/comparison.md`, `.json`), carry a comparison table: per arm, PASS / FAIL
+       / ERR, pass@1 with its interval, the change against the first arm, pass^k, the MDE, $ per pass at the list prices in
+       `evals/harbor/prices.yaml` (unknown for a model with no price, never $0), p50 / p95 trial minutes and the rung;
+     - under it, a **provisional pick**: the cheapest arm that's Safe against the best one. It's offered only when the suite has a
+       `margin`, every arm is complete and priced, and all share the suite digest and Harbor version. It stays provisional until the
+       kit's model-downgrade validation has run, and it's never applied for you;
      - arms run local-task suites only, not the calibrated one yet.
   4. **Stage it:** a pull request that puts the new name in `config/staging/` (and, for an MCP server, the allowlists in the staging
      files). CI publishes the config; staging machines without MDM get it within 15 minutes (the updater runs `ug configure`; a new
