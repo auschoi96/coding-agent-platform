@@ -210,8 +210,9 @@ design and its review are in `~/.cap-dev/tmp/m16-lane/pr-j2a-design.md` (rev 2).
   fallback trials are shown apart. The usage view has no cache-write count, so cache writes are priced as uncached input, which reads
   low for a model whose cache writes cost more. An arm with any unpriced trial shows "unknown", never a partial sum or $0, and an arm
   with no passes shows "no passes". The file holds only the fitted Codex row (`gpt-6-1-sol`, fitted in m15-calibration.md, `kind:
-  fitted`; with cache writes at the input rate it reads below that fit). Whether to add published Claude list prices is Austin's
-  call. Prices load before anything is written, so a malformed file stops the task before current's row.
+  fitted`; with cache writes at the input rate it reads below that fit). Austin, 2026-11-24: "don't ship list price", so the
+  Claude services have no row, and their cost shows as unknown until an admin adds a cited price. Prices load before anything is
+  written, so a malformed file stops the task before current's row.
 - **The provisional pick:** among the arms whose own card isn't Broken or Worse and that passed something, the cheapest that's Safe
   against the best one. Safe means no drop beyond the margin, no hack, and no stable task broken by the profile's anchors. It's
   offered only when the suite has a margin, every arm is complete and priced, and all share the suite digest and Harbor version.
