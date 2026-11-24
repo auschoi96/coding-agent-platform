@@ -905,3 +905,41 @@ or STOP. Pre-flight 3 was OK on all four rows (no `cap_*` schemas). Raw outputs:
   a STOP ("didn't deploy this release"). Termination code `RUN_EXECUTION_ERROR` is confirmed on the real API. 0 token-like strings in
   the notebook's rows or cap-deploy's output (`output-748581383197573.json`).
 - Left on the workspace: core's 20 objects and the app, from this release, and the record `started` by it.
+
+**The unblock, Austin's go (2026-11-24, "Yes, unblock with the submit"):**
+- **The re-open:** the fix is a new release, B = `8347bd5` (#195 merged in, anchor `643e19ef…`). B was refused while A's record
+  stood, so the admin deleted it, as #187 documents (`out-reopen.txt`: A's release, `started`, then gone).
+- **The gap that showed:** prepare B (run `485803024097456`) then showed pre-flight 3 FIX for core's 7 cap-ci schemas: "no install
+  record". `install` refuses on any FIX, so the documented re-open doesn't work through the notebook after a partial install. Remove
+  mode can't clear one either: it stops on a missing Terraform state, and validate can make roots for bundles never deployed. That's a
+  follow-up, needed before clean room 4a (`docs/plan.md`).
+- **The coach's call, with Austin's go:** a one-time cap-deploy bootstrap submit of B as cap-ci (run `787572732610293`), then the
+  notebook's install. **The creates after admin come from that submit, not from the notebook.**
+  - the record written `started` (B), with no record before;
+  - core 20 and admin 2 all `skip` (A's), the app ACTIVE and SUCCEEDED from the bundle's source;
+  - **Terraform:**
+    - **the published config imported** (`terraform_import`, id `f2c02979-…`): #192's first live import;
+    - the plan 99 creates and **1 update, the config's** ("replaces the published coding-agent config with the kit's", Austin's rule);
+    - applied the first time; the final plan "No changes";
+  - telemetry 8 and evals 24 created, both re-plans all `skip`;
+  - **the record `finished`** (`finished_at` 04:28:50Z, release B): #187's first live `finished` write;
+  - 0 token-like strings.
+
+**install 2** (notebook run `1082072355488949`):
+- "job 512965621890758, reset to this release's spec", then "run 816640630034625 … started", with no FIX, TODO or STOP before it.
+- cap-deploy: the record `finished`, not written; core 20, admin 2, Terraform 100, telemetry 8 and evals 24 all unchanged; done ok.
+- "SUCCESS, after 91 s", and the record row "release 643e19efe7ed, finished".
+
+**install 3, the reattach** (notebook run `370309316054829`):
+- The Job was started by hand first (`run-now` as the admin, run `647229958601796`). install then said "run 647229958601796 is
+  already RUNNING: watching it, not starting another", watched it to "SUCCESS, after 21 s", and read the record as finished.
+- The Job's runs afterwards are exactly three (`748581383197573` RUN_EXECUTION_ERROR, `816640630034625` and `647229958601796`
+  SUCCESS), so no second run was started.
+
+**Confirmed on the real Jobs API:** `run-now`'s `run_id`; `runs/list` with `active_only` (the reattach); `runs/get` until TERMINATED;
+the task's `run_id`; `termination_details.code` SUCCESS and RUN_EXECUTION_ERROR; `runs/get-output`'s `logs` holding cap-deploy's
+stdout. 0 token-like strings in every notebook row and cap-deploy output (`~/.cap-dev/tmp/m17/fresh-proof/`).
+
+**Afterwards:** both releases' copies and the notebook removed, checked by listing (`after-tidy.txt`); the volume holds only `config`.
+
+**Step 3, the acceptance run,** needs Austin's go, with -27's variant `acceptance:pr-4b-oracle`.
