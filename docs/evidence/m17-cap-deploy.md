@@ -1328,3 +1328,134 @@ Scratch files: `~/.cap-dev/tmp/m17/catalog-proof/` (`proof.sh`, every run's outp
 Terraform, but will not be destroyed (destroy = false is set in the configuration)`, one forget. The rest reads "Plan: 0 to add, 0 to
 change, 0 to destroy. Changes to Outputs." with `catalog_users = ["<developer>"]`. Terraform 1.17's summary line doesn't count
 forgets; the warning block lists them.
+
+## PR-2a-7: bootstrap and remove run only as a run of cap-deploy-<env>
+The verifier's race from #198's re-check: remove's re-read of the record can't see a bootstrap whose apply starts after it. Clean room
+4a's to-do. Design: `~/.cap-dev/tmp/m17/active-run-design.md`.
+- **Rev 1 refused beside other active Job runs.** The coach said "rethink, narrowly": a removal by one-time submit is invisible to a Job
+  run's check, and "no Job, go on" is a bypass.
+- **Rev 2**, with the coach's changes ("build with changes") and the plan keeper's ("yes, with changes": the notebook's `remove` mode
+  becomes PR-4b-4, and the proof is lighter).
+
+**What changed:**
+- **The rule:** bootstrap and remove, a dry run included, refuse unless this process is a RUNNING run of the one `cap-deploy-<env>`
+  Job tagged `cap_kit: bootstrap`. That Job's `max_concurrent_runs: 1`, enforced by the service, then keeps any two write runs from
+  overlapping, with no lock of the kit's own to go stale.
+  - The coach weighed the alternatives. The install record as a lock isn't atomic: its updates are plain overwrites. An exclusive-create
+    lock file is atomic, but a timed-out run never releases it.
+  - Plan mode stays free: Terraform takes its own state lock (`-lock-timeout=120s`).
+- **The check** (`job_run_check`, right after the start step, before anything is unpacked or written):
+  - **Inputs:** `--job-run` must be given and be digits. An unresolved `{{job.run_id}}` is refused, as is any other value.
+  - **The Job:** `jobs list` by name, filtered to the tag, must give exactly one.
+  - **`runs/get` of the run:** its `job_id` is that Job's, its state is RUNNING, and its effective `job_parameters` (each one's `value`,
+    or else its `default`) equal this process's mode, dry run and discard-history.
+  - **The Job's spec** (`jobs/get`, the task's literal parameters) names this process's `--release-zip`, `--release`, `--env` and
+    `--config`. So two bootstraps of different releases can't overlap (gap 79), and a submit that copies a running run's ID with
+    another release or mode is refused.
+  - **This guards against mistakes, not spoofing.** A submit given a running run's ID and the same values would pass. Only admins can
+    run as cap-ci.
+  - **The Job runs one at a time** (`max_concurrent_runs: 1` in `jobs/get`), or the write mode is refused. That's the rule's premise,
+    and a hand edit between installs could undo it (the verifier). The notebook's install resets the spec.
+  - **A Jobs read error** is refused by class, saying that cap-ci reads the Job as a member of admins, which the bootstrap adds.
+  - `--job-run` must be ASCII digits: some Unicode digits convert to the same run.
+- **Remove's intent** (the coach):
+  - at its start it refuses with any other run of the Job RUNNING, PENDING, QUEUED or BLOCKED, and names each;
+  - at its end it names any run queued while it ran (`queued_after`), which will bootstrap afresh. Any error there is reported by
+    class and doesn't fail the finished removal;
+  - bootstrap goes on beside a queued run, because the queue orders them.
+- **The flags:**
+  - `--dry-run` and `--discard-history` take `true` or `false`, or nothing for true (older argv parses as before);
+  - anything else, an unresolved `{{job.parameters.dry_run}}` included, is argparse's error;
+  - `--mode` must be plan, bootstrap or remove, so an unresolved `{{job.parameters.mode}}` is refused.
+  - The start step prints the run's own values (mode, dry run, discard-history, job run), and `job_run` prints what it checked.
+- **The notebook** (`ops/bootstrap.py`):
+  - **The Job's spec:** `deploy_job` gains Job parameters `mode` (default `bootstrap`), `dry_run` and `discard_history` (default
+    `false`). The task's parameters become `--mode {{job.parameters.mode}} --dry-run={{job.parameters.dry_run}}
+    --discard-history={{job.parameters.discard_history}} --job-run {{job.run_id}}`. A run-now picks the mode with `job_parameters`
+    and never overrides argv: it isn't known whether `{{job.run_id}}` resolves inside a `python_params` override, and in task
+    parameters it's what `bundles/evals` already uses. install's field-by-field read-back covers the new fields.
+  - **`start_and_watch` stops rather than watching** an active run whose `mode` is `remove`, read from `runs/list` or else
+    `runs/get`. It starts nothing, and its message says when that run is a dry run.
+- **One-time submits** of a write mode are refused from now on. Until PR-4b-4's notebook `remove` mode, a removal is a `run-now` with
+  `job_parameters` `{"mode": "remove", "dry_run": "true", "discard_history": "true"}`, then `dry_run` `false`. Plan mode by submit
+  still works.
+
+**Limits:**
+- Two one-time submits of plan mode can run at once. They only read.
+- **A Job run can't pick `--stages`** (the verifier): a bootstrap through the Job runs every stage. A deliberate prefix install, like
+  #198's proof step 3, needs another way, such as a `stages` Job parameter, when a proof needs one.
+- A cap-deploy from a release before this one has no check: v4's Job today runs D's.
+
+### Tests
+- **`ops/tests/test_deploy.py`:**
+  - **The fakes:** a Jobs API (`Jobs`): the one tagged Job, its spec from the run's argv, the run RUNNING with its parameters, and the
+    active runs per call. `deploy_run` gives every write-mode run `--job-run`.
+  - **New cases:**
+    - refused before any command, in both write modes: no `--job-run`, a run of another Job, a run not RUNNING, no such run, other
+      parameters, a spec naming another release, two Jobs, none, and an untagged one;
+    - a Jobs read error by class;
+    - unresolved values fail closed;
+    - the flags' forms;
+    - a matching run passes and says what it checked;
+    - plan mode reads no Job;
+    - a removal beside a RUNNING, PENDING, QUEUED or BLOCKED run is refused;
+    - a bootstrap beside a queued run goes on;
+    - a removal names a run queued while it ran.
+- **`ops/tests/test_bootstrap.py`:** the Job's parameters and task argv; install stops on a removal, RUNNING or QUEUED, with the
+  parameters from `runs/list` or from `runs/get`; and install still watches a bootstrap run.
+- **After the verifier** (`eec4c03`):
+  - a Job allowing two runs at once, or not saying, is refused;
+  - Unicode digits as a run ID are refused;
+  - an error naming the runs queued since is reported and the removal stands;
+  - install says a dry run is one.
+- The full ops suite passes locally: 468.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/r2a7/mutants.py`, `mutants-run.txt`): **15 of 15 killed**, each restored with
+  `git checkout`:
+  - no `--job-run` accepted;
+  - an unresolved run ID accepted;
+  - any run state accepted;
+  - the parameters, or the spec, not compared;
+  - two Jobs accepted;
+  - the tag not checked;
+  - another Job's run accepted;
+  - remove beside other runs;
+  - remove exempt from the check;
+  - the flags taking any value;
+  - the runs queued since not named;
+  - errors printing their text;
+  - the Job passing no run ID;
+  - install watching a removal.
+  - **After the verifier, 4 of 4 killed** (`mutants-fix.py`, `mutants-fix-run.txt`): the concurrency unchecked, Unicode digits
+    accepted, `queued_after` catching only Databricks errors, and a dry run called a removal.
+
+### Proof (harness-deployment-v4, 2026-11-24, as the admin and cap-ci; Austin's go "All four steps"; PR #207)
+Scratch files: `~/.cap-dev/tmp/m17/job-proof/` (`proof.sh`, every run's output, the Job's spec before and after).
+- **The releases:**
+  - D = `61d1705` (anchor `1e642cf0…`), whose install v4 held, `finished`;
+  - E = `d1e1d1d` (this PR's head when the proof ran, anchor `02a76763…`).
+- **1. D's install removed with D**, by one-time submit, which D's code still takes.
+  - The dry run (`801590080453029`, 54 s) listed evals 24, telemetry 8, admin 2 and core 19, the project and the record, plus
+    `catalog_access` kept. There was no `catalog_users` address: D never made one.
+  - The removal (`525580777858739`, 97 s) succeeded: Terraform's destroy plan "96 to destroy" with the state empty after, the project
+    purged, the record deleted, and all four roots absent (`roots-after-d-remove.txt`).
+  - **The admin's `ALL_PRIVILEGES`, `MANAGE` and `USE_CATALOG`, and the scratch SP's add-only `USE_CATALOG`, stayed**
+    (`grants-after-d-remove.json`).
+- **2. E prepared** (`388383888513249`): no TODO, FIX or STOP, and E stored. **Then a one-time submit of E's `--mode remove --dry-run`**
+  (`959288886393417`, 34 s) ended RUN_EXECUTION_ERROR with the refusal "--mode remove runs only as a run of the Job cap-deploy-prod,
+  which runs one at a time: start it from the bootstrap notebook (install), not as a one-time submit". Its log holds only the start
+  step (`job_run: null`) and the refusal: no release, tools or stage step.
+- **3. The notebook's install of E** (notebook run `841074325726786`, Job run `1028463197310991`, 294 s):
+  - **The Job's spec** after it holds the three Job parameters, the task's `{{job.parameters.*}}` and `--job-run {{job.run_id}}`, and
+    `max_concurrent_runs: 1` (`job-after-install.json`).
+  - **The run's check:** `job_run` `{"ok": true, "run": 1028463197310991, "state": "RUNNING", "mode": "bootstrap", "dry_run":
+    "false", "discard_history": "false"}`. `{{job.run_id}}` and the defaults resolved, with no overriding parameters.
+  - **The install:** Terraform's 105 creates and the config's update; `catalog_access` already for both principals; the record E's,
+    `finished`.
+- **4. A run-now of E's Job** with `job_parameters` `{"mode": "remove", "dry_run": "true", "discard_history": "true"}`
+  (`337304199818359`, 44 s), SUCCESS:
+  - the check: `job_run` `{"ok": true, "run": 337304199818359, "state": "RUNNING", "mode": "remove", "dry_run": "true",
+    "discard_history": "true"}`, with no other run going;
+  - then only the would-delete lists (evals 24, telemetry 8, admin 2, core 19, the project, the record) and `done` `dry_run: true`.
+- **Token scans:** 0 token-like strings in every cap-deploy log.
+- **v4 now runs release E's install, `finished`.** The Job's spec names E's stored wheel and takes Job parameters. The volume holds D's
+  and E's stored releases.
