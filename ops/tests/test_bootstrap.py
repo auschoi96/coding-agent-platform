@@ -1975,8 +1975,23 @@ def test_reopen_shows_what_it_would_change_and_writes_nothing_without_its_word(w
                                     f"release {kit['anchor'][:12]} (commit {kit['commit'][:12]}), still started")
     assert f"reopened_from with your name ({ADMIN})" in row["detail"] and f"type {word(kit)} in confirm" in row["fix"]
     assert "this release doesn't change plans as skip" in row["fix"] and "any other release once evals' Jobs exist" in row["fix"]
-    assert "remove mode clears an install that reached evals" in row["fix"] and "can't be cleared yet" in row["fix"]
+    assert "remove mode clears the install, run with the release the record names" in row["fix"] and "can't be cleared" not in row["fix"]
     assert ws.files[at] == before and ws.writes[writes:] == []
+
+
+@pytest.mark.parametrize("marker", ["absent", None, "2026-11-24T08:00:00Z"])
+def test_reopen_says_when_remove_mode_can_clear_an_older_record(ws, kit, marker):
+    """A record older than terraform_apply_started_at stays without it when re-pointed, so remove mode stops on a missing state until
+    install's first apply marks it: the preview says so, and only for such a record."""
+    record = json.loads(install_record(release=OLD))
+    at = partway(ws, kit, json.dumps(record if marker == "absent" else {**record, bootstrap.TF_APPLY: marker}).encode())
+    before = ws.files[at]
+    out, results = reopen_run(ws, kit)
+
+    row = next(r for r in out["rows"] if r["step"] == "reopen")
+    limit = "Not before Terraform has applied, though: this record is older than terraform_apply_started_at"
+    assert results["reopen"] == "TODO" and (limit in row["fix"]) == (marker == "absent") and ws.files[at] == before
+    assert ("a removal stops on the missing state" in row["fix"]) == (marker == "absent")
 
 
 def test_reopen_re_points_a_started_install_and_keeps_what_it_named(ws, kit):
@@ -2010,7 +2025,8 @@ def test_a_second_reopen_appends_to_what_the_first_one_recorded(ws, kit):
 
 @pytest.mark.parametrize("case, message", [
     ("finished", f"the install by release {OLD[:12]} (commit cccccccccccc) is finished. reopen re-points only a started install. A "
-                 "new release on a finished one goes through apply mode, which isn't built yet, or cap-deploy's remove mode first"),
+                 "new release on a finished one goes through apply mode, which isn't built yet, or cap-deploy's remove mode first, run "
+                 f"with this install's own release {OLD[:12]}"),
     ("this release", "already names this release, started: run install to continue it"),
     ("no record", "there's none to re-point. Run install, which starts one"),
     ("another environment", "is environment dev's install record, not prod's: reopen won't write over it"),
@@ -2095,6 +2111,7 @@ def test_reopen_writes_the_record_cap_deploy_reads(kit):
     deploy = kit["deploy"]
     assert bootstrap.INSTALL_RECORD_FIELDS == deploy.RECORD_FIELDS
     assert (bootstrap.REOPENED, bootstrap.REOPEN_ENTRY) == (deploy.REOPENED, deploy.REOPEN_ENTRY)
+    assert bootstrap.TF_APPLY == deploy.TF_APPLY and deploy.RECORD_OPTIONAL == {bootstrap.REOPENED, bootstrap.TF_APPLY}
     assert "reopen" in bootstrap.MODES
 
 
@@ -2124,6 +2141,10 @@ ENTRY = {"release": OLD, "commit": "c" * 40, "at": "2026-11-24T06:00:00Z", "by":
     {"reopened_from": [{**ENTRY, "by": None}]},
     {"reopened_from": ["a string"]},
     {"status": "bogus"},
+    {"terraform_apply_started_at": None},
+    {"terraform_apply_started_at": "2026-11-24T08:00:00Z"},
+    {"terraform_apply_started_at": 1},
+    {"terraform_apply_started_at": ""},
     {"commit": 1},  # the one difference, on purpose: reopen shows the commit's first 12 characters, so it must be text
 ])
 def test_the_notebook_and_cap_deploy_agree_on_which_records_cap_deploy_reads(kit, change):
@@ -2138,3 +2159,13 @@ def test_the_notebook_and_cap_deploy_agree_on_which_records_cap_deploy_reads(kit
     except SystemExit:
         cap_deploy_reads = False
     assert bootstrap.cap_deploys_record(record) is (cap_deploy_reads and isinstance(record["commit"], str))
+
+
+@pytest.mark.parametrize("marker", [None, "2026-11-24T08:00:00Z"])
+def test_reopen_keeps_cap_deploys_terraform_marker(ws, kit, marker):
+    """reopen re-points a record and keeps terraform_apply_started_at as it was: a time must never become null, or a removal would
+    take a lost state for one never written."""
+    at = partway(ws, kit, json.dumps({**json.loads(install_record(release=OLD)), "terraform_apply_started_at": marker}).encode())
+    _, results = reopen_run(ws, kit, word(kit))
+    after = json.loads(ws.files[at])
+    assert results["reopen"] == "DONE" and "terraform_apply_started_at" in after and after["terraform_apply_started_at"] == marker

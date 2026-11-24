@@ -35,12 +35,13 @@ class Workspace:
         self.files, self.fail = dict(files or {}), dict(fail or {})
         self.calls, self.writes, self.seen = [], [], None
         self.folders = set(folders)  # folders that exist (a bundle root a destroy didn't remove)
+        self.roots: set[str] = set()  # bundle roots that exist until their bundle's destroy removes them (removal() sets them)
 
     def get_status(self, path):
         from databricks.sdk.errors import NotFound
 
         self.calls.append(("get_status", path))
-        if path not in self.files and path not in self.folders:
+        if path not in self.files and path not in self.folders and path not in self.roots:
             raise NotFound(f"Path ({path}) doesn't exist.")
         return SimpleNamespace(path=path)
 
@@ -163,6 +164,7 @@ class Runner:
         self.destroyed: list[str] = []
         self.unbound: list[tuple[str, str]] = []
         self.destroying, self.survives = False, set()
+        self.workspace = None  # removal(): the Workspace whose roots a destroy removes
 
     def __call__(self, cmd, env, cwd, stdin=""):
         self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
@@ -225,6 +227,8 @@ class Runner:
             return 0, "", f"Unbound {cmd[4]}\n"
         if cmd[2] == "destroy":
             self.destroyed.append(bundle)
+            if self.workspace is not None:  # the CLI deletes the root's files and its empty folders (destroy.go removeEmptyDirs)
+                self.workspace.roots.discard(f"{KIT_FOLDER}/.bundle/cap-{bundle}/prod")
             listed = "".join(f"  delete resources.{k}\n" for k in self.destroy_lists.get(bundle, [f"jobs.{bundle}_thing"]))
             return 0, "", f"The following resources will be deleted:\n{listed}\nAll files and directories at the following location will be " \
                           f"deleted: /x\n\nDestroy: {len(self.destroy_lists.get(bundle, [1]))} deleted\n"
@@ -862,10 +866,10 @@ FIRST = tf_show(databricks_sql_table__harbor_trials="create", databricks_sql_tab
                 data__databricks_group__admins="read")
 
 
-def tf_bootstrap(kit, tools, tmp_path, **runner):
+def tf_bootstrap(kit, tools, tmp_path, client=None, **runner):
     r = Runner(admin_values(kit["commit"]), plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]},
                **runner)
-    return deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin,terraform", runner=r, work_root=tmp_path)
+    return deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin,terraform", runner=r, client=client, work_root=tmp_path)
 
 
 def tf_calls(runner):
@@ -1098,8 +1102,8 @@ def test_another_release_or_environment_is_refused_before_any_stage(kit, tools, 
     if "release" in over:  # a started install is re-pointed (the notebook's reopen), a finished one deleted on purpose
         assert "goes through apply mode" in str(refused.value)
         assert ("re-points the record to it with the bootstrap notebook's reopen mode" if over.get("status") != "finished" else
-                "remove this install first (--mode remove --discard-history, which deletes its eval history), then bootstrap the new "
-                "one") in str(refused.value)
+                f"remove this install first with its own release {OTHER_RELEASE} (--mode remove --discard-history, which deletes its "
+                "eval history), then bootstrap the new one") in str(refused.value)
         assert f"deletes {RECORD_AT}" not in str(refused.value)  # deleting the record leaves check 3 counting the install's schemas
         assert ("reopen" in str(refused.value)) is (over.get("status") != "finished")
     assert stage_commands(runner) == [] and ws.writes == [] and ws.files[RECORD_AT] == before
@@ -1128,7 +1132,7 @@ def sdk_error(name):
 
 
 @pytest.mark.parametrize("files, fail, message", [
-    ({}, {"export": "PermissionDenied"}, "can't be read (PermissionDenied), so the one-shot rule can't be checked"),
+    ({}, {"export": "PermissionDenied"}, "can't be read (PermissionDenied), so which install this is can't be checked"),
     ({RECORD_AT: b"{not json"}, {}, "doesn't decode as JSON"),
     ({RECORD_AT: b"\xff\xfe"}, {}, "doesn't decode as JSON"),
     ({RECORD_AT: b'["a list"]'}, {}, "isn't an install record cap-deploy wrote"),
@@ -1375,10 +1379,21 @@ IN_STATE = ["data.databricks_group.admins", "databricks_grant.gateway_eval", "da
 DESTROY = tf_show(databricks_grant__gateway_eval="delete", databricks_entitlements__eval="delete", data__databricks_group__admins="read")
 
 
-def removal(kit, tools, tmp_path, *args, runner=None, client=None, show=DESTROY):
-    """A removal of environment prod (its inputs in a folder, as the bootstrap writes them): never dev, which remove mode refuses."""
+REMOVE_ROOTS = tuple(f"{KIT_FOLDER}/.bundle/cap-{b}/prod" for b in ("evals", "telemetry", "admin", "core"))
+
+
+def prod_record(kit, **over) -> bytes:
+    """Environment prod's install record, of this release: what a removal of prod reads before any stage."""
+    return record(kit, environment="prod", **over)
+
+
+def removal(kit, tools, tmp_path, *args, runner=None, client=None, show=DESTROY, roots=REMOVE_ROOTS):
+    """A removal of environment prod (its inputs in a folder, as the bootstrap writes them): never dev, which remove mode refuses. Each
+    bundle in `roots` has its root until its destroy; a bundle not in it was never deployed."""
     runner = runner or remover(kit, state=IN_STATE, shows=[show], tf_plans=[2])
-    client = client or Client(workspace=Workspace({RECORD_AT: record(kit)}))
+    client = client or Client(workspace=Workspace({RECORD_AT: prod_record(kit)}))
+    client.workspace.roots = set(roots)
+    runner.workspace = client.workspace
     cfg = inputs(tmp_path / f"cfg-{len(list(tmp_path.glob('cfg-*')))}")
     return deploy_run(kit, tools, "--env", "prod", "--config", str(cfg), "--mode", "remove", "--discard-history", *args, runner=runner,
                       client=client, work_root=tmp_path)
@@ -1400,8 +1415,9 @@ def test_remove_runs_every_stage_in_reverse_then_purges_the_project_and_deletes_
     plans = [c for c in tf if c[1] == "plan"]
     assert len(plans) == 1 and "-destroy" in plans[0] and [c[1] for c in tf].count("apply") == 1
     assert client.postgres.deletes == [("projects/cap-tfstate", True)] and RECORD_AT not in client.workspace.files
-    roots = [c[1] for c in client.workspace.calls if c[0] == "get_status"]
-    assert roots[:4] == [f"{KIT_FOLDER}/.bundle/cap-{b}/prod" for b in ("evals", "telemetry", "admin", "core")]
+    roots = [c[1] for c in client.workspace.calls if c[0] == "get_status" and "/.bundle/" in c[1]]
+    assert list(dict.fromkeys(roots)) == [f"{KIT_FOLDER}/.bundle/cap-{b}/prod" for b in ("evals", "telemetry", "admin", "core")]
+    assert all(roots.count(r) == 2 for r in roots)  # each checked before its validate (there) and after its destroy (gone)
     out = capsys.readouterr().out
     assert '"deleted": ["delete resources.jobs.core_thing"]' in out and '"done", ' in out and '"removed": ["evals"' in out
 
@@ -1436,7 +1452,7 @@ def test_a_destroy_plan_that_does_more_than_delete_is_refused_and_nothing_after_
 
 
 def test_a_bundle_root_left_behind_stops_the_removal(kit, tools, tmp_path, capsys):
-    ws = Workspace({RECORD_AT: record(kit)}, folders=[f"{KIT_FOLDER}/.bundle/cap-telemetry/prod"])
+    ws = Workspace({RECORD_AT: prod_record(kit)}, folders=[f"{KIT_FOLDER}/.bundle/cap-telemetry/prod"])
     rc, runner, client = removal(kit, tools, tmp_path, client=Client(workspace=ws))
     assert rc == 1 and runner.destroyed == ["evals", "telemetry"] and '"failed": "telemetry_root"' in capsys.readouterr().out
     assert client.postgres.deletes == [] and RECORD_AT in ws.files
@@ -1462,7 +1478,7 @@ def test_a_data_source_left_in_state_isnt_a_resource(kit, tools, tmp_path):
     (("projects/cap-tfstate",), True, 1, '"reason": "still there after a purged delete"'),
 ])
 def test_the_state_project_is_purged_or_the_removal_fails(kit, tools, tmp_path, capsys, projects, keep, rc, said):
-    client = Client(workspace=Workspace({RECORD_AT: record(kit)}))
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit)}))
     client.postgres = Postgres(projects=projects, keep=keep)
     got, _, _ = removal(kit, tools, tmp_path, client=client)
     out = capsys.readouterr().out
@@ -1499,7 +1515,7 @@ def test_the_unbound_key_is_cores_only_prevent_destroy_resource(kit):
 
 
 def test_a_dry_run_lists_what_each_stage_would_delete_and_deletes_nothing(kit, tools, tmp_path, capsys):
-    ws = Workspace({RECORD_AT: record(kit)}, folders=[f"{KIT_FOLDER}/.bundle/cap-core/prod"])
+    ws = Workspace({RECORD_AT: prod_record(kit)}, folders=[f"{KIT_FOLDER}/.bundle/cap-core/prod"])
     rc, runner, client = removal(kit, tools, tmp_path, "--dry-run", client=Client(workspace=ws))
 
     assert rc == 0 and runner.destroyed == [] and runner.unbound == []
@@ -1516,7 +1532,9 @@ def test_a_dry_run_lists_what_each_stage_would_delete_and_deletes_nothing(kit, t
     assert tfw["state_rm"] == KEPT_HERE
     assert tfw["destroy"] == ["databricks_entitlements.eval", "databricks_grant.gateway_eval"]
     assert next(s for s in steps if s["step"] == "state_project")["exists"] is True
-    assert next(s for s in steps if s["step"] == "install_record")["exists"] is True and steps[-1]["dry_run"] is True
+    read = [s for s in steps if s["step"] == "install_record"]  # the record read before any stage, then what the dry run would delete
+    assert read[0]["found"] is True and "would_delete" not in read[0]
+    assert read[-1]["exists"] is True and steps[-1]["dry_run"] is True
 
 
 def test_remove_modes_sdk_calls_and_the_operation_it_waits_on_are_the_sdks():
@@ -1540,11 +1558,14 @@ def test_a_bundle_with_no_deployment_is_done_only_if_its_root_is_gone(kit, tools
             return super().__call__(cmd, env, cwd, stdin)
 
     runner = NoDeployment(remove_values(kit["commit"]), state=IN_STATE, shows=[DESTROY], tf_plans=[2], plans={"core": [bundle_plan_json(CORE_INSTALLED)]})
-    rc, _, _ = removal(kit, tools, tmp_path, runner=runner)  # a re-run: evals was removed before, its root gone
-    assert rc == 0 and '"skipped": "no active deployment"' in capsys.readouterr().out
+    # part 1, a re-run: evals was removed, its root gone, so it's skipped before validate and its destroy never runs
+    rc, runner, _ = removal(kit, tools, tmp_path, runner=runner, roots=REMOVE_ROOTS[1:])
+    out = capsys.readouterr().out
+    assert rc == 0 and '"skipped": "no bundle root: never deployed, or removed already"' in out
+    assert not [c for c in runner.calls if c["cwd"].name == "evals" and c["cmd"][:2] == ["databricks", "bundle"]]  # not even validate
 
     runner = NoDeployment(remove_values(kit["commit"]), state=IN_STATE, shows=[DESTROY], tf_plans=[2], plans={"core": [bundle_plan_json(CORE_INSTALLED)]})
-    ws = Workspace({RECORD_AT: record(kit)}, folders=[f"{KIT_FOLDER}/.bundle/cap-evals/prod"])
+    ws = Workspace({RECORD_AT: prod_record(kit)}, folders=[f"{KIT_FOLDER}/.bundle/cap-evals/prod"])
     (tmp_path / "2").mkdir()
     rc, runner, _ = removal(kit, tools, tmp_path / "2", runner=runner, client=Client(workspace=ws))
     assert rc == 1 and "its state isn't where this run looked" in capsys.readouterr().out and runner.destroyed == []
@@ -1613,4 +1634,221 @@ def test_a_removal_stops_on_a_missing_terraform_state(kit, tools, tmp_path, caps
     rc, runner, client = removal(kit, tools, tmp_path, runner=remover(kit, state=None, shows=[DESTROY], tf_plans=[2]))
     out = capsys.readouterr().out
     assert rc == 1 and '"step": "terraform_state_list", "t"' in out and "No state file was found!" in out
+    assert "there's no install record that says Terraform never applied" in out
     assert runner.destroyed == ["evals", "telemetry"] and client.postgres.deletes == [] and RECORD_AT in client.workspace.files
+
+
+# PR-2a-5: a partial install is removed, and remove mode removes only the install its record names.
+
+NEVER_APPLIED = {"terraform_apply_started_at": None}
+APPLIED = {"terraform_apply_started_at": "2026-11-24T08:00:00Z"}
+
+
+def test_a_partial_install_is_removed_without_touching_what_it_never_made(kit, tools, tmp_path, capsys):
+    """core and admin deployed, Terraform never applied (no state), telemetry and evals never deployed (no roots)."""
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit, **NEVER_APPLIED)}))
+    rc, runner, client = removal(kit, tools, tmp_path, runner=remover(kit, state=None), client=client, roots=REMOVE_ROOTS[2:])
+
+    out = capsys.readouterr().out
+    assert rc == 0 and runner.destroyed == ["admin", "core"]
+    for bundle in ("evals", "telemetry"):  # skipped before validate, which would have made their roots
+        assert not [c for c in runner.calls if c["cwd"].name == bundle and c["cmd"][:2] == ["databricks", "bundle"]]
+    assert '"step": "terraform_never_applied"' in out and "no state was ever written" in out
+    assert [c["cmd"][1:3] for c in tf_calls(runner)] == [["init", "-input=false"], ["state", "list"]]  # no state rm, no destroy plan
+    assert client.postgres.deletes == [("projects/cap-tfstate", True)] and RECORD_AT not in client.workspace.files
+    assert '"terraform": "never applied"' in out
+
+
+def test_a_missing_state_after_an_apply_started_stops_the_removal(kit, tools, tmp_path, capsys):
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit, **APPLIED)}))
+    rc, runner, client = removal(kit, tools, tmp_path, runner=remover(kit, state=None), client=client)
+
+    out = capsys.readouterr().out
+    assert rc == 1 and "an apply started at 2026-11-24T08:00:00Z" in out and "bootstrap this release through Terraform, then remove" in out
+    assert runner.destroyed == ["evals", "telemetry"] and client.postgres.deletes == [] and RECORD_AT in client.workspace.files
+
+
+def test_no_state_project_is_a_state_never_written_when_terraform_never_applied(kit, tools, tmp_path, capsys):
+    """core stopped before it made cap-tfstate: with the record saying Terraform never applied, nothing asks Lakebase for it."""
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit, **NEVER_APPLIED)}))
+    client.postgres = Postgres(projects=())
+    rc, runner, client = removal(kit, tools, tmp_path, runner=remover(kit, state=None), client=client, roots=REMOVE_ROOTS[3:])
+
+    out = capsys.readouterr().out
+    assert rc == 0 and "no state project (core never made it)" in out and runner.destroyed == ["core"]
+    assert not [c for c in runner.calls if c["cmd"][:2] == ["databricks", "postgres"]] and tf_calls(runner) == []
+    assert '"skipped": "already gone"' in out and RECORD_AT not in client.workspace.files
+
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit)}))  # a record from before the field: the skip isn't taken
+    client.postgres = Postgres(projects=())
+    (tmp_path / "2").mkdir()
+    rc, runner, client = removal(kit, tools, tmp_path / "2", runner=remover(kit, state=None), client=client, roots=REMOVE_ROOTS[3:])
+    out = capsys.readouterr().out
+    assert rc == 1 and "no state project" not in out and [c for c in runner.calls if c["cmd"][:3] == ["databricks", "postgres", "get-endpoint"]]
+    assert runner.destroyed == [] and RECORD_AT in client.workspace.files
+
+
+def test_a_partial_install_dry_run_says_what_it_would_skip_and_makes_no_root(kit, tools, tmp_path, capsys):
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit, **NEVER_APPLIED)}))
+    rc, runner, client = removal(kit, tools, tmp_path, "--dry-run", runner=remover(kit, state=None), client=client, roots=REMOVE_ROOTS[2:])
+
+    out = capsys.readouterr().out
+    steps = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    would = {s["step"]: s for s in steps if s["step"].endswith("_would_delete")}
+    assert rc == 0 and runner.destroyed == [] and client.postgres.deletes == [] and RECORD_AT in client.workspace.files
+    assert would["evals_would_delete"]["root_exists"] is False and would["evals_would_delete"]["keys"] == []
+    assert would["admin_would_delete"]["root_exists"] is True
+    assert next(s for s in steps if s["step"] == "terraform_never_applied")["dry_run"] is True
+    assert not [c for c in runner.calls if c["cwd"].name in ("evals", "telemetry") and c["cmd"][:2] == ["databricks", "bundle"]]
+
+
+@pytest.mark.parametrize("over, message", [
+    ({"release": OTHER_RELEASE}, f"environment prod's install is release {OTHER_RELEASE}"),
+    ({"environment": "dev"}, "records environment dev's install, and this run is --env prod"),
+])
+@pytest.mark.parametrize("dry", [[], ["--dry-run"]])
+def test_a_removal_is_refused_for_an_install_its_record_says_isnt_this_one(kit, tools, tmp_path, over, message, dry):
+    before = record(kit, **{"environment": "prod", **over})
+    client = Client(workspace=Workspace({RECORD_AT: before}))
+    runner = remover(kit, state=IN_STATE)
+    with pytest.raises(SystemExit) as refused:
+        removal(kit, tools, tmp_path, *dry, runner=runner, client=client)
+
+    assert message in str(refused.value) and "delete" not in str(refused.value).lower()  # no advice to delete the record
+    assert stage_commands(runner) == [] and client.workspace.files[RECORD_AT] == before and client.postgres.deletes == []
+
+
+def test_a_new_record_says_terraform_never_applied_until_it_does(kit, tools, tmp_path):
+    ws = Workspace()
+    rc, _, _ = boot(kit, tools, tmp_path, ws)  # every stage, Terraform with nothing to create: no apply
+    final = json.loads(ws.files[RECORD_AT])
+    assert rc == 0 and final["status"] == "finished" and final["terraform_apply_started_at"] is None
+
+
+def test_the_record_says_an_apply_started_just_before_the_first_apply_and_once(kit, tools, tmp_path):
+    ws = Workspace()
+    runner = Runner(admin_values(kit["commit"]), plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]},
+                    shows=[FIRST, FIRST], tf_plans=[2, 2, 0], applies=[1, 0])  # the first apply fails, the retry applies
+    ws.seen = lambda: len(runner.calls)
+    rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin,terraform", runner=runner,
+                               client=Client(workspace=ws), work_root=tmp_path)
+    assert rc == 0
+    marked = [w for w in ws.writes if w[1]]  # overwrites: the marker (the record isn't finished: not every stage ran)
+    assert len(marked) == 1 and json.loads(ws.files[RECORD_AT])["terraform_apply_started_at"]
+    applies = [i for i, c in enumerate(runner.calls) if c["cmd"][:2] == ["terraform", "apply"]]
+    assert marked[0][2] <= applies[0]  # written before the first apply's command
+
+
+def test_a_refused_terraform_plan_leaves_the_record_saying_never_applied(kit, tools, tmp_path):
+    ws = Workspace()
+    with pytest.raises(SystemExit, match="a bootstrap's plan only creates"):
+        tf_bootstrap(kit, tools, tmp_path, client=Client(workspace=ws), shows=[tf_show(databricks_grant__a="update")], tf_plans=[2])
+    assert json.loads(ws.files[RECORD_AT])["terraform_apply_started_at"] is None
+
+
+def test_a_record_from_before_the_marker_gains_it_at_its_first_apply(kit, tools, tmp_path):
+    ws = Workspace({RECORD_AT: record(kit)})  # started, this release, no marker
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, client=Client(workspace=ws), shows=[FIRST], tf_plans=[2, 0])
+    assert rc == 0 and json.loads(ws.files[RECORD_AT])["terraform_apply_started_at"]
+
+
+@pytest.mark.parametrize("value", [1, ["t"], ""])
+def test_a_marker_that_isnt_a_time_or_null_is_refused(kit, tools, tmp_path, value):
+    ws = Workspace({RECORD_AT: record(kit, terraform_apply_started_at=value)})
+    with pytest.raises(SystemExit, match="terraform_apply_started_at isn't a time or null"):
+        boot(kit, tools, tmp_path, ws)
+
+
+def test_a_marker_already_set_is_never_moved(kit, tools, tmp_path):
+    ws = Workspace({RECORD_AT: record(kit, **APPLIED)})  # a re-run after an earlier run's apply
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, client=Client(workspace=ws), shows=[FIRST], tf_plans=[2, 0])
+    assert rc == 0 and json.loads(ws.files[RECORD_AT])["terraform_apply_started_at"] == APPLIED["terraform_apply_started_at"]
+
+
+def test_a_record_that_changed_before_the_first_apply_stops_it(kit, tools, tmp_path, capsys):
+    ws = Swapped()  # another run's release replaces the record after this run wrote it
+    ws.later = record(kit, release=OTHER_RELEASE)
+    runner = Runner(admin_values(kit["commit"]), plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]},
+                    shows=[FIRST], tf_plans=[2, 0])
+    ws.seen = lambda: len(runner.calls)
+    rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin,terraform", runner=runner,
+                               client=Client(workspace=ws), work_root=tmp_path)
+    assert rc == 1 and "it no longer names this run's release" in capsys.readouterr().out
+    assert not [c for c in runner.calls if c["cmd"][:2] == ["terraform", "apply"]] and ws.files[RECORD_AT] == ws.later
+
+
+def test_a_state_that_exists_is_destroyed_whatever_the_record_says(kit, tools, tmp_path):
+    """The skip's safety: a record saying null with a state there (the config import wrote it, say) still gets the state destroyed."""
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit, **NEVER_APPLIED)}))
+    rc, runner, client = removal(kit, tools, tmp_path, client=client)
+    tf = [c["cmd"] for c in tf_calls(runner)]
+    assert rc == 0 and [c[-1] for c in tf if c[1:3] == ["state", "rm"]] == KEPT_HERE
+    assert [c for c in tf if c[1] == "plan" and "-destroy" in c] and [c[1] for c in tf].count("apply") == 1
+
+
+def test_a_record_marked_since_it_was_read_stops_the_skip(kit, tools, tmp_path, capsys):
+    """A bootstrap that marked the record after main read it (an apply going): the re-read before the skip sees it."""
+    ws = Swapped({RECORD_AT: prod_record(kit, **NEVER_APPLIED)})
+    ws.later = prod_record(kit, **APPLIED)
+    runner = remover(kit, state=None)
+    ws.seen = lambda: len(runner.calls)
+    rc, runner, client = removal(kit, tools, tmp_path, runner=runner, client=Client(workspace=ws))
+    out = capsys.readouterr().out
+    assert rc == 1 and "an apply started at 2026-11-24T08:00:00Z" in out and '"step": "terraform_never_applied"' not in out
+    assert runner.destroyed == ["evals", "telemetry"] and client.postgres.deletes == []
+
+
+def test_a_record_marked_since_it_was_read_stops_the_skip_with_no_state_project(kit, tools, tmp_path, capsys):
+    """The same where core never made cap-tfstate: the no-project skip re-reads the record too, so the run goes on to get-endpoint."""
+    ws = Swapped({RECORD_AT: prod_record(kit, **NEVER_APPLIED)})
+    ws.later = prod_record(kit, **APPLIED)
+    runner = remover(kit, state=None)
+    ws.seen = lambda: len(runner.calls)
+    client = Client(workspace=ws)
+    client.postgres = Postgres(projects=())
+    rc, runner, client = removal(kit, tools, tmp_path, runner=runner, client=client)
+    out = capsys.readouterr().out
+    assert rc == 1 and '"step": "terraform_never_applied"' not in out
+    assert [c for c in runner.calls if c["cmd"][:3] == ["databricks", "postgres", "get-endpoint"]]
+    assert runner.destroyed == ["evals", "telemetry"] and client.postgres.deletes == []
+
+
+@pytest.mark.parametrize("projects", [None, ()], ids=["no state", "no state project"])
+@pytest.mark.parametrize("later", [{"release": OTHER_RELEASE}, {"environment": "staging"}], ids=["release", "environment"])
+def test_a_record_re_pointed_during_the_removal_gives_no_skip(kit, tools, tmp_path, capsys, projects, later):
+    """By the time of the skip the record names another release or environment (re-pointed meanwhile): it can't say this install
+    never applied, so nothing is skipped on its word."""
+    ws = Swapped({RECORD_AT: prod_record(kit, **NEVER_APPLIED)})
+    ws.later = record(kit, **{"environment": "prod", **later, **NEVER_APPLIED})
+    runner = remover(kit, state=None)
+    ws.seen = lambda: len(runner.calls)
+    client = Client(workspace=ws)
+    if projects is not None:
+        client.postgres = Postgres(projects=projects)
+    rc, runner, client = removal(kit, tools, tmp_path, runner=runner, client=client)
+    out = capsys.readouterr().out
+    assert rc == 1 and "the record changed during this run" in out and '"step": "terraform_never_applied"' not in out
+    assert runner.destroyed == ["evals", "telemetry"] and client.postgres.deletes == []
+
+
+def test_a_state_project_that_cant_be_read_stops_with_its_class_only(kit, tools, tmp_path):
+    from databricks.sdk.errors import PermissionDenied
+
+    class Refusing(Postgres):
+        def get_project(self, name):
+            raise PermissionDenied("a response body that is never printed")
+
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit, **NEVER_APPLIED)}))
+    client.postgres = Refusing()
+    with pytest.raises(SystemExit) as refused:
+        removal(kit, tools, tmp_path, runner=remover(kit, state=None), client=client)
+    assert "can't be read (PermissionDenied)" in str(refused.value) and "response body" not in str(refused.value)
+
+
+@pytest.mark.parametrize("bundle", ["core", "admin", "telemetry", "evals"])
+def test_each_bundles_kit_root_is_the_one_remove_mode_checks(kit, bundle):
+    """bundle_root decides whether a removal skips a bundle as never deployed, so every bundle's kit target must root there."""
+    text = (REPO / f"bundles/{bundle}/databricks.yml").read_text()
+    assert "root_path: ${var.kit_folder}/.bundle/${bundle.name}/${var.environment}" in text[text.index("\n  kit:\n"):]
+    root = kit["deploy"].bundle_root(REPO, bundle, {"kit_folder": "/Workspace/Users/ci", "environment": "prod"})
+    assert root == f"/Workspace/Users/ci/.bundle/cap-{bundle}/prod"

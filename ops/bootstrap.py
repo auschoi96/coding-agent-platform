@@ -90,6 +90,7 @@ NO_RECORD = "no install record at"  # install_of's reason when there's none: the
 # writes only a record cap-deploy accepts.
 INSTALL_RECORD_FIELDS = {"environment", "release", "commit", "status", "started_at", "finished_at"}
 REOPENED, REOPEN_ENTRY = "reopened_from", {"release", "commit", "at", "by"}
+TF_APPLY = "terraform_apply_started_at"  # cap-deploy's: null until its first Terraform apply, absent in older records; reopen keeps it
 SERVICE_PRINCIPALS = ["cap-ci", "cap-probe", "cap-eval", "cap-trial"]
 CI_CATALOG_GRANTS = ["USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"]  # dev's, read 2026-11-22
 RUN_AS_ROLE = "roles/servicePrincipal.user"
@@ -1297,11 +1298,11 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
 
 
 def cap_deploys_record(record: dict) -> bool:
-    """Whether a record is one cap-deploy reads (deploy.py read_record): its fields exactly, its status, and a reopened_from list, if
-    any, of reopen's entries. Stricter in one way: the commit must be text, since reopen shows its first 12 characters."""
+    """Whether a record is one cap-deploy reads (deploy.py read_record): its fields exactly, its status, a reopened_from list, if any,
+    of reopen's entries, and terraform_apply_started_at, if any, a time or null. Stricter in one way: the commit must be text, since reopen shows its first 12 characters."""
     history = record.get(REOPENED)
-    return (set(record) - {REOPENED} == INSTALL_RECORD_FIELDS and record.get("status") in ("started", "finished")
-            and isinstance(record.get("commit"), str)
+    return (set(record) - {REOPENED, TF_APPLY} == INSTALL_RECORD_FIELDS and record.get("status") in ("started", "finished")
+            and isinstance(record.get("commit"), str) and (record.get(TF_APPLY) is None or isinstance(record[TF_APPLY], str) and bool(record[TF_APPLY]))
             and (REOPENED not in record or isinstance(history, list) and bool(history) and all(
                 isinstance(h, dict) and set(h) == REOPEN_ENTRY and all(isinstance(v, str) for v in h.values()) for h in history)))
 
@@ -1326,8 +1327,8 @@ def reopen(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
     old = f"release {record['release'][:12]} (commit {record['commit'][:12]})"
     if record["status"] != "started":
         raise Stop(f"{at}: the install by {old} is {record['status']}. reopen re-points only a started install. A new release on a "
-                   "finished one goes through apply mode, which isn't built yet, or cap-deploy's remove mode first (which deletes the eval "
-                   "history), then a new install")
+                   f"finished one goes through apply mode, which isn't built yet, or cap-deploy's remove mode first, run with this install's "
+                   f"own release {record['release'][:12]} (it deletes the eval history), then a new install")
     if record["release"] == result["release"]:
         raise Stop(f"{at} already names this release, started: run install to continue it")
     name = f"cap-deploy-{env}"
@@ -1348,8 +1349,10 @@ def reopen(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
              f"To re-point it, type {word} in confirm and run reopen again. Then run install with this release's anchor. cap-deploy only "
              f"creates: what {record['release'][:12]} made and this release doesn't change plans as skip, and what's missing is "
              "created. A change to anything it made is refused, and so is any other release once evals' Jobs exist (their --kit-commit "
-             "always changes). cap-deploy's remove mode clears an install that reached evals. One refused before that can't be cleared "
-             "yet: remove mode's partial-install gaps have their own PR.")
+             "always changes). Then cap-deploy's remove mode clears the install, run with the release the record names (this one, once "
+             "re-pointed) and --discard-history, which deletes its eval history."
+             + ("" if TF_APPLY in record else f" Not before Terraform has applied, though: this record is older than {TF_APPLY}, so "
+                "until install's first Terraform apply, a removal stops on the missing state."))
         return
     entry = {"release": record["release"], "commit": record["commit"], "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "by": me.user_name}
     wanted = {**record, "release": result["release"], "commit": result["commit"], REOPENED: [*record.get(REOPENED, []), entry]}

@@ -989,3 +989,194 @@ Release of head `1313bab` (anchor `d97d6a34…`), stored by prepare (run `188687
     catalog. Whether it also revoked privileges the admin had there beyond `USE_CATALOG` isn't known: #185 saved no grants from
     before. It's recorded in `docs/plan.md` to settle before clean room 4a.
 - **Afterwards:** the release copies and the notebook removed, checked by listing (`after-tidy.txt`): the volume holds only `config`.
+
+## PR-2a-5: remove mode clears a partial install, and removes only the install its record names
+#197's re-check found a dead end. An install that stopped partway, whose fixed release changes something already made, can't be
+continued by reopen, and remove mode couldn't clear it: it stopped on Terraform's missing state. #197's proof also removed release
+`8347bd5`'s install with release A, because remove mode took any checked release. Design: `~/.cap-dev/tmp/m17/remove-partial-design.md`
+rev 2, with the coach's changes to rev 1.
+
+**What changed:**
+- **A Terraform state never written is skipped, on the record's word.** A record cap-deploy writes now carries
+  `terraform_apply_started_at`.
+  - **How it's set:** null when the install starts. Bootstrap sets it just before its first `terraform apply`, after the create-only
+    check, by re-reading the record (it must still name this run's release), writing it and reading it back. It's set once, never
+    moved or cleared. A record from before the field gains it at its first apply.
+  - **How remove mode reads it:**
+
+    | The record's field | A missing state, or a missing `cap-tfstate` project |
+    |---|---|
+    | null | skipped (`terraform_never_applied`): Terraform never applied, so nothing has state |
+    | a time | a stop, naming the time. If the run stopped before that apply ran, bootstrap the release through Terraform, then remove; if the state was lost after it, the objects have no state to remove them by |
+    | absent (a record from before), or no record | a stop, as before |
+
+    A state that exists is used as before, whatever the record says. Without the record's word, Terraform's backend can't tell a state
+    never written from one that was deleted.
+  - **The project case:** with the field null and no `cap-tfstate` project (core stopped before it made it), nothing asks Lakebase for
+    the endpoint.
+- **A bundle with no root is skipped before validate** (`no bundle root: never deployed, or removed already`).
+  - This applies the CLI's own rule (`assertRootPathExists`, `bundle/phases/destroy.go` @v1.26.0) earlier, because `bundle validate`
+    would make the root first. The chain is `validate.Validate`, `FilesToSync`, `files.GetSync`, `sync.New`,
+    `EnsureRemotePathIsUsable(dryRun=false)`, then `Workspace.MkdirsByPath(file_path)` (`libs/sync/sync.go:88-90`,
+    `libs/sync/path.go:70-75`).
+  - Before this, a never-deployed bundle passed only by accident: validate made the root, and destroy deleted it with "Destroy: 0
+    deleted". The dry run left `<root>/files` behind.
+  - Rev 1 of this design misread that chain. The coach found it, and PR-2a-3a-2's step 0 above had seen it live.
+- **The record decides which install is removed.**
+  - The record is read before any stage. A record of another environment, or of another release than `--release`, is refused,
+    naming both, in the dry run too.
+  - No refusal advises deleting the record: "no record goes on", so a delete would be a bypass.
+  - A started install moves to the fixed release with reopen first. For a finished one, deleting the record is a deliberate admin
+    override, outside the tool.
+- **The notebook** accepts and keeps the new field. `cap_deploys_record`, reopen's copy, and the agreement table with `read_record`
+  all cover it. A test keeps the field list equal to cap-deploy's `RECORD_OPTIONAL`.
+- **A downgrade isn't supported:** an older release's `read_record` refuses a record carrying the field.
+- **From the verifier's review:**
+  - **The re-read:** the record is read again just before each skip, so a bootstrap that marked it since the removal first read it
+    (an apply going) stops the skip. From its re-check, a record that names another release or environment by then (re-pointed
+    meanwhile) stops it too, as `mark_terraform_apply` does for bootstrap.
+  - **The state project's error:** `project_exists` refuses with the error's class only.
+  - **No empty time:** an empty `terraform_apply_started_at` is refused, by cap-deploy and the notebook alike.
+  - **Reopen's preview** says, for a record older than the field only, that remove mode stops on a missing state until install's
+    first Terraform apply. A re-point keeps the field absent, since nothing shows such an install never applied.
+- **Limits:**
+  - **Older partial installs:** a partial install started by a release from before this one has no field, so no release removes it.
+    The field absent means a stop, and so does a deleted record. Only installs started by this release or later can be cleared this
+    way.
+  - **A removal re-run after the purge:** if the project was purged but the record's delete failed, and the field holds a time, a
+    re-run stops at the state endpoint for good. That predates this PR, and it's in `docs/plan.md`'s follow-ups.
+  - **A malformed record blocks removal:** every record cap-deploy or reopen writes is accepted, so only a hand edit makes one.
+  - **Run remove only when no other cap-deploy run is going** (the verifier's re-check). The re-read sees a bootstrap whose apply
+    had started, since the mark is written before the apply and the state after it. It can't see one whose apply starts after the
+    re-read, once remove has decided to skip. That would take a lock. The Job runs one run at a time, so it's a one-time submit
+    beside the Job that could hit it, as remove ran in this proof. A follow-up in `docs/plan.md`: remove refuses while
+    `cap-deploy-<env>` has an active run, as reopen does.
+  - **`init` can write, in a dry run too** (found in the coach's proof check; it predates this PR). The pg backend's `init` creates
+    the state schema, `public.global_states_id_seq`, the states table and its index when they're missing
+    (`internal/backend/remote-state/pg/backend.go:105-145` @v1.17.1), and cap-deploy doesn't pass the `skip_*` options. So every
+    stage's `init`, in any mode, can create them in `cap-tfstate`. Remove's "writes nothing" holds for the workspace, not for that
+    database. By that source, step 4's dry run below made them, which wasn't checked. Its `state list` ran after that `init` and still
+    found no state, and the real removal purged the project.
+
+### Tests
+- **`ops/tests/test_deploy.py`:**
+  - **The fakes:** bundle roots now exist until their bundle's destroy removes them, so "never deployed" is a root that was never
+    there. Removals read environment prod's record.
+  - **Remove:**
+    - a partial install: core and admin destroyed; Terraform's state missing with the field null, so skipped; telemetry and evals
+      with no root, not even validated;
+    - a missing state after an apply started: a stop, nothing after it;
+    - no state project with the field null: skipped without asking Lakebase. With an old record it isn't skipped;
+    - the partial dry run: no root made, and the skip shown;
+    - the skip's safety: a record saying null with a state that exists still gets the state destroyed;
+    - a record marked since it was first read stops the skip, with a state project and without one;
+    - a record re-pointed during the removal (another release, another environment) stops the skip, in both branches;
+    - a state project that can't be read: its class only;
+    - every bundle's kit root pinned to `bundle_root`;
+    - a record of another release or another environment, refused in both modes;
+    - the existing removal tests, now with roots.
+  - **Bootstrap:**
+    - a new record stays null when nothing is applied;
+    - the marker is written before the first apply's command, once, through a retry;
+    - a refused plan leaves it null;
+    - a record from before the field gains it;
+    - a marker already set is never moved;
+    - a record that changed before the first apply stops the run;
+    - a marker that isn't a time or null is refused.
+- **`ops/tests/test_bootstrap.py`:** the agreement table gains null, a time, a non-string and an empty string, and reopen keeps the
+  marker, a time included. Reopen's preview names remove mode's limit for a record without the field only (absent, null, a time).
+- **Mutation probes** (`~/.cap-dev/tmp/m17/r2a5/mutants.py`, each file restored with `git checkout`): **15 of 15 killed**
+  (`mutants-run.txt`). Their selection passes unmutated: 146 tests. Each guard below was dropped or bent in turn:
+  - the root check before validate;
+  - an old record read as never applied, and every record read as never applied;
+  - the no-project skip;
+  - the missing-state skip;
+  - the release check;
+  - the environment check;
+  - the marker before the apply;
+  - the marker moved when set;
+  - a new record without it;
+  - `read_record`'s optional fields;
+  - the marker's type check;
+  - the marker's re-read;
+  - the notebook's optional field and its type.
+  - These ran on the first revision.
+  - **The review revisions' guards, run on `821d2ea`: 8 of 8 killed** (`~/.cap-dev/tmp/m17/r2a5b/`, `mutants-run.txt` and
+    `mutants-owed-run.txt`; their selections pass unmutated):
+    - the re-read in the state branch, and in the no-project branch;
+    - the re-read's release and environment check;
+    - the state project's other errors read as no project;
+    - an empty time accepted, by cap-deploy and by the notebook;
+    - the skip moved above the state list's exit code;
+    - reopen's preview condition.
+    - The notebook's empty-time mutant ran on a `-k` selection: the whole of `test_bootstrap.py` took the host below 500 MB, and the
+      disk guard stopped it.
+- **Hosted CI** runs the full suite on the PR (ops-tests on 3.12, the bootstrap job on 3.10). Its first run caught a test the local
+  selection missed: the dry run's two `install_record` steps. That's fixed.
+
+### Proof (harness-deployment-v4, 2026-11-24, as the admin and cap-ci; Austin's go "All steps + fresh install"; PR #198)
+Scratch files: `~/.cap-dev/tmp/m17/reopen-proof/` (`proof.sh`, every run's output, each record read with its SHA-256).
+- **The releases:**
+  - B = `5bede4b` (#197's head, anchor `1e9c532a…`), whose install v4 held, `finished`;
+  - C = `f79441f` (this PR's head when the proof ran, anchor `c910d2f7…`), built and verified locally (719 files).
+  - **What changed after it** (`821d2ea`, the verifier's re-check): the re-read gives no skip on a record that names another release
+    or environment, and reopen's preview gains its sentence for records older than the field. Neither is on the proof's paths.
+    Steps 4 and 5 re-read a record that still named C and prod. Steps 1, 2 and 6 never call the re-read, and the preview isn't on
+    install's path. So no new run is needed.
+- **The go:** Austin gave one go for all six steps. Each dry run was read by me, seconds before its removal, not by Austin. Clean room
+  4a gets a go per destructive step.
+- **1. C refused against B's record.**
+  - Prepare C (`409489274642143`): no TODO, FIX or STOP, and C stored.
+  - Remove's dry run with C (`1087428778954710`) ended RUN_EXECUTION_ERROR with `refused`: "environment prod's install is release
+    1e9c532a… (commit 5bede4b…), finished, and this run's release is c910d2f7…", before any stage. No bundle or Terraform step ran,
+    and the record's SHA-256 was unchanged (`9b06e83a…`).
+- **2. B's install removed with B.**
+  - Prepare B again (`678561842482848`): no TODO, FIX or STOP.
+  - The dry run (`388512110515362`) listed evals 24, telemetry 8, Terraform 89 (11 kept),
+    admin 2, core 19, the project and the record, as #197's had.
+  - The removal (`355314325120323`) succeeded: each bundle destroyed and its root gone, Terraform's destroy plan "0 to add, 0 to
+    change, 89 to destroy" with the state empty after, `projects/cap-tfstate` purged, the record deleted.
+- **3. C's partial install.**
+  - The Job was reset to C's own `deploy_job()` spec, then run-now with `--stages core,admin` (`920862304697584`): core 20 creates
+    and admin 2, both re-plans all skip, the app ACTIVE and SUCCEEDED.
+  - The record: `started`, release C, **`terraform_apply_started_at: null`**.
+- **4. C's removal dry run** (`740368176655844`):
+  - `install_record` found, started, "terraform": "never applied";
+  - **evals and telemetry: `root_exists: false`, "no bundle root: never deployed", not even validated;**
+  - **`terraform_never_applied`**: "no state was ever written, and the install record says Terraform never applied";
+  - admin would delete 2, core 19 (`cap_tfstate_project` unbound and deleted last), the project and the record.
+  - **A listing after it** (`workspace get-status` as the admin, run straight after the dry run): the evals and telemetry roots
+    absent, admin's and core's DIRECTORY. The dry run made no root.
+    - This read is in the session's log only; `proof.sh` didn't save it to a file. The loop printed "absent" on any error, so
+      admin's and core's DIRECTORY in the same loop is what shows the read worked.
+    - The empty `.bundle/<name>` parents weren't listed. C's install has since remade the roots, so neither can be read again.
+      Before clean room 4a, `proof.sh` gets a `roots` command that writes its listing to a file.
+- **5. C's partial install removed** (`974362059451939`), SUCCESS:
+  - evals and telemetry skipped (no root), Terraform skipped (never applied);
+  - admin destroyed ("Destroy: 1 deleted"), core unbound then destroyed, both roots gone;
+  - the project purged, the record deleted.
+  - Afterwards the record "doesn't exist" (`record-after-c-remove.json`; that is the API's answer, so the admin's profile could
+    read). The same `get-status` loop printed all four roots absent (the session's log, as above). No root in it answered
+    DIRECTORY, so the loop alone doesn't show its reads worked. cap-deploy's `admin_root` and `core_root` steps say the same, and
+    evals' and telemetry's roots were absent at step 4.
+- **6. The notebook's install of C** (notebook run `405828137646741`, Job run `336133802796624`; 333 s of the notebook's watch, the
+  Job's run 320 s).
+  - **What it started from:** none of the kit's deployed objects. The bootstrap's own stayed, as after #193: the identities,
+    `cap_ops`, `cap_secrets`, the inputs, the published config and the Job.
+  - **The widgets** kept `confirm=yes` and an `adopt` value from earlier runs. Neither changed a row. Install checks without writing,
+    and `confirm` acts only when prepare writes (`step1_access`, `env_inputs`). `adopt` acts only on an SP with no record, and all
+    four had one (ALREADY).
+  - **What it did**, with no row a TODO, FIX or STOP:
+    - the record written `started`;
+    - core 20 and admin 2 created;
+    - Terraform imported the published config (`f2c02979-…`), planned 99 creates and the config's update, **wrote
+      `terraform_apply_started_at` (17:03:58Z) just before its apply**, applied, and its final plan was "No changes";
+    - telemetry 8 and evals 24 created, both re-plans all skip;
+    - the record `finished`, and install's record row "release c910d2f792e2, finished".
+  - **This closes #190's open item:** the notebook's install, alone, ran an install with no kit objects deployed to finished.
+- **Token scans:** 0 token-like strings in every cap-deploy log and the install's full notebook output (`nbout-405828137646741.json`).
+- **The Job's runs afterwards** (`job-runs-after-198.json`): 8, which are the 6 before plus C's prefix and C's install.
+- **Afterwards:**
+  - A's and B's stored copies, the uploaded zips and the proof's notebook were removed;
+  - the volume holds C's stored release, which the Job's spec names, and `config`;
+  - v4 runs release C's install, `finished`.
