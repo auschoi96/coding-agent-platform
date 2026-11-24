@@ -157,7 +157,7 @@ class Runner:
         self.sequenced = bool(tf_plans or shows or applies)  # without them, plan mode's tests see the plan text they always have
         # The coding-agent configs the API lists (none published by default), the addresses `terraform state list` prints, and the
         # import's exit code
-        self.configs, self.state, self.import_rc = list(configs or []), list(state), import_rc
+        self.configs, self.state, self.import_rc = list(configs or []), (None if state is None else list(state)), import_rc
         # remove mode: what each bundle's destroy lists, what's destroyed and unbound, and the addresses a destroy leaves in state
         self.destroy_lists: dict[str, list] = {}
         self.destroyed: list[str] = []
@@ -176,6 +176,10 @@ class Runner:
         if cmd[:3] == ["databricks", "api", "get"] and cmd[3] == "/api/ai-gateway/v2/coding-agent-configs":
             return 0, json.dumps({"coding_agent_configs": self.configs}), ""
         if cmd[0] == "terraform" and cmd[1:3] == ["state", "list"]:
+            if self.state is None:  # no state yet: what Terraform 1.17.1 says on a new pg backend schema
+                return 1, "", ("No state file was found!\n\nState management commands require a state file. Run this command\n"
+                               "in a directory where Terraform has been run or use the -state flag\nto point the command to a specific "
+                               "state location.\n")  # errStateNotFound, internal/command/state_list.go @v1.17.1
             return 0, "".join(f"{a}\n" for a in self.state), ""
         if cmd[0] == "terraform" and cmd[1:3] == ["state", "rm"]:
             self.state = [a for a in self.state if a != cmd[-1]]
@@ -1537,3 +1541,36 @@ def test_every_instance_of_a_kept_resource_is_kept_and_nothing_else(kit):
     assert kept("databricks_grant.catalog_users") == "databricks_grant.catalog_users"
     assert kept('databricks_grant.catalog_users_extra["x"]') is None and kept("databricks_grant.catalog_ci2") is None
     assert kept("databricks_grant.gateway_users[\"x\"]") is None
+
+
+
+def test_a_new_environments_state_lists_as_empty_and_the_published_config_is_imported(kit, tools, tmp_path, capsys):
+    """A new state has no state file, and `terraform state list` exits 1 saying so: that's an empty state, not an error (seen in
+    #190's fresh install on the scratch workspace, where the published config made the stage list the state)."""
+    rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, configs=[PUBLISHED], state=None,
+                                 shows=[tf_show(restful_resource__coding_agent_config="noop")], tf_plans=[0, 0])
+    assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)][:4] == ["init", "state", "import", "plan"]
+    assert '"step": "terraform_import"' in capsys.readouterr().out
+
+
+def test_any_other_state_list_failure_still_stops_the_stage(kit, tools, tmp_path, capsys):
+    class Broken(Runner):
+        def __call__(self, cmd, env, cwd, stdin=""):
+            if cmd[0] == "terraform" and cmd[1:3] == ["state", "list"]:
+                self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
+                return 1, "", "Error: Failed to load state: connection refused\n"
+            return super().__call__(cmd, env, cwd, stdin)
+
+    r = Broken(admin_values(kit["commit"]), configs=[PUBLISHED], plans={"core": [bundle_plan_json(CREATED)],
+                                                                         "admin": [bundle_plan_json({k: "skip" for k in ADMIN})]})
+    rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin,terraform", runner=r, work_root=tmp_path)
+    assert rc == 1 and '"step": "terraform_state_list", "t"' in capsys.readouterr().out and "plan" not in [c["cmd"][1] for c in tf_calls(runner)]
+
+
+def test_a_removal_stops_on_a_missing_terraform_state(kit, tools, tmp_path, capsys):
+    """A removal can't tell a missing state from one with nothing in it, so it stops rather than report the stage done while its
+    objects stay."""
+    rc, runner, client = removal(kit, tools, tmp_path, runner=remover(kit, state=None, shows=[DESTROY], tf_plans=[2]))
+    out = capsys.readouterr().out
+    assert rc == 1 and '"step": "terraform_state_list", "t"' in out and "No state file was found!" in out
+    assert runner.destroyed == ["evals", "telemetry"] and client.postgres.deletes == [] and RECORD_AT in client.workspace.files
