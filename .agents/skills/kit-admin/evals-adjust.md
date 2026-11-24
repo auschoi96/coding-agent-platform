@@ -114,7 +114,10 @@ missing from the candidate or the baseline has only the fields it could compute.
    - `inconclusive` and `no_breakage` (both `no_detectable_change`) aren't a pass: quality wasn't shown. With no `margin` in the suite's profile, Safe can't be reached; say so.
    - `no_baseline` means there was nothing to compare (a new suite or slot); `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again. The gate is advisory.
 2. **What it could see:** the MDE. "No detectable change" with an MDE of 17 points means a drop smaller than that could still be there.
-3. **What changed:** for a run started after a change, `change_ref` is the trigger's run. Compare the run's `kit_commit`,
+3. **What changed:** for a candidate arm (`labels['comparison']` set, `labels['arm']` not `current`), the baseline is its own run's
+   first arm: the same suite, harness, effort and Harbor version, the same night. It differs in what the arm changes (model, skills, MCP
+   servers or policy; compare the two arms' rows in `harbor_trials`); sandbox resources and image digest aren't compared yet. Show the
+   run's comparison table (`gate/comparison.md`). For a run started after a change, `change_ref` is the trigger's run. Compare the run's `kit_commit`,
    `policy_digest`, `harness_version`, `skills` and `mcp_servers` in `harbor_trials` with the baseline runs' (`baseline_run_ids`).
 4. **Per work type:** which kind of work moved, with the warning that one work type's interval is wide (few tasks each), so it's reported,
    not judged.
