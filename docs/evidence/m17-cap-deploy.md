@@ -1317,8 +1317,11 @@ Scratch files: `~/.cap-dev/tmp/m17/catalog-proof/` (`proof.sh`, every run's outp
   - **the admin still holds `ALL_PRIVILEGES`, `MANAGE` and `USE_CATALOG` directly;**
   - the scratch SP holds `USE_CATALOG` directly;
   - the kit SPs' catalog grants are back.
-- **The audit since the restore** (`audit-since-restore.txt`): at 20:05Z it held only the restore itself. Audit rows lag, so it's read
-  again below.
+- **The audit since the restore** (`audit-since-restore-3.txt`, read 20:17Z: rows lagged about 15 minutes, and the 20:05Z read held only
+  the restore). **Only adds, and no `remove` for anyone:**
+  - 19:54:01Z, the admin adds its own `ALL_PRIVILEGES` and `MANAGE` (step 2);
+  - 20:01:57Z to 20:02:05Z, cap-ci adds `USE_CATALOG` for the four kit SPs (Terraform's `catalog_*` creates);
+  - 20:02:32Z, cap-ci adds `USE_CATALOG` for the scratch SP (`catalog_access`'s PATCH).
 - **v4 now runs release D's install, `finished`.** The volume holds C's and D's stored releases, and the Job's spec names D's.
 
 **Dev's PR plan** (terraform-workspace #174, on #203): `databricks_grant.catalog_users["<developer>"] will no longer be managed by
