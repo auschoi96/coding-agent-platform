@@ -904,6 +904,8 @@ A failure at any step stops the run, with nothing after it run.
 
 **What it doesn't remove** (the admin's, and #190's fresh install needs them):
 - the kit SPs, cap-ci's `admins` membership, its catalog grant, cap-eval's secret grants and cap-eval's rule set;
+- every `catalog_users` principal's `USE_CATALOG` on the catalog (since `025c4be`): the developers and readers Terraform granted
+  keep it after a removal, because a destroy would also revoke a grant they had before the kit;
 - the MLflow experiments' runs aren't kept: core's destroy deletes the experiments, and `--discard-history`'s message says so;
 - `cap_ops` with the release volume, the identities and the inputs, and `cap_secrets`;
 - the cap-deploy Job;
