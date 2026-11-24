@@ -1104,21 +1104,65 @@ resources face a first install's plan, and cap-ci never re-points a record.
     - the advice by status;
     - `finish_record` dropping the history.
 
-### Proof (harness-deployment-v4; each step needs Austin's go by name)
-Pending. The scratch workspace is finished by release B, so a partial install has to be made first, by a real prefix run, not a
-contrived failure:
-1. **Remove:** #193's dry run first, read by Austin, then the removal with `--discard-history`. It drops the acceptance run's rows, as
-   Austin chose.
-2. **A prefix install of release A**, `--stages core,admin`, leaving the record `started`.
-   - The notebook's Job has no `--stages`, so this runs `run-now` of `cap-deploy-<env>` with its parameters overridden
-     (`python_params`): the same Job and identity, which reopen's run check can see. It's the one step off the notebook's path.
-   - First, a run with `--help` alone proves the override reaches a wheel task: argparse exits, and nothing is touched.
-   - Before the run, `git diff A..B -- bundles/core bundles/admin config/` must be empty, so all-skip is the prediction.
-3. **Prepare B, then reopen B:**
-   - first with prepare's `yes` still in **confirm**, the live case for the word: the record's SHA-256 is unchanged;
-   - then the word, with the read-back captured.
-4. **Install B:** `install_record` shows `reopened: 1`, core and admin all skip, the rest created, and `finished` written by cap-ci
-   with the history kept. That also proves cap-ci can overwrite a file the admin last wrote in cap-ci's home.
-5. **Reopen against the finished record**, read only: the "finished" stop and no write.
+### Proof (harness-deployment-v4, 2026-11-24, as the admin; Austin's go "All steps")
+Scratch files: `~/.cap-dev/tmp/m17/reopen-proof/` (`proof.sh`, every run's output, each record read with its SHA-256).
+- **The releases:** A = `a7011df` (main, anchor `6a0f8441…`) and B = `5bede4b` (this PR, anchor `1e9c532a…`). Both were built with
+  `build_wheel.py --write-release --commit` and verified (717 files each). `git diff a7011df 5bede4b` touches only `ops/` and
+  `docs/`, so nothing in `bundles/`, `infra/` or `config/` differs.
+- **Before:** the record of release `8347bd5`'s install, `finished` (#190's), and the Job `cap-deploy-prod` (`512965621890758`) on
+  that release's spec. The volume held only `config`.
+- **Prepare A** (A's notebook, run `598347935425707`): no TODO, FIX or STOP. A's zip and cap-deploy's wheel were stored, identities
+  and inputs ALREADY, `kit.yaml` KEPT.
+- **Step 1, remove.**
+  - The dry run as cap-ci (`589630938857096`) wrote nothing. It listed evals 24, telemetry 8, Terraform 89 (11 kept), admin 2 and
+    core 19 (`cap_tfstate_project` unbound, last), the project purge and the record.
+  - Austin read it. The removal (`35611683649497`) then succeeded:
+    - each bundle was destroyed and its root checked gone;
+    - Terraform `state rm`'d the 11 kept addresses, its destroy plan was "0 to add, 0 to change, 89 to destroy", and the state was
+      empty after;
+    - `projects/cap-tfstate` was purged, and the record deleted ("doesn't exist" afterwards).
 
-No acceptance run: it would only add append-only rows.
+    This dropped the acceptance run's rows, as Austin chose. 0 token-like strings.
+- **Step 2, A's partial install** (off the notebook's path, as the coach asked).
+  - **The Job reset:** reset as the admin to A's spec, built by A's own `deploy_job()`, so the settings are the ones A's install
+    would make.
+  - **The override check:** a run-now with `python_params: ["--help"]` (`28090984824749`). The run's `overriding_parameters` held it,
+    and its log was cap-deploy's own usage text. It ended RUN_EXECUTION_ERROR, since argparse exits and the wheel runner counts any
+    `SystemExit` as a failure, and it touched nothing. So run-now's `python_params` reaches a wheel task.
+  - **The prefix run:** run-now with A's parameters plus `--stages core,admin` (`905243070286120`), SUCCESS:
+    - the record was written `started`, release A;
+    - core: 20 creates, deployed, re-plan 20 skip;
+    - admin: 2 creates, re-plan 2 skip, the app ACTIVE and SUCCEEDED from the bundle's source;
+    - no Terraform.
+- **Prepare B** (B's notebook, `852537411939942`): B was stored. Check 3 was OK, with core's 7 cap-ci schemas left out "as this
+  install's", because A's record stood. No TODO, FIX or STOP.
+- **Step 3, reopen B.**
+  - **With prepare's `yes` left in confirm** (`241962404271588`): one TODO row, the preview, naming A and B and asking for
+    `reopen 6a0f8441da23 to 1e9c532a9025`. No other row was a TODO, FIX or STOP. The record's SHA-256 was unchanged (`db3c9605…`
+    before and after).
+  - **With the word** (`299511196578196`): DONE. The record read back:
+    - `release` and `commit` B's, `status` `started`;
+    - `started_at` A's (07:45:52Z), `finished_at` null;
+    - `reopened_from` `[{release: A, commit: a7011df…, at: 07:52:58Z, by: <the admin>}]`.
+
+    The admin's write into cap-ci's home folder worked.
+- **Step 4, install B** (B's notebook, `660559444323598`). No row was a TODO, FIX or STOP:
+  - the Job was reset to B's spec and run `811048824728135` started, SUCCESS after 121 s;
+  - cap-deploy's `install_record` step showed `started`, not written, **`reopened: 1`**;
+  - **core 20 and admin 2 all `skip`:** A's objects, unchanged by B;
+  - Terraform imported the published config (`f2c02979-…`), planned 99 creates and 1 update (the config, #192's one exception),
+    applied, and its final plan was "No changes";
+  - telemetry 8 and evals 24 were created, both re-plans all skip;
+  - **the record `finished`, written by cap-ci,** keeping `reopened_from`: cap-ci overwrote a file the admin last wrote;
+  - install's record row read "release 1e9c532a9025, finished". 0 token-like strings in the notebook's output.
+- **Step 5, reopen against the finished record**, read only (`876005984303520`): a STOP, "the install by release 1e9c532a9025
+  (commit 5bede4b4052e) is finished. reopen re-points only a started install…". The record's SHA-256 was unchanged (`9b06e83a…`).
+- **The Job's runs afterwards:** #190's three, plus exactly this proof's three: `--help`, A's prefix and B's install. reopen started
+  none.
+- **Also proved:** #190 left one gap, the notebook's install doing creates itself. Here install created Terraform's, telemetry's and
+  evals' objects and finished the install.
+- **Afterwards:**
+  - both releases' copies and the proof's notebook were removed, and the volume holds only `config`;
+  - the scratch workspace now runs release B's install, `finished`, with its record's history;
+  - the Job's spec names B's stored wheel, now removed, so a run of it would fail until a `prepare` stores B again. That's the same
+    state #190's tidy left.
