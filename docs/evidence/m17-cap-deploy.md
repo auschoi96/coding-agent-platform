@@ -1033,9 +1033,12 @@ rev 2, with the coach's changes to rev 1.
 - **A downgrade isn't supported:** an older release's `read_record` refuses a record carrying the field.
 - **From the verifier's review:**
   - **The re-read:** the record is read again just before each skip, so a bootstrap that marked it since the removal first read it
-    (an apply going) stops the skip.
+    (an apply going) stops the skip. From its re-check, a record that names another release or environment by then (re-pointed
+    meanwhile) stops it too, as `mark_terraform_apply` does for bootstrap.
   - **The state project's error:** `project_exists` refuses with the error's class only.
   - **No empty time:** an empty `terraform_apply_started_at` is refused, by cap-deploy and the notebook alike.
+  - **Reopen's preview** says, for a record older than the field only, that remove mode stops on a missing state until install's
+    first Terraform apply. A re-point keeps the field absent, since nothing shows such an install never applied.
 - **Limits:**
   - **Older partial installs:** a partial install started by a release from before this one has no field, so no release removes it.
     The field absent means a stop, and so does a deleted record. Only installs started by this release or later can be cleared this
@@ -1043,6 +1046,11 @@ rev 2, with the coach's changes to rev 1.
   - **A removal re-run after the purge:** if the project was purged but the record's delete failed, and the field holds a time, a
     re-run stops at the state endpoint for good. That predates this PR, and it's in `docs/plan.md`'s follow-ups.
   - **A malformed record blocks removal:** every record cap-deploy or reopen writes is accepted, so only a hand edit makes one.
+  - **Run remove only when no other cap-deploy run is going** (the verifier's re-check). The re-read sees a bootstrap whose apply
+    had started, since the mark is written before the apply and the state after it. It can't see one whose apply starts after the
+    re-read, once remove has decided to skip. That would take a lock. The Job runs one run at a time, so it's a one-time submit
+    beside the Job that could hit it, as remove ran in this proof. A follow-up in `docs/plan.md`: remove refuses while
+    `cap-deploy-<env>` has an active run, as reopen does.
   - **`init` can write, in a dry run too** (found in the coach's proof check; it predates this PR). The pg backend's `init` creates
     the state schema, `public.global_states_id_seq`, the states table and its index when they're missing
     (`internal/backend/remote-state/pg/backend.go:105-145` @v1.17.1), and cap-deploy doesn't pass the `skip_*` options. So every
@@ -1061,7 +1069,8 @@ rev 2, with the coach's changes to rev 1.
     - no state project with the field null: skipped without asking Lakebase. With an old record it isn't skipped;
     - the partial dry run: no root made, and the skip shown;
     - the skip's safety: a record saying null with a state that exists still gets the state destroyed;
-    - a record marked since it was first read stops the skip;
+    - a record marked since it was first read stops the skip, with a state project and without one;
+    - a record re-pointed during the removal (another release, another environment) stops the skip, in both branches;
     - a state project that can't be read: its class only;
     - every bundle's kit root pinned to `bundle_root`;
     - a record of another release or another environment, refused in both modes;
@@ -1075,7 +1084,7 @@ rev 2, with the coach's changes to rev 1.
     - a record that changed before the first apply stops the run;
     - a marker that isn't a time or null is refused.
 - **`ops/tests/test_bootstrap.py`:** the agreement table gains null, a time, a non-string and an empty string, and reopen keeps the
-  marker, a time included.
+  marker, a time included. Reopen's preview names remove mode's limit for a record without the field only (absent, null, a time).
 - **Mutation probes** (`~/.cap-dev/tmp/m17/r2a5/mutants.py`, each file restored with `git checkout`): **15 of 15 killed**
   (`mutants-run.txt`). Their selection passes unmutated: 146 tests. Each guard below was dropped or bent in turn:
   - the root check before validate;
@@ -1091,9 +1100,17 @@ rev 2, with the coach's changes to rev 1.
   - the marker's type check;
   - the marker's re-read;
   - the notebook's optional field and its type.
-  - These ran on the first revision. The review revision's new guards (the re-read, the project's error, the empty time) and the
-    verifier's suggested mutant (the skip moved above the state list's exit code) wait until the laptop has room for local runs.
-    Its tests run on hosted CI.
+  - These ran on the first revision.
+  - **The review revisions' guards, run on `821d2ea`: 8 of 8 killed** (`~/.cap-dev/tmp/m17/r2a5b/`, `mutants-run.txt` and
+    `mutants-owed-run.txt`; their selections pass unmutated):
+    - the re-read in the state branch, and in the no-project branch;
+    - the re-read's release and environment check;
+    - the state project's other errors read as no project;
+    - an empty time accepted, by cap-deploy and by the notebook;
+    - the skip moved above the state list's exit code;
+    - reopen's preview condition.
+    - The notebook's empty-time mutant ran on a `-k` selection: the whole of `test_bootstrap.py` took the host below 500 MB, and the
+      disk guard stopped it.
 - **Hosted CI** runs the full suite on the PR (ops-tests on 3.12, the bootstrap job on 3.10). Its first run caught a test the local
   selection missed: the dry run's two `install_record` steps. That's fixed.
 
