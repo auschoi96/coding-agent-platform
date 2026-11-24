@@ -950,4 +950,18 @@ stdout. 0 token-like strings in every notebook row and cap-deploy output (`~/.ca
 
 **Afterwards:** both releases' copies and the notebook removed, checked by listing (`after-tidy.txt`); the volume holds only `config`.
 
-**Step 3, the acceptance run,** needs Austin's go, with -27's variant `acceptance:pr-4b-oracle`.
+**Step 3, the acceptance run** (Austin's go, "Yes, run it"; -27's spec), on the fresh install:
+- The deployed `cap-harbor-regression` (job `407829930399868`, run as cap-eval, schedule PAUSED) was run with `suite`
+  `suites/smoke.yaml`, `agent` oracle, `attempts` 1 and `variant` `acceptance:pr-4b-oracle`. Run `484559695082568` SUCCEEDED in 303 s,
+  with every task SUCCESS: deploy_check, harbor, integrity, quality, review, gate and mlflow_run. No model tokens were used.
+- **Its rows** (`~/.cap-dev/tmp/m17/acceptance-proof/rows.txt`, read as the admin; the only rows in each table there):
+  - `harbor_trials`: one row, `cap/fix-median`, reward 1.0, `reward_valid` true, `failure_cause` null, variant
+    `acceptance:pr-4b-oracle`, `kit_commit` `8347bd5` (release B), harness `oracle`, `labels.harbor_version` 0.26.0, no tokens;
+  - `harbor_integrity`: one row for that trial, verdict `no_trajectory`, no hack or suspicious rules, `rules_version` `5602c878004d`;
+  - `harbor_gate_results`: verdict `no_baseline`, reason "no baseline: no earlier run in its slot to compare with",
+    `labels['card.verdict']` `incomplete`;
+  - `harbor_quality`: no row (the oracle trial has no from-pr export).
+- **The MLflow run** `0a08cf1f…` (`mlflow-run.txt`) is in `/Users/<cap-ci>/cap-evals`: FINISHED, `harbor.run` `job-484559695082568`,
+  `gate.verdict` `no_baseline`.
+- **Pass:** reward 1, integrity `no_trajectory`, the gate `no_baseline`, and an MLflow run. All four hold. 0 token-like strings.
+- These rows stay in the scratch workspace's append-only tables until the next cleanup drops them (Austin's choice).
