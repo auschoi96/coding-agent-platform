@@ -51,9 +51,16 @@ stop reason or error text, not its HTTP code: the 200s are inferred from a parse
   every parameter clients send. Prove a new fallback with one adaptive request to its `system.ai` service first.
 
 ## Not changed here
-- **The 52 `400`s from Haiku 5.5 itself** ("`thinking.type.enabled` is not supported … use `thinking.type.adaptive`") come from a
-  client sending the older thinking form. That's for the eval session to trace (Harbor's agent settings or the trial's Claude Code), not
-  a fallback question.
+- **The 52 `400`s from Haiku 5.5 itself** ("`thinking.type.enabled` is not supported … use `thinking.type.adaptive`") look like a knock-on
+  of the same fallback. That's **inferred from timing, not from request bodies**, which the gateway doesn't log. The eval session
+  traced it:
+  - `MAX_THINKING_TOKENS` is set nowhere in the kit's Job or policies;
+  - the 25 trials served by Haiku 5.5 alone had none of these `400`s;
+  - in one session (`system.ai_gateway.usage` by `client_session_id`) the order was: Haiku 5.5 200s, a `429` then Haiku 4.5's
+    "adaptive not supported", later requests without effort, then Haiku 5.5 refusing the older form.
+
+  So Claude Code seems to fall back to `thinking.type: enabled` after the refusal. A fallback that takes adaptive thinking should end
+  both, and row 2's re-run will show whether it does.
 - **Shared fallback:** `coding_default` and `coding_fast` now fall back to the same model, so its rate limits are shared. While
   Haiku 5.5 is rate-limited, small-model calls cost Sonnet 5's price. Austin's three options were all larger models, so that cost was
   accepted.
