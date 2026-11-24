@@ -1043,7 +1043,9 @@ def job_run_check(client, a) -> int:
     """bootstrap and remove (a dry run too) run only as a RUNNING run of this environment's one cap-deploy-<env> Job (#190's, tagged
     cap_kit: bootstrap), whose max_concurrent_runs of 1 keeps two from overlapping: a one-time submit is invisible to the Job's runs.
     The run's parameters must be this process's, and its Job's spec must name this release, zip, environment and config, so a submit
-    that copies a running run's ID is refused (#198's re-check; PR-2a-7). Plan mode only reads, so it's free. Returns the Job's ID."""
+    that copies a running run's ID with another release or mode is refused. That guards against mistakes, not spoofing: one given the
+    same values would pass, and only admins can run as cap-ci (#198's re-check; PR-2a-7). Plan mode only reads, so it's free. Returns
+    the Job's ID."""
     from databricks.sdk.errors import DatabricksError
 
     name = f"cap-deploy-{a.env}"
