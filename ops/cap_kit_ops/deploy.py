@@ -1073,8 +1073,9 @@ def job_run_check(client, a) -> int:
         refuse(f"run {a.job_run} isn't a run of {name} (job {job_id})")
     concurrent = (job.get("settings") or {}).get("max_concurrent_runs")
     if concurrent != 1:  # what keeps two write runs apart: a hand edit between installs must not quietly undo it
-        refuse(f"{name} allows {concurrent} runs at once, and a write mode is safe only one at a time: set max_concurrent_runs back to "
-               "1, or run the notebook's install, which resets the Job's spec")
+        allows = f"allows {concurrent} runs at once" if concurrent is not None else "doesn't say how many runs it allows at once"
+        refuse(f"{name} {allows}, and a write mode is safe only one at a time: set max_concurrent_runs back to 1, or run the "
+               "notebook's install, which resets the Job's spec")
     state = (run.get("status") or {}).get("state") or (run.get("state") or {}).get("life_cycle_state")
     if state != "RUNNING":
         refuse(f"run {a.job_run} of {name} is {state}, not RUNNING: it isn't this run")

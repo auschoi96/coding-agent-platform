@@ -2087,7 +2087,7 @@ def write_run(kit, tools, tmp_path, args, bend=None, client=None):
     (lambda j, c: j.list.clear(), "0 Jobs named cap-deploy-"),
     (lambda j, c: j.list[0]["settings"]["tags"].__setitem__("cap_kit", "other"), "0 Jobs named cap-deploy-"),
     (lambda j, c: j.job["settings"].__setitem__("max_concurrent_runs", 2), "allows 2 runs at once"),
-    (lambda j, c: j.job["settings"].pop("max_concurrent_runs"), "allows None runs at once"),
+    (lambda j, c: j.job["settings"].pop("max_concurrent_runs"), "doesn't say how many runs it allows at once"),
 ], ids=["no job run", "another job", "not running", "no such run", "other parameters", "another release", "two jobs", "no job",
         "untagged", "two at once", "concurrency unset"])
 def test_a_write_mode_outside_its_running_job_run_is_refused_before_anything(kit, tools, tmp_path, mode, args, bend, says):

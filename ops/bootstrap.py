@@ -101,7 +101,7 @@ MANAGER_ROLE = "roles/servicePrincipal.manager"
 SECRET_DAYS, SECRET_WARN_DAYS = 90, 14
 ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # cap-deploy's, which is infra/terraform/workspace's
 ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-MODES = ["check", "prepare", "install", "reopen"]
+MODES = ["check", "prepare", "install", "reopen", "remove"]
 SDK_PIN = "databricks-sdk==0.168.0"  # the %pip cell's, which cap-deploy's Job installs too (a test keeps them equal)
 DEPLOY_JOB_TIMEOUT = 3600  # s, queue time included: each stage's first deploy took at most 255 s on the scratch workspace (PR-4b-1)
 WATCH_MARGIN = 900  # s the watch outlasts the Job's own timeout, so a run the Job times out is seen to end
@@ -1285,31 +1285,40 @@ def step_row(o: dict) -> tuple[str, str]:
     for k in ("changes", "tail"):
         if isinstance(fields.get(k), list) and len(fields[k]) > SHOWN_CHANGES:
             fields[k] = fields[k][:SHOWN_CHANGES] + [f"... {len(fields[k]) - SHOWN_CHANGES} more"]
-    result = "STOP" if o["step"] == "refused" else "FIX" if fields.get("ok") is False else "OK"
+    # queued_after: a run queued while a removal ran will install afresh on the emptied workspace (PR-2a-7)
+    result = "STOP" if o["step"] == "refused" else "FIX" if fields.get("ok") is False or o["step"] == "queued_after" else "OK"
     return result, json.dumps(fields)[:600]
 
 
-def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep) -> bool:
-    """install, part two (PR-4b-2): start the Job, unless a run of it is already going, which is watched instead (a second run would
-    plan and deploy the same release again), then wait for it to end and show cap-deploy's steps. True if the run succeeded."""
-    waiting = ("QUEUED", "PENDING", "BLOCKED", "WAITING")  # a run going is watched before one queued behind it (WAITING_FOR_RETRY too)
-    active = sorted((client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "active_only": "true"}) or {})
-                    .get("runs") or [], key=lambda r: (run_state(r)[0].startswith(waiting), r.get("start_time") or float("inf")))
-    for run in active:  # a removal going, or queued: install must not watch it as if it were the install (PR-2a-7)
-        got = run if run.get("job_parameters") is not None else (
-            client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": run["run_id"]}) or {})
-        given = {q.get("name"): q.get("value", q.get("default")) for q in got.get("job_parameters") or []}
-        if given.get("mode") == "remove":
-            what = "listing what a removal would delete (a dry run)" if given.get("dry_run") == "true" else "removing this install"
-            raise Stop(f"run {run['run_id']} of job {job_id} is {what} ({run_state(run)[0]}): wait for it to end, then run install "
-                       "again" + ("" if given.get("dry_run") == "true" else ", which installs afresh"))
-    if active:
-        run_id = active[0]["run_id"]
-        step(rows, "deploy run", "INFO", f"run {run_id} is already {run_state(active[0])[0]}: watching it, not starting another")
-    else:
-        run_id = client.api_client.do("POST", "/api/2.2/jobs/run-now", body={"job_id": job_id})["run_id"]
-        step(rows, "deploy run", "DONE", f"run {run_id} of job {job_id} started")
-    result["deploy_run"] = run_id
+# The Job's parameters per kind of run (PR-2a-7: cap-deploy checks its own run's against its argv). install passes them explicitly.
+BOOTSTRAP_RUN = {"mode": "bootstrap", "dry_run": "false", "discard_history": "false"}
+REMOVE_DRY = {"mode": "remove", "dry_run": "true", "discard_history": "true"}
+REMOVE_GO = {"mode": "remove", "dry_run": "false", "discard_history": "true"}
+DRY_RUN_HOURS = 24  # a removal follows a dry run no older than this: what's in core's schemas can change by hand
+
+
+def active_runs_of(client, job_id: int) -> list[dict]:
+    """The Job's active runs, a run going before one queued behind it (WAITING_FOR_RETRY too)."""
+    waiting = ("QUEUED", "PENDING", "BLOCKED", "WAITING")
+    return sorted((client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "active_only": "true"}) or {})
+                  .get("runs") or [], key=lambda r: (run_state(r)[0].startswith(waiting), r.get("start_time") or float("inf")))
+
+
+def run_params(client, run: dict) -> dict:
+    """A run's effective Job parameters (each one's value, or else its default), from the listing or else runs/get."""
+    got = run if run.get("job_parameters") is not None else (
+        client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": run["run_id"]}) or {})
+    return {q.get("name"): q.get("value", q.get("default")) for q in got.get("job_parameters") or []}
+
+
+def start_run(client, job_id: int, params: dict, rows: list, what: str) -> int:
+    run_id = client.api_client.do("POST", "/api/2.2/jobs/run-now", body={"job_id": job_id, "job_parameters": params})["run_id"]
+    step(rows, "deploy run", "DONE", f"run {run_id} of job {job_id} started: {what}")
+    return run_id
+
+
+def watch_run(client, run_id: int, rows: list, mode: str, clock, sleep) -> tuple[str | None, list[dict]]:
+    """Wait for a run to end, then show cap-deploy's steps. Returns how it ended and the steps."""
     began = clock()
     while True:
         run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": run_id}) or {}
@@ -1317,7 +1326,7 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
         if state in ("TERMINATED", "SKIPPED", "INTERNAL_ERROR"):
             break
         if clock() - began >= DEPLOY_JOB_TIMEOUT + WATCH_MARGIN:
-            raise Stop(f"run {run_id} is still {state} after {(DEPLOY_JOB_TIMEOUT + WATCH_MARGIN) // 60} min of watching: run install "
+            raise Stop(f"run {run_id} is still {state} after {(DEPLOY_JOB_TIMEOUT + WATCH_MARGIN) // 60} min of watching: run {mode} "
                        "again to keep watching it (it never starts a second run while one is going)")
         sleep(10 if clock() - began < 60 else 30)
     task = next((t.get("run_id") for t in run.get("tasks") or []), None)
@@ -1330,6 +1339,29 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
         step(rows, f"deploy {o['step']}", outcome, detail)
     if output.get("logs_truncated"):
         step(rows, "deploy log", "INFO", f"the Jobs API cut run {run_id}'s log, so its last steps may be missing here: open the run")
+    step(rows, "deploy result", "OK" if how == "SUCCESS" else "FIX", f"run {run_id}: {how or state}, after {round(clock() - began)} s")
+    return how or state, steps
+
+
+def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep) -> bool:
+    """install, part two (PR-4b-2): start the Job, unless a run of it is already going, which is watched instead (a second run would
+    plan and deploy the same release again), then wait for it to end and show cap-deploy's steps. True if the run succeeded. A removal
+    going, or queued, isn't the install: install stops rather than watching it (PR-2a-7)."""
+    active = active_runs_of(client, job_id)
+    for run in active:
+        given = run_params(client, run)
+        if given.get("mode") == "remove":
+            what = "listing what a removal would delete (a dry run)" if given.get("dry_run") == "true" else "removing this install"
+            raise Stop(f"run {run['run_id']} of job {job_id} is {what} ({run_state(run)[0]}): wait for it to end, then run install "
+                       "again" + ("" if given.get("dry_run") == "true" else ", which installs afresh"))
+    if active:
+        run_id = active[0]["run_id"]
+        step(rows, "deploy run", "INFO", f"run {run_id} is already {run_state(active[0])[0]}: watching it, not starting another")
+    else:
+        run_id = start_run(client, job_id, BOOTSTRAP_RUN, rows, "bootstrap")
+    result["deploy_run"] = run_id
+    how, steps = watch_run(client, run_id, rows, "install", clock, sleep)
+    result["deploy_result"] = how
     deployed = next((o.get("release") for o in steps if o["step"] == "start"), None)
     if deployed is None:
         step(rows, "deploy release", "FIX", f"run {run_id}'s log has no start step, so which release it deployed can't be told: open "
@@ -1337,9 +1369,108 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
     elif deployed != result["release"]:
         step(rows, "deploy release", "FIX", f"run {run_id} deployed release {deployed[:12]}, not the one typed here "
              f"({result['release'][:12]}): it was going before install reset the Job. Run install again once it has ended")
-    result["deploy_result"] = how or state
-    step(rows, "deploy result", "OK" if how == "SUCCESS" else "FIX", f"run {run_id}: {how or state}, after {round(clock() - began)} s")
     return how == "SUCCESS" and deployed == result["release"]  # another release's run, or one that can't be told, doesn't install this
+
+
+def remove_word(env: str, release: str, dry_run: int) -> str:
+    """remove's confirm word: the environment, the release and the dry run the admin read, so neither a yes nor a word from an
+    older dry run, another environment or another release counts."""
+    return f"remove {env} {release[:12]} after dry run {dry_run}"
+
+
+# What a removal leaves, and who removes it (the playbook's manual steps, PR-6): shown after every removal.
+REMOVAL_LEAVES = ("the kit's four service principals and their secrets, and cap_secrets; cap_ops (the stored releases and inputs); the "
+                  "Job cap-deploy-<env>; cap-ci's grants on system.ai_gateway, system.billing and the trace table; the USE_CATALOG "
+                  "cap-deploy added (add-only, never removed); the published coding-agent config (its API has no DELETE: publish the one "
+                  "pre-flight check 6 said to save). You remove these by hand, if you mean to")
+
+
+def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: dict, now: datetime, clock, sleep) -> None:
+    """remove (PR-4b-4): cap-deploy's removal of this environment's install, through its Job (PR-2a-7: write modes run only as a run
+    of it). A run without the word is a dry run: it lists what the removal deletes, eval history included, and gives a word naming
+    it. With that word, and only while that dry run is the Job's latest run, a successful dry run of this release that ended within
+    DRY_RUN_HOURS, the removal runs, is watched, and the record is read back as gone. A removal already going is watched again."""
+    not_ready(rows, "remove")
+    ci_app = cap_ci_of(result)
+    record_at = f"{kit_folder_of(inbox, env, ci_app).rstrip('/')}/{INSTALL_RECORD}"
+    record, why = install_of(client, record_at, env)
+    if record is None:
+        raise Stop(f"nothing to remove: {why}" if why.startswith(NO_RECORD) else why)
+    rel = record["release"]
+    if rel != result["release"]:
+        raise Stop(f"the install is release {rel[:12]}: run remove with its anchor (cap-deploy removes only the release its install names)")
+    name = f"cap-deploy-{env}"
+    jobs = [j for j in jobs_named(client, name) if ((j.get("settings") or {}).get("tags") or {}).get("cap_kit") == "bootstrap"]
+    if len(jobs) != 1:
+        raise Stop(f"{len(jobs)} Jobs named {name} were made by this notebook: there must be one. Run install for this release first")
+    job_id = jobs[0]["job_id"]
+    params = ((((client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": job_id}) or {}).get("settings") or {})
+               .get("tasks") or [{}])[0].get("python_wheel_task") or {}).get("parameters") or []
+    spec_rel = params[params.index("--release") + 1] if "--release" in params[:-1] else None
+    if spec_rel != rel:
+        raise Stop(f"{name} runs release {(spec_rel or 'none')[:12]}, and the install is release {rel[:12]}: run install with this "
+                   "release first, which resets the Job to it")
+    for run in active_runs_of(client, job_id):
+        given = run_params(client, run)
+        if given.get("mode") == "remove" and given.get("dry_run") == "false":  # reattach: a removal of this release, going
+            step(rows, "deploy run", "INFO", f"run {run['run_id']} is already removing this install ({run_state(run)[0]}): watching it")
+            return removed(client, run["run_id"], record_at, env, rows, result, clock, sleep)
+        raise Stop(f"run {run['run_id']} of {name} is {run_state(run)[0]}: wait for it to end, then run remove again")
+    named = re.fullmatch(rf"remove {re.escape(env)} {re.escape(rel[:12])} after dry run ([0-9]+)", typed)
+    why_not = dry_run_ok(client, job_id, int(named[1]), rel, now) if named else "no word"
+    if named and not why_not:
+        run_id = start_run(client, job_id, REMOVE_GO, rows, f"the removal of release {rel[:12]}, after dry run {named[1]}")
+        return removed(client, run_id, record_at, env, rows, result, clock, sleep)
+    if typed:
+        step(rows, "confirm", "TODO", f"confirm holds `{typed}`, which isn't the word for this install's latest dry run"
+             + (f" ({why_not})" if named else "") + ": a new dry run runs now")
+    run_id = start_run(client, job_id, REMOVE_DRY, rows, "a dry run: it lists what the removal deletes, and deletes nothing")
+    result["deploy_run"] = run_id
+    how, _ = watch_run(client, run_id, rows, "remove", clock, sleep)
+    if how != "SUCCESS":
+        raise Stop(f"the dry run {run_id} didn't succeed ({how}): the rows above say why. Nothing was removed")
+    word = remove_word(env, rel, run_id)
+    step(rows, "remove", "TODO", f"run {run_id} listed what removing release {rel[:12]} deletes (above): core's schemas with every table "
+         f"in them, the eval history included. Nothing was deleted. To remove it, type `{word}` in confirm and run remove again",
+         "Run remove without the word whenever you only want the list: each run makes a new dry run, and retires the last word.")
+
+
+def dry_run_ok(client, job_id: int, run_id: int, release: str, now: datetime) -> str:
+    """Why a dry run can't stand for a removal, or "" if it can: it must be the Job's latest run, have ended in success within
+    DRY_RUN_HOURS, as a removal dry run (its parameters) of this release (its start step)."""
+    latest = ((client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "limit": 1}) or {}).get("runs") or [{}])[0]
+    if latest.get("run_id") != run_id:
+        return f"run {latest.get('run_id')} has run since"
+    run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": run_id}) or {}
+    if run_state(run) != ("TERMINATED", "SUCCESS"):
+        return f"run {run_id} is {run_state(run)[0]}, {run_state(run)[1]}"
+    if run_params(client, run) != REMOVE_DRY:
+        return f"run {run_id} wasn't a removal's dry run"
+    ended = run.get("end_time") or 0
+    if now.timestamp() * 1000 - ended > DRY_RUN_HOURS * 3600 * 1000:
+        return f"run {run_id} ended more than {DRY_RUN_HOURS} h ago"
+    task = next((t.get("run_id") for t in run.get("tasks") or []), None)
+    logs = ((client.api_client.do("GET", "/api/2.2/jobs/runs/get-output", query={"run_id": task}) or {}).get("logs") or "") if task else ""
+    started = next((o.get("release") for o in deploy_steps(logs) if o["step"] == "start"), None)
+    if started != release:
+        return f"run {run_id} was a dry run of release {(started or 'unknown')[:12]}"
+    return ""
+
+
+def removed(client, run_id: int, record_at: str, env: str, rows: list, result: dict, clock, sleep) -> None:
+    """The removal's run watched to its end, then the record read back as gone, then what a removal leaves."""
+    result["deploy_run"] = run_id
+    how, _ = watch_run(client, run_id, rows, "remove", clock, sleep)
+    result["deploy_result"] = how
+    record, why = install_of(client, record_at, env)
+    if how != "SUCCESS":
+        raise Stop(f"the removal {run_id} didn't succeed ({how}): the rows above say what it removed and why it stopped. Run remove "
+                   "again once it's fixed: a dry run first")
+    if record is not None or not why.startswith(NO_RECORD):
+        raise Stop(f"the removal {run_id} succeeded, and {record_at} still reads as {'a record' if record else why}: look at it before "
+                   "anything else")
+    step(rows, "remove", "DONE", f"run {run_id} removed this install, and {record_at} is gone")
+    step(rows, "remove leaves", "INFO", REMOVAL_LEAVES.replace("<env>", env))
 
 
 def cap_deploys_record(record: dict) -> bool:
@@ -1440,7 +1571,7 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
         dbutils.widgets.text("warehouse", "", "SQL warehouse ID for the kit's views and alerts")
         dbutils.widgets.text("developers", "", "Developers: an account group or a user (default: you)")
         dbutils.widgets.text("trace_table", "", "Trace table the kit's views read (catalog.schema.table)")
-        dbutils.widgets.text("confirm", "", "Type the word prepare or reopen shows, to accept what it lists")
+        dbutils.widgets.text("confirm", "", "Type the word prepare, reopen or remove shows, to accept what it lists")
         widgets = {k: dbutils.widgets.get(k).strip() for k in ("mode", "catalog", "release", "env", "account", "adopt", "warehouse",
                                                                "developers", "trace_table", "confirm")}
         mode = widgets["mode"]
@@ -1455,6 +1586,9 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
         if mode == "reopen":
             reopen(client, me, widgets["env"], volumes / widgets["catalog"] / SCHEMA / VOLUME, widgets["confirm"], rows, result,
                    now or datetime.now(timezone.utc))
+        if mode == "remove":
+            remove(client, me, widgets["env"], volumes / widgets["catalog"] / SCHEMA / VOLUME, widgets["confirm"], rows, result,
+                   now or datetime.now(timezone.utc), clock, sleep)
     except Stop as stopped:
         step(rows, "stopped", "STOP", str(stopped))
     except DatabricksError as error:
