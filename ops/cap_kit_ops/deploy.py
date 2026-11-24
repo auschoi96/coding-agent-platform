@@ -482,6 +482,8 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         listed = tf(step, ["terraform", "state", "list", "-no-color"])
         if listed is None:
             return None
+        if listed[0] and "No state file was found!" in listed[1] + listed[2]:
+            return set()  # a new environment's state: `state list` exits 1 until the first apply writes one (seen on the pg backend)
         if listed[0]:
             say(f"terraform_{step}", ok=False, rc=listed[0], tail=scrub(listed[1] + listed[2], listed[3])[-30:])
             return None
