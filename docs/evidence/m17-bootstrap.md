@@ -886,6 +886,14 @@ The proof confirms on the real API (the verifier's list):
 
 It also reattaches once, to a run started before a reset, and checks the release rows.
 
+**What this proof shows, and what it doesn't (the verifier's reading):**
+- **Shown:** install's Job reset, its start, its watch, its rows from cap-deploy's output, its stop on a failed run, its record row, and
+  its reattach to a run already going (installs 1 to 3).
+- **Shown by cap-deploy's bootstrap from a one-time submit, not by install:** a fresh install's creates after admin, #192's live
+  config import, and #187's first live `finished` write.
+- **Not shown:** install itself running a fresh install, every stage creating, through to the record `finished`. Install 1 stopped at
+  Terraform, and installs 2 and 3 found the install already finished. That's still open, for the re-open follow-up and clean room 4a.
+
 **Step 1, the cleanup:** done by #193's remove mode (2026-11-24; `docs/evidence/m17-cap-deploy.md`, "PR-2a-4"). Afterwards the
 admin's `USE_CATALOG` was restored, and prepare (run `652231591701241`, on release `ca3c5cb`, anchor `fb0c7e5d…`) showed no FIX, TODO
 or STOP. Pre-flight 3 was OK on all four rows (no `cap_*` schemas). Raw outputs: `~/.cap-dev/tmp/m17/fresh-proof/`.
