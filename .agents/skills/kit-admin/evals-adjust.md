@@ -83,13 +83,26 @@ new baseline. Staging first, then production, as `change.md` orders every change
 
 ## Accept an intended change (the admin's step)
 A flagged run stays out of later baselines. After an intended change, such as a new MCP server that makes every session's context larger,
-every later run would be flagged against the runs before it.
-- **Once the admin has decided the change is worth it:** they set the tag `gate.accepted` to `true` on the flagged run's MLflow run. That's
-  experiment `cap-evals`, then the run's page, then Tags. The next gates compare with that run and the ones after it.
-- **Write the handoff with the run.** Name the run (its `mlflow_run_id` from "Explain a verdict"), and say that its row in
-  `harbor_gate_results` still reads `regression` (the table is append-only). The dashboard keeps showing it as one, and the daily alert
-  reported it on the day it ran.
-- Don't set the tag yourself.
+every later run would be flagged against the runs before it, every night, until a run is accepted.
+- **Once the admin has decided the change is worth it:** the run goes into `evals/harbor/envs/$KIT_ENV/accepted.yaml`, the environment's
+  release, by pull request.
+  - **First check the run.** A wrong entry stops every gated run in the environment, named ones included, until the file is fixed. From "Explain a verdict", confirm the run
+    isn't `incomplete` and has no hack trial (`card.broken` names none). Copy its `run_id` from `harbor_gate_results`, never by hand.
+  - Draft the entry for the admin, with that `run_id`:
+    `- {run_id: job-<run id>, accepted_on: <today>, by: <admin>, reason: "<why the change is worth it>"}`. Add it at the end of the
+    list; the file lists entries oldest first.
+  - The admin reviews and merges it. `by` is informational: the pull request's reviewer is the approver.
+  - Don't merge it yourself.
+- **Say:**
+  - It applies once the eval wheel that holds it deploys (the Ship half above), not at merge. From then on, runs are judged against it,
+    task by task.
+  - Its row in `harbor_gate_results` still reads `regression` (the table is append-only). The dashboard keeps showing it as one, and the
+    daily alert reported it on the day it ran.
+  - A run judged incomplete, with a hack trial, or with a `run_id` that has no trials can't be accepted: the gate stops on it, every
+    night, until the entry is fixed.
+- **Without git** (a workspace-mode install), there's no way yet to get the file into the eval wheel. Kit change sets will carry it.
+  Until then the gate uses the rolling rule, and an intended change keeps being flagged. Say so.
+- **Check:** after the deploy, the next gated run's `labels['card.baseline']` names the run.
 
 ## Regrading after a verifier fix
 Not offered yet. Harbor can regrade earlier trials (`source_jobs` in its job config), but the kit hasn't tried it on Databricks. After a
@@ -117,7 +130,10 @@ missing from the candidate or the baseline has only the fields it could compute.
 3. **What changed:** for a candidate arm (`labels['comparison']` set, `labels['arm']` not `current`), the baseline is its own run's
    first arm: the same suite, harness, effort and Harbor version, the same night. It differs in what the arm changes (model, skills, MCP
    servers or policy; compare the two arms' rows in `harbor_trials`); sandbox resources and image digest aren't compared yet. Show the
-   run's comparison table (`gate/comparison.md`). For a run started after a change, `change_ref` is the trigger's run. Compare the run's `kit_commit`,
+   run's comparison table (`gate/comparison.md`). Otherwise `card.baseline` says what the run was compared with: the release
+   (`accepted.yaml`), named runs, or the rolling last 3, which can't show a slow decline. `card.new_tasks` lists tasks with no baseline
+   yet (added, or a changed checksum), `card.segment` a changed effort or Harbor version, and `card.unfiled_change` what an as-shipped
+   run changed against the release. For a run started after a change, `change_ref` is the trigger's run. Compare the run's `kit_commit`,
    `policy_digest`, `harness_version`, `skills` and `mcp_servers` in `harbor_trials` with the baseline runs' (`baseline_run_ids`).
 4. **Per work type:** which kind of work moved, with the warning that one work type's interval is wide (few tasks each), so it's reported,
    not judged.

@@ -408,3 +408,172 @@ The folder held the one wheel and was deleted at 03:47 UTC; `jobs list-runs` fro
 |---|---|---|---|
 | after f1769ea | verifier (fresh) | the first draft and the replay | wrong: requiring the big drop on any number of tasks lost a real 5-task drop (sign-flip p 0.0625, interval below 0); the evidence's numbers came from several ad-hoc runs, not sim.py; no limits paragraph; BIG_DROP unreplayed without a margin. All taken: the five-or-big rule, a test for the 5-task case, one script and output for every number, the limits, the comment |
 | after 68ce0d1 | verifier | the final rule and evidence | ready: gate_fix.py is byte-identical to the branch's gate.py, every table cell matches sim-out.json, 495 tests and ruff clean. Two claims weren't in the output (which rule raised the false alarms, and the drop's size); added to sim.py and re-run, with the runs' Harbor versions |
+
+## PR-J J2b: per-task baselines and the release from `accepted.yaml` (2026-11-24)
+Design: `~/.cap-dev/tmp/m16-lane/pr-j2b-design.md`, rev 4.
+- **Reviews:** the plan keeper (go with changes on rev 1) and the M17 session (go on rev 3, then on rev 4).
+- **Deviation from the plan, recorded in `docs/plan.md` §3.4:** each task is keyed by its checksum, not "task name and major
+  version". The cost: even a typo fix resets that task's history.
+
+**The change** (`gate.py`):
+- **One rule picks the baseline runs:**
+  - named: `--baseline-run-ids`, unchanged;
+  - else release: `--accepted envs/<env>/accepted.yaml`, read from the wheel's checkout;
+  - else rolling: the last 3 unflagged runs.
+- **The rolling slot** keys the suite by its path instead of its digest. Model, effort, variant and Harbor version stay in it.
+  Renaming a suite file now starts its history again.
+- **The release slot** is the suite path, harness and variant; the model is under test.
+  - Only accepted runs that started before the run count, as in the rolling rule. So a run is never its own baseline, and a re-gate of
+    an older run ignores later releases.
+  - Effort and Harbor version are the segment: if the newest entry in the slot differs in either, the card names the field and the run
+    falls back to rolling inside its segment.
+- **Then, for all three rules,** only the baseline trials whose (task, checksum) pair is in the run count
+  (`per_task_baseline`). With a release, each task comes from the newest accepted run that has it. A null checksum compares as a
+  value; the calibrated suite has none.
+- **New card lines:** `card.baseline`, `card.new_tasks`, `card.segment` and `card.unfiled_change`. The last is for an as-shipped run
+  against the release: the model, policy digest, harness version, skills or MCP servers that differ.
+- **Refusals,** each a ValueError before anything is written:
+  - an accepted run judged incomplete;
+  - an accepted run with a hack from any of the gate's three sources: the latest integrity scan, the verifier's `integrity` 0, or a
+    reviewer's answer;
+  - a `run_id` with no trials (a typo would otherwise be skipped without a word);
+  - a malformed file (`load_accepted`, called in `main` beside `load_prices`).
+
+  A run that read Worse may be accepted. A refusal stops every gated run in the environment, named ones included, until the entry is
+  fixed: the M17 session's note. A silent fallback would hide a wrong accept, so the stop stays, and the docs say to copy the `run_id`
+  and check the run first.
+- **The MLflow tag `gate.accepted` is no longer read.** No run in `cap-evals` has ever carried it (queried 2026-11-24).
+- **Reads moved off Spark aggregation:**
+  - The earlier-runs query collects the slot's (run, start, valid) rows and orders them in Python (`earlier_runs`), instead of a Spark
+    `groupBy`. A slot holds a few thousand rows at most.
+  - The integrity read takes each trial's latest scan in Python (`hacked_trials`) instead of a Window query, so the tests run it.
+  - The review read is `reviewer_hacks`, shared by the refusal and the verdict.
+- `bundles/evals/resources/jobs.yml`: the three harbor Jobs' gate tasks pass `--accepted envs/${var.environment}/accepted.yaml`.
+  There's no `accepted.yaml` yet, so every environment starts on the rolling rule.
+
+**Facts checked before coding:**
+- **`harbor_trials.task_checksum`** is never null on the calibrated suite: Claude Code has 454 trials and Codex 100 since 2026-11-17,
+  with one checksum per task for all 10 tasks.
+  - All 12 calibrated runs in the table have the same suite digest: the 10 gated, `job-1067333265521288` (a baseline, never gated as
+    calibrated) and `job-153772150966277` (the 2026-11-24 nightly, started 07:02 UTC, not gated yet when queried). Each has the digest
+    `bbf6fe1f521e…`, 10 (task, checksum) pairs each, and one suite path (queried 2026-11-24).
+  - So keying the rolling suite by path, and filtering per task, pick exactly today's baselines there.
+- **The usage view** carries the column (`t.*`).
+- **Harbor v0.26.0's `Task.checksum`** hashes names and data, not modes. It warns it "will be deprecated soon. Use
+  TrialLock.task.digest" (`models/task/task.py:245`), so `results.py` moves to that at the bump that removes it.
+- **The calibrated profile has no `kind`,** so it's `capability`, with margin 0.10.
+
+**Tests** (`tests/test_gate_baselines.py`, written first; 31 tests, 44 cases with the parametrized ones):
+- **Red run:** all 44 fail on main's `gate.py`, and the 65 earlier gate and arms tests still pass there
+  (`~/.cap-dev/tmp/m16-lane/j2b-mut/red-on-main.out`).
+- **`test_gate.py` changes:** the usage fixture gains `task_checksum`, which the real view has. The fake answers verdict searches and
+  `get_json_object`, and `tableExists` is true for the tables it holds. The test of the removed `accepted_runs` goes; the refusal tests
+  replace it.
+- **Results:** `evals/harbor/tests` gives 551 passed, 49 skipped. ruff is clean.
+
+**Mutation probes** (`~/.cap-dev/tmp/m16-lane/j2b-mut/mutate.py`, each on a copy of `evals/harbor`; `mutants.out`): the unmutated
+control passes (109 tests), and 18 of 18 mutants are killed:
+- the filter ignoring the checksum;
+- the release taking every run's trials;
+- the rolling slot by digest;
+- no segment check;
+- the model in the release slot;
+- no refusal of bad entries;
+- the unfiled change for variant runs;
+- unknown keys allowed in `accepted.yaml`;
+- a run accepted twice;
+- later runs counted as earlier;
+- an accepted regression still flagged;
+- rolling ignoring accepted runs;
+- a release that may be a later run;
+- a mistyped run ID skipped;
+- verifier hacks not refused;
+- reviewer hacks not refused;
+- any hack scan counted, not the latest;
+- retired tasks kept.
+
+**Reviews of the code:**
+- **Verifier, eight findings:**
+  - a run accepted in its own release judged against itself: fixed by the earlier-only rule, with a test;
+  - a typo'd `run_id` ignored: now refused;
+  - verifier-caught hacks not refused: now refused, with reviewer hacks;
+  - the refusal's reach undocumented: the playbook and kit-admin now say every gated run, named ones included;
+  - one integrity query per entry: now one for all entries;
+  - a suite rename resetting history: stated in the docs;
+  - null checksums: stated above;
+  - the monkeypatched integrity read: now real, on the fake.
+
+  Its doc notes are fixed too: the rolling slot's Harbor version in the playbook, and the card when no earlier run exists. It found the
+  Spark calls, `rows[0].suite`, the path resolution and the hand computation correct.
+- **Coach:** go with changes:
+  - expectations for proof 3;
+  - an artifact for the control;
+  - each run's digest and checksums listed;
+  - a rule for releases newer than the run;
+  - an exact writes check;
+  - the M17 messages.
+- **M17 on the kit-admin text:** OK, with two notes: the YAML date type, covered by the quoted and unquoted dates in
+  `test_accepted_entries_load_oldest_first`, and a bad entry's reach, kept as a stop and documented.
+
+**Expectations for the Databricks proof (committed before the run):**
+- **The run:** one-time submits as cap-eval, print-only (no `--results-table`), main's wheel and this branch's, over the 10 calibrated
+  runs gated so far:
+  - Claude Code: `job-1067036409569633`, `job-350392439932371`, `job-873699650065537`, `job-366351286066440`,
+    `job-458371583714171`, `job-198568984680639`, `job-442183493571206`, `job-283276857437889`;
+  - Codex: `job-135268428468063`, `job-889432075316487`.
+- **Proof 1, no `accepted.yaml`:**
+  - each run's verdict, rung and `baseline_run_ids` are identical between the two wheels;
+  - the branch's card reads `card.baseline` rolling (or "no earlier run" for the three first-of-slot runs) and `card.new_tasks` none.
+
+  The reason: one digest and one checksum per task across every calibrated run, above.
+- **Proof 2, an `accepted.yaml` naming `job-198568984680639`,** the first Claude Code run on Harbor v0.26.0, given by absolute path:
+  - **`job-442183493571206`:** release `job-198568984680639`, the same run its rolling baseline used, so the same verdict and rung as
+    proof 1: +0.2, −0.2 and +0.2 on three tasks.
+  - **`job-283276857437889`:** release `job-198568984680639` alone, where rolling pooled two runs. Hand-computed from the counted
+    trials (`harbor_trial_usage` 2026-11-24: one destination model, no hack scans, torch 4 of 4 valid):
+    - **Per-task differences:** adaptive-rejection-sampler 2/5 − 0/5 = +0.4; dna-insert 0/5 − 1/5 = −0.2; polyglot-c-py 1/5 − 0/5 =
+      +0.2; the other seven 0 (torch 4/4 against 5/5).
+    - **The interval:** mean +0.04, sd 0.158, se 0.0499. t₀.₉₇₅(9) = 2.262, so it's [−0.073, +0.153]; 3 tasks differ.
+    - **The ladder:** not Incomplete (49 of 50 trials valid); no stable task failing; not Worse (fewer than 5 differ, and the interval
+      isn't below 0); the low end is above −0.10. So it's **Safe, not Better, verdict `no_detectable_change`**, and
+      `card.unfiled_change` none.
+    - `gate.interval` and `gate.ladder` on the same counts agree (ci_low −0.0729, ci_high 0.1529, MDE 0.1548).
+  - **The five runs before it:** the entry started later, so it isn't their release. They read rolling, `card.segment` none, and the
+    verdicts of proof 1.
+  - **Codex:** no entry in its slot, so rolling, as proof 1.
+- **Proof 3, an edited task,** is a test on the recorded counts rather than a run:
+  `test_proof_3_an_edited_task_is_new_and_the_other_nine_are_judged` takes `job-198568984680639` against `job-283276857437889` with
+  dna-insert's checksum changed.
+  - **Expected, by hand:** dna-insert new ("checksum changed"), and the other nine judged: +0.4 and +0.2 on two, 0 on seven.
+  - **The interval:** mean 0.0667, sd 0.1414, se 0.0471, t₀.₉₇₅(8) = 2.306, so it's [−0.042, +0.175]: Safe, not Better.
+  - The test asserts exactly that.
+- A difference not listed here gets explained below. The expectations don't change.
+
+**The Databricks proof (2026-11-24, Austin: "a go"; run `1125039422671254`):**
+- **Wheels:** main `c1d45bc` gave `cap_kit_evals-0.1.0+a36a3502e622`, dev's deployed wheel. J2b `2aa5214`, rebased on `c1d45bc`, gave
+  `+bcb085dcdf6d`. Both were built with `--kit-tests` from clean worktrees.
+- **Scratch:** shared with PR-I1b's proof: `scratch-m16-proofs` under the evals bundle root, holding the two wheels and the proof's
+  `accepted.yaml`, which names `job-198568984680639`. It existed from 17:12:52 to 17:23:13 UTC; its permissions are as recorded in
+  `m16-integrity-probe.md`. Deleted afterwards (a read: "doesn't exist").
+- **The run:** 30 print-only gate tasks (the 10 runs × main, J2b without the file, J2b with it), all SUCCESS. Outputs:
+  `~/.cap-dev/tmp/m16-lane/proofs-out/j2b/`, compared by `compare_j2b.py` into `j2b-compare.jsonl`.
+- **Proof 1, met.** For all 10 runs, J2b without the file gives the same verdict, rung and `baseline_run_ids` as main:
+  - the 6 Claude Code runs with a baseline: Safe;
+  - the Codex run: Inconclusive;
+  - the 3 first-of-slot runs: `no_baseline`.
+
+  `card.baseline` reads rolling, or "no earlier run in the slot" for those three.
+- **Proof 2, met:**
+  - **`job-283276857437889`:** release `job-198568984680639` alone. Safe, verdict `no_detectable_change`, delta +0.04, interval
+    [−0.0729, +0.1529], MDE 0.1548. The differences are +0.4 (adaptive-rejection-sampler), −0.2 (dna-insert) and +0.2
+    (polyglot-c-py), and the card says 49 of 50 trials valid, torch 4/4 against 5/5. Every number equals the hand computation.
+    `card.unfiled_change` none.
+  - **`job-442183493571206`:** release `job-198568984680639`, delta +0.02, interval [−0.0612, +0.1012]. Safe, equal to proof 1.
+  - **The five runs before it, and both Codex runs:** rolling, `card.segment` none, the verdicts of proof 1.
+  - **`job-198568984680639` itself:** not its own release (the entry didn't start before it). So it's rolling with no earlier run,
+    `no_baseline`, as in proof 1.
+- **A difference the expectations didn't list:**
+  - For the three runs with no baseline at all, `card.new_tasks` read every task "(added)", where the expectations said none.
+    Verdicts were unaffected; it's noise on a run that has nothing to compare with.
+  - **Fixed after the run:** `per_task_baseline` returns no new tasks when there's no baseline, with a unit test and the
+    `test_rolling_stays_inside_the_suite` assertion. The fix changes only that card line, so the proof wasn't re-run.

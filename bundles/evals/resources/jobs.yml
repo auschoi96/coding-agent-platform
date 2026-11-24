@@ -349,6 +349,9 @@ resources:
               - "{{job.parameters.change_ref}}"
               - --attempts
               - "{{job.parameters.attempts}}"
+              # The environment's accepted runs (the release; M16 PR-J J2b), read from the wheel's checkout: a missing file means none yet.
+              - --accepted
+              - envs/${var.environment}/accepted.yaml
 
     cap_harbor_codex:
       name: cap-harbor-codex
