@@ -113,6 +113,7 @@ def arms_run(monkeypatch, capsys, logged=("job-2", "job-2-fast"), argv=("--print
         out = [{**usage_row(run, f"{task}__{j}", task, 1.0 if (i * 3 + j) < passing else 0.0), "model": model}
                for i, task in enumerate(f"t{n}" for n in range(6)) for j in range(3)]
         trials = [{**trial(u["run_id"], u["task_name"], model=model), "trial_id": u["trial_id"], "variant": variant,
+                   "reward": u["reward"], "suite": u["suite"],
                    "labels": {"harbor_version": "0.26.0", **({"comparison": comparison, "arm": arm} if comparison else {})},
                    "initial_context_tokens": 50,
                    **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}}
@@ -178,3 +179,13 @@ def test_a_candidate_without_an_mlflow_run_is_listed_and_current_stands(monkeypa
     out, writes = arms_run(monkeypatch, capsys, logged=("job-2",), argv=("--results-table", "r"))
     assert writes.count("saveAsTable r") == 1  # current's row only
     assert "not judged: job-2-fast (job-2-fast has no MLflow run" in out
+
+
+def test_a_candidate_judged_against_a_current_whose_canary_passed_is_incomplete(monkeypatch, capsys, tmp_path):
+    # PR-K1: a run whose canary passed is never anyone's baseline, its own arms' included. t5 is the canary: current (and job-1)
+    # pass it; the candidate (12 of 18, t0-t3) doesn't, so it's Incomplete against current, and current reads Broken on its pass.
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("canaries: [t5]\n")
+    out, writes = arms_run(monkeypatch, capsys, argv=("--print-only", "--code-dir", str(tmp_path)))
+    assert writes == [] and "print-only: job-2 would read regression" in out and "print-only: job-2-fast would read incomplete" in out
+    assert "named baseline job-2 passed canary t5" in out
