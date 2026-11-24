@@ -891,6 +891,10 @@ A failure at any step stops the run, with nothing after it run.
   re-run;
 - a destroy that prints no summary line fails the stage;
 - core's project is unbound only when the state still holds it.
+- **Accepted limit:** "no active deployment" with the root gone reads as removed, whether it was removed before or someone deleted
+  the root by hand while its objects stayed. The state lives under the root, so nothing could destroy those objects anyway, and the
+  admin's completion listing names every object, so leftovers show there. `--dry-run` also needs `--discard-history`, which is
+  harmless.
 
 **Austin, 2026-11-23, for the scratch run:**
 - the coding-agent config stays published until the fresh install replaces it. Until then it names model services core's destroy

@@ -655,8 +655,9 @@ def bundle_remove(bundle: str, kit: Path, target: str, variables: dict, client, 
         if rc:
             return f"{bundle}_plan"
         plan = parsed(out, f"{bundle}'s plan").get("plan") or {}
-        keys = sorted(k for k, v in plan.items() if (v or {}).get("action") != "create")
-        say(f"{bundle}_would_delete", count=len(keys), keys=keys, unbind_first=UNBIND_BEFORE_DESTROY.get(bundle, []), root=root,
+        unbind = [f"resources.{k}" for k in UNBIND_BEFORE_DESTROY.get(bundle, [])]
+        keys = sorted(k for k, v in plan.items() if (v or {}).get("action") != "create" and k not in unbind)
+        say(f"{bundle}_would_delete", count=len(keys), keys=keys, unbind_then_delete_last=[k for k in unbind if k in plan], root=root,
             root_exists=not gone(client, root))
         return ""
     if UNBIND_BEFORE_DESTROY.get(bundle):  # only a key the state still holds: a re-run after a failed destroy finds it unbound

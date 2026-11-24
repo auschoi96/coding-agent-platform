@@ -1465,8 +1465,8 @@ def test_a_dry_run_lists_what_each_stage_would_delete_and_deletes_nothing(kit, t
     steps = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
     would = {s["step"]: s for s in steps if s["step"].endswith("_would_delete")}
     assert list(would) == ["evals_would_delete", "telemetry_would_delete", "admin_would_delete", "core_would_delete"]
-    assert would["core_would_delete"]["keys"] == sorted(CORE_INSTALLED) and would["core_would_delete"]["unbind_first"] == \
-        ["postgres_projects.cap_tfstate_project"] and would["core_would_delete"]["root_exists"] is True
+    assert would["core_would_delete"]["keys"] == sorted(UNCHANGED) and would["core_would_delete"]["unbind_then_delete_last"] == \
+        ["resources.postgres_projects.cap_tfstate_project"] and would["core_would_delete"]["root_exists"] is True
     tfw = next(s for s in steps if s["step"] == "terraform_would")
     assert tfw["state_rm"] == sorted(a for a in IN_STATE if a in kit["deploy"].KEPT_IN_PLACE)
     assert tfw["destroy"] == ["databricks_entitlements.eval", "databricks_grant.gateway_eval"]
