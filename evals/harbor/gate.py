@@ -445,6 +445,129 @@ def utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+def load_prices(path: Path) -> dict:
+    """prices.yaml, checked: each model a mapping with numeric input, cache_read and output ($ per million tokens), a kind and a source."""
+    import yaml
+    prices = yaml.safe_load(path.read_text()) or {}
+    for model, p in prices.items():
+        if not isinstance(p, dict) or any(not isinstance(p.get(k), (int, float)) or isinstance(p.get(k), bool) or p[k] < 0
+                                          for k in ("input", "cache_read", "output")) or p.get("kind") not in ("measured", "list") \
+                or not p.get("source"):
+            raise ValueError(f"{path.name}: {model} needs numeric input, cache_read and output, kind measured or list, and a source")
+    return prices
+
+
+def trial_cost(t: dict, prices: dict) -> float | None:
+    """A trial's list cost in dollars from its tokens by type at the price list (prices.yaml: per destination model, $ per million
+    uncached input, cache reads and output). The usage view has no cache-write count, so cache writes are priced as uncached input. None
+    when the trial reached no single priced model or lacks a token count: never 0."""
+    dests = t.get("destination_models") or []
+    price = prices.get(dests[0]) if len(dests) == 1 else None
+    inp, cache, out = t.get("input_tokens"), t.get("cache_tokens") or 0, t.get("output_tokens")
+    if price is None or inp is None or out is None:
+        return None
+    return ((inp - cache) * price["input"] + cache * price["cache_read"] + out * price["output"]) / 1e6
+
+
+def trial_summary(trials: list[dict], prices: dict) -> dict:
+    """PASS / FAIL / ERR trial counts, p50 and p95 trial minutes (nearest rank), and list cost per pass: None if any trial's cost is
+    unknown, so an arm's cost is never a partial sum."""
+    ok = [t for t in trials if t["reward_valid"] and t["reward"] is not None]
+    passes = sum(t["reward"] >= 1 for t in ok)
+    minutes = sorted(t["minutes"] for t in trials if t.get("minutes") is not None)
+    costs = [trial_cost(t, prices) for t in trials]
+    return {"pass": passes, "fail": len(ok) - passes, "err": len(trials) - len(ok),
+            "p50_minutes": statistics.median(minutes) if minutes else None,
+            "p95_minutes": minutes[max(0, -(-95 * len(minutes) // 100) - 1)] if minutes else None,
+            "cost_per_pass": sum(costs) / passes if passes and costs and None not in costs else None}
+
+
+def candidate_runs(labelled: list[tuple[str, dict]], run_id: str) -> list[str]:
+    """The candidate arms of the comparison run_id names (cap_harbor/arms.py: labels.comparison is current's run ID)."""
+    return sorted({r for r, labels in labelled if (labels or {}).get("comparison") == run_id and r != run_id})
+
+
+def _counts(rep: dict) -> dict[str, tuple[int, int]]:
+    return {t: tuple(v["candidate"]) for t, v in rep["tasks"].items() if v.get("candidate")}
+
+
+def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
+    """The cheapest arm that's Safe against the best one (non-inferior by the margin, nothing stable broken), offered only when every arm
+    is complete, all share the suite digest and Harbor version, the suite has a margin and every cost is known. Provisional until PR-K's
+    model-downgrade row passes (docs/plan.md, M16 PR-J), and never automatic."""
+    def none(why):
+        return {"arm": None, "why": why, "provisional": True, "not_safe": []}
+    if len(arms) < 2:
+        return none("one arm: nothing to compare")
+    if margin is None:
+        return none("no margin set in the suite's profile")
+    if any(r["card"]["card.verdict"] in ("incomplete", "not_tested") for r in arms):
+        return none("an arm is incomplete")
+    if len({r["slot"]["suite_digest"] for r in arms}) > 1 or len({r["harbor_version"] for r in arms}) > 1:
+        return none("the arms differ in suite digest or Harbor version")
+    if any(r["summary"]["cost_per_pass"] is None for r in arms):
+        return none("an arm's cost is unknown (prices.yaml)")
+    best = max(arms, key=lambda r: r["metrics"].get("gate/pass_at_1") or 0)
+    safe, not_safe = [best], []
+    for r in arms:
+        if r is best:
+            continue
+        cand, base = _counts(r), _counts(best)
+        card = ladder(gaps=[], has_baseline=True, hack_trials=0, stable_broken=stable_failures(cand, base), d=differences(cand, base),
+                      seed=seed, margin=margin)
+        (safe if card["rung"] == "safe" else not_safe).append(r if card["rung"] == "safe" else r["run_id"])
+    chosen = min(safe, key=lambda r: r["summary"]["cost_per_pass"])
+    return {"arm": chosen["run_id"], "why": f"the cheapest arm with no drop larger than {margin:.0%} against the best "
+            f"({best['run_id']})", "provisional": True, "not_safe": not_safe}
+
+
+def comparison_table(arms: list[dict], margin: float | None, seed: int) -> dict:
+    """Every arm of one comparison, current first: the Lens-style table (docs/plan.md, M16 PR-J) plus the pick."""
+    current = next((r for r in arms if r.get("current")), arms[0])
+    rows = []
+    for r in sorted(arms, key=lambda r: (not r.get("current"), r["run_id"])):
+        rates = [x / n for x, n in _counts(r).values() if n]
+        own = interval(rates)
+        m = r["metrics"]
+        k = next((key for key in m if key.startswith("gate/pass_hat_")), None)
+        rows.append({
+            "arm": "current" if r is current else r["run_id"].removeprefix(current["run_id"] + "-"), "run_id": r["run_id"],
+            "model": r["slot"]["model"], **{x: r["summary"][x] for x in ("pass", "fail", "err")},
+            "pass_at_1": m.get("gate/pass_at_1"), "pass_at_1_ci": [own.get("ci_low"), own.get("ci_high")] if own else None,
+            "delta": m.get("gate/delta"), "delta_ci": [m.get("gate/ci_low"), m.get("gate/ci_high")],
+            "delta_against": ("baseline " + " ".join(r.get("baseline_run_ids") or []) if r.get("baseline_run_ids") else "no baseline")
+            if r is current else "current",
+            "pass_hat_k": [int(k.removeprefix("gate/pass_hat_")), m[k]] if k else None, "mde": m.get("gate/mde"),
+            "cost_per_pass": r["summary"]["cost_per_pass"], "p50_minutes": r["summary"]["p50_minutes"],
+            "p95_minutes": r["summary"]["p95_minutes"], "rung": r["card"]["card.verdict"]})
+    return {"comparison": current["run_id"], "margin": margin, "rows": rows, "pick": pick(arms, margin, seed),
+            "cost_note": "list prices from prices.yaml; cache writes priced as uncached input; unknown when a model has no price"}
+
+
+def comparison_markdown(table: dict) -> str:
+    def pct(x):
+        return "-" if x is None else f"{x:.0%}"
+
+    def span(ci):
+        return "" if not ci or None in ci else f" [{ci[0]:+.0%}, {ci[1]:+.0%}]"
+
+    lines = [f"Comparison {table['comparison']} (margin {pct(table['margin']) if table['margin'] is not None else 'none'})", "",
+             "| Arm | Model | PASS / FAIL / ERR | pass@1 [95%] | Δ [95%] | pass^k | MDE | $ per pass | p50 / p95 min | Rung |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in table["rows"]:
+        own = span(r["pass_at_1_ci"]).replace("+", "")
+        delta = "-" if r["delta"] is None else f"{r['delta']:+.0%}{span(r['delta_ci'])} vs {r['delta_against']}"
+        hk = "-" if not r["pass_hat_k"] else f"{r['pass_hat_k'][1]:.0%} (k={r['pass_hat_k'][0]})"
+        cost = "unknown" if r["cost_per_pass"] is None else f"${r['cost_per_pass']:.2f}"
+        mins = "-" if r["p50_minutes"] is None else f"{r['p50_minutes']:.1f} / {r['p95_minutes']:.1f}"
+        lines.append(f"| {r['arm']} | {r['model']} | {r['pass']} / {r['fail']} / {r['err']} | {pct(r['pass_at_1'])}{own} | {delta} | {hk} "
+                     f"| {pct(r['mde'])} | {cost} | {mins} | {r['rung']} |")
+    p = table["pick"]
+    lines += ["", f"provisional pick: {p['arm']} ({p['why']}; provisional until PR-K's model-downgrade row passes)" if p["arm"]
+              else f"no pick: {p['why']}", "", table["cost_note"]]
+    return "\n".join(lines)
+
+
 def main() -> None:
     import mlflow
     from pyspark.sql import SparkSession
@@ -481,7 +604,27 @@ def main() -> None:
     spark = SparkSession.builder.getOrCreate()
     # Collected timestamps are naive in the session time zone.
     spark.conf.set("spark.sql.session.timeZone", "UTC")
-    judge(a, spark, mlflow, F)
+    current = judge(a, spark, mlflow, F)
+    # A run with arms (cap_harbor/arms.py): each candidate is judged against current, not the slot's history (docs/plan.md, M16 PR-J),
+    # then the comparison table goes into the output and onto every arm's MLflow run.
+    labelled = [(r.run_id, r.labels) for r in spark.table(a.trials_table).where(F.col("labels").getItem("comparison") == a.run_id)
+                .select("run_id", "labels").distinct().collect()]
+    candidates = candidate_runs(labelled, a.run_id)
+    if not candidates:
+        return
+    arms = [{**current, "current": True}]
+    for run_id in candidates:
+        arms.append(judge(argparse.Namespace(**{**vars(a), "run_id": run_id, "baseline_run_ids": a.run_id, "trigger": a.trigger}),
+                          spark, mlflow, F))
+    table = comparison_table(arms, margin=current["margin"], seed=int(hashlib.sha256(a.run_id.encode()).hexdigest(), 16) % 2**32)
+    md = comparison_markdown(table)
+    print(md)
+    if a.print_only:
+        return
+    for arm in arms:
+        with mlflow.start_run(run_id=arm["mlflow_run_id"]):
+            mlflow.log_dict(table, "gate/comparison.json")
+            mlflow.log_text(md, "gate/comparison.md")
 
 
 def judge(a, spark, mlflow, F) -> dict:
@@ -729,8 +872,17 @@ def judge(a, spark, mlflow, F) -> dict:
             if (ir := median_ratio({t: cand_initial[t] for t in ts if t in cand_initial}, {t: base_initial[t] for t in ts if t in base_initial})):
                 entry["initial_context_ratio"] = ir
         by_work_type[name] = entry
+    prices_path = Path(a.code_dir) / "prices.yaml" if a.code_dir else None
+    prices = load_prices(prices_path) if prices_path and prices_path.is_file() else {}
+    summary = trial_summary([{"task_name": r.task_name, "reward": r.reward, "reward_valid": r.reward_valid,
+                              "minutes": (utc(r.finished_at) - utc(r.started_at)).total_seconds() / 60 if r.started_at and r.finished_at else None,
+                              "destination_models": list(r.destination_models or []), "input_tokens": r.input_tokens,
+                              "cache_tokens": r.cache_tokens, "output_tokens": r.output_tokens} for r in rows], prices)
     report = {
         "run_id": a.run_id,
+        "mlflow_run_id": logged[0].info.run_id,
+        "margin": margin,
+        "summary": summary,
         "profile": str(profile_path) if profile else None,
         "thresholds": {"max_context_increase": max_context, "max_initial_context_increase": max_initial},
         "work_types": by_work_type,

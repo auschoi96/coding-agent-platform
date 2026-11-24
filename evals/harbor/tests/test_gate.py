@@ -451,6 +451,14 @@ class Col:
     def getItem(self, key):
         return Col(key, lambda r: (self.get(r) or {}).get(key))
 
+    def __eq__(self, value):
+        return Pred(lambda r: self.get(r) == value)
+
+    def __ne__(self, value):
+        return Pred(lambda r: self.get(r) != value)
+
+    __hash__ = object.__hash__
+
     def alias(self, name):
         return Col(name, self.get, name)
 
@@ -465,6 +473,15 @@ class Frame:
     def select(self, *cols):
         cols = [Col(c) if isinstance(c, str) else c for c in cols]
         return Frame([{(c.alias_ or c.name): c.get(r) for c in cols} for r in self.rows])
+
+    def distinct(self):
+        import json
+        seen, out = set(), []
+        for r in self.rows:
+            if (key := json.dumps(r, sort_keys=True, default=str)) not in seen:
+                seen.add(key)
+                out.append(r)
+        return Frame(out)
 
     def collect(self):
         return [Row(**r, asDict=lambda r=r: dict(r)) for r in self.rows]
@@ -492,7 +509,7 @@ def fake_gate_env(monkeypatch, tables, logged_runs):
         return [types.SimpleNamespace(info=types.SimpleNamespace(run_id=f"mlflow-{run}"), data=types.SimpleNamespace(tags={"harbor.run": run}))] if run else []
 
     mlflow.search_runs = search_runs
-    for name in ("set_experiment", "start_run", "log_metrics", "set_tags", "log_dict"):
+    for name in ("set_experiment", "start_run", "log_metrics", "set_tags", "log_dict", "log_text"):
         setattr(mlflow, name, lambda *a, _n=name, **k: writes.append(_n))
     for name, module in (("mlflow", mlflow), ("pyspark", types.ModuleType("pyspark")), ("pyspark.sql", sql),
                          ("pyspark.sql.functions", functions)):
@@ -506,7 +523,7 @@ def usage_row(run_id, trial, task, reward):
     return {"run_id": run_id, "trial_id": f"{run_id}-{trial}", "trial_name": trial, "task_name": task, "suite": "suites/x.yaml",
             "suite_digest": "sd", "harness": "claude-code", "model": "anthropic/c.cap_gateway.coding_default", "reasoning_effort": None,
             "reward": reward, "reward_valid": True, "rewards": {"reward": reward}, "started_at": t, "finished_at": t, "recorded_at": t,
-            "session_ids": [], "model_requests": 1, "output_tokens": 10, "gateway_output_tokens": 10, "input_tokens": 100,
+            "session_ids": [], "model_requests": 1, "output_tokens": 10, "gateway_output_tokens": 10, "input_tokens": 100, "cache_tokens": 0,
             "destination_models": ["m"], "outcome": "passed" if reward else "failed", "model_400s": 0, "model_429s": 0, "model_5xxs": 0,
             "est_list_cost": 0.01}
 

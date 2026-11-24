@@ -1,0 +1,10 @@
+# List prices for the gate's comparison table ($ per pass), data only: per destination model as the gateway records it
+# (harbor_trial_usage.destination_models), $ per million tokens of uncached input, cache reads and output. The usage view has no
+# cache-write count, so cache writes are priced as uncached input. A model with no row shows its cost as unknown, never $0.
+# kind: measured (fitted on billing) or list (a published price; give the URL and the date read).
+gpt-6-1-sol:
+  input: 2.20
+  cache_read: 0.11
+  output: 11.00
+  kind: measured
+  source: "fitted on cap-eval's settled hourly billing, 17 rows, no residual (docs/evidence/m15-calibration.md, Cost and time; 2026-11-17)"
