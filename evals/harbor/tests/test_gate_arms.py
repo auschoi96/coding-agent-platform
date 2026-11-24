@@ -151,6 +151,22 @@ def test_a_candidate_of_an_incomplete_current_is_incomplete_in_print_only_too(mo
     assert "named baseline job-2 was judged incomplete" in out
 
 
+def test_a_candidate_error_other_than_not_judged_fails_the_task(monkeypatch, capsys):
+    import pytest
+    # Only NotJudged (raised before anything is written for the arm) is listed as "not judged"; any other error, such as a write
+    # failing after the arm's MLflow tags, stops the task so a half-written arm is never reported as skipped.
+    judge = gate.judge
+
+    def failing(a, *rest):
+        if a.run_id == "job-2-fast":
+            raise RuntimeError("the candidate's write failed")
+        return judge(a, *rest)
+    monkeypatch.setattr(gate, "judge", failing)
+    with pytest.raises(RuntimeError, match="the candidate's write failed"):
+        arms_run(monkeypatch, capsys, argv=("--results-table", "r"))
+    assert issubclass(gate.NotJudged, RuntimeError)
+
+
 def test_an_arm_that_changes_nothing_under_test_is_labelled_aa(monkeypatch, capsys):
     out, _ = arms_run(monkeypatch, capsys, candidate_model="anthropic/c.cap_gateway.coding_default")
     assert "| fast (A/A) |" in out and "never counts toward the validation's A/A row" in out

@@ -458,6 +458,11 @@ def load_prices(path: Path) -> dict:
     return prices
 
 
+class NotJudged(RuntimeError):
+    """A run the gate can't judge before writing anything for it: no trials, or no MLflow run yet. For a candidate arm, the comparison
+    lists it and current's verdict stands; any other error fails the task."""
+
+
 def trial_cost(t: dict, prices: dict) -> float | None:
     """A trial's list cost in dollars from its tokens by type at the price list (prices.yaml: per destination model, $ per million
     uncached input, cache reads and output). The usage view has no cache-write count, so cache writes are priced as uncached input. None
@@ -651,7 +656,7 @@ def main() -> None:
         try:
             rep = judge(argparse.Namespace(**{**vars(a), "run_id": run_id, "baseline_run_ids": a.run_id,
                                               "known_verdicts": {a.run_id: current["verdict"]}}), spark, mlflow, F)
-        except RuntimeError as e:  # e.g. no MLflow run for the arm: current's verdict stands, the table says why
+        except NotJudged as e:  # raised before anything is written for the arm: current's verdict stands, the table says why
             skipped[run_id] = str(e)
             print(f"{run_id}: not judged: {e}")
             continue
@@ -681,7 +686,7 @@ def judge(a, spark, mlflow, F) -> dict:
 
     rows = usage([a.run_id])
     if not rows:
-        raise RuntimeError(f"No trials for {a.run_id} in {a.usage_view}")
+        raise NotJudged(f"No trials for {a.run_id} in {a.usage_view}")
     deadline = utc(max(r.finished_at or r.recorded_at for r in rows)) + timedelta(minutes=a.wait_minutes)
     while (pending := [r for r in rows if not landed(r)]) and datetime.now(timezone.utc) < deadline:
         print(f"waiting for gateway rows: {len(pending)} of {len(rows)} trials, until {deadline:%H:%M} UTC")
@@ -712,7 +717,7 @@ def judge(a, spark, mlflow, F) -> dict:
         experiment = mlflow.set_experiment(a.experiment)
     logged = mlflow.search_runs([experiment.experiment_id], filter_string=f"tags.`harbor.run` = '{a.run_id}'", output_format="list")
     if not logged:
-        raise RuntimeError(f"{a.run_id} has no MLflow run in {a.experiment}; the mlflow_run task logs it first")
+        raise NotJudged(f"{a.run_id} has no MLflow run in {a.experiment}; the mlflow_run task logs it first")
     # A flagged run the admin accepted (MLflow tag gate.accepted = true: the change was intended, such as a new MCP server's larger context)
     # starts a new baseline: it and the runs after it, never the runs before it, or the next run would still be pooled with the old setup.
     regressions = mlflow.search_runs([experiment.experiment_id], filter_string="tags.`gate.verdict` = 'regression'", output_format="list")

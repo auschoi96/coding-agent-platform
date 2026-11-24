@@ -241,8 +241,11 @@ has. End to end:
 - an incomplete current makes its candidate incomplete in print-only;
 - a candidate with no MLflow run is listed and current's row stands;
 - an arm with current's setup is labelled A/A.
-Mutation probes, each dropping one guard: the pick taking Broken arms, passless arms, no in-memory verdicts, no skip on error, no A/A,
-no fallback split, a partial cost, and a negative uncached count each fail a test. 507 tests pass; ruff is clean.
+Mutation probes, each dropping one guard: the pick taking Broken arms, passless arms, no in-memory verdicts, no skip on error,
+catching every error instead of `NotJudged`, no A/A, no fallback split, a partial cost, and a negative uncached count each fail a
+test. 508 tests pass; ruff is clean. The verifier's re-check (43bf716): all nine fixed. Its one new point, that the candidate skip
+caught every `RuntimeError`, is fixed: only `NotJudged` (no trials, or no MLflow run, raised before anything is written for the arm) is
+skipped, and any other error fails the task.
 
 ### The verifier's review (2026-11-24)
 Nine findings, all taken:
