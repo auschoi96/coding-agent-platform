@@ -131,7 +131,9 @@ Every block here is the admin's (`SKILL.md` rule 5), and every reply that hands 
    goes between init and plan. Hand over the init block, then the plan block. Read `~/cap-tfplan.txt` and write a summary to
    `.kit-admin/`: what it creates, the coding-agent config it publishes (after an import, what it replaces), every delete or replacement,
    and the rule set takeover (`databricks_access_control_rule_set.eval` shows as "will be created", but it replaces the existing rule set
-   and removes whoever held the Manager role: say so before the apply). Then the apply block; its second plan must exit 0.
+   and removes whoever held the Manager role: say so before the apply). Then the apply block; its second plan must exit 0. Then the
+   `USE CATALOG` block after it. Terraform doesn't grant that, because a Terraform grant on the admin's catalog would replace what each
+   principal already holds there. The block only adds, and each principal's line must say it has or was granted `USE CATALOG`.
 5. **After Terraform:** the drift check (`operate.md`); `databricks tables get $KIT_CATALOG.cap_obs.gateway_requests -p P`; with the command
    center, `databricks grants get schema $KIT_CATALOG.cap_gateway -p P -o json` lists the app's principal with `USE_SCHEMA` and
    `READ_METADATA`; if `KIT_DEVELOPERS` includes the admin, the `clients/install.sh` and `client.json` files in `cap_gateway.clients`.

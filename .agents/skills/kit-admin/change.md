@@ -163,7 +163,8 @@ switch (`operate.md`).
 ### Recipe: who may call the models
 - **Edit:** `terraform.model_service_users` in `kit.yaml` (account groups or users). Each gets `EXECUTE` on every org service the kill
   switch doesn't list. Done when: `true` once that list equals the admin's answer (`yq` the file).
-- **Ship:** Terraform (`install.md`, step 6, item 4). Done when: `true` once the grant is live. Read it with
+- **Ship:** Terraform (`install.md`, step 6, item 4), then quickstart step 4's `USE CATALOG` block, as cap-ci. Terraform doesn't grant
+  `USE CATALOG` on the catalog, and without it the new group can't reach the services. Done when: `true` once the grant is live. Read it with
   `databricks grants get-effective model_service $KIT_CATALOG.cap_gateway.<name> -p P -o json` (the securable type is `model_service`):
   it lists EXECUTE for each principal, so the change's group or user must appear there. It is read-only.
 - **Check:** a call from a member this change adds, a fraction of a cent. Run it before the apply too: it must be refused then, so the call
@@ -174,8 +175,10 @@ switch (`operate.md`).
   account group of platform admins for production (`infra/terraform/workspace/README.md`, "Identities"). Eval reviewers
   (`integrity_reviewers`, `session_reviewers` under `bundles.evals` in `kit.yaml`) read developers' prompts, so ask before adding one. Done
   when: `true` once the lists equal the admin's answer.
-- **Ship:** Terraform. Done when: `true` once `databricks grants get-effective table $KIT_CATALOG.cap_obs.gateway_requests --principal <group> -p P`
-  shows `SELECT` for the group.
+- **Ship:** Terraform, then quickstart step 4's `USE CATALOG` block, as cap-ci (Terraform doesn't grant `USE CATALOG` on the catalog).
+  Done when: `true` once `databricks grants get-effective table $KIT_CATALOG.cap_obs.gateway_requests --principal <group> -p P` shows
+  `SELECT` for the group, and `databricks grants get-effective catalog $KIT_CATALOG --principal <group> -p P` shows `USE_CATALOG` (or
+  `ALL_PRIVILEGES`).
 - **Not here:** different models for different groups. The kit's Terraform grants every listed principal every service, so it can't yet.
   Say so, and don't grant by hand (`SKILL.md` rules 3 and 4).
 

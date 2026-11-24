@@ -582,8 +582,8 @@ it: a Terraform grant on your catalog would replace whatever else each of them h
 
 ```bash
 terraform -chdir=infra/terraform/workspace output -json catalog_users | jq -r '.[]' | while IFS= read -r p; do
-  has=$(databricks grants get-effective catalog $KIT_CATALOG --principal "$p" -o json | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("USE_CATALOG") != null or index("ALL_PRIVILEGES") != null')
-  if [ "$has" = true ]; then echo "$p: has USE CATALOG"; else databricks grants update catalog $KIT_CATALOG --json "{\"changes\": [{\"principal\": \"$p\", \"add\": [\"USE_CATALOG\"]}]}" >/dev/null && echo "$p: granted USE CATALOG"; fi
+  has=$(databricks grants get-effective catalog $KIT_CATALOG --principal "$p" -o json </dev/null | jq '[.privilege_assignments[]?.privileges[]?.privilege] | index("USE_CATALOG") != null or index("ALL_PRIVILEGES") != null')
+  if [ "$has" = true ]; then echo "$p: has USE CATALOG"; else databricks grants update catalog $KIT_CATALOG --json "{\"changes\": [{\"principal\": \"$p\", \"add\": [\"USE_CATALOG\"]}]}" </dev/null >/dev/null && echo "$p: granted USE CATALOG"; fi
 done
 ```
 

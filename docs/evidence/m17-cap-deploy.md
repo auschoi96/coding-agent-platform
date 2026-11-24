@@ -1232,13 +1232,17 @@ Clean room 4a's to-do: "settling whether Terraform's `catalog_users` create took
 - **Docs:**
   - `docs/quickstart.md`'s CLI path: step 4 gains an add-only block over `terraform output -json catalog_users`, read line by line, so
     a group name with spaces works. The permissions table says who adds it.
-  - `infra/terraform/workspace/README.md`, Identities: why Terraform doesn't grant it.
-  - **Dev:** dev's CI applies Terraform directly. Until PR-6b moves dev to cap-deploy, a new dev principal's `USE_CATALOG` is the
-    admin's to add.
+  - `infra/terraform/workspace/README.md`, Identities: why Terraform doesn't grant it, and which applies need the block.
+  - **kit-admin** (the verifier and the plan keeper): install step 4 runs the block after the apply, and the access recipes ("who may
+    call the models", "who reads the results") ship by Terraform, then the block, with `USE_CATALOG` in their Done-when.
 
 **Limits:**
 - **Groups:** a workspace-local group can't take UC grants. That already failed under Terraform, and the stop names the principal.
-- **Dev:** until PR-6b, as above.
+- **Every apply outside cap-deploy's bootstrap needs the block after it**, until apply mode (PR-2b) runs `catalog_access`. That
+  covers CI's applies (an adopter's, and dev's until PR-6b) and any apply from a terminal. Without it, a principal added to a list gets
+  its grants inside the catalog but no `USE_CATALOG`. The README, the quickstart and kit-admin's recipes say so.
+- **The forget exception is tested by fakes only.** Proving it on v4 would need C's Terraform again, which would revoke the admin's
+  privileges a second time. Dev's merge apply proves the `removed` block itself.
 - **Older partial installs** that reach Terraform again forget their old instances, which is allowed. Their grants were already made
   by Terraform's create, with whatever it removed.
 
@@ -1281,10 +1285,13 @@ Clean room 4a's to-do: "settling whether Terraform's `catalog_users` create took
 Pending, on `harness-deployment-v4`, with a go per destructive step (the coach's changes):
 1. **Remove C's install with C**, after its dry run. Its state holds `catalog_users["<admin>"]`, which is `state rm`'d, so the grant
    stays.
-2. **Restore the admin's `ALL_PRIVILEGES` and `MANAGE`** by a one-time submit as cap-ci. Since the kit's apply, the admin can't grant
-   them, and cap-ci removed them.
-3. **A scratch SP** in the stored kit.yaml's `terraform.eval_readers`, the least exposure, so the PATCH really runs. It's on v4's
-   removal list.
+2. **Restore the admin's `ALL_PRIVILEGES` and `MANAGE`,** as the admin. v4's metastore is owned by `account users`
+   (`metastores summary`, read 2026-11-24), so the admin is a metastore admin and can grant on the catalog. That's also why the
+   revoke went unnoticed. This comes after step 1, once v4's state no longer holds `catalog_users`, and before this PR's merge on
+   purpose. It's the only order in which D's install can show it leaves them alone. That's Austin's "after the fix lands", read as:
+   once Terraform no longer manages them there.
+3. **A scratch SP** in the stored kit.yaml's `terraform.eval_readers`, the least exposure, so the PATCH really runs. First check that
+   it lacks `USE_CATALOG` effectively, since `account users` could hold it. It's on v4's removal list.
 4. **Prepare D** (this PR's release), **then the notebook's install of D** to finished. The checks:
    - no `catalog_users` resource in the plan;
    - `catalog_access`: the admin already there, the scratch SP granted and read back;
@@ -1292,3 +1299,8 @@ Pending, on `harness-deployment-v4`, with a go per destructive step (the coach's
    - the audit shows no `remove` on the catalog after step 2.
 5. **Every grants read and the audit query saved to files.**
 6. **Dev:** the merge's Terraform apply shows only forgets, and its re-plan is 0.
+
+**Dev's PR plan** (terraform-workspace #174, on #203): `databricks_grant.catalog_users["<developer>"] will no longer be managed by
+Terraform, but will not be destroyed (destroy = false is set in the configuration)`, one forget. The rest reads "Plan: 0 to add, 0 to
+change, 0 to destroy. Changes to Outputs." with `catalog_users = ["<developer>"]`. Terraform 1.17's summary line doesn't count
+forgets; the warning block lists them.

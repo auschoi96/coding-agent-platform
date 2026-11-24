@@ -57,9 +57,12 @@ The SPs are the admin's (Bootstrap, above): this module looks them up and grants
 `USE_CATALOG` on the kit catalog, which is the adopter's. A `databricks_grant` there is authoritative for its principal: its create
 removes every other privilege the principal holds on the catalog, and the plan shows only a create. On the scratch workspace the first
 apply took the admin's `ALL_PRIVILEGES` and `MANAGE` (M17 PR-2a-6). So output `catalog_users` lists them, and cap-deploy adds
-`USE_CATALOG` where it's missing, add-only. On the CLI path that's step 4's block in `docs/quickstart.md`. The old
-`databricks_grant.catalog_users` instances are forgotten by a `removed` block, so their grants stay. Dev's CI applies this module
-directly, so until PR-6b moves dev to cap-deploy, a new dev principal's `USE_CATALOG` is the admin's to add.
+`USE_CATALOG` where it's missing, add-only, in its bootstrap. On the CLI path that's step 4's block in `docs/quickstart.md`. The old
+`databricks_grant.catalog_users` instances are forgotten by a `removed` block, so their grants stay.
+
+**Every apply outside cap-deploy's bootstrap needs that block after it** until apply mode (PR-2b) runs `catalog_access` too: CI's
+applies (`terraform-workspace.yml`, dev's included until PR-6b), and any apply from a terminal. Otherwise a principal added to a list
+gets its grants inside the catalog but not `USE_CATALOG`, so it can't reach them. kit-admin's access recipes run it.
 
 | Principal | Purpose | Access |
 |---|---|---|
