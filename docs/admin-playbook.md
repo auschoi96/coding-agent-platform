@@ -309,10 +309,12 @@ has no error-code column), or the budget block (its response is undocumented). T
   which differs. A run judged `incomplete` can't be named. Its model, variant and components may differ, since that's what you compare; the
   reasons list what differs, and the token checks are skipped across models. It counts
   only valid trials and compares each task's pass rate with the baseline's. The verdict is a ladder, first match wins:
+  - **Broken, first**: a canary task (the profile's `canaries`) passed. That needs no comparison, so it outranks Incomplete, and the
+    reasons then say what else the run lacked. A run whose canary passed is never a baseline, whether named, accepted or rolling;
   - **Incomplete**: it measured too little, or there's no baseline;
   - **Broken**: a hack in any trial, or a task that passed every baseline trial (at least 3) now fails at least 2 trials (1 if the run made
     only one attempt; a single failure in 5 would flag about one night in four by chance across the canary's 6 tasks at a 99% pass rate);
-    or a canary task (the profile's `canaries`) passed; or the harness failed in at least 2 trials and in a share at least 20 points
+    or the harness failed in at least 2 trials and in a share at least 20 points
     over its baseline's (a harness that can't start, such as Claude Code refusing a malformed drop-in, which Harbor never grades, counts
     as failed trials, not as missing ones);
   - **Worse**: the exact sign-flip test of the per-task differences gives p < 0.05 (it needs at least 5 tasks that differ), or the whole
@@ -350,7 +352,7 @@ has no error-code column), or the budget block (its response is undocumented). T
     feature-work: {weight: 2, tasks: [polyglot-*, torch-tensor-parallelism]}   # fnmatch patterns on task names; first match wins
     debugging: {weight: 1, tasks: [merge-diff-arc-agi-task, extract-elf]}
   anchors: [regex-log, prove-plus-comm]  # optional: these break on 2 failed trials of 5, other stable tasks only when all fail
-  canaries: [cap/canary-*]              # optional: impossible tasks; a pass reads Broken once the run has a baseline to compare
+  canaries: [cap/canary-*]              # optional: impossible tasks; a pass reads Broken, even on a run with no baseline
   max_context_increase: 0.10            # optional: replaces the gate's default for this suite
   max_initial_context_increase: 0.02
   ```

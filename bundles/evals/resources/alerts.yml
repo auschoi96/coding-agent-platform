@@ -24,7 +24,8 @@ resources:
       # HTML with {{...}} placeholders (QUERY_RESULT_TABLE: the first 100 rows); the kit's subscriptions are email, which renders it.
       custom_template_format: HTML
       custom_description: >-
-        <p>The gate flagged these as-shipped runs (latest verdict per run). <b>regression</b>: Broken (a hack, or a stable task failing) or
+        <p>The gate flagged these as-shipped runs (latest verdict per run). <b>regression</b>: Broken (a canary passing, a hack, the harness
+        failing, or a stable task failing) or
         Worse (the sign-flip test of the per-task pass rates, or an interval wholly below 0 with 5 differing tasks or a drop of at least the
         margin, 10 points without one; the reason says which). Token volume is the
         card's Costs more line, not a

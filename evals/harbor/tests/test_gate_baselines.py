@@ -112,7 +112,7 @@ WRITES = []
 
 
 def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, hacked=(), verifier=(), reviewed=(), argv=("--print-only",),
-            attempts=3, crashed=(), invalid=()):
+            attempts=3, crashed=(), invalid=(), code_dir=True):
     """runs: (run_id, day, {task: (checksum, passes of attempts[, valid trials])}, overrides of the trial fields), the run under test last.
     Returns its report and the writes the fakes recorded."""
     import json
@@ -152,8 +152,8 @@ def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, h
         (tmp_path / "envs" / "dev" / "accepted.yaml").write_text(accepted)
         extra = ["--accepted", "envs/dev/accepted.yaml"]
     monkeypatch.setattr(sys, "argv", ["gate.py", "--run-id", runs[-1][0], "--trials-table", "t", "--usage-view", "v", "--experiment", "e",
-                                      "--integrity-table", "i", "--review-dataset", "q", "--attempts", str(attempts), "--code-dir",
-                                      str(tmp_path), *extra, *argv])
+                                      "--integrity-table", "i", "--review-dataset", "q", "--attempts", str(attempts),
+                                      *(["--code-dir", str(tmp_path)] if code_dir else []), *extra, *argv])
     gate.main()
     out = capsys.readouterr().out
     if "--print-only" not in argv:
