@@ -1261,3 +1261,83 @@ the coach's changes ("build with changes"). Austin, 2026-11-24: "good to go".
   doesn't apply.
 - **Clean room 4a runs it:** it sets a stale `yes` on purpose before its first prepare. That should give the TODO row and a stop naming
   the word. If 4a's trace table is in the kit's catalog, the outside-table paths stay covered by the fakes only (the plan keeper).
+
+## PR-4b-4: the notebook's remove mode
+Since PR-2a-7 (#207), cap-deploy's write modes run only as a run of `cap-deploy-<env>`. So a removal needed a terminal `run-now` with
+Job parameters. This mode is that removal from the notebook, the remove mode the M17 plan's PR-4 names. Design:
+`~/.cap-dev/tmp/m17/nb-remove-design.md` rev 1, with the coach's changes ("build with changes").
+
+**What it does (`remove`):**
+- **It checks first**, as install does (`not_ready`). Then it stops, before any run, on:
+  - no install record ("nothing to remove");
+  - a record of another release (cap-deploy removes only the release its record names, #198);
+  - not exactly one Job made by this notebook;
+  - a Job whose spec runs another release (run install with this release first, which resets it);
+  - any other run of the Job going or queued.
+- **Without its word, a run is a dry run.** It starts `{"mode": "remove", "dry_run": "true", "discard_history": "true"}`, watches it,
+  shows cap-deploy's steps (what each stage would delete, the project, the record), and gives the word **`remove <env> <anchor12>
+  after dry run <run id>`**. This is also the dry-run-only path: each run without the word makes a new dry run, which retires the last
+  word.
+- **With the word, the dry run it names must still stand:**
+  - it is the Job's latest run (`runs/list`, newest first);
+  - it ended TERMINATED SUCCESS;
+  - its parameters are exactly a removal's dry run;
+  - it ended within 24 h (`DRY_RUN_HOURS`), since what's in core's schemas can change by hand;
+  - its start step names this release.
+
+  If any fails, the reason shows (a TODO `confirm` row) and a new dry run runs instead. A `yes` counts for nothing.
+- **The removal** starts `{"mode": "remove", "dry_run": "false", "discard_history": "true"}` and is watched to the end. Then the
+  record is read back as gone: a failed removal, or one that leaves the record, is a stop. Last comes a row naming what a removal leaves
+  and who removes it: the SPs and their secrets, `cap_secrets`, `cap_ops`, the Job, cap-ci's `system.*` and trace grants, the add-only
+  `USE_CATALOG`, and the published coding-agent config (no DELETE).
+- **Reattach:** if a removal (`dry_run=false`) is already going, remove watches it, then reads the record back. That's how install
+  reattaches (#190).
+- **From the coach:**
+  - **`start_and_watch` is split** into `start_run` (run-now with explicit `job_parameters`) and `watch_run`, rather than taking a
+    flag that switches off its stop on a removal. install now starts its run with `BOOTSTRAP_RUN` explicitly.
+  - **cap-deploy's `queued_after` step shows as a FIX row:** a run queued during a removal will install afresh.
+  - **#207's verifier nit:** an unset `max_concurrent_runs` now reads "doesn't say how many runs it allows at once".
+
+**Limits:**
+- **The dry run lists keys and counts, not the tables in each schema core deletes.** Counting them (so "with every table in them" is
+  visible) is a follow-up for cap-deploy.
+- **Removing the bootstrap's own objects** is the playbook's manual steps (PR-6).
+
+### Tests (`ops/tests/test_bootstrap.py`)
+- **The fake:**
+  - run-now records each run's `job_parameters`;
+  - `runs/get` returns them and an end time;
+  - `runs/list` without `active_only` gives the latest run;
+  - a removal's run deletes the record, unless a test says it leaves it;
+  - the clock can act while the notebook waits.
+- **New cases:**
+  - install starts as a bootstrap, explicitly;
+  - the dry run comes first, and its word names it;
+  - the word removes, the record goes, and what stays is shown;
+  - a `yes`, an older dry run's word, another environment's word and another release's word remove nothing;
+  - a dry run older than a day stands for nothing;
+  - a failed dry run gives no word, and a word typed for it removes nothing;
+  - a word naming the install's own run (a bootstrap) removes nothing;
+  - a failed removal stops;
+  - a removal that leaves the record stops;
+  - reattaching to a removal going;
+  - four gates stop before any run;
+  - `queued_after` is a FIX row.
+- The full ops suite passes locally: 487.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/r4b4/mutants.py`, `mutants-run.txt` and `mutants-run-2.txt`): **16 of 16 killed**. Four
+  survived the first run (the dry run's success and parameters unchecked, the record not read back, a failed removal passed): one
+  because the `-k` selection missed its test, and three for want of a test. The tests above were added, and all four were killed on
+  the whole file.
+
+### Proof
+Pending, on `harness-deployment-v4`, with a go per step. v4 runs E's install (#207's proof). This PR's release is F, and #198's
+release check means F can't remove E's install, so:
+1. remove E's install with E, by a `run-now` of E's Job with Job parameters: the dry run, then the removal;
+2. prepare F, then the notebook's install of F to `finished`;
+3. the notebook's `remove` with F:
+   - the dry run;
+   - a stale `yes`, which only makes a new dry run;
+   - an older dry run's word, which counts for nothing;
+   - the word;
+   - the removal, with the record gone and the roots listing saved (`proof.sh roots`);
+4. the notebook's install of F again, so v4 is left running F.
