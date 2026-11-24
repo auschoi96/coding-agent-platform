@@ -1067,15 +1067,42 @@ resources face a first install's plan, and cap-ci never re-points a record.
   - a re-pointed record still refuses another release;
   - five malformed histories refused;
   - the refusal's advice per status, never a delete.
-- **Run so far:**
-  - The first revision's targeted tests passed locally (20 in test_deploy, 19 in test_bootstrap).
-  - The laptop's disk was too low to run the review revision or the full suite, so they run on the PR's hosted CI: ops-tests on 3.12,
-    and the bootstrap job on 3.10.
-- **Mutation probes** (`~/.cap-dev/tmp/m17/r4b3/mutants.py`), run locally once there's disk. The design's two are:
-  - a finished record re-pointed must fail a test;
-  - the history append dropped must fail one.
-
-  Then each of the reviews' others.
+- **Run:**
+  - The PR's hosted CI on `5bede4b` passed: ops-tests (the full suite, Python 3.12), the bootstrap job on Python 3.10, and the release
+    check.
+  - Locally, the mutants' test selections pass on the unmutated code: 83 tests.
+- **Mutation probes** (`~/.cap-dev/tmp/m17/r4b3/mutants.py`, run by `run-mutants.sh`, each file restored with `git checkout`): **28 of
+  28 killed**, each by at least one failing test (`mutants-run.txt`).
+  - **The design's two:** a finished record re-pointed, and the history append dropped.
+  - **The preview and the word:**
+    - no preview;
+    - the word unbound to the new release (the coach's stale-widget case).
+  - **The gates, each dropped:**
+    - the re-read before the write;
+    - the read-back;
+    - a run going;
+    - not prepared;
+    - the same release;
+    - a record cap-deploy wouldn't read;
+    - the record to write;
+    - "run install" for every reason;
+    - the Jobs API error's class.
+  - **What's written:**
+    - who;
+    - the entry naming the new release;
+    - the commit left old;
+    - status not kept;
+    - `started_at` not kept;
+    - an empty history accepted;
+    - an entry's fields unchecked.
+  - **The refactor install shares:** install's `not_ready` dropped, and `jobs_named` reading one page.
+  - **cap-deploy:**
+    - `reopened_from` refused;
+    - its check dropped;
+    - an empty history accepted;
+    - the `reopened` count dropped;
+    - the advice by status;
+    - `finish_record` dropping the history.
 
 ### Proof (harness-deployment-v4; each step needs Austin's go by name)
 Pending. The scratch workspace is finished by release B, so a partial install has to be made first, by a real prefix run, not a
