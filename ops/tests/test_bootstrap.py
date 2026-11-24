@@ -1975,6 +1975,7 @@ def test_reopen_shows_what_it_would_change_and_writes_nothing_without_its_word(w
                                     f"release {kit['anchor'][:12]} (commit {kit['commit'][:12]}), still started")
     assert f"reopened_from with your name ({ADMIN})" in row["detail"] and f"type {word(kit)} in confirm" in row["fix"]
     assert "this release doesn't change plans as skip" in row["fix"] and "any other release once evals' Jobs exist" in row["fix"]
+    assert "remove mode clears an install that reached evals" in row["fix"] and "can't be cleared yet" in row["fix"]
     assert ws.files[at] == before and ws.writes[writes:] == []
 
 
@@ -2122,8 +2123,11 @@ ENTRY = {"release": OLD, "commit": "c" * 40, "at": "2026-11-24T06:00:00Z", "by":
     {"reopened_from": [{**ENTRY, "at": 1}]},
     {"reopened_from": [{**ENTRY, "by": None}]},
     {"reopened_from": ["a string"]},
+    {"status": "bogus"},
+    {"commit": 1},  # the one difference, on purpose: reopen shows the commit's first 12 characters, so it must be text
 ])
 def test_the_notebook_and_cap_deploy_agree_on_which_records_cap_deploy_reads(kit, change):
+    """The notebook's check equals cap-deploy's read_record, except that it also wants the commit as text."""
     record = {**json.loads(install_record(release=OLD)), **change}
     files = {"/r": json.dumps(record).encode()}
     client = SimpleNamespace(workspace=SimpleNamespace(export=lambda path, format=None: SimpleNamespace(
@@ -2133,4 +2137,4 @@ def test_the_notebook_and_cap_deploy_agree_on_which_records_cap_deploy_reads(kit
         cap_deploy_reads = True
     except SystemExit:
         cap_deploy_reads = False
-    assert bootstrap.cap_deploys_record(record) is cap_deploy_reads
+    assert bootstrap.cap_deploys_record(record) is (cap_deploy_reads and isinstance(record["commit"], str))

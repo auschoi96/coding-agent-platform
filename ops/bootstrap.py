@@ -1297,10 +1297,11 @@ def start_and_watch(client, job_id: int, rows: list, result: dict, clock, sleep)
 
 
 def cap_deploys_record(record: dict) -> bool:
-    """Whether a record is one cap-deploy reads (deploy.py read_record): its fields exactly, and a reopened_from list, if any, of
-    reopen's entries."""
+    """Whether a record is one cap-deploy reads (deploy.py read_record): its fields exactly, its status, and a reopened_from list, if
+    any, of reopen's entries. Stricter in one way: the commit must be text, since reopen shows its first 12 characters."""
     history = record.get(REOPENED)
-    return (set(record) - {REOPENED} == INSTALL_RECORD_FIELDS and isinstance(record.get("commit"), str)
+    return (set(record) - {REOPENED} == INSTALL_RECORD_FIELDS and record.get("status") in ("started", "finished")
+            and isinstance(record.get("commit"), str)
             and (REOPENED not in record or isinstance(history, list) and bool(history) and all(
                 isinstance(h, dict) and set(h) == REOPEN_ENTRY and all(isinstance(v, str) for v in h.values()) for h in history)))
 
@@ -1321,12 +1322,12 @@ def reopen(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
     if record is None and why.startswith(NO_RECORD):
         raise Stop(f"{why}: reopen re-points a started install, and there's none to re-point. Run install, which starts one")
     if record is None or not cap_deploys_record(record):
-        raise Stop(f"{why or at + ' is not an install record cap-deploy reads'}: reopen won't write over it, and cap-deploy wouldn't "
-                   "install over it either. Open it")
+        raise Stop(f"{why or at + ' is not an install record cap-deploy reads'}: reopen won't write over it. Open it")
     old = f"release {record['release'][:12]} (commit {record['commit'][:12]})"
     if record["status"] != "started":
         raise Stop(f"{at}: the install by {old} is {record['status']}. reopen re-points only a started install. A new release on a "
-                   "finished one goes through apply mode, which isn't built yet, or cap-deploy's remove mode first, then a new install")
+                   "finished one goes through apply mode, which isn't built yet, or cap-deploy's remove mode first (which deletes the eval "
+                   "history), then a new install")
     if record["release"] == result["release"]:
         raise Stop(f"{at} already names this release, started: run install to continue it")
     name = f"cap-deploy-{env}"
@@ -1347,7 +1348,8 @@ def reopen(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
              f"To re-point it, type {word} in confirm and run reopen again. Then run install with this release's anchor. cap-deploy only "
              f"creates: what {record['release'][:12]} made and this release doesn't change plans as skip, and what's missing is "
              "created. A change to anything it made is refused, and so is any other release once evals' Jobs exist (their --kit-commit "
-             "always changes): then only cap-deploy's remove mode clears the install.")
+             "always changes). cap-deploy's remove mode clears an install that reached evals. One refused before that can't be cleared "
+             "yet: remove mode's partial-install gaps have their own PR.")
         return
     entry = {"release": record["release"], "commit": record["commit"], "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "by": me.user_name}
     wanted = {**record, "release": result["release"], "commit": result["commit"], REOPENED: [*record.get(REOPENED, []), entry]}
