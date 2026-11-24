@@ -1281,24 +1281,45 @@ Clean room 4a's to-do: "settling whether Terraform's `catalog_users` create took
   - the catalog not from core;
   - errors printing their text.
 
-### Proof
-Pending, on `harness-deployment-v4`, with a go per destructive step (the coach's changes):
-1. **Remove C's install with C**, after its dry run. Its state holds `catalog_users["<admin>"]`, which is `state rm`'d, so the grant
-   stays.
-2. **Restore the admin's `ALL_PRIVILEGES` and `MANAGE`,** as the admin. v4's metastore is owned by `account users`
-   (`metastores summary`, read 2026-11-24), so the admin is a metastore admin and can grant on the catalog. That's also why the
-   revoke went unnoticed. This comes after step 1, once v4's state no longer holds `catalog_users`, and before this PR's merge on
-   purpose. It's the only order in which D's install can show it leaves them alone. That's Austin's "after the fix lands", read as:
-   once Terraform no longer manages them there.
-3. **A scratch SP** in the stored kit.yaml's `terraform.eval_readers`, the least exposure, so the PATCH really runs. First check that
-   it lacks `USE_CATALOG` effectively, since `account users` could hold it. It's on v4's removal list.
-4. **Prepare D** (this PR's release), **then the notebook's install of D** to finished. The checks:
-   - no `catalog_users` resource in the plan;
-   - `catalog_access`: the admin already there, the scratch SP granted and read back;
-   - the admin's direct grants afterwards still hold `ALL_PRIVILEGES`, `MANAGE` and `USE_CATALOG`;
-   - the audit shows no `remove` on the catalog after step 2.
-5. **Every grants read and the audit query saved to files.**
-6. **Dev:** the merge's Terraform apply shows only forgets, and its re-plan is 0.
+### Proof (harness-deployment-v4, 2026-11-24, as the admin and cap-ci; Austin's go "All four steps"; PR #203)
+Scratch files: `~/.cap-dev/tmp/m17/catalog-proof/` (`proof.sh`, every run's output, and every grants read and audit query, saved).
+- **The releases:**
+  - C = `f79441f` (anchor `c910d2f7…`), whose install v4 held, `finished`;
+  - D = `61d1705` (this PR's head when the proof ran, anchor `1e642cf0…`), built and verified locally (720 files).
+- **Before:** the admin's direct grant on the catalog was `USE_CATALOG` only (`grants-before.json`, `effective-admin-before.json`),
+  the state left by the kit's first apply and #193's restore.
+- **1. C's install removed with C.**
+  - The dry run (`892604259799144`, 49 s) listed `databricks_grant.catalog_users["<admin>"]` among the `state rm` addresses. Evals 24,
+    telemetry 8, admin 2 and core 19 were as #198's.
+  - The removal (`1091477794445515`, 100 s) succeeded:
+    - `terraform_state_rm` of `catalog_users["<admin>"]`, and 89 destroyed with the state empty after;
+    - the project purged and the record deleted;
+    - all four roots absent (`roots-after-c-remove.txt`).
+  - **The admin kept `USE_CATALOG`** (`grants-after-c-remove.json`).
+- **2. The admin's `ALL_PRIVILEGES` and `MANAGE` restored,** as the admin (19:54:00Z), and read back directly (`grants-after-restore.json`).
+  v4's metastore owner is `account users`.
+- **3. A scratch SP, `cap-scratch-reader`** (SCIM `74539431830241`, application `667a3418-…`), created as the admin.
+  - Its effective privileges on the catalog were only `READ_METADATA` from the metastore, so no `USE_CATALOG`
+    (`effective-sp-before-install.json`).
+  - The stored kit.yaml's `terraform.eval_readers` gained it, read back (`kit.yaml.before`, `kit.yaml`). It's on v4's removal list.
+- **4. D prepared** (`36523979673625`): no TODO, FIX or STOP. kit.yaml was KEPT, with the row's new wording ("it was edited, or a
+  widget changed since it was written").
+- **5. The notebook's install of D** (notebook run `851183544749700`, Job run `185140949672742`, 19:57:20Z to 20:02:48Z):
+  - **Terraform:**
+    - imported the published config;
+    - planned 105 creates and the config's update, **no `catalog_users` address**: 99 before, minus `catalog_users`, plus the scratch
+      SP's 7 eval-reader grants;
+    - wrote the marker before its apply, applied, and its final plan was "No changes".
+  - **`catalog_access`:** `"granted": ["<scratch SP>"], "already": ["<admin>"]`.
+  - The record says release D, `finished`.
+  - 0 token-like strings in the cap-deploy log.
+- **After** (`grants-after-install.json`, `effective-*-after-install.json`):
+  - **the admin still holds `ALL_PRIVILEGES`, `MANAGE` and `USE_CATALOG` directly;**
+  - the scratch SP holds `USE_CATALOG` directly;
+  - the kit SPs' catalog grants are back.
+- **The audit since the restore** (`audit-since-restore.txt`): at 20:05Z it held only the restore itself. Audit rows lag, so it's read
+  again below.
+- **v4 now runs release D's install, `finished`.** The volume holds C's and D's stored releases, and the Job's spec names D's.
 
 **Dev's PR plan** (terraform-workspace #174, on #203): `databricks_grant.catalog_users["<developer>"] will no longer be managed by
 Terraform, but will not be destroyed (destroy = false is set in the configuration)`, one forget. The rest reads "Plan: 0 to add, 0 to
