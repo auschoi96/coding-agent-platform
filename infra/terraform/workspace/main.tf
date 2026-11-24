@@ -374,13 +374,18 @@ resource "databricks_grant" "skill_readers" {
   privileges = ["USE_SCHEMA", "READ_VOLUME"]
 }
 
-# Every person or group the kit grants something in the catalog needs USE_CATALOG on it. One resource per principal: databricks_grant
-# holds all of a principal's privileges on the catalog, so the kit's SPs (their own catalog_* resources) are left out.
-resource "databricks_grant" "catalog_users" {
-  for_each   = local.catalog_users
-  catalog    = local.kit.catalog
-  principal  = each.key
-  privileges = ["USE_CATALOG"]
+# Every person or group the kit grants something in the catalog needs USE_CATALOG on it (output "catalog_users"). Terraform doesn't
+# grant it: the catalog is the adopter's, and a databricks_grant is authoritative for its principal. Its create removes every other
+# privilege the principal holds there (catalog/resource_grant.go:19-89 @1.140.0), and the plan shows only a create. On the scratch
+# workspace the first apply took the admin's ALL_PRIVILEGES and MANAGE (2026-11-23, M17 PR-2a-6). cap-deploy adds USE_CATALOG where
+# it's missing, add-only. The quickstart's CLI path does the same after step 4's apply. A state from before keeps its grants:
+# they're forgotten, not destroyed. Keep this block for good: without it, a state still holding the instances would plan their
+# destroy, which revokes. cap-deploy's bootstrap allows these forgets alone, and apply mode (PR-2b) needs the same exception.
+removed {
+  from = databricks_grant.catalog_users
+  lifecycle {
+    destroy = false
+  }
 }
 
 # Row filter on the trace tables (off by default). Hides every row from the writers while their ingest keeps working: tried 2026-11-02

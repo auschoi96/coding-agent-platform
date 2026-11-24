@@ -1,3 +1,8 @@
+output "catalog_users" {
+  description = "The people and groups the kit grants something in the catalog, who need USE_CATALOG on it (cap-deploy adds it, add-only)."
+  value       = sort(tolist(local.catalog_users))
+}
+
 output "service_principals" {
   description = "Application IDs of the kit service principals."
   value = {

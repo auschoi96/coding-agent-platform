@@ -29,6 +29,15 @@ run "minimal_file_plans_with_the_old_defaults" {
     condition     = length(databricks_grant.model_service_users) == 3
     error_message = "model_service_users should get EXECUTE on the kit's three org services (no extra_model_services in this file)."
   }
+  assert {
+    condition     = output.catalog_users == sort(tolist(local.catalog_users)) && length(output.catalog_users) > 0
+    error_message = "output catalog_users lists who needs USE_CATALOG, for cap-deploy's add-only grant (Terraform grants none: PR-2a-6)."
+  }
+  assert {
+    condition = length(setintersection(toset(output.catalog_users), toset(compact([local.kit.ci_client_id, local.kit.probe_client_id,
+    local.kit.eval_client_id, local.kit.trial_client_id])))) == 0
+    error_message = "The kit's SPs have their own catalog grants, so catalog_users leaves them out."
+  }
 }
 
 run "full_file_plans_with_its_values" {

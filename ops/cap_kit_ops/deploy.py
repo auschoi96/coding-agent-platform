@@ -376,6 +376,57 @@ def app_ready(client, host: str, bindir: Path, home: Path, kit: Path, variables:
     return "" if ok else "admin_app"
 
 
+# Terraform's people and groups who need USE_CATALOG on the adopter's catalog (output "catalog_users"). Terraform grants none: a
+# databricks_grant is authoritative for its principal, and its create removed the scratch admin's ALL_PRIVILEGES and MANAGE there
+# (provider catalog/resource_grant.go:19-89 @1.140.0; PR-2a-6). Its old instances are forgotten (a removed block), never destroyed.
+CATALOG_USERS_OUTPUT = "catalog_users"
+CATALOG_USERS = "databricks_grant.catalog_users"
+
+
+def planned_catalog_users(show: dict) -> list[str]:
+    """The saved plan's output catalog_users: known at plan time, since it's only kit.yaml's lists minus the kit SPs."""
+    value = (((show.get("planned_values") or {}).get("outputs") or {}).get(CATALOG_USERS_OUTPUT) or {}).get("value")
+    if not isinstance(value, list) or not all(isinstance(p, str) and p for p in value):
+        refuse(f"terraform plan: output {CATALOG_USERS_OUTPUT} isn't a list of principals, so who needs USE_CATALOG can't be read")
+    return value
+
+
+def catalog_access(client, catalog: str, principals: list[str], write: bool) -> bool:
+    """USE_CATALOG on the adopter's catalog for each of Terraform's catalog_users, added only where it's missing and never removed:
+    one PATCH whose changes only `add`. What a principal holds counts its groups and the catalog's parents (the effective-permissions
+    API), and ALL_PRIVILEGES counts. cap-ci can grant it: it holds MANAGE on the catalog (catalog_ci). Plan mode only reads."""
+    from databricks.sdk.errors import DatabricksError
+
+    def has(principal: str) -> bool:
+        reply = client.api_client.do("GET", f"/api/2.1/unity-catalog/effective-permissions/catalog/{catalog}",
+                                     query={"principal": principal}) or {}
+        held = {p.get("privilege") for a in reply.get("privilege_assignments") or [] for p in a.get("privileges") or []}
+        return bool(held & {"USE_CATALOG", "ALL_PRIVILEGES"})
+
+    reading = None  # the principal being read when an error comes, for the stop's reason
+    try:
+        missing, already = [], []
+        for reading in principals:
+            (already if has(reading) else missing).append(reading)
+        reading = None
+        if not missing or not write:
+            say("catalog_access", ok=True, catalog=catalog, already=already, **({"would_grant": missing} if missing else {}))
+            return True
+        client.api_client.do("PATCH", f"/api/2.1/unity-catalog/permissions/catalog/{catalog}",
+                             body={"changes": [{"principal": p, "add": ["USE_CATALOG"]} for p in missing]})
+        still = []
+        for reading in missing:
+            if not has(reading):
+                still.append(reading)
+    except DatabricksError as error:  # the class only: an SDK error's text can carry a response body
+        why = f"{reading}'s privileges on {catalog} can't be read" if reading else f"USE_CATALOG on {catalog} can't be granted"
+        say("catalog_access", ok=False, catalog=catalog, reason=f"{why} ({type(error).__name__})")
+        return False
+    say("catalog_access", ok=not still, catalog=catalog, granted=[p for p in missing if p not in still], already=already,
+        **({"still_missing": still, "reason": "granted, and still missing on reading back"} if still else {}))
+    return not still
+
+
 def terraform_changes(show: dict) -> dict[str, str | None]:
     """A saved plan's action per address (None: nothing happens to it). An action Terraform names that cap-deploy doesn't know stops the
     run."""
@@ -403,7 +454,7 @@ def change_counts(changes: dict[str, str | None]) -> tuple[dict[str, int], list[
 
 def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner,
                     mode: str = "plan", dry_run: bool = False, record_at: str | None = None, release: str | None = None,
-                    record: dict | None = None) -> bool:
+                    record: dict | None = None, catalog: str | None = None) -> bool:
     """infra/terraform/workspace against the environment's state: init, plan -out, show -json. In bootstrap mode it goes on:
     - **the plan may only create** (or read a data source, or leave a resource alone): the state is a new environment's, so an update,
       delete, replace or forget means it isn't. They're refused before the apply, by address;
@@ -484,6 +535,8 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         say(f"terraform_{step}", ok=True, changes=rc == 2, summary=summary)
         return rc
 
+    planned: dict[str, dict] = {}  # each show's parsed plan, for its outputs
+
     def show(step: str, out_file: Path) -> dict | None:
         done = tf("show", ["terraform", "show", "-json", "-no-color", str(out_file)])
         if done is None:
@@ -493,7 +546,8 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
             say(f"terraform_{step}", ok=False, rc=rc, tail=scrub(out + err, secrets)[-30:])
             return None
         # stdout parsed, never printed: a plan's JSON holds the values it would write
-        changes = terraform_changes(parsed(out, "terraform show -json (the plan can't be read)"))
+        planned[step] = parsed(out, "terraform show -json (the plan can't be read)")
+        changes = terraform_changes(planned[step])
         counts, destructive = change_counts(changes)
         # Addresses and actions only, never values; "unchanged" counts the resources the state already holds as planned.
         say(f"terraform_{step}", plan=counts, unchanged=sum(1 for kind in changes.values() if kind is None), destructive=destructive,
@@ -619,6 +673,8 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         return False
     say("terraform_init", ok=True)
     if mode == "remove":
+        say("catalog_access", kept=True, reason="USE_CATALOG on the adopter's catalog stays: the kit adds it where it's missing and never "
+                                                "removes it (a principal may have held it before the kit)", dry_run=dry_run)
         return terraform_remove()
     imported = False
     if mode == "bootstrap":
@@ -630,22 +686,31 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
     changes = show("summary", plan_file)
     if changes is None:
         return False
+    users = planned_catalog_users(planned["summary"])
+    if not catalog:
+        refuse("the kit catalog can't be read from bundles/core's variables, so USE_CATALOG on it can't be checked")
     if mode == "plan":
-        return True
+        return catalog_access(client, catalog, users, write=False)
     # The config is a singleton the kit replaces (Austin's rule), whichever run imported it: a run that imported it and failed before
     # the apply leaves it in state, and the next must still finish.
     replaced = changes.get(CONFIG_ADDRESS) == "update"
     if replaced:
         say("terraform_config", replaces="the published coding-agent config with the kit's", imported_now=bool(imported))
+    # A state from before PR-2a-6 holds catalog_users' grants: the removed block forgets them and leaves the grants. That forget is the
+    # only one a bootstrap allows.
+    forgets = sorted(address for address, kind in changes.items() if kind == "forget" and kept(address) == CATALOG_USERS)
+    if forgets:
+        say("terraform_forget", forgets=forgets, why="Terraform no longer manages USE_CATALOG on the adopter's catalog: forgotten from "
+                                                     "state, and the grants stay")
     others = sorted(f"{kind} {address}" for address, kind in changes.items()
-                    if kind not in (None, "create", "read") and not (replaced and address == CONFIG_ADDRESS))
+                    if kind not in (None, "create", "read") and not (replaced and address == CONFIG_ADDRESS) and address not in forgets)
     if others:
         refuse(f"terraform: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
                + f". All of them: {'; '.join(others)}. The state isn't a new environment's (cap_workspace_{environment})")
     creates = {address for address, kind in changes.items() if kind == "create"}
-    if (creates or replaced) and record_at and not mark_terraform_apply(client, record_at, release):
+    if (creates or replaced or forgets) and record_at and not mark_terraform_apply(client, record_at, release):
         return False
-    if not creates and not replaced:
+    if not creates and not replaced and not forgets:
         say("terraform_apply", ok=True, skipped="nothing to create")
     elif not apply("apply", plan_file):
         retry_file = work / "tfplan-retry"
@@ -656,10 +721,11 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
             return False
         extra = sorted(f"{kind} {address}" for address, kind in again.items()
                        if kind not in (None, "read") and not (kind in ("create", "replace") and address in creates)
-                       and not (replaced and address == CONFIG_ADDRESS and kind == "update"))
+                       and not (replaced and address == CONFIG_ADDRESS and kind == "update")
+                       and not (kind == "forget" and address in forgets))
         if extra:
             refuse(f"terraform: the retry's plan does more than create what the first plan created: {'; '.join(extra)}")
-        retry = sorted(f"{kind} {address}" for address, kind in again.items() if kind in ("create", "replace", "update"))
+        retry = sorted(f"{kind} {address}" for address, kind in again.items() if kind in ("create", "replace", "update", "forget"))
         say("terraform_retry", changes=retry)
         if retry and not apply("retry_apply", retry_file):
             return False
@@ -669,7 +735,8 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
     if rc != 0:
         say("terraform_final_plan", ok=False, reason="the plan after the apply isn't empty")
         return False
-    return True
+    # On every pass, nothing to apply and a retry included, so a re-run of the same release finishes what a failed grant left.
+    return catalog_access(client, catalog, users, write=True)
 
 def bundle_root(kit: Path, bundle: str, variables: dict) -> str:
     """The kit target's root for a bundle: <kit_folder>/.bundle/<bundle name>/<environment> (bundles/*/databricks.yml)."""
@@ -1049,7 +1116,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         for bundle in stages_run:
             if bundle == "terraform":
                 if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode, record_at=record_at,
-                                       release=a.release):
+                                       release=a.release, catalog=values["vars"].get("core", {}).get("catalog")):
                     say("done", ok=False, failed="terraform")
                     return 1
                 continue

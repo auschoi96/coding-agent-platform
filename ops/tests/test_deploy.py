@@ -89,10 +89,46 @@ class Client:
         self.config = SimpleNamespace(host=host, authenticate=self.authenticate)
         self.workspace = workspace if workspace is not None else Workspace()
         self.postgres = Postgres()
+        self.api_client = Permissions()
 
     def authenticate(self):
         self.minted.append(f"tok-{len(self.minted) + 1}-{'x' * 20}")
         return {"Authorization": f"Bearer {self.minted[-1]}"}
+
+
+# Terraform's output catalog_users in every fake plan (PR-2a-6): a person who already holds USE_CATALOG, and a group through
+# ALL_PRIVILEGES, so a run grants nothing unless a test says otherwise.
+CATALOG_USERS = ["admin@example.invalid", "developers"]
+HELD = {"admin@example.invalid": {"USE_CATALOG"}, "developers": {"ALL_PRIVILEGES"}}
+
+
+class Permissions:
+    """The UC permissions API catalog_access calls through api_client.do: each principal's effective privileges on a catalog, and
+    PATCHes, recorded (a remove is applied too, so a test can see one was sent). `refuse` maps a principal, or "PATCH", to an error."""
+
+    def __init__(self, held=None, refuse=None, sticky=()):
+        self.held = {p: set(v) for p, v in (HELD if held is None else held).items()}
+        self.refuse, self.sticky, self.calls = refuse or {}, set(sticky), []
+
+    def do(self, method, path, query=None, body=None):
+        self.calls.append((method, path, query, body))
+        if method == "GET" and path.startswith("/api/2.1/unity-catalog/effective-permissions/catalog/"):
+            if query["principal"] in self.refuse:
+                raise self.refuse[query["principal"]]
+            return {"privilege_assignments": [{"principal": query["principal"], "privileges": [
+                {"privilege": x} for x in sorted(self.held.get(query["principal"], ()))]}]}
+        if method == "PATCH" and path.startswith("/api/2.1/unity-catalog/permissions/catalog/"):
+            if "PATCH" in self.refuse:
+                raise self.refuse["PATCH"]
+            for change in body["changes"]:
+                if change["principal"] not in self.sticky:  # sticky: the grant doesn't show on reading back
+                    self.held.setdefault(change["principal"], set()).update(change.get("add", []))
+                self.held.get(change["principal"], set()).difference_update(change.get("remove", []))
+            return {}
+        raise AssertionError(f"an API call catalog_access doesn't make: {method} {path}")
+
+    def patches(self):
+        return [c[3] for c in self.calls if c[0] == "PATCH"]
 
 
 class Postgres:
@@ -123,7 +159,7 @@ STATE_HOST = "ep-test.database.example.invalid"
 SHOW = {"resource_changes": [
     {"address": "databricks_grant.a", "change": {"actions": ["no-op"]}},
     {"address": "data.databricks_group.admins", "change": {"actions": ["read"]}},
-]}
+], "planned_values": {"outputs": {"catalog_users": {"sensitive": False, "value": CATALOG_USERS}}}}
 
 
 def bundle_plan_json(actions: dict, first=False) -> str:
@@ -859,7 +895,8 @@ def tf_show(**actions):
     """A `terraform show -json` with each address's actions (create, read, no-op, update, delete, ...)."""
     names = {"create": ["create"], "read": ["read"], "noop": ["no-op"], "update": ["update"], "delete": ["delete"],
              "replace": ["delete", "create"], "forget": ["forget"]}
-    return {"resource_changes": [{"address": a.replace("__", "."), "change": {"actions": names[k]}} for a, k in actions.items()]}
+    return {"resource_changes": [{"address": a.replace("__", "."), "change": {"actions": names[k]}} for a, k in actions.items()],
+            "planned_values": {"outputs": {"catalog_users": {"sensitive": False, "value": CATALOG_USERS}}}}
 
 
 FIRST = tf_show(databricks_sql_table__harbor_trials="create", databricks_sql_table__ci_runs="create", databricks_grant__catalog_ci="create",
@@ -1502,9 +1539,12 @@ def test_the_kept_addresses_are_terraforms_prevent_destroy_plus_the_notebooks_tw
     assert protected and protected <= kept and kept - protected == {"databricks_group_member.ci_admin", "databricks_grant.catalog_ci",
                                                                     "databricks_access_control_rule_set.eval", "databricks_grant.catalog_users"}
     every = "".join(tf.read_text() for tf in (REPO / "infra/terraform/workspace").glob("*.tf"))
-    for address in kept:
+    for address in kept - {deploy.CATALOG_USERS}:
         kind, name = address.split(".")
         assert f'resource "{kind}" "{name}"' in every
+    # catalog_users is kept only for states from before PR-2a-6: the config forgets it, and must never destroy it.
+    assert 'resource "databricks_grant" "catalog_users"' not in every
+    assert re.search(r"^removed \{\n  from = databricks_grant\.catalog_users\n  lifecycle \{\n    destroy = false\n  \}\n\}", every, re.M)
 
 
 def test_the_unbound_key_is_cores_only_prevent_destroy_resource(kit):
@@ -1852,3 +1892,118 @@ def test_each_bundles_kit_root_is_the_one_remove_mode_checks(kit, bundle):
     assert "root_path: ${var.kit_folder}/.bundle/${bundle.name}/${var.environment}" in text[text.index("\n  kit:\n"):]
     root = kit["deploy"].bundle_root(REPO, bundle, {"kit_folder": "/Workspace/Users/ci", "environment": "prod"})
     assert root == f"/Workspace/Users/ci/.bundle/cap-{bundle}/prod"
+
+
+# PR-2a-6: USE_CATALOG on the adopter's catalog, added by cap-deploy where it's missing, never by Terraform.
+
+def catalog_steps(out: str) -> list[dict]:
+    return [json.loads(line) for line in out.splitlines() if line.startswith('{"step": "catalog_access"')]
+
+
+def lacking(developers=frozenset()):
+    """A client whose catalog has the admin holding USE_CATALOG and MANAGE directly, and the developers group whatever it's given."""
+    client = Client()
+    client.api_client = Permissions(held={"admin@example.invalid": {"USE_CATALOG", "MANAGE"}, "developers": set(developers)})
+    return client
+
+
+def test_a_bootstrap_adds_use_catalog_only_where_its_missing_after_the_final_plan(kit, tools, tmp_path, capsys):
+    rc, runner, client = tf_bootstrap(kit, tools, tmp_path, client=lacking(), shows=[FIRST], tf_plans=[2, 0])
+
+    assert rc == 0
+    assert client.api_client.patches() == [{"changes": [{"principal": "developers", "add": ["USE_CATALOG"]}]}]  # add-only, one PATCH
+    assert all(path.endswith("/catalog/c") for _, path, _, _ in client.api_client.calls)  # bundles/core's catalog
+    assert client.api_client.held["admin@example.invalid"] == {"USE_CATALOG", "MANAGE"}  # nothing the admin held is touched
+    out = capsys.readouterr().out
+    assert out.index('"step": "terraform_final_plan"') < out.index('"step": "catalog_access"')
+    assert [{k: s.get(k) for k in ("ok", "granted", "already")} for s in catalog_steps(out)] == [
+        {"ok": True, "granted": ["developers"], "already": ["admin@example.invalid"]}]
+
+
+def test_use_catalog_held_directly_through_all_privileges_or_a_group_is_already_there(kit, tools, tmp_path, capsys):
+    rc, _, client = tf_bootstrap(kit, tools, tmp_path, shows=[FIRST], tf_plans=[2, 0])  # HELD: USE_CATALOG, and ALL_PRIVILEGES
+    assert rc == 0 and client.api_client.patches() == []
+    assert catalog_steps(capsys.readouterr().out)[0]["already"] == CATALOG_USERS
+
+
+def test_plan_mode_only_reads_who_would_get_use_catalog(kit, tools, tmp_path, capsys):
+    rc, runner, client = deploy_run(kit, tools, client=lacking(), work_root=tmp_path)
+    assert rc == 0 and client.api_client.patches() == [] and {c[0] for c in client.api_client.calls} == {"GET"}
+    step = catalog_steps(capsys.readouterr().out)[0]
+    assert step["would_grant"] == ["developers"] and step["already"] == ["admin@example.invalid"]
+
+
+@pytest.mark.parametrize("path", ["nothing to create", "a retry"])
+def test_every_pass_through_terraform_grants_what_is_missing(kit, tools, tmp_path, path):
+    """A grant that failed after a good apply is finished by running the same release again: the step runs on every path."""
+    if path == "nothing to create":
+        run = dict(shows=[tf_show(data__databricks_group__admins="read")], tf_plans=[0, 0])
+    else:
+        retry = tf_show(databricks_sql_table__harbor_trials="create", databricks_sql_table__ci_runs="create",
+                        databricks_grant__catalog_ci="noop", data__databricks_group__admins="read")
+        run = dict(shows=[FIRST, retry], tf_plans=[2, 2, 0], applies=[1, 0])
+    rc, _, client = tf_bootstrap(kit, tools, tmp_path, client=lacking(), **run)
+    assert rc == 0 and client.api_client.patches() == [{"changes": [{"principal": "developers", "add": ["USE_CATALOG"]}]}]
+
+
+def test_a_failed_final_plan_grants_nothing(kit, tools, tmp_path):
+    rc, _, client = tf_bootstrap(kit, tools, tmp_path, client=lacking(), shows=[FIRST], tf_plans=[2, 2])
+    assert rc == 1 and client.api_client.calls == []
+
+
+def test_a_grant_that_doesnt_read_back_stops_the_run(kit, tools, tmp_path, capsys):
+    client = lacking()
+    client.api_client.sticky = {"developers"}
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, client=client, shows=[FIRST], tf_plans=[2, 0])
+    out = capsys.readouterr().out
+    assert rc == 1 and catalog_steps(out)[-1]["still_missing"] == ["developers"] and '"failed": "terraform"' in out
+
+
+@pytest.mark.parametrize("refused, says", [
+    ("developers", "developers's privileges on c can't be read (PermissionDenied)"),
+    ("PATCH", "USE_CATALOG on c can't be granted (PermissionDenied)"),
+])
+def test_a_permissions_error_stops_with_its_class_only(kit, tools, tmp_path, capsys, refused, says):
+    from databricks.sdk.errors import PermissionDenied
+
+    client = lacking()
+    client.api_client.refuse = {refused: PermissionDenied("a response body that is never printed")}
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, client=client, shows=[FIRST], tf_plans=[2, 0])
+    out = capsys.readouterr().out
+    assert rc == 1 and catalog_steps(out)[-1]["reason"] == says and "response body" not in out
+
+
+def test_an_older_states_catalog_users_grants_are_forgotten_not_destroyed(kit, tools, tmp_path, capsys):
+    """A state written before PR-2a-6 holds catalog_users' instances: the removed block plans forgets, the one forget a bootstrap
+    allows, and the apply runs for them alone."""
+    forgets = {f'databricks_grant__catalog_users["{p}"]': "forget" for p in CATALOG_USERS}
+    rc, runner, client = tf_bootstrap(kit, tools, tmp_path, shows=[tf_show(databricks_grant__catalog_ci="noop", **forgets)],
+                                      tf_plans=[2, 0])
+    assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)] == ["init", "plan", "show", "apply", "plan"]
+    out = capsys.readouterr().out
+    step = next(json.loads(line) for line in out.splitlines() if line.startswith('{"step": "terraform_forget"'))
+    assert step["forgets"] == sorted(f'databricks_grant.catalog_users["{p}"]' for p in CATALOG_USERS)
+
+
+@pytest.mark.parametrize("other", ["databricks_grant__catalog_ci", "databricks_grant__catalog_users_extra"])
+def test_any_other_forget_is_still_refused(kit, tools, tmp_path, other):
+    show = tf_show(**{'databricks_grant__catalog_users["a"]': "forget", other: "forget"})
+    with pytest.raises(SystemExit, match="a bootstrap's plan only creates") as refused:
+        tf_bootstrap(kit, tools, tmp_path, shows=[show], tf_plans=[2])
+    assert other.replace("__", ".") in str(refused.value) and 'catalog_users["a"]' not in str(refused.value)
+
+
+@pytest.mark.parametrize("planned", [{}, {"catalog_users": {"value": "admin@example.invalid"}}, {"catalog_users": {"value": [""]}},
+                                     {"catalog_users": {"value": [1]}}], ids=["missing", "a string", "an empty name", "not text"])
+def test_a_plan_without_the_catalog_users_list_is_refused(kit, tools, tmp_path, planned):
+    show = {**FIRST, "planned_values": {"outputs": planned}}
+    with pytest.raises(SystemExit, match="output catalog_users isn't a list of principals"):
+        tf_bootstrap(kit, tools, tmp_path, client=lacking(), shows=[show], tf_plans=[2, 0])
+
+
+@pytest.mark.parametrize("args", [(), ("--dry-run",)], ids=["removal", "dry run"])
+def test_remove_mode_leaves_use_catalog_as_it_is(kit, tools, tmp_path, capsys, args):
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit)}))
+    rc, _, client = removal(kit, tools, tmp_path, *args, client=client)
+    assert rc == 0 and client.api_client.calls == []
+    assert catalog_steps(capsys.readouterr().out)[0]["kept"] is True
