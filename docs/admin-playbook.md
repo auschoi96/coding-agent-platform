@@ -328,7 +328,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   Inconclusive, No breakage and Safe are `no_detectable_change`; Safe with Better is `improvement`. The alerts and the dashboard read them.
   `gate/report.json` sits beside it,
   and a row in `cap_evals.harbor_gate_results`, which the eval dashboard and alerts read (a repaired gate adds a newer row). A
-  regression verdict doesn't fail the Job yet. A run with a hack in any trial is never accepted into a baseline, even with `gate.accepted`. `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again; an incomplete run, like a flagged one, is never a baseline. With a handful of tasks the MDE is large: the gate can only see big drops until the suite has
+  regression verdict doesn't fail the Job yet. A run with a hack in any trial is never accepted into a baseline, even in `accepted.yaml`. `incomplete` means it measured too little to judge (under 80% of the planned trials valid, or nothing shared with its baseline): read why the trials were excluded and run it again; an incomplete run, like a flagged one, is never a baseline. With a handful of tasks the MDE is large: the gate can only see big drops until the suite has
   20 or more tasks. Trials excluded for sandbox, transient provider or CLI-crash errors are re-run once; the first attempts stay in the
   table and under `<run>/excluded/` in the volume (`docs/evidence/m6-regression-gate.md`).
 - **Token volume is the card's Costs more line, not part of the verdict.** A harness change (a policy file, an MCP server, a skill, a new
@@ -360,11 +360,40 @@ has no error-code column), or the budget block (its response is undocumented). T
   same and the rule covers every task. `suites/calibrated.profile.yaml` is the default suite's profile, with equal weights. An
   environment runs another suite when its `kit.yaml` sets `bundles.evals.eval_suite` (a new baseline). The `kit-admin` skill's eval
   setup (`.agents/skills/kit-admin/evals.md`, also install step 8) builds a suite and its profile with you, from your own work types.
-- **Accept an intended change.** A flagged run stays out of later baselines, so after an intended change (a new MCP server that makes every
-  session's context larger) every later run would be flagged against the runs before it. Once you've decided the change is worth it, set the tag
-  `gate.accepted` to `true` on the flagged run's MLflow run in the `cap-evals` experiment (the run's page, Tags). It starts a new baseline: the
-  next gates compare with it and the runs after it, never with the runs before it. Its row in `cap_evals.harbor_gate_results` still says
-  `regression` (the table is append-only), so the dashboard and the daily alert keep showing it as one.
+- **What a run is compared with.** By the first rule that applies:
+  - **named:** `baseline_run_ids`;
+  - **release:** the runs you accepted, below;
+  - **rolling:** the last 3 earlier runs of the same suite, harness, model, effort, variant and Harbor version that the gate didn't
+    flag. Renaming a suite's file starts its history again.
+
+  The rolling rule can't show a slow decline, since each run is compared only with the runs just before it. Accept a run to give the
+  environment a release.
+
+  Whichever rule applies, each task is compared only with its own earlier trials at the same task checksum. Editing or adding a task
+  makes it new (listed on the card, not judged) without resetting the others, and a retired task drops out. The card says which rule
+  applied (`card.baseline`), which tasks are new (`card.new_tasks`), and for an as-shipped run judged against the release, what changed
+  without a variant (`card.unfiled_change`: the model, policy, harness version, skills or MCP servers).
+
+  A change of reasoning effort or Harbor version since the newest accepted run starts a new segment (`card.segment`). The run is then
+  compared with that segment's earlier runs until you accept one of them.
+- **Accept an intended change.** A flagged run stays out of later baselines. So after an intended change, such as a new MCP server that
+  makes every session's context larger, every later run would be flagged against the runs before it, every night.
+  - Once you've decided the change is worth it, add the run to `evals/harbor/envs/<env>/accepted.yaml` by pull request:
+    ```yaml
+    - run_id: job-123456789
+      accepted_on: 2026-11-24
+      by: you@example.com        # informational: the pull request's reviewer is the approver
+      reason: new MCP server; context +30% accepted
+    ```
+  - The entry takes effect when the eval wheel that holds it deploys (`bundles/evals`), not at merge. From then on, runs are judged
+    against it, task by task, from the newest accepted run that has the task.
+  - A run judged incomplete, with a hack in any trial, or with a `run_id` that has no trials can't be accepted. The gate stops before
+    writing anything until the entry is fixed: every gated run in the environment, named ones included, gets no verdict. A malformed
+    file stops it the same way. So copy the `run_id` from `harbor_gate_results` rather than typing it, and check the run first
+    ("Explain a verdict" in the `kit-admin` skill).
+  - An accepted run is a release only for runs that start after it.
+  - The accepted run's row in `cap_evals.harbor_gate_results` still says `regression` (the table is append-only), so the dashboard and
+    the daily alert keep showing it as one.
 - **Read the integrity scan.** Before the gate, each eval Job's `integrity` task scans every trial's trajectory (`agent/trajectory.json`
   in the volume, both harnesses) with fixed rules and appends one row per trial to `cap_evals.harbor_integrity` (take the latest
   `scanned_at` per `trial_id`). A `hack` verdict means the agent fetched the task's source repository or its package (`upstream_fetch`)

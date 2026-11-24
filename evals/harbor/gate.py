@@ -1,14 +1,22 @@
 """Advisory regression gate (the eval Jobs' last task): compare a Harbor run with its baseline, task by task, log the verdict to the run's MLflow run
 and append it to cap_evals.harbor_gate_results, which the eval dashboard and drift alerts read.
 
-The slot is suite digest + harness + model service + reasoning effort + variant (harbor_trials.variant: null as shipped, or a deliberate variant
-such as the control row without the kit's policy tier) + Harbor version (labels.harbor_version, null before v0.26.0: Harbor's error policy
-decides which trials count, so runs of two versions aren't compared, and the first runs of a new version have no baseline); what differs between runs in a slot (CLI version, policy files, kit commit) is what is
-under test. The baseline pools the valid trials of the last 3 earlier runs in the slot that the gate didn't flag. --baseline-run-ids names the
-baseline instead, and a named run must share the run's suite digest, harness, reasoning effort and Harbor version (MUST_MATCH), or the verdict
-is incomplete; its model, variant and components may differ, which is what naming one compares, and the token checks are skipped across models.
-A run the gate judged incomplete can't be named. A
-flagged run the admin accepted (MLflow tag gate.accepted = true) starts a new baseline: the pool goes back to it and no further. Only
+The baseline (docs/plan.md M16 §3.4-3.5), by the first rule that applies:
+- named: --baseline-run-ids. A named run must share the run's suite digest, harness, reasoning effort and Harbor version (MUST_MATCH), or the
+  verdict is incomplete; its model, variant and components may differ, which is what naming one compares, and the token checks are skipped
+  across models. A run the gate judged incomplete can't be named;
+- release: the runs the admin accepted (--accepted, envs/<env>/accepted.yaml in the checkout), in the run's release slot (suite path,
+  harness, variant; the model is under test) and segment (reasoning effort and Harbor version must match: a change starts a new segment,
+  and the card names it). Per task, the newest accepted run that has it. For an as-shipped run, a field under test that differs from the
+  release is listed as an unfiled change. An accepted run judged incomplete, or with a hack trial, stops the gate before anything is
+  written; one that read Worse is accepted on purpose;
+- rolling: the last 3 earlier runs in the slot (suite path + harness + model service + reasoning effort + variant, null as shipped or a
+  deliberate one such as the control row without the kit's policy tier + Harbor version, labels.harbor_version: Harbor's error policy
+  decides which trials count, so runs of two versions aren't compared) that the gate didn't flag, back to the newest accepted run and no
+  further. It can't show a slow decline: each run is compared only with the runs just before it.
+Whichever rule picked it, only the baseline's trials of the run's own tasks at the same checksum count: editing or adding a task makes it
+new (listed, not judged) without resetting the others, and a retired task drops out. What differs between the run and its baseline (CLI
+version, policy files, kit commit) is what is under test. Only
 valid trials count: Harbor's reward_valid, a reward, and no fallback to another model (fallbacks, 4xx and 5xx are reported separately). The gate
 waits until the trials' gateway usage rows have landed (about 25 minutes), so those are known before the verdict.
 
@@ -412,13 +420,6 @@ def models_differ(run: list[dict], found: list[dict]) -> str | None:
     return None
 
 
-def accepted_runs(regressions) -> set[str]:
-    """The regression runs the admin accepted (MLflow tag gate.accepted = true), each starting a new baseline. Never a run with a hack in any
-    trial (its gate/hack_trials metric): accepting it would make hacked trials the next runs' baseline."""
-    return {r.data.tags["harbor.run"] for r in regressions
-            if r.data.tags.get("gate.accepted", "").lower() == "true" and not (r.data.metrics or {}).get("gate/hack_trials")}
-
-
 def pick_baseline(earlier: list[str], flagged: set[str], accepted: set[str], n: int = 3) -> list[str]:
     """The baseline runs from the slot's earlier runs, newest first: up to n the gate didn't flag, going back no further than the newest run
     the admin accepted, which starts a new baseline."""
@@ -430,6 +431,107 @@ def pick_baseline(earlier: list[str], flagged: set[str], accepted: set[str], n: 
         if run in accepted or len(picked) == n:
             break
     return picked
+
+
+ACCEPTED_KEYS = {"run_id", "accepted_on", "by", "reason"}
+# Must match between a run and its release (docs/plan.md M16 §3.4): a change starts a new segment. The suite, harness and variant pick the
+# release slot; the model is under test.
+SEGMENT = ("reasoning_effort", "harbor_version")
+RELEASE_SLOT = ("suite", "harness", "variant")
+
+
+def load_accepted(path: Path | None) -> list[dict]:
+    """accepted.yaml (evals/harbor/envs/<env>/accepted.yaml): the runs the admin accepted as the release, oldest first, each with run_id,
+    accepted_on and reason (by is informational: in git the pull request's reviewer is the approver). A missing file has no entries."""
+    import yaml
+    if path is None or not path.is_file():
+        return []
+    try:
+        entries = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as e:
+        raise ValueError(f"{path.name}: not YAML ({e})") from None
+    if entries is None:
+        return []
+    if not isinstance(entries, list):
+        raise ValueError(f"{path.name}: a list of accepted runs, oldest first")
+    seen = set()
+    for e in entries:
+        if (not isinstance(e, dict) or set(e) - ACCEPTED_KEYS or not isinstance(e.get("run_id"), str) or not e["run_id"].startswith("job-")
+                or not e.get("accepted_on") or not e.get("reason") or e["run_id"] in seen):
+            raise ValueError(f"{path.name}: each entry is a run_id (job-...) once, with accepted_on and reason, and optionally by: {e!r}")
+        seen.add(e["run_id"])
+    return entries
+
+
+def release_runs(accepted: list[str], found: list[dict], run: list[dict], before: datetime | None = None) -> tuple[list[str], str | None]:
+    """The accepted runs (oldest first) that are the run's release, newest first: those in its release slot (RELEASE_SLOT) and its segment
+    that started before it (a baseline is always earlier, as in the rolling rule). If the newest one in the slot differs in a SEGMENT field,
+    the run is in a new segment: no release, and a note naming the field and the run. found and run are harbor_trials rows of the accepted
+    runs and of the run; before is the run's first trial start."""
+    by_run = defaultdict(list)
+    for r in found:
+        by_run[r["run_id"]].append(r)
+
+    def same(rows, fields):
+        return all(_values(rows, f) == _values(run, f) for f in fields)
+
+    def earlier(rows):
+        starts = [r["started_at"] for r in rows if r.get("started_at") is not None]
+        return before is None or (starts and min(starts) < before)
+    in_slot = [r for r in reversed(accepted) if by_run.get(r) and same(by_run[r], RELEASE_SLOT) and earlier(by_run[r])]
+    if not in_slot:
+        return [], None
+    if changed := [f for f in SEGMENT if _values(by_run[in_slot[0]], f) != _values(run, f)]:
+        return [], (f"new segment: {', '.join(changed)} changed since the accepted run {in_slot[0]}; judged against this segment's "
+                    "earlier runs until a run of it is accepted")
+    return [r for r in in_slot if same(by_run[r], SEGMENT)], None
+
+
+def per_task_baseline(run, baseline, order: list[str] | None = None) -> tuple[list, dict[str, str]]:
+    """The baseline trials of the run's own tasks at the same checksum (a changed or added task is new; a retired one drops out), and why
+    each new task has none. With order (release runs, newest first), each task's trials come from the newest run that has it."""
+    want = {(r.task_name, r.task_checksum) for r in run}
+    kept = [b for b in baseline if (b.task_name, b.task_checksum) in want]
+    if order:
+        source = {}
+        for run_id in order:
+            for b in kept:
+                if b.run_id == run_id:
+                    source.setdefault((b.task_name, b.task_checksum), run_id)
+        kept = [b for b in kept if source[(b.task_name, b.task_checksum)] == b.run_id]
+    have, named = {(b.task_name, b.task_checksum) for b in kept}, {b.task_name for b in baseline}
+    return kept, {t: "checksum changed" if t in named else "added" for t, c in sorted(want) if (t, c) not in have}
+
+
+def earlier_runs(slot_rows, run_id: str, before: datetime) -> list[str]:
+    """The slot's runs that started before this one and have a valid trial, newest first."""
+    start, valid = {}, Counter()
+    for r in slot_rows:
+        if r.run_id == run_id or r.started_at is None:
+            continue
+        start[r.run_id] = min(start.get(r.run_id, r.started_at), r.started_at)
+        valid[r.run_id] += bool(r.reward_valid)
+    return sorted((x for x in start if start[x] < before and valid[x]), key=lambda x: start[x], reverse=True)
+
+
+def hacked_trials(spark, F, table: str, run_ids: list[str]) -> dict[str, str]:
+    """The trials of these runs whose latest integrity scan (cap_evals.harbor_integrity, appended per scan) is a hack, each with its run.
+    A few rows per trial, so the latest is picked here."""
+    latest = {}
+    for r in (spark.table(table).where(F.col("run_id").isin(list(run_ids))).select("run_id", "trial_id", "scanned_at", "verdict").collect()):
+        if r.trial_id not in latest or r.scanned_at > latest[r.trial_id].scanned_at:
+            latest[r.trial_id] = r
+    return {t: r.run_id for t, r in latest.items() if r.verdict == "hack"}
+
+
+def reviewer_hacks(spark, F, dataset: str | None) -> frozenset[str]:
+    """The trials a reviewer marked hack in the review queue (cap_evals.integrity_review, cap_harbor/review.py): the answers are
+    expectations on the dataset's records, and "integrity_verdict" is review.py's QUESTION."""
+    if not dataset or not spark.catalog.tableExists(dataset):
+        return frozenset()
+    labels = spark.table(dataset).select(F.get_json_object("inputs", "$.trial_id").alias("trial_id"),
+                                         F.get_json_object("expectations", "$.integrity_verdict.value").alias("label"))
+    return frozenset(r.trial_id for r in labels.where(F.col("label") == "hack").collect())
 
 
 def per_task(rows, hacked: frozenset[str] = frozenset()) -> dict[str, tuple[int, int]]:
@@ -628,6 +730,8 @@ def main() -> None:
     p.add_argument("--attempts", default="", help="Attempts per task the Job asked Harbor for ({{job.parameters.attempts}}); empty skips "
                    "the planned-trials check")
     p.add_argument("--change-ref", default="", help="The cap-evals-on-change run (its Job run ID) that started this run after an applied change")
+    p.add_argument("--accepted", default="", help="The environment's accepted runs, relative to --code-dir (envs/<env>/accepted.yaml): "
+                   "the release a run is judged against; a missing file means none yet, and the gate pools the slot's last runs")
     a = p.parse_args()
     if not a.print_only and not a.results_table:
         p.error("--results-table is required unless --print-only")
@@ -638,6 +742,8 @@ def main() -> None:
     # Before anything is written: a malformed price list stops the task, not the comparison after current's row.
     prices_path = Path(a.code_dir) / "prices.yaml" if a.code_dir else None
     a.prices = load_prices(prices_path) if prices_path and prices_path.is_file() else {}
+    # The same for the accepted runs: a malformed file stops the task before anything is written.
+    a.accepted_entries = load_accepted(Path(a.code_dir) / a.accepted if a.code_dir and a.accepted else None)
     current = judge(a, spark, mlflow, F)
     # A run with arms (cap_harbor/arms.py): each candidate is judged against current, not the slot's history (docs/plan.md, M16 PR-J),
     # then the comparison table goes into the output and onto every arm's MLflow run.
@@ -720,24 +826,41 @@ def judge(a, spark, mlflow, F) -> dict:
     logged = mlflow.search_runs([experiment.experiment_id], filter_string=f"tags.`harbor.run` = '{a.run_id}'", output_format="list")
     if not logged:
         raise NotJudged(f"{a.run_id} has no MLflow run in {a.experiment}; the mlflow_run task logs it first")
-    # A flagged run the admin accepted (MLflow tag gate.accepted = true: the change was intended, such as a new MCP server's larger context)
-    # starts a new baseline: it and the runs after it, never the runs before it, or the next run would still be pooled with the old setup.
+    # The runs the admin accepted (accepted.yaml, loaded before anything is written): the release, and for the rolling rule each starts a new
+    # baseline (it and the runs after it, never the runs before it, or the next run would still be pooled with the old setup).
+    entries = getattr(a, "accepted_entries", []) or []
+    accepted, on = {e["run_id"] for e in entries}, {e["run_id"]: str(e["accepted_on"]) for e in entries}
     regressions = mlflow.search_runs([experiment.experiment_id], filter_string="tags.`gate.verdict` = 'regression'", output_format="list")
-    accepted = accepted_runs(regressions)
     # An incomplete run is never a baseline, accepted or not: it measured too little.
     unjudged = mlflow.search_runs([experiment.experiment_id], filter_string="tags.`gate.verdict` = 'incomplete'", output_format="list")
     flagged = ({r.data.tags["harbor.run"] for r in regressions} - accepted) | {r.data.tags["harbor.run"] for r in unjudged}
+    if entries:
+        # Accepting a run that read Worse is the point; a run judged incomplete, or with a hack trial, would make the next runs' baseline
+        # one that measured too little or was hacked.
+        bad = accepted & {r.data.tags["harbor.run"] for r in unjudged}
+        entry_rows = spark.table(a.trials_table).where(F.col("run_id").isin(sorted(accepted)))
+        # A mistyped run ID would otherwise be skipped without a word, and the gate would judge against something else.
+        if missing := sorted(accepted - {r.run_id for r in entry_rows.select("run_id").distinct().collect()}):
+            raise ValueError(f"accepted.yaml names {', '.join(missing)}, which has no trials in {a.trials_table}: check the run ID")
+        # A hack by any of the gate's three sources: the integrity scan, the verifier's integrity 0, or a reviewer's answer.
+        if a.integrity_table:
+            bad |= set(hacked_trials(spark, F, a.integrity_table, sorted(accepted)).values())
+        marked = reviewer_hacks(spark, F, a.review_dataset)
+        bad |= {r.run_id for r in entry_rows.select("run_id", "trial_id", F.col("rewards").getItem("integrity").alias("integrity")).collect()
+                if r.integrity == 0 or r.trial_id in marked}
+        if bad:
+            raise ValueError(f"accepted.yaml names {', '.join(sorted(bad))}, judged incomplete or with a hack trial: never a baseline")
 
-    named_gaps, named_notes, skip_tokens = [], [], None
+    def fields(run_ids):
+        cols = ["run_id", "task_name", "suite", "started_at", *[c for c in (*MUST_MATCH, *UNDER_TEST) if c != "harbor_version"]]
+        return [r.asDict() for r in spark.table(a.trials_table).where(F.col("run_id").isin(list(run_ids)))
+                .select(*cols, F.col("labels").getItem("harbor_version").alias("harbor_version")).collect()]
+
+    named_gaps, named_notes, skip_tokens, segment, release, basis = [], [], None, None, [], "named"
+    this_run = fields([a.run_id])
     if a.baseline_run_ids.split():
         baseline_ids = list(dict.fromkeys(a.baseline_run_ids.split()))
-
-        def fields(run_ids):
-            cols = ["run_id", "task_name", *[c for c in (*MUST_MATCH, *UNDER_TEST) if c != "harbor_version"]]
-            return [r.asDict() for r in spark.table(a.trials_table).where(F.col("run_id").isin(list(run_ids)))
-                    .select(*cols, F.col("labels").getItem("harbor_version").alias("harbor_version")).collect()]
-
-        this_run, named_runs = fields([a.run_id]), fields(baseline_ids)
+        named_runs = fields(baseline_ids)
         # Runs judged earlier in this task (current, for its candidates) count by the verdict just computed, so a print-only run judges
         # its candidates exactly as the real run would.
         known = getattr(a, "known_verdicts", {}) or {}
@@ -746,33 +869,28 @@ def judge(a, spark, mlflow, F) -> dict:
             ({r.data.tags["harbor.run"] for r in regressions} - accepted) | {r for r, v in known.items() if v == "regression"})
         skip_tokens = models_differ(this_run, named_runs)
     else:
-        in_slot = (F.col("suite_digest").eqNullSafe(suite_digest) & F.col("harness").eqNullSafe(harness) & F.col("model").eqNullSafe(model)
-                   & F.col("reasoning_effort").eqNullSafe(effort) & F.col("variant").eqNullSafe(variant)
-                   & F.col("labels").getItem("harbor_version").eqNullSafe(harbor) & (F.col("run_id") != a.run_id))
-        earlier = (
-            spark.table(a.trials_table).where(in_slot)
-            .groupBy("run_id").agg(F.min("started_at").alias("start"), F.sum(F.col("reward_valid").cast("int")).alias("valid"))
-            .where((F.col("start") < F.lit(min(r.started_at for r in rows if r.started_at))) & (F.col("valid") > 0))
-            .orderBy(F.col("start").desc()).collect()
-        )
-        baseline_ids = pick_baseline([r.run_id for r in earlier], flagged, accepted)
-    baseline = usage(baseline_ids) if baseline_ids else []
+        found = fields([e["run_id"] for e in entries]) if entries else []
+        release, segment = release_runs([e["run_id"] for e in entries], found, this_run, min(r.started_at for r in rows if r.started_at))
+        if release:
+            baseline_ids, basis = release, "release"
+        else:
+            # The rolling rule: the slot keys the suite by its path, so editing one task resets only that task (the per-task filter below).
+            in_slot = (F.col("suite").eqNullSafe(rows[0].suite) & F.col("harness").eqNullSafe(harness) & F.col("model").eqNullSafe(model)
+                       & F.col("reasoning_effort").eqNullSafe(effort) & F.col("variant").eqNullSafe(variant)
+                       & F.col("labels").getItem("harbor_version").eqNullSafe(harbor))
+            slot_rows = spark.table(a.trials_table).where(in_slot).select("run_id", "started_at", "reward_valid").collect()
+            earlier = earlier_runs(slot_rows, a.run_id, min(r.started_at for r in rows if r.started_at))
+            baseline_ids, basis = pick_baseline(earlier, flagged, accepted), "rolling"
+    # Per task (docs/plan.md M16 §3.4): only the baseline's trials of this run's tasks at the same checksum count, whichever rule picked it.
+    baseline, new_tasks = per_task_baseline(rows, usage(baseline_ids) if baseline_ids else [], release)
     extra |= signals(baseline_ids) if baseline_ids else {}
+    unfiled = []
+    if basis == "release" and variant is None:
+        by_release = [r for r in found if r["run_id"] in release]
+        unfiled = [f for f in UNDER_TEST if f != "variant" and _values(by_release, f) != _values(this_run, f)]
 
-    hacked = frozenset()
-    if a.integrity_table:
-        from pyspark.sql import Window
-        latest = Window.partitionBy("trial_id").orderBy(F.col("scanned_at").desc())
-        hacked = frozenset(r.trial_id for r in (
-            spark.table(a.integrity_table).where(F.col("run_id").isin([a.run_id, *baseline_ids]))
-            .withColumn("n", F.row_number().over(latest)).where((F.col("n") == 1) & (F.col("verdict") == "hack")).collect()))
-    reviewed = frozenset()
-    if a.review_dataset and spark.catalog.tableExists(a.review_dataset):
-        # The review queue's answers are expectations on the dataset's records; "integrity_verdict" is review.py's QUESTION.
-        labels = spark.table(a.review_dataset).select(F.get_json_object("inputs", "$.trial_id").alias("trial_id"),
-                                                      F.get_json_object("expectations", "$.integrity_verdict.value").alias("label"))
-        ids = [r.trial_id for r in rows + baseline]
-        reviewed = frozenset(r.trial_id for r in labels.where((F.col("label") == "hack") & F.col("trial_id").isin(ids)).collect())
+    hacked = frozenset(hacked_trials(spark, F, a.integrity_table, [a.run_id, *baseline_ids])) if a.integrity_table else frozenset()
+    reviewed = reviewer_hacks(spark, F, a.review_dataset) & {r.trial_id for r in rows + baseline}
     # Hacks the verifier caught itself (integrity 0) already scored 0; they are counted here so the report shows every hack.
     verifier_hacks = {r.trial_id for r in rows if (r.rewards or {}).get("integrity") == 0}
     scanned_hacks, hacked = hacked, hacked | reviewed
@@ -854,6 +972,14 @@ def judge(a, spark, mlflow, F) -> dict:
         "card.costs_more": "; ".join(costs_more) or "no rise in input tokens per trial",
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
         "card.margin": f"{margin}" if margin is not None else "none",
+        "card.baseline": {"release": "release: " + ", ".join(f"{r} (accepted {on[r]})" for r in release),
+                          "named": "named: " + " ".join(baseline_ids),
+                          "rolling": ("rolling: the last 3 earlier runs in the slot, which can't show a slow decline: each run is compared "
+                                      "only with the runs just before it") if baseline_ids else "rolling: no earlier run in the slot"}[basis],
+        "card.new_tasks": "; ".join(f"{t} ({why})" for t, why in new_tasks.items()) or "none",
+        "card.segment": segment or "none",
+        "card.unfiled_change": (f"{', '.join(unfiled)} differ from the release {', '.join(release)}" if unfiled else "none")
+        if basis == "release" else "not compared: no release",
         **({"card.signflip_p": f"{card['signflip_p']:.3g}"} if card["signflip_p"] is not None else {}),
     }
 

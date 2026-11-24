@@ -158,13 +158,6 @@ def test_ladder_worse_on_five_differing_tasks_even_for_a_small_drop():
     assert c["rung"] == "worse"
 
 
-def test_accepted_runs_never_include_a_run_with_hacks():
-    def run(name, accepted, hacks):
-        return Row(data=Row(tags={"harbor.run": name, "gate.accepted": accepted}, metrics={"gate/hack_trials": hacks} if hacks is not None else {}))
-    regressions = [run("job-1", "true", 0), run("job-2", "true", 2), run("job-3", "false", 0), run("job-4", "TRUE", None)]
-    assert gate.accepted_runs(regressions) == {"job-1", "job-4"}
-
-
 def test_ladder_cannot_show_worse_on_fewer_than_five_differing_tasks():
     c = card(DROP4, BASE15)
     assert c["rung"] == "inconclusive" and gate.legacy_verdict(c) == "no_detectable_change"
@@ -508,7 +501,7 @@ def _results_columns() -> list[str]:
 RESULTS_COLUMNS = _results_columns()
 
 
-def fake_gate_env(monkeypatch, tables, logged_runs):
+def fake_gate_env(monkeypatch, tables, logged_runs, verdicts=None):
     import sys
     import types
 
@@ -521,17 +514,31 @@ def fake_gate_env(monkeypatch, tables, logged_runs):
             mode=lambda m: types.SimpleNamespace(saveAsTable=lambda t: writes.append(f"saveAsTable {t}"))))
     spark = types.SimpleNamespace(table=lambda name: Frame(tables[name], RESULTS_COLUMNS if name == "r" else None),
                                   conf=types.SimpleNamespace(set=lambda *a: None),
-                                  catalog=types.SimpleNamespace(tableExists=lambda name: False), createDataFrame=create)
+                                  catalog=types.SimpleNamespace(tableExists=lambda name: name in tables), createDataFrame=create)
     sql = types.ModuleType("pyspark.sql")
     sql.SparkSession = types.SimpleNamespace(builder=types.SimpleNamespace(getOrCreate=lambda: spark))
     functions = types.ModuleType("pyspark.sql.functions")
     functions.col = Col
+
+    def get_json_object(name, path):
+        import json
+
+        def get(r):
+            value = json.loads(r.get(name) or "null")
+            for key in path.removeprefix("$.").split("."):
+                value = value.get(key) if isinstance(value, dict) else None
+            return value
+        return Col(path, get)
+    functions.get_json_object = get_json_object
     sql.functions = functions
     mlflow = types.ModuleType("mlflow")
     mlflow.set_tracking_uri = lambda uri: None
     mlflow.get_experiment_by_name = lambda name: types.SimpleNamespace(experiment_id="e1")
 
     def search_runs(ids, filter_string, output_format):
+        if "gate.verdict" in filter_string:  # the earlier runs the gate tagged, by verdict
+            return [types.SimpleNamespace(data=types.SimpleNamespace(tags={"harbor.run": r}, metrics={}))
+                    for r, v in (verdicts or {}).items() if f"'{v}'" in filter_string]
         run = next((r for r in logged_runs if f"'{r}'" in filter_string), None)
         return [types.SimpleNamespace(info=types.SimpleNamespace(run_id=f"mlflow-{run}"), data=types.SimpleNamespace(tags={"harbor.run": run}))] if run else []
 
@@ -553,7 +560,7 @@ def fake_gate_env(monkeypatch, tables, logged_runs):
 def usage_row(run_id, trial, task, reward):
     from datetime import datetime, timezone
     t = datetime(2026, 11, 22, tzinfo=timezone.utc)
-    return {"run_id": run_id, "trial_id": f"{run_id}-{trial}", "trial_name": trial, "task_name": task, "suite": "suites/x.yaml",
+    return {"run_id": run_id, "trial_id": f"{run_id}-{trial}", "trial_name": trial, "task_name": task, "task_checksum": "c1", "suite": "suites/x.yaml",
             "suite_digest": "sd", "harness": "claude-code", "model": "anthropic/c.cap_gateway.coding_default", "reasoning_effort": None,
             "reward": reward, "reward_valid": True, "rewards": {"reward": reward}, "started_at": t, "finished_at": t, "recorded_at": t,
             "session_ids": [], "model_requests": 1, "output_tokens": 10, "gateway_output_tokens": 10, "input_tokens": 100, "cache_tokens": 0,

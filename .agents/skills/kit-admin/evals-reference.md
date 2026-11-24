@@ -66,8 +66,8 @@ and the coding-agent config, so developers never get it.
 - **You, after a yes:** clone the admin's repository into a scratch folder and run its tests there; write suite, profile and task files;
   set `eval_suite`; start eval Job runs as the admin's profile (`databricks jobs run-now`; the Jobs run as `cap-eval`). Say what each
   run costs first.
-- **The admin:** deploy `bundles/evals` (two handoffs, `SKILL.md` rule 5), push task images, set `gate.accepted` on an MLflow run
-  (`evals-adjust.md`).
+- **The admin:** deploy `bundles/evals` (two handoffs, `SKILL.md` rule 5), push task images, accept a run in `evals/harbor/envs/<env>/accepted.yaml`
+  by pull request (`evals-adjust.md`).
 
 ## Task sources
 "Tested" means the kit has run the source on Databricks with the oracle and nop, or with real agents.
