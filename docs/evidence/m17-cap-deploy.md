@@ -1134,8 +1134,10 @@ Scratch files: `~/.cap-dev/tmp/m17/reopen-proof/` (`proof.sh`, every run's outpu
   - evals and telemetry skipped (no root), Terraform skipped (never applied);
   - admin destroyed ("Destroy: 1 deleted"), core unbound then destroyed, both roots gone;
   - the project purged, the record deleted.
-  - Afterwards the record "doesn't exist" (`record-after-c-remove.json`), and the same `get-status` loop read all four roots as
-    absent (the session's log, as above).
+  - Afterwards the record "doesn't exist" (`record-after-c-remove.json`; that is the API's answer, so the admin's profile could
+    read). The same `get-status` loop printed all four roots absent (the session's log, as above). No root in it answered
+    DIRECTORY, so the loop alone doesn't show its reads worked. cap-deploy's `admin_root` and `core_root` steps say the same, and
+    evals' and telemetry's roots were absent at step 4.
 - **6. The notebook's install of C** (notebook run `405828137646741`, Job run `336133802796624`; 333 s of the notebook's watch, the
   Job's run 320 s).
   - **What it started from:** none of the kit's deployed objects. The bootstrap's own stayed, as after #193: the identities,
