@@ -115,7 +115,9 @@ class Workspace:
         self.next_run = {"states": [("PENDING", None), ("RUNNING", None), ("TERMINATED", "SUCCESS")], "logs": DONE_LOGS}
         self.clock = Clock()
         self.logs_truncated = False
-        self.workspace = SimpleNamespace(export=self.export_file)
+        self.workspace = SimpleNamespace(export=self.export_file, import_=self.import_file)
+        self.garble_import = False  # the import stores something else than it was given
+        self.fail_jobs_list = False
         self.tables = SimpleNamespace(list=self.list_tables, get=self.table)
         self.missing_models: set[str] = set()
         self.registered_models = SimpleNamespace(get=self.model)
@@ -163,6 +165,15 @@ class Workspace:
         if path not in self.files:
             raise NotFound(f"Path ({path}) doesn't exist.")
         return SimpleNamespace(content=base64.b64encode(self.files[path]).decode())
+
+    def import_file(self, path, content=None, format=None, overwrite=False):
+        if "workspace write" in self.refused:
+            raise PermissionDenied(f"a response body about {path}")
+        assert format.value == "RAW" and overwrite is True
+        self.files[path] = base64.b64decode(content)
+        if self.garble_import:
+            self.files[path] = self.files[path].replace(b'"started"', b'"finished"')
+        self.writes.append(("workspace import", path))
 
     def list_schemas(self, catalog_name):
         made = [(k.split(".")[1], v) for k, v in self.owners.items() if k.startswith(catalog_name + ".")]
@@ -269,6 +280,8 @@ class Workspace:
     def api(self, method, path, query=None, body=None):
         self.api_paths.append(f"{method} {path}")
         if path == "/api/2.2/jobs/list":
+            if self.fail_jobs_list:
+                raise PermissionDenied("a response body about jobs")
             named = [j for j in self.deploy_jobs.values() if j["settings"]["name"].lower() == query["name"].lower()]
             if not self.jobs_page_size:
                 return {"jobs": named}
@@ -1911,3 +1924,213 @@ def test_a_failed_step_is_a_fix_row_and_an_older_run_state_is_read(ws, kit):
     assert bootstrap.step_row({"step": "core_plan", "ok": True})[0] == "OK"
     assert bootstrap.run_state({"state": {"life_cycle_state": "TERMINATED", "result_state": "SUCCESS"}}) == ("TERMINATED", "SUCCESS")
     assert bootstrap.deploy_steps('not json\n["a list"]\n{"no": "step"}\n{"step": "done"}') == [{"step": "done"}]
+
+
+# reopen (PR-4b-3): re-point a started install's record to the release typed here, keeping what it named.
+
+OLD = "a" * 64  # the release an install started with and stopped partway
+
+
+def partway(ws, kit, record=None) -> str:
+    """prepare with nothing left to fix, then what an install of OLD leaves when it stops after core: core's seven schemas, cap-ci's,
+    and its record, started. Returns the record's path."""
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    ci = app(ws, "cap-ci")
+    ws.extra_schemas[CATALOG] = [(s, ci) for s in bootstrap.KIT_SCHEMAS]
+    at = f"/Workspace/Users/{ci}/.cap-deploy/install.json"
+    ws.files[at] = install_record(release=OLD) if record is None else record
+    return at
+
+
+def reopen_run(ws, kit, confirm=""):
+    return run(ws, mode="reopen", release=kit["anchor"], source=notebook(kit), confirm=confirm, warehouse="wh1",
+               trace_table=INSTALL_TRACE)
+
+
+def imports(ws) -> list:
+    return [w for w in ws.writes if w[0] == "workspace import"]
+
+
+def word(kit) -> str:
+    """reopen's confirm word for OLD's record and this release: it names both."""
+    return f"reopen {OLD[:12]} to {kit['anchor'][:12]}"
+
+
+@pytest.mark.parametrize("confirm", [
+    "",
+    "yes",  # left in the widget by prepare
+    f"reopen {OLD[:12]}",  # the old release only
+    f"reopen {OLD[:12]} to {'b' * 12}",  # left by another release's preview: this release was never shown
+    f"reopen {OLD[:11]} to ",  # cut short
+])
+def test_reopen_shows_what_it_would_change_and_writes_nothing_without_its_word(ws, kit, confirm):
+    at = partway(ws, kit)
+    before, writes = ws.files[at], len(ws.writes)
+    out, results = reopen_run(ws, kit, confirm)
+
+    row = next(r for r in out["rows"] if r["step"] == "reopen")
+    assert results["reopen"] == "TODO" and "stopped" not in results and out["preflight"]["3"] == "OK"
+    assert row["detail"].startswith(f"{at}: release {OLD[:12]} (commit {'c' * 12}), started 2026-11-23T18:41:09Z. reopen would make it "
+                                    f"release {kit['anchor'][:12]} (commit {kit['commit'][:12]}), still started")
+    assert f"reopened_from with your name ({ADMIN})" in row["detail"] and f"type {word(kit)} in confirm" in row["fix"]
+    assert "this release doesn't change plans as skip" in row["fix"] and "any other release once evals' Jobs exist" in row["fix"]
+    assert ws.files[at] == before and ws.writes[writes:] == []
+
+
+def test_reopen_re_points_a_started_install_and_keeps_what_it_named(ws, kit):
+    at = partway(ws, kit)
+    before = json.loads(ws.files[at])
+    out, results = reopen_run(ws, kit, word(kit))
+
+    after = json.loads(ws.files[at])
+    entry = {"release": OLD, "commit": "c" * 40, "at": "2026-11-22T12:00:00Z", "by": ADMIN}
+    assert results["reopen"] == "DONE" and "stopped" not in results and imports(ws) == [("workspace import", at)]
+    assert after == {**before, "release": kit["anchor"], "commit": kit["commit"], "reopened_from": [entry]}
+    assert after["status"] == "started" and after["started_at"] == before["started_at"] and after["finished_at"] is None
+    assert ws.files[at].decode() == json.dumps(after, indent=2, sort_keys=True) + "\n"  # cap-deploy's own layout
+    assert out["reopened"] == {"record": at, "from": OLD, "to": kit["anchor"]}
+
+    out, _ = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table=INSTALL_TRACE)
+    assert out["preflight"]["3"] == "OK"  # the record never went away, so core's schemas are still this install's
+    out, results = reopen_run(ws, kit, word(kit))
+    assert results["stopped"] == "STOP" and "already names this release, started: run install" in out["rows"][-1]["detail"]
+    assert len(imports(ws)) == 1
+
+
+def test_a_second_reopen_appends_to_what_the_first_one_recorded(ws, kit):
+    first = {"release": "d" * 64, "commit": "e" * 40, "at": "2026-11-21T00:00:00Z", "by": "someone@example.invalid"}
+    at = partway(ws, kit, json.dumps({**json.loads(install_record(release=OLD)), "reopened_from": [first]}).encode())
+    _, results = reopen_run(ws, kit, word(kit))
+
+    history = json.loads(ws.files[at])["reopened_from"]
+    assert results["reopen"] == "DONE" and history[0] == first and [h["release"] for h in history] == ["d" * 64, OLD]
+
+
+@pytest.mark.parametrize("case, message", [
+    ("finished", f"the install by release {OLD[:12]} (commit cccccccccccc) is finished. reopen re-points only a started install. A "
+                 "new release on a finished one goes through apply mode, which isn't built yet, or cap-deploy's remove mode first"),
+    ("this release", "already names this release, started: run install to continue it"),
+    ("no record", "there's none to re-point. Run install, which starts one"),
+    ("another environment", "is environment dev's install record, not prod's: reopen won't write over it"),
+    ("unreadable", "can't be read (PermissionDenied): reopen won't write over it"),
+    ("extra field", "is not an install record cap-deploy reads: reopen won't write over it"),
+    ("empty history", "is not an install record cap-deploy reads: reopen won't write over it"),
+    ("jobs refused", "cap-deploy-prod's runs can't be listed as you (PermissionDenied), so a run going can't be ruled out"),
+    ("a run going", "run 4000 of cap-deploy-prod (job 1000) is RUNNING: wait for it to end, then run reopen again"),
+    ("not prepared", "reopen needs everything prepare makes, in place: run prepare, and fix what it shows. Not ready: store (TODO)"),
+    ("refused write", "can't be written as you (PermissionDenied)"),
+    ("garbled write", "doesn't read back as reopen wrote it"),
+])
+def test_reopen_refuses_what_it_shouldnt_re_point(ws, kit, case, message):
+    good = json.loads(install_record(release=OLD))
+    record = {"finished": install_record(release=OLD, status="finished"), "this release": install_record(release=kit["anchor"]),
+              "another environment": install_record(release=OLD, env="dev"),
+              "extra field": json.dumps({**good, "note": "x"}).encode(),
+              "empty history": json.dumps({**good, "reopened_from": []}).encode()}.get(case)
+    at = partway(ws, kit, record)
+    if case in ("no record", "another environment", "unreadable"):  # no schemas: with core's, check 3 counts them and stops it first
+        ws.extra_schemas[CATALOG] = []
+        if case == "no record":
+            del ws.files[at]
+        if case == "unreadable":
+            ws.refused.add("workspace")
+    if case == "a run going":
+        ws.deploy_jobs[1000] = {"job_id": 1000, "creator_user_name": ADMIN, "settings": {"name": "cap-deploy-prod"}}
+        ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": "RUNNING"}}]
+    if case == "not prepared":
+        shutil.rmtree(inbox(ws) / kit["anchor"])  # this release isn't stored, so install couldn't run it
+    if case == "refused write":
+        ws.refused.add("workspace write")
+    if case == "garbled write":
+        ws.garble_import = True
+    if case == "jobs refused":
+        ws.fail_jobs_list = True
+    before = ws.files.get(at)
+    out, results = reopen_run(ws, kit, word(kit))
+
+    assert results["stopped"] == "STOP" and message in out["rows"][-1]["detail"] and "reopen" not in results
+    assert "response body" not in json.dumps(out)
+    assert ("Run install, which starts one" in out["rows"][-1]["detail"]) is (case == "no record")
+    if case != "garbled write":
+        assert ws.files.get(at) == before and imports(ws) == []
+
+
+def test_a_record_that_changes_before_the_write_stops_reopen(ws, kit):
+    at = partway(ws, kit)
+    calls, real = [], ws.export_file
+    ws.workspace = SimpleNamespace(export=lambda path, format=None: calls.append(path) or real(path, format), import_=ws.import_file)
+    reopen_run(ws, kit)  # the preview: every read a run makes before the one just ahead of the write
+    seen = calls.count(at)
+
+    def changing(path, format=None):
+        calls.append(path)
+        if path == at and calls.count(at) == seen + 1:  # another writer, between reopen's read and its write
+            ws.files[at] = install_record(release="d" * 64)
+        return real(path, format)
+
+    calls.clear()
+    ws.workspace = SimpleNamespace(export=changing, import_=ws.import_file)
+    out, results = reopen_run(ws, kit, word(kit))
+
+    assert results["stopped"] == "STOP" and "changed while reopen read it: run reopen again" in out["rows"][-1]["detail"]
+    assert imports(ws) == [] and json.loads(ws.files[at])["release"] == "d" * 64
+
+
+def test_cap_deploy_reads_what_reopen_writes_and_goes_on_with_the_new_release_only(ws, kit):
+    at = partway(ws, kit)
+    reopen_run(ws, kit, word(kit))
+    deploy = kit["deploy"]
+    client = SimpleNamespace(workspace=SimpleNamespace(export=ws.export_file))
+    folder = at.removesuffix("/" + bootstrap.INSTALL_RECORD)
+
+    assert deploy.read_record(client, at) == json.loads(ws.files[at])
+    assert deploy.install_record(client, folder, "prod", kit["anchor"], kit["commit"]) == at
+    with pytest.raises(SystemExit, match=f"started by release {kit['anchor']}"):
+        deploy.install_record(client, folder, "prod", OLD, "c" * 40)
+
+
+def test_reopen_writes_the_record_cap_deploy_reads(kit):
+    deploy = kit["deploy"]
+    assert bootstrap.INSTALL_RECORD_FIELDS == deploy.RECORD_FIELDS
+    assert (bootstrap.REOPENED, bootstrap.REOPEN_ENTRY) == (deploy.REOPENED, deploy.REOPEN_ENTRY)
+    assert "reopen" in bootstrap.MODES
+
+
+def test_a_record_reopen_would_write_that_cap_deploy_wouldnt_read_isnt_written(ws, kit):
+    """A user with no name (the SDK's User.user_name is optional): the history entry's by wouldn't be text."""
+    at = partway(ws, kit)
+    out, _ = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table=INSTALL_TRACE)
+    before = ws.files[at]
+    with pytest.raises(bootstrap.Stop, match="wouldn't be one cap-deploy reads, so nothing was written"):
+        bootstrap.reopen(ws, SimpleNamespace(user_name=None), "prod", inbox(ws), word(kit), [], out, NOW)
+    assert ws.files[at] == before and imports(ws) == []
+
+
+ENTRY = {"release": OLD, "commit": "c" * 40, "at": "2026-11-24T06:00:00Z", "by": ADMIN}
+
+
+@pytest.mark.parametrize("change", [
+    {},
+    {"reopened_from": [ENTRY]},
+    {"reopened_from": [ENTRY, {**ENTRY, "release": "d" * 64}]},
+    {"note": "x"},
+    {"reopened_from": []},
+    {"reopened_from": ENTRY},
+    {"reopened_from": [{k: v for k, v in ENTRY.items() if k != "by"}]},
+    {"reopened_from": [{**ENTRY, "why": "x"}]},
+    {"reopened_from": [{**ENTRY, "at": 1}]},
+    {"reopened_from": [{**ENTRY, "by": None}]},
+    {"reopened_from": ["a string"]},
+])
+def test_the_notebook_and_cap_deploy_agree_on_which_records_cap_deploy_reads(kit, change):
+    record = {**json.loads(install_record(release=OLD)), **change}
+    files = {"/r": json.dumps(record).encode()}
+    client = SimpleNamespace(workspace=SimpleNamespace(export=lambda path, format=None: SimpleNamespace(
+        content=base64.b64encode(files[path]).decode())))
+    try:
+        kit["deploy"].read_record(client, "/r")
+        cap_deploy_reads = True
+    except SystemExit:
+        cap_deploy_reads = False
+    assert bootstrap.cap_deploys_record(record) is cap_deploy_reads

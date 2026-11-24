@@ -1043,6 +1043,29 @@ def test_a_bootstrap_of_the_recorded_release_goes_on(kit, tools, tmp_path, statu
         assert json.loads(ws.files[RECORD_AT])["started_at"] == "2026-11-23T10:00:00Z"  # finishing keeps when it started
 
 
+# PR-4b-3: the bootstrap notebook's reopen re-points a started record to another release and appends what it named.
+REOPENED = [{"release": OTHER_RELEASE, "commit": "e" * 40, "at": "2026-11-24T06:00:00Z", "by": "admin@example.invalid"}]
+
+
+def test_a_re_pointed_record_goes_on_and_finishing_it_keeps_what_it_named_before(kit, tools, tmp_path, capsys):
+    ws = Workspace({RECORD_AT: record(kit, reopened_from=REOPENED)})
+    rc, _, _ = boot(kit, tools, tmp_path, ws)
+
+    final = json.loads(ws.files[RECORD_AT])
+    assert rc == 0 and final["status"] == "finished" and final["reopened_from"] == REOPENED and final["release"] == kit["anchor"]
+    steps = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert [s.get("reopened") for s in steps if s["step"] == "install_record"] == [1, None]  # shown when read, then finished
+
+
+def test_a_re_pointed_record_still_refuses_another_release(kit, tools, tmp_path):
+    before = record(kit, release=OTHER_RELEASE, reopened_from=REOPENED)
+    ws = Workspace({RECORD_AT: before})
+    runner = installed(kit)
+    with pytest.raises(SystemExit, match="reopen mode"):
+        boot(kit, tools, tmp_path, ws, runner=runner)
+    assert stage_commands(runner) == [] and ws.files[RECORD_AT] == before
+
+
 def test_a_resume_that_doesnt_reach_the_last_stage_leaves_the_record_as_it_is(kit, tools, tmp_path):
     before = record(kit)
     ws = Workspace({RECORD_AT: before})
@@ -1072,8 +1095,12 @@ def test_another_release_or_environment_is_refused_before_any_stage(kit, tools, 
         boot(kit, tools, tmp_path, ws, runner=runner)
 
     assert message in str(refused.value) and RECORD_AT in str(refused.value)
-    if "release" in over:
-        assert "goes through apply mode" in str(refused.value) and f"a workspace admin deletes {RECORD_AT} first" in str(refused.value)
+    if "release" in over:  # a started install is re-pointed (the notebook's reopen), a finished one deleted on purpose
+        assert "goes through apply mode" in str(refused.value)
+        assert ("re-points the record to it with the bootstrap notebook's reopen mode" if over.get("status") != "finished" else
+                "remove this install first (--mode remove), then bootstrap the new one") in str(refused.value)
+        assert "deletes" not in str(refused.value)  # deleting the record leaves check 3 counting the install's schemas
+        assert ("reopen" in str(refused.value)) is (over.get("status") != "finished")
     assert stage_commands(runner) == [] and ws.writes == [] and ws.files[RECORD_AT] == before
 
 
@@ -1107,6 +1134,11 @@ def sdk_error(name):
     ("missing", {}, "isn't an install record cap-deploy wrote"),
     ("extra", {}, "isn't an install record cap-deploy wrote"),
     ("status", {}, "with a status of finished or started"),
+    ("history not a list", {}, "reopened_from isn't what the bootstrap notebook's reopen writes"),
+    ("history empty", {}, "reopened_from isn't what the bootstrap notebook's reopen writes"),
+    ("history entry short", {}, "reopened_from isn't what the bootstrap notebook's reopen writes"),
+    ("history entry extra", {}, "reopened_from isn't what the bootstrap notebook's reopen writes"),
+    ("history entry not text", {}, "reopened_from isn't what the bootstrap notebook's reopen writes"),
     ({}, {"import": "ResourceAlreadyExists"}, "another run wrote the install record"),
     ({}, {"import": "PermissionDenied"}, "can't be written (PermissionDenied)"),
     ({}, {"mkdirs": "PermissionDenied"}, "can't be written (PermissionDenied)"),
@@ -1115,7 +1147,14 @@ def test_a_record_that_cant_be_read_or_written_stops_the_run_before_any_stage(ki
     good = json.loads(record(kit))
     files = {"missing": {RECORD_AT: json.dumps({k: v for k, v in good.items() if k != "commit"}).encode()},
              "extra": {RECORD_AT: json.dumps({**good, "note": "x"}).encode()},
-             "status": {RECORD_AT: json.dumps({**good, "status": "done"}).encode()}}[files] if isinstance(files, str) else files
+             "status": {RECORD_AT: json.dumps({**good, "status": "done"}).encode()},
+             "history not a list": {RECORD_AT: json.dumps({**good, "reopened_from": REOPENED[0]}).encode()},
+             "history empty": {RECORD_AT: json.dumps({**good, "reopened_from": []}).encode()},
+             "history entry short": {RECORD_AT: json.dumps({**good, "reopened_from": [
+                 {k: v for k, v in REOPENED[0].items() if k != "by"}]}).encode()},
+             "history entry extra": {RECORD_AT: json.dumps({**good, "reopened_from": [{**REOPENED[0], "why": "x"}]}).encode()},
+             "history entry not text": {RECORD_AT: json.dumps({**good, "reopened_from": [{**REOPENED[0], "at": 1}]}).encode()},
+             }[files] if isinstance(files, str) else files
     ws = Workspace(files, {k: sdk_error(v) for k, v in fail.items()})
     runner = installed(kit)
     with pytest.raises(SystemExit) as refused:
