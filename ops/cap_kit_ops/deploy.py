@@ -105,6 +105,10 @@ RECORD_STATUSES = {"started", "finished"}
 # The bootstrap notebook's reopen mode re-points a started record to another checked release, and appends what it replaced to this
 # list, which cap-deploy keeps and never writes itself (ops/bootstrap.py REOPENED and REOPEN_ENTRY; a test keeps them equal).
 REOPENED, REOPEN_ENTRY = "reopened_from", {"release", "commit", "at", "by"}
+# When bootstrap first started a Terraform apply for this install (null until then; absent in a record from before cap-deploy kept it).
+# remove mode reads it to tell a Terraform state never written, which it skips, from one lost after an apply, which it stops on.
+TF_APPLY = "terraform_apply_started_at"
+RECORD_OPTIONAL = {REOPENED, TF_APPLY}
 MODULE = "infra/terraform/workspace/modules/bundle-vars"
 TERRAFORM = "infra/terraform/workspace"
 TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
@@ -398,7 +402,8 @@ def change_counts(changes: dict[str, str | None]) -> tuple[dict[str, int], list[
 
 
 def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner,
-                    mode: str = "plan", dry_run: bool = False) -> bool:
+                    mode: str = "plan", dry_run: bool = False, record_at: str | None = None, release: str | None = None,
+                    record: dict | None = None) -> bool:
     """infra/terraform/workspace against the environment's state: init, plan -out, show -json. In bootstrap mode it goes on:
     - **the plan may only create** (or read a data source, or leave a resource alone): the state is a new environment's, so an update,
       delete, replace or forget means it isn't. They're refused before the apply, by address;
@@ -413,7 +418,15 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
       create included.
     - **a coding-agent config already published** and not in state is imported first (docs/quickstart.md step 4's import), and its
       `update` is the one change besides a create the plan may hold, whichever run imported it: the kit's config replaces it
-      (Austin's rule). Nothing else may be updated."""
+      (Austin's rule). Nothing else may be updated.
+    - **the install record** (`record_at`) says an apply started, just before the first one (mark_terraform_apply).
+    In remove mode `record` is the install record read before any stage: with TF_APPLY null, a missing state, or a missing state
+    project, is one Terraform never wrote, and the stage is skipped."""
+    never_applied = record is not None and TF_APPLY in record and record[TF_APPLY] is None
+    if mode == "remove" and never_applied and not project_exists(client):
+        say("terraform_never_applied", ok=True, reason="no state project (core never made it), and the install record says Terraform "
+            "never applied", dry_run=dry_run)
+        return True
     token = mint(client)
     rc, out, err = runner(["databricks", "postgres", "get-endpoint", TFSTATE_ENDPOINT, "-o", "json"], clean_env(bindir, home, host, token), kit)
     if rc:
@@ -499,9 +512,25 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         """remove mode: KEPT_IN_PLACE's addresses out of state (`state rm`, which leaves the objects), then `plan -destroy`, which may
         only delete (or read a data source); that saved plan applied; then the state holds no resource. A dry run lists what each
         would take and changes nothing (a destroy plan can't be made before the state rm: prevent_destroy refuses it)."""
-        present = state_addresses("state_list")
-        if present is None:
+        listed = tf("state_list", ["terraform", "state", "list", "-no-color"])
+        if listed is None:
             return False
+        if listed[0] and "No state file was found!" in listed[1] + listed[2]:
+            if never_applied:
+                say("terraform_never_applied", ok=True, reason="no state was ever written, and the install record says Terraform never "
+                    "applied", dry_run=dry_run)
+                return True
+            when = (record or {}).get(TF_APPLY)
+            say("terraform_state_list", ok=False, tail=scrub(listed[1] + listed[2], listed[3])[-30:], reason=(
+                f"no state, and the install record says an apply started at {when}. If the run stopped before that apply ran, bootstrap "
+                "this release through Terraform, then remove; if the state was lost after it, its objects have no state to remove them by"
+                if when else "no state, and there's no install record that says Terraform never applied (a record from before cap-deploy "
+                "kept that, or none): its objects may exist"))
+            return False
+        if listed[0]:
+            say("terraform_state_list", ok=False, rc=listed[0], tail=scrub(listed[1] + listed[2], listed[3])[-30:])
+            return False
+        present = set(listed[1].split())
         if dry_run:
             resources = sorted(a for a in present if not a.startswith("data.") and ".data." not in a)
             say("terraform_would", state_rm=sorted(a for a in present if kept(a)),
@@ -599,6 +628,8 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         refuse(f"terraform: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
                + f". All of them: {'; '.join(others)}. The state isn't a new environment's (cap_workspace_{environment})")
     creates = {address for address, kind in changes.items() if kind == "create"}
+    if (creates or replaced) and record_at and not mark_terraform_apply(client, record_at, release):
+        return False
     if not creates and not replaced:
         say("terraform_apply", ok=True, skipped="nothing to create")
     elif not apply("apply", plan_file):
@@ -663,6 +694,11 @@ def bundle_remove(bundle: str, kit: Path, target: str, variables: dict, client, 
         return rc, scrub(out + err, [token]), out
 
     root = bundle_root(kit, bundle, variables)
+    if gone(client, root):  # never deployed, or removed already: the CLI's own rule (destroy.go assertRootPathExists), checked here
+        # because validate would make the root first (validate.FilesToSync -> sync.New -> MkdirsByPath(file_path) @v1.26.0)
+        say(f"{bundle}_would_delete" if dry_run else f"{bundle}_destroy", ok=True, root=root, root_exists=False, count=0, keys=[],
+            skipped="no bundle root: never deployed, or removed already")
+        return ""
     if cli(f"{bundle}_validate", "validate", "--strict")[0]:
         return f"{bundle}_validate"
     say(f"{bundle}_validate", ok=True)
@@ -779,9 +815,11 @@ def read_record(client, path: str) -> dict | None:
         record = json.loads(base64.b64decode(content or "", validate=True).decode("utf-8"))
     except ValueError:
         refuse(f"the install record {path} doesn't decode as JSON")
-    if not isinstance(record, dict) or set(record) - {REOPENED} != RECORD_FIELDS or record["status"] not in RECORD_STATUSES:
+    if not isinstance(record, dict) or set(record) - RECORD_OPTIONAL != RECORD_FIELDS or record["status"] not in RECORD_STATUSES:
         refuse(f"{path} isn't an install record cap-deploy wrote: it needs exactly {', '.join(sorted(RECORD_FIELDS))}, with a status of "
-               f"{' or '.join(sorted(RECORD_STATUSES))}, and at most {REOPENED}")
+               f"{' or '.join(sorted(RECORD_STATUSES))}, and at most {' and '.join(sorted(RECORD_OPTIONAL))}")
+    if TF_APPLY in record and not (record[TF_APPLY] is None or isinstance(record[TF_APPLY], str)):
+        refuse(f"{path}'s {TF_APPLY} isn't a time or null")
     history = record.get(REOPENED)
     if REOPENED in record and not (isinstance(history, list) and history and all(
             isinstance(h, dict) and set(h) == REOPEN_ENTRY and all(isinstance(v, str) for v in h.values()) for h in history)):
@@ -821,7 +859,7 @@ def install_record(client, kit_folder: str | None, environment: str, release: st
     record = read_record(client, path)
     if record is None:
         record = {"environment": environment, "release": release, "commit": commit, "status": "started", "started_at": utc_now(),
-                  "finished_at": None}
+                  "finished_at": None, TF_APPLY: None}
         write_record(client, path, record, overwrite=False)
         say("install_record", path=path, status="started", written=True)
         return path
@@ -852,6 +890,21 @@ def finish_record(client, path: str, release: str) -> bool:
         return True
     write_record(client, path, {**record, "status": "finished", "finished_at": utc_now()}, overwrite=True)
     say("install_record", path=path, status="finished", written=True)
+    return True
+
+
+def mark_terraform_apply(client, path: str, release: str) -> bool:
+    """bootstrap, just before its first terraform apply (after the create-only check): the record says an apply started, so a removal
+    that later finds no state can tell a state never written (null) from one lost after an apply. Set once and never cleared; a record
+    from before the field gains it. A stop between this write and the apply makes a removal stop too: the safe side."""
+    record = read_record(client, path)
+    if record is None or record["release"] != release:
+        say("install_record", ok=False, path=path, reason="the record changed during this run: it no longer names this run's release")
+        return False
+    if record.get(TF_APPLY) is None:
+        stamped = utc_now()
+        write_record(client, path, {**record, TF_APPLY: stamped}, overwrite=True)
+        say("install_record", path=path, terraform_apply_started_at=stamped, written=True)
     return True
 
 
@@ -935,9 +988,23 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             refuse("--mode remove never runs on the kit's own dev environment (target dev): it removes an adopter's install")
         say("values", target=target, bundles={b: sorted(v) for b, v in values["vars"].items()})
         if a.mode == "remove":
+            kit_folder = values["vars"].get("core", {}).get("kit_folder")
+            record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
+            record = read_record(client, record_at) if record_at else None
+            if record is not None and record["environment"] != a.env:
+                refuse(f"{record_at} records environment {record['environment']}'s install, and this run is --env {a.env}: remove mode "
+                       "removes only the install its record names")
+            if record is not None and record["release"] != a.release:
+                refuse(f"{record_at}: environment {a.env}'s install is release {record['release']} (commit {record['commit']}), "
+                       f"{record['status']}, and this run's release is {a.release}. remove mode removes an install with the release it "
+                       "was installed with, whose bundles and Terraform match what's there. A started install moves to another release "
+                       "with the bootstrap notebook's reopen first")
+            say("install_record", path=record_at, found=record is not None, **({} if record is None else {
+                "status": record["status"], "terraform": "never applied" if TF_APPLY in record and record[TF_APPLY] is None else
+                f"an apply started at {record[TF_APPLY]}" if record.get(TF_APPLY) else "not recorded"}))
             for stage in REMOVE_ORDER:
                 if stage == "terraform":
-                    ok = terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, "remove", a.dry_run)
+                    ok = terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, "remove", a.dry_run, record=record)
                     failed = "" if ok else "terraform"
                 else:
                     failed = bundle_remove(stage, kit, target, values["vars"].get(stage, {}), client, host, bindir, home, runner, a.dry_run)
@@ -945,8 +1012,6 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                     say("done", ok=False, failed=failed)
                     return 1
             if a.dry_run:
-                kit_folder = values["vars"].get("core", {}).get("kit_folder")
-                record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
                 say("state_project", would_purge=TFSTATE_PROJECT, exists=project_exists(client))
                 say("install_record", would_delete=record_at, exists=bool(record_at) and not gone(client, record_at))
                 say("done", ok=True, dry_run=True, commit=commit, target=target)
@@ -965,7 +1030,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         stages_run = [s for s in STAGES if s in stages]
         for bundle in stages_run:
             if bundle == "terraform":
-                if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode):
+                if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode, record_at=record_at,
+                                       release=a.release):
                     say("done", ok=False, failed="terraform")
                     return 1
                 continue

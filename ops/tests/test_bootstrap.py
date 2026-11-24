@@ -2095,6 +2095,7 @@ def test_reopen_writes_the_record_cap_deploy_reads(kit):
     deploy = kit["deploy"]
     assert bootstrap.INSTALL_RECORD_FIELDS == deploy.RECORD_FIELDS
     assert (bootstrap.REOPENED, bootstrap.REOPEN_ENTRY) == (deploy.REOPENED, deploy.REOPEN_ENTRY)
+    assert bootstrap.TF_APPLY == deploy.TF_APPLY and deploy.RECORD_OPTIONAL == {bootstrap.REOPENED, bootstrap.TF_APPLY}
     assert "reopen" in bootstrap.MODES
 
 
@@ -2124,6 +2125,9 @@ ENTRY = {"release": OLD, "commit": "c" * 40, "at": "2026-11-24T06:00:00Z", "by":
     {"reopened_from": [{**ENTRY, "by": None}]},
     {"reopened_from": ["a string"]},
     {"status": "bogus"},
+    {"terraform_apply_started_at": None},
+    {"terraform_apply_started_at": "2026-11-24T08:00:00Z"},
+    {"terraform_apply_started_at": 1},
     {"commit": 1},  # the one difference, on purpose: reopen shows the commit's first 12 characters, so it must be text
 ])
 def test_the_notebook_and_cap_deploy_agree_on_which_records_cap_deploy_reads(kit, change):
@@ -2138,3 +2142,11 @@ def test_the_notebook_and_cap_deploy_agree_on_which_records_cap_deploy_reads(kit
     except SystemExit:
         cap_deploy_reads = False
     assert bootstrap.cap_deploys_record(record) is (cap_deploy_reads and isinstance(record["commit"], str))
+
+
+def test_reopen_keeps_cap_deploys_terraform_marker(ws, kit):
+    """A record cap-deploy wrote after an apply started: reopen re-points it and keeps terraform_apply_started_at as it was."""
+    at = partway(ws, kit, json.dumps({**json.loads(install_record(release=OLD)), "terraform_apply_started_at": None}).encode())
+    _, results = reopen_run(ws, kit, word(kit))
+    after = json.loads(ws.files[at])
+    assert results["reopen"] == "DONE" and "terraform_apply_started_at" in after and after["terraform_apply_started_at"] is None
