@@ -331,3 +331,41 @@ lists only this run. Likewise for the second proof: only run `1052013675915164` 
 | after the second proof | plan keeper (fresh) | scope | go with changes. Taken: the plan's stale status; a revisit trigger on the alert itself, with a rollback rule and an owner; AGENTS.md's rule list gets the ladder on merge. Not taken, the lead's case: splitting the margin into its own PR. It's one reversible profile line, proved together with the ladder, so splitting would add a proof cycle and a deploy and buy no safety. The Safe wording ("no drop larger than the margin") stands too: Safe is a non-inferiority reading of the interval's low end, which the MDE (80% power to detect a difference) doesn't contradict |
 | 2026-11-23 evening | M17 session | the merge | yes, in writing: "My yes on its merge: once your verifier and coach agree and CI is green, and nothing of mine is deploying dev then" |
 | 2026-11-23 after 0dca0bd | coach | push and draft | not yet: Austin's explicit yes on change 2 and the merge comes first, plus a verifier go on the final state. A draft push for CI is fine; leaving draft and merging wait |
+
+## The 14-night watch, replayed, and the interval half of Worse (2026-11-24)
+Austin: "We don't have time to wait 14 nights, let's quickly simulate this to test the evaluations."
+
+### The replay
+`~/.cap-dev/tmp/m16-lane/sim/sim.py` (SHA-256 prefix 44c454069751) runs gate.py's own `differences`, `stable_failures` and `ladder` (at
+`f40f457`, with the calibrated profile's anchors and `margin: 0.10`) on the 404 trials of the 8 gated Claude Code calibrated runs
+(`harbor_trial_usage`; 0 hack verdicts after the re-scan). It spends no model tokens. It replays nights two ways:
+- **Whole recorded nights:** each run against every set of 3 others, 280 comparisons, so any effect that hits a whole night stays in.
+- **Drawn nights:** each task's trials come from one recorded night chosen per task. 2,000 watches of 14 nights each, every night
+  against the 3 nights before it that didn't alarm, as the gate picks its baseline. Planted regressions then remove passes from one
+  night, compared with 3 unchanged nights.
+
+| | As merged (`f40f457`) | With the fix below |
+|---|---|---|
+| Whole recorded nights: alarms (Broken or Worse) | 3 of 280 | 0 of 280 |
+| Drawn unchanged nights: alarm rate per night | 0.79% to 1.13% (by seed) | 0% |
+| 14-night watches with at least one false alarm | 12% | 0% |
+| A task that always passes failing every trial | 100% caught (Broken) | the same |
+| Three strong tasks halved | 88% | 88% |
+| Every task 10% / 20% / 40% worse | 43% / 82% / 99.7% | 42% / 82% / 99.7% |
+| Four usual passers mostly failing (the verifier's M1 shape) | 82% | 82% |
+
+**Every false alarm was Worse by "the whole interval below 0"**, never by the sign-flip test (172 of 20,000 drawn nights). On every one,
+the same four tasks had dipped: those the suite almost never passes (adaptive-rejection-sampler 25%, dna-insert 5%, polyglot-c-py
+8%, polyglot-rust-c 5%). With six unchanged tasks pinning the spread, four one-pass dips put the interval just below 0 for a mean
+drop of about 3 points.
+
+### The fix (this branch)
+The interval half of Worse now also needs the drop to be at least the margin (`BIG_DROP`, 10 points, without one). With 5 or more
+differing tasks the sign-flip test catches a consistent drop before this rule, so nothing is lost there. The verifier's M1 case
+(4 of 10 tasks from passing to failing, a 40-point drop) stays Worse. That case is `test_ladder_worse_when_the_interval_is_wholly_below_zero`;
+`test_ladder_small_dips_on_near_zero_tasks_are_not_worse` is new.
+
+### Expectations for the Databricks re-gate, committed before it
+The same ten gated calibrated runs, print-only, with this branch's wheel, against the second and third proofs' baselines. None of
+the ten read Worse under `f40f457`, so every rung, `verdict` and number equals the second and third proofs, line for line in
+each card.
