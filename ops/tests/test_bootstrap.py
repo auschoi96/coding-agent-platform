@@ -124,7 +124,12 @@ class Workspace:
         self.workspace = SimpleNamespace(export=self.export_file, import_=self.import_file)
         self.garble_import = False  # the import stores something else than it was given
         self.fail_jobs_list = False
-        self.tables = SimpleNamespace(list=self.list_tables, get=self.table)
+        self.tables = SimpleNamespace(list=self.list_tables, get=self.table,
+                                      exists=lambda full_name: SimpleNamespace(table_exists=full_name in self.known_tables))
+        self.expiry_rows: list[dict] = []  # cap_obs.secret_expiry's rows (append-only), written by the notebook's INSERT
+        self.statements: list[tuple[str, dict]] = []  # every statement the notebook ran, with its parameters
+        self.statement_states = ["SUCCEEDED"]  # the states execute_statement, then get_statement, answer in turn
+        self.statement_execution = SimpleNamespace(execute_statement=self.execute_statement, get_statement=self.get_statement)
         self.missing_models: set[str] = set()
         self.registered_models = SimpleNamespace(get=self.model)
         self.refused: set[str] = set()  # API families that answer PermissionDenied
@@ -185,6 +190,25 @@ class Workspace:
         made = [(k.split(".")[1], v) for k, v in self.owners.items() if k.startswith(catalog_name + ".")]
         listed = [("information_schema", "System user"), ("default", "catalog-owner")] + made + self.extra_schemas.get(catalog_name, [])
         return [SimpleNamespace(name=n, owner=o) for n, o in listed]
+
+    def execute_statement(self, statement, warehouse_id, wait_timeout, parameters):
+        assert warehouse_id == "wh1" and wait_timeout == "50s"
+        params = {p.name: p.value for p in parameters}
+        self.statements.append((statement, params))
+        rows = None
+        if statement.startswith("SELECT count(*) FROM IDENTIFIER(:tbl)"):
+            rows = [[str(sum(1 for r in self.expiry_rows if r["secret_id"] == params["secret_id"]))]]
+        elif statement.startswith("INSERT INTO IDENTIFIER(:tbl)"):
+            self.expiry_rows.append({k: v for k, v in params.items() if k != "tbl"})
+        self.statement_rows = rows
+        return self.get_statement("s1")
+
+    def get_statement(self, statement_id):
+        from databricks.sdk.service.sql import StatementState
+        state = self.statement_states.pop(0) if len(self.statement_states) > 1 else self.statement_states[0]
+        error = SimpleNamespace(message="[TABLE_OR_VIEW_NOT_FOUND] a line\nmore") if state == "FAILED" else None
+        return SimpleNamespace(statement_id=statement_id, status=SimpleNamespace(state=StatementState(state), error=error),
+                               result=SimpleNamespace(data_array=self.statement_rows) if state == "SUCCEEDED" else None)
 
     def list_tables(self, catalog_name, schema_name):
         return [SimpleNamespace(full_name=t) for t in sorted(self.known_tables) if t.startswith(f"{catalog_name}.{schema_name}.")]
@@ -1849,6 +1873,62 @@ def installed_job(ws, kit, **widgets):
     return run(ws, mode="install", release=kit["anchor"], source=notebook(kit), **widgets)
 
 
+# Clean room 4a: nothing recorded the bootstrap's mint of cap-trial's secret in cap_obs.secret_expiry, so the command center showed
+# "No secret recorded yet" and would never warn before it ran out.
+EXPIRY = f"{CATALOG}.cap_obs.secret_expiry"
+
+
+def test_a_first_prepare_says_the_expiry_waits_for_install(ws, kit):
+    out, results = prepared(ws, kit)
+    assert results["secret expiry"] == "INFO" and "doesn't exist yet" in next(r["detail"] for r in out["rows"] if r["step"] == "secret expiry")
+    assert ws.statements == [] and ws.expiry_rows == []
+
+
+def test_prepare_records_cap_trials_secret_once_the_table_exists_and_only_once(ws, kit):
+    prepared(ws, kit)  # mints the secret; the table isn't there yet
+    ws.known_tables.add(EXPIRY)  # Terraform made it at install
+    out, results = prepared(ws, kit)
+    minted = next(iter(ws.sp_secrets[ws.sps["cap-trial"][0].id]))
+    assert results["secret expiry"] == "DONE" and ws.expiry_rows == [{
+        "application_id": app(ws, "cap-trial"), "secret_id": minted, "expire_time": f"{NOW + timedelta(days=bootstrap.SECRET_DAYS):%Y-%m-%dT%H:%M:%SZ}"}]
+    assert all(minted not in statement and app(ws, "cap-trial") not in statement for statement, _ in ws.statements)  # values as parameters
+    out, results = prepared(ws, kit)
+    assert results["secret expiry"] == "ALREADY" and len(ws.expiry_rows) == 1
+
+
+def test_check_never_records_the_expiry_and_never_holds_install_up(ws, kit):
+    prepared(ws, kit)
+    ws.known_tables.add(EXPIRY)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1",
+                       confirm=bootstrap.confirm_word(kit["anchor"], "prod", CATALOG, ""))
+    assert results["secret expiry"] == "INFO" and ws.expiry_rows == []
+    assert not any(statement.startswith("INSERT") for statement, _ in ws.statements)
+
+
+def test_install_records_the_expiry_after_its_run(ws, kit):
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    ws.known_tables.add(EXPIRY)  # as Terraform makes it during the run; install's own check first shows it missing as INFO
+    record_for(ws, "finished", kit["anchor"])  # what cap-deploy's run leaves (the fake's run writes no record)
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), trace_table=INSTALL_TRACE, confirm="yes",
+                       warehouse="wh1")
+    expiry = [r["result"] for r in out["rows"] if r["step"] == "secret expiry"]
+    assert expiry == ["INFO", "DONE"] and "stopped" not in results and results["deploy result"] == "OK" and len(ws.expiry_rows) == 1
+
+
+def test_a_failed_statement_stops_with_its_state_and_first_line(ws):
+    ws.statement_states = ["FAILED"]
+    with pytest.raises(bootstrap.Stop) as stopped:
+        bootstrap.run_sql(ws, "wh1", "SELECT 1", {}, sleep=lambda s: None)
+    assert "ended FAILED: [TABLE_OR_VIEW_NOT_FOUND] a line" in str(stopped.value) and "more" not in str(stopped.value)
+
+
+def test_a_starting_warehouse_is_waited_for(ws):
+    ws.statement_states = ["PENDING", "RUNNING", "SUCCEEDED"]
+    slept = []
+    assert bootstrap.run_sql(ws, "wh1", "SELECT 1", {}, sleep=slept.append) == [] and slept == [10, 10]
+
+
 def test_install_makes_the_deploy_job_from_the_stored_release(ws, kit):
     out, results = installed_job(ws, kit)
 
@@ -1987,7 +2067,7 @@ def test_install_starts_the_job_waits_for_its_run_and_shows_cap_deploys_steps(ws
 
     steps = [r["step"] for r in out["rows"]]
     assert steps[steps.index("deploy job access") + 1:] == ["deploy run", "deploy start", "deploy core_plan", "deploy core_deploy",
-                                                            "deploy done", "deploy result", "install record"]
+                                                            "deploy done", "deploy result", "install record", "secret expiry"]
     assert results["deploy run"] == "DONE" and results["deploy result"] == "OK" and results["install record"] == "OK"
     assert out["deploy_run"] == 5000 and out["deploy_result"] == "SUCCESS" and [w for w in ws.writes if w[0] == "run now"] == [("run now", 1000)]
     plan = next(r for r in out["rows"] if r["step"] == "deploy core_plan")
