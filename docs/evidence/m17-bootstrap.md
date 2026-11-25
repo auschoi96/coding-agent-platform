@@ -1400,8 +1400,8 @@ Scratch files: `~/.cap-dev/tmp/m17/nbremove-proof/` (`proof.sh`, `reattach.sh`, 
      - the removal started (`400718920077647`, 91 s, SUCCESS: Terraform's 96 destroyed, the project purged, the record removed);
      - `reattach.sh` cancelled the notebook's run while the removal was RUNNING.
   5. **remove again** (`841803427172663`) found no record and stopped with "nothing to remove": the removal had already ended. **That's
-     the gap fixed above:** the run now shows the ended removal. Its proof on a workspace is pending, with release H (below), which
-     replaces step 4 (F's install again).
+     the gap fixed above:** the run now shows the ended removal, proved with release H (below), which replaces step 4 (F's install
+     again).
 - **What the removal left** (`left-after-f-remove.txt`, `grants-after-f-remove.json`, `roots-after-f-remove.txt`), each item on the
   "what stays" row:
   - the four kit SPs and the scratch SP;
@@ -1416,7 +1416,24 @@ Scratch files: `~/.cap-dev/tmp/m17/nbremove-proof/` (`proof.sh`, `reattach.sh`, 
 - **Token scans:** 0 token-like strings in every cap-deploy log.
 - **Release G** = `424855b` (the fix, anchor `2570d64f…`) was prepared (`669877919326189`: G stored, the same rows as F's, no stop).
   The verifier's fixes then changed the code, so G was superseded before its install. It stays stored in `releases/`.
-- **With release H** (the verifier's fixes): steps 2 and 3 again under the same go, on the same scratch workspace. v4 has had no install
-  since step 3's removal. Pending: prepare and install H; remove H with the word, its watch cancelled; remove again, after the removal
-  has ended, which should show it (DONE, the run's own time, the record gone, what stays) and start nothing; then install H again, so
-  v4 is left running H.
+- **With release H** = `392f23d` (the verifier's fixes; anchor `1fe9169c…`): steps 2 and 3 again under the same go, on the same
+  scratch workspace, 2026-11-25. v4 had had no install since step 3's removal.
+  1. **Prepared** (`162259492840283`): the same rows as G's, no stop.
+  2. **Installed by the notebook** (`311718966376003`, Job run `921237334565511`): SUCCESS, "in 330 s" (the run's own time). The
+     record was H's, `finished`.
+  3. **remove, no word** (`36496314692809`): a dry run (`72568573687355`, "in 46 s") through the Job, and its word.
+  4. **The word** (`874598391179355`): the removal started (`1098149007967820`), and `reattach-g.sh` cancelled the notebook's run
+     while the removal was RUNNING (USER_CANCELED). The removal ended SUCCESS: every stage, the project purged, then `install_record`
+     with `removed: true`. The record read back as absent.
+  5. **remove again, after the removal had ended** (`754869553346213`). **The gap is closed:**
+     - "run 1098149007967820, the Job's latest, was the removal of this install: its steps follow";
+     - its steps, then "SUCCESS, in 84 s";
+     - DONE "removed this install, and … is gone", and the "remove leaves" row.
+
+     No run was started: the Job's latest run was the removal before and after.
+  6. **What the removal left:** every bundle root absent (`roots-after-h-remove.txt`), and the catalog's grants equal to F's listing
+     after its removal (`grants-after-h-remove.json`).
+  7. **Installed again** (`468335797504755`, Job run `186249739626901`, "in 289 s"). The record is H's, `finished`. **v4 now runs
+     release H.**
+
+  Token scans: 0 token-like strings in each of H's four cap-deploy logs.
