@@ -1191,7 +1191,9 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
         return
     if not SHA256.fullmatch(anchor):
         core = re.search(r"[0-9a-f]{64}", anchor)
-        stray = f": it has {anchor[:core.start()]!r} before it and {anchor[core.end():]!r} after it" if core and len(anchor) > 64 else ""
+        around = (anchor[:core.start()], anchor[core.end():]) if core and len(anchor) > 64 else None
+        stray = "" if around is None else f": it's {len(anchor)} characters, not 64" if re.search("[0-9a-f]", "".join(around)) else \
+            f": it has {around[0]!r} before it and {around[1]!r} after it"  # a hex stray can't be placed, so only the count
         raise Stop(f"{anchor!r} isn't an anchor{stray}: it's the 64 lowercase hex characters in cap-kit-<sha12>.manifest.sha256 on the "
                    "release page, and nothing else")
     found = find_release(inbox, anchor)

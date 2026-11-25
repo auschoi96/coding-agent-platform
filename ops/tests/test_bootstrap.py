@@ -966,6 +966,8 @@ def test_an_anchor_with_a_stray_character_says_which(ws, kit):
     assert results["stopped"] == "STOP" and "has '' before it and '.' after it" in out["rows"][-1]["detail"]
     out, results = run(ws, release="not an anchor", source=notebook(kit), warehouse="wh1")
     assert results["stopped"] == "STOP" and "before it" not in out["rows"][-1]["detail"]
+    out, results = run(ws, release="f" + kit["anchor"], source=notebook(kit), warehouse="wh1")  # the verifier: a hex stray can't be placed
+    assert results["stopped"] == "STOP" and "it's 65 characters, not 64" in out["rows"][-1]["detail"]
 
 
 def test_an_sp_someone_else_made_stops_it_until_its_id_is_typed(ws, kit):
