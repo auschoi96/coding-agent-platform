@@ -292,7 +292,11 @@ def same_notebook(source: str, kit: Path) -> bool:
     def plain(text: str) -> str:
         lines = text.replace("\r\n", "\n").rstrip("\n").split("\n")
         if len(lines) > 1 and lines[1] == "# /// script" and "# ///" in lines[2:]:
-            del lines[1:lines.index("# ///", 2) + 1]
+            end = lines.index("# ///", 2)
+            inside = lines[2:end]  # only the two lines the UI writes: anything else (dependencies, say) stays, and is compared
+            if len(inside) == 2 and inside[0] == "# [tool.databricks.environment]" and re.fullmatch(r'# environment_version = "[0-9]+"',
+                                                                                                    inside[1]):
+                del lines[1:end + 1]
         cells, cell = [], []
         for line in lines + [CELL]:
             if line != CELL:
@@ -1721,7 +1725,7 @@ if "dbutils" in globals():
 
     try:
         make_widgets(globals()["dbutils"], WorkspaceClient())
-    except Exception as error:  # only its class, as main shows any error: an SDK error's text can carry a response body
+    except Exception as error:  # only its class, stricter than main (which shows a Databricks error's first line): its text can carry a response body
         print(f"STOP     widgets: {type(error).__name__}; main's cell makes them again, and stops the same way if that fails")
 
 # COMMAND ----------

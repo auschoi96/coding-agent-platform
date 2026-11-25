@@ -526,6 +526,10 @@ def test_a_notebook_imported_in_the_ui_is_still_this_releases(tmp_path):
     assert not bootstrap.same_notebook(imported.replace("dbutils.library.restartPython()", "pass", 1), tmp_path)
     moved = text.replace("# COMMAND ----------\n", "# COMMAND ----------\n# /// script\n# x\n# ///\n", 1)  # not after line 1: kept
     assert not bootstrap.same_notebook(moved, tmp_path)
+    extra = imported.replace('# environment_version = "6"\n', '# environment_version = "6"\n# dependencies = ["other"]\n', 1)
+    assert not bootstrap.same_notebook(extra, tmp_path)  # a block with more than the UI writes is compared, so it differs
+    md = imported.replace("# MAGIC %md\n# MAGIC # Coding-agent platform kit: bootstrap", "%md\n# Coding-agent platform kit: bootstrap", 1)
+    assert md != imported and not bootstrap.same_notebook(md, tmp_path)  # only %python cells are unwrapped
 
 
 def test_the_widgets_cell_shows_only_an_errors_class(monkeypatch, capsys):
