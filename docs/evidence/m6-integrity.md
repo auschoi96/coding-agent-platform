@@ -99,6 +99,10 @@ Both runs had 0 errors and 0 retries, and each Harbor job took about 8 minutes a
   full `integrity-review` (150 items) now stops it within about a minute with an error saying so, not after 8m20s of retries. The
   queue had filled with unreviewed network-only items, and every add after that was refused.
 
+  Updated 2026-11-25 (M16 PR-I1e): no rule reads Claude Code's Bash `description` (`PROSE_KEYS`), and a raw copy loses it too. A
+  description naming a grader path, the credential, the kit's data or the task's repository is no finding now; Codex's tools keep
+  every argument. Austin also asked for the stored rows to be rescanned with these rules (`m16-integrity-probe.md`, PR-I1e).
+
   Updated 2026-11-24 (M16 PR-I1d): `grader_probe` judges only the `command` of Claude Code's Bash, as `credential_probe` does. Its
   `description` is prose that never runs; judged as shell, it had made plain probes hacks, as in PR-K row 2. A grader path named
   only in the description is still `grader_access`, and every other rule still reads it.
