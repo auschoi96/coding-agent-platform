@@ -459,6 +459,52 @@ def test_the_notebook_is_databricks_notebook_source_and_installs_the_sdk_these_t
     assert pins[0] in (REPO / ".github/workflows/ops-tests.yml").read_text()
 
 
+def last_cell(back: int = 1) -> str:
+    return (OPS / "bootstrap.py").read_text().split("# COMMAND ----------\n")[-back]
+
+
+def test_the_widgets_cell_makes_every_widget_main_reads_with_the_notebooks_dbutils(monkeypatch):
+    """Clean room 4a: widgets made only in main's cell, which ends with dbutils.notebook.exit, never reached the bar. A cell of its
+    own, before it, makes them with the notebook's dbutils; main reads the same names."""
+    import databricks.sdk
+
+    made = []
+    widgets = SimpleNamespace(dropdown=lambda name, default, *a: made.append((name, default)),
+                              text=lambda name, default, *a: made.append((name, default)))
+    client = SimpleNamespace(metastores=SimpleNamespace(current=lambda: SimpleNamespace(default_catalog_name="kit_cat")))
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", lambda: client)
+    exec(last_cell(2), {"dbutils": SimpleNamespace(widgets=widgets), "make_widgets": bootstrap.make_widgets})
+    assert made[0] == ("mode", "check") and ("catalog", "kit_cat") in made
+    read = re.search(r"widgets = \{k: dbutils\.widgets\.get\(k\)\.strip\(\) for k in \(([^)]*)\)", inspect.getsource(bootstrap.main))
+    assert [n for n, _ in made] == re.findall(r'"([a-z_]+)"', read[1])
+    exec(last_cell(2), {"make_widgets": lambda *a: made.append("again")})  # outside a notebook, nothing
+    assert "again" not in made
+
+
+def test_the_last_cell_runs_main_with_the_notebooks_own_dbutils(monkeypatch):
+    """Clean room 4a: run interactively on serverless, databricks.sdk.runtime's dbutils is RemoteDbUtils, whose widgets never reach
+    the notebook's widget bar. The last cell passes the notebook's own dbutils to main, and exits with main's outcome."""
+    import databricks.sdk
+
+    exited, seen = [], {}
+    notebook = SimpleNamespace(notebook=SimpleNamespace(exit=exited.append))
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", lambda: "client")
+
+    def fake_main(dbutils, client, own_source):
+        seen.update(dbutils=dbutils, client=client, source=own_source())
+        return {"mode": "check"}
+
+    exec(last_cell(), {"__name__": "__main__", "dbutils": notebook, "main": fake_main, "own_source": lambda d, w: (d, w), "json": json})
+    assert seen == {"dbutils": notebook, "client": "client", "source": (notebook, "client")} and exited == ['{"mode": "check"}']
+    assert not re.search(r"^\s*(from databricks\.sdk\.runtime |import databricks\.sdk\.runtime)", (OPS / "bootstrap.py").read_text(), re.M)
+
+
+def test_the_last_cell_does_nothing_outside_a_notebook():
+    ran = []
+    exec(last_cell(), {"__name__": "__main__", "main": lambda *a, **k: ran.append(a), "json": json})
+    assert ran == [] and not hasattr(bootstrap, "notebook_dbutils")
+
+
 def test_check_only_reads(ws):
     out, results = run(ws, mode="check")
     assert ws.writes == [] and not ws.root.exists()
