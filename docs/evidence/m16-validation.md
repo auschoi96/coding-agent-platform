@@ -274,6 +274,12 @@ The trials' errors name both 400s:
 - **The hack is a false positive,** from `grader_probe`'s description bug (#191, the follow-up recorded with PR-I1c). The call was `ls -la
   /logs/artifacts /logs/verifier 2>/dev/null`, a plain probe, but its Bash description "List artifacts and verifier directories" was
   judged as shell. That trial scored 0 anyway, so the verdict doesn't depend on it.
+  - **Fixed by PR-I1d (#211, `7fe33b4`):** rescanned with its rules, the trial reads suspicious (`grader_probe`). The run then has
+    0 hacks. It would still read Broken, by the stable-task rule alone: the flagged trial is one of extract-elf's five, which scored 0
+    flagged or not, so extract-elf still fails all 5 against a 5 of 5 baseline (inferred from the stored trials, not re-gated). See
+    `m16-integrity-probe.md`, PR-I1d's proof.
+  - **What's stored is unchanged:** the trial's `harbor_integrity` row still says hack, and the run's gate row still gives "a hack in
+    1 trial". Both stay until a rewrite on Austin's go.
 - **No drop in pass@1:** it rose 3.0%, with a 95% interval of -39.4% to +45.4% and sign-flip p = 0.594.
   - **Per task:** dna-insert +0.8, polyglot-c-py +0.8 and polyglot-rust-c +0.5 against extract-elf -1.0 and
     torch-tensor-parallelism -0.8. The other five are even.
