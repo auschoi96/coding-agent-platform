@@ -129,7 +129,9 @@ class Workspace:
         self.expiry_rows: list[dict] = []  # cap_obs.secret_expiry's rows (append-only), written by the notebook's INSERT
         self.statements: list[tuple[str, dict]] = []  # every statement the notebook ran, with its parameters
         self.statement_states = ["SUCCEEDED"]  # the states execute_statement, then get_statement, answer in turn
-        self.statement_execution = SimpleNamespace(execute_statement=self.execute_statement, get_statement=self.get_statement)
+        self.cancelled: list[str] = []
+        self.statement_execution = SimpleNamespace(execute_statement=self.execute_statement, get_statement=self.get_statement,
+                                                   cancel_execution=self.cancelled.append)
         self.missing_models: set[str] = set()
         self.registered_models = SimpleNamespace(get=self.model)
         self.refused: set[str] = set()  # API families that answer PermissionDenied
@@ -1896,13 +1898,34 @@ def test_prepare_records_cap_trials_secret_once_the_table_exists_and_only_once(w
     assert results["secret expiry"] == "ALREADY" and len(ws.expiry_rows) == 1
 
 
-def test_check_never_records_the_expiry_and_never_holds_install_up(ws, kit):
+def test_check_runs_no_sql_and_records_nothing(ws, kit):
+    """The verifier: check, reopen and remove must not fail on a warehouse or a grant they don't need."""
     prepared(ws, kit)
     ws.known_tables.add(EXPIRY)
     out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1",
                        confirm=bootstrap.confirm_word(kit["anchor"], "prod", CATALOG, ""))
-    assert results["secret expiry"] == "INFO" and ws.expiry_rows == []
-    assert not any(statement.startswith("INSERT") for statement, _ in ws.statements)
+    assert "secret expiry" not in results and ws.statements == [] and ws.expiry_rows == []
+
+
+def test_a_failure_to_record_is_a_fix_row_and_stops_nothing(ws, kit):
+    prepared(ws, kit)
+    ws.known_tables.add(EXPIRY)
+    ws.statement_states = ["FAILED"]
+    out, results = prepared(ws, kit)
+    assert results["secret expiry"] == "FIX" and "stopped" not in results and "TABLE_OR_VIEW_NOT_FOUND" in next(
+        r["detail"] for r in out["rows"] if r["step"] == "secret expiry")
+
+
+def test_a_table_that_cant_be_checked_is_a_fix_row(ws, kit):
+    prepared(ws, kit)
+
+    def refused(full_name):
+        raise PermissionDenied("a response body about the schema\nmore")
+
+    ws.tables.exists = refused
+    out, results = prepared(ws, kit)
+    detail = next(r["detail"] for r in out["rows"] if r["step"] == "secret expiry")
+    assert results["secret expiry"] == "FIX" and "stopped" not in results and "PermissionDenied" in detail and "more" not in detail
 
 
 def test_install_records_the_expiry_after_its_run(ws, kit):
@@ -1913,7 +1936,7 @@ def test_install_records_the_expiry_after_its_run(ws, kit):
     out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), trace_table=INSTALL_TRACE, confirm="yes",
                        warehouse="wh1")
     expiry = [r["result"] for r in out["rows"] if r["step"] == "secret expiry"]
-    assert expiry == ["INFO", "DONE"] and "stopped" not in results and results["deploy result"] == "OK" and len(ws.expiry_rows) == 1
+    assert expiry == ["DONE"] and "stopped" not in results and results["deploy result"] == "OK" and len(ws.expiry_rows) == 1
 
 
 def test_a_failed_statement_stops_with_its_state_and_first_line(ws):
@@ -1921,6 +1944,20 @@ def test_a_failed_statement_stops_with_its_state_and_first_line(ws):
     with pytest.raises(bootstrap.Stop) as stopped:
         bootstrap.run_sql(ws, "wh1", "SELECT 1", {}, sleep=lambda s: None)
     assert "ended FAILED: [TABLE_OR_VIEW_NOT_FOUND] a line" in str(stopped.value) and "more" not in str(stopped.value)
+
+
+def test_a_statement_still_running_is_cancelled(ws):
+    ws.statement_states = ["RUNNING"]
+    with pytest.raises(bootstrap.Stop) as stopped:
+        bootstrap.run_sql(ws, "wh1", "SELECT 1", {}, sleep=lambda s: None)
+    assert "still RUNNING after 6 min, and is cancelled" in str(stopped.value) and ws.cancelled == ["s1"]
+
+
+def test_the_catalog_is_quoted_in_identifiers_string(ws, kit):
+    prepared(ws, kit)
+    ws.known_tables.add(EXPIRY)
+    prepared(ws, kit)
+    assert {params["tbl"] for _, params in ws.statements} == {f"`{CATALOG}`.cap_obs.secret_expiry"}
 
 
 def test_a_starting_warehouse_is_waited_for(ws):

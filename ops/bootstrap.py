@@ -625,45 +625,58 @@ def run_sql(client, warehouse: str, statement: str, params: dict, sleep=time.sle
     reply = client.statement_execution.execute_statement(
         statement=statement, warehouse_id=warehouse, wait_timeout="50s",
         parameters=[StatementParameterListItem(name=k, value=v, type="STRING") for k, v in params.items()])
+    def state_of(reply):
+        return reply.status.state.value if reply.status and reply.status.state else None
+
     for _ in range(30):  # up to 5 more minutes for a warehouse that's still starting
-        state = reply.status.state.value if reply.status and reply.status.state else None
-        if state not in ("PENDING", "RUNNING"):
+        if state_of(reply) not in ("PENDING", "RUNNING"):
             break
         sleep(10)
         reply = client.statement_execution.get_statement(reply.statement_id)
+    state = state_of(reply)
+    if state in ("PENDING", "RUNNING"):
+        client.statement_execution.cancel_execution(reply.statement_id)
+        raise Stop(f"a statement on warehouse {warehouse} was still {state} after 6 min, and is cancelled")
     if state != "SUCCEEDED":
         error = ((reply.status.error.message if reply.status and reply.status.error else None) or "").splitlines()[:1]
         raise Stop(f"a statement on warehouse {warehouse} ended {state}" + (f": {error[0][:300]}" if error else ""))
     return (reply.result.data_array if reply.result else None) or []
 
 
-def secret_expiry(client, catalog: str, warehouse: str, trial: dict, secret: dict | None, write: bool, rows: list,
-                  sleep=time.sleep) -> None:
+def secret_expiry(client, catalog: str, warehouse: str, trial: dict, secret: dict | None, rows: list, sleep=time.sleep) -> None:
     """cap-trial's secret's expiry in <catalog>.cap_obs.secret_expiry, where the command center warns before it runs out (clean room
     4a: nothing recorded the bootstrap's mint). The admin is in secret_recorders, which Terraform grants MODIFY there; cap-ci can't list
-    an SP's secrets, which only its manager may. The table is Terraform's, made at install: until then this only says so. One row per SP
-    secret, from what trial_secret read: the table is append-only, so a secret already there is ALREADY. Without a write (check, or
-    install's own check first), a missing row is INFO, never TODO, so it never holds install up: install records it at its end."""
+    an SP's secrets, which only its manager may. Only prepare and install's end call it (check, reopen and remove run no SQL). The
+    table is Terraform's, made at install: until then this only says so. One row per SP secret, from what trial_secret read: the table
+    is append-only, so a secret already there is ALREADY. It never stops a run: a failure is a FIX row, and the next prepare tries
+    again."""
     full = f"{catalog}.{EXPIRY_TABLE}"
     if not secret or not secret.get("secret_id"):
         return  # no secret, or one its row already says to rotate
-    if not client.tables.exists(full).table_exists:
-        step(rows, "secret expiry", "INFO", f"{full} doesn't exist yet: install records cap-trial's secret there once Terraform makes it")
-        return
     which = f"cap-trial's secret {secret['secret_id']}, expires {secret['expire_time']}"
-    found = run_sql(client, warehouse, "SELECT count(*) FROM IDENTIFIER(:tbl) WHERE secret_id = :secret_id",
-                    {"tbl": full, "secret_id": secret["secret_id"]}, sleep)
-    if found and int(found[0][0]) > 0:
-        step(rows, "secret expiry", "ALREADY", f"{which}, in {full}")
+    table = "`" + catalog.replace("`", "``") + f"`.{EXPIRY_TABLE}"  # IDENTIFIER's string: the catalog quoted, whatever its name
+    try:
+        if not client.tables.exists(full).table_exists:
+            step(rows, "secret expiry", "INFO", f"{full} doesn't exist yet: install records {which} there once Terraform makes it")
+            return
+        found = run_sql(client, warehouse, "SELECT count(*) FROM IDENTIFIER(:tbl) WHERE secret_id = :secret_id",
+                        {"tbl": table, "secret_id": secret["secret_id"]}, sleep)
+        if found and int(found[0][0]) > 0:
+            step(rows, "secret expiry", "ALREADY", f"{which}, in {full}")
+            return
+        run_sql(client, warehouse, "INSERT INTO IDENTIFIER(:tbl) (checked_at, principal_name, application_id, secret_id, expire_time) "
+                "VALUES (current_timestamp(), 'cap-trial', :application_id, :secret_id, CAST(:expire_time AS TIMESTAMP))",
+                {"tbl": table, "application_id": trial["application_id"], "secret_id": secret["secret_id"],
+                 "expire_time": secret["expire_time"]}, sleep)
+    except Stop as stopped:
+        why = str(stopped)
+    except DatabricksError as error:  # its class and first line, as main shows one
+        why = f"{type(error).__name__}: {(str(error).splitlines() or [''])[0][:300]}"
+    else:
+        step(rows, "secret expiry", "DONE", f"recorded {which}, in {full}, where the command center warns before it runs out")
         return
-    if not write:
-        step(rows, "secret expiry", "INFO", f"{which}, isn't in {full} yet", "install, or prepare, records it.")
-        return
-    run_sql(client, warehouse, "INSERT INTO IDENTIFIER(:tbl) (checked_at, principal_name, application_id, secret_id, expire_time) "
-            "VALUES (current_timestamp(), 'cap-trial', :application_id, :secret_id, CAST(:expire_time AS TIMESTAMP))",
-            {"tbl": full, "application_id": trial["application_id"], "secret_id": secret["secret_id"],
-             "expire_time": secret["expire_time"]}, sleep)
-    step(rows, "secret expiry", "DONE", f"recorded {which}, in {full}, where the command center warns before it runs out")
+    step(rows, "secret expiry", "FIX", f"couldn't record {which} in {full} ({why})",
+         "Run prepare again once that's fixed: it records it. The command center can't warn before it runs out until then.")
 
 
 def identities(client, me, write: bool, catalog: str, env: str, typed_account: str, adopt: set[str], inbox: Path, token_check,
@@ -1208,8 +1221,9 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
             waiting = step1_access(client, me, write, catalog, record["service_principals"]["cap-ci"]["application_id"], trace,
                                    widgets["confirm"], word, rows)
             env_inputs(client, me, write, catalog, env, record, widgets, checked["kit"], inbox, rows, result, waiting, word)
-            secret_expiry(client, catalog, result["warehouse"], record["service_principals"]["cap-trial"], result.get("trial_secret"),
-                          write, rows)
+            if write:  # prepare; install records it at its end. check, reopen and remove run no SQL
+                secret_expiry(client, catalog, result["warehouse"], record["service_principals"]["cap-trial"],
+                              result.get("trial_secret"), rows)
 
 
 def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, wheel_name: str) -> dict:
@@ -1337,7 +1351,7 @@ def install_job(client, me, catalog: str, env: str, inbox: Path, rows: list, res
                    "above says why")
     trial = (((result.get("identities") or {}).get("service_principals") or {}).get("cap-trial")) or {}
     if result.get("warehouse") and trial.get("application_id"):  # Terraform has made the table by now
-        secret_expiry(client, catalog, result["warehouse"], trial, result.get("trial_secret"), True, rows, sleep)
+        secret_expiry(client, catalog, result["warehouse"], trial, result.get("trial_secret"), rows, sleep)
 
 
 def run_state(run: dict) -> tuple[str, str | None]:
