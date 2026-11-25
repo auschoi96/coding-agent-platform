@@ -41,9 +41,13 @@ on:
 permissions:
   contents: read
 
-# GitHub keeps one running and one pending run per group, and a newer run replaces the pending one, even with cancel-in-progress
-# false (gap 81). So a PR's plan gets its own group: in the deploys' group it replaced a merge's queued deploy. Deploys (push to main,
-# dispatch) keep bundles-dev. With one runner the two still run one at a time; with more, re-run a plan that ran during a deploy.
+# By default (queue: single) a group keeps one running and one pending run, and a newer run replaces the pending one, even with
+# cancel-in-progress false (gap 81). So a PR's plan gets its own group: in the deploys' group it replaced a merge's queued deploy.
+# Deploys (push to main, dispatch) keep bundles-dev and the default on purpose: when merges come close together, the newest
+# deploy replaces an older pending one, and its tree holds both. queue: max would keep every deploy, but GitHub doesn't guarantee
+# their order, and an older one run last would put its tree back. If a deploy was cancelled, dispatch this workflow on main; never
+# re-run an old run, which deploys its own commit. With one runner, plans and deploys run one at a time; with more, re-run a plan
+# that ran during a deploy.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('bundles-pr-{0}', github.event.pull_request.number) || 'bundles-dev' }}
   cancel-in-progress: false

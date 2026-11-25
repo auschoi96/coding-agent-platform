@@ -31,12 +31,17 @@ permissions:
   contents: read
   pull-requests: write
 
-# GitHub keeps one running and one pending run per group, and a newer run replaces the pending one, even with cancel-in-progress
-# false (gap 81). So a PR's plan gets its own group, and can't replace a merge's queued apply. Applies keep terraform-workspace-dev.
-# With one runner the two still run one at a time; with more, a plan during an apply waits on the state lock or fails: re-run it.
+# By default (queue: single) a group keeps one running and one pending run, and a newer run replaces the pending one, even with
+# cancel-in-progress false (gap 81). Here that would leave a merged PR unapplied: each apply applies only its own PR's approved
+# plan. So a PR's plan gets its own group, and queue: max keeps every pending run (up to 100, first in first out), so each merge's
+# apply runs. GitHub doesn't guarantee that order; an apply out of order finds a plan that isn't its PR's approved one and refuses,
+# so nothing wrong applies: re-run the refused applies in merge order. A PR plan that ran while a merge's apply was still pending
+# shows that merge's changes too: re-run it after the apply. With more than one runner, a plan during an apply fails on the state
+# lock: re-run it.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('terraform-workspace-pr-{0}', github.event.pull_request.number) || 'terraform-workspace-dev' }}
   cancel-in-progress: false
+  queue: max
 
 env:
   DATABRICKS_HOST: https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com
