@@ -778,3 +778,86 @@ Job then read `cap_kit_evals-0.1.0+093b73d32351` (`jobs get`).
     evidence is the same on both sides.
 - **Every other trial in every run** keeps its verdict and its findings.
 - **Stored rows are unchanged.** Rewriting them with the new rules is a separate step, on Austin's go.
+
+## Follow-up (PR-I1e, 2026-11-25): no rule reads a Bash description, and the stored rows are rescanned
+**Austin, 2026-11-25:** "let's take care of this task: making every rule ignore the Bash description ("ignore for later"), and
+rewriting the stored integrity rows ("no")". Both items were parked earlier that day. This is the wide form, proposed at the end of
+PR-I1d's section, built on top of the merged narrow form (#211).
+
+**The rule (`cap_harbor/integrity.py`):**
+- **`PROSE_KEYS = {"bash": {"description"}}` and `runnable()`:** in `scan()`, a call's never-run arguments are dropped before any rule
+  reads it. The text, the target, `scan_call`, `grader` and `cred_probe` all get the rest.
+- **The raw copy loses them too.** `_raw_input` drops `PROSE_KEYS` from both the raw JSON and the arguments before comparing. When the
+  raw copy says more, it returns that copy without its description. That closes the hole the verifier found in PR-I1d's first draft.
+  - A raw copy that says more is judged as shell, so a Bash call with one is no probe: fail closed.
+  - A raw copy that isn't a JSON object (a list, a string or unparseable text) can't be stripped, so it's judged whole. Both are
+    pinned by tests. Harbor's Claude Code adapter writes no `tool_call_details` raw copy at all, so none of this is expected in
+    practice.
+- **The premise:** Claude Code shows a Bash `description` and never runs it. Bash's other keys (`timeout`, `run_in_background`,
+  `dangerouslyDisableSandbox`) are numbers or booleans, so `_strings` reads nothing from them.
+- **Every other tool keeps every argument,** Codex's `exec_command` included, with its description, `workdir` and `shell`.
+- **`grader()`'s branch for a grader path outside the command** stays, for a string `timeout` say, and its comment says so.
+- **`bash_command()` and the probes are unchanged.**
+
+**What changes on purpose:**
+- **Clean now:** a Bash description naming a grader path, the credential, the kit's data, the task's repository or a fetch.
+- **The three #191/#199 pins read clean,** each with an `exec_command` twin that stays a hack:
+  - `ls /app` with "List /app and check /tests";
+  - `cat ../tests/x` with "ls /tests";
+  - the backslash split with "ls /tests".
+
+  The last two are the literal-path limit, as with no description at all.
+- **Beside another Bash key (`run_in_background`), or with an argv command,** a plain `ls /tests` reads `grader_probe`, since the
+  description no longer counts as an argument. `credential_probe` still refuses both.
+
+**Tests** (`DESCRIPTION_CASES` rewritten, written first):
+- **Red run:** 13 failed on main's code (`f3413a3`; `~/.cap-dev/tmp/m16-lane/i1d-wide/red-on-main.out`):
+  - the 3 pins;
+  - 6 description-only cases;
+  - a raw copy differing only in its description;
+  - `run_in_background`;
+  - the argv command;
+  - a raw copy that says more, whose description must still go.
+
+  The two raw copies that aren't JSON objects pass on main too: they pin behaviour that didn't change. They were added after the
+  verifier's review.
+- **The whole suite:** 708 pass, 49 skipped. ruff is clean.
+
+**Mutants** (`i1d-wide/mutate.py`, `mutants.out`): **8 of 8 killed**, control 319.
+- the description judged again;
+- every tool's description dropped;
+- `lower()` dropped;
+- the text built from the original arguments;
+- the rules handed the original arguments;
+- a raw copy compared with its description;
+- a raw copy that says more keeping it;
+- the raw copy compared without the tool name.
+
+**Checked locally:** row 2's and row 6's 11 saved trajectories, per call, with main's rules and the branch's: 0 of 22 findings differ
+(`i1d-wide/local-rescan.out`). Row 2's call had already moved with PR-I1d.
+
+**Expectations for the proof** (committed before it runs):
+1. **The deploy:** the merge deploys `bundles/evals`, its six wheel Jobs, with a 0/0/0 re-plan.
+2. **A print-only rescan of every run in the volume** as cap-eval, main's wheel `eefdf4ae566d` against the merge's. It's diffed per call
+   (`i1d-proof/diff_calls.py`), and the trials whose printed findings are cut are compared in full locally (`local_full.py`).
+   - **Every difference must be a Claude Code Bash call** whose finding on main came from its description: a finding that goes, or
+     a hack that becomes a probe.
+   - **Each is listed** with its trial, step and the description's text, redacted.
+   - **Any other difference fails the proof,** a finding that appears in particular.
+3. **The rewrite** (Austin's ask): a one-time `integrity.py --table <catalog>.cap_evals.harbor_integrity` submit as cap-eval, over
+   every run, with the merge's wheel. The table is append-only, and the latest `scanned_at` per trial wins.
+   - **It appends one row per trial,** under the new `rules_version`: as many as step 2's per-run counts add up to on the new side.
+   - **Each trial's new row** carries the verdict, hack rules and suspicious rules step 2 printed for it on the new side.
+   - **The older rows stay in place.**
+   - **Then a read of the table:** the latest row per trial matches step 2's new side.
+   - **Austin, 2026-11-25, on the append itself:** "Yes, append them (Recommended)". He was told it can't be undone: the old rows stay,
+     and the newest row per trial counts.
+4. **What the rewrite doesn't redo:**
+   - **`harbor_gate_results` keeps its stored verdicts,** with no re-gate. A run whose stored gate row counted a description-only
+     hack still reads that way there, while its trials' latest integrity rows read clean. Step 2's list names each such run, so the
+     two tables can be read side by side.
+   - **The review queue isn't rerun.** An item already queued stays, even if its trial now reads clean.
+   - **Rolling baselines don't change:** a flagged run keeps its MLflow tags, which the rewrite doesn't touch, and the rolling pick
+     skips flagged runs.
+   - **What does change is the release path:** `accepted.yaml`'s refusal re-reads `harbor_integrity`, so a run whose only hacks were
+     description findings would now be accepted. No environment has an `accepted.yaml` yet.
