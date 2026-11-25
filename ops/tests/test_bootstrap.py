@@ -920,13 +920,13 @@ def test_a_secret_that_fails_its_check_is_deleted_again_and_shown_nowhere(ws, ki
 def test_a_secret_that_cant_be_stored_is_deleted_again_and_shown_nowhere(ws, kit, capsys):
     ready(ws, kit)
     ws.fail_store = True
-    out, results = run(ws, release=kit["anchor"], source=notebook(kit))
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit), warehouse="wh1")
     assert results["stopped"] == "STOP" and "(InternalError)" in out["rows"][-1]["detail"]
     assert ws.sp_secrets[ws.sps["cap-trial"][0].id] == {}
     printed = capsys.readouterr()
     assert SECRET not in printed.out + printed.err + json.dumps(out)
     ws.fail_store = False
-    _, results = run(ws, release=kit["anchor"], source=notebook(kit))  # the next prepare mints a new one
+    _, results = run(ws, release=kit["anchor"], source=notebook(kit), warehouse="wh1")  # the next prepare mints a new one
     assert results["secret"] == "DONE"
 
 
@@ -949,12 +949,33 @@ def test_a_kept_secret_whose_sp_secret_is_gone_is_a_fix(ws, kit):
     assert results["grant secret"] == "ALREADY"  # the secret is still there, so its grant is still checked
 
 
+def test_prepare_stops_on_no_warehouse_before_it_makes_any_identity(ws, kit):
+    """Clean room 4a: a missing warehouse stopped the run only after the four SPs, the grants and the secret were made."""
+    ready(ws, kit)
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit))  # no warehouse typed
+    assert results["stopped"] == "STOP" and "type the SQL warehouse" in out["rows"][-1]["detail"]
+    assert not any(ws.sps.values()) and not any(w[0] == "sp secret" for w in ws.writes)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit))  # check only reads, and still lists them
+    assert results.get("sp cap-ci") == "TODO"
+
+
+def test_an_anchor_with_a_stray_character_says_which(ws, kit):
+    """Clean room 4a: an anchor pasted with the sentence's last '.' was refused without saying why."""
+    ready(ws, kit)
+    out, results = run(ws, release=kit["anchor"] + ".", source=notebook(kit), warehouse="wh1")
+    assert results["stopped"] == "STOP" and "has '' before it and '.' after it" in out["rows"][-1]["detail"]
+    out, results = run(ws, release="not an anchor", source=notebook(kit), warehouse="wh1")
+    assert results["stopped"] == "STOP" and "before it" not in out["rows"][-1]["detail"]
+    out, results = run(ws, release="f" + kit["anchor"], source=notebook(kit), warehouse="wh1")  # the verifier: a hex stray can't be placed
+    assert results["stopped"] == "STOP" and "it's 65 characters, not 64" in out["rows"][-1]["detail"]
+
+
 def test_an_sp_someone_else_made_stops_it_until_its_id_is_typed(ws, kit):
     theirs = ws.add_sp("cap-eval", manager="someone@example.invalid")
     out, results = prepared(ws, kit)
     assert results["stopped"] == "STOP" and f"(application ID {theirs.application_id})" in out["rows"][-1]["detail"]
     assert results["sp cap-ci"] == "DONE" and "sp cap-eval" not in results  # created ones are recorded as they're made
-    out, results = run(ws, release=kit["anchor"], source=notebook(kit), adopt=theirs.application_id)
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit), adopt=theirs.application_id, warehouse="wh1")
     assert results["sp cap-eval"] == "ADOPTED" and results["sp cap-ci"] == "ALREADY" and len(ws.sps["cap-eval"]) == 1
     assert record_of(ws)["service_principals"]["cap-eval"] == {"application_id": theirs.application_id, "id": theirs.id}
 
