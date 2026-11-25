@@ -505,6 +505,47 @@ def test_the_last_cell_does_nothing_outside_a_notebook():
     assert ran == [] and not hasattr(bootstrap, "notebook_dbutils")
 
 
+def ui_import(text: str) -> str:
+    """What an import in the workspace UI makes of the notebook, as clean room 4a's export showed: an environment block after the first
+    line, the %python restart cell made a plain cell, and no last newline."""
+    lines = text.split("\n")
+    lines[1:1] = ["# /// script", "# [tool.databricks.environment]", '# environment_version = "6"', "# ///"]
+    joined = "\n".join(lines)
+    assert joined.count("# MAGIC %python\n# MAGIC dbutils.library.restartPython()") == 1
+    return joined.replace("# MAGIC %python\n# MAGIC dbutils.library.restartPython()", "dbutils.library.restartPython()").rstrip("\n")
+
+
+def test_a_notebook_imported_in_the_ui_is_still_this_releases(tmp_path):
+    """Clean room 4a: prepare stopped "this notebook isn't this release's" for the release's own notebook, imported in the UI."""
+    (tmp_path / "ops").mkdir()
+    text = (OPS / "bootstrap.py").read_text()
+    (tmp_path / "ops" / "bootstrap.py").write_text(text)
+    imported = ui_import(text)
+    assert imported != text and bootstrap.same_notebook(imported, tmp_path) and bootstrap.same_notebook(text, tmp_path)
+    assert not bootstrap.same_notebook(imported.replace("DRY_RUN_HOURS = ", "DRY_RUN_HOURS = 1 + ", 1), tmp_path)  # a real change
+    assert not bootstrap.same_notebook(imported.replace("dbutils.library.restartPython()", "pass", 1), tmp_path)
+    moved = text.replace("# COMMAND ----------\n", "# COMMAND ----------\n# /// script\n# x\n# ///\n", 1)  # not after line 1: kept
+    assert not bootstrap.same_notebook(moved, tmp_path)
+    extra = imported.replace('# environment_version = "6"\n', '# environment_version = "6"\n# dependencies = ["other"]\n', 1)
+    assert not bootstrap.same_notebook(extra, tmp_path)  # a block with more than the UI writes is compared, so it differs
+    md = imported.replace("# MAGIC %md\n# MAGIC # Coding-agent platform kit: bootstrap", "%md\n# Coding-agent platform kit: bootstrap", 1)
+    assert md != imported and not bootstrap.same_notebook(md, tmp_path)  # only %python cells are unwrapped
+
+
+def test_the_widgets_cell_shows_only_an_errors_class(monkeypatch, capsys):
+    import databricks.sdk
+
+    def refused():
+        raise PermissionDenied("a response body about the metastore")
+
+    client = SimpleNamespace(metastores=SimpleNamespace(current=refused))
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", lambda: client)
+    widgets = SimpleNamespace(dropdown=lambda *a: None, text=lambda *a: None)
+    exec(last_cell(2), {"dbutils": SimpleNamespace(widgets=widgets), "make_widgets": bootstrap.make_widgets})
+    out = capsys.readouterr().out
+    assert "PermissionDenied" in out and "response body" not in out
+
+
 def test_check_only_reads(ws):
     out, results = run(ws, mode="check")
     assert ws.writes == [] and not ws.root.exists()
