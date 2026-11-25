@@ -186,7 +186,7 @@ function EvalsNow() {
                 ? 'review queue not readable'
                 : reviews.created
                   ? 'integrity-review queue'
-                  : 'nothing queued yet'
+                  : 'nothing queued yet, or not shared with you'
             }
           />
         </div>

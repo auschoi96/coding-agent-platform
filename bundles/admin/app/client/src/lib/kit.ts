@@ -23,7 +23,9 @@ export function useCatalogParams() {
 
 // The integrity-review queue's dataset appears when the review task first queues a trial. Until then review_pending fails on a
 // missing table, which the page can't tell from any other failure: AppKit sends the browser only "Query execution failed".
-// So review_dataset asks information_schema first, and review_pending runs only once the dataset exists.
+// So review_dataset asks information_schema first, and review_pending runs only once the dataset exists. information_schema lists
+// only tables the user holds a privilege on, and the review task grants this one to the integrity reviewers only, so for anyone
+// else it reads as not created: the cards say "or not shared with you".
 export function useReviewQueue() {
   const params = useCatalogParams();
   const dataset = useAnalyticsQuery('review_dataset', params);

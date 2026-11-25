@@ -180,7 +180,7 @@ function Integrity() {
       </Panel>
       <Panel
         title="Integrity review queue"
-        description="Suspicious trials a person marks hack, not hack or unsure"
+        description="Suspicious trials a person marks hack, not hack or unsure. Only the integrity reviewers can read the queue."
         source="cap_evals.integrity_review (the queue's MLflow dataset)"
       >
         {reviews.error ? (
@@ -189,8 +189,8 @@ function Integrity() {
           <Loading />
         ) : !reviews.created || !rv ? (
           <div className="grid grid-cols-2 gap-4">
-            <Stat label="Pending" value={count(0)} tone="good" />
-            <Stat label="All items" value={count(0)} sub="nothing queued yet" />
+            <Stat label="Pending" value={count(0)} />
+            <Stat label="All items" value={count(0)} sub="nothing queued yet, or not shared with you" />
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-4">
