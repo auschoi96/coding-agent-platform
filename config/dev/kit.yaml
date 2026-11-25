@@ -52,9 +52,10 @@ bundles:
     alert_email: "austin.choi@databricks.com"
     integrity_reviewers: "austin.choi@databricks.com"
     session_reviewers: "austin.choi@databricks.com"
-    # The kit's own dev opts in to the daily canary and the after-change eval, and their cost (both ship paused).
-    canary_pause_status: "UNPAUSED"
-    change_eval_pause_status: "UNPAUSED"
+    # Paused, as they ship (Austin, 2026-11-25: dev ran them only for the kit's own development; when a test needs one, it's simulated
+    # with a one-time run instead).
+    canary_pause_status: "PAUSED"
+    change_eval_pause_status: "PAUSED"
 
 terraform:
   # Principals that deploy bundles/evals besides cap-ci, as ACL principal IDs (users/<email>, groups/<name>,

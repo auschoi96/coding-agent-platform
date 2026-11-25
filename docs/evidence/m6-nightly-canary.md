@@ -50,3 +50,17 @@ Item 4 as trimmed by Austin on 2026-11-03, after he asked "why are we making all
 
 ## Not verified here
 The scheduled trigger itself fires at 07:00 UTC after the merge. These runs were started by hand with the same defaults.
+
+## 2026-11-25: dev's nightly and after-change run paused
+Austin's question was whether dev's scheduled runs were for an admin's deploy or only for our development. The answer: in dev, only
+for our development. The kit ships both paused, and an admin turns them on in their own `kit.yaml`. Austin chose "Pause both", and to
+simulate a run with a one-time submit whenever a test needs one. `config/dev/kit.yaml` now sets `canary_pause_status` and
+`change_eval_pause_status` to `"PAUSED"`, so the schedule and the file trigger stay deployed but paused. What follows from that
+(the verifier's read):
+- **The canary-missing alert pauses with the canary,** by design (`alerts.yml`), so a missing nightly raises nothing. The regression
+  and infra-error alerts stay on, with no new runs to read.
+- **The canary views empty out.** The dashboard's canary view and the command center's Overview read the last 7 days
+  (`canary_latest.obo.sql`), so they show nothing about a week after the last nightly (2026-11-25).
+- **Older baselines:** the gate's next manual or one-time run compares with the slot's older runs, and `card.baseline` says so.
+- **A model or config change applied to dev is no longer evaluated by itself.** A proof that needs that runs the regression Job by
+  hand or by a one-time submit.

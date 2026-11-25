@@ -83,6 +83,8 @@ Night 2's nightly (`999841219195645`) is one of them, though its gate read Safe.
   - **The add path isn't exercised by the proof:** no run in the volume has a suspicious trial with a rule other than `network`. The
     call itself is unchanged, and the developer's adds above took 1.3 s.
   - **The command center** (`review_pending.obo.sql`, M17's #214) shows the 172 network-only records as pending until #214 merges.
+    #214 merged as `0598099`.
+  - **With dev's nightly paused, no scheduled run exercises the fix in the Job** (proof step 4).
 
 ## Tests (written first)
 - **`for_review`:**
@@ -153,4 +155,11 @@ Any other outcome fails the proof.
      (`runas-check.out`). Only `--run-ids` (night 2's) and the timeout (1800 s, the Job's is 900) differed;
    - it printed "13 suspicious trials that passed, 13 of them flagged only for network, not queued";
    - it succeeded in 92 s, and the queue still holds 0 (`count-after-proof.out`). **Passed.**
-4. **The next nightly's `review` task:** to be read when it runs, 2026-11-26 07:00Z.
+4. **The next nightly's `review` task: not run, and still open.**
+   - **Amended 2026-11-25** (expectation committed in `acfc5f3`): Austin paused dev's nightly and after-change run ("Pause both"),
+     since they served only the kit's own development, and said to simulate such runs instead. So no nightly will run this step.
+   - **The substitute is step 3:** `review.py` from the deployed wheel, with the Job's arguments, environment and `run_as`. But it
+     ran as a one-time submit, not as the `review` task inside the regression Job, and with a 1800 s timeout against the Job's 900 s.
+   - **The Job-level path stays unproved** until the regression Job's `review` task runs again: a manual run, or a repair of night
+     2's failed task. This session tried that repair (`jobs repair-run`, `rerun_tasks: ["review"]` on `999841219195645`), and auto
+     mode refused it, so it's Austin's to run.
