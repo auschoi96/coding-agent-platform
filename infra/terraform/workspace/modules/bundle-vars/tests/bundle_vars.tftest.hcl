@@ -2,6 +2,7 @@
 # the repository's own bundles/<bundle>/databricks.yml, so a variable a bundle adds without a value fails dev's run below.
 # Dev's values must be exactly what the dev targets set inline before this module (bundles/*/databricks.yml at f9bbcd4): a different
 # value would change dev's deploy. `bundle validate -o json` as cap-ci showed the same resolved variables and resources (2026-11-21).
+# One change since, on purpose: dev's canary_pause_status and change_eval_pause_status are PAUSED (Austin, 2026-11-25, "Pause both").
 
 variables {
   environment = "dev"
@@ -42,9 +43,9 @@ run "dev_gets_the_values_its_targets_had" {
       }
       evals = {
         alert_email              = "austin.choi@databricks.com"
-        canary_pause_status      = "UNPAUSED"
+        canary_pause_status      = "PAUSED"
         catalog                  = "austin_choi_coding_agent_sandbox"
-        change_eval_pause_status = "UNPAUSED"
+        change_eval_pause_status = "PAUSED"
         ci_application_id        = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
         environment              = "dev"
         eval_application_id      = "6928a414-d702-4592-8a7a-d52d0b5cbae7"
