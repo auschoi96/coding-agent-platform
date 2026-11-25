@@ -1414,13 +1414,17 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
     ci_app = cap_ci_of(result)
     record_at = f"{kit_folder_of(inbox, env, ci_app).rstrip('/')}/{INSTALL_RECORD}"
     record, why = install_of(client, record_at, env)
+    name = f"cap-deploy-{env}"
+    jobs = [j for j in jobs_named(client, name) if ((j.get("settings") or {}).get("tags") or {}).get("cap_kit") == "bootstrap"]
     if record is None:
+        ended = ended_removal(client, jobs[0]["job_id"], result["release"]) if len(jobs) == 1 and why.startswith(NO_RECORD) else None
+        if ended:  # the removal ended while the notebook wasn't watching (its session ended, or it was stopped): show how
+            step(rows, "deploy run", "INFO", f"run {ended} removed this install while the notebook wasn't watching: its steps follow")
+            return removed(client, ended, record_at, env, rows, result, clock, sleep)
         raise Stop(f"nothing to remove: {why}" if why.startswith(NO_RECORD) else why)
     rel = record["release"]
     if rel != result["release"]:
         raise Stop(f"the install is release {rel[:12]}: run remove with its anchor (cap-deploy removes only the release its install names)")
-    name = f"cap-deploy-{env}"
-    jobs = [j for j in jobs_named(client, name) if ((j.get("settings") or {}).get("tags") or {}).get("cap_kit") == "bootstrap"]
     if len(jobs) != 1:
         raise Stop(f"{len(jobs)} Jobs named {name} were made by this notebook: there must be one. Run install for this release first")
     job_id = jobs[0]["job_id"]
@@ -1453,6 +1457,21 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
     step(rows, "remove", "TODO", f"run {run_id} listed what removing release {rel[:12]} deletes (above): core's schemas with every table "
          f"in them, the eval history included. Nothing was deleted. To remove it, type `{word}` in confirm and run remove again",
          "Run remove without the word whenever you only want the list: each run makes a new dry run, and retires the last word.")
+
+
+def ended_removal(client, job_id: int, release: str) -> int | None:
+    """The Job's latest run, if it was a removal (not a dry run) of this release: the record is gone because it removed the install,
+    so remove shows that run rather than "nothing to remove". Anything else, None."""
+    latest = ((client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "limit": 1}) or {}).get("runs") or [{}])[0]
+    if not latest.get("run_id"):
+        return None
+    run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": latest["run_id"]}) or {}
+    if run_params(client, run) != REMOVE_GO:
+        return None
+    task = next((t.get("run_id") for t in run.get("tasks") or []), None)
+    logs = ((client.api_client.do("GET", "/api/2.2/jobs/runs/get-output", query={"run_id": task}) or {}).get("logs") or "") if task else ""
+    started = next((o.get("release") for o in deploy_steps(logs) if o["step"] == "start"), None)
+    return latest["run_id"] if started == release else None
 
 
 def dry_run_ok(client, job_id: int, run_id: int, release: str, now: datetime) -> str:

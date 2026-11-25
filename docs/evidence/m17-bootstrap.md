@@ -1301,6 +1301,11 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
   - the published coding-agent config (no DELETE).
 - **Reattach:** if a removal (`dry_run=false`) is already going, remove watches it, then reads the record back. That's how install
   reattaches (#190).
+- **A removal that ended while the notebook wasn't watching is shown** (found in this PR's proof, below). With no record, if the Job's
+  latest run was a removal of this release (its parameters exactly `REMOVE_GO`, its start step naming this release), remove shows that
+  run's steps, reads the record back and lists what stays, rather than "nothing to remove". On v4 the removal ended in 91 s, before
+  the next notebook run had started, so "watch it" alone never showed the admin the result. The coach had asked for "watch it or show
+  it".
 - **From the coach:**
   - **`start_and_watch` is split** into `start_run` (run-now with explicit `job_parameters`) and `watch_run`, rather than taking a
     flag that switches off its stop on a removal. install now starts its run with `BOOTSTRAP_RUN` explicitly.
@@ -1344,16 +1349,37 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
   because the `-k` selection missed its test, and three for want of a test. The tests above were added, and all four were killed on
   the whole file. After the reviews, 2 of 2 more were killed on the narrower gate (`mutants-run-3.txt`).
 
-### Proof
-Pending, on `harness-deployment-v4`, with a go per step. v4 runs E's install (#207's proof). This PR's release is F, and #198's
-release check means F can't remove E's install, so:
-1. remove E's install with E, by a `run-now` of E's Job with Job parameters: the dry run, then the removal;
-2. prepare F, then the notebook's install of F to `finished`;
-3. the notebook's `remove` with F:
-   - the dry run;
-   - a stale `yes`, which only makes a new dry run;
-   - an older dry run's word, which counts for nothing;
-   - the word;
-   - the removal, with the notebook's watch cancelled partway and `remove` run again to reattach (the plan keeper);
-   - the record gone, the roots listing saved (`proof.sh roots`), and a listing of what's left, compared with the "what stays" row;
-4. the notebook's install of F again, so v4 is left running F.
+### Proof (harness-deployment-v4, 2026-11-24/25, as the admin and cap-ci; Austin's go "All four steps"; PR #209)
+Scratch files: `~/.cap-dev/tmp/m17/nbremove-proof/` (`proof.sh`, `reattach.sh`, every run's output, the listings).
+- **The releases:**
+  - E = `d1e1d1d` (anchor `02a76763…`), whose install v4 held;
+  - F = `ecc02c9` (#209's head when the proof began, anchor `f74c827f…`).
+- **1. E's install removed through the Job, by `run-now`** with Job parameters: the dry run (`847289140428635`, 45 s), then the
+  removal (`156580077165450`, 136 s). Each passed #207's check (`job_run`: RUNNING, `mode=remove`, `dry_run` as given). Terraform
+  destroyed 96, the project was purged, the record deleted, and all four roots are absent. That's the first real removal through the Job,
+  which #207 deferred.
+- **2. F prepared** (`81237701651555`, F stored), then **the notebook's install of F** (`852815472873806`, Job run `365459671686098`,
+  296 s). The run started as an explicit bootstrap and its check passed. The record was F's, `finished`.
+- **3. The notebook's `remove` with F:**
+  1. **No word** (`320913915816918`): a dry run (`219556910765597`) through the Job, its would-delete list shown, then the word
+     `remove prod f74c827f1fc9 after dry run 219556910765597`.
+  2. **A stale `yes`** (`157611252727787`): a TODO `confirm` row ("isn't the word for this install's latest dry run"), and a new dry run
+     (`949345025151943`).
+  3. **The first, older word** (`777346921799272`): refused, "run 949345025151943 has run since", and a new dry run (`1039312154296044`).
+  4. **The word for that dry run** (`92322865798352`):
+     - the removal started (`400718920077647`, 91 s, SUCCESS: Terraform's 96 destroyed, the project purged, the record removed);
+     - `reattach.sh` cancelled the notebook's run while the removal was RUNNING.
+  5. **remove again** (`841803427172663`) found no record and stopped with "nothing to remove": the removal had already ended. **That's
+     the gap fixed above:** the run now shows the ended removal. The same path is proved on F's successor, below.
+- **What the removal left** (`left-after-f-remove.txt`, `grants-after-f-remove.json`, `roots-after-f-remove.txt`), each item on the
+  "what stays" row:
+  - the four kit SPs and the scratch SP;
+  - `cap_ops` and `cap_secrets`;
+  - the Job;
+  - cap-ci's four catalog grants;
+  - the scratch SP's add-only `USE_CATALOG`;
+  - the admin's own three privileges;
+  - the published config.
+
+  Every bundle root was gone.
+- **Token scans:** 0 token-like strings in every cap-deploy log.

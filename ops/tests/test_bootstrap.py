@@ -2478,3 +2478,38 @@ def test_remove_needs_the_release_stored(ws, kit):
     out, results = remove_run(ws, kit)
     assert results["stopped"] == "STOP" and "remove needs this release checked and stored" in out["rows"][-1]["detail"]
     assert ws.run_now_params == runs
+
+
+def test_a_removal_that_ended_while_the_notebook_was_away_is_shown(ws, kit):
+    """v4, PR-4b-4's proof: the notebook's watch was cancelled, cap-deploy's removal ended and deleted the record before remove ran
+    again. remove shows that run and what stays, rather than "nothing to remove"."""
+    installed_for_removal(ws, kit)
+    out, _ = remove_run(ws, kit)
+    ws.clock.on_sleep = lambda _s: (_ for _ in ()).throw(KeyboardInterrupt())  # the notebook stops while it watches
+    with pytest.raises(KeyboardInterrupt):
+        remove_run(ws, kit, the_word(out))
+    ws.clock.on_sleep = None
+    removal = max(ws.job_runs)
+    ws.job_runs[removal]["states"] = [("TERMINATED", "SUCCESS")]  # it ended meanwhile, and deleted the record
+    assert not any(f.endswith(RECORD) for f in ws.files)
+    runs = list(ws.run_now_params)
+    out, results = remove_run(ws, kit)
+    assert ws.run_now_params == runs and out["deploy_run"] == removal and results["remove"] == "DONE"
+    assert results["remove leaves"] == "INFO" and "while the notebook wasn't watching" in next(
+        r["detail"] for r in out["rows"] if r["step"] == "deploy run")
+
+
+@pytest.mark.parametrize("latest", ["a dry run", "another release's removal", "a bootstrap"])
+def test_no_record_and_no_removal_of_this_release_is_nothing_to_remove(ws, kit, latest):
+    installed_for_removal(ws, kit)
+    if latest == "a dry run":
+        remove_run(ws, kit)
+    elif latest == "another release's removal":
+        ws.next_run = {"states": [("TERMINATED", "SUCCESS")], "logs": DONE_LOGS.replace("RELEASE", "f" * 64)}
+        out, _ = remove_run(ws, kit)
+        ws.job_runs[max(ws.job_runs)]["params"] = [{"name": k, "value": v} for k, v in bootstrap.REMOVE_GO.items()]
+        ws.job_runs[max(ws.job_runs)]["logs"] = DONE_LOGS.replace("RELEASE", "f" * 64)
+    for f in [f for f in ws.files if f.endswith(RECORD)]:
+        del ws.files[f]
+    out, results = remove_run(ws, kit)
+    assert results["stopped"] == "STOP" and "nothing to remove: no install record at" in out["rows"][-1]["detail"]
