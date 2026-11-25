@@ -57,7 +57,7 @@ class Clock:
     """The watch's clock: sleep() moves it on, and records each wait."""
 
     def __init__(self):
-        self.t, self.waits = 0.0, []
+        self.t, self.waits, self.on_sleep = 0.0, [], None  # on_sleep: what happens elsewhere while the notebook waits
 
     def now(self):
         return self.t
@@ -65,6 +65,8 @@ class Clock:
     def sleep(self, s):
         self.waits.append(s)
         self.t += s
+        if self.on_sleep:
+            self.on_sleep(s)
 
 
 DONE_LOGS = "\n".join([
@@ -113,6 +115,10 @@ class Workspace:
         self.job_runs: dict[int, dict] = {}  # run ID -> the states runs/get answers in turn, the task's run ID and its logs
         self.active_runs: list[dict] = []  # what runs/list with active_only answers
         self.next_run = {"states": [("PENDING", None), ("RUNNING", None), ("TERMINATED", "SUCCESS")], "logs": DONE_LOGS}
+        self.run_now_params: list[dict] = []  # each run-now's job_parameters (PR-4b-4)
+        self.removal_keeps_record = False  # a removal that succeeds but leaves the record (PR-4b-4's read-back)
+        self.removal_fails_after_record = False  # a removal that fails after it deleted the record, which it does last
+        self.now_ms = int(NOW.timestamp() * 1000)  # a run's end_time, as the notebook's clock sees it
         self.clock = Clock()
         self.logs_truncated = False
         self.workspace = SimpleNamespace(export=self.export_file, import_=self.import_file)
@@ -302,18 +308,29 @@ class Workspace:
             self.writes.append(("job reset", body["job_id"]))
             return {}
         if path == "/api/2.2/jobs/runs/list":
+            if query.get("active_only") != "true":  # every run, newest first (PR-4b-4's "the Job's latest run")
+                return {"runs": [{"run_id": i} for i in sorted(self.job_runs, reverse=True)][:int(query.get("limit", 25))]}
             return {"runs": [r for r in self.active_runs if r["job_id"] == query["job_id"]]}
         if path == "/api/2.2/jobs/run-now":
             run_id = 5000 + 2 * len(self.job_runs)
             params = self.deploy_jobs[body["job_id"]]["settings"]["tasks"][0]["python_wheel_task"]["parameters"]
             logs = self.next_run["logs"].replace("RELEASE", params[params.index("--release") + 1])
-            self.job_runs[run_id] = {"states": list(self.next_run["states"]), "logs": logs, "task": run_id + 1}
+            given = body.get("job_parameters") or {}
+            self.job_runs[run_id] = {"states": list(self.next_run["states"]), "logs": logs, "task": run_id + 1, "end": self.now_ms,
+                                     "params": [{"name": k, "value": v} for k, v in given.items()]}
+            self.run_now_params.append(given)
+            succeeds = self.next_run["states"][-1][1] == "SUCCESS"
+            if given.get("mode") == "remove" and given.get("dry_run") == "false" and not self.removal_keeps_record and (
+                    succeeds or self.removal_fails_after_record):
+                for f in [f for f in self.files if f.endswith("/.cap-deploy/install.json")]:
+                    del self.files[f]
             self.writes.append(("run now", body["job_id"]))
             return {"run_id": run_id}
         if path == "/api/2.2/jobs/runs/get":
             r = self.job_runs[query["run_id"]]
             state, code = r["states"].pop(0) if len(r["states"]) > 1 else r["states"][0]
             return {"run_id": query["run_id"], "tasks": [{"run_id": r["task"]}], **({"job_parameters": r["params"]} if "params" in r else {}),
+                    **({"end_time": r["end"]} if r.get("end") else {}), **({"start_time": r["start"]} if r.get("start") else {}),
                     "status": {"state": state, **({"termination_details": {"code": code}} if code else {})}}
         if path == "/api/2.2/jobs/runs/get-output":
             return {"logs": next(r["logs"] for r in self.job_runs.values() if r["task"] == query["run_id"]),
@@ -2289,3 +2306,284 @@ def test_reopen_keeps_cap_deploys_terraform_marker(ws, kit, marker):
     _, results = reopen_run(ws, kit, word(kit))
     after = json.loads(ws.files[at])
     assert results["reopen"] == "DONE" and "terraform_apply_started_at" in after and after["terraform_apply_started_at"] == marker
+
+
+# PR-4b-4: the notebook's remove mode, through cap-deploy-<env> (PR-2a-7).
+
+def installed_for_removal(ws, kit):
+    """This release installed through the notebook's Job (job 1000), and its record finished."""
+    installed_job(ws, kit)
+    record_for(ws, "finished", kit["anchor"])
+
+
+def remove_run(ws, kit, confirm=""):
+    return run(ws, mode="remove", release=kit["anchor"], source=notebook(kit), confirm=confirm, warehouse="wh1", trace_table=INSTALL_TRACE)
+
+
+def the_word(out) -> str:
+    detail = next(r["detail"] for r in out["rows"] if r["step"] == "remove" and r["result"] == "TODO")
+    return re.search(r"type `([^`]+)` in confirm", detail)[1]
+
+
+RECORD = "/.cap-deploy/install.json"
+
+
+def test_install_starts_its_run_as_a_bootstrap_explicitly(ws, kit):
+    installed_job(ws, kit)
+    assert ws.run_now_params == [bootstrap.BOOTSTRAP_RUN]
+
+
+def test_remove_runs_a_dry_run_first_and_gives_a_word_naming_it(ws, kit):
+    installed_for_removal(ws, kit)
+    out, results = remove_run(ws, kit)
+    run_id = out["deploy_run"]
+    assert ws.run_now_params[-1] == bootstrap.REMOVE_DRY and results["remove"] == "TODO" and "stopped" not in results
+    assert the_word(out) == f"remove prod {kit['anchor'][:12]} after dry run {run_id}"
+    assert any(f.endswith(RECORD) for f in ws.files) and "deploy core_plan" in results  # nothing deleted; cap-deploy's steps shown
+
+
+def test_the_word_removes_the_install_and_says_what_stays(ws, kit):
+    installed_for_removal(ws, kit)
+    out, _ = remove_run(ws, kit)
+    out, results = remove_run(ws, kit, the_word(out))
+    assert ws.run_now_params[-1] == bootstrap.REMOVE_GO and results["remove"] == "DONE" and "stopped" not in results
+    assert not any(f.endswith(RECORD) for f in ws.files) and results["remove leaves"] == "INFO"
+    assert "no DELETE" in next(r["detail"] for r in out["rows"] if r["step"] == "remove leaves")
+
+
+@pytest.mark.parametrize("stale", ["yes", "older dry run", "another env", "another release"])
+def test_a_yes_or_a_word_for_another_dry_run_removes_nothing(ws, kit, stale):
+    installed_for_removal(ws, kit)
+    out, _ = remove_run(ws, kit)
+    first = the_word(out)
+    if stale == "older dry run":
+        remove_run(ws, kit)  # a second dry run retires the first word
+    typed = {"yes": "yes", "older dry run": first, "another env": first.replace("remove prod ", "remove staging "),
+             "another release": first.replace(kit["anchor"][:12], "f" * 12)}[stale]
+    out, results = remove_run(ws, kit, typed)
+    assert bootstrap.REMOVE_GO not in ws.run_now_params and ws.run_now_params[-1] == bootstrap.REMOVE_DRY
+    assert any(f.endswith(RECORD) for f in ws.files) and results["confirm"] == "TODO" and results["remove"] == "TODO"
+    assert (f"run {out['deploy_run'] - 2} has run since" in next(r["detail"] for r in out["rows"] if r["step"] == "confirm")) == (
+        stale == "older dry run")
+
+
+def test_a_dry_run_older_than_a_day_stands_for_nothing(ws, kit):
+    installed_for_removal(ws, kit)
+    ws.now_ms -= 25 * 3600 * 1000
+    out, _ = remove_run(ws, kit)
+    out, results = remove_run(ws, kit, the_word(out))
+    assert bootstrap.REMOVE_GO not in ws.run_now_params and "ended more than 24 h ago" in next(
+        r["detail"] for r in out["rows"] if r["step"] == "confirm")
+
+
+def test_a_failed_dry_run_gives_no_word(ws, kit):
+    installed_for_removal(ws, kit)
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": DONE_LOGS}
+    out, results = remove_run(ws, kit)
+    assert results["stopped"] == "STOP" and "didn't succeed" in out["rows"][-1]["detail"] and "remove" not in results
+
+
+def test_a_failed_removal_stops_and_says_so(ws, kit):
+    installed_for_removal(ws, kit)
+    out, _ = remove_run(ws, kit)
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": DONE_LOGS}
+    out, results = remove_run(ws, kit, the_word(out))
+    assert results["stopped"] == "STOP" and "the removal" in out["rows"][-1]["detail"] and "didn't succeed" in out["rows"][-1]["detail"]
+
+
+def test_remove_reattaches_to_a_removal_going(ws, kit):
+    installed_for_removal(ws, kit)
+    params = [{"name": k, "value": v} for k, v in bootstrap.REMOVE_GO.items()]
+    ws.job_runs[4000] = {"states": [("RUNNING", None), ("TERMINATED", "SUCCESS")], "logs": DONE_LOGS.replace("RELEASE", kit["anchor"]),
+                         "task": 4001, "params": params}
+    ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": "RUNNING"}, "job_parameters": params}]
+    runs = list(ws.run_now_params)
+
+    def removed_meanwhile(_s):  # the removal deletes the record last, while the notebook watches
+        for f in [f for f in ws.files if f.endswith(RECORD)]:
+            del ws.files[f]
+    ws.clock.on_sleep = removed_meanwhile
+    out, results = remove_run(ws, kit)
+    assert ws.run_now_params == runs and out["deploy_run"] == 4000 and results["remove"] == "DONE"
+
+
+@pytest.mark.parametrize("gate, says", [
+    ("no record", "nothing to remove: no install record at"),
+    ("another release's record", "the install is release ffffffffffff: run remove with its anchor"),
+    ("the Job names another release", "runs release ffffffffffff, and the install is release"),
+    ("another run going", "run 4000 of cap-deploy-prod is RUNNING: wait for it to end"),
+])
+def test_remove_stops_before_any_run(ws, kit, gate, says):
+    installed_for_removal(ws, kit)
+    if gate == "no record":
+        for f in [f for f in ws.files if f.endswith(RECORD)]:
+            del ws.files[f]
+    elif gate == "another release's record":
+        record_for(ws, "finished", "f" * 64)
+    elif gate == "the Job names another release":
+        params = ws.deploy_jobs[1000]["settings"]["tasks"][0]["python_wheel_task"]["parameters"]
+        params[params.index("--release") + 1] = "f" * 64
+    else:
+        ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": "RUNNING"},
+                           "job_parameters": [{"name": "mode", "value": "bootstrap"}]}]
+    runs = list(ws.run_now_params)
+    out, results = remove_run(ws, kit)
+    assert results["stopped"] == "STOP" and says in out["rows"][-1]["detail"] and ws.run_now_params == runs
+
+
+def test_a_run_queued_while_a_removal_ran_is_a_fix_row():
+    assert bootstrap.step_row({"step": "queued_after", "t": 1, "runs": [6161], "reason": "queued"})[0] == "FIX"
+
+
+def test_a_word_naming_a_failed_dry_run_removes_nothing(ws, kit):
+    installed_for_removal(ws, kit)
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": DONE_LOGS}
+    out, _ = remove_run(ws, kit)
+    failed = out["deploy_run"]
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "SUCCESS")], "logs": DONE_LOGS}
+    out, results = remove_run(ws, kit, bootstrap.remove_word("prod", kit["anchor"], failed))  # typed by hand: no row gave it
+    assert bootstrap.REMOVE_GO not in ws.run_now_params and f"run {failed} is TERMINATED, RUN_EXECUTION_ERROR" in next(
+        r["detail"] for r in out["rows"] if r["step"] == "confirm")
+
+
+def test_a_word_naming_a_run_that_wasnt_a_removal_dry_run_removes_nothing(ws, kit):
+    installed_for_removal(ws, kit)  # the Job's latest run is the install's: a bootstrap
+    out, results = remove_run(ws, kit, bootstrap.remove_word("prod", kit["anchor"], 5000))
+    assert bootstrap.REMOVE_GO not in ws.run_now_params and "run 5000 wasn't a removal's dry run" in next(
+        r["detail"] for r in out["rows"] if r["step"] == "confirm")
+
+
+def test_a_removal_that_leaves_the_record_stops(ws, kit):
+    installed_for_removal(ws, kit)
+    out, _ = remove_run(ws, kit)
+    ws.removal_keeps_record = True
+    out, results = remove_run(ws, kit, the_word(out))
+    assert results["stopped"] == "STOP" and "still reads as a record" in out["rows"][-1]["detail"] and "remove leaves" not in results
+
+
+def test_remove_isnt_held_up_by_a_fix_a_removal_doesnt_need(ws, kit):
+    """The verifier's and plan keeper's case: a trace table left out of the widget makes pre-flight check 14 a FIX, which install refuses
+    and remove only lists."""
+    installed_for_removal(ws, kit)
+    out, results = run(ws, mode="remove", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table="")
+    assert ws.run_now_params[-1] == bootstrap.REMOVE_DRY and results["remove gate"] == "INFO" and "stopped" not in results
+    assert "not needed for a removal" in next(r["detail"] for r in out["rows"] if r["step"] == "remove gate")
+
+
+def test_remove_needs_the_release_stored(ws, kit):
+    installed_for_removal(ws, kit)
+    for f in [f for f in ws.files if f"/{kit['anchor']}/" in f]:
+        del ws.files[f]
+    stored = [p for p in (inbox(ws) / kit["anchor"]).iterdir()] if (inbox(ws) / kit["anchor"]).exists() else []
+    for p_ in stored:
+        p_.unlink()
+    runs = list(ws.run_now_params)
+    out, results = remove_run(ws, kit)
+    assert results["stopped"] == "STOP" and "remove needs this release checked and stored" in out["rows"][-1]["detail"]
+    assert ws.run_now_params == runs
+
+
+def test_a_removal_that_ended_while_the_notebook_was_away_is_shown(ws, kit):
+    """v4, PR-4b-4's proof: the notebook's watch was cancelled, cap-deploy's removal ended and deleted the record before remove ran
+    again. remove shows that run and what stays, rather than "nothing to remove"."""
+    installed_for_removal(ws, kit)
+    out, _ = remove_run(ws, kit)
+    ws.clock.on_sleep = lambda _s: (_ for _ in ()).throw(KeyboardInterrupt())  # the notebook stops while it watches
+    with pytest.raises(KeyboardInterrupt):
+        remove_run(ws, kit, the_word(out))
+    ws.clock.on_sleep = None
+    removal = max(ws.job_runs)
+    ws.job_runs[removal]["states"] = [("TERMINATED", "SUCCESS")]  # it ended meanwhile, and deleted the record
+    ws.job_runs[removal]["start"] = ws.job_runs[removal]["end"] - 91_000
+    assert not any(f.endswith(RECORD) for f in ws.files)
+    runs = list(ws.run_now_params)
+    out, results = remove_run(ws, kit)
+    assert ws.run_now_params == runs and out["deploy_run"] == removal and results["remove"] == "DONE"
+    assert results["remove leaves"] == "INFO" and f"run {removal}, the Job's latest, was the removal of this install" in next(
+        r["detail"] for r in out["rows"] if r["step"] == "deploy run")
+    assert f"run {removal}: SUCCESS, in 91 s" in next(r["detail"] for r in out["rows"] if r["step"] == "deploy result")  # not the watch's 0 s
+
+
+@pytest.mark.parametrize("watched", [True, False])
+def test_a_removal_that_failed_after_deleting_the_record_never_asks_for_a_dry_run(ws, kit, watched):
+    """The verifier's case: cap-deploy deletes the record last, so a removal that failed after that (its read-back, say) left nothing
+    for remove to run, and a dry run can't start without a record. Whether the notebook watched it or finds it later, it says so,
+    shows no DONE and no "remove leaves", and starts nothing."""
+    installed_for_removal(ws, kit)
+    out, _ = remove_run(ws, kit)
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": DONE_LOGS.replace(
+        '{"step": "done"', '{"step": "install_record", "t": 2.5, "ok": false, "path": "p", "removed": true}\n{"step": "done"')}
+    ws.removal_fails_after_record = True
+    out, results = remove_run(ws, kit, the_word(out))
+    failed = max(ws.job_runs)
+    assert ws.run_now_params[-1] == bootstrap.REMOVE_GO and not any(f.endswith(RECORD) for f in ws.files)
+    if not watched:  # the next remove finds the ended run
+        runs = list(ws.run_now_params)
+        out, results = remove_run(ws, kit)
+        assert ws.run_now_params == runs and out["deploy_run"] == failed
+    detail = out["rows"][-1]["detail"]
+    assert results["stopped"] == "STOP" and f"the removal {failed} ended RUN_EXECUTION_ERROR after it had deleted" in detail
+    assert "dry run" not in detail and "remove" not in results and "remove leaves" not in results
+
+
+def test_a_failed_removal_whose_record_went_another_way_doesnt_claim_it_deleted_it(ws, kit):
+    """The verifier's leftover: a removal failed in a stage, leaving the record, which was then deleted by hand. The next remove finds
+    that run but doesn't say it deleted the record, and still asks for no dry run."""
+    installed_for_removal(ws, kit)
+    out, _ = remove_run(ws, kit)
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": DONE_LOGS}
+    remove_run(ws, kit, the_word(out))
+    failed = max(ws.job_runs)
+    for f in [f for f in ws.files if f.endswith(RECORD)]:
+        del ws.files[f]
+    runs = list(ws.run_now_params)
+    out, results = remove_run(ws, kit)
+    detail = out["rows"][-1]["detail"]
+    assert results["stopped"] == "STOP" and out["deploy_run"] == failed and ws.run_now_params == runs
+    assert "but its steps don't show this run deleting it" in detail and "had deleted" not in detail and "dry run" not in detail
+
+
+def test_a_removal_that_failed_with_its_record_left_asks_for_a_dry_run(ws, kit):
+    """The usual failure, in a stage, before the record goes: remove again with a dry run first."""
+    installed_for_removal(ws, kit)
+    out, _ = remove_run(ws, kit)
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": DONE_LOGS}
+    out, results = remove_run(ws, kit, the_word(out))
+    assert any(f.endswith(RECORD) for f in ws.files) and "a dry run first" in out["rows"][-1]["detail"]
+
+
+@pytest.mark.parametrize("latest", ["a dry run", "another release's removal", "a bootstrap", "a removal with no start step",
+                                    "a removal, with two Jobs"])
+def test_no_record_and_no_removal_of_this_release_is_nothing_to_remove(ws, kit, latest):
+    installed_for_removal(ws, kit)
+    if latest == "a dry run":
+        remove_run(ws, kit)
+    elif latest != "a bootstrap":
+        remove_run(ws, kit)  # a dry run, then made a removal of this release (or another's, or with no start step)
+        last = ws.job_runs[max(ws.job_runs)]
+        last["params"] = [{"name": k, "value": v} for k, v in bootstrap.REMOVE_GO.items()]
+        if latest == "another release's removal":
+            last["logs"] = DONE_LOGS.replace("RELEASE", "f" * 64)
+        elif latest == "a removal with no start step":
+            last["logs"] = "\n".join(line for line in last["logs"].splitlines() if '"step": "start"' not in line)
+            assert last["logs"] and '"start"' not in last["logs"]
+        elif latest == "a removal, with two Jobs":
+            ws.deploy_jobs[1001] = {**json.loads(json.dumps(ws.deploy_jobs[1000])), "job_id": 1001}
+    for f in [f for f in ws.files if f.endswith(RECORD)]:
+        del ws.files[f]
+    runs = list(ws.run_now_params)
+    out, results = remove_run(ws, kit)
+    assert results["stopped"] == "STOP" and "nothing to remove: no install record at" in out["rows"][-1]["detail"]
+    assert "deploy run" not in results and ws.run_now_params == runs
+
+
+def test_an_unreadable_record_isnt_taken_for_an_ended_removal(ws, kit):
+    """With the record there but unreadable, the Job's latest run being this release's removal shows nothing: install_of's reason stops
+    the run."""
+    installed_for_removal(ws, kit)
+    remove_run(ws, kit)
+    ws.job_runs[max(ws.job_runs)]["params"] = [{"name": k, "value": v} for k, v in bootstrap.REMOVE_GO.items()]
+    for f in [f for f in ws.files if f.endswith(RECORD)]:
+        ws.files[f] = b"not json"
+    out, results = remove_run(ws, kit)
+    assert results["stopped"] == "STOP" and "deploy run" not in results and "nothing to remove" not in out["rows"][-1]["detail"]
