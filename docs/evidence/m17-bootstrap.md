@@ -1307,8 +1307,10 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
   removal ended in 91 s, before the next notebook run had started, so reattaching alone never showed the admin the result.
 - **A removal that failed after it deleted the record never asks for a dry run** (the verifier). cap-deploy deletes the record last,
   after every stage and the state project, so such a run (its read-back failing, say) left nothing for remove to run, and a dry run
-  can't start without a record. Whether the notebook watched it or finds it later, the stop says so and points at the run. A failure
-  before that, with the record left, still asks for a dry run first.
+  can't start without a record. Whether the notebook watched it or finds it later, the stop says so and points at the run. The claim
+  rests on cap-deploy's own `install_record` step (`removed: true`). Without it, say when the record was deleted by hand or the run's
+  check of the delete was refused, the stop says the record is gone without saying this run deleted it, and still asks for no dry run.
+  A failure in a stage, with the record left, still asks for a dry run first.
 - **The result row gives the run's own time** (`in N s`, from its start and end), not the watch's, which is 0 s for a run that had
   already ended.
 - **From the coach:**
@@ -1364,7 +1366,9 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
   - a removal that failed after deleting the record never asks for a dry run, watched or found later, with no DONE and no "what stays";
   - one that failed with its record left still asks for a dry run first. The fake now deletes the record only for a removal that
     succeeds, unless a test says it failed after.
-- The full ops suite passes locally: 499.
+- **After the verifier's second read:** a failed removal whose record was then deleted by hand is found, but isn't said to have deleted
+  it.
+- The full ops suite passes locally: 500.
 - **Mutation probes** (`~/.cap-dev/tmp/m17/r4b4/mutants.py`, `mutants-run.txt` and `mutants-run-2.txt`): **16 of 16 killed**. Four
   survived the first run (the dry run's success and parameters unchecked, the record not read back, a failed removal passed): one
   because the `-k` selection missed its test, and three for want of a test. The tests above were added, and all four were killed on
@@ -1372,7 +1376,8 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
   on the ended removal (`mutants-run-4.txt`: never shown; any release's shown; a dry run shown as a removal). The verifier then found
   four that survived (an ended removal shown DONE unchecked, the no-record guard dropped, two Jobs taking the first, a missing start
   step counting). After the tests above, `mutants-run-5.txt` killed 9 of 9: those four, the record-gone stop disabled, the run's own
-  time dropped, and the earlier three again on the shared reads. **27 of 27 distinct mutants in all.**
+  time dropped, and the earlier three again on the shared reads. After the second read, `mutants-run-6.txt` killed 2 of 2 (the
+  `install_record` step not checked, either way). **29 of 29 distinct mutants in all.**
 
 ### Proof (harness-deployment-v4, 2026-11-24/25, as the admin and cap-ci; Austin's go "All four steps"; PR #209)
 Scratch files: `~/.cap-dev/tmp/m17/nbremove-proof/` (`proof.sh`, `reattach.sh`, every run's output, the listings).
@@ -1395,8 +1400,8 @@ Scratch files: `~/.cap-dev/tmp/m17/nbremove-proof/` (`proof.sh`, `reattach.sh`, 
      - the removal started (`400718920077647`, 91 s, SUCCESS: Terraform's 96 destroyed, the project purged, the record removed);
      - `reattach.sh` cancelled the notebook's run while the removal was RUNNING.
   5. **remove again** (`841803427172663`) found no record and stopped with "nothing to remove": the removal had already ended. **That's
-     the gap fixed above:** the run now shows the ended removal. It's proved with release G, below, which replaces step 4 (F's install
-     again).
+     the gap fixed above:** the run now shows the ended removal. Its proof on a workspace is pending, with release H (below), which
+     replaces step 4 (F's install again).
 - **What the removal left** (`left-after-f-remove.txt`, `grants-after-f-remove.json`, `roots-after-f-remove.txt`), each item on the
   "what stays" row:
   - the four kit SPs and the scratch SP;

@@ -1509,14 +1509,18 @@ def dry_run_ok(client, job_id: int, run_id: int, release: str, now: datetime) ->
 def removed(client, run_id: int, record_at: str, env: str, rows: list, result: dict, clock, sleep) -> None:
     """The removal's run watched to its end, then the record read back as gone, then what a removal leaves."""
     result["deploy_run"] = run_id
-    how, _ = watch_run(client, run_id, rows, "remove", clock, sleep)
+    how, steps = watch_run(client, run_id, rows, "remove", clock, sleep)
     result["deploy_result"] = how
     record, why = install_of(client, record_at, env)
-    if how != "SUCCESS" and record is None and why.startswith(NO_RECORD):  # cap-deploy deletes it last, after every stage and the
-        # state project, so this run failed after that (its read-back, say): a dry run can't start without a record, so don't ask for one
-        raise Stop(f"the removal {run_id} ended {how} after it had deleted {record_at}, which it does last, after every stage and the "
-                   f"state project: the rows above show its last steps. remove needs a record, so it has nothing left to run: open run "
-                   f"{run_id} to see why it ended so")
+    if how != "SUCCESS" and record is None and why.startswith(NO_RECORD):  # a dry run can't start without a record: never ask for one
+        if any(o["step"] == "install_record" and o.get("removed") is True for o in steps):  # cap-deploy deletes it last, after every
+            # stage and the state project, so this run failed after that (its read-back, say)
+            raise Stop(f"the removal {run_id} ended {how} after it had deleted {record_at}, which it does last, after every stage and "
+                       f"the state project: the rows above show its last steps. remove needs a record, so it has nothing left to run: "
+                       f"open run {run_id} to see why it ended so")
+        raise Stop(f"the removal {run_id} ended {how}, and {record_at} is gone, but its steps don't show this run deleting it (it may "
+                   "have, with its check of the delete refused, or it went another way, by hand say): look at the run and at what's still "
+                   "there before anything else. remove needs a record, so it has nothing to run")
     if how != "SUCCESS":
         raise Stop(f"the removal {run_id} didn't succeed ({how}): the rows above say what it removed and why it stopped. Run remove "
                    "again once it's fixed: a dry run first")

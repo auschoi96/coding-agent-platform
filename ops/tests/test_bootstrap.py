@@ -2511,7 +2511,8 @@ def test_a_removal_that_failed_after_deleting_the_record_never_asks_for_a_dry_ru
     shows no DONE and no "remove leaves", and starts nothing."""
     installed_for_removal(ws, kit)
     out, _ = remove_run(ws, kit)
-    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": DONE_LOGS}
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": DONE_LOGS.replace(
+        '{"step": "done"', '{"step": "install_record", "t": 2.5, "ok": false, "path": "p", "removed": true}\n{"step": "done"')}
     ws.removal_fails_after_record = True
     out, results = remove_run(ws, kit, the_word(out))
     failed = max(ws.job_runs)
@@ -2523,6 +2524,23 @@ def test_a_removal_that_failed_after_deleting_the_record_never_asks_for_a_dry_ru
     detail = out["rows"][-1]["detail"]
     assert results["stopped"] == "STOP" and f"the removal {failed} ended RUN_EXECUTION_ERROR after it had deleted" in detail
     assert "dry run" not in detail and "remove" not in results and "remove leaves" not in results
+
+
+def test_a_failed_removal_whose_record_went_another_way_doesnt_claim_it_deleted_it(ws, kit):
+    """The verifier's leftover: a removal failed in a stage, leaving the record, which was then deleted by hand. The next remove finds
+    that run but doesn't say it deleted the record, and still asks for no dry run."""
+    installed_for_removal(ws, kit)
+    out, _ = remove_run(ws, kit)
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": DONE_LOGS}
+    remove_run(ws, kit, the_word(out))
+    failed = max(ws.job_runs)
+    for f in [f for f in ws.files if f.endswith(RECORD)]:
+        del ws.files[f]
+    runs = list(ws.run_now_params)
+    out, results = remove_run(ws, kit)
+    detail = out["rows"][-1]["detail"]
+    assert results["stopped"] == "STOP" and out["deploy_run"] == failed and ws.run_now_params == runs
+    assert "but its steps don't show this run deleting it" in detail and "had deleted" not in detail and "dry run" not in detail
 
 
 def test_a_removal_that_failed_with_its_record_left_asks_for_a_dry_run(ws, kit):
