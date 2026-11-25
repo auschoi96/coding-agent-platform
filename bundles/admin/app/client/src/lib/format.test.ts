@@ -8,6 +8,7 @@ import {
   missableDrop,
   planCounts,
   ratio,
+  runTiming,
   shortModel,
   verdictTone,
 } from './format';
@@ -63,5 +64,50 @@ describe('format', () => {
     expect(ratio('538', '570')).toBe('94.4%');
     expect(ratio('1', '0')).toBe('—');
     expect(ago('2026-11-11T07:00:00Z', Date.parse('2026-11-11T09:00:00Z'))).toBe('2 h ago');
+  });
+
+  it('times a Job run by its first attempt when it was repaired, not across the wait for the repair', () => {
+    const base = { started_at: '2026-11-25T07:00:07Z', first_ended_at: '2026-11-25T08:08:40Z' };
+    // dev's night-2 nightly: its review task failed at 08:08, and a repair at 16:4x succeeded.
+    expect(
+      runTiming({
+        ...base,
+        last_seen_at: '2026-11-25T16:46:24Z',
+        result_state: 'SUCCEEDED',
+        results: '2',
+        first_result_state: 'ERROR',
+      })
+    ).toEqual({ duration: '1.1 h', state: 'SUCCEEDED', note: 'repaired; first ERROR' });
+    expect(
+      runTiming({
+        ...base,
+        last_seen_at: '2026-11-25T16:00:00Z',
+        result_state: null,
+        results: 1,
+        first_result_state: 'ERROR',
+      })
+    ).toEqual({ duration: '1.1 h', state: 'repairing', note: 'repair running; first ERROR' });
+    expect(
+      runTiming({
+        ...base,
+        last_seen_at: '2026-11-25T08:08:40Z',
+        result_state: 'SUCCEEDED',
+        results: 1,
+        first_result_state: 'SUCCEEDED',
+      })
+    ).toEqual({ duration: '1.1 h', state: 'SUCCEEDED', note: null });
+    expect(
+      runTiming(
+        {
+          started_at: '2026-11-25T07:00:00Z',
+          last_seen_at: '2026-11-25T07:20:00Z',
+          result_state: null,
+          results: 0,
+          first_result_state: null,
+          first_ended_at: null,
+        },
+        '2026-11-25T07:30:00Z'
+      )
+    ).toEqual({ duration: '30 min so far', state: 'running', note: null });
   });
 });

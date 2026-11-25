@@ -8,15 +8,15 @@ import {
   useAnalyticsQuery,
 } from '@databricks/appkit-ui/react';
 import { DataState, ExternalLink, Failed, Loading, Panel, Stat, StatusBadge } from '@/components/ui';
-import { NO_PARAMS, useCatalogParams, useKit, workspaceLink } from '@/lib/kit';
+import { NO_PARAMS, useCatalogParams, useKit, useReviewQueue, workspaceLink } from '@/lib/kit';
 import {
   ago,
   conclusionTone,
   count,
-  duration,
   firstReason,
   missableDrop,
   pct,
+  runTiming,
   shortModel,
   signed,
   utc,
@@ -53,30 +53,32 @@ function JobRuns() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {rows.map((r) => (
-                <TableRow key={r.run_id}>
-                  <TableCell>
-                    <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}`)}>{r.job_name}</ExternalLink>
-                  </TableCell>
-                  <TableCell>
-                    <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}/runs/${r.run_id}`)}>
-                      {r.run_id}
-                    </ExternalLink>
-                  </TableCell>
-                  <TableCell>{r.trigger_type}</TableCell>
-                  <TableCell title={utc(r.started_at)}>{ago(r.started_at)}</TableCell>
-                  <TableCell>
-                    {r.result_state
-                      ? duration(r.started_at, r.last_seen_at)
-                      : `${duration(r.started_at, new Date().toISOString())} so far`}
-                  </TableCell>
-                  <TableCell>
-                    <StatusBadge tone={r.result_state ? conclusionTone(r.result_state) : 'neutral'}>
-                      {r.result_state ?? 'running'}
-                    </StatusBadge>
-                  </TableCell>
-                </TableRow>
-              ))}
+              {rows.map((r) => {
+                const t = runTiming(r);
+                return (
+                  <TableRow key={r.run_id}>
+                    <TableCell>
+                      <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}`)}>{r.job_name}</ExternalLink>
+                    </TableCell>
+                    <TableCell>
+                      <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}/runs/${r.run_id}`)}>
+                        {r.run_id}
+                      </ExternalLink>
+                    </TableCell>
+                    <TableCell>{r.trigger_type}</TableCell>
+                    <TableCell title={utc(r.started_at)}>{ago(r.started_at)}</TableCell>
+                    <TableCell title={t.note ? `last activity ${utc(r.last_seen_at)}` : undefined}>
+                      {t.duration}
+                    </TableCell>
+                    <TableCell>
+                      <StatusBadge tone={r.result_state ? conclusionTone(r.result_state) : 'neutral'}>
+                        {t.state}
+                      </StatusBadge>
+                      {t.note && <div className="text-xs text-muted-foreground">{t.note}</div>}
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
             </TableBody>
           </Table>
         )}
@@ -91,7 +93,7 @@ function Gate() {
   return (
     <Panel
       title="Gate verdicts, latest 25 runs"
-      description={`Advisory; each run against the last 3 unflagged runs in the same slot. ${VERDICT_LEGEND}`}
+      description={`Advisory; each run against its baseline: the runs named for it, else the release's accepted runs, else the last 3 unflagged runs in its slot. ${VERDICT_LEGEND}`}
       source="cap_evals.harbor_gate_results (latest row per run)"
     >
       <DataState data={data} loading={loading} error={error} empty="No eval run has been gated yet.">
@@ -151,17 +153,17 @@ function Gate() {
 function Integrity() {
   const params = useCatalogParams();
   const scans = useAnalyticsQuery('integrity_summary', params);
-  const reviews = useAnalyticsQuery('review_pending', params);
+  const reviews = useReviewQueue();
   const quality = useAnalyticsQuery('quality_summary', params);
   const s = scans.data?.[0];
   const q = quality.data?.[0];
-  const rv = reviews.data?.[0];
+  const rv = reviews.row;
   return (
     <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
       <Panel
         title="Integrity, last 7 days"
-        description="A hack counts as a failed trial in the gate; suspicious trials go to review"
-        source="cap_evals.harbor_integrity (latest scan per trial)"
+        description="A hack counts as a failed trial in the gate. Suspicious trials that passed go to review, unless network is their only finding."
+        source="cap_evals.harbor_integrity (latest scan per trial), for trials that started in the last 7 days"
       >
         {scans.error ? (
           <Failed error={scans.error} />
@@ -182,9 +184,14 @@ function Integrity() {
         source="cap_evals.integrity_review (the queue's MLflow dataset)"
       >
         {reviews.error ? (
-          <Failed error={reviews.error} hint="The dataset appears after the first suspicious trial is queued." />
-        ) : reviews.loading || !rv ? (
+          <Failed error={reviews.error} />
+        ) : reviews.loading ? (
           <Loading />
+        ) : !reviews.created || !rv ? (
+          <div className="grid grid-cols-2 gap-4">
+            <Stat label="Pending" value={count(0)} tone="good" />
+            <Stat label="All items" value={count(0)} sub="nothing queued yet" />
+          </div>
         ) : (
           <div className="grid grid-cols-2 gap-4">
             <Stat label="Pending" value={count(rv.pending)} tone={Number(rv.pending) > 0 ? 'warn' : 'good'} />
