@@ -95,8 +95,8 @@ variables:
     description: Who the eval drift alerts notify.
   integrity_reviewers:
     description: >-
-      Comma-separated users assigned to the review queue integrity-review in the eval experiment, which holds every trial with a suspicious
-      integrity finding (evals/harbor/cap_harbor/review.py).
+      Comma-separated users assigned to the review queue integrity-review in the eval experiment, which holds every passed trial with a
+      suspicious integrity finding other than network (evals/harbor/cap_harbor/review.py).
   session_reviewers:
     description: >-
       Comma-separated users assigned to the review queue session-review in the eval experiment, which holds the developer sessions the online
