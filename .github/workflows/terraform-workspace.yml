@@ -31,8 +31,11 @@ permissions:
   contents: read
   pull-requests: write
 
+# GitHub keeps one running and one pending run per group, and a newer run replaces the pending one, even with cancel-in-progress
+# false (gap 81). So a PR's plan gets its own group, and can't replace a merge's queued apply. Applies keep terraform-workspace-dev.
+# With one runner the two still run one at a time; with more, a plan during an apply waits on the state lock or fails: re-run it.
 concurrency:
-  group: terraform-workspace-dev
+  group: ${{ github.event_name == 'pull_request' && format('terraform-workspace-pr-{0}', github.event.pull_request.number) || 'terraform-workspace-dev' }}
   cancel-in-progress: false
 
 env:
