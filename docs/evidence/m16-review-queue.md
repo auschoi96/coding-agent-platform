@@ -137,3 +137,20 @@ Night 2's nightly (`999841219195645`) is one of them, though its gate read Safe.
 4. **The next nightly's `review` task:** it succeeds.
 
 Any other outcome fails the proof.
+
+## Proof: steps 1 to 3 **passed** (2026-11-25); step 4 is read when the nightly lands
+#215 merged as `70e86ee`, with the team's go and green CI. M17 was messaged before the merge.
+1. **The deploy** (bundles run `45652740563`): evals 0/6/0, the six wheel Jobs, now on `cap_kit_evals-0.1.0+eefdf4ae566d`. The
+   required re-plan was 0/0/0 in all four bundles. **Passed.**
+2. **The cleanup**, as the developer, with Austin's "Yes, as developer (Recommended)" (`review-timeout/cleanup.py`, `cleanup.out`):
+   - before it, 150 items, all PENDING, every one a record of the 172 network-only records in the dataset;
+   - 150 removed, 0 kept;
+   - after it, 0 items.
+
+   The dataset still holds its 172 records (`dataset-after-cleanup.out`). **Passed.**
+3. **The one-time submit as cap-eval** (`492111672590555`, `proof-run-id.txt`; `submit-review-proof.json`, `proof-review.out`):
+   - `review.py` ran from the deployed wheel, with the regression Job's own `review` arguments and environment, and its `run_as`
+     (`runas-check.out`). Only `--run-ids` (night 2's) and the timeout (1800 s, the Job's is 900) differed;
+   - it printed "13 suspicious trials that passed, 13 of them flagged only for network, not queued";
+   - it succeeded in 92 s, and the queue still holds 0 (`count-after-proof.out`). **Passed.**
+4. **The next nightly's `review` task:** to be read when it runs, 2026-11-26 07:00Z.
