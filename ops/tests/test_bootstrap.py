@@ -1927,6 +1927,14 @@ def test_a_table_that_cant_be_checked_is_a_fix_row(ws, kit):
     detail = next(r["detail"] for r in out["rows"] if r["step"] == "secret expiry")
     assert results["secret expiry"] == "FIX" and "stopped" not in results and "PermissionDenied" in detail and "more" not in detail
 
+    def cut(full_name):
+        raise ConnectionError("a body about the network")
+
+    ws.tables.exists = cut
+    out, results = prepared(ws, kit)
+    detail = next(r["detail"] for r in out["rows"] if r["step"] == "secret expiry")
+    assert results["secret expiry"] == "FIX" and "stopped" not in results and "ConnectionError" in detail and "body" not in detail
+
 
 def test_install_records_the_expiry_after_its_run(ws, kit):
     ws.known_tables.add(INSTALL_TRACE)

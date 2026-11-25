@@ -672,6 +672,8 @@ def secret_expiry(client, catalog: str, warehouse: str, trial: dict, secret: dic
         why = str(stopped)
     except DatabricksError as error:  # its class and first line, as main shows one
         why = f"{type(error).__name__}: {(str(error).splitlines() or [''])[0][:300]}"
+    except Exception as error:  # anything else (a network error, say): its class only, as main shows one
+        why = type(error).__name__
     else:
         step(rows, "secret expiry", "DONE", f"recorded {which}, in {full}, where the command center warns before it runs out")
         return
