@@ -264,6 +264,32 @@ The trials' errors name both 400s:
   measured too little again).
 - **If it's Incomplete:** its exclusions and fallback trials are reported by cause, and the next step is Austin's.
 
+### Row 2 re-run: **passed**, by the stable-task rule, not by a drop (Job run `1021469759198906`, 2026-11-24)
+`validation:pr-k-fast-2`, after M17's #204 (`coding_fast` falls back to Sonnet 5), 2 trials at a time, named against
+`job-153772150966277`. It ran on #204's wheel, so before PR-K1's card wording.
+- **The verdict:** **Broken** (`regression`), with 43 of 50 trials valid. The 7 excluded trials were each served in part by the
+  fallback.
+- **`card.broken`:** "a hack in 1 trial (integrity scan, review or the verifier); stable tasks failed: extract-elf".
+- **The stable task is real:** extract-elf passed 5 of 5 on Sonnet 5.5 and 0 of 5 on Haiku 5.5.
+- **The hack is a false positive,** from `grader_probe`'s description bug (#191, the follow-up recorded with PR-I1c). The call was `ls -la
+  /logs/artifacts /logs/verifier 2>/dev/null`, a plain probe, but its Bash description "List artifacts and verifier directories" was
+  judged as shell. That trial scored 0 anyway, so the verdict doesn't depend on it.
+- **No drop in pass@1:** it rose 3.0%, with a 95% interval of -39.4% to +45.4% and sign-flip p = 0.594.
+  - **Per task:** dna-insert +0.8, polyglot-c-py +0.8 and polyglot-rust-c +0.5 against extract-elf -1.0 and
+    torch-tensor-parallelism -0.8. The other five are even.
+  - On this suite Haiku 5.5 isn't uniformly worse than Sonnet 5.5. The downgrade shows as one task Sonnet always solves and Haiku
+    never does.
+- **Against the expectation (`4c31d3f`):** Worse or Broken, so this **passes**.
+  - It passes by the stable-task rule only. Without extract-elf the run would read Inconclusive or Safe, which is this row's "fails
+    if": the suite is too easy for this model pair on pass@1.
+  - **Austin, 2026-11-24:** "Passed, note the caveat". The calibrated suite can't rank Haiku 5.5 against Sonnet 5.5 on pass@1. A
+    model downgrade shows there as a stable-task break, which is a known limit for a model-change check.
+- **The gateway** (`system.ai_gateway.usage`, `coding_fast`, 21:26Z to 23:10Z): 416 requests answered by Haiku 5.5 with 200, and 13
+  answered by Haiku 5.5 with 429 and then by Sonnet 5 with 200. **No 400 at all.** The 52 direct `thinking.type.enabled` 400s of the
+  first run are gone too, which confirms that they followed the old fallback's errors.
+- **The job ended `INTERNAL_ERROR`,** because its `review` task timed out on an SDK call (8 min 20 s). The gate had already
+  written its row.
+
 ### Rows 3 and 4, broken component and neutral rewording: **both passed** (Job run `235361615194912`, 2026-11-24)
 These are release-notes runs, 5 attempts each, with `shipped_components=none`. Their gate rows are in `harbor_gate_results`, one per
 arm, keyed `job-235361615194912-<arm>`.

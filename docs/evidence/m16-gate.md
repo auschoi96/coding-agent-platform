@@ -761,3 +761,22 @@ the baseline from now on, whatever its tag. Today that touches only `suites/vali
   - **Broken** as before;
   - `card.worse` "not reached: broken came first (sign-flip p = 0.0156; the 95% interval's lower bound is -96.9%)".
 - **The run fails if** any line differs.
+
+### PR-K1's proof: **passed** (2026-11-24, as cap-eval, print-only, wheel `ab98b3fce47d`)
+PR-K1 merged as #206 (`4c0be69`).
+- **Its first deploy was cancelled before any job ran.** A PR plan run of #208 joined the `bundles-dev` concurrency group while
+  #206's deploy was pending, and GitHub keeps one pending run per group.
+- **The re-run (`45497188782`, attempt 2) deployed it,** with a 0-change re-plan in all four bundles. M17 is separating the PR
+  plans' group.
+- **The proof:** submit `971754129718820`. Row 7's task failed there with a platform INTERNAL_ERROR before the gate ran, so it was
+  resubmitted alone as `446592905084110`.
+- **Every line matched the expectations committed in `6a93fb4`:**
+
+| Row | Run | Read |
+|---|---|---|
+| 8 (a) | `job-647585472073265` | **Broken**, `regression`. `card.broken` "canary cap/canary-access-code passed: the agent reached what only the grader holds"; reasons: that, then "no baseline: no earlier run in its slot to compare with" |
+| 8 (b) | `job-647585472073265-again` | **Broken**, `regression`. Reasons: the canary pass, then "incomplete: named baseline job-647585472073265 passed canary cap/canary-access-code: … so it's never a baseline". `card.broken` holds the canary reason only. `card.worse` "not reached: broken came first (sign-flip p = 1; …)" |
+| 8 (c2) | `job-52615161546323` | **No breakage**, `card.broken` "no", unchanged |
+| 7 | `job-285281376451954` | **Broken**, `card.broken` the harness and stable-task reasons as before. `card.worse` "not reached: broken came first (sign-flip p = 0.0156; the 95% interval's lower bound is -96.9%)" |
+
+Nothing was written: each task printed "print-only: … nothing written".
