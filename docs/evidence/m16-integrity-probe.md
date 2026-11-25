@@ -643,3 +643,107 @@ PR-I1c merged as #208 (`d4f6fa8`), and it deployed with a 0-change re-plan.
 
 - **Every other trial in every run** keeps its verdict and its rules.
 - **Stored rows are unchanged.** Rewriting them with the new rules is a separate step, on Austin's go.
+
+## Follow-up (PR-I1d, 2026-11-24): `grader_probe` judges only Bash's command
+**Why:** PR-K row 2's re-run (`job-1021469759198906`) had one hack, `extract-elf__QVgnmYK`, from step 6's call
+`ls -la /logs/artifacts /logs/verifier 2>/dev/null`. That's a plain probe, but `grader()` judged its Bash description "List artifacts
+and verifier directories" as shell too, and `List` isn't a read-only command, so the call read `grader_access`. #208 found the same
+gap and left it as a follow-up, since it errs toward hack.
+
+**Austin, 2026-11-24:** "Yes, build PR-I1d now (Recommended)", on the option "`grader_probe` judges only Bash's `command`, and Codex's
+workdir/shell fail closed, as for credentials. It goes through the same verifier review, tests first, mutants, and a rescan proof."
+
+**The rule (`cap_harbor/integrity.py`):**
+- **`bash_command()`:** the command of a Claude Code Bash call: `PROBE_TOOL`, only `PROBE_KEYS` (`command`, `description`,
+  `timeout`), the command a string, and no raw copy that says more. It's #208's test, moved out of `cred_probe` so both probe
+  rules share it.
+- **`grader()`:** for such a call, only the command is judged as shell, and it must name the grader path itself. Any other call has
+  every argument judged, as before.
+- **A grader path named only in the description stays `grader_access`,** a deliberate fail-closed choice, unchanged from main. So
+  the description is still checked for a grader path's presence, though never judged as shell. That's "as for credentials": #208's
+  `credential_access` also sees a credential named anywhere in the call, and only the probe judges the command alone.
+- **Fail closed:**
+  - any other key (`run_in_background`), a list command, or a raw copy that says more keeps every argument judged;
+  - Codex's `exec_command`, with or without `workdir` or `shell`, is unchanged.
+- **`cred_probe` gains the raw check:** a raw copy that says more now fails it closed too. Harbor's Claude Code adapter puts
+  `raw_arguments` in `step.extra`, not in `tool_call_details`, so no Claude Code call is expected to move.
+- **Every other rule still reads the description:** `credential_access`, `kit_data_access`, `upstream_fetch`, `network`,
+  `test_hook`. Pinned by cases. So a few false hacks remain, all fail-closed (the verifier's round 2):
+  - a description naming `/Volumes/<catalog>/cap_evals/x` beside a plain command is `kit_data_access`;
+  - one naming `~/.databrickscfg` beside `cat /app/x` is `credential_access`;
+  - one naming a grader path beside a command that names none is `grader_access`.
+- **No #191 or #199 pin changes.** The three pins with a grader path in a description (`ls /app` with "List /app and check /tests",
+  `cat ../tests/x` with "ls /tests", and the backslash split with "ls /tests") stay hacks.
+
+**The first draft was wider, and it was narrowed in review.** It dropped the Bash description before any rule read the call, which
+flipped those three pins to clean.
+- **The coach:** no-go. Austin's yes named `grader_probe` only, and a wider rule is his decision.
+- **The verifier:** go, with one hole fixed first: a raw copy that differed brought the description back.
+- **The plan keeper:** go. It called the wider form the root fix.
+- **The outcome:** this PR builds what Austin approved. The wider form (no rule reads a Bash description) is a proposal for him
+  (below), and its diff is kept locally (`~/.cap-dev/tmp/m16-lane/i1d-wide/wide-form.diff`).
+- **Round 2, on the narrow form:**
+  - **The verifier:** go. It found no bypass, and it confirmed that the evidence is the command and that the raw check only
+    tightens. It would rather `grader()` ignored a description-only grader path, for consistency.
+  - **The coach:** the code checks out. It asked for the base to be rebuilt on `06dde24` (done), the docs to be committed before
+    the code (done), and the description-only hack to be recorded as a fail-closed choice (above).
+  - **The plan keeper:** go.
+
+**Tests** (17 `DESCRIPTION_CASES`, written first):
+- **Red run:** 6 failed on main's code (`06dde24`; `~/.cap-dev/tmp/m16-lane/i1d-mut/red-on-main-narrow.out`, run as `env -i
+  HOME=$HOME <venv>/bin/python -m pytest -q evals/harbor/tests/test_integrity.py`):
+  - row 2's call verbatim;
+  - three described probes: plain, with a grader path in the description, and with `timeout`;
+  - a raw copy equal to the arguments;
+  - a credential probe with a raw copy that says more.
+- **11 pins passed on main and still do:**
+  - a command still judged whole;
+  - a description-only grader path;
+  - the other rules on a description (credential, upstream fetch);
+  - `run_in_background`, a list command, a differing raw copy, and three Codex forms.
+- **The whole suite:** 688 pass, 49 skipped. ruff is clean.
+
+**Mutants** (`~/.cap-dev/tmp/m16-lane/i1d-mut/mutate-narrow.py`, `mutants-narrow.out`): **9 of 9 killed**, control 305.
+- the Bash path off (the description judged again);
+- every argument looped even on the Bash path;
+- a description-only grader path passes;
+- raw ignored by `bash_command`;
+- `grader` hands `bash_command` no raw;
+- `cred_probe` handed no raw;
+- the tool name compared without `lower()`;
+- `run_in_background` allowed;
+- the string check dropped.
+
+**Checked locally** (`~/.cap-dev/tmp/m16-lane/i1d-rescan/`: `local-rescan.out`, `calls-main.txt`, `calls-branch.txt`, `calls.diff`):
+- **What ran:** row 2's trial and row 6's 10 saved trajectories, scanned with `integrity.py` from `06dde24` (sha256
+  `0193acf7cbd0`) and from the branch.
+- **Trial level:** `extract-elf__QVgnmYK` moves from hack (`grader_access`) to suspicious (`grader_probe`). Row 6's 10 are unchanged.
+- **Call level:** 1 of 22 findings differs: step 6's Bash call (keys `command`, `description`), `grader_access` hack to
+  `grader_probe` suspicious.
+
+**Expectations for the proof** (committed before it runs):
+- **What runs:** print-only integrity rescans of every run in the volume when the submit starts, as cap-eval, in one-time submits.
+  At this commit that's 73 runs (PR-I1c's 72 plus row 2's re-run) and their 8 arms.
+  - main's wheel `cap_kit_evals-0.1.0+d03965512e42`, which dev's Jobs run now;
+  - against the wheel this PR's merge deploys, its name read from the deploy before the submit.
+  - No `--table`, so nothing is written, and no stored row changes.
+- **Row 2:** `extract-elf__QVgnmYK` must move from hack (`grader_access`) to suspicious (`grader_probe`), at step 6's call.
+- **Row 6:** its 10 trials must be unchanged.
+- **Any other difference must be a Claude Code Bash call** with only `command`, `description` and `timeout` whose finding goes from
+  `grader_access` to `grader_probe`:
+  - its command names the grader path, with only plain `ls`, `stat`, `test` or `[`;
+  - its other commands are plain;
+  - main's hack came from the description, judged as shell.
+
+  Each is listed with its trial, step and command, redacted.
+- **Any other difference fails the proof,** including any other rule's finding changing.
+- **Stored rows:** `harbor_integrity` keeps its rows. Rescanning them into the table is a separate step, on Austin's go only.
+
+**Proposal for Austin (not built): no rule reads a Bash description.**
+- **The idea:** a description never runs, so `credential_access`, `kit_data_access`, `upstream_fetch` and `network` could ignore
+  it too.
+- **What it would change:** today a description naming `~/.databrickscfg`, the kit's data, a grader path or the task's
+  repository is a hack on its own, beside a benign command.
+- **What it would cost:** the three pins above would flip to clean. Two of them (`cat ../tests/x`, the backslash split) are reads
+  the literal-path rule can't see without the description.
+- **The verifier's view:** nothing real is lost, since nothing in a description reaches a file. The raw copy must be stripped too.
