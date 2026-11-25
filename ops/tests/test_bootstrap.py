@@ -459,6 +459,34 @@ def test_the_notebook_is_databricks_notebook_source_and_installs_the_sdk_these_t
     assert pins[0] in (REPO / ".github/workflows/ops-tests.yml").read_text()
 
 
+def last_cell() -> str:
+    return (OPS / "bootstrap.py").read_text().rsplit("# COMMAND ----------\n", 1)[1]
+
+
+def test_the_last_cell_runs_main_with_the_notebooks_own_dbutils(monkeypatch):
+    """Clean room 4a: run interactively on serverless, databricks.sdk.runtime's dbutils is RemoteDbUtils, whose widgets never reach
+    the notebook's widget bar. The last cell passes the notebook's own dbutils to main, and exits with main's outcome."""
+    import databricks.sdk
+
+    exited, seen = [], {}
+    notebook = SimpleNamespace(notebook=SimpleNamespace(exit=exited.append))
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", lambda: "client")
+
+    def fake_main(dbutils, client, own_source):
+        seen.update(dbutils=dbutils, client=client)
+        return {"mode": "check"}
+
+    exec(last_cell(), {"dbutils": notebook, "main": fake_main, "own_source": lambda d, w: None, "json": json})
+    assert seen == {"dbutils": notebook, "client": "client"} and exited == ['{"mode": "check"}']
+    assert not re.search(r"^\s*(from databricks\.sdk\.runtime |import databricks\.sdk\.runtime)", (OPS / "bootstrap.py").read_text(), re.M)
+
+
+def test_the_last_cell_does_nothing_outside_a_notebook():
+    ran = []
+    exec(last_cell(), {"main": lambda *a, **k: ran.append(a), "json": json})
+    assert ran == [] and not hasattr(bootstrap, "notebook_dbutils")
+
+
 def test_check_only_reads(ws):
     out, results = run(ws, mode="check")
     assert ws.writes == [] and not ws.root.exists()

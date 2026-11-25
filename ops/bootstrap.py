@@ -5,6 +5,7 @@
 # MAGIC Run this as a workspace admin, on serverless. Import it from the kit release you downloaded from the release page: it's
 # MAGIC `ops/bootstrap.py` in `cap-kit-<sha12>.zip`.
 # MAGIC
+# MAGIC 0. **Run all** once. The widgets appear at the top, with **mode** `check`, which only reads.
 # MAGIC 1. Run it with **mode** `prepare`. It creates the volume `<catalog>.cap_ops.releases`, which only you write to.
 # MAGIC 2. Upload the release zip to that volume: Catalog Explorer, the volume, **Upload to this volume**.
 # MAGIC 3. Type the release's **anchor** and run `prepare` again. The anchor is the SHA-256 in `cap-kit-<sha12>.manifest.sha256` on the
@@ -1688,10 +1689,13 @@ def own_source(dbutils, client) -> str | None:
 
 # COMMAND ----------
 
-if __name__ == "__main__":  # the notebook only: the tests import this file as a module
+# The notebook's own dbutils, which only a notebook defines (the tests import this file as a module, without it). Not
+# databricks.sdk.runtime's: on serverless (Spark Connect) that one falls back to RemoteDbUtils, whose widgets never reach the
+# notebook's widget bar and read only their defaults (clean room 4a; the v4 proofs ran as jobs, so they never showed it).
+if "dbutils" in globals():
     from databricks.sdk import WorkspaceClient
-    from databricks.sdk.runtime import dbutils
 
+    notebook_dbutils = globals()["dbutils"]
     workspace = WorkspaceClient()
-    outcome = main(dbutils, workspace, own_source=lambda: own_source(dbutils, workspace))
-    dbutils.notebook.exit(json.dumps(outcome))
+    outcome = main(notebook_dbutils, workspace, own_source=lambda: own_source(notebook_dbutils, workspace))
+    notebook_dbutils.notebook.exit(json.dumps(outcome))
