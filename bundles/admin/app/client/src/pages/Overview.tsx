@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { useAnalyticsQuery } from '@databricks/appkit-ui/react';
 import { sql } from '@databricks/appkit-ui/js';
 import { DataState, ExternalLink, Failed, Loading, Panel, Stat, StatusBadge } from '@/components/ui';
-import { NO_PARAMS, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
+import { NO_PARAMS, useCatalogParams, useJson, useKit, useReviewQueue, workspaceLink } from '@/lib/kit';
 import type { BundleRow, ConfigView } from '@/lib/types';
 import {
   ago,
@@ -156,9 +156,8 @@ function Secrets() {
 }
 
 function EvalsNow() {
-  const params = useCatalogParams();
   const runs = useAnalyticsQuery('eval_runs', NO_PARAMS);
-  const reviews = useAnalyticsQuery('review_pending', params);
+  const reviews = useReviewQueue();
   const running = runs.data?.filter((r) => !r.result_state) ?? [];
   const failed = runs.data?.filter((r) => r.result_state && r.result_state !== 'SUCCEEDED') ?? [];
   return (
@@ -181,8 +180,14 @@ function EvalsNow() {
           <Stat label="Not succeeded (7 days)" value={count(failed.length)} tone={failed.length ? 'warn' : 'good'} />
           <Stat
             label="Reviews pending"
-            value={reviews.error ? '—' : reviews.loading ? '…' : count(reviews.data?.[0]?.pending)}
-            sub={reviews.error ? 'review dataset not readable yet' : 'integrity-review queue'}
+            value={reviews.error ? '—' : reviews.loading ? '…' : count(reviews.created ? reviews.row?.pending : 0)}
+            sub={
+              reviews.error
+                ? 'review queue not readable'
+                : reviews.created
+                  ? 'integrity-review queue'
+                  : 'nothing queued yet, or not shared with you'
+            }
           />
         </div>
       )}

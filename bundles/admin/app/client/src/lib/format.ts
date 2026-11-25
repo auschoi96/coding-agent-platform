@@ -67,6 +67,27 @@ export function duration(from: string | null | undefined, to: string | null | un
   return s < 3600 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`;
 }
 
+export interface RunTimes {
+  started_at: string;
+  last_seen_at: string;
+  result_state: string | null;
+  results: number | string | null;
+  first_result_state: string | null;
+  first_ended_at: string | null;
+}
+
+// A Job run's duration and result from the Lakeflow timeline (eval_runs). A repaired run has a result per attempt, and the time
+// between its first attempt's end and the repair isn't running time, so the duration is the first attempt's and the note says so.
+export function runTiming(r: RunTimes, now: string = new Date().toISOString()) {
+  const results = Number(r.results ?? 0);
+  if (results === 0) return { duration: `${duration(r.started_at, now)} so far`, state: 'running', note: null };
+  const first = duration(r.started_at, r.first_ended_at ?? r.last_seen_at);
+  const firstResult = r.first_result_state ?? 'unknown';
+  if (!r.result_state) return { duration: first, state: 'repairing', note: `repair running; first ${firstResult}` };
+  if (results === 1) return { duration: duration(r.started_at, r.last_seen_at), state: r.result_state, note: null };
+  return { duration: first, state: r.result_state, note: `repaired; first ${firstResult}` };
+}
+
 export const sha = (v: string | null | undefined): string => (v ? v.slice(0, 7) : '—');
 
 // "<catalog>.cap_gateway.coding_default" → "coding_default"; "system.ai.x" stays as is.

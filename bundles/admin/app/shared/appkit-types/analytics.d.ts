@@ -108,6 +108,12 @@ declare module "@databricks/appkit-ui/react" {
           result_state: string;
           /** @sqlType STRING */
           trigger_type: string;
+          /** @sqlType BIGINT */
+          results: number;
+          /** @sqlType STRING */
+          first_result_state: string;
+          /** @sqlType TIMESTAMP */
+          first_ended_at: string;
         }>;
       };
     gate_results: {
@@ -275,6 +281,17 @@ declare module "@databricks/appkit-ui/react" {
           secrets_new: number;
           /** @sqlType BIGINT */
           trials_with_extra_files: number;
+        }>;
+      };
+    review_dataset: {
+        name: "review_dataset";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType BIGINT */
+          present: number;
         }>;
       };
     review_pending: {

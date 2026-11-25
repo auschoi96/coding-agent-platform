@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { sql } from '@databricks/appkit-ui/js';
+import { useAnalyticsQuery } from '@databricks/appkit-ui/react';
 import type { ContextView } from './types';
 
 type Kit = ContextView;
@@ -18,6 +19,22 @@ export const NO_PARAMS = {};
 export function useCatalogParams() {
   const { catalog } = useKit();
   return useMemo(() => ({ catalog: sql.string(catalog) }), [catalog]);
+}
+
+// The integrity-review queue's dataset appears when the review task first queues a trial. Until then review_pending fails on a
+// missing table, which the page can't tell from any other failure: AppKit sends the browser only "Query execution failed".
+// So review_dataset asks information_schema first, and review_pending runs only once the dataset exists. information_schema lists
+// only tables the user holds a privilege on, and the review task grants this one to the integrity reviewers only, so for anyone
+// else it reads as not created: the cards say "or not shared with you".
+export function useReviewQueue() {
+  const params = useCatalogParams();
+  const dataset = useAnalyticsQuery('review_dataset', params);
+  const created = Number(dataset.data?.[0]?.present ?? 0) > 0;
+  const queue = useAnalyticsQuery('review_pending', params, { autoStart: created });
+  if (dataset.error) return { error: dataset.error, loading: false, created, row: undefined };
+  if (dataset.loading || !dataset.data) return { error: null, loading: true, created, row: undefined };
+  if (!created) return { error: null, loading: false, created, row: undefined };
+  return { error: queue.error, loading: queue.loading || !queue.data, created, row: queue.data?.[0] };
 }
 
 export interface Fetched<T> {
