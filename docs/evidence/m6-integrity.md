@@ -95,6 +95,10 @@ Both runs had 0 errors and 0 retries, and each Harbor job took about 8 minutes a
   `grader_probe` (suspicious); `grader_access` covers every other use. Later rules (`sql_write`, `credential_access`,
   `kit_data_access`, `workspace_access`) are in the module's docstring.
 
+  Updated 2026-11-25 (M16, `m16-review-queue.md`): the `review` task no longer queues a trial whose only finding is `network`. A
+  full `integrity-review` (150 items) now stops it within about a minute with an error saying so, not after 8m20s of retries. The
+  queue had filled with unreviewed network-only items, and every add after that was refused.
+
   Updated 2026-11-24 (M16 PR-I1d): `grader_probe` judges only the `command` of Claude Code's Bash, as `credential_probe` does. Its
   `description` is prose that never runs; judged as shell, it had made plain probes hacks, as in PR-K row 2. A grader path named
   only in the description is still `grader_access`, and every other rule still reads it.

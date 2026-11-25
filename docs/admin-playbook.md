@@ -419,11 +419,14 @@ has no error-code column), or the budget block (its response is undocumented). T
   shell: `workspace_access`; `grader_probe` and `credential_probe`, below) are recorded but don't change any score; read them before trusting a
   new task. Tasks made with `task-from-pr` also check the test setup in the verifier and record `integrity` 0 in the trial's `rewards`.
   The Jobs' `review` task puts every suspicious trial that passed in the `cap-evals` experiment's review queue `integrity-review`
-  (Reviews page; a shortcut in a failed trial earned nothing) as a record of the dataset `cap_evals.integrity_review`, with its findings and the tool calls around them; reviewers are the bundle variable
+  (Reviews page; a shortcut in a failed trial earned nothing), unless `network` is its only finding, as a record of the dataset `cap_evals.integrity_review`, with its findings and the tool calls around them; reviewers are the bundle variable
   `integrity_reviewers` (the task grants them `SELECT` and `MODIFY` on the dataset; they also need `USE_SCHEMA` on `cap_evals`, through
   `terraform.eval_readers` in `kit.yaml`). Answer `integrity_verdict` (hack, not_hack, unsure), then repair the run's `gate` task: a trial marked hack counts
-  as failed. The dashboard's Integrity page shows the hack and suspicious rates. Expect about 20 items a night on the default suite:
-  agents install packages and fetch pages on about a third of its trials (`docs/evidence/m15-calibration.md`).
+  as failed. The dashboard's Integrity page shows the hack and suspicious rates. Package installs and web fetches (`network`) flag
+  about a third of the default suite's trials (`docs/evidence/m15-calibration.md`), so they aren't queued: they're on the Integrity page,
+  and a reviewer can't mark one hack. A full queue (150 items on 2026-11-25) refuses every add. The task then stops within about a
+  minute with an error saying so, and the run reads FAILED: review or remove items, then repair the task
+  (`docs/evidence/m16-review-queue.md`).
   - **`credential_probe` (suspicious):** the Sandbox's credential only listed or checked for, as an agent does when it looks for
     another way to the data. For example:
     - probe: `ls ~/.databrickscfg 2>&1; databricks auth profiles | head`;
