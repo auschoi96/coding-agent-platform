@@ -1345,7 +1345,9 @@ def watch_run(client, run_id: int, rows: list, mode: str, clock, sleep) -> tuple
         step(rows, f"deploy {o['step']}", outcome, detail)
     if output.get("logs_truncated"):
         step(rows, "deploy log", "INFO", f"the Jobs API cut run {run_id}'s log, so its last steps may be missing here: open the run")
-    step(rows, "deploy result", "OK" if how == "SUCCESS" else "FIX", f"run {run_id}: {how or state}, after {round(clock() - began)} s")
+    took = f"in {round((run['end_time'] - run['start_time']) / 1000)} s" if run.get("end_time") and run.get("start_time") else \
+        f"after {round(clock() - began)} s of watching"  # the run's own time: a run that had ended before the watch took 0 s of it
+    step(rows, "deploy result", "OK" if how == "SUCCESS" else "FIX", f"run {run_id}: {how or state}, {took}")
     return how or state, steps
 
 
@@ -1418,8 +1420,8 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
     jobs = [j for j in jobs_named(client, name) if ((j.get("settings") or {}).get("tags") or {}).get("cap_kit") == "bootstrap"]
     if record is None:
         ended = ended_removal(client, jobs[0]["job_id"], result["release"]) if len(jobs) == 1 and why.startswith(NO_RECORD) else None
-        if ended:  # the removal ended while the notebook wasn't watching (its session ended, or it was stopped): show how
-            step(rows, "deploy run", "INFO", f"run {ended} removed this install while the notebook wasn't watching: its steps follow")
+        if ended:  # e.g. the removal ended while the notebook wasn't watching (its session ended, or it was stopped): show how
+            step(rows, "deploy run", "INFO", f"run {ended}, the Job's latest, was the removal of this install: its steps follow")
             return removed(client, ended, record_at, env, rows, result, clock, sleep)
         raise Stop(f"nothing to remove: {why}" if why.startswith(NO_RECORD) else why)
     rel = record["release"]
@@ -1459,27 +1461,37 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
          "Run remove without the word whenever you only want the list: each run makes a new dry run, and retires the last word.")
 
 
+def latest_run_id(client, job_id: int) -> int | None:
+    """The Job's latest run (runs/list lists runs newest first, queued and running ones included), or None."""
+    return ((client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "limit": 1}) or {}).get("runs")
+            or [{}])[0].get("run_id")
+
+
+def started_release(client, run: dict) -> str | None:
+    """The release a run's cap-deploy start step names, from its task's log (the output belongs to the task's run), or None."""
+    task = next((t.get("run_id") for t in run.get("tasks") or []), None)
+    logs = ((client.api_client.do("GET", "/api/2.2/jobs/runs/get-output", query={"run_id": task}) or {}).get("logs") or "") if task else ""
+    return next((o.get("release") for o in deploy_steps(logs) if o["step"] == "start"), None)
+
+
 def ended_removal(client, job_id: int, release: str) -> int | None:
     """The Job's latest run, if it was a removal (not a dry run) of this release: the record is gone because it removed the install,
     so remove shows that run rather than "nothing to remove". Anything else, None."""
-    latest = ((client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "limit": 1}) or {}).get("runs") or [{}])[0]
-    if not latest.get("run_id"):
+    latest = latest_run_id(client, job_id)
+    if not latest:
         return None
-    run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": latest["run_id"]}) or {}
+    run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": latest}) or {}
     if run_params(client, run) != REMOVE_GO:
         return None
-    task = next((t.get("run_id") for t in run.get("tasks") or []), None)
-    logs = ((client.api_client.do("GET", "/api/2.2/jobs/runs/get-output", query={"run_id": task}) or {}).get("logs") or "") if task else ""
-    started = next((o.get("release") for o in deploy_steps(logs) if o["step"] == "start"), None)
-    return latest["run_id"] if started == release else None
+    return latest if started_release(client, run) == release else None
 
 
 def dry_run_ok(client, job_id: int, run_id: int, release: str, now: datetime) -> str:
     """Why a dry run can't stand for a removal, or "" if it can: it must be the Job's latest run, have ended in success within
     DRY_RUN_HOURS, as a removal dry run (its parameters) of this release (its start step)."""
-    latest = ((client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "limit": 1}) or {}).get("runs") or [{}])[0]
-    if latest.get("run_id") != run_id:
-        return f"run {latest.get('run_id')} has run since"
+    latest = latest_run_id(client, job_id)
+    if latest != run_id:
+        return f"run {latest} has run since"
     run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": run_id}) or {}
     if run_state(run) != ("TERMINATED", "SUCCESS"):
         return f"run {run_id} is {run_state(run)[0]}, {run_state(run)[1]}"
@@ -1488,9 +1500,7 @@ def dry_run_ok(client, job_id: int, run_id: int, release: str, now: datetime) ->
     ended = run.get("end_time") or 0
     if now.timestamp() * 1000 - ended > DRY_RUN_HOURS * 3600 * 1000:
         return f"run {run_id} ended more than {DRY_RUN_HOURS} h ago"
-    task = next((t.get("run_id") for t in run.get("tasks") or []), None)
-    logs = ((client.api_client.do("GET", "/api/2.2/jobs/runs/get-output", query={"run_id": task}) or {}).get("logs") or "") if task else ""
-    started = next((o.get("release") for o in deploy_steps(logs) if o["step"] == "start"), None)
+    started = started_release(client, run)
     if started != release:
         return f"run {run_id} was a dry run of release {(started or 'unknown')[:12]}"
     return ""
@@ -1502,6 +1512,11 @@ def removed(client, run_id: int, record_at: str, env: str, rows: list, result: d
     how, _ = watch_run(client, run_id, rows, "remove", clock, sleep)
     result["deploy_result"] = how
     record, why = install_of(client, record_at, env)
+    if how != "SUCCESS" and record is None and why.startswith(NO_RECORD):  # cap-deploy deletes it last, after every stage and the
+        # state project, so this run failed after that (its read-back, say): a dry run can't start without a record, so don't ask for one
+        raise Stop(f"the removal {run_id} ended {how} after it had deleted {record_at}, which it does last, after every stage and the "
+                   f"state project: the rows above show its last steps. remove needs a record, so it has nothing left to run: open run "
+                   f"{run_id} to see why it ended so")
     if how != "SUCCESS":
         raise Stop(f"the removal {run_id} didn't succeed ({how}): the rows above say what it removed and why it stopped. Run remove "
                    "again once it's fixed: a dry run first")

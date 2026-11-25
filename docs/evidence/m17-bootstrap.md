@@ -1271,7 +1271,7 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
 - **Its gate is narrower than install's** (the verifier and the plan keeper): this release checked and both copies stored, and the
   kit's identities. A TODO or FIX elsewhere, such as a secret near its expiry, a pre-flight row or a trace table not typed, doesn't block a
   teardown: a `remove gate` row lists it. Then it stops, before any run, on:
-  - no install record ("nothing to remove");
+  - no install record ("nothing to remove"), unless the Job's latest run removed this release (below);
   - a record of another release (cap-deploy removes only the release its record names, #198);
   - not exactly one Job made by this notebook;
   - a Job whose spec runs another release (run install with this release first, which resets it);
@@ -1303,9 +1303,14 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
   reattaches (#190).
 - **A removal that ended while the notebook wasn't watching is shown** (found in this PR's proof, below). With no record, if the Job's
   latest run was a removal of this release (its parameters exactly `REMOVE_GO`, its start step naming this release), remove shows that
-  run's steps, reads the record back and lists what stays, rather than "nothing to remove". On v4 the removal ended in 91 s, before
-  the next notebook run had started, so "watch it" alone never showed the admin the result. The coach had asked for "watch it or show
-  it".
+  run's steps rather than "nothing to remove". If it succeeded, the record reads back as gone and what stays is listed. On v4 the
+  removal ended in 91 s, before the next notebook run had started, so reattaching alone never showed the admin the result.
+- **A removal that failed after it deleted the record never asks for a dry run** (the verifier). cap-deploy deletes the record last,
+  after every stage and the state project, so such a run (its read-back failing, say) left nothing for remove to run, and a dry run
+  can't start without a record. Whether the notebook watched it or finds it later, the stop says so and points at the run. A failure
+  before that, with the record left, still asks for a dry run first.
+- **The result row gives the run's own time** (`in N s`, from its start and end), not the watch's, which is 0 s for a run that had
+  already ended.
 - **From the coach:**
   - **`start_and_watch` is split** into `start_run` (run-now with explicit `job_parameters`) and `watch_run`, rather than taking a
     flag that switches off its stop on a removal. install now starts its run with `BOOTSTRAP_RUN` explicitly.
@@ -1320,7 +1325,13 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
   stale. It's narrow, since only an admin can start a run of the Job.
 - **The dry run lists keys and counts, not the tables in each schema core deletes.** Counting them (so "with every table in them" is
   visible) is a follow-up for cap-deploy.
-- **Removing the bootstrap's own objects** is the playbook's manual steps (PR-6).
+- **Only the Job's latest run is checked for an ended removal** (the plan keeper). After any later run (a manual `run-now`, or a
+  bootstrap refused before it writes the record), or once the run ages out of the Job's run history, remove says "nothing to remove".
+  Each later remove shows the same ended removal as DONE again, and starts nothing.
+- **A removal still running after it deleted the record** is shown only if the Jobs API gives a running task's log (its start step).
+  That's untested on a workspace. If it doesn't, remove says "nothing to remove", which is safe (the verifier).
+- **Removing the bootstrap's own objects** is the playbook's manual steps (PR-6). That narrows the M17 plan's PR-4 bullet, which had
+  remove delete the SPs and cap-ci's home as well.
 
 ### Tests (`ops/tests/test_bootstrap.py`)
 - **The fake:**
@@ -1343,11 +1354,25 @@ Job parameters. This mode is that removal from the notebook, the remove mode the
   - four gates stop before any run;
   - `queued_after` is a FIX row.
 - **After the reviews:** a FIX a removal doesn't need (a trace table not typed) lists, doesn't block; and a release not stored stops.
-- The full ops suite passes locally: 489.
+- **After the proof's gap:**
+  - a removal that ended while the notebook was away is shown: its steps, the run's own time, the record gone, what stays, and no new
+    run;
+  - with no record, "nothing to remove" when the latest run is a dry run, another release's removal, a bootstrap, or a removal with no
+    start step, and when there are two Jobs;
+  - an unreadable record isn't taken for an ended removal.
+- **After the verifier's read of the fix:**
+  - a removal that failed after deleting the record never asks for a dry run, watched or found later, with no DONE and no "what stays";
+  - one that failed with its record left still asks for a dry run first. The fake now deletes the record only for a removal that
+    succeeds, unless a test says it failed after.
+- The full ops suite passes locally: 499.
 - **Mutation probes** (`~/.cap-dev/tmp/m17/r4b4/mutants.py`, `mutants-run.txt` and `mutants-run-2.txt`): **16 of 16 killed**. Four
   survived the first run (the dry run's success and parameters unchecked, the record not read back, a failed removal passed): one
   because the `-k` selection missed its test, and three for want of a test. The tests above were added, and all four were killed on
-  the whole file. After the reviews, 2 of 2 more were killed on the narrower gate (`mutants-run-3.txt`).
+  the whole file. After the reviews, 2 of 2 more were killed on the narrower gate (`mutants-run-3.txt`). After the proof's gap, 3 of 3
+  on the ended removal (`mutants-run-4.txt`: never shown; any release's shown; a dry run shown as a removal). The verifier then found
+  four that survived (an ended removal shown DONE unchecked, the no-record guard dropped, two Jobs taking the first, a missing start
+  step counting). After the tests above, `mutants-run-5.txt` killed 9 of 9: those four, the record-gone stop disabled, the run's own
+  time dropped, and the earlier three again on the shared reads. **27 of 27 distinct mutants in all.**
 
 ### Proof (harness-deployment-v4, 2026-11-24/25, as the admin and cap-ci; Austin's go "All four steps"; PR #209)
 Scratch files: `~/.cap-dev/tmp/m17/nbremove-proof/` (`proof.sh`, `reattach.sh`, every run's output, the listings).
@@ -1370,7 +1395,8 @@ Scratch files: `~/.cap-dev/tmp/m17/nbremove-proof/` (`proof.sh`, `reattach.sh`, 
      - the removal started (`400718920077647`, 91 s, SUCCESS: Terraform's 96 destroyed, the project purged, the record removed);
      - `reattach.sh` cancelled the notebook's run while the removal was RUNNING.
   5. **remove again** (`841803427172663`) found no record and stopped with "nothing to remove": the removal had already ended. **That's
-     the gap fixed above:** the run now shows the ended removal. The same path is proved on F's successor, below.
+     the gap fixed above:** the run now shows the ended removal. It's proved with release G, below, which replaces step 4 (F's install
+     again).
 - **What the removal left** (`left-after-f-remove.txt`, `grants-after-f-remove.json`, `roots-after-f-remove.txt`), each item on the
   "what stays" row:
   - the four kit SPs and the scratch SP;
@@ -1383,3 +1409,9 @@ Scratch files: `~/.cap-dev/tmp/m17/nbremove-proof/` (`proof.sh`, `reattach.sh`, 
 
   Every bundle root was gone.
 - **Token scans:** 0 token-like strings in every cap-deploy log.
+- **Release G** = `424855b` (the fix, anchor `2570d64f…`) was prepared (`669877919326189`: G stored, the same rows as F's, no stop).
+  The verifier's fixes then changed the code, so G was superseded before its install. It stays stored in `releases/`.
+- **With release H** (the verifier's fixes): steps 2 and 3 again under the same go, on the same scratch workspace. v4 has had no install
+  since step 3's removal. Pending: prepare and install H; remove H with the word, its watch cancelled; remove again, after the removal
+  has ended, which should show it (DONE, the run's own time, the record gone, what stays) and start nothing; then install H again, so
+  v4 is left running H.
