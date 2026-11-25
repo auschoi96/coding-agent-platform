@@ -41,8 +41,15 @@ on:
 permissions:
   contents: read
 
+# By default (queue: single) a group keeps one running and one pending run, and a newer run replaces the pending one, even with
+# cancel-in-progress false (gap 81). So a PR's plan gets its own group: in the deploys' group it replaced a merge's queued deploy.
+# Deploys (push to main, dispatch) keep bundles-dev and the default: it drops the deploys in between when merges come close together,
+# and main's newest commit holds them all. GitHub doesn't guarantee the order in either mode, so an older deploy can still run last
+# and put its tree back: check the last deploy was main's head. To deploy again, dispatch this workflow on main; never re-run an old
+# run, which deploys its own commit. With one runner, plans and deploys run one at a time; with more, re-run a plan that ran during
+# a deploy.
 concurrency:
-  group: bundles-dev
+  group: ${{ github.event_name == 'pull_request' && format('bundles-pr-{0}', github.event.pull_request.number) || 'bundles-dev' }}
   cancel-in-progress: false
 
 env:
