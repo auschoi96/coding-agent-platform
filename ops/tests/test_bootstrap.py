@@ -1995,6 +1995,52 @@ def test_a_starting_warehouse_is_waited_for(ws):
     assert bootstrap.run_sql(ws, "wh1", "SELECT 1", {}, sleep=slept.append) == [] and slept == [10, 10]
 
 
+# Clean room 4a: workspace mode made no developer page, the plan's seventh human action.
+
+def quickstart_sed(text: str, host: str, catalog: str, env: str) -> str:
+    """Quickstart step 8's own sed line, run with bash on the page: the notebook's render must equal it."""
+    line = next(row.strip() for row in (REPO / "docs" / "quickstart.md").read_text().splitlines()
+                if row.strip().startswith("sed -e \"s#<workspace URL>#$KIT_HOST#g"))
+    command = line.split(" docs/developers.md")[0]  # the sed itself, reading stdin rather than the repo's file
+    return subprocess.run(["bash", "-c", command], input=text, capture_output=True, text=True, check=True,
+                          env={"PATH": "/usr/bin:/bin", "KIT_HOST": host, "KIT_CATALOG": catalog, "KIT_ENV": env}).stdout
+
+
+def test_install_writes_the_developer_page_as_the_quickstart_renders_it(ws, kit):
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    assert not (inbox(ws) / "developers").exists()  # prepare writes none: the installer isn't published yet
+    record_for(ws, "finished", kit["anchor"])
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), trace_table=INSTALL_TRACE, confirm="yes",
+                       warehouse="wh1")
+    folder = inbox(ws) / "developers"
+    page = (folder / "developers-prod.md").read_text()
+    source = (REPO / "docs" / "developers.md").read_text()
+    assert page == quickstart_sed(source, ws.config.host, CATALOG, "prod") and "<catalog>" not in page and CATALOG in page
+    assert (folder / "developer-machine-prod.md").read_text() == (REPO / "docs" / "developer-machine.md").read_text()
+    assert results["developer page"] == "INFO" and "stopped" not in results and "developer_pages" not in out
+    row = next(r for r in out["rows"] if r["step"] == "developer page")
+    assert str(folder / "developers-prod.md") in row["detail"] and f"--host {ws.config.host} " in row["fix"]
+
+
+def test_a_developer_page_that_cant_be_written_is_a_fix_row(ws, kit):
+    """The verifier: the install itself finished, so a failed write mustn't read as a stopped install."""
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    record_for(ws, "finished", kit["anchor"])
+    (inbox(ws) / "developers").write_text("a file where the folder goes")
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), trace_table=INSTALL_TRACE, confirm="yes",
+                       warehouse="wh1")
+    assert results["developer page"] == "FIX" and "stopped" not in results and results["install record"] == "OK"
+
+
+def test_prepare_and_check_write_no_developer_page_and_keep_it_out_of_their_output(ws, kit):
+    out, _ = prepared(ws, kit)
+    assert not (inbox(ws) / "developers").exists() and "developer_pages" not in out
+    out, _ = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert not (inbox(ws) / "developers").exists() and "developer_pages" not in out
+
+
 def test_install_makes_the_deploy_job_from_the_stored_release(ws, kit):
     out, results = installed_job(ws, kit)
 
@@ -2133,7 +2179,8 @@ def test_install_starts_the_job_waits_for_its_run_and_shows_cap_deploys_steps(ws
 
     steps = [r["step"] for r in out["rows"]]
     assert steps[steps.index("deploy job access") + 1:] == ["deploy run", "deploy start", "deploy core_plan", "deploy core_deploy",
-                                                            "deploy done", "deploy result", "install record", "secret expiry"]
+                                                            "deploy done", "deploy result", "install record", "secret expiry",
+                                                            "developer page"]
     assert results["deploy run"] == "DONE" and results["deploy result"] == "OK" and results["install record"] == "OK"
     assert out["deploy_run"] == 5000 and out["deploy_result"] == "SUCCESS" and [w for w in ws.writes if w[0] == "run now"] == [("run now", 1000)]
     plan = next(r for r in out["rows"] if r["step"] == "deploy core_plan")
