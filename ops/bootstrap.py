@@ -814,20 +814,27 @@ def developer_pages(kit: Path, host: str, catalog: str, env: str) -> dict:
     which has none. Rendered while the release is checked; install writes them once the installer they point at is published."""
     page = (kit / "docs" / "developers.md").read_text()
     page = page.replace("<workspace URL>", host).replace("<catalog>", catalog).replace("<env>", env)
-    return {f"developers-{env}.md": page, "developer-machine.md": (kit / "docs" / "developer-machine.md").read_text()}
+    return {"host": host, "pages": {f"developers-{env}.md": page,
+                                     f"developer-machine-{env}.md": (kit / "docs" / "developer-machine.md").read_text()}}
 
 
-def write_developer_pages(inbox: Path, pages: dict, catalog: str, rows: list) -> None:
+def write_developer_pages(inbox: Path, rendered: dict, catalog: str, rows: list) -> None:
     """install's last row: the pages in releases/developers/ (not config/<env>/, which cap-deploy takes as its inputs and nothing else),
-    rewritten each install, so they're this release's. Developers can't read the volume: the admin downloads and sends them."""
+    one pair per environment, rewritten each install, so they're this release's. Developers can't read the volume: the admin downloads
+    and sends them. A failed write is a FIX row: the install itself finished."""
     folder = inbox / "developers"
-    folder.mkdir(exist_ok=True)
-    for name, text in pages.items():
-        (folder / name).write_text(text)
-    page = next(name for name in pages if name.startswith("developers-"))
-    step(rows, "developer page", "INFO", f"send developers {folder / page} and {folder / 'developer-machine.md'} (download them from "
-         "the volume): they install Claude Code and Codex from this environment",
-         f"Their two commands: databricks auth login --host <this workspace> --profile coding-agents, then the installer from "
+    try:
+        folder.mkdir(exist_ok=True)
+        for name, text in rendered["pages"].items():
+            (folder / name).write_text(text)
+    except OSError as error:
+        step(rows, "developer page", "FIX", f"couldn't write the developer pages to {folder} ({type(error).__name__}: {error})",
+             "Run install again once that's fixed: it writes them.")
+        return
+    page, machine = sorted(rendered["pages"], key=lambda name: not name.startswith("developers-"))
+    step(rows, "developer page", "INFO", f"send developers {folder / page} and {folder / machine} (download them from the volume): "
+         "they install Claude Code and Codex from this environment",
+         f"Their two commands: databricks auth login --host {rendered['host']} --profile coding-agents, then the installer from "
          f"/Volumes/{catalog}/{CLIENTS_INSTALLER}, as the page says.")
 
 

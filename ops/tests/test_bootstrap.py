@@ -2017,9 +2017,21 @@ def test_install_writes_the_developer_page_as_the_quickstart_renders_it(ws, kit)
     page = (folder / "developers-prod.md").read_text()
     source = (REPO / "docs" / "developers.md").read_text()
     assert page == quickstart_sed(source, ws.config.host, CATALOG, "prod") and "<catalog>" not in page and CATALOG in page
-    assert (folder / "developer-machine.md").read_text() == (REPO / "docs" / "developer-machine.md").read_text()
+    assert (folder / "developer-machine-prod.md").read_text() == (REPO / "docs" / "developer-machine.md").read_text()
     assert results["developer page"] == "INFO" and "stopped" not in results and "developer_pages" not in out
-    assert str(folder / "developers-prod.md") in next(r["detail"] for r in out["rows"] if r["step"] == "developer page")
+    row = next(r for r in out["rows"] if r["step"] == "developer page")
+    assert str(folder / "developers-prod.md") in row["detail"] and f"--host {ws.config.host} " in row["fix"]
+
+
+def test_a_developer_page_that_cant_be_written_is_a_fix_row(ws, kit):
+    """The verifier: the install itself finished, so a failed write mustn't read as a stopped install."""
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    record_for(ws, "finished", kit["anchor"])
+    (inbox(ws) / "developers").write_text("a file where the folder goes")
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), trace_table=INSTALL_TRACE, confirm="yes",
+                       warehouse="wh1")
+    assert results["developer page"] == "FIX" and "stopped" not in results and results["install record"] == "OK"
 
 
 def test_prepare_and_check_write_no_developer_page_and_keep_it_out_of_their_output(ws, kit):
