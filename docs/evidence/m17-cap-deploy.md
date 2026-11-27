@@ -1459,3 +1459,62 @@ Scratch files: `~/.cap-dev/tmp/m17/job-proof/` (`proof.sh`, every run's output, 
 - **Token scans:** 0 token-like strings in every cap-deploy log.
 - **v4 now runs release E's install, `finished`.** The Job's spec names E's stored wheel and takes Job parameters. The volume holds D's
   and E's stored releases.
+
+## Clean room 4a follow-up 3: a failed apply shows the warehouse's errors (gap 82)
+**Claim:** when a bootstrap's Terraform apply fails, cap-deploy shows the warehouse's own error for each statement that failed. The
+provider says only "statement failed to execute: FAILED".
+
+**What it does:**
+- **When:** after each apply that Terraform ran and that failed, the first and a failed retry. An apply with no Lakebase credential
+  never ran Terraform, so nothing is read.
+- **What it reads:** cap-ci's FAILED statements since that apply started, from query history (`/api/2.0/sql/history/queries`,
+  filtered by cap-ci's user ID, `FAILED` and the time range).
+  - **Any warehouse:** Terraform runs on kit.yaml's top-level `warehouse_id`, which a bundle's value can differ from. cap-ci's ID
+    and the window are narrow enough (the verifier and the plan keeper).
+  - **The page:** one page of 50, newest first, with `more` when there are others.
+- **What it shows:** step `terraform_failed_statements`, with each statement's type, the table or view it created (from the
+  statement's `CREATE … TABLE|VIEW <name>` head), and the error's class. When an error has no class, it shows the error's first
+  line, cut at 200 characters.
+  - It never shows the statement's text. An error's first line can quote the kit's own DDL (a column, or a parse error's "near").
+  - When none are found, it says the failure may not be a SQL statement's (most of what the apply manages isn't), or that query
+    history hasn't caught up. There's one read, and no wait.
+- **Nothing here stops the run:**
+  - a failed read, a page of the wrong shape or an entry that isn't a mapping is shown by class, and the retry, or the stop, comes
+    next as before;
+  - without a user ID, nothing is read, since the filter would drop away.
+- **Limit:** the SDK retries a throttled read (429 or 503) for up to 300 s before giving up, which fits within the Job's timeout.
+
+**The source facts it rests on:**
+- **On `harness-sandbox-test` (2026-11-26):** query history kept the failed cap-ci's statements after the SP was deleted. The same
+  filter, sent as dotted query parameters, returned 4a's five failures with `[UC_HIVE_METASTORE_DISABLED_EXCEPTION] …`.
+  - The 27 statements in that window were all cap-ci's, so the user filter's effect wasn't shown live.
+  - The SDK's `QueryHistoryAPI.list` sends the same dotted keys (databricks-sdk 0.168.0 `_base_client.py` `_fix_query_string`,
+    the verifier).
+
+**Tests (`ops/tests/test_deploy.py`, 10 new; 538 ops tests pass):**
+- **What's shown:** the class alone, or the first line without one, and never the statement or later lines.
+- **The filter:** cap-ci's own ID and `FAILED`, with no warehouse. The window runs from before the apply ran to the read, on a
+  counter clock the fake runner also ticks when Terraform applies.
+- **A failed retry** reads again from its own start.
+- **No read:** after a successful apply, after an apply Terraform never ran, or without a user ID.
+- **Shown by class, with the run going on:** a refused read, a list, or a non-mapping entry.
+- **None found:** one read, and the neutral note.
+- **A full page:** `more`.
+
+**15 of 15 mutants killed:**
+- either read dropped;
+- the user filter dropped;
+- the window started at the read;
+- the retry reusing the first start;
+- the start taken after the apply (the verifier's second round);
+- the message shown with a class;
+- the statement's text;
+- the error's text;
+- a read on success;
+- the user-ID guard dropped;
+- a narrower except;
+- a read when Terraform never ran;
+- `more` dropped;
+- the note dropped.
+
+**Not proved in a workspace:** the error is transient (4a's timed re-run saw none), so no real failed apply ran this code.
