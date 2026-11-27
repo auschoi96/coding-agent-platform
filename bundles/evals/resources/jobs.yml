@@ -570,6 +570,8 @@ resources:
         Results, integrity, quality and the gate work as in cap-harbor-regression. Runs on demand only. Claude services fail on this route
         whenever the model reasons (the gateway returns the reasoning inside message.content, which litellm rejects; gap 58), so the
         default is the GPT service.
+        Paused: harbor_job.py refuses terminus-2 until a safe non-env credential path exists, because litellm reads OPENAI_API_KEY
+        (cap-eval's token) from Harbor's os.environ, where task [environment|verifier] env templates could exfiltrate it into the Sandbox.
       run_as:
         service_principal_name: ${var.eval_application_id}
       # Up to 3 runs at once, so a manual run doesn't make the canary queue (queue time counts against the harbor task's timeout)

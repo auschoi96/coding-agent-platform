@@ -7,8 +7,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,6 +19,68 @@ from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
 
 HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
+
+# Only non-secret host environment keys Harbor, Python, git and TLS need. Never pass **os.environ: Databricks Serverless
+# carries GRPC_GATEWAY_TOKEN and PYSPARK_GATEWAY_SECRET, and Harbor resolves ${VAR} in task [environment|verifier] env
+# from its own os.environ (harbor/utils/env.py:resolve_env_vars) and exports resolved values into the Sandbox.
+HARBOR_ENV_ALLOWLIST = (
+    "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TZ", "USER", "VIRTUAL_ENV",
+    "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+)
+
+
+def write_secret_file(secret: str) -> tuple[Path, Path]:
+    """Write cap-trial's OAuth secret to a 0600 file in a private 0700 temp folder outside /tmp/harbor-jobs/<run>, so Harbor's
+    os.environ holds no secret and copy_out never uploads the file to the volume."""
+    if not secret:
+        raise ValueError("trial secret is empty")
+    secret_dir = Path(tempfile.mkdtemp(prefix="cap-trial-auth-"))
+    try:
+        os.chmod(secret_dir, 0o700)
+        secret_file = secret_dir / "secret"
+        fd = os.open(str(secret_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with fh:
+            fh.write(secret)
+        return secret_dir, secret_file
+    except Exception:
+        shutil.rmtree(secret_dir, ignore_errors=True)
+        raise
+
+
+def build_harbor_env(
+    host: str,
+    trial_client_id: str,
+    secret_file: Path,
+    code_dir: str,
+    host_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build Harbor's subprocess environment from an explicit allowlist, with zero secrets in os.environ."""
+    src = os.environ if host_env is None else host_env
+    env = {k: src[k] for k in HARBOR_ENV_ALLOWLIST if k in src}
+    py_path = os.pathsep.join(p for p in (code_dir, src.get("PYTHONPATH", "")) if p)
+    env.update({
+        # The provider creates the Sandboxes as cap-trial (cap_harbor/databricks_sandbox.py, trial_client) using the 0600 file.
+        # Not --ek (Harbor saves environment kwargs in its run files) and never the secret value in os.environ (Harbor
+        # resolves ${VAR} in task env from os.environ).
+        "DATABRICKS_HOST": host,
+        "CAP_TRIAL_CLIENT_ID": trial_client_id,
+        "CAP_TRIAL_CLIENT_SECRET_FILE": str(secret_file),
+        # Harbor sends job events, model names included, to PostHog unless this is off; log_run.py records the run in MLflow instead.
+        "HARBOR_TELEMETRY": "0",
+        # Harbor loads litellm in every run (to parse provider/model names), and litellm then downloads its model map from its GitHub
+        # main branch. Use the map in the pinned release instead.
+        "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+        # No key: the trial drop-in's apiKeyHelper reads the Sandbox's own token, and with none here Harbor passes none in.
+        "ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic",
+        "PYTHONPATH": py_path,
+    })
+    return env
 
 
 # "" is the setup as shipped. The gate's slot includes the variant, so a control run never becomes a product run's baseline.
@@ -439,6 +503,11 @@ def main() -> int:
         # default-image Sandboxes the platform's Codex config outranks the kit's (gap 64): paused until both are solved (M16 Phase 6; the
         # Codex route from before M16 PR-G2b is in git history).
         p.error("Codex trials are paused: they would carry cap-eval's credential into the Sandbox and measure the platform's Codex config")
+    if a.agent == "terminus-2":
+        # terminus-2 calls models from Harbor's process through litellm, which reads OPENAI_API_KEY (cap-eval's token) from os.environ.
+        # Harbor resolves ${VAR} in task [environment|verifier] env from os.environ and exports it into the Sandbox, so keeping
+        # OPENAI_API_KEY in Harbor's env lets any task exfiltrate cap-eval's token. Paused until a non-env key path exists (docs/plan.md).
+        p.error("terminus-2 trials are paused: litellm requires OPENAI_API_KEY in Harbor's process env, which task env templates could exfiltrate into the Sandbox (docs/plan.md)")
     if a.agent == "claude-code" and not a.developer_settings:
         p.error("--developer-settings is required for claude-code: trials get the developer drop-ins (and their model allowlist)")
     if a.variant and not VARIANT.fullmatch(a.variant):
@@ -512,7 +581,7 @@ def main() -> int:
 
     host = w.config.host.rstrip("/")
     token = w.config.authenticate()["Authorization"].split(" ", 1)[1]
-    # Sandboxes are created as cap-trial (gap 76). Its secret stays in this process and Harbor's env; check it before any trial runs.
+    # Sandboxes are created as cap-trial (gap 76). Its secret stays in this process and a private 0600 file (never Harbor's env); check it before any trial runs.
     trial_secret = w.secrets_uc.get_secret(a.trial_secret, include_value=True).effective_value
     if not trial_secret:
         raise RuntimeError(f"{a.trial_secret} returned no value: cap-eval needs READ_SECRET on it")
@@ -527,36 +596,18 @@ def main() -> int:
         if taken := [str(d) for d in outputs if d.exists()]:
             raise RuntimeError(f"these run folders already exist, so the run id was used before: {taken}")
     plans = [plan_arm(a, arm, *components[arm.name], with_tier, host, SANDBOX_TOKEN_COMMAND, len(arms)) for arm in arms]
-    if a.agent == "terminus-2":
-        # terminus-2 calls models from this process through litellm (Harbor's only general client for it), on the gateway's
-        # OpenAI-compatible route, which serves every model service the same way. Harbor resolves both from its own environment.
-        gateway = {"OPENAI_BASE_URL": f"{host}/ai-gateway/mlflow/v1", "OPENAI_API_KEY": token}
-    else:
-        # No key: the trial drop-in's apiKeyHelper reads the Sandbox's own token, and with none here Harbor passes none in.
-        gateway = {"ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic"}
-    env = {
-        **os.environ,
-        # The provider creates the Sandboxes as cap-trial (cap_harbor/databricks_sandbox.py, trial_client). Not --ek: Harbor saves
-        # environment kwargs in its run files. Nothing in the subprocess gets cap-eval's token, except terminus-2's model calls, which run
-        # in this process, not in a Sandbox.
-        "DATABRICKS_HOST": host,
-        "CAP_TRIAL_CLIENT_ID": a.trial_client_id,
-        "CAP_TRIAL_CLIENT_SECRET": trial_secret,
-        # Harbor sends job events, model names included, to PostHog unless this is off; log_run.py records the run in MLflow instead.
-        "HARBOR_TELEMETRY": "0",
-        # Harbor loads litellm in every run (to parse provider/model names), and litellm then downloads its model map from its GitHub
-        # main branch. Use the map in the pinned release instead.
-        "LITELLM_LOCAL_MODEL_COST_MAP": "True",
-        **gateway,
-        "PYTHONPATH": os.pathsep.join([a.code_dir, os.environ.get("PYTHONPATH", "")]),
-    }
-    if multi:
-        manifest = arms_.write_manifest(Path(a.volume), a.run_id, arms,
-                                        {plan.arm.name: arms_.digest(arm_config(a, plan, digest)) for plan in plans})
-        print(f"arms: {', '.join(f'{plan.arm.name} as {plan.arm.run_id} (variant {plan.arm.variant or 'as shipped'})' for plan in plans)}; "
-              f"manifest {manifest}")
+    secret_dir, secret_file = write_secret_file(trial_secret)
+    try:
+        env = build_harbor_env(host, a.trial_client_id, secret_file, a.code_dir)
+        if multi:
+            manifest = arms_.write_manifest(Path(a.volume), a.run_id, arms,
+                                            {plan.arm.name: arms_.digest(arm_config(a, plan, digest)) for plan in plans})
+            print(f"arms: {', '.join(f'{plan.arm.name} as {plan.arm.run_id} (variant {plan.arm.variant or 'as shipped'})' for plan in plans)}; "
+                  f"manifest {manifest}")
 
-    outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, (token, trial_secret), model_mismatches))
+        outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, (token, trial_secret), model_mismatches))
+    finally:
+        shutil.rmtree(secret_dir, ignore_errors=True)
     failed = []
     for plan in plans:
         if (o := outcomes[plan.arm.name]).error:
