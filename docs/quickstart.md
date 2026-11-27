@@ -127,13 +127,13 @@ export KIT_ENV=prod                                       # a name for this inst
 export KIT_REPO=<this clone's full path>                  # the blocks below start with cd "$KIT_REPO"
 export KIT_HOST=https://<workspace>.cloud.databricks.com   # your workspace URL, no trailing slash
 export KIT_PROFILE=<your admin CLI profile>
-export KIT_CATALOG=<kit catalog>                          # existing, with managed storage, ideally holding nothing else
+export KIT_CATALOG=<kit catalog>                          # existing, with managed storage, ideally holding nothing else; letters, digits, _
 export KIT_WAREHOUSE_ID=<SQL warehouse ID>                # for the usage views, dashboard and alerts; see the costs above
 export KIT_WORKSPACE_ID=<workspace ID>                    # lookup below
 export KIT_ACCOUNT_ID=<account ID>                        # lookup below
 export KIT_ADMIN_EMAIL=<you@example.com>                  # an existing workspace user (not a group): alerts, dashboards, eval reviews
 export KIT_DEVELOPERS=<account group or user email>       # may call the org services; include yourself to test them
-export KIT_TRACE_TABLE=<catalog.schema.table>             # the unified trace table: pre-flight check 14 prints it
+export KIT_TRACE_TABLE=<catalog.schema.table>             # the unified trace table: pre-flight check 14 prints it; each part letters, digits, _
 ```
 
 Load it and look up the IDs:

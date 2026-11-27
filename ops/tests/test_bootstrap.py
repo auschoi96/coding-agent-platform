@@ -1234,6 +1234,56 @@ def test_a_bad_input_value_stops_it(ws, kit, widgets, message):
     assert not (inbox(ws) / "config/prod/kit.yaml").exists()
 
 
+@pytest.mark.parametrize("widgets, message", [
+    ({"trace_table": "cat.sch.tbl/**/UNION/**/SELECT/**/1"}, "trace_table 'cat.sch.tbl/**/UNION/**/SELECT/**/1'"),
+    ({"trace_table": "my-cat.default.unity_gateway_otel_spans"}, "trace_table 'my-cat.default"),
+    ({"trace_table": "`cat`.default.unity_gateway_otel_spans"}, "trace_table '`cat`.default"),
+    ({"catalog": "kit--"}, "catalog 'kit--': the kit's catalog is a name of letters, digits and underscores"),
+    ({"catalog": "kit catalog"}, "catalog 'kit catalog': the kit's catalog is a name of letters, digits and underscores"),
+])
+def test_a_name_that_would_change_the_views_sql_stops_before_any_write(ws, kit, widgets, message):
+    """The catalog and the trace table go into the views' SQL unquoted: only plain names, refused before the first write."""
+    out, results = prepared(ws, kit, **widgets)
+    assert results["stopped"] == "STOP" and message in out["rows"][-1]["detail"]
+    # stopped before the admin check, the catalog lookup, and cap_ops or its volume
+    assert not {"you", "catalog", "schema", "volume"} & set(results)
+
+
+def test_the_notebooks_name_patterns_are_terraforms():
+    """A catalog or trace table the notebook accepts is one Terraform's plan accepts (kit_sql_patterns in kit.tf, and bundle-vars'
+    sql_catalog): the same plain name, and Terraform's trace table also takes a backticked part, which the notebook refuses."""
+    def hcl(path, key):
+        text = (REPO / path).read_text()
+        [value] = re.findall(rf'^\s*{key}\s*=\s*"(\^[^"]+\$)"\s*$', text, re.M)
+        return value.replace("\\\\", "\\")  # HCL's "\\." is the regex \.
+    part = f"(?:{bootstrap.NAME}|`[^`\\n]+`)"
+    assert hcl("infra/terraform/workspace/kit.tf", "catalog") == f"^{bootstrap.NAME}$" == f"^{bootstrap.CATALOG.pattern}$"
+    assert hcl("infra/terraform/workspace/modules/bundle-vars/main.tf", "sql_catalog") == f"^{bootstrap.NAME}$"
+    assert hcl("infra/terraform/workspace/kit.tf", "trace_table") == "^" + "\\.".join([part] * 3) + "$"
+    assert bootstrap.TABLE.pattern == "\\.".join([bootstrap.NAME] * 3)
+
+
+def test_bundle_vars_checks_every_variable_an_alerts_sql_uses():
+    """Each ${var.x} in an alert's query_text (run as cap-ci) is bundle-vars' sql_numbers, or the catalog, which sql_catalog checks.
+    Names may hold digits (ttfb_p95_ms, which the verifier found a [a-z_] scan missed), and every query_text must be a | block, so a
+    folded or inline one can't hide its variables from this scan."""
+    used, blocks = set(), 0
+    for path in sorted(REPO.glob("bundles/*/resources/*.yml")):
+        depth = None
+        for line in path.read_text().splitlines():
+            indent = len(line) - len(line.lstrip())
+            if depth is not None and line.strip() and indent <= depth:
+                depth = None
+            if depth is not None:
+                used.update(re.findall(r"\$\{var\.([A-Za-z0-9_]+)\}", line))
+            elif re.match(r"^\s*query_text:", line):
+                assert re.match(r"^\s*query_text:\s*\|\s*$", line), f"{path}: a query_text that isn't a | block: {line.strip()}"
+                depth, blocks = indent, blocks + 1
+    text = (REPO / "infra/terraform/workspace/modules/bundle-vars/main.tf").read_text()
+    numbers = set(re.findall(r'"([A-Za-z0-9_]+)"', re.search(r"sql_numbers = \[(.*?)\]", text, re.S)[1]))
+    assert blocks >= 10 and "catalog" in used and used - {"catalog"} == numbers and "ttfb_p95_ms" in numbers
+
+
 def test_check_shows_the_inputs_and_writes_none(ws, kit):
     prepared(ws, kit, confirm="")  # identities made; the inputs stop on the confirm
     out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")

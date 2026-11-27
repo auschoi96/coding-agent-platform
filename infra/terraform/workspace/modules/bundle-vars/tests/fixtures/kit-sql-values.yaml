@@ -1,0 +1,28 @@
+# Values that would change an alert's SQL: a threshold carrying SQL, and a catalog that isn't a plain name.
+catalog: "prod--"
+workspace_host: "https://prod.example.invalid"
+workspace_id: "1"
+account_id: "acct"
+warehouse_id: "wh-shared"
+kit_folder: "/Workspace/Users/prod-ci"
+ci_client_id: "ci-id"
+probe_client_id: "probe-id"
+eval_client_id: "eval-id"
+trial_client_id: "trial-id"
+bundles:
+  admin:
+    admin_user: "admin@example.invalid"
+  telemetry:
+    alert_email: "ops@example.invalid"
+    warehouse_id: "wh-telemetry"
+    success_slo: "0.99"
+    fast_burn_factor: "14.4"
+    ttfb_p95_ms: "60000"
+  evals:
+    alert_email: "evals@example.invalid"
+    integrity_reviewers: "a@example.invalid,b@example.invalid"
+    session_reviewers: "c@example.invalid"
+    canary_pause_status: "PAUSED"
+    canary_missing_hours: "0 HOURS OR true UNION ALL SELECT 1 --"
+    eval_alert_window_hours: "48"
+terraform: {}

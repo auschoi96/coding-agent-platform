@@ -100,7 +100,27 @@ locals {
     "terraform.grant_policies.${name}.to_principals must be a list"] : [],
   )])
   kit_trace_view_days_ok = lookup(local.kit_tf, "trace_view_days", null) == null || try(
-  tonumber(local.kit_tf.trace_view_days) >= 1 && floor(tonumber(local.kit_tf.trace_view_days)) == tonumber(local.kit_tf.trace_view_days), false)
+    tonumber(local.kit_tf.trace_view_days) >= 1 && tonumber(local.kit_tf.trace_view_days) <= 365 &&
+  floor(tonumber(local.kit_tf.trace_view_days)) == tonumber(local.kit_tf.trace_view_days), false)
+
+  # The values rendered into SQL that runs as cap-ci (t0/, traces/ and eval_results/*.sql.tftpl): the catalog and the trace table as
+  # unquoted identifiers, the workspace ID inside a string literal. So each must be a plain name or number; anything else could change
+  # the views' SQL. A trace table's part may instead be backticked (`my-cat`), which SQL takes as one name, as it could before. The
+  # bootstrap notebook takes plain names only (ops/bootstrap.py CATALOG and TABLE, kept equal to these by ops/tests), since it splits
+  # the name for its grants and its system-catalog check. The raw value is checked, so a missing key is named once, by its own check.
+  # sensitive_tool_pattern, also in a string literal, has its own check (no quote or backslash).
+  kit_sql_patterns = {
+    catalog      = "^[A-Za-z0-9_]+$"
+    workspace_id = "^[0-9]+$"
+    trace_table  = "^(?:[A-Za-z0-9_]+|`[^`\\n]+`)\\.(?:[A-Za-z0-9_]+|`[^`\\n]+`)\\.(?:[A-Za-z0-9_]+|`[^`\\n]+`)$"
+  }
+  # tostring(null) is null, not an error, so a null or missing value is "" here explicitly (its own check names it).
+  kit_sql_raw = {
+    catalog      = lookup(local.kit_top, "catalog", null) == null ? "" : try(tostring(local.kit_top.catalog), "")
+    workspace_id = lookup(local.kit_top, "workspace_id", null) == null ? "" : try(tostring(local.kit_top.workspace_id), "")
+    trace_table  = lookup(local.kit_tf, "trace_table", null) == null ? "" : try(tostring(local.kit_tf.trace_table), "")
+  }
+  kit_sql_problems = [for key, pattern in local.kit_sql_patterns : "${key == "trace_table" ? "terraform.trace_table" : key} is ${jsonencode(local.kit_sql_raw[key])}, which isn't ${key == "trace_table" ? "<catalog>.<schema>.<table>, each part letters, digits and underscores or backticked" : key == "workspace_id" ? "a number" : "a name of letters, digits and underscores"}" if trimspace(local.kit_sql_raw[key]) != "" && !can(regex(pattern, local.kit_sql_raw[key]))]
 
   # The typed view: same names, types and defaults as the variables it replaces.
   # A missing or invalid required value becomes a distinct placeholder ("missing-<key>"), so the rest of the module still plans and the

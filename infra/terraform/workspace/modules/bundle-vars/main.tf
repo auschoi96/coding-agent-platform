@@ -76,6 +76,14 @@ locals {
     trial_secret = try("${tostring(local.kit.catalog)}.cap_secrets.cap_trial_oauth", null)
   })
   # Derived here or by the deploy, never set in kit.yaml.
+  # Values that go into SQL text an alert runs as its owner, cap-ci (bundles/telemetry and bundles/evals resources/alerts.yml
+  # query_text): the catalog as an unquoted identifier, these thresholds as bare numbers. Anything else could change the alert's SQL,
+  # and its mail sends the query's rows. ops/tests keeps sql_numbers equal to the variables query_text uses, and sql_catalog equal to
+  # Terraform's kit_sql_patterns.catalog (kit.tf). A bundle's own default is the kit's and isn't checked here.
+  sql_catalog = "^[A-Za-z0-9_]+$"
+  sql_numbers = ["canary_missing_hours", "eval_alert_window_hours", "fast_burn_factor", "infra_error_min_trials", "infra_error_rate_max",
+    "min_requests_fast", "min_requests_slow", "runaway_requests_per_hour", "session_alert_loop_rate_max", "slow_burn_factor",
+  "success_slo", "ttfb_p95_ms", "usage_freshness_minutes"]
   reserved = {
     environment = "set from the environment's name, not per bundle"
     kit_commit  = "set by the deploy (the checkout's or the release's commit), not in kit.yaml"
@@ -147,6 +155,10 @@ locals {
     "bundles/evals needs kit_commit: ${var.repo} has no .git (a release), so pass the release's commit to this module (-var kit_commit=<sha>), whose vars give it to the bundle as BUNDLE_VAR_kit_commit"] : [],
     flatten([for b, m in local.raw : [for k, v in m : "bundles/${b} ${k}: a string, not a list or mapping" if v != null && !can(tostring(v))]]),
     flatten([for b, m in local.vars : [for k, v in m : "bundles/${b} ${k}: a value can't span lines" if strcontains(v, "\n")]]),
+    flatten([for b, m in local.vars : [for k, v in m : "bundles/${b} ${k} is ${jsonencode(v)}: it goes into an alert's SQL, so it must be a number such as 6 or 0.99"
+    if contains(local.sql_numbers, k) && !can(regex("^[0-9]+([.][0-9]+)?$", v))]]),
+    flatten([for b, m in local.vars : [for k, v in m : "bundles/${b} catalog is ${jsonencode(v)}: it goes into SQL unquoted, so it must be a name of letters, digits and underscores"
+    if k == "catalog" && !can(regex(local.sql_catalog, v))]]),
     fileexists(local.config_file) ? [] : ["config/${var.environment}/coding-agent-config.json doesn't exist: the environment's coding-agent config"],
     !fileexists(local.config_file) || can(jsondecode(file(local.config_file))) ? [] : ["config/${var.environment}/coding-agent-config.json isn't JSON"],
     local.kill_switch_ok ? [] : ["config/${var.environment}/kill-switch.json is missing or isn't {\"killed_model_services\": [<service names>]}"],
