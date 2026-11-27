@@ -3,7 +3,7 @@
 For the people who run the kit: how it installs, what to set up once, how changes and evals work, what to do when something breaks, and what the kit cannot do. It states only what was built and tested; anything untested is marked. Each section names the evidence file. Pilot and rollout planning, the per-harness tier table and the terminal quickstart are separate documents (`docs/harness-tiers.md`, `docs/quickstart.md`, `docs/prerequisites.md`, `docs/gaps.md`).
 
 **Install paths:**
-- **Primary path — workspace-first (`ops/bootstrap.py` + `cap-deploy`):** Install directly from the Databricks workspace with no terminal and no secret ever seen by a person (proved in clean room 4a on 2026-11-27: **17.6 minutes** from notebook import to live Unity Gateway config, `docs/evidence/m17-cleanroom-4a.md`).
+- **Primary path — workspace-first (`ops/bootstrap.py` + `cap-deploy`):** Install directly from the Databricks workspace with no terminal and no secret ever seen by a person (proved in clean room 4a on 2026-11-27: **17.6 min** from the notebook's import to the live Unity Gateway config — previews already on from an earlier run, about 7 min of it a non-kit detour — with all seven human actions done by **22.9 min**, `docs/evidence/m17-cleanroom-4a.md`). Known limit: nothing changes after a workspace-mode install yet (a new release, config or model changes, prices, custom tasks, or accepted runs) until apply mode (PR-2b) and PR-10's input changes land (`docs/plan.md`); `remove` still works.
 - **Second path — terminal / Git CI (`docs/quickstart.md`):** Install and operate from a repository clone with `databricks` CLI, Terraform 1.17.x, and GitHub Actions CI.
 
 **MVP scope:** Full governed loop (gateway, policy tiers, offline + online evals, regression gate, Command Center) for **Claude Code**. Other `ug`-launched harnesses are governed at the gateway (`docs/harness-tiers.md`). **Codex evals are paused** (gaps 47, 64), and Unity Catalog skills require customer storage (gap 41) and are not pushed on MDM machines (gap 62).
@@ -24,7 +24,7 @@ An agent can do most of this with you: the admin skill (`.agents/skills/kit-admi
 ## 2. Deploying and the order that works
 - **Workspace-first (`cap-deploy`) and CI deploys.** In workspace-first mode, `ops/bootstrap.py` runs `cap-deploy-<env>` as `cap-ci` in Databricks across `core`, `admin`, Terraform, `telemetry`, and `evals`, requiring an empty post-deploy plan on each stage (`m17-cleanroom-4a.md`). In terminal / Git CI mode, `bundles/core`, `bundles/admin`, `bundles/telemetry` and `bundles/evals` deploy as the CI principal on merge to `main`, then a second plan must be empty; `bundles/admin` also gets `bundle run cap_admin`, which ships the command center's code. Terraform (`infra/terraform/workspace`) has its own workflow and applies only the plan a PR approved. A change that needs both lands as two PRs in dependency order (`.github/workflows/bundles.yml`, `infra/terraform/workspace/README.md`).
 - **Dependencies.** Terraform grants on objects the bundles create (schemas, model services), the telemetry bundle reads views Terraform
-  creates, and the CI principal's own rights come from Terraform. So a first install goes in a fixed order: the service principals (the bootstrap notebook in workspace mode, or an admin in terminal mode), then `bundles/core`, `bundles/admin` (Terraform looks its app up to grant its service principal), Terraform and the other bundles, all as `cap-ci`. The workspace-first path (`ops/bootstrap.py` + `cap-deploy`) rehearsed and proved this full order on a fresh workspace in clean room 4a (17.6 minutes to live config, `docs/evidence/m17-cleanroom-4a.md`). The terminal path (`docs/quickstart.md`) follows the same order from a local checkout.
+  creates, and the CI principal's own rights come from Terraform. So a first install goes in a fixed order: the service principals (the bootstrap notebook in workspace mode, or an admin in terminal mode), then `bundles/core`, `bundles/admin` (Terraform looks its app up to grant its service principal), Terraform and the other bundles, all as `cap-ci`. The workspace-first path (`ops/bootstrap.py` + `cap-deploy`) rehearsed and proved this full order on a fresh workspace in clean room 4a (17.6 min to live config with previews already on and about 7 min of non-kit detour; all seven actions done by 22.9 min, `docs/evidence/m17-cleanroom-4a.md`). The terminal path (`docs/quickstart.md`) follows the same order from a local checkout.
 - **Never deploy from a person's profile.** Bundle state is per deployer. Pin `kit_folder` so replacing the deploying principal does not move
   or recreate kit objects (the variable's comment in `bundles/core/databricks.yml`; `m1-bundle-ci.md` for the CI design). Don't run any
   other bundle command as a person either, `validate` included: it can create the bundle's workspace folders as that person, and a
@@ -188,9 +188,10 @@ has no error-code column), or the budget block (its response is undocumented). T
      - the gate's output, and every arm's MLflow run (`gate/comparison.md`, `.json`), carry a comparison table: per arm, PASS / FAIL
        / ERR, pass@1 with its interval, the change against the first arm, pass^k, the MDE, `$ per pass` from the configured prices file
        (unknown for a model with no price, never `$0`; the kit ships no published vendor list prices — teams with a checkout and terminal
-       can estimate workspace rates from settled billing via `evals/harbor/fit_prices.py`, labelled as estimates at Databricks list DBU
-       rates before any negotiated discount, while workspace-mode admins enter contracted workspace rates manually as `kind: list` with
-       their `source`), p50 / p95 trial minutes and the rung;
+       can estimate workspace rates from settled billing via `evals/harbor/fit_prices.py`, where `kind: fitted` rows are estimates at
+       Databricks list DBU rates before any negotiated discount, or enter contracted rates manually as `kind: list` with their `source`;
+       in workspace-first mode, `prices.yaml` ships in the eval wheel and has no post-install update path yet until apply mode PR-2b and
+       PR-10 land, `docs/plan.md`), p50 / p95 trial minutes and the rung;
      - under it, a **provisional pick**: the cheapest arm that's Safe against the best one. It's offered only when the suite has a
        `margin`, every arm is complete and priced, and all share the suite digest and Harbor version. It is always provisional — rolling
        out a candidate is the admin's decision and never applied automatically;
@@ -398,9 +399,10 @@ has no error-code column), or the budget block (its response is undocumented). T
       reason: new MCP server; context +30% accepted
     ```
   - The entry takes effect when the eval wheel that holds it deploys (`bundles/evals`), not at merge. From then on, runs are judged
-    against it, task by task, from the newest accepted run that has the task. *(In workspace-first mode, shipping custom tasks or an
-    `accepted.yaml` update into the eval wheel currently uses a repository checkout / `bundles/evals` deploy until workspace-mode day-2
-    change sets land.)*
+    against it, task by task, from the newest accepted run that has the task. *(Known limit in workspace mode: nothing changes after a
+    workspace-mode install yet — new releases, config or model changes, prices, custom tasks, or accepted runs — until apply mode (PR-2b)
+    and PR-10's input changes land, `docs/plan.md`; `remove` still works. A checkout install promotes an accepted run with a pull request
+    to `evals/harbor/envs/<env>/accepted.yaml`.)*
   - A run judged incomplete, with a hack in any trial, or with a `run_id` that has no trials can't be accepted. The gate stops before
     writing anything until the entry is fixed: every gated run in the environment, named ones included, gets no verdict. A malformed
     file stops it the same way. So copy the `run_id` from `harbor_gate_results` rather than typing it, and check the run first
