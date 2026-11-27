@@ -54,6 +54,31 @@ export function ago(ts: string | null | undefined, now: number = Date.now()): st
   return `${Math.round(h / 24)} days ago`;
 }
 
+// The Scheduled probes card (clean room 4a): grey only when cap-probe made no request in the query's 30-day window (no probes set
+// up, as in a workspace-mode install, or stopped for a month). A probe that stops (an expired secret, a revoked grant, a runner
+// that's down) leaves no rows at all, so it reads red by its last success's age until that's a month old; requests with no
+// success in the window are red too (the owner's review, #232).
+export function probeStatus(
+  requests: unknown,
+  lastOk: string | null | undefined,
+  now: number = Date.now()
+): { tone: Tone; value: string; sub: string } {
+  if (n(requests) === 0)
+    return {
+      tone: 'neutral',
+      value: 'no probes set up',
+      sub: 'no cap-probe request in 30 days: not set up here (probes run from CI, probes.yml), or stopped for a month',
+    };
+  if (!lastOk)
+    return {
+      tone: 'bad',
+      value: 'none in 30 days',
+      sub: `${count(requests)} cap-probe request${n(requests) === 1 ? '' : 's'}, none succeeded`,
+    };
+  const h = hoursSince(lastOk, now);
+  return { tone: h === null ? 'bad' : h < 2 ? 'good' : h < 6 ? 'warn' : 'bad', value: ago(lastOk, now), sub: '' };
+}
+
 export function hoursSince(ts: string | null | undefined, now: number = Date.now()): number | null {
   if (!ts) return null;
   const t = new Date(ts).getTime();

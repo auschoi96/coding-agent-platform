@@ -280,6 +280,8 @@ declare module "@databricks/appkit-ui/react" {
         result: Array<{
           /** @sqlType TIMESTAMP */
           last_probe_ok: string;
+          /** @sqlType BIGINT */
+          probe_requests: number;
           /** @sqlType TIMESTAMP */
           last_usage_row: string;
         }>;

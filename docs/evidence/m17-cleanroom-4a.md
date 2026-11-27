@@ -155,5 +155,43 @@ version, returns `fmt.Errorf("statement failed to execute: %s", sqlRes.Status.St
 4. Pre-flight 6 on a re-run: the published config is this install's own, so "save it first" misleads.
 
 **Nits from the re-run:**
-- the rendered developer page still says the admin fills its values in;
+- ~~the rendered developer page still says the admin fills its values in~~ dropped (#230): it opens "Your admin sends it with
+  three values filled in", which is true of the rendered page;
 - a UI import beside an existing notebook makes a timestamped copy.
+
+## Follow-up 2: the Scheduled probes card in workspace mode
+**Claim:** a workspace-mode install, which runs no probes, no longer shows a red "never". Probes that stop still show red, for a
+month after their last request.
+- **The query:** `probe_freshness.obo.sql`'s window is now 30 days (`event_date >= current_date() - 30`, was 3), and it adds
+  `probe_requests`, cap-probe's requests in it.
+- **Why 30 days** (the verifier, then the owner's rule): a probe that stops leaves no usage rows at all.
+  - An expired or wrong secret fails the token mint before any gateway call (`probes.yml`).
+  - A revoked grant's 403 or 404 isn't logged (gap 32).
+  - A runner that's down sends nothing.
+
+  So "zero requests" over 3 days couldn't tell "not set up" from "stopped".
+- **The types:** `analytics.d.ts` gains the column by hand, against AGENTS.md's regenerate rule, because the developer's login to dev
+  had expired. The edit follows the generator's own convention for a BIGINT (`/** @sqlType BIGINT */` and `number`, as at its other
+  BIGINT columns). The card reads it through `n()`, which takes the string the SQL API returns as well. Regenerate with the next
+  query change.
+- **The card** (`probeStatus` in `client/src/lib/format.ts`):
+  - **grey "no probes set up":** zero cap-probe requests in 30 days, with "not set up here (probes run from CI, probes.yml), or
+    stopped for a month";
+  - **red "none in 30 days":** requests but no 2xx in the window, naming the count;
+  - **otherwise by the last 2xx's age, as before:** green under 2 h, amber under 6 h, else red ("7 days ago" for a probe that
+    stopped a week ago).
+
+  A missing count reads red, not grey. The card's source line names the 30-day window and says grey means none in 30 days, so
+  grey doesn't read as "fine".
+- **Tests:** `format.test.ts` covers each case, including the count as a string, one request, and a probe that stopped a week ago.
+  The app's typecheck, lint, 22 tests and format pass.
+- **Read on `harness-sandbox-test` (2026-11-27):** the 30-day query returned `last_probe_ok` null, `probe_requests` `'0'` (a
+  string) and `last_usage_row` 03:37:30Z, which is the grey case.
+- **UI proof:**
+  - **Green:** Austin looks at dev's card after the merge's deploy, since dev runs probes.
+  - **Grey:** only the query read and the unit tests. `harness-sandbox-test` runs release `d7e7361`'s app, and a bootstrap only
+    creates, so its app takes this change only after a removal and a fresh install, or with apply mode (PR-2b).
+- **Limits:**
+  - a git-mode install whose probes have been silent for more than 30 days reads grey;
+  - a wrong `probe_client_id` reads grey from the start.
+- **Cost:** the card's query scans 30 days of `gateway_requests` instead of 3.
