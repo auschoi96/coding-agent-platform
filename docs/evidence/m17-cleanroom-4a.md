@@ -8,7 +8,7 @@ as cap-ci through a Job. There's no terminal, and no person sees a secret. The U
 - **First run (releases `b5b8ac9`, `5f63d00` and `766bec7`, then `cb6fb34` for #221's proof):** four blocks, six frictions and two
   nits.
   - The four blocks, three of the frictions and one nit were fixed by reviewed, merged PRs.
-  - The table error's cause is below. Two frictions and one nit are the follow-ups at the end.
+  - The table error (its cause is below), two other frictions and one nit are the four follow-ups at the end.
 - **Timed re-run (release `d7e7361`, after the notebook's own removal):** it had no blocks. The config was live **17.6 minutes**
   after the notebook's import, and every human action was done at 22.9 minutes.
 
@@ -134,8 +134,11 @@ Query history outlives the SP, and it has the warehouse's own error for 17:43:20
 - **Clean room 3 (2026-11-18, another fresh FE workspace):** all six managed tables failed with the same provider message, the views
   were created, and a second apply made them all (`docs/evidence/m17-cap-deploy.md`). There was no error text then.
 
-So it's a transient platform error on fresh workspaces, not the kit's SQL (gap 82). The provider reports only "statement failed to
-execute".
+So it's a transient platform error on new workspaces, not the kit's SQL (gap 82). The first apply on `harness-deployment-v4`
+(#185, a workspace about a day old) created all six tables with no retry.
+
+The provider reports only "statement failed to execute: FAILED". `catalog/resource_sql_table.go:535` at v1.140.0, the pinned
+version, returns `fmt.Errorf("statement failed to execute: %s", sqlRes.Status.State)` and drops the statement's error.
 
 ## Not proved here
 - **The grant paths.** cap-ci already read `system.ai_gateway`, `system.billing` and the shared trace table through `account users`,
