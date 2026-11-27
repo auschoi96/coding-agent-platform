@@ -6,9 +6,9 @@ These are pure functions: nothing here reads a workspace or a volume, and nothin
 data (the consumer list in plan.md): text is decoded, TOML parsed with tomllib, and anything else only hashed.
 
 The allowlisted paths, for environment <env>:
-- `config/<env>/**`: the four inputs and other data; never `identities.json`, the bootstrap's;
-- `evals/harbor/envs/<env>/**`: the gate's inputs for the environment, `accepted.yaml` and `prices.yaml` (which `load_accepted` and
-  `load_prices` read as data), plus own-work suites and profiles;
+- `config/<env>/`: exactly the four inputs (cap-deploy's INPUTS); never `identities.json`, the bootstrap's, or anything else;
+- `evals/harbor/envs/<env>/`: exactly the gate's inputs `accepted.yaml` and `prices.yaml` (which `load_accepted` and `load_prices`
+  read as data), and own-work suites `suites/<name>.yaml` with their profiles `suites/<name>.profile.yaml`;
 - `evals/harbor/tasks/<repo>/**`: own-work tasks;
 - `skills/<name>/v<N>/**`.
 
@@ -29,8 +29,9 @@ CHANGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 SKILL_VERSION = re.compile(r"v[0-9]+")
 SEGMENT = re.compile(r"[A-Za-z0-9._@+-]+")
-REQUIRED = ("kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json")
-BOOTSTRAP_ONLY = {"identities.json"}
+REQUIRED = ("kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json")  # deploy.INPUTS, kept equal by ops/tests
+SUITE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")  # no dot, so <name>.profile.yaml is always a profile (gate.py suite_profile)
+GATE_INPUTS = ("accepted.yaml", "prices.yaml")
 MODES = {"100644", "100755"}
 FILE_MAX, CHANGE_MAX = 1 << 20, 20 << 20
 OPS = {"add", "modify", "delete"}
@@ -76,14 +77,24 @@ def root_of(path: str, env: str) -> str | None:
     parts = path.split("/")
     if path.startswith("/") or any(not SEGMENT.fullmatch(p) or p in (".", "..") for p in parts):
         return None
-    if parts[:2] == ["config", env] and len(parts) >= 3 and path != f"config/{env}/identities.json":
+    if parts[:2] == ["config", env] and len(parts) == 3 and parts[2] in REQUIRED:
         return "config"
-    if parts[:4] == ["evals", "harbor", "envs", env] and len(parts) >= 5:
+    if parts[:4] == ["evals", "harbor", "envs", env] and (parts[4:] in [[g] for g in GATE_INPUTS] or _own_suite(parts[4:])):
         return "envs"
     if parts[:3] == ["evals", "harbor", "tasks"] and len(parts) >= 5 and NAME.fullmatch(parts[3]):
         return "tasks"
     if parts[0] == "skills" and len(parts) >= 4 and NAME.fullmatch(parts[1]) and SKILL_VERSION.fullmatch(parts[2]):
         return "skills"
+    return None
+
+
+def _own_suite(rest: list[str]) -> str | None:
+    """"suite" or "profile" for envs/<env>/suites/<name>.yaml or <name>.profile.yaml, else None."""
+    if len(rest) != 2 or rest[0] != "suites":
+        return None
+    for kind, suffix in (("profile", ".profile.yaml"), ("suite", ".yaml")):
+        if rest[1].endswith(suffix) and SUITE_NAME.fullmatch(rest[1][:-len(suffix)]):
+            return kind
     return None
 
 
@@ -353,17 +364,46 @@ def check_profile(doc) -> list[str]:
 
 
 def check_eval_suite(value, env: str, overlay: set[str], release_paths: set[str]) -> list[str]:
-    """bundles.evals.eval_suite: a relative path from evals/harbor, no scheme (Harbor's -c fetches a URL), with no escape, to a release
-    suite or an overlaid one in evals/harbor/envs/<env>/."""
+    """bundles.evals.eval_suite: a relative path from evals/harbor, no scheme (Harbor's -c fetches a URL), with no escape, to one of
+    two kinds of suite: a release suite, or an own-work suite evals/harbor/envs/<env>/suites/<name>.yaml (the owner's rule: never a
+    profile, accepted.yaml or prices.yaml, which Harbor would read as a job config). check_inputs checks an own-work suite itself."""
     if not isinstance(value, str) or not value or ":" in value or value.startswith("/") or "\\" in value:
         return [f"eval_suite {value!r} is a relative path from evals/harbor, with no scheme"]
     resolved = posixpath.normpath(posixpath.join(CODE_DIR, value))
-    roots = SUITE_ROOTS + (f"evals/harbor/envs/{env}/",)
-    if not resolved.endswith(".yaml") or not any(resolved.startswith(r) for r in roots):
-        return [f"eval_suite {value!r} resolves to {resolved}, which isn't a suite (.yaml) in {', '.join(roots)}"]
-    if resolved not in overlay | release_paths:
-        return [f"eval_suite {value!r} names no suite in the release or the inputs"]
+    parts = resolved.split("/")
+    release_suite = any(resolved.startswith(r) for r in SUITE_ROOTS) and resolved.endswith(".yaml") \
+        and not resolved.endswith(".profile.yaml")
+    own_suite = parts[:4] == ["evals", "harbor", "envs", env] and _own_suite(parts[4:]) == "suite"
+    if not (release_suite or own_suite):
+        return [f"eval_suite {value!r} resolves to {resolved}, which is neither a release suite ({', '.join(SUITE_ROOTS)}) nor "
+                f"evals/harbor/envs/{env}/suites/<name>.yaml"]
+    if resolved not in (overlay | release_paths if own_suite else release_paths):
+        return [f"eval_suite {value!r} names no suite in the {'release or the inputs' if own_suite else 'release'}"]
     return []
+
+
+def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_suite=None) -> list[str]:
+    """The data checks on an applied inputs tree, each a refusal: every own-work suite against the Harbor-YAML allowlist and every
+    profile against the gate's keys, every task.toml for `${`, and eval_suite (bundles.evals.eval_suite from the new kit.yaml, parsed
+    by the caller; None when it isn't set) by check_eval_suite. load_yaml is the YAML parser (yaml.safe_load), given so this module
+    imports no third-party code."""
+    problems, overlay = [], set(new)
+    for path, (_, data) in sorted(new.items()):
+        parts = path.split("/")
+        kind = _own_suite(parts[4:]) if root_of(path, env) == "envs" else None
+        if kind:
+            try:
+                doc = load_yaml(data.decode("utf-8"))
+            except Exception as error:  # the parser's own errors, whatever its library
+                problems.append(f"{path} isn't YAML ({type(error).__name__})")
+                continue
+            found = check_suite(doc, overlay, release_paths) if kind == "suite" else check_profile(doc)
+            problems += [f"{path}: {p}" for p in found]
+        elif root_of(path, env) == "tasks" and parts[-1] == "task.toml":
+            problems += [f"{path}: {p}" for p in check_task_toml(data)]
+    if eval_suite is not None:
+        problems += check_eval_suite(eval_suite, env, overlay, release_paths)
+    return problems
 
 
 def _toml_loads(data: bytes) -> dict:
