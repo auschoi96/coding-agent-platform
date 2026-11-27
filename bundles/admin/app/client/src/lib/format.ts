@@ -104,27 +104,275 @@ export function agentLabel(v: string | null | undefined): string {
     .replace(/_/g, ' ');
 }
 
-// Green only when the gate showed the run did better. "No detectable change" is amber: drops smaller than the MDE can still be there.
-// Incomplete is red: the run measured too little to judge, which is as much news as a regression.
+// Green for Safe / Better (and legacy improvement). Amber for Inconclusive / No breakage (and legacy no_detectable_change).
+// Red for Worse, Broken, Incomplete (and legacy regression). Grey for No baseline / Not tested.
 export function verdictTone(verdict: string | null | undefined): Tone {
-  if (verdict === 'regression' || verdict === 'incomplete') return 'bad';
-  if (verdict === 'improvement') return 'good';
-  if (verdict === 'no_detectable_change') return 'warn';
+  if (verdict === 'regression' || verdict === 'incomplete' || verdict === 'worse' || verdict === 'broken') return 'bad';
+  if (verdict === 'improvement' || verdict === 'safe' || verdict === 'better') return 'good';
+  if (verdict === 'no_detectable_change' || verdict === 'no_breakage' || verdict === 'inconclusive') return 'warn';
   return 'neutral';
 }
 
 export const VERDICT_LEGEND =
-  'Green: did better. Amber: no drop seen, but a smaller drop could be missed (the row says how small). Red: regression, or incomplete (measured too little). Grey: nothing to compare yet.';
+  'Green: Safe (within margin) or Better. Amber: Inconclusive (interval wider than margin) or No breakage (no margin set), plus Costs more when token volume spikes. Red: Worse, Broken, or Incomplete. Grey: No baseline yet.';
 
-export function missableDrop(verdict: string | null | undefined, mde: number | null | undefined): string | null {
-  return verdictTone(verdict) === 'warn' && mde != null
-    ? `could miss drops under ${Math.round(Number(mde) * 100)} pts`
-    : null;
+const NO_COSTS_MORE = 'no rise in input tokens per trial';
+
+export interface GateVerdictInput {
+  verdict: string | null | undefined;
+  card_verdict?: string | null;
+  card_better?: string | null;
+  card_costs_more?: string | null;
+  card_margin?: string | null;
+}
+
+export interface GateVerdictDisplay {
+  rung: string;
+  label: string;
+  tone: Tone;
+  tooltip: string;
+  costsMore: string | null;
+}
+
+export function costsMoreReason(cardCostsMore: string | null | undefined): string | null {
+  if (!cardCostsMore) return null;
+  const kept = cardCostsMore
+    .split('; ')
+    .map((part) => part.trim())
+    .filter((part) => {
+      if (!part) return false;
+      const lower = part.toLowerCase();
+      return lower !== NO_COSTS_MORE && !lower.startsWith('token checks skipped');
+    })
+    .map((part) => part.replace(/^costs more:\s*/i, '').trim())
+    .filter(Boolean);
+  return kept.length ? kept.join('; ') : null;
+}
+
+function marginPoints(cardMargin: string | null | undefined): number | null {
+  if (!cardMargin || cardMargin === 'none') return null;
+  const x = n(cardMargin);
+  return x !== null && x > 0 ? Math.round(x * 100) : null;
+}
+
+// Resolve a gate row's M16 ladder rung (labels['card.*']), with null-safe fallback to legacy harbor_gate_results.verdict for older rows.
+export function gateVerdict(row: GateVerdictInput): GateVerdictDisplay {
+  const costsMore = costsMoreReason(row.card_costs_more);
+  const rawRung = row.card_verdict?.trim().toLowerCase() || null;
+  const marginPts = marginPoints(row.card_margin);
+
+  if (rawRung) {
+    if (rawRung === 'safe') {
+      if (row.card_better?.trim().toLowerCase() === 'true') {
+        return {
+          rung: 'better',
+          label: 'Better',
+          tone: 'good',
+          tooltip: 'Pass rate improved: the entire 95% confidence interval is above 0.',
+          costsMore,
+        };
+      }
+      return {
+        rung: 'safe',
+        label: 'Safe',
+        tone: 'good',
+        tooltip:
+          marginPts !== null
+            ? `Within margin: the 95% interval rules out a drop larger than ${marginPts} pts.`
+            : 'No breakage and within the suite margin.',
+        costsMore,
+      };
+    }
+    if (rawRung === 'no_breakage') {
+      return {
+        rung: 'no_breakage',
+        label: 'No breakage',
+        tone: 'warn',
+        tooltip:
+          'No hard failure or detected regression, but this suite has no margin (or is regression-only), so Safe cannot be proved.',
+        costsMore,
+      };
+    }
+    if (rawRung === 'inconclusive') {
+      return {
+        rung: 'inconclusive',
+        label: 'Inconclusive',
+        tone: 'warn',
+        tooltip:
+          marginPts !== null
+            ? `Interval too wide: cannot rule out a drop larger than the ${marginPts}-pt margin.`
+            : 'Interval too wide to rule out a drop larger than the suite margin.',
+        costsMore,
+      };
+    }
+    if (rawRung === 'worse') {
+      return {
+        rung: 'worse',
+        label: 'Worse',
+        tone: 'bad',
+        tooltip: 'Statistically significant drop in pass rate compared to baseline.',
+        costsMore,
+      };
+    }
+    if (rawRung === 'broken') {
+      return {
+        rung: 'broken',
+        label: 'Broken',
+        tone: 'bad',
+        tooltip:
+          'Hard failure: canary passed, reward hack detected, harness crash rate spiked, or a stable task broke.',
+        costsMore,
+      };
+    }
+    if (rawRung === 'incomplete') {
+      if (row.verdict === 'no_baseline') {
+        return {
+          rung: 'no_baseline',
+          label: 'No baseline',
+          tone: 'neutral',
+          tooltip: 'No earlier baseline run in this slot yet.',
+          costsMore,
+        };
+      }
+      return {
+        rung: 'incomplete',
+        label: 'Incomplete',
+        tone: 'bad',
+        tooltip: 'Too few valid or shared trials to judge reliably.',
+        costsMore,
+      };
+    }
+    if (rawRung === 'not_tested') {
+      return {
+        rung: 'not_tested',
+        label: 'Not tested',
+        tone: 'neutral',
+        tooltip: 'This run did not test the target setup.',
+        costsMore,
+      };
+    }
+    return {
+      rung: rawRung,
+      label: rawRung.replace(/_/g, ' '),
+      tone: verdictTone(rawRung),
+      tooltip: `Gate verdict: ${rawRung.replace(/_/g, ' ')}.`,
+      costsMore,
+    };
+  }
+
+  // Legacy rows written before M16 PR-J have no card.* labels.
+  const legacy = row.verdict ?? '';
+  const legacyLabels: Record<string, { label: string; tooltip: string }> = {
+    improvement: { label: 'Improvement', tooltip: 'Pass rate improved over baseline (legacy verdict).' },
+    no_detectable_change: {
+      label: 'No detectable change',
+      tooltip: 'No regression detected, but smaller drops may be missed (legacy verdict).',
+    },
+    regression: { label: 'Regression', tooltip: 'Regression detected against baseline (legacy verdict).' },
+    incomplete: { label: 'Incomplete', tooltip: 'Too few valid trials to judge (legacy verdict).' },
+    no_baseline: { label: 'No baseline', tooltip: 'No earlier baseline run in this slot yet.' },
+  };
+  const info = legacyLabels[legacy];
+  return {
+    rung: legacy || 'unknown',
+    label: info?.label ?? (legacy ? legacy.replace(/_/g, ' ') : '—'),
+    tone: verdictTone(legacy || null),
+    tooltip: info?.tooltip ?? 'Gate verdict.',
+    costsMore,
+  };
+}
+
+export interface ComparisonRowLike {
+  run_id: string;
+  card_comparison?: string | null;
+  card_arm?: string | null;
+}
+
+export type GateDisplayEntry<T extends ComparisonRowLike> =
+  | { kind: 'single'; row: T }
+  | { kind: 'comparison'; comparisonId: string; rows: Array<{ row: T; arm: string; isCurrent: boolean }> };
+
+function presentLabel(v: string | null | undefined): string | null {
+  const trimmed = v?.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'none') return null;
+  return trimmed;
+}
+
+// Group multi-arm comparison runs under card_comparison in newest-first order of their first appearance,
+// putting the `current` arm first inside each comparison group. Single-arm runs stay flat.
+export function groupGateRows<T extends ComparisonRowLike>(rows: readonly T[]): GateDisplayEntry<T>[] {
+  const referencedParents = new Set<string>();
+  for (const r of rows) {
+    const comp = presentLabel(r.card_comparison);
+    if (comp) referencedParents.add(comp);
+  }
+
+  const groupIdOf = (r: T): string | null => {
+    const comp = presentLabel(r.card_comparison);
+    if (comp) return comp;
+    if (referencedParents.has(r.run_id)) return r.run_id;
+    return null;
+  };
+
+  const buckets = new Map<string, T[]>();
+  const order: Array<{ kind: 'single'; row: T } | { kind: 'comparison'; comparisonId: string }> = [];
+
+  for (const r of rows) {
+    const comp = groupIdOf(r);
+    if (!comp) {
+      order.push({ kind: 'single', row: r });
+      continue;
+    }
+    const existing = buckets.get(comp);
+    if (existing) {
+      existing.push(r);
+    } else {
+      buckets.set(comp, [r]);
+      order.push({ kind: 'comparison', comparisonId: comp });
+    }
+  }
+
+  const out: GateDisplayEntry<T>[] = [];
+  for (const item of order) {
+    if (item.kind === 'single') {
+      out.push(item);
+      continue;
+    }
+    const members = buckets.get(item.comparisonId) ?? [];
+    const annotated = members.map((row) => {
+      const explicitArm = presentLabel(row.card_arm);
+      const isCurrent = explicitArm === 'current' || (!explicitArm && row.run_id === item.comparisonId);
+      const fallbackArm =
+        row.run_id === item.comparisonId
+          ? 'current'
+          : row.run_id.startsWith(`${item.comparisonId}-`)
+            ? row.run_id.slice(item.comparisonId.length + 1)
+            : row.run_id;
+      return { row, arm: explicitArm || fallbackArm, isCurrent };
+    });
+    annotated.sort((a, b) => {
+      if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
+      return a.arm.localeCompare(b.arm);
+    });
+    out.push({ kind: 'comparison', comparisonId: item.comparisonId, rows: annotated });
+  }
+  return out;
+}
+
+export function missableDrop(verdict: string | null | undefined, mde: unknown): string | null {
+  const x = n(mde);
+  return verdictTone(verdict) === 'warn' && x !== null ? `could miss drops under ${Math.round(x * 100)} pts` : null;
+}
+
+export function reasonLines(reasons: readonly unknown[] | string | null | undefined): string[] {
+  if (Array.isArray(reasons)) return reasons.map(String).filter(Boolean);
+  if (typeof reasons === 'string' && reasons) return [reasons];
+  return [];
 }
 
 export function firstReason(reasons: readonly unknown[] | string | null | undefined): string | null {
-  const list = Array.isArray(reasons) ? reasons : typeof reasons === 'string' && reasons ? [reasons] : [];
-  return list.length ? String(list[0]) : null;
+  const list = reasonLines(reasons);
+  return list.length ? list[0] : null;
 }
 
 export function conclusionTone(conclusion: string | null | undefined): Tone {

@@ -3,11 +3,15 @@ import {
   ago,
   ciEventLabel,
   conclusionTone,
+  costsMoreReason,
   expiryTone,
   firstReason,
+  gateVerdict,
+  groupGateRows,
   missableDrop,
   planCounts,
   ratio,
+  reasonLines,
   runTiming,
   shortModel,
   verdictTone,
@@ -29,9 +33,16 @@ describe('format', () => {
   it('maps verdicts, conclusions and expiry to tones', () => {
     expect(verdictTone('regression')).toBe('bad');
     expect(verdictTone('incomplete')).toBe('bad');
+    expect(verdictTone('worse')).toBe('bad');
+    expect(verdictTone('broken')).toBe('bad');
     expect(verdictTone('improvement')).toBe('good');
+    expect(verdictTone('safe')).toBe('good');
+    expect(verdictTone('better')).toBe('good');
     expect(verdictTone('no_detectable_change')).toBe('warn');
+    expect(verdictTone('no_breakage')).toBe('warn');
+    expect(verdictTone('inconclusive')).toBe('warn');
     expect(verdictTone('no_baseline')).toBe('neutral');
+    expect(verdictTone('not_tested')).toBe('neutral');
     expect(verdictTone(null)).toBe('neutral');
     expect(conclusionTone('success')).toBe('good');
     expect(conclusionTone('failure')).toBe('bad');
@@ -40,7 +51,197 @@ describe('format', () => {
     expect(expiryTone(40)).toBe('good');
   });
 
-  it('takes the first gate reason, from a list or a plain string', () => {
+  it('resolves the full M16 verdict ladder with distinct labels, tones, and tooltips', () => {
+    const safe = gateVerdict({
+      verdict: 'no_detectable_change',
+      card_verdict: 'safe',
+      card_better: 'false',
+      card_margin: '0.1',
+      card_costs_more: 'no rise in input tokens per trial',
+    });
+    expect(safe).toMatchObject({ rung: 'safe', label: 'Safe', tone: 'good', costsMore: null });
+    expect(safe.tooltip).toContain('10 pts');
+
+    const better = gateVerdict({
+      verdict: 'improvement',
+      card_verdict: 'safe',
+      card_better: 'true',
+      card_margin: '0.1',
+      card_costs_more: 'input tokens per trial +18% (+12% to +25%)',
+    });
+    expect(better).toMatchObject({
+      rung: 'better',
+      label: 'Better',
+      tone: 'good',
+      costsMore: 'input tokens per trial +18% (+12% to +25%)',
+    });
+
+    const inconclusive = gateVerdict({
+      verdict: 'no_detectable_change',
+      card_verdict: 'inconclusive',
+      card_better: 'false',
+      card_margin: '0.1',
+    });
+    expect(inconclusive).toMatchObject({ rung: 'inconclusive', label: 'Inconclusive', tone: 'warn' });
+    expect(inconclusive.tooltip).toContain('10-pt margin');
+
+    const noBreakage = gateVerdict({
+      verdict: 'no_detectable_change',
+      card_verdict: 'no_breakage',
+      card_better: 'false',
+      card_margin: 'none',
+    });
+    expect(noBreakage).toMatchObject({ rung: 'no_breakage', label: 'No breakage', tone: 'warn' });
+    expect(noBreakage.tooltip).toContain('no margin');
+
+    expect(gateVerdict({ verdict: 'regression', card_verdict: 'worse' })).toMatchObject({
+      rung: 'worse',
+      label: 'Worse',
+      tone: 'bad',
+    });
+    expect(gateVerdict({ verdict: 'regression', card_verdict: 'broken' })).toMatchObject({
+      rung: 'broken',
+      label: 'Broken',
+      tone: 'bad',
+    });
+    expect(gateVerdict({ verdict: 'incomplete', card_verdict: 'incomplete' })).toMatchObject({
+      rung: 'incomplete',
+      label: 'Incomplete',
+      tone: 'bad',
+    });
+    expect(gateVerdict({ verdict: 'no_baseline', card_verdict: 'incomplete' })).toMatchObject({
+      rung: 'no_baseline',
+      label: 'No baseline',
+      tone: 'neutral',
+    });
+    expect(gateVerdict({ verdict: 'incomplete', card_verdict: 'not_tested' })).toMatchObject({
+      rung: 'not_tested',
+      label: 'Not tested',
+      tone: 'neutral',
+    });
+    expect(
+      gateVerdict({ verdict: 'no_detectable_change', card_verdict: ' SAFE ', card_better: ' TRUE ' })
+    ).toMatchObject({
+      rung: 'better',
+      label: 'Better',
+      tone: 'good',
+    });
+    expect(
+      gateVerdict({ verdict: 'no_detectable_change', card_verdict: 'safe', card_margin: 'none' }).tooltip
+    ).toContain('within the suite margin');
+    expect(
+      gateVerdict({ verdict: 'no_detectable_change', card_verdict: 'inconclusive', card_margin: null }).tooltip
+    ).toContain('suite margin');
+    expect(gateVerdict({ verdict: 'no_detectable_change', card_verdict: 'future_rung' })).toMatchObject({
+      rung: 'future_rung',
+      label: 'future rung',
+      tone: 'neutral',
+    });
+  });
+
+  it('falls back cleanly to legacy verdict for older rows without card labels', () => {
+    expect(gateVerdict({ verdict: 'no_detectable_change', card_verdict: null })).toMatchObject({
+      rung: 'no_detectable_change',
+      label: 'No detectable change',
+      tone: 'warn',
+      costsMore: null,
+    });
+    expect(gateVerdict({ verdict: 'improvement' })).toMatchObject({
+      rung: 'improvement',
+      label: 'Improvement',
+      tone: 'good',
+    });
+    expect(gateVerdict({ verdict: 'regression' })).toMatchObject({
+      rung: 'regression',
+      label: 'Regression',
+      tone: 'bad',
+    });
+    expect(gateVerdict({ verdict: 'incomplete' })).toMatchObject({
+      rung: 'incomplete',
+      label: 'Incomplete',
+      tone: 'bad',
+    });
+    expect(gateVerdict({ verdict: 'no_baseline' })).toMatchObject({
+      rung: 'no_baseline',
+      label: 'No baseline',
+      tone: 'neutral',
+    });
+    expect(gateVerdict({ verdict: null })).toMatchObject({
+      rung: 'unknown',
+      label: '—',
+      tone: 'neutral',
+    });
+  });
+
+  it('flags Costs more only when card_costs_more reports a real rise', () => {
+    expect(costsMoreReason(null)).toBeNull();
+    expect(costsMoreReason('')).toBeNull();
+    expect(costsMoreReason('no rise in input tokens per trial')).toBeNull();
+    expect(costsMoreReason('  No Rise In Input Tokens Per Trial  ')).toBeNull();
+    // Cross-model comparisons skip token checks and must never show a false Costs more warning.
+    expect(
+      costsMoreReason('token checks skipped: the named baseline runs coding_default, this run coding_fast')
+    ).toBeNull();
+    expect(
+      costsMoreReason('costs more: input tokens per trial up 18% (95% interval +12% to +25%, threshold +10%)')
+    ).toBe('input tokens per trial up 18% (95% interval +12% to +25%, threshold +10%)');
+    expect(
+      costsMoreReason('input tokens per trial up 18% (95% interval +12% to +25%, threshold +10%), with pass@1 up')
+    ).toBe('input tokens per trial up 18% (95% interval +12% to +25%, threshold +10%), with pass@1 up');
+    expect(costsMoreReason('initial context +14%')).toBe('initial context +14%');
+  });
+
+  it('groups multi-arm comparison rows with current first while keeping single runs flat', () => {
+    const rows = [
+      { run_id: 'job-200', card_comparison: null, card_arm: null },
+      { run_id: 'job-199', card_comparison: 'none', card_arm: 'none' },
+      { run_id: 'job-198', card_comparison: '   ', card_arm: '' },
+      { run_id: 'job-100-sonnet', card_comparison: 'job-100', card_arm: 'sonnet' },
+      { run_id: 'job-150', card_comparison: null, card_arm: null },
+      { run_id: 'job-100', card_comparison: 'job-100', card_arm: 'current' },
+      { run_id: 'job-100-haiku', card_comparison: 'job-100', card_arm: 'haiku' },
+      // Parent row without explicit card_comparison/card_arm still groups with its candidate
+      { run_id: 'job-050-v2', card_comparison: 'job-050', card_arm: null },
+      { run_id: 'job-050', card_comparison: null, card_arm: null },
+      // Orphaned candidate whose parent fell outside LIMIT 25 and whose run_id isn't prefixed with comparisonId
+      { run_id: 'custom-cand-1', card_comparison: 'job-010', card_arm: null },
+    ];
+    const grouped = groupGateRows(rows);
+    expect(grouped).toHaveLength(7);
+    expect(grouped[0]).toEqual({ kind: 'single', row: rows[0] });
+    expect(grouped[1]).toEqual({ kind: 'single', row: rows[1] });
+    expect(grouped[2]).toEqual({ kind: 'single', row: rows[2] });
+    expect(grouped[3]).toEqual({
+      kind: 'comparison',
+      comparisonId: 'job-100',
+      rows: [
+        { row: rows[5], arm: 'current', isCurrent: true },
+        { row: rows[6], arm: 'haiku', isCurrent: false },
+        { row: rows[3], arm: 'sonnet', isCurrent: false },
+      ],
+    });
+    expect(grouped[4]).toEqual({ kind: 'single', row: rows[4] });
+    expect(grouped[5]).toEqual({
+      kind: 'comparison',
+      comparisonId: 'job-050',
+      rows: [
+        { row: rows[8], arm: 'current', isCurrent: true },
+        { row: rows[7], arm: 'v2', isCurrent: false },
+      ],
+    });
+    expect(grouped[6]).toEqual({
+      kind: 'comparison',
+      comparisonId: 'job-010',
+      rows: [{ row: rows[9], arm: 'custom-cand-1', isCurrent: false }],
+    });
+  });
+
+  it('normalizes gate reasons from a list, a plain string, or empty values', () => {
+    expect(reasonLines(['a', 'b'])).toEqual(['a', 'b']);
+    expect(reasonLines('one reason')).toEqual(['one reason']);
+    expect(reasonLines([])).toEqual([]);
+    expect(reasonLines(null)).toEqual([]);
+    expect(reasonLines(undefined)).toEqual([]);
     expect(firstReason(['incomplete: 0 of 50 planned trials are valid', 'pass@1 down'])).toBe(
       'incomplete: 0 of 50 planned trials are valid'
     );
@@ -51,7 +252,17 @@ describe('format', () => {
 
   it('says how small a drop an amber verdict could miss, and nothing otherwise', () => {
     expect(missableDrop('no_detectable_change', 0.168)).toBe('could miss drops under 17 pts');
+    expect(missableDrop('inconclusive', '0.168')).toBe('could miss drops under 17 pts');
+    expect(missableDrop('no_breakage', 0.168)).toBe('could miss drops under 17 pts');
     expect(missableDrop('no_detectable_change', null)).toBeNull();
+    expect(missableDrop('inconclusive', '')).toBeNull();
+    expect(missableDrop('inconclusive', Number.NaN)).toBeNull();
+    expect(missableDrop('safe', 0.168)).toBeNull();
+    expect(missableDrop('better', 0.168)).toBeNull();
+    expect(missableDrop('worse', 0.168)).toBeNull();
+    expect(missableDrop('broken', 0.168)).toBeNull();
+    expect(missableDrop('incomplete', 0.168)).toBeNull();
+    expect(missableDrop('no_baseline', 0.168)).toBeNull();
     expect(missableDrop('regression', 0.168)).toBeNull();
   });
 

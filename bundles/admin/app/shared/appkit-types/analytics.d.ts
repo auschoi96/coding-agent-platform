@@ -36,6 +36,14 @@ declare module "@databricks/appkit-ui/react" {
           excluded_trials: number;
           /** @sqlType TIMESTAMP */
           gated_at: string;
+          /** @sqlType STRING */
+          card_verdict: string | null;
+          /** @sqlType STRING */
+          card_better: string | null;
+          /** @sqlType STRING */
+          card_costs_more: string | null;
+          /** @sqlType STRING */
+          card_margin: string | null;
         }>;
       };
     changes: {
@@ -155,6 +163,18 @@ declare module "@databricks/appkit-ui/react" {
           est_list_cost_per_success: number;
           /** @sqlType TIMESTAMP */
           gated_at: string;
+          /** @sqlType STRING */
+          card_verdict: string | null;
+          /** @sqlType STRING */
+          card_better: string | null;
+          /** @sqlType STRING */
+          card_costs_more: string | null;
+          /** @sqlType STRING */
+          card_margin: string | null;
+          /** @sqlType STRING */
+          card_comparison: string | null;
+          /** @sqlType STRING */
+          card_arm: string | null;
         }>;
       };
     gateway_24h: {

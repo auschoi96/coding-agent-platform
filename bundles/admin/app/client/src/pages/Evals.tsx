@@ -1,4 +1,6 @@
+import { Fragment } from 'react';
 import {
+  Badge,
   Table,
   TableBody,
   TableCell,
@@ -14,14 +16,16 @@ import {
   conclusionTone,
   count,
   firstReason,
+  gateVerdict,
+  groupGateRows,
   missableDrop,
   pct,
+  reasonLines,
   runTiming,
   shortModel,
   signed,
   utc,
   VERDICT_LEGEND,
-  verdictTone,
 } from '@/lib/format';
 
 function JobRuns() {
@@ -90,10 +94,71 @@ function JobRuns() {
 function Gate() {
   const params = useCatalogParams();
   const { data, loading, error } = useAnalyticsQuery('gate_results', params);
+
+  const renderRow = (
+    r: NonNullable<typeof data>[number],
+    armMeta?: { arm: string; isCurrent: boolean; comparisonId: string }
+  ) => {
+    const v = gateVerdict(r);
+    const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
+    const missable = missableDrop(v.rung, r.mde);
+    const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
+    const isGrouped = Boolean(armMeta);
+    const suiteLabel = (r.suite ?? '').replace(/^suites\//, '') || '—';
+    return (
+      <TableRow key={r.run_id} className={isGrouped ? 'bg-muted/20' : undefined}>
+        <TableCell title={utc(r.gated_at)} className={isGrouped ? 'pl-6' : undefined}>
+          <div className="flex items-center gap-1.5">
+            {armMeta && (
+              <Badge variant={armMeta.isCurrent ? 'secondary' : 'outline'} className="whitespace-nowrap">
+                {armMeta.arm}
+              </Badge>
+            )}
+            <span>{r.run_id}</span>
+          </div>
+          <div className="text-xs text-muted-foreground">{ago(r.gated_at)}</div>
+        </TableCell>
+        <TableCell>
+          {r.harness} · {shortModel(r.model)}
+        </TableCell>
+        <TableCell className="max-w-64 truncate" title={`${r.suite ?? ''} ${r.variant ?? ''}`.trim()}>
+          {suiteLabel}
+          {r.variant && <div className="text-xs text-muted-foreground truncate">{r.variant}</div>}
+        </TableCell>
+        <TableCell>{r.trigger === 'periodic' ? 'canary' : r.trigger}</TableCell>
+        <TableCell className="text-right tabular-nums">{pct(r.pass_at_1)}</TableCell>
+        <TableCell className="text-right tabular-nums">
+          <div>{signed(r.delta)}</div>
+          {armMeta && !armMeta.isCurrent && <div className="text-xs text-muted-foreground">vs current</div>}
+        </TableCell>
+        <TableCell className="text-right tabular-nums">
+          {count(r.valid_trials)} · {count(r.excluded_trials)}
+        </TableCell>
+        <TableCell className="max-w-72" title={reasonTip}>
+          <div className="flex flex-wrap items-center gap-1">
+            <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+            {v.costsMore && (
+              <span title={v.costsMore}>
+                <StatusBadge tone="warn">Costs more</StatusBadge>
+              </span>
+            )}
+          </div>
+          {missable && <div className="text-xs text-muted-foreground">{missable}</div>}
+          {v.costsMore && (
+            <div className="text-xs text-muted-foreground truncate" title={v.costsMore}>
+              {v.costsMore}
+            </div>
+          )}
+          {primaryReason && <div className="text-xs text-muted-foreground truncate">{primaryReason}</div>}
+        </TableCell>
+      </TableRow>
+    );
+  };
+
   return (
     <Panel
       title="Gate verdicts, latest 25 runs"
-      description={`Advisory; each run against its baseline: the runs named for it, else the release's accepted runs, else the last 3 unflagged runs in its slot. ${VERDICT_LEGEND}`}
+      description={`Advisory; each run against its baseline: the runs named for it, else the release's accepted runs, else the last 3 unflagged runs in its slot. Multi-arm comparisons are grouped together. ${VERDICT_LEGEND}`}
       source="cap_evals.harbor_gate_results (latest row per run)"
     >
       <DataState data={data} loading={loading} error={error} empty="No eval run has been gated yet.">
@@ -112,36 +177,23 @@ function Gate() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {rows.map((r) => (
-                <TableRow key={r.run_id}>
-                  <TableCell title={utc(r.gated_at)}>
-                    <div>{r.run_id}</div>
-                    <div className="text-xs text-muted-foreground">{ago(r.gated_at)}</div>
-                  </TableCell>
-                  <TableCell>
-                    {r.harness} · {shortModel(r.model)}
-                  </TableCell>
-                  <TableCell className="max-w-64 truncate" title={`${r.suite} ${r.variant ?? ''}`}>
-                    {r.suite.replace(/^suites\//, '')}
-                    {r.variant && <div className="text-xs text-muted-foreground truncate">{r.variant}</div>}
-                  </TableCell>
-                  <TableCell>{r.trigger === 'periodic' ? 'canary' : r.trigger}</TableCell>
-                  <TableCell className="text-right tabular-nums">{pct(r.pass_at_1)}</TableCell>
-                  <TableCell className="text-right tabular-nums">{r.delta === null ? '—' : signed(r.delta)}</TableCell>
-                  <TableCell className="text-right tabular-nums">
-                    {count(r.valid_trials)} · {count(r.excluded_trials)}
-                  </TableCell>
-                  <TableCell className="max-w-72" title={(r.reasons ?? []).join('\n')}>
-                    <StatusBadge tone={verdictTone(r.verdict)}>{r.verdict.replace(/_/g, ' ')}</StatusBadge>
-                    {missableDrop(r.verdict, r.mde) && (
-                      <div className="text-xs text-muted-foreground">{missableDrop(r.verdict, r.mde)}</div>
+              {groupGateRows(rows).map((entry) =>
+                entry.kind === 'single' ? (
+                  renderRow(entry.row)
+                ) : (
+                  <Fragment key={`comp-${entry.comparisonId}`}>
+                    <TableRow className="bg-muted/50 hover:bg-muted/50">
+                      <TableCell colSpan={8} className="py-1.5 text-xs font-medium text-muted-foreground">
+                        Comparison {entry.comparisonId} · {entry.rows.length} {entry.rows.length === 1 ? 'arm' : 'arms'}{' '}
+                        (candidates judged vs current)
+                      </TableCell>
+                    </TableRow>
+                    {entry.rows.map(({ row, arm, isCurrent }) =>
+                      renderRow(row, { arm, isCurrent, comparisonId: entry.comparisonId })
                     )}
-                    {verdictTone(r.verdict) === 'bad' && firstReason(r.reasons) && (
-                      <div className="text-xs text-muted-foreground truncate">{firstReason(r.reasons)}</div>
-                    )}
-                  </TableCell>
-                </TableRow>
-              ))}
+                  </Fragment>
+                )
+              )}
             </TableBody>
           </Table>
         )}
