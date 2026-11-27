@@ -1,0 +1,34 @@
+# Identity and derived keys set per bundle: each is refused, and none reaches a bundle's values.
+catalog: "prod_catalog"
+workspace_host: "https://prod.example.invalid"
+workspace_id: "1"
+account_id: "acct"
+warehouse_id: "wh-shared"
+kit_folder: "/Workspace/Users/prod-ci"
+ci_client_id: "ci-id"
+probe_client_id: "probe-id"
+eval_client_id: "eval-id"
+trial_client_id: "trial-id"
+bundles:
+  admin:
+    admin_user: "admin@example.invalid"
+    probe_application_id: "other-probe"
+    environment: "dev"
+  telemetry:
+    alert_email: "ops@example.invalid"
+    warehouse_id: "wh-telemetry"
+    image_publisher_client_id: "x"
+    provisioning_client_id: "y"
+  evals:
+    alert_email: "evals@example.invalid"
+    integrity_reviewers: "a@example.invalid,b@example.invalid"
+    session_reviewers: "c@example.invalid"
+    canary_pause_status: "PAUSED"
+    eval_application_id: "ci-id"
+    ci_application_id: "other-ci"
+    trial_application_id: "other-trial"
+    trial_secret: "other_catalog.cap_secrets.other"
+    catalog: "other_catalog"
+    kit_folder: "/Workspace/Users/other"
+    kit_commit: "0000000000000000000000000000000000000000"
+terraform: {}

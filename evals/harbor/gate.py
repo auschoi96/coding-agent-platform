@@ -840,11 +840,11 @@ def main() -> None:
     p.add_argument("--attempts", default="", help="Attempts per task the Job asked Harbor for ({{job.parameters.attempts}}); empty skips "
                    "the planned-trials check")
     p.add_argument("--change-ref", default="", help="The cap-evals-on-change run (its Job run ID) that started this run after an applied change")
-    p.add_argument("--accepted", default="", help="The environment's accepted runs, absolute (e.g. @kit/config/<env>/accepted.yaml) or "
-                   "relative to --code-dir: the release a run is judged against; a missing file means none yet, and the gate pools the "
+    p.add_argument("--accepted", default="", help="The environment's accepted runs, relative to --code-dir (e.g. envs/<env>/accepted.yaml) or "
+                   "absolute: the release a run is judged against; a missing file means none yet, and the gate pools the "
                    "slot's last runs")
-    p.add_argument("--prices", default="", help="Price list YAML for comparison cost-per-pass, absolute (e.g. @kit/config/<env>/prices.yaml) "
-                   "or relative to --code-dir; falls back to <code-dir>/prices.yaml when omitted or missing")
+    p.add_argument("--prices", default="", help="Price list YAML for comparison cost-per-pass, relative to --code-dir "
+                   "(e.g. envs/<env>/prices.yaml) or absolute; falls back to <code-dir>/prices.yaml when omitted or missing")
     a = p.parse_args()
     if not a.print_only and not a.results_table:
         p.error("--results-table is required unless --print-only")

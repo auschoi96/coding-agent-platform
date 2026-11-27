@@ -110,16 +110,16 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
 - **Compare a new model against `coding_default` (2-arm run & workspace pricing):**
   1. **Populate workspace prices** (optional for pass@1 verdicts, required for numeric `$ per pass` and a provisional pick; never ship
      published vendor list prices). `fit_prices.py` fits **estimates at list DBU rates before any negotiated discount** from ≥5 settled
-     billing hours (>24 h old) and merges safely into `config/$KIT_ENV/prices.yaml` without overwriting manual `kind: list` entries:
+     billing hours (>24 h old) and merges safely into `evals/harbor/envs/$KIT_ENV/prices.yaml` without overwriting manual `kind: list` entries:
      ```bash
      source ~/cap-values.sh && cd "$KIT_REPO" && python3 evals/harbor/fit_prices.py \
        --catalog "$KIT_CATALOG" --warehouse-id "$KIT_WAREHOUSE_ID" --workspace-id "$KIT_WORKSPACE_ID" --profile P \
-       --all-gateway-models --out "config/$KIT_ENV/prices.yaml"
+       --all-gateway-models --out "evals/harbor/envs/$KIT_ENV/prices.yaml"
      ```
      A brand-new candidate model with no settled billing history yet won't be fitted on Step 1: either add its contracted workspace rate
-     (`kind: list`) to `config/$KIT_ENV/prices.yaml` before the run, or run the 2-arm eval first (verdicts and pass@1 still work; cost
+     (`kind: list`) to `evals/harbor/envs/$KIT_ENV/prices.yaml` before the run, or run the 2-arm eval first (verdicts and pass@1 still work; cost
      shows as `unknown`, never `$0`) and re-run `fit_prices.py` after billing settles (>24 h). Commit and deploy `bundles/evals` so
-     `gate.py` reads `config/$KIT_ENV/prices.yaml`.
+     `gate.py` reads `evals/harbor/envs/$KIT_ENV/prices.yaml`.
   2. **Start a 2-arm comparison** on `suites/calibrated.yaml` (or your custom suite), after a yes (about 2× the single-arm cost; the
      candidate service must already be in `availableModels`; `n_concurrent: "6"` or `"8"` speeds up 2-arm runs well within the 200-sandbox
      quota):
@@ -132,7 +132,7 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
      ```
   3. **Review the decision:** inspect the grouped comparison in `cap-admin` (Evals tab) and the `gate/comparison.md` artifact on either
      arm's MLflow run (`$ per pass` at list DBU estimate, rung, and provisional pick). A fresh install has no baseline yet by design: run
-     first, then promote a verified run into `config/$KIT_ENV/accepted.yaml`.
+     first, then promote a verified run into `evals/harbor/envs/$KIT_ENV/accepted.yaml`.
 - **The verdict:** follow the run with `databricks jobs get-run <run id> -p P`, then
   `sql "SELECT verdict, labels['card.verdict'] AS rung, gated_at FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE run_id = 'job-<run id>' ORDER BY gated_at DESC LIMIT 1"`.
   The rung decides:

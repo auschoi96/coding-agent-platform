@@ -246,8 +246,8 @@ def test_prices_flag_supports_absolute_paths_and_falls_back_to_code_dir(monkeypa
     import json
     import pytest
 
-    # 1. Explicit absolute --prices path (simulating @kit/config/<env>/prices.yaml after wheel expansion).
-    cfg_dir = tmp_path / "config" / "prod"
+    # 1. Explicit absolute --prices path (simulating an absolute or wheel-expanded path).
+    cfg_dir = tmp_path / "envs" / "prod"
     cfg_dir.mkdir(parents=True)
     prices_file = cfg_dir / "prices.yaml"
     prices_file.write_text(
@@ -270,7 +270,7 @@ def test_prices_flag_supports_absolute_paths_and_falls_back_to_code_dir(monkeypa
     with pytest.raises(ValueError, match="not a regular file"):
         gate.resolve_prices_path(str(cfg_dir), str(code_dir))
     with pytest.raises(ValueError, match="requires --code-dir"):
-        gate.resolve_path("config/dev/prices.yaml", None)
+        gate.resolve_path("envs/dev/prices.yaml", None)
     for bad_text in (
         "claude:\n  input: .nan\n  cache_read: 0.3\n  output: 15.0\n  kind: fitted\n  source: 'x'\n",
         "claude:\n  input: .inf\n  cache_read: 0.3\n  output: 15.0\n  kind: fitted\n  source: 'x'\n",
@@ -416,3 +416,42 @@ def test_fit_prices_recovers_workspace_rates_and_guards_noisy_or_empty_data(tmp_
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: SimpleNamespace(returncode=0, stdout=json.dumps(next(responses)), stderr=""))
     got = fit_prices.fetch_buckets("my_catalog", "wh-1", "prof", days=7, settle_hours=24, workspace_id="123")
     assert got == [{"destination_model": "claude-sonnet-5-5", "list_cost": "10.0"}, {"destination_model": "claude-sonnet-5-5", "list_cost": "12.0"}]
+
+
+def test_shipped_prices_header_only_and_dev_prices_wired():
+    """evals/harbor/prices.yaml ships empty (adopters inherit no dev rates), dev's fitted prices live under envs/dev/, and jobs.yml wires --prices."""
+    from pathlib import Path
+    import yaml
+
+    harbor_dir = Path(__file__).resolve().parents[1]
+    repo_dir = harbor_dir.parents[1]
+
+    # 1. Shipped fallback prices.yaml is header-only -> empty dict ("unknown", never $0).
+    shipped = harbor_dir / "prices.yaml"
+    assert gate.load_prices(shipped) == {}
+
+    # 2. Dev prices file loads cleanly and has fitted rates for dev's active models.
+    dev_path = gate.resolve_prices_path("envs/dev/prices.yaml", str(harbor_dir))
+    assert dev_path == harbor_dir / "envs" / "dev" / "prices.yaml"
+    dev_prices = gate.load_prices(dev_path)
+    assert set(dev_prices) == {"claude-haiku-5-5", "claude-sonnet-5-5", "gpt-6-1-sol"}
+    for model, row in dev_prices.items():
+        assert row["kind"] == "fitted", model
+        assert "list DBU rates before negotiated discounts" in row["source"], model
+
+    # 3. Any other environment without its own prices.yaml falls back to header-only prices.yaml -> empty -> unknown.
+    other_path = gate.resolve_prices_path("envs/prod/prices.yaml", str(harbor_dir))
+    assert other_path == shipped
+    assert gate.load_prices(other_path) == {}
+
+    # 4. Every eval job's gate task passes --prices envs/${var.environment}/prices.yaml.
+    jobs = yaml.safe_load((repo_dir / "bundles" / "evals" / "resources" / "jobs.yml").read_text())["resources"]["jobs"]
+    gate_jobs = 0
+    for job in jobs.values():
+        for task in job.get("tasks", []):
+            if task.get("task_key") == "gate":
+                gate_jobs += 1
+                params = task["python_wheel_task"]["parameters"]
+                idx = params.index("--prices")
+                assert params[idx + 1] == "envs/${var.environment}/prices.yaml"
+    assert gate_jobs == 3
