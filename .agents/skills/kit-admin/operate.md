@@ -80,7 +80,7 @@ the file. The config's `update_time` and `updated_user_id` (same API call) say w
 ## Run an eval
 | Job | Harness | Parameters |
 |---|---|---|
-| `cap-harbor-regression` | Claude Code | `suite`, `agent` (`oracle` or `nop` spend no tokens), `model` (`anthropic/<catalog>.cap_gateway.<service>`), `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers`, `shipped_components` |
+| `cap-harbor-regression` | Claude Code | `suite`, `agent` (`oracle` or `nop` spend no tokens), `model` (`anthropic/<catalog>.cap_gateway.<service>`), `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers`, `shipped_components`, `arms` |
 | `cap-harbor-codex` | Codex (paused: run it only to look, playbook section 7) | `suite`, `model` (`openai/<catalog>.cap_gateway.<service>`), `reasoning_effort`, `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers`, `shipped_components` |
 
 Start one as the admin after a yes; the Job runs as `cap-eval`. Find the ID with `databricks jobs list --name <job> -p P -o json | jq -r
@@ -102,9 +102,37 @@ databricks jobs run-now --json '{"job_id": <id>, "job_parameters": {"suite": "su
   `variant` naming it, so it never becomes the as-shipped baseline). By default (`shipped_components=config`) the trials also get the
   published config's MCP servers and skills, so a candidate is measured on top of what developers have. To measure it alone, add
   `shipped_components=none` to both runs, the candidate's and its baseline's.
-- **A run with `arms`:** each candidate has its own verdict, `run_id = 'job-<run id>-<name>'`, judged against the first arm of the same
-  run. The comparison table is `gate/comparison.md` on any arm's MLflow run, and in the `gate` task's output. Show it as it is, and
-  say the pick is provisional and the admin's to make.
+- **A run with `arms`:** each candidate has its own verdict, `run_id = 'job-<run id>-<name>'`, judged against the first arm (`current`) of
+  the same run. Registry-dataset suites (such as `suites/calibrated.yaml`) run at most 2 arms (`current` + 1 candidate) to guard the
+  7,200 s Harbor task timeout; local-task suites support up to 4 arms (`current` + 3 candidates). The comparison table is
+  `gate/comparison.md` on any arm's MLflow run and in the `gate` task's output, and multi-arm runs group together in `cap-admin`'s Evals
+  tab. Show the table as it is, and say the pick is provisional and the admin's to make.
+- **Compare a new model against `coding_default` (2-arm run & workspace pricing):**
+  1. **Populate workspace prices** (optional for pass@1 verdicts, required for numeric `$ per pass` and a provisional pick; never ship
+     published vendor list prices). `fit_prices.py` fits **estimates at list DBU rates before any negotiated discount** from ≥5 settled
+     billing hours (>24 h old) and merges safely into `config/$KIT_ENV/prices.yaml` without overwriting manual `kind: list` entries:
+     ```bash
+     source ~/cap-values.sh && cd "$KIT_REPO" && python3 evals/harbor/fit_prices.py \
+       --catalog "$KIT_CATALOG" --warehouse-id "$KIT_WAREHOUSE_ID" --workspace-id "$KIT_WORKSPACE_ID" --profile P \
+       --all-gateway-models --out "config/$KIT_ENV/prices.yaml"
+     ```
+     A brand-new candidate model with no settled billing history yet won't be fitted on Step 1: either add its contracted workspace rate
+     (`kind: list`) to `config/$KIT_ENV/prices.yaml` before the run, or run the 2-arm eval first (verdicts and pass@1 still work; cost
+     shows as `unknown`, never `$0`) and re-run `fit_prices.py` after billing settles (>24 h). Commit and deploy `bundles/evals` so
+     `gate.py` reads `config/$KIT_ENV/prices.yaml`.
+  2. **Start a 2-arm comparison** on `suites/calibrated.yaml` (or your custom suite), after a yes (about 2× the single-arm cost; the
+     candidate service must already be in `availableModels`; `n_concurrent: "6"` or `"8"` speeds up 2-arm runs well within the 200-sandbox
+     quota):
+     ```bash
+     source ~/cap-values.sh
+     JOB=$(databricks jobs list --name cap-harbor-regression -p P -o json | jq -r '.[0].job_id')
+     ARMS=$(jq -nc --arg m "anthropic/$KIT_CATALOG.cap_gateway.<candidate_service>" '[{"name": "candidate", "model": $m}]')
+     databricks jobs run-now -p P --no-wait --json "$(jq -nc --argjson j "$JOB" --arg a "$ARMS" \
+       '{job_id: $j, job_parameters: {suite: "suites/calibrated.yaml", attempts: "5", n_concurrent: "6", arms: $a}}')"
+     ```
+  3. **Review the decision:** inspect the grouped comparison in `cap-admin` (Evals tab) and the `gate/comparison.md` artifact on either
+     arm's MLflow run (`$ per pass` at list DBU estimate, rung, and provisional pick). A fresh install has no baseline yet by design: run
+     first, then promote a verified run into `config/$KIT_ENV/accepted.yaml`.
 - **The verdict:** follow the run with `databricks jobs get-run <run id> -p P`, then
   `sql "SELECT verdict, labels['card.verdict'] AS rung, gated_at FROM $KIT_CATALOG.cap_evals.harbor_gate_results WHERE run_id = 'job-<run id>' ORDER BY gated_at DESC LIMIT 1"`.
   The rung decides:

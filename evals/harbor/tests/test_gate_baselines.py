@@ -341,3 +341,73 @@ def test_hacked_trials_takes_each_trials_latest_scan():
     spark = types.SimpleNamespace(table=lambda name: Frame(rows))
     F = types.SimpleNamespace(col=Col)
     assert gate.hacked_trials(spark, F, "i", ["job-1"]) == {"b": "job-1"}
+
+
+def test_accepted_flag_resolves_absolute_paths_like_expanded_kit_config(monkeypatch, capsys, tmp_path):
+    """--accepted supports absolute paths (e.g. @kit/config/<env>/accepted.yaml expanded by cap_kit_evals.run) even without --code-dir."""
+    cfg = tmp_path / "config" / "prod"
+    cfg.mkdir(parents=True)
+    accepted_file = cfg / "accepted.yaml"
+    accepted_file.write_text(ACCEPT_1)
+    report, _ = nightly(
+        monkeypatch, capsys, tmp_path,
+        [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {}), ("job-3", 2, SAME, {})],
+        accepted=None,
+        code_dir=False,
+        argv=("--print-only", "--accepted", str(accepted_file)),
+    )
+    assert report["baseline_run_ids"] == ["job-1"]
+    assert report["card"]["card.baseline"] == "release: job-1 (accepted 2026-11-20)"
+    # Single-arm runs must omit card.comparison and card.arm.
+    assert "card.comparison" not in report["card"] and "card.arm" not in report["card"]
+
+    # A malformed absolute accepted.yaml stops before any write.
+    bad = cfg / "bad-accepted.yaml"
+    bad.write_text("- {run_id: job-1}\n")
+    with pytest.raises(ValueError, match="bad-accepted.yaml"):
+        nightly(
+            monkeypatch, capsys, tmp_path,
+            [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+            accepted=None,
+            code_dir=False,
+            argv=("--results-table", "r", "--accepted", str(bad)),
+        )
+    assert WRITES[0] == []
+
+    # Relative --accepted without --code-dir fails loudly rather than silently ignoring the flag.
+    with pytest.raises(ValueError, match="requires --code-dir"):
+        nightly(
+            monkeypatch, capsys, tmp_path,
+            [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+            accepted=None,
+            code_dir=False,
+            argv=("--print-only", "--accepted", "envs/dev/accepted.yaml"),
+        )
+
+
+def test_single_arm_run_does_not_inherit_comparison_labels_from_a_prior_arms_baseline(monkeypatch, capsys):
+    """Failure A regression: when a prior 2-arm run's `current` arm is in the rolling baseline, a subsequent single-arm run
+    must NOT inherit card.comparison or card.arm from baseline trials merged into `extra`."""
+    import json
+    import sys
+    from test_gate import fake_gate_env, usage_row
+
+    def mk(run_id, day, labels):
+        u_rows = [{**usage_row(run_id, f"{t}__{j}", t, 1.0), "started_at": DAY + timedelta(days=day)}
+                  for t in ("t1", "t2", "t3") for j in range(3)]
+        t_rows = [{**u, "labels": {"harbor_version": "0.26.0", **labels}, "initial_context_tokens": 50,
+                   "policy_digest": "pd", "harness_version": "2.1.312", "skills": [], "mcp_servers": [], "variant": None,
+                   **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}}
+                  for u in u_rows]
+        return u_rows, t_rows
+
+    u1, t1 = mk("job-100", 0, {"comparison": "job-100", "arm": "current"})
+    u2, t2 = mk("job-200", 1, {})
+    fake_gate_env(monkeypatch, {"v": u1 + u2, "t": t1 + t2, "r": []}, logged_runs=["job-200"])
+    monkeypatch.setattr(sys, "argv", ["gate.py", "--run-id", "job-200", "--trials-table", "t", "--usage-view", "v",
+                                      "--experiment", "e", "--attempts", "3", "--print-only"])
+    gate.main()
+    out = capsys.readouterr().out
+    report = json.loads(out[("\n" + out).index("\n{\n"):out.index("\nprint-only: ")])
+    assert report["baseline_run_ids"] == ["job-100"]
+    assert "card.comparison" not in report["card"] and "card.arm" not in report["card"]

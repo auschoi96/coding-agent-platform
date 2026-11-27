@@ -621,15 +621,24 @@ def utc(dt: datetime) -> datetime:
 
 
 def load_prices(path: Path) -> dict:
-    """prices.yaml, checked: each model a mapping with numeric input, cache_read and output ($ per million tokens), a kind (fitted on
-    billing, or a published list price) and a source."""
+    """prices.yaml, checked: each model a mapping with finite non-negative numeric input, cache_read and output ($ per million tokens),
+    a kind (fitted on billing, or a published/contracted list price) and a source."""
     import yaml
-    prices = yaml.safe_load(path.read_text()) or {}
+    try:
+        prices = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as e:
+        raise ValueError(f"{path.name}: not YAML ({e})") from None
+    if prices is None:
+        return {}
+    if not isinstance(prices, dict):
+        raise ValueError(f"{path.name}: expected a mapping of destination_model -> {{input, cache_read, output, kind, source}}")
     for model, p in prices.items():
-        if not isinstance(p, dict) or any(not isinstance(p.get(k), (int, float)) or isinstance(p.get(k), bool) or p[k] < 0
-                                          for k in ("input", "cache_read", "output")) or p.get("kind") not in ("fitted", "list") \
-                or not p.get("source"):
-            raise ValueError(f"{path.name}: {model} needs numeric input, cache_read and output, kind fitted or list, and a source")
+        if (not isinstance(p, dict)
+                or any(not isinstance(p.get(k), (int, float)) or isinstance(p.get(k), bool) or not isfinite(p[k]) or p[k] < 0
+                       for k in ("input", "cache_read", "output"))
+                or p.get("kind") not in ("fitted", "list")
+                or not p.get("source")):
+            raise ValueError(f"{path.name}: {model} needs finite non-negative input, cache_read and output, kind fitted or list, and a source")
     return prices
 
 
@@ -680,7 +689,7 @@ def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
     """The cheapest arm that's Safe against the best one, among the arms whose own card isn't Broken or Worse and that passed something:
     the best has the highest pass@1, and Safe means no drop beyond the margin, no hack and nothing stable broken (the profile's anchors)
     against it. Offered only when every arm is complete, all share the suite digest and Harbor version, the suite has a margin and every
-    cost is known. Provisional until PR-K's model-downgrade row passes (docs/plan.md, M16 PR-J), and never applied."""
+    cost is known. Provisional (always the admin's decision to roll out) and never applied automatically."""
     def none(why):
         return {"arm": None, "why": why, "provisional": True, "not_safe": []}
     if len(arms) < 2:
@@ -741,8 +750,9 @@ def comparison_table(arms: list[dict], margin: float | None, seed: int, skipped:
             "cost_per_pass": r["summary"]["cost_per_pass"], "cost_known": r["summary"]["cost"] is not None,
             "p50_minutes": r["summary"]["p50_minutes"], "p95_minutes": r["summary"]["p95_minutes"], "rung": r["card"]["card.verdict"]})
     return {"comparison": current["run_id"], "margin": margin, "rows": rows, "pick": pick(arms, margin, seed), "skipped": skipped or {},
-            "cost_note": "prices from prices.yaml (fitted on billing, or published list prices); cache writes are priced as uncached "
-                         "input, which understates a model whose cache writes cost more; unknown when a model has no price"}
+            "cost_note": "prices from prices.yaml (estimate at list DBU rates before any negotiated discount, fitted on billing or entered "
+                         "manually); cache writes are priced as uncached input, which understates a model whose cache writes cost more; "
+                         "unknown when a model has no price"}
 
 
 def comparison_markdown(table: dict) -> str:
@@ -765,7 +775,7 @@ def comparison_markdown(table: dict) -> str:
         lines.append(f"| {r['arm']}{' (A/A)' if r['aa'] else ''} | {r['model']} | {counts} | {pct(r['pass_at_1'])}{own} | {delta} | {hk} "
                      f"| {pct(r['mde'])} | {cost} | {mins} | {r['rung']} |")
     p = table["pick"]
-    lines += ["", f"provisional pick: {p['arm']} ({p['why']}; provisional until PR-K's model-downgrade row passes)" if p["arm"]
+    lines += ["", f"provisional pick: {p['arm']} ({p['why']}; provisional — confirm before rolling out)" if p["arm"]
               else f"no pick: {p['why']}"]
     lines += [f"not judged: {run} ({why})" for run, why in table["skipped"].items()]
     if any(r["aa"] for r in table["rows"]):
@@ -773,6 +783,32 @@ def comparison_markdown(table: dict) -> str:
                      "validation's A/A row")
     lines += ["", table["cost_note"]]
     return "\n".join(lines)
+
+
+def resolve_path(raw: str | None, code_dir: str | None) -> Path | None:
+    """Resolve an optional path flag: absolute paths (such as @kit/config/<env>/... expanded by cap_kit_evals.run, or /Volumes/...)
+    are used directly; relative paths resolve under --code-dir (failing loudly if --code-dir is omitted)."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_absolute():
+        return p
+    if not code_dir:
+        raise ValueError(f"{raw!r} is a relative path and requires --code-dir")
+    return Path(code_dir) / p
+
+
+def resolve_prices_path(raw: str | None, code_dir: str | None) -> Path | None:
+    """Resolve --prices (absolute or relative to --code-dir), falling back to <code-dir>/prices.yaml when omitted or missing.
+    Fails closed if an explicit --prices path exists but is not a regular file (e.g. a directory)."""
+    explicit = resolve_path(raw, code_dir)
+    if explicit is not None and explicit.exists():
+        if not explicit.is_file():
+            raise ValueError(f"--prices {explicit}: not a regular file")
+        return explicit
+    fallback = Path(code_dir) / "prices.yaml" if code_dir else None
+    return fallback if fallback is not None and fallback.is_file() else None
 
 
 def main() -> None:
@@ -804,8 +840,11 @@ def main() -> None:
     p.add_argument("--attempts", default="", help="Attempts per task the Job asked Harbor for ({{job.parameters.attempts}}); empty skips "
                    "the planned-trials check")
     p.add_argument("--change-ref", default="", help="The cap-evals-on-change run (its Job run ID) that started this run after an applied change")
-    p.add_argument("--accepted", default="", help="The environment's accepted runs, relative to --code-dir (envs/<env>/accepted.yaml): "
-                   "the release a run is judged against; a missing file means none yet, and the gate pools the slot's last runs")
+    p.add_argument("--accepted", default="", help="The environment's accepted runs, absolute (e.g. @kit/config/<env>/accepted.yaml) or "
+                   "relative to --code-dir: the release a run is judged against; a missing file means none yet, and the gate pools the "
+                   "slot's last runs")
+    p.add_argument("--prices", default="", help="Price list YAML for comparison cost-per-pass, absolute (e.g. @kit/config/<env>/prices.yaml) "
+                   "or relative to --code-dir; falls back to <code-dir>/prices.yaml when omitted or missing")
     a = p.parse_args()
     if not a.print_only and not a.results_table:
         p.error("--results-table is required unless --print-only")
@@ -814,10 +853,10 @@ def main() -> None:
     # Collected timestamps are naive in the session time zone.
     spark.conf.set("spark.sql.session.timeZone", "UTC")
     # Before anything is written: a malformed price list stops the task, not the comparison after current's row.
-    prices_path = Path(a.code_dir) / "prices.yaml" if a.code_dir else None
-    a.prices = load_prices(prices_path) if prices_path and prices_path.is_file() else {}
+    prices_path = resolve_prices_path(a.prices, a.code_dir)
+    a.prices = load_prices(prices_path) if prices_path else {}
     # The same for the accepted runs: a malformed file stops the task before anything is written.
-    a.accepted_entries = load_accepted(Path(a.code_dir) / a.accepted if a.code_dir and a.accepted else None)
+    a.accepted_entries = load_accepted(resolve_path(a.accepted, a.code_dir))
     current = judge(a, spark, mlflow, F)
     # A run with arms (cap_harbor/arms.py): each candidate is judged against current, not the slot's history (docs/plan.md, M16 PR-J),
     # then the comparison table goes into the output and onto every arm's MLflow run.
@@ -881,6 +920,8 @@ def judge(a, spark, mlflow, F) -> dict:
                 .select("trial_id", *SIGNALS).collect()}
 
     extra = signals([a.run_id])
+    # Snapshot this run's own trial signals before baseline trials are merged into `extra` below.
+    run_extra = dict(extra)
     variants = {r.variant for r in extra.values()}
     harbors = {(r.labels or {}).get("harbor_version") for r in extra.values()}
     slots = {(r.suite_digest, r.harness, r.model, r.reasoning_effort, v, h) for r in rows for v in variants for h in harbors}
@@ -1056,6 +1097,15 @@ def judge(a, spark, mlflow, F) -> dict:
     reasons = card["reasons"] + costs_more + named_notes + reasons
     stats = card["stats"]
     valid = sum(n for _, n in cand.values())
+    comparisons = {c for r in run_extra.values() if (c := (r.labels or {}).get("comparison"))}
+    arm_names = {x for r in run_extra.values() if (x := (r.labels or {}).get("arm"))}
+    arm_labels: dict[str, str] = {}
+    if len(comparisons) == 1:
+        comparison_id = next(iter(comparisons))
+        arm_name = (next(iter(arm_names)) if len(arm_names) == 1
+                    else ("current" if a.run_id == comparison_id else a.run_id.removeprefix(comparison_id + "-")))
+        arm_labels = {"card.comparison": comparison_id, "card.arm": arm_name}
+
     card_labels = {
         "card.verdict": card["rung"], "card.better": "true" if card["better"] else "false",
         "card.broken": "; ".join(card["broken"]) if card["rung"] == "broken" else "no",
@@ -1076,6 +1126,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "card.unfiled_change": (f"{', '.join(unfiled)} differ from the release {', '.join(release)}" if unfiled else "none")
         if basis == "release" else "not compared: no release",
         **({"card.signflip_p": f"{card['signflip_p']:.3g}"} if card["signflip_p"] is not None else {}),
+        **arm_labels,
     }
 
     def rate(part, whole):

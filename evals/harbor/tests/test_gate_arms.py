@@ -189,3 +189,229 @@ def test_a_candidate_judged_against_a_current_whose_canary_passed_is_incomplete(
     out, writes = arms_run(monkeypatch, capsys, argv=("--print-only", "--code-dir", str(tmp_path)))
     assert writes == [] and "print-only: job-2 would read regression" in out and "print-only: job-2-fast would read incomplete" in out
     assert "named baseline job-2 passed canary t5" in out
+
+
+def test_arms_run_writes_card_comparison_and_card_arm_labels_for_command_center(monkeypatch, capsys):
+    """Multi-arm runs record card.comparison and card.arm in harbor_gate_results.labels even when baseline is an earlier comparison."""
+    import sys
+    from test_gate import fake_gate_env, trial, usage_row
+
+    def rows(run, model, passing, variant, arm, comparison):
+        out = [{**usage_row(run, f"{task}__{j}", task, 1.0 if (i * 3 + j) < passing else 0.0), "model": model}
+               for i, task in enumerate(f"t{n}" for n in range(6)) for j in range(3)]
+        trials = [{**trial(u["run_id"], u["task_name"], model=model), "trial_id": u["trial_id"], "variant": variant,
+                   "reward": u["reward"], "suite": u["suite"],
+                   "labels": {"harbor_version": "0.26.0", **({"comparison": comparison, "arm": arm} if comparison else {})},
+                   "initial_context_tokens": 50,
+                   **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}}
+                  for u in out]
+        return out, trials
+
+    # Baseline job-1 itself came from an earlier 2-arm comparison (Failure B regression check) and candidate uses custom arm label.
+    bu, bt = rows("job-1", "anthropic/c.cap_gateway.coding_default", 18, None, "current", comparison="job-1")
+    cu, ct = rows("job-2", "anthropic/c.cap_gateway.coding_default", 18, None, "current", comparison="job-2")
+    fu, ft = rows("job-2-fast", "anthropic/c.cap_gateway.coding_fast", 12, "arm:fast", "fast-arm", comparison="job-2")
+    tables = {"v": bu + cu + fu, "t": bt + ct + ft, "r": []}
+    captured_rows = []
+    fake_gate_env(monkeypatch, tables, logged_runs=["job-2", "job-2-fast"])
+
+    # Capture the exact rows passed to Spark createDataFrame -> saveAsTable("r").
+    from pyspark.sql import SparkSession
+    orig_builder = SparkSession.builder.getOrCreate
+
+    def spy_spark():
+        sp = orig_builder()
+        orig_df = sp.createDataFrame
+
+        def capture_df(data, schema):
+            names = schema.fieldNames()
+            for tup in data:
+                captured_rows.append(dict(zip(names, tup)))
+            return orig_df(data, schema)
+
+        sp.createDataFrame = capture_df
+        return sp
+
+    monkeypatch.setattr(SparkSession.builder, "getOrCreate", spy_spark)
+    monkeypatch.setattr(sys, "argv", ["gate.py", "--run-id", "job-2", "--trials-table", "t", "--usage-view", "v", "--experiment", "e",
+                                      "--baseline-run-ids", "job-1", "--attempts", "3", "--results-table", "r"])
+    gate.main()
+    capsys.readouterr()
+    by_run = {row["run_id"]: row["labels"] for row in captured_rows}
+    assert by_run["job-2"]["card.comparison"] == "job-2" and by_run["job-2"]["card.arm"] == "current"
+    assert by_run["job-2-fast"]["card.comparison"] == "job-2" and by_run["job-2-fast"]["card.arm"] == "fast-arm"
+
+
+def test_prices_flag_supports_absolute_paths_and_falls_back_to_code_dir(monkeypatch, capsys, tmp_path):
+    import json
+    import pytest
+
+    # 1. Explicit absolute --prices path (simulating @kit/config/<env>/prices.yaml after wheel expansion).
+    cfg_dir = tmp_path / "config" / "prod"
+    cfg_dir.mkdir(parents=True)
+    prices_file = cfg_dir / "prices.yaml"
+    prices_file.write_text(
+        "claude-sonnet-5-5:\n  input: 3.0\n  cache_read: 0.3\n  output: 15.0\n  kind: fitted\n  source: 'fitted test'\n"
+    )
+    assert gate.resolve_prices_path(str(prices_file), None) == prices_file
+    assert gate.load_prices(prices_file)["claude-sonnet-5-5"]["output"] == 15.0
+
+    # 2. Missing explicit --prices falls back to <code-dir>/prices.yaml.
+    code_dir = tmp_path / "code"
+    code_dir.mkdir()
+    fallback = code_dir / "prices.yaml"
+    fallback.write_text(
+        "gpt-6-1-sol:\n  input: 2.2\n  cache_read: 0.11\n  output: 11.0\n  kind: fitted\n  source: 'fallback test'\n"
+    )
+    assert gate.resolve_prices_path(str(cfg_dir / "missing.yaml"), str(code_dir)) == fallback
+    assert gate.resolve_prices_path("", str(code_dir)) == fallback
+
+    # 3. Fail-closed checks: directory passed to --prices, relative path without --code-dir, NaN/Inf, invalid YAML.
+    with pytest.raises(ValueError, match="not a regular file"):
+        gate.resolve_prices_path(str(cfg_dir), str(code_dir))
+    with pytest.raises(ValueError, match="requires --code-dir"):
+        gate.resolve_path("config/dev/prices.yaml", None)
+    for bad_text in (
+        "claude:\n  input: .nan\n  cache_read: 0.3\n  output: 15.0\n  kind: fitted\n  source: 'x'\n",
+        "claude:\n  input: .inf\n  cache_read: 0.3\n  output: 15.0\n  kind: fitted\n  source: 'x'\n",
+        "- not-a-mapping\n",
+        ":\n  bad: [yaml\n",
+    ):
+        bad_f = cfg_dir / "bad_check.yaml"
+        bad_f.write_text(bad_text)
+        with pytest.raises(ValueError, match="bad_check.yaml"):
+            gate.load_prices(bad_f)
+
+    # 4. Malformed explicit --prices stops gate.main() before any write.
+    bad = cfg_dir / "bad.yaml"
+    bad.write_text("claude-sonnet-5-5:\n  input: -1\n  cache_read: 0.3\n  output: 15.0\n  kind: fitted\n  source: 'bad'\n")
+    with pytest.raises(ValueError, match="bad.yaml"):
+        arms_run(monkeypatch, capsys, argv=("--results-table", "r", "--prices", str(bad)))
+
+    # 5. End-to-end arms_run with --prices uses numeric cost (not unknown) and labels list DBU estimate.
+    ok_prices = cfg_dir / "ok.yaml"
+    ok_prices.write_text(
+        "m:\n  input: 3.0\n  cache_read: 0.3\n  output: 15.0\n  kind: fitted\n  source: 'fitted test'\n"
+    )
+    (code_dir / "suites").mkdir()
+    (code_dir / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+    out, _ = arms_run(monkeypatch, capsys, argv=("--print-only", "--code-dir", str(code_dir), "--prices", str(ok_prices)))
+    assert "provisional pick: job-2" in out and "provisional until PR-K" not in out and "$0.00" in out
+    assert "estimate at list DBU rates before any negotiated discount" in out
+    # Confirm JSON report includes card.comparison & card.arm on both arms.
+    reports = []
+    for chunk in out.split("\nprint-only: "):
+        if "{\n" in chunk:
+            reports.append(json.loads(chunk[chunk.index("{\n"):]))
+    assert len(reports) == 2
+    assert {(r["run_id"], r["card"]["card.comparison"], r["card"]["card.arm"]) for r in reports} == {
+        ("job-2", "job-2", "current"),
+        ("job-2-fast", "job-2", "fast"),
+    }
+
+
+def test_fit_prices_recovers_workspace_rates_and_guards_noisy_or_empty_data(tmp_path, monkeypatch):
+    """fit_prices.py fits positive rates on >=5 buckets, rejects $0 collapse, merges --out safely, and polls/chunks SQL."""
+    import json
+    import subprocess
+    from types import SimpleNamespace
+    import pytest
+    import fit_prices
+
+    def bucket(model, hour, inp, cache, out, r_in, r_ca, r_out, noise=0.0):
+        return {
+            "destination_model": model,
+            "hour_utc": hour,
+            "uncached_input_m": inp,
+            "cache_read_m": cache,
+            "output_m": out,
+            "list_cost": inp * r_in + cache * r_ca + out * r_out + noise,
+        }
+
+    buckets = [
+        bucket("claude-sonnet-5-5", "2026-11-20 01:00:00", 1.0, 2.0, 0.2, 3.0, 0.3, 15.0),
+        bucket("claude-sonnet-5-5", "2026-11-20 02:00:00", 0.5, 5.0, 0.1, 3.0, 0.3, 15.0),
+        bucket("claude-sonnet-5-5", "2026-11-21 03:00:00", 2.0, 1.0, 0.8, 3.0, 0.3, 15.0),
+        bucket("claude-sonnet-5-5", "2026-11-22 04:00:00", 0.3, 4.0, 0.5, 3.0, 0.3, 15.0),
+        bucket("claude-sonnet-5-5", "2026-11-23 05:00:00", 1.2, 3.5, 0.3, 3.0, 0.3, 15.0),
+        # Only 3 buckets (< default min_buckets=5) -> skipped with warning.
+        bucket("claude-haiku-5-5", "2026-11-22 01:00:00", 1.0, 2.0, 0.2, 1.0, 0.1, 5.0),
+        bucket("claude-haiku-5-5", "2026-11-22 02:00:00", 0.5, 3.0, 0.4, 1.0, 0.1, 5.0),
+        bucket("claude-haiku-5-5", "2026-11-22 03:00:00", 0.8, 1.5, 0.3, 1.0, 0.1, 5.0),
+        # Collinear / zero cache_read buckets -> skipped with warning, never writes fake $0 rate.
+        *[bucket("claude-collinear", f"2026-11-22 0{i}:00:00", float(i), 0.0, 0.2 * i, 3.0, 0.3, 15.0) for i in range(1, 6)],
+        # Noisy data pushing cache_read negative -> MUST be rejected (never emits $0.0000).
+        bucket("claude-noisy", "2026-11-20 01:00:00", 1.0, 5.0, 0.2, 3.0, -0.5, 15.0),
+        bucket("claude-noisy", "2026-11-20 02:00:00", 0.5, 1.0, 0.1, 3.0, -0.5, 15.0),
+        bucket("claude-noisy", "2026-11-21 03:00:00", 2.0, 3.0, 0.8, 3.0, -0.5, 15.0),
+        bucket("claude-noisy", "2026-11-22 04:00:00", 0.3, 2.0, 0.5, 3.0, -0.5, 15.0),
+        bucket("claude-noisy", "2026-11-23 05:00:00", 1.2, 4.0, 0.3, 3.0, -0.5, 15.0),
+    ]
+    entries, warnings = fit_prices.fit_models(buckets)
+    assert list(entries) == ["claude-sonnet-5-5"]
+    assert abs(entries["claude-sonnet-5-5"]["input"] - 3.0) < 1e-3
+    assert abs(entries["claude-sonnet-5-5"]["cache_read"] - 0.3) < 1e-3
+    assert abs(entries["claude-sonnet-5-5"]["output"] - 15.0) < 1e-3
+    assert entries["claude-sonnet-5-5"]["kind"] == "fitted"
+    assert "list DBU rates before negotiated discounts" in entries["claude-sonnet-5-5"]["source"]
+    assert any("claude-haiku-5-5" in w and "need >= 5" in w for w in warnings)
+    assert any("claude-collinear" in w for w in warnings)
+    assert any("claude-noisy" in w and "cache_read" in w and "<= $0" in w for w in warnings)
+
+    # Empty buckets produces an explicit warning (never silent); min_buckets <= 3 warns about 0 degrees of freedom.
+    empty_entries, empty_warnings = fit_prices.fit_models([])
+    assert empty_entries == {} and any("no settled billing buckets" in w for w in empty_warnings)
+    _, dof_warnings = fit_prices.fit_models(buckets, min_buckets=3)
+    assert any("0 degrees of freedom" in w for w in dof_warnings)
+
+    # Safe --out merge preserves manual kind: list entries unless --force, and keeps other models.
+    out_file = tmp_path / "prices.yaml"
+    out_file.write_text(
+        "claude-sonnet-5-5:\n  input: 2.5\n  cache_read: 0.25\n  output: 12.5\n  kind: list\n  source: 'contract'\n"
+        "other-model:\n  input: 1.0\n  cache_read: 0.1\n  output: 5.0\n  kind: list\n  source: 'manual'\n"
+    )
+    merged, notes = fit_prices.merge_and_write_prices(out_file, entries, force=False)
+    assert merged["claude-sonnet-5-5"]["kind"] == "list" and "other-model" in merged
+    assert any("kept existing manual kind: list" in n for n in notes)
+    merged_force, _ = fit_prices.merge_and_write_prices(out_file, entries, force=True)
+    assert merged_force["claude-sonnet-5-5"]["kind"] == "fitted" and "other-model" in merged_force
+    loaded = gate.load_prices(out_file)
+    assert loaded["claude-sonnet-5-5"]["input"] == 3.0 and loaded["other-model"]["kind"] == "list"
+
+    # Reserved YAML scalar keys are safely quoted.
+    rendered = fit_prices.render_prices_yaml({"true": entries["claude-sonnet-5-5"]})
+    assert '"true":' in rendered
+
+    # SQL builder: default uses active_models; --model / --all-gateway-models bypass harbor_trial_usage.
+    sql_default = fit_prices.build_query("my_catalog", days=14, settle_hours=24, workspace_id="12345")
+    assert "WITH active_models AS" in sql_default and "u.workspace_id = '12345'" in sql_default
+    sql_model = fit_prices.build_query("my_catalog", models=["claude-sonnet-5-5"])
+    assert "active_models" not in sql_model and "r.destination_model IN ('claude-sonnet-5-5')" in sql_model
+    sql_all = fit_prices.build_query("my_catalog", all_gateway_models=True)
+    assert "active_models" not in sql_all and "r.destination_model IS NOT NULL" in sql_all
+    with pytest.raises(ValueError, match="catalog"):
+        fit_prices.build_query("bad; DROP TABLE x")
+    with pytest.raises(ValueError, match="workspace_id"):
+        fit_prices.build_query("my_catalog", workspace_id="abc")
+    with pytest.raises(ValueError, match="destination_model"):
+        fit_prices.build_query("my_catalog", models=["bad'model"])
+
+    # fetch_buckets polls PENDING -> SUCCEEDED and fetches additional result chunks.
+    responses = iter([
+        {"statement_id": "stmt-1", "status": {"state": "PENDING"}},
+        {
+            "statement_id": "stmt-1",
+            "status": {"state": "SUCCEEDED"},
+            "manifest": {
+                "total_chunk_count": 2,
+                "truncated": False,
+                "schema": {"columns": [{"name": "destination_model"}, {"name": "list_cost"}]},
+            },
+            "result": {"data_array": [["claude-sonnet-5-5", "10.0"]]},
+        },
+        {"data_array": [["claude-sonnet-5-5", "12.0"]]},
+    ])
+    monkeypatch.setattr(fit_prices.time, "sleep", lambda _: None)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: SimpleNamespace(returncode=0, stdout=json.dumps(next(responses)), stderr=""))
+    got = fit_prices.fetch_buckets("my_catalog", "wh-1", "prof", days=7, settle_hours=24, workspace_id="123")
+    assert got == [{"destination_model": "claude-sonnet-5-5", "list_cost": "10.0"}, {"destination_model": "claude-sonnet-5-5", "list_cost": "12.0"}]
