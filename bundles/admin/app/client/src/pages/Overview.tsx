@@ -11,16 +11,17 @@ import {
   count,
   expiryTone,
   firstReason,
+  gateVerdict,
   missableDrop,
   hoursSince,
   pct,
   planCounts,
   ratio,
+  reasonLines,
   sha,
   shortModel,
   utc,
   VERDICT_LEGEND,
-  verdictTone,
   type Tone,
 } from '@/lib/format';
 
@@ -36,26 +37,42 @@ function Canary() {
       <DataState data={data} loading={loading} error={error} empty="No nightly run gated in the last 7 days.">
         {(rows) => (
           <div className="space-y-3">
-            {rows.map((r) => (
-              <div key={r.harness} className="flex items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="font-medium">{r.harness}</div>
-                  <div className="text-xs text-muted-foreground truncate">
-                    {shortModel(r.model)} · pass@1 {pct(r.pass_at_1)} · {count(r.valid_trials)} valid ·{' '}
-                    {count(r.excluded_trials)} excluded · {ago(r.gated_at)}
-                  </div>
-                  {missableDrop(r.verdict, r.mde) && (
-                    <div className="text-xs text-muted-foreground">{missableDrop(r.verdict, r.mde)}</div>
-                  )}
-                  {verdictTone(r.verdict) === 'bad' && firstReason(r.reasons) && (
-                    <div className="text-xs text-muted-foreground truncate" title={(r.reasons ?? []).join('\n')}>
-                      {firstReason(r.reasons)}
+            {rows.map((r) => {
+              const v = gateVerdict(r);
+              const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
+              const missable = missableDrop(v.rung, r.mde);
+              const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
+              return (
+                <div key={r.harness} className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-medium">{r.harness}</div>
+                    <div className="text-xs text-muted-foreground truncate">
+                      {shortModel(r.model)} · pass@1 {pct(r.pass_at_1)} · {count(r.valid_trials)} valid ·{' '}
+                      {count(r.excluded_trials)} excluded · {ago(r.gated_at)}
                     </div>
-                  )}
+                    {missable && <div className="text-xs text-muted-foreground">{missable}</div>}
+                    {v.costsMore && (
+                      <div className="text-xs text-muted-foreground truncate" title={v.costsMore}>
+                        {v.costsMore}
+                      </div>
+                    )}
+                    {primaryReason && (
+                      <div className="text-xs text-muted-foreground truncate" title={reasonTip}>
+                        {primaryReason}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center justify-end gap-1" title={reasonTip}>
+                    <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+                    {v.costsMore && (
+                      <span title={v.costsMore}>
+                        <StatusBadge tone="warn">Costs more</StatusBadge>
+                      </span>
+                    )}
+                  </div>
                 </div>
-                <StatusBadge tone={verdictTone(r.verdict)}>{r.verdict.replace(/_/g, ' ')}</StatusBadge>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </DataState>
