@@ -1473,6 +1473,9 @@ Scratch files: `~/.cap-dev/tmp/m17/nbremove-proof/` (`proof.sh`, `reattach.sh`, 
 - OK left as INFO;
 - the first round's six.
 
+**Limit:** after the notebook's remove, the record is gone, and the config left published is the removed install's. Check 6 still
+reads "save it first" then, as on 4a's timed re-run (the plan keeper, #230).
+
 **Not proved in a workspace yet.** The next `check` on `harness-sandbox-test` (its record finished at 2026-11-27T03:17:23Z),
 with a release that has this change, should read row 6 OK.
 

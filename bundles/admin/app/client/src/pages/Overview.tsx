@@ -13,9 +13,9 @@ import {
   firstReason,
   gateVerdict,
   missableDrop,
-  hoursSince,
   pct,
   planCounts,
+  probeStatus,
   ratio,
   reasonLines,
   sha,
@@ -117,21 +117,25 @@ function Probes() {
   );
   const { data, loading, error } = useAnalyticsQuery('probe_freshness', params);
   const r = data?.[0];
-  const h = hoursSince(r?.last_probe_ok);
-  const tone: Tone = h === null ? 'bad' : h < 2 ? 'good' : h < 6 ? 'warn' : 'bad';
+  const s = r && probeStatus(r.probe_requests, r.last_probe_ok);
   return (
     <Panel
       title="Scheduled probes"
       description="The CI probes run every 30 minutes as cap-probe; a silent gap means CI or its runner is down"
-      source="cap_obs.gateway_requests, cap-probe's last 2xx"
+      source="cap_obs.gateway_requests over the last 30 days: cap-probe's requests and its last 2xx (grey only with none in 30 days)"
     >
       {error ? (
         <Failed error={error} />
-      ) : loading || !r ? (
+      ) : loading || !r || !s ? (
         <Loading />
       ) : (
         <div className="grid grid-cols-2 gap-4">
-          <Stat label="Last successful probe" value={ago(r.last_probe_ok)} tone={tone} sub={utc(r.last_probe_ok)} />
+          <Stat
+            label="Last successful probe"
+            value={s.value}
+            tone={s.tone}
+            sub={r.last_probe_ok ? utc(r.last_probe_ok) : s.sub}
+          />
           <Stat label="Newest usage row" value={ago(r.last_usage_row)} sub="the feed itself lags about 25 minutes" />
         </div>
       )}

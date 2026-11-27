@@ -10,6 +10,7 @@ import {
   groupGateRows,
   missableDrop,
   planCounts,
+  probeStatus,
   ratio,
   reasonLines,
   runTiming,
@@ -18,6 +19,24 @@ import {
 } from './format';
 
 describe('format', () => {
+  it('reads the probes card: grey with no cap-probe request, red with requests and no success, else by age', () => {
+    const now = Date.parse('2026-11-27T12:00:00Z');
+    expect(probeStatus(0, null, now)).toMatchObject({ tone: 'neutral', value: 'no probes set up' });
+    expect(probeStatus('0', null, now).tone).toBe('neutral'); // SQL numbers can arrive as strings
+    expect(probeStatus(12, null, now)).toEqual({
+      tone: 'bad',
+      value: 'none in 30 days',
+      sub: '12 cap-probe requests, none succeeded',
+    }); // probes that run and fail must not look calm
+    expect(probeStatus(null, null, now).tone).toBe('bad'); // a missing count isn't zero
+    expect(probeStatus(1, null, now).sub).toBe('1 cap-probe request, none succeeded');
+    expect(probeStatus(5, '2026-11-27T11:30:00Z', now).tone).toBe('good');
+    expect(probeStatus(5, '2026-11-27T08:00:00Z', now).tone).toBe('warn');
+    expect(probeStatus(5, '2026-11-27T01:00:00Z', now).tone).toBe('bad');
+    expect(probeStatus(5, '2026-11-20T12:00:00Z', now)).toMatchObject({ tone: 'bad', value: '7 days ago' }); // stopped: red, by age
+    expect(probeStatus(5, '2026-11-27T11:30:00Z', now).value).toBe('30 min ago');
+  });
+
   it('labels pull-request rows as plans and main rows as deploys', () => {
     expect(ciEventLabel('pull_request')).toBe('PR plan: would change');
     expect(ciEventLabel('push')).toBe('deployed (merge to main)');
