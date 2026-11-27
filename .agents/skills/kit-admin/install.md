@@ -1,11 +1,34 @@
 # Install the kit
 
-The quick start in `SKILL.md`, step by step. `docs/quickstart.md` holds every command: when a step hands a block to the admin, quote the
-quickstart's block for it word for word in your reply (they're written to paste into bash or zsh as they are), and fill only what the
-block says to fill. This file adds the questions, their order, who runs each step, and the checks that differ from the quickstart's.
+**MVP scope (state up front):** The full governed loop (gateway, policy tiers, offline + online evals, regression gate, Command Center) is built and proved for **Claude Code**. Other `ug`-launched harnesses are governed at the gateway (`docs/harness-tiers.md`). **Codex evals are paused** (gaps 47, 64), and Unity Catalog skills require customer storage (gap 41) and are not pushed on MDM machines (gap 62).
 
-`P` below is the admin's profile. Each of your own shell commands starts fresh, so source the values file in the same command
-(`source ~/cap-values.sh && …`).
+**Baselines on a fresh install:** A fresh install has **no baseline and no benchmark by design** — real runs haven't happened yet. Never call an empty baseline "missing" or broken. After install, the admin builds tasks from merged PRs or example sessions (`evals.md`: `good = 1`, `weak < 1`, `nop = 0`, plus canaries), runs N times, and promotes an accepted run as the release baseline.
+
+## Choose the install path first
+Ask which path the admin wants before running any CLI commands:
+
+### Primary path: workspace-first install (recommended; proved in clean room 4a, 2026-11-27)
+No laptop terminal, no local Terraform, and no person ever sees a secret (**17.6 minutes** from notebook import to live Unity Gateway config, `docs/evidence/m17-cleanroom-4a.md`). Use this for any fresh workspace unless the admin specifically wants Git-driven CI from day 1.
+
+Guide the admin through the 7 human actions in Databricks:
+1. **Prerequisites (`docs/prerequisites.md`):** Enable the Enhanced Unity Gateway preview and the workspace coding-agent previews (`docs/prerequisites.md`), set up the unified trace table (metastore admin), and pick a managed kit catalog with storage and a serverless SQL warehouse.
+2. **Release intake:** Download the kit release zip (`cap-kit-<sha12>.zip`) and its anchor file (`cap-kit-<sha12>.manifest.sha256`). Import `ops/bootstrap.py` from the release into Databricks on serverless, **Run all** once (mode `check`) to create the widgets, set **`catalog`** first, then run mode `prepare` to create `<catalog>.cap_ops.releases` and upload `cap-kit-<sha12>.zip` to that volume in Catalog Explorer.
+3. **Prepare:** Enter the published SHA-256 anchor from `.manifest.sha256` into **`release`** (never from anything the notebook printed), set `env` (default `prod`), `warehouse`, `trace_table`, and `developers` (defaults to the signed-in admin; the notebook also derives the admin email from the signed-in user automatically — there is no `admin_email` widget; fill `account` or `adopt` only if the notebook asks), then run `prepare`. It verifies the release against the anchor, runs all 16 pre-flight checks, creates `cap-ci`, `cap-probe`, `cap-eval`, and `cap-trial` (stopping for **adopt** if a kit-named SP already exists), sets up `cap-ci` admin membership and catalog/system grants, mints `cap-trial`'s OAuth secret directly into `<catalog>.cap_secrets`, and renders `releases/config/<env>/`.
+4. **Confirm & grants:** If `prepare` prints any metastore-admin FIX rows, hand those commands to a metastore admin. If `prepare` stops for dropped models, remapped defaults, or a trace table in another catalog, type the exact run-specific word it prints into **confirm** and run `prepare` again.
+5. **Install:** Run mode `install`. It verifies everything `prepare` created, creates and runs the Job `cap-deploy-<env>` as `cap-ci` across `core`, `admin`, Terraform, `telemetry`, and `evals`, records `cap-trial`'s secret expiry in `cap_obs.secret_expiry`, and writes ready-to-share developer onboarding pages to `releases/developers/`.
+6. **Command center:** Open the `cap-admin` app URL and consent once so Overview loads.
+7. **Developer rollout & evals:** Download and share `releases/developers/developers-<env>.md` (and `developer-machine-<env>.md`). Then proceed to `evals.md` to build the organization's own tasks (fresh installs have no baseline yet by design: run N times, then promote an accepted run; note that shipping new custom tasks or updating `accepted.yaml` in the eval wheel currently uses a repository checkout / `bundles/evals` deploy until workspace-mode day-2 change sets land).
+
+To retry a stopped install with a newer release, use mode `reopen`; to tear down cleanly, use mode `remove` (dry run first, then confirm word). For workspace-mode model pricing (`$ per pass` in comparison tables), `evals/harbor/fit_prices.py` needs a checkout and terminal; workspace-mode admins enter contracted rates manually (`kind: list` with `source`).
+
+---
+
+## Second path: terminal / Git CI install (`docs/quickstart.md`, steps 1–10)
+Use steps 1 to 10 below when the admin is installing from a local clone of the repository with `databricks` CLI + Terraform 1.17.x and/or GitHub Actions CI.
+
+`docs/quickstart.md` holds every command for this path: when a step hands a block to the admin, quote the quickstart's block for it word for word in your reply (they're written to paste into bash or zsh as they are), and fill only what the block says to fill. This file adds the questions, their order, who runs each step, and the checks that differ from the quickstart's.
+
+`P` below is the admin's profile. Each of your own shell commands starts fresh, so source the values file in the same command (`source ~/cap-values.sh && …`).
 
 ## 1. Assess (read-only)
 1. **Repository.** You're at the root of the admin's clone (`docs/quickstart.md` exists). Note the branch and `git status --short`. The

@@ -1,30 +1,30 @@
-# Admin playbook (draft: covers what milestones M1 to M5 built)
+# Admin playbook
 
-For the people who run the kit: what to set up once, what to do when something breaks, and what the kit cannot do. It states only what
-was built and tested; anything untested is marked. Each section names the evidence file. Pilot and rollout planning, the per-harness
-tier table and the quickstart are separate documents now (`docs/harness-tiers.md`, `docs/quickstart.md`, `docs/prerequisites.md`, `docs/gaps.md`).
+For the people who run the kit: how it installs, what to set up once, how changes and evals work, what to do when something breaks, and what the kit cannot do. It states only what was built and tested; anything untested is marked. Each section names the evidence file. Pilot and rollout planning, the per-harness tier table and the terminal quickstart are separate documents (`docs/harness-tiers.md`, `docs/quickstart.md`, `docs/prerequisites.md`, `docs/gaps.md`).
 
-Everything the kit deploys runs on managed Databricks objects (bundles, Terraform, alerts) or on your own CI. Nothing it deploys should run
-on an admin's laptop; local machines run only the developer clients and one-off admin commands.
+**Install paths:**
+- **Primary path — workspace-first (`ops/bootstrap.py` + `cap-deploy`):** Install directly from the Databricks workspace with no terminal and no secret ever seen by a person (proved in clean room 4a on 2026-11-27: **17.6 minutes** from notebook import to live Unity Gateway config, `docs/evidence/m17-cleanroom-4a.md`).
+- **Second path — terminal / Git CI (`docs/quickstart.md`):** Install and operate from a repository clone with `databricks` CLI, Terraform 1.17.x, and GitHub Actions CI.
 
-An agent can do most of this with you: the admin skill (`.agents/skills/kit-admin`, in Claude Code or Codex) follows this playbook for
-every change below, runs the checks and the repository edits, and prepares the secret-bearing and `cap-ci` steps for you to run.
+**MVP scope:** Full governed loop (gateway, policy tiers, offline + online evals, regression gate, Command Center) for **Claude Code**. Other `ug`-launched harnesses are governed at the gateway (`docs/harness-tiers.md`). **Codex evals are paused** (gaps 47, 64), and Unity Catalog skills require customer storage (gap 41) and are not pushed on MDM machines (gap 62).
+
+Everything the kit deploys runs on managed Databricks objects (bundles, Terraform, Jobs, alerts) or on your own CI. Nothing it deploys should run on an admin's laptop; local machines run only the developer clients and optional one-off admin commands.
+
+An agent can do most of this with you: the admin skill (`.agents/skills/kit-admin`, in Claude Code or Codex) guides both install paths and every day-2 change below.
 
 ## 1. Who does what, once
 | Role | One-time work | Why |
 |---|---|---|
 | **Account admin** | Create the built-in Unity Gateway usage dashboard (Govern > Create Usage Dashboard). Turn on the "Enhanced Unity Gateway" preview, which the unified trace table needs (required). Apply `infra/terraform/account` (spend limits). Optionally enable "Include external model usage" (Beta) so external-model spend counts toward budgets | None of these has an API or Terraform resource except the budget, and none can be done from a workspace (`m5-observability-review.md`, `m2-spend-and-model-policy.md`) |
 | **Metastore admin** | Grant the CI principal `SELECT` on `system.ai_gateway` and `system.billing`. If model use must be limited to the org services: restrict `system.ai` (section 3). Set up the unified trace table in Govern > Traces (required: the session views and online evals read it) and let the CI principal read it; who else reads it, a row filter and a retention policy are your choice (the filter for the MLflow plugin's tables is in `infra/terraform/workspace`) | The T0 views read the system tables with their owner's rights; `system.ai` is open to all account users by default |
-| **Workspace admin** | Create the kit's service principals, make `cap-ci` a workspace admin and give it `MANAGE` (with `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA`) on the kit catalog, or ownership of it (`docs/quickstart.md` step 1); Terraform then manages their entitlements and access | `cap-ci` deploys everything, so it exists first; it needs workspace admin to manage the other service principals and to publish the coding-agent config (`m1-terraform-workspace.md`) |
-| **Repository admin** | Set the CI and probe secrets in the repo, and register a runner that can reach the workspace | A workspace with an IP access list blocks GitHub-hosted runners (`m0-runner-reachability.md`) |
+| **Workspace admin** | In workspace-first mode, run `ops/bootstrap.py` (`prepare` then `install`) to create the service principals, grants, `cap-trial`'s UC secret, and `cap-deploy-<env>`. In terminal mode (`docs/quickstart.md` step 1), create the service principals, make `cap-ci` a workspace admin, and grant it `MANAGE` (with `USE CATALOG`, `USE SCHEMA`, `CREATE SCHEMA`) on the kit catalog; Terraform then manages their entitlements and access | `cap-ci` deploys everything, so it exists first; it needs workspace admin to manage the other service principals and to publish the coding-agent config (`m1-terraform-workspace.md`, `m17-cleanroom-4a.md`) |
+| **Repository admin (terminal / Git CI path only)** | Set the CI and probe secrets in the repo, and register a runner that can reach the workspace (not needed for workspace-first installs) | A workspace with an IP access list blocks GitHub-hosted runners (`m0-runner-reachability.md`) |
 
 
 ## 2. Deploying and the order that works
-- **CI deploys.** `bundles/core`, `bundles/admin`, `bundles/telemetry` and `bundles/evals` deploy as the CI principal on merge to `main`,
-  then a second plan must be empty; `bundles/admin` also gets `bundle run cap_admin`, which ships the command center's code. Terraform (`infra/terraform/workspace`) has its own workflow and applies only the plan a PR approved. A change that needs both
-  lands as two PRs in dependency order (`.github/workflows/bundles.yml`, `infra/terraform/workspace/README.md`).
+- **Workspace-first (`cap-deploy`) and CI deploys.** In workspace-first mode, `ops/bootstrap.py` runs `cap-deploy-<env>` as `cap-ci` in Databricks across `core`, `admin`, Terraform, `telemetry`, and `evals`, requiring an empty post-deploy plan on each stage (`m17-cleanroom-4a.md`). In terminal / Git CI mode, `bundles/core`, `bundles/admin`, `bundles/telemetry` and `bundles/evals` deploy as the CI principal on merge to `main`, then a second plan must be empty; `bundles/admin` also gets `bundle run cap_admin`, which ships the command center's code. Terraform (`infra/terraform/workspace`) has its own workflow and applies only the plan a PR approved. A change that needs both lands as two PRs in dependency order (`.github/workflows/bundles.yml`, `infra/terraform/workspace/README.md`).
 - **Dependencies.** Terraform grants on objects the bundles create (schemas, model services), the telemetry bundle reads views Terraform
-  creates, and the CI principal's own rights come from Terraform. So a first install goes in a fixed order: the service principals (an admin), then `bundles/core`, `bundles/admin` (Terraform looks its app up to grant its service principal), Terraform and the other bundles, all as `cap-ci` (`docs/quickstart.md`). The only complete order the kit has tested is the recovery in section 8; the quickstart's order hasn't been rehearsed in a fresh workspace yet.
+  creates, and the CI principal's own rights come from Terraform. So a first install goes in a fixed order: the service principals (the bootstrap notebook in workspace mode, or an admin in terminal mode), then `bundles/core`, `bundles/admin` (Terraform looks its app up to grant its service principal), Terraform and the other bundles, all as `cap-ci`. The workspace-first path (`ops/bootstrap.py` + `cap-deploy`) rehearsed and proved this full order on a fresh workspace in clean room 4a (17.6 minutes to live config, `docs/evidence/m17-cleanroom-4a.md`). The terminal path (`docs/quickstart.md`) follows the same order from a local checkout.
 - **Never deploy from a person's profile.** Bundle state is per deployer. Pin `kit_folder` so replacing the deploying principal does not move
   or recreate kit objects (the variable's comment in `bundles/core/databricks.yml`; `m1-bundle-ci.md` for the CI design). Don't run any
   other bundle command as a person either, `validate` included: it can create the bundle's workspace folders as that person, and a
@@ -150,10 +150,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   `evals/harbor/harbor_job.py`, `docs/toolchain.md` and quickstart step 8), when the `ug` tag no longer points at `ug.commit`, and when
   the pinned Claude Code, Codex or Databricks CLI is older than the pinned `ug`'s minimum (`ug` would upgrade it to the latest release
   by itself). An environment with a `kit.yaml` but no `client.json` fails too.
-- **The canary tests what you ship.** Both eval Jobs give every trial the published coding-agent config's MCP servers and skills, read
+- **The canary tests what you ship.** The Claude Code eval Job (`cap-harbor-regression`; Codex evals are paused, section 7) gives every trial the published coding-agent config's MCP servers and skills, read
   at run time (Job parameter `shipped_components`, default `config`; a skill `<name>-v<N>` is the folder `skills/<name>/v<N>`). A change
   to the published set is judged like a policy change, against the slot's earlier runs, so a promoted component that breaks a task
-  shows up as a regression in the run after the change and the next morning (Claude Code; Codex evals are paused, section 7).
+  shows up as a regression in the run after the change and the next morning.
   `shipped_components=none` runs without them.
 - **Roll out a new skill or MCP server version.** The eval Jobs give a run's agent the candidate (Job parameters `skills`, a version
   folder relative to the repository root, and `mcp_servers`, Unity Catalog names) and record it with each trial (`harbor_trials.skills`,
@@ -169,8 +169,9 @@ has no error-code column), or the budget block (its response is undocumented). T
      writes the verdict to `cap_evals.harbor_gate_results`, with its card in `labels`. Read `labels['card.verdict']`:
      - `safe` (or `improvement` in `verdict`, Safe and Better) lets the version go on;
      - `no_breakage` and `inconclusive` both read `no_detectable_change`, and neither is a pass. Quality wasn't shown: no margin set, or
-       an interval that can't rule out a drop larger than it. A component suite has no profile, so no margin, and a candidate can't
-       reach Safe until its `suites/<name>.profile.yaml` sets `margin`. Until then, decide on the card's interval and its MDE.
+       an interval that can't rule out a drop larger than it. A new component suite starts with no margin until its
+       `suites/<name>.profile.yaml` sets `margin` (the kit's example component suites `release-notes` and `mcp-sql` ship `margin: 0.10`).
+       Until you set a margin, decide on the card's interval and its MDE.
      - `regression` stops it, and so does `incomplete` until a rerun gives a verdict (or, if the reason says the named baseline doesn't
      match, until you name one from the same suite, harness, effort and Harbor version). (Codex evals are paused, section 7, so don't measure it with `cap_harbor_codex`.) Then run the as-shipped suite
      (`suite=suites/calibrated.yaml`) with the candidate and `baseline_run_ids` set to the last canary, so a skill that helps its own tasks
@@ -181,15 +182,20 @@ has no error-code column), or the budget block (its response is undocumented). T
      - each arm is its own run, with its own rows (`labels.arm`, `labels.comparison`): `job-<run ID>` for the setup you passed,
        `job-<run ID>-next` for the candidate;
      - the `gate` task judges the first against the slot's history, as any run, and each candidate against the first: its own
-       `harbor_gate_results` row (`baseline_run_ids` is the first's run) with the same ladder and margin. The regression alert reads
-       as-shipped runs only, so a worse candidate pages no one; its card says so;
+       `harbor_gate_results` row (`baseline_run_ids` is the first's run, with `card.comparison` and `card.arm` in `labels`, grouped on the
+       Command Center's Evals page) with the same ladder and margin. The regression alert reads as-shipped runs only, so a worse candidate
+       pages no one; its card says so;
      - the gate's output, and every arm's MLflow run (`gate/comparison.md`, `.json`), carry a comparison table: per arm, PASS / FAIL
-       / ERR, pass@1 with its interval, the change against the first arm, pass^k, the MDE, $ per pass at the list prices in
-       `evals/harbor/prices.yaml` (unknown for a model with no price, never $0), p50 / p95 trial minutes and the rung;
+       / ERR, pass@1 with its interval, the change against the first arm, pass^k, the MDE, `$ per pass` from the configured prices file
+       (unknown for a model with no price, never `$0`; the kit ships no published vendor list prices — teams with a checkout and terminal
+       can estimate workspace rates from settled billing via `evals/harbor/fit_prices.py`, labelled as estimates at Databricks list DBU
+       rates before any negotiated discount, while workspace-mode admins enter contracted workspace rates manually as `kind: list` with
+       their `source`), p50 / p95 trial minutes and the rung;
      - under it, a **provisional pick**: the cheapest arm that's Safe against the best one. It's offered only when the suite has a
-       `margin`, every arm is complete and priced, and all share the suite digest and Harbor version. It stays provisional until the
-       kit's model-downgrade validation has run, and it's never applied for you;
-     - arms run local-task suites only, not the calibrated one yet.
+       `margin`, every arm is complete and priced, and all share the suite digest and Harbor version. It is always provisional — rolling
+       out a candidate is the admin's decision and never applied automatically;
+     - registry-dataset suites (such as `suites/calibrated.yaml`) run up to **2 arms** (`current` + 1 candidate, `MAX_DATASET_ARMS = 2`);
+       local-task suites run up to **4 arms** (`current` + 3 candidates). Each arm gets the Job's `n_concurrent` Sandboxes (default 4, so 2 arms run 8 Sandboxes in parallel).
   4. **Stage it:** a pull request that puts the new name in `config/staging/` (and, for an MCP server, the allowlists in the staging
      files). CI publishes the config; staging machines without MDM get it within 15 minutes (the updater runs `ug configure`; a new
      MCP server's allowlists wait for each developer's `sudo`), MDM devices at the next daily run (where Claude Code takes
@@ -222,8 +228,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   that environment's `client.json` or `kit.yaml` says which version it runs.
 
 ## 7. Routine work
-- **Rotate service-principal secrets before they expire.** The CI and probe secrets last 30 days. Mint a new one into the same Unity Catalog
-  secret and copy it to the repo secret without printing it (command in `infra/terraform/workspace/README.md`).
+- **Rotate service-principal secrets before they expire.** `cap-trial`'s OAuth secret (minted into `<catalog>.cap_secrets` for 90 days; tracked in `cap_obs.secret_expiry` and flagged on the Command Center at 14 days remaining) applies to every install with evals. In terminal / Git CI mode, `cap-ci` and `cap-probe` secrets also last 30 days (mint a new one into Unity Catalog and copy to the repo secret without printing it; command in `infra/terraform/workspace/README.md`). Workspace-first installs mint no `cap-ci` or `cap-probe` secrets.
 - **Probes and the runner.** The scheduled probes need a runner that can reach the workspace, in your network if the workspace has an IP
   access list. In a quiet workspace the probes may be the only traffic, so a runner outage can trip the freshness alert, if it's running. In the dev
   workspace the runner is a container on a laptop because hosted runners are blocked; that is a dev exception, not the design. GitHub
@@ -303,15 +308,16 @@ has no error-code column), or the budget block (its response is undocumented). T
   at list price once billing had landed. The calibrated suite costs about $4.30 per Claude Code run and $9.20 per Codex run, and each Job's Harbor task
   takes about 45 to 50 minutes (Claude Code) or 42 to 45 (Codex) at the Job's `n_concurrent` 4 (`docs/evidence/m15-calibration.md`, "Cost and time": the usage view's per-trial cost splits
   a day's bill by total tokens, so price a run from its tokens by type). Installing the agent CLI timed out on 5 of 35 attempts, all recovered by the re-run (`docs/evidence/m6-nightly-canary.md`); the cause was a per-trial apt install of Node on the prebuilt task images, which now carry it (agent setup 21 to 29 s instead of 2 to 5 min, `docs/evidence/m6-agent-setup.md`). If you derive your own `-sandbox` images, build them from `evals/harbor/sandbox-image/Dockerfile`.
-- **Read the regression gate (advisory).** Each eval Job ends with a `gate` task that compares the run with its baseline: the last 3 earlier runs
-  of the same suite version, harness, model service, effort and variant, skipping runs it flagged. Set `baseline_run_ids` to choose others:
+- **Read the regression gate (advisory).** Each eval Job ends with a `gate` task that compares the run with its baseline by the first rule that applies: named (`--baseline-run-ids`), release (`accepted.yaml`), or rolling (the last 3 earlier unflagged runs of the same suite path, harness, model service, effort and variant). Set `baseline_run_ids` to choose others:
   a named run must share the run's suite (its tasks), harness, reasoning effort and Harbor version, or the verdict is `incomplete` and says
   which differs. A run judged `incomplete` can't be named. Its model, variant and components may differ, since that's what you compare; the
   reasons list what differs, and the token checks are skipped across models. It counts
   only valid trials and compares each task's pass rate with the baseline's. The verdict is a ladder, first match wins:
   - **Broken, first**: a canary task (the profile's `canaries`) passed. That needs no comparison, so it outranks Incomplete, and the
     reasons then say what else the run lacked. A run whose canary passed is never a baseline, whether named, accepted or rolling;
-  - **Incomplete**: it measured too little, or there's no baseline;
+  - **Incomplete**: it measured too little, or there's no baseline yet (a fresh install has no baseline and no benchmark by design: run N
+    times on your suite, then promote an accepted run to a release baseline; when the only gap is having no baseline yet, the gate stores
+    verdict `no_baseline`, which shows as a neutral grey badge in the Command Center and does not trigger the regression alert);
   - **Broken**: a hack in any trial, or a task that passed every baseline trial (at least 3) now fails at least 2 trials (1 if the run made
     only one attempt; a single failure in 5 would flag about one night in four by chance across the canary's 6 tasks at a 99% pass rate);
     or the harness failed in at least 2 trials and in a share at least 20 points
@@ -392,7 +398,9 @@ has no error-code column), or the budget block (its response is undocumented). T
       reason: new MCP server; context +30% accepted
     ```
   - The entry takes effect when the eval wheel that holds it deploys (`bundles/evals`), not at merge. From then on, runs are judged
-    against it, task by task, from the newest accepted run that has the task.
+    against it, task by task, from the newest accepted run that has the task. *(In workspace-first mode, shipping custom tasks or an
+    `accepted.yaml` update into the eval wheel currently uses a repository checkout / `bundles/evals` deploy until workspace-mode day-2
+    change sets land.)*
   - A run judged incomplete, with a hack in any trial, or with a `run_id` that has no trials can't be accepted. The gate stops before
     writing anything until the entry is fixed: every gated run in the environment, named ones included, gets no verdict. A malformed
     file stops it the same way. So copy the `run_id` from `harbor_gate_results` rather than typing it, and check the run first
@@ -410,8 +418,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   `/Workspace/Shared/cap-*` upload). Every Sandbox runs with its creator's credential and mounts `/Workspace` and the volumes it can read
   (gap 76). The credential rule reads only the paths a tool call touches, not the content it writes, so code that names
   `/Volumes` paths is fine; the kit-data rule reads written content too, because no organization's own code names the kit's `cap_*`
-  schemas. They catch direct access only: the SDK's default auth names no path. Running trials as an identity without these grants is
-  planned. The gate
+  schemas. They catch direct access only: the SDK's default auth names no path; trials already run as `cap-trial`, which holds no grants on
+  the kit's eval tables or `harbor_runs` volume (see **Trials run as `cap-trial`** above). The gate
   counts a valid hacked trial as failed, reads a run with a hack as Broken (so `regression`; since PR-J J1) when the run has a
   baseline, enough valid trials and at least two tasks in common with it (otherwise it reads `no_baseline` or `incomplete` first), and lists it in `gate/report.json`
   (`hack_trials`) and the `gate/hack_trials` metric. `suspicious` findings
@@ -494,10 +502,13 @@ has no error-code column), or the budget block (its response is undocumented). T
   On developer machines the kit's Codex files do the same: the standard tier's requirements pin `feedback` off, and each environment's
   managed config turns `analytics` off (Codex has no requirements key for it). Copy that `[analytics]` table into every environment's
   `managed_config.toml` (`docs/evidence/m6-codex-client-telemetry.md`).
-- **Check a task before it counts.** Give your own tasks a separate verifier (`[verifier] environment_mode = "separate"` in `task.toml`, with
-  the paths the tests read listed in `artifacts`) so the agent can't edit what grades it, and run `HARBOR_TELEMETRY=0 harbor lint <task>`.
-  Then run the suite once with `agent=oracle` and once with `agent=nop` (`cap-harbor-regression` parameters; neither calls a model): every
-  task should pass with the oracle and fail with nop. A task that fails this measures nothing (`docs/evidence/m6-task-validity.md`).
+- **Check a task before it counts.** A fresh install starts with no benchmark by design: build your own suite from merged pull requests
+  (`task-from-pr`) or user-provided example sessions (`task-from-session`, never auto-pulled from `cap_traces`). Give every task a separate
+  verifier (`[verifier] environment_mode = "separate"` in `task.toml`, with the paths the tests read listed in `artifacts`) so the agent
+  can't edit what grades it, and run `HARBOR_TELEMETRY=0 harbor lint <task>`. For `task-from-pr` tasks, run the suite once with
+  `agent=oracle` and once with `agent=nop` (`cap-harbor-regression` parameters; neither calls a model): every task should pass with the
+  oracle and fail with nop (`docs/evidence/m6-task-validity.md`). For `task-from-session` tasks, also verify the 3-point proof (`good = 1`,
+  `weak < 1`, `nop = 0`) so weak solutions are confirmed to fail. A task that fails this check measures nothing.
 - **Give eval agents credentials as references.** Harbor saves each run's agent settings in `config.json`, `lock.json` and `result.json` in the
   `harbor_runs` volume, and it redacts an environment value only when its name looks secret (`KEY`, `TOKEN`, `AUTH` and the like). Pass any
   credential you add to a trial as `--ae NAME=${HOST_VAR}`, with the value in the orchestrator's environment: Harbor saves the reference. The
