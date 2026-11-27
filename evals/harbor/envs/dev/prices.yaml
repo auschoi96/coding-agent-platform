@@ -8,16 +8,16 @@ claude-haiku-5-5:
   cache_read: 0.0115
   output: 0.4916
   kind: fitted
-  source: "estimate at list DBU rates before negotiated discounts; fitted on 64 settled billing hours (2026-11-15 to 2026-11-26), mean abs residual 5.0% (fit_prices.py)"
+  source: "estimate at list DBU rates before negotiated discounts; fitted on 64 settled billing hours of Claude Code traffic (2026-11-15 to 2026-11-26, 99.8% of uncached input is 1h cache writes; a workload with real uncached input would be overpriced up to 2x), mean abs residual 5.0% (fit_prices.py)"
 claude-sonnet-5-5:
   input: 4.2965
   cache_read: 0.1190
   output: 10.8822
   kind: fitted
-  source: "estimate at list DBU rates before negotiated discounts; fitted on 84 settled billing hours (2026-11-15 to 2026-11-26), mean abs residual 1.5% (fit_prices.py)"
+  source: "estimate at list DBU rates before negotiated discounts; fitted on 84 settled billing hours of Claude Code traffic (2026-11-15 to 2026-11-26, 97.9% of uncached input is 1h cache writes; a workload with real uncached input would be overpriced up to 2x), mean abs residual 1.5% (fit_prices.py)"
 gpt-6-1-sol:
   input: 2.7432
   cache_read: 0.1083
   output: 12.1777
   kind: fitted
-  source: "estimate at list DBU rates before negotiated discounts; fitted on 62 settled billing hours (2026-11-15 to 2026-11-26), mean abs residual 0.2% (fit_prices.py)"
+  source: "estimate at list DBU rates before negotiated discounts; fitted on 62 settled billing hours of Codex traffic (2026-11-15 to 2026-11-26, 94.5% of uncached input is cache writes; a workload with real uncached input would be overpriced up to 1.25x), mean abs residual 0.2% (fit_prices.py)"
