@@ -1,0 +1,10 @@
+# Gate profile for evals/kit-tests/suites/components/mcp-sql.yaml.
+# Sets an explicit non-inferiority margin so a candidate MCP server setup can reach Safe / Better rather than capping at No breakage.
+# Note: 2-task suites have wide t-intervals whenever task deltas vary; grow customer component suites to 5+ tasks when tuning closely.
+work_types:
+  mcp-sql:
+    weight: 1
+    tasks: ["cap/mcp-sql-*"]
+margin: 0.10
+max_context_increase: 0.10
+max_initial_context_increase: 0.02

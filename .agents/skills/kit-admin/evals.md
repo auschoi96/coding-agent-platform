@@ -12,7 +12,7 @@ rules in `SKILL.md` apply throughout: commands in the reply, one question at a t
 → 4  Propose the suite: a table, its cost per night and what it can detect; one yes
 → 5  Build the tasks and the suite on the branch; review each task with the admin
 → 6  Ship the files (the admin's evals deploy), then prove every task: oracle 1, nop 0, no model tokens
-→ 7  Calibrate (a yes with its cost), cut the suite, write the profile
+→ 7  Calibrate (a yes with its cost), cut the suite, finalize the profile
 → 8  Make it the environment's suite, deploy, offer to turn the runs on
 → 9  Hand over: the decisions file and the summary, printed in the reply
 ```
@@ -57,9 +57,11 @@ Print this box, with the numbers for this environment (the current suite's task 
 > code, and public tasks may be in the models' training data.
 >
 > **What we'll build.** A suite from your own work: tasks made from your merged pull requests (the agent gets the code from before the
-> change, and the change's own tests grade it), public tasks matched to your stack, and a task for each MCP server or skill your
-> developers rely on. I'll ask six questions, write the tasks, and show you each one. Proving them uses no model tokens. Calibrating
-> costs about $<calibration cost> once. Each night then costs about $<cost per night>, and each run after a change the same again.
+> change, and the change's own tests grade it), tasks distilled from user-provided example good/weak sessions (MLflow exports or
+> transcript files you hand me—never auto-pulled from `cap_traces`), public tasks matched to your stack, and a task for each MCP server
+> or skill your developers rely on. I'll ask six questions, write the tasks, and show you each one. Proving them uses no model tokens.
+> Calibrating costs about $<calibration cost> once. Each night then costs about $<cost per night>, and each run after a change the same
+> again.
 
 Then ask whether to go ahead now or later. "Later" ends this file: the summary says evals use the default suite, and the next session
 starts at step 1.
@@ -72,7 +74,9 @@ the decisions file. "I don't know" takes the default; "later" stops the intervie
    refactoring, SQL and data pipelines, infrastructure and scripts, writing tests. Name as many as fit, and roughly how much of the work
    each one is." Default: the default suite's three work types, equal weights.
 2. **Where the work is.** "Which languages and repositories is that work in? For each repository, is it public or private, and may I
-   clone it here to make tasks from its merged pull requests?" Default: none; public sources only.
+   clone it here to make tasks from its merged pull requests—or do you have exported good/weak example session files (MLflow exports or
+   transcripts on disk) you want to turn into tasks instead?" Default: none; public sources only. Never auto-pull transcripts from
+   `cap_traces`.
 3. **How their tests run**, per repository the admin let you clone. Clone it into a scratch folder outside this clone (after the yes in
    question 2), read its README and CI config, and ask: "This looks like the command that runs one test file: `<command>`. Is that right,
    and do the tests run offline on Ubuntu in a few minutes?" Default: what the CI config runs.
@@ -105,9 +109,22 @@ On the install's branch (or a new `evals-$KIT_ENV` branch after the install), af
   Step 3 runs the repository's tests on this machine: ask first, and run them only in the scratch clone. Step 5 (`harbor lint`) is
   optional. Its step 6 is replaced by step 6 below. Aim for 3 to 5 tasks per repository: recent, human-written, each with tests that the
   change added or changed.
+- **From user-provided example sessions:** `evals/harbor/skills/task-from-session/SKILL.md` and `evals/harbor/task-template/from-session/`.
+  Accept **only** explicit MLflow export files or transcript files provided by the admin—never auto-pull from `cap_traces`, and never use
+  LLM judges. Distill the sanitized goal into `instruction.md`, put deterministic assertions in `tests/hidden/` (reusing `from-pr`'s
+  `verify.sh` + `run_tests.py`), write `solution/solve.sh` (good) and optional `solution/weak.sh` (weak), and run the local 3-point proof
+  (`good = 1`, `weak < 1`, `nop = 0`, all with `integrity = 1`) **before** deploying in step 6—any task whose weak fixture passes is
+  rejected until its hidden tests are tightened.
 - **From a public dataset:** `evals-reference.md`, "Task sources", with the task names listed, not a count, and the version quoted.
 - **For an MCP server or skill:** a component task (`evals-reference.md`, "Task sources", last row).
-- **The suite file:** `evals/harbor/suites/<name>.yaml`, with a header comment that says what it measures and where its decisions are.
+- **The suite file and ~30% hold-out split:** `evals/harbor/suites/<name>.yaml`, with a header comment that says what it measures and
+  where its decisions are. When the customer has 6 or more custom tasks, reserve roughly **30%** (at least **2 tasks**, matching the
+  gate's minimum for confidence intervals) into a sibling hold-out suite (`evals/harbor/suites/<name>-holdout.yaml`, with its own
+  `<name>-holdout.profile.yaml` carrying the same `margin`) kept out of prompt/skill iteration and run only before promotion so the team
+  does not overfit to dev tasks.
+- **Always generate `<name>.profile.yaml` with `margin`:** beside every new suite, write `<name>.profile.yaml` with `work_types`
+  covering every task and an explicit `margin` (default `0.10`, matching `calibrated.profile.yaml`). Explain that without `margin`,
+  candidate runs can read `No breakage` (amber) at best and can never reach `Safe` or `Better`.
 
 **Review every task with the admin before it counts.** For each one, print its instruction in full and one line on what its tests
 check, then ask the admin to confirm it reads like their developers' work. Apply the checklist in `evals-reference.md`, "Review", and
@@ -120,19 +137,22 @@ Done when: the suite file lists every task picked, every task's review is done, 
 The Jobs get new suites and tasks only through a `bundles/evals` deploy (`SKILL.md` rule 5). With `KIT_CI=github`, open the pull request
 after an OK; the merge deploys. With `KIT_CI=none`, hand over the two-part deploy (validate and plan, then deploy) with its commands.
 
-Then, after a yes (no model tokens), start the oracle and nop runs yourself as the admin's profile (`evals-reference.md`, "Prove"), and
-tell the admin when they'll be done (about the suite's largest task build plus a few minutes per task). When they finish, check once
-(not in a loop), show the table of tasks with their oracle and nop rewards, and fix or drop every task that isn't oracle 1 and nop 0,
-saying which and why. A task with no row didn't run: read its failure before retrying. Record the results in the decisions file and
-in each pull-request task's README.
+Then, after a yes (no model tokens), start the oracle and nop runs yourself as the admin's profile (`evals-reference.md`, "Prove")—for
+both `<name>.yaml` and `<name>-holdout.yaml` if a hold-out split exists (oracle/nop spend zero model tokens and do not leak hold-out
+behavior)—and tell the admin when they'll be done (about the suite's largest task build plus a few minutes per task). When the Databricks
+runs finish, check once (not in a loop), show the table of tasks with their oracle and nop rewards, and fix or drop every task that isn't
+oracle 1 and nop 0, saying which and why. A task with no row didn't run: read its failure before retrying. Record the results in the
+decisions file and in each task's README.
 
-## 7. Calibrate, then write the profile
+## 7. Calibrate, then finalize the profile
 Say what it costs (candidates × about $0.43), how long it takes, and that about a third of public trials land in the integrity review
 queue. After a yes, start the Claude Code Job with a real agent (`evals-reference.md`, "Calibrate"). Then show the table of passes, tokens and
 minutes per task and harness, and propose the cut: keep tasks that pass 1 to 4 times in 5 on at least one harness (they show change both
 ways), 2 or 3 cheap anchors that pass every time, and tasks no harness passes only if the admin wants a target to grow into. Drop tasks
 whose trials were often not valid, whose input tokens vary far more than the others' (`input_cv` well above the rest), or that take
-far more tokens or minutes than the others. Keep the suite's minutes inside the timeout (`evals-reference.md`, "Calibrate"). Ask, then write the kept set back to the suite and write the profile (`evals-reference.md`, "The profile"). Static
+far more tokens or minutes than the others. Keep the suite's minutes inside the timeout (`evals-reference.md`, "Calibrate"). Ask, then
+write the kept set back to the suite, update the ~30% hold-out split if applicable, and finalize `<name>.profile.yaml` (`evals-reference.md`,
+"The profile") with `work_types`, `anchors`, and an explicit `margin` (default `0.10`, validated with `gate.load_profile()`). Static
 checks, commit.
 
 ## 8. Make it the environment's suite
