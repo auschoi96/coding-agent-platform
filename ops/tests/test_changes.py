@@ -567,11 +567,14 @@ def test_the_diff_flags_kit_yaml_suites_profiles_and_graders(changes):
            TASK: ("100644", b'[metadata]\nsource_repo = "acme/other"\n[[steps]]\nname = "a"\n'),
            "evals/harbor/tasks/acme/fix-1/environment/Dockerfile": ("100644", b"FROM ubuntu:24.04\n"),
            f"config/{ENV}/kit.yaml": ("100644", b"changed\n")}
-    kit = ({"warehouse_id": "w1", "terraform": {"obs_readers": ["a"]}, "bundles": {"evals": {"alert_email": "a@x"}}},
-           {"warehouse_id": "w2", "terraform": {"obs_readers": ["a", "b"]}, "bundles": {"evals": {"alert_email": "b@x"}}})
+    kit = ({"warehouse_id": "w1", "terraform": {"obs_readers": ["a"]},
+            "bundles": {"evals": {"alert_email": "a@x", "session_reviewers": "a@x", "integrity_reviewers": "a@x"}}},
+           {"warehouse_id": "w2", "terraform": {"obs_readers": ["a", "b"]},
+            "bundles": {"evals": {"alert_email": "b@x", "session_reviewers": "a@x,b@x", "integrity_reviewers": "b@x"}}})
     assert changes.report(old, new, ENV, kit) == [
-        f"modify config/{ENV}/kit.yaml [access changed: terraform.obs_readers] [environment values changed: "
-        "bundles.evals.alert_email, warehouse_id]",
+        f"modify config/{ENV}/kit.yaml [access changed: bundles.evals.integrity_reviewers (sees the passed eval trials with a "
+        "suspicious integrity finding, and the tool calls around it), bundles.evals.session_reviewers (sees the developer sessions the online review flags or samples, redacted "
+        "and cut), terraform.obs_readers] [environment values changed: bundles.evals.alert_email, warehouse_id]",
         f"add {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts]",
         f"add {SUITE} [eval suite changed: what the eval Jobs run]",
         "add evals/harbor/tasks/acme/fix-1/environment/Dockerfile [grader changed: the task's environment, where a separate verifier "

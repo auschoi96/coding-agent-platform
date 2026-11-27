@@ -46,7 +46,13 @@ BUNDLE_IMMUTABLE = ("catalog", "kit_folder", "ci_application_id", "probe_applica
 # kit.yaml keys that decide who can read or call what: the approver's diff calls them out.
 ACCESS_KEYS = ("terraform.eval_job_deployers", "terraform.obs_readers", "terraform.eval_readers", "terraform.transcript_readers",
                "terraform.trace_readers", "terraform.trace_writers", "terraform.model_service_users", "terraform.secret_recorders",
-               "terraform.grant_policies", "terraform.trace_table", "terraform.trace_row_filter_function")
+               "terraform.grant_policies", "terraform.trace_table", "terraform.trace_row_filter_function",
+               "bundles.evals.session_reviewers", "bundles.evals.integrity_reviewers")
+# What the review queues' reviewers see, said in the flag so an approver knows what they grant (the owner's ask).
+ACCESS_SEES = {
+    "bundles.evals.session_reviewers": "sees the developer sessions the online review flags or samples, redacted and cut",
+    "bundles.evals.integrity_reviewers": "sees the passed eval trials with a suspicious integrity finding, and the tool calls around it",
+}
 CHANGE_JSON_MAX = 1 << 20
 # Overlaid Harbor YAML (the owner's allowlist): what the kit's shipped suites use, minus `user_agent`, which only release suites may
 # carry (a stated limit: an own-work suite can't have a simulated user yet). No `agents`, `import_path` or `kwargs` anywhere, since
@@ -449,7 +455,7 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
             o, n = _flat(kit_yaml[0]), _flat(kit_yaml[1])
             changed = sorted(k for k in set(o) | set(n) if o.get(k) != n.get(k))
             if access := [k for k in changed if k in ACCESS_KEYS]:
-                flags.append(f"access changed: {', '.join(access)}")
+                flags.append("access changed: " + ", ".join(k + (f" ({ACCESS_SEES[k]})" if k in ACCESS_SEES else "") for k in access))
             if rest := [k for k in changed if k not in ACCESS_KEYS]:
                 flags.append(f"environment values changed: {', '.join(rest)}")
         elif path == f"config/{env}/coding-agent-config.json":
