@@ -21,6 +21,7 @@ import pytest
 from conftest import REPO, commit_of_this_tree, release_of
 
 CI = "78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2"
+CI_ID = "4711"  # cap-ci's workspace user ID, which query history filters on
 HOST = "https://fe-sandbox-harness-deployment-admin-test.cloud.databricks.com"
 BUNDLE_KEYS = {"PATH", "HOME", "DATABRICKS_HOST", "DATABRICKS_CONFIG_FILE", "TF_IN_AUTOMATION", "CHECKPOINT_DISABLE",
                "DATABRICKS_CLI_DISABLE_TELEMETRY", "DATABRICKS_TOKEN", "DATABRICKS_AUTH_TYPE"}
@@ -85,7 +86,7 @@ class Client:
 
     def __init__(self, user=CI, host=HOST, workspace=None):
         self.minted = []
-        self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=user))
+        self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=user, id=CI_ID))
         self.config = SimpleNamespace(host=host, authenticate=self.authenticate)
         self.workspace = workspace if workspace is not None else Workspace()
         self.postgres = Postgres()
@@ -110,6 +111,8 @@ class Permissions:
         self.held = {p: set(v) for p, v in (HELD if held is None else held).items()}
         self.refuse, self.sticky, self.calls = refuse or {}, set(sticky), []
         self.jobs = None  # the Jobs API the Job-only check reads (deploy_run sets one matching its argv), its own calls apart
+        self.history: list[list[dict]] = []  # query history's FAILED statements: each read takes the next page; the last repeats
+        self.more, self.do_history = False, None  # has_next_page on every page; or an answer of any shape
 
     def do(self, method, path, query=None, body=None):
         if path.startswith("/api/2.2/jobs/"):
@@ -120,6 +123,13 @@ class Permissions:
                 raise self.refuse[query["principal"]]
             return {"privilege_assignments": [{"principal": query["principal"], "privileges": [
                 {"privilege": x} for x in sorted(self.held.get(query["principal"], ()))]}]}
+        if method == "GET" and path == "/api/2.0/sql/history/queries":
+            if "HISTORY" in self.refuse:
+                raise self.refuse["HISTORY"]
+            if self.do_history:
+                return self.do_history()
+            page = (self.history.pop(0) if len(self.history) > 1 else self.history[0]) if self.history else []
+            return {"res": page, **({"has_next_page": True} if self.more else {})}
         if method == "PATCH" and path.startswith("/api/2.1/unity-catalog/permissions/catalog/"):
             if "PATCH" in self.refuse:
                 raise self.refuse["PATCH"]
@@ -1041,6 +1051,147 @@ def test_a_retry_with_nothing_left_to_create_applies_nothing(kit, tools, tmp_pat
     retry = tf_show(databricks_sql_table__harbor_trials="noop", data__databricks_group__admins="read")
     rc, runner, _ = tf_bootstrap(kit, tools, tmp_path, shows=[FIRST, retry], tf_plans=[2, 0, 0], applies=[1])
     assert rc == 0 and [c["cmd"][1] for c in tf_calls(runner)].count("apply") == 1
+
+
+# Query history's FAILED statements after a failed apply (gap 82): the provider says only "statement failed to execute: FAILED".
+FAILED_CREATE = {"statement_type": "REPLACE", "status": "FAILED",
+                 "query_text": "CREATE OR REPLACE TABLE `c`.`cap_obs`.`ci_runs` (marker_column_xyz STRING) USING DELTA",
+                 "error_message": "[UC_HIVE_METASTORE_DISABLED_EXCEPTION] The operation attempted to use Hive Metastore.\nsecond_line_xyz"}
+UNCLASSED = {"statement_type": "CREATE", "query_text": "CREATE VIEW `c`.`cap_obs`.`v` AS SELECT 1",
+             "error_message": "Something went wrong.\nsecond_line_xyz"}
+RETRY = tf_show(databricks_sql_table__harbor_trials="create", databricks_sql_table__ci_runs="create")
+
+
+def steps(out, name):
+    return [json.loads(line) for line in out.splitlines() if line.startswith("{") and f'"step": "{name}"' in line]
+
+
+def history_calls(client):
+    return [c for c in client.api_client.calls if c[1] == "/api/2.0/sql/history/queries"]
+
+
+@pytest.fixture
+def clock(kit, monkeypatch):
+    """cap-deploy's now_ms as a counter (1000, 1001, ...), which the fake runner also ticks when Terraform applies: each apply's
+    start, its run and each read's end are told apart, so a start taken after the apply shows (the verifier, #228)."""
+    ticks = iter(range(1000, 10**6))
+    monkeypatch.setattr(kit["deploy"], "now_ms", lambda: next(ticks))
+    run = Runner.__call__
+
+    def ticking(self, cmd, env, cwd, stdin=""):
+        if cmd[:2] == ["terraform", "apply"]:
+            kit["deploy"].now_ms()
+        return run(self, cmd, env, cwd, stdin)
+    monkeypatch.setattr(Runner, "__call__", ticking)
+
+
+def test_a_failed_apply_shows_the_warehouses_errors_and_never_the_statement(kit, tools, tmp_path, capsys, clock):
+    client = Client()
+    client.api_client.history = [[FAILED_CREATE, UNCLASSED]]
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, client=client, shows=[FIRST, RETRY], tf_plans=[2, 2, 0], applies=[1, 0])
+
+    assert rc == 0  # the retry still runs and makes the tables
+    out = capsys.readouterr().out
+    [shown] = steps(out, "terraform_failed_statements")
+    assert shown["ok"] and shown["count"] == 2 and "more" not in shown and "note" not in shown
+    assert shown["statements"] == [
+        {"type": "REPLACE", "object": "`c`.`cap_obs`.`ci_runs`", "error": "UC_HIVE_METASTORE_DISABLED_EXCEPTION"},  # the class alone
+        {"type": "CREATE", "object": "`c`.`cap_obs`.`v`", "message": "Something went wrong."}]  # no class: the first line
+    assert "marker_column_xyz" not in out and "second_line_xyz" not in out  # never the statement's text, nor an error's later lines
+    [(_, _, query, _)] = history_calls(client)
+    assert {k: query[k] for k in ("filter_by.user_ids", "filter_by.statuses")} == {"filter_by.user_ids": CI_ID,
+                                                                                  "filter_by.statuses": "FAILED"}  # cap-ci's own
+    assert "filter_by.warehouse_ids" not in query  # Terraform's warehouse is kit.yaml's top-level one, not a bundle's
+    # from before the first apply ran (the clock's first tick; Terraform's apply is the second) to the read (its third)
+    assert (query["filter_by.query_start_time_range.start_time_ms"], query["filter_by.query_start_time_range.end_time_ms"]) == (1000, 1002)
+
+
+def test_a_failed_retry_reads_query_history_again_from_its_own_start(kit, tools, tmp_path, capsys, clock):
+    client = Client()
+    client.api_client.history = [[FAILED_CREATE]]
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, client=client, shows=[FIRST, RETRY], tf_plans=[2, 2], applies=[1, 1])
+
+    assert rc == 1 and len(steps(capsys.readouterr().out, "terraform_failed_statements")) == 2
+    windows = [(c[2]["filter_by.query_start_time_range.start_time_ms"], c[2]["filter_by.query_start_time_range.end_time_ms"])
+               for c in history_calls(client)]
+    assert windows == [(1000, 1002), (1003, 1005)]  # each read starts before its own apply ran
+
+
+def test_a_successful_apply_reads_no_query_history(kit, tools, tmp_path, capsys):
+    client = Client()
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, client=client, shows=[FIRST], tf_plans=[2, 0])
+    assert rc == 0 and history_calls(client) == [] and not steps(capsys.readouterr().out, "terraform_failed_statements")
+
+
+class NoCredentialAt(Runner):
+    """A Runner whose n-th Lakebase credential is refused: Terraform's command then never runs."""
+
+    def __init__(self, *args, refuse_at, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.asked, self.refuse_at = 0, refuse_at
+
+    def __call__(self, cmd, env, cwd, stdin=""):
+        if cmd[:3] == ["databricks", "postgres", "generate-database-credential"]:
+            self.asked += 1
+            if self.asked == self.refuse_at:
+                self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
+                return 1, "", "no credential"
+        return super().__call__(cmd, env, cwd, stdin)
+
+
+def test_an_apply_terraform_never_ran_reads_no_query_history(kit, tools, tmp_path):
+    client = Client()
+    r = NoCredentialAt(admin_values(kit["commit"]), plans={"core": [bundle_plan_json(CREATED)], "admin": [bundle_plan_json(
+        {k: "skip" for k in ADMIN})]}, shows=[FIRST, RETRY], tf_plans=[2, 2, 0], applies=[0], refuse_at=4)  # init, plan, show, apply
+    rc, _, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin,terraform", runner=r, client=client,
+                          work_root=tmp_path)
+    # the first apply never ran Terraform, so nothing is read; the retry ran it, and succeeded
+    assert rc == 0 and [c["cmd"][1] for c in tf_calls(r)].count("apply") == 1 and history_calls(client) == []
+
+
+@pytest.mark.parametrize("trouble, reason", [
+    ("refused", "query history can't be read: PermissionDenied"),
+    ("a list", "query history can't be read: AttributeError"),  # a page of the wrong shape: shown by class, the run goes on
+    ("an entry that isn't a mapping", "query history can't be read: AttributeError"),
+    ("no user ID", "this run's user ID can't be read, so query history isn't read"),
+])
+def test_query_history_that_cant_be_read_is_shown_by_class_and_the_retry_goes_on(kit, tools, tmp_path, capsys, trouble, reason):
+    from databricks.sdk.errors import PermissionDenied
+
+    client = Client()
+    if trouble == "refused":
+        client.api_client.refuse = {"HISTORY": PermissionDenied("a response body naming body_text_xyz")}
+    elif trouble == "a list":
+        client.api_client.do_history = lambda: [FAILED_CREATE]
+    elif trouble == "an entry that isn't a mapping":
+        client.api_client.history = [["not a mapping"]]
+    else:
+        client.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=CI, id=None))
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, client=client, shows=[FIRST, RETRY], tf_plans=[2, 2, 0], applies=[1, 0])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    [shown] = steps(out, "terraform_failed_statements")
+    assert shown == {**shown, "ok": False, "reason": reason} and "body_text_xyz" not in out
+    if trouble == "no user ID":
+        assert history_calls(client) == []  # never unfiltered
+
+
+def test_none_found_reads_once_and_says_the_failure_may_not_be_a_statements(kit, tools, tmp_path, capsys):
+    client = Client()
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, client=client, shows=[FIRST, RETRY], tf_plans=[2, 2, 0], applies=[1, 0])
+
+    assert rc == 0 and len(history_calls(client)) == 1  # no second read, no wait
+    [shown] = steps(capsys.readouterr().out, "terraform_failed_statements")
+    assert shown["count"] == 0 and shown["note"].startswith("none: the failure may not be a SQL statement's")
+
+
+def test_a_full_page_says_there_were_more(kit, tools, tmp_path, capsys):
+    client = Client()
+    client.api_client.history = [[FAILED_CREATE]]
+    client.api_client.more = True
+    rc, _, _ = tf_bootstrap(kit, tools, tmp_path, client=client, shows=[FIRST, RETRY], tf_plans=[2, 2, 0], applies=[1, 0])
+    assert rc == 0 and steps(capsys.readouterr().out, "terraform_failed_statements")[0]["more"] is True
 
 
 # PR-2a-3b-2: telemetry and evals after Terraform.
