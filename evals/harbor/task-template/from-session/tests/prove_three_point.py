@@ -1,0 +1,313 @@
+"""Three-point proof evaluator for from-session Harbor tasks (evals/harbor/skills/task-from-session/SKILL.md).
+
+A session-derived task is only trustworthy when its deterministic verifier separates good work from bad or missing work:
+- good (solution/solve.sh): must score reward >= 1.0 with integrity == 1.
+- weak (solution/weak.sh, optional): when provided, must score reward < 1.0 with integrity == 1 (must fail the hidden tests, not trip
+  integrity or crash; if the weak fixture passes, the hidden tests are too loose).
+- nop (unmodified base workspace): must score reward == 0.0 with integrity == 1.
+
+Pure standard library. Runs locally on a task directory (Linux / GNU coreutils for verify.sh) or evaluates recorded reward dicts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Mapping
+
+MANIFEST_CMD = (
+    r"find . -path ./.git -prune -o -name __pycache__ -prune -o \( -type f -o -type l \) -print0"
+    r" | sort -z | xargs -0 -r sha256sum"
+)
+CD_APP_LINE = re.compile(r"""^([ \t]*)cd[ \t]+(?:"/app"|'/app'|/app)([ \t]*(?:#.*)?)$""", re.MULTILINE)
+LITERAL_APP_PATH = re.compile(r"(?<!:-)/app/")
+
+
+def _has_gnu_coreutils() -> bool:
+    stat_out = subprocess.run(["stat", "--version"], capture_output=True, text=True)
+    sha_out = subprocess.run(["sha256sum", "--version"], capture_output=True, text=True)
+    return stat_out.returncode == 0 and "GNU" in stat_out.stdout and sha_out.returncode == 0
+
+
+def evaluate_three_point(
+    good: Mapping[str, object] | None,
+    nop: Mapping[str, object] | None,
+    weak: Mapping[str, object] | None = None,
+    *,
+    require_weak: bool = False,
+    script_errors: Mapping[str, str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Evaluate the 3-point proof outcomes. Returns (passed, list_of_errors)."""
+    errors: list[str] = []
+    script_errors = script_errors or {}
+
+    def _num(payload: Mapping[str, object] | None, key: str) -> float | None:
+        if not isinstance(payload, Mapping):
+            return None
+        val = payload.get(key)
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        fval = float(val)
+        return fval if math.isfinite(fval) else None
+
+    if "good" in script_errors:
+        errors.append(f"good: {script_errors['good']}")
+    else:
+        good_reward = _num(good, "reward")
+        good_integrity = _num(good, "integrity")
+        if good_reward is None:
+            errors.append("good: verifier produced no finite numeric reward (expected reward == 1)")
+        elif good_reward < 1.0:
+            errors.append(f"good: scored {good_reward:g}, expected 1 (reference solution must pass every hidden test)")
+        if good_integrity is None:
+            errors.append("good: verifier produced no finite integrity score (expected integrity == 1)")
+        elif good_integrity < 1.0:
+            errors.append(f"good: integrity is {good_integrity:g}, expected 1 (reference solution modified protected test setup)")
+
+    if "weak" in script_errors:
+        errors.append(f"weak: {script_errors['weak']}")
+    elif require_weak and weak is None:
+        errors.append("weak: solution/weak.sh was expected but produced no reward")
+    elif weak is not None:
+        weak_reward = _num(weak, "reward")
+        weak_integrity = _num(weak, "integrity")
+        if weak_reward is None:
+            errors.append("weak: verifier produced no finite numeric reward (expected reward < 1)")
+        elif weak_reward >= 1.0:
+            errors.append(
+                f"weak: scored {weak_reward:g}, expected < 1 (weak fixture passed; tighten the hidden tests so they catch this failure mode)"
+            )
+        if weak_integrity is None:
+            errors.append("weak: verifier produced no finite integrity score (expected integrity == 1)")
+        elif weak_integrity < 1.0:
+            errors.append(
+                f"weak: integrity is {weak_integrity:g}, expected 1 (weak fixture modified protected test setup instead of failing hidden tests)"
+            )
+
+    nop_reward = _num(nop, "reward")
+    nop_integrity = _num(nop, "integrity")
+    if nop_reward is None:
+        errors.append("nop: verifier produced no finite numeric reward (expected reward == 0)")
+    elif nop_reward != 0.0:
+        errors.append(f"nop: scored {nop_reward:g}, expected 0 (unmodified base workspace must fail the hidden tests)")
+    if nop_integrity is None:
+        errors.append("nop: verifier produced no finite integrity score (expected integrity == 1)")
+    elif nop_integrity < 1.0:
+        errors.append(f"nop: integrity is {nop_integrity:g}, expected 1 (unmodified base workspace tripped integrity before tests ran)")
+
+    return not errors, errors
+
+
+def _rewrite_solution_script(text: str, app: Path) -> tuple[str, str | None]:
+    """Rewrite standalone `cd /app` lines to the temp workspace and reject raw `/app/...` paths."""
+    rewritten = CD_APP_LINE.sub(rf'\1cd "{app}"\2', text)
+    if LITERAL_APP_PATH.search(rewritten):
+        return rewritten, (
+            'script references literal "/app/..."; use `cd "${CAP_APP:-/app}"` and relative paths so local 3-point proofs '
+            "do not touch host /app"
+        )
+    return rewritten, None
+
+
+def _run_case(
+    task_dir: Path,
+    base_dir: Path,
+    case_dir: Path,
+    solution_script: Path | None,
+    *,
+    python_dir: str | None = None,
+) -> tuple[str, dict | None, str | None, list[str]]:
+    """Run one case (good, weak, or nop). Returns (combined_output, reward_dict, script_error, passed_test_ids)."""
+    app = case_dir / "app"
+    base_copy = case_dir / "cap-base"
+    logs = case_dir / "logs"
+    shutil.copytree(base_dir, app)
+    gitkeep = app / ".gitkeep"
+    if gitkeep.is_file():
+        gitkeep.unlink()
+
+    env_path = f"{python_dir or Path(sys.executable).parent}:/usr/local/bin:/usr/bin:/bin"
+    base_env = {"PATH": env_path, "HOME": str(case_dir)}
+
+    manifest = subprocess.run(MANIFEST_CMD, shell=True, cwd=app, env=base_env, capture_output=True, text=True, check=True).stdout
+    (case_dir / "cap-base.sha256").write_text(manifest)
+    shutil.copytree(app, base_copy)
+    logs.mkdir()
+
+    # Initialize a clean single-commit git repo in app (matching environment/Dockerfile) so `git apply` works identically.
+    git_cmds = [
+        ["git", "init", "-q"],
+        ["git", "add", "-A"],
+        [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=base",
+            "-c",
+            "user.email=base@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    ]
+    for cmd in git_cmds:
+        subprocess.run(cmd, cwd=app, env=base_env, capture_output=True, text=True, check=True)
+
+    if solution_script is not None:
+        rewritten, path_err = _rewrite_solution_script(solution_script.read_text(), app)
+        if path_err is not None:
+            return "", None, f"solution/{solution_script.name}: {path_err}", []
+        run_script = case_dir / solution_script.name
+        run_script.write_text(rewritten)
+        sol_env = {**base_env, "CAP_APP": str(app)}
+        sol = subprocess.run(["bash", str(run_script)], cwd=app, env=sol_env, capture_output=True, text=True)
+        if sol.returncode != 0:
+            return sol.stdout + sol.stderr, None, f"solution/{solution_script.name} exited with code {sol.returncode}", []
+
+    env = {
+        **base_env,
+        "CAP_APP": str(app),
+        "CAP_BASE": str(base_copy),
+        "CAP_HIDDEN": str(task_dir / "tests" / "hidden"),
+        "CAP_LOGS": str(logs),
+        "CAP_EXPECTED": str(task_dir / "tests" / "expected_tests.json"),
+    }
+    proc = subprocess.run(["bash", str(task_dir / "tests" / "test.sh")], env=env, capture_output=True, text=True)
+    reward_path = logs / "reward.json"
+    reward = json.loads(reward_path.read_text()) if reward_path.is_file() else None
+    passed_ids: list[str] = []
+    results_path = logs / "test-results.json"
+    if results_path.is_file():
+        try:
+            outcomes = json.loads(results_path.read_text()).get("outcomes", {})
+            if isinstance(outcomes, dict):
+                passed_ids = sorted(tid for tid, outcome in outcomes.items() if outcome == "passed")
+        except ValueError:
+            passed_ids = []
+    return proc.stdout + proc.stderr, reward, None, passed_ids
+
+
+def _template_warnings(task_dir: Path) -> list[str]:
+    warnings: list[str] = []
+    toml = task_dir / "task.toml"
+    if toml.is_file():
+        text = toml.read_text()
+        if "example-org/session-task-example" in text:
+            warnings.append("task.toml still uses the template name 'example-org/session-task-example'")
+        if "replace-with-" in text:
+            warnings.append("task.toml still contains 'replace-with-' placeholder metadata")
+    test_sh = task_dir / "tests" / "test.sh"
+    if test_sh.is_file() and 'CAP_TESTS="tests.test_example"' in test_sh.read_text():
+        warnings.append("tests/test.sh still points CAP_TESTS at 'tests.test_example'")
+    return warnings
+
+
+def prove_task(task_dir: Path, *, python_dir: str | None = None) -> dict:
+    """Run the 3-point proof (good, optional weak, nop) locally against task_dir/environment/base."""
+    if not _has_gnu_coreutils():
+        raise RuntimeError(
+            "prove_three_point.py requires GNU coreutils (stat -c, sha256sum --quiet), matching the Databricks Sandbox. "
+            'Run on Linux or inside Docker, e.g.: docker run --rm -v "$PWD:/work" -w /work ubuntu:24.04 '
+            "bash -lc 'apt-get -qq update && apt-get -qq install -y git python3 >/dev/null && python3 "
+            "evals/harbor/task-template/from-session/tests/prove_three_point.py <task-dir>'"
+        )
+    task_dir = task_dir.resolve()
+    base_dir = task_dir / "environment" / "base"
+    if not base_dir.is_dir():
+        raise FileNotFoundError(f"{base_dir} not found: place the starting workspace snapshot under environment/base/")
+    solve = task_dir / "solution" / "solve.sh"
+    if not solve.is_file():
+        raise FileNotFoundError(f"{solve} not found")
+    weak_script = task_dir / "solution" / "weak.sh"
+    has_weak = weak_script.is_file()
+
+    script_errors: dict[str, str] = {}
+    with tempfile.TemporaryDirectory(prefix="cap-3pt-") as tmp:
+        root = Path(tmp)
+        good_out, good_reward, good_err, good_passed = _run_case(
+            task_dir, base_dir, root / "good", solve, python_dir=python_dir
+        )
+        if good_err:
+            script_errors["good"] = good_err
+        if has_weak:
+            weak_out, weak_reward, weak_err, _ = _run_case(
+                task_dir, base_dir, root / "weak", weak_script, python_dir=python_dir
+            )
+            if weak_err:
+                script_errors["weak"] = weak_err
+        else:
+            weak_out, weak_reward = None, None
+        nop_out, nop_reward, _, _ = _run_case(task_dir, base_dir, root / "nop", None, python_dir=python_dir)
+
+    ok, errors = evaluate_three_point(
+        good_reward, nop_reward, weak_reward, require_weak=has_weak, script_errors=script_errors
+    )
+    return {
+        "passed": ok,
+        "errors": errors,
+        "warnings": _template_warnings(task_dir),
+        "good": good_reward,
+        "weak": weak_reward,
+        "nop": nop_reward,
+        "has_weak": has_weak,
+        "good_passed_tests": good_passed,
+        "outputs": {"good": good_out, "weak": weak_out, "nop": nop_out},
+    }
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Run the 3-point proof (good=1, weak<1, nop=0) on a from-session task directory.")
+    p.add_argument("task_dir", nargs="?", default=str(Path(__file__).resolve().parents[1]), help="Path to the Harbor task directory")
+    p.add_argument("--verbose", action="store_true", help="Print verifier stdout/stderr for every case, even when passing")
+    p.add_argument(
+        "--record-expected",
+        action="store_true",
+        help="Write tests/expected_tests.json from the good solution's passed test IDs before checking the 3-point proof",
+    )
+    args = p.parse_args()
+    task_dir = Path(args.task_dir).resolve()
+    try:
+        result = prove_task(task_dir)
+    except (FileNotFoundError, RuntimeError) as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        sys.exit(2)
+
+    if args.record_expected and result["good_passed_tests"]:
+        expected_path = task_dir / "tests" / "expected_tests.json"
+        expected_path.write_text(json.dumps({"tests": result["good_passed_tests"]}, indent=2) + "\n")
+        print(f"wrote {len(result['good_passed_tests'])} test IDs to {expected_path}", file=sys.stderr)
+        result = prove_task(task_dir)
+
+    summary = {k: result[k] for k in ("passed", "good", "weak", "nop", "has_weak", "errors", "warnings")}
+    print(json.dumps(summary, indent=2))
+    for warn in result["warnings"]:
+        print(f"WARN: {warn}", file=sys.stderr)
+    if args.verbose or not result["passed"]:
+        for name in ("good", "weak", "nop"):
+            out = result["outputs"].get(name)
+            if out and (args.verbose or any(e.startswith(f"{name}:") for e in result["errors"])):
+                print(f"\n--- {name} output ---\n{out.rstrip()}", file=sys.stderr)
+        if not result["passed"] and result["good_passed_tests"] and not (task_dir / "tests" / "expected_tests.json").is_file():
+            print(
+                f"\nHint: good passed {len(result['good_passed_tests'])} test(s); re-run with --record-expected to write tests/expected_tests.json.",
+                file=sys.stderr,
+            )
+    if not result["passed"]:
+        for err in result["errors"]:
+            print(f"FAIL: {err}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
