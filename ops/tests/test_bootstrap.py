@@ -1742,9 +1742,10 @@ def test_a_refused_write_of_cap_evals_rule_set_is_a_fix_too(ws, kit):
 
 # Check 3 on a re-run (PR-4a-6): bundles/core's schemas, cap-ci's, left out when this environment's install record exists.
 
-def install_record(release="03401a84ccc74e62954ffe5d2f5d86d5da11566c3ecbbc2b4ca6bcc669edd10d", env="prod", status="started") -> bytes:
+def install_record(release="03401a84ccc74e62954ffe5d2f5d86d5da11566c3ecbbc2b4ca6bcc669edd10d", env="prod", status="started",
+                   extra=None) -> bytes:
     return json.dumps({"environment": env, "release": release, "commit": "c" * 40, "status": status,
-                       "started_at": "2026-11-23T18:41:09Z", "finished_at": None}).encode()
+                       "started_at": "2026-11-23T18:41:09Z", "finished_at": None, **(extra or {})}).encode()
 
 
 def reinstalled(ws, kit, extra=(), owner=None):
@@ -1765,6 +1766,55 @@ def test_a_rerun_of_this_install_doesnt_count_cores_schemas_cap_ci_owns(ws, kit)
     assert rows[1]["detail"].startswith("schemas besides information_schema, default and the bootstrap's own: []")
     left_out = f"(left out as this install's, cap-ci's: {', '.join(sorted(bootstrap.KIT_SCHEMAS))}; its record {at}: release 03401a84ccc7, started)"
     assert rows[1]["detail"].endswith(left_out) and rows[3]["detail"] == f"cap_* schemas besides the bootstrap's own (0 expected): 0 {left_out}"
+
+
+APPLIED, FINISHED = "2026-11-27T03:16:27Z", "2026-11-27T03:17:23Z"
+
+
+@pytest.mark.parametrize("record, result, note", [
+    # a finished install: its final plan had no changes, so the published config was the kit's then
+    ({"status": "finished", "extra": {"finished_at": FINISHED, "terraform_apply_started_at": APPLIED}}, "OK", None),
+    ({"status": "finished", "extra": {"finished_at": FINISHED}}, "OK", None),  # an older record, finished
+    # started, Terraform's apply begun: it may have failed with someone else's config imported, not replaced (the verifier, #230)
+    ({"extra": {"terraform_apply_started_at": APPLIED}}, "INFO", "release 03401a84ccc7, started, not a finished install"),
+    ({"extra": {"terraform_apply_started_at": None}}, "INFO", "release 03401a84ccc7, started, not a finished install"),
+    ({"status": "finished", "extra": {"finished_at": FINISHED, "terraform_apply_started_at": True}}, "INFO",
+     "isn't a record cap-deploy reads"),  # a field cap-deploy would refuse
+    ({"env": "dev", "status": "finished", "extra": {"finished_at": FINISHED}}, "INFO", "is environment dev's install record, not prod's"),
+    (None, "INFO", ""),  # no record: no note, as on a first install
+])
+def test_on_a_rerun_check_6_reads_a_published_config_as_this_installs_once_it_finished(ws, kit, record, result, note):
+    ci, at = reinstalled(ws, kit)
+    if record is not None:
+        ws.files[at] = install_record(**record)
+    ws.coding_agent_configs.update(coding_agent_configs=[{}])
+    out, _ = prepared(ws, kit)
+
+    config = next(r for r in preflight_rows(out, 6) if r["detail"].startswith("coding-agent config: "))
+    assert out["preflight"]["6"] == result and config["result"] == result
+    if result == "OK":
+        assert config["detail"] == (f"coding-agent config: {bootstrap.OWN_CONFIG} (its record {at}: release 03401a84ccc7, "
+                                    f"finished {FINISHED})") and config["fix"] == ""  # no "save it first"
+        assert "unless someone has published another since" in config["detail"]  # the record can't show a later publish
+    else:
+        good, fix = bootstrap.preflight_table(REPO)[6]
+        assert config["fix"] == f"{fix} (Good: {good}.)"
+        if note:  # why it isn't this install's, naming the record
+            assert config["detail"].startswith("coding-agent config: published: step 4 replaces it (") and note in config["detail"]
+            assert at in config["detail"] and config["detail"].endswith(")")
+        else:
+            assert config["detail"] == "coding-agent config: published: step 4 replaces it"
+
+
+def test_check_6_with_nothing_published_reads_no_install_record(ws, kit):
+    ci, at = reinstalled(ws, kit)
+    ws.files[at] = install_record(status="finished", extra={"finished_at": FINISHED})
+    reads = []
+    export = ws.workspace.export
+    ws.workspace.export = lambda path, format=None: reads.append(path) or export(path, format=format)
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["6"] == "OK" and "coding-agent config: none published" in [r["detail"] for r in preflight_rows(out, 6)]
+    assert reads.count(at) == 1  # check 3's read only
 
 
 @pytest.mark.parametrize("case, why", [
