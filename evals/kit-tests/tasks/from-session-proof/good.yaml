@@ -1,0 +1,3 @@
+# Dev-only suite for the #229 Databricks Sandbox proof (good reference -> oracle=1, nop=0).
+tasks:
+  - path: ../kit-tests/tasks/from-session-proof/good

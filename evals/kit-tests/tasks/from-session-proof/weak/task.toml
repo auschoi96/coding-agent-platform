@@ -1,0 +1,38 @@
+schema_version = "1.4"
+artifacts = ["/app"]
+
+[task]
+name = "cap/from-session-proof-weak"
+version = "1.0.0"
+description = "Synthetic from-session template fixture (weak sibling for oracle execution) for Databricks Sandbox verifier proof."
+authors = []
+keywords = ["from-session", "python", "sandbox-proof"]
+
+[metadata]
+kind = "bug-fix"
+difficulty = "easy"
+category = "programming"
+tags = ["kit", "from-session", "sandbox-proof"]
+source_kind = "session-export"
+good_session_ref = "synthetic-proof-good"
+weak_session_ref = "synthetic-proof-weak"
+license = "MIT"
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 300.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

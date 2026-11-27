@@ -1,0 +1,8 @@
+{
+  "tests": [
+    "test_pricing.TestParsePriceCents.test_basic_dollars_and_cents",
+    "test_pricing.TestParsePriceCents.test_dollar_sign_and_whitespace",
+    "test_pricing.TestParsePriceCents.test_rejects_negative_and_malformed",
+    "test_pricing.TestParsePriceCents.test_half_up_decimal_edge_cases"
+  ]
+}
