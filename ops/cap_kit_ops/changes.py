@@ -20,7 +20,6 @@ import hashlib
 import json
 import posixpath
 import re
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,12 +36,23 @@ FILE_MAX, CHANGE_MAX = 1 << 20, 20 << 20
 OPS = {"add", "modify", "delete"}
 # kit.yaml keys a change can't move: they name the install itself. Moving one would orphan or recreate everything (the owner's rule).
 IMMUTABLE = ("catalog", "workspace_host", "workspace_id", "account_id", "kit_folder", "ci_client_id", "probe_client_id",
-             "eval_client_id", "trial_client_id")
+             "eval_client_id", "trial_client_id", "image_publisher_client_id", "provisioning_client_id")
+# bundles.<bundle>.<key> overrides a shared key for one bundle (modules/bundle-vars), so these can't move there either: an override of
+# eval_application_id would make the eval Jobs run as another SP (the verifier, #242). environment, kit_commit and trial_secret are
+# derived, never kit.yaml's.
+BUNDLE_IMMUTABLE = ("catalog", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
+                    "trial_application_id", "trial_secret", "environment", "kit_commit")
+# kit.yaml keys that decide who can read or call what: the approver's diff calls them out.
+ACCESS_KEYS = ("terraform.eval_job_deployers", "terraform.obs_readers", "terraform.eval_readers", "terraform.transcript_readers",
+               "terraform.trace_readers", "terraform.trace_writers", "terraform.model_service_users", "terraform.secret_recorders",
+               "terraform.grant_policies", "terraform.trace_table", "terraform.trace_row_filter_function")
+CHANGE_JSON_MAX = 1 << 20
 # Overlaid Harbor YAML (the owner's allowlist): what the kit's shipped suites use, minus `user_agent`, which only release suites may
 # carry (a stated limit: an own-work suite can't have a simulated user yet). No `agents`, `import_path` or `kwargs` anywhere, since
 # Harbor imports code named by an import_path (harbor/models/trial/config.py).
 SUITE_KEYS = {"tasks", "datasets", "environment"}
-TASK_KEYS = {"path", "name"}
+TASK_KEYS = {"path", "name"}  # one of them: Harbor refuses both ("Cannot set both 'path' and 'name'")
+HUB_NAME = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")  # a Harbor Hub package, <org>/<name>
 DATASET_KEYS = {"name", "version", "task_names"}
 ENVIRONMENT_KEYS = {"force_build"}
 # gate.py load_profile's keys, kept equal by ops/tests.
@@ -135,12 +145,21 @@ def _regular(path: Path, top: Path) -> None:
 def load_change(folder: Path, env: str) -> Change:
     """A change set's change.json and files/, every byte checked. cap-deploy calls this on its own private copy of the folder, never on
     the volume (copy, then verify: the owner's rule), so what's checked is what's applied."""
+    def no_duplicates(pairs):
+        keys = [k for k, _ in pairs]
+        if len(keys) != len(set(keys)):
+            raise ChangeError(f"change.json repeats a key: {sorted({k for k in keys if keys.count(k) > 1})}")
+        return dict(pairs)
+
     try:
-        raw = json.loads((folder / "change.json").read_text(encoding="utf-8"))
+        _regular(folder / "change.json", folder)
+        if (folder / "change.json").stat().st_size > CHANGE_JSON_MAX:
+            raise ChangeError(f"change.json is larger than {CHANGE_JSON_MAX} bytes")
+        raw = json.loads((folder / "change.json").read_text(encoding="utf-8"), object_pairs_hook=no_duplicates)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ChangeError(f"change.json can't be read ({type(error).__name__})") from None
     top = _exact(raw, {"format", "id", "env", "base", "tree", "files"}, {"note", "author"}, "change.json")
-    if top["format"] != FORMAT:
+    if type(top["format"]) is not int or top["format"] != FORMAT:
         raise ChangeError(f"change.json is format {top['format']!r}; this cap-deploy reads format {FORMAT}")
     if not isinstance(top["id"], str) or not CHANGE_ID.fullmatch(top["id"]):
         raise ChangeError(f"change.json id {top['id']!r} isn't letters, digits, '.', '_' or '-' (at most 64)")
@@ -154,7 +173,7 @@ def load_change(folder: Path, env: str) -> Change:
     for i, entry in enumerate(top["files"]):
         where = f"change.json files[{i}]"
         op = entry.get("op") if isinstance(entry, dict) else None
-        if op not in OPS:
+        if not isinstance(op, str) or op not in OPS:
             raise ChangeError(f"{where}: op is add, modify or delete")
         f = _exact(entry, {"path", "op"} | ({"mode", "sha256"} if op != "delete" else set()), set(), where)
         path = f["path"]
@@ -169,16 +188,21 @@ def load_change(folder: Path, env: str) -> Change:
                 raise ChangeError(f"{where}: {path} is a required input; a change can edit it, not delete it")
             changes.append(FileChange(path, op))
             continue
-        if f["mode"] not in MODES or (f["mode"] == "100755" and root_of(path, env) != "tasks"):
+        if not isinstance(f["mode"], str) or f["mode"] not in MODES or (f["mode"] == "100755" and root_of(path, env) != "tasks"):
             raise ChangeError(f"{where}: mode {f['mode']!r}: 100644, or 100755 for a task's own scripts")
         if not isinstance(f["sha256"], str) or not SHA256.fullmatch(f["sha256"]):
             raise ChangeError(f"{where}: sha256 is a lowercase hex SHA-256")
         source = files_dir / path
         _regular(source, folder)
+        size = source.stat().st_size
+        if size > FILE_MAX:
+            raise ChangeError(f"{path} is {size} bytes; a change set's file is at most {FILE_MAX}")
+        total += size
+        if total > CHANGE_MAX:
+            raise ChangeError(f"the change set's files are more than {CHANGE_MAX} bytes; a change set is at most {CHANGE_MAX}")
         data = source.read_bytes()
-        if len(data) > FILE_MAX:
-            raise ChangeError(f"{path} is {len(data)} bytes; a change set's file is at most {FILE_MAX}")
-        total += len(data)
+        if len(data) != size:
+            raise ChangeError(f"{path} changed while it was read")
         if hashlib.sha256(data).hexdigest() != f["sha256"]:
             raise ChangeError(f"files/{path} isn't the file change.json lists (its SHA-256 differs)")
         if root_of(path, env) in ("config", "envs"):
@@ -187,8 +211,6 @@ def load_change(folder: Path, env: str) -> Change:
             except UnicodeDecodeError:
                 raise ChangeError(f"{path} isn't UTF-8 text, which every file under config/ and envs/ is") from None
         changes.append(FileChange(path, op, f["mode"], data))
-    if total > CHANGE_MAX:
-        raise ChangeError(f"the change set's files are {total} bytes; a change set is at most {CHANGE_MAX}")
     listed = {c.path for c in changes if c.op != "delete"}
     present = {p.relative_to(files_dir).as_posix() for p in files_dir.rglob("*") if not p.is_dir() or p.is_symlink()} \
         if files_dir.exists() else set()
@@ -198,10 +220,14 @@ def load_change(folder: Path, env: str) -> Change:
                   top.get("note", ""))
 
 
-def apply_change(applied: Tree, applied_release: str, change: Change, release_paths: set[str]) -> Tree:
-    """The inputs tree after the change, refused unless it starts from exactly what's applied and ends at exactly its `tree`.
-    release_paths are the release's own files: an overlay path may never shadow one, nor add into a task or skill folder the release
-    already has (the release's own tasks and skills stay the release's)."""
+def apply_change(applied: Tree, applied_release: str, change: Change, release: str, release_paths: set[str]) -> Tree:
+    """The inputs tree after the change, refused unless it starts from exactly what's applied and ends at exactly its `tree`, for
+    `release`, the release being deployed, whose own files are release_paths: an overlay path may never shadow one, nor add into a
+    task or skill folder the release already has (the release's own tasks and skills stay the release's)."""
+    if change.tree[0] != release:
+        raise ChangeError(f"the change is for release {change.tree[0][:12]}, and this run deploys {release[:12]}")
+    if bad := sorted(f.path for f in change.files if root_of(f.path, change.env) is None):
+        raise ChangeError(f"paths a change set may not touch: {', '.join(bad[:5])}")
     if change.base[0] != applied_release:
         raise ChangeError(f"rebase: the change was drafted on release {change.base[0][:12]}, and this environment runs "
                           f"{applied_release[:12]}")
@@ -240,9 +266,41 @@ def overlay_clashes(paths: set[str], release_paths: set[str], env: str) -> list[
 
 
 def check_kit_yaml(old: dict, new: dict) -> list[str]:
-    """kit.yaml keys a change can't move (parsed, as Terraform's yamldecode gives them): each a refusal naming the key."""
-    return [f"kit.yaml {key} can't change after install ({old.get(key)!r} to {new.get(key)!r}): remove the install and reinstall"
-            for key in IMMUTABLE if old.get(key) != new.get(key)]
+    """kit.yaml keys a change can't move (parsed, as Terraform's yamldecode gives them), at the top level and as a bundle's override:
+    each a refusal naming the key."""
+    problems = [f"kit.yaml {key} can't change after install ({old.get(key)!r} to {new.get(key)!r}): remove the install and reinstall"
+                for key in IMMUTABLE if old.get(key) != new.get(key)]
+    def bundles(doc):
+        b = doc.get("bundles") if isinstance(doc, dict) else None
+        return b if isinstance(b, dict) else {}
+    ob, nb = bundles(old), bundles(new)
+    for b in sorted(set(ob) | set(nb)):
+        o, n = ob.get(b) if isinstance(ob.get(b), dict) else {}, nb.get(b) if isinstance(nb.get(b), dict) else {}
+        problems += [f"kit.yaml bundles.{b}.{key} can't be set or changed by a change ({o.get(key)!r} to {n.get(key)!r}): it names the "
+                     "install or is derived" for key in BUNDLE_IMMUTABLE if o.get(key) != n.get(key)]
+    return problems
+
+
+def check_task_toml(data: bytes) -> list[str]:
+    """An overlaid task.toml: TOML, and no `${` in any value. Harbor fills ${VAR} in a task's env from the orchestrator's environment,
+    which holds cap-trial's secret and, for some agents, cap-eval's token (the verifier, #242), and the provider passes it into the
+    Sandbox."""
+    try:
+        doc = _toml_loads(data)
+    except ValueError as error:
+        return [f"task.toml isn't TOML ({error})"]
+    found = []
+    def walk(v, where):
+        if isinstance(v, str) and "${" in v:
+            found.append(where)
+        elif isinstance(v, dict):
+            for k, x in v.items():
+                walk(x, f"{where}.{k}" if where else k)
+        elif isinstance(v, list):
+            for i, x in enumerate(v):
+                walk(x, f"{where}[{i}]")
+    walk(doc, "")
+    return [f"task.toml {w} holds '${{': Harbor would fill it from the orchestrator's environment" for w in found]
 
 
 def _task_path(raw, overlay: set[str], release_paths: set[str]) -> str | None:
@@ -266,11 +324,11 @@ def check_suite(doc, overlay: set[str], release_paths: set[str]) -> list[str]:
                                                                      if k == "user_agent" else "")
                 for k in sorted(set(doc) - SUITE_KEYS)]
     for i, t in enumerate(doc.get("tasks") or []):
-        if not isinstance(t, dict) or set(t) - TASK_KEYS or not set(t) & TASK_KEYS:
-            problems.append(f"tasks[{i}] has a path, a name (a registry task), or both, and nothing else")
+        if not isinstance(t, dict) or set(t) - TASK_KEYS or len(set(t) & TASK_KEYS) != 1:
+            problems.append(f"tasks[{i}] has a path or a name (a Harbor Hub package, <org>/<name>), not both, and nothing else")
             continue
-        if "name" in t and not isinstance(t["name"], str):
-            problems.append(f"tasks[{i}].name is text")
+        if "name" in t and not (isinstance(t["name"], str) and HUB_NAME.fullmatch(t["name"])):
+            problems.append(f"tasks[{i}].name {t['name']!r} isn't <org>/<name>")
         if "path" in t and (why := _task_path(t["path"], overlay, release_paths)):
             problems.append(f"tasks[{i}].path {why}")
     if "tasks" in doc and not isinstance(doc["tasks"], list):
@@ -308,15 +366,38 @@ def check_eval_suite(value, env: str, overlay: set[str], release_paths: set[str]
     return []
 
 
+def _toml_loads(data: bytes) -> dict:
+    """TOML, parsed with tomllib, imported here so this module stays importable on 3.10 (the notebook's Python)."""
+    import tomllib
+
+    try:
+        return tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise ValueError(type(error).__name__) from None
+
+
 def _toml(data: bytes | None) -> dict:
     try:
-        return tomllib.loads(data.decode("utf-8")) if data is not None else {}
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return _toml_loads(data) if data is not None else {}
+    except ValueError:
         return {}
 
 
-def report(applied: Tree, new: Tree, env: str) -> list[str]:
-    """The diff an approver reads: each changed path with its op, and a flag for each change they mustn't miss."""
+def _flat(doc, prefix: str = "") -> dict:
+    """kit.yaml's keys, two levels deep (top, terraform.<k>, bundles.<b>.<k>), each to its value."""
+    out = {}
+    for k, v in (doc.items() if isinstance(doc, dict) else []):
+        key = f"{prefix}{k}"
+        if isinstance(v, dict) and key in ("terraform", "bundles") or (prefix == "bundles." and isinstance(v, dict)):
+            out.update(_flat(v, key + "."))
+        else:
+            out[key] = v
+    return out
+
+
+def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | None = None) -> list[str]:
+    """The diff an approver reads: each changed path with its op, and a flag for each change they mustn't miss. kit_yaml is the old
+    and new kit.yaml, parsed (cap-deploy's, through Terraform), so its changed keys are named."""
     lines = []
     for path in sorted(set(applied) | set(new)):
         old, cur = applied.get(path), new.get(path)
@@ -324,7 +405,14 @@ def report(applied: Tree, new: Tree, env: str) -> list[str]:
             continue
         op = "add" if old is None else "delete" if cur is None else "modify"
         flags = []
-        if path == f"config/{env}/coding-agent-config.json":
+        if path == f"config/{env}/kit.yaml" and kit_yaml:
+            o, n = _flat(kit_yaml[0]), _flat(kit_yaml[1])
+            changed = sorted(k for k in set(o) | set(n) if o.get(k) != n.get(k))
+            if access := [k for k in changed if k in ACCESS_KEYS]:
+                flags.append(f"access changed: {', '.join(access)}")
+            if rest := [k for k in changed if k not in ACCESS_KEYS]:
+                flags.append(f"environment values changed: {', '.join(rest)}")
+        elif path == f"config/{env}/coding-agent-config.json":
             flags.append("developer config changed: the models, MCP servers and skills developers' agents get")
         elif path == f"config/{env}/client.json":
             flags.append("developer client pins changed: the versions developer machines install")
@@ -334,6 +422,10 @@ def report(applied: Tree, new: Tree, env: str) -> list[str]:
             flags.append("prices changed")
         elif path == f"evals/harbor/envs/{env}/accepted.yaml":
             flags.append("the baseline returns to the last 3 runs" if op == "delete" else "accepted runs changed")
+        elif path.startswith(f"evals/harbor/envs/{env}/") and path.endswith(".profile.yaml"):
+            flags.append("verdict profile changed: its margin, kind, anchors and canaries decide verdicts")
+        elif path.startswith(f"evals/harbor/envs/{env}/") and path.endswith(".yaml"):
+            flags.append("eval suite changed: what the eval Jobs run")
         elif path.startswith("skills/"):
             flags.append("skill changed: developers' agents run it once it's published")
         elif path.startswith("evals/harbor/tasks/"):
@@ -342,9 +434,13 @@ def report(applied: Tree, new: Tree, env: str) -> list[str]:
                 before, after = _toml(old[1] if old else None), _toml(cur[1] if cur else None)
                 if (after.get("metadata") or {}).get("kit_repo") is True and (before.get("metadata") or {}).get("kit_repo") is not True:
                     flags.append("integrity scope changed: kit_repo = true narrows kit_data_access for this task")
-                if before.get("verifier") != after.get("verifier"):
-                    flags.append("grader changed: the task's [verifier]")
+                if (before.get("metadata") or {}).get("source_repo") != (after.get("metadata") or {}).get("source_repo"):
+                    flags.append("integrity scope changed: source_repo scopes upstream_fetch")
+                if any(before.get(k) != after.get(k) for k in ("verifier", "environment", "steps", "multi_step_reward_strategy")):
+                    flags.append("grader changed: the task's [verifier], [environment] or steps")
             elif "tests" in parts[4:-1]:
                 flags.append("grader changed: the task's tests")
+            elif "environment" in parts[4:-1]:
+                flags.append("grader changed: the task's environment, where a separate verifier also runs")
         lines.append(f"{op} {path}" + "".join(f" [{f}]" for f in flags))
     return lines
