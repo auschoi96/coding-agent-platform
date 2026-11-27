@@ -75,7 +75,6 @@ locals {
     # The UC secret the bootstrap writes cap-trial's OAuth secret to.
     trial_secret = try("${tostring(local.kit.catalog)}.cap_secrets.cap_trial_oauth", null)
   })
-  # Derived here or by the deploy, never set in kit.yaml.
   # Values that go into SQL text an alert runs as its owner, cap-ci (bundles/telemetry and bundles/evals resources/alerts.yml
   # query_text): the catalog as an unquoted identifier, these thresholds as bare numbers. Anything else could change the alert's SQL,
   # and its mail sends the query's rows. ops/tests keeps sql_numbers equal to the variables query_text uses, and sql_catalog equal to
@@ -84,16 +83,29 @@ locals {
   sql_numbers = ["canary_missing_hours", "eval_alert_window_hours", "fast_burn_factor", "infra_error_min_trials", "infra_error_rate_max",
     "min_requests_fast", "min_requests_slow", "runaway_requests_per_hour", "session_alert_loop_rate_max", "slow_burn_factor",
   "success_slo", "ttfb_p95_ms", "usage_freshness_minutes"]
+  # Derived here or by the deploy, or naming the install's identities and places: never set per bundle in kit.yaml. A bundles.<b>.<k>
+  # override of one would, for example, make every eval Job run as another SP (eval_application_id), so it's a problem, and the
+  # override is never used as the value either. They're set once, at kit.yaml's top level.
+  identity = "it names the install's identities or places: set it once at kit.yaml's top level, never per bundle"
   reserved = {
-    environment = "set from the environment's name, not per bundle"
-    kit_commit  = "set by the deploy (the checkout's or the release's commit), not in kit.yaml"
+    environment               = "set from the environment's name, not per bundle"
+    kit_commit                = "set by the deploy (the checkout's or the release's commit), not in kit.yaml"
+    trial_secret              = "derived from the catalog (<catalog>.cap_secrets.cap_trial_oauth), not in kit.yaml"
+    catalog                   = local.identity
+    kit_folder                = local.identity
+    ci_application_id         = local.identity
+    probe_application_id      = local.identity
+    eval_application_id       = local.identity
+    trial_application_id      = local.identity
+    image_publisher_client_id = local.identity
+    provisioning_client_id    = local.identity
   }
   # A checkout (a worktree's .git is a file) has a commit DABs reads itself; a release has no .git (build_wheel.py's rule too).
   checkout = try(fileexists("${var.repo}/.git/HEAD"), false) || try(fileexists("${var.repo}/.git"), false)
 
   # Each declared variable's value: the environment's bundles.<b>.<k>, else the shared key, else none (its default applies).
   raw = { for b, d in local.declared : b => {
-    for k, v in d : k => try(local.own[b][k], null) != null ? local.own[b][k] : lookup(local.shared, k, null)
+    for k, v in d : k => try(local.own[b][k], null) != null && !contains(keys(local.reserved), k) ? local.own[b][k] : lookup(local.shared, k, null)
     if !contains(v, "lookup")
   } }
   vars = { for b, m in local.raw : b => { for k, v in m : k => tostring(v) if v != null && can(tostring(v)) } }
