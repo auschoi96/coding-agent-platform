@@ -126,8 +126,7 @@ Query history outlives the SP, and it has the warehouse's own error for 17:43:20
   `harbor_quality`) failed with `[UC_HIVE_METASTORE_DISABLED_EXCEPTION] The operation attempted to use Hive Metastore…`, though the
   names were fully qualified.
 - **What succeeded:** `harbor_gate_results` and every `CREATE VIEW` in the same second.
-- **The retry:** 21 s later it created all five.
-- **How long it lasted:** all five failed within 1.2 s (17:43:20.3 to 21.6). `harbor_gate_results` succeeded 0.16 s after the
+- **The window:** all five failed within 1.2 s (17:43:20.3 to 21.6). `harbor_gate_results` succeeded 0.16 s after the
   last one.
 - **The retry:** each statement was byte-identical (same SHA-256) on the same warehouse. Run about 21 s later, it created all five.
   The catalog was about 2 h old.
