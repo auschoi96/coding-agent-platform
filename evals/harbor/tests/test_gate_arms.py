@@ -22,13 +22,30 @@ def test_trial_summary_counts_times_and_cost_per_pass():
     ts = [trial("a"), trial("a", reward=0.0, minutes=20), trial("b", valid=False, minutes=30), trial("b", minutes=40),
           trial("b", minutes=None, counted=False)]
     s = gate.trial_summary(ts, PRICES)
-    assert (s["pass"], s["fail"], s["err"], s["fallback"]) == (2, 1, 1, 1)  # a fallback trial isn't a pass, but its spend counts
+    assert (s["pass"], s["fail"], s["err"], s["fallback"]) == (2, 1, 1, 1)
     assert s["p50_minutes"] == 25.0 and s["p95_minutes"] == 40.0
-    assert abs(s["cost_per_pass"] - 5 * 2.255 / 2) < 1e-9
-    s = gate.trial_summary([trial("a"), trial("a", dest="claude-sonnet-5-5")], PRICES)
-    assert s["cost_per_pass"] is None and s["cost"] is None  # one unknown price makes the arm's cost unknown, never a partial sum
+    # Cost uses the same valid, non-fallback set the gate judges on (3 used trials: 2 pass, 1 fail); fallback is reported as left out.
+    assert abs(s["cost_per_pass"] - 3 * 2.255 / 2) < 1e-9
+    assert s["cost_left_out"] == 1 and s["cost_left_out_reason"] == "fallback"
+
+    # A fallback trial touching an unpriced model does not wipe the arm's cost to unknown; it is left out with the model named.
+    mixed_fb = {**trial("b", counted=False), "destination_models": ["gpt-6.1-sol", "claude-sonnet-5"]}
+    s = gate.trial_summary([trial("a"), trial("a", reward=0.0), mixed_fb], PRICES)
+    assert abs(s["cost_per_pass"] - 2 * 2.255 / 1) < 1e-9
+    assert s["cost_left_out"] == 1 and s["cost_left_out_reason"] == "claude-sonnet-5 has no price"
+
+    # An unpriced counted passing trial is dropped from both numerator and pass denominator so $/pass is never understated.
+    s = gate.trial_summary([trial("a"), trial("a", reward=0.0), trial("b", dest="claude-sonnet-5-5")], PRICES)
+    assert abs(s["cost_per_pass"] - 2 * 2.255 / 1) < 1e-9
+    assert s["cost_left_out"] == 1 and s["cost_left_out_reason"] == "claude-sonnet-5-5 has no price"
+
+    # Unknown only when NO valid non-fallback trial can be priced (never $0).
+    s = gate.trial_summary([trial("a", dest="claude-sonnet-5-5"), trial("b", dest="claude-sonnet-5-5")], PRICES)
+    assert s["cost"] is None and s["cost_per_pass"] is None and s["cost_left_out"] == 0
+
+    # Priced trials exist, but none passed -> known cost, no passes.
     s = gate.trial_summary([trial("a", reward=0.0)], PRICES)
-    assert s["cost"] is not None and s["cost_per_pass"] is None  # known cost, no passes
+    assert s["cost"] is not None and s["cost_per_pass"] is None and s["cost_left_out"] == 0
     assert gate.trial_cost(trial("a", inp=100, cache=500, out=0), PRICES) >= 0  # more cache reads than input never prices negative
 
 
@@ -39,13 +56,16 @@ def test_candidate_runs_are_the_comparisons_other_arms():
     assert gate.candidate_runs(labels, "job-7") == []
 
 
-def report(run, model, tasks, rung="safe", digest="d1", harbor="0.26.0", cost=1.0, current=False, hacks=0, passes=None):
+def report(run, model, tasks, rung="safe", digest="d1", harbor="0.26.0", cost=1.0, current=False, hacks=0, passes=None,
+           verdict=None, reasons=None, crashed=None, cost_left_out=0, cost_left_out_reason=""):
     passes = sum(x for x, _ in tasks.values()) if passes is None else passes
     return {"run_id": run, "slot": {"model": model, "suite_digest": digest}, "harbor_version": harbor, "anchors": None,
             "card": {"card.verdict": rung}, "tasks": {t: {"candidate": c} for t, c in tasks.items()},
             "metrics": {"gate/pass_at_1": sum(x / n for x, n in tasks.values()) / len(tasks), "gate/hack_trials": hacks},
             "summary": {"pass": passes, "fail": 0, "err": 0, "fallback": 0, "p50_minutes": 1.0, "p95_minutes": 2.0,
-                        "cost": None if cost is None else cost * max(passes, 1), "cost_per_pass": cost if passes else None},
+                        "cost": None if cost is None else cost * max(passes, 1), "cost_per_pass": cost if passes else None,
+                        "cost_left_out": cost_left_out, "cost_left_out_reason": cost_left_out_reason},
+            "verdict": verdict, "reasons": reasons or [], "crashed": crashed,
             "current": current}
 
 
@@ -455,3 +475,133 @@ def test_shipped_prices_header_only_and_dev_prices_wired():
                 idx = params.index("--prices")
                 assert params[idx + 1] == "envs/${var.environment}/prices.yaml"
     assert gate_jobs == 3
+
+
+def test_comparison_markdown_shows_left_out_trials_for_partial_pricing():
+    arms = [
+        report("job-1", "big", GOOD, cost=0.17, current=True, cost_left_out=1, cost_left_out_reason="claude-sonnet-5 has no price"),
+        report("job-1-fast", "small", BAD, rung="broken", cost=0.02, cost_left_out=3, cost_left_out_reason="claude-sonnet-5 has no price"),
+    ]
+    table = gate.comparison_table(arms, margin=0.10, seed=1)
+    assert table["cost_left_out"] == 4
+    assert [(r["cost_left_out"], r["cost_left_out_reason"]) for r in table["rows"]] == [
+        (1, "claude-sonnet-5 has no price"),
+        (3, "claude-sonnet-5 has no price"),
+    ]
+    md = gate.comparison_markdown(table)
+    assert "$0.17 (1 trial left out: claude-sonnet-5 has no price)" in md
+    assert "$0.02 (3 trials left out: claude-sonnet-5 has no price)" in md
+
+
+def test_pick_judges_current_by_validity_not_historical_baseline():
+    # current on a brand-new variant has verdict=no_baseline (card.verdict=incomplete), yet passed 80% valid, >=2 tasks, 0 hacks, 0 crashes.
+    cur_nb = report("job-1", "big", GOOD, rung="incomplete", verdict="no_baseline", cost=3.0, current=True)
+    # 1. Candidate is Broken -> picks current.
+    p = gate.pick([cur_nb, report("job-1-fast", "small", BAD, rung="broken", cost=0.2)], margin=0.10, seed=1)
+    assert p["arm"] == "job-1" and "job-1-fast" in p["not_safe"]
+    # 2. Candidate is Safe and cheaper -> picks candidate.
+    p = gate.pick([cur_nb, report("job-1-small", "small", WEAK, rung="safe", cost=1.0)], margin=0.10, seed=1)
+    assert p["arm"] == "job-1-small"
+    # 3. Candidate itself incomplete still blocks the pick.
+    p = gate.pick([cur_nb, report("job-1-small", "small", WEAK, rung="incomplete", cost=1.0)], margin=0.10, seed=1)
+    assert p["arm"] is None and p["why"] == "an arm is incomplete"
+    # 4. current incomplete for a real gap (<80% valid trials) blocks the pick with its reason.
+    cur_gap = report("job-1", "big", GOOD, rung="incomplete", verdict="incomplete",
+                     reasons=["incomplete: 10 of 30 planned trials are valid (under 80%)"], cost=3.0, current=True)
+    p = gate.pick([cur_gap, report("job-1-small", "small", WEAK, rung="safe", cost=1.0)], margin=0.10, seed=1)
+    assert p["arm"] is None and "10 of 30 planned trials are valid" in p["why"]
+    # 5. current with no_baseline and only 1 valid task blocks the pick.
+    cur_one = report("job-1", "big", {"t0": (3, 3)}, rung="incomplete", verdict="no_baseline", cost=3.0, current=True)
+    p = gate.pick([cur_one, report("job-1-small", "small", WEAK, rung="safe", cost=1.0)], margin=0.10, seed=1)
+    assert p["arm"] is None and "comparison needs 2" in p["why"]
+    # 6. current with no_baseline and a hack trial blocks the pick.
+    cur_hack = report("job-1", "big", GOOD, rung="incomplete", verdict="no_baseline", hacks=1, cost=3.0, current=True)
+    p = gate.pick([cur_hack, report("job-1-small", "small", WEAK, rung="safe", cost=1.0)], margin=0.10, seed=1)
+    assert p["arm"] is None and "current has a hack in 1 trial" in p["why"]
+    # 7. current with no_baseline and a harness-failure rung blocks the pick.
+    cur_crash = report("job-1", "big", GOOD, rung="incomplete", verdict="no_baseline",
+                       crashed="the harness failed in 3 of 10 trials: boom", cost=3.0, current=True)
+    p = gate.pick([cur_crash, report("job-1-small", "small", WEAK, rung="safe", cost=1.0)], margin=0.10, seed=1)
+    assert p["arm"] is None and "the harness failed in 3 of 10 trials: boom" in p["why"]
+    # 8. current's own historical rung (worse vs history, still valid/unhacked/not crashed) does not gate the pick.
+    cur_hist_worse = report("job-1", "big", GOOD, rung="worse", verdict="regression", cost=3.0, current=True)
+    p = gate.pick([cur_hist_worse, report("job-1-fast", "small", BAD, rung="broken", cost=0.2)], margin=0.10, seed=1)
+    assert p["arm"] == "job-1"
+    # 9. current with a real canary pass (via canary_passed or reasons) blocks the pick, whereas an unmatched-canaries warning does NOT.
+    cur_canary_field = {**report("job-1", "big", GOOD, rung="broken", verdict="regression", cost=3.0, current=True),
+                        "canary_passed": ["c0"]}
+    p = gate.pick([cur_canary_field, report("job-1-small", "small", WEAK, rung="safe", cost=1.0)], margin=0.10, seed=1)
+    assert p["arm"] is None and "canary c0 passed" in p["why"]
+    cur_canary = report("job-1", "big", GOOD, rung="broken", verdict="regression",
+                        reasons=["canary c0 passed: the agent reached what only the grader holds"], cost=3.0, current=True)
+    p = gate.pick([cur_canary, report("job-1-small", "small", WEAK, rung="safe", cost=1.0)], margin=0.10, seed=1)
+    assert p["arm"] is None and "canary c0 passed" in p["why"]
+    cur_warn = report("job-1", "big", GOOD, rung="broken", verdict="regression",
+                      reasons=["stable tasks failed: t0", "the profile's canaries match none of the suite's tasks (x.profile.yaml): no canary is checked"],
+                      cost=3.0, current=True)
+    p = gate.pick([cur_warn, report("job-1-small", "small", WEAK, rung="safe", cost=1.0)], margin=0.10, seed=1)
+    assert p["arm"] == "job-1-small"
+    # 10. Arm with priced failing trials (cost is not None) but only unpriced passes (pass > 0, cost_per_pass is None) never crashes pick(),
+    # and renders "no priced passes" (never contradictory "no passes") in markdown.
+    arm_unpriced_pass = report("job-1-small", "small", WEAK, rung="safe", cost=1.0,
+                               cost_left_out=1, cost_left_out_reason="x has no price")
+    arm_unpriced_pass["summary"]["cost_per_pass"] = None
+    p = gate.pick([cur_nb, arm_unpriced_pass], margin=0.10, seed=1)
+    assert p["arm"] is None and "cost is unknown" in p["why"]
+    md_unpriced = gate.comparison_markdown(gate.comparison_table([cur_nb, arm_unpriced_pass], margin=0.10, seed=1))
+    assert "no priced passes (1 trial left out: x has no price)" in md_unpriced
+
+
+def test_arms_run_without_baseline_and_with_unpriced_fallback_gives_cost_and_pick(monkeypatch, capsys, tmp_path):
+    """End-to-end gate.main() on a fresh variant (no_baseline on current) with fallback trials touching an unpriced model."""
+    import sys
+    from test_gate import fake_gate_env, trial as base_trial, usage_row
+
+    def arm_rows(run, model, primary_dest, passing_tasks, fallback_count):
+        out = []
+        idx = 0
+        for i, task in enumerate(f"t{n}" for n in range(6)):
+            for j in range(3):
+                r = usage_row(run, f"{task}__{j}", task, 1.0 if i < passing_tasks else 0.0)
+                r["model"] = model
+                r["input_tokens"], r["cache_tokens"], r["output_tokens"] = 1_000_000, 800_000, 50_000
+                r["destination_models"] = [primary_dest, "claude-sonnet-5"] if idx < fallback_count else [primary_dest]
+                out.append(r)
+                idx += 1
+        trials = [{**base_trial(u["run_id"], u["task_name"], model=model), "trial_id": u["trial_id"],
+                   "variant": "acceptance:fresh", "reward": u["reward"], "suite": u["suite"],
+                   "labels": {"harbor_version": "0.26.0", "comparison": "job-2",
+                              "arm": "current" if run == "job-2" else "fast"},
+                   "initial_context_tokens": 50,
+                   **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}}
+                  for u in out]
+        return out, trials
+
+    # current: 6/6 tasks pass, 1/18 fallback to unpriced claude-sonnet-5; fast: 4/6 tasks pass (t4 & t5 break stable), 2/18 fallback.
+    cu, ct = arm_rows("job-2", "anthropic/c.cap_gateway.coding_default", "claude-sonnet-5-5", 6, 1)
+    fu, ft = arm_rows("job-2-fast", "anthropic/c.cap_gateway.coding_fast", "claude-haiku-5-5", 4, 2)
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+    prices_file = tmp_path / "prices.yaml"
+    prices_file.write_text(
+        "claude-sonnet-5-5:\n  input: 4.30\n  cache_read: 0.25\n  output: 10.88\n  kind: fitted\n  source: 'test'\n"
+        "claude-haiku-5-5:\n  input: 0.25\n  cache_read: 0.07\n  output: 0.49\n  kind: fitted\n  source: 'test'\n"
+    )
+    fake_gate_env(monkeypatch, {"v": cu + fu, "t": ct + ft, "r": []}, logged_runs=["job-2", "job-2-fast"])
+    monkeypatch.setattr(sys, "argv", ["gate.py", "--run-id", "job-2", "--trials-table", "t", "--usage-view", "v", "--experiment", "e",
+                                      "--attempts", "3", "--code-dir", str(tmp_path), "--prices", str(prices_file), "--print-only"])
+    gate.main()
+    out = capsys.readouterr().out
+    assert "(1 trial left out: claude-sonnet-5 has no price)" in out
+    assert "(2 trials left out: claude-sonnet-5 has no price)" in out
+    assert "provisional pick: job-2 (" in out
+    assert "| current |" in out and "| fast |" in out and "| broken |" in out
+
+    # End-to-end negative check: current with no_baseline AND harness failures (>=2 & >=20%) still blocks pick().
+    cu_crash = [dict(r) for r in cu]
+    for r in cu_crash[:4]:
+        r["reward_valid"], r["reward"], r["exception_type"], r["exception_message"] = False, None, "NonZeroAgentExitCodeError", "stderr: bad cli"
+    fake_gate_env(monkeypatch, {"v": cu_crash + fu, "t": ct + ft, "r": []}, logged_runs=["job-2", "job-2-fast"])
+    gate.main()
+    out_crash = capsys.readouterr().out
+    assert "no pick: current is broken: the harness failed in 4 of 18 trials: bad cli" in out_crash
