@@ -5,8 +5,10 @@ as cap-ci through a Job. There's no terminal, and no person sees a secret. The U
 20-minute target.
 
 **Result:**
-- **First run (releases `b5b8ac9` to `766bec7`):** it found four blocks and four smaller issues. Each was fixed by a PR, reviewed
-  and merged, except the table error, whose cause is below.
+- **First run (releases `b5b8ac9`, `5f63d00` and `766bec7`, then `cb6fb34` for #221's proof):** four blocks, six frictions and two
+  nits.
+  - The four blocks, three of the frictions and one nit were fixed by reviewed, merged PRs.
+  - The table error's cause is below. Two frictions and one nit are the follow-ups at the end.
 - **Timed re-run (release `d7e7361`, after the notebook's own removal):** it had no blocks. The config was live **17.6 minutes**
   after the notebook's import, and every human action was done at 22.9 minutes.
 
@@ -28,17 +30,20 @@ as cap-ci through a Job. There's no terminal, and no person sees a secret. The U
   - **nit;**
   - **finding.**
 
-## The first run (2026-11-25, releases `b5b8ac9` to `766bec7`)
+## The first run (2026-11-25)
 | # | Severity | What happened | Fixed by |
 |---|---|---|---|
-| 1 | block | Run interactively, the notebook made no widgets. Every earlier proof ran it as a one-time job with `base_parameters`. | #216: a widgets cell of its own, with the notebook's own `dbutils` |
+| 1 | block | Run interactively, the notebook made no widgets, so the admin typed values in by hand (a friction, folded in here). Every earlier proof ran it as a one-time job with `base_parameters`. | #216: a widgets cell of its own, with the notebook's own `dbutils` |
 | 2 | block | The self-check refused the release's own notebook. The UI import adds an environment block after line 1 and turns the `# MAGIC %python` cell into a plain one, while the earlier proofs imported with the CLI's SOURCE format. | #218: `same_notebook` undoes exactly those two changes, checked against this run's export |
 | 3 | block (operations) | The command center's secrets card had no expiry for cap-trial's secret, so its warning could never fire. | #221: the expiry goes into `cap_obs.secret_expiry` (prepare, and install's end), through the typed warehouse |
 | 4 | block (target) | The plan's seventh action, "share the developer page", had no page in workspace mode. | #225: install's end writes `developers-<env>.md` and `developer-machine-<env>.md` to `releases/developers/` |
-| 5 | friction | A missing warehouse stopped prepare only after it had made the SPs, grants and secret. | #223: the warehouse is checked before the first write |
+| 5 | friction | A missing warehouse stopped prepare only after it had made the SPs, grants and secret. | #223: the warehouse is checked before any write past the volume, so before the identities |
 | 6 | friction | A re-import resets every widget. | #223: the header says so |
-| 7 | nit | An anchor pasted with a trailing `.` was refused without naming the character. | #223: the stop names the stray characters |
-| 8 | friction | The first Terraform apply failed five managed tables with only "statement failed to execute: FAILED". The create-only retry made them, and the final plan was empty. | Cause found (below); surfacing the error is a follow-up |
+| 7 | nit | An anchor pasted with a trailing `.` was refused without naming the character. | #223: the stop names a stray that isn't hex, and counts a hex one |
+| 8 | friction | The first Terraform apply failed five managed tables with only "statement failed to execute: FAILED". The create-only retry made them, and the final plan was empty. | Cause found (below); surfacing the error is follow-up 3 |
+| 9 | friction | The command center's Scheduled probes card read "never" in red: probes run from GitHub CI, which a workspace-mode install doesn't have. | Follow-up 2 |
+| 10 | friction | The Latest deploys card read "No deploy recorded yet": it reads `cap_obs.ci_runs`, which only the GitHub workflows write. | Follow-up 1 |
+| 11 | nit | On a re-run, pre-flight 6 says to save the published config, which is by then the kit's own. | Follow-up 4 |
 
 Also proved on this workspace for the first time:
 - #201's stale `yes`, which accepted nothing;
@@ -57,7 +62,8 @@ The command center loaded as the admin.
   It deleted nothing.
 - **The removal:** with the word, run `181556293857822` succeeded in 100 s. Read back afterwards:
   - the record gone;
-  - no apps, kit Jobs, dashboards, alerts, Genie spaces, experiments or Lakebase projects;
+  - no apps, eval Jobs, dashboards, alerts, Genie spaces, experiments or Lakebase projects (the Job `cap-deploy-prod` stays, as
+    `REMOVAL_LEAVES` says);
   - the bundle roots gone (their empty parent folders stay in cap-ci's home).
 - **Then by hand, as `REMOVAL_LEAVES` lists, one go each:**
   1. cap-ci's four catalog privileges revoked (before the SP, or the grant stays under its application ID);
@@ -66,7 +72,11 @@ The command center loaded as the admin.
   4. the four SPs deleted.
 
   Only `information_schema` stayed in the catalog.
-- **What stays:** the published coding-agent config (its API has no DELETE) and cap-ci's old home folder.
+- **What stays:**
+  - the published coding-agent config (its API has no DELETE);
+  - cap-ci's old home folder;
+  - the admin's imported `bootstrap*` notebooks;
+  - the previews, left on.
 
 ## The timed re-run (2026-11-27, release `d7e7361`, anchor `ff56505f333e…`)
 | Step (UTC) | Time | Notes |
@@ -77,7 +87,7 @@ The command center loaded as the admin.
 | (a detour, not kit work) | ~03:02 to ~03:09 | |
 | Prepare 3, with the word | 03:10:05 | The four inputs written |
 | Install | 03:11:56 to 03:17:35 | Run `271966494056805` succeeded in 326 s (below), then the expiry row and the developer pages |
-| **Unity Gateway config live** | **03:16:43** | **17.6 min.** Terraform imported and replaced the published config. One call to `coding_fast` answered. |
+| **Unity Gateway config live** | **03:16:43** | **17.6 min.** Terraform imported and replaced the published config. One call to `coding_fast` answered at about 03:20. |
 | Command center | by 03:21 | Consent, then Overview loaded |
 | Developer page shared | 03:21:58 | Downloaded from the volume, byte-equal to the stored page. 22.9 min in all. |
 
@@ -91,13 +101,19 @@ The command center loaded as the admin.
 - **evals:** 24;
 - **the record:** finished.
 
+**Checked afterwards (2026-11-27, about 03:35Z):** `coding_default` (Anthropic route) and `coding_codex` (OpenAI-compatible route)
+each answered one call. `cap_traces.agent_turns`, `cap_obs.agent_requests`, `agent_sessions` and `gateway_requests` were readable
+as the admin (counts only). So every part of the run sheet's "live" holds, though only the config and `coding_fast` were checked at
+17.6 min.
+
 **Against the targets:**
 - **About 20 minutes:** met, at 17.6 min to the live config. That counts about 7 minutes of detour. The previews weren't repeated,
   since they were on from the first run, where turning them on took 2 minutes. With those added back, it's still under 20.
 - **No terminal, and no secret a person sees:** met. cap-trial's secret was minted into UC, and cap-ci needs none.
 - **Seven human actions:**
   1. the previews (carried over);
-  2. the metastore grants: made by the notebook itself, since `account users` holds them on FE;
+  2. the metastore grants: none were needed, since on FE `account users` already reads `system.*` and the shared table (every
+     access row ALREADY);
   3. the import and upload;
   4. the notebook runs;
   5. the install, the admin's own trigger;
@@ -111,14 +127,21 @@ Query history outlives the SP, and it has the warehouse's own error for 17:43:20
   names were fully qualified.
 - **What succeeded:** `harbor_gate_results` and every `CREATE VIEW` in the same second.
 - **The retry:** 21 s later it created all five.
+- **How long it lasted:** all five failed within 1.2 s (17:43:20.3 to 21.6). `harbor_gate_results` succeeded 0.16 s after the
+  last one.
+- **The retry:** each statement was byte-identical (same SHA-256) on the same warehouse. Run about 21 s later, it created all five.
+  The catalog was about 2 h old.
 - **The re-run:** none of it happened again.
+- **Clean room 3 (2026-11-18, another fresh FE workspace):** all six managed tables failed with the same provider message, the views
+  were created, and a second apply made them all (`docs/evidence/m17-cap-deploy.md`). There was no error text then.
 
-So it's a transient platform error on a fresh workspace, not the kit's SQL (gap 82). The provider reports only "statement failed
-to execute".
+So it's a transient platform error on fresh workspaces, not the kit's SQL (gap 82). The provider reports only "statement failed to
+execute".
 
 ## Not proved here
-- **The grant path for an outside trace table.** cap-ci already read the shared table through `account users`, so the notebook's
-  grants ran only against the fakes. It needs a metastore where `account users` can't read it.
+- **The grant paths.** cap-ci already read `system.ai_gateway`, `system.billing` and the shared trace table through `account users`,
+  and the admin already read `system.lakeflow`. So the notebook's step 1 grants, for an outside table and for `system.*`, ran only
+  against the fakes. They need a metastore where `account users` can't read them.
 - **The print-the-SQL branch for an admin who isn't a metastore admin.** FE metastores are owned by `account users`.
 - **The previews step, timed again.**
 
