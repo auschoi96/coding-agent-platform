@@ -353,6 +353,9 @@ resources:
               # The environment's accepted runs (the release; M16 PR-J J2b), read from the wheel's checkout: a missing file means none yet.
               - --accepted
               - envs/${var.environment}/accepted.yaml
+              # The environment's fitted or contracted prices (gate.py), read from the wheel's checkout: a missing file falls back to header-only prices.yaml ("unknown", never $0).
+              - --prices
+              - envs/${var.environment}/prices.yaml
 
     cap_harbor_codex:
       name: cap-harbor-codex

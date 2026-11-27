@@ -3,10 +3,5 @@
 # cache-write count, so cache writes are priced as uncached input. A model with no row shows its cost as unknown, never $0.
 # kind: fitted (fitted on the billing of measured runs) or list (a published price; give the URL and the date read). A fitted row
 # that included cache writes reads low here, since they are priced as uncached input.
-# The kit ships no published list prices (Austin, 2026-11-24: "don't ship list price"): add a row for a model you price, with its source.
-gpt-6-1-sol:
-  input: 2.20
-  cache_read: 0.11
-  output: 11.00
-  kind: fitted
-  source: "fitted on cap-eval's settled hourly billing, 17 rows, no residual (docs/evidence/m15-calibration.md, Cost and time; 2026-11-17)"
+# The kit ships no published list prices (Austin, 2026-11-24: "don't ship list price") and no dev rates: this fallback file is
+# header-only so other environments read cost as unknown, never $0. Per-environment prices live at evals/harbor/envs/<env>/prices.yaml.
