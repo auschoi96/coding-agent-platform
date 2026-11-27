@@ -1518,3 +1518,99 @@ provider says only "statement failed to execute: FAILED".
 - the note dropped.
 
 **Not proved in a workspace:** the error is transient (4a's timed re-run saw none), so no real failed apply ran this code.
+
+## PR-10a: the change-set format, as pure functions (2026-11-27; the owner's go on the design, plan.md M17 Phase 3)
+**Claim:** `ops/cap_kit_ops/changes.py` holds PR-10's format and every check the owner set for it, tested, before anything reads a
+workspace. 10b wires it into cap-deploy's plan mode; PR-2b's apply mode applies it.
+
+**What it holds:**
+- **The allowlist** (`root_of`), for environment `<env>`:
+  - `config/<env>/**`, but never `identities.json`;
+  - `evals/harbor/envs/<env>/**`, with `accepted.yaml` and `prices.yaml`, the gate's per-environment inputs (prices live here, the
+    owner's call);
+  - `evals/harbor/tasks/<repo>/**`;
+  - `skills/<name>/v<N>/**`.
+
+  Plain segments only. Anything else is refused: `bundles/`, `infra/`, `ops/`, the eval code, another environment, `..`, `.`,
+  absolute paths, backslashes.
+- **Digests:** `manifest` writes build_wheel.py's MANIFEST lines (`<mode> <sha256> <path>`, sorted), and `digest` is their
+  SHA-256. A test feeds the manifest to cap-deploy's vendored `build_wheel.read_manifest`, which takes it line for line.
+- **`load_change`:** `change.json` (format 1) and `files/`, every byte checked:
+  - exact keys at every level;
+  - the id, and the environment;
+  - `base` and `tree` as (release anchor, inputs digest);
+  - ops `add`/`modify`/`delete`, a delete carrying only its path. A required input can't be deleted;
+  - mode `100644`, or `100755` for a task's own scripts;
+  - each file regular, with no symlink on its way, its SHA-256 as listed, at most 1 MB, UTF-8 under `config/` and `envs/`;
+  - at most 20 MB in all;
+  - nothing in `files/` that isn't listed.
+
+  cap-deploy will call it on its own private copy (copy, then verify).
+- **`apply_change`:**
+  - **refuses unless it starts from what's applied:** the release (otherwise "rebase") and the inputs digest (otherwise "rebase:
+    another change applied first");
+  - checks each op against what's there, keeps the four required inputs, and needs the result to give exactly `tree`;
+  - an upgrade is a `tree` naming another release;
+  - **`overlay_clashes`:** the overlay never shadows a release file, nor adds into a task or skill folder the release has.
+- **`check_kit_yaml`:** the keys that name the install can't change ("remove the install and reinstall"): `catalog`,
+  `workspace_host`, `workspace_id`, `account_id`, `kit_folder`, and the four identity IDs.
+- **`check_suite`:** an overlaid Harbor suite against the owner's allowlist.
+  - **Allowed:** top-level `tasks`, `datasets`, `environment`; a task's `path`, `name` (a registry task), or both; a dataset's
+    `name`, `version`, `task_names`; `environment.force_build`.
+  - **Refused, at every level:** `agents`, `import_path`, `kwargs` and `user_agent`. The last is a stated limit: an own-work suite
+    can't have a simulated user yet, and only the release's own suites can.
+  - **Task paths** resolve from `evals/harbor` into the release's task folders or the overlay's, with no scheme or escape, and must
+    name a task that's there.
+- **`check_profile`:** only `gate.py` `load_profile`'s keys, kept equal by a test that reads `gate.py`.
+- **`check_eval_suite`:** `bundles.evals.eval_suite` is a relative path from `evals/harbor`, with no `:`, since Harbor's `-c`
+  fetches a URL. It has no escape, and it's a `.yaml` in the release's suites or the overlay's `envs/<env>/` that exists.
+- **`report`:** the approver's diff, each changed path with its op and flags:
+  - developer config changed;
+  - developer client pins changed;
+  - kill switch changed;
+  - prices changed;
+  - accepted runs changed, or "the baseline returns to the last 3 runs" for a deleted `accepted.yaml`;
+  - skill changed;
+  - integrity scope changed, for a task's `[metadata] kit_repo` turning strictly `true`, as agy's #237 reads it;
+  - grader changed, for a task's `[verifier]` or `tests/`.
+
+**Nothing here runs what it's given:**
+- text is decoded;
+- TOML is parsed with `tomllib`;
+- the YAML checks take already-parsed data. cap-deploy parses it through Terraform's `yamldecode`, and `harbor_job.py` with Harbor's
+  own `safe_load`, both in 10b and 10c.
+
+**Tests (`ops/tests/test_changes.py`, 106; 651 ops tests pass):**
+- every allowlisted path and 18 refused ones;
+- the digest against `build_wheel.read_manifest`;
+- a change set loaded and applied;
+- 16 malformed `change.json` shapes;
+- symlinks, stray files, UTF-8 and the size limits;
+- rebases, op mismatches, a lying tree digest, required inputs, and shadowing, against this tree's own release paths too;
+- each immutable key;
+- an own-work suite passing, and 14 forbidden keys at each level;
+- 7 task-path escapes;
+- the kit's shipped suites passing, minus `user_agent`;
+- the profile keys equal to the gate's;
+- 12 `eval_suite` values, plus three rules that each refuse on their own;
+- the diff's flags, and `kit_repo` counted only when strictly `true`.
+
+`test_ops_wheel.py` now pins `changes.py` in the wheel. CI's ops-tests venv gains `pyyaml==6.0.3`, a test-only pin, for the shipped
+suites. Its triggers gain every file the ops tests read:
+- `bundles/*/resources/*.yml` and `infra/terraform/workspace/*.tf`, which #238's tests and remove mode's `prevent_destroy` test need
+  (a gap #238 left);
+- `evals/harbor/gate.py` and the suites;
+- `docs/prerequisites.md` and `docs/quickstart.md`, for the pre-flight and step-2 goldens;
+- `.github/workflows/*.yml`.
+
+**21 of 21 mutants killed:**
+- the identities and `..` exclusions dropped;
+- each of `apply_change`'s four refusals dropped (base release, base digest, tree digest, shadowing);
+- the SHA-256, stray-file, symlink, mode, required-delete and UTF-8 checks dropped;
+- `user_agent` allowed;
+- task paths unchecked, or URLs allowed in them;
+- `eval_suite`'s roots and its `:` rule dropped, each of which first survived until a case where it's the only refusal was added;
+- an immutable key dropped;
+- the client-pins flag dropped;
+- `kit_repo` counted when merely truthy;
+- the manifest's field order changed.

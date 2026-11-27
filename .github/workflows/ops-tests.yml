@@ -10,8 +10,14 @@ on:
       - "evals/harbor/build_wheel.py"
       - "infra/terraform/workspace/modules/bundle-vars/**"
       - "bundles/*/databricks.yml"
+      - "bundles/*/resources/*.yml"
+      - "infra/terraform/workspace/*.tf"
+      - "evals/harbor/gate.py"
+      - "evals/**/suites/**"
+      - "docs/prerequisites.md"
+      - "docs/quickstart.md"
       - "config/dev/**"
-      - ".github/workflows/ops-tests.yml"
+      - ".github/workflows/*.yml"
   push:
     branches: [main]
     paths:
@@ -19,8 +25,14 @@ on:
       - "evals/harbor/build_wheel.py"
       - "infra/terraform/workspace/modules/bundle-vars/**"
       - "bundles/*/databricks.yml"
+      - "bundles/*/resources/*.yml"
+      - "infra/terraform/workspace/*.tf"
+      - "evals/harbor/gate.py"
+      - "evals/**/suites/**"
+      - "docs/prerequisites.md"
+      - "docs/quickstart.md"
       - "config/dev/**"
-      - ".github/workflows/ops-tests.yml"
+      - ".github/workflows/*.yml"
   workflow_dispatch:
 
 permissions:
@@ -44,7 +56,7 @@ jobs:
         run: |
           python3 -m venv .venv
           # The SDK is the one ops/bootstrap.py installs (its %pip cell).
-          .venv/bin/pip install -q pytest==8.4.2 ruff==0.15.0 databricks-sdk==0.168.0
+          .venv/bin/pip install -q pytest==8.4.2 ruff==0.15.0 databricks-sdk==0.168.0 pyyaml==6.0.3
       - name: Ruff
         run: .venv/bin/ruff check ops/
       # The bootstrap's golden runs the quickstart's own blocks with these, the way an admin runs them.
