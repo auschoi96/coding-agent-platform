@@ -374,10 +374,8 @@ def test_a_bundle_override_of_an_identity_or_derived_key_is_refused(changes, key
     assert changes.check_kit_yaml(set_, set_) == []
 
 
-def test_bundle_immutables_are_bundle_vars_reserved_keys():
+def test_bundle_immutables_are_bundle_vars_reserved_keys(changes):
     """changes.BUNDLE_IMMUTABLE names the bundle variables modules/bundle-vars reserves that a bundle declares."""
-    import cap_kit_ops.changes as changes
-
     src = (REPO / "infra/terraform/workspace/modules/bundle-vars/main.tf").read_text()
     block = re.search(r"\n  reserved = \{\n(.*?)\n  \}\n", src, re.S)[1]
     reserved = set(re.findall(r"^    ([a-z_]+) += ", block, re.M))
