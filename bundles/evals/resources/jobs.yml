@@ -68,7 +68,8 @@ resources:
         # [{"name": "v2", "skills": "skills/release-notes/v2"}]: each has a name ([a-z][a-z0-9-]*) and any of model, skills, mcp_servers
         # (overriding the parameters above) and variant (default arm:<name>, after this run's variant as <variant>+arm:<name>). This setup
         # stays the run job-<run id>, the one the gate judges; each candidate is the run job-<run id>-<name>, with its own rows and MLflow
-        # run. At most 3; local-task suites only for now (not the calibrated default). Empty: no candidates.
+        # run. Up to 3 candidates on local-task suites (4 arms total), or 1 candidate on registry-dataset suites such as
+        # suites/calibrated.yaml (MAX_DATASET_ARMS = 2, 2 arms total). Empty: no candidates.
         - name: arms
           default: ""
       environments:

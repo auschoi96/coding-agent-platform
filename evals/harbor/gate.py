@@ -750,9 +750,9 @@ def comparison_table(arms: list[dict], margin: float | None, seed: int, skipped:
             "cost_per_pass": r["summary"]["cost_per_pass"], "cost_known": r["summary"]["cost"] is not None,
             "p50_minutes": r["summary"]["p50_minutes"], "p95_minutes": r["summary"]["p95_minutes"], "rung": r["card"]["card.verdict"]})
     return {"comparison": current["run_id"], "margin": margin, "rows": rows, "pick": pick(arms, margin, seed), "skipped": skipped or {},
-            "cost_note": "prices from prices.yaml (estimate at list DBU rates before any negotiated discount, fitted on billing or entered "
-                         "manually); cache writes are priced as uncached input, which understates a model whose cache writes cost more; "
-                         "unknown when a model has no price"}
+            "cost_note": "prices from prices.yaml (kind: fitted rows are estimates at Databricks list DBU rates before any negotiated "
+                         "discount; kind: list rows are per each row's source, such as contracted workspace rates); cache writes are "
+                         "priced as uncached input, which understates a model whose cache writes cost more; unknown when a model has no price"}
 
 
 def comparison_markdown(table: dict) -> str:
