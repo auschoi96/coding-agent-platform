@@ -1557,3 +1557,43 @@ values filled in, as its first paragraph says.
   scratch fixture, removed afterwards. Its catalog is `harness_sandbox_test_catalog`, its workspace ID `7474655965767547`, its trace
   table `uaigw_shared_traces.traces.unity_gateway_otel_spans`, and it sets no thresholds.
 - **Dev's plan:** the PR's terraform-workspace plan reads "No changes".
+
+## A bundle can't override the install's identities or derived values (2026-11-27, the verifier on #242, the owner's ask)
+**The hole on main:** `modules/bundle-vars` takes a bundle variable from kit.yaml's `bundles.<b>.<k>` first, then the top-level key.
+Only `environment` and `kit_commit` were reserved, and even their overrides were used as the value. So
+`bundles.evals.eval_application_id: <cap-ci's ID>` made every eval Job run as cap-ci. The same went for the other kit SPs' IDs
+(`ci_application_id`, `probe_application_id`, `trial_application_id`), the catalog, `kit_folder` and the derived `trial_secret`.
+cap-deploy reads two of them too: it checks its own identity against core's `ci_application_id` and finds the install record through
+core's `kit_folder` (`ops/cap_kit_ops/deploy.py:1204`, `:1213`). kit.yaml is one of PR-10's change-set inputs, so an approved change
+could carry one.
+
+**The fix:** `reserved` now holds the kit SPs' IDs, the catalog, `kit_folder` and the derived values:
+- **set once at kit.yaml's top level:** `catalog`, `kit_folder`, `ci_application_id`, `probe_application_id`, `eval_application_id`,
+  `trial_application_id`, plus `image_publisher_client_id` and `provisioning_client_id`;
+- **derived:** `environment` (the environment's name), `kit_commit` (the deploy's), `trial_secret` (`<catalog>.cap_secrets.cap_trial_oauth`).
+
+A reserved key under `bundles.<b>` is a problem, which cap-deploy and CI refuse before any stage. Its override is never used as the
+value either: the bundle keeps the top-level or derived one. A reserved key with no top-level value falls to null, and the bundle's
+"needs" problem refuses the deploy.
+
+**Not reserved, on purpose:** `warehouse_id` (telemetry's value is meant to differ), and the people keys (`admin_user`, `alert_email`,
+`integrity_reviewers`, `session_reviewers`).
+
+No bundle declares `image_publisher_client_id` or `provisioning_client_id` today (they're Terraform's), so setting one per bundle
+already reads "has no variable" and now also names the rule. Reserving them covers a later bundle variable of exactly that name, and
+only with a `shared_keys` entry for it too: without one, the bundle's "needs" problem would ask for the override that `reserved`
+refuses.
+
+**Tests** (`modules/bundle-vars/tests/bundle_vars.tftest.hcl`, run `identity_and_derived_keys_cant_be_set_per_bundle`; 21 runs pass):
+- **one fixture, not one per key** (`kit-bundle-identities.yaml`): it sets every reserved key under a bundle that declares it (the two
+  Terraform keys under telemetry). The run compares the set of reserved problems with one exact message per key. Each key is checked on
+  its own, so separate fixtures would add nothing; the mutants below show each key matters;
+- every override is checked to leave the value alone: the eval Jobs keep `eval-id`, `ci-id`, `trial-id`, the catalog, `kit_folder` and
+  the derived secret, `kit_commit` stays unset in a checkout, and admin keeps `probe-id` and `prod`;
+- **12 of 12 mutants killed:** each of the 11 reserved keys dropped, and the override still used as the value.
+
+**Dev's plan** (the PR's CI):
+- Dev's `config/dev/kit.yaml` sets none of these keys per bundle, and its problems are `[]`. 261 `ops/tests/test_deploy.py` tests pass.
+- terraform-workspace run `46074110266`: "No changes".
+- bundles run `46074110502`: core 0/0/0 (21 unchanged), admin 0/0/0 (2), telemetry 0/0/0 (8). Evals is 0 add, 3 change, 0 delete:
+  the three harbor Jobs' `--kit-commit`, which every PR's plan shows.

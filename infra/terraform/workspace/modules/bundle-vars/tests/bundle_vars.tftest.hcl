@@ -396,3 +396,36 @@ run "plain_numbers_and_names_pass" {
     error_message = "A plain catalog and no thresholds plan clean: ${join("; ", output.problems)}"
   }
 }
+
+# An identity or derived key set per bundle (bundles.<b>.<k>) is refused, each once, and never becomes the bundle's value: an
+# eval_application_id override would make every eval Job run as another SP (the verifier, #242).
+run "identity_and_derived_keys_cant_be_set_per_bundle" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-bundle-identities.yaml"
+  }
+  assert {
+    condition = toset([for p in output.problems : p if startswith(p, "bundles.") && !strcontains(p, "has no variable")]) == toset(concat(
+      [for k in ["catalog", "ci_application_id", "eval_application_id", "kit_folder", "trial_application_id"] :
+      "bundles.evals.${k}: it names the install's identities or places: set it once at kit.yaml's top level, never per bundle"],
+      ["bundles.evals.trial_secret: derived from the catalog (<catalog>.cap_secrets.cap_trial_oauth), not in kit.yaml"],
+      ["bundles.admin.probe_application_id: it names the install's identities or places: set it once at kit.yaml's top level, never per bundle"],
+      ["bundles.admin.environment: set from the environment's name, not per bundle"],
+      [for k in ["image_publisher_client_id", "provisioning_client_id"] :
+      "bundles.telemetry.${k}: it names the install's identities or places: set it once at kit.yaml's top level, never per bundle"],
+      ["bundles.evals.kit_commit: set by the deploy (the checkout's or the release's commit), not in kit.yaml"],
+    ))
+    error_message = "Each identity or derived key set per bundle is named once: ${join("; ", output.problems)}"
+  }
+  assert {
+    condition = (output.vars.evals.eval_application_id == "eval-id" && output.vars.evals.ci_application_id == "ci-id"
+      && output.vars.evals.catalog == "prod_catalog" && output.vars.evals.kit_folder == "/Workspace/Users/prod-ci"
+      && output.vars.evals.trial_application_id == "trial-id" && output.vars.evals.trial_secret == "prod_catalog.cap_secrets.cap_trial_oauth"
+      && !contains(keys(output.vars.evals), "kit_commit") && output.vars.admin.probe_application_id == "probe-id"
+    && output.vars.admin.environment == "prod")
+    error_message = "No override reaches a bundle's values: they stay the shared keys' and the derived ones."
+  }
+}
