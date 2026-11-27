@@ -62,10 +62,11 @@ def test_allowlisted_paths(changes, path, root):
 
 @pytest.mark.parametrize("path", [
     f"config/{ENV}/identities.json",  # the bootstrap's
-    f"config/{ENV}/notes.yaml", f"config/{ENV}/sub/kit.yaml", f"config/{ENV}/KIT.yaml",  # config/<env>/ is exactly the four inputs
+    f"config/{ENV}/notes.yaml", f"config/{ENV}/sub/kit.yaml", f"config/{ENV}/KIT.yaml", f"config/{ENV}/kit.yaml/x",  # the four only
     f"evals/harbor/envs/{ENV}/own.yaml", f"evals/harbor/envs/{ENV}/notes.md", f"evals/harbor/envs/{ENV}/suites/own.v2.yaml",
     f"evals/harbor/envs/{ENV}/suites/sub/own.yaml", f"evals/harbor/envs/{ENV}/suites/own.yml", f"evals/harbor/envs/{ENV}/suites/.yaml",
     f"evals/harbor/envs/{ENV}/suites/.profile.yaml", f"evals/harbor/envs/{ENV}/suites/Own.yaml", f"evals/harbor/envs/{ENV}/prices.yaml/x",
+    f"evals/harbor/envs/{ENV}/suites/own.yaml/x", f"evals/harbor/envs/{ENV}/tests/own.yaml",
     "config/dev/kit.yaml", "evals/harbor/envs/dev/prices.yaml",  # another environment's
     "bundles/core/databricks.yml", "infra/terraform/workspace/main.tf", "ops/cap_kit_ops/deploy.py", "evals/harbor/gate.py",
     "evals/harbor/prices.yaml", f"evals/harbor/envs/{ENV}", "evals/harbor/tasks/acme",  # a repo folder, not a file in it
@@ -387,8 +388,11 @@ def test_bundle_immutables_are_bundle_vars_reserved_keys():
 # ---- overlaid Harbor YAML (the owner's allowlist) ----
 
 RELEASE = {"evals/harbor/tasks/cap-fix-median/task.toml", "evals/kit-tests/tasks/more-itertools/pr-1/task.toml",
-           "evals/harbor/suites/calibrated.yaml"}
-OVERLAY = {"evals/harbor/tasks/acme/fix-1/task.toml", f"evals/harbor/envs/{ENV}/suites/own.yaml"}
+           "evals/harbor/suites/calibrated.yaml", "evals/harbor/suites/calibrated.profile.yaml"}
+# Every kind of envs file is present, so a refused eval_suite is refused for its kind, not for naming nothing.
+OVERLAY = {"evals/harbor/tasks/acme/fix-1/task.toml", f"evals/harbor/envs/{ENV}/suites/own.yaml",
+           f"evals/harbor/envs/{ENV}/suites/own.profile.yaml", f"evals/harbor/envs/{ENV}/prices.yaml",
+           f"evals/harbor/envs/{ENV}/accepted.yaml"}
 
 
 def test_an_own_work_suite_passes(changes):
