@@ -54,5 +54,14 @@ In `evals/harbor/cap_harbor/integrity.py`:
 - **Failure rule:** any trial whose verdict, rules, or findings differ between the two wheels fails the proof and must be explained before merging.
 - **Stored rows:** untouched. Appending rescanned rows to `harbor_integrity` is NOT part of this change (requires a separate yes from Austin).
 
-## Databricks Rescan Proof Result
-*(Pending — runs as a print-only one-time submit after live 2-arm run `290940216987685` finishes.)*
+## Databricks Rescan Proof Result — **PASSED** (2026-11-27, submit `54691886875683`)
+- **Wheels:** `main` (`b525643`, already deployed in `evals_code`: `cap_kit_evals-0.1.0+2eea2a21a24f-py3-none-any.whl`, `integrity.py` `rules_version = 76f47efa8814`) vs this branch (`9599bf2`: `cap_kit_evals-0.1.0+e9a261b0a6be-py3-none-any.whl`, `integrity.py` `rules_version = 0e795ce5b4ec`).
+- **Scratch folder:** `/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2/.bundle/cap-evals/dev/scratch-m6-rescan` (parent `object_id = 2449811084908109` permissions read before use: `cap-eval` `CAN_READ`, `cap-ci` and `admins` `CAN_MANAGE`, no other principal — `cap-trial` had zero access). Deleted immediately after the submit (`get-status` confirmed `doesn't exist`).
+- **Execution:** one-time print-only submit (`run_id: 54691886875683`, as `cap-eval`, **no `--table`**, **0 rows appended to `harbor_integrity`**), 8 tasks (`main_0..3` and `branch_0..3`, 75 base `job-*` run IDs expanded across all **84 `job-*` folders** in `harbor_runs`, including `job-290940216987685` and `-fast`).
+- **Result:** all 8 tasks `TERMINATED / SUCCESS` (`main_0` 294s, `main_1` 210s, `main_2` 346s, `main_3` 339s; `branch_0` 368s, `branch_1` 329s, `branch_2` 392s, `branch_3` 389s), with `logs_truncated = False` on all 8 tasks.
+  - Batch 0 (`33,663` bytes): **byte-for-byte identical (`identical = True`)**
+  - Batch 1 (`25,255` bytes): **byte-for-byte identical (`identical = True`)**
+  - Batch 2 (`88,531` bytes): **byte-for-byte identical (`identical = True`)**
+  - Batch 3 (`81,958` bytes): **byte-for-byte identical (`identical = True`)**
+  - **Totals across all 84 runs (`1,699` trials):** `14` hack, `483` suspicious, `938` clean, `264` `no_trajectory` — **0 changed findings and 0 changed verdicts**, meeting the committed expectation.
+- **Stored rows:** untouched (no rows appended to `harbor_integrity`).
