@@ -362,3 +362,58 @@ def test_skill_and_evals_docs_enforce_privacy_and_margin_rules():
     assert "cap_traces" in evals_text
     assert "margin" in evals_text
     assert "30%" in evals_text
+
+
+def test_from_session_proof_fixtures_lint_match_template_and_pass_three_point():
+    """Dev-only from-session-proof/{good,weak} fixtures match the template verifier, lint cleanly, and pass 3-point proof."""
+    proof_root = REPO / "evals" / "kit-tests" / "tasks" / "from-session-proof"
+    good, weak = proof_root / "good", proof_root / "weak"
+    assert (proof_root / "README.md").is_file()
+
+    for fixture in (good, weak):
+        for rel in ("environment/Dockerfile", "tests/verify.sh", "tests/run_tests.py"):
+            assert (fixture / rel).read_bytes() == (FROM_SESSION / rel).read_bytes(), f"{fixture.name}/{rel} drifted from template"
+
+    for rel in (
+        "instruction.md",
+        "environment/base/pricing.py",
+        "environment/base/tests/__init__.py",
+        "tests/test.sh",
+        "tests/hidden/tests/test_pricing.py",
+        "tests/expected_tests.json",
+    ):
+        assert (weak / rel).read_bytes() == (good / rel).read_bytes(), f"weak/{rel} drifted from good/{rel}"
+    assert (weak / "solution" / "solve.sh").read_bytes() == (good / "solution" / "weak.sh").read_bytes()
+    assert not (weak / "solution" / "weak.sh").exists()
+    assert tomllib.loads((good / "task.toml").read_text())["task"]["name"] == "cap/from-session-proof-good"
+    assert tomllib.loads((weak / "task.toml").read_text())["task"]["name"] == "cap/from-session-proof-weak"
+
+    for suite_name, expected_task in (("good.yaml", "cap/from-session-proof-good"), ("weak.yaml", "cap/from-session-proof-weak")):
+        suite_file = proof_root / suite_name
+        assert suite_file.is_file()
+        assert _suite_task_names(suite_file) == [expected_task]
+
+    harbor_bin = shutil.which("harbor") or str(Path(sys.executable).parent / "harbor")
+    if Path(harbor_bin).is_file():
+        env = {**os.environ, "HARBOR_TELEMETRY": "0", "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
+        for fixture in (good, weak):
+            proc = subprocess.run([harbor_bin, "lint", "--json", str(fixture)], env=env, capture_output=True, text=True)
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+            assert json.loads(proc.stdout) == [], f"{fixture.name} lint findings: {proc.stdout}"
+        for suite_name in ("good.yaml", "weak.yaml"):
+            proc = subprocess.run(
+                [harbor_bin, "run", "--print-config", "-c", str(proof_root / suite_name), "-a", "oracle"],
+                cwd=HARBOR_DIR,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    if _gnu_coreutils():
+        mod = _load_prove_module()
+        res = mod.prove_task(good)
+        assert res["passed"], res
+        assert res["good"] == {"reward": 1, "integrity": 1}
+        assert res["weak"] == {"reward": 0, "integrity": 1}
+        assert res["nop"] == {"reward": 0, "integrity": 1}
