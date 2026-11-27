@@ -186,11 +186,12 @@ has no error-code column), or the budget block (its response is undocumented). T
        Command Center's Evals page) with the same ladder and margin. The regression alert reads as-shipped runs only, so a worse candidate
        pages no one; its card says so;
      - the gate's output, and every arm's MLflow run (`gate/comparison.md`, `.json`), carry a comparison table: per arm, PASS / FAIL
-       / ERR, pass@1 with its interval, the change against the first arm, pass^k, the MDE, `$ per pass` from the configured prices file
-       (unknown for a model with no price, never `$0`; the kit ships no published vendor list prices — teams with a checkout and terminal
-       can estimate workspace rates from settled billing via `evals/harbor/fit_prices.py`, where `kind: fitted` rows are estimates at
-       Databricks list DBU rates before any negotiated discount, or enter contracted rates manually as `kind: list` with their `source`;
-       in workspace-first mode, `prices.yaml` ships in the eval wheel and has no post-install update path yet until apply mode PR-2b and
+       / ERR, pass@1 with its interval, the change against the first arm, pass^k, the MDE, `$ per pass` from the environment's prices
+       file (`evals/harbor/envs/<env>/prices.yaml`; unknown for a model with no price, never `$0`; the kit ships no published vendor
+       list prices and leaves global `evals/harbor/prices.yaml` header-only — teams with a checkout and terminal can estimate workspace
+       rates from settled billing via `evals/harbor/fit_prices.py`, where `kind: fitted` rows are estimates at Databricks list DBU rates
+       before any negotiated discount, or enter contracted rates manually as `kind: list` with their `source`; in workspace-first mode,
+       `evals/harbor/envs/<env>/prices.yaml` ships in the eval wheel and has no post-install update path yet until apply mode PR-2b and
        PR-10 land, `docs/plan.md`), p50 / p95 trial minutes and the rung;
      - under it, a **provisional pick**: the cheapest arm that's Safe against the best one. It's offered only when the suite has a
        `margin`, every arm is complete and priced, and all share the suite digest and Harbor version. It is always provisional — rolling
