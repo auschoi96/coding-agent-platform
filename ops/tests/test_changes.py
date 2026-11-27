@@ -75,6 +75,7 @@ def test_allowlisted_paths(changes, path, root):
     f"config/{ENV}/kit yaml", f"config/{ENV}/kit\\yaml",
     "evals/harbor/tasks/acme/../../../ops/cap_kit_ops/deploy.py", "evals/harbor/tasks/acme/fix/../../cap-fix-median/task.toml",
     "evals/harbor/tasks/acme/./fix/task.toml", "skills/notes/v1/../../../ops/x.py",  # a '.' or '..' anywhere, under every root
+    "evals/harbor/tasks/acme/fix/.git/config", "skills/notes/v1/.GIT/hooks/x", "evals/harbor/tasks/acme/-rf/task.toml",
 ])
 def test_every_other_path_is_refused(changes, path):
     assert changes.root_of(path, ENV) is None
@@ -113,7 +114,7 @@ def test_a_change_set_loads_and_applies_to_its_tree(changes, tmp_path):
     change = changes.load_change(tmp_path / "c", ENV)
     assert (change.id, change.env, change.note, change.base, change.tree) == (
         "chg-1", ENV, "why", (ANCHOR, changes.digest(applied)), (ANCHOR, changes.digest(new)))
-    assert changes.apply_change(applied, ANCHOR, change, ANCHOR, set()) == new
+    assert changes.apply_change(applied, ANCHOR, change, ANCHOR, set(), env=ENV) == new
 
 
 def bad(changes, tmp_path, mutate=None, edits=None, applied=None, **top):
@@ -185,7 +186,7 @@ def test_a_task_script_may_be_executable(changes, tmp_path):
     body["tree"]["inputs"] = changes.digest({**applied, "evals/harbor/tasks/acme/fix-1/run.sh": ("100755", b"#!/bin/sh\n")})
     (tmp_path / "c" / "change.json").write_text(json.dumps(body))
     change = changes.load_change(tmp_path / "c", ENV)
-    assert changes.apply_change(applied, ANCHOR, change, ANCHOR, set())["evals/harbor/tasks/acme/fix-1/run.sh"][0] == "100755"
+    assert changes.apply_change(applied, ANCHOR, change, ANCHOR, set(), env=ENV)["evals/harbor/tasks/acme/fix-1/run.sh"][0] == "100755"
     for path in (f"evals/harbor/envs/{ENV}/prices.yaml", "skills/notes/v1/notes/run.sh"):
         assert "100755 for a task's own scripts" in bad(changes, tmp_path / path.replace("/", "_"),
                                                          lambda b: b["files"][0].update(mode="100755"), edits={path: b"x\n"})
@@ -265,16 +266,16 @@ def test_a_change_from_another_release_or_older_inputs_needs_a_rebase(changes, t
     applied = inputs()
     change = loaded(changes, tmp_path, applied, {f"config/{ENV}/kit.yaml": b"edited\n"})
     with pytest.raises(changes.ChangeError, match="rebase: the change was drafted on release aaaaaaaaaaaa"):
-        changes.apply_change(applied, OTHER, change, ANCHOR, set())
+        changes.apply_change(applied, OTHER, change, ANCHOR, set(), env=ENV)
     moved = {**applied, f"evals/harbor/envs/{ENV}/prices.yaml": ("100644", b"p: 1\n")}  # another change landed first
     with pytest.raises(changes.ChangeError, match="another change applied first"):
-        changes.apply_change(moved, ANCHOR, change, ANCHOR, set())
+        changes.apply_change(moved, ANCHOR, change, ANCHOR, set(), env=ENV)
 
 
 def test_an_upgrade_is_a_change_whose_tree_names_another_release(changes, tmp_path):
     applied = inputs()
     change = loaded(changes, tmp_path, applied, {f"config/{ENV}/kit.yaml": b"edited\n"}, tree_release=OTHER)
-    assert change.tree[0] == OTHER and changes.apply_change(applied, ANCHOR, change, OTHER, set())[f"config/{ENV}/kit.yaml"][1] == \
+    assert change.tree[0] == OTHER and changes.apply_change(applied, ANCHOR, change, OTHER, set(), env=ENV)[f"config/{ENV}/kit.yaml"][1] == \
         b"edited\n"
 
 
@@ -282,7 +283,35 @@ def test_a_change_applies_only_with_the_release_its_tree_names(changes, tmp_path
     applied = inputs()
     change = loaded(changes, tmp_path, applied, {f"config/{ENV}/kit.yaml": b"edited\n"}, tree_release=OTHER)
     with pytest.raises(changes.ChangeError, match="the change is for release bbbbbbbbbbbb, and this run deploys aaaaaaaaaaaa"):
-        changes.apply_change(applied, ANCHOR, change, ANCHOR, set())
+        changes.apply_change(applied, ANCHOR, change, ANCHOR, set(), env=ENV)
+
+
+def test_apply_checks_the_environment_ops_and_modes(changes):
+    """A Change for another environment, or with an op or mode load_change would refuse, is refused here too (the verifier, #242)."""
+    dev = {f"config/dev/{n}": ("100644", b"x\n") for n in changes.REQUIRED}
+    change = changes.Change("c", "dev", (ANCHOR, changes.digest({})), (ANCHOR, changes.digest(dev)),
+                            tuple(changes.FileChange(p, "add", "100644", d) for p, (_, d) in dev.items()))
+    with pytest.raises(changes.ChangeError, match="for environment 'dev', and this run is 'prod'"):
+        changes.apply_change({}, ANCHOR, change, ANCHOR, set(), env=ENV)
+    applied = inputs()
+    for f in (changes.FileChange(f"evals/harbor/envs/{ENV}/prices.yaml", "add", "120000", b"x\n"),
+              changes.FileChange(f"evals/harbor/envs/{ENV}/prices.yaml", "add", "100755", b"x\n"),
+              changes.FileChange(f"evals/harbor/envs/{ENV}/prices.yaml", "add", "100644", None),
+              changes.FileChange(f"evals/harbor/envs/{ENV}/prices.yaml", "rename", "100644", b"x\n")):
+        bad = changes.Change("c", ENV, (ANCHOR, changes.digest(applied)), (ANCHOR, "0" * 64), (f,))
+        with pytest.raises(changes.ChangeError, match="add, modify or delete; 100644, or 100755"):
+            changes.apply_change(applied, ANCHOR, bad, ANCHOR, set(), env=ENV)
+
+
+def test_a_file_where_the_inputs_need_a_folder_is_refused(changes):
+    """Built in memory, since no disk holds a file and a folder of one name: a tree that can't be written out is refused."""
+    applied = inputs(**{"evals/harbor/tasks/acme/fix/task.toml": b"x = 1\n"})
+    files = (changes.FileChange("evals/harbor/tasks/acme/fix/tests", "add", "100644", b"x\n"),
+             changes.FileChange("evals/harbor/tasks/acme/fix/tests/test_x.py", "add", "100644", b"x\n"))
+    new = {**applied, **{f.path: (f.mode, f.data) for f in files}}
+    change = changes.Change("c", ENV, (ANCHOR, changes.digest(applied)), (ANCHOR, changes.digest(new)), files)
+    with pytest.raises(changes.ChangeError, match="a file where the inputs need a folder: evals/harbor/tasks/acme/fix/tests"):
+        changes.apply_change(applied, ANCHOR, change, ANCHOR, set(), env=ENV)
 
 
 def test_apply_rechecks_every_path(changes):
@@ -291,7 +320,7 @@ def test_apply_rechecks_every_path(changes):
     change = changes.Change("c", ENV, (ANCHOR, changes.digest(applied)), (ANCHOR, "0" * 64),
                             (changes.FileChange("bundles/core/databricks.yml", "add", "100644", b"x\n"),))
     with pytest.raises(changes.ChangeError, match="paths a change set may not touch: bundles/core/databricks.yml"):
-        changes.apply_change(applied, ANCHOR, change, ANCHOR, set())
+        changes.apply_change(applied, ANCHOR, change, ANCHOR, set(), env=ENV)
 
 
 def test_ops_must_match_the_applied_inputs(changes, tmp_path):
@@ -300,11 +329,11 @@ def test_ops_must_match_the_applied_inputs(changes, tmp_path):
     with_prices = {**applied, f"evals/harbor/envs/{ENV}/prices.yaml": ("100644", b"p: 0\n")}
     with pytest.raises(changes.ChangeError, match="already an input"):
         changes.apply_change(with_prices, ANCHOR, change.__class__(change.id, ENV, (ANCHOR, changes.digest(with_prices)), change.tree,
-                                                                    change.files), ANCHOR, set())
+                                                                    change.files), ANCHOR, set(), env=ENV)
     gone = loaded(changes, tmp_path / "b", with_prices, {f"evals/harbor/envs/{ENV}/prices.yaml": None})
     with pytest.raises(changes.ChangeError, match="isn't an input"):
         changes.apply_change(applied, ANCHOR, gone.__class__(gone.id, ENV, (ANCHOR, changes.digest(applied)), gone.tree, gone.files),
-                             ANCHOR, set())
+                             ANCHOR, set(), env=ENV)
 
 
 def test_the_tree_digest_must_match_what_the_files_give(changes, tmp_path):
@@ -312,7 +341,7 @@ def test_the_tree_digest_must_match_what_the_files_give(changes, tmp_path):
     change = loaded(changes, tmp_path, applied, {f"config/{ENV}/kit.yaml": b"edited\n"})
     lying = change.__class__(change.id, ENV, change.base, (ANCHOR, "0" * 64), change.files)
     with pytest.raises(changes.ChangeError, match="don't give its tree digest"):
-        changes.apply_change(applied, ANCHOR, lying, ANCHOR, set())
+        changes.apply_change(applied, ANCHOR, lying, ANCHOR, set(), env=ENV)
 
 
 def test_required_inputs_stay(changes):
@@ -320,7 +349,7 @@ def test_required_inputs_stay(changes):
     change = changes.Change("c", ENV, (ANCHOR, changes.digest(applied)), (ANCHOR, "0" * 64),
                             (changes.FileChange(f"config/{ENV}/kit.yaml", "delete"),))
     with pytest.raises(changes.ChangeError, match="leaves out required inputs: kit.yaml"):
-        changes.apply_change(applied, ANCHOR, change, ANCHOR, set())
+        changes.apply_change(applied, ANCHOR, change, ANCHOR, set(), env=ENV)
 
 
 @pytest.mark.parametrize("path, release", [
@@ -332,7 +361,7 @@ def test_the_overlay_never_shadows_the_release(changes, tmp_path, path, release)
     applied = inputs()
     change = loaded(changes, tmp_path, applied, {path: b"x\n"})
     with pytest.raises(changes.ChangeError, match="shadow the release's own files"):
-        changes.apply_change(applied, ANCHOR, change, ANCHOR, release)
+        changes.apply_change(applied, ANCHOR, change, ANCHOR, release, env=ENV)
 
 
 def test_the_overlay_against_the_real_release_tree(changes, tmp_path):
@@ -388,7 +417,7 @@ def test_bundle_immutables_are_bundle_vars_reserved_keys(changes):
 # ---- overlaid Harbor YAML (the owner's allowlist) ----
 
 RELEASE = {"evals/harbor/tasks/cap-fix-median/task.toml", "evals/kit-tests/tasks/more-itertools/pr-1/task.toml",
-           "evals/harbor/suites/calibrated.yaml", "evals/harbor/suites/calibrated.profile.yaml"}
+           "evals/harbor/suites/calibrated.yaml", "evals/harbor/suites/calibrated.profile.yaml", "evals/kit-tests/suites/customer.yaml"}
 # Every kind of envs file is present, so a refused eval_suite is refused for its kind, not for naming nothing.
 OVERLAY = {"evals/harbor/tasks/acme/fix-1/task.toml", f"evals/harbor/envs/{ENV}/suites/own.yaml",
            f"evals/harbor/envs/{ENV}/suites/own.profile.yaml", f"evals/harbor/envs/{ENV}/prices.yaml",
@@ -421,6 +450,14 @@ def test_an_own_work_suite_passes(changes):
     ({"environment": {"type": "docker"}}, "environment has only force_build"),
     ({"environment": {"force_build": "yes"}}, "environment has only force_build"),
     (["tasks"], "a suite is a mapping"),
+    ({"tasks": 5}, "tasks is a list"),
+    ({"datasets": True}, "datasets is a list"),
+    ({1: "x", "a": 1}, "key 1 isn't allowed"),
+    ({"tasks": [{"name": "../.."}]}, "isn't <org>/<name>"),
+    ({"tasks": [{"name": "./x"}]}, "isn't <org>/<name>"),
+    ({"tasks": [{"name": "a/.."}]}, "isn't <org>/<name>"),
+    ({"datasets": [{"name": "../x"}]}, "datasets[0].name '../x' isn't a registry dataset or <org>/<name>"),
+    ({"datasets": [{"name": "a/b/c"}]}, "isn't a registry dataset or <org>/<name>"),
 ])
 def test_forbidden_suite_keys_are_refused_at_each_level(changes, doc, says):
     assert any(says in p for p in changes.check_suite(doc, OVERLAY, RELEASE)), changes.check_suite(doc, OVERLAY, RELEASE)
@@ -460,7 +497,10 @@ def test_profile_keys_are_the_gates(changes):
 
 
 @pytest.mark.parametrize("value, ok", [
-    ("suites/calibrated.yaml", True), (f"envs/{ENV}/suites/own.yaml", True), (f"envs/{ENV}/suites/../suites/own.yaml", True),
+    ("suites/calibrated.yaml", True), (f"envs/{ENV}/suites/own.yaml", True), ("../kit-tests/suites/customer.yaml", True),
+    # written plainly only: the gate's slot matches the suite string exactly (the verifier, #242)
+    (f"envs/{ENV}/suites/../suites/own.yaml", False), ("./suites/calibrated.yaml", False), ("suites//calibrated.yaml", False),
+    ("suites/calibrated.yaml/", False),
     ("https://example.invalid/s.yaml", False), ("file:suites/calibrated.yaml", False), ("s3://b/s.yaml", False),
     ("/evals/harbor/suites/calibrated.yaml", False), ("../../ops/x.yaml", False), ("suites/missing.yaml", False),
     ("envs/dev/suites/own.yaml", False), ("tasks/acme/fix-1/task.toml", False), ("suites\\calibrated.yaml", False), ("", False),
@@ -483,6 +523,7 @@ def test_eval_suite_rules_hold_on_their_own(changes):
     assert "is neither a release suite" in changes.check_eval_suite("suites/calibrated.profile.yaml", ENV, overlay, release)[0]
     assert "is neither a release suite" in changes.check_eval_suite(f"envs/{ENV}/prices.yaml", ENV, overlay, release)[0]
     assert "with no scheme" in changes.check_eval_suite("suites/a:b.yaml", ENV, overlay, release)[0]
+    assert "write 'suites/calibrated.yaml'" in changes.check_eval_suite("./suites/calibrated.yaml", ENV, overlay, release)[0]
     # a suite folder path is the release's alone: one the inputs list is never a target
     assert "names no suite in the release" in changes.check_eval_suite("suites/listed.yaml", ENV, overlay, release)[0]
 
@@ -571,8 +612,9 @@ def test_the_diff_flags_kit_yaml_suites_profiles_and_graders(changes):
             "bundles": {"evals": {"alert_email": "b@x", "session_reviewers": "a@x,b@x", "integrity_reviewers": "b@x"}}})
     assert changes.report(old, new, ENV, kit) == [
         f"modify config/{ENV}/kit.yaml [access changed: bundles.evals.integrity_reviewers (sees the passed eval trials with a "
-        "suspicious integrity finding, and the tool calls around it), bundles.evals.session_reviewers (sees the developer sessions the online review flags or samples, redacted "
-        "and cut), terraform.obs_readers] [environment values changed: bundles.evals.alert_email, warehouse_id]",
+        "suspicious integrity finding other than network, and the tool calls around each), bundles.evals.session_reviewers (sees the "
+        "transcripts (developers' prompts, tool calls and the agents' replies, redacted and cut) of the sessions the online review "
+        "flags or samples), terraform.obs_readers] [environment values changed: bundles.evals.alert_email, warehouse_id]",
         f"add {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts]",
         f"add {SUITE} [eval suite changed: what the eval Jobs run]",
         "add evals/harbor/tasks/acme/fix-1/environment/Dockerfile [grader changed: the task's environment, where a separate verifier "
@@ -580,7 +622,45 @@ def test_the_diff_flags_kit_yaml_suites_profiles_and_graders(changes):
         f"modify {TASK} [integrity scope changed: source_repo scopes upstream_fetch] [grader changed: the task's [verifier], "
         "[environment] or steps]",
     ]
-    assert changes.report(old, new, ENV)[0] == f"modify config/{ENV}/kit.yaml"  # without the parsed kit.yaml, no key flags
+    assert changes.report(old, new, ENV)[0] == f"modify config/{ENV}/kit.yaml [its keys aren't named: no parsed kit.yaml was given]"
+
+
+@pytest.mark.parametrize("key", ["terraform.admin_app_name", "terraform.extra_model_services",
+                                 "terraform.developer_owned_model_services", "bundles.admin.admin_user"])
+def test_more_keys_that_grant_access_are_flagged(changes, key):
+    scope, name = key.split(".", 1)
+    def doc(v):
+        return {"terraform": {name: v}} if scope == "terraform" else {"bundles": {"admin": {name.split(".")[-1]: v}}}
+    old = inputs()
+    new = {**old, f"config/{ENV}/kit.yaml": ("100644", b"changed\n")}
+    assert changes.report(old, new, ENV, (doc("a"), doc("b"))) == [f"modify config/{ENV}/kit.yaml [access changed: {key}]"]
+
+
+@pytest.mark.parametrize("before, after", [
+    (b"[verifier]\ntimeout_sec = 60\n", b"[verifier]\ntimeout_sec = 90\n"),
+    (b"[environment]\ncpus = 1\n", b"[environment]\ncpus = 2\n"),
+    (b'[[steps]]\nname = "a"\n', b'[[steps]]\nname = "b"\n'),
+    (b'multi_step_reward_strategy = "mean"\n', b'multi_step_reward_strategy = "min"\n'),
+])
+def test_each_grader_key_is_flagged(changes, before, after):
+    old = inputs(**{TASK: before})
+    assert changes.report(old, {**old, TASK: ("100644", after)}, ENV) == [
+        f"modify {TASK} [grader changed: the task's [verifier], [environment] or steps]"]
+
+
+def test_the_diff_lists_what_harbor_downloads_and_mode_changes(changes):
+    old = inputs(**{"evals/harbor/tasks/acme/fix-1/run.sh": b"#!/bin/sh\n"})
+    new = {**old, SUITE: ("100644", yaml.safe_dump({"tasks": [{"path": "tasks/acme/fix-1"}, {"name": "hello-world/hello-world"}],
+                                                    "datasets": [{"name": "terminal-bench", "version": "2.0"}, {"name": "x/y"}]}).encode()),
+           "evals/harbor/tasks/acme/fix-1/run.sh": ("100755", b"#!/bin/sh\n")}
+    assert changes.report(old, new, ENV, load_yaml=yaml.safe_load) == [
+        f"add {SUITE} [eval suite changed: what the eval Jobs run] [downloads from Harbor's registry what the change set doesn't hold, so "
+        "its task.toml isn't checked here: task hello-world/hello-world (latest), dataset terminal-bench (2.0), dataset x/y (latest)]",
+        "modify evals/harbor/tasks/acme/fix-1/run.sh [mode 100644 to 100755]",
+    ]
+    assert changes.report(old, new, ENV)[0] == f"add {SUITE} [eval suite changed: what the eval Jobs run]"  # no parser, no list
+    bad = {**new, SUITE: ("100644", b"tasks: [\n")}
+    assert changes.report(old, bad, ENV, load_yaml=yaml.safe_load)[0] == f"add {SUITE} [eval suite changed: what the eval Jobs run]"
 
 
 def test_kit_repo_counts_only_when_strictly_true(changes):

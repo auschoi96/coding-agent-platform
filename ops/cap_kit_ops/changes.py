@@ -43,15 +43,21 @@ IMMUTABLE = ("catalog", "workspace_host", "workspace_id", "account_id", "kit_fol
 # derived, never kit.yaml's.
 BUNDLE_IMMUTABLE = ("catalog", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
                     "trial_application_id", "trial_secret", "environment", "kit_commit")
-# kit.yaml keys that decide who can read or call what: the approver's diff calls them out.
+# kit.yaml keys that decide who can read or call what: the approver's diff calls them out. admin_app_name gives that app's SP the
+# catalog and cap_gateway (command_center.tf); the model-service lists decide who gets EXECUTE (main.tf); admin_user gets CAN_USE on the
+# command center (bundles/admin).
 ACCESS_KEYS = ("terraform.eval_job_deployers", "terraform.obs_readers", "terraform.eval_readers", "terraform.transcript_readers",
                "terraform.trace_readers", "terraform.trace_writers", "terraform.model_service_users", "terraform.secret_recorders",
-               "terraform.grant_policies", "terraform.trace_table", "terraform.trace_row_filter_function",
+               "terraform.grant_policies", "terraform.trace_table", "terraform.trace_row_filter_function", "terraform.admin_app_name",
+               "terraform.extra_model_services", "terraform.developer_owned_model_services", "bundles.admin.admin_user",
                "bundles.evals.session_reviewers", "bundles.evals.integrity_reviewers")
-# What the review queues' reviewers see, said in the flag so an approver knows what they grant (the owner's ask).
+# What the review queues' reviewers see, said in the flag so an approver knows what they grant (the owner's ask; session_review.py and
+# review.py).
 ACCESS_SEES = {
-    "bundles.evals.session_reviewers": "sees the developer sessions the online review flags or samples, redacted and cut",
-    "bundles.evals.integrity_reviewers": "sees the passed eval trials with a suspicious integrity finding, and the tool calls around it",
+    "bundles.evals.session_reviewers": "sees the transcripts (developers' prompts, tool calls and the agents' replies, redacted and cut) "
+                                       "of the sessions the online review flags or samples",
+    "bundles.evals.integrity_reviewers": "sees the passed eval trials with a suspicious integrity finding other than network, and the "
+                                         "tool calls around each",
 }
 CHANGE_JSON_MAX = 1 << 20
 # Overlaid Harbor YAML (the owner's allowlist): what the kit's shipped suites use, minus `user_agent`, which only release suites may
@@ -59,7 +65,8 @@ CHANGE_JSON_MAX = 1 << 20
 # Harbor imports code named by an import_path (harbor/models/trial/config.py).
 SUITE_KEYS = {"tasks", "datasets", "environment"}
 TASK_KEYS = {"path", "name"}  # one of them: Harbor refuses both ("Cannot set both 'path' and 'name'")
-HUB_NAME = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")  # a Harbor Hub package, <org>/<name>
+HUB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")  # a Harbor Hub package, <org>/<name>
+REGISTRY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # a dataset in Harbor's registry (no '/': harbor/models/job/config.py)
 DATASET_KEYS = {"name", "version", "task_names"}
 ENVIRONMENT_KEYS = {"force_build"}
 # gate.py load_profile's keys, kept equal by ops/tests.
@@ -79,9 +86,11 @@ Tree = dict[str, tuple[str, bytes]]  # path -> (git mode, bytes)
 
 
 def root_of(path: str, env: str) -> str | None:
-    """Which allowlisted root a path is under (config, envs, tasks or skills), or None. Plain relative segments only."""
+    """Which allowlisted root a path is under (config, envs, tasks or skills), or None. Plain relative segments only: no `.`, `..`, a
+    leading `-` (read as a flag by a tool), or a `.git` folder."""
     parts = path.split("/")
-    if path.startswith("/") or any(not SEGMENT.fullmatch(p) or p in (".", "..") for p in parts):
+    if path.startswith("/") or any(not SEGMENT.fullmatch(p) or p in (".", "..") or p.startswith("-") or p.lower() == ".git"
+                                   for p in parts):
         return None
     if parts[:2] == ["config", env] and len(parts) == 3 and parts[2] in REQUIRED:
         return "config"
@@ -217,7 +226,8 @@ def load_change(folder: Path, env: str) -> Change:
         total += size
         if total > CHANGE_MAX:
             raise ChangeError(f"the change set's files are more than {CHANGE_MAX} bytes; a change set is at most {CHANGE_MAX}")
-        data = source.read_bytes()
+        with source.open("rb") as handle:
+            data = handle.read(size + 1)
         if len(data) != size:
             raise ChangeError(f"{path} changed while it was read")
         if hashlib.sha256(data).hexdigest() != f["sha256"]:
@@ -237,14 +247,21 @@ def load_change(folder: Path, env: str) -> Change:
                   top.get("note", ""))
 
 
-def apply_change(applied: Tree, applied_release: str, change: Change, release: str, release_paths: set[str]) -> Tree:
-    """The inputs tree after the change, refused unless it starts from exactly what's applied and ends at exactly its `tree`, for
-    `release`, the release being deployed, whose own files are release_paths: an overlay path may never shadow one, nor add into a
-    task or skill folder the release already has (the release's own tasks and skills stay the release's)."""
+def apply_change(applied: Tree, applied_release: str, change: Change, release: str, release_paths: set[str], *, env: str) -> Tree:
+    """The inputs tree after the change, refused unless it's for environment `env` and starts from exactly what's applied and ends at
+    exactly its `tree`, for `release`, the release being deployed, whose own files are release_paths: an overlay path may never shadow
+    one, nor add into a task or skill folder the release already has (the release's own tasks and skills stay the release's). Every
+    path, op and mode is checked again here, so a Change built without load_change gets the same rules."""
+    if change.env != env:
+        raise ChangeError(f"the change is for environment {change.env!r}, and this run is {env!r}")
     if change.tree[0] != release:
         raise ChangeError(f"the change is for release {change.tree[0][:12]}, and this run deploys {release[:12]}")
-    if bad := sorted(f.path for f in change.files if root_of(f.path, change.env) is None):
+    if bad := sorted(f.path for f in change.files if root_of(f.path, env) is None):
         raise ChangeError(f"paths a change set may not touch: {', '.join(bad[:5])}")
+    for f in change.files:
+        if f.op not in OPS or f.op != "delete" and (f.mode not in MODES or (f.mode == "100755" and root_of(f.path, env) != "tasks")
+                                                    or not isinstance(f.data, bytes)):
+            raise ChangeError(f"{f.path}: op {f.op!r}, mode {f.mode!r}: add, modify or delete; 100644, or 100755 for a task's scripts")
     if change.base[0] != applied_release:
         raise ChangeError(f"rebase: the change was drafted on release {change.base[0][:12]}, and this environment runs "
                           f"{applied_release[:12]}")
@@ -260,10 +277,13 @@ def apply_change(applied: Tree, applied_release: str, change: Change, release: s
             del new[f.path]
         else:
             new[f.path] = (f.mode, f.data)
-    missing = [r for r in REQUIRED if f"config/{change.env}/{r}" not in new]
+    missing = [r for r in REQUIRED if f"config/{env}/{r}" not in new]
     if missing:
         raise ChangeError(f"the change leaves out required inputs: {', '.join(missing)}")
-    if clash := overlay_clashes(set(new), release_paths, change.env):
+    folders = {"/".join(p.split("/")[:i]) for p in new for i in range(1, p.count("/") + 1)}
+    if both := sorted(set(new) & folders):
+        raise ChangeError(f"a file where the inputs need a folder: {', '.join(both[:5])}")
+    if clash := overlay_clashes(set(new), release_paths, env):
         raise ChangeError(f"the inputs would shadow the release's own files: {', '.join(clash[:5])}")
     if digest(new) != change.tree[1]:
         raise ChangeError("the change's files don't give its tree digest: change.json and files/ disagree")
@@ -339,8 +359,15 @@ def check_suite(doc, overlay: set[str], release_paths: set[str]) -> list[str]:
         return ["a suite is a mapping"]
     problems = [f"key {k!r} isn't allowed in an overlaid suite" + (" (only the release's own suites may have a simulated user)"
                                                                      if k == "user_agent" else "")
-                for k in sorted(set(doc) - SUITE_KEYS)]
-    for i, t in enumerate(doc.get("tasks") or []):
+                for k in sorted(set(doc) - SUITE_KEYS, key=repr)]
+    tasks, datasets = doc.get("tasks") or [], doc.get("datasets") or []
+    if not isinstance(tasks, list):
+        problems.append("tasks is a list")
+        tasks = []
+    if not isinstance(datasets, list):
+        problems.append("datasets is a list")
+        datasets = []
+    for i, t in enumerate(tasks):
         if not isinstance(t, dict) or set(t) - TASK_KEYS or len(set(t) & TASK_KEYS) != 1:
             problems.append(f"tasks[{i}] has a path or a name (a Harbor Hub package, <org>/<name>), not both, and nothing else")
             continue
@@ -348,13 +375,13 @@ def check_suite(doc, overlay: set[str], release_paths: set[str]) -> list[str]:
             problems.append(f"tasks[{i}].name {t['name']!r} isn't <org>/<name>")
         if "path" in t and (why := _task_path(t["path"], overlay, release_paths)):
             problems.append(f"tasks[{i}].path {why}")
-    if "tasks" in doc and not isinstance(doc["tasks"], list):
-        problems.append("tasks is a list")
-    for i, d in enumerate(doc.get("datasets") or []):
+    for i, d in enumerate(datasets):
         if not isinstance(d, dict) or set(d) - DATASET_KEYS or not isinstance(d.get("name"), str) \
                 or not isinstance(d.get("version", ""), str) \
                 or not (isinstance(d.get("task_names", []), list) and all(isinstance(n, str) for n in d.get("task_names", []))):
             problems.append(f"datasets[{i}] has only a name, a version and a list of task_names, all text")
+        elif not (REGISTRY_NAME.fullmatch(d["name"]) or HUB_NAME.fullmatch(d["name"])):
+            problems.append(f"datasets[{i}].name {d['name']!r} isn't a registry dataset or <org>/<name>")
     env = doc.get("environment")
     if env is not None and (not isinstance(env, dict) or set(env) - ENVIRONMENT_KEYS
                             or not isinstance(env.get("force_build", False), bool)):
@@ -375,6 +402,9 @@ def check_eval_suite(value, env: str, overlay: set[str], release_paths: set[str]
     profile, accepted.yaml or prices.yaml, which Harbor would read as a job config). check_inputs checks an own-work suite itself."""
     if not isinstance(value, str) or not value or ":" in value or value.startswith("/") or "\\" in value:
         return [f"eval_suite {value!r} is a relative path from evals/harbor, with no scheme"]
+    if value != posixpath.normpath(value):
+        # The gate's slot (gate.py) matches the suite string exactly, so `./suites/x.yaml` would start a slot with no baseline.
+        return [f"eval_suite {value!r} isn't written plainly: write {posixpath.normpath(value)!r}, the form the gate's slot matches"]
     resolved = posixpath.normpath(posixpath.join(CODE_DIR, value))
     parts = resolved.split("/")
     release_suite = any(resolved.startswith(r) for r in SUITE_ROOTS) and resolved.endswith(".yaml") \
@@ -441,17 +471,30 @@ def _flat(doc, prefix: str = "") -> dict:
     return out
 
 
-def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | None = None) -> list[str]:
+def _remote(doc) -> list[str]:
+    """A suite's tasks and datasets that Harbor downloads, which the change set doesn't hold: `<name> (<version>)`, or `(latest)`."""
+    if not isinstance(doc, dict):
+        return []
+    out = [f"task {t['name']} (latest)" for t in doc.get("tasks") or [] if isinstance(t, dict) and isinstance(t.get("name"), str)]
+    out += [f"dataset {d['name']} ({d.get('version') or 'latest'})" for d in doc.get("datasets") or []
+            if isinstance(d, dict) and isinstance(d.get("name"), str)]
+    return out
+
+
+def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | None = None, load_yaml=None) -> list[str]:
     """The diff an approver reads: each changed path with its op, and a flag for each change they mustn't miss. kit_yaml is the old
-    and new kit.yaml, parsed (cap-deploy's, through Terraform), so its changed keys are named."""
+    and new kit.yaml, parsed (cap-deploy's, through Terraform), so its changed keys are named; load_yaml (yaml.safe_load) lets a
+    changed own-work suite list what Harbor would download for it."""
     lines = []
     for path in sorted(set(applied) | set(new)):
         old, cur = applied.get(path), new.get(path)
         if old == cur:
             continue
         op = "add" if old is None else "delete" if cur is None else "modify"
-        flags = []
-        if path == f"config/{env}/kit.yaml" and kit_yaml:
+        flags = [f"mode {old[0]} to {cur[0]}"] if old and cur and old[0] != cur[0] else []
+        if path == f"config/{env}/kit.yaml" and not kit_yaml:
+            flags.append("its keys aren't named: no parsed kit.yaml was given")
+        elif path == f"config/{env}/kit.yaml":
             o, n = _flat(kit_yaml[0]), _flat(kit_yaml[1])
             changed = sorted(k for k in set(o) | set(n) if o.get(k) != n.get(k))
             if access := [k for k in changed if k in ACCESS_KEYS]:
@@ -472,6 +515,13 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
             flags.append("verdict profile changed: its margin, kind, anchors and canaries decide verdicts")
         elif path.startswith(f"evals/harbor/envs/{env}/") and path.endswith(".yaml"):
             flags.append("eval suite changed: what the eval Jobs run")
+            try:
+                remote = _remote(load_yaml(cur[1].decode("utf-8"))) if load_yaml and cur else []
+            except Exception:  # check_inputs names a suite that isn't YAML
+                remote = []
+            if remote:
+                flags.append("downloads from Harbor's registry what the change set doesn't hold, so its task.toml isn't checked here: "
+                             + ", ".join(remote))
         elif path.startswith("skills/"):
             flags.append("skill changed: developers' agents run it once it's published")
         elif path.startswith("evals/harbor/tasks/"):
