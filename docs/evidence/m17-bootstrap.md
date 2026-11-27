@@ -1437,3 +1437,44 @@ Scratch files: `~/.cap-dev/tmp/m17/nbremove-proof/` (`proof.sh`, `reattach.sh`, 
      release H.**
 
   Token scans: 0 token-like strings in each of H's four cap-deploy logs.
+
+## Clean room 4a follow-up 4: pre-flight 6 on a re-run
+**Claim:** after this environment's finished install, pre-flight 6 no longer advises saving the published coding-agent config
+"before step 4 replaces it" (4a log row 16). At that point the config is the install's, unless someone has published another since.
+
+**What it does:**
+- **The OK case:** check 6's second line reads this environment's install record (the same `install_of` as check 3's #188
+  exemption), but only when a config is published.
+  - The record must be one cap-deploy reads (`cap_deploys_record`), and **finished**. Its final plan had no changes, so the kit's
+    config was the published one then.
+  - The line then reads OK: "published: this install's, unless someone has published another since", naming the record, its
+    release and its finish time. The doc's "save it first" words aren't shown.
+- **The INFO case** ("published: step 4 replaces it" and the doc's words, as before):
+  - no record (with no note, as on a first install);
+  - a started install, whether or not Terraform's apply has started. Each gets a note naming the record and why;
+  - another environment's record (noted);
+  - a record cap-deploy wouldn't read (noted).
+- **Why not `terraform_apply_started_at`** (the verifier, #230): cap-deploy writes it before the apply. A failed apply leaves
+  someone else's config imported but not replaced, and an OK there would drop the advice just before the next run replaces it.
+- **The doc:** `docs/prerequisites.md` row 6 says so. The block can't tell, and still prints "step 4 replaces it". `preflight()`'s
+  docstring lists check 6 among its departures from the block.
+
+**Tests (`ops/tests/test_bootstrap.py`, 8 new; 528 ops tests pass):**
+- seven record cases: finished with the field, finished without it, started with the field set, started with it null, a malformed
+  field, another environment's, and none;
+- nothing published: no extra record read (check 3's only).
+
+**14 of 14 mutants killed**, across the two rounds:
+- any status read as OK;
+- the record check, the note, or the hedge dropped;
+- a note on no record;
+- the apply's time shown;
+- the record read before the config;
+- OK left as INFO;
+- the first round's six.
+
+**Not proved in a workspace yet.** The next `check` on `harness-sandbox-test` (its record finished at 2026-11-27T03:17:23Z),
+with a release that has this change, should read row 6 OK.
+
+**Dropped from the same follow-up:** the developer page "nit" (4a re-run log row 1). The rendered page does arrive with its three
+values filled in, as its first paragraph says.
