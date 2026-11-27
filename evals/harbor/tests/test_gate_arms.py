@@ -297,7 +297,8 @@ def test_prices_flag_supports_absolute_paths_and_falls_back_to_code_dir(monkeypa
     (code_dir / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
     out, _ = arms_run(monkeypatch, capsys, argv=("--print-only", "--code-dir", str(code_dir), "--prices", str(ok_prices)))
     assert "provisional pick: job-2" in out and "provisional until PR-K" not in out and "$0.00" in out
-    assert "estimate at list DBU rates before any negotiated discount" in out
+    assert "kind: fitted rows are estimates at Databricks list DBU rates before any negotiated discount" in out
+    assert "kind: list rows are per each row's source" in out
     # Confirm JSON report includes card.comparison & card.arm on both arms.
     reports = []
     for chunk in out.split("\nprint-only: "):
