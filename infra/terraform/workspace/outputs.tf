@@ -78,7 +78,7 @@ output "killed_model_services" {
   }
   precondition {
     condition     = local.kit_trace_view_days_ok
-    error_message = "${local.kit_path}: terraform.trace_view_days must be a whole number of days, 1 or more."
+    error_message = "${local.kit_path}: terraform.trace_view_days must be a whole number of days, from 1 to 365."
   }
   precondition {
     condition     = length(local.kit_policy_problems) == 0
@@ -91,8 +91,8 @@ output "killed_model_services" {
     error_message = "${local.kit_path}: terraform.trace_writers can read every trace row unless a row filter hides them: set terraform.trace_row_filter_function (see the README, 'Trace row filter')."
   }
   precondition {
-    condition     = length(split(".", local.kit.trace_table)) == 3
-    error_message = "${local.kit_path}: terraform.trace_table is a full table name, <catalog>.<schema>.<table>."
+    condition     = length(local.kit_sql_problems) == 0
+    error_message = "${local.kit_path}: ${join("; ", local.kit_sql_problems)}. These go into the views' SQL, so only plain names and numbers can."
   }
   precondition {
     condition     = !strcontains(local.kit.sensitive_tool_pattern, "'") && !strcontains(local.kit.sensitive_tool_pattern, "\\")

@@ -403,3 +403,84 @@ run "neither_the_secret_nor_a_token_is_refused" {
   }
   expect_failures = [var.ci_token]
 }
+
+# Values rendered into the views' SQL as cap-ci must be plain names or numbers (kit_sql_patterns): the catalog and the trace table
+# unquoted, the workspace ID in a string literal. A trace table that only had two dots used to pass.
+run "trace_table_with_sql_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-trace-table-sql.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+# A backticked part names a catalog SQL can't take bare (a hyphen), as it could before; the notebook still takes plain names only.
+run "trace_table_with_a_backticked_part_plans" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-trace-table-backticked.yaml"
+  }
+  assert {
+    condition     = strcontains(databricks_sql_table.agent_turns.view_definition, "FROM `my-cat`.default.unity_gateway_otel_spans") && length(local.kit_sql_problems) == 0
+    error_message = "A backticked trace-table part should plan and reach the view as one name."
+  }
+}
+
+run "trace_table_with_a_stray_backtick_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-trace-table-stray-backtick.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "trace_table_with_a_hyphen_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-trace-table-hyphen.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "trace_table_of_four_parts_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-trace-table-four-parts.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "catalog_with_sql_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-catalog-sql.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "workspace_id_with_sql_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-workspace-id-sql.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "trace_view_days_at_most_365" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-view-days-too-many.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "trace_view_days_of_365_plans" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-view-days-365.yaml"
+  }
+  assert {
+    condition     = strcontains(databricks_sql_table.agent_turns.view_definition, "INTERVAL 365 DAYS") && length(local.kit_sql_problems) == 0
+    error_message = "trace_view_days 365 should plan and reach the views."
+  }
+}

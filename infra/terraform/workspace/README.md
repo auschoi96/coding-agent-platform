@@ -30,7 +30,9 @@ Below, `terraform.<key>` is a key under `terraform:` in that file.
 
 The plan fails, naming the file and the key, when a required key is missing, a key is unknown (a typo), a value is unquoted or has the
 wrong type, or one of the rules on `trace_writers`, `trace_table`, `sensitive_tool_pattern`, `grant_policies` and `secret_recorders` breaks
-(the preconditions in `outputs.tf`). `terraform test -filter=tests/kit.tftest.hcl` checks each case against the files in `tests/fixtures/`
+(the preconditions in `outputs.tf`). The values the views' SQL names must be plain: the catalog letters, digits and underscores, the
+workspace ID digits, `trace_table` three such parts (or a backticked part, such as `` `my-cat` ``), and `trace_view_days` 1 to 365.
+`modules/bundle-vars` applies the same to the catalog and to the alert thresholds a bundle's SQL uses. `terraform test -filter=tests/kit.tftest.hcl` checks each case against the files in `tests/fixtures/`
 with mock providers (after `terraform init -backend=false`), and config-check also plans every `config/*/kit.yaml` that way.
 
 **Bootstrap.** The kit's service principals come first, from the admin (`cap-ci`, `cap-probe`, `cap-eval`, `cap-trial`, and

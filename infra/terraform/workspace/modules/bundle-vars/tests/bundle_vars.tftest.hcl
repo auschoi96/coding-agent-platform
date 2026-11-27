@@ -363,3 +363,36 @@ run "a_commit_that_is_not_a_full_sha_is_refused" {
     error_message = "A short or empty commit is refused: ${join("; ", output.problems)}"
   }
 }
+
+# Values that go into an alert's SQL (query_text, run as cap-ci): the catalog must be a plain name and the thresholds bare numbers
+# (sql_catalog, sql_numbers). A threshold carrying SQL would run in the alert, whose mail sends the rows.
+run "values_that_would_change_an_alerts_sql_are_named" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-sql-values.yaml"
+  }
+  assert {
+    condition = toset(output.problems) == toset(concat(
+      [for b in ["admin", "core", "evals", "telemetry"] : "bundles/${b} catalog is \"prod--\": it goes into SQL unquoted, so it must be a name of letters, digits and underscores"],
+      ["bundles/evals canary_missing_hours is \"0 HOURS OR true UNION ALL SELECT 1 --\": it goes into an alert's SQL, so it must be a number such as 6 or 0.99"],
+    ))
+    error_message = "Only the catalog and the SQL-carrying threshold are named, and the numbers (48, 0.99, 14.4, 60000) pass: ${join("; ", output.problems)}"
+  }
+}
+
+run "plain_numbers_and_names_pass" {
+  command = plan
+  variables {
+    config_file      = "tests/fixtures/config-empty.json"
+    kill_switch_file = "tests/fixtures/kill-switch-empty.json"
+    environment      = "prod"
+    kit_file         = "tests/fixtures/kit-prod.yaml"
+  }
+  assert {
+    condition     = output.problems == []
+    error_message = "A plain catalog and no thresholds plan clean: ${join("; ", output.problems)}"
+  }
+}

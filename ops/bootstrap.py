@@ -122,7 +122,12 @@ SHOWN_CHANGES = 5  # a step's change keys shown, the rest counted
 INPUT_FILES = ["kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json"]
 KIT_SERVICES = re.compile(r"[.]cap_gateway[.]coding_(default|fast|codex)$")  # the quickstart's jq filter: the kit's three services
 KILL_SWITCH = b'{\n  "killed_model_services": []\n}\n'  # dev's file, empty: no service of a new environment is killed
-TABLE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+# The catalog and the trace table go into the kit's views' SQL unquoted, as cap-ci: plain names only. Terraform's kit_sql_patterns
+# (infra/terraform/workspace/kit.tf) are these, plus a backticked trace-table part, which the notebook refuses since it splits the
+# name for its grants and its system-catalog check. ops/tests keeps them in step, so a name the notebook accepts the plan accepts.
+NAME = r"[A-Za-z0-9_]+"
+CATALOG = re.compile(NAME)
+TABLE = re.compile(rf"{NAME}\.{NAME}\.{NAME}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 # docs/prerequisites.md's pre-flight block: its checks, and the lists it loops over (a test keeps these equal to the block's)
 CHECKS = tuple(range(1, 17))
@@ -1212,8 +1217,11 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
     catalog, anchor, env, trace = widgets["catalog"], widgets["release"], widgets["env"], widgets["trace_table"]
     if not ENVIRONMENT.fullmatch(env):
         raise Stop(f"environment {env!r}: a lowercase letter, then lowercase letters, digits and hyphens, at most 40 characters")
+    if not CATALOG.fullmatch(catalog):
+        raise Stop(f"catalog {catalog!r}: the kit's catalog is a name of letters, digits and underscores, since its views name it in SQL")
     if trace and not TABLE.fullmatch(trace):
-        raise Stop(f"trace_table {trace!r}: it's <catalog>.<schema>.<table>")
+        raise Stop(f"trace_table {trace!r}: it's <catalog>.<schema>.<table>, each a name of letters, digits and underscores, since the "
+                   "kit's views name it in SQL")
     if trace and trace.split(".")[0].lower() == "system":
         raise Stop(f"trace_table {trace!r} is in the system catalog: it's the table the workspace's tracing writes to, in a catalog of yours "
                    "or your org's")

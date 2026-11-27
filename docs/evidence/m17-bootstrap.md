@@ -1481,3 +1481,79 @@ with a release that has this change, should read row 6 OK.
 
 **Dropped from the same follow-up:** the developer page "nit" (4a re-run log row 1). The rendered page does arrive with its three
 values filled in, as its first paragraph says.
+
+## kit.yaml values rendered into SQL must be plain names or numbers (2026-11-27, the owner's ask, from PR-10's consumer list)
+**The hole on main:** some kit.yaml values go into SQL that runs as cap-ci:
+- **the views' SQL** (`t0/`, `traces/` and `eval_results/*.sql.tftpl`): the catalog and `terraform.trace_table` as unquoted
+  identifiers, and the workspace ID inside a string literal. Only `trace_table` had a check, "exactly two dots", so
+  `cat.sch.tbl/**/UNION/**/SELECT/**/1` passed, and so would a catalog holding `--`;
+- **the alerts' SQL** (the verifier, #238): bundle values from kit.yaml's `bundles:` go unquoted into `query_text` in
+  `bundles/telemetry` and `bundles/evals` `resources/alerts.yml`. That's the catalog and thirteen thresholds, checked only for being one
+  line. With no `run_as`, an alert runs as its owner, cap-ci. Its mail sends the query's rows, so a threshold such as
+  `"0 HOURS OR true UNION ALL SELECT …"` would mail anything cap-ci can read.
+
+**The fix:**
+- **Terraform's views** (`kit.tf` `kit_sql_patterns`, one precondition in `outputs.tf`) refuse before any apply:
+  - a catalog that isn't `^[A-Za-z0-9_]+$`;
+  - a workspace ID that isn't digits;
+  - a trace table that isn't three parts, each `[A-Za-z0-9_]+` or backticked with no backtick or newline inside. A backticked part
+    is SQL's own quoting, and main could already name `` `my-cat`.s.t ``; the owner's spec keeps it.
+
+  The raw kit.yaml value is checked, so a missing key is named once, by its own check, not again through its placeholder.
+- **`trace_view_days`** is now 1 to 365.
+- **`sensitive_tool_pattern`** keeps its existing refusal of `'` and `\`, rather than escaping. It goes into an `RLIKE` string
+  literal, where a backslash is regex syntax too, so an escape can't be both safe and meaningful.
+- **The alerts** (`modules/bundle-vars`): `sql_catalog` and `sql_numbers` name a problem, which cap-deploy and CI refuse before any
+  stage, for a catalog that isn't a plain name and for any of the thirteen thresholds that isn't a bare number (`^[0-9]+([.][0-9]+)?$`).
+  A bundle's own defaults are the kit's and aren't checked.
+- **The notebook** (`ops/bootstrap.py` `NAME`, `CATALOG`, `TABLE`) refuses a catalog or trace table that isn't plain names, with a
+  STOP before the admin check, the catalog lookup and its first write. It takes no backticks, since it splits the name for its grants,
+  its confirm word and its `system`-catalog check, which `` `system`.ai.x `` would slip past (the plan keeper).
+- **Kept in step by tests:**
+  - the notebook's patterns, Terraform's and bundle-vars' (`test_the_notebooks_name_patterns_are_terraforms`);
+  - `sql_numbers` against every `${var.x}` the alerts' `query_text` uses (`test_bundle_vars_checks_every_variable_an_alerts_sql_uses`).
+- **The adopter docs** name the rule: `docs/prerequisites.md`'s catalog and trace-table rows, the quickstart's `KIT_CATALOG` and
+  `KIT_TRACE_TABLE`, and `infra/terraform/workspace/README.md`.
+
+**Every SQL-bound value found, and whether it's covered:**
+- **Covered:**
+  - the catalog (views, alerts, the Genie space, the eval Jobs' argv);
+  - the workspace ID;
+  - the trace table;
+  - `trace_view_days`;
+  - `sensitive_tool_pattern`;
+  - the thirteen alert thresholds: `canary_missing_hours`, `eval_alert_window_hours`, `fast_burn_factor`, `infra_error_min_trials`,
+    `infra_error_rate_max`, `min_requests_fast`, `min_requests_slow`, `runaway_requests_per_hour`, `session_alert_loop_rate_max`,
+    `slow_burn_factor`, `success_slo`, `ttfb_p95_ms`, `usage_freshness_minutes`. The verifier's second round found `ttfb_p95_ms`,
+    which a `[a-z_]` scan had missed for its digits; the test now matches digits too and refuses a `query_text` that isn't a `|`
+    block.
+- **Not SQL that cap-ci runs:**
+  - `trace_row_filter_function` and the ABAC policies' `when_condition` are API fields;
+  - the command center's queries pass the catalog as a parameter (`IDENTIFIER(:catalog)`) and run as the signed-in admin;
+  - the dashboards hold no `${…}`;
+  - alerts' `display_name`, `custom_description`, emails, crons, pause states and warehouse IDs are API fields.
+- **Not audited here:** the eval Jobs' other argv values (reviewers, versions, the suite path) reach kit Python, and none was seen
+  in SQL text. The suite path is PR-10's.
+
+**Tests:**
+- **Terraform:** 52 runs in `tests/kit.tftest.hcl` pass. They include a backticked hyphenated part that plans and reaches the view,
+  and a stray backtick that's refused. Each bad fixture's message was read once by hand, each failing on its own check; a missing or
+  empty kit.yaml gets no second message. Dev's `config/dev/kit.yaml` passes (`env_kit.tftest.hcl`).
+- **bundle-vars:** 20 runs pass, including the catalog and a SQL-carrying threshold named exactly, with 48, 0.99, 14.4 and 60000 passing.
+- **The notebook:** five refusals that stop before the admin check and the catalog lookup, the patterns test, and the alert-variable
+  test. 545 ops tests pass.
+- **16 of 16 mutants killed** over three rounds (the last, `ttfb_p95_ms` left out of the list):
+  - each Terraform pattern made permissive;
+  - the backticked part taking anything;
+  - the bound dropped;
+  - the precondition dropped;
+  - a threshold left out of `sql_numbers`;
+  - the numbers and the bundle-vars catalog unchecked, or given hyphens;
+  - the notebook's catalog check dropped (it first survived, because the catalog lookup's own stop matched the old message);
+  - the notebook's patterns given hyphens.
+
+**Proof:**
+- **4a's stored kit.yaml passes:** `harness-sandbox-test`'s `releases/config/prod/kit.yaml` was read, not applied, and planned as a
+  scratch fixture, removed afterwards. Its catalog is `harness_sandbox_test_catalog`, its workspace ID `7474655965767547`, its trace
+  table `uaigw_shared_traces.traces.unity_gateway_otel_spans`, and it sets no thresholds.
+- **Dev's plan:** the PR's terraform-workspace plan reads "No changes".
