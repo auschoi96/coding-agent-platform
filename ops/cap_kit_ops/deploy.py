@@ -456,7 +456,7 @@ def change_counts(changes: dict[str, str | None]) -> tuple[dict[str, int], list[
 
 def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner,
                     mode: str = "plan", dry_run: bool = False, record_at: str | None = None, release: str | None = None,
-                    record: dict | None = None, catalog: str | None = None) -> bool:
+                    record: dict | None = None, catalog: str | None = None, tally: dict | None = None) -> bool:
     """infra/terraform/workspace against the environment's state: init, plan -out, show -json. In bootstrap mode it goes on:
     - **the plan may only create** (or read a data source, or leave a resource alone): the state is a new environment's, so an update,
       delete, replace or forget means it isn't. They're refused before the apply, by address;
@@ -688,6 +688,10 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
     changes = show("summary", plan_file)
     if changes is None:
         return False
+    if tally is not None:  # the bootstrap's ci_runs row: what this plan would do, in Terraform's own add/change/destroy terms
+        counts, _ = change_counts(changes)
+        tally.update(add=counts.get("create", 0) + counts.get("replace", 0), change=counts.get("update", 0),
+                     delete=counts.get("delete", 0) + counts.get("replace", 0))
     users = planned_catalog_users(planned["summary"])
     if not catalog:
         refuse("the kit catalog can't be read from bundles/core's variables, so USE_CATALOG on it can't be checked")
@@ -1096,6 +1100,45 @@ def job_run_check(client, a) -> int:
     return job_id
 
 
+CI_RUNS_INSERT = (
+    "INSERT INTO IDENTIFIER(:tbl) (recorded_at, workflow, job, run_id, run_attempt, event, ref, commit_sha, conclusion, plan_add, "
+    "plan_change, plan_delete, url) SELECT current_timestamp(), 'cap-deploy', :job, :run, NULL, 'job_run', :ref, :sha, :con, "
+    "CAST(NULLIF(:add, '') AS INT), CAST(NULLIF(:change, '') AS INT), CAST(NULLIF(:del, '') AS INT), :url")
+
+
+def record_ci_run(client, catalog: str | None, warehouse: str | None, env: str, release: str, commit: str, host: str,
+                  job_id, job_run: str | None, conclusion: str, tally: dict) -> None:
+    """The command center's Latest deploys card (clean room 4a): one cap_obs.ci_runs row for this bootstrap run, the way
+    .github/actions/record-ci-run writes CI's. Written once Terraform's stage has started, since it makes the table; a run that fails
+    before then has no row, only the Job's run history. Never a stop: a failed write is a warning step, and the run's own result
+    stands. The row holds the run's ID and URL, the release and commit, the conclusion and Terraform's plan counts: no token, host
+    secret or run parameter."""
+    if not catalog or not warehouse:
+        say("ci_run", ok=False, reason="the catalog or kit.yaml's warehouse_id isn't in the values: no ci_runs row")
+        return
+    params = {"tbl": f"`{catalog}`.cap_obs.ci_runs", "job": f"cap-deploy-{env}", "run": str(job_run or ""),
+              "ref": f"release {release[:12]}", "sha": commit, "con": conclusion,
+              "add": "" if tally.get("add") is None else str(tally["add"]),
+              "change": "" if tally.get("change") is None else str(tally["change"]),
+              "del": "" if tally.get("delete") is None else str(tally["delete"]),
+              "url": f"{host.rstrip('/')}/jobs/{job_id}/runs/{job_run}" if job_id and job_run else ""}
+    try:
+        reply = client.api_client.do("POST", "/api/2.0/sql/statements", body={
+            "warehouse_id": warehouse, "statement": CI_RUNS_INSERT, "wait_timeout": "30s",
+            "parameters": [{"name": k, "value": v, "type": "STRING"} for k, v in params.items()]}) or {}
+    except Exception as error:  # the class only: an SDK error's text can carry a response body
+        say("ci_run", ok=False, reason=f"the ci_runs row wasn't written: {type(error).__name__}")
+        return
+    status = reply.get("status") or {}
+    state = status.get("state")
+    if state == "SUCCEEDED":
+        say("ci_run", ok=True, conclusion=conclusion, table=params["tbl"])
+    elif state in ("PENDING", "RUNNING"):
+        say("ci_run", ok=True, conclusion=conclusion, note=f"the insert is still {state.lower()} after 30 s; it may land later")
+    else:
+        say("ci_run", ok=False, reason=f"the ci_runs row wasn't written: {state} {(status.get('error') or {}).get('error_code') or ''}".strip())
+
+
 def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=download, tools: dict | None = None,
          work_root: Path | None = None, built_for: str | None = None) -> int:
     a = parse(argv)
@@ -1203,23 +1246,37 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             if a.mode == "bootstrap" else None
 
         stages_run = [s for s in STAGES if s in stages]
-        for bundle in stages_run:
-            if bundle == "terraform":
-                if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode, record_at=record_at,
-                                       release=a.release, catalog=values["vars"].get("core", {}).get("catalog")):
-                    say("done", ok=False, failed="terraform")
+        tally: dict = {}  # Terraform's plan counts, and "reached" once its stage starts: from then on cap_obs.ci_runs may exist
+
+        def stages_done() -> int:
+            for bundle in stages_run:
+                if bundle == "terraform":
+                    tally["reached"] = True
+                    if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode, record_at=record_at,
+                                           release=a.release, catalog=values["vars"].get("core", {}).get("catalog"), tally=tally):
+                        say("done", ok=False, failed="terraform")
+                        return 1
+                    continue
+                failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work,
+                                      runner)
+                if not failed and a.mode == "bootstrap" and bundle == "admin":
+                    failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
+                if failed:
+                    say("done", ok=False, failed=failed)
                     return 1
-                continue
-            failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner)
-            if not failed and a.mode == "bootstrap" and bundle == "admin":
-                failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
-            if failed:
-                say("done", ok=False, failed=failed)
+            if record_at and stages_run == STAGES and not finish_record(client, record_at, a.release):
+                say("done", ok=False, failed="install_record")
                 return 1
-        if record_at and stages_run == STAGES and not finish_record(client, record_at, a.release):
-            say("done", ok=False, failed="install_record")
-            return 1
-        say("done", ok=True, commit=commit, target=target)
-        return 0
+            say("done", ok=True, commit=commit, target=target)
+            return 0
+
+        rc = 1  # a refusal (SystemExit) inside a stage leaves it a failure
+        try:
+            rc = stages_done()
+            return rc
+        finally:
+            if a.mode == "bootstrap" and tally.get("reached"):
+                record_ci_run(client, values["vars"].get("core", {}).get("catalog"), values["vars"].get("telemetry", {}).get("warehouse_id"),
+                              a.env, a.release, commit, host, job_id, a.job_run, "success" if rc == 0 else "failure", tally)
     finally:
         shutil.rmtree(work, ignore_errors=True)
