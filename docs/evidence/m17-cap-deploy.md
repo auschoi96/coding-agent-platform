@@ -1525,92 +1525,130 @@ workspace. 10b wires it into cap-deploy's plan mode; PR-2b's apply mode applies 
 
 **What it holds:**
 - **The allowlist** (`root_of`), for environment `<env>`:
-  - `config/<env>/**`, but never `identities.json`;
-  - `evals/harbor/envs/<env>/**`, with `accepted.yaml` and `prices.yaml`, the gate's per-environment inputs (prices live here, the
-    owner's call);
+  - `config/<env>/`: exactly the four inputs. `REQUIRED` equals cap-deploy's `INPUTS`, and every name in its `NOT_INPUTS`
+    (`identities.json`) is refused, by a test;
+  - `evals/harbor/envs/<env>/`: exactly `accepted.yaml` and `prices.yaml`, the gate's per-environment inputs, plus own-work suites
+    `suites/<name>.yaml` and their profiles `suites/<name>.profile.yaml`. A suite name has no dot, so `<name>.profile.yaml` is always
+    the profile `gate.py` `suite_profile` reads beside the suite;
   - `evals/harbor/tasks/<repo>/**`;
   - `skills/<name>/v<N>/**`.
 
-  Plain segments only. Anything else is refused: `bundles/`, `infra/`, `ops/`, the eval code, another environment, `..`, `.`,
-  absolute paths, backslashes.
+  Plain segments only. Anything else is refused: `bundles/`, `infra/`, `ops/`, the eval code, another environment, any other file
+  under config or envs, a `.` or `..` under any root, absolute paths, backslashes.
 - **Digests:** `manifest` writes build_wheel.py's MANIFEST lines (`<mode> <sha256> <path>`, sorted), and `digest` is their
   SHA-256. A test feeds the manifest to cap-deploy's vendored `build_wheel.read_manifest`, which takes it line for line.
 - **`load_change`:** `change.json` (format 1) and `files/`, every byte checked:
-  - exact keys at every level;
-  - the id, and the environment;
+  - `change.json` a regular file of at most 1 MB, with no repeated key at any level;
+  - exact keys at every level, `base` and `tree` included;
+  - the format an `int` (so `true` and `1.0` are refused), the id, and the environment;
   - `base` and `tree` as (release anchor, inputs digest);
-  - ops `add`/`modify`/`delete`, a delete carrying only its path. A required input can't be deleted;
-  - mode `100644`, or `100755` for a task's own scripts;
-  - each file regular, with no symlink on its way, its SHA-256 as listed, at most 1 MB, UTF-8 under `config/` and `envs/`;
+  - ops `add`/`modify`/`delete`, typed, with a delete carrying only its path. A required input can't be deleted;
+  - mode `100644`, or `100755` for a task's own scripts only;
+  - each file regular, with no symlink on its way from the change set's folder (every parent is checked), its size read before the
+    file is, its SHA-256 as listed, at most 1 MB, and UTF-8 under `config/` and `envs/`;
   - at most 20 MB in all;
-  - nothing in `files/` that isn't listed.
+  - nothing in `files/` that isn't listed for adding or modifying, a deleted path's file included.
 
   cap-deploy will call it on its own private copy (copy, then verify).
-- **`apply_change`:**
+- **`apply_change(applied, applied_release, change, release, release_paths)`:**
+  - **refuses a change for another release:** its `tree` must name the release this run deploys;
+  - **re-checks every path** against the allowlist, so a `Change` built without `load_change` can't touch anything else;
   - **refuses unless it starts from what's applied:** the release (otherwise "rebase") and the inputs digest (otherwise "rebase:
     another change applied first");
   - checks each op against what's there, keeps the four required inputs, and needs the result to give exactly `tree`;
   - an upgrade is a `tree` naming another release;
   - **`overlay_clashes`:** the overlay never shadows a release file, nor adds into a task or skill folder the release has.
 - **`check_kit_yaml`:** the keys that name the install can't change ("remove the install and reinstall"): `catalog`,
-  `workspace_host`, `workspace_id`, `account_id`, `kit_folder`, and the four identity IDs.
+  `workspace_host`, `workspace_id`, `account_id`, `kit_folder`, and the six identity IDs. As defense in depth beside #243's bundle-vars
+  `reserved`, setting, changing or removing any of `catalog`, `kit_folder`, the four kit SPs' application IDs, `trial_secret`,
+  `environment` or `kit_commit` under `bundles.<b>` is refused too. A test keeps `BUNDLE_IMMUTABLE` equal to bundle-vars' reserved keys
+  that a bundle declares.
+- **`check_task_toml`:** an overlaid `task.toml` is TOML with no `${` in any value. Harbor fills `${VAR}` in a task's env from the
+  orchestrator's environment, which holds cap-trial's secret, and the provider passes it into the Sandbox (the verifier's find; the
+  real fix, a scrubbed environment, is agy's).
 - **`check_suite`:** an overlaid Harbor suite against the owner's allowlist.
-  - **Allowed:** top-level `tasks`, `datasets`, `environment`; a task's `path`, `name` (a registry task), or both; a dataset's
-    `name`, `version`, `task_names`; `environment.force_build`.
+  - **Allowed:** top-level `tasks`, `datasets`, `environment`; a task's `path`, or its `name` as a Harbor Hub package `<org>/<name>`,
+    never both (Harbor refuses both); a dataset's `name`, `version`, `task_names`; `environment.force_build`.
   - **Refused, at every level:** `agents`, `import_path`, `kwargs` and `user_agent`. The last is a stated limit: an own-work suite
     can't have a simulated user yet, and only the release's own suites can.
   - **Task paths** resolve from `evals/harbor` into the release's task folders or the overlay's, with no scheme or escape, and must
     name a task that's there.
 - **`check_profile`:** only `gate.py` `load_profile`'s keys, kept equal by a test that reads `gate.py`.
 - **`check_eval_suite`:** `bundles.evals.eval_suite` is a relative path from `evals/harbor`, with no `:`, since Harbor's `-c`
-  fetches a URL. It has no escape, and it's a `.yaml` in the release's suites or the overlay's `envs/<env>/` that exists.
+  fetches a URL, and no escape. It names one of two kinds of suite (the owner's rule):
+  - a release suite under `suites/`, never a profile, and only one the release has;
+  - an own-work `envs/<env>/suites/<name>.yaml`, never a profile, `accepted.yaml` or `prices.yaml`. That closes the verifier's polyglot:
+    a `prices.yaml` the gate reads as prices, named as the suite Harbor would run, with an `import_path`.
+- **`check_inputs(new, env, release_paths, load_yaml, eval_suite)`:** the data checks over the applied tree: `check_suite` on every
+  own-work suite (the target included), `check_profile` on every profile, `check_task_toml` on every task's `task.toml`, and
+  `check_eval_suite` on the target. The YAML parser is passed in, so the module imports no third-party code.
 - **`report`:** the approver's diff, each changed path with its op and flags:
-  - developer config changed;
-  - developer client pins changed;
-  - kill switch changed;
-  - prices changed;
-  - accepted runs changed, or "the baseline returns to the last 3 runs" for a deleted `accepted.yaml`;
+  - for kit.yaml (given the old and new, parsed): "access changed" naming each access key that moved (readers, writers, deployers,
+    model-service users, grant policies, the trace table and row filter), and "environment values changed" naming the rest;
+  - developer config changed; developer client pins changed; kill switch changed;
+  - prices changed; accepted runs changed, or "the baseline returns to the last 3 runs" for a deleted `accepted.yaml`;
+  - eval suite changed; verdict profile changed;
   - skill changed;
-  - integrity scope changed, for a task's `[metadata] kit_repo` turning strictly `true`, as agy's #237 reads it;
-  - grader changed, for a task's `[verifier]` or `tests/`.
+  - integrity scope changed, for a task's `[metadata] kit_repo` turning strictly `true` (as agy's #237 reads it) or its `source_repo`
+    moving;
+  - grader changed, for a task's `[verifier]`, `[environment]`, `steps` or `multi_step_reward_strategy`, its `tests/`, or its
+    `environment/` folder, where a separate verifier also runs.
 
 **Nothing here runs what it's given:**
 - text is decoded;
-- TOML is parsed with `tomllib`;
-- the YAML checks take already-parsed data. cap-deploy parses it through Terraform's `yamldecode`, and `harbor_job.py` with Harbor's
-  own `safe_load`, both in 10b and 10c.
+- TOML is parsed with `tomllib`, imported only when it's needed, so the module still imports on Python 3.10 (the notebook's);
+- YAML goes through the parser the caller passes. cap-deploy's choice and `harbor_job.py`'s own re-check are 10b's and 10c's.
 
-**Tests (`ops/tests/test_changes.py`, 106; 651 ops tests pass):**
-- every allowlisted path and 18 refused ones;
+**Limits, for 10b and 10c:**
+- PyYAML keeps the last of a repeated key and expands merge keys, so what these checks see can differ from another loader's
+  reading. 10c's `harbor_job.py` re-check, with Harbor's own loader, is the binding one.
+- 10c also refuses an `eval_suite` outside those two places on a checkout install, not just with a change set (the owner's addition).
+- The read-length check in `load_change` (a file that changes while it's read) has no test: it needs a race.
+
+**Tests (`ops/tests/test_changes.py`, 183):**
+- every allowlisted path, and 35 refused ones;
+- the config inputs equal to cap-deploy's;
 - the digest against `build_wheel.read_manifest`;
 - a change set loaded and applied;
-- 16 malformed `change.json` shapes;
-- symlinks, stray files, UTF-8 and the size limits;
-- rebases, op mismatches, a lying tree digest, required inputs, and shadowing, against this tree's own release paths too;
-- each immutable key;
-- an own-work suite passing, and 14 forbidden keys at each level;
+- 26 malformed `change.json` shapes, a repeated key, an executable task script (and the same mode refused elsewhere), a deleted
+  file left in `files/`;
+- symlinks (on the file, on a parent folder, as `change.json`), stray files, UTF-8 under config and envs (and a task's binary data
+  passing), and the size limits;
+- a change for another release, a path outside the allowlist given straight to `apply_change`, rebases, op mismatches, a lying tree
+  digest, required inputs, and shadowing, against this tree's own release paths too;
+- each immutable key, and each bundle override set and removed;
+- an own-work suite passing, and 18 forbidden shapes at each level;
 - 7 task-path escapes;
 - the kit's shipped suites passing, minus `user_agent`;
 - the profile keys equal to the gate's;
-- 12 `eval_suite` values, plus three rules that each refuse on their own;
-- the diff's flags, and `kit_repo` counted only when strictly `true`.
+- 22 `eval_suite` values, plus seven rules that each refuse on their own;
+- `check_inputs` on a clean tree, and 12 bad trees (suites, profiles, `${` in a task's env, verifier env and steps, bad YAML and TOML,
+  the polyglot);
+- the diff's flags, `kit_repo` counted only when strictly `true`, and the kit.yaml, suite, profile, `source_repo`, steps and
+  `environment/` flags.
 
 `test_ops_wheel.py` now pins `changes.py` in the wheel. CI's ops-tests venv gains `pyyaml==6.0.3`, a test-only pin, for the shipped
 suites. Its triggers gain every file the ops tests read:
 - `bundles/*/resources/*.yml` and `infra/terraform/workspace/*.tf`, which #238's tests and remove mode's `prevent_destroy` test need
   (a gap #238 left);
-- `evals/harbor/gate.py` and the suites;
+- `evals/harbor/gate.py`, the suites, the tasks (`evals/**/tasks/**`) and `skills/**`;
 - `docs/prerequisites.md` and `docs/quickstart.md`, for the pre-flight and step-2 goldens;
 - `.github/workflows/*.yml`.
 
-**21 of 21 mutants killed:**
-- the identities and `..` exclusions dropped;
-- each of `apply_change`'s four refusals dropped (base release, base digest, tree digest, shadowing);
-- the SHA-256, stray-file, symlink, mode, required-delete and UTF-8 checks dropped;
-- `user_agent` allowed;
-- task paths unchecked, or URLs allowed in them;
-- `eval_suite`'s roots and its `:` rule dropped, each of which first survived until a case where it's the only refusal was added;
-- an immutable key dropped;
-- the client-pins flag dropped;
+**Mutants:** 21 of 21 killed in the first round. After the verifier's fixes, **50 of 50 killed**:
+- the config root opened to any file or a nested one, and the envs root opened to any top-level file;
+- an own suite allowed nested, in any folder, or with a dot in its name; a `.` or `..` allowed (it first survived, until paths with
+  `..` under the task and skill roots were added);
+- the format taken as a bool, repeated keys allowed, `change.json`'s size unchecked;
+- the SHA-256, stray-file, symlink (and symlink-on-the-file-only), mode, required-delete and UTF-8 (and UTF-8-for-config-only) checks
+  dropped;
+- each of `apply_change`'s six refusals dropped (tree release, path re-check, base release, base digest, tree digest, shadowing);
+- an immutable key dropped, and the bundle overrides unchecked;
+- `user_agent` allowed, a task's path and name both allowed, any name allowed, task paths unchecked, or URLs allowed in them;
+- `eval_suite`'s `:` rule dropped, a release or own profile taken as a target, any envs file taken, or a suite folder path taken from
+  the inputs;
+- `check_inputs` skipping suites, profiles, bad YAML, `task.toml` or the target;
+- `$` refused instead of `${`, and lists in a `task.toml` left unwalked;
+- the client-pins, access, `source_repo`, steps and `environment/` flags dropped;
 - `kit_repo` counted when merely truthy;
 - the manifest's field order changed.
