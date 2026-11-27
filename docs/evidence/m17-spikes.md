@@ -69,3 +69,70 @@ The spike above showed the same for an ephemeral token variable, member by membe
   the real bootstrap (M17 PR-4) will do the same.
 - **Reading an imported release.** The same prototype read an imported release from serverless through the Workspace export API, one
   file at a time, and every file matched its SHA-256 in the release's MANIFEST.
+
+## S-D, approval integrity (2026-11-27, `harness-sandbox-test`)
+**The question:** PR-2b's approvals table proves an approval's author from Delta history, not from a column the writer sets (M17
+plan, "Approvals"). Does that hold for the command center's OBO writes, and can cap-deploy check it at apply time?
+
+**The setup** (all scratch, removed afterwards):
+- schema `cap_scratch_m17`, created by API;
+- a table with `delta.enableChangeDataFeed` and `delta.appendOnly`, created as the admin;
+- a throwaway app `cap-scratch-sd` (Python and Flask, user scope `sql` only, never committed). It sent statements both with the
+  signed-in user's forwarded token (OBO) and as its own service principal;
+- a second table for the tamper checks.
+
+**Results:**
+| # | Check | Result |
+|---|---|---|
+| P1 | An OBO INSERT's author in `DESCRIBE HISTORY` | The signed-in admin (`userName` and `userId` 3275534733162887), not the app SP |
+| P2 | A row's commit | Row tracking is on by default (`DESCRIBE DETAIL` lists `delta.enableRowTracking: true` and the `rowTracking` feature), so `_metadata.row_commit_version` names each row's commit: 1, 2, 2 for one insert and a two-row insert, matching `table_changes`. A forged `claimed_by` column held another name: a column proves nothing |
+| P3 | The app SP with no grants | Refused (`INSUFFICIENT_PERMISSIONS`, no USE CATALOG) |
+| P4 | appendOnly | UPDATE and DELETE refused (`DELTA_CANNOT_MODIFY_APPEND_ONLY`). The owner's `SET TBLPROPERTIES (delta.appendOnly = false)` then a DELETE both succeed, and both show in history as `SET TBLPROPERTIES` and `DELETE` |
+| P5 | Group checks in SQL, under OBO | `current_user()` is the admin. `is_member()` answers for workspace groups (`admins` true); `is_account_group_member()` for account groups (`account users` true, `admins` false). This is a write-time guard only: at apply cap-deploy runs as cap-ci |
+| P6 | Reading history | The table's owner reads `DESCRIBE HISTORY` and `_metadata` through the Statement API. Here that was the admin; cap-ci, as the table's owner in production, is inferred |
+| P7 | The author's group at apply time | Through workspace SCIM, which a workspace admin (cap-ci) reads: `GET /api/2.0/preview/scim/v2/Users/{userId}?attributes=groups` listed the scratch group as `direct`; `GET /api/2.0/preview/scim/v2/Groups/{id}?attributes=members` lists members; Austin's `$ref` read `Users`. That a service principal member reads `ServicePrincipals` comes from the SCIM schema: none was in the group |
+| P8 | A service principal as author | With MODIFY granted, the app SP's insert is history version 3 with `userName` its application ID and `userId` its SCIM ID (77203398243897). SCIM finds that ID under `ServicePrincipals` (filter `applicationId eq …`) and not under `Users` |
+| P9 | Tampering beyond appendOnly | `RESTORE` shows as RESTORE, and its resurrected rows keep their **old** row version, so their old author. `CREATE OR REPLACE … DEEP CLONE` keeps the UC and Delta table IDs, adds CLONE, and gives its rows the clone's version. DROP and recreate gives new IDs (UC `ae13941d…` → `a9cc3b43…`) and history starts again at 0 |
+| P10 | Retention | Predictive optimization is ENABLED (inherited from the metastore), with no retention overrides: the log keeps 30 days and removed files 7. `table_changes` for old versions needs files that OPTIMIZE then VACUUM remove. A rewrite keeps a row's commit version only while row tracking is **enabled**: the Delta protocol's "Row Commit Versions" (`delta-io/delta/PROTOCOL.md@6a62fd8`) says writers should preserve a copied or restored row's version (each commit's `delta.rowTracking.preserved` tag says whether it did), and that they can't when the feature is only supported. No rewrite happened here to observe |
+
+**Limits:**
+- the workspace has no account groups assigned besides `account users` (P5 read it as true), and SCIM listed only `admins` and
+  `users`. So neither an account group assigned to the workspace nor `indirect` (nested) membership was seen in SCIM;
+- no platform maintenance commit (OPTIMIZE, VACUUM, ANALYZE) appeared on the young tables, so their history shape isn't recorded
+  yet;
+- cap-ci's own reads (history, SCIM) are inferred from its ownership and its admins membership, not run as cap-ci;
+- the OBO path tested was a throwaway Flask app forwarding the user's token, not the command center's own AppKit `asUser` path.
+  It's likely the same platform mechanism, but it wasn't that path;
+- the production table's creation shape wasn't tested. The kit's append-only tables are made by the provider's
+  `databricks_sql_table` as `CREATE OR REPLACE TABLE` run by cap-ci, not the spike's plain `CREATE TABLE`.
+
+**Cleanup**, each step read back:
+1. the app SP's USE_CATALOG, USE_SCHEMA and table grants revoked;
+2. the app deleted (its SP gone from SCIM) and its source folder deleted;
+3. the scratch group deleted;
+4. `cap_scratch_m17` dropped with its two tables.
+
+4a's install is untouched.
+
+**Rules for PR-2b's design:**
+1. **The author:** history's `userId` for a row's `_metadata.row_commit_version` must resolve under SCIM `Users`. Any service
+   principal is refused, cap-ci included, since it joins `admins` at bootstrap and owns the table (P8).
+2. **The approver group:** a workspace group `cap-approvers-<env>`, which the bootstrap makes, and never `admins`.
+   - **Direct membership only, read at apply time** through SCIM (P7). A nested group can't widen it silently, since `indirect`
+     membership wasn't tested.
+   - Membership at approval time (P5's `is_member()`) is a guard, not the proof.
+3. **History must be clean** over the retained history, which reaches past the oldest unexpired approval, plus the table's current
+   properties. "Since creation" can't be read after the log's 30 days, and an approval older than 24 h is dead anyway (the plan
+   keeper's refinement of the owner's wording).
+   - **Version 0 is the creation,** whatever its operation (the provider's is `CREATE OR REPLACE TABLE`).
+   - **Every later commit** must be WRITE, or a platform maintenance operation once its shape is confirmed. Anything else is
+     refused: RESTORE, CLONE, SET TBLPROPERTIES, DELETE, UPDATE, MERGE, a later REPLACE, TRUNCATE, ALTER and protocol upgrades
+     (P4, P9). A later replace keeps the table ID (P9), so the operation name alone can't tell it from the creation.
+   - **Pin** the UC `table_id` in the install record, so a recreated table is refused.
+   - **Require** `delta.appendOnly = true` and `delta.enableRowTracking = true`, and `delta.rowTrackingSuspended` absent or false,
+     on the pinned table at every check (P4, P10; the protocol says not to set the last with row tracking enabled).
+4. **Read the author from `_metadata.row_commit_version` plus history,** never `table_changes`. It's sound only while row tracking
+   is enabled (rule 3). A predictive OPTIMIZE then shouldn't move a row's version (the protocol's "should"). If one does, the
+   author resolves to the maintenance identity and rule 1 refuses the approval: a false refusal, not a forgery (P10).
+5. **An approval expires in 24 hours** from its commit's `timestamp` in history, never a column (P2), well inside the 30-day
+   history, and binds to the plan envelope's hash (the M17 plan).
