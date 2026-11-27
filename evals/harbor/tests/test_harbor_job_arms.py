@@ -90,12 +90,24 @@ def test_a_single_run_writes_no_manifest_and_keeps_harbors_output(monkeypatch, t
 
 
 @pytest.mark.parametrize("source", [["--suite", "suites/calibrated.yaml"], ["--dataset", "terminal-bench@2.0", "--include", "regex-log"]])
-def test_arms_refuse_a_dataset_source_before_the_workspace(monkeypatch, tmp_path, capsys, source):
-    args = [*source, "--model", "anthropic/c.cap_gateway.coding_default", "--developer-settings", str(DEVELOPER), "--arms", '[{"name": "b"}]']
+def test_two_arms_run_on_a_dataset_source(monkeypatch, tmp_path, source):
+    calls = []
+    args = [*source, "--model", "anthropic/c.cap_gateway.coding_default", "--developer-settings", str(DEVELOPER),
+            "--arms", '[{"name": "fast", "model": "anthropic/c.cap_gateway.coding_fast"}]']
+    code, run_id, volume = main_with(monkeypatch, tmp_path, args, fake_harbor(calls))
+    assert code == 0 and len(calls) == 2
+    assert (volume / f"{run_id}.arms.json").is_file()
+
+
+@pytest.mark.parametrize("source", [["--suite", "suites/calibrated.yaml"], ["--dataset", "terminal-bench@2.0", "--include", "regex-log"]])
+def test_more_than_two_arms_on_a_dataset_source_are_refused_before_the_workspace(monkeypatch, tmp_path, capsys, source):
+    args = [*source, "--model", "anthropic/c.cap_gateway.coding_default", "--developer-settings", str(DEVELOPER),
+            "--arms", '[{"name": "b"}, {"name": "c"}]']
     monkeypatch.setattr(harbor_job, "WorkspaceClient", lambda *a, **k: pytest.fail("reached the workspace"))
     with pytest.raises(SystemExit) as e:
         main_with(monkeypatch, tmp_path, args, fake_harbor([]))
-    assert e.value.code == 2 and "registry-dataset suite" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert e.value.code == 2 and "at most 2 arms" in err and "7200s" in err
 
 
 def test_a_local_task_suite_runs_with_arms(monkeypatch, tmp_path):

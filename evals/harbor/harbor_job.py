@@ -22,6 +22,8 @@ HARBOR = [sys.executable, "-c", "from harbor.cli.main import app; app()"]
 # "" is the setup as shipped. The gate's slot includes the variant, so a control run never becomes a product run's baseline.
 # no-policy-tier is the control without the kit's tier; other labels name a candidate component, e.g. skill:release-notes@v2.
 VARIANT = re.compile(r"[a-z0-9][a-z0-9._:@/+-]{0,79}")
+# Current + 1 candidate on registry-dataset suites (such as suites/calibrated.yaml); live 2-arm timing is measured before raising this cap.
+MAX_DATASET_ARMS = 2
 
 
 def commit_sha(value: str) -> str:
@@ -209,7 +211,8 @@ def scrub(root: Path, *secrets: str) -> int:
 # How long an arm waits for the arm before it to cache the run's tasks (its job folder's lock.json). Harbor's task cache is a fixed path
 # (~/.cache/harbor/tasks) and a download extracts into it without a lock, so two Harbor processes must never download at once: Job.create
 # caches every task before Job.run writes config.json and lock.json, and before any trial (harbor job.py:187, :1117-1119, :1148), so the
-# next arm starts only on that file. A run with arms takes local tasks only (dataset_source), so this takes seconds.
+# next arm starts only on that file. Local-task suites cache in seconds; registry-dataset suites allow up to MAX_DATASET_ARMS arms and rely
+# on this stagger to serialize the first arm's registry download.
 STAGGER_CAP_SEC = 600.0
 STAGGER_POLL_SEC = 2.0
 
@@ -470,11 +473,12 @@ def main() -> int:
             datasets = dataset_source(a.code_dir, a.suite, a.dataset)
         except OSError as e:
             p.error(f"--suite: {e}")
-        if datasets:
-            # Several arms copy their runs one after the other inside the harbor task's timeout, and the calibrated suite's two-arm copy
-            # time isn't measured yet (M16 PR-I1).
-            p.error("--arms: a registry-dataset suite (the calibrated default) isn't run with arms until its copy time is measured; "
-                    "run a local-task suite such as suites/smoke.yaml or a component suite")
+        # Registry-dataset suites (such as suites/calibrated.yaml) are capped at MAX_DATASET_ARMS (current + 1 candidate) to guard the
+        # 7200s Harbor task timeout until multi-arm runtime and copy_out durations are measured on Databricks.
+        if datasets and len(arms) > MAX_DATASET_ARMS:
+            p.error(f"--arms: a registry-dataset suite (such as suites/calibrated.yaml) runs at most {MAX_DATASET_ARMS} arms "
+                    f"(current plus {MAX_DATASET_ARMS - 1} candidate) to guard the 7200s timeout; got {len(arms)}. "
+                    "Compare one candidate at a time, or use a local-task suite")
 
     w = WorkspaceClient()
     shipped = None
