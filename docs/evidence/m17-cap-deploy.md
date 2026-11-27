@@ -1584,7 +1584,10 @@ workspace. 10b wires it into cap-deploy's plan mode; PR-2b's apply mode applies 
   `check_eval_suite` on the target. The YAML parser is passed in, so the module imports no third-party code.
 - **`report`:** the approver's diff, each changed path with its op and flags:
   - for kit.yaml (given the old and new, parsed): "access changed" naming each access key that moved (readers, writers, deployers,
-    model-service users, grant policies, the trace table and row filter), and "environment values changed" naming the rest;
+    model-service users, grant policies, the trace table and row filter, and the two review queues' reviewers), and "environment
+    values changed" naming the rest. The reviewers' keys say what each list sees (the owner's ask): session reviewers the developer
+    sessions the online review flags or samples, redacted and cut; integrity reviewers the passed eval trials with a suspicious
+    integrity finding, and the tool calls around it;
   - developer config changed; developer client pins changed; kill switch changed;
   - prices changed; accepted runs changed, or "the baseline returns to the last 3 runs" for a deleted `accepted.yaml`;
   - eval suite changed; verdict profile changed;
@@ -1635,7 +1638,7 @@ suites. Its triggers gain every file the ops tests read:
 - `docs/prerequisites.md` and `docs/quickstart.md`, for the pre-flight and step-2 goldens;
 - `.github/workflows/*.yml`.
 
-**Mutants:** 21 of 21 killed in the first round. After the verifier's fixes, **50 of 50 killed**:
+**Mutants:** 21 of 21 killed in the first round. After the verifier's fixes, **52 of 52 killed**:
 - the config root opened to any file or a nested one, and the envs root opened to any top-level file;
 - an own suite allowed nested, in any folder, or with a dot in its name; a `.` or `..` allowed (it first survived, until paths with
   `..` under the task and skill roots were added);
@@ -1649,6 +1652,7 @@ suites. Its triggers gain every file the ops tests read:
   the inputs;
 - `check_inputs` skipping suites, profiles, bad YAML, `task.toml` or the target;
 - `$` refused instead of `${`, and lists in a `task.toml` left unwalked;
-- the client-pins, access, `source_repo`, steps and `environment/` flags dropped;
+- the client-pins, access, `source_repo`, steps and `environment/` flags dropped, the reviewers left out of the access keys, and
+  what they see left unsaid;
 - `kit_repo` counted when merely truthy;
 - the manifest's field order changed.
