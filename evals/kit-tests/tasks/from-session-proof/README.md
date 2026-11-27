@@ -2,7 +2,7 @@
 
 Minimal dev-only fixture pair (`evals/kit-tests/`, never shipped to adopter wheels) used to prove `evals/harbor/task-template/from-session/` inside real Databricks Sandboxes with zero model tokens:
 
-- **`good/` (`cap/from-session-proof-good`):** rendered directly from `evals/harbor/task-template/from-session/` (verbatim `Dockerfile`, `tests/verify.sh`, `tests/run_tests.py`, with `tests/test.sh` setting `CAP_TESTS="test_pricing"`). Its `solution/solve.sh` implements exact `Decimal` half-up cent parsing (`reward = 1.0`, `integrity = 1.0`).
+- **`good/` (`cap/from-session-proof-good`):** rendered directly from `evals/harbor/task-template/from-session/` (verbatim `Dockerfile`, `tests/verify.sh`, `tests/run_tests.py`, with `environment/base/tests/__init__.py`, `tests/hidden/tests/test_pricing.py`, and `tests/test.sh` setting `CAP_TESTS="tests.test_pricing"` so the Databricks Sandbox proof exercises the `tests.*` package import path against Sandbox site-packages shadowing). Its `solution/solve.sh` implements exact `Decimal` half-up cent parsing (`reward = 1.0`, `integrity = 1.0`).
 - **`weak/` (`cap/from-session-proof-weak`):** byte-identical `environment/`, `tests/`, and `instruction.md`, except `solution/solve.sh` equals `good/solution/weak.sh` (uses binary `float` + `round()`, which fails the hidden decimal half-up edge cases). This sibling exists so Harbor's `--agent oracle` can execute the weak solution on Databricks Sandboxes without modifying Harbor (`reward = 0.0`, `integrity = 1.0`).
 - **`nop`:** running `good/` with `--agent nop` tests the unmodified base workspace (`reward = 0.0`, `integrity = 1.0`).
 

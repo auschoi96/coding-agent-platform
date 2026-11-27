@@ -4,5 +4,5 @@
 export CAP_LANGUAGE="python"
 export CAP_TEST_RUNNER="unittest"
 export CAP_IMPORT_ROOTS="."
-export CAP_TESTS="test_pricing"
+export CAP_TESTS="tests.test_pricing"
 exec bash "$(dirname "$0")/verify.sh"

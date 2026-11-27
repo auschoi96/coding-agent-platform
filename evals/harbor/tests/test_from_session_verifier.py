@@ -374,7 +374,14 @@ def test_from_session_proof_fixtures_lint_match_template_and_pass_three_point():
         for rel in ("environment/Dockerfile", "tests/verify.sh", "tests/run_tests.py"):
             assert (fixture / rel).read_bytes() == (FROM_SESSION / rel).read_bytes(), f"{fixture.name}/{rel} drifted from template"
 
-    for rel in ("instruction.md", "environment/base/pricing.py", "tests/test.sh", "tests/hidden/test_pricing.py", "tests/expected_tests.json"):
+    for rel in (
+        "instruction.md",
+        "environment/base/pricing.py",
+        "environment/base/tests/__init__.py",
+        "tests/test.sh",
+        "tests/hidden/tests/test_pricing.py",
+        "tests/expected_tests.json",
+    ):
         assert (weak / rel).read_bytes() == (good / rel).read_bytes(), f"weak/{rel} drifted from good/{rel}"
     assert (weak / "solution" / "solve.sh").read_bytes() == (good / "solution" / "weak.sh").read_bytes()
     assert not (weak / "solution" / "weak.sh").exists()
