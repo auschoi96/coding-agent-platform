@@ -1,7 +1,9 @@
 # Quickstart: install the kit in your workspace
 
-**Draft (2026-11-04): no one has run this end to end in a fresh workspace yet.** The first clean-room install will correct it; until
-then, report anything that doesn't match.
+**This is the second install path: from a terminal, with the CLI and Terraform, or from your Git CI.** In a fresh workspace, start
+with the workspace-first install instead: the bootstrap notebook `ops/bootstrap.py`, with no terminal and no secret a person sees
+(README, "Start here"; `docs/evidence/m17-cleanroom-4a.md`). This page's last end-to-end run in a fresh workspace came before later
+changes (one input file per environment, `config/<env>/kit.yaml`, among others), so report anything that doesn't match.
 
 You end with the org model services behind Unity Gateway, the workspace's coding-agent config published, usage dashboards and alerts,
 the policy files for developers' machines, a read-only command center app, and (optionally) the eval Jobs. Developers then get `ug`, the
