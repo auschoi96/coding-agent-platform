@@ -33,7 +33,6 @@ CASES = {
                            "--variant", "skill:release-notes@v2", "--agent-kwarg", "allowed_tools=Bash"],
     "no-policy-tier": ["--dataset", "terminal-bench@2.0", "--include", "regex-log", "--include", "extract-elf", "--model", MODEL,
                        "--developer-settings", str(DEVELOPER), "--policy-tier", "<tier>", "--variant", "no-policy-tier"],
-    "terminus-2": ["--agent", "terminus-2", "--task", "hello-world/hello-world", "--model", "openai/c.cap_gateway.coding_codex"],
 }
 
 
@@ -56,7 +55,11 @@ def run_main(monkeypatch, tmp_path: Path, name: str, args: list[str]) -> dict:
     calls = []
 
     def fake_run(cmd, env=None, cwd=None, **_):
-        calls.append({"cmd": list(cmd), "env": dict(env or {}), "cwd": cwd})
+        env_copy = dict(env or {})
+        sf = Path(env_copy["CAP_TRIAL_CLIENT_SECRET_FILE"])
+        assert sf.is_file() and not sf.is_symlink() and sf.read_text() == "secret-trial"
+        assert (sf.stat().st_mode & 0o777) == 0o600 and (sf.parent.stat().st_mode & 0o777) == 0o700
+        calls.append({"cmd": list(cmd), "env": env_copy, "cwd": cwd, "secret_file": sf})
         return SimpleNamespace(returncode=0)
 
     # Only HOME and PATH from the caller, so the record doesn't depend on the shell (developer shells export DATABRICKS_* and ANTHROPIC_*).
@@ -74,15 +77,18 @@ def run_main(monkeypatch, tmp_path: Path, name: str, args: list[str]) -> dict:
     finally:
         harbor_job.shutil.rmtree(local_out, ignore_errors=True)
 
+    assert len(calls) == 1, "one Harbor process, no resume (nothing was excluded)"
+    call = calls[0]
+    secret_file = call["secret_file"]
+    assert not secret_file.exists() and not secret_file.parent.exists()
+
     def norm(s: str) -> str:
         # The interpreter first: in CI it lives inside the checkout (<repo>/.venv/bin/python).
-        for real, label in ((sys.executable, "<python>"), (str(local_out), "<run>"), (str(tier), "<tier>"), (str(volume), "<volume>"),
-                            (str(REPO), "<repo>")):
+        for real, label in ((sys.executable, "<python>"), (str(secret_file), "<secret-file>"), (str(local_out), "<run>"),
+                            (str(tier), "<tier>"), (str(volume), "<volume>"), (str(REPO), "<repo>")):
             s = s.replace(real, label)
         return s
 
-    assert len(calls) == 1, "one Harbor process, no resume (nothing was excluded)"
-    call = calls[0]
     added = {k: norm(v) for k, v in sorted(call["env"].items()) if k not in ("HOME", "PATH")}
     return {"argv": [norm(a) for a in call["cmd"]], "cwd": norm(call["cwd"]), "env": added, "files": written, "trial_settings": contents}
 

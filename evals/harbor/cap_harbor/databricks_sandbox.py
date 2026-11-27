@@ -7,8 +7,8 @@ replayed on the sandbox's Ubuntu 24.04 image with Harbor's own Dockerfile replay
 Run with ``-e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment``.
 
 A Sandbox runs with its creator's credential and mounts (gap 76), so the eval Job creates them as cap-trial, which can call the model
-services and nothing of the kit's: harbor_job.py passes its OAuth client in CAP_TRIAL_CLIENT_ID and CAP_TRIAL_CLIENT_SECRET (process
-env only; Harbor saves environment kwargs in its run files). Inside, Claude Code authenticates with the Sandbox's own refreshing token
+services and nothing of the kit's: harbor_job.py passes CAP_TRIAL_CLIENT_ID and CAP_TRIAL_CLIENT_SECRET_FILE (a 0600 file in a private
+0700 temp folder, never a secret in Harbor's os.environ or --ek). Inside, Claude Code authenticates with the Sandbox's own refreshing token
 (SANDBOX_TOKEN_COMMAND), for the model through the eval drop-in's apiKeyHelper and for MCP through managed-mcp.json's headersHelper,
 so no token is passed into a trial.
 """
@@ -22,6 +22,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import tempfile
 import time
 import uuid
@@ -66,12 +67,48 @@ _CLAUDE_MANAGED_MCP = "/etc/claude-code/managed-mcp.json"
 SANDBOX_TOKEN_COMMAND = "sed -nE 's/^[[:space:]]*token[[:space:]]*=[[:space:]]*//p' /run/lakebox/databrickscfg | head -1"
 
 
+def _read_secret_file(raw_path: str) -> str:
+    """Read cap-trial's OAuth secret from a private 0600 regular file; never log its value."""
+    if not raw_path:
+        raise ValueError("CAP_TRIAL_CLIENT_SECRET_FILE is required when CAP_TRIAL_CLIENT_ID is set")
+    path = Path(raw_path)
+    try:
+        lst = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"CAP_TRIAL_CLIENT_SECRET_FILE is missing or unreadable: {raw_path}") from exc
+    if stat.S_ISLNK(lst.st_mode):
+        raise ValueError(f"CAP_TRIAL_CLIENT_SECRET_FILE must not be a symlink: {raw_path}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError(f"CAP_TRIAL_CLIENT_SECRET_FILE must be a regular file: {raw_path}")
+    if lst.st_mode & 0o077:
+        raise ValueError(f"CAP_TRIAL_CLIENT_SECRET_FILE must not be group- or world-accessible: {raw_path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise ValueError(f"CAP_TRIAL_CLIENT_SECRET_FILE cannot be opened: {raw_path}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_mode & 0o077):
+            raise ValueError(f"CAP_TRIAL_CLIENT_SECRET_FILE failed post-open security check: {raw_path}")
+        fh = os.fdopen(fd, "r", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+    with fh:
+        secret = fh.read().strip()
+    if not secret:
+        raise ValueError(f"CAP_TRIAL_CLIENT_SECRET_FILE is empty: {raw_path}")
+    return secret
+
+
 def trial_client(profile: str | None = None) -> WorkspaceClient:
-    """cap-trial's client when harbor_job.py passed its credential, else the default (a local run with a profile)."""
+    """cap-trial's client when harbor_job.py passed its credential file, else the default (a local run with a profile)."""
     if client_id := os.environ.get("CAP_TRIAL_CLIENT_ID"):
+        secret = _read_secret_file(os.environ.get("CAP_TRIAL_CLIENT_SECRET_FILE", ""))
         # An explicit auth type: another credential in the environment must not win (the SDK then skips its one-method check).
         return WorkspaceClient(config=Config(host=os.environ["DATABRICKS_HOST"], client_id=client_id,
-                                             client_secret=os.environ["CAP_TRIAL_CLIENT_SECRET"], auth_type="oauth-m2m"))
+                                             client_secret=secret, auth_type="oauth-m2m"))
     return WorkspaceClient(profile=profile) if profile else WorkspaceClient()
 
 

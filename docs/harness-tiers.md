@@ -18,7 +18,9 @@ controls need the harness's own managed settings. "Tested" means the kit's own c
 | Regression evals (Harbor, nightly canary) | `bundles/evals` | `cap-harbor-regression`, with the developer drop-ins (key from the Sandbox's own token, model allowlist enforced) and the standard tier as published to the clients volume, and the published config's MCP servers and skills in each trial, run as `cap-trial` | Paused, and the eval Job refuses it: its route would carry `cap-eval`'s credential into the Sandbox, `cap-harbor-codex` runs without the kit tier (Harbor forces bypass mode, gap 47), and on default-image Sandboxes the platform's managed Codex config outranks the kit's (gap 64), so its trials would measure the platform's setup | None |
 
 terminus-2 (Harbor's minimal harness) appears only in evals, as a neutral harness for comparing models apart from their harnesses
-(`cap-harbor-terminus`, `m6-comparison.md`); it isn't a developer tool.
+(`cap-harbor-terminus`, `m6-comparison.md`); it isn't a developer tool. **Currently paused and refused by `harbor_job.py`:** litellm
+requires `OPENAI_API_KEY` (`cap-eval`'s token) in Harbor's process environment, where task `[environment|verifier] env` templates could
+exfiltrate it into the Sandbox; tracked as a known limit in `docs/plan.md` until a non-env credential path exists.
 
 **How a Claude Code trial differs from a developer machine.** The model sees the same settings, models and MCP tool names. Three
 things differ, by design:

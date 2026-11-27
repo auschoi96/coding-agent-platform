@@ -264,7 +264,10 @@ has no error-code column), or the budget block (its response is undocumented). T
   It calls the model from the Job through the gateway's OpenAI-compatible route, the same route for every model, so two of its runs differ only in
   the model. Run the product Jobs on the same suite and compare the slots (`docs/evidence/m6-comparison.md`). terminus-2 uses litellm, which Harbor
   requires anyway; it's pinned in the Jobs' environment. Claude services don't work there yet: when Claude reasons, the gateway puts the
-  reasoning inside `message.content` and litellm rejects the response (gap 58), so the Job defaults to `coding_codex`.
+  reasoning inside `message.content` and litellm rejects the response (gap 58), so the Job defaults to `coding_codex`. **Currently paused
+  and refused by `harbor_job.py`:** litellm reads `OPENAI_API_KEY` (`cap-eval`'s token) from Harbor's process env, where task
+  `[environment|verifier] env` templates could exfiltrate it into the Sandbox; tracked as a known limit in `docs/plan.md` until a
+  non-env credential path exists.
 - **Measure what the policy tier costs (control rows).** Run `cap-harbor-regression` with `variant=no-policy-tier`: Claude Code without the kit's
   standard tier and the permission settings it needs (Harbor's default bypass mode instead). The run gets its own gate slot, so it never becomes a
   product run's baseline. Trials have no skills or MCP servers to remove, and Codex has no kit tier in trials (gap 47).
