@@ -73,6 +73,8 @@ def test_allowlisted_paths(changes, path, root):
     "evals/harbor/tasks/Acme/fix/task.toml", "skills/notes/latest/SKILL.md", "skills/notes/SKILL.md",
     f"/config/{ENV}/kit.yaml", f"config/{ENV}/../dev/kit.yaml", f"config/{ENV}/./kit.yaml", f"config//{ENV}/kit.yaml",
     f"config/{ENV}/kit yaml", f"config/{ENV}/kit\\yaml",
+    "evals/harbor/tasks/acme/../../../ops/cap_kit_ops/deploy.py", "evals/harbor/tasks/acme/fix/../../cap-fix-median/task.toml",
+    "evals/harbor/tasks/acme/./fix/task.toml", "skills/notes/v1/../../../ops/x.py",  # a '.' or '..' anywhere, under every root
 ])
 def test_every_other_path_is_refused(changes, path):
     assert changes.root_of(path, ENV) is None
