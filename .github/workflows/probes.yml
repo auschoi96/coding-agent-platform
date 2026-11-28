@@ -97,9 +97,12 @@ jobs:
               | length > 0 and all(.is_error != true))
             and ([.[] | select(.type == "result")] | length == 1 and .[0].is_error == false)' probe.jsonl
 
+      # Codex can start its first turn before ug's Genie proxy has listed its tools (gap 85): it then exits 0 without calling
+      # Genie. Only that case is tried again, up to 3 times, with a warning each time; any other failure fails the step at once.
       - name: Codex calls Genie One
         run: |
-          mkdir -p codex
+          for try in 1 2 3; do
+          rm -rf codex && mkdir -p codex
           docker run -i --rm -e UG_WORKSPACE_HOST -e UG_CLIENT_ID -e UG_CLIENT_SECRET -e PROBE_BEARER \
             ${UV_DEFAULT_INDEX:+-e UV_DEFAULT_INDEX} ${NPM_REGISTRY:+-e npm_config_registry=$NPM_REGISTRY} \
             cap/client-e2e:probe bash -s <<'EOF' | tar -xf - -C codex
@@ -117,4 +120,7 @@ jobs:
           grep -E 'model:|mcp: ' codex/codex.err || true
           cat codex/codex.out
           test "$(cat codex/codex.rc)" = 0
-          grep -q 'mcp: system-ai-genie_one_mcp/genie_ask (completed)' codex/codex.err
+          grep -q 'mcp: system-ai-genie_one_mcp/genie_ask (completed)' codex/codex.err && exit 0
+          echo "::warning::Codex exited 0 without calling Genie One (try $try of 3; gap 85)"
+          done
+          exit 1
