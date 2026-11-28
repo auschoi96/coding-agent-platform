@@ -35,7 +35,9 @@ APPROVAL_HOURS = 24
 FUTURE_SECONDS = 300  # a commit this far ahead of cap-deploy's clock is clock skew; further is refused
 LOG_RETENTION_DAYS = 3650
 BOUND = ("change_id", "env", "base_release", "base_inputs", "tree_release", "tree_inputs", "envelope_sha256")
-REQUIRED = {"delta.appendOnly": "true", "delta.enableRowTracking": "true"}
+# autoCompact off (the owner, 2026-11-28): auto compaction would write its own OPTIMIZE after each approval, in a shape not yet seen on
+# a cap-ci table, and an unseen shape stops every apply until a kit release. On a table of a few rows it costs nothing.
+REQUIRED = {"delta.appendOnly": "true", "delta.enableRowTracking": "true", "delta.autoOptimize.autoCompact": "false"}
 SUSPENDED = "delta.rowTrackingSuspended"
 RETENTION = "delta.logRetentionDuration"
 TABLE_ID = "io.unitycatalog.tableId"
@@ -58,7 +60,8 @@ def retention_days(value: str | None) -> float | None:
 
 
 def table_problems(table_id: str | None, properties: dict, pinned: str) -> list[str]:
-    """The table cap-deploy reads is the one the install pinned, and still append-only, row-tracked and keeping its log: `table_id`
+    """The table cap-deploy reads is the one the install pinned, and still append-only, row-tracked, not auto-compacted and keeping
+    its log: `table_id`
     is Unity Catalog's, `properties` DESCRIBE DETAIL's (Delta's own, which carry Unity Catalog's ID too)."""
     found = []
     if table_id != pinned:

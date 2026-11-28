@@ -14,7 +14,7 @@ MEMBERS = [{"value": "111", "$ref": "Users/111", "display": "admin@example.inval
 EXPECTED = {"change_id": "c-1", "env": "prod", "base_release": "a" * 64, "base_inputs": "b" * 64, "tree_release": "c" * 64,
             "tree_inputs": "d" * 64, "envelope_sha256": "e" * 64}
 GOOD_PROPERTIES = {"delta.appendOnly": "true", "delta.enableRowTracking": "true", "delta.logRetentionDuration": "interval 3650 days",
-                   "io.unitycatalog.tableId": PINNED}
+                   "delta.autoOptimize.autoCompact": "false", "io.unitycatalog.tableId": PINNED}
 
 
 @pytest.fixture(scope="module")
@@ -67,6 +67,9 @@ def test_the_pinned_table_with_its_properties_passes(approvals):
     (PINNED, {"delta.appendOnly": "false"}, "delta.appendOnly = 'false'"),
     (PINNED, {"delta.appendOnly": None}, "delta.appendOnly = None"),
     (PINNED, {"delta.enableRowTracking": None}, "delta.enableRowTracking = None"),
+    (PINNED, {"delta.autoOptimize.autoCompact": None}, "delta.autoOptimize.autoCompact = None"),
+    (PINNED, {"delta.autoOptimize.autoCompact": "true"}, "delta.autoOptimize.autoCompact = 'true'"),
+    (PINNED, {"delta.autoOptimize.autoCompact": "auto"}, "delta.autoOptimize.autoCompact = 'auto'"),
     (PINNED, {"delta.rowTrackingSuspended": "true"}, "delta.rowTrackingSuspended set"),
     (PINNED, {"delta.rowTrackingSuspended": "false"}, "delta.rowTrackingSuspended set"),
     (PINNED, {"delta.logRetentionDuration": None}, "delta.logRetentionDuration = None"),
