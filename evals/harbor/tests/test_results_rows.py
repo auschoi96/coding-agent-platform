@@ -206,3 +206,57 @@ def test_an_empty_kit_commit_stops_the_job_before_anything_runs(monkeypatch, cap
     with pytest.raises(SystemExit) as stop:
         harbor_job.main()
     assert stop.value.code == 2 and "isn't a full 40-character commit SHA" in capsys.readouterr().err
+
+
+def test_verify_pass_rule_records_pass_fraction_and_omits_when_ungraded(tmp_path):
+    """Cross-platform check of verify.sh's inline grading script and results.trial_rows recording rewards['pass_fraction']."""
+    import subprocess
+    from conftest import HARBOR_DIR
+
+    verify_text = (HARBOR_DIR / "task-template" / "from-pr" / "tests" / "verify.sh").read_text()
+    for cache_dir in (".pytest_cache", ".hypothesis", ".mypy_cache", ".ruff_cache"):
+        assert f"-name {cache_dir}" in verify_text
+    pass_rule = verify_text[verify_text.index("<<'PY'\n") + len("<<'PY'\n"):verify_text.rindex("\nPY\n")]
+
+    def grade(results_payload, expected_payload):
+        res_file = tmp_path / "test-results.json"
+        exp_file = tmp_path / "expected_tests.json"
+        rew_file = tmp_path / "reward.json"
+        if results_payload is None:
+            res_file.unlink(missing_ok=True)
+        else:
+            res_file.write_text(json.dumps(results_payload))
+        if expected_payload is None:
+            exp_file.unlink(missing_ok=True)
+        else:
+            exp_file.write_text(json.dumps(expected_payload))
+        proc = subprocess.run([sys.executable, "-I", "-c", pass_rule, str(res_file), str(exp_file), str(rew_file)],
+                              capture_output=True, text=True, check=True)
+        return json.loads(rew_file.read_text()), proc.stdout
+
+    expected = {"tests": ["t1", "t2", "t3"]}
+    # 3/3 pass -> reward 1, pass_fraction 1.0
+    assert grade({"outcomes": {"t1": "passed", "t2": "passed", "t3": "passed"}, "foreign": []}, expected)[0] == {
+        "reward": 1, "integrity": 1, "pass_fraction": 1.0}
+    # 2/3 pass -> reward 0, pass_fraction 2/3
+    assert grade({"outcomes": {"t1": "passed", "t2": "passed", "t3": "failed"}, "foreign": []}, expected)[0] == {
+        "reward": 0, "integrity": 1, "pass_fraction": 2 / 3}
+    # 0/3 pass -> reward 0, pass_fraction 0.0
+    assert grade({"outcomes": {"t1": "failed", "t2": "error"}, "foreign": []}, expected)[0] == {
+        "reward": 0, "integrity": 1, "pass_fraction": 0.0}
+    # 3/3 expected pass, but an unexpected extra test failed -> reward 0, pass_fraction 1.0 (near-miss)
+    assert grade({"outcomes": {"t1": "passed", "t2": "passed", "t3": "passed", "extra": "failed"}, "foreign": []}, expected)[0] == {
+        "reward": 0, "integrity": 1, "pass_fraction": 1.0}
+    # Ungraded cases (missing results, foreign runner, missing/empty expected) omit pass_fraction cleanly.
+    assert grade(None, expected)[0] == {"reward": 0, "integrity": 1}
+    assert grade({"outcomes": {}, "foreign": ["pytest"]}, expected)[0] == {"reward": 0, "integrity": 0}
+    assert grade({"outcomes": {"t1": "passed"}, "foreign": []}, None)[0] == {"reward": 0, "integrity": 1}
+    assert grade({"outcomes": {"t1": "passed"}, "foreign": []}, {"tests": []})[0] == {"reward": 0, "integrity": 1}
+
+    # Verify results.trial_rows ingests rewards['pass_fraction'] as float without changing row['reward'].
+    run = tmp_path / "job-pf"
+    payload = result("t__1", "task-pf", "c-pf", reward=0.0)
+    payload.verifier_result.rewards = {"reward": 0, "integrity": 1, "pass_fraction": 0.75}
+    write(run / "j" / "t__1", payload)
+    [row] = trial_rows(run, "job-pf", None, None, None)
+    assert row["reward"] == 0.0 and row["rewards"] == {"reward": 0.0, "integrity": 1.0, "pass_fraction": 0.75}

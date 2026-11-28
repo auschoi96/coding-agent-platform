@@ -1,6 +1,7 @@
 #!/bin/bash
 # The from-pr verifier, the same file in every from-pr task (tests/verify.sh), run by the task's tests/test.sh, which sets
-# CAP_LANGUAGE, CAP_TEST_RUNNER, CAP_IMPORT_ROOTS and CAP_TESTS. Writes {"reward": 0|1, "integrity": 0|1} to /logs/verifier/reward.json.
+# CAP_LANGUAGE, CAP_TEST_RUNNER, CAP_IMPORT_ROOTS and CAP_TESTS. Writes {"reward": 0|1, "integrity": 0|1, "pass_fraction": <0..1>}
+# (pass_fraction omitted when tests didn't run or expected_tests.json is missing) to /logs/verifier/reward.json.
 #
 # 0. Quality export, for the eval Jobs' quality task (evals/harbor/cap_harbor/quality.py, after the trial): /logs/verifier/quality/ gets
 #    changed.txt ("A|M|D <path>" per changed file) and the base (/opt/cap-base) and agent versions of each changed regular file up to 1 MB.
@@ -41,7 +42,7 @@ matches() {
 # verifier runs in a separate sandbox that Harbor starts fresh from task.toml, and only /app comes over from the agent's (artifacts).
 app=${CAP_APP:-/app} base=${CAP_BASE:-/opt/cap-base} hidden=${CAP_HIDDEN:-/tests/hidden} logs=${CAP_LOGS:-/logs/verifier}
 cd "$app" || exit 1
-find . \( -name __pycache__ -o -name .pytest_cache \) -type d -prune -exec rm -rf {} +
+find . \( -name __pycache__ -o -name .pytest_cache -o -name .hypothesis -o -name .mypy_cache -o -name .ruff_cache \) -type d -prune -exec rm -rf {} +
 changed=$(
   {
     sha256sum --quiet -c "$base.sha256" 2>/dev/null | sed 's/: FAILED.*$//'
@@ -110,7 +111,7 @@ except (OSError, ValueError):
     results = None
 if not (isinstance(results, dict) and isinstance(results.get("outcomes"), dict) and isinstance(results.get("foreign"), list)):
     results = None
-reward, integrity = 0, 1
+reward, integrity, pass_fraction = 0, 1, None
 if results is None:
     print("verify: no test results: the run ended before the runner recorded them")
 elif results["foreign"]:
@@ -128,10 +129,15 @@ else:
     else:
         missing = [t for t in expected if outcomes.get(t) != "passed"]
         failed = sorted(t for t, o in outcomes.items() if o in ("failed", "error"))
-        print(f"verify: {len(expected) - len(missing)} of {len(expected)} expected tests passed; {len(failed)} failed or errored")
+        passed = len(expected) - len(missing)
+        pass_fraction = passed / len(expected)
+        print(f"verify: {passed} of {len(expected)} expected tests passed; {len(failed)} failed or errored")
         for t in (missing + [t for t in failed if t not in missing])[:20]:
             print(f"  {outcomes.get(t, 'missing')}: {t}")
         reward = int(not missing and not failed)
+payload = {"reward": reward, "integrity": integrity}
+if pass_fraction is not None:
+    payload["pass_fraction"] = pass_fraction
 with open(reward_path, "w") as f:
-    json.dump({"reward": reward, "integrity": integrity}, f)
+    json.dump(payload, f)
 PY
