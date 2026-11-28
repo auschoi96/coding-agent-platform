@@ -92,6 +92,11 @@ from databricks.sdk.service.workspace import ExportFormat, ImportFormat
 from google.protobuf.timestamp_pb2 import Timestamp
 
 SCHEMA, VOLUME = "cap_ops", "releases"
+# cap_ops' volumes, all the admin's own (PR-10d): the stored releases (cap-ci reads them), each environment's applied inputs, one
+# immutable folder per digest that cap-deploy's apply mode (PR-2b) writes (cap-ci reads and writes), and the change sets drafted for
+# approval (cap-ci reads them). REMOVAL_LEAVES names each; a test keeps them equal.
+INPUTS_VOLUME, CHANGES_VOLUME = "inputs", "changes"
+KIT_VOLUMES = {VOLUME: ["READ_VOLUME"], INPUTS_VOLUME: ["READ_VOLUME", "WRITE_VOLUME"], CHANGES_VOLUME: ["READ_VOLUME"]}
 SECRETS, TRIAL_SECRET = "cap_secrets", "cap_trial_oauth"
 CLIENTS_INSTALLER = "cap_gateway/clients/clients/install.sh"  # Terraform publishes it (clients.tf)
 EXPIRY_TABLE = "cap_obs.secret_expiry"  # Terraform's (command_center.tf); the admin appends to it as a secret_recorder
@@ -105,6 +110,7 @@ NO_RECORD = "no install record at"  # install_of's reason when there's none: the
 INSTALL_RECORD_FIELDS = {"environment", "release", "commit", "status", "started_at", "finished_at"}
 REOPENED, REOPEN_ENTRY = "reopened_from", {"release", "commit", "at", "by"}
 TF_APPLY = "terraform_apply_started_at"  # cap-deploy's: null until its first Terraform apply, absent in older records; reopen keeps it
+INPUTS_DIGEST = "inputs_digest"  # cap-deploy's (PR-10d): the applied inputs' digest; absent until apply mode's first apply (version 0)
 OWN_CONFIG = "published: this install's, unless someone has published another since"  # pre-flight 6 on a re-run (4a)
 SERVICE_PRINCIPALS = ["cap-ci", "cap-probe", "cap-eval", "cap-trial"]
 CI_CATALOG_GRANTS = ["USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"]  # dev's, read 2026-11-22
@@ -179,20 +185,26 @@ def admin_schema(client, catalog: str, name: str, admin: str, write: bool, rows:
 
 
 def release_volume(client, catalog: str, admin: str, write: bool, rows: list) -> bool:
-    """<catalog>.cap_ops.releases, the admin's own. check only reads; prepare creates what's missing. True once the volume exists."""
-    volume = f"{catalog}.{SCHEMA}.{VOLUME}"
+    """cap_ops' volumes (KIT_VOLUMES), the admin's own. check only reads; prepare creates what's missing. True once the releases volume
+    exists, which the rest of the run reads; the inputs and changes volumes (PR-10d) are each a row of their own."""
     if not admin_schema(client, catalog, SCHEMA, admin, write, rows, "schema"):
         return False
-    try:
-        owned_by(client.volumes.read(volume).owner, f"Volume {volume}", admin)
-        step(rows, "volume", "ALREADY", volume)
-    except NotFound:
-        if not write:
-            step(rows, "volume", "TODO", f"{volume} doesn't exist yet", "Run with mode prepare: it creates the volume.")
-            return False
-        client.volumes.create(catalog_name=catalog, schema_name=SCHEMA, name=VOLUME, volume_type=VolumeType.MANAGED, comment=COMMENT)
-        step(rows, "volume", "DONE", f"created {volume}")
-    return True
+    found = {}
+    for name in KIT_VOLUMES:
+        volume, label = f"{catalog}.{SCHEMA}.{name}", "volume" if name == VOLUME else f"{name} volume"
+        try:
+            owned_by(client.volumes.read(volume).owner, f"Volume {volume}", admin)
+            step(rows, label, "ALREADY", volume)
+            found[name] = True
+        except NotFound:
+            if not write:
+                step(rows, label, "TODO", f"{volume} doesn't exist yet", "Run with mode prepare: it creates the volume.")
+                found[name] = False
+                continue
+            client.volumes.create(catalog_name=catalog, schema_name=SCHEMA, name=name, volume_type=VolumeType.MANAGED, comment=COMMENT)
+            step(rows, label, "DONE", f"created {volume}")
+            found[name] = True
+    return found[VOLUME]
 
 
 def uploads(inbox: Path) -> list[Path]:
@@ -722,9 +734,17 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
         if secret:
             grant(client, "secret", f"{catalog}.{SECRETS}.{TRIAL_SECRET}", sps["cap-eval"]["application_id"], "cap-eval",
                   ["READ_SECRET"], write, rows)
-    # cap-ci reads the release volume. Its catalog-wide USE_SCHEMA reaches cap_ops. Its catalog MANAGE could grant it more, so this is
-    # a guard against mistakes, not a boundary; cap-deploy checks the release against the anchor at run time.
-    grant(client, "volume", f"{catalog}.{SCHEMA}.{VOLUME}", ci["application_id"], "cap-ci", ["READ_VOLUME"], write, rows)
+    # cap-ci reads the release volume and the change sets, and reads and writes the applied inputs (KIT_VOLUMES). Its catalog-wide
+    # USE_SCHEMA reaches cap_ops. Its catalog MANAGE could grant it more, so this is a guard against mistakes, not a boundary;
+    # cap-deploy checks the release against the anchor, and the applied inputs against the record's digest, at run time.
+    for name, wanted in KIT_VOLUMES.items():
+        full = f"{catalog}.{SCHEMA}.{name}"
+        try:
+            client.volumes.read(full)
+        except NotFound:  # check mode before prepare made it: its own row says TODO
+            continue
+        grant(client, "volume", full, ci["application_id"], "cap-ci", wanted, write, rows,
+              "grant volume" if name == VOLUME else f"grant {name} volume")
     if write:
         save()
     return record
@@ -1565,7 +1585,8 @@ def remove_word(env: str, release: str, dry_run: int) -> str:
 
 
 # What a removal leaves, and who removes it (the playbook's manual steps, PR-6): shown after every removal.
-REMOVAL_LEAVES = ("the kit's four service principals and their secrets, and cap_secrets; cap_ops (the stored releases and inputs); the "
+REMOVAL_LEAVES = ("the kit's four service principals and their secrets, and cap_secrets; cap_ops with its volumes releases, inputs and "
+                  "changes (the stored releases and your inputs, the applied inputs, the change sets); the "
                   "Job cap-deploy-<env>; cap-ci in admins, and its catalog grants (USE_CATALOG, USE_SCHEMA, CREATE_SCHEMA, MANAGE); "
                   "cap-eval's rule set (cap-ci as its manager); cap-ci's grants on system.ai_gateway, system.billing and the trace table; "
                   "your system.lakeflow grant and your servicePrincipal.user role on cap-ci; the USE_CATALOG cap-deploy added (add-only, "
@@ -1701,7 +1722,9 @@ def cap_deploys_record(record: dict) -> bool:
     """Whether a record is one cap-deploy reads (deploy.py read_record): its fields exactly, its status, a reopened_from list, if any,
     of reopen's entries, and terraform_apply_started_at, if any, a time or null. Stricter in one way: the commit must be text, since reopen shows its first 12 characters."""
     history = record.get(REOPENED)
-    return (set(record) - {REOPENED, TF_APPLY} == INSTALL_RECORD_FIELDS and record.get("status") in ("started", "finished")
+    if INPUTS_DIGEST in record and not (isinstance(record[INPUTS_DIGEST], str) and SHA256.fullmatch(record[INPUTS_DIGEST])):
+        return False
+    return (set(record) - {REOPENED, TF_APPLY, INPUTS_DIGEST} == INSTALL_RECORD_FIELDS and record.get("status") in ("started", "finished")
             and isinstance(record.get("commit"), str) and (record.get(TF_APPLY) is None or isinstance(record[TF_APPLY], str) and bool(record[TF_APPLY]))
             and (REOPENED not in record or isinstance(history, list) and bool(history) and all(
                 isinstance(h, dict) and set(h) == REOPEN_ENTRY and all(isinstance(v, str) for v in h.values()) for h in history)))

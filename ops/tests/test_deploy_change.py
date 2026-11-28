@@ -88,11 +88,23 @@ def change_set(kit, folder: Path, config: Path, edits: dict, release=None, base_
         (folder / "files" / path).parent.mkdir(parents=True, exist_ok=True)
         (folder / "files" / path).write_bytes(data)
         new[path] = ("100644", data)
-    body = {"format": 1, "id": "chg-1", "env": ENV, "base": {"release": base_release or kit["anchor"], "inputs": changes.digest(applied_tree)},
+    body = {"format": 1, "id": folder.name, "env": ENV, "base": {"release": base_release or kit["anchor"], "inputs": changes.digest(applied_tree)},
             "tree": {"release": release or kit["anchor"], "inputs": changes.digest(new)}, "files": files, **top}
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "change.json").write_text(json.dumps(body))
     return body
+
+
+@pytest.fixture(autouse=True)
+def volumes(kit, tmp_path, monkeypatch):
+    """Where cap-deploy sees Unity Catalog volumes (deploy.VOLUMES, /Volumes in the Job): the drafts and applied inputs (PR-10d)."""
+    monkeypatch.setattr(kit["deploy"], "VOLUMES", tmp_path / "Volumes")
+    return tmp_path / "Volumes"
+
+
+def draft(kit, name: str) -> Path:
+    """A drafted change set's folder, /Volumes/<catalog>/cap_ops/changes/<id> (the catalog is prod_values' "c")."""
+    return kit["deploy"].VOLUMES / "c" / "cap_ops" / "changes" / name
 
 
 @pytest.fixture
@@ -104,7 +116,7 @@ def kit_changes(kit):
 
 def plan(kit, tools, tmp_path, edits=None, *, config=None, runner=None, workspace=None, extra=(), folder=None):
     config = config or applied(tmp_path)
-    folder = folder or tmp_path / "chg"
+    folder = folder or draft(kit, "chg")
     if edits is not None:
         change_set(kit, folder, config, edits)
     runner = runner or Changing(prod_values(kit["commit"]))
@@ -133,7 +145,7 @@ def test_a_change_is_checked_shown_and_planned_with_its_config(kit_changes, tool
     assert rc == 0
     out = capsys.readouterr().out
     [change] = steps(out, "change")
-    assert change["id"] == "chg-1" and change["files"] == 2 and change["problems"] == []
+    assert change["id"] == "chg" and change["files"] == 2 and change["problems"] == []
     assert change["diff"] == [
         f"modify config/{ENV}/coding-agent-config.json [developer config changed: the models, MCP servers and skills developers' agents get]",
         f"add evals/harbor/envs/{ENV}/prices.yaml [prices changed]"]
@@ -201,13 +213,13 @@ def refused(kit, tools, tmp_path, edits=None, capsys=None, **kw) -> str:
 def test_a_change_from_another_release_or_older_inputs_is_refused(kit_changes, tools, tmp_path):
     kit = kit_changes
     config = applied(tmp_path)
-    change_set(kit, tmp_path / "a", config, {f"config/{ENV}/client.json": b"{}\n\n"}, release="b" * 64)
-    assert "the change is for release bbbbbbbbbbbb" in refused(kit, tools, tmp_path, config=config, folder=tmp_path / "a")
-    change_set(kit, tmp_path / "b", config, {f"config/{ENV}/client.json": b"{}\n\n"}, base_release="c" * 64)
-    assert "rebase: the change was drafted on release cccccccccccc" in refused(kit, tools, tmp_path, config=config, folder=tmp_path / "b")
-    change_set(kit, tmp_path / "c", config, {f"config/{ENV}/client.json": b"{}\n\n"})
+    change_set(kit, draft(kit, "a"), config, {f"config/{ENV}/client.json": b"{}\n\n"}, release="b" * 64)
+    assert "the change is for release bbbbbbbbbbbb" in refused(kit, tools, tmp_path, config=config, folder=draft(kit, "a"))
+    change_set(kit, draft(kit, "b"), config, {f"config/{ENV}/client.json": b"{}\n\n"}, base_release="c" * 64)
+    assert "rebase: the change was drafted on release cccccccccccc" in refused(kit, tools, tmp_path, config=config, folder=draft(kit, "b"))
+    change_set(kit, draft(kit, "c"), config, {f"config/{ENV}/client.json": b"{}\n\n"})
     (config / "kill-switch.json").write_text('{"killed_model_services": ["coding_fast"]}\n')  # another change applied first
-    assert "another change applied first" in refused(kit, tools, tmp_path, config=config, folder=tmp_path / "c")
+    assert "another change applied first" in refused(kit, tools, tmp_path, config=config, folder=draft(kit, "c"))
 
 
 @pytest.mark.parametrize("edits, says", [
@@ -243,7 +255,7 @@ def test_an_upgrade_is_planned_from_the_installed_release(kit_changes, tools, tm
     """A change drafted on the release the record names and for the release this run deploys: an upgrade with the same inputs."""
     kit = kit_changes
     config = applied(tmp_path)
-    change_set(kit, tmp_path / "chg", config, {f"config/{ENV}/client.json": b"{}\n\n"}, base_release="d" * 64)
+    change_set(kit, draft(kit, "chg"), config, {f"config/{ENV}/client.json": b"{}\n\n"}, base_release="d" * 64)
     workspace = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", release="d" * 64)})
     rc, _, _ = plan(kit, tools, tmp_path, config=config, workspace=workspace)
     assert rc == 0
@@ -290,11 +302,11 @@ def test_a_linked_files_folder_is_refused(kit_changes, tools, tmp_path):
     """rglob would follow files/ itself, so a delete-only change with files -> / would walk the whole container (the verifier, #247)."""
     kit = kit_changes
     config = applied(tmp_path)
-    change_set(kit, tmp_path / "chg", config, {f"config/{ENV}/client.json": b"{}\n\n"})
-    (tmp_path / "chg" / "files").rename(tmp_path / "real-files")
-    (tmp_path / "chg" / "files").symlink_to(tmp_path / "real-files")
+    change_set(kit, draft(kit, "chg"), config, {f"config/{ENV}/client.json": b"{}\n\n"})
+    (draft(kit, "chg") / "files").rename(tmp_path / "real-files")
+    (draft(kit, "chg") / "files").symlink_to(tmp_path / "real-files")
     assert "files/config is a symlink" in refused(kit, tools, tmp_path, config=config) or \
-        "files is a symlink" in refused(kit, tools, tmp_path / "again", config=applied(tmp_path / "again"), folder=tmp_path / "chg")
+        "files is a symlink" in refused(kit, tools, tmp_path / "again", config=applied(tmp_path / "again"), folder=draft(kit, "chg"))
 
 
 class Building(Changing):
@@ -323,7 +335,7 @@ def test_the_evals_stage_builds_the_wheel_with_the_changes_inputs(kit_changes, t
     edits = {f"evals/harbor/envs/{ENV}/suites/own.yaml": b"tasks: [{path: tasks/acme/fix}]\n",
              "evals/harbor/tasks/acme/fix/task.toml": b"[task]\n", "skills/notes/v1/notes/SKILL.md": b"# notes\n"}
     config = applied(tmp_path)
-    body = change_set(kit, tmp_path / "chg", config, edits)
+    body = change_set(kit, draft(kit, "chg"), config, edits)
     runner = Building(prod_values(kit["commit"]), out=tmp_path / "wheel")
     rc, runner, _ = plan(kit, tools, tmp_path, config=config, runner=runner)
     assert rc == 0 and runner.wheel is not None
@@ -356,8 +368,8 @@ def test_the_change_is_checked_and_planned_from_its_copy(kit_changes, tools, tmp
 def test_a_link_in_the_change_set_is_kept_and_refused(kit_changes, tools, tmp_path):
     kit = kit_changes
     config = applied(tmp_path)
-    change_set(kit, tmp_path / "chg", config, {f"config/{ENV}/client.json": b"{}\n\n"})
-    target = tmp_path / "chg" / "files" / "config" / ENV / "client.json"
+    change_set(kit, draft(kit, "chg"), config, {f"config/{ENV}/client.json": b"{}\n\n"})
+    target = draft(kit, "chg") / "files" / "config" / ENV / "client.json"
     (tmp_path / "elsewhere").write_bytes(target.read_bytes())
     target.unlink()
     target.symlink_to(tmp_path / "elsewhere")
@@ -372,8 +384,8 @@ def test_a_link_in_the_change_set_is_kept_and_refused(kit_changes, tools, tmp_pa
 def test_a_change_folder_that_cant_be_copied_is_refused(kit_changes, tools, tmp_path, make, says):
     kit = kit_changes
     config = applied(tmp_path)
-    change_set(kit, tmp_path / "chg", config, {f"config/{ENV}/client.json": b"{}\n\n"})
-    make(tmp_path / "chg", tmp_path / "w2")
+    change_set(kit, draft(kit, "chg"), config, {f"config/{ENV}/client.json": b"{}\n\n"})
+    make(draft(kit, "chg"), tmp_path / "w2")
     assert says in refused(kit, tools, tmp_path, config=config)
 
 
@@ -405,3 +417,143 @@ def test_parse_yaml_is_terraforms_own(kit, tmp_path):
                                     "d": f'w: "{wide}"\n'.encode()}, tmp_path, env, runner)
     assert got == {"a": {"k": "v", "nums": [1, 0.5]}, "b": {"x": True, "false": 1}, "c": kit["deploy"].UNPARSABLE, "d": {"w": wide}}
     assert len(calls) == 1 and yaml.safe_load("x: y\nn: 1\n") == {"x": "y", "n": 1}  # PyYAML reads both as text
+
+
+# ---- PR-10d: the drafts' path, and applied inputs past version 0 ----
+
+def test_a_change_set_outside_the_drafts_or_misnamed_is_refused(kit_changes, tools, tmp_path):
+    """--change is /Volumes/<catalog>/cap_ops/changes/<id>, the folder named by its change.json id (the owner's decision 3)."""
+    kit = kit_changes
+    config = applied(tmp_path)
+    change_set(kit, tmp_path / "elsewhere", config, {f"config/{ENV}/client.json": b"{}\n\n"})
+    assert "isn't a drafted change set" in refused(kit, tools, tmp_path, config=config, folder=tmp_path / "elsewhere")
+    change_set(kit, draft(kit, "named"), config, {f"config/{ENV}/client.json": b"{}\n\n"}, id="other")
+    assert "its change.json id is 'other'" in refused(kit, tools, tmp_path, config=config, folder=draft(kit, "named"))
+    other = kit["deploy"].VOLUMES / "x" / "cap_ops" / "changes" / "x1"  # another catalog's drafts
+    change_set(kit, other, config, {f"config/{ENV}/client.json": b"{}\n\n"})
+    assert "isn't a drafted change set" in refused(kit, tools, tmp_path, config=config, folder=other)
+
+
+def applied_folder(kit, config: Path, extra=None) -> tuple[str, dict]:
+    """An apply's folder (PR-2b's, written here by hand): config's four files plus extra, and INPUTS, named by its digest."""
+    changes = kit["changes"]
+    tree = {f"config/{ENV}/{n}": ("100644", (config / n).read_bytes()) for n in changes.REQUIRED}
+    tree.update({p: ("100644", d) for p, d in (extra or {}).items()})
+    digest = changes.digest(tree)
+    folder = kit["deploy"].VOLUMES / "c" / "cap_ops" / "inputs" / ENV / digest
+    for path, (_, data) in tree.items():
+        (folder / path).parent.mkdir(parents=True, exist_ok=True)
+        (folder / path).write_bytes(data)
+    (folder / "INPUTS").write_bytes(changes.manifest(tree))
+    return digest, tree
+
+
+def test_a_change_to_applied_inputs_is_planned_against_their_folder(kit_changes, tools, tmp_path, capsys):
+    """With the record's inputs_digest, the applied tree is its folder, not --config (version 0): a change drafted on it plans."""
+    kit = kit_changes
+    config = applied(tmp_path)
+    suite = f"evals/harbor/envs/{ENV}/suites/own.yaml"
+    digest, tree = applied_folder(kit, config, {suite: b"tasks: []\n"})
+    folder = draft(kit, "on-applied")
+    body = change_set(kit, folder, config, {f"config/{ENV}/client.json": b"{}\n\n"})
+    new = {**tree, f"config/{ENV}/client.json": ("100644", b"{}\n\n")}
+    body["base"]["inputs"], body["tree"]["inputs"] = digest, kit["changes"].digest(new)
+    (folder / "change.json").write_text(json.dumps(body))
+    workspace = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", inputs_digest=digest)})
+    rc, _, _ = plan(kit, tools, tmp_path, config=config, workspace=workspace, folder=folder)
+    assert rc == 0
+    [change] = steps(capsys.readouterr().out, "change")
+    assert change["base"] == [kit["anchor"], digest] and suite in change["in_wheel"]
+    # the same change against version 0 needs a rebase: --config isn't the applied tree any more
+    workspace = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished")})
+    assert "another change applied first" in refused(kit, tools, tmp_path / "v0", config=applied(tmp_path / "v0"), workspace=workspace,
+                                                     folder=folder)
+
+
+@pytest.mark.parametrize("how, says", [
+    ("no folder", "isn't a folder: the record's inputs_digest names inputs no apply wrote"),
+    ("INPUTS link", "INPUTS isn't a regular file"),
+    ("INPUTS changed", "its INPUTS isn't the record's inputs_digest"),
+    ("file missing", "INPUTS lists it, and the release doesn't have it"),
+    ("file changed", "doesn't match INPUTS's SHA-256"),
+    ("file a link", "config/prod/client.json leads outside the release"),
+    ("extra file", "holds what its INPUTS doesn't list: 'notes.txt'"),
+    ("folder a link", "evals/harbor/envs/prod/prices.yaml leads outside the release"),
+    ("an unlisted link", "stray is a link"),
+    ("a link inside", "config/prod/client.json isn't a regular file"),
+    ("not an input path", "lists evals/harbor/cap_harbor/x.py, which isn't an input path for prod"),
+    ("config missing", "lacks config/prod/client.json"),
+])
+def test_the_applied_folder_is_read_as_a_release_is(kit_changes, tmp_path, how, says):
+    """Each of the owner's checks refuses on its own: regular files only, no links, nothing unlisted, every listed file present and
+    unchanged, at input paths, the four config inputs, and the folder's name = INPUTS' digest = the record's inputs_digest."""
+    kit = kit_changes
+    deploy, changes = kit["deploy"], kit["changes"]
+    config = applied(tmp_path)
+    digest, tree = applied_folder(kit, config, {f"evals/harbor/envs/{ENV}/prices.yaml": b"{}\n"})
+    folder = deploy.VOLUMES / "c" / "cap_ops" / "inputs" / ENV / digest
+    if how == "no folder":
+        shutil.rmtree(folder)
+    elif how == "INPUTS link":
+        (folder / "INPUTS").rename(tmp_path / "INPUTS")
+        (folder / "INPUTS").symlink_to(tmp_path / "INPUTS")
+    elif how == "INPUTS changed":
+        (folder / "INPUTS").write_text((folder / "INPUTS").read_text().replace("100644", "100755", 1))
+    elif how == "file missing":
+        (folder / f"config/{ENV}/client.json").unlink()
+    elif how == "file changed":
+        (folder / f"config/{ENV}/client.json").write_text("changed\n")
+    elif how == "file a link":
+        (folder / f"config/{ENV}/client.json").unlink()
+        (folder / f"config/{ENV}/client.json").symlink_to(config / "client.json")
+    elif how == "extra file":
+        (folder / "notes.txt").write_text("x\n")
+    elif how == "a link inside":
+        (folder / f"config/{ENV}/client.json").unlink()
+        (folder / f"config/{ENV}/client.json").symlink_to(folder / f"config/{ENV}/kill-switch.json")
+    elif how == "an unlisted link":
+        (folder / "stray").symlink_to(folder / "INPUTS")
+    elif how == "folder a link":
+        (tmp_path / "real-evals").mkdir()
+        shutil.move(str(folder / "evals"), str(tmp_path / "real-evals" / "evals"))
+        (folder / "evals").symlink_to(tmp_path / "real-evals" / "evals")
+    if how in ("not an input path", "config missing"):
+        tree = dict(tree)
+        if how == "not an input path":
+            tree["evals/harbor/cap_harbor/x.py"] = ("100644", b"import os\n")
+        else:
+            del tree[f"config/{ENV}/client.json"]
+        digest = changes.digest(tree)
+        folder = deploy.VOLUMES / "c" / "cap_ops" / "inputs" / ENV / digest
+        for path, (_, data) in tree.items():
+            (folder / path).parent.mkdir(parents=True, exist_ok=True)
+            (folder / path).write_bytes(data)
+        (folder / "INPUTS").write_bytes(changes.manifest(tree))
+    with pytest.raises(SystemExit, match=re.escape(says)):
+        deploy.applied_inputs({"inputs_digest": digest}, ENV, "c", tmp_path / "config" / ENV)
+
+
+def test_the_applied_folder_reads_back_its_tree_and_version_0_is_config(kit_changes, tmp_path):
+    kit = kit_changes
+    config = applied(tmp_path)
+    digest, tree = applied_folder(kit, config, {"evals/harbor/tasks/acme/fix/task.toml": b"[task]\n"})
+    assert kit["deploy"].applied_inputs({"inputs_digest": digest}, ENV, "c", config) == tree
+    assert kit["deploy"].applied_inputs({}, ENV, "c", config) == {
+        f"config/{ENV}/{n}": ("100644", (config / n).read_bytes()) for n in kit["changes"].REQUIRED}
+
+
+@pytest.mark.parametrize("value", ["", "A" * 64, "a" * 63, 7, None])
+def test_a_record_whose_inputs_digest_isnt_a_digest_is_refused(kit_changes, value):
+    workspace = Workspace(files={RECORD_AT: record(kit_changes, environment=ENV, status="finished", inputs_digest=value)})
+    with pytest.raises(SystemExit, match="inputs_digest isn't a lowercase hex SHA-256"):
+        kit_changes["deploy"].read_record(Client(workspace=workspace), RECORD_AT)
+
+
+def test_cap_deploys_volumes_are_the_bootstraps(kit_changes):
+    from test_bootstrap import bootstrap
+
+    deploy = kit_changes["deploy"]
+    assert (deploy.OPS_SCHEMA, deploy.INPUTS_VOLUME, deploy.CHANGES_VOLUME) == (bootstrap.SCHEMA, bootstrap.INPUTS_VOLUME,
+                                                                                 bootstrap.CHANGES_VOLUME)
+    assert {deploy.INPUTS_VOLUME, deploy.CHANGES_VOLUME} < set(bootstrap.KIT_VOLUMES)
+    assert deploy.INPUTS_DIGEST == bootstrap.INPUTS_DIGEST

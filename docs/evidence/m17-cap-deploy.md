@@ -1956,3 +1956,87 @@ was removed, not tested. The 31:
 **Dev's wheel:** it gains three tracked files, `cap_harbor/plain_yaml.py`, `tests/test_plain_yaml.py` and the case file. No file comes
 from INPUTS, which a checkout ignores.
 
+
+**Merged and deployed (#250, `ef4aa3a`, 2026-11-28 03:38Z, in the owner's slot after #249's deploy):** bundles run `46103808859`
+succeeded at 03:40:47Z. It planned evals 0/6/0 (the six Jobs' new wheel), and every bundle re-planned 0/0/0. Terraform wasn't
+triggered. M6's live runs then used this wheel.
+
+## PR-10d: the applied inputs, version 0, and the drafts' path (2026-11-28; the owner's go on three departures and two additions)
+**Claim:** cap-deploy reads an environment's applied inputs from where apply mode (PR-2b) will write them, as strictly as it reads a
+release. Until then the bootstrap's `--config` folder is version 0, with no migration run. A change set is planned only from the
+drafts volume, under its own id. The notebook makes the two volumes, and names them in what a removal leaves.
+
+**The departures, accepted by the owner:**
+1. **No materialized version 0.** Version 0 is the `--config` folder (`releases/config/<env>/`) while the install record has no
+   `inputs_digest`, so 4a's finished install "migrates" with no write. A migration run would be a write mode on a finished install of
+   an older release, which is PR-2b's. **For PR-2b:** a change's base digest is computed from that folder at plan time, so apply mode
+   must refuse a version-0 base whose folder changed since the approval.
+2. **One immutable folder per digest:** `/Volumes/<catalog>/cap_ops/inputs/<env>/<digest>/`, the files plus INPUTS, with the record's
+   `inputs_digest` as the pointer. An apply writes a new folder, then moves the pointer, so a failed write never half-replaces the
+   applied tree, and history stays. PR-2b's first successful apply writes the first one.
+3. **The drafts' path:** `--change` must be exactly `/Volumes/<catalog>/cap_ops/changes/<id>`, the folder named by its
+   `change.json` id. Nothing outside the drafts volume is planned, and the folder and the change can't disagree.
+
+**cap-deploy (`ops/cap_kit_ops/deploy.py`):**
+- `read_record` accepts an optional `inputs_digest`, a lowercase hex SHA-256; anything else is refused. No mode writes it yet.
+- `applied_inputs(record, env, catalog, config)`:
+  - with a digest, the folder is read as `--verify-release` reads a release (the owner's addition):
+    - its INPUTS is a regular file whose SHA-256 is the digest the folder is named by and the record holds;
+    - every INPUTS line is checked by `build_wheel.read_manifest`;
+    - every listed file is at an input path (`changes.root_of`), regular, inside the folder and matching its SHA-256
+      (`build_wheel.checked_file`);
+    - no link anywhere (a linked folder is listed by `os.walk`, never followed), and nothing unlisted;
+    - the four config inputs are there;
+  - without a digest, it's version 0, as in 10b.
+- **`planned_change`** refuses a `--change` outside the drafts or misnamed, before the copy, and checks the change's id after
+  loading. It plans against `applied_inputs`.
+
+**The bootstrap notebook (`ops/bootstrap.py`):**
+- prepare makes the three `cap_ops` volumes (`KIT_VOLUMES`), all the admin's own:
+  - `releases`, as before;
+  - `inputs` and `changes`, each a row of its own. check says TODO for one that doesn't exist and grants nothing on it.
+- cap-ci gets `READ_VOLUME` on `releases` and `changes`, and `READ_VOLUME` and `WRITE_VOLUME` on `inputs` (apply mode's write), each
+  read back.
+- `cap_deploys_record` accepts an `inputs_digest` of the same form, so reopen keeps one.
+- **`REMOVAL_LEAVES`** names each volume, kept equal to `KIT_VOLUMES` by a test (the owner's addition), and so does the kit-admin
+  skill's removal line (`install.md`).
+- The README's prepare step names the two new volumes.
+
+**Limits:**
+- Only `--change` reads the applied inputs. Plan mode without it, bootstrap and remove still use `--config`, which is the applied
+  tree until PR-2b writes the first digest folder. PR-2b moves every mode to `applied_inputs`.
+- Who writes drafts is the admin, for now: the app SP's write waits for the command center's drafting (PR-5, PR-15).
+
+**Tests (873 ops tests pass; 29 new):**
+- `test_deploy_change.py`, 21:
+  - the drafts' path and the id;
+  - a change planned against an applied folder, which then needs a rebase against version 0;
+  - 12 ways the folder is refused, each on its own: no folder, INPUTS a link, INPUTS changed, a listed file missing, changed, a link
+    out, or a link inside, an extra file, a linked folder, an unlisted link, a path outside the input roots, a config input missing;
+  - the folder read back, and version 0;
+  - 5 bad record digests;
+  - cap-deploy's volume names equal the notebook's.
+- `test_bootstrap.py`, 8:
+  - prepare making all three volumes;
+  - check's TODO rows on an install that has only `releases`, and, on a prepared install with the two new volumes taken away, no
+    grant and no stop;
+  - every volume named in `REMOVAL_LEAVES`;
+  - `cap_deploys_record` taking a digest.
+  - The fake's volume API now tracks each volume, and its permissions API refuses a volume that isn't there, as the real one does.
+
+**Mutants: 18 of 18 killed.**
+- **cap-deploy:**
+  - the record's digest unchecked, or always version 0;
+  - a missing folder unnamed, a linked INPUTS, INPUTS' digest unchecked;
+  - any path allowed, links walked past, unlisted files allowed, the config inputs not required;
+  - any `--change` path, or a misnamed change, allowed;
+  - the applied tree ignored.
+- **The notebook:**
+  - no inputs volume, or no write on it;
+  - grants made on missing volumes. This first survived: the check test stopped before the grant step, and the fake granted on a
+    volume that didn't exist. Both were fixed.
+  - the record's digest unchecked or not allowed;
+  - a volume left out of what removal leaves.
+
+**Not proved in a workspace yet:** prepare's two volumes and a plan-mode `--change` on harness-sandbox-test. That's this PR's proof,
+asked of Austin.
