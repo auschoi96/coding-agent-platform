@@ -1,0 +1,42 @@
+# Made from a merged pull request of coding-agent-platform (M6).
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the hidden tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "cap-kit/pr-192"
+version = "1.0.0"
+description = "Import an already-published coding-agent config before bootstrap Terraform plan and allow its in-place update"
+authors = []
+keywords = ["from-pr", "python", "cap-kit", "ops"]
+
+[metadata]
+kind = "feature"
+difficulty = "medium"
+category = "programming"
+tags = ["customer-task", "cap-kit", "ops"]
+kit_repo = true
+source_repo = "https://github.com/auschoi96/coding-agent-platform"
+source_pr = "https://github.com/auschoi96/coding-agent-platform/pull/192"
+base_sha = "cc9da0543b57df37246d5eace15679ce589bbc26"
+merge_sha = "6112503a4ca582b02911b368c3563a4f8a90549a"
+license = "Proprietary"
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

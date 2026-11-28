@@ -1,0 +1,42 @@
+# Made from a merged pull request of coding-agent-platform (M6).
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the hidden tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "cap-kit/pr-195"
+version = "1.0.0"
+description = "Treat missing Terraform state file as empty during bootstrap coding-agent config import, while still failing in remove mode"
+authors = []
+keywords = ["from-pr", "python", "cap-kit", "ops"]
+
+[metadata]
+kind = "bug-fix"
+difficulty = "easy"
+category = "programming"
+tags = ["customer-task", "cap-kit", "ops"]
+kit_repo = true
+source_repo = "https://github.com/auschoi96/coding-agent-platform"
+source_pr = "https://github.com/auschoi96/coding-agent-platform/pull/195"
+base_sha = "dce24c150f3491b0ec35878461d387f34e916c1f"
+merge_sha = "a53cc27ff88e687108ca50d6c1438fbea86481fd"
+license = "Proprietary"
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

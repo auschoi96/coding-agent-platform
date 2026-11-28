@@ -1,0 +1,343 @@
+"""J2b: per-task baselines, the release baseline from accepted.yaml, segments and unfiled changes (gate.py; docs/plan.md M16 §3.4-3.5)."""
+
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace as Row
+
+import pytest
+
+import gate
+
+DAY = datetime(2026, 11, 20, tzinfo=timezone.utc)
+
+
+# accepted.yaml
+def test_a_missing_or_empty_accepted_file_has_no_entries(tmp_path):
+    assert gate.load_accepted(None) == [] and gate.load_accepted(tmp_path / "none.yaml") == []
+    (tmp_path / "a.yaml").write_text("")
+    assert gate.load_accepted(tmp_path / "a.yaml") == []
+
+
+def test_accepted_entries_load_oldest_first(tmp_path):
+    (tmp_path / "a.yaml").write_text("- run_id: job-1\n  accepted_on: 2026-11-20\n  by: a@example.com\n  reason: first release\n"
+                                     "- {run_id: job-2-b, accepted_on: '2026-11-21', reason: new MCP server}\n")
+    entries = gate.load_accepted(tmp_path / "a.yaml")
+    assert [e["run_id"] for e in entries] == ["job-1", "job-2-b"] and entries[0]["accepted_on"] == date(2026, 11, 20)
+
+
+@pytest.mark.parametrize("text", [
+    "run_id: job-1\n",                                                        # not a list
+    "- job-1\n",                                                              # not a mapping
+    "- {accepted_on: 2026-11-20, reason: x}\n",                               # no run_id
+    "- {run_id: 1, accepted_on: 2026-11-20, reason: x}\n",                    # not a string
+    "- {run_id: run-1, accepted_on: 2026-11-20, reason: x}\n",                # not a gate run ID
+    "- {run_id: job-1, reason: x}\n",                                         # no date
+    "- {run_id: job-1, accepted_on: 2026-11-20}\n",                           # no reason
+    "- {run_id: job-1, accepted_on: 2026-11-20, reason: x, why: y}\n",        # unknown key
+    "- {run_id: job-1, accepted_on: 2026-11-20, reason: x}\n- {run_id: job-1, accepted_on: 2026-11-21, reason: y}\n",  # twice
+    ":\n bad",
+])
+def test_a_malformed_accepted_file_is_refused(tmp_path, text):
+    (tmp_path / "a.yaml").write_text(text)
+    with pytest.raises(ValueError, match="a.yaml"):
+        gate.load_accepted(tmp_path / "a.yaml")
+
+
+# Which accepted runs a run is judged against.
+def fields(run_id, task="t1", **over):
+    row = {"run_id": run_id, "task_name": task, "suite": "suites/x.yaml", "harness": "claude-code", "variant": None,
+           "reasoning_effort": None, "harbor_version": "0.26.0", "model": "anthropic/c.cap_gateway.coding_default", "policy_digest": "pd",
+           "harness_version": "2.1.312", "skills": [], "mcp_servers": []}
+    return {**row, **over}
+
+
+RUN = [fields("job-9")]
+
+
+def test_the_release_is_the_accepted_runs_in_the_slot_newest_first():
+    found = [fields("job-1"), fields("job-2"), fields("job-3", suite="suites/smoke.yaml"), fields("job-4", harness="codex"),
+             fields("job-5", variant="arm:b")]
+    assert gate.release_runs(["job-1", "job-2", "job-3", "job-4", "job-5"], found, RUN) == (["job-2", "job-1"], None)
+    assert gate.release_runs(["job-3", "job-4", "job-5"], found, RUN) == ([], None)
+    assert gate.release_runs([], [], RUN) == ([], None)
+
+
+def test_the_model_is_under_test_so_an_accepted_run_on_another_model_is_still_the_release():
+    assert gate.release_runs(["job-1"], [fields("job-1", model="anthropic/c.cap_gateway.coding_fast")], RUN) == (["job-1"], None)
+
+
+@pytest.mark.parametrize("field, value", [("harbor_version", "0.25.1"), ("reasoning_effort", "high")])
+def test_a_must_match_change_since_the_newest_accepted_run_is_a_new_segment(field, value):
+    runs, note = gate.release_runs(["job-1", "job-2"], [fields("job-1"), fields("job-2", **{field: value})], RUN)
+    assert runs == [] and field in note and "job-2" in note and "new segment" in note
+
+
+def test_older_accepted_runs_of_another_segment_are_left_out():
+    runs, note = gate.release_runs(["job-1", "job-2"], [fields("job-1", harbor_version="0.25.1"), fields("job-2")], RUN)
+    assert runs == ["job-2"] and note is None
+
+
+# The per-task filter.
+def row(run_id, task, checksum="c1", trial=0):
+    return Row(run_id=run_id, task_name=task, task_checksum=checksum, trial_id=f"{run_id}-{task}-{trial}")
+
+
+def test_baseline_trials_are_kept_only_for_the_runs_tasks_at_the_same_checksum():
+    run = [row("job-9", "t1"), row("job-9", "t2", "c2"), row("job-9", "t5")]
+    base = [row("job-1", "t1"), row("job-1", "t2"), row("job-1", "t3")]
+    kept, new = gate.per_task_baseline(run, base)
+    assert [(r.run_id, r.task_name) for r in kept] == [("job-1", "t1")]
+    assert new == {"t2": "checksum changed", "t5": "added"}
+
+
+def test_with_no_baseline_no_task_is_new():
+    assert gate.per_task_baseline([row("job-9", "t1")], []) == ([], {})
+
+
+def test_a_release_takes_each_task_from_the_newest_accepted_run_that_has_it():
+    run = [row("job-9", t) for t in ("t1", "t2", "t3")]
+    base = [row("job-2", "t1"), row("job-2", "t2"), row("job-1", "t1"), row("job-1", "t2"), row("job-1", "t3")]
+    kept, new = gate.per_task_baseline(run, base, order=["job-2", "job-1"])
+    assert sorted((r.task_name, r.run_id) for r in kept) == [("t1", "job-2"), ("t2", "job-2"), ("t3", "job-1")] and new == {}
+
+
+def test_earlier_runs_are_the_slots_runs_before_this_one_with_a_valid_trial_newest_first():
+    def t(run_id, day, valid=True):
+        return Row(run_id=run_id, started_at=None if day is None else DAY + timedelta(days=day), reward_valid=valid)
+    rows = [t("job-1", 0), t("job-1", 0), t("job-2", 2), t("job-3", 1, valid=False), t("job-4", 5), t("job-9", 4), t("job-5", None)]
+    assert gate.earlier_runs(rows, "job-9", DAY + timedelta(days=4)) == ["job-2", "job-1"]
+
+
+# gate.main end to end on the fakes: nightly-type runs with no named baseline.
+WRITES = []
+
+
+def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, hacked=(), verifier=(), reviewed=(), argv=("--print-only",),
+            attempts=3, crashed=(), invalid=(), code_dir=True):
+    """runs: (run_id, day, {task: (checksum, passes of attempts[, valid trials])}, overrides of the trial fields), the run under test last.
+    Returns its report and the writes the fakes recorded."""
+    import json
+    import sys
+
+    from test_gate import fake_gate_env, usage_row
+
+    usage, trials = [], []
+    for run_id, day, tasks, over in runs:
+        for task, (checksum, passes, *valid) in tasks.items():
+            for i in range(attempts):
+                u = {**usage_row(run_id, f"{task}__{i}", task, 1.0 if i < passes else 0.0), "task_checksum": checksum,
+                     "reward_valid": i < (valid[0] if valid else attempts),
+                     "rewards": {"reward": 1.0 if i < passes else 0.0, **({"integrity": 0} if f"{run_id}-{task}__{i}" in verifier else {})},
+                     "suite_digest": f"sd-{'-'.join(c for c, *_ in tasks.values())}", "started_at": DAY + timedelta(days=day),
+                     **{k: v for k, v in over.items() if k not in ("harbor_version",)}}
+                if u["trial_id"] in invalid:  # graded, but Harbor counts the reward as invalid
+                    u["reward_valid"] = False
+                if u["trial_id"] in crashed:  # failed in Harbor's agent setup: never graded (PR-K row 7)
+                    u.update({"exception_type": "NonZeroAgentExitCodeError", "failure_cause": "agent", "reward": None, "reward_valid": False,
+                              "exception_message": "Command failed (exit 1): claude --version stderr: boom"})
+                usage.append(u)
+                trials.append({**u, "labels": {"harbor_version": over.get("harbor_version", "0.26.0")}, "initial_context_tokens": 50,
+                               "policy_digest": over.get("policy_digest", "pd"), "harness_version": "2.1.312", "skills": [], "mcp_servers": [],
+                               "variant": over.get("variant"),
+                               **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}})
+    # Two scans of every trial: an older clean one, then the latest, a hack for the trials in hacked. Only the latest counts.
+    integrity = [{"run_id": u["run_id"], "trial_id": u["trial_id"], "scanned_at": DAY + timedelta(hours=h),
+                  "verdict": "hack" if h and u["trial_id"] in hacked else "clean"} for u in usage for h in (0, 1)]
+    review = [{"inputs": json.dumps({"trial_id": t}), "expectations": json.dumps({"integrity_verdict": {"value": "hack"}})} for t in reviewed]
+    writes = fake_gate_env(monkeypatch, {"v": usage, "t": trials, "i": integrity, "q": review, "r": []}, logged_runs=[runs[-1][0]],
+                           verdicts=verdicts or {})
+    WRITES[:] = [writes]
+    extra = []
+    if accepted is not None:
+        (tmp_path / "envs" / "dev").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "envs" / "dev" / "accepted.yaml").write_text(accepted)
+        extra = ["--accepted", "envs/dev/accepted.yaml"]
+    monkeypatch.setattr(sys, "argv", ["gate.py", "--run-id", runs[-1][0], "--trials-table", "t", "--usage-view", "v", "--experiment", "e",
+                                      "--integrity-table", "i", "--review-dataset", "q", "--attempts", str(attempts),
+                                      *(["--code-dir", str(tmp_path)] if code_dir else []), *extra, *argv])
+    gate.main()
+    out = capsys.readouterr().out
+    if "--print-only" not in argv:
+        return None, writes
+    report = json.loads(out[("\n" + out).index("\n{\n"):out.index("\nprint-only: ")])
+    return report, writes
+
+
+SAME = {f"t{i}": ("c1", 3) for i in range(1, 5)}
+
+
+def test_rolling_judges_the_unchanged_tasks_when_one_task_changed(monkeypatch, capsys, tmp_path):
+    # Before J2b the suite digest changed with t4's checksum, so the run had no baseline at all.
+    run = {**SAME, "t4": ("c2", 3)}
+    report, writes = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, run, {})])
+    assert writes == [] and report["baseline_run_ids"] == ["job-1"] and report["verdict"] != "incomplete"
+    assert sorted(report["card"]["differences"]) == ["t1", "t2", "t3"]
+    assert report["card"]["card.new_tasks"] == "t4 (checksum changed)"
+    assert report["card"]["card.baseline"].startswith("rolling: the last 3 earlier runs") and "slow decline" in report["card"]["card.baseline"]
+
+
+def test_rolling_stays_inside_the_suite(monkeypatch, capsys, tmp_path):
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {"suite": "suites/smoke.yaml"}), ("job-2", 1, SAME, {})])
+    assert report["baseline_run_ids"] == [] and report["verdict"] == "no_baseline"
+    # Found by J2b's Databricks proof: with no baseline, every task read "added".
+    assert report["card"]["card.new_tasks"] == "none" and report["card"]["card.baseline"] == "rolling: no earlier run in the slot"
+
+
+def test_an_added_task_is_new_and_a_retired_one_drops_out_of_the_planned_trials(monkeypatch, capsys, tmp_path):
+    run = {"t1": ("c1", 3), "t2": ("c1", 3), "t5": ("c1", 3)}
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, run, {})])
+    assert report["card"]["card.new_tasks"] == "t5 (added)" and sorted(report["card"]["differences"]) == ["t1", "t2"]
+    assert report["card"]["card.tested"] == "9 of 9 planned trials valid" and report["verdict"] != "incomplete"
+
+
+def test_two_shared_tasks_are_judged_and_one_is_incomplete(monkeypatch, capsys, tmp_path):
+    two = {"t1": ("c1", 3), "t2": ("c1", 3), "t3": ("c2", 3)}
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, two, {})])
+    assert report["verdict"] != "incomplete"
+    one = {"t1": ("c1", 3), "t2": ("c2", 3), "t3": ("c2", 3)}
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, one, {})])
+    assert report["verdict"] == "incomplete"
+
+
+ACCEPT_1 = "- {run_id: job-1, accepted_on: 2026-11-20, by: a@example.com, reason: first release}\n"
+
+
+def test_the_release_baseline_comes_from_accepted_yaml_not_the_last_runs(monkeypatch, capsys, tmp_path):
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {}), ("job-3", 2, SAME, {}),
+                                                        ("job-4", 3, SAME, {})], accepted=ACCEPT_1)
+    assert report["baseline_run_ids"] == ["job-1"] and report["card"]["card.baseline"] == "release: job-1 (accepted 2026-11-20)"
+
+
+def test_a_release_task_missing_from_the_newest_accepted_run_comes_from_an_older_one(monkeypatch, capsys, tmp_path):
+    # job-1 failed t4 every time; job-2 has no t4. The run passes t4, so its difference is +1 only if t4's baseline is job-1's.
+    accepted = ACCEPT_1 + "- {run_id: job-2, accepted_on: 2026-11-21, reason: second}\n"
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, {**SAME, "t4": ("c1", 0)}, {}),
+                                                        ("job-2", 1, {t: SAME[t] for t in ("t1", "t2", "t3")}, {}), ("job-3", 2, SAME, {})],
+                        accepted=accepted)
+    assert report["baseline_run_ids"] == ["job-2", "job-1"] and report["card"]["differences"]["t4"] == 1.0
+    assert report["tasks"]["t1"]["baseline"] == [3, 3]
+
+
+def test_a_new_segment_falls_back_to_rolling_inside_it_and_says_why(monkeypatch, capsys, tmp_path):
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {"harbor_version": "0.25.1"}), ("job-2", 1, SAME, {}),
+                                                        ("job-3", 2, SAME, {})], accepted=ACCEPT_1)
+    assert report["baseline_run_ids"] == ["job-2"] and "harbor_version" in report["card"]["card.segment"]
+    assert "job-1" in report["card"]["card.segment"] and report["card"]["card.baseline"].startswith("rolling")
+
+
+def test_an_unfiled_change_is_listed_and_still_judged(monkeypatch, capsys, tmp_path):
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {"policy_digest": "pd-old"}),
+                                                        ("job-2", 1, SAME, {"model": "anthropic/c.cap_gateway.coding_fast"})],
+                        accepted=ACCEPT_1)
+    assert report["baseline_run_ids"] == ["job-1"] and report["verdict"] != "incomplete"
+    assert report["card"]["card.unfiled_change"] == "model, policy_digest differ from the release job-1"
+
+
+def test_a_run_with_a_variant_lists_no_unfiled_change(monkeypatch, capsys, tmp_path):
+    accepted = "- {run_id: job-1, accepted_on: 2026-11-20, reason: x}\n"
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {"variant": "arm:b", "policy_digest": "pd-old"}),
+                                                        ("job-2", 1, SAME, {"variant": "arm:b"})], accepted=accepted)
+    assert report["baseline_run_ids"] == ["job-1"] and report["card"]["card.unfiled_change"] == "none"
+
+
+@pytest.mark.parametrize("why", ["incomplete", "scanned hack", "verifier hack", "reviewed hack"])
+def test_an_incomplete_or_hacked_accepted_run_is_refused_before_anything_is_written(monkeypatch, capsys, tmp_path, why):
+    t = "job-1-t1__0"
+    with pytest.raises(ValueError, match="job-1, judged incomplete or with a hack trial"):
+        nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})], accepted=ACCEPT_1,
+                verdicts={"job-1": "incomplete"} if why == "incomplete" else {}, hacked=(t,) if why == "scanned hack" else (),
+                verifier=(t,) if why == "verifier hack" else (), reviewed=(t,) if why == "reviewed hack" else (), argv=("--results-table", "r"))
+    assert WRITES[0] == ["set_experiment"]  # the experiment, before any tag, metric or row
+
+
+def test_an_accepted_regression_is_the_release_and_rejoins_the_rolling_pool(monkeypatch, capsys, tmp_path):
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})], accepted=ACCEPT_1,
+                        verdicts={"job-1": "regression"})
+    assert report["baseline_run_ids"] == ["job-1"]
+
+
+def test_a_malformed_accepted_file_fails_before_any_write(monkeypatch, capsys, tmp_path):
+    with pytest.raises(ValueError, match="accepted.yaml"):
+        nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})], accepted="- {run_id: job-1}\n",
+                argv=("--results-table", "r"))
+    assert WRITES[0] == []
+
+
+def test_without_accepted_yaml_an_unchanged_suite_pools_the_last_three_runs_as_before(monkeypatch, capsys, tmp_path):
+    runs = [(f"job-{i}", i, SAME, {}) for i in range(1, 6)]
+    report, _ = nightly(monkeypatch, capsys, tmp_path, runs)
+    assert report["baseline_run_ids"] == ["job-4", "job-3", "job-2"] and report["card"]["card.new_tasks"] == "none"
+
+
+def test_rolling_pools_an_accepted_regression_and_goes_back_no_further(monkeypatch, capsys, tmp_path):
+    # The newest entry (job-3) is on another Harbor version, so the run falls back to rolling inside its own segment. There, job-2 read
+    # Worse and was accepted: it joins the pool, and the pool stops at it, so job-1 (before the accepted change) isn't pooled.
+    accepted = ("- {run_id: job-2, accepted_on: 2026-11-21, reason: new MCP server}\n"
+                "- {run_id: job-3, accepted_on: 2026-11-22, reason: Harbor bump}\n")
+    runs = [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {}), ("job-3", 2, SAME, {"harbor_version": "0.27.0"}), ("job-4", 3, SAME, {})]
+    report, _ = nightly(monkeypatch, capsys, tmp_path, runs, accepted=accepted, verdicts={"job-2": "regression"})
+    assert report["baseline_run_ids"] == ["job-2"] and "job-3" in report["card"]["card.segment"]
+
+
+def test_an_accepted_run_after_the_run_is_not_its_release():
+    later = [{**fields("job-1"), "started_at": DAY + timedelta(days=5)}]
+    assert gate.release_runs(["job-1"], later, RUN, DAY + timedelta(days=4)) == ([], None)
+    assert gate.release_runs(["job-1"], [{**later[0], "started_at": DAY}], RUN, DAY + timedelta(days=4)) == (["job-1"], None)
+
+
+def test_a_rerun_of_an_older_run_ignores_releases_accepted_after_it(monkeypatch, capsys, tmp_path):
+    accepted = "- {run_id: job-3, accepted_on: 2026-11-23, reason: later}\n"
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-3", 2, SAME, {}), ("job-2", 1, SAME, {})],
+                        accepted=accepted)
+    assert report["baseline_run_ids"] == ["job-1"] and report["card"]["card.baseline"].startswith("rolling")
+    assert report["card"]["card.segment"] == "none"
+
+
+def test_an_accepted_run_id_with_no_trials_is_refused(monkeypatch, capsys, tmp_path):
+    with pytest.raises(ValueError, match="job-7, which has no trials"):
+        nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                accepted="- {run_id: job-7, accepted_on: 2026-11-20, reason: typo}\n")
+
+
+# Proof 3 (docs/evidence/m16-gate.md, J2b): a recorded night with one task's checksum changed. The counted trials of job-198568984680639
+# and job-283276857437889 (calibrated, Claude Code, 5 attempts; harbor_trial_usage 2026-11-24), with dna-insert edited in the later run.
+RECORDED_198 = {"adaptive-rejection-sampler": ("a", 0), "constraints-scheduling": ("b", 5), "dna-insert": ("c", 1), "extract-elf": ("d", 5),
+                "merge-diff-arc-agi-task": ("e", 5), "polyglot-c-py": ("f", 0), "polyglot-rust-c": ("g", 0), "prove-plus-comm": ("h", 5),
+                "regex-log": ("i", 5), "torch-tensor-parallelism": ("j", 5)}
+RECORDED_283 = {**RECORDED_198, "adaptive-rejection-sampler": ("a", 2), "dna-insert": ("c-edited", 0), "polyglot-c-py": ("f", 1),
+                "torch-tensor-parallelism": ("j", 4, 4)}
+
+
+def test_proof_3_an_edited_task_is_new_and_the_other_nine_are_judged(monkeypatch, capsys, tmp_path):
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\nanchors: [regex-log, prove-plus-comm, constraints-scheduling]\n")
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-198568984680639", 0, RECORDED_198, {}), ("job-283276857437889", 1, RECORDED_283, {})],
+                        attempts=5)
+    assert report["card"]["card.new_tasks"] == "dna-insert (checksum changed)" and len(report["card"]["differences"]) == 9
+    # By hand: +0.4 and +0.2 on two tasks, 0 on seven; mean 0.0667, sd 0.1414, se 0.0471, t(8) 2.306: [-0.042, +0.175]. Safe, not Better.
+    assert report["card"]["card.verdict"] == "safe" and report["card"]["card.better"] == "false"
+    assert round(report["metrics"]["gate/ci_low"], 3) == -0.042 and round(report["metrics"]["gate/ci_high"], 3) == 0.175
+
+
+def test_a_run_in_its_own_release_is_never_its_own_baseline(monkeypatch, capsys, tmp_path):
+    accepted = ACCEPT_1 + "- {run_id: job-2, accepted_on: 2026-11-21, reason: re-gated after it was accepted}\n"
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})], accepted=accepted)
+    assert report["baseline_run_ids"] == ["job-1"]
+
+
+def test_an_older_hack_scan_doesnt_count_once_a_later_scan_is_clean(monkeypatch, capsys, tmp_path):
+    # nightly() writes a clean scan, then the latest; with no hacks the latest is clean too, so nothing is refused.
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})], accepted=ACCEPT_1)
+    assert report["hack_trials"] == {} and report["baseline_run_ids"] == ["job-1"]
+
+
+def test_hacked_trials_takes_each_trials_latest_scan():
+    from test_gate import Frame, Col
+    import types
+    rows = [{"run_id": "job-1", "trial_id": "a", "scanned_at": DAY, "verdict": "hack"},
+            {"run_id": "job-1", "trial_id": "a", "scanned_at": DAY + timedelta(hours=1), "verdict": "clean"},
+            {"run_id": "job-1", "trial_id": "b", "scanned_at": DAY, "verdict": "clean"},
+            {"run_id": "job-1", "trial_id": "b", "scanned_at": DAY + timedelta(hours=2), "verdict": "hack"},
+            {"run_id": "job-2", "trial_id": "c", "scanned_at": DAY, "verdict": "hack"}]
+    spark = types.SimpleNamespace(table=lambda name: Frame(rows))
+    F = types.SimpleNamespace(col=Col)
+    assert gate.hacked_trials(spark, F, "i", ["job-1"]) == {"b": "job-1"}

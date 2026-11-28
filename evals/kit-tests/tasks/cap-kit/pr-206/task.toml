@@ -1,0 +1,42 @@
+# Made from a merged pull request of coding-agent-platform (M6).
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the hidden tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "cap-kit/pr-206"
+version = "1.0.0"
+description = "Rank a canary pass above Incomplete in the verdict ladder and forbid any canary-passing run from serving as a baseline"
+authors = []
+keywords = ["from-pr", "python", "cap-kit", "evals"]
+
+[metadata]
+kind = "bug-fix"
+difficulty = "hard"
+category = "programming"
+tags = ["customer-task", "cap-kit", "evals"]
+kit_repo = true
+source_repo = "https://github.com/auschoi96/coding-agent-platform"
+source_pr = "https://github.com/auschoi96/coding-agent-platform/pull/206"
+base_sha = "b9d0e52470af844477d72b02f540279121a46db6"
+merge_sha = "4c0be6905e36e1b8c17052fcadae79593f9f7461"
+license = "Proprietary"
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]
