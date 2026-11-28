@@ -2090,7 +2090,10 @@ narrow exception to "the account layer is plan/validate only", for this one grou
 **The approval checks (`ops/cap_kit_ops/approvals.py`):**
 - **`table_problems`:**
   - Unity Catalog's table ID, and the Delta log's `io.unitycatalog.tableId`, match the pinned ID;
-  - appendOnly and enableRowTracking are `true`, and `delta.rowTrackingSuspended` is absent;
+  - appendOnly and enableRowTracking are `true`, `delta.autoOptimize.autoCompact` is `false`, and `delta.rowTrackingSuspended` is
+    absent. autoCompact is off by the owner's decision: auto compaction would write its own OPTIMIZE after each approval, in a shape
+    not seen on a cap-ci table, and an unseen shape would stop every apply until a kit release. On a table of a few rows it costs
+    nothing. 2b-1b's Terraform sets it in the creating commit;
   - `logRetentionDuration` is at least 3650 days, in the forms Delta writes (days, hours, weeks). Anything else is refused, naming the
     property.
 - **`history_problems`:**
@@ -2199,9 +2202,9 @@ narrow exception to "the account layer is plan/validate only", for this one grou
   admin). Install waits for it, even in 2b-1a, where nothing uses it yet.
 
 **Tests:**
-- **`test_approvals.py`, 103:**
+- **`test_approvals.py`, 106:**
   - retention's forms;
-  - 11 table refusals;
+  - 14 table refusals (autoCompact missing, `true` or `auto` among them);
   - dev's real shapes passing;
   - dev's three provider updates and 22 other operations refused after a creation;
   - gaps, a late start, another table's creation;
@@ -2239,8 +2242,8 @@ narrow exception to "the account layer is plan/validate only", for this one grou
   - a list read with only the attributes asked for;
   - a manager rule for each group a workspace admin creates.
 
-**Mutants: 74 of 74 killed.**
-- **`approvals.py`, 41:**
+**Mutants: 75 of 75 killed.**
+- **`approvals.py`, 42:**
   - each check removed or loosened;
   - the bounds moved;
   - the envelope unbound;
@@ -2251,7 +2254,8 @@ narrow exception to "the account layer is plan/validate only", for this one grou
   - parameters inlined;
   - after the verifier: a time without a zone taken as UTC, any WRITE accepted as an author's commit, rows read at the latest
     version, and the table ID not re-read;
-  - after the spike: VACUUM START or END dropped from the list.
+  - after the spike: VACUUM START or END dropped from the list;
+  - autoCompact unchecked.
 
   One survived at first: the clock-skew edge test computed its edge from the constant it tested. It now uses the stated 5 min.
 - **The group step, 33** (two added after the verifier's second pass: the add's other errors, and an unreadable rule set at
@@ -2331,6 +2335,6 @@ group).** Helpers: `~/.cap-dev/tmp/m17/pr2b1/hst-proof.sh` and `dev-approvers-gr
 - **The group's ID** is a Job parameter that install and the notebook's `apply` set; cap-deploy still never reads `identities.json`.
 - **The table's ID** is pinned in the install record, by bootstrap after its Terraform stage or by an older install's first apply.
 - **To decide (the verifier):** what unblocks a history the check refuses, say predictive optimization's own VACUUM if its
-  parameters differ from the spike's, or anyone's VACUUM with RETAIN, since the fix needs an approved apply. Also which release's `approvals.py` judges an approval: the tree
-  release's runs at apply, and releases are trusted, anchor-checked code. One option keeps VACUUM idle by turning off auto compaction
-  in the creating commit (`delta.autoOptimize.autoCompact=false`), at compaction's cost.
+  parameters differ from the spike's, or anyone's VACUUM with RETAIN, since the fix needs an approved apply. Also which release's
+  `approvals.py` judges an approval: the tree release's runs at apply, and releases are trusted, anchor-checked code. (Auto
+  compaction is off, by the owner's decision, so its OPTIMIZE never reaches the history.)
