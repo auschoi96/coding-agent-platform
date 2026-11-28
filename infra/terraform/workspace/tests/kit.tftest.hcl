@@ -44,7 +44,7 @@ run "minimal_file_plans_with_the_old_defaults" {
   }
   assert {
     condition = databricks_sql_table.change_approvals.properties == tomap({
-      "delta.appendOnly" = "true", "delta.enableRowTracking" = "true", "delta.autoOptimize.autoCompact" = "false",
+      "delta.appendOnly"           = "true", "delta.enableRowTracking" = "true", "delta.autoOptimize.autoCompact" = "false",
       "delta.logRetentionDuration" = "interval 3650 days"
     }) && databricks_grant.change_approvals.principal == local.approvers_group
     error_message = "change_approvals_v1 is created append-only, row-tracked, not auto-compacted and keeping its log 3650 days: approvals.REQUIRED and LOG_RETENTION_DAYS refuse it otherwise, for good. The approvers group is the grant's principal."
