@@ -1904,6 +1904,28 @@ def test_prepare_makes_the_approvers_account_group_with_you_in_it(ws, kit):
     assert not any(p.startswith(("POST /api/2.0/preview/scim", "PATCH /api/2.0/preview/scim")) for p in ws.api_paths)  # never local
 
 
+def test_the_group_name_is_terraforms():
+    tf = (REPO / "infra/terraform/workspace/change_approvals.tf").read_text()
+    assert 'approvers_group = "cap-approvers-${local.kit.workspace_id}-${var.environment}"' in tf
+    assert bootstrap.APPROVERS.format(workspace_id="${local.kit.workspace_id}", env="${var.environment}") in tf
+
+
+def test_terraform_creates_the_approvals_table_with_every_property_the_check_requires():
+    """approvals.REQUIRED and LOG_RETENTION_DAYS against change_approvals.tf's creating commit: Terraform never changes it after
+    (ignore_changes = all), so a property missing there would refuse the table for good."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("approvals", OPS / "cap_kit_ops/approvals.py")
+    approvals = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(approvals)
+    tf = (REPO / "infra/terraform/workspace/change_approvals.tf").read_text()
+    block = tf[tf.index("  properties = {"):tf.index("  }", tf.index("  properties = {"))]
+    found = dict(re.findall(r'"([^"]+)"\s*=\s*"([^"]*)"', block))
+    assert {k: found.get(k) for k in approvals.REQUIRED} == approvals.REQUIRED
+    assert approvals.retention_days(found.get(approvals.RETENTION)) >= approvals.LOG_RETENTION_DAYS
+    assert approvals.table_problems("t", {**found, approvals.TABLE_ID: "t"}, "t") == []
+    assert "ignore_changes  = all" in tf and "prevent_destroy = true" in tf
+
+
 def test_check_shows_the_group_and_membership_to_do(ws, kit):
     prepared(ws, kit)
     ws.account_groups.clear()

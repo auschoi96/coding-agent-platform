@@ -93,6 +93,23 @@ jobs:
           path: infra/terraform/workspace
           label: dev
 
+      # The approvals table is create-only (change_approvals.tf; docs/evidence/m17-cap-deploy.md, "PR-2b-1b"). Any other action
+      # would ALTER it, and cap-deploy's history check then refuses every approval for good. dflook applies only the plan this pull
+      # request approved, so a guarded PR plan guards the apply too. It reads dflook's own plan JSON (no second init or show), and
+      # prints only the address and its actions, never values. ops/tests/test_approvals.py runs this filter on known answers.
+      - name: Guard the approvals table (create-only)
+        if: github.event_name == 'pull_request'
+        env:
+          PLAN_JSON: ${{ steps.plan.outputs.json_plan_path }}
+        run: |
+          filter='[.resource_changes[]? | select(.address == "databricks_sql_table.change_approvals") | select((.change.actions == ["create"] or .change.actions == ["no-op"] or .change.actions == ["read"]) | not) | {address, actions: .change.actions}]'
+          bad=$(jq -c "$filter" "$PLAN_JSON")
+          if [ "$bad" != "[]" ]; then
+            echo "::error::databricks_sql_table.change_approvals is create-only, and this plan has $bad: never apply it (state rm and import instead)"
+            exit 1
+          fi
+          echo "the approvals table: no action but create, no-op or read"
+
       - name: Apply the approved plan
         id: apply
         if: github.event_name == 'push'

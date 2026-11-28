@@ -1,5 +1,6 @@
 """PR-2b-1's approval checks (ops/cap_kit_ops/approvals.py), over dev's real history shapes (fixtures/approvals-history.json)."""
 import json
+import subprocess
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -366,3 +367,37 @@ def test_a_table_swapped_in_between_the_reads_is_refused(approvals):
         {"table_id": PINNED}, {"table_id": "OTHER"}]
     found, why = approvals.check(client, "w", "cat", PINNED, "42", EXPECTED, now=NOW)
     assert found is None and why == ["cap_obs.change_approvals_v1 changed while it was read: check it, then run again"]
+
+
+# ---- terraform-workspace.yml's guard on the PR plan (PR-2b-1b, the owner) ----
+
+def guard_filter() -> str:
+    import re
+    import yaml
+
+    workflow = yaml.safe_load((OPS.parent / ".github/workflows/terraform-workspace.yml").read_text())
+    [run] = [s["run"] for s in workflow["jobs"]["dev"]["steps"] if s.get("name") == "Guard the approvals table (create-only)"]
+    return re.search(r"^filter='([^']+)'$", run, re.M)[1]
+
+
+@pytest.mark.parametrize("changes, refused", [
+    ([{"address": "databricks_sql_table.change_approvals", "change": {"actions": ["create"]}}], False),
+    ([{"address": "databricks_sql_table.change_approvals", "change": {"actions": ["no-op"]}}], False),
+    ([{"address": "databricks_sql_table.change_approvals", "change": {"actions": ["read"]}}], False),
+    ([{"address": "databricks_sql_table.change_approvals", "change": {"actions": ["update"]}}], True),
+    ([{"address": "databricks_sql_table.change_approvals", "change": {"actions": ["delete"]}}], True),
+    ([{"address": "databricks_sql_table.change_approvals", "change": {"actions": ["delete", "create"]}}], True),
+    ([{"address": "databricks_sql_table.change_approvals", "change": {"actions": ["create", "delete"]}}], True),
+    ([{"address": "databricks_sql_table.change_approvals", "change": {"actions": ["forget"]}}], True),
+    ([{"address": "databricks_sql_table.harbor_trials", "change": {"actions": ["update"]}}], False),
+    ([{"address": "databricks_grant.change_approvals", "change": {"actions": ["update"]}}], False),
+    (None, False),
+])
+def test_the_pr_plan_guard_refuses_anything_but_a_create_on_the_approvals_table(tmp_path, changes, refused):
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"format_version": "1.2", **({"resource_changes": changes} if changes is not None else {})}))
+    out = subprocess.run(["jq", "-c", guard_filter(), str(plan)], capture_output=True, text=True, check=True).stdout.strip()
+    found = json.loads(out)
+    assert bool(found) == refused, found
+    if refused:
+        assert found == [{"address": "databricks_sql_table.change_approvals", "actions": changes[0]["change"]["actions"]}]

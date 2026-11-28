@@ -124,7 +124,8 @@ RUN_AS_ROLE = "roles/servicePrincipal.user"
 MANAGER_ROLE = "roles/servicePrincipal.manager"
 # PR-2b: the account group whose direct members approve this environment's change sets. Unity Catalog grants nothing to a workspace-
 # local group, so it's an account group, made through the workspace's proxy to the account SCIM API, and named with the workspace ID,
-# since account group names are account-wide. 2b-1b's Terraform grants it the approvals table by this name.
+# since account group names are account-wide. Terraform's local.approvers_group (change_approvals.tf) grants it the approvals table by
+# this name; a test keeps them equal.
 APPROVERS = "cap-approvers-{workspace_id}-{env}"
 ACCOUNT_GROUPS = "/api/2.0/account/scim/v2/Groups"
 GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"

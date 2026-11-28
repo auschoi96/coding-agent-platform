@@ -2348,3 +2348,125 @@ group).** Helpers: `~/.cap-dev/tmp/m17/pr2b1/hst-proof.sh` and `dev-approvers-gr
   parameters differ from the spike's, or anyone's VACUUM with RETAIN, since the fix needs an approved apply. Also which release's
   `approvals.py` judges an approval: the tree release's runs at apply, and releases are trusted, anchor-checked code. Auto
   compaction is off, so predictive optimization's own OPTIMIZE is the likeliest unseen commit.
+
+## PR-2b-1b: the approvals table and its grants (2026-11-28; Terraform, so it waits for the owner's slot after M6)
+**Claim:** Terraform creates `cap_obs.change_approvals_v1` exactly as 2b-1a's checks require, grants it to the approvers account group
+by name, and never changes it afterwards. Every install has the group before its first apply.
+
+**Terraform (`infra/terraform/workspace/change_approvals.tf`):**
+- **The table:** `databricks_sql_table.change_approvals`, managed Delta.
+  - **Its four properties, all in the creating commit** (the owner: missing any one would refuse the table for good):
+    - `delta.appendOnly = true`;
+    - `delta.enableRowTracking = true`;
+    - `delta.autoOptimize.autoCompact = false`;
+    - `delta.logRetentionDuration = interval 3650 days`.
+
+    The provider sets them in its one `CREATE OR REPLACE TABLE … TBLPROPERTIES (…)`; dev's version-0 commits carry theirs that way.
+  - **Its columns:** `change_id`, `env`, `base_release`, `base_inputs`, `tree_release`, `tree_inputs` and `envelope_sha256` (all NOT
+    NULL), plus `verdict_id` (null until PR-12) and `note`. The author is never a column.
+  - **`lifecycle`:** `prevent_destroy` and `ignore_changes = all`.
+    - Why: on dev, the provider's updates are ALTERs (ADD or CHANGE COLUMN, a re-set `SET TBLPROPERTIES`), which the history rule
+      refuses for good.
+    - So an edit to the block, a provider upgrade that diffs it, or a new kit.yaml `warehouse_id` plans nothing. A change is a new
+      `_vN`, re-pinned.
+    - The cost: plans don't show drift on it, and apply's own checks read the table instead.
+- **The grants:**
+  - the approvers group gets SELECT and MODIFY on the table, and USE_SCHEMA on `cap_obs` unless it's an obs reader;
+  - it joins output `catalog_users`, so cap-deploy adds its USE_CATALOG (add-only, #203; quickstart step 4's block on a checkout
+    install).
+  - The group is named (`local.approvers_group = cap-approvers-<workspace_id>-<env>`), not looked up. A group not assigned to the
+    workspace isn't in workspace SCIM (proved below), and a grant by name works (proved below).
+- **`deploy.KEPT_IN_PLACE`** adds the table: remove mode never destroys it by address. Core's schema delete takes it with
+  `--discard-history`.
+- **The one way Terraform could still alter it** (the verifier, from the provider's source; suspected, not seen):
+  - `ignore_changes` covers configured arguments only. The provider's CustomizeDiff plans its computed `effective_properties` when
+    the server's value for a configured key differs from the state's.
+  - Its Update then re-sets every configured property with `ALTER TABLE … SET TBLPROPERTIES`, a commit the history check refuses
+    for good.
+  - **What's known about the round-trip:** UC's `tables/get` returned `delta.appendOnly`, `delta.enableRowTracking` and
+    `delta.logRetentionDuration` verbatim on the spike's table (printed only), and dev's eval tables plan clean on appendOnly.
+    `delta.autoOptimize.autoCompact`'s round-trip is unproven.
+  - **The rule:** never apply a plan that updates `databricks_sql_table.change_approvals`. Dev's post-apply re-plan must show
+    nothing at that address; if it shows an update, stop every apply until it's fixed. The fix is `state rm` plus `import`, never an
+    apply.
+  - 2b-3's apply mode must refuse an envelope that updates it, as bootstrap's create-only check already does.
+- **The guard (the owner):** `terraform-workspace.yml`'s step "Guard the approvals table (create-only)" runs on every PR plan and
+  reads dflook's own plan JSON (`json_plan_path`), with no second init or show. It fails when any `resource_changes` entry for
+  `databricks_sql_table.change_approvals` has actions other than `["create"]`, `["no-op"]` or `["read"]`, and prints only the
+  address and its actions.
+  - dflook applies only the plan the PR approved, so the guarded PR plan guards the apply.
+  - `test_approvals.py` reads the filter out of the workflow file and runs jq on 11 known answers, so the two can't drift. An update,
+    a delete, a replace either way and a forget fail; a create, a no-op, a read, other addresses and an empty plan pass.
+  - jq 1.7 is on `cap-gh-runner`.
+  - Mutants on the filter, 5 of 5 killed: the `not` dropped, another address, create refused, update allowed, a prefix match.
+- **The residual: a create is still allowed** (the owner), and it's the case below. On state loss, import, never apply: the same
+  rule as `harbor_trials` (`infra/terraform/workspace/README.md`, quickstart step 4).
+- **A known hazard, failing closed as with the other tables kept in place:** a table that exists but isn't in state (say a remove
+  whose Terraform stage ran and whose core stage didn't, then a reinstall) is created with `CREATE OR REPLACE`. That keeps its table
+  ID (S-D P9) and empties it, and the history check then refuses it.
+
+**Quickstart:**
+- **Step 1** makes the group on checkout installs: the proxy's POST, then a PATCH adding you, the ID saved as `CAP_APPROVERS_ID`, a
+  Done when line, the undo, and the account-admin path.
+- **Step 10** takes the table out of state before the destroy, lists it with the tables Terraform protects, and deletes the group.
+- **Step 1's block guards a failed create** (the verifier): the PATCH and the export run only with an ID. The text covers a permission
+  error and "already exists".
+
+**The prerequisites row** says the group must exist before Terraform's first apply, made by prepare or quickstart step 1.
+
+**Tests:**
+- **`tests/kit.tftest.hcl`** asserts the group's name, its place in `catalog_users`, the table's four properties and the grant's
+  principal: 53 pass.
+- **`test_bootstrap.py`, 2 new:**
+  - the notebook's `APPROVERS` equals Terraform's `local.approvers_group`;
+  - the creating block's properties satisfy `approvals.REQUIRED`, `LOG_RETENTION_DAYS` and `table_problems`, with `ignore_changes`
+    and `prevent_destroy` in place.
+- **`test_deploy.py`:** its test keeps `KEPT_IN_PLACE` equal to Terraform's `prevent_destroy` addresses.
+- **Mutants on `change_approvals.tf`, 8 of 8 killed:**
+  - each of the four properties dropped;
+  - autoCompact on;
+  - a 30-day retention;
+  - `ignore_changes` or `prevent_destroy` dropped;
+  - the group named without the workspace ID.
+
+**The proofs this rests on (2026-11-28, Austin's go; commands from `~/.cap-dev/tmp/m17/pr2b1/`, local helpers, not kit code).** The
+outputs are under `hst/` and `dev-group/`.
+
+| Claim | Command | Result |
+|---|---|---|
+| The proxy creates an account group | `hst-proof.sh g-create`: `POST /api/2.0/account/scim/v2/Groups` (profile harness-sandbox-test) | `cap-approvers-7474655965767547-prod`, id 84500874956439 |
+| It isn't in workspace SCIM | the same step: `GET /api/2.0/preview/scim/v2/Groups?filter=displayName eq "…"` | 0 results: Terraform can't look it up, so it names it (printed only) |
+| A member reads back as `Users/` with the workspace user ID | `hst-proof.sh g-member`: `PATCH …/Groups/{id}`, then `GET …/Groups/{id}` | one member, `$ref` `Users/…`, value = the admin's ID |
+| The list finds it, by exact or upper-case name | `GET …/Groups?filter=displayName eq "…"&attributes=id,displayName` | found, with only `id` and `displayName` (printed only) |
+| The creator alone manages it | `GET /api/2.0/preview/accounts/access-control/rule-sets?name=accounts/<account>/groups/{id}/ruleSets/default` | one `roles/group.manager`, `users/…` (printed only) |
+| Names are unique | `hst-proof.sh g-collide`: a second POST of the name | "Group with name … already exists" |
+| A UC grant to it by name works | `hst-proof.sh v-table`, then `g-grant`: `PATCH /api/2.1/unity-catalog/permissions/table/<scratch>` | `SELECT` for the group, `principal_id` 84500874956439 (printed only) |
+| History's `userId` equals the member value | `hst-proof.sh v-insert`, `v-maint`: DESCRIBE HISTORY on the scratch table | every commit's `userId` 3275534733162887, the member's value |
+| cap-ci reads the proxy | `~/.cap-dev/scripts/api-ci.sh get /api/2.0/account/scim/v2/Groups/85593676422242` (dev) | dev's group: one member, `$ref` `Users/…`, value 3275534733162887 |
+| Dev has its group | `! bash dev-approvers-group.sh` (Austin, as himself, "Yes, that name") | `cap-approvers-7474652437380126-dev`, id 85593676422242 |
+| Cleanup | `hst-proof.sh cleanup` | the scratch schema, the probe and the proof group gone, each read back (printed only) |
+
+The VACUUM and row-tracking results are 2b-1a's section, above.
+
+**The merge (when the owner gives the slot):**
+- **The precondition is met:** dev's group exists.
+- **Before asking for the slot,** read the PR's own Terraform plan (terraform-workspace.yml on `cap-gh-runner`, which must be up). It
+  must be exactly 3 creates:
+  - the table;
+  - `databricks_grant.change_approvals`;
+  - `databricks_grant.approvers_obs[0]`.
+
+  Beyond those, only the `catalog_users` output changes. If a merge's apply was pending when it ran, push to the PR to plan again (gap
+  81); never re-run an old plan run.
+- **After the apply:**
+  - the add-only `USE_CATALOG` for the group, since dev applies through CI: quickstart step 4's block, run as cap-ci. If auto mode
+    refuses the grant, it's a `!` script for Austin (AGENTS.md's pattern);
+  - a 0-change re-plan;
+  - AGENTS.md:
+    - remove mode's "seven `prevent_destroy` addresses" becomes eight;
+    - an in-force bullet carries 2b-1b's rules: `ignore_changes = all` stays on the table, and a schema change is a new `_vN`; every
+      environment needs its group before its first apply (prepare, or step 1's block); a test keeps the group's name equal to
+      Terraform's;
+  - the plan's Status gets the merge.
+- **The kit-admin skill's step 1 section** names the group block, so an agent-guided checkout install doesn't skip it (the plan
+  keeper).
