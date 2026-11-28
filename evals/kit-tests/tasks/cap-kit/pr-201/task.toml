@@ -1,0 +1,42 @@
+# Made from a merged pull request of coding-agent-platform (M6).
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the hidden tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "cap-kit/pr-201"
+version = "1.0.0"
+description = "Replace confirm=yes in bootstrap prepare with a scoped confirmation word naming release, environment, and any external trace table"
+authors = []
+keywords = ["from-pr", "python", "cap-kit", "ops"]
+
+[metadata]
+kind = "feature"
+difficulty = "medium"
+category = "programming"
+tags = ["customer-task", "cap-kit", "ops"]
+kit_repo = true
+source_repo = "https://github.com/auschoi96/coding-agent-platform"
+source_pr = "https://github.com/auschoi96/coding-agent-platform/pull/201"
+base_sha = "289e21f0cb15a35430fafd1677c05418e00089d9"
+merge_sha = "68cf9ec23e6727224c6a34df40837bdac907ae25"
+license = "Proprietary"
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

@@ -1,0 +1,26 @@
+{
+  "tests": [
+    "evals/harbor/tests/test_gate_arms.py::test_a_candidate_error_other_than_not_judged_fails_the_task",
+    "evals/harbor/tests/test_gate_arms.py::test_a_candidate_judged_against_a_current_whose_canary_passed_is_incomplete",
+    "evals/harbor/tests/test_gate_arms.py::test_a_candidate_of_an_incomplete_current_is_incomplete_in_print_only_too",
+    "evals/harbor/tests/test_gate_arms.py::test_a_candidate_without_an_mlflow_run_is_listed_and_current_stands",
+    "evals/harbor/tests/test_gate_arms.py::test_an_arm_that_changes_nothing_under_test_is_labelled_aa",
+    "evals/harbor/tests/test_gate_arms.py::test_an_arms_run_judges_each_candidate_against_current_and_prints_the_table",
+    "evals/harbor/tests/test_gate_arms.py::test_an_arms_run_writes_a_row_and_tags_per_arm_and_the_table_on_both",
+    "evals/harbor/tests/test_gate_arms.py::test_arms_run_without_baseline_and_with_unpriced_fallback_gives_cost_and_pick",
+    "evals/harbor/tests/test_gate_arms.py::test_arms_run_writes_card_comparison_and_card_arm_labels_for_command_center",
+    "evals/harbor/tests/test_gate_arms.py::test_candidate_runs_are_the_comparisons_other_arms",
+    "evals/harbor/tests/test_gate_arms.py::test_comparison_markdown_shows_left_out_trials_for_partial_pricing",
+    "evals/harbor/tests/test_gate_arms.py::test_comparison_table_lists_every_arm_current_first",
+    "evals/harbor/tests/test_gate_arms.py::test_fit_prices_recovers_workspace_rates_and_guards_noisy_or_empty_data",
+    "evals/harbor/tests/test_gate_arms.py::test_no_pick_without_a_margin_an_unknown_cost_an_incomplete_arm_or_mixed_suites",
+    "evals/harbor/tests/test_gate_arms.py::test_pick_is_the_cheapest_arm_safe_against_the_best",
+    "evals/harbor/tests/test_gate_arms.py::test_pick_judges_current_by_validity_not_historical_baseline",
+    "evals/harbor/tests/test_gate_arms.py::test_pick_requires_80_percent_cost_coverage_while_table_keeps_partial_figure",
+    "evals/harbor/tests/test_gate_arms.py::test_price_by_token_type_and_unknown_is_none",
+    "evals/harbor/tests/test_gate_arms.py::test_prices_flag_supports_absolute_paths_and_falls_back_to_code_dir",
+    "evals/harbor/tests/test_gate_arms.py::test_shipped_prices_header_only_and_dev_prices_wired",
+    "evals/harbor/tests/test_gate_arms.py::test_the_pick_never_names_a_broken_worse_hacked_or_passless_arm",
+    "evals/harbor/tests/test_gate_arms.py::test_trial_summary_counts_times_and_cost_per_pass"
+  ]
+}

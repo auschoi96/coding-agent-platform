@@ -1,0 +1,42 @@
+# Made from a merged pull request of coding-agent-platform (M6).
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the hidden tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "cap-kit/pr-218"
+version = "1.0.0"
+description = "Normalize UI-imported Databricks notebook metadata in same_notebook() and catch widget-cell errors by class name only"
+authors = []
+keywords = ["from-pr", "python", "cap-kit", "ops"]
+
+[metadata]
+kind = "bug-fix"
+difficulty = "medium"
+category = "programming"
+tags = ["customer-task", "cap-kit", "ops"]
+kit_repo = true
+source_repo = "https://github.com/auschoi96/coding-agent-platform"
+source_pr = "https://github.com/auschoi96/coding-agent-platform/pull/218"
+base_sha = "9f54e3d7bec7c8e9f2d45b1359e206de12711dac"
+merge_sha = "766bec7885094ea885fac82695301da5555f3c8f"
+license = "Proprietary"
+
+[verifier]
+timeout_sec = 150.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

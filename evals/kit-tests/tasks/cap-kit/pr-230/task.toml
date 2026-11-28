@@ -1,0 +1,42 @@
+# Made from a merged pull request of coding-agent-platform (M6).
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the hidden tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "cap-kit/pr-230"
+version = "1.0.0"
+description = "Pre-flight check 6 should treat a published coding-agent config as this install's own when this environment's finished install record exists"
+authors = []
+keywords = ["from-pr", "python", "cap-kit", "ops"]
+
+[metadata]
+kind = "bug-fix"
+difficulty = "medium"
+category = "programming"
+tags = ["customer-task", "cap-kit", "ops"]
+kit_repo = true
+source_repo = "https://github.com/auschoi96/coding-agent-platform"
+source_pr = "https://github.com/auschoi96/coding-agent-platform/pull/230"
+base_sha = "2840322b019a0b3e9f819ffeedfcf9f670b3e77e"
+merge_sha = "4ac79597c4013ada517aab74954acaa6fcc6831a"
+license = "Proprietary"
+
+[verifier]
+timeout_sec = 150.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

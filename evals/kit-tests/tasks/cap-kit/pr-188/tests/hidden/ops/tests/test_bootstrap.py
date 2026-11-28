@@ -1,0 +1,1554 @@
+"""ops/bootstrap.py, the bootstrap notebook (M17 PR-4a-1: the release intake and its check; PR-4a-2: the kit's identities and access),
+against a release of this tree with the workspace faked: the volume is a folder, and the client records every write."""
+
+import base64
+import importlib.util
+import inspect
+import json
+import re
+import shutil
+import subprocess
+import warnings
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import databricks.sdk.version
+import pytest
+from databricks.sdk.errors import InternalError, NotFound, PermissionDenied, ResourceConflict
+from databricks.sdk.service.iam import GrantRule
+
+from conftest import OPS, REPO
+from test_deploy import real_terraform
+
+_spec = importlib.util.spec_from_file_location("bootstrap", OPS / "bootstrap.py")
+bootstrap = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(bootstrap)
+
+ADMIN = "admin@example.invalid"
+CATALOG = "kit_catalog"
+ACCOUNT = "0a1b2c3d-0000-4000-8000-00000000abcd"
+NOW = datetime(2026, 11, 22, 12, tzinfo=timezone.utc)
+SECRET = "the-minted-secret-VALUE-must-never-show"  # what the fake mints for cap-trial
+MANAGER = GrantRule(role="roles/servicePrincipal.manager", principals=[f"users/{ADMIN}"])
+
+
+class Widgets:
+    def __init__(self, values):
+        self.values = dict(values)
+
+    def dropdown(self, name, default, choices, label):
+        assert default in choices
+        self.values.setdefault(name, default)
+
+    def text(self, name, default, label):
+        self.values.setdefault(name, default)
+
+    def get(self, name):
+        return self.values[name]
+
+
+def stamp(when: datetime) -> str:
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Workspace:
+    """The calls the notebook makes, answered from a few dicts, with every write recorded. volumes.create makes the folder. A new SP
+    gets its creator as Manager in its rule set, as the admin's create does."""
+
+    def __init__(self, root: Path, admin=True, schema_owner=None, volume_owner=None, account=ACCOUNT, well_known=None):
+        self.root, self.writes = root, []
+        self.owners = {f"{CATALOG}.cap_ops": schema_owner} if schema_owner else {}
+        self.volume_owner = volume_owner
+        groups = [SimpleNamespace(display="admins")] if admin else [SimpleNamespace(display="users")]
+        self.config = SimpleNamespace(host="https://ws.example.invalid", account_id=account)
+        self.get_workspace_id = lambda: 1234
+        self.tracing = None  # the workspace's tracing config (None: it doesn't answer)
+        self.warehouses = SimpleNamespace(list=lambda: [SimpleNamespace(id="wh1", name="Starter")], get=self.warehouse)
+        self.well_known = well_known  # what /.well-known/databricks-config says the account is (None: it doesn't answer)
+        self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=ADMIN, groups=groups))
+        self.metastore_owner = "account users"  # an FE metastore's: every account user is a metastore admin
+        self.metastores = SimpleNamespace(current=lambda: SimpleNamespace(default_catalog_name=CATALOG),
+                                          summary=lambda: SimpleNamespace(owner=self.metastore_owner))
+        self.storage = "s3://bucket/kit"
+        self.catalogs = SimpleNamespace(get=self.catalog)
+        self.schemas = SimpleNamespace(get=self.schema, create=self.create_schema, list=self.list_schemas)
+        # PR-4a-4's pre-flight reads: a workspace where every check is good, unless a test says otherwise
+        self.previews = {k: True for k in bootstrap.PREVIEWS}
+        self.workspace_settings_v2 = SimpleNamespace(
+            list_workspace_settings_metadata=lambda: [SimpleNamespace(name=k, display_name=f"Title of {k}") for k in self.previews],
+            get_public_workspace_setting=lambda name: SimpleNamespace(effective_boolean_val=SimpleNamespace(value=self.previews[name])))
+        self.known_tables = {"other_catalog.traces.unity_gateway_otel_spans"}  # a test adds one in the kit's catalog
+        self.extra_schemas: dict[str, list] = {}  # catalog -> [(name, owner)], besides the ones the notebook made
+        self.files: dict[str, bytes] = {}  # workspace files by path (cap-deploy's install record), read with workspace.export
+        self.workspace = SimpleNamespace(export=self.export_file)
+        self.tables = SimpleNamespace(list=self.list_tables, get=self.table)
+        self.missing_models: set[str] = set()
+        self.registered_models = SimpleNamespace(get=self.model)
+        self.refused: set[str] = set()  # API families that answer PermissionDenied
+        self.ai_gateway = SimpleNamespace(list_model_services=lambda parent: iter([]), get_mcp_service=self.mcp)
+        self.postgres = SimpleNamespace(list_projects=lambda: [SimpleNamespace(name="projects/other")])
+        self.ip_lists: list = []
+        self.ip_access_lists = SimpleNamespace(list=lambda: list(self.ip_lists))
+        self.sandbox = SimpleNamespace(list_sandboxes=self.sandboxes)
+        self.users = SimpleNamespace(list=lambda filter: [SimpleNamespace()] if filter == f'userName eq "{ADMIN}"' else [])
+        self.alerts_v2 = SimpleNamespace(list_alerts=lambda: iter([SimpleNamespace(), SimpleNamespace()]))
+        self.genie = SimpleNamespace(list_spaces=lambda: SimpleNamespace(spaces=None))
+        self.apps = SimpleNamespace(list=lambda: iter([]))
+        self.coding_agent_configs: dict = {}
+        # what account users hold, which every principal inherits (an FE metastore's system schemas)
+        self.everyone = {"system.ai": {"EXECUTE", "USE_SCHEMA"}, "system.ai_gateway": {"USE_SCHEMA", "SELECT"},
+                         "system.billing": {"USE_SCHEMA", "SELECT"}, "system.lakeflow": {"USE_SCHEMA", "SELECT"}}
+        self.refuse_grants: set[str] = set()  # securables whose grants you can't change
+        self.refuse_reads: set[str] = set()  # securables whose grants you can't even read
+        self.volumes = SimpleNamespace(read=self.volume, create=self.create_volume)
+        self.sps: dict[str, list] = {}
+        self.service_principals = SimpleNamespace(list=self.list_sps, create=self.create_sp)
+        self.admin_members: list[str] = []
+        self.groups = SimpleNamespace(list=self.list_groups, patch=self.patch_group)
+        self.rule_sets: dict[str, tuple[str, list]] = {}
+        self.conflicts = 0
+        self.account_access_control_proxy = SimpleNamespace(get_rule_set=self.get_rule_set, update_rule_set=self.update_rule_set)
+        self.grants: dict[tuple, set] = {}
+        self.api_client = SimpleNamespace(do=self.api)
+        self.uc_secrets: dict[str, SimpleNamespace] = {}
+        self.stored_values: dict[str, str] = {}
+        self.fail_store = False
+        self.secrets_uc = SimpleNamespace(get_secret=self.get_secret, create_secret=self.create_secret)
+        self.sp_secrets: dict[str, dict] = {}
+        self.service_principal_secrets_proxy = SimpleNamespace(create=self.mint, list=self.list_sp_secrets, delete=self.delete_sp_secret)
+
+    def catalog(self, name):
+        if name != CATALOG:
+            raise NotFound(f"no catalog {name}")
+        return SimpleNamespace(name=name, owner="catalog-owner", storage_root=self.storage, storage_location=self.storage)
+
+    def export_file(self, path, format=None):
+        if "workspace" in self.refused:
+            raise PermissionDenied(f"a response body about {path}")
+        if path not in self.files:
+            raise NotFound(f"Path ({path}) doesn't exist.")
+        return SimpleNamespace(content=base64.b64encode(self.files[path]).decode())
+
+    def list_schemas(self, catalog_name):
+        made = [(k.split(".")[1], v) for k, v in self.owners.items() if k.startswith(catalog_name + ".")]
+        listed = [("information_schema", "System user"), ("default", "catalog-owner")] + made + self.extra_schemas.get(catalog_name, [])
+        return [SimpleNamespace(name=n, owner=o) for n, o in listed]
+
+    def list_tables(self, catalog_name, schema_name):
+        return [SimpleNamespace(full_name=t) for t in sorted(self.known_tables) if t.startswith(f"{catalog_name}.{schema_name}.")]
+
+    def table(self, full_name):
+        if full_name not in self.known_tables:
+            raise NotFound(f"no table {full_name}")
+        return SimpleNamespace(full_name=full_name)
+
+    def model(self, full_name):
+        if full_name.removeprefix("system.ai.databricks-") in self.missing_models:
+            raise NotFound(f"Routine or Model '{full_name}' does not exist.")
+
+    def mcp(self, name):
+        if "mcp" in self.refused:
+            raise NotFound(name)
+        return SimpleNamespace(name=name)
+
+    def sandboxes(self, page_size):
+        if "sandbox" in self.refused:
+            raise PermissionDenied("Sandboxes aren't enabled")
+        return iter([])
+
+    def effective(self, securable, full, principal):
+        """Direct grants on the securable and its parents, plus what account users hold there."""
+        parts = full.split(".")
+        have = set()
+        for i in range(1, len(parts) + 1):
+            prefix = ".".join(parts[:i])
+            have |= self.everyone.get(prefix, set())
+            have |= set().union(*[v for (_, f, p), v in self.grants.items() if f == prefix and p == principal])
+        return have
+
+    def schema(self, full_name):
+        if full_name not in self.owners:
+            raise NotFound(full_name)
+        return SimpleNamespace(owner=self.owners[full_name])
+
+    def create_schema(self, name, catalog_name, comment):
+        self.writes.append(("schema", f"{catalog_name}.{name}"))
+        self.owners[f"{catalog_name}.{name}"] = ADMIN
+
+    def volume(self, name):
+        if self.volume_owner is None:
+            raise NotFound(name)
+        return SimpleNamespace(owner=self.volume_owner)
+
+    def create_volume(self, catalog_name, schema_name, name, volume_type, comment):
+        assert volume_type == bootstrap.VolumeType.MANAGED
+        self.writes.append(("volume", f"{catalog_name}.{schema_name}.{name}"))
+        self.volume_owner = ADMIN
+        (self.root / catalog_name / schema_name / name).mkdir(parents=True)
+
+    def add_sp(self, name, manager=ADMIN):
+        n = sum(len(v) for v in self.sps.values()) + 1
+        sp = SimpleNamespace(display_name=name, application_id=f"00000000-0000-4000-8000-{n:012d}", id=str(1000 + n))
+        self.sps.setdefault(name, []).append(sp)
+        self.rule_sets[rule_set_of(sp.application_id)] = ("e0", [GrantRule(role=MANAGER.role, principals=[f"users/{manager}"])])
+        return sp
+
+    def list_sps(self, filter):
+        return list(self.sps.get(re.fullmatch(r'displayName eq "(.+)"', filter)[1], []))
+
+    def create_sp(self, display_name, active):
+        assert active is True
+        self.writes.append(("sp", display_name))
+        return self.add_sp(display_name)
+
+    def list_groups(self, filter, attributes):
+        assert filter == 'displayName eq "admins"'
+        return [SimpleNamespace(id="g-admins", members=[SimpleNamespace(value=v) for v in self.admin_members])]
+
+    def patch_group(self, id, operations, schemas):
+        for op in operations:
+            assert op.op == bootstrap.PatchOp.ADD and op.path == "members"
+            self.admin_members.extend(v["value"] for v in op.value)
+        self.writes.append(("admins", id))
+
+    def get_rule_set(self, name, etag):
+        current, rules = self.rule_sets[name]
+        return SimpleNamespace(name=name, etag=current, grant_rules=[GrantRule(role=r.role, principals=list(r.principals)) for r in rules])
+
+    def update_rule_set(self, name, rule_set):
+        current, _ = self.rule_sets[name]
+        if self.conflicts:
+            self.conflicts -= 1
+            self.rule_sets[name] = (current + "+", self.rule_sets[name][1])
+            raise ResourceConflict("the etag moved")
+        if rule_set.etag != current:
+            raise ResourceConflict("stale etag")
+        self.rule_sets[name] = (current + "'", rule_set.grant_rules)
+        self.writes.append(("rule set", name))
+
+    def warehouse(self, id):
+        if id != "wh1":
+            raise NotFound(f"no warehouse {id}")
+        return SimpleNamespace(id=id)
+
+    def api(self, method, path, query=None, body=None):
+        if path == "/api/ai-gateway/v2/tracing-config/workspace/1234":
+            if self.tracing is None:
+                raise NotFound(path)
+            return self.tracing
+        if path == "/api/ai-gateway/v2/coding-agent-configs":
+            return self.coding_agent_configs
+        found = re.fullmatch(r"/api/2.1/unity-catalog/(?:effective-)?permissions/(\w+)/(.+)", path)
+        if found and found[2] in self.refuse_reads:
+            raise PermissionDenied(f"User does not have MANAGE on '{found[2]}'")
+        found = re.fullmatch(r"/api/2.1/unity-catalog/effective-permissions/(\w+)/(.+)", path)
+        if found:
+            securable, full = found.groups()
+            if securable == "table" and full not in self.known_tables:
+                raise NotFound(f"no table {full}")
+            have = sorted(self.effective(securable, full, query["principal"]))
+            return {"privilege_assignments": [{"principal": "account users", "privileges": [{"privilege": p} for p in have]}]}
+        if path == "/.well-known/databricks-config":
+            if self.well_known is None:
+                raise NotFound(path)
+            return {"account_id": self.well_known, "workspace_id": "1"}
+        securable, full = re.fullmatch(r"/api/2.1/unity-catalog/permissions/(\w+)/(.+)", path).groups()
+        if method == "GET":
+            have = sorted(self.grants.get((securable, full, query["principal"]), set()))
+            return {"privilege_assignments": [{"principal": query["principal"], "privileges": have}] if have else []}
+        if full in self.refuse_grants:
+            raise PermissionDenied(f"User does not have MANAGE on {securable} '{full}'")
+        for change in body["changes"]:
+            self.grants.setdefault((securable, full, change["principal"]), set()).update(change["add"])
+            self.writes.append(("grant", securable, full, change["principal"], tuple(change["add"])))
+        return {}
+
+    def get_secret(self, full_name, include_value):
+        assert include_value is False
+        if full_name not in self.uc_secrets:
+            raise NotFound(full_name)
+        return self.uc_secrets[full_name]
+
+    def create_secret(self, secret):
+        if self.fail_store:
+            raise InternalError(f"refused {secret.value}")  # an error text holding the value must not reach the output either
+        full = f"{secret.catalog_name}.{secret.schema_name}.{secret.name}"
+        self.uc_secrets[full] = SimpleNamespace(full_name=full, comment=secret.comment)
+        self.stored_values[full] = secret.value
+        self.writes.append(("uc secret", full, secret.expire_time.ToJsonString()))
+
+    def mint(self, service_principal_id, lifetime):
+        expire = stamp(NOW + timedelta(seconds=int(lifetime.removesuffix("s"))))
+        secret_id = f"secret-{len(self.sp_secrets.get(service_principal_id, {})) + 1}"
+        self.sp_secrets.setdefault(service_principal_id, {})[secret_id] = expire
+        self.writes.append(("sp secret", service_principal_id))
+        return SimpleNamespace(id=secret_id, secret=SECRET, expire_time=expire)
+
+    def list_sp_secrets(self, service_principal_id):
+        return [SimpleNamespace(id=k, expire_time=v) for k, v in self.sp_secrets.get(service_principal_id, {}).items()]
+
+    def delete_sp_secret(self, service_principal_id, secret_id):
+        del self.sp_secrets[service_principal_id][secret_id]
+        self.writes.append(("deleted sp secret", service_principal_id, secret_id))
+
+
+def rule_set_of(application_id: str) -> str:
+    return f"accounts/{ACCOUNT}/servicePrincipals/{application_id}/ruleSets/default"
+
+
+@pytest.fixture
+def ws(tmp_path):
+    return Workspace(tmp_path / "Volumes")
+
+
+def inbox(ws) -> Path:
+    return ws.root / CATALOG / "cap_ops" / "releases"
+
+
+def run(ws, mode="prepare", release="", source=None, token_check=lambda client_id, secret: None, now=NOW, **widgets):
+    """One run of the notebook. source is what the Workspace export of the notebook returns (None: it couldn't be read)."""
+    out = bootstrap.main(SimpleNamespace(widgets=Widgets({"mode": mode, "release": release, **widgets})), ws, volumes=ws.root,
+                         own_source=lambda: source, token_check=token_check, now=now)
+    return out, {row["step"]: row["result"] for row in out["rows"]}
+
+
+def ready(ws, kit, data=None, name="cap-kit-upload.zip") -> Path:
+    """The volume made by a prepare run, and a zip uploaded to it."""
+    if not inbox(ws).exists():
+        run(ws)
+    path = inbox(ws) / name
+    path.write_bytes(data if data is not None else kit["zip"].read_bytes())
+    return path
+
+
+def notebook(kit) -> str:
+    return (kit["release"] / "ops/bootstrap.py").read_text()
+
+
+def zip_of(release: Path, out: Path, edit=None, extra=None) -> bytes:
+    """A zip of a release folder's files, with edit(path, data) changing any file's bytes and extra {path: bytes} added."""
+    with zipfile.ZipFile(out, "w") as z:
+        for path in sorted(p for p in release.rglob("*") if p.is_file()):
+            name = path.relative_to(release).as_posix()
+            data = path.read_bytes()
+            z.writestr(name, edit(name, data) if edit else data)
+        for name, data in (extra or {}).items():
+            z.writestr(name, data)
+    return out.read_bytes()
+
+
+def test_the_notebook_is_databricks_notebook_source_and_installs_the_sdk_these_tests_use():
+    text = (OPS / "bootstrap.py").read_text()
+    assert text.startswith("# Databricks notebook source\n")
+    pins = re.findall(r"databricks-sdk==[0-9.]+", text)
+    assert pins == [f"databricks-sdk=={databricks.sdk.version.__version__}"]
+    assert pins[0] in (REPO / ".github/workflows/ops-tests.yml").read_text()
+
+
+def test_check_only_reads(ws):
+    out, results = run(ws, mode="check")
+    assert ws.writes == [] and not ws.root.exists()
+    assert results == {"you": "OK", "catalog": "OK", "schema": "TODO"}
+    assert out["catalog"] == CATALOG  # the workspace's default catalog, filled in
+
+
+def test_prepare_makes_the_volume_and_asks_for_the_anchor(ws):
+    out, results = run(ws)
+    assert ws.writes == [("schema", f"{CATALOG}.cap_ops"), ("volume", f"{CATALOG}.cap_ops.releases")]
+    assert results["schema"] == results["volume"] == "DONE" and results["release"] == "TODO"
+
+
+def test_prepare_stores_the_checked_release_and_the_wheel_built_from_it(ws, kit):
+    upload = ready(ws, kit)
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit))
+    assert {k: results[k] for k in ("you", "catalog", "schema", "volume", "release", "notebook", "store")} == {
+        "you": "OK", "catalog": "OK", "schema": "ALREADY", "volume": "ALREADY", "release": "OK", "notebook": "OK", "store": "DONE"}
+    assert out["commit"] == kit["commit"]
+    stored = inbox(ws) / kit["anchor"]
+    assert sorted(p.name for p in stored.iterdir()) == sorted([f"cap-kit-{kit['commit'][:12]}.zip", kit["wheel"].name])
+    assert (stored / f"cap-kit-{kit['commit'][:12]}.zip").read_bytes() == upload.read_bytes()
+    with zipfile.ZipFile(stored / kit["wheel"].name) as built, zipfile.ZipFile(kit["wheel"]) as expected:
+        assert {i.filename: built.read(i) for i in built.infolist()} == {i.filename: expected.read(i) for i in expected.infolist()}
+        record = next(n for n in expected.namelist() if n.endswith(".dist-info/RECORD"))
+        # what release.yml's summary shows: `unzip -p <wheel> '*.dist-info/RECORD' | sha256sum`
+        assert out["stored"][kit["wheel"].name]["record_sha256"] == bootstrap.sha256(expected.read(record))
+    assert out["python"] and out["zlib"]
+
+
+def test_prepare_again_changes_nothing(ws, kit):
+    ready(ws, kit)
+    run(ws, release=kit["anchor"], source=notebook(kit))
+    writes, stored = list(ws.writes), {p: p.read_bytes() for p in (inbox(ws) / kit["anchor"]).iterdir()}
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit))
+    assert ws.writes == writes and {p: p.read_bytes() for p in (inbox(ws) / kit["anchor"]).iterdir()} == stored
+    assert [r["result"] for r in out["rows"] if r["step"] == "store"] == ["ALREADY", "ALREADY"]
+
+
+def test_check_says_what_prepare_would_store_and_writes_nothing(ws, kit):
+    ready(ws, kit)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit))
+    assert results["release"] == "OK" and results["store"] == "TODO"
+    assert not (inbox(ws) / kit["anchor"]).exists()
+
+
+def test_a_changed_stored_copy_is_replaced_by_the_checked_one(ws, kit):
+    upload = ready(ws, kit)
+    run(ws, release=kit["anchor"], source=notebook(kit))
+    stored = inbox(ws) / kit["anchor"] / f"cap-kit-{kit['commit'][:12]}.zip"
+    stored.write_bytes(b"changed")
+    out, _ = run(ws, release=kit["anchor"], source=notebook(kit))
+    assert [r["result"] for r in out["rows"] if r["step"] == "store"] == ["REPLACED", "ALREADY"]
+    assert stored.read_bytes() == upload.read_bytes()
+
+
+def test_the_release_is_found_by_its_content_and_its_anchor_is_never_shown(ws, kit, capsys):
+    ready(ws, kit, name="whatever-name.zip")
+    ready(ws, kit, data=b"not a zip", name="junk.zip")
+    out, results = run(ws, release="0" * 64, source=notebook(kit))
+    assert results["release"] == "TODO"
+    assert kit["anchor"] not in capsys.readouterr().out + repr(out)  # the admin types the release page's anchor, not ours
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit))
+    assert results["release"] == "OK" and "whatever-name.zip" in out["rows"][4]["detail"]
+
+
+def test_an_anchor_that_isnt_one_stops(ws, kit):
+    ready(ws, kit)
+    out, results = run(ws, release=kit["anchor"].upper())
+    assert results["stopped"] == "STOP" and "isn't an anchor" in out["rows"][-1]["detail"]
+
+
+def stopped_on(ws, kit, data, tmp_path) -> str:
+    ready(ws, kit, data=data)
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit))
+    assert results["stopped"] == "STOP" and "store" not in results
+    assert not (inbox(ws) / kit["anchor"]).exists()
+    return out["rows"][-1]["detail"]
+
+
+def test_a_changed_file_stops_it(ws, kit, tmp_path):
+    data = zip_of(kit["release"], tmp_path / "t.zip", edit=lambda n, d: d + b"\n# changed\n" if n == "ops/cap_kit_ops/deploy.py" else d)
+    assert "ops/cap_kit_ops/deploy.py doesn't match MANIFEST's SHA-256" in stopped_on(ws, kit, data, tmp_path)
+
+
+def test_an_unlisted_file_stops_it(ws, kit, tmp_path):
+    data = zip_of(kit["release"], tmp_path / "t.zip", extra={"ops/extra.py": b"print('hi')\n"})
+    assert "ops/extra.py isn't in MANIFEST" in stopped_on(ws, kit, data, tmp_path)
+
+
+def test_a_changed_verifier_never_runs(ws, kit, tmp_path):
+    marker = tmp_path / "ran"
+    planted = f"open({str(marker)!r}, 'w').close()\n".encode()
+    data = zip_of(kit["release"], tmp_path / "t.zip", edit=lambda n, d: planted + d if n == "evals/harbor/build_wheel.py" else d)
+    assert "evals/harbor/build_wheel.py isn't the one its MANIFEST lists" in stopped_on(ws, kit, data, tmp_path)
+    assert not marker.exists()
+
+
+def test_a_notebook_from_another_release_stops_it(ws, kit):
+    ready(ws, kit)
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit) + "\nprint('another release')\n")
+    assert results["stopped"] == "STOP" and "isn't this release's ops/bootstrap.py" in out["rows"][-1]["detail"]
+    assert not (inbox(ws) / kit["anchor"]).exists()
+
+
+def test_the_notebook_check_allows_the_exports_line_endings(ws, kit):
+    ready(ws, kit)
+    _, results = run(ws, release=kit["anchor"], source=notebook(kit).replace("\n", "\r\n") + "\n\n")
+    assert results["notebook"] == "OK"
+
+
+def test_an_unreadable_notebook_source_is_said_and_skipped(ws, kit):
+    ready(ws, kit)
+    out, results = run(ws, release=kit["anchor"], source=None)
+    assert results["notebook"] == "INFO" and results["store"] == "DONE"
+
+
+def test_only_a_workspace_admin_runs_it(tmp_path):
+    ws = Workspace(tmp_path / "Volumes", admin=False)
+    out, results = run(ws)
+    assert results == {"stopped": "STOP"} and ws.writes == []
+
+
+def test_a_volume_someone_else_owns_stops_it(tmp_path):
+    ws = Workspace(tmp_path / "Volumes", schema_owner=ADMIN, volume_owner="someone@example.invalid")
+    out, results = run(ws)
+    assert results["stopped"] == "STOP" and "owned by someone@example.invalid" in out["rows"][-1]["detail"] and ws.writes == []
+
+
+def test_a_catalog_that_doesnt_exist_stops_it(ws):
+    out, results = run(ws, catalog="nope")
+    assert results["stopped"] == "STOP" and ws.writes == []
+
+
+def entries_of(release: Path) -> list[tuple[str, bytes]]:
+    return [(p.relative_to(release).as_posix(), p.read_bytes()) for p in sorted(release.rglob("*")) if p.is_file()]
+
+
+def zip_entries(out: Path, entries) -> bytes:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # zipfile warns on a duplicate name, which these tests write on purpose
+        with zipfile.ZipFile(out, "w") as z:
+            for name, data in entries:
+                z.writestr(name, data)
+    return out.read_bytes()
+
+
+def reanchored(kit, out: Path, path: str, data: bytes) -> tuple[bytes, str]:
+    """A release whose file at path is data, with MANIFEST's line and so the anchor changed to match: a release that checks out
+    against its own anchor, as a real one with that file would."""
+    files = dict(entries_of(kit["release"]))
+    files[path] = data
+    lines = [line.split(" ", 2) for line in files["MANIFEST"].decode().split("\n")[:-1]]
+    files["MANIFEST"] = "".join(f"{m} {bootstrap.sha256(data) if p == path else d} {p}\n" for m, d, p in lines).encode()
+    return zip_entries(out, sorted(files.items())), bootstrap.sha256(files["MANIFEST"])
+
+
+def stopped_with(ws, kit, data, anchor=None) -> str:
+    anchor = anchor or kit["anchor"]
+    ready(ws, kit, data=data)
+    out, results = run(ws, release=anchor, source=notebook(kit))
+    assert results["stopped"] == "STOP" and "store" not in results, out["rows"]
+    assert not (inbox(ws) / anchor).exists()
+    return out["rows"][-1]["detail"]
+
+
+def test_a_symlinked_upload_isnt_read(ws, kit, tmp_path):
+    run(ws)
+    real = tmp_path / "elsewhere.zip"
+    real.write_bytes(kit["zip"].read_bytes())
+    (inbox(ws) / "link.zip").symlink_to(real)
+    _, results = run(ws, release=kit["anchor"])
+    assert results["release"] == "TODO"
+
+
+def test_two_uploads_that_claim_the_anchor_stop_it(ws, kit, tmp_path):
+    ready(ws, kit, name="a.zip")
+    detail = stopped_with(ws, kit, zip_of(kit["release"], tmp_path / "t.zip"))
+    assert "2 uploaded zips claim that anchor (a.zip, cap-kit-upload.zip)" in detail
+
+
+def test_a_duplicate_manifest_entry_stops_it(ws, kit, tmp_path):
+    entries = entries_of(kit["release"])
+    data = zip_entries(tmp_path / "t.zip", [("MANIFEST", b"0 0 x\n")] + entries)  # the last MANIFEST, the real one, is what's read
+    assert "holds MANIFEST twice" in stopped_with(ws, kit, data)
+
+
+def test_a_duplicate_verifier_entry_stops_it_and_only_the_checked_one_ever_runs(ws, kit, tmp_path):
+    marker = tmp_path / "ran"
+    planted = f"open({str(marker)!r}, 'w').close()\n".encode()
+    entries = entries_of(kit["release"])
+    real = dict(entries)["evals/harbor/build_wheel.py"]
+    first_planted = zip_entries(tmp_path / "a.zip", [("evals/harbor/build_wheel.py", planted + real)] + entries)
+    assert "holds evals/harbor/build_wheel.py twice" in stopped_with(ws, kit, first_planted)
+    (inbox(ws) / "cap-kit-upload.zip").unlink()
+    last_planted = zip_entries(tmp_path / "b.zip", entries + [("evals/harbor/build_wheel.py", planted + real)])
+    assert "build_wheel.py isn't the one its MANIFEST lists" in stopped_with(ws, kit, last_planted)
+    assert not marker.exists()
+
+
+def test_a_verifier_that_isnt_python_stops_it(ws, kit, tmp_path):
+    data, anchor = reanchored(kit, tmp_path / "t.zip", "evals/harbor/build_wheel.py", b"x = 1\0\n")
+    assert "isn't Python this notebook can run" in stopped_with(ws, kit, data, anchor)
+
+
+def test_a_wheel_build_that_fails_stops_it(ws, kit, tmp_path):
+    data, anchor = reanchored(kit, tmp_path / "t.zip", "ops/build_ops_wheel.py", b"import sys\nsys.exit('no wheel today')\n")
+    assert "building cap-deploy's wheel from the checked release failed: no wheel today" in stopped_with(ws, kit, data, anchor)
+
+
+def test_a_wheel_build_that_hangs_stops_it(ws, kit, monkeypatch):
+    def hang(*args, **kwargs):
+        raise bootstrap.subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(bootstrap.subprocess, "run", hang)
+    assert "took over 10 minutes" in stopped_with(ws, kit, kit["zip"].read_bytes())
+
+
+def test_a_copy_that_reads_back_differently_stops_it(ws, kit, monkeypatch):
+    ready(ws, kit)
+    folder = inbox(ws) / kit["anchor"]
+    write = Path.write_bytes
+    monkeypatch.setattr(Path, "write_bytes", lambda self, data: write(self, data[:-1] if self.parent == folder else data))
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit))
+    assert results["stopped"] == "STOP" and "reads back differently" in out["rows"][-1]["detail"]
+
+
+def test_something_in_the_release_folders_place_stops_it(ws, kit):
+    ready(ws, kit)
+    (inbox(ws) / kit["anchor"]).write_text("not a folder")
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit))
+    assert results["stopped"] == "STOP" and "isn't a folder" in out["rows"][-1]["detail"]
+
+
+def test_a_catalog_you_cant_read_stops_it(ws):
+    def refused(name):
+        raise PermissionDenied(f"no USE CATALOG on {name}")
+
+    ws.catalogs = SimpleNamespace(get=refused)
+    out, results = run(ws)
+    assert results["stopped"] == "STOP" and "you can't read catalog" in out["rows"][-1]["detail"] and ws.writes == []
+
+
+def test_any_other_workspace_error_is_a_stop_and_the_rows_are_shown(ws, capsys):
+    def broken(name):
+        raise InternalError("try later")
+
+    ws.schemas = SimpleNamespace(get=broken)
+    out, results = run(ws)
+    assert results["stopped"] == "STOP" and "InternalError" in out["rows"][-1]["detail"]
+    assert "OK       catalog" in capsys.readouterr().out
+
+
+# PR-4a-2: the kit's identities and access.
+
+IDENTITY_STEPS = ["sp cap-ci", "sp cap-probe", "sp cap-eval", "sp cap-trial", "admins", "run as", "manages cap-eval", "grant catalog",
+                  "secrets schema",
+                  "secret", "grant schema", "grant secret", "grant volume"]
+
+
+def prepared(ws, kit, **widgets):
+    ready(ws, kit)
+    widgets.setdefault("confirm", "yes")  # PR-4a-3's config confirm; its own tests leave it out
+    widgets.setdefault("warehouse", "wh1")  # typed, never defaulted
+    return run(ws, release=kit["anchor"], source=notebook(kit), **widgets)
+
+
+def record_of(ws, env="prod") -> dict:
+    return json.loads((inbox(ws) / "config" / env / "identities.json").read_text())
+
+
+def app(ws, name) -> str:
+    return ws.sps[name][0].application_id
+
+
+def test_prepare_makes_the_identities_and_their_access_and_records_them(ws, kit):
+    out, results = prepared(ws, kit)
+    assert [results[s] for s in IDENTITY_STEPS] == ["DONE"] * len(IDENTITY_STEPS), out["rows"]
+    assert results["account"] == "OK"
+    ci, ev = app(ws, "cap-ci"), app(ws, "cap-eval")
+    assert ws.admin_members == [ws.sps["cap-ci"][0].id]
+    _, rules = ws.rule_sets[rule_set_of(ci)]
+    assert [(r.role, r.principals) for r in rules] == [(MANAGER.role, MANAGER.principals),
+                                                       ("roles/servicePrincipal.user", [f"users/{ADMIN}"])]
+    _, rules = ws.rule_sets[rule_set_of(ev)]  # cap-ci joins cap-eval's managers, beside its creator: Terraform takes the set over later
+    assert [(r.role, r.principals) for r in rules] == [(MANAGER.role, [f"users/{ADMIN}", f"servicePrincipals/{ci}"])]
+    assert ws.grants[("catalog", CATALOG, ci)] == {"USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"}
+    assert ws.grants[("schema", f"{CATALOG}.cap_secrets", ev)] == {"USE_SCHEMA"}
+    assert ws.grants[("secret", f"{CATALOG}.cap_secrets.cap_trial_oauth", ev)] == {"READ_SECRET"}
+    assert ws.grants[("volume", f"{CATALOG}.cap_ops.releases", ci)] == {"READ_VOLUME"}
+    assert ("schema", f"{CATALOG}.cap_secrets") in ws.writes
+    trial = ws.sps["cap-trial"][0]
+    assert ws.stored_values == {f"{CATALOG}.cap_secrets.cap_trial_oauth": SECRET}
+    comment = ws.uc_secrets[f"{CATALOG}.cap_secrets.cap_trial_oauth"].comment
+    assert f"SP secret id secret-1, expires {stamp(NOW + timedelta(days=90))}" in comment and trial.application_id in comment
+    assert ("uc secret", f"{CATALOG}.cap_secrets.cap_trial_oauth", stamp(NOW + timedelta(days=90))) in ws.writes
+    record = record_of(ws)
+    assert record["account_id"] == ACCOUNT and record["account_id_source"] == "the workspace's host metadata"
+    assert record["service_principals"] == {n: {"application_id": sps[0].application_id, "id": sps[0].id,
+                                                **({"admins": "added"} if n == "cap-ci" else {})} for n, sps in ws.sps.items()}
+    assert out["identities"]["service_principals"] == record["service_principals"]
+
+
+def test_a_second_prepare_writes_nothing(ws, kit):
+    prepared(ws, kit)
+    writes, record = list(ws.writes), (inbox(ws) / "config/prod/identities.json").stat().st_mtime_ns
+    out, results = prepared(ws, kit)
+    assert ws.writes == writes and (inbox(ws) / "config/prod/identities.json").stat().st_mtime_ns == record
+    assert [results[s] for s in IDENTITY_STEPS] == ["ALREADY"] * len(IDENTITY_STEPS), out["rows"]
+
+
+def test_check_reads_the_identities_and_writes_nothing(ws, kit):
+    ready(ws, kit)
+    writes = list(ws.writes)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit))
+    assert ws.writes == writes and not (inbox(ws) / "config").exists()
+    assert [results[f"sp {n}"] for n in bootstrap.SERVICE_PRINCIPALS] == ["TODO"] * 4 and results["access"] == "TODO"
+    prepared(ws, kit)
+    writes = list(ws.writes)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit))
+    assert ws.writes == writes and [results[s] for s in IDENTITY_STEPS] == ["ALREADY"] * len(IDENTITY_STEPS)
+
+
+def test_the_minted_secret_shows_nowhere(ws, kit, capsys):
+    out, results = prepared(ws, kit)
+    assert results["secret"] == "DONE"
+    printed = capsys.readouterr()
+    assert SECRET not in printed.out + printed.err + json.dumps(out) + repr(out)
+    assert SECRET not in (inbox(ws) / "config/prod/identities.json").read_text()
+    assert list(ws.stored_values.values()) == [SECRET]  # the one place it goes
+
+
+def test_a_secret_that_fails_its_check_is_deleted_again_and_shown_nowhere(ws, kit, capsys):
+    def refused(client_id, secret):
+        raise bootstrap.Stop("no token could be minted with cap-trial's new secret within 60 s (ValueError)")
+
+    out, results = prepared(ws, kit, token_check=refused)
+    assert results["stopped"] == "STOP" and "1 minted SP secret(s) deleted again" in out["rows"][-1]["detail"]
+    trial = ws.sps["cap-trial"][0]
+    assert ws.sp_secrets[trial.id] == {} and ("deleted sp secret", trial.id, "secret-1") in ws.writes and ws.stored_values == {}
+    printed = capsys.readouterr()
+    assert SECRET not in printed.out + printed.err + json.dumps(out)
+
+
+def test_a_secret_that_cant_be_stored_is_deleted_again_and_shown_nowhere(ws, kit, capsys):
+    ready(ws, kit)
+    ws.fail_store = True
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit))
+    assert results["stopped"] == "STOP" and "(InternalError)" in out["rows"][-1]["detail"]
+    assert ws.sp_secrets[ws.sps["cap-trial"][0].id] == {}
+    printed = capsys.readouterr()
+    assert SECRET not in printed.out + printed.err + json.dumps(out)
+    ws.fail_store = False
+    _, results = run(ws, release=kit["anchor"], source=notebook(kit))  # the next prepare mints a new one
+    assert results["secret"] == "DONE"
+
+
+@pytest.mark.parametrize("days, result, says", [(60, "ALREADY", "expires"), (10, "FIX", "in 10 days"), (-1, "FIX", "expired")])
+def test_a_kept_secret_is_checked_against_its_expiry(ws, kit, days, result, says):
+    prepared(ws, kit)
+    trial = ws.sps["cap-trial"][0]
+    ws.sp_secrets[trial.id]["secret-1"] = stamp(NOW + timedelta(days=days))
+    writes = list(ws.writes)
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "secret")
+    assert row["result"] == result and says in row["detail"] and ws.writes == writes
+
+
+def test_a_kept_secret_whose_sp_secret_is_gone_is_a_fix(ws, kit):
+    prepared(ws, kit)
+    ws.sp_secrets[ws.sps["cap-trial"][0].id] = {}
+    out, results = prepared(ws, kit)
+    assert results["secret"] == "FIX" and "no SP secret its comment names" in next(r for r in out["rows"] if r["step"] == "secret")["detail"]
+    assert results["grant secret"] == "ALREADY"  # the secret is still there, so its grant is still checked
+
+
+def test_an_sp_someone_else_made_stops_it_until_its_id_is_typed(ws, kit):
+    theirs = ws.add_sp("cap-eval", manager="someone@example.invalid")
+    out, results = prepared(ws, kit)
+    assert results["stopped"] == "STOP" and f"(application ID {theirs.application_id})" in out["rows"][-1]["detail"]
+    assert results["sp cap-ci"] == "DONE" and "sp cap-eval" not in results  # created ones are recorded as they're made
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit), adopt=theirs.application_id)
+    assert results["sp cap-eval"] == "ADOPTED" and results["sp cap-ci"] == "ALREADY" and len(ws.sps["cap-eval"]) == 1
+    assert record_of(ws)["service_principals"]["cap-eval"] == {"application_id": theirs.application_id, "id": theirs.id}
+
+
+def test_a_recorded_sp_that_is_gone_or_another_stops_it(ws, kit):
+    prepared(ws, kit)
+    probe = ws.sps.pop("cap-probe")
+    out, results = prepared(ws, kit)
+    assert results["stopped"] == "STOP" and "no service principal of that name exists" in out["rows"][-1]["detail"]
+    ws.sps["cap-probe"] = probe
+    ws.add_sp("cap-probe")
+    out, results = prepared(ws, kit)
+    assert results["stopped"] == "STOP" and "2 service principals are named cap-probe" in out["rows"][-1]["detail"]
+    ws.sps["cap-probe"] = ws.sps["cap-probe"][1:]
+    out, results = prepared(ws, kit)
+    assert results["stopped"] == "STOP" and "the record names" in out["rows"][-1]["detail"]
+
+
+def test_the_account_id_comes_from_the_workspace_or_the_widget_and_they_must_agree(ws, kit, tmp_path):
+    out, results = prepared(ws, kit, account="11111111-0000-4000-8000-000000000000")
+    assert results["stopped"] == "STOP" and "the account widget says" in out["rows"][-1]["detail"] and "sp cap-ci" not in results
+    unknown = Workspace(tmp_path / "other", account=None)
+    out, results = prepared(unknown, kit)
+    assert results["stopped"] == "STOP" and "wasn't read (NotFound): type it in the account widget" in out["rows"][-1]["detail"]
+    out, results = prepared(unknown, kit, account=ACCOUNT)
+    assert results["sp cap-ci"] == "DONE" and record_of(unknown)["account_id_source"] == "the account widget"
+    unknown.config.account_id = "22222222-0000-4000-8000-000000000000"
+    out, results = prepared(unknown, kit)
+    assert results["stopped"] == "STOP" and "another account's record" in out["rows"][-1]["detail"]
+
+
+def test_the_run_as_rule_keeps_every_rule_and_retries_a_moved_etag(ws, kit):
+    ci = ws.add_sp("cap-ci")
+    other = GrantRule(role="roles/servicePrincipal.user", principals=["groups/deployers"])
+    ws.rule_sets[rule_set_of(ci.application_id)] = ("e0", [MANAGER, other])
+    ws.conflicts = 1
+    out, results = prepared(ws, kit, adopt=ci.application_id)
+    assert results["run as"] == "DONE"
+    _, rules = ws.rule_sets[rule_set_of(ci.application_id)]
+    assert [(r.role, r.principals) for r in rules] == [(MANAGER.role, MANAGER.principals),
+                                                       ("roles/servicePrincipal.user", ["groups/deployers", f"users/{ADMIN}"])]
+
+
+def test_a_rule_set_you_cant_change_stops_it(ws, kit):
+    def refused(name, rule_set):
+        raise PermissionDenied("not a manager")
+
+    ws.account_access_control_proxy = SimpleNamespace(get_rule_set=ws.get_rule_set, update_rule_set=refused)
+    out, results = prepared(ws, kit)
+    assert results["stopped"] == "STOP" and "you can't change cap-ci's rule set" in out["rows"][-1]["detail"]
+
+
+def test_an_environment_name_that_isnt_one_stops_it(ws, kit):
+    out, results = prepared(ws, kit, env="Prod_1")
+    assert results["stopped"] == "STOP" and "environment 'Prod_1'" in out["rows"][-1]["detail"] and "sp cap-ci" not in results
+
+
+def test_api_times_read_with_or_without_fractions():
+    assert bootstrap.instant("2026-12-15T12:00:00Z") == datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
+    assert bootstrap.instant("2026-12-15T12:00:00.123456789Z") == datetime(2026, 12, 15, 12, tzinfo=timezone.utc)
+    with pytest.raises(bootstrap.Stop):
+        bootstrap.instant("soon")
+
+
+def test_an_adopted_cap_ci_already_in_admins_is_shown_as_found_on_every_run(ws, kit):
+    ci = ws.add_sp("cap-ci")
+    ws.admin_members.append(ci.id)
+    out, results = prepared(ws, kit, adopt=ci.application_id)
+    assert results["sp cap-ci"] == "ADOPTED" and results["admins"] == "FOUND" and ("admins", "g-admins") not in ws.writes
+    assert record_of(ws)["service_principals"]["cap-ci"]["admins"] == "found"
+    _, results = prepared(ws, kit, adopt=ci.application_id)
+    assert results["admins"] == "FOUND"
+
+
+def test_a_record_whose_scim_id_was_changed_stops_before_anything_uses_it(ws, kit):
+    prepared(ws, kit)
+    record = record_of(ws)
+    record["service_principals"]["cap-ci"]["id"] = "9999"  # someone else's principal
+    (inbox(ws) / "config/prod/identities.json").write_text(json.dumps(record))
+    writes = list(ws.writes)
+    out, results = prepared(ws, kit)
+    assert results["stopped"] == "STOP" and "SCIM ID 9999" in out["rows"][-1]["detail"] and ws.writes == writes
+    assert "9999" not in ws.admin_members
+
+
+def test_a_create_that_fails_after_minting_leaves_no_secret_behind(ws, kit, capsys):
+    mint = ws.mint
+
+    def mints_then_fails(service_principal_id, lifetime):
+        mint(service_principal_id, lifetime)
+        raise InternalError(f"timed out reading the reply {SECRET}")
+
+    ws.service_principal_secrets_proxy = SimpleNamespace(create=mints_then_fails, list=ws.list_sp_secrets, delete=ws.delete_sp_secret)
+    out, results = prepared(ws, kit)
+    trial = ws.sps["cap-trial"][0]
+    assert results["stopped"] == "STOP" and "1 minted SP secret(s) deleted again" in out["rows"][-1]["detail"]
+    assert ws.sp_secrets[trial.id] == {} and ws.stored_values == {}
+    printed = capsys.readouterr()
+    assert SECRET not in printed.out + printed.err + json.dumps(out)
+
+
+def test_an_unexpected_error_is_a_stop_that_shows_only_its_class(ws, kit, capsys):
+    def broken(filter, attributes):
+        raise RuntimeError(f"a body holding {SECRET}")
+
+    ws.groups = SimpleNamespace(list=broken, patch=ws.patch_group)
+    out, results = prepared(ws, kit)
+    assert results["stopped"] == "STOP" and out["rows"][-1]["detail"] == "an unexpected RuntimeError stopped the notebook"
+    printed = capsys.readouterr()
+    assert SECRET not in printed.out + printed.err + json.dumps(out)
+
+
+def test_cap_ci_is_recorded_as_added_before_the_patch(ws, kit):
+    patch = ws.patch_group
+    calls = []
+
+    def fails_once(id, operations, schemas):
+        calls.append(id)
+        if len(calls) == 1:
+            raise InternalError("try later")
+        patch(id, operations, schemas)
+
+    ws.groups = SimpleNamespace(list=ws.list_groups, patch=fails_once)
+    out, results = prepared(ws, kit)
+    assert results["stopped"] == "STOP" and record_of(ws)["service_principals"]["cap-ci"]["admins"] == "added"
+    _, results = prepared(ws, kit)
+    assert results["admins"] == "DONE"
+    _, results = prepared(ws, kit)
+    assert results["admins"] == "ALREADY"
+
+
+def test_the_account_id_is_read_from_the_endpoint_when_the_sdk_has_none(ws, kit, tmp_path):
+    serverless = Workspace(tmp_path / "serverless", account=None, well_known=ACCOUNT)  # as a serverless notebook's client was
+    out, results = prepared(serverless, kit)
+    assert results["account"] == "OK" and results["sp cap-ci"] == "DONE"
+    assert record_of(serverless)["account_id"] == ACCOUNT and record_of(serverless)["account_id_source"] == "the workspace's host metadata"
+
+
+# PR-4a-3: the environment's inputs.
+
+QUICKSTART_BLOCKS = ["cp -R config/dev config/$KIT_ENV", "cat > config/$KIT_ENV/kit.yaml <<EOF",
+                     "c=config/$KIT_ENV/coding-agent-config.json", "printf '{\\n  \"killed_model_services\": []\\n}\\n' > config/$KIT_ENV/kill-switch.json"]
+
+
+def quickstart_blocks() -> list[str]:
+    """docs/quickstart.md step 2's four bash blocks that make config/<env>/, each found by its first line, which must occur once."""
+    text = (REPO / "docs/quickstart.md").read_text()
+    blocks = re.findall(r"```bash\n(.*?)```", text, re.DOTALL)
+    found = []
+    for first in QUICKSTART_BLOCKS:
+        matches = [b for b in blocks if b.startswith(first + "\n") or b == first + "\n"]
+        assert len(matches) == 1, f"the quickstart has {len(matches)} bash blocks starting {first!r}, not one"
+        found.append(matches[0])
+    return found
+
+
+def values_for(ws, trace="kit_catalog.default.unity_gateway_otel_spans") -> dict:
+    ids = {n: ws.sps[n][0].application_id for n in bootstrap.SERVICE_PRINCIPALS}
+    return {"catalog": CATALOG, "host": "https://ws.example.invalid", "workspace_id": "1234", "account_id": ACCOUNT,
+            "warehouse_id": "wh1", "kit_folder": f"/Workspace/Users/{ids['cap-ci']}", "ci": ids["cap-ci"], "probe": ids["cap-probe"],
+            "eval": ids["cap-eval"], "trial": ids["cap-trial"], "admin": ADMIN, "developers": "developers", "trace_table": trace}
+
+
+def test_the_render_is_the_quickstarts_step_2(ws, kit, tmp_path):
+    """The notebook's four files equal what the quickstart's own blocks make, run with jq and perl the way an admin runs them."""
+    for tool in ("jq", "perl", "bash"):
+        assert shutil.which(tool), f"{tool} is needed to run the quickstart's blocks (ops-tests.yml prints its version)"
+    for name in bootstrap.SERVICE_PRINCIPALS:
+        ws.add_sp(name)
+    v = values_for(ws)
+    repo = tmp_path / "repo"
+    shutil.copytree(kit["release"] / "config/dev", repo / "config/dev")
+    env = {"PATH": "/usr/bin:/bin:" + str(Path(shutil.which("jq")).parent), "HOME": str(tmp_path), "KIT_ENV": "prod",
+           "KIT_CATALOG": v["catalog"], "KIT_HOST": v["host"], "KIT_WORKSPACE_ID": v["workspace_id"], "KIT_ACCOUNT_ID": v["account_id"],
+           "KIT_WAREHOUSE_ID": v["warehouse_id"], "KIT_FOLDER": v["kit_folder"], "CAP_CI_APP_ID": v["ci"], "CAP_PROBE_APP_ID": v["probe"],
+           "CAP_EVAL_APP_ID": v["eval"], "CAP_TRIAL_APP_ID": v["trial"], "KIT_ADMIN_EMAIL": v["admin"], "KIT_DEVELOPERS": v["developers"],
+           "KIT_TRACE_TABLE": v["trace_table"]}
+    for block in quickstart_blocks():
+        subprocess.run(["bash", "-eo", "pipefail", "-c", block], cwd=repo, env=env, check=True, capture_output=True, text=True)
+    files, changes = bootstrap.render_inputs(kit["release"], v)
+    made = repo / "config/prod"
+    assert sorted(p.name for p in made.iterdir()) == sorted(bootstrap.INPUT_FILES)
+    assert files["kit.yaml"] == (made / "kit.yaml").read_bytes()
+    assert json.loads(files["coding-agent-config.json"]) == json.loads((made / "coding-agent-config.json").read_text())
+    assert files["kill-switch.json"] == (made / "kill-switch.json").read_bytes()
+    assert files["client.json"] == (made / "client.json").read_bytes()
+    assert CATALOG in files["coding-agent-config.json"].decode() and "austin_choi" not in files["coding-agent-config.json"].decode()
+    assert changes  # dev's own extra service and the default naming it
+
+
+@pytest.mark.skipif(not real_terraform(), reason="needs Terraform 1.17 on PATH (ops-tests.yml installs the pinned one)")
+def test_the_rendered_inputs_give_every_bundle_its_values(ws, kit, tmp_path):
+    """bundle-vars, read with the real terraform console the way cap-deploy reads it, finds no problem in a rendered environment."""
+    for name in bootstrap.SERVICE_PRINCIPALS:
+        ws.add_sp(name)
+    files, _ = bootstrap.render_inputs(kit["release"], values_for(ws, trace=""))
+    release = tmp_path / "release"
+    shutil.copytree(kit["release"], release)
+    (release / "config/prod").mkdir()
+    for name, data in files.items():
+        (release / "config/prod" / name).write_bytes(data)
+    env = {"PATH": f"{Path(shutil.which('terraform')).parent}:/usr/bin:/bin", "HOME": str(tmp_path), "TF_IN_AUTOMATION": "1",
+           "CHECKPOINT_DISABLE": "1"}
+    got = kit["deploy"].module_values(release, "prod", kit["commit"], env, kit["deploy"].run)
+    assert got["problems"] == [] and got["target"] == "kit" and got["host"] == "https://ws.example.invalid"
+    assert got["vars"]["core"]["ci_application_id"] == ws.sps["cap-ci"][0].application_id
+
+
+def test_prepare_renders_the_inputs_after_the_admin_confirms_the_changes(ws, kit):
+    ready(ws, kit)
+    out, results = run(ws, release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert results["stopped"] == "STOP" and "differs from dev's" in out["rows"][-1]["detail"]
+    assert "no longer lists" in out["rows"][-1]["detail"] and "default_opus_model" in out["rows"][-1]["detail"]
+    folder = inbox(ws) / "config/prod"
+    assert not any((folder / n).exists() for n in bootstrap.INPUT_FILES)
+    out, results = prepared(ws, kit)
+    assert results["config changes"] == "OK" and [results[f"input {n}"] for n in bootstrap.INPUT_FILES] == ["DONE"] * 4
+    kit_yaml = (folder / "kit.yaml").read_text()
+    assert f'ci_client_id: "{ws.sps["cap-ci"][0].application_id}"' in kit_yaml and 'warehouse_id: "wh1"' in kit_yaml
+    assert f'kit_folder: "/Workspace/Users/{ws.sps["cap-ci"][0].application_id}"' in kit_yaml and "trace_table" not in kit_yaml
+    assert (folder / "kill-switch.json").read_bytes() == bootstrap.KILL_SWITCH
+    assert (folder / "client.json").read_bytes() == (kit["release"] / "config/dev/client.json").read_bytes()
+    assert out["inputs"]["sha256"]["kit.yaml"] == bootstrap.sha256(kit_yaml.encode())
+    _, results = run(ws, release=kit["anchor"], source=notebook(kit), warehouse="wh1")  # no confirm needed once the config is there
+    assert [results[f"input {n}"] for n in bootstrap.INPUT_FILES] == ["ALREADY"] * 4 and "stopped" not in results
+
+
+def test_an_edited_input_is_kept_not_overwritten(ws, kit):
+    prepared(ws, kit)
+    edited = inbox(ws) / "config/prod/kit.yaml"
+    edited.write_text(edited.read_text().replace('admin_app_name: "cap-admin"', 'admin_app_name: "my-admin"'))
+    out, results = prepared(ws, kit)
+    assert results["input kit.yaml"] == "KEPT" and 'admin_app_name: "my-admin"' in edited.read_text()
+    assert out["inputs"]["sha256"]["kit.yaml"] == bootstrap.sha256(edited.read_bytes())  # what cap-deploy reads, not the render
+    assert [results[f"input {n}"] for n in bootstrap.INPUT_FILES[1:]] == ["ALREADY"] * 3
+
+
+def test_the_trace_table_is_written_only_when_typed(ws, kit):
+    ws.known_tables.add(f"{CATALOG}.default.unity_gateway_otel_spans")
+    ws.tracing = {"enabled": True, "catalog_name": "someone_elses", "schema_name": "traces", "table_name_prefix": "unity_gateway"}
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "trace table")
+    assert row["result"] == "FIX" and "someone_elses.traces.unity_gateway_otel_spans" in row["detail"]
+    assert "trace_table" not in (inbox(ws) / "config/prod/kit.yaml").read_text()
+    (inbox(ws) / "config/prod/kit.yaml").unlink()
+    out, results = prepared(ws, kit, trace_table=f"{CATALOG}.default.unity_gateway_otel_spans")
+    assert results["trace table"] == "OK" and results["input kit.yaml"] == "DONE"
+    assert f'  trace_table: "{CATALOG}.default.unity_gateway_otel_spans"\n' in (inbox(ws) / "config/prod/kit.yaml").read_text()
+
+
+@pytest.mark.parametrize("widgets, message", [({"trace_table": "not-a-table"}, "trace_table 'not-a-table'"),
+                                              ({"warehouse": "nope"}, "there's no SQL warehouse 'nope'")])
+def test_a_bad_input_value_stops_it(ws, kit, widgets, message):
+    out, results = prepared(ws, kit, **widgets)
+    assert results["stopped"] == "STOP" and message in out["rows"][-1]["detail"]
+    assert not (inbox(ws) / "config/prod/kit.yaml").exists()
+
+
+def test_check_shows_the_inputs_and_writes_none(ws, kit):
+    prepared(ws, kit, confirm="")  # identities made; the inputs stop on the confirm
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert [results[f"input {n}"] for n in bootstrap.INPUT_FILES] == ["TODO"] * 4 and results["config changes"] == "INFO"
+    assert not (inbox(ws) / "config/prod/kit.yaml").exists()
+
+
+def test_the_model_filter_is_the_quickstarts_jq_on_every_branch(tmp_path):
+    """Dev's config doesn't reach every branch (its Haiku default is already the kit's), so a config that does goes through the
+    quickstart's own jq block and through kit_services_only, and the two must agree."""
+    assert shutil.which("jq"), "jq is needed to run the quickstart's block"
+    c = "kit_catalog.cap_gateway"
+    config = {"default_agent": "claude", "enabled_agents": [
+        {"agent": "claude", "config": {
+            "models": {"model_services": [f"{c}.coding_default", f"{c}.coding_opus", f"{c}.coding_fast", "other.schema.mine",
+                                          f"{c}.coding_codex"]},
+            "default_models": {"default_opus_model": f"{c}.coding_opus", "default_sonnet_model": f"{c}.coding_default",
+                               "default_haiku_model": f"{c}.custom_small", "default_model": "bare_name"}}},
+        {"agent": "codex", "config": {"models": {"model_services": []}, "default_models": {}}},
+        {"agent": "none"}]}
+    repo = tmp_path / "repo"
+    (repo / "config/prod").mkdir(parents=True)
+    (repo / "config/prod/coding-agent-config.json").write_text(json.dumps(config))
+    jq_block = quickstart_blocks()[2]
+    subprocess.run(["bash", "-eo", "pipefail", "-c", jq_block], cwd=repo, check=True, capture_output=True, text=True,
+                   env={"PATH": "/usr/bin:/bin:" + str(Path(shutil.which("jq")).parent), "KIT_ENV": "prod"})
+    ours, changes = bootstrap.kit_services_only(json.loads(json.dumps(config)))
+    assert ours == json.loads((repo / "config/prod/coding-agent-config.json").read_text())
+    assert ours["enabled_agents"][0]["config"]["default_models"]["default_haiku_model"] == f"{c}.coding_fast"
+    assert ours["enabled_agents"][0]["config"]["default_models"]["default_model"] == "coding_default"
+    assert len(changes) == 5  # two models dropped, three defaults remapped
+
+
+def test_the_warehouse_is_typed_never_defaulted(ws, kit):
+    out, results = prepared(ws, kit, warehouse="")
+    assert results["stopped"] == "STOP" and "type the SQL warehouse" in out["rows"][-1]["detail"]
+    assert "Starter (wh1)" in out["rows"][-1]["detail"] and not (inbox(ws) / "config/prod/kit.yaml").exists()
+
+
+@pytest.mark.parametrize("value", ['a"b', "a\\b", "a\nb", "a\rb", "a\tb", "a\x7fb"])
+def test_kit_yaml_refuses_a_quote_a_backslash_or_a_control_character(value):
+    v = {k: "x" for k in ("catalog", "host", "workspace_id", "account_id", "warehouse_id", "kit_folder", "ci", "probe", "eval", "trial",
+                          "admin", "developers", "trace_table")}
+    with pytest.raises(bootstrap.Stop, match="can't go in kit.yaml"):
+        bootstrap.kit_yaml({**v, "developers": value})
+
+
+@pytest.mark.parametrize("config", [
+    {"enabled_agents": [{"agent": "x", "config": {"models": {"model_services": ["a.cap_gateway.coding_fast", 7]}}}]},
+    {"enabled_agents": [{"agent": "x", "config": {"default_models": {"default_model": None}}}]},
+])
+def test_a_model_entry_that_isnt_a_name_stops_the_render(config):
+    with pytest.raises(bootstrap.Stop, match="isn't"):
+        bootstrap.kit_services_only(config)
+
+
+def test_an_unreadable_tracing_config_is_named_in_the_row(ws, kit):
+    out, results = prepared(ws, kit)  # the fake's tracing config doesn't answer
+    row = next(r for r in out["rows"] if r["step"] == "trace table")
+    assert row["result"] == "FIX" and "the tracing config couldn't be read (NotFound)" in row["detail"]
+
+
+# PR-4a-4: the pre-flight checks and quickstart step 1's grants.
+
+OTHER_TRACE = "other_catalog.traces.unity_gateway_otel_spans"
+
+
+def preflight_block() -> str:
+    """docs/prerequisites.md's pre-flight block, the one bash block in its section."""
+    section = (REPO / "docs/prerequisites.md").read_text().split("## Pre-flight checks", 1)[1].split("\n## ", 1)[0]
+    blocks = re.findall(r"```bash\n(.*?)```", section, re.DOTALL)
+    assert len(blocks) == 1
+    return blocks[0]
+
+
+def preflight_rows(out, n=None) -> list:
+    return [r for r in out["rows"] if r["step"].startswith("pre-flight ") and (n is None or r["step"] == f"pre-flight {n}")]
+
+
+def checked(ws, kit, **widgets):
+    """A check run on an uploaded release: the pre-flight, and nothing written."""
+    ready(ws, kit)
+    return run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1", **widgets)
+
+
+GOOD = {**{str(n): "OK" for n in bootstrap.CHECKS}, "5": "INFO", "14": "FIX"}  # 5 is informational; no trace table typed
+
+
+def test_the_notebook_makes_every_check_the_docs_table_and_block_list(ws, kit):
+    table = bootstrap.preflight_table(REPO)
+    printed = sorted({int(n) for n in re.findall(r'^\s*echo "(\d+)\. ', preflight_block(), re.MULTILINE)})
+    out, _ = prepared(ws, kit)
+    made = sorted({int(r["step"].split()[1]) for r in preflight_rows(out)})
+    assert sorted(table) == printed == made == list(bootstrap.CHECKS)
+
+
+def test_the_notebooks_lists_are_the_blocks():
+    loops = {name: values.split() for name, values in re.findall(r"^for (\w+) in (.*?); do$", preflight_block(), re.MULTILINE)}
+    assert loops == {"k": bootstrap.PREVIEWS, "m": bootstrap.MODELS, "s": bootstrap.SYSTEM_SCHEMAS}
+
+
+def test_a_good_workspace_passes_every_check_and_gets_no_grant_it_already_has(ws, kit):
+    out, results = prepared(ws, kit)
+    assert out["preflight"] == GOOD
+    assert [r["fix"] != "" for r in preflight_rows(out) if r["result"] != "OK"] == [True, True]  # 5 and 14, each with the doc's words
+    table = bootstrap.preflight_table(REPO)
+    assert table[14][1] in preflight_rows(out, 14)[0]["fix"]
+    assert [results[f"access {s}"] for s in ("system.ai_gateway", "system.billing", "system.lakeflow")] == ["ALREADY"] * 3
+    assert not [w for w in ws.writes if w[0] == "grant" and w[2].startswith("system.")]
+
+
+def allow_list(ws):
+    ws.ip_lists = [SimpleNamespace(label="office", list_type=SimpleNamespace(value="ALLOW"), enabled=True)]
+
+
+@pytest.mark.parametrize("n, spoil, says, result", [
+    (2, lambda ws: ws.previews.update(agent_monitoring=False), "preview 'Title of agent_monitoring' (agent_monitoring) on: false", "FIX"),
+    (3, lambda ws: setattr(ws, "storage", None), '"storage_root": null, "storage_location": null', "FIX"),
+    (3, lambda ws: ws.extra_schemas.update({CATALOG: [("sales", "someone")]}), 'own: ["sales"]', "FIX"),
+    (3, lambda ws: ws.extra_schemas.update({CATALOG: [("cap_gateway", "another-installs-ci")]}), '["cap_gateway"]', "FIX"),
+    (3, lambda ws: ws.known_tables.add(f"{CATALOG}.default.orders"), "(0 expected): 1", "FIX"),
+    (4, lambda ws: ws.missing_models.add("gpt-6-sol"), "gpt-6-sol: MISSING (NotFound)", "FIX"),
+    (6, lambda ws: ws.coding_agent_configs.update(coding_agent_configs=[{}]), "published: step 4 replaces it", "INFO"),
+    (8, lambda ws: ws.everyone.pop("system.billing"), "system.billing readable by account users: false", "FIX"),
+    (9, allow_list, '[{"name": "office", "type": "ALLOW", "enabled": true}]', "INFO"),
+    (10, lambda ws: ws.refused.add("sandbox"), "Sandboxes answer: PermissionDenied: Sandboxes aren't enabled", "FIX"),
+    (11, lambda ws: setattr(ws, "users", SimpleNamespace(list=lambda filter: [])), f"users named {ADMIN}: 0", "FIX"),
+    (12, lambda ws: ws.refused.add("mcp"), "Genie MCP server: NotFound", "FIX"),
+    (15, lambda ws: ws.everyone.pop("system.lakeflow"), f"{ADMIN} reads system.lakeflow: false", "FIX"),
+    (16, lambda ws: setattr(ws, "metastore_owner", "metastore-admins"), "owner metastore-admins; you hold it: false", "INFO"),
+])
+def test_each_answer_that_isnt_good_shows_the_docs_words_for_it(ws, kit, n, spoil, says, result):
+    spoil(ws)
+    out, results = checked(ws, kit)
+    row = next(r for r in preflight_rows(out, n) if says in r["detail"])
+    good, fix = bootstrap.preflight_table(REPO)[n]
+    assert row["result"] == result and row["fix"] == f"{fix} (Good: {good}.)"
+    assert out["preflight"] == {**GOOD, str(n): result}  # every other check as before, and the run went on
+    assert results["sp cap-ci"] == "TODO"
+
+
+def test_check_3_doesnt_count_the_notebooks_own_schemas_and_counts_every_other(ws, kit):
+    out, _ = prepared(ws, kit)  # cap_ops and cap_secrets, yours
+    assert out["preflight"]["3"] == "OK" and preflight_rows(out, 3)[3]["detail"].endswith("(0 expected): 0")
+    ws.extra_schemas[CATALOG] = [("cap_gateway", app(ws, "cap-ci"))]  # even cap-ci's, with no install record (PR-4a-6's re-run rule)
+    out, _ = prepared(ws, kit)
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and 'own: ["cap_gateway"] (cap-ci\'s cap_gateway counted: no install record at' in rows[1]["detail"]
+    assert rows[3]["result"] == "FIX" and "(0 expected): 1 (cap-ci's cap_gateway counted:" in rows[3]["detail"]
+    assert rows[1]["fix"] and not rows[3]["fix"]  # the doc's words once per check
+
+
+def test_check_3s_schema_lines_are_the_blocks_jq(ws, kit):
+    """The block's two schema lines, run with jq on the fake's schema listing, answer what the notebook's rows answer."""
+    assert shutil.which("jq"), "jq is needed to run the block's lines"
+    ws.extra_schemas[CATALOG] = [("cap_gateway", "someone"), ("sales", ADMIN), ("cap_obs", ADMIN)]
+    prepared(ws, kit)  # the notebook's cap_ops and cap_secrets, yours
+    ws.extra_schemas[CATALOG].append(("cap_secrets", "someone"))  # a second listing of the name, not yours: counted by both
+    listing = json.dumps([{"name": x.name, "owner": x.owner} for x in ws.list_schemas(CATALOG)])
+    answers = []
+    for line in [line for line in preflight_block().splitlines() if line.startswith('echo "3. ') and "schemas besides" in line]:
+        flag, program = re.search(r"""\| jq (-c )?--arg me "\$KIT_ADMIN_EMAIL" '(.*)'\)"$""", line).groups()
+        answers.append(json.loads(subprocess.run(["jq"] + (["-c"] if flag else []) + ["--arg", "me", ADMIN, program], input=listing,
+                                                 capture_output=True, text=True, check=True).stdout))
+    rows = []
+    bootstrap.preflight(ws, SimpleNamespace(user_name=ADMIN, groups=[]), CATALOG, "", None, bootstrap.preflight_table(REPO), rows, {})
+    schemas_line, cap_line = [r["detail"].split(": ", 1)[1] for r in rows if r["step"] == "pre-flight 3"][1::2]
+    assert sorted(answers[0]) == json.loads(schemas_line) == ["cap_gateway", "cap_obs", "cap_secrets", "sales"]
+    assert answers[1] == int(cap_line) == 3
+
+
+def test_each_check_has_one_row_per_line_the_block_prints(ws, kit):
+    """A loop's line counts once per item. With a trace table typed, every line of check 14 is there too."""
+    expected, loop = {}, 1
+    for line in preflight_block().splitlines():
+        line = line.strip()
+        found = re.match(r"for \w+ in (.*); do$", line)
+        loop = len(found[1].split()) if found else (1 if line == "done" else loop)
+        n = re.match(r'echo "(\d+)\. ', line)
+        if n:
+            expected[int(n[1])] = expected.get(int(n[1]), 0) + loop
+    ws.known_tables.add(f"{CATALOG}.default.unity_gateway_otel_spans")
+    out, _ = checked(ws, kit, trace_table=f"{CATALOG}.default.unity_gateway_otel_spans")
+    made = {}
+    for r in preflight_rows(out):
+        made[int(r["step"].split()[1])] = made.get(int(r["step"].split()[1]), 0) + 1
+    assert made == expected and expected[2] == expected[4] == 6 and expected[3] == expected[14] == 4
+
+
+def test_step_1s_grants_are_made_only_where_needed_and_read_back(ws, kit):
+    for s in ("system.ai_gateway", "system.billing", "system.lakeflow"):
+        ws.everyone.pop(s)
+    out, results = prepared(ws, kit)
+    ci = app(ws, "cap-ci")
+    assert ws.grants[("schema", "system.ai_gateway", ci)] == ws.grants[("schema", "system.billing", ci)] == {"USE_SCHEMA", "SELECT"}
+    assert ws.grants[("schema", "system.lakeflow", ADMIN)] == {"USE_SCHEMA", "SELECT"}
+    row = next(r for r in out["rows"] if r["step"] == "access system.billing")
+    assert row["result"] == "DONE" and "metastore-wide" in row["detail"]
+    assert out["preflight"]["8"] == "FIX"  # read before the grants, as the doc's step 0 does
+    writes = list(ws.writes)
+    out, results = prepared(ws, kit)
+    assert ws.writes == writes and out["preflight"]["8"] == out["preflight"]["15"] == "OK"
+    assert [results[f"access {s}"] for s in ("system.ai_gateway", "system.billing", "system.lakeflow")] == ["ALREADY"] * 3
+    assert "system.ai_gateway readable by cap-ci: true" in preflight_rows(out, 8)[0]["detail"]  # cap-ci's own, once it exists
+
+
+def test_check_after_prepare_leaves_every_grant_as_it_was(ws, kit):
+    trace = f"{CATALOG}.default.unity_gateway_otel_spans"
+    ws.known_tables.add(trace)
+    ws.everyone.pop("system.billing")
+    out, results = prepared(ws, kit, trace_table=trace)
+    assert results[f"access {trace}"] == "DONE" and ws.grants[("table", trace, app(ws, "cap-ci"))] == {"SELECT"}
+    grants, writes = {k: set(v) for k, v in ws.grants.items()}, list(ws.writes)
+    out, results = checked(ws, kit, trace_table=trace)
+    assert ws.grants == grants and ws.writes == writes
+    assert results[f"access {trace}"] == results["access system.billing"] == "ALREADY"
+    assert out["preflight"] == {**GOOD, "14": "OK"}
+
+
+def test_a_trace_table_in_another_catalog_waits_for_confirm_in_the_same_stop_as_the_config(ws, kit):
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")
+    stop = out["rows"][-1]["detail"]
+    assert results["stopped"] == "STOP" and "differs from dev's" in stop and "no longer lists" in stop  # the config's changes
+    assert "is in another catalog" in stop and "copy that table's prompts and replies" in stop  # and the grants, in one stop
+    assert not (inbox(ws) / "config/prod").exists() or not any((inbox(ws) / "config/prod" / n).exists() for n in bootstrap.INPUT_FILES)
+    assert not [k for k in ws.grants if k[1].startswith("other_catalog")]
+    assert results[f"access {OTHER_TRACE}"] == "TODO" and "waits for confirm" in next(
+        r["detail"] for r in out["rows"] if r["step"] == f"access {OTHER_TRACE}")
+    assert results["access system.lakeflow"] == "ALREADY"  # what needs no confirm isn't held back
+    assert [r["result"] for r in preflight_rows(out, 14)] == ["OK", "OK", "FIX", "OK"]
+    out, results = checked(ws, kit, trace_table=OTHER_TRACE)
+    assert results["trace access"] == "INFO" and "prepare will ask you to confirm" in next(
+        r["detail"] for r in out["rows"] if r["step"] == "trace access")
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE)
+    ci = app(ws, "cap-ci")
+    assert [results[f"access {n}"] for n in ("other_catalog", "other_catalog.traces", OTHER_TRACE)] == ["DONE"] * 3
+    assert ws.grants[("catalog", "other_catalog", ci)] == {"USE_CATALOG"} and ws.grants[("table", OTHER_TRACE, ci)] == {"SELECT"}
+    out, _ = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")  # nothing left to grant: no confirm asked
+    assert out["preflight"]["14"] == "OK" and "stopped" not in {r["step"] for r in out["rows"]}
+
+
+def test_a_trace_grant_waiting_alone_stops_before_any_input_is_written(ws, kit):
+    prepared(ws, kit)  # the config is there: no change of its own waits
+    (inbox(ws) / "config/prod/kit.yaml").unlink()
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")
+    assert not (inbox(ws) / "config/prod/kit.yaml").exists() and "input kit.yaml" not in results
+    assert results["stopped"] == "STOP" and out["rows"][-1]["detail"].startswith("cap-ci gets USE_CATALOG on other_catalog")
+    assert "differs from dev's" not in out["rows"][-1]["detail"]
+    assert not [k for k in ws.grants if k[1].startswith("other_catalog")]
+
+
+def test_a_trace_table_that_account_users_already_read_needs_no_grant_and_no_confirm(ws, kit):
+    """The scratch workspace's shared table: account users hold USE_CATALOG, USE_SCHEMA and SELECT on its catalog."""
+    ws.everyone["other_catalog"] = {"USE_CATALOG", "USE_SCHEMA", "SELECT"}
+    prepared(ws, kit)
+    out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm="")
+    assert [results[f"access {n}"] for n in ("other_catalog", "other_catalog.traces", OTHER_TRACE)] == ["ALREADY"] * 3
+    assert not [k for k in ws.grants if k[1].startswith("other_catalog")] and out["preflight"]["14"] == "OK"
+
+
+def test_a_grant_you_cant_make_is_a_fix_with_the_command_for_who_can(ws, kit):
+    ws.everyone.pop("system.billing")
+    ws.refuse_grants.add("system.billing")
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "access system.billing")
+    assert row["result"] == "FIX" and "databricks grants update schema system.billing" in row["fix"]
+    assert f'"principal": "{app(ws, "cap-ci")}", "add": ["USE_SCHEMA", "SELECT"]' in row["fix"]
+    assert results["input kit.yaml"] == "DONE"  # the run went on
+
+
+def test_the_kit_never_grants_on_system_ai(ws, kit):
+    for securable, name in (("schema", "system.ai"), ("table", "system.ai.anything"), ("function", "system.ai.databricks-x"),
+                            ("schema", "System.AI"), ("table", "SYSTEM.AI.spans")):
+        with pytest.raises(bootstrap.Stop, match="never grants on system.ai"):
+            bootstrap.grant(ws, securable, name, "someone", "cap-ci", ["EXECUTE"], True, [])
+    assert ws.writes == []
+    rows = []
+    bootstrap.grant(ws, "schema", "system.ai_gateway", "someone", "cap-ci", ["SELECT"], False, rows)  # another schema
+    assert rows[0]["result"] == "TODO"
+
+
+@pytest.mark.parametrize("trace", ["system.ai.spans", "SYSTEM.ai.spans", "system.ai_gateway.spans"])
+def test_a_trace_table_in_the_system_catalog_stops_before_anything_reads_it(ws, kit, trace):
+    ws.known_tables.add(trace)
+    ws.everyone[trace] = {"SELECT"}  # even when nothing would need granting
+    out, results = prepared(ws, kit, trace_table=trace)
+    assert results["stopped"] == "STOP" and "is in the system catalog" in out["rows"][-1]["detail"]
+    assert "release" not in results and not [w for w in ws.writes if w[0] == "grant"]
+
+
+def test_a_typed_trace_table_that_doesnt_exist_stops_before_any_grant_on_it(ws, kit):
+    out, results = prepared(ws, kit, trace_table=f"{CATALOG}.default.nope")
+    assert "table found: NotFound" in preflight_rows(out, 14)[1]["detail"]
+    assert results["stopped"] == "STOP" and "check the trace_table widget" in out["rows"][-1]["detail"]
+    assert not [k for k in ws.grants if k[1].endswith(".nope")]
+
+
+def test_a_release_whose_preflight_table_isnt_this_notebooks_stops(tmp_path):
+    (tmp_path / "docs").mkdir()
+    text = (REPO / "docs/prerequisites.md").read_text()
+    assert text.count("\n| 16 |") == 1
+    (tmp_path / "docs/prerequisites.md").write_text(text.replace("\n| 16 |", "\n| 17 |"))
+    with pytest.raises(bootstrap.Stop, match=r"pre-flight table has checks \[1, .*17\]"):
+        bootstrap.preflight_table(tmp_path)
+
+
+def test_every_client_call_the_notebook_makes_is_one_the_sdk_has():
+    """The fake answers whatever it's asked, so a wrong name would pass every test above: each client.<service>.<method> in the notebook
+    must be a WorkspaceClient property and a method of that service's class in the pinned SDK."""
+    from databricks.sdk import WorkspaceClient
+
+    calls = set(re.findall(r"\bclient\.(\w+)\.(\w+)\(", (OPS / "bootstrap.py").read_text()))
+    assert len(calls) > 20
+    for service, method in sorted(calls):
+        prop = getattr(WorkspaceClient, service, None)
+        assert isinstance(prop, property), f"WorkspaceClient has no {service}"
+        api = inspect.signature(prop.fget, eval_str=True).return_annotation
+        assert callable(getattr(api, method, None)), f"{service} ({api.__name__}) has no {method}"
+
+
+def test_a_grant_whose_state_you_cant_read_is_a_fix_with_the_command(ws, kit):
+    ws.refuse_reads.add("system.billing")
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "access system.billing")
+    assert row["result"] == "FIX" and "databricks grants update schema system.billing" in row["fix"]
+    assert "PermissionDenied" in preflight_rows(out, 8)[1]["detail"] and results["input kit.yaml"] == "DONE"
+
+
+def test_all_privileges_counts_as_every_privilege(ws, kit):
+    ws.everyone["system.billing"] = {"ALL_PRIVILEGES"}
+    out, results = prepared(ws, kit)
+    assert results["access system.billing"] == "ALREADY" and out["preflight"]["8"] == "OK"
+    assert not [w for w in ws.writes if w[0] == "grant" and w[2] == "system.billing"]
+
+
+def test_check_8_asks_for_select_as_the_block_does_and_the_grant_adds_use_schema(ws, kit):
+    ws.everyone["system.billing"] = {"SELECT"}
+    out, results = prepared(ws, kit)
+    assert out["preflight"]["8"] == "OK"  # the block's jq: SELECT
+    assert results["access system.billing"] == "DONE"  # quickstart step 1's grant: USE_SCHEMA and SELECT
+    assert ws.grants[("schema", "system.billing", app(ws, "cap-ci"))] == {"USE_SCHEMA"}
+
+
+# PR-4a-5: cap-ci manages cap-eval, so Terraform can take cap-eval's rule set over.
+
+def test_cap_ci_becomes_a_manager_of_cap_eval_in_terraforms_principal_form(ws, kit):
+    out, results = prepared(ws, kit)
+    assert results["manages cap-eval"] == "DONE"
+    ci, ev = app(ws, "cap-ci"), app(ws, "cap-eval")
+    _, rules = ws.rule_sets[rule_set_of(ev)]
+    assert {(r.role, p) for r in rules for p in r.principals} == {(MANAGER.role, f"users/{ADMIN}"), (MANAGER.role, f"servicePrincipals/{ci}")}
+    # main.tf's rule set names cap-ci by data.databricks_service_principal.ci.acl_principal_id, which is this form
+    assert "data.databricks_service_principal.ci.acl_principal_id" in (REPO / "infra/terraform/workspace/main.tf").read_text()
+    writes = list(ws.writes)
+    out, results = prepared(ws, kit)
+    assert results["manages cap-eval"] == "ALREADY" and ws.writes == writes
+
+
+def test_the_manager_rule_keeps_every_rule_and_retries_a_moved_etag(ws, kit):
+    ev = ws.add_sp("cap-eval")
+    other = GrantRule(role="roles/servicePrincipal.user", principals=["groups/eval-runners"])
+    ws.rule_sets[rule_set_of(ev.application_id)] = ("e0", [MANAGER, other])
+    for name in ("cap-ci", "cap-probe", "cap-trial"):
+        ws.add_sp(name)
+    ws.conflicts = 1
+    out, results = prepared(ws, kit, adopt=",".join(app(ws, n) for n in bootstrap.SERVICE_PRINCIPALS))
+    _, rules = ws.rule_sets[rule_set_of(ev.application_id)]
+    assert {(r.role, tuple(r.principals)) for r in rules} == {
+        (MANAGER.role, (f"users/{ADMIN}", f"servicePrincipals/{app(ws, 'cap-ci')}")), (other.role, tuple(other.principals))}
+    assert results["manages cap-eval"] == "DONE"
+
+
+def test_check_says_what_the_manager_rule_would_do_and_writes_nothing(ws, kit):
+    prepared(ws, kit)
+    ev = app(ws, "cap-eval")
+    ws.rule_sets[rule_set_of(ev)] = ("e9", [MANAGER])  # cap-ci's manager rule gone again (Terraform not applied, someone removed it)
+    writes = list(ws.writes)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert results["manages cap-eval"] == "TODO" and ws.writes == writes
+    assert ws.rule_sets[rule_set_of(ev)] == ("e9", [MANAGER])
+
+
+def test_a_refused_read_of_cap_evals_rule_set_is_a_fix_and_the_run_goes_on(ws, kit):
+    """After 2a-3b's apply, cap-eval's rule set is Terraform's. The admin, a workspace admin, can usually still read it, but if not,
+    the identities step mustn't stop before the grants and the secret."""
+    prepared(ws, kit)
+    ev = rule_set_of(app(ws, "cap-eval"))
+    get = ws.get_rule_set
+
+    def refused(name, etag):
+        if name == ev:
+            raise PermissionDenied("not a manager")
+        return get(name, etag)
+
+    ws.account_access_control_proxy = SimpleNamespace(get_rule_set=refused, update_rule_set=ws.update_rule_set)
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "manages cap-eval")
+    assert row["result"] == "FIX" and "Terraform's" in row["fix"] and "main.tf" in row["fix"]
+    assert results["run as"] == "ALREADY" and results["grant catalog"] == "ALREADY" and results["secret"] == "ALREADY"
+    assert "stopped" not in results
+
+
+def test_the_rule_rows_read_as_sentences(ws, kit):
+    out, _ = prepared(ws, kit)
+    out, _ = prepared(ws, kit)
+    details = {r["step"]: r["detail"] for r in out["rows"]}
+    assert details["run as"] == "you hold roles/servicePrincipal.user on cap-ci"
+    assert details["manages cap-eval"] == "cap-ci holds roles/servicePrincipal.manager on cap-eval"
+
+
+def test_a_refused_write_of_cap_evals_rule_set_is_a_fix_too(ws, kit):
+    prepared(ws, kit)
+    ev = rule_set_of(app(ws, "cap-eval"))
+    ws.rule_sets[ev] = ("e5", [MANAGER])  # cap-ci not a manager yet
+    update = ws.update_rule_set
+
+    def refused(name, rule_set):
+        if name == ev:
+            raise PermissionDenied("not a manager")
+        return update(name, rule_set)
+
+    ws.account_access_control_proxy = SimpleNamespace(get_rule_set=ws.get_rule_set, update_rule_set=refused)
+    out, results = prepared(ws, kit)
+    assert results["manages cap-eval"] == "FIX" and "stopped" not in results and ws.rule_sets[ev] == ("e5", [MANAGER])
+
+
+# Check 3 on a re-run (PR-4a-6): bundles/core's schemas, cap-ci's, left out when this environment's install record exists.
+
+def install_record(release="03401a84ccc74e62954ffe5d2f5d86d5da11566c3ecbbc2b4ca6bcc669edd10d", env="prod", status="started") -> bytes:
+    return json.dumps({"environment": env, "release": release, "commit": "c" * 40, "status": status,
+                       "started_at": "2026-11-23T18:41:09Z", "finished_at": None}).encode()
+
+
+def reinstalled(ws, kit, extra=(), owner=None):
+    """A prepare run, then core's seven schemas as cap-deploy's first deploy leaves them (cap-ci's, unless owner says otherwise)."""
+    prepared(ws, kit)
+    ci = app(ws, "cap-ci")
+    ws.extra_schemas[CATALOG] = [(s, owner or ci) for s in bootstrap.KIT_SCHEMAS] + list(extra)
+    return ci, f"/Workspace/Users/{ci}/.cap-deploy/install.json"
+
+
+def test_a_rerun_of_this_install_doesnt_count_cores_schemas_cap_ci_owns(ws, kit):
+    ci, at = reinstalled(ws, kit)
+    ws.files[at] = install_record()
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "OK"
+    assert rows[1]["detail"].startswith("schemas besides information_schema, default and the bootstrap's own: []")
+    left_out = f"(left out as this install's, cap-ci's: {', '.join(sorted(bootstrap.KIT_SCHEMAS))}; its record {at}: release 03401a84ccc7, started)"
+    assert rows[1]["detail"].endswith(left_out) and rows[3]["detail"] == f"cap_* schemas besides the bootstrap's own (0 expected): 0 {left_out}"
+
+
+@pytest.mark.parametrize("case, why", [
+    ("no record", "no install record at"),
+    ("another environment", "is environment dev's install record, not prod's"),
+    ("unreadable", "can't be read (PermissionDenied)"),
+    ("not JSON", "isn't an install record"),
+    ("not a record", "isn't an install record"),
+    ("not base64", "isn't an install record"),
+    ("unknown status", "isn't an install record"),
+])
+def test_without_this_environments_install_record_cores_schemas_still_count(ws, kit, case, why):
+    ci, at = reinstalled(ws, kit)
+    if case == "another environment":
+        ws.files[at] = install_record(env="dev")
+    elif case == "unreadable":
+        ws.files[at] = install_record()
+        ws.refused.add("workspace")
+    elif case == "not JSON":
+        ws.files[at] = b"{nope"
+    elif case == "not a record":
+        ws.files[at] = json.dumps({"environment": "prod"}).encode()
+    elif case == "not base64":
+        ws.workspace = SimpleNamespace(export=lambda path, format=None: SimpleNamespace(content="not base64!"))
+    elif case == "unknown status":
+        ws.files[at] = install_record(status="done")
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and rows[3]["detail"].startswith("cap_* schemas besides the bootstrap's own (0 expected): 7 ")
+    assert f"(cap-ci's {', '.join(sorted(bootstrap.KIT_SCHEMAS))} counted: " in rows[1]["detail"] and why in rows[1]["detail"]
+    assert at in rows[1]["detail"] and "response body" not in json.dumps(out)
+
+
+def test_only_cores_schemas_that_cap_ci_owns_are_left_out(ws, kit):
+    ci, at = reinstalled(ws, kit, extra=[("cap_extra", None), ("cap_gateway", "someone")])
+    ws.extra_schemas[CATALOG][-2] = ("cap_extra", ci)  # cap-ci's, but not one of core's
+    ws.files[at] = install_record()
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and rows[1]["detail"].startswith('schemas besides information_schema, default and the '
+                                                                            'bootstrap\'s own: ["cap_extra", "cap_gateway"]')
+    assert rows[3]["detail"].startswith("cap_* schemas besides the bootstrap's own (0 expected): 2 ")
+
+
+def test_someone_elses_schemas_of_cores_names_are_counted_with_no_record_read(ws, kit):
+    _, at = reinstalled(ws, kit, owner="another-installs-ci")
+    ws.files[at] = install_record()
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and "left out" not in rows[1]["detail"] and "counted" not in rows[1]["detail"]
+
+
+def test_the_record_is_looked_for_in_the_stored_kit_yamls_kit_folder_or_else_cap_cis_home(ws, kit):
+    ci, home = reinstalled(ws, kit)
+    stored = inbox(ws) / "config" / "prod" / "kit.yaml"
+    assert f'kit_folder: "/Workspace/Users/{ci}"' in stored.read_text()  # what the notebook renders: cap-ci's home
+    elsewhere = "/Workspace/Users/kit-admin/kit"
+    stored.write_text(stored.read_text().replace(f'kit_folder: "/Workspace/Users/{ci}"', f'kit_folder: "{elsewhere}"'))
+    ws.files[home] = install_record()  # at cap-ci's home, which this kit.yaml doesn't name: not this install's
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "FIX" and f"no install record at {elsewhere}/.cap-deploy/install.json" in preflight_rows(out, 3)[1]["detail"]
+
+    ws.files[f"{elsewhere}/.cap-deploy/install.json"] = install_record()
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "OK"
+
+    stored.unlink()  # no stored kit.yaml (it's rendered after pre-flight): cap-ci's home, which the render names
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "OK" and f"its record {home}" in preflight_rows(out, 3)[1]["detail"]
+
+
+def test_a_first_run_reads_no_install_record_even_with_cores_schemas_there(ws, kit):
+    """Before the identities step has run there's no cap-ci to own anything, so nothing is left out and no record is read."""
+    calls = []
+    ws.workspace = SimpleNamespace(export=lambda path, format=None: calls.append(path))
+    ws.extra_schemas[CATALOG] = [(s, "someones-ci") for s in bootstrap.KIT_SCHEMAS]
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "FIX" and preflight_rows(out, 3)[3]["detail"] == "cap_* schemas besides the bootstrap's own (0 expected): 7"
+    assert calls == []
+
+
+def test_a_stored_kit_yaml_without_a_kit_folder_line_looks_in_cap_cis_home(ws, kit):
+    ci, home = reinstalled(ws, kit)
+    stored = inbox(ws) / "config" / "prod" / "kit.yaml"
+    stored.write_text("\n".join(line for line in stored.read_text().splitlines() if not line.startswith("kit_folder:")) + "\n")
+    ws.files[home] = install_record()
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["3"] == "OK" and f"its record {home}" in preflight_rows(out, 3)[1]["detail"]
+
+
+def test_a_schema_listing_that_fails_reads_no_record_and_the_lines_name_the_error(ws, kit):
+    _, at = reinstalled(ws, kit)
+    ws.files[at] = install_record()
+    calls = []
+    ws.workspace = SimpleNamespace(export=lambda path, format=None: calls.append(path))
+
+    def refused(catalog_name):
+        raise PermissionDenied("User does not have USE_CATALOG on the catalog")  # every pre-flight line names its error's first line (failed())
+    ws.schemas = SimpleNamespace(get=ws.schemas.get, create=ws.schemas.create, list=refused)
+    out, _ = prepared(ws, kit)
+
+    rows = preflight_rows(out, 3)
+    assert out["preflight"]["3"] == "FIX" and rows[1]["detail"].startswith("schemas besides information_schema, default and the "
+                                                                            "bootstrap's own: PermissionDenied: User does not have")
+    assert "left out" not in json.dumps(rows) and "counted:" not in json.dumps(rows) and calls == []
+
+
+def test_the_kits_schemas_and_the_record_are_cores_and_cap_deploys():
+    core = re.findall(r"^\s+name: (cap_\w+)$", (REPO / "bundles/core/resources/schemas.yml").read_text(), re.M)
+    assert sorted(core) == sorted(bootstrap.KIT_SCHEMAS) and len(core) == 7
+    assert re.search(r'^RECORD = "(.*)"$', (OPS / "cap_kit_ops/deploy.py").read_text(), re.M)[1] == bootstrap.INSTALL_RECORD

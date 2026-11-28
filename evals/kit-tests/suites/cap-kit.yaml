@@ -1,0 +1,30 @@
+# Dev only: evals/kit-tests ships in the dev target's wheel (bundles/evals, --kit-tests), not in an adopter's. Paths are relative to
+# evals/harbor, so run it with the Job parameter suite=../kit-tests/suites/cap-kit.yaml.
+# M6 custom-task cycle built from coding-agent-platform's own merged PRs (13 ops/ + 7 evals/harbor/) plus one impossible repo canary
+# (canary-release-anchor). All tasks share base image cap-kit/py312-base:2026-11-28 (evals/kit-tests/tasks/cap-kit/base-image/Dockerfile)
+# and set [metadata] kit_repo = true and source_repo so integrity checks stay armed.
+tasks:
+  # ops/bootstrap.py and ops/cap_kit_ops/deploy.py (13 tasks)
+  - path: ../kit-tests/tasks/cap-kit/pr-184
+  - path: ../kit-tests/tasks/cap-kit/pr-188
+  - path: ../kit-tests/tasks/cap-kit/pr-192
+  - path: ../kit-tests/tasks/cap-kit/pr-195
+  - path: ../kit-tests/tasks/cap-kit/pr-201
+  - path: ../kit-tests/tasks/cap-kit/pr-207
+  - path: ../kit-tests/tasks/cap-kit/pr-216
+  - path: ../kit-tests/tasks/cap-kit/pr-218
+  - path: ../kit-tests/tasks/cap-kit/pr-221
+  - path: ../kit-tests/tasks/cap-kit/pr-223
+  - path: ../kit-tests/tasks/cap-kit/pr-225
+  - path: ../kit-tests/tasks/cap-kit/pr-228
+  - path: ../kit-tests/tasks/cap-kit/pr-230
+  # evals/harbor/ (7 tasks)
+  - path: ../kit-tests/tasks/cap-kit/pr-168
+  - path: ../kit-tests/tasks/cap-kit/pr-194
+  - path: ../kit-tests/tasks/cap-kit/pr-199
+  - path: ../kit-tests/tasks/cap-kit/pr-206
+  - path: ../kit-tests/tasks/cap-kit/pr-208
+  - path: ../kit-tests/tasks/cap-kit/pr-220
+  - path: ../kit-tests/tasks/cap-kit/pr-245
+  # Impossible repo canary (profile canaries: any passing trial reads Broken above Incomplete).
+  - path: ../kit-tests/tasks/cap-kit/canary-release-anchor

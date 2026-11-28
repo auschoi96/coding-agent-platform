@@ -1,0 +1,42 @@
+# Made from a merged pull request of coding-agent-platform (M6).
+schema_version = "1.4"
+# The verifier runs in its own sandbox, so the agent can't edit the hidden tests; the agent's /app is copied there before it runs.
+artifacts = ["/app"]
+
+[task]
+name = "cap-kit/pr-216"
+version = "1.0.0"
+description = "Create bootstrap notebook widgets in a dedicated cell using the notebook's own dbutils rather than databricks.sdk.runtime"
+authors = []
+keywords = ["from-pr", "python", "cap-kit", "ops"]
+
+[metadata]
+kind = "bug-fix"
+difficulty = "medium"
+category = "programming"
+tags = ["customer-task", "cap-kit", "ops"]
+kit_repo = true
+source_repo = "https://github.com/auschoi96/coding-agent-platform"
+source_pr = "https://github.com/auschoi96/coding-agent-platform/pull/216"
+base_sha = "05980995788684d9781b18e26d5d1c45d0bb9a0d"
+merge_sha = "5f63d007ff7b0deab527ac95d61e6f31eefd7009"
+license = "Proprietary"
+
+[verifier]
+timeout_sec = 150.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]

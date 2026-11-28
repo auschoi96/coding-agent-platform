@@ -1,0 +1,42 @@
+# Gate profile for evals/kit-tests/suites/cap-kit.yaml (M6 custom-task cycle from coding-agent-platform).
+# Equal weights across the four work types in this kit; canaries stay out of pass@1 and work-type breakdowns and flag Broken above
+# Incomplete if any trial ever passes one. Anchors will be populated after calibration (5 attempts on coding_default) alongside the
+# 30% hold-out split.
+work_types:
+  ops-bootstrap:
+    weight: 1
+    tasks:
+      - cap-kit/pr-184
+      - cap-kit/pr-188
+      - cap-kit/pr-201
+      - cap-kit/pr-216
+      - cap-kit/pr-218
+      - cap-kit/pr-221
+      - cap-kit/pr-223
+      - cap-kit/pr-225
+      - cap-kit/pr-230
+  ops-deploy:
+    weight: 1
+    tasks:
+      - cap-kit/pr-192
+      - cap-kit/pr-195
+      - cap-kit/pr-207
+      - cap-kit/pr-228
+  evals-gate:
+    weight: 1
+    tasks:
+      - cap-kit/pr-194
+      - cap-kit/pr-206
+      - cap-kit/pr-245
+  evals-integrity-and-release:
+    weight: 1
+    tasks:
+      - cap-kit/pr-168
+      - cap-kit/pr-199
+      - cap-kit/pr-208
+      - cap-kit/pr-220
+canaries:
+  - cap-kit/canary-*
+margin: 0.10
+max_context_increase: 0.10
+max_initial_context_increase: 0.02
