@@ -704,6 +704,7 @@ def trial_summary(trials: list[dict], prices: dict) -> dict:
             "p50_minutes": statistics.median(minutes) if minutes else None,
             "p95_minutes": minutes[max(0, -(-95 * len(minutes) // 100) - 1)] if minutes else None,
             "cost": cost, "cost_per_pass": cost / priced_passes if cost is not None and priced_passes else None,
+            "cost_priced": len(priced_costs),
             "cost_left_out": left_out if cost is not None else 0,
             "cost_left_out_reason": "; ".join(reason_parts) if cost is not None and left_out else ""}
 
@@ -765,6 +766,15 @@ def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
         return none("the arms differ in suite digest or Harbor version")
     if any(r["summary"]["cost"] is None or (r["summary"]["pass"] and r["summary"]["cost_per_pass"] is None) for r in arms):
         return none("an arm's cost is unknown (prices.yaml)")
+    for r in arms:
+        s = r["summary"]
+        valid_total = s["pass"] + s["fail"] + s["fallback"]
+        priced = s.get("cost_priced", valid_total - s.get("cost_left_out", 0))
+        if valid_total and priced < MIN_VALID * valid_total - 1e-12:
+            arm_name = "current" if r.get("current") else r["run_id"]
+            reason = s.get("cost_left_out_reason") or ""
+            suffix = f" ({reason})" if reason else ""
+            return none(f"{arm_name}'s cost covers only {priced} of {valid_total} valid trials{suffix}")
     eligible = [r for r in arms if (r.get("current") or r["card"]["card.verdict"] not in ("broken", "worse")) and r["summary"]["pass"]]
     not_safe = [r["run_id"] for r in arms if r not in eligible]
     if not eligible:
@@ -811,6 +821,10 @@ def comparison_table(arms: list[dict], margin: float | None, seed: int, skipped:
             if r is current else "current",
             "pass_hat_k": [int(k.removeprefix("gate/pass_hat_")), m[k]] if k else None, "mde": m.get("gate/mde"),
             "cost_per_pass": r["summary"]["cost_per_pass"], "cost_known": r["summary"]["cost"] is not None,
+            "cost_priced": r["summary"].get("cost_priced",
+                                            0 if r["summary"]["cost"] is None
+                                            else r["summary"]["pass"] + r["summary"]["fail"] + r["summary"]["fallback"]
+                                            - r["summary"].get("cost_left_out", 0)),
             "cost_left_out": r["summary"].get("cost_left_out", 0), "cost_left_out_reason": r["summary"].get("cost_left_out_reason", ""),
             "p50_minutes": r["summary"]["p50_minutes"], "p95_minutes": r["summary"]["p95_minutes"], "rung": r["card"]["card.verdict"]})
     return {"comparison": current["run_id"], "margin": margin, "rows": rows, "pick": pick(arms, margin, seed), "skipped": skipped or {},

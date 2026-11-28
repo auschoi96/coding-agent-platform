@@ -552,6 +552,37 @@ def test_pick_judges_current_by_validity_not_historical_baseline():
     assert "no priced passes (1 trial left out: x has no price)" in md_unpriced
 
 
+def test_pick_requires_80_percent_cost_coverage_while_table_keeps_partial_figure():
+    """pick() withholds when any arm's priced trials cover <80% of its valid trials (79% withheld, 80% allowed),
+    while the table cell still displays the partial $ per pass and its left-out note."""
+    tasks_100 = {f"t{i}": (10, 10) for i in range(10)}  # 100 valid trials
+    cur = report("job-1", "big", tasks_100, rung="incomplete", verdict="no_baseline", cost=3.0, current=True)
+
+    # 79% priced (79 of 100 valid trials; 21 left out) -> table keeps partial figure, pick() withholds with exact reason.
+    cand_79 = report("job-1-small", "small", tasks_100, rung="safe", cost=1.0,
+                     cost_left_out=21, cost_left_out_reason="claude-sonnet-5 has no price")
+    cand_79["summary"]["cost_priced"] = 79
+    table_79 = gate.comparison_table([cur, cand_79], margin=0.10, seed=1)
+    assert table_79["pick"]["arm"] is None
+    assert table_79["pick"]["why"] == "job-1-small's cost covers only 79 of 100 valid trials (claude-sonnet-5 has no price)"
+    md_79 = gate.comparison_markdown(table_79)
+    assert "$1.00 (21 trials left out: claude-sonnet-5 has no price)" in md_79
+    assert "no pick: job-1-small's cost covers only 79 of 100 valid trials (claude-sonnet-5 has no price)" in md_79
+
+    # 80% priced (80 of 100 valid trials; 20 left out) -> meets the 80% bar, pick() chooses the cheaper Safe arm.
+    cand_80 = report("job-1-small", "small", tasks_100, rung="safe", cost=1.0,
+                     cost_left_out=20, cost_left_out_reason="claude-sonnet-5 has no price")
+    cand_80["summary"]["cost_priced"] = 80
+    table_80 = gate.comparison_table([cur, cand_80], margin=0.10, seed=1)
+    assert table_80["pick"]["arm"] == "job-1-small"
+
+    # Also verify via trial_summary() directly: 79 priced + 21 unpriced vs 80 priced + 20 unpriced.
+    s79 = gate.trial_summary([trial("a")] * 79 + [trial("a", dest="claude-sonnet-5")] * 21, PRICES)
+    s80 = gate.trial_summary([trial("a")] * 80 + [trial("a", dest="claude-sonnet-5")] * 20, PRICES)
+    assert (s79["cost_priced"], s79["cost_left_out"]) == (79, 21)
+    assert (s80["cost_priced"], s80["cost_left_out"]) == (80, 20)
+
+
 def test_arms_run_without_baseline_and_with_unpriced_fallback_gives_cost_and_pick(monkeypatch, capsys, tmp_path):
     """End-to-end gate.main() on a fresh variant (no_baseline on current) with fallback trials touching an unpriced model."""
     import sys
