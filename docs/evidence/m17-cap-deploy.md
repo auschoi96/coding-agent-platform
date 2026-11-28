@@ -1822,7 +1822,7 @@ How the scan works:
 - The `tools` fixture moved from `test_deploy.py` to `conftest.py`, so both deploy test files share it.
 - 840 ops tests pass.
 
-**Mutants: 47 of 47 killed.**
+**Mutants: 48 of 48 killed.**
 - **First round, 33 of 33 killed:**
   - `--change` allowed with bootstrap, or without `--config`;
   - the record's status or environment unchecked;
@@ -1840,7 +1840,8 @@ How the scan works:
   - a block scalar ended by the line's indent;
   - no colon in flow, or flow nesting untracked;
   - non-text keys, or `=` and `<<` as values, allowed;
-  - a linked `files/` allowed.
+  - a linked `files/` allowed;
+- **After its second check, 1 more:** the empty-file test stripping Unicode spaces.
 
 **Not proved in a workspace:** a plan-mode run with `--change` against a real install. It reads only, and is 10d's first proof on
 harness-sandbox-test, whose finished install is release `d7e7361`.
