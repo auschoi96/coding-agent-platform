@@ -1985,11 +1985,16 @@ drafts volume, under its own id. The notebook makes the two volumes, and names t
     - every INPUTS line is checked by `build_wheel.read_manifest`;
     - every listed file is at an input path (`changes.root_of`), regular, inside the folder and matching its SHA-256
       (`build_wheel.checked_file`);
-    - no link anywhere (a linked folder is listed by `os.walk`, never followed), and nothing unlisted;
+    - no link anywhere (a linked folder is listed by `os.walk`, never followed, even one pointing inside the folder), nothing
+      unlisted, and no folder that no listed file is in;
+    - **a folder the walk can't list is refused, not skipped,** as `verify_release` does (the verifier, #252: a folder at mode 0311
+      hid an unlisted file);
+    - only a task's own scripts may be executable;
+    - the tree as read gives the record's digest, end to end;
     - the four config inputs are there;
   - without a digest, it's version 0, as in 10b.
 - **`planned_change`** refuses a `--change` outside the drafts or misnamed, before the copy, and checks the change's id after
-  loading. It plans against `applied_inputs`.
+  loading. It plans against `applied_inputs`. A kit.yaml with no catalog is a named refusal.
 
 **The bootstrap notebook (`ops/bootstrap.py`):**
 - prepare makes the three `cap_ops` volumes (`KIT_VOLUMES`), all the admin's own:
@@ -1998,21 +2003,31 @@ drafts volume, under its own id. The notebook makes the two volumes, and names t
 - cap-ci gets `READ_VOLUME` on `releases` and `changes`, and `READ_VOLUME` and `WRITE_VOLUME` on `inputs` (apply mode's write), each
   read back.
 - `cap_deploys_record` accepts an `inputs_digest` of the same form, so reopen keeps one.
-- **`REMOVAL_LEAVES`** names each volume, kept equal to `KIT_VOLUMES` by a test (the owner's addition), and so does the kit-admin
-  skill's removal line (`install.md`).
-- The README's prepare step names the two new volumes.
+- **The volumes are named, by a test built from `KIT_VOLUMES` as exact phrases** (the owner's addition), so a volume added, dropped or
+  renamed fails it:
+  - `REMOVAL_LEAVES` ("cap_ops with its volumes releases, inputs and changes"), which remove shows after a removal (its dry run can't
+    list them: `cap_ops` isn't cap-deploy's);
+  - the kit-admin skill's removal line (`install.md`);
+  - the README's prepare step.
+
+  ops-tests now also triggers on those two files.
+- The notebook's own header says prepare makes the three volumes and what cap-ci gets on each.
 
 **Limits:**
+- **An install from before 10d** shows TODO for the two volumes in check, and those rows stop install and reopen until prepare runs
+  again. That's acceptable: a new release has to be stored by prepare first anyway, and prepare makes them.
 - Only `--change` reads the applied inputs. Plan mode without it, bootstrap and remove still use `--config`, which is the applied
   tree until PR-2b writes the first digest folder. PR-2b moves every mode to `applied_inputs`.
 - Who writes drafts is the admin, for now: the app SP's write waits for the command center's drafting (PR-5, PR-15).
 
-**Tests (873 ops tests pass; 29 new):**
+**Tests (879 ops tests pass; 35 new):**
 - `test_deploy_change.py`, 21:
   - the drafts' path and the id;
   - a change planned against an applied folder, which then needs a rebase against version 0;
   - 12 ways the folder is refused, each on its own: no folder, INPUTS a link, INPUTS changed, a listed file missing, changed, a link
     out, or a link inside, an extra file, a linked folder, an unlisted link, a path outside the input roots, a config input missing;
+  - 5 more after the verifier (#252): an unreadable top folder, an unreadable subfolder, an empty folder, a folder link pointing
+    inside, and an executable config file. Plus a kit.yaml with no catalog;
   - the folder read back, and version 0;
   - 5 bad record digests;
   - cap-deploy's volume names equal the notebook's.
@@ -2022,9 +2037,10 @@ drafts volume, under its own id. The notebook makes the two volumes, and names t
     grant and no stop;
   - every volume named in `REMOVAL_LEAVES`;
   - `cap_deploys_record` taking a digest.
-  - The fake's volume API now tracks each volume, and its permissions API refuses a volume that isn't there, as the real one does.
+  - The fake's volume API now tracks each volume. Both of its permissions calls (the grants `grant()` reads and the effective
+    privileges) refuse a volume that isn't there, as the Unity Catalog API answers a missing securable.
 
-**Mutants: 18 of 18 killed.**
+**Mutants: 22 of 23 killed, and the 23rd is equivalent: dropping the tree's digest re-check can't be told apart by a test, since the INPUTS hash already pins the same bytes and only a race between the two reads could differ. It stays as the end-to-end binding PR-2b relies on.**
 - **cap-deploy:**
   - the record's digest unchecked, or always version 0;
   - a missing folder unnamed, a linked INPUTS, INPUTS' digest unchecked;
@@ -2037,6 +2053,8 @@ drafts volume, under its own id. The notebook makes the two volumes, and names t
     volume that didn't exist. Both were fixed.
   - the record's digest unchecked or not allowed;
   - a volume left out of what removal leaves.
+- **After the verifier and the plan keeper (#252), 5 more:** unreadable folders skipped, folders nothing is listed in allowed, any
+  file executable, no catalog named, and the tree's digest unchecked (the equivalent one).
 
 **Not proved in a workspace yet:** prepare's two volumes and a plan-mode `--change` on harness-sandbox-test. That's this PR's proof,
 asked of Austin.
