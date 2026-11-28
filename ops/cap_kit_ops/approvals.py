@@ -281,6 +281,29 @@ def read_table_id(client, catalog: str) -> str | None:
     return (client.api_client.do("GET", f"/api/2.1/unity-catalog/tables/{catalog}.{TABLE}") or {}).get("table_id")
 
 
+EXTERNAL_USE = "EXTERNAL_USE_SCHEMA"
+PAGES = 1000  # effective-permissions pages read at most: a reply that keeps naming a next page past this is refused
+
+
+def external_writers(client, catalog: str) -> list[str]:
+    """Who holds EXTERNAL_USE_SCHEMA on <catalog>.cap_obs, by its effective permissions (the catalog's grants and groups count; every
+    grantee, one page after another): sorted, the principals only. External engines' credentials can write the approvals table's
+    storage directly, and an approval's author is read from the table's Delta history, which such a writer could forge (the owner's
+    decision, 2026-11-28). ALL_PRIVILEGES doesn't include it, so it's named. Anyone with direct access to the catalog's storage (a
+    metastore or storage-credential admin) can still forge the history: that's the trust root, and no read here can narrow it."""
+    table_name(catalog)
+    schema, holders, token = f"{catalog}.{TABLE.split('.')[0]}", set(), None
+    for _ in range(PAGES):
+        reply = client.api_client.do("GET", f"/api/2.1/unity-catalog/effective-permissions/schema/{schema}",
+                                     query={"max_results": 0, **({"page_token": token} if token else {})}) or {}
+        holders |= {str(a.get("principal")) for a in reply.get("privilege_assignments") or []
+                    if any(p.get("privilege") == EXTERNAL_USE for p in a.get("privileges") or [])}
+        token = reply.get("next_page_token")
+        if not token:
+            return sorted(holders)
+    raise RuntimeError(f"{schema}'s effective permissions named a next page after {PAGES} pages")
+
+
 def read_user(client, user_id: str) -> dict | None:
     """The SCIM Users record for a history userId, or None when there's none: a service principal's ID isn't a user's (S-D, P8)."""
     from databricks.sdk.errors import NotFound

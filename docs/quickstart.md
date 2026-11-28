@@ -645,6 +645,9 @@ alter it, and cap-deploy would then refuse every approval for good. Two rules fo
   commit after version 0, and cap-deploy refuses every approval. That fails closed, and the approvals in it are gone. Re-pinning can't
   clear it: the recovery is dropping the table and letting Terraform create it again (a new ID and history), then the admin's re-pin.
 
+**The trust root:** anyone with direct access to the catalog's storage (a metastore or storage-credential admin) could forge an
+approval, and cap-deploy refuses to apply while anyone holds `EXTERNAL_USE_SCHEMA` on `cap_obs`.
+
 ## 5. Deploy `bundles/telemetry` and `bundles/evals` as `cap-ci`
 Telemetry reads the usage views from step 4. Skip the second command if you don't want the eval Jobs, or if pre-flight check 10 found no
 Sandboxes. The evals deploy first builds one wheel with `python3` (3.9 or later; standard library only) from `evals/harbor` and the files

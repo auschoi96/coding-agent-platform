@@ -141,8 +141,11 @@ INPUTS_DIGEST = "inputs_digest"
 # PR-2b-3a: the approvals table's UC ID the install trusts (bootstrap or approvals-table pins it, the notebook's repin moves it), and
 # the last change applied and when.
 TABLE_PIN, APPLIED_CHANGE, APPLIED_AT = "approvals_table_id", "applied_change", "applied_at"
+# PR-2b-3a-2: when the command center's code from the record's release was deployed (admin_code). An upgrade's record moves with it
+# null, and success sets it, so null means that step is still owed: the next apply, or a re-run of this one, runs it.
+ADMIN_CODE = "admin_code_at"
 TABLE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-RECORD_OPTIONAL = {REOPENED, TF_APPLY, INPUTS_DIGEST, TABLE_PIN, APPLIED_CHANGE, APPLIED_AT}
+RECORD_OPTIONAL = {REOPENED, TF_APPLY, INPUTS_DIGEST, TABLE_PIN, APPLIED_CHANGE, APPLIED_AT, ADMIN_CODE}
 # approvals-table mode's whole plan (`-target`): the table 2b-1b added and its two grants, created on an install from before it.
 APPROVALS_TARGETS = ("databricks_sql_table.change_approvals", "databricks_grant.change_approvals", "databricks_grant.approvers_obs")
 # The bootstrap's cap_ops volumes cap-deploy reads (ops/bootstrap.py KIT_VOLUMES; a test keeps them equal): the applied inputs, one
@@ -428,11 +431,12 @@ def inputs_folder(folder: Path, digest: str, env: str) -> dict:
 
 
 def planned_change(a, kit: Path, record: dict | None, record_at: str | None, catalog: str, work: Path, env: dict[str, str],
-                   runner) -> tuple[changes.Change, dict]:
+                   runner, installed: dict | None = None) -> tuple[changes.Change, dict]:
     """--change in plan mode: the change set checked against the environment's applied inputs and printed as the `change` step (the
     approver's diff), then its config/<env>/ put in place of --config's, which the stages plan with. Refused with every problem named.
     The other inputs (envs/, tasks, skills) and INPUTS, their manifest, are written into the release folder too (PR-10c), so the evals
-    stage's wheel ships them (build_wheel.py input_files); `in_wheel` lists every input it ships."""
+    stage's wheel ships them (build_wheel.py input_files); `in_wheel` lists every input it ships. `installed` is the applied inputs tree
+    main read for the record's inputs_digest (PR-2b-3a-2), so the change is checked against the very tree the values were read from."""
     if record_at is None:
         refuse(f"--change plans a change to a finished install, and config/{a.env}/kit.yaml names no kit_folder, where its record is")
     if record is None or record["status"] != "finished" or record["environment"] != a.env:
@@ -445,7 +449,7 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
         refuse(f"--change {a.change} isn't a drafted change set: it's {drafts}/<id>, the folder named by its change.json id (PR-10d)")
     config = kit / "config" / a.env
     kit_path = f"config/{a.env}/kit.yaml"
-    applied = applied_inputs(record, a.env, catalog, config)
+    applied = installed if installed is not None else applied_inputs(record, a.env, catalog, config)
     copy_change(a.change, work / "change")
     release_paths = {path for path, _, _ in build_wheel.read_manifest(kit)}
     try:
@@ -483,21 +487,30 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
         in_wheel=sorted(path for path in new if build_wheel.wanted(path, build_wheel.ROOTS)), problems=problems)
     if problems:
         refuse(f"--change {a.change}: " + "; ".join(problems))
-    if (kit / build_wheel.INPUTS_FILE).exists() or (kit / build_wheel.INPUTS_FILE).is_symlink():
+    put_inputs(kit, a.env, new, f"--change {a.change}")
+    return change, new
+
+
+def put_inputs(kit: Path, env: str, tree: dict, what: str, rest: bool = True) -> None:
+    """An inputs tree put in the release folder in place of --config's: config/<env>/'s four inputs and, with `rest`, every other input
+    it holds (envs/, tasks, skills) plus INPUTS, their manifest, which the evals stage's wheel ships (PR-10c; build_wheel.py
+    input_files). Nothing it writes may shadow the release."""
+    if rest and ((kit / build_wheel.INPUTS_FILE).exists() or (kit / build_wheel.INPUTS_FILE).is_symlink()):
         refuse(f"the release carries a {build_wheel.INPUTS_FILE} of its own, which cap-deploy writes")
     for name in INPUTS:
-        (config / name).write_bytes(new[f"config/{a.env}/{name}"][1])
-    for path, (mode, data) in sorted(new.items()):
+        (kit / "config" / env / name).write_bytes(tree[f"config/{env}/{name}"][1])
+    if not rest:
+        return
+    for path, (mode, data) in sorted(tree.items()):
         target = kit / path
-        if changes.root_of(path, a.env) == "config":
+        if changes.root_of(path, env) == "config":
             continue
         if target.exists() or target.is_symlink():  # apply_change refused shadowing the release; this is the write's own guard
-            refuse(f"--change {a.change}: {path} is in the release already")
+            refuse(f"{what}: {path} is in the release already")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         target.chmod(0o755 if mode == "100755" else 0o644)
-    (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(new))
-    return change, new
+    (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(tree))
 
 
 def module_values(kit: Path, environment: str, commit: str, env: dict[str, str], runner) -> dict:
@@ -541,7 +554,7 @@ def bundle_plan(out: str, what: str) -> tuple[dict[str, int], list[str]]:
 
 
 def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, work: Path,
-                 runner, planned: dict | None = None, approved: dict | None = None) -> str:
+                 runner, planned: dict | None = None, approved: dict | None = None, upgrade: bool = False) -> str:
     """One bundle, validated and planned; in bootstrap mode also deployed and re-planned. Returns the failed step, or "".
 
     Bootstrap mode, after the plan:
@@ -561,7 +574,10 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
     - **The re-plan must be all skip;** anything else fails the stage, listing it.
 
     Apply mode (PR-2b-3a) goes the same way, with one difference: the plan may hold only what the approved envelope (`approved`) holds
-    for this bundle (envelope.outside), whatever the action. Anything outside stops the run before this stage writes."""
+    for this bundle (envelope.outside), whatever the action. Anything outside stops the run before this stage writes. An `upgrade` (an
+    apply that moves the release, PR-2b-3a-2) deploys even a plan of nothing but skips: a plan lists resources, never files, and a
+    deploy uploads the bundle's files before it applies the plan (bundle/phases/deploy.go:188-214 @v1.26.0), so the bundle's root
+    holds the release the approver signed, the command center's source included."""
     folder = kit / "bundles" / bundle
 
     def cli(step: str, *args: str) -> tuple[int, str]:
@@ -594,14 +610,14 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
         refuse(f"{bundle}: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
                + f". All of them: {'; '.join(others)}. A delete or recreate is never expected from a first deploy or the same release "
                "again, and an update means the workspace differs from the release")
-    if not changes:
+    if not changes and not upgrade:
         say(f"{bundle}_deploy", ok=True, skipped="nothing to create")
         return ""
     saved = work / f"{bundle}.plan.json"
     saved.write_text(out, encoding="utf-8")  # the same text the reader checked; `deploy --plan` decodes it as JSON (UTF-8)
     if cli(f"{bundle}_deploy", "deploy", "--plan", str(saved))[0]:
         return f"{bundle}_deploy"
-    say(f"{bundle}_deploy", ok=True)
+    say(f"{bundle}_deploy", ok=True, **({} if changes else {"files_only": "upgrade, plan all skip"}))
     rc, out = cli(f"{bundle}_replan", "plan", "-o", "json")
     if rc:
         return f"{bundle}_replan"
@@ -633,6 +649,65 @@ def app_ready(client, host: str, bindir: Path, home: Path, kit: Path, variables:
                                      "a bundle resource that's gone remotely plans as a create (bundle/direct/bundle_plan.go:372-376 "
                                      "@v1.26.0), which the bootstrap allows")
     return "" if ok else "admin_app"
+
+
+def admin_code(client, host: str, bindir: Path, home: Path, kit: Path, target: str, variables: dict, runner, path: str,
+               release: str, change_id: str) -> bool:
+    """admin_code_step, whose every way out is a step: a refusal inside it (an unreadable reply or record) or an error becomes ok false,
+    so the run still ends with its `done` line saying the change stands applied (the verifier)."""
+    try:
+        return admin_code_step(client, host, bindir, home, kit, target, variables, runner, path, release, change_id)
+    except SystemExit:  # refuse() printed its reason as a `refused` step
+        say("admin_code", ok=False, reason=f"{ADMIN_APP}'s code step stopped at the refusal above: {ADMIN_APP} may still run the previous "
+                                           "release's code")
+    except Exception as error:  # the class only: an SDK error's text can carry a response body
+        say("admin_code", ok=False, reason=f"{ADMIN_APP}'s code step failed ({type(error).__name__}): {ADMIN_APP} may still run the "
+                                           "previous release's code")
+    return False
+
+
+def admin_code_step(client, host: str, bindir: Path, home: Path, kit: Path, target: str, variables: dict, runner, path: str,
+                    release: str, change_id: str) -> bool:
+    """An upgrade's last step (the owner's decision, 2026-11-28): the command center runs the code of the release the approver signed.
+    A deploy ships an app's code only when the app's settings change, so `bundle run cap_admin` deploys it from the bundle's source, which
+    the admin stage just uploaded (`bundle run` uploads nothing: bundle/run/app.go:136-142 @v1.26.0). Then one read of the app: its
+    active deployment SUCCEEDED from that source. Compute isn't gated on. Then the record says so (ADMIN_CODE, a time), read again first:
+    it must still name this release and change, with the step owed. It runs after the record moved, so a failure undoes nothing: the step
+    says so (ok false, with the reason), the run fails (the owner: the Job run reads FAILED), and the step stays owed, so the same apply
+    run again resumes it alone. Returns whether it passed."""
+    stale = f"{ADMIN_APP} still runs the previous release's code"
+    token = mint(client)
+    rc, out, err = runner(["databricks", "bundle", "run", "cap_admin", "-t", target], clean_env(bindir, home, host, token, variables),
+                          kit / "bundles" / "admin")
+    if rc:
+        say("admin_code", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:], reason=f"bundle run cap_admin failed: {stale}")
+        return False
+    token = mint(client)
+    rc, out, err = runner(["databricks", "apps", "get", ADMIN_APP, "-o", "json"], clean_env(bindir, home, host, token), kit)
+    if rc:
+        say("admin_code", ok=False, rc=rc, tail=scrub(out + err, [token])[-10:], reason=f"{ADMIN_APP} can't be read back after its run")
+        return False
+    deployment = parsed(out, f"apps get {ADMIN_APP}").get("active_deployment") or {}
+    expected = f"{variables.get('kit_folder')}/.bundle/{ADMIN_APP}/{variables.get('environment')}/{ADMIN_APP_SOURCE}"
+    found = {"deployment": (deployment.get("status") or {}).get("state"), "source_is_the_bundles": deployment.get("source_code_path") == expected}
+    ok = found == {"deployment": "SUCCEEDED", "source_is_the_bundles": True}
+    say("admin_code", ok=ok, **found, **({} if ok else {"reason": f"its active deployment isn't a successful one of {expected}: {stale}"}))
+    if not ok:
+        return False
+    unrecorded = f"{ADMIN_APP} runs the new code, and the record doesn't say so: run the same apply again, which deploys it again and records it"
+    try:  # the code is deployed: a failure from here on is the record's, and says so
+        now = read_record(client, path)
+        if now is None or now["release"] != release or now.get(APPLIED_CHANGE) != change_id or ADMIN_CODE not in now \
+                or now[ADMIN_CODE] is not None:
+            say("install_record", ok=False, path=path, reason=f"the record changed during this run: {unrecorded}")
+            return False
+        stamp = utc_now()
+        write_record(client, path, {**now, ADMIN_CODE: stamp}, overwrite=True)  # it reads the record back, equal, or refuses
+    except (SystemExit, Exception) as error:
+        say("install_record", ok=False, path=path, reason=f"the record couldn't be marked ({type(error).__name__}): {unrecorded}")
+        return False
+    say("install_record", path=path, admin_code_at=stamp, written=True)
+    return True
 
 
 # Terraform's people and groups who need USE_CATALOG on the adopter's catalog (output "catalog_users"). Terraform grants none: a
@@ -1250,6 +1325,8 @@ def read_record(client, path: str) -> dict | None:
         refuse(f"{path}'s {APPLIED_CHANGE} isn't a change set's id")
     if APPLIED_AT in record and not (isinstance(record[APPLIED_AT], str) and record[APPLIED_AT]):
         refuse(f"{path}'s {APPLIED_AT} isn't a time")
+    if ADMIN_CODE in record and not (record[ADMIN_CODE] is None or isinstance(record[ADMIN_CODE], str) and record[ADMIN_CODE]):
+        refuse(f"{path}'s {ADMIN_CODE} isn't a time or null")
     history = record.get(REOPENED)
     if REOPENED in record and not (isinstance(history, list) and history and all(
             isinstance(h, dict) and set(h) == REOPEN_ENTRY and all(isinstance(v, str) for v in h.values()) for h in history)):
@@ -1413,6 +1490,18 @@ def approval_of(client, warehouse: str | None, catalog: str, record: dict, a, ch
     author is a person who's a direct member of the approvers group, and it's no older than 24 h."""
     if not warehouse:
         refuse(f"config/{a.env}/kit.yaml names no warehouse_id, on which the approvals are read")
+    schema = f"{catalog}.{approvals.TABLE.split('.')[0]}"
+    try:
+        writers = approvals.external_writers(client, catalog)
+    except Exception as error:  # the class only, as below
+        refuse(f"{schema}'s privileges can't be read as cap-ci ({type(error).__name__}), so whether an external engine could write the "
+               "approvals table can't be checked")
+    if writers:
+        refuse(f"{', '.join(writers)} {'holds' if len(writers) == 1 else 'hold'} {approvals.EXTERNAL_USE} on {schema}: an external "
+               "engine's credentials can write the approvals table's storage directly, and an approval's author is read from its Delta "
+               f"history, which such a write could forge. Revoke {approvals.EXTERNAL_USE} there (on the schema, or on the catalog it's "
+               "inherited from), then run the apply again")
+    say("external_use", ok=True, schema=schema)
     expected = {"change_id": a.change_id, "env": a.env, "base_release": change.base[0], "base_inputs": change.base[1],
                 "tree_release": change.tree[0], "tree_inputs": change.tree[1], "envelope_sha256": step["sha256"]}
     try:
@@ -1490,16 +1579,17 @@ def write_inputs(catalog: str, env: str, tree: dict, run: str) -> str:
     return digest
 
 
-def applied_record(client, path: str, before: dict, release: str, commit: str, digest: str, change_id: str) -> bool:
-    """apply mode's last write: the record moves to the tree's release and inputs, naming the change and when. It's read again first, and
-    must still be what this run started from (finished, this environment, the same release and inputs)."""
+def applied_record(client, path: str, before: dict, release: str, commit: str, digest: str, change_id: str, owed: bool = False) -> bool:
+    """apply mode's last write: the record moves to the tree's release and inputs, naming the change and when, and, `owed`, with the
+    command center's code still to deploy (ADMIN_CODE null). It's read again first, and must still be what this run started from
+    (finished, this environment, the same release and inputs)."""
     now = read_record(client, path)
     keys = ("environment", "status", "release", INPUTS_DIGEST)
     if now is None or any(now.get(k) != before.get(k) for k in keys):
         say("install_record", ok=False, path=path, reason="the record changed during this run: it isn't the one this apply started from")
         return False
     write_record(client, path, {**now, "release": release, "commit": commit, INPUTS_DIGEST: digest, APPLIED_CHANGE: change_id,
-                                APPLIED_AT: utc_now()}, overwrite=True)
+                                APPLIED_AT: utc_now(), **({ADMIN_CODE: None} if owed else {})}, overwrite=True)
     say("install_record", path=path, release=release, inputs_digest=digest, applied_change=change_id, written=True)
     return True
 
@@ -1719,8 +1809,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         home.mkdir()
         say("tools", **fetch_tools(bindir, tools or json.loads((HERE / "tools.json").read_text(encoding="utf-8")), downloader))
 
-        def checked_values(after: str) -> tuple[dict, str]:
-            values = module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
+        def checked_values(after: str, values: dict | None = None) -> tuple[dict, str]:
+            values = values or module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
             if values["problems"]:
                 refuse(f"config/{a.env}/kit.yaml{after}: " + "; ".join(values["problems"]))
             ci = values["vars"].get("core", {}).get("ci_application_id")
@@ -1730,21 +1820,56 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                 refuse(f"this run's workspace is {host}, and config/{a.env}/kit.yaml's workspace_host is {values['host']}")
             return values, ci
 
-        values, ci = checked_values("")
+        # Which inputs are installed is the record's to say (PR-2b-3a-2): with an inputs_digest, the applied ones in cap_ops.inputs, never
+        # --config's version 0, which the first apply left behind. Every mode reads them. Version 0's catalog and kit_folder find them:
+        # no change moves either (changes.IMMUTABLE), and the applied kit.yaml must agree.
+        located = module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
+        catalog = located["vars"].get("core", {}).get("catalog")
+        kit_folder = located["vars"].get("core", {}).get("kit_folder")
+        record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
+        record = read_record(client, record_at) if record_at else None
+        if record is not None and record["environment"] != a.env and a.mode == "plan" and a.change is None and a.change_id is None:
+            refuse(f"{record_at} records environment {record['environment']}'s install, and this run is --env {a.env}: one kit folder holds "
+                   f"one environment's install, so give {a.env} a kit_folder of its own in its kit.yaml")  # the other modes refuse it too
+        installed = None
+        if record is not None and record["environment"] == a.env and record.get(INPUTS_DIGEST) is not None:
+            digest = record[INPUTS_DIGEST]
+            if a.config is None:
+                refuse(f"{record_at} names applied inputs ({INPUTS_DIGEST} {digest[:12]}), and the release carries config/{a.env}/ "
+                       "itself: an environment's inputs come from one place, the bootstrap's folder and the applies after it")
+            if not catalog:
+                refuse(f"config/{a.env}/kit.yaml names no catalog, whose cap_ops.inputs volume holds the applied inputs {digest[:12]}")
+            installed = applied_inputs(record, a.env, catalog, kit / "config" / a.env)
+            # with --change, planned_change puts the change's whole tree in place; the values are read from the applied kit.yaml first
+            put_inputs(kit, a.env, installed, f"the applied inputs {digest[:12]}", rest=a.change is None and a.change_id is None)
+            located = module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
+            moved = [k for k, v in (("catalog", catalog), ("kit_folder", kit_folder)) if located["vars"].get("core", {}).get(k) != v]
+            if moved:
+                refuse(f"the applied inputs {digest[:12]} move kit.yaml's {' and '.join(moved)}, which no change does: they aren't what "
+                       "an apply wrote")
+            say("applied_inputs", inputs_digest=digest, files=len(installed), source=str(VOLUMES / catalog / OPS_SCHEMA / INPUTS_VOLUME
+                                                                                         / a.env / digest))
+        values, ci = checked_values("", located)
         warehouse = values.get("warehouse")  # the installed kit.yaml's: a change never picks the warehouse its own approval is read on
-        catalog = values["vars"].get("core", {}).get("catalog")
-        kit_folder = values["vars"].get("core", {}).get("kit_folder")
         if a.change_id is not None:  # the Job's form: the drafts' path built from a checked id (PR-2b-3a)
             if not catalog:
                 refuse(f"--change-id: config/{a.env}/kit.yaml names no catalog, whose cap_ops volume holds the drafts")
             a.change = str(VOLUMES / catalog / OPS_SCHEMA / CHANGES_VOLUME / a.change_id)
         if a.mode in ("apply", "approvals-table"):
-            record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
-            record = read_record(client, record_at) if record_at else None
             if record is None or record["status"] != "finished" or record["environment"] != a.env:
                 refuse(f"--mode {a.mode} works on a finished install of {a.env}, and {record_at}'s record is "
                        + ("none" if record is None else f"{record['environment']}'s, {record['status']}"))
             if a.mode == "apply" and record.get(APPLIED_CHANGE) == a.change_id and record["release"] == a.release:
+                if ADMIN_CODE in record and record[ADMIN_CODE] is None:  # its upgrade applied, and the command center's code is owed
+                    say("resume", applied_change=a.change_id, release=a.release, owed="admin_code",
+                        reason="the record names this change applied, with the command center's code from its release not yet deployed: "
+                               "only that step runs, under the approval that applied it (nothing is planned or read again)")
+                    if not admin_code(client, host, bindir, home, kit, values["target"], values["vars"].get("admin", {}), runner, record_at,
+                                      a.release, a.change_id):
+                        say("done", ok=False, failed="admin_code", applied=True)
+                        return 1
+                    say("done", ok=True, commit=commit, target=values["target"], resumed="admin_code")
+                    return 0
                 say("done", ok=True, already_applied=a.change_id, release=a.release, applied_at=record.get(APPLIED_AT),
                     note="the record names this change on this release: nothing is planned, checked or written again")
                 return 0
@@ -1754,9 +1879,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         if a.mode == "approvals-table":
             return approvals_table(a, kit, ci, client, host, bindir, home, work, runner, values, catalog, record_at, record, commit)
         if a.change is not None:  # the applied inputs passed; the change's are read the same way, and the stages plan with them
-            record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
-            before = read_record(client, record_at) if record_at else None
-            change, new_tree = planned_change(a, kit, before, record_at, catalog, work, clean_env(bindir, home, host), runner)
+            before = record
+            change, new_tree = planned_change(a, kit, before, record_at, catalog, work, clean_env(bindir, home, host), runner, installed)
             values, ci = checked_values(" after the change")
             if a.mode == "apply":
                 approved = approved_envelope(client, a, job_id, change)
@@ -1766,9 +1890,6 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             refuse("--mode remove never runs on the kit's own dev environment (target dev): it removes an adopter's install")
         say("values", target=target, bundles={b: sorted(v) for b, v in values["vars"].items()})
         if a.mode == "remove":
-            kit_folder = values["vars"].get("core", {}).get("kit_folder")
-            record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
-            record = read_record(client, record_at) if record_at else None
             if record is not None and record["environment"] != a.env:
                 refuse(f"{record_at} records environment {record['environment']}'s install, and this run is --env {a.env}: remove mode "
                        "removes only the install its record names")
@@ -1822,7 +1943,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                     return 1
                 continue
             failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner,
-                                  planned, approved)
+                                  planned, approved, upgrade=a.mode == "apply" and change.tree[0] != change.base[0])
             if not failed and a.mode == "bootstrap" and bundle == "admin":
                 failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
             if failed:
@@ -1836,8 +1957,15 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             digest = write_inputs(catalog, a.env, new_tree, a.job_run)
             if digest != change.tree[1]:
                 refuse(f"the inputs written give digest {digest[:12]}, and the change's tree is {change.tree[1][:12]}")
-            if not applied_record(client, apply_at, before, a.release, commit, digest, a.change_id):
+            # an upgrade owes the command center's code, and so does an apply after one whose step failed (still null)
+            owed = change.tree[0] != change.base[0] or (ADMIN_CODE in before and before[ADMIN_CODE] is None)
+            if not applied_record(client, apply_at, before, a.release, commit, digest, a.change_id, owed):
                 say("done", ok=False, failed="install_record")
+                return 1
+            # last, after the record: what's applied stays applied, and a failure here fails the run with the step still owed
+            if owed and not admin_code(client, host, bindir, home, kit, target, values["vars"].get("admin", {}), runner, apply_at,
+                                       a.release, a.change_id):
+                say("done", ok=False, failed="admin_code", applied=True)
                 return 1
         if planned is not None:
             # What the approver signs (PR-2b-2): every stage planned, each one's pairs, and the hash binding them to the release, the

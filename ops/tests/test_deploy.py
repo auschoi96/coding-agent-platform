@@ -112,6 +112,10 @@ class Permissions:
         self.history: list[list[dict]] = []  # query history's FAILED statements: each read takes the next page; the last repeats
         self.more, self.do_history = False, None  # has_next_page on every page; or an answer of any shape
         self.table_id = TABLE_ID  # the approvals table's UC ID tables/get answers (None: NotFound), which bootstrap pins (PR-2b-3a)
+        # cap_obs's effective permissions, page by page, which apply reads for EXTERNAL_USE_SCHEMA (PR-2b-3a-2), and each read's query
+        self.schema_pages = [[{"principal": "admin@example.invalid", "privileges": [
+            {"privilege": "ALL_PRIVILEGES", "inherited_from_type": "CATALOG", "inherited_from_name": "c"}]}]]
+        self.schema_reads: list[tuple[str, dict]] = []
 
     def do(self, method, path, query=None, body=None):
         if path.startswith("/api/2.2/jobs/"):
@@ -122,6 +126,13 @@ class Permissions:
             if self.table_id is None:
                 raise NotFound("no such table")
             return {"table_id": self.table_id}
+        if method == "GET" and path.startswith("/api/2.1/unity-catalog/effective-permissions/schema/"):
+            if "SCHEMA" in self.refuse:
+                raise self.refuse["SCHEMA"]
+            self.schema_reads.append((path, dict(query or {})))
+            page = int((query or {}).get("page_token") or 0)
+            more = page + 1 < len(self.schema_pages)
+            return {"privilege_assignments": self.schema_pages[page], **({"next_page_token": str(page + 1)} if more else {})}
         self.calls.append((method, path, query, body))
         if method == "GET" and path.startswith("/api/2.1/unity-catalog/effective-permissions/catalog/"):
             if query["principal"] in self.refuse:
@@ -1426,11 +1437,12 @@ def test_a_record_that_changed_during_the_run_fails_it(kit, tools, tmp_path, cap
     assert ws.files[RECORD_AT] == ws.later
 
 
-def test_plan_mode_never_touches_the_install_record(kit, tools, tmp_path):
+def test_plan_mode_only_reads_the_install_record(kit, tools, tmp_path):
+    """It reads the record, for which inputs are installed (PR-2b-3a-2), and writes nothing."""
     client = Client()
     rc, _, _ = deploy_run(kit, tools, runner=Runner(boot_values(kit["commit"])), client=client, work_root=tmp_path)
 
-    assert rc == 0 and client.workspace.calls == []
+    assert rc == 0 and client.workspace.calls == [("export", RECORD_AT, "AUTO")]
 
 
 @pytest.mark.parametrize("folder", [None, "", "Users/ci"])

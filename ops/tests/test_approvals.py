@@ -401,3 +401,57 @@ def test_the_pr_plan_guard_refuses_anything_but_a_create_on_the_approvals_table(
     assert bool(found) == refused, found
     if refused:
         assert found == [{"address": "databricks_sql_table.change_approvals", "actions": changes[0]["change"]["actions"]}]
+
+
+# ---- EXTERNAL_USE_SCHEMA on cap_obs (PR-2b-3a-2) ----
+
+class Pages:
+    """cap_obs's effective permissions, a page per call by page_token; every query recorded."""
+
+    def __init__(self, pages, endless=False):
+        self.pages, self.endless, self.queries = pages, endless, []
+
+    def do(self, method, path, query=None, body=None):
+        assert (method, path) == ("GET", "/api/2.1/unity-catalog/effective-permissions/schema/cat.cap_obs")
+        self.queries.append(dict(query))
+        i = int(query.get("page_token") or 0)
+        more = self.endless or i + 1 < len(self.pages)
+        return {"privilege_assignments": self.pages[min(i, len(self.pages) - 1)], **({"next_page_token": str(i + 1)} if more else {})}
+
+
+def held(principal, *privileges, inherited=False):
+    return {"principal": principal, "privileges": [
+        {"privilege": p, **({"inherited_from_type": "CATALOG", "inherited_from_name": "cat"} if inherited else {})} for p in privileges]}
+
+
+def test_external_writers_are_read_from_every_page_by_name(approvals):
+    from types import SimpleNamespace
+
+    api = Pages([[held("admin@example.invalid", "ALL_PRIVILEGES", "MANAGE")], [],
+                 [held("engine-sp", "USE_SCHEMA", "EXTERNAL_USE_SCHEMA", inherited=True), held("analysts", "EXTERNAL_USE_SCHEMA")]])
+    assert approvals.external_writers(SimpleNamespace(api_client=api), "cat") == ["analysts", "engine-sp"]
+    assert api.queries == [{"max_results": 0}, {"max_results": 0, "page_token": "1"}, {"max_results": 0, "page_token": "2"}]
+
+
+def test_all_privileges_isnt_external_use(approvals):
+    from types import SimpleNamespace
+
+    api = Pages([[held("admin@example.invalid", "ALL_PRIVILEGES"), held("devs", "USE_SCHEMA", "SELECT", inherited=True)]])
+    assert approvals.external_writers(SimpleNamespace(api_client=api), "cat") == []
+
+
+def test_effective_permissions_that_never_end_are_refused(approvals, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(approvals, "PAGES", 3)
+    api = Pages([[]], endless=True)
+    with pytest.raises(RuntimeError, match="named a next page after 3 pages"):
+        approvals.external_writers(SimpleNamespace(api_client=api), "cat")
+    assert len(api.queries) == 3
+
+
+def test_a_catalog_that_isnt_plain_never_reaches_the_permissions_path(approvals):
+    from types import SimpleNamespace
+
+    with pytest.raises(ValueError, match="isn't a plain name"):
+        approvals.external_writers(SimpleNamespace(api_client=Pages([[]])), "cat/../x")
