@@ -630,3 +630,61 @@ def test_inputs_swapped_between_its_hash_and_its_read_is_refused(kit_changes, tm
     monkeypatch.setattr(deploy.build_wheel, "read_manifest", swapped)
     with pytest.raises(SystemExit, match="what it holds doesn't give the record's inputs_digest"):
         deploy.applied_inputs({"inputs_digest": digest}, ENV, "c", config)
+
+
+# ---- the plan envelope (PR-2b-2) ----
+
+def test_a_change_plan_prints_its_envelope_of_every_stage(kit_changes, tools, tmp_path, capsys):
+    import cap_kit_ops.envelope as envelope
+    from test_deploy import bundle_plan_json
+
+    kit = kit_changes
+    show = {"resource_changes": [
+        {"address": "databricks_sql_table.t", "change": {"actions": ["create"]}},
+        {"address": "databricks_grant.a", "change": {"actions": ["no-op"]}},
+        {"address": "data.databricks_group.admins", "change": {"actions": ["read"]}},
+        {"address": 'databricks_grant.k["x y"]', "change": {"actions": ["update"]}},
+    ], "planned_values": {"outputs": {"catalog_users": {"sensitive": False, "value": []}}}}
+    runner = Changing(prod_values(kit["commit"]), show=show, plans={
+        "core": [bundle_plan_json({"resources.schemas.s": "skip", "resources.jobs.j": "update"})],
+        "evals": [bundle_plan_json({"resources.jobs.e": "create", "resources.volumes.v": {"action": "delete", "state_only": True}})]})
+    config = applied(tmp_path)
+    body = change_set(kit, draft(kit, "chg"), config, {f"config/{ENV}/client.json": b'{"x": 1}\n'})
+    rc, runner, client = plan(kit, tools, tmp_path, config=config, runner=runner)
+    assert rc == 0
+    [step] = steps(capsys.readouterr().out, "envelope")
+    assert list(step["stages"]) == ["core", "admin", "terraform", "telemetry", "evals"] and "complete" not in step
+    assert step["stages"] == {"core": ["update resources.jobs.j"], "admin": [], "telemetry": [],
+                              "terraform": ['update databricks_grant.k["x y"]', "create databricks_sql_table.t"],  # by key
+                              "evals": ["create resources.jobs.e", "delete:state_only resources.volumes.v"]}
+    assert step["release"] == kit["anchor"]
+    assert step["base"] == [body["base"]["release"], body["base"]["inputs"]] and step["tree"] == [body["tree"]["release"], body["tree"]["inputs"]]
+    printed = {k: v for k, v in step.items() if k not in ("step", "t")}
+    assert envelope.verify(printed) == [] and envelope.complete(printed)
+    assert step["sha256"] == envelope.envelope(kit["anchor"], tuple(step["base"]), tuple(step["tree"]),
+                                               {s: envelope.pairs_of(printed, s) for s in step["stages"]})["sha256"]
+
+
+def test_a_partial_change_plans_envelope_isnt_complete(kit_changes, tools, tmp_path, capsys):
+    import cap_kit_ops.envelope as envelope
+
+    kit = kit_changes
+    rc, _, _ = plan(kit, tools, tmp_path, {f"config/{ENV}/client.json": b'{"x": 1}\n'}, extra=("--stages", "core"))
+    assert rc == 0
+    [step] = steps(capsys.readouterr().out, "envelope")
+    printed = {k: v for k, v in step.items() if k not in ("step", "t")}
+    assert list(step["stages"]) == ["core"] and envelope.verify(printed) == [] and not envelope.complete(printed)
+
+
+def test_a_plan_without_a_change_prints_no_envelope(kit_changes, tools, tmp_path, capsys):
+    from test_deploy import deploy_run
+
+    rc, _, _ = deploy_run(kit_changes, tools, work_root=tmp_path)
+    assert rc == 0 and steps(capsys.readouterr().out, "envelope") == []
+
+
+def test_a_failed_stage_prints_no_envelope(kit_changes, tools, tmp_path, capsys):
+    kit = kit_changes
+    runner = Changing(prod_values(kit["commit"]), plans={"telemetry": [None]})
+    rc, _, _ = plan(kit, tools, tmp_path, {f"config/{ENV}/client.json": b'{"x": 1}\n'}, runner=runner)
+    assert rc == 1 and steps(capsys.readouterr().out, "envelope") == []

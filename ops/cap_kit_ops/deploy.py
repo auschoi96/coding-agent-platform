@@ -36,6 +36,8 @@ With --change (plan mode only; PR-10b), the plan is of the environment's inputs 
 run's private folder, checked by changes.py (load_change, apply_change over the applied inputs, check_kit_yaml, check_inputs) and its
 diff printed as the `change` step, and the stages then plan with the changed config/<env>/. Until PR-10d the applied inputs are
 --config's four files (version 0) and the applied release the finished install record's. YAML is read by Terraform's yamldecode.
+Once every stage has planned, the run prints the plan envelope (PR-2b-2, envelope.py) as its `envelope` step: each stage's changes by
+key and action, never a value, and their hash, which the approver signs. Apply mode (PR-2b-3) holds each stage's plan to it.
 
 In remove mode (`--mode remove --discard-history`, every stage) it runs the stages in reverse (REMOVE_ORDER): each bundle destroyed
 (core's cap-tfstate unbound first), Terraform's KEPT_IN_PLACE addresses taken out of state and the rest destroyed by a plan that may
@@ -63,6 +65,7 @@ from pathlib import Path
 
 from . import build_wheel  # this package's own copy of evals/harbor/build_wheel.py (ops/build_ops_wheel.py puts it here)
 from . import changes  # PR-10's change-set format
+from . import envelope  # PR-2b-2's plan envelope
 
 HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
@@ -399,7 +402,7 @@ def applied_inputs(record: dict, env: str, catalog: str, config: Path) -> dict:
 
 
 def planned_change(a, kit: Path, record: dict | None, record_at: str | None, catalog: str, work: Path, env: dict[str, str],
-                   runner) -> None:
+                   runner) -> changes.Change:
     """--change in plan mode: the change set checked against the environment's applied inputs and printed as the `change` step (the
     approver's diff), then its config/<env>/ put in place of --config's, which the stages plan with. Refused with every problem named.
     The other inputs (envs/, tasks, skills) and INPUTS, their manifest, are written into the release folder too (PR-10c), so the evals
@@ -468,6 +471,7 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
         target.write_bytes(data)
         target.chmod(0o755 if mode == "100755" else 0o644)
     (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(new))
+    return change
 
 
 def module_values(kit: Path, environment: str, commit: str, env: dict[str, str], runner) -> dict:
@@ -509,7 +513,7 @@ def bundle_plan(out: str, what: str) -> tuple[dict[str, int], list[str]]:
 
 
 def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, work: Path,
-                 runner) -> str:
+                 runner, planned: dict | None = None) -> str:
     """One bundle, validated and planned; in bootstrap mode also deployed and re-planned. Returns the failed step, or "".
 
     Bootstrap mode, after the plan:
@@ -546,6 +550,8 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
     destructive = [c for c in changes if c.split(" ", 1)[0] in BUNDLE_DESTRUCTIVE]
     say(f"{bundle}_plan", ok=True, plan=counts, changes=changes, destructive=destructive)
     if mode == "plan":
+        if planned is not None:  # --change: the envelope's pairs for this stage (PR-2b-2)
+            planned[bundle] = envelope.bundle_pairs(changes)
         return ""
     others = [c for c in changes if c.split(" ", 1)[0] != "create"]
     if others:
@@ -711,7 +717,7 @@ def change_counts(changes: dict[str, str | None]) -> tuple[dict[str, int], list[
 
 def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner,
                     mode: str = "plan", dry_run: bool = False, record_at: str | None = None, release: str | None = None,
-                    record: dict | None = None, catalog: str | None = None) -> bool:
+                    record: dict | None = None, catalog: str | None = None, planned_pairs: dict | None = None) -> bool:
     """infra/terraform/workspace against the environment's state: init, plan -out, show -json. In bootstrap mode it goes on:
     - **the plan may only create** (or read a data source, or leave a resource alone): the state is a new environment's, so an update,
       delete, replace or forget means it isn't. They're refused before the apply, by address;
@@ -953,6 +959,8 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
     if not catalog:
         refuse("the kit catalog can't be read from bundles/core's variables, so USE_CATALOG on it can't be checked")
     if mode == "plan":
+        if planned_pairs is not None:  # --change: the envelope's pairs for this stage (PR-2b-2)
+            planned_pairs["terraform"] = envelope.terraform_pairs(changes)
         return catalog_access(client, catalog, users, write=False)
     # The config is a singleton the kit replaces (Austin's rule), whichever run imported it: a run that imported it and failed before
     # the apply leaves it in state, and the next must still finish.
@@ -1436,8 +1444,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         if a.change is not None:  # the applied inputs passed; the change's are read the same way, and the stages plan with them
             kit_folder = values["vars"].get("core", {}).get("kit_folder")
             record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
-            planned_change(a, kit, read_record(client, record_at) if record_at else None, record_at,
-                           values["vars"].get("core", {}).get("catalog"), work, clean_env(bindir, home, host), runner)
+            change = planned_change(a, kit, read_record(client, record_at) if record_at else None, record_at,
+                                    values["vars"].get("core", {}).get("catalog"), work, clean_env(bindir, home, host), runner)
             values, ci = checked_values(" after the change")
         target = values["target"]
         if a.mode == "remove" and (target == "dev" or a.env == "dev"):
@@ -1486,14 +1494,16 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             if a.mode == "bootstrap" else None
 
         stages_run = [s for s in STAGES if s in stages]
+        planned: dict | None = {} if a.change is not None else None  # --change: each stage's pairs, for the envelope (PR-2b-2)
         for bundle in stages_run:
             if bundle == "terraform":
                 if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode, record_at=record_at,
-                                       release=a.release, catalog=values["vars"].get("core", {}).get("catalog")):
+                                       release=a.release, catalog=values["vars"].get("core", {}).get("catalog"), planned_pairs=planned):
                     say("done", ok=False, failed="terraform")
                     return 1
                 continue
-            failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner)
+            failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner,
+                                  planned)
             if not failed and a.mode == "bootstrap" and bundle == "admin":
                 failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
             if failed:
@@ -1502,6 +1512,11 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         if record_at and stages_run == STAGES and not finish_record(client, record_at, a.release):
             say("done", ok=False, failed="install_record")
             return 1
+        if planned is not None:
+            # What the approver signs (PR-2b-2): every stage planned, each one's pairs, and the hash binding them to the release, the
+            # change's base and its tree. Approve mode (2b-3) takes only an envelope of every stage, read from its hashed stage names
+            # (envelope.complete), never from a flag beside them.
+            say("envelope", **envelope.envelope(a.release, change.base, change.tree, {s: planned.get(s, []) for s in stages_run}))
         say("done", ok=True, commit=commit, target=target)
         return 0
     finally:

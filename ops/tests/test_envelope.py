@@ -1,0 +1,142 @@
+"""PR-2b-2's plan envelope (ops/cap_kit_ops/envelope.py): the pairs, the canonical hash, the read-back and the subset check."""
+import hashlib
+import json
+import re
+
+import pytest
+
+A, B, C, D = "a" * 64, "b" * 64, "c" * 64, "d" * 64
+
+
+@pytest.fixture(scope="module")
+def env(kit):
+    import cap_kit_ops.envelope as envelope
+
+    return envelope
+
+
+STAGES = {"core": [("resources.jobs.x", "create"), ("resources.volumes.v", "update")],
+          "terraform": [("databricks_grant.g", "create")], "admin": []}
+
+
+def made(env, **changed):
+    args = {"release": A, "base": (B, C), "tree": (A, D), "stages": STAGES, **changed}
+    return env.envelope(args["release"], args["base"], args["tree"], args["stages"])
+
+
+# ---- pairs ----
+
+def test_bundle_changes_become_pairs_with_a_state_only_delete_kept_apart(env):
+    assert env.bundle_pairs(["update resources.jobs.b", "create resources.jobs.a", "delete resources.volumes.v (state only)",
+                             "delete resources.volumes.w", "create resources.jobs.a"]) == [
+        ("resources.jobs.a", "create"), ("resources.jobs.b", "update"), ("resources.volumes.v", "delete:state_only"),
+        ("resources.volumes.w", "delete")]
+
+
+def test_terraform_changes_become_pairs_without_no_ops_or_reads(env):
+    assert env.terraform_pairs({"b.x": "update", "a.y": "create", "data.d.z": "read", "c.n": None, 'g.k["a b"]': "replace"}) == [
+        ("a.y", "create"), ("b.x", "update"), ('g.k["a b"]', "replace")]
+
+
+# ---- the hash ----
+
+def test_the_hash_is_of_canonical_json_whatever_the_order(env):
+    shuffled = {"admin": [], "terraform": [("databricks_grant.g", "create")],
+                "core": [("resources.volumes.v", "update"), ("resources.jobs.x", "create"), ("resources.jobs.x", "create")]}
+    assert made(env)["sha256"] == made(env, stages=shuffled)["sha256"]
+    body = json.loads(env.canonical(A, (B, C), (A, D), STAGES))
+    assert body == {"format": 1, "release": A, "base": [B, C], "tree": [A, D], "stages": {
+        "admin": [], "core": [["resources.jobs.x", "create"], ["resources.volumes.v", "update"]],
+        "terraform": [["databricks_grant.g", "create"]]}}
+    assert made(env)["sha256"] == hashlib.sha256(env.canonical(A, (B, C), (A, D), STAGES)).hexdigest()
+    assert b" " not in env.canonical(A, (B, C), (A, D), STAGES)
+
+
+@pytest.mark.parametrize("changed", [
+    {"release": D}, {"base": (C, B)}, {"tree": (A, C)},
+    {"stages": {**STAGES, "core": [("resources.jobs.x", "create")]}},
+    {"stages": {**STAGES, "core": [("resources.jobs.x", "update"), ("resources.volumes.v", "update")]}},
+    {"stages": {**STAGES, "evals": []}},
+    {"stages": {k: v for k, v in STAGES.items() if k != "admin"}},
+])
+def test_every_part_is_bound_by_the_hash(env, changed):
+    assert made(env, **changed)["sha256"] != made(env)["sha256"]
+
+
+def test_the_step_lists_keys_and_actions_only(env):
+    step = made(env)
+    assert step["stages"] == {"core": ["create resources.jobs.x", "update resources.volumes.v"], "terraform": ["create databricks_grant.g"],
+                              "admin": []}
+    assert set(step) == {"format", "sha256", "release", "base", "tree", "stages"}
+
+
+# ---- the read-back ----
+
+def test_a_printed_envelope_reads_back(env):
+    step = json.loads(json.dumps(made(env)))  # as approve mode reads it from the plan run's log
+    assert env.verify(step) == []
+    assert env.pairs_of(step, "core") == [("resources.jobs.x", "create"), ("resources.volumes.v", "update")]
+    assert env.pairs_of(step, "evals") is None
+
+
+@pytest.mark.parametrize("tamper, says", [
+    (lambda s: s["stages"]["core"].append("delete resources.schemas.s"), "isn't the hash of what it lists"),
+    (lambda s: s["stages"]["core"].remove("update resources.volumes.v"), "isn't the hash of what it lists"),
+    (lambda s: s.update(tree=[A, C]), "isn't the hash of what it lists"),
+    (lambda s: s.update(sha256="0" * 64), "isn't the hash of what it lists"),
+    (lambda s: s.update(sha256="x"), "no SHA-256"),
+    (lambda s: s.update(format=2), "format 2"),
+    (lambda s: s.update(format=True), "format True"),
+    (lambda s: s.update(format=1.0), "format 1.0"),
+    (lambda s: s.update(tree=[D, C]), "isn't its tree's"),
+    (lambda s: s.update(base=[B]), "base isn't"),
+    (lambda s: s.update(tree=[A, "short"]), "tree isn't"),
+    (lambda s: s.update(release=None), "release isn't"),
+    (lambda s: s.update(stages={"core": "create resources.jobs.x"}), "stages aren't"),
+    (lambda s: s.update(stages={"core": ["create"]}), "stages aren't"),
+])
+def test_a_changed_envelope_is_refused(env, tamper, says):
+    step = json.loads(json.dumps(made(env)))
+    tamper(step)
+    found = env.verify(step)
+    assert found and any(says in p for p in found), found
+
+
+# ---- the subset check ----
+
+def test_a_plan_inside_the_envelope_passes(env):
+    step = made(env)
+    assert env.outside(step, "core", [("resources.jobs.x", "create"), ("resources.volumes.v", "update")]) == []
+    assert env.outside(step, "core", [("resources.volumes.v", "update")]) == []  # a create applied by an earlier attempt plans as nothing
+    assert env.outside(step, "core", []) == []
+    assert env.outside(step, "admin", []) == []
+
+
+@pytest.mark.parametrize("stage, planned, says", [
+    ("core", [("resources.jobs.y", "create")], ["create resources.jobs.y"]),
+    ("core", [("resources.jobs.x", "update")], ["update resources.jobs.x"]),  # the same key, another action
+    ("core", [("resources.volumes.v", "delete")], ["delete resources.volumes.v"]),
+    ("core", [("resources.volumes.v", "delete:state_only")], ["delete:state_only resources.volumes.v"]),
+    ("admin", [("resources.apps.a", "update")], ["update resources.apps.a"]),
+    ("evals", [("resources.jobs.e", "update")], ["update resources.jobs.e"]),  # a stage the envelope doesn't list holds nothing
+    ("terraform", [("databricks_grant.g", "replace"), ("databricks_grant.g", "create")], ["replace databricks_grant.g"]),
+])
+def test_anything_outside_the_envelope_is_named(env, stage, planned, says):
+    assert env.outside(made(env), stage, planned) == says
+
+
+# ---- completeness, and what the pairs leave out ----
+
+def test_an_envelope_is_complete_only_with_every_stage_hashed(env, kit):
+    every = made(env, stages={s: [] for s in kit["deploy"].STAGES})
+    assert env.complete(every) and not env.complete(made(env))
+    assert list(env.STAGES) == kit["deploy"].STAGES
+
+
+def test_the_workspace_terraform_reads_only_side_effect_free_data_sources():
+    """A data source's read is never an envelope pair, so a data source that does work when read (external, http, a script) would act
+    outside what the approver signed. The workspace module reads only these lookups; a new type needs that review first."""
+    from conftest import REPO
+
+    found = {m for p in (REPO / "infra/terraform/workspace").rglob("*.tf") for m in re.findall(r'^data "([^"]+)"', p.read_text(), re.M)}
+    assert found <= {"databricks_app", "databricks_group", "databricks_service_principal"}, found
