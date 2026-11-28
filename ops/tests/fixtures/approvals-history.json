@@ -1,0 +1,46 @@
+{
+ "source": "dev (harness-deployment), 2026-11-28: DESCRIBE HISTORY of cap_evals.harbor_gate_results, harbor_integrity and harbor_trials, read as cap-ci. One commit per (operation, parameter names), parameters verbatim except the table ID (PINNED) and the column lists of ADD and CHANGE COLUMN; versions, times and authors are left out. `allowed` follow a creation; `refused` are cap-ci's own provider updates, which the approvals table must never take.",
+ "creation": {
+  "operation": "CREATE OR REPLACE TABLE",
+  "operationParameters": "{\"partitionBy\": \"[]\", \"clusterBy\": \"[]\", \"isManaged\": \"true\", \"statsOnLoad\": \"false\", \"clusterByAuto\": \"true\", \"properties\": \"{\\\"delta.parquet.compression.codec\\\": \\\"zstd\\\", \\\"delta.parquet.format.version.afe.internal\\\": \\\"2.12.0\\\", \\\"delta.appendOnly\\\": \\\"true\\\", \\\"delta.enableDeletionVectors\\\": \\\"true\\\", \\\"delta.checkpoint.writeStatsAsStruct\\\": \\\"true\\\", \\\"delta.parquet.format.version\\\": \\\"2.12.0\\\", \\\"delta.enableRowTracking\\\": \\\"true\\\", \\\"delta.checkpointPolicy\\\": \\\"v2\\\", \\\"delta.checkpoint.writeStatsAsJson\\\": \\\"false\\\", \\\"io.unitycatalog.tableId\\\": \\\"PINNED\\\"}\"}"
+ },
+ "allowed": [
+  {
+   "operation": "WRITE",
+   "operationParameters": "{\"partitionBy\": \"[]\", \"clusterBy\": \"[]\", \"statsOnLoad\": \"false\", \"mode\": \"Append\", \"clusteringOnWriteStatus\": null}",
+   "isBlindAppend": "true"
+  },
+  {
+   "operation": "OPTIMIZE",
+   "operationParameters": "{\"predicate\": \"[]\", \"auto\": \"true\", \"clusterBy\": \"[]\", \"zOrderBy\": \"[]\", \"batchId\": \"0\"}",
+   "isBlindAppend": "false"
+  },
+  {
+   "operation": "COMPUTE STATS",
+   "operationParameters": "{\"predicate\": \"[\\\"true\\\"]\", \"incremental\": \"false\", \"buildFromFooter\": \"false\"}",
+   "isBlindAppend": "false"
+  },
+  {
+   "operation": "SET TBLPROPERTIES",
+   "operationParameters": "{\"properties\": \"{\\\"delta.workloadBasedColumns.deltaFileStatistics\\\":\\\"`variant`\\\"}\"}",
+   "isBlindAppend": "true"
+  }
+ ],
+ "refused": [
+  {
+   "operation": "ADD COLUMNS",
+   "operationParameters": "{\"columns\": \"\\u2026\"}",
+   "isBlindAppend": "true"
+  },
+  {
+   "operation": "SET TBLPROPERTIES",
+   "operationParameters": "{\"properties\": \"{\\\"delta.appendOnly\\\":\\\"true\\\"}\"}",
+   "isBlindAppend": "true"
+  },
+  {
+   "operation": "CHANGE COLUMN",
+   "operationParameters": "{\"column\": \"\\u2026\"}",
+   "isBlindAppend": "true"
+  }
+ ]
+}

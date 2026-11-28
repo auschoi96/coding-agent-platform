@@ -27,6 +27,7 @@ bootstrap = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(bootstrap)
 
 ADMIN = "admin@example.invalid"
+ADMIN_ID = "4242"
 CATALOG = "kit_catalog"
 ACCOUNT = "0a1b2c3d-0000-4000-8000-00000000abcd"
 NOW = datetime(2026, 11, 22, 12, tzinfo=timezone.utc)
@@ -91,7 +92,7 @@ class Workspace:
         self.tracing = None  # the workspace's tracing config (None: it doesn't answer)
         self.warehouses = SimpleNamespace(list=lambda: [SimpleNamespace(id="wh1", name="Starter")], get=self.warehouse)
         self.well_known = well_known  # what /.well-known/databricks-config says the account is (None: it doesn't answer)
-        self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=ADMIN, groups=groups))
+        self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=ADMIN, id=ADMIN_ID, groups=groups))
         self.metastore_owner = "account users"  # an FE metastore's: every account user is a metastore admin
         self.metastores = SimpleNamespace(current=lambda: SimpleNamespace(default_catalog_name=CATALOG),
                                           summary=lambda: SimpleNamespace(owner=self.metastore_owner))
@@ -158,6 +159,7 @@ class Workspace:
         self.rule_sets: dict[str, tuple[str, list]] = {}
         self.conflicts = 0
         self.account_access_control_proxy = SimpleNamespace(get_rule_set=self.get_rule_set, update_rule_set=self.update_rule_set)
+        self.account_groups: dict[str, dict] = {}  # the account's groups, by SCIM ID, as the workspace's account-SCIM proxy answers
         self.grants: dict[tuple, set] = {}
         self.api_client = SimpleNamespace(do=self.api)
         self.uc_secrets: dict[str, SimpleNamespace] = {}
@@ -309,8 +311,41 @@ class Workspace:
             raise NotFound(f"no warehouse {id}")
         return SimpleNamespace(id=id)
 
+    def add_account_group(self, name, manager=None) -> str:
+        gid = str(9000 + len(self.account_groups))
+        self.account_groups[gid] = {"id": gid, "displayName": name, "members": []}
+        self.rule_sets[f"accounts/{ACCOUNT}/groups/{gid}/ruleSets/default"] = (
+            "g0", [GrantRule(role="roles/group.manager", principals=[f"users/{manager}"])] if manager else [])
+        return gid
+
+    def account_scim(self, method, path, query, body):
+        if "account groups" in self.refused or (method == "POST" and "account group create" in self.refused) or (
+                method == "PATCH" and "account group members" in self.refused):
+            raise PermissionDenied(f"a response body about {path}")
+        if method == "GET" and path == bootstrap.ACCOUNT_GROUPS:
+            name = re.fullmatch(r'displayName eq "(.+)"', query["filter"])[1]
+            wanted = query["attributes"].split(",")  # only what was asked for: a list read never shows members unless asked
+            return {"Resources": [{k: g[k] for k in wanted} for g in self.account_groups.values()  # SCIM's eq ignores case
+                                  if g["displayName"].lower() == name.lower()]}
+        if method == "POST":
+            assert body["schemas"] == [bootstrap.GROUP_SCHEMA] and set(body) == {"schemas", "displayName"}
+            gid = self.add_account_group(body["displayName"], manager=ADMIN)  # a workspace admin gets Manage on groups they create
+            self.writes.append(("account group", body["displayName"]))
+            return json.loads(json.dumps(self.account_groups[gid]))
+        gid = path.rsplit("/", 1)[1]
+        if method == "PATCH":
+            assert body["schemas"] == [bootstrap.PATCH_OP]
+            for op in body["Operations"]:
+                assert op["op"] == "add"
+                self.account_groups[gid]["members"] += [{**m, "$ref": f"Users/{m['value']}"} for m in op["value"]["members"]]
+            self.writes.append(("account group members", gid))
+            return None
+        return json.loads(json.dumps(self.account_groups[gid]))
+
     def api(self, method, path, query=None, body=None):
         self.api_paths.append(f"{method} {path}")
+        if path.startswith(bootstrap.ACCOUNT_GROUPS):
+            return self.account_scim(method, path, query, body)
         if path == "/api/2.2/jobs/list":
             if self.fail_jobs_list:
                 raise PermissionDenied("a response body about jobs")
@@ -873,7 +908,8 @@ def test_any_other_workspace_error_is_a_stop_and_the_rows_are_shown(ws, capsys):
 
 # PR-4a-2: the kit's identities and access.
 
-IDENTITY_STEPS = ["sp cap-ci", "sp cap-probe", "sp cap-eval", "sp cap-trial", "admins", "run as", "manages cap-eval", "grant catalog",
+IDENTITY_STEPS = ["sp cap-ci", "sp cap-probe", "sp cap-eval", "sp cap-trial", "admins", "run as", "manages cap-eval", "approvers group",
+                  "grant catalog",
                   "secrets schema",
                   "secret", "grant schema", "grant secret", "grant volume"]
 
@@ -896,7 +932,7 @@ def app(ws, name) -> str:
 
 def test_prepare_makes_the_identities_and_their_access_and_records_them(ws, kit):
     out, results = prepared(ws, kit)
-    assert [results[s] for s in IDENTITY_STEPS] == ["DONE"] * len(IDENTITY_STEPS), out["rows"]
+    assert [results[s] for s in IDENTITY_STEPS] == ["DONE"] * len(IDENTITY_STEPS) and results["approver"] == "DONE", out["rows"]
     assert results["account"] == "OK"
     ci, ev = app(ws, "cap-ci"), app(ws, "cap-eval")
     assert ws.admin_members == [ws.sps["cap-ci"][0].id]
@@ -929,7 +965,7 @@ def test_a_second_prepare_writes_nothing(ws, kit):
     writes, record = list(ws.writes), (inbox(ws) / "config/prod/identities.json").stat().st_mtime_ns
     out, results = prepared(ws, kit)
     assert ws.writes == writes and (inbox(ws) / "config/prod/identities.json").stat().st_mtime_ns == record
-    assert [results[s] for s in IDENTITY_STEPS] == ["ALREADY"] * len(IDENTITY_STEPS), out["rows"]
+    assert [results[s] for s in IDENTITY_STEPS] == ["ALREADY"] * len(IDENTITY_STEPS) and results["approver"] == "INFO", out["rows"]
 
 
 def test_check_reads_the_identities_and_writes_nothing(ws, kit):
@@ -942,6 +978,7 @@ def test_check_reads_the_identities_and_writes_nothing(ws, kit):
     writes = list(ws.writes)
     out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit))
     assert ws.writes == writes and [results[s] for s in IDENTITY_STEPS] == ["ALREADY"] * len(IDENTITY_STEPS)
+    assert results["approver"] == "INFO"
 
 
 def test_the_minted_secret_shows_nowhere(ws, kit, capsys):
@@ -1849,6 +1886,240 @@ def test_a_refused_write_of_cap_evals_rule_set_is_a_fix_too(ws, kit):
     ws.account_access_control_proxy = SimpleNamespace(get_rule_set=ws.get_rule_set, update_rule_set=refused)
     out, results = prepared(ws, kit)
     assert results["manages cap-eval"] == "FIX" and "stopped" not in results and ws.rule_sets[ev] == ("e5", [MANAGER])
+
+
+# PR-2b: the approvers account group, cap-approvers-<workspace_id>-<env>.
+
+GROUP = "cap-approvers-1234-prod"
+
+
+def test_prepare_makes_the_approvers_account_group_with_you_in_it(ws, kit):
+    out, results = prepared(ws, kit)
+    assert results["approvers group"] == "DONE" and results["approver"] == "DONE", out["rows"]
+    [gid] = ws.account_groups
+    assert ws.account_groups[gid]["displayName"] == GROUP
+    assert ws.account_groups[gid]["members"] == [{"value": ADMIN_ID, "$ref": f"Users/{ADMIN_ID}"}]
+    assert record_of(ws)["approvers_group"] == {"name": GROUP, "id": gid, "made": "created"}
+    assert ("account group", GROUP) in ws.writes and ("account group members", gid) in ws.writes
+    assert not any(p.startswith(("POST /api/2.0/preview/scim", "PATCH /api/2.0/preview/scim")) for p in ws.api_paths)  # never local
+
+
+def test_check_shows_the_group_and_membership_to_do(ws, kit):
+    prepared(ws, kit)
+    ws.account_groups.clear()
+    record = record_of(ws)
+    del record["approvers_group"]
+    (inbox(ws) / "config/prod/identities.json").write_text(json.dumps(record))
+    writes = list(ws.writes)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert results["approvers group"] == "TODO" and "approver" not in results and ws.writes == writes
+
+
+def test_an_account_that_bars_workspace_admins_gets_a_fix_and_the_run_goes_on(ws, kit):
+    ws.refused.add("account group create")
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "approvers group")
+    assert row["result"] == "FIX" and f"An account admin creates the account group {GROUP}" in row["fix"]
+    assert "approver" not in results and "stopped" not in results and results["grant catalog"] == "DONE"
+    assert "approvers_group" not in record_of(ws)
+
+
+def test_a_group_an_account_admin_made_is_adopted_only_by_its_typed_id(ws, kit):
+    gid = ws.add_account_group(GROUP, manager=ADMIN)
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "approvers group")
+    assert row["result"] == "FIX" and f"record doesn't name (ID {gid})" in row["detail"] and "stopped" not in results
+    assert "approvers_group" not in record_of(ws) and ("account group members", gid) not in ws.writes
+    out, results = prepared(ws, kit, adopt=gid)
+    assert results["approvers group"] == "ADOPTED" and results["approver"] == "DONE", out["rows"]
+    assert record_of(ws)["approvers_group"] == {"name": GROUP, "id": gid, "made": "adopted"}
+    out, results = prepared(ws, kit, adopt=gid)
+    assert results["approvers group"] == "ALREADY" and results["approver"] == "INFO"
+
+
+def test_adopting_a_group_you_dont_manage_is_a_fix(ws, kit):
+    gid = ws.add_account_group(GROUP)
+    out, results = prepared(ws, kit, adopt=gid)
+    row = next(r for r in out["rows"] if r["step"] == "approvers group")
+    assert row["result"] == "FIX" and "you don't manage" in row["detail"] and "approvers_group" not in record_of(ws)
+    assert ("account group members", gid) not in ws.writes
+
+
+def test_check_shows_a_missing_membership_to_do_and_adds_nobody(ws, kit):
+    prepared(ws, kit)
+    [gid] = ws.account_groups
+    ws.account_groups[gid]["members"] = []
+    writes = list(ws.writes)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert results["approvers group"] == "ALREADY" and results["approver"] == "TODO" and ws.writes == writes
+
+
+def test_another_admins_prepare_never_joins_a_group_with_members_and_never_blocks_install(ws, kit):
+    prepared(ws, kit)
+    [gid] = ws.account_groups
+    ws.account_groups[gid]["members"] = [{"value": "777", "$ref": "Users/777"}]  # a manager replaced the first approver
+    writes = list(ws.writes)
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "approver")
+    assert row["result"] == "INFO" and "1 direct member(s) who can approve; you're not one" in row["detail"]
+    assert ws.account_groups[gid]["members"] == [{"value": "777", "$ref": "Users/777"}] and ws.writes == writes
+
+
+def test_a_group_with_only_a_nested_group_or_an_sp_gets_its_first_person(ws, kit):
+    prepared(ws, kit)
+    [gid] = ws.account_groups
+    ws.account_groups[gid]["members"] = [{"value": "5", "$ref": "Groups/5"}, {"value": "6", "$ref": "ServicePrincipals/6"}]
+    out, results = prepared(ws, kit)
+    assert results["approver"] == "DONE" and {"value": ADMIN_ID, "$ref": f"Users/{ADMIN_ID}"} in ws.account_groups[gid]["members"]
+
+
+def test_check_mode_never_adopts(ws, kit):
+    prepared(ws, kit)
+    record = record_of(ws)
+    gid = record.pop("approvers_group")["id"]
+    (inbox(ws) / "config/prod/identities.json").write_text(json.dumps(record))
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1", adopt=gid)
+    assert results["approvers group"] == "TODO" and "approvers_group" not in record_of(ws)
+
+
+@pytest.mark.parametrize("change, says", [
+    (lambda ws, record: record["approvers_group"].update(id="1"), "the record names group 1"),
+    (lambda ws, record: ws.account_groups.clear(), "no account group of that name exists"),
+    (lambda ws, record: ws.add_account_group(GROUP), "2 account groups are named"),
+    (lambda ws, record: ws.add_account_group(GROUP.upper()), "differs from cap-approvers-1234-prod only in case"),
+])
+def test_a_record_and_an_account_that_disagree_are_a_fix_that_holds_install(ws, kit, change, says):
+    prepared(ws, kit)
+    record = record_of(ws)
+    change(ws, record)
+    (inbox(ws) / "config/prod/identities.json").write_text(json.dumps(record))
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "approvers group")
+    assert row["result"] == "FIX" and says in row["detail"] and "stopped" not in results, row
+    assert "approver" not in results
+
+
+@pytest.mark.parametrize("members, managers, says", [
+    ([{"value": "777", "$ref": "Users/777"}], [ADMIN], "1 member(s) besides you"),
+    ([], [ADMIN, "squatter@example.invalid"], "also managed by users/squatter@example.invalid"),
+])
+def test_a_group_someone_else_could_still_steer_is_never_adopted(ws, kit, members, managers, says):
+    gid = ws.add_account_group(GROUP)
+    ws.account_groups[gid]["members"] = members
+    ws.rule_sets[f"accounts/{ACCOUNT}/groups/{gid}/ruleSets/default"] = (
+        "g0", [GrantRule(role="roles/group.manager", principals=[f"users/{m}" for m in managers])])
+    out, results = prepared(ws, kit, adopt=gid)
+    row = next(r for r in out["rows"] if r["step"] == "approvers group")
+    assert row["result"] == "FIX" and says in row["detail"] and "approvers_group" not in record_of(ws), row
+    assert ("account group members", gid) not in ws.writes
+
+
+def test_a_rule_set_you_cant_read_means_you_dont_manage_it(ws, kit):
+    gid = ws.add_account_group(GROUP, manager=ADMIN)
+    get = ws.get_rule_set
+
+    def refused(name, etag):
+        if "/groups/" in name:
+            raise PermissionDenied("a response body")
+        return get(name, etag)
+
+    ws.account_access_control_proxy = SimpleNamespace(get_rule_set=refused, update_rule_set=ws.update_rule_set)
+    out, results = prepared(ws, kit, adopt=gid)
+    row = next(r for r in out["rows"] if r["step"] == "approvers group")
+    assert row["result"] == "FIX" and "you don't manage" in row["detail"] and "approvers_group" not in record_of(ws)
+
+
+def test_an_unexpected_answer_to_the_add_is_a_fix_naming_its_class(ws, kit, monkeypatch):
+    scim = ws.account_scim
+
+    def broken(method, path, query, body):
+        if method == "PATCH":
+            raise InternalError("a response body that must not be shown")
+        return scim(method, path, query, body)
+
+    monkeypatch.setattr(ws, "account_scim", broken)
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "approver")
+    assert row["result"] == "FIX" and "answered InternalError when adding you" in row["detail"] and "stopped" not in results
+    assert "response body" not in json.dumps(out["rows"])
+
+
+def test_adopting_a_group_with_only_you_in_it(ws, kit):
+    gid = ws.add_account_group(GROUP, manager=ADMIN)
+    ws.account_groups[gid]["members"] = [{"value": ADMIN_ID, "$ref": f"Users/{ADMIN_ID}"}]
+    out, results = prepared(ws, kit, adopt=gid)
+    assert results["approvers group"] == "ADOPTED" and results["approver"] == "INFO" and ("account group members", gid) not in ws.writes
+
+
+def test_the_group_already_recorded_names_its_other_managers(ws, kit):
+    prepared(ws, kit)
+    [gid] = ws.account_groups
+    name = f"accounts/{ACCOUNT}/groups/{gid}/ruleSets/default"
+    ws.rule_sets[name] = ("g1", ws.rule_sets[name][1] + [GrantRule(role="roles/group.manager", principals=["users/other@example.invalid"])])
+    out, results = prepared(ws, kit)
+    assert "also managed by users/other@example.invalid" in next(r["detail"] for r in out["rows"] if r["step"] == "approvers group")
+
+
+def test_an_unexpected_answer_from_the_proxy_is_a_fix_naming_its_class(ws, kit, monkeypatch):
+    def broken(method, path, query, body):
+        raise InternalError("a response body that must not be shown")
+
+    monkeypatch.setattr(ws, "account_scim", broken)
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "approvers group")
+    assert row["result"] == "FIX" and "answered InternalError" in row["detail"] and "response body" not in json.dumps(out["rows"])
+
+
+def test_a_create_that_returns_no_id_is_a_fix(ws, kit, monkeypatch):
+    scim = ws.account_scim
+    monkeypatch.setattr(ws, "account_scim", lambda m, p, q, b: {} if m == "POST" else scim(m, p, q, b))
+    out, results = prepared(ws, kit)
+    row = next(r for r in out["rows"] if r["step"] == "approvers group")
+    assert row["result"] == "FIX" and "its ID wasn't returned" in row["detail"] and "approvers_group" not in record_of(ws)
+
+
+def test_install_waits_for_a_group_fix_and_remove_doesnt(ws, kit):
+    installed_for_removal(ws, kit)
+    record = record_of(ws)
+    record["approvers_group"]["id"] = "1"
+    (inbox(ws) / "config/prod/identities.json").write_text(json.dumps(record))
+    out, results = remove_run(ws, kit)
+    assert results["approvers group"] == "FIX" and ws.run_now_params[-1] == bootstrap.REMOVE_DRY and "stopped" not in results
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table=INSTALL_TRACE)
+    assert results["stopped"] == "STOP" and "approvers group" in out["rows"][-1]["detail"]
+
+
+@pytest.mark.parametrize("refused, step", [("account groups", "approvers group"), ("account group members", "approver")])
+def test_a_refused_read_or_member_change_is_a_fix(ws, kit, refused, step):
+    if refused == "account group members":
+        ws.add_account_group(GROUP, manager=ADMIN)
+        gid = next(iter(ws.account_groups))
+        ws.refused.add(refused)
+        out, results = prepared(ws, kit, adopt=gid)
+    else:
+        ws.refused.add(refused)
+        out, results = prepared(ws, kit)
+    assert results[step] == "FIX" and "stopped" not in results, out["rows"]
+    says = "can't read or make account groups" if step == "approvers group" else "can't change"
+    assert says in next(r["detail"] for r in out["rows"] if r["step"] == step)
+
+
+def test_a_member_that_doesnt_show_after_the_add_stops_the_run(ws, kit, monkeypatch):
+    scim = ws.account_scim
+
+    def drops(method, path, query, body):
+        answer = scim(method, path, query, body)
+        if method == "PATCH":
+            ws.account_groups[path.rsplit("/", 1)[1]]["members"] = []
+        return answer
+
+    monkeypatch.setattr(ws, "account_scim", drops)
+    out, results = prepared(ws, kit)
+    assert results["stopped"] == "STOP" and "its members don't show you" in out["rows"][-1]["detail"]
+
+
+def test_removal_names_the_approvers_group():
+    assert "the approvers account group cap-approvers-<workspace_id>-<env>" in bootstrap.REMOVAL_LEAVES
 
 
 # Check 3 on a re-run (PR-4a-6): bundles/core's schemas, cap-ci's, left out when this environment's install record exists.

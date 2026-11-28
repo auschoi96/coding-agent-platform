@@ -27,6 +27,11 @@
 # MAGIC   - cap-ci gets `servicePrincipal.manager` on cap-eval, whose rule set Terraform takes over;
 # MAGIC   - cap-ci gets its grants on the catalog, read access to the `releases` and `changes` volumes, and read and write on `inputs`.
 # MAGIC - **`<catalog>.cap_secrets`:** it holds cap-trial's OAuth secret, minted straight into it and shown nowhere, which cap-eval can read.
+# MAGIC - **The approvers group:** the account group `cap-approvers-<workspace_id>-<env>`, with you as its first direct member. Its direct
+# MAGIC   members approve this environment's change sets (PR-2b). Unity Catalog grants nothing to a workspace-local group, so it's an
+# MAGIC   account group, made through this workspace; you get Manage on it, and only you, its other managers and account admins change who's
+# MAGIC   in it. If your account doesn't let workspace admins make account groups, an account admin makes it (that exact name), empty, with
+# MAGIC   Manage for you only; type its ID into **adopt**. Approval is single-person for now: whoever drafts a change can approve it.
 # MAGIC - **The grants a metastore admin makes** (quickstart step 1), each only if it's missing: cap-ci reads `system.ai_gateway`,
 # MAGIC   `system.billing` and the trace table you type in **trace_table**, and you read `system.lakeflow`. A grant you can't make is shown
 # MAGIC   with the command for whoever can. A trace table in another catalog waits for **confirm**: the kit's views copy its prompts and
@@ -117,6 +122,14 @@ SERVICE_PRINCIPALS = ["cap-ci", "cap-probe", "cap-eval", "cap-trial"]
 CI_CATALOG_GRANTS = ["USE_CATALOG", "USE_SCHEMA", "CREATE_SCHEMA", "MANAGE"]  # dev's, read 2026-11-22
 RUN_AS_ROLE = "roles/servicePrincipal.user"
 MANAGER_ROLE = "roles/servicePrincipal.manager"
+# PR-2b: the account group whose direct members approve this environment's change sets. Unity Catalog grants nothing to a workspace-
+# local group, so it's an account group, made through the workspace's proxy to the account SCIM API, and named with the workspace ID,
+# since account group names are account-wide. 2b-1b's Terraform grants it the approvals table by this name.
+APPROVERS = "cap-approvers-{workspace_id}-{env}"
+ACCOUNT_GROUPS = "/api/2.0/account/scim/v2/Groups"
+GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
+PATCH_OP = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+GROUP_MANAGER = "roles/group.manager"
 SECRET_DAYS, SECRET_WARN_DAYS = 90, 14
 ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # cap-deploy's, which is infra/terraform/workspace's
 ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -532,6 +545,133 @@ def sp_role(client, account: str, sp: dict, sp_name: str, role: str, principal: 
     raise Stop(f"{sp_name}'s rule set changed three times while this step ran: run prepare again")
 
 
+def group_managers(client, account: str, group_id: str) -> list[str] | None:
+    """The principals holding Manage on an account group, from its rule set (a workspace admin gets it on the groups they create; an
+    account admin manages every group without a rule), or None when the rule set can't be read."""
+    try:
+        current = client.account_access_control_proxy.get_rule_set(name=f"accounts/{account}/groups/{group_id}/ruleSets/default",
+                                                                    etag="")
+    except (PermissionDenied, NotFound):
+        return None
+    return sorted({p for r in current.grant_rules or [] if r.role == GROUP_MANAGER for p in r.principals or []})
+
+
+def group_members(client, group_id: str) -> list[dict]:
+    """An account group's direct members, read by its ID (as cap-deploy reads them at apply), not from a filtered list."""
+    return list((client.api_client.do("GET", f"{ACCOUNT_GROUPS}/{group_id}") or {}).get("members") or [])
+
+
+def approvers_group(client, me, account: str, env: str, write: bool, adopt: set[str], record: dict, save, rows: list) -> None:
+    """PR-2b: the account group cap-approvers-<workspace_id>-<env>, whose direct members may approve this environment's change sets,
+    with the admin running prepare as its first member (an empty group would mean no change could ever apply). Only a group with no
+    direct user member gets the admin added: after that, who approves is its managers' choice, so another admin's prepare never joins
+    it, and a removal stands. A group with members is an INFO row, whoever runs, so it never blocks install. Created through the
+    workspace's proxy to the account SCIM API, recorded by its SCIM ID in identities.json (cap-deploy reads its members by that ID,
+    never by name), and not assigned to the workspace, so it gives no workspace access.
+
+    An account that doesn't let workspace admins create account groups gets a FIX row: an account admin creates it, and the admin
+    adopts it by typing its ID. Adopting needs Manage on it, and a group with members or managers besides the admin isn't adopted: its
+    name is predictable, so someone else could have made it and kept a say in who approves. Every other problem is a FIX row too, never
+    a stop, so remove, which doesn't need the group, still runs; install and reopen wait for it (not_ready)."""
+    name = APPROVERS.format(workspace_id=client.get_workspace_id(), env=env)
+    mine = record.get("approvers_group")
+    made_by_admin = (f"An account admin creates the account group {name} (account console, User management, Groups) with no members, "
+                     "and gives you Manage on it, and no one else; then type its ID in the adopt widget and run prepare again.")
+
+    def fix(detail: str, how: str) -> None:
+        step(rows, "approvers group", "FIX", detail, how)
+
+    try:
+        listed = (client.api_client.do("GET", ACCOUNT_GROUPS, query={"filter": f'displayName eq "{name}"',
+                                                                    "attributes": "id,displayName"}) or {}).get("Resources") or []
+        found = [g for g in listed if g.get("displayName") == name]  # SCIM's eq is case-insensitive; the kit's name is exact
+        if len(found) != len(listed):
+            return fix(f"an account group whose name differs from {name} only in case exists, so {name} can't be made", "An account "
+                       "admin renames or deletes it, then run prepare again.")
+        if len(found) > 1:
+            return fix(f"{len(found)} account groups are named {name} (IDs {', '.join(str(g.get('id')) for g in found)})",
+                       "Delete or rename all but the kit's, then run prepare again.")
+        if found:
+            gid = str(found[0].get("id"))
+            if mine and str(mine.get("id")) == gid:
+                others = [p for p in group_managers(client, account, gid) or [] if p != f"users/{me.user_name}"]
+                step(rows, "approvers group", "ALREADY", f"{name}, ID {gid}" + (f"; also managed by {', '.join(others)}" if others else ""))
+            elif mine:
+                return fix(f"the record names group {mine.get('id')} as {name}, and the account's {name} is {gid}",
+                           "Fix the record or the account, then run prepare again.")
+            elif gid in adopt:
+                managers = group_managers(client, account, gid)
+                if managers is None or f"users/{me.user_name}" not in managers:
+                    return fix(f"{name} (ID {gid}) is an account group you don't manage, so you couldn't add approvers to it",
+                               "An account admin gives you Manage on it (its Permissions tab), then run prepare again.")
+                others = [p for p in managers if p != f"users/{me.user_name}"]
+                members = [str(m.get("value")) for m in group_members(client, gid) if str(m.get("value")) != str(me.id)]
+                if others or members:
+                    return fix(f"{name} (ID {gid}) has {len(members)} member(s) besides you and is also managed by "
+                               f"{', '.join(others) or 'no one else'}: whoever made it would keep a say in who approves",
+                               "An account admin removes the other members and managers (or deletes it and makes it again, empty), "
+                               "then run prepare again.")
+                if not write:
+                    step(rows, "approvers group", "TODO", f"{name}, ID {gid}", "Run with mode prepare to adopt it.")
+                    return
+                record["approvers_group"] = {"name": name, "id": gid, "made": "adopted"}
+                save()
+                step(rows, "approvers group", "ADOPTED", f"{name}, ID {gid}, as you typed in the adopt widget")
+            else:
+                return fix(f"an account group named {name} exists that this install's record doesn't name (ID {gid}): someone else's, "
+                           "or one a lost answer left behind", "If it's this install's, made empty by an account admin or by an "
+                           "earlier prepare, type that ID in the adopt widget and run again; if not, have it renamed.")
+        elif mine:
+            return fix(f"the record names group {mine.get('id')} as {name}, and no account group of that name exists: it was deleted "
+                       "or renamed", "Remove approvers_group from the record to create a new one, then run prepare again.")
+        elif not write:
+            step(rows, "approvers group", "TODO", f"{name} doesn't exist yet", "Run with mode prepare: it creates it.")
+            return
+        else:
+            try:
+                made = client.api_client.do("POST", ACCOUNT_GROUPS, body={"schemas": [GROUP_SCHEMA], "displayName": name}) or {}
+            except PermissionDenied:
+                return fix(f"this account doesn't let workspace admins create account groups, so {name} wasn't made", made_by_admin)
+            gid = str(made.get("id") or "")
+            if not gid:
+                return fix(f"the account group {name} was created and its ID wasn't returned",
+                           "Find it in the account console, type its ID in the adopt widget and run prepare again.")
+            record["approvers_group"] = {"name": name, "id": gid, "made": "created"}
+            save()
+            step(rows, "approvers group", "DONE", f"created {name}, ID {gid}")
+        people = [m for m in group_members(client, gid) if str(m.get("$ref") or "").startswith("Users/")]
+    except PermissionDenied:
+        return fix(f"you can't read or make account groups through this workspace, so {name} isn't known", "Change sets need it, "
+                   "and cap-deploy reads it the same way: ask an account admin whether workspace admins may use the account groups API "
+                   "here.")
+    except DatabricksError as error:  # its class only: an SDK error's text can carry a response body
+        return fix(f"the account groups API answered {type(error).__name__} for {name}", "Run prepare again; if it persists, an "
+                   "account admin checks the group.")
+    if people:
+        mine = any(str(m.get("value")) == str(me.id) for m in people)
+        step(rows, "approver", "INFO", f"{name} has {len(people)} direct member(s) who can approve; you're {'' if mine else 'not '}one",
+             "" if mine else "Whoever manages the group adds you, if you're to approve change sets.")
+        return
+    if not write:
+        step(rows, "approver", "TODO", f"{name} has no direct member who can approve yet", "Run with mode prepare: it adds you.")
+        return
+    try:
+        client.api_client.do("PATCH", f"{ACCOUNT_GROUPS}/{gid}", body={
+            "schemas": [PATCH_OP], "Operations": [{"op": "add", "value": {"members": [{"value": str(me.id)}]}}]})
+        members = group_members(client, gid)
+    except PermissionDenied:
+        step(rows, "approver", "FIX", f"you can't change {name}'s members", "Whoever manages it (its creator, a holder of Manage on it, "
+             "or an account admin) adds you as a member.")
+        return
+    except DatabricksError as error:  # its class only, as in the lookup
+        step(rows, "approver", "FIX", f"the account groups API answered {type(error).__name__} when adding you to {name}",
+             "Run prepare again; if it persists, whoever manages the group adds you.")
+        return
+    if not any(str(m.get("value")) == str(me.id) for m in members):
+        raise Stop(f"you were added to {name}, and its members don't show you: run prepare again")
+    step(rows, "approver", "DONE", f"added you to {name}: you can approve this environment's change sets")
+
+
 def run_as_rule(client, account: str, ci: dict, admin: str, write: bool, rows: list) -> None:
     """The admin's servicePrincipal.user on cap-ci, so the admin can submit a run as cap-ci: in 4a, the admin's run_as is the approval
     (plan, "PR-2 splits"), until PR-2b's approvals table. The principal is users/<email>, as dev's Terraform applies it on cap-eval's
@@ -727,6 +867,7 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
         save()  # a found membership is recorded too
     run_as_rule(client, account, ci, me.user_name, write, rows)
     eval_manager_rule(client, account, ci, sps["cap-eval"], write, rows)
+    approvers_group(client, me, account, env, write, adopt, record, save, rows)
     grant(client, "catalog", catalog, ci["application_id"], "cap-ci", CI_CATALOG_GRANTS, write, rows)
     if admin_schema(client, catalog, SECRETS, me.user_name, write, rows, "secrets schema"):
         secret = trial_secret(client, catalog, sps["cap-trial"], write, rows, token_check, now)
@@ -1586,7 +1727,8 @@ def remove_word(env: str, release: str, dry_run: int) -> str:
 
 
 # What a removal leaves, and who removes it (the playbook's manual steps, PR-6): shown after every removal.
-REMOVAL_LEAVES = ("the kit's four service principals and their secrets, and cap_secrets; cap_ops with its volumes releases, inputs and "
+REMOVAL_LEAVES = ("the kit's four service principals and their secrets, and cap_secrets; the approvers account group "
+                  "cap-approvers-<workspace_id>-<env> (its manager or an account admin deletes it); cap_ops with its volumes releases, inputs and "
                   "changes (the stored releases and your inputs, the applied inputs, the change sets); the "
                   "Job cap-deploy-<env>; cap-ci in admins, and its catalog grants (USE_CATALOG, USE_SCHEMA, CREATE_SCHEMA, MANAGE); "
                   "cap-eval's rule set (cap-ci as its manager); cap-ci's grants on system.ai_gateway, system.billing and the trace table; "
@@ -1811,7 +1953,7 @@ def make_widgets(dbutils, client) -> None:
     dbutils.widgets.text("release", "", "Release anchor (the SHA-256 on the release page)")
     dbutils.widgets.text("env", "prod", "Environment name")
     dbutils.widgets.text("account", "", "Account ID (only if the notebook asks)")
-    dbutils.widgets.text("adopt", "", "Adopt these existing SPs (application IDs, comma-separated)")
+    dbutils.widgets.text("adopt", "", "Adopt these existing SPs or approvers group (application IDs or the group's ID, comma-separated)")
     dbutils.widgets.text("warehouse", "", "SQL warehouse ID for the kit's views and alerts")
     dbutils.widgets.text("developers", "", "Developers: an account group or a user (default: you)")
     dbutils.widgets.text("trace_table", "", "Trace table the kit's views read (catalog.schema.table)")
