@@ -2091,9 +2091,10 @@ narrow exception to "the account layer is plan/validate only", for this one grou
 - **`table_problems`:**
   - Unity Catalog's table ID, and the Delta log's `io.unitycatalog.tableId`, match the pinned ID;
   - appendOnly and enableRowTracking are `true`, `delta.autoOptimize.autoCompact` is `false`, and `delta.rowTrackingSuspended` is
-    absent. autoCompact is off by the owner's decision: auto compaction would write its own OPTIMIZE after each approval, in a shape
-    not seen on a cap-ci table, and an unseen shape would stop every apply until a kit release. On a table of a few rows it costs
-    nothing. 2b-1b's Terraform sets it in the creating commit;
+    absent. autoCompact is off by the owner's decision, and the verifier corrected the reason. Auto compaction's OPTIMIZE has names
+    already allowed. Off means fewer rewrites, so fewer removed files and an idle VACUUM, and no OPTIMIZE after each approval as
+    background compaction reaches warehouse INSERTs. It costs nothing on a table of a few rows. 2b-1b's Terraform sets it in the
+    creating commit. A session setting can force compaction on classic compute, but its OPTIMIZE still has allowed names;
   - `logRetentionDuration` is at least 3650 days, in the forms Delta writes (days, hours, weeks). Anything else is refused, naming the
     property.
 - **`history_problems`:**
@@ -2146,17 +2147,17 @@ narrow exception to "the account layer is plan/validate only", for this one grou
 | `VACUUM START` (defaultRetentionMillis, retentionCheckEnabled), `VACUUM END` (status) | 1 each | the admin, on the spike | allowed |
 
 - **Not seen, so refused until a release adds it:**
-  - predictive optimization's own VACUUM (its principal, maybe other parameters) and its clustering (`CLUSTER BY`). Dev's tables
-    show `clusterByAuto: true`, and no such commit yet;
+  - predictive optimization's own OPTIMIZE and VACUUM, if their parameter names differ from the ones above, and its clustering
+    (`CLUSTER BY`). With auto compaction off, its OPTIMIZE is the likeliest next maintenance commit. Dev's tables show
+    `clusterByAuto: true`, and no such commit yet;
   - a VACUUM with `RETAIN`, which adds `specifiedRetentionMillis`.
 
   A refusal fails closed, naming the commit.
 - **VACUUM can't move an approval:** it deletes only data files the latest version doesn't use, after the retention. It never rewrites
   a row or touches the log, and the checks read the log and the version the history just named. The only VACUUM that could break that
   read (RETAIN below the retention, with the check off) carries `specifiedRetentionMillis`, which is refused (the verifier).
-- **The auto compaction above runs as the writer.** On the approvals table that's the approver, so the author check reads the row's
-  own commit, which must be a `WRITE`.
-- **OPTIMIZE keeps a row's commit version** (proved on the spike, below: 1, 2, 2 before and after).
+- **An OPTIMIZE, whether manual, auto or predictive optimization's, keeps each row's commit version** (proved on the spike, below:
+  1, 2, 2 before and after). The author check reads the row's own commit, which must be a `WRITE`, never the OPTIMIZE's.
 - **Commit times** came back as `2026-11-28T05:12:12.000Z`, with a zone.
 
 **cap-ci's reads, run on dev (2026-11-28, `~/.cap-dev/scripts/api-ci.sh`, read only):**
@@ -2345,5 +2346,5 @@ group).** Helpers: `~/.cap-dev/tmp/m17/pr2b1/hst-proof.sh` and `dev-approvers-gr
 - **The table's ID** is pinned in the install record, by bootstrap after its Terraform stage or by an older install's first apply.
 - **To decide (the verifier):** what unblocks a history the check refuses, say predictive optimization's own VACUUM if its
   parameters differ from the spike's, or anyone's VACUUM with RETAIN, since the fix needs an approved apply. Also which release's
-  `approvals.py` judges an approval: the tree release's runs at apply, and releases are trusted, anchor-checked code. (Auto
-  compaction is off, by the owner's decision, so its OPTIMIZE never reaches the history.)
+  `approvals.py` judges an approval: the tree release's runs at apply, and releases are trusted, anchor-checked code. Auto
+  compaction is off, so predictive optimization's own OPTIMIZE is the likeliest unseen commit.

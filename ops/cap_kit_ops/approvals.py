@@ -12,7 +12,8 @@ The history rule (S-D's rule 3, as the owner refined it): version 0 is the table
 commit is either an append (WRITE, mode Append) or maintenance this kit has seen the platform write, keyed on the operation and its
 parameter names, never on who ran it. The list is dev's real history (2026-11-28, cap_evals' three append-only tables, read as cap-ci;
 docs/evidence/m17-cap-deploy.md, "PR-2b-1"):
-- OPTIMIZE (auto, batchId, clusterBy, predicate, zOrderBy): auto compaction after an append, run as the writer;
+- OPTIMIZE (auto, batchId, clusterBy, predicate, zOrderBy): auto compaction after an append, run as the writer, or a manual one (the
+  spike); either keeps each row's commit version, proved on the spike;
 - COMPUTE STATS (buildFromFooter, incremental, predicate): predictive optimization's statistics;
 - SET TBLPROPERTIES of delta.workloadBasedColumns.deltaFileStatistics alone: predictive optimization's, just before its statistics;
 - VACUUM START (defaultRetentionMillis, retentionCheckEnabled) and VACUUM END (status): harness-sandbox-test's VACUUM spike
@@ -36,8 +37,9 @@ APPROVAL_HOURS = 24
 FUTURE_SECONDS = 300  # a commit this far ahead of cap-deploy's clock is clock skew; further is refused
 LOG_RETENTION_DAYS = 3650
 BOUND = ("change_id", "env", "base_release", "base_inputs", "tree_release", "tree_inputs", "envelope_sha256")
-# autoCompact off (the owner, 2026-11-28): auto compaction would write its own OPTIMIZE after each approval, in a shape not yet seen on
-# a cap-ci table, and an unseen shape stops every apply until a kit release. On a table of a few rows it costs nothing.
+# autoCompact off (the owner, 2026-11-28): fewer rewrites, so fewer removed files and an idle VACUUM, and no OPTIMIZE after each
+# approval as background compaction reaches warehouse INSERTs. Its OPTIMIZE has names already allowed; what's left is predictive
+# optimization's own maintenance, whose shape isn't seen yet. On a table of a few rows it costs nothing.
 REQUIRED = {"delta.appendOnly": "true", "delta.enableRowTracking": "true", "delta.autoOptimize.autoCompact": "false"}
 SUSPENDED = "delta.rowTrackingSuspended"
 RETENTION = "delta.logRetentionDuration"
@@ -62,8 +64,7 @@ def retention_days(value: str | None) -> float | None:
 
 def table_problems(table_id: str | None, properties: dict, pinned: str) -> list[str]:
     """The table cap-deploy reads is the one the install pinned, and still append-only, row-tracked, not auto-compacted and keeping
-    its log: `table_id`
-    is Unity Catalog's, `properties` DESCRIBE DETAIL's (Delta's own, which carry Unity Catalog's ID too)."""
+    its log: `table_id` is Unity Catalog's, `properties` DESCRIBE DETAIL's (Delta's own, which carry Unity Catalog's ID too)."""
     found = []
     if table_id != pinned:
         found.append(f"{TABLE} is table {table_id}, and the install pinned {pinned}: it was dropped and made again, so its history "
