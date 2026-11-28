@@ -38,6 +38,17 @@ run "minimal_file_plans_with_the_old_defaults" {
     local.kit.eval_client_id, local.kit.trial_client_id])))) == 0
     error_message = "The kit's SPs have their own catalog grants, so catalog_users leaves them out."
   }
+  assert {
+    condition     = local.approvers_group == "cap-approvers-${local.kit.workspace_id}-dev" && contains(output.catalog_users, local.approvers_group)
+    error_message = "The approvers group is the account group cap-approvers-<workspace_id>-<env> (account group names are account-wide), and needs USE_CATALOG to insert approvals."
+  }
+  assert {
+    condition = databricks_sql_table.change_approvals.properties == tomap({
+      "delta.appendOnly" = "true", "delta.enableRowTracking" = "true", "delta.autoOptimize.autoCompact" = "false",
+      "delta.logRetentionDuration" = "interval 3650 days"
+    }) && databricks_grant.change_approvals.principal == local.approvers_group
+    error_message = "change_approvals_v1 is created append-only, row-tracked, not auto-compacted and keeping its log 3650 days: approvals.REQUIRED and LOG_RETENTION_DAYS refuse it otherwise, for good. The approvers group is the grant's principal."
+  }
 }
 
 run "full_file_plans_with_its_values" {

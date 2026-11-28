@@ -169,9 +169,11 @@ Manager role; the catalog's owner or a metastore admin for any grant you don't h
 
 **Changes, costs, undo:** creates the service principals `cap-ci`, `cap-probe`, `cap-eval` and `cap-trial` (plus any optional ones),
 appends their IDs to `~/cap-values.sh`, grants `cap-ci` four privileges on the kit catalog, adds it to `admins`, makes it a manager
-of `cap-eval`, and keeps `cap-trial`'s secret in a schema `cap_secrets` that you own, readable by `cap-eval`. No compute runs. Undo:
+of `cap-eval`, keeps `cap-trial`'s secret in a schema `cap_secrets` that you own, readable by `cap-eval`, and creates the approvers
+account group `cap-approvers-$KIT_WORKSPACE_ID-$KIT_ENV` with you in it. No compute runs. Undo:
 `databricks service-principals delete <id>`, the grants with `"remove"` in place of `"add"`, `databricks secrets-uc delete-secret
-$KIT_CATALOG.cap_secrets.cap_trial_oauth` and `databricks schemas delete $KIT_CATALOG.cap_secrets`, and the UI changes reversed.
+$KIT_CATALOG.cap_secrets.cap_trial_oauth` and `databricks schemas delete $KIT_CATALOG.cap_secrets`, `databricks api delete
+/api/2.0/account/scim/v2/Groups/$CAP_APPROVERS_ID`, and the UI changes reversed.
 After step 4, `cap-eval`'s rule set belongs to Terraform, so take the Manager role back there, not in the UI.
 
 **Done when** (read-only, your profile; each line prints `true` or a value):
@@ -186,6 +188,7 @@ echo "cap-ci reads the trace table: $(databricks grants get-effective table $KIT
 echo "cap-ci in admins: $(G=$(databricks groups list --filter 'displayName eq "admins"' -o json | jq -r '.[0].id'); databricks groups get "$G" -o json | jq --arg id "$CAP_CI_ID" '[.members[]?.value] | index($id) != null')"
 echo "cap-ci is a Manager of cap-eval: $(databricks api get "/api/2.0/preview/accounts/access-control/rule-sets?name=accounts/$KIT_ACCOUNT_ID/servicePrincipals/$CAP_EVAL_APP_ID/ruleSets/default&etag=" -o json | jq --arg p "servicePrincipals/$CAP_CI_APP_ID" '[.grant_rules[]? | select(.role == "roles/servicePrincipal.manager") | .principals[]] | index($p) != null')"
 echo "cap-eval reads cap-trial's secret: $(databricks grants get secret $KIT_CATALOG.cap_secrets.cap_trial_oauth -o json | jq --arg p "$CAP_EVAL_APP_ID" '[.privilege_assignments[]? | select(.principal == $p) | .privileges[]?] | index("READ_SECRET") != null')"
+echo "you approve change sets: $(databricks api get "/api/2.0/account/scim/v2/Groups/$CAP_APPROVERS_ID" -o json | jq --arg n "cap-approvers-$KIT_WORKSPACE_ID-$KIT_ENV" --arg me "$(databricks current-user me -o json | jq -r .id)" '.displayName == $n and ([.members[]? | select(.["$ref"] == "Users/" + $me)] | length == 1)')"
 ```
 The last two match by ID, not name: two installs in one account can each have a `cap-ci`. The rule-set read is a GET; it works with a workspace
 profile.
@@ -288,6 +291,26 @@ their lines from the file. Then:
   the first line minted: delete it (`databricks service-principal-secrets-proxy delete $CAP_TRIAL_ID <secret id>`) before trying again.
   `USE_SCHEMA` also lets `cap-eval` see the other secrets' names and metadata in the schema, but not their values. The grants are
   permanent: every eval run reads this secret.
+
+- **Create the approvers group.** Its direct members approve this environment's change sets, and step 4 grants it the approvals table
+  (`cap_obs.change_approvals_v1`), so it must exist first. Unity Catalog grants nothing to a workspace-local group, so it's an account
+  group, created through the workspace (a workspace admin may, and gets Manage on it), and named with the workspace ID, since account
+  group names are account-wide. It isn't added to the workspace, so it gives no workspace access:
+  ```bash
+  source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
+  G=$(databricks api post /api/2.0/account/scim/v2/Groups --json "{\"schemas\": [\"urn:ietf:params:scim:schemas:core:2.0:Group\"], \"displayName\": \"cap-approvers-$KIT_WORKSPACE_ID-$KIT_ENV\"}" -o json | jq -r .id)
+  ME=$(databricks current-user me -o json | jq -r .id)
+  [ -n "$G" ] && [ "$G" != null ] && databricks api patch "/api/2.0/account/scim/v2/Groups/$G" --json "{\"schemas\": [\"urn:ietf:params:scim:api:messages:2.0:PatchOp\"], \"Operations\": [{\"op\": \"add\", \"value\": {\"members\": [{\"value\": \"$ME\"}]}}]}" \
+    && echo "export CAP_APPROVERS_ID=$G" >> ~/cap-values.sh && source ~/cap-values.sh && echo $CAP_APPROVERS_ID
+  ```
+  The last line prints the group's ID, or nothing when the create failed:
+  - **A permission error** means your account doesn't let workspace admins create account groups. An account admin creates
+    `cap-approvers-<workspace ID>-<env>` in the account console (User management > Groups), adds you, and gives you Manage on it; then
+    put its ID in `~/cap-values.sh` as `CAP_APPROVERS_ID`.
+  - **"already exists"** means it was made before. If it's this install's (a re-run, or the account admin's), find its ID with
+    `databricks api get "/api/2.0/account/scim/v2/Groups?filter=displayName%20eq%20%22cap-approvers-$KIT_WORKSPACE_ID-$KIT_ENV%22&attributes=id,displayName"`,
+    put it in `~/cap-values.sh` as `CAP_APPROVERS_ID`, and check the Done when line. If not, have it renamed. Approval is single-person for now (gap 83): whoever drafts a change can
+  approve it. Its creator, holders of Manage on it and account admins change who's in it.
 
 **Check:** every line of Done when prints `true` (the Manager line can't be `true` until its UI step is done). A `false` names the missing
 step; the usual ones are the admins membership of the wrong `cap-ci` (compare IDs, not names) and a Manager grant made to the other one.
@@ -612,6 +635,16 @@ echo "developer volume (if you're in KIT_DEVELOPERS): $(databricks fs ls dbfs:/V
 **Check:** the second plan exits 0 (in the cap-ci terminal, above). The first line prints `true` once the config is published. The
 developer-volume line matters only if you're in `KIT_DEVELOPERS`: that's who can read the volume developers' machines install from (step 8).
 
+**The approvals table is create-only.** Terraform never changes `cap_obs.change_approvals_v1` after it creates it. An update would
+alter it, and cap-deploy would then refuse every approval for good. Two rules follow:
+- **If a plan shows any action on `databricks_sql_table.change_approvals` other than a create, don't apply it.** The kit's CI fails
+  such a plan.
+- **If Terraform state is lost, import the table before any apply,** as with the eval tables (`infra/terraform/workspace/README.md`):
+  `terraform import databricks_sql_table.change_approvals $KIT_CATALOG.cap_obs.change_approvals_v1`. A lost-state plan shows a create,
+  which empties the table with `CREATE OR REPLACE`. The table keeps its ID, so the pin still matches, but its history then shows that
+  commit after version 0, and cap-deploy refuses every approval. That fails closed, and the approvals in it are gone. Re-pinning can't
+  clear it: the recovery is dropping the table and letting Terraform create it again (a new ID and history), then the admin's re-pin.
+
 ## 5. Deploy `bundles/telemetry` and `bundles/evals` as `cap-ci`
 Telemetry reads the usage views from step 4. Skip the second command if you don't want the eval Jobs, or if pre-flight check 10 found no
 Sandboxes. The evals deploy first builds one wheel with `python3` (3.9 or later; standard library only) from `evals/harbor` and the files
@@ -933,7 +966,7 @@ Export anything you want to keep first. Without MDM, have each developer remove 
 
 Work backwards through the install, in the `cap-ci` terminal from step 3. For step 2 below, also set `PGPASSWORD`, `PG_CONN_STR`,
 `TF_VAR_ci_client_secret` and `TF_VAR_environment` as in step 4. A plain destroy doesn't remove everything: Terraform protects the
-coding-agent config (it has no delete API, gap 1), the four eval tables and the command center's two feed tables, and `bundles/core` protects the state project.
+coding-agent config (it has no delete API, gap 1), the four eval tables, the command center's two feed tables and the approvals table, and `bundles/core` protects the state project.
 
 1. **Evals and telemetry:**
    ```bash
@@ -945,7 +978,7 @@ coding-agent config (it has no delete API, gap 1), the four eval tables and the 
    terraform -chdir=infra/terraform/workspace state rm restful_resource.coding_agent_config databricks_group_member.ci_admin \
      databricks_grant.catalog_ci databricks_grant.obs_ci databricks_grant.gateway_ci databricks_grant.evals_ci \
      databricks_sql_table.harbor_trials databricks_sql_table.harbor_gate_results databricks_sql_table.harbor_integrity databricks_sql_table.harbor_quality \
-     databricks_sql_table.ci_runs databricks_sql_table.secret_expiry
+     databricks_sql_table.ci_runs databricks_sql_table.secret_expiry databricks_sql_table.change_approvals
    terraform -chdir=infra/terraform/workspace destroy
    ```
    The destroy looks the command center app up by name, so it comes before the app's; if the app is already gone, delete the
@@ -965,4 +998,6 @@ coding-agent config (it has no delete API, gap 1), the four eval tables and the 
    - remove `cap-ci` from `admins`;
    - take back its catalog privileges: step 1's `grants update` with `"remove"` instead of `"add"`, and the same for any system-schema grant;
    - delete the kit folder: `databricks workspace delete $KIT_FOLDER --recursive`;
-   - delete the SPs (`databricks service-principals delete <id>`, using the `CAP_*_ID` values) and their secrets wherever you kept them.
+   - delete the SPs (`databricks service-principals delete <id>`, using the `CAP_*_ID` values) and their secrets wherever you kept them;
+   - delete the approvers group: `databricks api delete /api/2.0/account/scim/v2/Groups/$CAP_APPROVERS_ID` (its manager or an account
+     admin can).

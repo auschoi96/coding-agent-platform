@@ -124,6 +124,13 @@ After a yes, run step 1's `create` block as the admin's profile, with the option
 - **`cap-trial`'s secret:** the admin's step, never yours. Give step 1's `cap_secrets` block word for word: it creates the schema the
   admin owns, pipes the new secret straight into Unity Catalog and grants `cap-eval` `USE_SCHEMA` and `READ_SECRET`. Its Done-when
   line checks the grant.
+- **The approvers group:** after a yes, run step 1's group block as the admin's profile. It creates the account group
+  `cap-approvers-$KIT_WORKSPACE_ID-$KIT_ENV` with the admin as its only member and saves `CAP_APPROVERS_ID`. Step 4's apply grants it
+  the approvals table, so it must exist first.
+  - If the first command fails with a permission error, prepare the account-admin path that step 1 gives: an account admin creates
+    it, adds the admin, and gives them Manage on it. On "already exists", step 1's lookup finds its ID, if it's this install's.
+    (Prepare's adopt rule, empty with Manage for the admin only, is the workspace-first path's, where prepare adds the admin itself.)
+  - Then check its Done-when line. Approval is single-person for now (gap 83): say so.
 
 ## 5. Repository files (quickstart step 2)
 Create the branch (`git switch -c install-$KIT_ENV`), then run quickstart step 2's blocks (they're yours: repository edits after a yes) with the

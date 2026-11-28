@@ -21,7 +21,8 @@ locals {
     "${pair[0]}|${pair[1]}" => { principal = pair[0], service = pair[1] }
   }
   catalog_users = setsubtract(
-    setunion(local.kit.model_service_users, local.kit.obs_readers, local.kit.eval_readers, local.kit.trace_writers, local.kit.transcript_readers),
+    setunion(local.kit.model_service_users, local.kit.obs_readers, local.kit.eval_readers, local.kit.trace_writers, local.kit.transcript_readers,
+    [local.approvers_group]),
     compact([local.kit.ci_client_id, local.kit.probe_client_id, local.kit.eval_client_id, local.kit.trial_client_id, local.kit.image_publisher_client_id,
     local.kit.provisioning_client_id]),
   )
