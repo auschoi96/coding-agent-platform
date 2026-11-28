@@ -557,3 +557,56 @@ def test_cap_deploys_volumes_are_the_bootstraps(kit_changes):
                                                                                  bootstrap.CHANGES_VOLUME)
     assert {deploy.INPUTS_VOLUME, deploy.CHANGES_VOLUME} < set(bootstrap.KIT_VOLUMES)
     assert deploy.INPUTS_DIGEST == bootstrap.INPUTS_DIGEST
+
+
+@pytest.mark.parametrize("how, says", [
+    ("top unreadable", "can't be listed"),
+    ("subfolder unreadable", "can't be listed"),
+    ("an empty folder", "holds a folder its INPUTS lists nothing in: 'junk'"),
+    ("a folder link inside", "skills/a/v1 is a link"),
+    ("an executable config file", "lists config/prod/client.json executable, which only a task's own scripts are"),
+])
+def test_the_applied_folder_is_read_whole(kit_changes, tmp_path, how, says):
+    """verify_release's other rules (the verifier, #252): a folder the walk can't list is refused, not skipped; so is a folder no
+    listed file is in; a link to a folder inside is still a link; and only a task's scripts may be executable."""
+    kit = kit_changes
+    deploy, changes = kit["deploy"], kit["changes"]
+    config = applied(tmp_path)
+    same = {"skills/a/v1/a/SKILL.md": b"# same\n", "skills/b/v1/a/SKILL.md": b"# same\n", "evals/harbor/tasks/acme/fix/run.sh": b"x\n"}
+    digest, tree = applied_folder(kit, config, same)
+    folder = deploy.VOLUMES / "c" / "cap_ops" / "inputs" / ENV / digest
+    locked = []
+    try:
+        if how == "top unreadable":
+            (folder / "notes.txt").write_text("unlisted\n")
+            folder.chmod(0o311)
+            locked.append(folder)
+        elif how == "subfolder unreadable":
+            (folder / "evals/harbor/tasks/acme/fix/unlisted.sh").write_text("x\n")
+            (folder / "evals/harbor/tasks/acme/fix").chmod(0o311)
+            locked.append(folder / "evals/harbor/tasks/acme/fix")
+        elif how == "an empty folder":
+            (folder / "junk" / "deeper").mkdir(parents=True)
+        elif how == "a folder link inside":
+            shutil.rmtree(folder / "skills/a/v1")
+            (folder / "skills/a/v1").symlink_to(folder / "skills/b/v1")
+        elif how == "an executable config file":
+            tree = {**tree, f"config/{ENV}/client.json": ("100755", tree[f"config/{ENV}/client.json"][1])}
+            digest = changes.digest(tree)
+            folder = deploy.VOLUMES / "c" / "cap_ops" / "inputs" / ENV / digest
+            for path, (_, data) in tree.items():
+                (folder / path).parent.mkdir(parents=True, exist_ok=True)
+                (folder / path).write_bytes(data)
+            (folder / "INPUTS").write_bytes(changes.manifest(tree))
+        with pytest.raises(SystemExit, match=re.escape(says)):
+            deploy.applied_inputs({"inputs_digest": digest}, ENV, "c", config)
+    finally:
+        for p in locked:
+            p.chmod(0o755)
+
+
+def test_a_kit_yaml_without_a_catalog_is_named(kit_changes, tools, tmp_path):
+    kit = kit_changes
+    v = prod_values(kit["commit"])
+    del v["vars"]["core"]["catalog"]
+    assert "names no catalog" in refused(kit, tools, tmp_path, {f"config/{ENV}/client.json": b"{}\n\n"}, runner=Changing(v))

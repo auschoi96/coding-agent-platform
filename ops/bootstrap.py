@@ -7,7 +7,8 @@
 # MAGIC
 # MAGIC 0. **Run all** once. The widgets appear at the top, with **mode** `check`, which only reads. Importing a new release's notebook
 # MAGIC    over this one resets them: type them again.
-# MAGIC 1. Run it with **mode** `prepare`. It creates the volume `<catalog>.cap_ops.releases`, which only you write to.
+# MAGIC 1. Run it with **mode** `prepare`. It creates the volumes `<catalog>.cap_ops.releases`, which only you write to, and `inputs` and
+# MAGIC    `changes` for change sets (cap-ci writes `inputs` when it applies one).
 # MAGIC 2. Upload the release zip to that volume: Catalog Explorer, the volume, **Upload to this volume**.
 # MAGIC 3. Type the release's **anchor** and run `prepare` again. The anchor is the SHA-256 in `cap-kit-<sha12>.manifest.sha256` on the
 # MAGIC    release page: type it from there, never from anything this notebook shows. The notebook checks the zip against it, then stores
@@ -24,7 +25,7 @@
 # MAGIC   - cap-ci joins the workspace `admins` group;
 # MAGIC   - you get `servicePrincipal.user` on cap-ci, so you can start runs as cap-ci;
 # MAGIC   - cap-ci gets `servicePrincipal.manager` on cap-eval, whose rule set Terraform takes over;
-# MAGIC   - cap-ci gets its grants on the catalog and read access to the release volume.
+# MAGIC   - cap-ci gets its grants on the catalog, read access to the `releases` and `changes` volumes, and read and write on `inputs`.
 # MAGIC - **`<catalog>.cap_secrets`:** it holds cap-trial's OAuth secret, minted straight into it and shown nowhere, which cap-eval can read.
 # MAGIC - **The grants a metastore admin makes** (quickstart step 1), each only if it's missing: cap-ci reads `system.ai_gateway`,
 # MAGIC   `system.billing` and the trace table you type in **trace_table**, and you read `system.lakeflow`. A grant you can't make is shown

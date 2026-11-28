@@ -366,13 +366,23 @@ def applied_inputs(record: dict, env: str, catalog: str, config: Path) -> dict:
         for path, executable, sha in build_wheel.read_manifest(folder, listing):
             if changes.root_of(path, env) is None:
                 refuse(f"{where}: {listing} lists {path}, which isn't an input path for {env}")
+            if executable and changes.root_of(path, env) != "tasks":
+                refuse(f"{where}: {listing} lists {path} executable, which only a task's own scripts are")
             tree[path] = ("100755" if executable else "100644", build_wheel.checked_file(folder, root, path, sha, listing))
+        if changes.digest(tree) != digest:  # the tree as read gives the record's digest, end to end (the verifier, #252)
+            refuse(f"{where}: what it holds doesn't give the record's {INPUTS_DIGEST} {digest[:12]}")
+
+        def unreadable(error: OSError):  # verify_release's rule: a folder the walk can't list would be skipped, unchecked
+            refuse(f"{where}: {error.filename} can't be listed ({error.strerror}): every folder of the applied inputs must be readable")
+        parents = {"/".join(p.split("/")[:i]) for p in [*tree, listing] for i in range(1, p.count("/") + 1)}
         present = set()
-        for top, dirs, files in os.walk(folder):  # a link to a folder is listed in dirs and never followed
+        for top, dirs, files in os.walk(folder, onerror=unreadable):  # a link to a folder is listed in dirs and never followed
             for name in dirs + files:
                 item, rel = Path(top) / name, (Path(top) / name).relative_to(folder).as_posix()
                 if item.is_symlink():
                     refuse(f"{where}: {rel} is a link")
+                if name in dirs and rel not in parents:
+                    refuse(f"{where} holds a folder its {listing} lists nothing in: {rel!r}")
                 if name in files:
                     if not item.is_file():
                         refuse(f"{where}: {rel} isn't a regular file")
@@ -397,6 +407,8 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
     if record is None or record["status"] != "finished" or record["environment"] != a.env:
         found = "none" if record is None else f"{record['environment']}'s, {record['status']}"
         refuse(f"--change plans a change to a finished install, and {record_at}'s record is {found}: run the install first")
+    if not catalog:
+        refuse(f"--change: config/{a.env}/kit.yaml names no catalog, whose cap_ops volumes hold the drafts and the applied inputs")
     drafts, given = VOLUMES / catalog / OPS_SCHEMA / CHANGES_VOLUME, Path(a.change)
     if given.parent != drafts or not changes.CHANGE_ID.fullmatch(given.name):
         refuse(f"--change {a.change} isn't a drafted change set: it's {drafts}/<id>, the folder named by its change.json id (PR-10d)")

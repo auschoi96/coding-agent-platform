@@ -395,6 +395,8 @@ class Workspace:
                 raise NotFound(path)
             return {"account_id": self.well_known, "workspace_id": "1"}
         securable, full = re.fullmatch(r"/api/2.1/unity-catalog/permissions/(\w+)/(.+)", path).groups()
+        if securable == "volume" and full.split(".")[-1] not in self.volume_owners:  # a securable that isn't there
+            raise NotFound(f"no volume {full}")
         if method == "GET":
             have = sorted(self.grants.get((securable, full, query["principal"]), set()))
             return {"privilege_assignments": [{"principal": query["principal"], "privileges": have}] if have else []}
@@ -594,8 +596,7 @@ def test_check_names_the_inputs_and_changes_volumes_prepare_would_make(tmp_path)
     ws = Workspace(tmp_path / "Volumes", schema_owner=ADMIN, volume_owner=ADMIN)
     (ws.root / CATALOG / "cap_ops" / "releases").mkdir(parents=True)
     out, results = run(ws, mode="check")
-    assert results["volume"] == "ALREADY" and results["inputs volume"] == results["changes volume"] == "TODO"
-    assert "grant inputs volume" not in results and ws.writes == []
+    assert results["volume"] == "ALREADY" and results["inputs volume"] == results["changes volume"] == "TODO" and ws.writes == []
 
 
 def test_check_on_an_install_from_before_10d_grants_nothing_on_the_volumes_it_lacks(ws, kit):
@@ -610,8 +611,15 @@ def test_check_on_an_install_from_before_10d_grants_nothing_on_the_volumes_it_la
 
 
 def test_every_volume_prepare_makes_is_named_in_what_removal_leaves():
-    for name in bootstrap.KIT_VOLUMES:
-        assert name in bootstrap.REMOVAL_LEAVES, name
+    """REMOVAL_LEAVES, the kit-admin skill's removal line and the README's prepare step name exactly prepare's volumes (the owner's
+    addition): each phrase is built from KIT_VOLUMES, so a volume added, dropped or renamed fails it."""
+    first, *rest = bootstrap.KIT_VOLUMES
+    assert f"cap_ops with its volumes {', '.join([first, *rest[:-1]])} and {rest[-1]}" in bootstrap.REMOVAL_LEAVES
+    ticked = [f"`{n}`" for n in bootstrap.KIT_VOLUMES]
+    install = (REPO / ".agents/skills/kit-admin/install.md").read_text()
+    assert f"`cap_ops` with its volumes {', '.join(ticked[:-1])} and {ticked[-1]}" in install
+    readme = (REPO / "README.md").read_text()
+    assert f"`<catalog>.cap_ops.{first}` (with {' and '.join(ticked[1:])} beside it" in readme
 
 
 @pytest.mark.parametrize("digest, ok", [(None, True), ("a" * 64, True), ("A" * 64, False), ("", False), (7, False)])
