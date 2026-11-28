@@ -130,6 +130,7 @@ APPROVERS = "cap-approvers-{workspace_id}-{env}"
 # cap-deploy's record fields since PR-2b-3a (deploy.TABLE_PIN, APPLIED_CHANGE, APPLIED_AT), which reopen and pre-flight check 6 read:
 # the approvals table's pin, and the last change applied. CHANGE_ID is changes.CHANGE_ID; a test keeps them equal.
 TABLE_PIN, APPLIED_CHANGE, APPLIED_AT = "approvals_table_id", "applied_change", "applied_at"
+ADMIN_CODE = "admin_code_at"  # deploy.ADMIN_CODE (PR-2b-3a-2): null while an upgrade's command-center code is still owed
 CHANGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 UC_TABLE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 ACCOUNT_GROUPS = "/api/2.0/account/scim/v2/Groups"
@@ -1879,7 +1880,9 @@ def cap_deploys_record(record: dict) -> bool:
         return False
     if APPLIED_AT in record and not (isinstance(record[APPLIED_AT], str) and record[APPLIED_AT]):
         return False
-    return (set(record) - {REOPENED, TF_APPLY, INPUTS_DIGEST, TABLE_PIN, APPLIED_CHANGE, APPLIED_AT} == INSTALL_RECORD_FIELDS and record.get("status") in ("started", "finished")
+    if ADMIN_CODE in record and not (record[ADMIN_CODE] is None or isinstance(record[ADMIN_CODE], str) and record[ADMIN_CODE]):
+        return False
+    return (set(record) - {REOPENED, TF_APPLY, INPUTS_DIGEST, TABLE_PIN, APPLIED_CHANGE, APPLIED_AT, ADMIN_CODE} == INSTALL_RECORD_FIELDS and record.get("status") in ("started", "finished")
             and isinstance(record.get("commit"), str) and (record.get(TF_APPLY) is None or isinstance(record[TF_APPLY], str) and bool(record[TF_APPLY]))
             and (REOPENED not in record or isinstance(history, list) and bool(history) and all(
                 isinstance(h, dict) and set(h) == REOPEN_ENTRY and all(isinstance(v, str) for v in h.values()) for h in history)))

@@ -1,12 +1,14 @@
 """PR-2b-3a: cap-deploy's apply mode (an approved change applied stage by stage, inside its envelope, then the inputs and the record,
 last) and approvals-table mode (an older install's approvals table and its grants alone, then its pin). The workspace, the CLI and
 Terraform are faked; approvals.check is approvals.py's own (test_approvals.py), replaced here by a recorder of what apply asks it."""
+import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
 from test_deploy import JOB, KIT_FOLDER, RECORD_AT, RUN, TABLE_ID, Client, Jobs, Workspace, bundle_plan_json, deploy_run, record
-from test_deploy_change import ENV, Changing, applied, change_set, draft, prod_values, steps
+from test_deploy_change import ENV, KIT_YAML, Changing, applied, applied_folder, change_set, draft, prod_values, steps
 
 ID, PLAN_RUN, PLAN_TASK, GROUP = "chg-1", 9001, 9002, "555"
 CORE = {"resources.schemas.s": "skip", "resources.jobs.j": "update"}
@@ -42,14 +44,48 @@ def apply_values(commit):
     return v
 
 
-class Apply:
-    """One apply's world: the change drafted on the install's version-0 inputs, the plan run whose envelope the approval signed, the
-    finished and pinned record, and approvals.check's answer."""
+INSTALLED_KIT = KIT_YAML + "# applied by chg-0\n"  # an earlier apply's kit.yaml: the same values, other bytes than version 0's
 
-    def __init__(self, kit, tmp_path, monkeypatch, *, pairs=PAIRS, record_over=None, approval=True, edits=None):
+
+class Seeing(Changing):
+    """Changing, plus what the release folder holds at each bundle or Terraform command (never a console call): config/<env>/kit.yaml,
+    INPUTS (or None) and the files under evals/harbor/envs/<env>/."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.held = []
+
+    def __call__(self, cmd, env, cwd, stdin=""):
+        if cmd[:2] == ["databricks", "bundle"] or (cmd[0] == "terraform" and "console" not in cmd):
+            kit = Path(cwd).parents[1 if cmd[0] == "databricks" else 2]
+            envs = kit / "evals/harbor/envs" / ENV
+            self.held.append(((kit / "config" / ENV / "kit.yaml").read_bytes(),
+                              (kit / "INPUTS").read_bytes() if (kit / "INPUTS").exists() else None,
+                              tuple(sorted(p.relative_to(kit).as_posix() for p in envs.rglob("*") if p.is_file())) if envs.is_dir() else ()))
+        return super().__call__(cmd, env, cwd, stdin)
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class Apply:
+    """One apply's world: the change drafted on the install's version-0 inputs (or, `installed`, on an earlier apply's), the plan run
+    whose envelope the approval signed, the finished and pinned record, and approvals.check's answer."""
+
+    def __init__(self, kit, tmp_path, monkeypatch, *, pairs=PAIRS, record_over=None, approval=True, edits=None, installed=False,
+                 base_release=None):
         self.kit, self.tmp_path = kit, tmp_path
         self.config = applied(tmp_path)
-        self.body = change_set(kit, draft(kit, ID), self.config, edits or {f"config/{ENV}/client.json": b'{"x": 1}\n'})
+        drafted_on = self.config
+        if installed:
+            drafted_on = applied(tmp_path / "installed", kit_yaml=INSTALLED_KIT)
+            self.installed, _ = applied_folder(kit, drafted_on)
+            record_over = {"inputs_digest": self.installed, **(record_over or {})}
+        if base_release:  # an upgrade: drafted on the installed release, for this run's
+            record_over = {"release": base_release, **(record_over or {})}
+        self.body = change_set(kit, draft(kit, ID), drafted_on, edits or {f"config/{ENV}/client.json": b'{"x": 1}\n'},
+                               base_release=base_release)
         self.base = (self.body["base"]["release"], self.body["base"]["inputs"])
         self.tree = (self.body["tree"]["release"], self.body["tree"]["inputs"])
         self.step = kit["deploy"].envelope.envelope(kit["anchor"], self.base, self.tree, pairs)
@@ -79,12 +115,14 @@ class Apply:
         self.jobs.outputs[PLAN_TASK] = {"logs": "\n".join(lines), **({"logs_truncated": True} if truncated else {})}
 
     def runner(self, core=None, show=None, tf_plans=(2, 0), applies=(0,), **kw):
-        return Changing(apply_values(self.kit["commit"]), app=APP, show=show or SHOW, tf_plans=list(tf_plans), applies=list(applies),
-                        plans={"core": core or [bundle_plan_json(CORE), bundle_plan_json({k: "skip" for k in CORE})]}, **kw)
+        return Seeing(apply_values(self.kit["commit"]), app=APP, show=show or SHOW, tf_plans=list(tf_plans), applies=list(applies),
+                      plans={"core": core or [bundle_plan_json(CORE), bundle_plan_json({k: "skip" for k in CORE})]}, **kw)
 
-    def run(self, runner=None, extra=()):
+    def run(self, runner=None, extra=(), api=None):
         client = Client(workspace=self.workspace)
         client.api_client.jobs = self.jobs
+        if api:  # the permissions API's answers, set by a test
+            api(client.api_client)
         (self.tmp_path / "w").mkdir(exist_ok=True)
         rc, runner, client = deploy_run(self.kit, self.kit_tools, *self.argv, *extra, runner=runner or self.runner(), client=client,
                                         work_root=self.tmp_path / "w")
@@ -148,6 +186,7 @@ def test_a_change_already_applied_does_nothing(world, capsys):
     ({"approvals_table_id": None}, "pins no approvals table: run the bootstrap notebook's approvals-table first"),
     ({"status": "started", "finished_at": None}, "works on a finished install"),
     ({"environment": "dev"}, "works on a finished install"),
+    ({"environment": "dev", "inputs_digest": "a" * 64}, "works on a finished install"),  # another environment's inputs never read
 ])
 def test_apply_needs_a_finished_pinned_install(world, over, says):
     w = world(record_over=over)
@@ -288,7 +327,7 @@ def test_a_record_that_changed_during_the_apply_isnt_written(world, capsys):
 
     def changing(path, format=None):
         seen["n"] += 1
-        if seen["n"] > 2:  # after the reads before the stages
+        if seen["n"] > 1:  # after the one read before the stages (PR-2b-3a-2: main reads the record once)
             w.workspace.files[RECORD_AT] = record(w.kit, environment=ENV, status="finished", release="f" * 64)
         return export(path, format)
 
@@ -386,7 +425,7 @@ class Table:
         client.api_client.jobs = self.jobs
         client.api_client.held.pop(f"cap-approvers-1-{ENV}", None)
         (self.tmp_path / "w").mkdir(exist_ok=True)
-        runner = Changing(apply_values(self.kit["commit"]), show=show or TABLE_SHOW, tf_plans=list(tf_plans), applies=[0])
+        runner = Seeing(apply_values(self.kit["commit"]), show=show or TABLE_SHOW, tf_plans=list(tf_plans), applies=[0])
         return deploy_run(self.kit, self.tools, *self.argv, runner=runner, client=client, work_root=self.tmp_path / "w")
 
 
@@ -458,3 +497,335 @@ def test_approvals_table_takes_no_stages(table):
     t.argv += ["--stages", "terraform"]
     with pytest.raises(SystemExit, match="--mode approvals-table runs Terraform alone"):
         t.run()
+
+
+# ---- the installed inputs, in every mode (PR-2b-3a-2) ----
+# After a first apply, --config's folder is version 0, stale. With the record's inputs_digest every mode reads the applied folder
+# instead: the values (warehouse, identity) from its kit.yaml, and, without a change, every stage from its whole tree and INPUTS.
+
+def installed_world(kit, tmp_path, extra=None):
+    """Version 0 in --config, and an earlier apply's folder in cap_ops.inputs whose kit.yaml differs from it."""
+    later = applied(tmp_path / "installed", kit_yaml=INSTALLED_KIT)
+    digest, tree = applied_folder(kit, later, extra)
+    return applied(tmp_path), digest, tree
+
+
+SUITE = f"evals/harbor/envs/{ENV}/suites/own.yaml"
+
+
+def test_a_plan_without_a_change_plans_the_installed_inputs(kit_changes, tools, tmp_path, capsys):
+    kit = kit_changes
+    config, digest, tree = installed_world(kit, tmp_path, {SUITE: b"tasks: []\n"})
+    ws = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", inputs_digest=digest)})
+    (tmp_path / "w").mkdir()
+    rc, runner, _ = deploy_run(kit, tools, "--env", ENV, "--config", str(config), runner=Seeing(prod_values(kit["commit"])),
+                               client=Client(workspace=ws), work_root=tmp_path / "w")
+    assert rc == 0
+    assert runner.held and set(runner.held) == {(INSTALLED_KIT.encode(), kit["changes"].manifest(tree), (SUITE,))}
+    assert runner.views[-1]["kit.yaml"] == sha(INSTALLED_KIT.encode())  # the values checked are the applied kit.yaml's
+    [step] = steps(capsys.readouterr().out, "applied_inputs")
+    assert step["inputs_digest"] == digest and step["files"] == len(tree)
+
+
+def test_version_0_plans_config(kit_changes, tools, tmp_path, capsys):
+    kit = kit_changes
+    config, _, _ = installed_world(kit, tmp_path)
+    ws = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished")})
+    (tmp_path / "w").mkdir()
+    rc, runner, _ = deploy_run(kit, tools, "--env", ENV, "--config", str(config), runner=Seeing(prod_values(kit["commit"])),
+                               client=Client(workspace=ws), work_root=tmp_path / "w")
+    assert rc == 0 and set(runner.held) == {((config / "kit.yaml").read_bytes(), None, ())}
+    assert steps(capsys.readouterr().out, "applied_inputs") == []
+
+
+def test_a_plan_beside_another_environments_record_is_refused(kit_changes, tools, tmp_path):
+    kit = kit_changes
+    config, digest, _ = installed_world(kit, tmp_path)
+    ws = Workspace(files={RECORD_AT: record(kit, environment="dev", status="finished", inputs_digest=digest)})
+    (tmp_path / "w").mkdir()
+    with pytest.raises(SystemExit, match="records environment dev's install, and this run is --env prod: one kit folder holds one"):
+        deploy_run(kit, tools, "--env", ENV, "--config", str(config), runner=Seeing(prod_values(kit["commit"])),
+                   client=Client(workspace=ws), work_root=tmp_path / "w")
+
+
+def test_a_change_is_checked_with_the_installed_kit_yaml_before_its_own(kit_changes, tools, tmp_path):
+    from test_deploy_change import plan
+
+    kit = kit_changes
+    config, digest, tree = installed_world(kit, tmp_path)
+    folder = draft(kit, "chg")
+    change_set(kit, folder, applied(tmp_path / "drafted", kit_yaml=INSTALLED_KIT), {f"config/{ENV}/client.json": b"{}\n\n"})
+    ws = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", inputs_digest=digest)})
+    rc, runner, _ = plan(kit, tools, tmp_path, config=config, workspace=ws, folder=folder, runner=Seeing(prod_values(kit["commit"])))
+    assert rc == 0
+    located, checked, changed = (v["kit.yaml"] for v in runner.views)  # version 0 finds the record; the rest are applied
+    assert located == sha((config / "kit.yaml").read_bytes()) and checked == changed == sha(INSTALLED_KIT.encode())
+    new = {**tree, f"config/{ENV}/client.json": ("100644", b"{}\n\n")}
+    assert set(runner.held) == {(INSTALLED_KIT.encode(), kit["changes"].manifest(new), ())}
+
+
+def test_an_apply_on_applied_inputs_reads_its_values_from_them(world):
+    w = world(installed=True)
+    rc, runner, _ = w.run()
+    assert rc == 0
+    assert [v["kit.yaml"] for v in runner.views][1:] == [sha(INSTALLED_KIT.encode())] * 2  # the warehouse and identity checked on them
+    assert w.body["base"]["inputs"] == w.installed and w.record()["inputs_digest"] == w.tree[1]
+
+
+def test_a_removal_after_an_apply_removes_with_the_installed_inputs(kit_changes, tools, tmp_path):
+    from test_deploy import CORE_INSTALLED, DESTROY, IN_STATE, prod_record, removal, remove_values
+
+    kit = kit_changes
+    _, digest, tree = installed_world(kit, tmp_path / "x", {SUITE: b"tasks: []\n"})
+    runner = Seeing(remove_values(kit["commit"]), plans={"core": [bundle_plan_json(CORE_INSTALLED)]}, state=IN_STATE, shows=[DESTROY],
+                    tf_plans=[2])
+    client = Client(workspace=Workspace({RECORD_AT: prod_record(kit, status="finished", inputs_digest=digest)}))
+    rc, runner, _ = removal(kit, tools, tmp_path, runner=runner, client=client)
+    assert rc == 0 and runner.held
+    assert set(runner.held) == {(INSTALLED_KIT.encode(), kit["changes"].manifest(tree), (SUITE,))}
+
+
+def test_approvals_table_runs_terraform_on_the_installed_inputs(table, kit_changes, tmp_path):
+    t = table()
+    _, digest, tree = installed_world(kit_changes, tmp_path / "x")
+    t.workspace.files[RECORD_AT] = record(kit_changes, environment=ENV, status="finished", approvals_table_id=None, release="e" * 64,
+                                          inputs_digest=digest)
+    rc, runner, _ = t.run()
+    assert rc == 0 and runner.held and set(runner.held) == {(INSTALLED_KIT.encode(), kit_changes["changes"].manifest(tree), ())}
+
+
+def test_a_bootstrap_after_an_apply_plans_the_installed_inputs(kit_changes, tools, tmp_path):
+    from test_deploy import tf_show
+
+    kit = kit_changes
+    config, digest, tree = installed_world(kit, tmp_path)
+    ws = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", finished_at="2026-11-27T00:00:00Z",
+                                            inputs_digest=digest)})
+    runner = Seeing(apply_values(kit["commit"]), app=APP, shows=[tf_show(databricks_grant__a="noop")], tf_plans=[0, 0])
+    (tmp_path / "w").mkdir()
+    rc, runner, _ = deploy_run(kit, tools, "--env", ENV, "--config", str(config), "--mode", "bootstrap", runner=runner,
+                               client=Client(workspace=ws), work_root=tmp_path / "w")
+    assert rc == 0 and runner.held and set(runner.held) == {(INSTALLED_KIT.encode(), kit["changes"].manifest(tree), ())}
+
+
+def test_applied_inputs_beside_a_release_that_carries_the_environment_are_refused(kit_changes, tools, tmp_path):
+    from test_deploy import Runner, boot_values
+
+    kit = kit_changes
+    ws = Workspace(files={RECORD_AT: record(kit, status="finished", inputs_digest="a" * 64)})
+    with pytest.raises(SystemExit, match="names applied inputs .inputs_digest aaaaaaaaaaaa., and the release carries config/dev/ itself"):
+        deploy_run(kit, tools, runner=Runner(boot_values(kit["commit"])), client=Client(workspace=ws), work_root=tmp_path)
+
+
+def test_applied_inputs_that_move_the_catalog_or_kit_folder_are_refused(kit_changes, tools, tmp_path):
+    kit = kit_changes
+    config, digest, _ = installed_world(kit, tmp_path)
+    ws = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", inputs_digest=digest)})
+
+    class Moving(Seeing):
+        def __call__(self, cmd, env, cwd, stdin=""):
+            if cmd[0] == "terraform" and "console" in cmd and "yamldecode" not in stdin and self.views:
+                self.values["vars"]["core"]["catalog"] = "elsewhere"  # every console call after the first
+            return super().__call__(cmd, env, cwd, stdin)
+
+    (tmp_path / "w").mkdir()
+    with pytest.raises(SystemExit, match="the applied inputs .{12} move kit.yaml's catalog, which no change does"):
+        deploy_run(kit, tools, "--env", ENV, "--config", str(config), runner=Moving(prod_values(kit["commit"])),
+                   client=Client(workspace=ws), work_root=tmp_path / "w")
+
+
+# ---- EXTERNAL_USE_SCHEMA on cap_obs (PR-2b-3a-2, the owner's decision 2) ----
+
+def external(principal):
+    return lambda api: setattr(api, "schema_pages", [[], [{"principal": principal, "privileges": [
+        {"privilege": "USE_SCHEMA"}, {"privilege": "EXTERNAL_USE_SCHEMA", "inherited_from_type": "CATALOG", "inherited_from_name": "c"}]}]])
+
+
+def test_external_use_on_cap_obs_stops_the_apply_before_the_approval_is_read(world):
+    w = world()
+    runner = w.runner()
+    with pytest.raises(SystemExit, match=r"engine-sp holds EXTERNAL_USE_SCHEMA on c\.cap_obs: an external engine's credentials can "
+                                         r"write the approvals table's storage directly"):
+        w.run(runner=runner, api=external("engine-sp"))
+    assert w.asked == [] and deployed(runner) == [] and not applied_tf(runner)
+
+
+def test_cap_obs_privileges_that_cant_be_read_stop_the_apply(world):
+    from databricks.sdk.errors import PermissionDenied
+
+    w = world()
+    with pytest.raises(SystemExit, match=r"c\.cap_obs's privileges can't be read as cap-ci \(PermissionDenied\)"):
+        w.run(api=lambda api: api.refuse.update(SCHEMA=PermissionDenied("a body")))
+    assert w.asked == []
+
+
+def test_the_apply_reads_cap_obs_privileges_first(world, capsys):
+    w = world()
+    reads = []
+    rc, _, client = w.run(api=lambda api: reads.append(api))
+    out = capsys.readouterr().out
+    assert rc == 0 and out.index('"step": "external_use"') < out.index('"step": "approval"')
+    assert reads[0].schema_reads == [("/api/2.1/unity-catalog/effective-permissions/schema/c.cap_obs", {"max_results": 0})]
+
+
+# ---- an upgrade's command center (PR-2b-3a-2, the owner's decision 1) ----
+
+OLD = "d" * 64
+
+
+def ran_app(runner):
+    return [i for i, c in enumerate(runner.calls) if c["cmd"][:4] == ["databricks", "bundle", "run", "cap_admin"]]
+
+
+def test_an_upgrade_deploys_every_bundle_then_runs_the_command_centers_code_last(world, capsys):
+    w = world(base_release=OLD)
+    rc, runner, client = w.run()
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert [c["cwd"].name for c in deployed(runner)] == ["core", "admin", "telemetry", "evals"]  # each one's files, even with no change
+    [run_at] = ran_app(runner)
+    call = runner.calls[run_at]
+    assert call["cmd"] == ["databricks", "bundle", "run", "cap_admin", "-t", "kit"] and call["cwd"].name == "admin"
+    assert call["env"]["DATABRICKS_TOKEN"] == client.minted[-2] and "BUNDLE_VAR_kit_folder" in call["env"]
+    assert runner.calls[run_at + 1]["cmd"] == ["databricks", "apps", "get", "cap-admin", "-o", "json"]
+    moved, owed_paid = steps(out, "install_record")[-2:]
+    assert moved["applied_change"] == ID and out.index('"step": "admin_code"') > out.index('"applied_change"')  # after the record moved
+    [step] = steps(out, "admin_code")
+    assert step["ok"] is True and step["deployment"] == "SUCCEEDED" and step["source_is_the_bundles"] is True
+    assert w.record()["release"] == w.kit["anchor"] and w.record()["admin_code_at"] == owed_paid["admin_code_at"]
+    assert all(len(steps(out, f"{b}_deploy")) == 1 for b in ("core", "admin", "telemetry", "evals"))
+    assert {b: s[0].get("files_only") for b in ("core", "admin", "telemetry", "evals") for s in [steps(out, f"{b}_deploy")]} == {
+        "core": None, "admin": "upgrade, plan all skip", "telemetry": "upgrade, plan all skip", "evals": "upgrade, plan all skip"}
+
+
+def test_an_inputs_only_change_never_runs_the_command_center(world, capsys):
+    w = world()
+    rc, runner, _ = w.run()
+    assert rc == 0 and ran_app(runner) == [] and steps(capsys.readouterr().out, "admin_code") == []
+    assert [c["cwd"].name for c in deployed(runner)] == ["core"] and "admin_code_at" not in w.record()
+
+
+def test_an_inputs_only_change_after_an_upgrade_whose_step_failed_runs_it(world, capsys):
+    w = world(record_over={"admin_code_at": None})
+    rc, runner, _ = w.run()
+    assert rc == 0 and len(ran_app(runner)) == 1 and w.record()["admin_code_at"]
+    assert [c["cwd"].name for c in deployed(runner)] == ["core"]  # the release didn't move: its files are there from the upgrade
+
+
+@pytest.mark.parametrize("fail, app, says", [
+    (("admin", "run"), APP, "bundle run cap_admin failed: cap-admin still runs the previous release's code"),
+    (None, None, "cap-admin can't be read back after its run"),
+    (None, {**APP, "active_deployment": {**APP["active_deployment"], "status": {"state": "FAILED"}}},
+     "isn't a successful one of /Workspace/Users/ci/.bundle/cap-admin/prod/files/app: cap-admin still runs the previous release's code"),
+    (None, {**APP, "active_deployment": {**APP["active_deployment"], "source_code_path": "/Workspace/elsewhere"}}, "isn't a successful one"),
+])
+def test_a_command_center_that_doesnt_take_the_code_fails_the_run_and_undoes_nothing(world, capsys, fail, app, says):
+    w = world(base_release=OLD)
+    runner = w.runner(fail=fail)
+    runner.app = app
+    rc, runner, _ = w.run(runner=runner)
+    out = capsys.readouterr().out
+    assert rc == 1 and steps(out, "done")[-1] == {**steps(out, "done")[-1], "ok": False, "failed": "admin_code", "applied": True}
+    [step] = steps(out, "admin_code")
+    assert step["ok"] is False and says in step["reason"]
+    after = w.record()  # what's applied stays applied, with the step owed
+    assert after["release"] == w.kit["anchor"] and after["applied_change"] == ID and after["admin_code_at"] is None
+
+
+def test_the_same_apply_run_again_resumes_only_the_command_centers_code(world, capsys):
+    w = world(base_release=OLD)
+    first = w.runner(fail=("admin", "run"))
+    assert w.run(runner=first)[0] == 1
+    capsys.readouterr()
+    rc, runner, _ = w.run()
+    out = capsys.readouterr().out
+    assert rc == 0 and len(w.asked) == 1  # the approval was read by the first run only
+    assert [c["cmd"][:3] for c in runner.calls if c["cmd"][0] != "terraform"] == [
+        ["databricks", "bundle", "run"], ["databricks", "apps", "get"]]  # nothing planned, deployed or applied again
+    assert not [c for c in runner.calls if c["cmd"][0] == "terraform" and "console" not in c["cmd"]]
+    [resume] = steps(out, "resume")
+    assert resume["owed"] == "admin_code" and resume["applied_change"] == ID
+    assert w.record()["admin_code_at"] and steps(out, "done")[-1]["resumed"] == "admin_code"
+
+
+def test_an_apply_whose_step_is_paid_does_nothing_again(world, capsys):
+    w = world(record_over={"applied_change": ID, "applied_at": "2026-11-28T10:00:00Z", "admin_code_at": "2026-11-28T10:05:00Z"})
+    rc, runner, _ = w.run()
+    assert rc == 0 and ran_app(runner) == [] and steps(capsys.readouterr().out, "done")[0]["already_applied"] == ID
+
+
+def test_a_record_that_changed_during_the_command_centers_step_isnt_marked(world, capsys):
+    w = world(base_release=OLD)
+    runner = w.runner()
+
+    def bump(cmd, env, cwd, stdin=""):
+        if cmd[:3] == ["databricks", "apps", "get"]:  # another apply moved the record while the app deployed
+            w.workspace.files[RECORD_AT] = record(w.kit, environment=ENV, status="finished", release="f" * 64)
+        return type(runner).__call__(runner, cmd, env, cwd, stdin)
+
+    rc, _, _ = w.run(runner=bump)
+    out = capsys.readouterr().out
+    assert rc == 1 and "the record changed during this run: cap-admin runs the new code, and the record doesn't say so" in \
+        steps(out, "install_record")[-1]["reason"]
+    assert "admin_code_at" not in w.record()
+
+
+def test_a_record_that_cant_be_marked_says_the_code_is_deployed(world, capsys):
+    from databricks.sdk.errors import PermissionDenied
+
+    w = world(base_release=OLD)
+    writes = {"n": 0}
+    real = w.workspace.import_
+
+    def refusing(path, content=None, format=None, overwrite=False):
+        writes["n"] += 1
+        if writes["n"] > 1:  # the record moved; marking the step is refused
+            raise PermissionDenied("a body")
+        return real(path, content=content, format=format, overwrite=overwrite)
+
+    w.workspace.import_ = refusing
+    rc, _, _ = w.run()
+    out = capsys.readouterr().out
+    assert rc == 1 and steps(out, "admin_code")[-1]["ok"] is True
+    assert "cap-admin runs the new code, and the record doesn't say so" in steps(out, "install_record")[-1]["reason"]
+    assert w.record()["admin_code_at"] is None and steps(out, "done")[-1]["applied"] is True
+
+
+@pytest.mark.parametrize("bend, says", [
+    (lambda r: setattr(r, "app_text", "not json"), "code step stopped at the refusal above"),
+    (lambda r: setattr(r, "raise_on_run", RuntimeError("boom")), "code step failed (RuntimeError)"),
+])
+def test_a_command_center_step_that_refuses_or_raises_still_ends_with_its_done_line(world, capsys, bend, says):
+    w = world(base_release=OLD)
+    runner = w.runner()
+    bend(runner)
+    rc, _, _ = w.run(runner=Bent(runner))
+    out = capsys.readouterr().out
+    assert rc == 1 and steps(out, "done")[-1]["failed"] == "admin_code" and steps(out, "done")[-1]["applied"] is True
+    assert says in steps(out, "admin_code")[-1]["reason"] and w.record()["admin_code_at"] is None
+
+
+class Bent:
+    """A runner whose `apps get` answers `app_text`, or whose `bundle run` raises `raise_on_run`."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def __call__(self, cmd, env, cwd, stdin=""):
+        if cmd[:3] == ["databricks", "bundle", "run"] and getattr(self.inner, "raise_on_run", None):
+            raise self.inner.raise_on_run
+        if cmd[:3] == ["databricks", "apps", "get"] and getattr(self.inner, "app_text", None):
+            self.inner.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
+            return 0, self.inner.app_text, ""
+        return self.inner(cmd, env, cwd, stdin)
+
+
+def test_the_compute_state_isnt_gated_on(world, capsys):
+    w = world(base_release=OLD)
+    runner = w.runner()
+    runner.app = {**APP, "compute_status": {"state": "STOPPED"}}
+    rc, _, _ = w.run(runner=runner)
+    assert rc == 0 and steps(capsys.readouterr().out, "admin_code")[0]["ok"] is True

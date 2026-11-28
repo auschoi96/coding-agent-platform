@@ -670,6 +670,7 @@ def test_cap_deploys_record_takes_an_inputs_digest(digest, ok):
     ("approvals_table_id", "0a0b0c0d-1111-4222-8333-444455556666", True), ("approvals_table_id", "not-a-uuid", False),
     ("approvals_table_id", "", False), ("applied_change", "chg-1", True), ("applied_change", "../x", False), ("applied_change", 7, False),
     ("applied_at", "2026-11-28T10:00:00Z", True), ("applied_at", "", False), ("applied_at", None, False),
+    ("admin_code_at", None, True), ("admin_code_at", "2026-11-28T10:05:00Z", True), ("admin_code_at", "", False), ("admin_code_at", 7, False),
 ])
 def test_cap_deploys_record_takes_the_pin_and_the_applied_change(kit, field, value, ok):
     """PR-2b-3a's record fields, as cap-deploy's read_record takes them: the two must agree, or reopen refuses a record cap-deploy
@@ -3005,9 +3006,10 @@ def test_reopen_writes_the_record_cap_deploy_reads(kit):
     assert bootstrap.INSTALL_RECORD_FIELDS == deploy.RECORD_FIELDS
     assert (bootstrap.REOPENED, bootstrap.REOPEN_ENTRY) == (deploy.REOPENED, deploy.REOPEN_ENTRY)
     assert bootstrap.TF_APPLY == deploy.TF_APPLY and deploy.RECORD_OPTIONAL == {
-        bootstrap.REOPENED, bootstrap.TF_APPLY, bootstrap.INPUTS_DIGEST, bootstrap.TABLE_PIN, bootstrap.APPLIED_CHANGE, bootstrap.APPLIED_AT}
-    assert (bootstrap.TABLE_PIN, bootstrap.APPLIED_CHANGE, bootstrap.APPLIED_AT) == (deploy.TABLE_PIN, deploy.APPLIED_CHANGE,
-                                                                                    deploy.APPLIED_AT)
+        bootstrap.REOPENED, bootstrap.TF_APPLY, bootstrap.INPUTS_DIGEST, bootstrap.TABLE_PIN, bootstrap.APPLIED_CHANGE, bootstrap.APPLIED_AT,
+        bootstrap.ADMIN_CODE}
+    assert (bootstrap.TABLE_PIN, bootstrap.APPLIED_CHANGE, bootstrap.APPLIED_AT, bootstrap.ADMIN_CODE) == (
+        deploy.TABLE_PIN, deploy.APPLIED_CHANGE, deploy.APPLIED_AT, deploy.ADMIN_CODE)
     assert bootstrap.CHANGE_ID.pattern == deploy.changes.CHANGE_ID.pattern and bootstrap.UC_TABLE_ID.pattern == deploy.TABLE_ID.pattern
     assert "reopen" in bootstrap.MODES
 

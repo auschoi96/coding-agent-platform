@@ -2710,3 +2710,130 @@ bootstrap had pinned it:
 - `cap_deploys_record` takes `approvals_table_id`, `applied_change` and `applied_at` with `read_record`'s own checks. A test runs 9
   cases through both and keeps the constants and patterns equal;
 - reopen re-points a started, pinned record, and keeps its pin.
+
+## PR-2b-3a-2: the installed inputs in every mode, EXTERNAL_USE_SCHEMA refused, an upgrade's command center (2026-11-28; the owner's review of #259)
+**Claim:** after an apply, every mode reads the applied inputs, never `--config`'s stale version 0. An apply refuses a `cap_obs` that an
+external engine could write. An upgrade ships the command center's code last, and a failure there undoes nothing, fails the run, and
+resumes on a re-run of the same apply. Nothing is proved in a workspace yet: that's 2b-4's, with 2b-3b's notebook.
+
+**The gap (the owner's finding on #259):** `environment_inputs` put `--config` at `config/<env>/` before anything read the record, so
+version 0's kit.yaml decided the values. Two effects:
+- an apply's warehouse and its first identity check came from version 0;
+- a plan without `--change` on an applied environment planned version 0, and showed a false revert of the applied change.
+
+#252's rule ("only `--change` reads them until PR-2b") is closed here. **The rule now: whenever the record has `inputs_digest`, every
+mode overlays the applied inputs, not `--config`.** That's plan with and without a change, apply, remove, approvals-table and
+bootstrap.
+- **The order:** version 0's kit.yaml is read once, only to find the record: its `catalog` and `kit_folder`, which no change moves
+  (`changes.IMMUTABLE`). The record is read once, for every mode. Apply, approvals-table, a change's plan and remove all use that one
+  read; `applied_record`, `pin_table` and remove's Terraform stage still read it again before they act on it.
+- **With `inputs_digest`:**
+  1. the folder is read by `applied_inputs`' rules;
+  2. its `config/<env>/` four go in place;
+  3. without a change, the rest of the tree (`envs/`, tasks, skills) and `INPUTS` go in too (`put_inputs`, split out of
+     `planned_change`), so the evals stage's wheel ships them;
+  4. the values are read again, and must name the same `catalog` and `kit_folder`;
+  5. step `applied_inputs` names the digest, the file count and the folder.
+- **With a change,** `planned_change` takes that same tree, and then puts the change's whole tree in place.
+- **Refused:**
+  - a record naming applied inputs beside a release that carries `config/<env>/` itself. So once an environment has applied
+    inputs, a direct cap-deploy run needs `--config` too, as the Job's always has;
+  - applied inputs whose values move the catalog or kit folder;
+  - a kit.yaml with no catalog;
+  - **a plan without a change beside another environment's record** (one kit folder holds one environment's install). Every other
+    mode already refused it: apply and approvals-table ("works on a finished install of <env>"), bootstrap (`install_record`), remove,
+    and a change's plan (`planned_change`). None of them reads another environment's inputs.
+- **Plan mode now reads the record** (it never wrote it): `test_plan_mode_only_reads_the_install_record` pins the one read.
+- **A path the release and the applied inputs both hold** is refused by `put_inputs`, naming it. The release moves only through an
+  apply, whose `apply_change` refuses a change that would shadow the new release, so the install can't reach that state through apply.
+  A plan of another release without a change can meet it, and refuses.
+
+**Decision 2: `EXTERNAL_USE_SCHEMA` on `cap_obs` is refused** (the owner). Before the approval is read, apply reads `cap_obs`'s
+effective permissions (`approvals.external_writers`):
+- **what it reads:** every grantee, page by page (`max_results=0` until no `next_page_token`, at most 1,000 pages). The catalog's grants
+  and groups count. A plain catalog only, as everywhere else in approvals.py;
+- **what refuses:** any principal holding `EXTERNAL_USE_SCHEMA`, checked by name, since `ALL_PRIVILEGES` doesn't include it. The refusal
+  names the principals and the privilege only. A read that fails is refused by its class;
+- **why:** an external engine's credentials can write the table's storage directly, and an approval's author is read from its Delta
+  history, which such a write could forge;
+- **the limit, the trust root:** anyone with direct access to the catalog's storage, a metastore or storage-credential admin, can still
+  forge the history. No read here narrows that. The adopter docs say so in one line (quickstart step 4).
+
+**Decision 1: an upgrade ships the command center's code** (the owner's decisions of 2026-11-28, as corrected). An upgrade is an apply
+whose tree's release isn't its base's.
+- **Every bundle deploys, even a plan of nothing but skips** (the owner's choice: after an upgrading apply, every bundle root holds the
+  signed release).
+  - **Why it's needed:** a plan lists resources, never files, and a deploy uploads the bundle's files before it applies the plan
+    (`bundle/phases/deploy.go:188-214` @v1.26.0). Without the deploy, the admin stage would skip (the app's settings don't change), and
+    the next step would redeploy the old source.
+  - **What holds:** the re-plan must still be all skip, and the subset check is unchanged, since an all-skip plan holds no pair.
+  - **What the run log shows:** such a deploy prints `files_only: "upgrade, plan all skip"` on its `<bundle>_deploy` step.
+  - An inputs-only change never forces a deploy.
+- **The command center's code, last, after the record moves: step `admin_code`.**
+  1. `bundle run cap_admin -t <target>` as cap-ci, with the admin bundle's variables. `bundle run` uploads nothing: it deploys the app
+     from its `source_code_path` (`bundle/run/app.go:136-142` @v1.26.0).
+  2. One `apps get`: the active deployment SUCCEEDED from `<kit_folder>/.bundle/cap-admin/<env>/files/app`. The compute state isn't
+     gated on.
+  3. The record is read again, and must still name this release and change with the step owed. Then it gets `admin_code_at`, the time.
+     If that read or write fails, the step says the code is deployed and the record doesn't say so (the verifier): the same apply
+     run again deploys it again and records it.
+- **The record field `admin_code_at`:**
+  - an upgrade's record moves with it null (owed), and success sets it;
+  - an apply after an upgrade whose step failed runs the step too, since the record still owes it. An inputs-only change leaves the
+    field as it was;
+  - `read_record` and the notebook's `cap_deploys_record` take it (null, or a time), and a test keeps the two equal.
+- **A failure undoes nothing, and fails the run** (the owner: the Job run reads FAILED):
+  - the step reads `ok: false`, with the reason;
+  - `done` reads `ok: false`, `failed: "admin_code"`, `applied: true`, with rc 1;
+  - the record has moved, the apply stands, and the step stays owed;
+  - every way out of the step is a step: a refusal inside it (an unreadable reply or record) or any error becomes `ok: false` (the
+    verifier).
+- **The repair: the same apply, run again** (the owner's choice b).
+  - It's the "already applied" short-circuit, which still runs after `job_run_check`.
+  - With the step owed, it prints step `resume` and runs `admin_code` alone. It doesn't plan, read the plan run or read the approval
+    again: redeploying the already-applied release's app code stays within the approval that applied it.
+  - With the step done, or never owed, it does nothing, as before.
+  - The notebook's FIX row (2b-3b) says to run apply again with the same word.
+
+**Tests:**
+- **`test_deploy_apply.py`, 23 new functions (27 cases), and one more case in an existing one:**
+  - **the installed inputs in each mode:** plan without a change (the whole tree and `INPUTS` at every stage, the values from the
+    applied kit.yaml), version 0, a change checked with the applied kit.yaml first, apply, remove, approvals-table and bootstrap;
+  - **the refusals:** a release that carries the environment, inputs that move the catalog, a plan beside another environment's
+    record, and an apply beside another environment's applied record;
+  - **`EXTERNAL_USE_SCHEMA`:** held through the catalog (refused before the approval or any stage), an unreadable read, and the read
+    (path and `max_results`) before the approval;
+  - **an upgrade:** every bundle deployed with the files-only line, then the app's code after the record moves, with `admin_code_at`
+    set;
+  - **an inputs-only change** running neither, and one after a failed upgrade's step running it;
+  - **failures:** four of the step (rc 1, applied, owed), and two ways out through a refusal or an error;
+  - **the repair:** a re-run that resumes only the step, a paid step that does nothing, a record that moved during the step (not
+    marked), a record that can't be marked, and a stopped compute not gated on.
+- **`test_approvals.py`, 4 new:** every page read, `ALL_PRIVILEGES` not counted, endless pages refused, a catalog that isn't plain.
+- **`test_bootstrap.py`, 4 new cases:** `admin_code_at` through both record readers. The equality test now covers it.
+- **Existing tests:**
+  - plan mode's record test now pins one read;
+  - the record-changed apply test counts one read before the stages, not two;
+  - the Permissions fake answers `cap_obs`'s effective permissions.
+
+**Mutants: 37 of 37 killed.**
+- **The gap, 9:** the version-0 overlay kept (the owner's), the digest ignored, any environment's record, config only, the whole tree
+  always, the release-carries refusal off, the moved check off, the values not re-read, the values read twice.
+- **Decision 2, 7:** the holders unchecked, a read error ignored, the step dropped, pages unread, `ALL_PRIVILEGES` counted, endless
+  pages accepted, the catalog unchecked.
+- **Decision 1 and the repair, 21:**
+  - **the deploys:** an upgrade skipping no-change deploys, every apply as an upgrade, no files-only line;
+  - **when the step runs:** never, or always, owed only on an upgrade;
+  - **the step's checks:** the read unchecked, the source unchecked, `bundle run`'s exit code ignored;
+  - **its record:** owed never recorded, success unrecorded, the re-read unchecked, a failed mark not caught, `admin_code_at`
+    unchecked by either reader;
+  - **the resume:** never, or always;
+  - **a failure:** rc 0, a refusal or an error escaping the step;
+  - plan mode beside another environment's record.
+- One survived at first ("any environment", once plan mode refused another environment's record first). It was closed by the apply
+  case above.
+
+**Not proved in a workspace (2b-4):**
+- the effective-permissions API with no `principal` and `max_results=0`, as cap-ci on its own schema;
+- `bundle run cap_admin` as cap-ci after an upgrade, and a re-run resuming it;
+- a deploy of an all-skip plan uploading the app's files, as cap-ci.
