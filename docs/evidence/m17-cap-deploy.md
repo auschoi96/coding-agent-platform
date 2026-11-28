@@ -1568,8 +1568,9 @@ workspace. 10b wires it into cap-deploy's plan mode; PR-2b's apply mode applies 
   `environment` or `kit_commit` under `bundles.<b>` is refused too. A test keeps `BUNDLE_IMMUTABLE` equal to bundle-vars' reserved keys
   that a bundle declares.
 - **`check_task_toml`:** an overlaid `task.toml` is TOML with no `${` in any value. Harbor fills `${VAR}` in a task's env from the
-  orchestrator's environment, which holds cap-trial's secret, and the provider passes it into the Sandbox (the verifier's find; the
-  real fix, a scrubbed environment, is agy's).
+  orchestrator's environment, and the provider passes it into the Sandbox (the verifier's find). Since #244 (`457b29e`, agy's) that
+  environment is an allowlist holding no secret, and cap-trial's secret comes through a 0600 file, so this refusal is defense in
+  depth.
 - **`check_suite`:** an overlaid Harbor suite against the owner's allowlist.
   - **Allowed:** top-level `tasks`, `datasets`, `environment`; a task's `path`, or its `name` as a Harbor Hub package `<org>/<name>`,
     never both (Harbor refuses both); a dataset's `name`, `version`, `task_names`; `environment.force_build`.
@@ -1617,10 +1618,9 @@ workspace. 10b wires it into cap-deploy's plan mode; PR-2b's apply mode applies 
 - YAML goes through the parser the caller passes. cap-deploy's choice and `harbor_job.py`'s own re-check are 10b's and 10c's.
 
 **Limits, for 10b and 10c:**
-- **A suite's Hub tasks and registry datasets download `task.toml`s these checks never see.** Harbor fills their `${VAR}`s from the
-  orchestrator's environment too. That predates 10a (plan.md: "any task, a hosted-registry one included"), and agy's scrubbed
-  environment closes it. Until then the diff lists every download so the approver sees it, and a Hub task can't be pinned (the
-  allowlist has no `ref`).
+- **A suite's Hub tasks and registry datasets download `task.toml`s these checks never see.** Their `${VAR}`s find no secret since
+  #244's scrubbed environment, but their graders and setup are still unreviewed, and a Hub task can't be pinned (the allowlist has no
+  `ref`), so what runs can change after approval. The diff lists every download so the approver sees it.
 - `release_paths` must be the paths the deployed wheel ships: `evals/kit-tests/` is only in dev's wheel, so an adopter's suite naming
   a kit-tests task should be refused for naming nothing. It fails closed either way.
 - Keys that tune monitoring (`terraform.sensitive_tool_pattern`, the alert thresholds and pause statuses) aren't access keys: the
