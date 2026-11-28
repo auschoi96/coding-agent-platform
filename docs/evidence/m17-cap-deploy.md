@@ -2151,8 +2151,9 @@ narrow exception to "the account layer is plan/validate only", for this one grou
   - a VACUUM with `RETAIN`, which adds `specifiedRetentionMillis`.
 
   A refusal fails closed, naming the commit.
-- **VACUUM can't move an approval:** it removes only files no current version needs, and the checks read the log and the latest
-  version.
+- **VACUUM can't move an approval:** it deletes only data files the latest version doesn't use, after the retention. It never rewrites
+  a row or touches the log, and the checks read the log and the version the history just named. The only VACUUM that could break that
+  read (RETAIN below the retention, with the check off) carries `specifiedRetentionMillis`, which is refused (the verifier).
 - **The auto compaction above runs as the writer.** On the approvals table that's the approver, so the author check reads the row's
   own commit, which must be a `WRITE`.
 - **OPTIMIZE keeps a row's commit version** (proved on the spike, below: 1, 2, 2 before and after).
@@ -2216,7 +2217,8 @@ narrow exception to "the account layer is plan/validate only", for this one grou
   - the readers against a fake API (chunks, failures, cancel, plain catalogs, NotFound, the proxy path);
   - `check` end to end;
   - after the verifier: a time without a zone, a row whose commit is an Overwrite, and a table swapped in between the reads;
-  - after the spike: its four shapes passing, and VACUUM with RETAIN, without its default retention, or with an extra key refused.
+  - after the spike: its three new shapes passing (a warehouse INSERT's WRITE, VACUUM START, VACUUM END; its manual OPTIMIZE has the
+    names already listed), and VACUUM with RETAIN, without its default retention, or with an extra key refused.
 - **`test_bootstrap.py`, 26 new:**
   - the group made with the admin in it, through the proxy only;
   - check's TODO rows;
@@ -2305,7 +2307,14 @@ group).** Helpers: `~/.cap-dev/tmp/m17/pr2b1/hst-proof.sh` and `dev-approvers-gr
   - `OPTIMIZE`, which rewrote 2 files into 1;
   - `VACUUM`, which deleted 0 files and still wrote START and END;
   - row commit versions 1, 2, 2 again;
-  - DESCRIBE HISTORY: the shapes in the table above, with times like `2026-11-28T08:00:19.000Z`.
+  - DESCRIBE HISTORY: the shapes in the table above, with times like `2026-11-28T08:00:19.000Z`;
+  - every commit's `userId` was `3275534733162887`, the admin's, the same value as his member entry in the group. **History's
+    `userId` equals the account group's member value,** the equality `is_direct_user` relies on, read directly.
+- **Where each claim comes from:**
+  - saved under `~/.cap-dev/tmp/m17/pr2b1/hst/` (`create.json`, `group.json`, `collide.err`, `history-vacuum-spike.json`,
+    `versions-before.txt`, `versions-after.txt`) and `dev-group/ci-read.json`;
+  - from the proof's printed output in the session, not saved: the rule set's one manager, the upper-case `eq` match, the grant's
+    read-back with `principal_id`, workspace SCIM's count of 0, and the cleanup read-backs.
 - **Cleanup, each read back:**
   - `cap_scratch_m17` dropped (absent from the catalog's schemas);
   - the probe file absent;
