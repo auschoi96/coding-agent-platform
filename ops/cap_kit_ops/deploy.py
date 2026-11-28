@@ -338,7 +338,8 @@ def parse_yaml(files: dict[str, bytes], work: Path, env: dict[str, str], runner)
 def planned_change(a, kit: Path, record: dict | None, record_at: str | None, work: Path, env: dict[str, str], runner) -> None:
     """--change in plan mode: the change set checked against the environment's applied inputs and printed as the `change` step (the
     approver's diff), then its config/<env>/ put in place of --config's, which the stages plan with. Refused with every problem named.
-    envs/, tasks and skills are checked here and reach no plan until PR-10c's wheel."""
+    The other inputs (envs/, tasks, skills) and INPUTS, their manifest, are written into the release folder too (PR-10c), so the evals
+    stage's wheel ships them (build_wheel.py input_files); `in_wheel` lists every input it ships."""
     if record_at is None:
         refuse(f"--change plans a change to a finished install, and config/{a.env}/kit.yaml names no kit_folder, where its record is")
     if record is None or record["status"] != "finished" or record["environment"] != a.env:
@@ -379,11 +380,23 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, wor
     problems += changes.check_inputs(new, a.env, release_paths, load_yaml, (evals or {}).get("eval_suite") if isinstance(evals, dict) else None)
     say("change", id=change.id, base=list(change.base), tree=list(change.tree), files=len(change.files),
         diff=changes.report(applied, new, a.env, kit_yaml=(old, cur), load_yaml=load_yaml),
-        not_planned=sorted(path for path in new if changes.root_of(path, a.env) != "config"), problems=problems)
+        in_wheel=sorted(path for path in new if build_wheel.wanted(path, build_wheel.ROOTS)), problems=problems)
     if problems:
         refuse(f"--change {a.change}: " + "; ".join(problems))
+    if (kit / build_wheel.INPUTS_FILE).exists() or (kit / build_wheel.INPUTS_FILE).is_symlink():
+        refuse(f"the release carries a {build_wheel.INPUTS_FILE} of its own, which cap-deploy writes")
     for name in INPUTS:
         (config / name).write_bytes(new[f"config/{a.env}/{name}"][1])
+    for path, (mode, data) in sorted(new.items()):
+        target = kit / path
+        if changes.root_of(path, a.env) == "config":
+            continue
+        if target.exists() or target.is_symlink():  # apply_change refused shadowing the release; this is the write's own guard
+            refuse(f"--change {a.change}: {path} is in the release already")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(0o755 if mode == "100755" else 0o644)
+    (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(new))
 
 
 def module_values(kit: Path, environment: str, commit: str, env: dict[str, str], runner) -> dict:

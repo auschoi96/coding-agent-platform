@@ -255,3 +255,16 @@ def test_a_leftover_manifest_stops_the_run_by_name(monkeypatch, tmp_path):
     (tmp_path / "volume" / "job-again.arms.json").write_text("{}")
     with pytest.raises(RuntimeError, match=r"job-again\.arms\.json"):
         main_with(monkeypatch, tmp_path, [*SKILL_ARGS, "--arms", '[{"name": "b"}]'], fake_harbor([]), run_id="job-again")
+
+
+@pytest.mark.parametrize("suite, says", [("https://example.invalid/s.yaml", "with no scheme"),
+                                         ("envs/dev/prices.yaml", "neither a release suite"),
+                                         ("./suites/smoke.yaml", "write 'suites/smoke.yaml'")])
+def test_a_suite_that_cant_run_is_refused_before_the_workspace(monkeypatch, tmp_path, capsys, suite, says):
+    """PR-10c: main refuses --suite by suite_problem's rule on a checkout install too, before anything is created."""
+    args = ["--suite", suite, "--model", "anthropic/c.cap_gateway.coding_default", "--developer-settings", str(DEVELOPER)]
+    monkeypatch.setattr(harbor_job, "WorkspaceClient", lambda *a, **k: pytest.fail("reached the workspace"))
+    with pytest.raises(SystemExit) as e:
+        main_with(monkeypatch, tmp_path, args, fake_harbor([]))
+    err = capsys.readouterr().err
+    assert e.value.code == 2 and f"--suite: {suite!r}" in err and says in err

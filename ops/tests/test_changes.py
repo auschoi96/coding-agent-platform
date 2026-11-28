@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import time
 import shutil
 
 import pytest
@@ -782,3 +783,36 @@ def test_every_yaml_input_is_held_to_the_rule(changes):
             {**inputs(), path: ("100644", b"x: &a 1\n")}
         problems = changes.check_inputs(tree, ENV, RELEASE, yaml.safe_load)
         assert f"{path}: line 1: an anchor (&a): write the value out, quoted if it's text" in problems, (path, problems)
+
+
+def test_the_shared_cases_agree_with_the_binding_check(changes):
+    """evals/harbor/tests/fixtures/plain-yaml-cases.json, which cap_harbor/plain_yaml.py's tests read too (PR-10c): every case both
+    must refuse, this scan refuses, and every plain one it passes. binding_refuses are the binding check's alone (the scan's bound)."""
+    cases = json.loads((REPO / "evals/harbor/tests/fixtures/plain-yaml-cases.json").read_text())
+    assert len(cases["both_refuse"]) >= 40 and cases["both_pass"] and cases["binding_refuses"]
+    for text in cases["both_refuse"]:
+        assert changes.check_plain_yaml(text), text
+    start = time.monotonic()  # the alias bomb, last: refused within the shared budget, by this scan too
+    assert changes.check_plain_yaml(cases["both_refuse"][-1]) and time.monotonic() - start < cases["budget_seconds"]
+    for text in cases["both_pass"]:
+        assert changes.check_plain_yaml(text) == [], text
+
+
+def test_build_wheels_input_roots_are_changes_own(changes):
+    """build_wheel.py input_root (standard library only) is root_of's copy: it decides which INPUTS files the eval wheel ships, so a
+    path one allows and the other refuses would let a change ship code (PR-10c, the owner's addition)."""
+    from cap_kit_ops import build_wheel
+
+    assert build_wheel.INPUT_REQUIRED == changes.REQUIRED
+    corpus = set(subprocess_ls()) | {
+        f"config/{ENV}/{n}" for n in (*changes.REQUIRED, "identities.json", "notes.yaml", "KIT.yaml")} | {
+        f"evals/harbor/envs/{ENV}/{n}" for n in ("accepted.yaml", "prices.yaml", "suites/own.yaml", "suites/own.profile.yaml",
+                                                  "suites/own.v2.yaml", "suites/sub/own.yaml", "notes.md", "suites/.yaml",
+                                                  "suites/Own.yaml", "prices.yaml/x")} | {
+        "evals/harbor/tasks/acme/fix/task.toml", "evals/harbor/tasks/Acme/fix/task.toml", "evals/harbor/tasks/acme", "evals/harbor/tasks/acme/-x/t",
+        "evals/harbor/tasks/acme/fix/.git/config", "evals/harbor/tasks/acme/../x/y", "evals/harbor/cap_harbor/x.py", "evals/harbor/sitecustomize.py",
+        "skills/notes/v1/notes/SKILL.md", "skills/notes/latest/SKILL.md", "skills/notes/v1/../x", "/config/prod/kit.yaml",
+        "config/prod/kit yaml", "config//prod/kit.yaml"}
+    for env in (ENV, "dev"):
+        for path in sorted(corpus):
+            assert build_wheel.input_root(path, env) == changes.root_of(path, env), (env, path)

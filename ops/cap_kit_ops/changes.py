@@ -461,6 +461,7 @@ def check_plain_yaml(text: str) -> list[str]:
             problems.append(f"line {n}: a document marker ({line[:3]}): one document a file, with no marker")
             continue
         plain, tokens, j = "", [], 0
+        qtext, quoted = "", None  # the quoted scalar being read; the last one closed, while only blanks follow it
 
         def end(key: bool = False):
             if plain.strip():
@@ -469,20 +470,30 @@ def check_plain_yaml(text: str) -> list[str]:
             c = line[j]
             if quote == "'":
                 if c == "'" and line[j + 1:j + 2] == "'":
+                    qtext += "'"
                     j += 2
                     continue
-                quote = None if c == "'" else quote
+                if c == "'":
+                    quote, quoted = None, qtext
+                else:
+                    qtext += c
                 j += 1
                 continue
             if quote == '"':
-                quote = None if c == '"' else quote
+                if c == '"':
+                    quote, quoted = None, qtext
+                else:
+                    qtext += line[j:j + 2] if c == "\\" else c
                 j += 2 if c == "\\" else 1
                 continue
+            was_quoted = quoted
+            if c not in " \t":
+                quoted = None
             if c == "#" and (j == 0 or line[j - 1] in " \t"):
                 break
             at_start = not plain.strip()
             if at_start and c in "'\"":
-                quote = c
+                quote, qtext = c, ""
             elif at_start and c in "&*!":
                 what = {"&": "an anchor", "*": "an alias", "!": "a tag"}[c]
                 problems.append(f"line {n}: {what} ({YAML_PROPERTY.match(line, j).group()}): write the value out, quoted if it's text")
@@ -504,6 +515,10 @@ def check_plain_yaml(text: str) -> list[str]:
             elif c == ":" and (line[j + 1:j + 2] in ("", " ", "\t") or depth):  # in flow, any colon ends a key: stricter than both
                 if plain.strip() == "<<":
                     problems.append(f"line {n}: a merge key (<<): write the keys out")
+                if not plain.strip() and was_quoted is not None and ("<<" in was_quoted or "\\" in was_quoted):
+                    # Terraform merges a quoted or escaped "<<" key (it overrides the keys before it); PyYAML keeps it as text
+                    problems.append(f"line {n}: a quoted key holding << or an escape (Terraform merges a quoted <<): write the key "
+                                    "plainly")
                 end(key=True)
                 plain = ""
             elif c == "-" and at_start and line[j + 1:j + 2] in ("", " ", "\t"):

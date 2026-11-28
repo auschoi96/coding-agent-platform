@@ -1,13 +1,17 @@
 """cap-deploy's --change in plan mode (PR-10b): a change set copied, checked by changes.py against the environment's applied inputs
 (version 0: --config's four files and the finished install record's release), its diff printed as the `change` step, and the stages
-planned with its config/<env>/. Plan mode writes nothing."""
+planned with its config/<env>/, its other inputs and INPUTS written into the run's own release folder for the evals stage's
+wheel (PR-10c). Plan mode writes nothing in the workspace."""
 
 import base64
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import re
 import shutil
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -133,7 +137,8 @@ def test_a_change_is_checked_shown_and_planned_with_its_config(kit_changes, tool
     assert change["diff"] == [
         f"modify config/{ENV}/coding-agent-config.json [developer config changed: the models, MCP servers and skills developers' agents get]",
         f"add evals/harbor/envs/{ENV}/prices.yaml [prices changed]"]
-    assert change["not_planned"] == [f"evals/harbor/envs/{ENV}/prices.yaml"]  # reaches no plan until PR-10c's wheel
+    assert change["in_wheel"] == [f"config/{ENV}/client.json", f"config/{ENV}/coding-agent-config.json", f"config/{ENV}/kill-switch.json",
+                                  f"evals/harbor/envs/{ENV}/prices.yaml"]  # every input the eval wheel ships; kit.yaml never
     before, after = runner.views
     assert after["coding-agent-config.json"] == hashlib.sha256(new_config).hexdigest() != before["coding-agent-config.json"]
     assert {k: v for k, v in after.items() if k != "coding-agent-config.json"} == \
@@ -290,6 +295,44 @@ def test_a_linked_files_folder_is_refused(kit_changes, tools, tmp_path):
     (tmp_path / "chg" / "files").symlink_to(tmp_path / "real-files")
     assert "files/config is a symlink" in refused(kit, tools, tmp_path, config=config) or \
         "files is a symlink" in refused(kit, tools, tmp_path / "again", config=applied(tmp_path / "again"), folder=tmp_path / "chg")
+
+
+class Building(Changing):
+    """Changing, plus, at the evals bundle's plan (which builds the wheel from the release folder), the folder's INPUTS and the wheel
+    the release's own build_wheel.py builds there."""
+
+    def __init__(self, *args, out=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.out, self.inputs, self.wheel = out, None, None
+
+    def __call__(self, cmd, env, cwd, stdin=""):
+        if cmd[:3] == ["databricks", "bundle", "plan"] and Path(cwd).name == "evals" and self.wheel is None:
+            kit = Path(cwd).parent.parent
+            self.inputs = (kit / "INPUTS").read_bytes() if (kit / "INPUTS").exists() else None
+            spec = importlib.util.spec_from_file_location("release_build_wheel", kit / "evals/harbor/build_wheel.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self.wheel = module.build(kit, self.out, False)
+        return super().__call__(cmd, env, cwd, stdin)
+
+
+def test_the_evals_stage_builds_the_wheel_with_the_changes_inputs(kit_changes, tools, tmp_path):
+    """PR-10c: the overlay and INPUTS are in the release folder when the evals stage plans, so its wheel ships the change's own suite,
+    task and skill, and never kit.yaml."""
+    kit = kit_changes
+    edits = {f"evals/harbor/envs/{ENV}/suites/own.yaml": b"tasks: [{path: tasks/acme/fix}]\n",
+             "evals/harbor/tasks/acme/fix/task.toml": b"[task]\n", "skills/notes/v1/notes/SKILL.md": b"# notes\n"}
+    config = applied(tmp_path)
+    body = change_set(kit, tmp_path / "chg", config, edits)
+    runner = Building(prod_values(kit["commit"]), out=tmp_path / "wheel")
+    rc, runner, _ = plan(kit, tools, tmp_path, config=config, runner=runner)
+    assert rc == 0 and runner.wheel is not None
+    applied_tree = {f"config/{ENV}/{n}": ("100644", (config / n).read_bytes()) for n in kit["changes"].REQUIRED}
+    new = {**applied_tree, **{p: ("100644", d) for p, d in edits.items()}}
+    assert runner.inputs == kit["changes"].manifest(new) and kit["changes"].digest(new) == body["tree"]["inputs"]
+    with zipfile.ZipFile(runner.wheel) as z, zipfile.ZipFile(io.BytesIO(z.read("cap_kit_evals/tree.zip"))) as tree:
+        names = set(tree.namelist())
+    assert set(edits) <= names and f"config/{ENV}/client.json" in names and f"config/{ENV}/kit.yaml" not in names
 
 
 def test_a_delete_of_a_required_input_is_refused(kit_changes, tools, tmp_path):

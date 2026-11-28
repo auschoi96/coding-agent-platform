@@ -264,7 +264,7 @@ def test_the_manifest_describes_the_commit_and_nothing_else(tmp_path):
     assert "config/dev/kit.yaml" in one.decode()  # every tracked file: the roots and filters apply when a release is built
 
 
-@pytest.mark.parametrize("case", ["symlink", "submodule", "root MANIFEST", "root COMMIT"])
+@pytest.mark.parametrize("case", ["symlink", "submodule", "root MANIFEST", "root COMMIT", "root INPUTS"])
 def test_the_manifest_writer_refuses_what_a_release_cant_carry(tmp_path, case):
     repo = committed(tmp_path / "repo")
     if case == "symlink":
@@ -435,3 +435,98 @@ def test_the_cli_verifies_a_zip_and_refuses_the_wrong_anchor(tmp_path):
 
     assert ok.returncode == 0 and f"commit {sha}, {count} files" in ok.stdout
     assert bad.returncode == 1 and "isn't the release's published" in bad.stderr
+
+
+# ---- a change set's applied inputs (PR-10c): INPUTS beside MANIFEST ----
+
+OVERLAY = {
+    "config/prod/kit.yaml": 'catalog: "p"\n',
+    "config/prod/coding-agent-config.json": "{}\n",
+    "config/prod/kill-switch.json": '{"killed_model_services": []}\n',
+    "config/prod/client.json": "{}\n",
+    "evals/harbor/envs/prod/suites/own.yaml": "tasks: [{path: tasks/acme/fix}]\n",
+    "evals/harbor/tasks/acme/fix/task.toml": "[task]\n",
+    "evals/harbor/tasks/acme/fix/run.sh": "#!/bin/sh\n",
+    "skills/notes/v1/notes/SKILL.md": "# notes\n",
+}
+OVERLAY_EXEC = ("evals/harbor/tasks/acme/fix/run.sh",)
+
+
+def inputs_line(path, data: bytes) -> str:
+    return f"{'100755' if path in OVERLAY_EXEC else '100644'} {hashlib.sha256(data).hexdigest()} {path}\n"
+
+
+def with_inputs(rel, files=OVERLAY, lines=None):
+    """cap-deploy's overlay: the inputs written into the release folder, and INPUTS listing the whole inputs tree."""
+    for path, text in files.items():
+        (rel / path).parent.mkdir(parents=True, exist_ok=True)
+        (rel / path).write_text(text)
+    (rel / build_wheel.INPUTS_FILE).write_text("".join(lines if lines is not None else
+                                                       [inputs_line(p, t.encode()) for p, t in sorted(files.items())]))
+    return rel
+
+
+def test_a_release_with_inputs_builds_the_wheel_of_a_checkout_with_them_committed(tmp_path):
+    """#166's property with an overlay (the owner's choice over a +anchor.tree version): same files, same wheel, byte for byte."""
+    rel = with_inputs(release(committed(tmp_path / "repo"), tmp_path / "release"))
+    checkout = committed(tmp_path / "both", files={**BASE, **OVERLAY}, executables=(SOLVE, *OVERLAY_EXEC))
+    from_release = build_wheel.build(rel, tmp_path / "rel", False)
+    from_checkout = build_wheel.build(checkout, tmp_path / "git", False)
+    assert from_release.name == from_checkout.name and from_release.read_bytes() == from_checkout.read_bytes()
+    files = tree_files(from_release)
+    assert {"evals/harbor/envs/prod/suites/own.yaml", "evals/harbor/tasks/acme/fix/task.toml", "skills/notes/v1/notes/SKILL.md",
+            "config/prod/client.json"} <= files and "config/prod/kit.yaml" not in files  # kit.yaml stays out, as ever
+    assert tree_modes(from_release)["evals/harbor/tasks/acme/fix/run.sh"] == 0o755
+    assert from_release.name != build_wheel.build(release(committed(tmp_path / "r2"), tmp_path / "rel2"), tmp_path / "plain", False).name
+
+
+@pytest.mark.parametrize("change, says", [
+    ({"evals/harbor/cap_harbor/x.py": "import os\n"}, "evals/harbor/cap_harbor/x.py isn't an input path for prod"),  # the owner's case
+    ({"evals/harbor/sitecustomize.py": "import os\n"}, "evals/harbor/sitecustomize.py isn't an input path for prod"),
+    ({"evals/harbor/envs/prod/notes.md": "x\n"}, "isn't an input path for prod"),
+    ({"evals/harbor/envs/dev/prices.yaml": "{}\n"}, "isn't an input path for prod"),
+    ({"config/prod/identities.json": "{}\n"}, "isn't an input path for prod"),
+    ({"evals/harbor/harbor_job.py": BASE["evals/harbor/harbor_job.py"]}, "isn't an input path for prod"),  # the release's own bytes
+    ({SOLVE: BASE[SOLVE]}, "evals/harbor/tasks/x/solution/solve.sh is a release file"),
+    ({"config/dev/client.json": "{}\n"}, "2 environments' config/<env>/"),
+])
+def test_an_input_outside_the_input_roots_or_over_a_release_file_is_refused(tmp_path, change, says):
+    rel = release(committed(tmp_path / "repo"), tmp_path / "release")
+    with_inputs(rel, files={**OVERLAY, **change})
+    with pytest.raises(SystemExit, match=re_escape(says)):
+        build_wheel.build(rel, tmp_path / "out", False)
+
+
+def re_escape(text):
+    import re
+
+    return re.escape(text)
+
+
+def test_inputs_must_be_whole_and_unchanged(tmp_path):
+    rel = release(committed(tmp_path / "repo"), tmp_path / "release")
+    missing = {k: v for k, v in OVERLAY.items() if k != "config/prod/client.json"}
+    with_inputs(rel, files=missing)
+    with pytest.raises(SystemExit, match="lacks config/prod/client.json"):
+        build_wheel.build(rel, tmp_path / "a", False)
+    with_inputs(rel)
+    (rel / "skills/notes/v1/notes/SKILL.md").write_text("# changed after the check\n")
+    with pytest.raises(SystemExit, match="doesn't match INPUTS's SHA-256"):
+        build_wheel.build(rel, tmp_path / "b", False)
+    with_inputs(rel)
+    (rel / "skills/notes/v1/notes/SKILL.md").unlink()
+    (rel / "skills/notes/v1/notes/SKILL.md").symlink_to(rel / "config/prod/client.json")
+    with pytest.raises(SystemExit, match="isn't a regular file"):
+        build_wheel.build(rel, tmp_path / "c", False)
+    with_inputs(rel)
+    (rel / build_wheel.INPUTS_FILE).unlink()
+    (rel / build_wheel.INPUTS_FILE).symlink_to(rel / build_wheel.MANIFEST)
+    with pytest.raises(SystemExit, match="INPUTS isn't a regular file"):
+        build_wheel.build(rel, tmp_path / "d", False)
+
+
+def test_a_checkout_ignores_inputs(tmp_path):
+    """In a checkout the inputs are committed: an INPUTS file there ships nothing, as any untracked file."""
+    repo = committed(tmp_path / "repo")
+    (repo / build_wheel.INPUTS_FILE).write_text("garbage\n")
+    assert build_wheel.build(repo, tmp_path / "a", False).name == build_wheel.build(committed(tmp_path / "r2"), tmp_path / "b", False).name

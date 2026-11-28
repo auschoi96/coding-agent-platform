@@ -1164,6 +1164,19 @@ def test_the_render_is_the_quickstarts_step_2(ws, kit, tmp_path):
     assert files["client.json"] == (made / "client.json").read_bytes()
     assert CATALOG in files["coding-agent-config.json"].decode() and "austin_choi" not in files["coding-agent-config.json"].decode()
     assert changes  # dev's own extra service and the default naming it
+    # The kit.yaml a fresh install stores is plain YAML (PR-10b's rule), or every --change plan on it would be refused (the owner, #247)
+    assert kit["deploy"].changes.check_plain_yaml((made / "kit.yaml").read_text()) == []
+
+
+def test_every_kit_yaml_the_notebook_renders_is_plain(ws, kit):
+    """With the trace table typed or not, and with values a real workspace gives (digits, a host, emails, a group): PR-10b's
+    check_plain_yaml passes, so a change set can be planned on the install."""
+    for name in bootstrap.SERVICE_PRINCIPALS:
+        ws.add_sp(name)
+    for trace in (None, ""):
+        v = values_for(ws) if trace is None else values_for(ws, trace=trace)
+        files, _ = bootstrap.render_inputs(kit["release"], v)
+        assert kit["deploy"].changes.check_plain_yaml(files["kit.yaml"].decode()) == [], files["kit.yaml"].decode()
 
 
 @pytest.mark.skipif(not real_terraform(), reason="needs Terraform 1.17 on PATH (ops-tests.yml installs the pinned one)")
