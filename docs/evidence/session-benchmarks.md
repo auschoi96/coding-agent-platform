@@ -58,3 +58,19 @@ Observed live in dev on `2026-11-28` via `SHOW GRANTS ON TABLE austin_choi_codin
   - `M8_stale_known_verdicts` (`test_arms_print_only_recheck_after_clearing_current_scanner_hack`);
   - `M9_hacks_not_first` (`test_for_review_queues_hacks_first_and_never_drops_them`);
   - `M10_drop_failed_hacks` (`test_filter_by_trials_keeps_failed_hacks_and_drops_failed_suspicious`).
+
+---
+
+## S1c — Pre-Run Cost & Wall-Clock Preview (2026-11-28)
+
+### Design
+- **Scope:** `evals/harbor/cap_harbor/cost_preview.py` and `evals/harbor/tests/test_cost_preview.py`. Zero schema, Terraform, or bundle-config changes; pure functions over historical `harbor_trial_usage` rows passed by the caller (no SQL/network queries; `--from-json` is the CLI's only input source until S5/S6 callers wire SQL).
+- **Pricing & unknown-first rule:** Reuses `gate.load_prices()`, `gate.resolve_prices_path()`, and `gate.trial_cost()`. Reports **median (p50) and p75** only. Returns `known=False` / `display="unknown"` (with explicit reason, never `$0` and never a hard-coded default) whenever fewer than `min_trials` valid single-destination non-fallback rows exist or the destination model is unpriced; in `preview_arms()`, any unknown arm makes the total `unknown`.
+- **Wall-clock sizing:** Each arm is sized from its own model's valid non-fallback trial durations (`waves = ceil(planned_trials / n_concurrent)`, `wall_median_sec` and `wall_p75_sec`); `preview_arms()` sizes the run by the **slowest arm** and sets `timeout_risk = True` when `wall_p75_sec > 0.80 * timeout_seconds`.
+
+### Verification (Zero Tokens)
+- **Full `evals/harbor/tests` (clean env, `.venv-evals-v026`, Python 3.12.5, Harbor 0.26.0):** `988 passed, 65 skipped` (65 macOS GNU-coreutils skips; `11/11` in `test_cost_preview.py`), `ruff 0.15.0` clean across `evals/ ops/`.
+- **Known-answer fixtures:** observed rows from `job-332090158466208` (Sonnet 5.5) and `job-781489851297756` (Haiku 5.5, excluding multi-destination and single-destination fallback rows and verifying the 2-worker timeout risk).
+- **Boundary & validation coverage:** `tasks:`, `datasets[].task_names` (`calibrated.yaml`), and mixed (`regression.yaml`) suite counting plus unpinned/invalid YAML refusal; JSON-encoded `destination_models` arrays and `cache_tokens=None`; zero-cost priced model vs unpriced header-only `prices.yaml`; non-dict rows, negative/`NaN`/`inf`/`bool`/string tokens & bad durations; 50/50 destination-model tie failing closed regardless of row order; suite-scoped primary destination overriding older cross-suite history; unrounded multi-arm cost sums; slowest-arm selection by `wall_p75_sec`; generator `history` materialization; clean argparse error exits on malformed `--from-json`/args.
+- **12/12 mutants killed** in `cap_harbor/cost_preview.py`:
+  - `M1_fallback_not_dropped`, `M2_unknown_zero_cost`, `M3_arms_ignore_unknown`, `M4_timeout_ge_not_gt`, `M5_timeout_use_median`, `M6_slowest_by_median`, `M7_tie_picks_first`, `M8_suite_primary_ignored`, `M9_arms_sum_rounded`, `M10_datasets_not_counted`, `M11_allow_negative_tokens`, `M12_strict_single_dest_len`.
