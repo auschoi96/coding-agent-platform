@@ -2104,6 +2104,37 @@ def plan_envelope(client, job_id: int, run_id: int, change: dict, envelope, now:
     return step_, steps
 
 
+# An envelope change that changes who can do what, named in approve's preview even as a create or update (the owner, reviewing #265; the
+# input diff's changes.ACCESS_KEYS is the same idea): Terraform's grants, permissions, rule sets, entitlements, group memberships, ABAC
+# policies and the coding-agent config (its one restful_resource), and a bundle's permissions, grants and model services (their rate
+# limits). A delete or replace is named anyway.
+ACCESS_TYPES = re.compile(r"databricks_grants?|[a-z_]+_permissions|databricks_access_control_rule_set|databricks_entitlements|"
+                          r"databricks_group_member|databricks_policy_info|restful_resource")
+ROW_MAX = 600  # a row's detail, at most: a longer list is split over rows, never cut
+MODULES = re.compile(r'(?:module\.[^.\[]+(?:\[(?:"[^"]*"|[^\]]*)\])?\.)*')  # module prefixes, a for_each key with dots included
+
+
+def access_change(change: str) -> bool:
+    key = change.split(" ", 1)[1]
+    parts = key.split(".")
+    if parts[0] == "resources":
+        return parts[-1] in ("permissions", "grants") or parts[1:2] == ["model_services"]
+    return ACCESS_TYPES.fullmatch(key[MODULES.match(key).end():].split(".", 1)[0]) is not None
+
+
+def listed_rows(rows: list, name: str, key: str, items: list[str]) -> None:
+    """`items` as INFO rows named `name`, `name (2)`, ..., each detail JSON of at most ROW_MAX characters: split, never cut. An item too
+    long for a row alone gets a row of its own, whole, the one row over the cap (the verifier)."""
+    chunk, n = [], 1
+    for item in items:
+        if chunk and len(json.dumps({key: chunk + [item]})) > ROW_MAX:
+            step(rows, name if n == 1 else f"{name} ({n})", "INFO", json.dumps({key: chunk}))
+            chunk, n = [], n + 1
+        chunk.append(item)
+    if chunk:
+        step(rows, name if n == 1 else f"{name} ({n})", "INFO", json.dumps({key: chunk}))
+
+
 def approve_word(change_id: str, sha: str, run_id: int) -> str:
     return f"approve {change_id} {sha[:12]} after plan run {run_id}"
 
@@ -2181,7 +2212,9 @@ def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, t
             counts[c.split(" ", 1)[0]] = counts.get(c.split(" ", 1)[0], 0) + 1
         destructive = [c for c in listed if c.split(" ", 1)[0].split(":")[0] in ("delete", "replace", "recreate", "forget",
                                                                                   "forget_and_create")]
-        step(rows, f"envelope {stage}", "INFO", json.dumps({"changes": counts, "deletes_and_replaces": destructive})[:600])
+        step(rows, f"envelope {stage}", "INFO", json.dumps({"changes": counts}))
+        listed_rows(rows, f"envelope {stage} deletes and replaces", "deletes_and_replaces", destructive)
+        listed_rows(rows, f"envelope {stage} access", "access", [c for c in listed if c not in destructive and access_change(c)])
     word = approve_word(change_id, step_["sha256"], run_id)
     upgrade = change["base"]["release"] != change["tree"]["release"]
     step(rows, "approve", "TODO", f"plan run {run_id} of {change_id}: envelope {step_['sha256']}, {sum(len(v) for v in step_['stages'].values())} "
