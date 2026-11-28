@@ -1861,20 +1861,30 @@ can't refuse every `--change` plan.
 - **Then PyYAML's parse events,** stopping at the first alias, anchor, explicit tag, directive or explicit document marker, or a
   second document. So an alias never reaches `compose()`: the alias bomb is refused at its first anchor, well inside a 0.5 s budget.
 - **Then the composed nodes:**
-  - a key that isn't a text scalar to PyYAML (`true`, `1`, `.inf`, `{true}`, `<<`, a complex key);
+  - a merge key, quoted or escaped too (`"<<"`, `'<<'`, `"\x3c<"`). The verifier found Terraform merges a quoted one over the keys
+    before it, while PyYAML keeps it as text. So a suite could show cap-deploy a harmless task list and give Harbor a remote task
+    and registry;
+  - a key that isn't a text scalar to PyYAML (`true`, `1`, `.inf`, `{true}`, a complex key);
   - an unquoted scalar Terraform reads differently: the YAML 1.1 booleans, any number-like or number-resolved scalar that isn't a
     plain decimal (`0777`, `0o17`, `1:30`, `1_000`, `1e3`, `+1`, dates, `.inf`, `.NaN`);
-  - `=` or `<<` as a value.
+  - `=` or `<<` as a value;
+  - text it can't check: nesting deep enough for a `RecursionError`, or an escape PyYAML can't decode. Both are refusals, never a
+    traceback.
 - **Where it runs:**
   - `harbor_job.py` on `--suite`, through `suite_problem`;
-  - `gate.py`'s `load_profile` (which `harbor_job.py` also calls before any trial), `load_accepted` (the baseline, so the verdict) and
-    `load_prices` ($ per pass, so the pick). Each refuses like the gate's other malformed-file refusals (the owner's addition).
+  - `gate.py`'s `load_profile` (the design's "and its profile": `harbor_job.py` calls it before any trial), and `load_accepted` (the
+    baseline, so the verdict) and `load_prices` ($ per pass, so the pick), the owner's addition. Each refuses like the gate's other
+    malformed-file refusals.
 - **In step with cap-deploy's scan:** `evals/harbor/tests/fixtures/plain-yaml-cases.json` is read by both test suites.
-  - `both_refuse` (47 cases, the alias bomb last): each check refuses each;
+  - `both_refuse` (51 cases, the quoted merge keys and the alias bomb last): each check refuses each, and the bomb within the
+    file's `budget_seconds` (0.5), timed in both test suites (the owner's addition);
   - `both_pass`: neither does;
   - `binding_refuses`: only this check must refuse. These are the scan's bound: `.inf` keys and values, `{true}`, `{1, 2}`.
 
   Cases only the fail-closed scan refuses, such as `{a:y}` (text to both parsers), stay in the ops tests.
+- **The scan, for the quoted merge key** (`changes.check_plain_yaml`): it refuses a quoted key holding `<<` or any escape. That's
+  within the bound, since it changes what Terraform reads. So cap-deploy refuses the change before an approver sees Terraform's
+  merged reading.
 - **The fixtures' dates are quoted:** `evals/harbor/tests/test_gate_baselines.py` wrote `accepted_on` unquoted, which is now
   refused. One test that expected PyYAML's date object now expects the quoted text, which the gate reads with `str()` the same way.
 
@@ -1895,9 +1905,11 @@ can't refuse every `--change` plan.
   - Each file is hash-checked like a release file.
   - Files merge in path order, so a release plus its inputs builds byte for byte the wheel of a checkout with them committed. That's
     #166's property, and the accepted departure: the version stays the content hash, not `+<anchor12>.<tree12>`.
-  - kit.yaml stays out, as ever. A checkout ignores INPUTS: there the inputs are committed.
+  - kit.yaml stays out, as ever. A checkout ignores INPUTS: there the inputs are committed. A commit that tracks a root `INPUTS` is
+    refused by the release writer, as `MANIFEST` and `COMMIT` are.
 - **cap-deploy (`planned_change`):** once every check passes, it writes the overlay's non-config files and INPUTS (`changes.manifest`
-  of the whole new tree) into the release folder, refusing any path the release already has. The evals stage's wheel then ships
+  of the whole new tree) into the release folder, refusing any path the release already has, and a release that carries an INPUTS of
+  its own before anything is written. The evals stage's wheel then ships
   them. The `change` step's `in_wheel` lists every input the wheel ships (it replaces 10b's `not_planned`).
 
 **Files:**
@@ -1906,11 +1918,11 @@ can't refuse every `--change` plan.
 - not touched: `databricks_sandbox.py`, `test_provider.py`, `evals/kit-tests/`, `test_cap_kit_pins.py` (agy's open work).
 
 **Tests:**
-- **evals** (874 pass; `test_from_session_verifier.py` needs GNU `sha256sum` and runs in CI):
-  - `test_plain_yaml.py`, 91 new: every shared case, the alias bomb's budget, what each refusal names, the kit's own YAML, each gate
+- **evals:** 882 pass locally; CI runs 942, including `test_from_session_verifier.py`, which needs GNU `sha256sum`.
+  - `test_plain_yaml.py`, 98 new: every shared case, the alias bomb's budget, what each refusal names, the kit's own YAML, each gate
     reader refusing and still reading plain YAML, the release and own-work suites running, and 11 suites refused plus a link and a
     YAML refusal;
-  - `test_build_wheel.py`, 11 new: the release-plus-inputs wheel equal to the checkout's, byte for byte; 8 refused inputs (the owner's
+  - `test_build_wheel.py`, 12 new (a tracked root INPUTS too): the release-plus-inputs wheel equal to the checkout's, byte for byte; 8 refused inputs (the owner's
     `cap_harbor/x.py` and `sitecustomize.py`, a release file, a second environment and others); an incomplete, changed or linked
     input or INPUTS; a checkout ignoring INPUTS;
   - `test_harbor_job_arms.py`, 3 new: `main()` refusing a bad `--suite` before the workspace.
@@ -1921,7 +1933,7 @@ can't refuse every `--change` plan.
   - the evals stage's wheel built in the release folder at plan time, shipping the change's suite, task and skill, with INPUTS equal
     to the new tree's manifest.
 
-**Mutants: 31 of 31 killed.** A 32nd survived, because it dropped a branch that every case already refuses: a plain `true`, `null`
+**Mutants: 36 of 36 killed.** In the first round a 32nd survived, because it dropped a branch that every case already refuses: a plain `true`, `null`
 or number key resolves to a non-text tag anyway. That branch only added a false refusal of mixed-case text such as `tRuE:`, so it
 was removed, not tested. The 31:
 - in `plain_yaml`: anchors, tags, explicit document starts or ends, bad characters, complex keys or non-text key tags passing;
@@ -1930,10 +1942,15 @@ was removed, not tested. The 31:
 - in `gate`: each of the three loaders unchecked;
 - in `build_wheel`: inputs outside the roots, over release files, from several environments or incomplete; a linked INPUTS; inputs
   not shipped or out of order; the roots' copy loosened;
-- in cap-deploy: the overlay or INPUTS not written.
+- in cap-deploy: the overlay or INPUTS not written;
+- **after the verifier's HIGH, 5 more:** quoted merge keys passing the binding check or the scan, the scan's escaped keys passing,
+  deep nesting escaping as a traceback, and a tracked root INPUTS released.
 
 **The bundles plan expected on merge** (the owner's slot, matched line by line in the merge request): core 0/0/0 (21), admin 0/0/0
 (2), telemetry 0/0/0 (8), evals 0 add / 6 change / 0 delete. The six are `cap_evals_on_change`, the three harbor Jobs and
-`cap_record_trials` and `cap_session_review`, each for the new wheel; the harbor Jobs also get `--kit-commit`. Terraform: no change.
-Dev's wheel file list doesn't change: a checkout has no INPUTS.
+`cap_record_trials` and `cap_session_review`, each for the new wheel; the harbor Jobs also get `--kit-commit`. The PR's own plan run
+`46099280418` showed exactly that. Terraform isn't triggered: no path in the diff is in its filters.
+
+**Dev's wheel:** it gains three tracked files, `cap_harbor/plain_yaml.py`, `tests/test_plain_yaml.py` and the case file. No file comes
+from INPUTS, which a checkout ignores.
 
