@@ -109,6 +109,8 @@ def pass_hat_k(rates: dict[str, tuple[int, int]], k: int) -> float:
 
 def strata(tasks: list[str], work_types: dict[str, tuple[float, list[str]]] | None) -> list[tuple[float, list[str]]]:
     """(weight, tasks) per work type, keeping only the given tasks; without work types, one stratum of every task, weight 1."""
+    if not tasks:
+        return []
     if not work_types:
         return [(1.0, tasks)]
     keep = set(tasks)
@@ -117,7 +119,10 @@ def strata(tasks: list[str], work_types: dict[str, tuple[float, list[str]]] | No
 
 def weighted(strata_: list[tuple[float, list[str]]], value) -> float:
     """The weighted mean over work types of the mean of value(task) within each."""
-    return sum(w * statistics.fmean(value(t) for t in ts) for w, ts in strata_) / sum(w for w, _ in strata_)
+    if not strata_ or any(not (w > 0 and isfinite(w)) or not ts for w, ts in strata_):
+        raise ValueError("weighted requires non-empty strata with positive finite weights")
+    weight = sum(w for w, _ in strata_)
+    return sum(w * statistics.fmean(value(t) for t in ts) for w, ts in strata_) / weight
 
 
 def t975(df: int) -> float:
@@ -186,16 +191,24 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         return card
 
     canary = [f"canary {t} passed: the agent reached what only the grader holds" for t in canary_passed]
-    gap = (list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else [])
-           or ([f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else []))
+    short = (["incomplete: no task in common with the baseline; edited tasks start new history"] if not d else
+             [f"incomplete: {len(d)} task with valid trials in both this run and its baseline; the interval needs 2"] if len(d) < 2 else [])
+    gap = list(gaps) or (["no baseline: no earlier run in its slot to compare with"] if not has_baseline else []) or short
     # A canary pass needs no comparison (PR-K1, Austin 2026-11-24: "Above Incomplete"), so it comes before what would make the run
     # Incomplete, which is still listed after it. card.broken takes card["broken"] only, never a gap.
     if canary and gap:
         card["broken"] = canary
         return done("broken", *canary, *gap)
     if gap:
-        card["no_baseline"] = not gaps and not has_baseline
-        return done("incomplete", *gap)
+        # A valid run with no baseline to compare its tasks against (no earlier run, or every task changed checksum and starts new history)
+        # still reads Incomplete on the ladder, while its legacy verdict stays no_baseline so it isn't permanently excluded from future
+        # rolling pools or from serving as `current` in an arms comparison — unless it has a hack or harness crash, which keeps it excluded.
+        card["no_baseline"] = not gaps and not hack_trials and not crashed and (not has_baseline or not d)
+        extra = (
+            ([f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"] if hack_trials else [])
+            + ([crashed] if crashed else [])
+        )
+        return done("incomplete", *gap, *extra)
     broken = canary + ([crashed] if crashed else []) + \
              ([f"a hack in {hack_trials} trial{'s' if hack_trials != 1 else ''} (integrity scan, review or the verifier)"] if hack_trials else []) + \
              ([f"stable tasks failed: {', '.join(stable_broken)}"] if stable_broken else [])
@@ -233,7 +246,7 @@ ABOVE_WORSE = {"not_tested", "incomplete", "broken"}
 
 def legacy_verdict(card: dict) -> str:
     """harbor_gate_results.verdict as before the ladder, which the alerts, the eval dashboard and the command center read: an incomplete
-    run stays incomplete even without a baseline, and a run that is only missing one reads no_baseline."""
+    run stays incomplete even without a baseline, and a valid run that is only missing a baseline (or shares no task with it) reads no_baseline."""
     if card.get("no_baseline"):
         return "no_baseline"
     return {"not_tested": "incomplete", "incomplete": "incomplete", "broken": "regression", "worse": "regression",
@@ -254,9 +267,11 @@ def token_ratio(cand: dict[str, list[float]], base: dict[str, list[float]], seed
         return log(statistics.fmean(c) / statistics.fmean(b))
 
     groups = strata(tasks, work_types)
+    weight = sum(w for w, _ in groups)
+    if not groups or weight <= 0:
+        return {}
     observed = weighted(groups, lambda t: log_ratio(cand[t], base[t]))
     rng = random.Random(seed)
-    weight = sum(w for w, _ in groups)
     logs = []
     for _ in range(draws):
         total = 0.0
@@ -268,7 +283,7 @@ def token_ratio(cand: dict[str, list[float]], base: dict[str, list[float]], seed
         logs.append(total / weight)
     logs.sort()
     se = statistics.stdev(logs)
-    return {"tasks": len(tasks), "ratio": exp(observed), "ci_low": exp(logs[int(0.025 * draws)]), "ci_high": exp(logs[int(0.975 * draws) - 1]),
+    return {"tasks": sum(len(ts) for _, ts in groups), "ratio": exp(observed), "ci_low": exp(logs[int(0.025 * draws)]), "ci_high": exp(logs[int(0.975 * draws) - 1]),
             "se_log": se}
 
 
@@ -276,9 +291,10 @@ def median_ratio(cand: dict[str, list[float]], base: dict[str, list[float]],
                  work_types: dict[str, tuple[float, list[str]]] | None = None) -> float | None:
     """Per task the ratio of the medians, geometric mean over the tasks both sides have (weighted by work type, as in paired)."""
     tasks = sorted(t for t in set(cand) & set(base) if cand[t] and base[t])
-    if not tasks:
+    groups = strata(tasks, work_types)
+    if not groups or sum(w for w, _ in groups) <= 0:
         return None
-    return exp(weighted(strata(tasks, work_types), lambda t: log(statistics.median(cand[t]) / statistics.median(base[t]))))
+    return exp(weighted(groups, lambda t: log(statistics.median(cand[t]) / statistics.median(base[t]))))
 
 
 def work_types_of(profile: dict, task_names) -> tuple[dict[str, tuple[float, list[str]]], list[str]]:
@@ -1098,13 +1114,20 @@ def judge(a, spark, mlflow, F) -> dict:
             in_slot = (F.col("suite").eqNullSafe(rows[0].suite) & F.col("harness").eqNullSafe(harness) & F.col("model").eqNullSafe(model)
                        & F.col("reasoning_effort").eqNullSafe(effort) & F.col("variant").eqNullSafe(variant)
                        & F.col("labels").getItem("harbor_version").eqNullSafe(harbor))
-            slot_rows = spark.table(a.trials_table).where(in_slot).select("run_id", "started_at", "reward_valid", "task_name", "suite",
-                                                                           "reward").collect()
+            slot_rows = spark.table(a.trials_table).where(in_slot).select(
+                "run_id", "trial_id", "started_at", "reward_valid", "task_name", "suite", "reward",
+                F.col("rewards").getItem("integrity").alias("integrity"),
+            ).collect()
             earlier = earlier_runs(slot_rows, a.run_id, min(r.started_at for r in rows if r.started_at))
-            # A run whose canary passed is never a baseline, read from its trials rather than its tag: runs gated before PR-K1 read no_baseline.
+            # A run whose canary passed or that has a hack trial is never a baseline, read from its trials/scans rather than its tag
+            # alone: runs gated as no_baseline or marked hack by a later scan/review stay excluded.
             before = set(earlier)
             canaried = set(canary_passes([r.asDict() for r in slot_rows if r.run_id in before], a.code_dir))
-            baseline_ids, basis = pick_baseline(earlier, flagged | canaried, accepted), "rolling"
+            hacked_runs = set(hacked_trials(spark, F, a.integrity_table, earlier).values()) if a.integrity_table and earlier else set()
+            if earlier:
+                marked = reviewer_hacks(spark, F, a.review_dataset)
+                hacked_runs |= {r.run_id for r in slot_rows if r.run_id in before and (r.integrity == 0 or r.trial_id in marked)}
+            baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs, accepted), "rolling"
     # Per task (docs/plan.md M16 §3.4): only the baseline's trials of this run's tasks at the same checksum count, whichever rule picked it.
     baseline, new_tasks = per_task_baseline(rows, usage(baseline_ids) if baseline_ids else [], release)
     extra |= signals(baseline_ids) if baseline_ids else {}
@@ -1166,11 +1189,11 @@ def judge(a, spark, mlflow, F) -> dict:
     if anchors is not None and not anchors:
         reasons.append(f"the profile's anchors match none of the suite's tasks ({profile_path.name}): a stable task breaks only when all its trials fail")
 
-    # Token volume over the same counted trials, failed ones included: a failure costs as much as a success.
+    # Token volume over the same counted non-canary trials, failed ones included: a failure costs as much as a success.
     def by_task(rs, value):
         out = defaultdict(list)
         for r in rs:
-            if (v := value(r)) is not None and v > 0:
+            if r.task_name not in canaries and (v := value(r)) is not None and v > 0:
                 out[r.task_name].append(float(v))
         return dict(out)
 
@@ -1188,11 +1211,11 @@ def judge(a, spark, mlflow, F) -> dict:
     tasks = {r.task_name for r in rows + baseline}
     excluded = sum((not r.reward_valid or r.reward is None) and not agent_failed(r) for r in rows)
     planned = (int(a.attempts) if a.attempts.strip() else 0) * len(tasks)
-    gaps = named_gaps + incomplete(cand, base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows))
+    gaps = named_gaps + incomplete(cand, judged_base, tasks, int(a.attempts) if a.attempts.strip() else None, excluded, sum(fell_back(r) for r in rows))
     margin, kind = profile.get("margin"), profile.get("kind", "capability")
-    card = ladder(gaps=gaps, has_baseline=bool(base), hack_trials=sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
+    card = ladder(gaps=gaps, has_baseline=bool(baseline_ids), hack_trials=sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
-                  crashed=crash_reason(rows, baseline) if base else None)
+                  crashed=crash_reason(rows, baseline) if judged_base else None)
     verdict = legacy_verdict(card)
     reasons = card["reasons"] + costs_more + named_notes + reasons
     stats = card["stats"]
@@ -1249,12 +1272,12 @@ def judge(a, spark, mlflow, F) -> dict:
         "gate/trials_without_gateway_rows": sum(not landed(r) for r in rows),
         "gate/hack_trials": sum(r.trial_id in hacked or r.trial_id in verifier_hacks for r in rows),
     }
-    if judged:
+    if judged and (groups := strata(sorted(judged), work_types)) and sum(w for w, _ in groups) > 0:
         # Weighted by work type like the difference, when the suite has a profile.
-        metrics["gate/pass_at_1"] = weighted(strata(sorted(judged), work_types), lambda t: judged[t][0] / judged[t][1])
+        metrics["gate/pass_at_1"] = weighted(groups, lambda t: judged[t][0] / judged[t][1])
         metrics[f"gate/pass_hat_{k}"] = pass_hat_k(judged, k)
-    if judged_base:
-        metrics["gate/baseline_pass_at_1"] = weighted(strata(sorted(judged_base), work_types),
+    if judged_base and (base_groups := strata(sorted(judged_base), work_types)) and sum(w for w, _ in base_groups) > 0:
+        metrics["gate/baseline_pass_at_1"] = weighted(base_groups,
                                                      lambda t: judged_base[t][0] / judged_base[t][1])
     if passes:
         # Harbor's input count already includes the cached tokens (AgentContext.n_input_tokens).
@@ -1332,7 +1355,7 @@ def judge(a, spark, mlflow, F) -> dict:
                         for r in rows if r.trial_id in hacked or r.trial_id in verifier_hacks},
         "excluded_trials": {r.trial_name: r.outcome for r in rows if (not r.reward_valid or r.reward is None) and not agent_failed(r)},
         "crashed_trials": sorted(r.trial_name for r in rows if agent_failed(r)),
-        "crashed": crash_reason(rows, baseline if base else []),
+        "crashed": crash_reason(rows, baseline if judged_base else []),
     }
     by_cause = defaultdict(int)
     for cause in report["excluded_trials"].values():

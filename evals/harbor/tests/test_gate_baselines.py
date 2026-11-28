@@ -411,3 +411,216 @@ def test_single_arm_run_does_not_inherit_comparison_labels_from_a_prior_arms_bas
     report = json.loads(out[("\n" + out).index("\n{\n"):out.index("\nprint-only: ")])
     assert report["baseline_run_ids"] == ["job-100"]
     assert "card.comparison" not in report["card"] and "card.arm" not in report["card"]
+
+
+def test_all_tasks_rekeyed_with_unchanged_canary_and_profile_reads_incomplete_not_crash(monkeypatch, capsys, tmp_path):
+    """Repro of job-312367520441855: a template change re-keys every non-canary task while the canary keeps its checksum.
+    With work_types in the profile, token_ratio/median_ratio must not divide by zero and the ladder reads Incomplete."""
+    canary = "cap-kit/canary-release-anchor"
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text(
+        "margin: 0.10\n"
+        "canaries: [cap-kit/canary-*]\n"
+        "work_types:\n"
+        "  core: {weight: 2, tasks: [t1, t2]}\n"
+        "  ops: {weight: 1, tasks: [t3, t4]}\n"
+    )
+    old = {**SAME, canary: ("c-canary", 0)}
+    new = {**{t: ("c2", 3) for t in SAME}, canary: ("c-canary", 0)}
+    report, writes = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, old, {}), ("job-2", 1, new, {})])
+    assert writes == []
+    assert report["baseline_run_ids"] == ["job-1"]
+    assert report["card"]["card.verdict"] == "incomplete"
+    assert report["verdict"] == "no_baseline"
+    assert report["reasons"][0] == "incomplete: no task in common with the baseline; edited tasks start new history"
+    assert report["context"] == {}
+    assert "gate/context_ratio" not in report["metrics"]
+    assert "gate/initial_context_ratio" not in report["metrics"]
+    assert report["metrics"]["gate/pass_at_1"] == 1.0
+    assert "gate/baseline_pass_at_1" not in report["metrics"]
+    assert all(f"{t} (checksum changed)" in report["card"]["card.new_tasks"] for t in SAME)
+
+
+def test_all_tasks_rekeyed_without_canary_reads_incomplete_and_next_run_recovers(monkeypatch, capsys, tmp_path):
+    """When every task's checksum changes (no canary), the run reads Incomplete on the ladder with a plain reason and
+    legacy verdict no_baseline so the following run can baseline on it rather than deadlocking against the old run."""
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+    rekeyed = {t: ("c2", 3) for t in SAME}
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, rekeyed, {})])
+    assert report["baseline_run_ids"] == ["job-1"]
+    assert report["card"]["card.verdict"] == "incomplete"
+    assert report["verdict"] == "no_baseline"
+    assert report["reasons"][0] == "incomplete: no task in common with the baseline; edited tasks start new history"
+
+    # Next run with the same new checksums picks job-2 (since job-2 wasn't tagged incomplete) and gets a real verdict.
+    report3, _ = nightly(monkeypatch, capsys, tmp_path,
+                         [("job-1", 0, SAME, {}), ("job-2", 1, rekeyed, {}), ("job-3", 2, rekeyed, {})],
+                         verdicts={"job-1": "no_baseline", "job-2": report["verdict"]})
+    assert report3["baseline_run_ids"] == ["job-2", "job-1"]
+    assert report3["card"]["card.verdict"] == "safe"
+    assert sorted(report3["card"]["differences"]) == sorted(SAME)
+
+
+def test_canary_pass_still_outranks_incomplete_when_no_task_is_shared(monkeypatch, capsys, tmp_path):
+    """PR-K1 invariant: a canary pass still reads Broken even when all non-canary tasks changed checksum."""
+    canary = "cap-kit/canary-release-anchor"
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text(
+        "margin: 0.10\ncanaries: [cap-kit/canary-*]\nwork_types:\n  all: {weight: 1, tasks: [t*]}\n"
+    )
+    old = {**SAME, canary: ("c-canary", 0)}
+    new = {**{t: ("c2", 3) for t in SAME}, canary: ("c-canary", 1)}
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, old, {}), ("job-2", 1, new, {})])
+    assert report["card"]["card.verdict"] == "broken" and report["verdict"] == "regression"
+    assert report["card"]["card.broken"].startswith(f"canary {canary} passed")
+    assert "incomplete: no task in common with the baseline; edited tasks start new history" in report["reasons"]
+
+
+def test_canary_tokens_are_excluded_from_token_ratios(monkeypatch, capsys, tmp_path):
+    """Canary trials must not influence gate/context_ratio or gate/initial_context_ratio."""
+    import json
+    import sys
+    from test_gate import fake_gate_env, usage_row
+
+    canary = "cap-kit/canary-release-anchor"
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\ncanaries: [cap-kit/canary-*]\n")
+
+    usage, trials = [], []
+    for run_id, day, canary_tok in (("job-1", 0, 100), ("job-2", 1, 999_999)):
+        for task in ("t1", "t2", canary):
+            for i in range(3):
+                u = {**usage_row(run_id, f"{task}__{i}", task, 0.0 if task == canary else 1.0),
+                     "started_at": DAY + timedelta(days=day),
+                     "input_tokens": canary_tok if task == canary else 1000}
+                usage.append(u)
+                trials.append({**u, "labels": {"harbor_version": "0.26.0"},
+                               "initial_context_tokens": canary_tok if task == canary else 500,
+                               "policy_digest": "pd", "harness_version": "2.1.312", "skills": [], "mcp_servers": [],
+                               "variant": None,
+                               **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}})
+    fake_gate_env(monkeypatch, {"v": usage, "t": trials, "r": []}, logged_runs=["job-2"])
+    monkeypatch.setattr(sys, "argv", ["gate.py", "--run-id", "job-2", "--trials-table", "t", "--usage-view", "v",
+                                      "--experiment", "e", "--attempts", "3", "--code-dir", str(tmp_path), "--print-only"])
+    gate.main()
+    out = capsys.readouterr().out
+    report = json.loads(out[("\n" + out).index("\n{\n"):out.index("\nprint-only: ")])
+    assert report["metrics"]["gate/context_ratio"] == pytest.approx(1.0)
+    assert report["metrics"]["gate/initial_context_ratio"] == pytest.approx(1.0)
+
+
+def test_same_checksum_disjoint_valid_tasks_with_canary_stays_incomplete_not_no_baseline(monkeypatch, capsys, tmp_path):
+    """If checksums match (baseline has valid trials on t1) but this run has 0 valid trials on t1 (only t2 + canary),
+    that's a real coverage/overlap gap (verdict=incomplete), not a template-change no_baseline."""
+    canary = "cap-kit/canary-release-anchor"
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\ncanaries: [cap-kit/canary-*]\n")
+    old = {"t1": ("c1", 3, 3), "t2": ("c1", 0, 0), canary: ("c-canary", 0, 3)}
+    new = {"t1": ("c1", 0, 0), "t2": ("c1", 3, 3), canary: ("c-canary", 0, 3)}
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, old, {}), ("job-2", 1, new, {})])
+    assert report["card"]["card.verdict"] == "incomplete"
+    assert report["verdict"] == "incomplete"
+    assert any("no task has valid trials in both this run and its baseline" in r for r in report["reasons"])
+
+
+def test_arms_comparison_still_judges_candidate_when_current_tasks_all_rekeyed(monkeypatch, capsys, tmp_path):
+    """When all tasks were re-keyed since the last historical run, an arms run's `current` reads Incomplete/no_baseline
+    against history, yet candidate arms are still judged against `current` and pick() still runs."""
+    import sys
+    from test_gate import fake_gate_env, usage_row
+
+    canary = "cap-kit/canary-release-anchor"
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text(
+        "margin: 0.10\ncanaries: [cap-kit/canary-*]\nwork_types:\n  all: {weight: 1, tasks: [t1, t2]}\n"
+    )
+    (tmp_path / "prices.yaml").write_text(
+        "m:\n  input: 3.0\n  cache_read: 0.3\n  output: 15.0\n  kind: list\n  source: test\n"
+    )
+
+    def mk_arm(run_id, day, checksum, labels, model="anthropic/c.cap_gateway.coding_default", variant=None):
+        us, ts = [], []
+        for task in ("t1", "t2", canary):
+            for i in range(3):
+                u = {**usage_row(run_id, f"{task}__{i}", task, 0.0 if task == canary else 1.0),
+                     "task_checksum": "c-canary" if task == canary else checksum,
+                     "suite_digest": f"sd-{checksum}", "started_at": DAY + timedelta(days=day), "model": model}
+                us.append(u)
+                ts.append({**u, "labels": {"harbor_version": "0.26.0", **labels}, "initial_context_tokens": 50,
+                           "policy_digest": "pd", "harness_version": "2.1.312", "skills": [], "mcp_servers": [],
+                           "variant": variant,
+                           **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}})
+        return us, ts
+
+    u0, t0 = mk_arm("job-1", 0, "c1", {})
+    u1, t1 = mk_arm("job-2", 1, "c2", {"comparison": "job-2", "arm": "current"})
+    u2, t2 = mk_arm("job-2-fast", 1, "c2", {"comparison": "job-2", "arm": "fast"},
+                    model="anthropic/c.cap_gateway.coding_fast", variant="arm:fast")
+    fake_gate_env(monkeypatch, {"v": u0 + u1 + u2, "t": t0 + t1 + t2, "r": []}, logged_runs=["job-2", "job-2-fast"])
+    monkeypatch.setattr(sys, "argv", ["gate.py", "--run-id", "job-2", "--trials-table", "t", "--usage-view", "v",
+                                      "--experiment", "e", "--attempts", "3", "--code-dir", str(tmp_path), "--print-only"])
+    gate.main()
+    out = capsys.readouterr().out
+    assert "print-only: job-2 would read no_baseline; nothing written" in out
+    assert "print-only: job-2-fast would read no_detectable_change; nothing written" in out
+    assert "| fast |" in out and "| safe |" in out
+    assert "provisional pick:" in out
+
+
+def test_one_shared_task_with_canary_and_work_types_reads_incomplete_without_crash(monkeypatch, capsys, tmp_path):
+    """When 1 non-canary task is shared alongside an unchanged canary and a work_types profile (with another work type empty),
+    token_ratio/median_ratio compute cleanly and the ladder reads Incomplete (1 task; interval needs 2)."""
+    canary = "cap-kit/canary-release-anchor"
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text(
+        "margin: 0.10\n"
+        "canaries: [cap-kit/canary-*]\n"
+        "work_types:\n"
+        "  core: {weight: 2, tasks: [t1, t2]}\n"
+        "  ops: {weight: 1, tasks: [t3, t4]}\n"
+    )
+    old = {**SAME, canary: ("c-canary", 0)}
+    one_shared = {"t1": ("c1", 3), "t2": ("c2", 3), "t3": ("c2", 3), "t4": ("c2", 3), canary: ("c-canary", 0)}
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, old, {}), ("job-2", 1, one_shared, {})])
+    assert report["card"]["card.verdict"] == "incomplete"
+    assert report["verdict"] == "incomplete"
+    assert "1 task with valid trials in both this run and its baseline; the interval needs 2" in report["reasons"][0]
+    assert report["metrics"]["gate/context_ratio"] == pytest.approx(1.0)
+    assert report["metrics"]["gate/initial_context_ratio"] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("source", ["scanned", "verifier", "reviewed"])
+def test_rekeyed_run_with_hack_stays_incomplete_and_is_excluded_from_rolling_pool(monkeypatch, capsys, tmp_path, source):
+    """A re-keyed run with a hack trial (from any of the 3 sources) must NOT become no_baseline, and must stay out of the next
+    run's rolling baseline pool."""
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+    rekeyed = {t: ("c2", 3) for t in SAME}
+    t = "job-2-t1__0"
+    kw = {"hacked": (t,) if source == "scanned" else (),
+          "verifier": (t,) if source == "verifier" else (),
+          "reviewed": (t,) if source == "reviewed" else ()}
+    report2, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, rekeyed, {})], **kw)
+    assert report2["card"]["card.verdict"] == "incomplete"
+    assert report2["verdict"] == "incomplete"
+    assert any("a hack in 1 trial" in r for r in report2["reasons"])
+
+    report3, _ = nightly(monkeypatch, capsys, tmp_path,
+                         [("job-1", 0, SAME, {}), ("job-2", 1, rekeyed, {}), ("job-3", 2, rekeyed, {})],
+                         verdicts={"job-1": "no_baseline", "job-2": report2["verdict"]}, **kw)
+    assert "job-2" not in report3["baseline_run_ids"]
+
+
+@pytest.mark.parametrize("source", ["scanned", "verifier", "reviewed"])
+def test_earlier_no_baseline_run_with_hack_is_excluded_from_rolling_pool(monkeypatch, capsys, tmp_path, source):
+    """An earlier run already tagged no_baseline that has a hack trial (e.g., calibration before this PR or a later rescan/review)
+    is still excluded from the rolling baseline pool."""
+    t = "job-1-t1__0"
+    kw = {"hacked": (t,) if source == "scanned" else (),
+          "verifier": (t,) if source == "verifier" else (),
+          "reviewed": (t,) if source == "reviewed" else ()}
+    report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                        verdicts={"job-1": "no_baseline"}, **kw)
+    assert report["baseline_run_ids"] == []
+    assert report["verdict"] == "no_baseline"
