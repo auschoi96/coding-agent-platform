@@ -2059,3 +2059,292 @@ drafts volume, under its own id. The notebook makes the two volumes, and names t
 
 **Not proved in a workspace yet:** prepare's two volumes and a plan-mode `--change` on harness-sandbox-test. That's this PR's proof,
 asked of Austin.
+
+## PR-2b-1a: the approval checks and the approvers account group (2026-11-28; the owner's go on PR-2b's design)
+**Claim:** the read side of PR-2b's approvals is in place, and deploys nothing:
+- cap-deploy's checks of an approval, as pure functions over what cap-ci reads;
+- the bootstrap's approvers account group, with the admin as its first member.
+
+The table they read is 2b-1b's (Terraform), split off by the owner because it deploys to dev. Nothing applies a change yet:
+apply mode is 2b-3.
+
+**A design change, found while building:**
+- The design said a workspace group `cap-approvers-<env>`. The bootstrap's `client.groups` is the workspace SCIM API
+  (`/api/2.0/preview/scim/v2/Groups`, databricks-sdk 0.168.0 `service/iam.py:3609`), which makes a workspace-local group.
+- Unity Catalog grants nothing to those: docs.databricks.com, "Groups": "cannot be … granted access to Unity Catalog data";
+  "Principal": "cannot be … granted privileges to securable objects in the Unity Catalog".
+- So the table's grants would have failed. S-D never granted its scratch group anything, so it didn't see this.
+
+The owner chose an account group with an adopt path. Austin's answer, relayed by the owner on 2026-11-28, was "Yes, allow it": a
+narrow exception to "the account layer is plan/validate only", for this one group, made by the bootstrap. How the group works:
+- **Its name** is `cap-approvers-<workspace_id>-<env>`, since account group names are account-wide.
+- **It's created** through the workspace's proxy to the account SCIM API, `POST /api/2.0/account/scim/v2/Groups`. Manage groups,
+  "Manage groups using the API", says workspace admins may call it, and that the admin who creates a group gets Manage on it.
+- **It's not assigned to the workspace,** so it opens no workspace access.
+- **Its members are managed** by its creator, holders of Manage on it, and account admins.
+- **Approval is single-person:** gap 83. Austin: "Single-person now".
+- **What approvals gate:** cap-deploy's own apply path. A workspace admin can still mint cap-ci a secret, as the bootstrap does for
+  cap-trial, and deploy outside it, or edit `identities.json` or the install record. Admins are trusted by construction (the
+  verifier's correction of "tighter than any workspace admin").
+
+**The approval checks (`ops/cap_kit_ops/approvals.py`):**
+- **`table_problems`:**
+  - Unity Catalog's table ID, and the Delta log's `io.unitycatalog.tableId`, match the pinned ID;
+  - appendOnly and enableRowTracking are `true`, `delta.autoOptimize.autoCompact` is `false`, and `delta.rowTrackingSuspended` is
+    absent. autoCompact is off by the owner's decision, and the verifier corrected the reason. Auto compaction's OPTIMIZE has names
+    already allowed. Off means fewer rewrites, so fewer removed files and an idle VACUUM, and no OPTIMIZE after each approval as
+    background compaction reaches warehouse INSERTs. It costs nothing on a table of a few rows. 2b-1b's Terraform sets it in the
+    creating commit. A session setting can force compaction on classic compute, but its OPTIMIZE still has allowed names;
+  - `logRetentionDuration` is at least 3650 days, in the forms Delta writes (days, hours, weeks). Anything else is refused, naming the
+    property.
+- **`history_problems`:**
+  - every version from 0 is present, so a history that starts later names `logRetentionDuration`;
+  - version 0 is the creation, whatever its operation, and names the pinned table when its properties say;
+  - every later commit is an append (`WRITE`, mode `Append`) or seen maintenance, keyed on the operation and its exact parameter
+    names, never on who ran it (below);
+  - anything else is refused, naming the version, the operation, its parameter names and its author.
+- **`approval`:** the table's rows for the change and environment, newest commit first. The first row counts if:
+  - all seven bound values match;
+  - its `_metadata.row_commit_version` names an allowed `WRITE` in the history;
+  - that commit's `userId` resolves under SCIM Users, so a service principal is refused, cap-ci included;
+  - the SCIM user's `userName` equals history's (exact, so it fails closed);
+  - the user isn't deactivated, and is a direct `Users/` member of the group (a nested group or a service principal member doesn't
+    count);
+  - the commit is no older than 24 h and no more than 5 min in the future. A time without a zone is unreadable, never assumed UTC.
+
+  Otherwise every candidate's reasons are returned.
+- **cap-ci's reads:**
+  - `sql`: the Statement API through `api_client.do`, with named parameters, every chunk read, and a failure raised with its state
+    only;
+  - `read_table`: UC `tables/get` for the table ID, then DESCRIBE DETAIL and DESCRIBE HISTORY. The catalog must be plain, and is
+    backticked;
+  - `read_rows`: as of the history's last version (`VERSION AS OF`), with the change ID and environment as parameters, never in the
+    text;
+  - `read_user`: SCIM `Users/{id}`, None on NotFound or a non-numeric ID;
+  - `read_members`: `GET /api/2.0/account/scim/v2/Groups/{id}`, by the recorded ID only.
+- **`check`** composes them:
+  - it stops at the table before reading any rows;
+  - it re-reads the table ID after the rows, so a table renamed into place between the reads is refused (the verifier);
+  - it reads the group only when there are rows.
+
+  2b-3 wires this one in; there's no second composer (the plan keeper's condition).
+
+**The maintenance list, from dev's real history** (2026-11-28). The source is DESCRIBE HISTORY of `cap_evals.harbor_gate_results`,
+`harbor_integrity` and `harbor_trials`, read as cap-ci through the Statement API on the cap-evals warehouse.
+`ops/tests/fixtures/approvals-history.json` keeps one commit of each shape, anonymized.
+
+| Operation (parameter names) | Seen | Run by | On the approvals table |
+|---|---|---|---|
+| `WRITE` (clusterBy, clusteringOnWriteStatus, mode Append, partitionBy, statsOnLoad) | 321 | the writer (cap-eval's Jobs) | allowed: an approval |
+| `OPTIMIZE` (auto true, batchId, clusterBy, predicate, zOrderBy) | 11 | the writer, in the writer's Job: auto compaction | allowed |
+| `COMPUTE STATS` (buildFromFooter, incremental, predicate) | 1 | predictive optimization's own principal, Job "Predictive Optimization Job-…" | allowed |
+| `SET TBLPROPERTIES` of `delta.workloadBasedColumns.deltaFileStatistics` alone | 1 | predictive optimization, 4 s before its statistics | allowed |
+| `SET TBLPROPERTIES` of `delta.appendOnly` | 6 | cap-ci (the provider's updates) | refused |
+| `ADD COLUMNS`, `CHANGE COLUMN` | 23 | cap-ci (the provider's updates) | refused: a schema change is a new `_vN` |
+| `CREATE OR REPLACE TABLE` | 3 (each version 0) | cap-ci (the provider's create) | version 0 only |
+| `WRITE` (mode Append, partitionBy, statsOnLoad): a warehouse `INSERT` | 2 | the admin, on harness-sandbox-test's spike | allowed: an approval |
+| `OPTIMIZE` (auto false, batchId, clusterBy, predicate, zOrderBy): a manual one | 1 | the admin, on the spike | allowed (the same names) |
+| `VACUUM START` (defaultRetentionMillis, retentionCheckEnabled), `VACUUM END` (status) | 1 each | the admin, on the spike | allowed |
+
+- **Not seen, so refused until a release adds it:**
+  - predictive optimization's own OPTIMIZE and VACUUM, if their parameter names differ from the ones above, and its clustering
+    (`CLUSTER BY`). With auto compaction off, its OPTIMIZE is the likeliest next maintenance commit. Dev's tables show
+    `clusterByAuto: true`, and no such commit yet;
+  - a VACUUM with `RETAIN`, which adds `specifiedRetentionMillis`.
+
+  A refusal fails closed, naming the commit.
+- **VACUUM can't move an approval:** it deletes only data files the latest version doesn't use, after the retention. It never rewrites
+  a row or touches the log, and the checks read the log and the version the history just named. The only VACUUM that could break that
+  read (RETAIN below the retention, with the check off) carries `specifiedRetentionMillis`, which is refused (the verifier).
+- **An OPTIMIZE, whether manual, auto or predictive optimization's, keeps each row's commit version** (proved on the spike, below:
+  1, 2, 2 before and after). The author check reads the row's own commit, which must be a `WRITE`, never the OPTIMIZE's.
+- **Commit times** came back as `2026-11-28T05:12:12.000Z`, with a zone.
+
+**cap-ci's reads, run on dev (2026-11-28, `~/.cap-dev/scripts/api-ci.sh`, read only):**
+- `GET /api/2.1/unity-catalog/tables/<catalog>.cap_evals.harbor_gate_results` gives `table_id`;
+- DESCRIBE DETAIL's `properties` (a JSON string) holds the Delta properties, `io.unitycatalog.tableId` equal to that ID among them;
+- DESCRIBE HISTORY reads as above;
+- SCIM `Users/<id>`, and Groups with `$ref` member types, were read earlier (PR-2b's first step).
+
+**The bootstrap notebook (`ops/bootstrap.py`):** prepare's identities step adds `approvers_group`, after cap-ci's rule sets.
+- **The lookup:**
+  - it finds the group by name through the proxy and keeps exact matches only, since SCIM's `eq` ignores case. A group whose name
+    differs only in case is a FIX;
+  - it reads the members by the group's ID, as cap-deploy will, never from the filtered list (the verifier: whether a list returns
+    members is unproven).
+- **Creating it:** when absent, it's created and `{name, id, made: created}` is recorded in `identities.json` before going on. A
+  create that returns no ID is a FIX.
+- **A found group:**
+  - it's ALREADY when the record names its ID, and that row names any other managers from its rule set;
+  - a different ID, a recorded group that's gone, or two of the name are each a FIX row, never a stop (the verifier). So remove,
+    which doesn't need the group, still runs, and install and reopen wait for it (`not_ready`). The same goes for an unexpected
+    answer from the proxy, shown by its class only.
+- **Adoption, only by the ID typed into adopt:**
+  - it needs the admin's `roles/group.manager` in the group's rule set;
+  - **it's refused when the group has members or managers besides the admin** (the verifier). The name is predictable, so anyone
+    who can create account groups could make it first and keep a say in who approves;
+  - the FIX row asks an account admin to make it empty, with Manage for the admin only;
+  - a group the record doesn't name says it may be someone else's, or one a lost answer left behind.
+- **The first member:** the admin is added as a direct member by PATCH and read back, but only to a group with no direct user member.
+  - Once the group has a person in it, who approves is its managers' choice. Another admin's prepare never joins it, a removal
+    stands, and the row is INFO (members counted, and whether you're one), so it never blocks install or reopen (the plan keeper).
+  - A nested group or a service principal member doesn't count as a person.
+  - A refused change is a FIX row. A member who doesn't show after the add stops the run.
+- **A refused create through the proxy** is a FIX row asking an account admin to make the group, empty, with Manage for the admin
+  only. **A refused read** is a FIX row saying change sets need the proxy readable, since adopting and cap-deploy's apply read it too,
+  and an account admin decides whether workspace admins may use it. Install waits for either. Adding the admin turns any other API
+  error into a FIX by its class, as the lookup does.
+- **Check mode** shows TODO and never creates, adopts or adds.
+- **The words:** the adopt widget's label names the group. `REMOVAL_LEAVES`, the kit-admin skill's removal line, the README's prepare
+  step and the notebook's header name it too.
+
+**Docs:**
+- gap 83 in `docs/gaps.md` and the plan's register;
+- a prerequisites row: workspace admins may create account groups, or an account admin makes the group (empty, with Manage for the
+  admin). Install waits for it, even in 2b-1a, where nothing uses it yet.
+
+**Tests:**
+- **`test_approvals.py`, 106:**
+  - retention's forms;
+  - 14 table refusals (autoCompact missing, `true` or `auto` among them);
+  - dev's real shapes passing;
+  - dev's three provider updates and 22 other operations refused after a creation;
+  - gaps, a late start, another table's creation;
+  - seven bound fields;
+  - 11 author, membership and time refusals, and the window's edges;
+  - a service principal author even as a member;
+  - four rows whose commit can't name an author;
+  - newest-first;
+  - the readers against a fake API (chunks, failures, cancel, plain catalogs, NotFound, the proxy path);
+  - `check` end to end;
+  - after the verifier: a time without a zone, a row whose commit is an Overwrite, and a table swapped in between the reads;
+  - after the spike: its three new shapes passing (a warehouse INSERT's WRITE, VACUUM START, VACUUM END; its manual OPTIMIZE has the
+    names already listed), and VACUUM with RETAIN, without its default retention, or with an extra key refused.
+- **`test_bootstrap.py`, 26 new:**
+  - the group made with the admin in it, through the proxy only;
+  - check's TODO rows;
+  - the FIX when the account bars the create;
+  - adoption only by typed ID, FIX without Manage, and never with other members or managers;
+  - adopting one with only the admin in it;
+  - check never adopting;
+  - four record and account disagreements, a case variant included, each a FIX;
+  - an unexpected answer by class only;
+  - a create with no ID;
+  - install waiting on a group FIX while remove doesn't;
+  - refused reads and member changes, by their words;
+  - a member who doesn't show;
+  - the removal line;
+  - check's TODO for a missing membership;
+  - another admin's prepare never joining;
+  - a nested group or SP not counting as a person;
+  - the other managers shown;
+  - after the verifier's second pass: a rule set that can't be read during adoption, and an unexpected answer to the add, by
+    class only.
+- **The fake:** it answers the account-SCIM proxy as SCIM does:
+  - a case-insensitive `eq`;
+  - a list read with only the attributes asked for;
+  - a manager rule for each group a workspace admin creates.
+
+**Mutants: 75 of 75 killed.**
+- **`approvals.py`, 42:**
+  - each check removed or loosened;
+  - the bounds moved;
+  - the envelope unbound;
+  - the order flipped;
+  - each reader's guard removed;
+  - chunks unread;
+  - the table check not stopping first;
+  - parameters inlined;
+  - after the verifier: a time without a zone taken as UTC, any WRITE accepted as an author's commit, rows read at the latest
+    version, and the table ID not re-read;
+  - after the spike: VACUUM START or END dropped from the list;
+  - autoCompact unchecked.
+
+  One survived at first: the clock-skew edge test computed its edge from the constant it tested. It now uses the stated 5 min.
+- **The group step, 33** (two added after the verifier's second pass: the add's other errors, and an unreadable rule set at
+  adoption):
+  - the workspace-local endpoint;
+  - the name without the workspace ID, and case-insensitive matches;
+  - each FIX;
+  - typed-ID adoption, the Manage check, and the other-members and other-managers guards, each alone;
+  - check-mode writes;
+  - a refused create or read, told apart from other errors;
+  - the record written after the create;
+  - members read from the list;
+  - the first-member rule, three ways;
+  - the add's read-back;
+  - the manager role;
+  - the step not called;
+  - the removal line.
+
+  Survivors on the way, each fixed:
+  - mutant texts that matched more than one place;
+  - check mode adding the admin (no test until the check-mode membership test);
+  - members read from the list (the fake listed members a real list read wouldn't);
+  - a refused read caught by the general handler (its test now checks the words).
+
+**Proved on dev and harness-sandbox-test (2026-11-28; Austin's go: "Group proof, VACUUM spike", and "Yes, that name" for dev's
+group).** Helpers: `~/.cap-dev/tmp/m17/pr2b1/hst-proof.sh` and `dev-approvers-group.sh`, not kit code.
+- **Dev's group:**
+  - Austin created `cap-approvers-7474652437380126-dev` (id 85593676422242) with the script, as himself.
+  - cap-ci, a service principal and workspace admin, then read it through `api-ci.sh` with
+    `GET /api/2.0/account/scim/v2/Groups/85593676422242`.
+  - `members` was present, with one member: `$ref` `Users/…`, value `3275534733162887`. **That's Austin's workspace SCIM Users ID:**
+    the member value is the ID history's `userId` gives, which `is_direct_user` compares.
+  - It stays for 2b-1b's grants.
+- **The group proof** (`cap-approvers-7474655965767547-prod`, made and removed):
+  - the proxy's `POST` made it (id `84500874956439`). Workspace SCIM's name filter didn't list it, so it isn't in the workspace,
+    and 2b-1b's Terraform must grant it by name, not look it up;
+  - `PATCH` added the admin, and `GET` by ID showed `$ref` `Users/…` with his ID;
+  - **the filtered list:** the proxy's list found the group by name and returned only the asked attributes (`id`, `displayName`).
+    `eq` with the name in upper case found it too, which confirms why prepare compares the name exactly;
+  - the group's rule set held one `roles/group.manager`, for the creating admin (`users/…`), as `group_managers` reads it;
+  - **a second create of the same name was refused:** "Group with name … already exists". Account group names are unique;
+  - **a Unity Catalog grant by name works:** `SELECT` on a scratch table went to the group, which isn't in the workspace, and read
+    back with `principal_id` `84500874956439`.
+- **The VACUUM spike,** on a scratch table in `cap_scratch_m17` with the approvals table's three properties:
+  - two `INSERT`s as the admin, the second of two rows;
+  - row commit versions 1, 2, 2;
+  - `OPTIMIZE`, which rewrote 2 files into 1;
+  - `VACUUM`, which deleted 0 files and still wrote START and END;
+  - row commit versions 1, 2, 2 again;
+  - DESCRIBE HISTORY: the shapes in the table above, with times like `2026-11-28T08:00:19.000Z`;
+  - every commit's `userId` was `3275534733162887`, the admin's, the same value as his member entry in the group. **History's
+    `userId` equals the account group's member value,** the equality `is_direct_user` relies on, read directly.
+- **Where each claim comes from:**
+  - saved under `~/.cap-dev/tmp/m17/pr2b1/hst/` (`create.json`, `group.json`, `collide.err`, `history-vacuum-spike.json`,
+    `versions-before.txt`, `versions-after.txt`) and `dev-group/ci-read.json`;
+  - from the proof's printed output in the session, not saved: the rule set's one manager, the upper-case `eq` match, the grant's
+    read-back with `principal_id`, workspace SCIM's count of 0, and the cleanup read-backs.
+- **Cleanup, each read back:**
+  - `cap_scratch_m17` dropped (absent from the catalog's schemas);
+  - the probe file absent;
+  - the proof group deleted (0 groups of that name).
+- **Not run:**
+  - cap-ci's own read on harness-sandbox-test: it needed the `changes` volume, which only 10d's prepare makes, and dev's read
+    proves the same identity type and API;
+  - the 10d proof, which waits for Austin's own go.
+
+**Not proved in a workspace yet (2b-4):**
+- `VERSION AS OF` together with `_metadata.row_commit_version` and named parameters on a warehouse;
+- an approval surviving predictive optimization's own maintenance;
+- the account-admin adopt path (FE has no account admin);
+- 2b-1b's grants and catalog_users USE_CATALOG to the account group on dev's apply.
+
+**Limits:**
+- **Writes from outside Databricks SQL:** commitInfo's `userId` is the writer's, so an external engine writing the managed table, or
+  direct storage access, could claim another author. Nothing grants `EXTERNAL_USE_SCHEMA` on `cap_obs`; 2b-3 may refuse an apply if
+  anyone holds it (the verifier).
+- **The rename window:** the table-ID re-read narrows a rename between the reads to a swap and a swap back. Only principals that can
+  already deploy as cap-ci can rename there.
+
+**For 2b-3 (the owner's answers, in the plan):**
+- **The re-pin:** a recreated table is refused on the pin, and the admin re-pins it with a typed word in the notebook, in reopen's
+  word pattern.
+- **Older installs:** a table-only first apply, behind the notebook's word, may only create the table and its grants.
+- **The group's ID** is a Job parameter that install and the notebook's `apply` set; cap-deploy still never reads `identities.json`.
+- **The table's ID** is pinned in the install record, by bootstrap after its Terraform stage or by an older install's first apply.
+- **To decide (the verifier):** what unblocks a history the check refuses, say predictive optimization's own VACUUM if its
+  parameters differ from the spike's, or anyone's VACUUM with RETAIN, since the fix needs an approved apply. Also which release's
+  `approvals.py` judges an approval: the tree release's runs at apply, and releases are trusted, anchor-checked code. Auto
+  compaction is off, so predictive optimization's own OPTIMIZE is the likeliest unseen commit.
