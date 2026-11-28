@@ -6,8 +6,10 @@ import os
 import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import traceback
@@ -247,23 +249,75 @@ def to_rerun(job_dir: Path) -> list[tuple[Path, str]]:
     return found
 
 
-def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
-    """Copy a run directory to the volume in parallel, directories level by level and then the files; dest must not exist yet.
+def _pack_artifacts_dir(artifacts_dir: Path, archive_path: Path) -> None:
+    """Pack a trial's artifacts/ tree into a single gzip tarball: regular files and directories only, never following symlinks."""
+    with tarfile.open(archive_path, "w:gz") as tar:
+        for dirpath, dirnames, filenames in os.walk(artifacts_dir, followlinks=False):
+            dp = Path(dirpath)
+            rel_dir = Path("artifacts") / dp.relative_to(artifacts_dir)
+            st_dir = os.lstat(dp)
+            if not stat.S_ISDIR(st_dir.st_mode):
+                continue
+            tar.add(dp, arcname=rel_dir.as_posix(), recursive=False)
+            dirnames[:] = [d for d in sorted(dirnames) if not os.path.islink(dp / d)]
+            for fname in sorted(filenames):
+                full = dp / fname
+                st = os.lstat(full)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                tar.add(full, arcname=(rel_dir / fname).as_posix(), recursive=False)
 
-    Each write to a volume is a round trip to cloud storage. One at a time (shutil.copytree, 3.5 files a second), a customer-suite
-    run of 63 trials (126 files and 88 directories each, mostly the /app copy a separate verifier gets) took most of the 49 minutes
-    between Harbor's exit and the end of the task on 2026-11-04, and two runs hit the task timeout during it. With 32 workers the
-    same tree took 823 s (10 files a second; the volume served about 16 operations a second).
+
+def _trial_artifact_dirs(src: Path) -> list[Path]:
+    """Trial-level artifacts/ directories under src (<job>/<trial>/artifacts or excluded/<trial>/artifacts), never symlinks."""
+    found = []
+    for path in sorted(src.glob("*/*/artifacts")):
+        if not path.is_symlink() and path.is_dir():
+            found.append(path)
+    return found
+
+
+def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
+    """Copy a run directory to the volume in parallel, packing each trial's artifacts/ into one artifacts.tar.gz first; dest must not exist yet.
+
+    Must run after scrub() so every file inside artifacts/ is credential-scrubbed before packing.
+
+    Each write to a volume is a round trip to cloud storage (~16-18 ops/s even at 32 workers). Packing each trial's artifacts/
+    directory (which holds /app plus .git for separate-verifier tasks, ~750 files/trial on cap-kit) into a single tarball keeps
+    copy_out under ~1-2 minutes instead of hitting the 7200 s task timeout.
     """
+    if dest.exists():
+        raise FileExistsError(dest)
+    artifact_dirs = _trial_artifact_dirs(src)
+    symlink_artifact_dirs = [p for p in sorted(src.glob("*/*/artifacts")) if p.is_symlink()]
+    skip_roots = tuple(artifact_dirs + symlink_artifact_dirs)
+
+    def _under_skipped(p: Path) -> bool:
+        return any(p == root or root in p.parents for root in skip_roots)
+
     paths = sorted(src.rglob("*"))
-    dirs = [path for path in paths if path.is_dir()]
-    files = [path for path in paths if path.is_file()]
+    dirs = [path for path in paths if not path.is_symlink() and path.is_dir() and not _under_skipped(path)]
+    files = [path for path in paths if not path.is_symlink() and path.is_file() and not _under_skipped(path)]
     dest.mkdir(parents=True)
-    with ThreadPoolExecutor(workers) as pool:
-        for depth in sorted({len(d.parts) for d in dirs}):
-            list(pool.map(lambda d: (dest / d.relative_to(src)).mkdir(), [d for d in dirs if len(d.parts) == depth]))
-        list(pool.map(lambda path: shutil.copyfile(path, dest / path.relative_to(src)), files))
-    return len(files)
+    with tempfile.TemporaryDirectory(prefix="cap-pack-artifacts-") as tmp:
+        tmp_dir = Path(tmp)
+        tar_copies: list[tuple[Path, Path]] = []
+
+        def _pack_one(idx_dir: tuple[int, Path]) -> tuple[Path, Path]:
+            idx, adir = idx_dir
+            local_tar = tmp_dir / f"artifacts-{idx}.tar.gz"
+            _pack_artifacts_dir(adir, local_tar)
+            dest_tar = dest / adir.relative_to(src).parent / "artifacts.tar.gz"
+            return local_tar, dest_tar
+
+        with ThreadPoolExecutor(workers) as pool:
+            if artifact_dirs:
+                tar_copies = list(pool.map(_pack_one, enumerate(artifact_dirs)))
+            for depth in sorted({len(d.parts) for d in dirs}):
+                list(pool.map(lambda d: (dest / d.relative_to(src)).mkdir(), [d for d in dirs if len(d.parts) == depth]))
+            file_copies = [(path, dest / path.relative_to(src)) for path in files] + tar_copies
+            list(pool.map(lambda pair: shutil.copyfile(pair[0], pair[1]), file_copies))
+    return len(file_copies)
 
 
 def scrub(root: Path, *secrets: str) -> int:
