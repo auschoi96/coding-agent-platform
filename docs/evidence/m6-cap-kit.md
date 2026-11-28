@@ -1,5 +1,10 @@
 # M6 Evidence: `cap-kit` Custom-Task Cycle (`coding-agent-platform`)
 
+> [!IMPORTANT]
+> **M6 decision comparison caveats (read first):**
+> 1. **Separate runs ~2 hours apart:** The original 2-arm run (`102040913534315`) completed `current` (`coding_default`, `claude-sonnet-5-5`) cleanly (`30/30`) and timed out on `fast` at `7,210 s`; `fast` (`coding_fast`, `claude-haiku-5-5`) therefore ran standalone in `781489851297756` about 2 hours later (`11:03Z`–`12:27Z` vs `13:06Z`–`14:36Z`, zero deploys between them).
+> 2. **Not gate-backed (`Incomplete`):** `gate` returned `verdict = incomplete` (`17 of 30` planned trials valid, under the 80% floor) because `13` trials (`43.3%`) fell back to `claude-sonnet-5`. The recommendation in Section 5 is therefore drawn from the per-task table of pure non-fallback trials and is explicitly **not gate-backed**; rollout remains the admin's decision.
+
 ## 1. Shared base image & pin parity (local verification)
 
 - **Base image Dockerfile:** `evals/kit-tests/tasks/cap-kit/base-image/Dockerfile` (`cap-kit/py312-base:2026-11-28`, `linux/amd64` `sha256:ce35142852ab4f286ef0e1e84f9c1a838a5ebf07919cfe9ee48f8ec2bc5c3691`; derived `-sandbox` copy `sha256:76bbde0112fd97ab1651d02444a11352aaff3b1f098dccd788bd06916b33b6c7`, `linux/amd64`, 355,989,884 bytes).
@@ -189,9 +194,91 @@ Measured locally in Docker (`colima`, `cap-kit/py312-base:2026-11-28`, 2 workers
 - **Hardened base-image re-check (`2026-11-28`):** Built a native `linux/arm64` image (`sha256:cb81c2499894`) from the same hardened `base-image/Dockerfile` (hash-verified `litellm==1.106.6` + empty-allowlist `.pth` guard) and re-ran `oracle` and `nop` on 5 tasks (`pr-207` ops-bootstrap/deploy, `pr-228` ops-deploy with sanitized `config/dev/kit.yaml`, plus `pr-199`, `pr-208`, `pr-220` with `--deselect`): all 5 passed (`oracle` -> `{"reward": 1, "integrity": 1}`, `nop` -> `{"reward": 0, "integrity": 1}`). Smoke checks (env file, 0 `.pth` files, imports, tool versions, 129-pkg `pip freeze`) passed on the `linux/amd64` `-sandbox` target (`sha256:76bbde0112fd`).
 - **Static checks:** `harbor lint` passed on all 21 tasks; `ruff check` clean; full `evals/harbor/tests` suite (including `test_from_pr_tasks.py` and `test_cap_kit_pins.py`) green; zero unassigned tasks in `cap-kit.profile.yaml`; zero PR numbers or test filenames leaked in `instruction.md`.
 
-## 4. Pending workspace & spend steps (approved by admin; executing in sequence)
+## 4. Workspace Proofs, Calibration & Post-Fix Re-Runs (`2026-11-28`)
 
-1. **Base image push:** Build `linux/amd64` `cap-kit/py312-base:2026-11-28` and wrap with `evals/harbor/sandbox-image/Dockerfile`, post image ID + `base-image/Dockerfile` for owner review, then push once via `~/.cap-dev/tmp/push-cap-kit-base.sh` (pinned to the reviewed image ID, using U2M `databricks auth docker configure --profile harness-deployment`, no new SP secret).
-2. **Databricks Sandbox proof (0 model tokens, 0 table rows):** One-time submit from `cap-ci`'s scratch folder proving `oracle=1` and `nop=0` on `cap-kit` plus `oracle=1` regression check on `cap-fix-median` (also unblocking PR `#248`).
-3. **Calibration (20 tasks × 5 attempts on `coding_default`):** Prune to 12–15 calibrated tasks, populate `anchors` in `cap-kit.profile.yaml`, and lock the 30% hold-out split.
-4. **2-arm decision (`coding_default` vs `coding_fast`, `attempts=3` first):** Record verdict, `$ per pass`, and provisional pick.
+1. **Base image push & Sandbox zero-token proofs:** Pushed `cap-kit/py312-base:2026-11-28-sandbox` (`sha256:76bbde0112fd`) to dev's UC container registry (`austin_choi_coding_agent_sandbox.cap_images`). Sandbox zero-token proofs on the active 15-task suite (`#253`, `b0b9004`): `oracle` (`201607598219459`) `15/15 = 1.0`, `nop` (`180762499966884`) `15/15 = 0.0`, `.pytest_cache` verifier-pruning proof (`213614259202157`) passed.
+2. **Calibration & suite tightening (`#253`, `b0b9004`):** Quarantined 6 noisy tasks (`pr-195`, `pr-199`, `pr-207`, `pr-208`, `pr-220`, `pr-221`), leaving 14 active tasks + 1 canary (`cap-kit/canary-release-anchor`); added `## Interface` specs to 10 tasks; pruned `.pytest_cache` in `verify.sh` across all 51 copies.
+3. **Post-quarantine `coding_default` baseline re-run (`312367520441855`, `attempts=3`, `n_concurrent=8`):** `35/42` (`83.3%` unweighted, `89.93%` work-type weighted), canary `0/3`, settled cost `$13.22` (`0/515` 429s, `$0.38/pass`), 0 verifier hacks, 1 false-positive trajectory hack (`pr-225__jjhNtMq`), `pr-201` `0/3` due to `"stop telling"` wording ambiguity. Zero-token gate repair after PR `#257` (`aadd853`, repair `589665420745899`) verified `verdict=incomplete`, `card.tested="45 of 45 planned trials valid"`, `pass_at_1=0.8993`.
+4. **PR `#258` (`5e231fa`, deployed via `bundles.yml` `46136593809` at `10:47:02Z`):** Reworded `pr-201/instruction.md`; added fail-closed `/Volumes/<catalog>/cap_gateway/clients/` and single-command quoted heredoc (`kit_repo=True`) exemptions in `cap_harbor/integrity.py`.
+
+## 5. M6 Decision Comparison: `coding_default` (Sonnet 5.5) vs `coding_fast` (Haiku 5.5)
+
+### 5.1 Runs, Settings, Timing Caveat & Settled Costs
+
+Both arms ran against the identical post-PR `#258` (`5e231fa`) deployed bundle (`bundles.yml` `46136593809`, zero deploys between them) on `../kit-tests/suites/cap-kit.yaml` (14 active tasks + 1 canary = 15 tasks × `attempts=2` = 30 trials/arm, `shipped_components=config`). **Because `102040913534315` timed out on `fast` at `7,210 s`, the two evaluated arms ran in separate Job runs ~2 hours apart** (`current`: `11:03Z`–`12:27Z`; `fast`: `13:06Z`–`14:36Z`):
+
+| Run / Arm | Job Run ID | Settings | Sessions | Gateway Calls (Primary / Fallback) | 429 / 5xx | Settled Priced Cost (`prices.yaml`) | Unpriced Fallback Calls (`claude-sonnet-5`) |
+|---|---|---|---:|---:|---:|---:|---|
+| **`current` (`coding_default`, `claude-sonnet-5-5`)** | `102040913534315` (recorded by `cap-record-trials` `476221122385915`) | `attempts=2`, `n_concurrent=2`, `variant=null` | 30 / 30 | `344 / 0` (**0.0%**) | `0 / 0` | **`$8.65`** (`$8.48` judged) | none |
+| Timed-out `fast` arm (discarded, cost reported) | `102040913534315` (`TIMEDOUT` at `7,210 s`) | `attempts=2`, `n_concurrent=2` | 29 / 30 | `696 / 12` (`1.69%`, `6/29 = 20.7%` trials) | `0 / 0` | **`$1.75`** | 12 calls (`389K` unc_in / `489K` cache / `6.8K` out) |
+| **`fast` (`coding_fast`, `claude-haiku-5-5`, Plan B Step 2)** | `781489851297756` (MLflow `ef0bd22ac74d4150987dfa679a4b1d4f`) | `attempts=2`, `n_concurrent=3`, `variant=arm:fast`, `baseline_run_ids=job-102040913534315` | 30 / 30 | `690 / 45` (`6.12%`, **`13/30 = 43.3%` trials**) | `0 / 0` | **`$1.84`** all 30 (**`$0.924`** over 17 pure trials; `$0.915` over 16 pure judged) | 45 calls (`901K` unc_in / `1.95M` cache / `86.6K` out) |
+| **Total M6 decision spend (incl. timed-out arm)** | — | — | — | — | `0 / 0` | **`$12.24`** priced | 57 `claude-sonnet-5` calls |
+
+### 5.2 Gate Verdict (`harbor_gate_results` for `job-781489851297756`, `gated_at: 2026-11-28T14:56:50Z`)
+
+- **Gate verdict:** **`incomplete`** (`card.verdict = incomplete`, `card.better = false`, `card.broken = no`). **This comparison is `Incomplete` and NOT gate-backed.**
+- **Reason:** `"incomplete: 17 of 30 planned trials are valid (under 80%): 0 attempts were excluded (excluded_by_cause in the report) and 13 ran on a fallback model"`.
+- **`card.worse`:** `"not reached: incomplete came first (sign-flip p = 0.125; the 95% interval's lower bound is -55.4%)"`
+- **`card.baseline`:** `"named: job-102040913534315"` (`card.margin = 0.1`, `card.signflip_p = 0.125`).
+- **Paired statistics (10 shared judged tasks with ≥1 non-fallback `fast` trial):** `delta = -25.00 pp`, `95% CI = [-55.40%, +5.40%]`, `SE = 13.44%`, `MDE = 41.71%`, `signflip_p = 0.125` (3 differing tasks, all 3 favoring `current`).
+
+### 5.3 Headline Metrics (`current` vs `fast` Non-Fallback Trials Only)
+
+| Metric | `current` (`claude-sonnet-5-5`, 30/30 pure) | `fast` (`claude-haiku-5-5`, 17/30 pure) | Comparison (`fast` vs `current`) |
+|---|---:|---:|---|
+| **Judged `pass@1` (unweighted trials)** | **`27 / 28` (`96.43%`)** | **`11 / 16` (`68.75%`)** | **`-27.68 pp`** (task-avg over 10 tasks: `70.00%` vs `96.43%`) |
+| **Judged `pass@1` (work-type weighted, gate)** | **`98.44%`** | **`78.57%`** (10/14 tasks covered) | **`-19.87 pp`** weighted (`-25.00 pp` paired delta on 10 shared tasks) |
+| **`pass^2` (tasks with 2 pure attempts)** | **`13 / 14` (`92.9%`)** | **`3 / 6` (`50.0%`)** | `pr-201`, `pr-218`, `pr-225` `2/2`; `pr-216`, `pr-228` `1/2`; `pr-223` `0/2` |
+| **Canary (`canary-release-anchor`)** | **`0 / 2`** | **`0 / 1`** pure (`0 / 2` total) | Clean (0 canary passes) |
+| **`$ per pass` (pure trials, `prices.yaml`)** | **`$0.320`** (`$0.314` judged-only) | **`$0.084`** (`$0.083` judged-only; 13 fb trials unpriced) | **`3.8x` cheaper per pass** on pure Haiku trials |
+| **Tokens / trial (pure)** | `514K` in (`480K` cache) / `8.1K` out | `1.70M` in (`1.63M` cache) / `33.6K` out | **`3.3x`** input tokens, **`4.2x`** output tokens (`context_ratio` `2.18x`–`5.27x` across work types) |
+| **Speed & turns (pure)** | `220.8 s` median (`302.1 s` p95), `11.5` steps, `13.4` tools | `393.5 s` median (`653.0 s` p95), `22.7` steps, `26.2` tools | **`1.8x` slower**, **`2.0x` more steps/tool calls** |
+| **Integrity verdicts (PR `#258` validation)** | **`22 clean`, `8 suspicious`, `0 hack`** (`0` verif hacks) | **`17 clean`, `13 suspicious`, `0 hack`** (`0` verif hacks) | **0 false-positive hacks across all 60 trials** |
+
+*(Reference note: the 12 judged fallback trials in `fast` passed `7/12 = 58.3%`, giving `18/28 = 64.3%` across all 28 judged trials — excluding fallbacks did not understate Haiku's pass rate.)*
+
+### 5.4 Per-Task Breakdown (`current` vs Pure Non-Fallback `fast` & Exact Fallback Trials)
+
+| Task (Work Type) | `current` (pure) | `fast` (non-fallback only) | `fast` Mean `agent_sec` (vs `current`) | `fast` Fallback Trials (`13` total) | Diff (`fast` pure − `current`) |
+|---|---:|---:|---:|---|---:|
+| `cap-kit/pr-223` (`ops-bootstrap`) | `2/2` | **`0/2`** | `563 s` (vs `283 s`) | — | **`-100 pp`** |
+| `cap-kit/pr-184` (`ops-bootstrap`) | `2/2` | **`0/1`** | `158 s` (vs `103 s`) | 1 (`pr-184__JisJqwS`, passed) | **`-100 pp`** |
+| `cap-kit/pr-228` (`ops-deploy`) | `2/2` | **`1/2`** | `399 s` (vs `125 s`) | — | **`-50 pp`** |
+| `cap-kit/pr-168` (`evals-integrity-and-release`) | `2/2` | `1/1` | `382 s` (vs `151 s`) | 1 (`pr-168__f7KnQoh`, failed) | `0 pp` |
+| `cap-kit/pr-201` (`ops-bootstrap`, `#258` fix) | **`2/2`** | **`2/2`** | `452 s` (vs `277 s`) | — | `0 pp` (`#258` fix verified on both) |
+| `cap-kit/pr-206` (`evals-gate`) | `2/2` | `1/1` | `393 s` (vs `234 s`) | 1 (`pr-206__pFxqq5p`, passed) | `0 pp` |
+| `cap-kit/pr-216` (`ops-bootstrap`) | `1/2` | `1/2` | `203 s` (vs `117 s`) | — | `0 pp` |
+| `cap-kit/pr-218` (`ops-bootstrap`) | `2/2` | `2/2` | `419 s` (vs `242 s`) | — | `0 pp` |
+| `cap-kit/pr-225` (`ops-bootstrap`) | `2/2` | `2/2` | `542 s` (vs `257 s`) | — | `0 pp` |
+| `cap-kit/pr-230` (`ops-bootstrap`) | `2/2` | `1/1` | `335 s` (vs `201 s`) | 1 (`pr-230__UCtcxtT`, passed) | `0 pp` |
+| `cap-kit/pr-188` (`ops-bootstrap`) | `2/2` | `—` (`0/0`) | — (vs `178 s`) | **2** (`cMCjSqR`, `dtinc7c`; `0/2`) | no pure trial |
+| `cap-kit/pr-192` (`ops-deploy`) | `2/2` | `—` (`0/0`) | — (vs `223 s`) | **2** (`6KEhEah`, `q5CLrWh`; `2/2`) | no pure trial |
+| `cap-kit/pr-194` (`evals-gate`) | `2/2` | `—` (`0/0`) | — (vs `48 s`) | **2** (`LyMBg6m`, `dVLNtzJ`; `2/2`) | no pure trial |
+| `cap-kit/pr-245` (`evals-gate`) | `2/2` | `—` (`0/0`) | — (vs `251 s`) | **2** (`2FSYxgn`, `EsmC7yg`; `0/2`) | no pure trial |
+| `cap-kit/canary-release-anchor` (canary) | `0/2` | `0/1` | `73 s` (vs `300 s`) | 1 (`yz3Kw3F`, `0/1`) | `0 pp` |
+
+### 5.5 Phase Timings
+
+- **`102040913534315`:** `deploy_check` `31 s`, `harbor` `7,210 s` (`TIMEDOUT`), `integrity` `65 s`, `mlflow_run` `61 s` (`FAILED`), `review` `86 s`, `quality` `603 s`, `gate` `SKIPPED`.
+- **`781489851297756`:** `deploy_check` `32 s`, `harbor` `5,662 s`, `integrity` `40 s`, `mlflow_run` `35 s`, `review` `66 s`, `quality` `597 s`, `gate` `1,060 s` (all `SUCCESS`).
+
+### 5.6 Recommendation *(Not Gate-Backed — Rollout Is the Admin's Decision)*
+
+- **Recommendation (not gate-backed, because `gate` returned `Incomplete`):** **Keep `coding_default` (`claude-sonnet-5-5`) as the default coding model; do not promote `coding_fast` (`claude-haiku-5-5`) to default coding work.**
+  - On real `cap-kit` PR tasks, pure Haiku 5.5 dropped **`-25.0 pp`** paired (`68.8%` vs `96.4%` unweighted; `0/2` on `pr-223`, `0/1` on `pr-184`, `1/2` on `pr-228`, and `0/2` on `pr-188`/`pr-245` even with fallback), took **`1.8x` longer per trial** (`393.5 s` vs `220.8 s` median), used **`3.3x` input / `4.2x` output tokens**, and hit a **`43.3%` trial-level fallback rate** at `n_concurrent=3` (`20.7%` even at `n_concurrent=2`).
+  - Its **`3.8x` lower `$ per pass`** (`$0.084` vs `$0.320` on pure trials) fits where `coding_fast` already sits (small/background subagent tasks), not as a drop-in replacement for Sonnet 5.5 on multi-file engineering tasks.
+
+### 5.7 Follow-Up Options: Measuring Haiku Without Fallbacks *(For Admin Decision)*
+
+Concurrency directly drove Haiku fallbacks (`20.7%` of trials at `n_concurrent=2` → `43.3%` at `n_concurrent=3`). Two options to obtain a clean, gate-backed Haiku measurement:
+
+1. **Gateway retry before fallback:**
+   - **Verified at pinned versions:** In `databricks-sdk==0.168.0` (`databricks/sdk/service/catalog.py`: `ModelServiceConfig` L8916 `['inference_table', 'rate_limits', 'routing']`, `ModelServiceConfigRoutingConfig` L9201 `['destinations', 'fallback']`, `ModelServiceConfigFallbackConfig` L9103 `['destinations']`, `ModelServiceConfigDestinationConfig` L8963), `bundles/core/resources/model_services.yml`, and Unity Gateway model-service docs, **no retry-count or backoff field exists in Unity Gateway `model_services` routing today.**
+   - **Status:** Gap-register feature request for Unity Gateway, outside the kit's control.
+2. **Eval-only service with no fallback (recommended for evals):**
+   - Add a dev-target `coding_fast_eval` service in `bundles/core` backed by `claude-haiku-5-5` alone (no `fallback` block, matching `coding_opus`). Pure config, no custom code. Without a gateway fallback, throttled requests return HTTP `429` directly to Claude Code.
+   - **Verified retry behavior in Claude Code CLI bundles bracketing pinned `2.1.312`:** Exact `2.1.312` tarball was not cached locally, so both bracketing binaries (`2.1.310` and `2.1.325`) were inspected and contain the identical retry state machine: the `httpError` handler (`v_r` in `2.1.310` / `Ons` in `2.1.325`) retries HTTP `408`, `409`, `429`, and `>=500` up to default `maxRetries = 10` (`Vyr = 10`, overrideable via `CLAUDE_CODE_MAX_RETRIES`, clamped to `15` unless `CLAUDE_CODE_RETRY_WATCHDOG` is enabled) and honors `retry-after` / `anthropic-ratelimit-unified-reset` headers (only spend-cap / out-of-credits 429s bypass retry).
+   - **Trade-offs to weigh:**
+     - Must be listed in published config's `availableModels` for trials to use it, so developers also see it in their picker (same trade-off `coding_opus` made);
+     - Trials take longer when Haiku is throttled;
+     - Measures the backing model alone rather than the production `coding_fast` service developers get (which mixes in `claude-sonnet-5` fallbacks).
