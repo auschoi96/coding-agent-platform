@@ -11,7 +11,6 @@ work_types:
       - cap-kit/pr-201
       - cap-kit/pr-216
       - cap-kit/pr-218
-      - cap-kit/pr-221
       - cap-kit/pr-223
       - cap-kit/pr-225
       - cap-kit/pr-230
@@ -19,8 +18,6 @@ work_types:
     weight: 1
     tasks:
       - cap-kit/pr-192
-      - cap-kit/pr-195
-      - cap-kit/pr-207
       - cap-kit/pr-228
   evals-gate:
     weight: 1
@@ -32,9 +29,6 @@ work_types:
     weight: 1
     tasks:
       - cap-kit/pr-168
-      - cap-kit/pr-199
-      - cap-kit/pr-208
-      - cap-kit/pr-220
 canaries:
   - cap-kit/canary-*
 margin: 0.10

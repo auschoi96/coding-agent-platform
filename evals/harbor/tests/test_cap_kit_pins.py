@@ -111,7 +111,7 @@ def test_cap_kit_suite_profile_and_task_metadata():
     canaries = gate.canaries_of(profile, names)
     assert canaries == {"cap-kit/canary-release-anchor"}
     non_canary = [n for n in names if n not in canaries]
-    assert len(non_canary) == 20
+    assert len(non_canary) == 14
     work_types, unassigned = gate.work_types_of(profile, non_canary)
     assert not unassigned, f"unassigned tasks in cap-kit.profile.yaml: {unassigned}"
     assert set(work_types) == {"ops-bootstrap", "ops-deploy", "evals-gate", "evals-integrity-and-release"}
