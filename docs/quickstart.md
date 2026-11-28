@@ -643,7 +643,8 @@ alter it, and cap-deploy would then refuse every approval for good. Two rules fo
   `terraform import databricks_sql_table.change_approvals $KIT_CATALOG.cap_obs.change_approvals_v1`. A lost-state plan shows a create,
   which empties the table with `CREATE OR REPLACE`. The table keeps its ID, so the pin still matches, but its history then shows that
   commit after version 0, and cap-deploy refuses every approval. That fails closed, and the approvals in it are gone. Re-pinning can't
-  clear it: the recovery is dropping the table and letting Terraform create it again (a new ID and history), then the admin's re-pin.
+  clear it: the recovery is dropping the table and letting Terraform create it again (a new ID and history), then the bootstrap
+  notebook's `repin`, whose word names the environment, the old pin and the new.
 
 **The trust root:** anyone with direct access to the catalog's storage (a metastore or storage-credential admin) could forge an
 approval, and cap-deploy refuses to apply while anyone holds `EXTERNAL_USE_SCHEMA` on `cap_obs`.

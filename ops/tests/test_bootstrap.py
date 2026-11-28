@@ -128,6 +128,12 @@ class Workspace:
         self.tables = SimpleNamespace(list=self.list_tables, get=self.table,
                                       exists=lambda full_name: SimpleNamespace(table_exists=full_name in self.known_tables))
         self.expiry_rows: list[dict] = []  # cap_obs.secret_expiry's rows (append-only), written by the notebook's INSERT
+        self.approval_rows: list[dict] = []  # cap_obs.change_approvals_v1's rows the notebook's approve inserted (PR-2b-3b)
+        self.approvals_table_id = "0a0b0c0d-1111-4222-8333-444455556666"  # tables/get's answer for the approvals table
+        self.approvals_history = 1  # DESCRIBE HISTORY's commits on it: version 0 its CREATE TABLE, then appends
+        self.approvals_first_version = 0  # where that history starts (a log cleaned up starts later)
+        self.approvals_properties = {"delta.appendOnly": "true", "delta.enableRowTracking": "true", "delta.autoOptimize.autoCompact": "false",
+                                     "delta.logRetentionDuration": "interval 3650 days"}  # DESCRIBE DETAIL's, as Terraform makes it
         self.statements: list[tuple[str, dict]] = []  # every statement the notebook ran, with its parameters
         self.statement_states = ["SUCCEEDED"]  # the states execute_statement, then get_statement, answer in turn
         self.cancelled: list[str] = []
@@ -200,8 +206,12 @@ class Workspace:
         params = {p.name: p.value for p in parameters}
         self.statements.append((statement, params))
         rows = None
-        if statement.startswith("SELECT count(*) FROM IDENTIFIER(:tbl)"):
+        if statement.startswith("SELECT count(*) FROM IDENTIFIER(:tbl) WHERE change_id"):  # an approval read back (PR-2b-3b)
+            rows = [[str(sum(1 for r in self.approval_rows if r["change_id"] == params["change_id"] and r["sha"] == params["sha"]))]]
+        elif statement.startswith("SELECT count(*) FROM IDENTIFIER(:tbl)"):
             rows = [[str(sum(1 for r in self.expiry_rows if r["secret_id"] == params["secret_id"]))]]
+        elif statement.startswith("INSERT INTO IDENTIFIER(:tbl) (change_id"):  # an approval (PR-2b-3b)
+            self.approval_rows.append({k: v for k, v in params.items() if k != "tbl"})
         elif statement.startswith("INSERT INTO IDENTIFIER(:tbl)"):
             self.expiry_rows.append({k: v for k, v in params.items() if k != "tbl"})
         self.statement_rows = rows
@@ -378,7 +388,7 @@ class Workspace:
             logs = self.next_run["logs"].replace("RELEASE", params[params.index("--release") + 1])
             given = body.get("job_parameters") or {}
             self.job_runs[run_id] = {"states": list(self.next_run["states"]), "logs": logs, "task": run_id + 1, "end": self.now_ms,
-                                     "params": [{"name": k, "value": v} for k, v in given.items()]}
+                                     "params": [{"name": k, "value": v} for k, v in given.items()], "job": body["job_id"]}
             self.run_now_params.append(given)
             succeeds = self.next_run["states"][-1][1] == "SUCCESS"
             if given.get("mode") == "remove" and given.get("dry_run") == "false" and not self.removal_keeps_record and (
@@ -391,6 +401,7 @@ class Workspace:
             r = self.job_runs[query["run_id"]]
             state, code = r["states"].pop(0) if len(r["states"]) > 1 else r["states"][0]
             return {"run_id": query["run_id"], "tasks": [{"run_id": r["task"]}], **({"job_parameters": r["params"]} if "params" in r else {}),
+                    **({"job_id": r["job"]} if "job" in r else {}),
                     **({"end_time": r["end"]} if r.get("end") else {}), **({"start_time": r["start"]} if r.get("start") else {}),
                     "status": {"state": state, **({"termination_details": {"code": code}} if code else {})}}
         if path == "/api/2.2/jobs/runs/get-output":
@@ -425,6 +436,20 @@ class Workspace:
                 raise NotFound(f"no volume {full}")
             have = sorted(self.effective(securable, full, query["principal"]))
             return {"privilege_assignments": [{"principal": "account users", "privileges": [{"privilege": p} for p in have]}]}
+        if path == f"/api/2.1/unity-catalog/tables/{CATALOG}.cap_obs.change_approvals_v1":
+            return {"table_id": self.approvals_table_id}
+        if method == "POST" and path == "/api/2.0/sql/statements":  # the release's approvals.sql: the table's detail and history
+            assert body["warehouse_id"] == "wh1" and body["statement"].startswith(("DESCRIBE DETAIL `", "DESCRIBE HISTORY `"))
+            if body["statement"].startswith("DESCRIBE DETAIL"):
+                columns, data = ["format", "properties"], [["delta", json.dumps(self.approvals_properties)]]
+            else:
+                columns = ["version", "timestamp", "userId", "userName", "operation", "operationParameters"]
+                first = self.approvals_first_version
+                data = [[str(v), "2026-11-28T09:00:00.000+00:00", "1", ADMIN, *(("CREATE TABLE", json.dumps({"isManaged": "true"})) if v == 0
+                                                                               else ("WRITE", json.dumps({"mode": "Append"})))]
+                        for v in range(first, first + self.approvals_history)]
+            return {"statement_id": "s9", "status": {"state": "SUCCEEDED"}, "manifest": {"schema": {"columns": [{"name": c} for c in columns]}},
+                    "result": {"data_array": data}}
         if path == "/.well-known/databricks-config":
             if self.well_known is None:
                 raise NotFound(path)
@@ -2537,10 +2562,13 @@ def test_install_makes_the_deploy_job_from_the_stored_release(ws, kit):
     assert task["python_wheel_task"] == {"package_name": "cap_kit_ops", "entry_point": "run", "parameters": [
         "--release-zip", f"{folder}/cap-kit-{kit['commit'][:12]}.zip", "--release", kit["anchor"], "--env", "prod",
         "--mode", "{{job.parameters.mode}}", "--dry-run={{job.parameters.dry_run}}", "--discard-history={{job.parameters.discard_history}}",
-        "--job-run", "{{job.run_id}}", "--config", f"{releases}/config/prod"]}
-    # PR-2a-7: Job parameters pick the mode, bootstrap by default, so a run-now never overrides the argv cap-deploy checks.
+        "--job-run", "{{job.run_id}}", "--config", f"{releases}/config/prod", "--change-id={{job.parameters.change}}",
+        "--plan-run={{job.parameters.plan_run}}", "--approvers-group", next(iter(ws.account_groups))]}
+    # PR-2a-7: Job parameters pick the mode, bootstrap by default, so a run-now never overrides the argv cap-deploy checks. PR-2b-3b adds
+    # the change and the plan run (empty by default), and binds the approvers group as a literal, which a run-now can't swap.
     assert settings["parameters"] == [{"name": "mode", "default": "bootstrap"}, {"name": "dry_run", "default": "false"},
-                                      {"name": "discard_history", "default": "false"}]
+                                      {"name": "discard_history", "default": "false"}, {"name": "change", "default": ""},
+                                      {"name": "plan_run", "default": ""}]
     assert wheel == f"cap_kit_ops-0.1.0+{kit['commit'][:12]}-py3-none-any.whl"
     assert not any("runs/submit" in p for p in ws.api_paths)  # the Job, never a one-time submit
 
@@ -3360,3 +3388,442 @@ def test_an_unreadable_record_isnt_taken_for_an_ended_removal(ws, kit):
         ws.files[f] = b"not json"
     out, results = remove_run(ws, kit)
     assert results["stopped"] == "STOP" and "deploy run" not in results and "nothing to remove" not in out["rows"][-1]["detail"]
+
+
+# PR-2b-3b: approve, apply, approvals-table and repin.
+
+CHG, BASE_REL, BASE_IN, TREE_IN = "chg-1", "a" * 64, "b" * 64, "d" * 64
+PIN = "0a0b0c0d-1111-4222-8333-444455556666"
+
+
+def changed(ws, kit, tree_release=None, base_release=BASE_REL, **pairs):
+    """An install, finished and pinned, of base_release (an upgrade by default), and a drafted change set moving it; the next run's
+    log is a plan run of it whose envelope the release's own envelope.py wrote."""
+    import cap_kit_ops.envelope as envelope
+
+    installed_job(ws, kit)
+    at = f"/Workspace/Users/{app(ws, 'cap-ci')}/.cap-deploy/install.json"
+    ws.files[at] = json.dumps({"environment": "prod", "release": base_release, "commit": "c" * 40, "status": "finished",
+                               "started_at": "2026-11-21T20:00:00Z", "finished_at": "2026-11-21T20:10:00Z", "approvals_table_id": PIN}).encode()
+    tree = tree_release or kit["anchor"]
+    folder = ws.root / CATALOG / "cap_ops" / "changes" / CHG
+    folder.mkdir(parents=True)
+    (folder / "change.json").write_text(json.dumps({"format": 1, "id": CHG, "env": "prod", "base": {"release": base_release, "inputs": BASE_IN},
+                                                    "tree": {"release": tree, "inputs": TREE_IN}, "files": []}))
+    stages = {s: [] for s in envelope.STAGES}
+    stages.update({"core": [("resources.jobs.j", "update")], "terraform": [("databricks_grant.g", "delete")]}, **pairs)
+    step_ = envelope.envelope(tree, (base_release, BASE_IN), (tree, TREE_IN), stages)
+    ws.next_run["logs"] = "\n".join([
+        json.dumps({"step": "start", "t": 0.0, "release": "RELEASE", "env": "prod", "mode": "plan"}),
+        json.dumps({"step": "change", "t": 1.0, "id": CHG, "diff": ["modify config/prod/client.json [developer pins changed]"]}),
+        json.dumps({"step": "envelope", "t": 9.0, **step_}),
+        json.dumps({"step": "done", "t": 9.5, "ok": True}), ""])
+    return at, step_
+
+
+def approve_run(ws, kit, confirm="", **widgets):
+    return run(ws, mode="approve", release=kit["anchor"], source=notebook(kit), change=CHG, confirm=confirm, warehouse="wh1",
+               trace_table=INSTALL_TRACE, **widgets)
+
+
+def approve_word_of(out) -> str:
+    detail = next(r["fix"] for r in out["rows"] if r["step"] == "approve" and r["result"] == "TODO")
+    return re.search(r"type (approve \S+ \S+ after plan run \d+) in confirm", detail)[1]
+
+
+def test_approve_plans_the_change_shows_its_envelope_and_gives_a_word(ws, kit):
+    at, step_ = changed(ws, kit)
+    out, results = approve_run(ws, kit)
+    assert results["approve"] == "TODO", out["rows"]
+    params = ws.run_now_params[-1]
+    assert params == {"mode": "plan", "dry_run": "false", "discard_history": "false", "change": CHG, "plan_run": ""}
+    word = approve_word_of(out)
+    plan_run = max(ws.job_runs)  # the run approve started
+    assert word == f"approve {CHG} {step_['sha256'][:12]} after plan run {plan_run}"
+    rows = {r["step"]: r["detail"] for r in out["rows"]}
+    assert json.loads(rows["envelope core"]) == {"changes": {"update": 1}, "deletes_and_replaces": []}
+    assert json.loads(rows["envelope terraform"]) == {"changes": {"delete": 1}, "deletes_and_replaces": ["delete databricks_grant.g"]}
+    todo = next(r for r in out["rows"] if r["step"] == "approve")
+    assert "developer pins changed" in todo["detail"] and "add-only USE_CATALOG" in todo["detail"] and ws.approval_rows == []
+
+
+def test_the_word_inserts_the_approval_as_you_and_reads_it_back(ws, kit):
+    at, step_ = changed(ws, kit)
+    out, _ = approve_run(ws, kit)
+    word = approve_word_of(out)
+    runs_before = len(ws.run_now_params)
+    out, results = approve_run(ws, kit, confirm=word)
+    assert results["approve"] == "DONE", out["rows"]
+    assert len(ws.run_now_params) == runs_before  # no second plan run
+    [row] = ws.approval_rows
+    assert row == {"change_id": CHG, "env": "prod", "base_release": BASE_REL, "base_inputs": BASE_IN, "tree_release": kit["anchor"],
+                   "tree_inputs": TREE_IN, "sha": step_["sha256"], "note": f"plan run {word.split()[-1]}, approved in the bootstrap notebook"}
+    assert out["approved"]["plan_run"] == int(word.split()[-1])
+
+
+def another_hash(ws, word):
+    return word.replace(word.split()[2], "0" * 12)
+
+
+def not_a_member(ws, word):
+    for g in ws.account_groups.values():
+        g["members"] = [m for m in g["members"] if m["value"] != ADMIN_ID]
+    return word
+
+
+def a_nested_member(ws, word):  # in the group only through another group: apply counts direct Users members only
+    for g in ws.account_groups.values():
+        g["members"] = [{"value": "5", "$ref": "Groups/5"}]
+    return word
+
+
+def deactivated(ws, word):
+    me = ws.current_user.me
+    ws.current_user = SimpleNamespace(me=lambda: SimpleNamespace(**vars(me()), active=False))
+    return word
+
+
+def ended_a_day_ago(ws, word):
+    for r in ws.job_runs.values():
+        r["end"] = ws.now_ms - 25 * 3600 * 1000
+    return word
+
+
+@pytest.mark.parametrize("bend, says", [
+    (another_hash, "not the 000000000000 the word names"),
+    (not_a_member, "you aren't a direct member of cap-approvers-1234-prod (group 9000)"),
+    (a_nested_member, "you aren't a direct member of cap-approvers-1234-prod"),
+    (deactivated, "you aren't a direct member of cap-approvers-1234-prod"),
+    (ended_a_day_ago, "ended more than 24 h ago"),
+])
+def test_a_word_that_cant_approve_inserts_nothing(ws, kit, bend, says):
+    changed(ws, kit)
+    out, _ = approve_run(ws, kit)
+    word = bend(ws, approve_word_of(out))
+    out, results = approve_run(ws, kit, confirm=word)
+    assert results["stopped"] == "STOP" and says in out["rows"][-1]["detail"], out["rows"][-1]
+    assert ws.approval_rows == []
+
+
+@pytest.mark.parametrize("pairs, says", [
+    ({"terraform": [("databricks_sql_table.change_approvals", "update")]}, "create-only"),
+])
+def test_an_envelope_that_cant_be_approved_is_never_offered(ws, kit, pairs, says):
+    changed(ws, kit, **pairs)
+    out, results = approve_run(ws, kit)
+    assert results["stopped"] == "STOP" and says in out["rows"][-1]["detail"] and "approve" not in results
+
+
+def test_a_tampered_or_partial_envelope_is_never_offered(ws, kit):
+    changed(ws, kit)
+    ws.next_run["logs"] = ws.next_run["logs"].replace('"update resources.jobs.j"', '"create resources.jobs.j"')
+    out, results = approve_run(ws, kit)
+    assert results["stopped"] == "STOP" and "isn't the hash of what it lists" in out["rows"][-1]["detail"]
+
+
+def test_approve_needs_the_changes_release_typed(ws, kit):
+    changed(ws, kit, tree_release="e" * 64)
+    out, results = approve_run(ws, kit)
+    assert results["stopped"] == "STOP" and f"moves to release {'e' * 12}" in out["rows"][-1]["detail"]
+
+
+@pytest.mark.parametrize("change, says", [("../x", "isn't a change set's id"), ("missing", "can't be read as a change set")])
+def test_approve_reads_only_a_drafted_change_by_its_id(ws, kit, change, says):
+    changed(ws, kit)
+    out, results = run(ws, mode="approve", release=kit["anchor"], source=notebook(kit), change=change, warehouse="wh1",
+                       trace_table=INSTALL_TRACE)
+    assert results["stopped"] == "STOP" and says in out["rows"][-1]["detail"]
+
+
+def test_apply_runs_cap_deploy_with_the_change_and_the_approved_plan_run(ws, kit):
+    at, _ = changed(ws, kit)
+    record = json.loads(ws.files[at])
+    ws.files[at] = json.dumps({**record, "release": kit["anchor"], "inputs_digest": TREE_IN, "applied_change": CHG,
+                               "applied_at": "2026-11-22T12:00:00Z"}).encode()  # what cap-deploy's apply leaves
+    ws.next_run["logs"] = DONE_LOGS
+    out, results = run(ws, mode="apply", release=kit["anchor"], source=notebook(kit), change=CHG, plan_run="5000", warehouse="wh1",
+                       trace_table=INSTALL_TRACE, confirm="yes")
+    assert results["apply"] == "DONE", out["rows"]
+    assert ws.run_now_params[-1] == {"mode": "apply", "dry_run": "false", "discard_history": "false", "change": CHG, "plan_run": "5000"}
+
+
+def test_apply_says_so_when_the_record_doesnt_name_the_change(ws, kit):
+    changed(ws, kit)
+    ws.next_run["logs"] = DONE_LOGS
+    out, results = run(ws, mode="apply", release=kit["anchor"], source=notebook(kit), change=CHG, plan_run="5000", warehouse="wh1",
+                       trace_table=INSTALL_TRACE, confirm="yes")
+    assert results["stopped"] == "STOP" and f"doesn't name {CHG} on this release" in out["rows"][-1]["detail"]
+
+
+@pytest.mark.parametrize("plan_run", ["", "x9", "٩"])
+def test_apply_needs_the_approved_plan_run(ws, kit, plan_run):
+    changed(ws, kit)
+    out, results = run(ws, mode="apply", release=kit["anchor"], source=notebook(kit), change=CHG, plan_run=plan_run, warehouse="wh1",
+                       trace_table=INSTALL_TRACE, confirm="yes")
+    assert results["stopped"] == "STOP" and "needs the approved plan run" in out["rows"][-1]["detail"]
+
+
+def table_run(ws, kit, confirm=""):
+    return run(ws, mode="approvals-table", release=kit["anchor"], source=notebook(kit), confirm=confirm, warehouse="wh1",
+               trace_table=INSTALL_TRACE)
+
+
+def unpinned(ws, kit) -> str:
+    installed_job(ws, kit)
+    at = f"/Workspace/Users/{app(ws, 'cap-ci')}/.cap-deploy/install.json"
+    ws.files[at] = json.dumps({"environment": "prod", "release": BASE_REL, "commit": "c" * 40, "status": "finished",
+                               "started_at": "2026-11-21T20:00:00Z", "finished_at": "2026-11-21T20:10:00Z"}).encode()
+    return at
+
+
+def test_approvals_table_asks_for_its_word_then_runs_cap_deploy_and_reads_the_pin(ws, kit):
+    at = unpinned(ws, kit)
+    out, results = table_run(ws, kit)
+    assert results["approvals table"] == "TODO"
+    word = f"create approvals table for prod on {kit['anchor'][:12]}"
+    assert word in next(r["fix"] for r in out["rows"] if r["step"] == "approvals table")
+    runs = len(ws.run_now_params)
+    record = json.loads(ws.files[at])
+    ws.clock.on_sleep = lambda s: ws.files.__setitem__(at, json.dumps({**record, "approvals_table_id": PIN}).encode())
+    ws.next_run["logs"] = DONE_LOGS
+    out, results = table_run(ws, kit, word)
+    assert results["approvals table"] == "DONE", out["rows"]
+    assert len(ws.run_now_params) == runs + 1 and ws.run_now_params[-1]["mode"] == "approvals-table"
+
+
+def test_approvals_table_on_a_pinned_install_does_nothing(ws, kit):
+    changed(ws, kit)
+    runs = len(ws.run_now_params)
+    out, results = table_run(ws, kit, f"create approvals table for prod on {kit['anchor'][:12]}")
+    assert results["approvals table"] == "ALREADY" and len(ws.run_now_params) == runs
+
+
+def repin_run(ws, kit, confirm=""):
+    return run(ws, mode="repin", release=kit["anchor"], source=notebook(kit), confirm=confirm, warehouse="wh1",
+               trace_table=INSTALL_TRACE)
+
+
+def test_repin_moves_the_pin_to_a_recreated_table_only_with_its_word(ws, kit):
+    at, _ = changed(ws, kit)
+    ws.approvals_table_id = "ffffffff-1111-4222-8333-444455556666"
+    out, results = repin_run(ws, kit)
+    assert results["repin"] == "TODO" and json.loads(ws.files[at])["approvals_table_id"] == PIN
+    word = f"repin prod {PIN[:12]} to {'ffffffff-111'}"
+    assert word in next(r["fix"] for r in out["rows"] if r["step"] == "repin")
+    out, results = repin_run(ws, kit, word)
+    assert results["repin"] == "DONE" and json.loads(ws.files[at])["approvals_table_id"] == ws.approvals_table_id
+
+
+def test_repin_refuses_a_table_with_history_and_says_already_for_the_pinned_one(ws, kit):
+    changed(ws, kit)
+    out, results = repin_run(ws, kit)
+    assert results["repin"] == "ALREADY"
+    ws.approvals_table_id = "ffffffff-1111-4222-8333-444455556666"
+    ws.approvals_history = 3
+    out, results = repin_run(ws, kit)
+    assert results["stopped"] == "STOP" and "history has 3 commits" in out["rows"][-1]["detail"]
+
+
+@pytest.mark.parametrize("bend, says", [
+    (lambda ws: ws.approvals_properties.update({"delta.appendOnly": "false"}), "delta.appendOnly = 'false', not 'true'"),
+    (lambda ws: ws.approvals_properties.pop("delta.logRetentionDuration"), "delta.logRetentionDuration = None"),
+    (lambda ws: ws.approvals_properties.update({"io.unitycatalog.tableId": "0a0b0c0d-0000-4222-8333-444455556666"}),
+     "Delta log names table 0a0b0c0d-0000"),
+    (lambda ws: setattr(ws, "approvals_first_version", 1), "history starts at version 1, not 0"),  # one commit, not its creation
+])
+def test_repin_never_pins_a_table_apply_would_refuse(ws, kit, bend, says):
+    at, _ = changed(ws, kit)
+    ws.approvals_table_id = "ffffffff-1111-4222-8333-444455556666"
+    bend(ws)
+    out, results = repin_run(ws, kit, f"repin prod {PIN[:12]} to ffffffff-111")
+    assert results["stopped"] == "STOP" and "can't be pinned, since apply would refuse it" in out["rows"][-1]["detail"]
+    assert says in out["rows"][-1]["detail"] and json.loads(ws.files[at])["approvals_table_id"] == PIN
+
+
+def test_repin_waits_for_cap_deploy_to_be_idle(ws, kit):
+    at, _ = changed(ws, kit)
+    ws.approvals_table_id = "ffffffff-1111-4222-8333-444455556666"
+    job_id = next(iter(ws.deploy_jobs))
+    ws.active_runs = [{"run_id": 77, "job_id": job_id, "state": {"life_cycle_state": "RUNNING"}, "status": {"state": "RUNNING"}}]
+    out, results = repin_run(ws, kit, f"repin prod {PIN[:12]} to ffffffff-111")
+    assert results["stopped"] == "STOP" and "run 77 of cap-deploy-prod is" in out["rows"][-1]["detail"]
+    assert json.loads(ws.files[at])["approvals_table_id"] == PIN
+
+
+@pytest.mark.parametrize("bend, says", [
+    (lambda r: r.update(task=None), "has 1 tasks, not cap-deploy's one"),
+    (lambda r: r.update(logs=r["logs"].replace('"mode": "plan"', '"mode": "bootstrap"', 1)), "didn't plan on release"),
+    (lambda r: r.update(logs=r["logs"].replace('"release": "', '"release": "f', 1)), "didn't plan on release"),
+    (lambda r: r.update(logs=r["logs"] + r["logs"].splitlines()[0] + "\n"), "didn't plan on release"),
+])
+def test_a_plan_run_approve_reads_as_apply_does(ws, kit, bend, says):
+    changed(ws, kit)
+    out, _ = approve_run(ws, kit)
+    word = approve_word_of(out)
+    bend(ws.job_runs[int(word.split()[-1])])
+    out, results = approve_run(ws, kit, confirm=word)
+    assert results["stopped"] == "STOP" and says in out["rows"][-1]["detail"] and ws.approval_rows == []
+
+
+def test_the_release_carries_the_envelope_reader_the_notebook_loads(kit):
+    assert (kit["release"] / bootstrap.ENVELOPE).is_file()
+    assert bootstrap.APPROVE_HOURS == kit["deploy"].approvals.APPROVAL_HOURS
+
+
+def test_an_envelope_of_some_stages_or_another_change_is_never_offered(ws, kit):
+    import cap_kit_ops.envelope as envelope
+
+    changed(ws, kit)
+    partial = envelope.envelope(kit["anchor"], (BASE_REL, BASE_IN), (kit["anchor"], TREE_IN), {"core": []})
+    other = envelope.envelope(kit["anchor"], (BASE_REL, "0" * 64), (kit["anchor"], TREE_IN), {s: [] for s in envelope.STAGES})
+    for step_, says in ((partial, "it isn't of every stage"), (other, "its release, base or tree isn't this change's")):
+        ws.next_run["logs"] = "\n".join([json.dumps({"step": "start", "release": "RELEASE", "mode": "plan"}),
+                                         json.dumps({"step": "envelope", **step_}), ""])
+        out, results = approve_run(ws, kit)
+        assert results["stopped"] == "STOP" and says in out["rows"][-1]["detail"], out["rows"][-1]
+
+
+def test_a_plan_run_that_failed_is_never_offered(ws, kit):
+    changed(ws, kit)
+    ws.next_run["states"] = [("PENDING", None), ("TERMINATED", "FAILED")]
+    out, results = approve_run(ws, kit)
+    assert results["stopped"] == "STOP" and "didn't succeed" in out["rows"][-1]["detail"]
+
+
+def test_a_word_for_another_change_starts_a_new_plan_run(ws, kit):
+    changed(ws, kit)
+    out, _ = approve_run(ws, kit)
+    runs = len(ws.run_now_params)
+    out, results = approve_run(ws, kit, confirm=approve_word_of(out).replace(CHG, "chg-2"))
+    assert results["approve"] == "TODO" and len(ws.run_now_params) == runs + 1 and ws.approval_rows == []
+
+
+def test_approvals_table_without_a_finished_install_is_refused(ws, kit):
+    at = unpinned(ws, kit)
+    ws.files[at] = json.dumps({**json.loads(ws.files[at]), "status": "started", "finished_at": None}).encode()
+    out, results = table_run(ws, kit, f"create approvals table for prod on {kit['anchor'][:12]}")
+    assert results["stopped"] == "STOP" and "works on a finished install" in out["rows"][-1]["detail"]
+
+
+@pytest.mark.parametrize("body, says", [({"env": "dev"}, "isn't a change set of chg-1 for prod"), ({"id": "chg-2"}, "isn't a change set of chg-1")])
+def test_a_change_set_of_another_id_or_environment_is_refused(ws, kit, body, says):
+    changed(ws, kit)
+    path = ws.root / CATALOG / "cap_ops" / "changes" / CHG / "change.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), **body}))
+    out, results = approve_run(ws, kit)
+    assert results["stopped"] == "STOP" and says in out["rows"][-1]["detail"]
+
+
+def other_change(run_):
+    run_["params"] = [{**p, "value": "chg-2"} if p["name"] == "change" else p for p in run_["params"]]
+
+
+@pytest.mark.parametrize("bend", [lambda r: r.update(job=999), other_change])
+def test_a_word_naming_a_run_that_isnt_this_changes_plan_inserts_nothing(ws, kit, bend):
+    changed(ws, kit)
+    out, _ = approve_run(ws, kit)
+    word = approve_word_of(out)
+    bend(ws.job_runs[int(word.split()[-1])])
+    out, results = approve_run(ws, kit, confirm=word)
+    assert results["stopped"] == "STOP" and "isn't a successful plan run of chg-1" in out["rows"][-1]["detail"]
+    assert ws.approval_rows == []
+
+
+def test_a_plan_run_with_two_envelopes_is_never_offered(ws, kit):
+    changed(ws, kit)
+    line = next(x for x in ws.next_run["logs"].splitlines() if '"step": "envelope"' in x)
+    ws.next_run["logs"] += line + "\n"
+    out, results = approve_run(ws, kit)
+    assert results["stopped"] == "STOP" and "printed 2 envelopes" in out["rows"][-1]["detail"]
+
+
+def test_an_approval_that_doesnt_read_back_says_so(ws, kit, monkeypatch):
+    changed(ws, kit)
+    out, _ = approve_run(ws, kit)
+    word = approve_word_of(out)
+    monkeypatch.setattr(ws, "approval_rows", type("Lost", (list,), {"append": lambda self, row: None})())  # the INSERT lands nowhere
+    out, results = approve_run(ws, kit, confirm=word)
+    assert results["stopped"] == "STOP" and "doesn't read back" in out["rows"][-1]["detail"]
+
+
+# ---- the command center after an upgrade (PR-2b-3a-2's admin_code, as the notebook shows it) ----
+
+def applied_record(ws, at, kit, **over):
+    record = json.loads(ws.files[at])
+    ws.files[at] = json.dumps({**record, "release": kit["anchor"], "inputs_digest": TREE_IN, "applied_change": CHG,
+                               "applied_at": "2026-11-22T12:00:00Z", **over}).encode()  # what cap-deploy's apply leaves
+
+
+def apply_logs(*steps_) -> str:
+    return "\n".join([json.dumps({"step": "start", "t": 0.0, "release": "RELEASE", "env": "prod", "mode": "apply"}),
+                      *(json.dumps({"t": 5.0, **s}) for s in steps_), ""])
+
+
+def apply_run(ws, kit):
+    return run(ws, mode="apply", release=kit["anchor"], source=notebook(kit), change=CHG, plan_run="5000", warehouse="wh1",
+               trace_table=INSTALL_TRACE, confirm="yes")
+
+
+STALE = ({"step": "admin_code", "ok": False, "rc": 1, "reason": "bundle run cap_admin failed: cap-admin still runs the previous release's code"},
+         {"step": "done", "ok": False, "failed": "admin_code", "applied": True})
+
+
+def test_an_apply_whose_command_center_step_failed_reads_applied_with_a_fix_row(ws, kit):
+    at, _ = changed(ws, kit)
+    applied_record(ws, at, kit, admin_code_at=None)
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": apply_logs(*STALE)}
+    out, results = apply_run(ws, kit)
+    assert results["apply"] == "DONE" and results["command center"] == "FIX" and "stopped" not in results, out["rows"]
+    row = next(r for r in out["rows"] if r["step"] == "command center")
+    assert "still runs the old code" in row["detail"] and row["fix"].startswith("Run apply again with the same change and plan_run")
+    assert next(r for r in out["rows"] if r["step"] == "deploy admin_code")["result"] == "FIX"
+
+
+@pytest.mark.parametrize("logs, record_over", [
+    (apply_logs(*STALE), None),  # the record doesn't name the change: not applied, whatever the log says
+    (apply_logs({"step": "done", "ok": False, "failed": "admin_code"}), {}),  # no `applied`
+    (apply_logs({"step": "done", "ok": False, "failed": "core_deploy", "applied": True}), {}),
+])
+def test_a_failed_apply_that_isnt_an_applied_change_stops(ws, kit, logs, record_over):
+    at, _ = changed(ws, kit)
+    if record_over is not None:
+        applied_record(ws, at, kit, **record_over)
+    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": logs}
+    out, results = apply_run(ws, kit)
+    assert results["stopped"] == "STOP" and "didn't succeed" in out["rows"][-1]["detail"] and "command center" not in results
+
+
+def test_an_apply_run_again_that_finishes_the_command_center_says_so(ws, kit):
+    at, _ = changed(ws, kit)
+    applied_record(ws, at, kit, admin_code_at="2026-11-22T12:30:00Z")
+    ws.next_run["logs"] = apply_logs({"step": "resume", "applied_change": CHG, "owed": "admin_code"},
+                                     {"step": "admin_code", "ok": True, "deployment": "SUCCEEDED", "source_is_the_bundles": True},
+                                     {"step": "done", "ok": True, "resumed": "admin_code"})
+    out, results = apply_run(ws, kit)
+    assert results["apply"] == "DONE" and results["command center"] == "DONE"
+    assert "(finished by this run)" in next(r for r in out["rows"] if r["step"] == "command center")["detail"]
+
+
+@pytest.mark.parametrize("owed, says", [("2026-11-22T12:30:00Z", "a redrafted change needs an id of its own"),
+                                        (None, "To finish its command center step, run apply again")])
+def test_approve_refuses_a_change_the_record_names_applied(ws, kit, owed, says):
+    at, _ = changed(ws, kit)
+    applied_record(ws, at, kit, admin_code_at=owed)
+    out, results = approve_run(ws, kit)
+    assert results["stopped"] == "STOP" and f"names {CHG} applied already" in out["rows"][-1]["detail"] and says in out["rows"][-1]["detail"]
+    assert ws.run_now_params == [] or ws.run_now_params[-1].get("mode") != "plan"  # no plan run started
+
+
+def test_approve_says_what_an_upgrade_adds_and_an_inputs_only_change_doesnt(ws, kit):
+    changed(ws, kit)
+    out, _ = approve_run(ws, kit)
+    todo = next(r for r in out["rows"] if r["step"] == "approve")["detail"]
+    assert f"It upgrades release {BASE_REL[:12]} to {kit['anchor'][:12]}" in todo and "bundle run cap_admin" in todo
+    assert "apply run again finishes it" in todo
+
+
+def test_approve_of_an_inputs_only_change_names_no_upgrade(ws, kit):
+    changed(ws, kit, base_release=kit["anchor"])
+    out, _ = approve_run(ws, kit)
+    todo = next(r for r in out["rows"] if r["step"] == "approve")["detail"]
+    assert "upgrades" not in todo and "bundle run cap_admin" not in todo
