@@ -58,6 +58,12 @@ Copy `evals/harbor/task-template/from-pr/` to `evals/harbor/tasks/<repo>/pr-<num
     signatures, behavior and errors, as a design note would; not how to build them.
   - **refactor:** the target structure (what moves where, the new names, what stays importable from where) and that behavior must not
     change.
+  - **Required — `## Interface` section (refuse to finish with any item missing):** diff the pull request's hidden test files against
+    `BASE_SHA` and list every name and string literal the hidden tests assert that the base commit does not define (public functions,
+    classes, constants, monkeypatched helper names, signatures, return shapes, CLI flags, JSON keys, step or field names, and exact
+    error or status message strings). Put every one of them into an `## Interface` section in `instruction.md` written like a ticket's
+    specification: state the interface, never the implementation (no code, no algorithm, no lines from the pull request's diff). Refuse
+    to finish the task if any new name or asserted string literal from the hidden tests is missing from `instruction.md`.
 - **`environment/Dockerfile`:** the archive at `BASE_SHA` and the system packages. For a public GitHub repository the archive URL is
   `https://codeload.github.com/<org>/<repo>/tar.gz/<BASE_SHA>`. For a private repository don't put credentials in the task: either
   build a prebuilt image per base commit and set `[environment] docker_image` (the kit's `sandbox-image` pipeline derives the

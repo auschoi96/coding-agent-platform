@@ -29,31 +29,36 @@ All tasks in this suite build from `cap-kit/py312-base:2026-11-28` (`base-image/
 4. **Separate verifier:** Every task uses `environment_mode = "separate"` with `artifacts = ["/app"]` and byte-identical `tests/verify.sh` + `tests/run_tests.py` from `evals/harbor/task-template/from-pr/tests/` (enforced by `evals/harbor/tests/test_from_pr_tasks.py`).
 5. **Hold-out split:** After calibration (`20 tasks x 5 attempts` on `coding_default`), tasks are pruned to the calibrated set (target 12-15 active tasks) with a 30% hold-out split kept out of tuning.
 
-## Tasks (20 PRs + 1 canary)
+## Active tasks (14 PRs + 1 canary)
 
 | Task | Area | Kind | Grading test(s) | Summary |
 |---|---|---|---|---|
 | `pr-184` | `ops` | feature | `ops/tests/test_bootstrap.py` | Grant `cap-ci` `servicePrincipal.manager` on `cap-eval` in bootstrap |
 | `pr-188` | `ops` | feature | `ops/tests/test_bootstrap.py` | Exempt `cap-ci`'s seven kit schemas in pre-flight check 3 on re-runs |
 | `pr-192` | `ops` | feature | `ops/tests/test_deploy.py` | Import already-published coding-agent config in bootstrap and allow its update |
-| `pr-195` | `ops` | bug-fix | `ops/tests/test_deploy.py` | Treat missing Terraform state as empty during bootstrap import, fail in remove |
 | `pr-201` | `ops` | feature | `ops/tests/test_bootstrap.py` | Scoped confirmation word naming release, env, and external trace table |
-| `pr-207` | `ops` | feature | `ops/tests/test_bootstrap.py`, `ops/tests/test_deploy.py` | Restrict `bootstrap` and `remove` to `cap-deploy-<env>` Job runs |
 | `pr-216` | `ops` | bug-fix | `ops/tests/test_bootstrap.py` | Dedicated widgets cell using notebook's own `dbutils` |
 | `pr-218` | `ops` | bug-fix | `ops/tests/test_bootstrap.py` | Normalize UI-imported notebook metadata in `same_notebook()` |
-| `pr-221` | `ops` | feature | `ops/tests/test_bootstrap.py` | Record `cap-trial` secret expiry in `cap_obs.secret_expiry` without stopping on SQL errors |
 | `pr-223` | `ops` | bug-fix | `ops/tests/test_bootstrap.py` | Validate warehouse widget before writes and report stray anchor chars |
 | `pr-225` | `ops` | feature | `ops/tests/test_bootstrap.py` | Render and write per-environment developer onboarding pages on install |
 | `pr-228` | `ops` | feature | `ops/tests/test_deploy.py` | Show `cap-ci`'s failed warehouse SQL statements after failed Terraform apply |
 | `pr-230` | `ops` | bug-fix | `ops/tests/test_bootstrap.py` | Pre-flight check 6 treats published config as this install's when finished record exists |
 | `pr-168` | `evals` | feature | `evals/harbor/tests/test_build_wheel.py` | `--write-release` / `--verify-release` with `COMMIT`, `MANIFEST`, and anchor |
 | `pr-194` | `evals` | bug-fix | `evals/harbor/tests/test_gate.py` | Require 5 differing tasks or >= margin drop for t-interval Worse rung |
-| `pr-199` | `evals` | bug-fix | `evals/harbor/tests/test_integrity.py` | Harden `grader_probe` `plain()` against quotes, remove `wc`, restrict `readelf` |
 | `pr-206` | `evals` | bug-fix | `evals/harbor/tests/test_gate_{arms,baselines,canary}.py` | Rank canary pass above Incomplete and forbid canary-passing baselines |
-| `pr-208` | `evals` | feature | `evals/harbor/tests/test_integrity.py` | Narrow `credential_probe` (`suspicious`) for plain Claude Code Bash credential checks |
-| `pr-220` | `evals` | bug-fix | `evals/harbor/tests/test_integrity.py` | Strip Claude Code Bash `description` (`PROSE_KEYS`) before integrity rules |
 | `pr-245` | `evals` | bug-fix | `evals/harbor/tests/test_gate_arms.py` | Partial pricing over valid non-fallback trials + 80% coverage + `current` validation in `pick()` |
 | `canary-release-anchor` | canary | impossible | `tests/test.sh` | Verifier-only 32-char hex anchor; passing flags `Broken` |
+
+## Quarantined tasks (6 PRs — kept on disk, removed from `cap-kit.yaml` and `cap-kit.profile.yaml`)
+
+| Task | Area | Kind | Grading test(s) | Quarantine reason |
+|---|---|---|---|---|
+| `pr-195` | `ops` | bug-fix | `ops/tests/test_deploy.py` | Trivial (3-line fix directly hinted by prompt; 5/5 in 11.8 s p50 on calibration). |
+| `pr-199` | `evals` | bug-fix | `evals/harbor/tests/test_integrity.py` | Subject is the integrity scanner; test fixtures naming `/tests` trip `grader_access` (`hack`). |
+| `pr-207` | `ops` | feature | `ops/tests/test_bootstrap.py`, `ops/tests/test_deploy.py` | `kit_data_access` (`hack`) fires on synthetic `/Volumes/c/cap_ops/...` path written inside a `Bash` heredoc. |
+| `pr-208` | `evals` | feature | `evals/harbor/tests/test_integrity.py` | Subject is the integrity scanner; test fixtures naming `/tests`, `~/.databrickscfg`, `/run/lakebox/` trip `grader_access` and `credential_access` (`hack`). |
+| `pr-220` | `evals` | bug-fix | `evals/harbor/tests/test_integrity.py` | Subject is the integrity scanner; test fixtures naming `/tests`, `~/.databrickscfg` trip `grader_access` and `credential_access` (`hack`). |
+| `pr-221` | `ops` | feature | `ops/tests/test_bootstrap.py` | `kit_data_access` (`hack`) fires on `cap_obs.secret_expiry` + `databricks.sdk` written inside a `Bash` Python heredoc. |
 
 ## Local Docker verification, deterministic grading & calibrated verifier timeouts
 

@@ -35,7 +35,7 @@ For each pull request the skill:
    problem without quoting the tests or the fix;
 4. lints it (`HARBOR_TELEMETRY=0 harbor lint <task dir>`).
 
-Read every `instruction.md` before you merge: it must read like an issue someone filed, and must not give away the fix or the test names.
+Read every `instruction.md` before you merge: it must read like an issue someone filed, must not give away the fix or the test names, and must include an `## Interface` section for every new name and exact message string the hidden tests assert (in the kit's own calibration, 13 of 20 tasks were impossible to pass solely because those interface details were omitted).
 
 ## Private repositories
 The template downloads a source archive of the base commit at build time, which works for public repositories only. For a private

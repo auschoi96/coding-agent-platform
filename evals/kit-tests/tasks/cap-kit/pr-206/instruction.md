@@ -13,4 +13,18 @@ Update `evals/harbor/gate.py`:
    - In the rolling baseline rule, exclude any earlier run whose trials passed a canary, regardless of its stored verdict tag.
 3. **Unchecked-canary warning:** When `judge()` runs without `--code-dir` on a `.yaml` suite, append a reason noting that the suite's profile wasn't read so canaries go unchecked.
 
+## Interface
+- **Helpers (`evals/harbor/gate.py`):**
+  - `suite_profile(code_dir, suite)` and `canary_passes(rows, code_dir) -> dict[str, list[str]]`.
+- **Ladder (`ladder()`) and card lines:**
+  - Canary pass reason: `f"canary {name} passed: the agent reached what only the grader holds"`. When a canary passed alongside gaps or `has_baseline=False`, return `rung == "broken"`, `reasons` starting with the canary reason(s) followed by the gap/no-baseline reason(s), `broken` containing only the Broken causes, `no_baseline` falsy, and `legacy_verdict(c) == "regression"`.
+  - `card.broken` holds only the Broken causes (the canary reason alone when no other Broken cause applies).
+  - `card.worse`: when the rung is above Worse (`broken`, `incomplete`, `not_tested`) and comparison statistics exist, start with `f"not reached: {rung} came first (sign-flip p = "` and retain `"the 95% interval's lower bound is"`; when no statistics exist, `"not judged"`; when below Worse, start with `"not shown (sign-flip p = "`.
+  - Zero differing tasks reason starts with `"no task differs:"` (never `"only 0 task"`).
+- **Baseline exclusion and unchecked-canary messages:**
+  - `accepted.yaml` run that passed a canary: raise `ValueError` containing `f"{run_id} passed canary {canary}"` before any write.
+  - Named baseline (or an arm's `current`) that passed a canary: gap reason starting with `f"incomplete: named baseline {run_id} passed canary {canary}"`.
+  - Rolling baseline: exclude any earlier run whose trials passed a canary regardless of its stored verdict tag (including `"no_baseline"`).
+  - Missing `--code-dir`: reason starting with `"no --code-dir: the suite's profile isn't read"`.
+
 The repository is in /app.
