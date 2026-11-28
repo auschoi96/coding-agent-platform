@@ -19,8 +19,14 @@ category = "programming"
 tags = ["customer-task", "from-session"]
 # User-provided export or transcript file identifiers only (never auto-pulled from cap_traces).
 source_kind = "session-export"
+# Admin label for the source example ("good", "bad", or "partly"); used for report-only calibration alignment.
+session_label = "good"
 good_session_ref = "replace-with-good-session-export-id"
 weak_session_ref = "replace-with-weak-session-export-id-or-none"
+# Optional report-only process expectations (surfaced on the gate card, never gated):
+# expected_tools = ["Read", "Edit", "Bash"]
+# expected_mcp_servers = []
+# token_budget_p90 = 500000
 license = "MIT"
 
 [verifier]
@@ -36,6 +42,8 @@ cpus = 1
 memory_mb = 2048
 storage_mb = 10240
 gpus = 0
+# Optional MCP servers for tool-and-data tasks (place local synthetic fixture files under environment/base/data/ -> /app/data/):
+# mcp_servers = [{ name = "dbsql", transport = "streamable-http", url = "https://<host>/api/2.0/mcp/sql" }]
 mcp_servers = []
 
 [verifier.env]

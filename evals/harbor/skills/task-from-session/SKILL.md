@@ -16,9 +16,11 @@ Not every team starts with 20+ offline-testable merged pull requests. When a cus
    - **Nop (unmodified `environment/base/`):** must score `reward = 0` and `integrity = 1`.
 
 ## Inputs to collect first
-- **Good session file:** path to a user-provided MLflow export or transcript showing a successful outcome.
-- **Weak session file (optional, strongly recommended):** path to a user-provided export or transcript showing a plausible failure mode (wrong edge case, silent regression, missing requirement, brittle workaround).
-- **Starting workspace snapshot:** the minimal files or repository commit the agent starts from (placed under `environment/base/`, scrubbed of secrets and `.git/`).
+- **Labeled example session(s):**
+  - **Good session (`session_label = "good"`):** user-provided MLflow export, Claude Code/Codex JSONL, or normalized ATIF session showing a successful outcome → feeds `solution/solve.sh`.
+  - **Bad session (`session_label = "bad"`):** either paired with a good session (`solve.sh` = good, `weak.sh` = bad) OR standalone with the admin's one-line expected behavior (synthesize the corrected `solution/solve.sh` for explicit admin confirmation and keep the bad session's flawed change as `solution/weak.sh`).
+  - **Partly-done session (`session_label = "partly"`):** feeds `solution/weak.sh` alongside the completed `solution/solve.sh` so hidden tests explicitly catch the missing requirement or edge case.
+- **Starting workspace snapshot:** the minimal files or repository commit the agent starts from (placed under `environment/base/`, scrubbed of secrets and `.git/`). For tool-and-data tasks, place synthetic fixture data under `environment/base/data/` (copied to `/app/data/` and covered by `/opt/cap-base.sha256`), and optionally wire `[environment] mcp_servers` against a read-only Terraform literal view (like `cap_evals.eval_fixture_discounts`).
 - **Language and test runner:** `python` with `unittest` or `pytest`, plus any offline system packages needed on `ubuntu:24.04` (single-stage Dockerfile, no long-running services, no nested containers).
 - **Destination:** `evals/harbor/tasks/<team-or-repo>/session-<slug>/` and its suite file under `evals/harbor/suites/`.
 
@@ -36,7 +38,7 @@ Separate them into three clean artifacts:
 
 ## Step 2: Copy the template and fill in every file
 Copy `evals/harbor/task-template/from-session/` to `evals/harbor/tasks/<team-or-repo>/session-<slug>/`, then **remove `tests/prove_three_point.py` from the new task copy** (invoke the single shared helper under `evals/harbor/task-template/from-session/tests/prove_three_point.py` instead, so dev tooling is not duplicated into every task's `/tests/` mount). Replace every template default:
-- **`task.toml`:** replace `example-org/session-task-example` and all `replace-with-*` fields with lowercase `[task] name` (`<org>/<repo>-session-<slug>`), `description`, `keywords`, `[metadata] kind` (`bug-fix`, `feature`, `refactor`, `sql`, `ops`), `difficulty`, `good_session_ref`, `weak_session_ref`, and `license`. Keep `artifacts = ["/app"]` and `[verifier] environment_mode = "separate"`.
+- **`task.toml`:** replace `example-org/session-task-example` and all `replace-with-*` fields with lowercase `[task] name` (`<org>/<repo>-session-<slug>`), `description`, `keywords`, `[metadata] kind` (`bug-fix`, `feature`, `refactor`, `sql`, `ops`), `difficulty`, `session_label` (`good`, `bad`, or `partly`), `good_session_ref`, `weak_session_ref`, and `license`. Optional report-only process expectations (`expected_tools`, `expected_mcp_servers`, `token_budget_p90`) may be set under `[metadata]` — they are surfaced on the gate card for visibility only and are **never gated**. Keep `artifacts = ["/app"]` and `[verifier] environment_mode = "separate"`. For tool-and-data tasks, declare any needed `[environment] mcp_servers`.
 - **`environment/base/`:** remove `.gitkeep` and place the starting workspace snapshot here.
 - **`environment/Dockerfile`:** keep `FROM ubuntu:24.04`, the fresh `git init` commit, `/opt/cap-base.sha256`, and `/opt/cap-base` intact so `tests/verify.sh`'s integrity check and quality export work identically to `from-pr`. If you choose `CAP_TEST_RUNNER="pytest"`, add `python3-pytest` (or a pinned install) to `Dockerfile`, because the verifier never installs packages at run time.
 - **`instruction.md`:** write the sanitized problem specification ending with `The workspace is in /app.`.
@@ -46,20 +48,25 @@ Copy `evals/harbor/task-template/from-session/` to `evals/harbor/tasks/<team-or-
 - **`solution/weak.sh`:** start with `cd "${CAP_APP:-/app}"` and use **relative paths only** to reproduce the weak session's flawed output (delete this file if no weak session was provided).
 - **`tests/expected_tests.json`:** `{"tests": [...]}` listing every test ID that passes under `solution/solve.sh`—for example `["tests.test_rate.T.test_positive"]` for `unittest` or `["tests/test_rate.py::T::test_positive"]` for `pytest`. You can auto-populate this on Linux via `--record-expected` in Step 3.
 
-## Step 3: Lint and run the 3-point proof
+## Step 3: Lint, AST solvability advisory, and 3-point proof
 1. **Lint:**
    ```bash
    HARBOR_TELEMETRY=0 harbor lint evals/harbor/tasks/<team-or-repo>/session-<slug>
    ```
    Fix every finding.
-2. **Run the 3-point proof locally** (on Linux / GNU coreutils, matching the Databricks Sandbox; pass `--record-expected` the first time to write `tests/expected_tests.json`):
+2. **AST public-symbol advisory check** (also printed as warnings by `prove_three_point.py`):
+   ```bash
+   PYTHONPATH=evals/harbor python3 -m cap_harbor.solvability evals/harbor/tasks/<team-or-repo>/session-<slug>
+   ```
+   Reviews every new public function, class, or constant imported/called in `tests/hidden/` that is absent from `environment/base/` and not named in `instruction.md`. Advisory only — clarify `instruction.md` whenever a hidden test expects a specific new public API name.
+3. **Run the 3-point proof locally** (on Linux / GNU coreutils, matching the Databricks Sandbox; pass `--record-expected` the first time to write `tests/expected_tests.json`):
    ```bash
    python3 evals/harbor/task-template/from-session/tests/prove_three_point.py \
      evals/harbor/tasks/<team-or-repo>/session-<slug>
    ```
    - Passes only if `good` scores `1` (`integrity = 1`), `weak` (when present) scores `< 1` (`integrity = 1`), and `nop` scores `0` (`integrity = 1`).
    - If `weak` scores `1`, tighten `tests/hidden/` (and clarify the requirement in `instruction.md` if needed) until `weak` fails cleanly.
-3. **Prove on Databricks:** deploy `bundles/evals` and run `cap_harbor_regression` with `agent=oracle,attempts=1` (must score `1`) and `agent=nop,attempts=1` (must score `0`). Record all three scores in the task's `README.md`.
+4. **Prove on Databricks:** deploy `bundles/evals` and run `cap_harbor_regression` with `agent=oracle,attempts=1` (must score `1`) and `agent=nop,attempts=1` (must score `0`). Record all three scores in the task's `README.md`.
 
 ## Step 4: Suite profile, margin, and hold-out split
 When adding session-derived tasks to a suite under `evals/harbor/suites/<name>.yaml`:
