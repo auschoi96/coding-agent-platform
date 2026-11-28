@@ -14,10 +14,14 @@ parameter names, never on who ran it. The list is dev's real history (2026-11-28
 docs/evidence/m17-cap-deploy.md, "PR-2b-1"):
 - OPTIMIZE (auto, batchId, clusterBy, predicate, zOrderBy): auto compaction after an append, run as the writer;
 - COMPUTE STATS (buildFromFooter, incremental, predicate): predictive optimization's statistics;
-- SET TBLPROPERTIES of delta.workloadBasedColumns.deltaFileStatistics alone: predictive optimization's, just before its statistics.
+- SET TBLPROPERTIES of delta.workloadBasedColumns.deltaFileStatistics alone: predictive optimization's, just before its statistics;
+- VACUUM START (defaultRetentionMillis, retentionCheckEnabled) and VACUUM END (status): harness-sandbox-test's VACUUM spike
+  (2026-11-28), a plain VACUUM on a table with these properties, which writes both even when it deletes nothing. VACUUM removes only
+  files no current version needs, and the checks read the log and the latest version, so it can't move an approval. A VACUUM with
+  RETAIN adds specifiedRetentionMillis, which is refused until seen.
 Anything else is refused: RESTORE, CLONE, DELETE, UPDATE, MERGE, TRUNCATE, a later CREATE OR REPLACE, ADD or CHANGE COLUMN (a schema
-change is a new _vN table), any other SET TBLPROPERTIES, protocol upgrades, and maintenance not yet seen (VACUUM's shape waits for its
-spike). A refusal names the commit, so a release can add what the platform turns out to write.
+change is a new _vN table), any other SET TBLPROPERTIES, protocol upgrades, and maintenance not yet seen (predictive optimization's
+own VACUUM and CLUSTER BY). A refusal names the commit, so a release can add what the platform turns out to write.
 """
 from __future__ import annotations
 
@@ -38,6 +42,8 @@ TABLE_ID = "io.unitycatalog.tableId"
 MAINTENANCE = {
     "OPTIMIZE": frozenset({"auto", "batchId", "clusterBy", "predicate", "zOrderBy"}),
     "COMPUTE STATS": frozenset({"buildFromFooter", "incremental", "predicate"}),
+    "VACUUM START": frozenset({"defaultRetentionMillis", "retentionCheckEnabled"}),
+    "VACUUM END": frozenset({"status"}),
 }
 STATS_PROPERTY = "delta.workloadBasedColumns.deltaFileStatistics"
 INTERVAL = re.compile(r"(?i)\s*(?:interval\s+)?([0-9]{1,9})\s+(week|day|hour)s?\s*")
