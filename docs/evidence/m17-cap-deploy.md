@@ -2837,3 +2837,68 @@ whose tree's release isn't its base's.
 - the effective-permissions API with no `principal` and `max_results=0`, as cap-ci on its own schema;
 - `bundle run cap_admin` as cap-ci after an upgrade, and a re-run resuming it;
 - a deploy of an all-skip plan uploading the app's files, as cap-ci.
+
+## The kit-admin skill's change-set loop, and `changes.py draft` (2026-11-28; the owner's option a, after 2b-3b)
+**Claim:**
+- The kit-admin skill walks a workspace install's change through 2b-3's path: draft, plan, the approver's word, apply, the record.
+- The agent never approves.
+- The draft comes from the release's own `changes.py`, verified first by a reviewed checkout's `build_wheel.py --verify-release`,
+  so its digests are cap-deploy's by construction and no unverified release code runs on the admin's machine (the verifier).
+
+Nothing is proved in a workspace yet: 2b-4's proof follows the skill's own steps.
+
+**The owner's rules, as the skill now carries them** (`change.md`, "Workspace installs: the change-set loop"; a pointer in
+`operate.md`; a row in `SKILL.md`'s "Things only a person can do"):
+1. **The agent never approves.** An approval's author is a person in the approvers group. The agent drafts, uploads the draft, and
+   explains the plan run's envelope in plain words with its hash. The admin runs approve, apply, approvals-table and repin in the
+   notebook, from a handoff printed in the reply.
+2. **The notebook's own words, word for word:**
+   - approve's TODO ("type `approve <id> <envelope12> after plan run <run>` in confirm");
+   - its DONE ("Run mode apply with change ... and plan_run ...");
+   - approvals-table's and repin's words.
+3. **The repair wordings:**
+   - apply's `command center` FIX: run apply again with the same change and plan_run;
+   - the trust-root line;
+   - what a refused draft looks like (cap-deploy's two "rebase" refusals), and to draft again under a new id.
+- **What a change set can change:** `config/<env>/`'s four files; `envs/<env>/` files the release doesn't ship; and new task folders
+  and skill versions only. A path the release ships moves only with a release (the plan keeper; `apply_change`'s shadowing rule).
+- **Each of the draft's refusals,** with its fix.
+- `install.md`'s "nothing changes after a workspace install yet" limit now points to the loop, marked untested.
+
+**`changes.py draft`** (`python3 -I <release>/ops/cap_kit_ops/changes.py draft ...`):
+- **Where it runs:** on the admin's machine. It reads two local folders, writes one, and never touches a workspace.
+- **Its inputs:** the installed inputs as downloaded (the applied folder with its INPUTS, or version 0's four files), and an edited
+  copy.
+- **What it writes:** the ops (add, modify, delete), each file's mode and SHA-256, and both digests, as `change.json` and `files/`.
+- **Modes:** a download keeps no executable bit, so a path INPUTS lists takes its mode from INPUTS.
+- **The checks before anything is written:**
+  - both folders are real folders, never links;
+  - INPUTS lines are well formed, the download is exactly what INPUTS lists, and it gives the record's `inputs_digest` when given;
+  - the overlaid YAML is plain (`check_plain_yaml`, cap-deploy's own first check);
+  - the draft is read back by `load_change` and applied by `apply_change` against the release's MANIFEST paths, as cap-deploy does.
+
+  This happens in a `.partial` folder, renamed only when everything passes and removed otherwise.
+- **What it leaves to the plan run:** kit.yaml's rules and the suites (`check_kit_yaml`, `check_inputs`), which need Terraform's YAML
+  reader.
+- **Its errors:** any refusal or unreadable download is one `changes.py:` line with rc 1, never a traceback.
+- **Where it runs:** stdlib only. It runs as a script under `python3 -I`, which is tested. Under macOS's Python 3.9.6,
+  `/usr/bin/python3 -I ops/cap_kit_ops/changes.py draft --help` printed its usage, rc 0. A draft run under 3.9 is unproven; the
+  tests run it under 3.12.
+
+**Tests: `test_changes.py`, 6 new (14 cases):**
+- a draft from version 0, applied as cap-deploy applies it;
+- a draft from an applied folder that keeps its listing's modes (add, delete, modify);
+- 9 drafts cap-deploy would refuse, none written: nothing to draft, a non-input path, a link, deleting a required input, shadowing
+  the release, a wrong record digest, a bad id, a bad release, YAML that isn't plain;
+- a download that isn't its listing, a malformed INPUTS line, a linked folder, and an output folder already there;
+- the script under an isolated Python, its success and its refusal;
+- an unreadable download through `main`: one line, rc 1.
+
+**Mutants: 16 of 16 killed:**
+- **the download:** the listing check, a malformed INPUTS line accepted, the record digest, a linked folder followed;
+- **the draft's checks:** the read-back, the apply, plain YAML;
+- **the output:** overwritten, the partial kept;
+- **the tree:** modes from the download, links followed, any path, nothing drafted, the id, a modify drafted as an add;
+- **`main`:** catching less than every ValueError.
+
+**Not proved in a workspace (2b-4):** the downloads and the upload with `databricks fs cp`, and the whole loop on harness-sandbox-test.

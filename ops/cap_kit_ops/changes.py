@@ -3,7 +3,9 @@
 An environment's inputs are one tree of allowlisted paths, laid out as in the repo. A change set moves that tree from `base` to `tree`,
 each a (release anchor, inputs digest) pair, where the digest is the SHA-256 of the tree's manifest in build_wheel.py's MANIFEST format.
 These are pure functions: nothing here reads a workspace or a volume, and nothing they're given is run or imported. Overlay files are
-data (the consumer list in plan.md): text is decoded, TOML parsed with tomllib, and anything else only hashed.
+data (the consumer list in plan.md): text is decoded, TOML parsed with tomllib, and anything else only hashed. The one command at the
+end, `draft`, runs on the admin's machine from the release's own copy of this file (`python3 -I <release>/ops/cap_kit_ops/changes.py
+draft ...`): it reads two local folders and writes one, and never touches a workspace.
 
 The allowlisted paths, for environment <env>:
 - `config/<env>/`: exactly the four inputs (cap-deploy's INPUTS); never `identities.json`, the bootstrap's, or anything else;
@@ -18,8 +20,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import posixpath
 import re
+import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -667,3 +672,133 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
                 flags.append("grader changed: the task's environment, where a separate verifier also runs")
         lines.append(f"{op} {path}" + "".join(f" [{f}]" for f in flags))
     return lines
+
+
+# ---- drafting a change set on the admin's machine (the owner's option a, 2026-11-28; the kit-admin skill's change loop) ----
+
+def read_tree(folder: Path, env: str, listing: bytes | None = None) -> Tree:
+    """A local folder of inputs laid out as in the repo: a download of the installed inputs, or the admin's edited copy of it. Every
+    file must be a regular one at an input path for `env`, and nothing may be a link. A top-level INPUTS is the applied folder's listing,
+    never an input. A download keeps no executable bit, so a path the listing names takes its mode from it; any other path is 100755
+    only for a task's executable file."""
+    if folder.is_symlink() or not folder.is_dir():
+        raise ChangeError(f"{folder} isn't a folder (a link to one isn't either)")
+    modes = {}
+    for n, line in enumerate((listing or b"").decode("utf-8").splitlines(), 1):
+        parts = line.split(" ", 2)
+        if len(parts) != 3 or parts[0] not in MODES or not SHA256.fullmatch(parts[1]):
+            raise ChangeError(f"{folder}/INPUTS line {n} isn't `<mode> <sha256> <path>`: download the applied inputs again, whole")
+        modes[parts[2]] = parts[0]
+    tree: Tree = {}
+    for top, dirs, files in os.walk(folder):  # links to folders are listed in dirs and never followed
+        for name in sorted(dirs + files):
+            item = Path(top) / name
+            rel = item.relative_to(folder).as_posix()
+            if item.is_symlink():
+                raise ChangeError(f"{folder}/{rel} is a link")
+            if name in dirs or rel == "INPUTS":
+                continue
+            if not item.is_file():
+                raise ChangeError(f"{folder}/{rel} isn't a regular file")
+            if root_of(rel, env) is None:
+                raise ChangeError(f"{folder}/{rel} isn't an input path for {env} (config/{env}/'s four, evals/harbor/envs/{env}/, "
+                                  "evals/harbor/tasks/<repo>/ or skills/<name>/v<N>/)")
+            executable = item.stat().st_mode & 0o111 and root_of(rel, env) == "tasks"
+            tree[rel] = (modes.get(rel) or ("100755" if executable else "100644"), item.read_bytes())
+    return tree
+
+
+def release_paths_of(release: Path) -> set[str]:
+    """The paths a verified release folder holds, from its MANIFEST (`<git mode> <sha256> <path>` lines)."""
+    return {line.split(" ", 2)[2] for line in (release / "MANIFEST").read_text(encoding="utf-8").splitlines() if line}
+
+
+def draft(installed: Path, edited: Path, out: Path, *, env: str, change_id: str, base_release: str, tree_release: str,
+          release_paths: set[str], installed_digest: str | None = None, note: str = "") -> dict:
+    """A change set moving `installed` (the environment's applied inputs, as downloaded) to `edited` (a copy of it with the admin's
+    edits), written to `out` as change.json and files/. Its YAML must be plain (check_plain_yaml), and it's read back by load_change
+    and applied by apply_change against the release it's for, as cap-deploy will. What only the plan run checks: kit.yaml's rules and the
+    suites (check_kit_yaml, check_inputs), which need Terraform's YAML reader. Returns what it drafted: the id, base, tree and each
+    file's op."""
+    if not CHANGE_ID.fullmatch(change_id or ""):
+        raise ChangeError(f"--id {change_id!r} isn't a change set's id (letters, digits, '.', '_' or '-', at most 64)")
+    for name, value in (("--base-release", base_release), ("--tree-release", tree_release)) + (
+            (("--installed-digest", installed_digest),) if installed_digest is not None else ()):
+        if not SHA256.fullmatch(value or ""):
+            raise ChangeError(f"{name} {value!r} isn't a lowercase hex SHA-256")
+    if out.exists() or out.is_symlink():
+        raise ChangeError(f"{out} exists: a draft goes to a new folder")
+    listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
+    old = read_tree(installed, env, listing)
+    if listing is not None and manifest(old) != listing:
+        raise ChangeError(f"{installed} isn't what its INPUTS lists: download the applied inputs again, whole")
+    if installed_digest is not None and digest(old) != installed_digest:
+        raise ChangeError(f"{installed} gives inputs digest {digest(old)[:12]}, and the install record names {installed_digest[:12]}: "
+                          "download the inputs the record names")
+    new = read_tree(edited, env, listing)
+    files = []
+    for path in sorted(set(old) | set(new)):
+        if path not in new:
+            files.append({"path": path, "op": "delete"})
+        elif path not in old or old[path] != new[path]:
+            files.append({"path": path, "op": "add" if path not in old else "modify", "mode": new[path][0],
+                          "sha256": hashlib.sha256(new[path][1]).hexdigest()})
+    if not files:
+        raise ChangeError(f"{edited} is the installed inputs unchanged: there's nothing to draft")
+    plain = [f"{path}: {problem}" for path, (_, data) in sorted(new.items())  # cap-deploy's own first check of the overlaid YAML
+             if path.endswith(".yaml") and root_of(path, env) in ("config", "envs")
+             for problem in check_plain_yaml(data.decode("utf-8", "replace"))]
+    if plain:
+        raise ChangeError("YAML that isn't plain (quote every value): " + "; ".join(plain[:5]))
+    body = {"format": FORMAT, "id": change_id, "env": env, "base": {"release": base_release, "inputs": digest(old)},
+            "tree": {"release": tree_release, "inputs": digest(new)}, "files": files, **({"note": note} if note else {})}
+    partial = out.with_name(out.name + ".partial")
+    if partial.exists() or partial.is_symlink():
+        raise ChangeError(f"{partial} exists, left by an earlier draft: delete it first")
+    try:
+        for f in files:
+            if f["op"] != "delete":
+                (partial / "files" / f["path"]).parent.mkdir(parents=True, exist_ok=True)
+                (partial / "files" / f["path"]).write_bytes(new[f["path"]][1])
+        partial.mkdir(exist_ok=True)
+        (partial / "change.json").write_text(json.dumps(body, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        change = load_change(partial, env)
+        apply_change(old, base_release, change, tree_release, release_paths, env=env)
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+    partial.rename(out)
+    return {"id": change_id, "env": env, "base": [base_release, body["base"]["inputs"]], "tree": [tree_release, body["tree"]["inputs"]],
+            "files": [f"{f['op']} {f['path']}" for f in files], "folder": str(out)}
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    p = argparse.ArgumentParser(prog="changes.py", description="Draft a change set from the installed inputs and an edited copy of them")
+    sub = p.add_subparsers(dest="command", required=True)
+    d = sub.add_parser("draft", help="write change.json and files/ to a new folder, checked as cap-deploy will check them")
+    d.add_argument("--env", required=True, help="The environment: config/<env>/")
+    d.add_argument("--id", required=True, help="The change set's id, and its folder's name in cap_ops/changes/")
+    d.add_argument("--installed", required=True, type=Path, help="The installed inputs, downloaded: the applied folder, or version 0's")
+    d.add_argument("--installed-digest", help="The install record's inputs_digest, when it names one")
+    d.add_argument("--edited", required=True, type=Path, help="A copy of --installed with the edits made")
+    d.add_argument("--base-release", required=True, help="The install record's release")
+    d.add_argument("--tree-release", help="The release the change moves to (default: --base-release, an inputs-only change)")
+    d.add_argument("--release", required=True, type=Path, help="That release's verified folder, whose MANIFEST lists its own paths")
+    d.add_argument("--note", default="", help="One line on what the change is for")
+    d.add_argument("--out", required=True, type=Path, help="A new local folder for the draft")
+    a = p.parse_args(argv)
+    try:
+        summary = draft(a.installed, a.edited, a.out, env=a.env, change_id=a.id, base_release=a.base_release,
+                        tree_release=a.tree_release or a.base_release, release_paths=release_paths_of(a.release),
+                        installed_digest=a.installed_digest, note=a.note)
+    except (ValueError, OSError) as error:  # ChangeError and UnicodeDecodeError are ValueErrors
+        print(f"changes.py: {error}", file=sys.stderr)
+        return 1
+    print(json.dumps(summary, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

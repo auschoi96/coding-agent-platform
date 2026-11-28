@@ -65,6 +65,114 @@ The live reads recipes name (`sha` is the recorded commit: `sha=$(cat .kit-admin
 - `bundles/admin/`: the command center (its permissions in `resources/app.yml`, its code in `app/`; its values, `admin_user`
   included, are `kit.yaml`'s `bundles.admin`).
 
+## Workspace installs: the change-set loop
+On a workspace install (the bootstrap notebook and `cap-deploy-<env>`; its record is `<kit_folder>/.cap-deploy/install.json`), a change
+is a **change set**: the Edit half edits a downloaded copy of the installed inputs, and the Ship half is this loop, in place of a commit,
+bundles and Terraform. **Not tested in a workspace yet** (ground rule 7): the loop's first proof is planned, not run, and so are its
+`databricks fs cp` downloads and upload.
+
+**What a change set can change:**
+- `config/<env>/`'s four files, always;
+- under `evals/harbor/envs/<env>/`, `accepted.yaml`, `prices.yaml`, and own-work suites with their profiles, when the release doesn't
+  ship that file itself;
+- a new own-work task folder under `evals/harbor/tasks/<repo>/`, and a new skill version `skills/<name>/v<N>/`, when the release has no
+  folder of that name.
+
+A path the release ships, such as one of its own tasks, skill versions or `envs/` files, and anything else (`bundles/`, `infra/`,
+`policies/`, the model services files), moves only with a new release. That's an upgrade: the same loop, with the new release as its
+tree. The draft refuses a path that would shadow the release ("would shadow the release's own files"). A download keeps no executable
+bit, so an edit can't change one: a path the installed inputs list keeps its mode, and a new task file is executable when its own bit
+is set.
+
+**The agent never approves.** An approval's author is a person, a direct member of `cap-approvers-<workspace_id>-<env>`, and cap-deploy
+reads that from the table's history. If you ran approve with the admin's credentials, the record would claim a review that didn't
+happen. You draft the change set and explain its plan; the admin runs every notebook mode (approve, apply, approvals-table, repin)
+themselves, from the handoff in your reply ("Handing a step to the admin").
+
+Done when: `true` once the install record names the change applied: its `applied_change` is the id, its `inputs_digest` is the draft's
+tree digest, and, on an upgrade, `admin_code_at` is a time. When `false`, in this order:
+
+1. **Read the record** (read-only, as the admin):
+   ```bash
+   databricks workspace export "$KIT_FOLDER/.cap-deploy/install.json" --format SOURCE -p P | jq '{status, release, commit, inputs_digest, approvals_table_id, applied_change, applied_at, admin_code_at}'
+   ```
+   - It must be `finished`.
+   - With no `approvals_table_id`, the install predates the approvals table. Hand off the notebook's `approvals-table` mode first. Run
+     without a word, it prints its own: "To create it, type `create approvals table for <env> on <release12>` in confirm and run
+     approvals-table again."
+2. **The code: the release the change moves to, verified from trusted code** (AGENTS' rule: the verifier never runs from the
+   release itself). For an inputs-only change that's the record's release and commit. For an upgrade, the admin first runs the
+   notebook's `prepare` with the new release's published anchor, which stores it. Its anchor and commit are on the release page.
+   ```bash
+   git worktree add "$D/trusted" <commit> && git -C "$D/trusted" rev-parse HEAD
+   databricks fs ls "dbfs:/Volumes/$KIT_CATALOG/cap_ops/releases/<anchor>" -p P
+   databricks fs cp "dbfs:/Volumes/$KIT_CATALOG/cap_ops/releases/<anchor>/cap-kit-<commit12>.zip" "$D/" -p P
+   python3 -I "$D/trusted/evals/harbor/build_wheel.py" --verify-release "$D/cap-kit-<commit12>.zip" --expect <anchor> --into "$D/release"
+   ```
+   - The checkout comes from the clone this skill runs in. It must print `<commit>`.
+   - The verifier must print `release <anchor> = commit <commit>, <n> files`. For an inputs-only change, that commit must equal the
+     record's `commit` from step 1. Stop on anything else: a draft from other code is a refused plan run waiting to happen.
+   - `$D/release` is `$R` below, and `$R` is only ever that verified folder, never a zip or a checkout. Its MANIFEST lists the
+     release's own paths, which the draft checks against.
+   - After the draft is uploaded (step 6), remove the checkout: `git worktree remove "$D/trusted"`.
+3. **Download the installed inputs** into a new local folder, as the admin:
+   - with an `inputs_digest`:
+     `databricks fs cp -r "dbfs:/Volumes/$KIT_CATALOG/cap_ops/inputs/$KIT_ENV/<inputs_digest>" "$D/installed" -p P`;
+   - without one (version 0), the four files go to `$D/installed/config/$KIT_ENV/`:
+     `for f in kit.yaml coding-agent-config.json kill-switch.json client.json; do databricks fs cp "dbfs:/Volumes/$KIT_CATALOG/cap_ops/releases/config/$KIT_ENV/$f" "$D/installed/config/$KIT_ENV/$f" -p P; done`.
+4. **Edit a copy:** `cp -R "$D/installed" "$D/edited"`, then make the recipe's edit in `$D/edited` only (Say, Ask, and a diff summary,
+   as in the Edit half). YAML under `config/` and `envs/` must be plain: quote every value.
+5. **Draft it** with the release's own `changes.py`, which checks the draft as cap-deploy will and writes nothing on a refusal:
+   ```bash
+   python3 -I "$R/ops/cap_kit_ops/changes.py" draft --env "$KIT_ENV" --id <id> --installed "$D/installed" --installed-digest <inputs_digest> \
+     --edited "$D/edited" --base-release <record release> --tree-release <release it moves to> --release "$R" --note "<one line>" --out "$D/draft"
+   ```
+   - `$R` is step 2's folder, and `--installed-digest` is left out for version 0.
+   - The id is new: letters, digits, `.`, `_` or `-`, at most 64. The notebook's approve refuses an id the record names applied.
+   - It prints the id, the base, the tree and each file's op. It checks the format, both digests, shadowing and plain YAML. Only the
+     plan run checks kit.yaml's rules and the suites.
+   - **A refusal** starts `changes.py:`, and writes nothing. Fix what it names, then draft again:
+     - "isn't what its INPUTS lists", "INPUTS line ... isn't", or "the install record names ...": the download isn't whole, or isn't the
+       record's inputs. Download them again (step 3);
+     - "is the installed inputs unchanged": no edit was made;
+     - "is a link", "isn't a regular file" or "isn't an input path": take it out of `$D/edited`;
+     - "isn't a folder (a link to one isn't either)": pass the real folders, never a link to one;
+     - "would shadow the release's own files": that path moves only with a release;
+     - "is a required input": a change edits `config/<env>/`'s four files, never deletes one;
+     - "YAML that isn't plain": quote the value it names;
+     - "exists: a draft goes to a new folder": use a new `--out`.
+6. **Upload it** as the admin: `databricks fs cp -r "$D/draft" "dbfs:/Volumes/$KIT_CATALOG/cap_ops/changes/<id>" -p P`. A draft does
+   nothing until a person approves it.
+7. **Plan it:** hand off the notebook's `approve` with `release` (the anchor of the release it moves to), `change` (the id) and
+   `warehouse` set, and `confirm` empty.
+   - **What the notebook does:** it resets `cap-deploy-<env>` to that release, starts a plan run, and shows one `envelope <stage>` row per
+     stage. Its `approve` TODO row ends "To approve exactly this, type `approve <id> <envelope12> after plan run <run>` in confirm and run
+     approve again within 24 h."
+   - **Your part:** read the plan run's own output, as the admin, and explain each stage's changes in plain words, every delete or
+     replace by name, with the envelope's SHA-256. Then the admin decides. The run's ID is the one the word names.
+     ```bash
+     task=$(databricks jobs get-run <plan run> -p P -o json | jq -r '.tasks[0].run_id')
+     databricks jobs get-run-output "$task" -p P -o json | jq -r '.logs' | grep '^{"step": "envelope"'
+     ```
+8. **Approve it:** the admin types that word into `confirm` and runs `approve` again. Its row ends "Run mode apply with change `<id>`
+   and plan_run `<run>`."
+9. **Apply it:** hand off the notebook's `apply`, with `change` and `plan_run` set as that row says. Its `apply` row is DONE when the
+   record names the change.
+10. **Check:** step 1's read: the record names the change, with the draft's tree digest. On an upgrade, `admin_code_at` is a time.
+
+**When a row says something else:**
+- **apply's `command center` FIX row**, "change `<id>` is applied, and the command center still runs the old code: cap-deploy's
+  admin_code step above says why". The change stands applied. Its fix reads "Run apply again with the same change and plan_run: it
+  deploys the command center's code alone, under the same approval".
+- **A plan run that refuses the draft:** cap-deploy's `refused` row reads "rebase: this environment's inputs have changed since the
+  change was drafted (another change applied first)", or "rebase: the change was drafted on release `<a>`, and this environment runs
+  `<b>`". The draft no longer starts from what's installed. Draft again from step 1, under a new id.
+- **`EXTERNAL_USE_SCHEMA` on `cap_obs`:** apply refuses while anyone holds it, naming them. The admin revokes it (on the schema or the
+  catalog). This is the trust root: anyone with direct access to the catalog's storage (a metastore or storage-credential admin) could
+  still forge an approval's history, and nothing the kit reads can rule that out.
+- **A recreated approvals table:** every apply refuses it until a person re-pins it. Hand off the notebook's `repin`, whose word is
+  `repin <env> <old12> to <new12>`. Approvals on the old table are gone with it.
+
 ## Models
 
 ### See what's available (menus for the recipes below)
