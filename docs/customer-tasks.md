@@ -46,6 +46,7 @@ repository, don't put credentials in a task. Use one of these instead:
   `-sandbox` copy with `evals/harbor/sandbox-image/Dockerfile` (`.github/workflows/sandbox-images.yml`). Build `/opt/cap-base.sha256` and
   `/opt/cap-base` into it the way the template's Dockerfile does: the verifier's integrity check and quality export need them. Versions can't be deleted, so push only
   reviewed images.
+- **A shared base image with per-task snapshots.** Put the runtime and pinned dependencies in one `FROM <owner>/<name>:<tag>` base image, derive and push its `-sandbox` copy to the image schema once, and keep each task's `environment/Dockerfile` to a short overlay (`COPY` the snapshot, `git init`, `/opt/cap-base`). When `image_schema` is set and `force_build` is false, a task whose `Dockerfile` uses `FROM <owner>/<name>:<tag>` (with no `docker_image`) boots from `<image_schema>.<owner-name>:<tag>-sandbox` and fails as `sandbox_failed` if that copy isn't pushed; a single-name (`ubuntu:24.04`, `python:3.12`) or digest-pinned (`@sha256:...`) base still replays on Ubuntu 24.04.
 
 ## Prove each task, then use it
 Add the tasks to a suite file, merge, and run the eval Job twice from `bundles/evals`, in the cap-ci terminal with your values loaded

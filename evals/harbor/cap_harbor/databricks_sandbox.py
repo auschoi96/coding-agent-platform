@@ -1,9 +1,12 @@
 """Harbor environment backed by Databricks Sandbox: one fresh sandbox per trial.
 
-Sandboxes are microVMs that can't run nested containers. When ``image_schema`` is set and the task
-has a prebuilt ``docker_image``, the trial starts from that image's Artifact Registry copy (derived
-with ``evals/harbor/sandbox-image/Dockerfile``). Otherwise the task's ``environment/Dockerfile`` is
-replayed on the sandbox's Ubuntu 24.04 image with Harbor's own Dockerfile replay.
+Sandboxes are microVMs that can't run nested containers. When ``image_schema`` is set and ``force_build``
+is false: if the task has a prebuilt ``docker_image``, the trial starts from that image's Artifact Registry
+copy (derived with ``evals/harbor/sandbox-image/Dockerfile``) with no replay; otherwise if the task's
+``environment/Dockerfile`` starts from a shared ``owner/name:tag`` base image (not ``ubuntu:24.04``), the
+trial starts from that base image's Artifact Registry copy and replays the Dockerfile's overlay steps on top.
+Otherwise the task's ``environment/Dockerfile`` is replayed on the sandbox's Ubuntu 24.04 image with Harbor's
+own Dockerfile replay.
 Run with ``-e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment``.
 
 A Sandbox runs with its creator's credential and mounts (gap 76), so the eval Job creates them as cap-trial, which can call the model
@@ -58,6 +61,12 @@ _SYNC_LIMIT_SEC = 40
 _POLL_SEC = 2
 _SCRATCH = "/tmp/.harbor"
 _SANDBOX_IMAGE = "ubuntu:24.04"
+_DEFAULT_SANDBOX_IMAGES = (
+    _SANDBOX_IMAGE,
+    f"library/{_SANDBOX_IMAGE}",
+    f"docker.io/{_SANDBOX_IMAGE}",
+    f"docker.io/library/{_SANDBOX_IMAGE}",
+)
 # Written by evals/harbor/sandbox-image/Dockerfile: the image's ENV, which sandboxes don't apply to commands.
 _IMAGE_ENV_FILE = "/etc/sandbox-image.env"
 _CLAUDE_DROPIN_DIR = "/etc/claude-code/managed-settings.d"
@@ -198,14 +207,27 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         if not (self.environment_dir / "Dockerfile").exists() and not (self._image_schema and self.task_env_config.docker_image):
             raise ValueError("The task needs environment/Dockerfile to replay, or a docker_image with image_schema set.")
 
+    def _map_image_uri(self, image: str) -> str:
+        """Map ``owner/name:tag`` to its Artifact Registry copy ``<schema>.owner-name:tag<suffix>``."""
+        repo, _, tag = image.rpartition(":") if ":" in image.rsplit("/", 1)[-1] else (image, ":", "latest")
+        artifact = re.sub(r"[^a-z0-9-]+", "-", repo.lower()).strip("-")
+        return f"{self._image_schema}.{artifact}:{tag}{self._image_tag_suffix}"
+
     def _image_uri(self, force_build: bool) -> str | None:
         """Map docker_image ``owner/name:tag`` to its Artifact Registry copy ``<schema>.owner-name:tag<suffix>``."""
         image = self.task_env_config.docker_image
         if not self._image_schema or not should_use_prebuilt_docker_image(self.environment_dir, docker_image=image, force_build=force_build):
             return None
-        repo, _, tag = image.rpartition(":") if ":" in image.rsplit("/", 1)[-1] else (image, ":", "latest")
-        artifact = re.sub(r"[^a-z0-9-]+", "-", repo.lower()).strip("-")
-        return f"{self._image_schema}.{artifact}:{tag}{self._image_tag_suffix}"
+        return self._map_image_uri(image)
+
+    def _base_image_uri(self, plan, force_build: bool) -> str | None:
+        """Map a Dockerfile's ``FROM owner/name:tag`` (not ``ubuntu:24.04``) to its ``-sandbox`` base copy when ``image_schema`` is set."""
+        base = (plan.base_image or "").strip()
+        if not self._image_schema or force_build or not base or base.lower() in _DEFAULT_SANDBOX_IMAGES:
+            return None
+        if "/" not in base or "@" in base:
+            return None
+        return self._map_image_uri(base)
 
     # ---- lifecycle -------------------------------------------------------------
 
@@ -215,12 +237,16 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         slug = re.sub(r"[^a-z0-9]+", "-", self.session_id.lower()).strip("-")[:40].rstrip("-")
         sandbox_id = f"harbor-{slug}-{uuid.uuid4().hex[:6]}"
         image_uri = self._image_uri(force_build)
-        self._from_image = image_uri is not None
-        spec = sb.SandboxSpec(
-            compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=self._inactivity_timeout_min * 60)),
-            environment=sb.EnvironmentSpec(image_uri=image_uri) if image_uri else None,
-        )
+        boot_uri: str | None = image_uri
         try:
+            plan = None if image_uri else self._plan()
+            base_uri = None if image_uri else self._base_image_uri(plan, force_build)
+            boot_uri = image_uri or base_uri
+            self._from_image = boot_uri is not None
+            spec = sb.SandboxSpec(
+                compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=self._inactivity_timeout_min * 60)),
+                environment=sb.EnvironmentSpec(image_uri=boot_uri) if boot_uri else None,
+            )
             created = await asyncio.to_thread(
                 self._client.sandbox.create_sandbox,
                 sandbox=sb.Sandbox(display_name=sandbox_id, spec=spec),
@@ -235,10 +261,16 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 _, pwd, _ = await self._raw("pwd")
                 self._workdir = pwd.strip() if pwd.strip() not in ("", "/") else None
             else:
-                plan = self._plan()
-                if plan.base_image != _SANDBOX_IMAGE:
+                base_workdir = None
+                if base_uri:
+                    self.logger.info(f"Started {self._sandbox_name} from base {base_uri}; replaying Dockerfile")
+                    _, pwd, _ = await self._raw("pwd")
+                    base_workdir = pwd.strip() if pwd.strip() not in ("", "/") else None
+                elif (plan.base_image or "").strip().lower() not in _DEFAULT_SANDBOX_IMAGES:
                     self.logger.warning(f"Replaying a {plan.base_image} Dockerfile onto the sandbox's {_SANDBOX_IMAGE}; results may differ")
                 await self._replay(plan)
+                if self._workdir is None and base_workdir:
+                    self._workdir = base_workdir
             if workdir := (self.task_env_config.workdir or self._workdir):
                 await self.exec(f"mkdir -p {shlex.quote(workdir)}", user="root")
             await self.ensure_dirs(self._mount_targets(writable_only=True))
@@ -252,7 +284,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             # Harbor classifies a failure by its exception class name. Anything that keeps the sandbox from getting ready is
             # the sandbox's failure (excluded and re-run), not an unlisted type Harbor grades as the agent's; a 504 from create_sandbox was
             # recorded as DeadlineExceeded.
-            raise SandboxBuildFailedError(f"Sandbox {sandbox_id} did not get ready: {type(exc).__name__}: {exc}") from exc
+            img = f" (image {boot_uri})" if boot_uri else ""
+            raise SandboxBuildFailedError(f"Sandbox {sandbox_id}{img} did not get ready: {type(exc).__name__}: {exc}") from exc
 
     async def _install_claude_settings(self) -> None:
         """Install the kit's drop-ins as on a client machine, so trials run under the policy users get.
