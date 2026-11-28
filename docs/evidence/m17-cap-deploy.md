@@ -1703,23 +1703,33 @@ plans every stage with the changed inputs. It writes nothing.
 - **Refuses up front:** `--change` with bootstrap or remove ("applying a change is PR-2b's apply mode"), and `--change` without
   `--config`.
 - **Version 0** (decision 3, until 10d): the applied tree is `--config`'s four files. The applied release is the install record's,
-  which must be this environment's and `finished`; with none, or a started one, the run stops before any stage.
+  which must be this environment's and `finished`. With none, a started one, or a kit.yaml with no `kit_folder`, the run stops before
+  any stage.
 - **The copy** (decision 4): `copy_change` copies the folder into the run's private folder before anything reads it, and
-  `load_change` reads only the copy:
-  - a link is copied as a link, so `load_change` refuses it by name. `os.walk` never descends into a linked folder, and
-    `Path.rglob` doesn't either (checked on Python 3.9, 3.10 and 3.12);
-  - a fifo or any other non-file type stops the copy;
-  - it's bounded at 10,000 entries and `CHANGE_JSON_MAX + CHANGE_MAX` bytes.
+  `load_change` reads only the copy.
+  - A link is copied as a link, and `load_change` refuses it by name.
+  - `os.walk` never descends into a linked folder. `Path.rglob` doesn't descend into one below where it starts, but follows the
+    folder it starts from, so a linked `files/` is refused before the walk (the verifier: `files -> /` would have walked the whole
+    container).
+  - A file is opened without following a link, its type checked with `fstat`, and read only up to the bytes left, so one swapped
+    or grown during the copy can't pass the bound. That race has no test.
+  - A fifo or any other type stops the copy. It's bounded at 10,000 entries and `CHANGE_JSON_MAX + CHANGE_MAX` bytes.
 - **The checks:**
   - `apply_change` runs with the record's release as applied, this run's `--release` as the target, the run's `--env`, and the
     release MANIFEST's full path list as `release_paths` (decision 2);
   - then `check_kit_yaml` on the old and new kit.yaml, and `check_inputs` with the new kit.yaml's `bundles.evals.eval_suite`.
-- **The parser** (decision 1) is Terraform's `yamldecode`: `parse_yaml` runs one `terraform console` call in an empty folder (no
-  init needed) for the applied kit.yaml and every YAML file under config and envs. A file it refuses is named "isn't YAML Terraform
-  reads".
+- **The parser** (decision 1) is Terraform's `yamldecode`, run only after the scan below:
+  - **every YAML file is scanned first,** the applied kit.yaml too. `yamldecode` expands aliases without limit: the verifier's
+    455-byte file, nesting aliases 9 wide and 8 deep, took 91 s and 5.7 GB in `terraform console`;
+  - `parse_yaml` then runs one `terraform console` call in an empty folder (no init needed) for the applied kit.yaml and every YAML
+    file under config and envs. Each document comes back base64-encoded: the console prints strings Go-quoted (`\x7f`,
+    `\U000e0001`), which isn't JSON;
+  - a file holding only comments and blank lines is an empty document, never sent: `yamldecode` refuses it, and PyYAML reads null,
+    which the gate takes as no entries;
+  - a file Terraform refuses is named "isn't YAML Terraform reads".
 - **The `change` step:**
   - the id, `base`, `tree`, the file count;
-  - `report`'s diff with kit.yaml's changed keys (never their values);
+  - `report`'s diff with kit.yaml's changed keys, never their values (a problem may quote the token it refuses);
   - `not_planned`: envs, tasks and skills, which reach no plan until 10c's wheel;
   - the problems.
 
@@ -1727,8 +1737,8 @@ plans every stage with the changed inputs. It writes nothing.
 - **Then** the four new config files replace `--config`'s in the unpacked kit, the bundle values are read again with the same
   identity and host checks, and every stage plans with them.
 
-**The plain-YAML rule** (`changes.check_plain_yaml`, run by `check_inputs` on every YAML file under config and envs). Measured with
-Terraform 1.17.1 and PyYAML 6.0.3:
+**The plain-YAML rule** (`changes.check_plain_yaml`, run before the parse and again by `check_inputs` on every YAML file under config
+and envs). Measured with Terraform 1.17.1 and PyYAML 6.0:
 
 | YAML | Terraform's `yamldecode` | PyYAML's `safe_load` |
 |---|---|---|
@@ -1738,51 +1748,94 @@ Terraform 1.17.1 and PyYAML 6.0.3:
 | `a: 0o17` | 15 | `"0o17"` |
 | `a: 1:30` | `"1:30"` | 90 |
 | `a: 1_000` | `"1_000"` | 1000 |
+| `true: 1`, `1: a` | text keys | a boolean key, a number key |
+| `b: y\rc: x` | `b: true` | `{b: 'y', c: 'x'}` |
+| `\ufeffy: 1`, `--- y` | key `"true"`, `true` | key `"y"`, `"y"` |
 | merge keys | merged | merged |
 | `%YAML 1.2` | refused | read |
 
 So it refuses:
-- directives, anchors, aliases, merge keys and tags;
+- every C0 control but tab and newline, DEL, NEL, the Unicode line and paragraph separators, and a byte-order mark;
+- directives and document markers;
+- anchors, aliases, tags, explicit keys (`?`) and merge keys;
 - unquoted `y`, `n`, `yes`, `no`, `on` and `off`, in any case, as a key or a value;
 - any unquoted number-like scalar that isn't a plain decimal (`0777`, `0o17`, `1:30`, `1_000`, dates, `1e3`, `+1`);
+- `=` or `<<` as a value, which PyYAML refuses;
+- a plain key PyYAML reads as a boolean, a number or null (`true`, `1`, `1.5`, `null`, `~`);
 - an unclosed quote.
 
 How the scan works:
-- **It's a text scan,** since cap-deploy has no YAML library. It tracks single and double quotes (with their escapes), comments and
-  block scalars, and fails closed: `key: a &b`, plain text to both parsers, is refused too.
+- **It's a text scan,** since cap-deploy has no YAML library.
+- **It tracks:**
+  - single and double quotes, with their escapes;
+  - flow nesting, where, as in PyYAML, any `:` separates a key from its value (`{a:y}` is `{a: 'y'}` to PyYAML and the key
+    `"a:y"` to YAML 1.2), across lines too;
+  - comments;
+  - block scalars, whose text runs while lines are indented past the key's column, sequence entries included. A block scalar's
+    own text isn't scanned, since both parsers read it as text.
+- **It refuses some plain text:** `key: a &b` or `reason: 3 tasks flaky` is text to both parsers. Quote it. Anything it can't tell
+  apart, it refuses.
+- **The verifier's eight bypasses of the first scan are each a test:**
+  - a block scalar ended by the line's indent, not its key's;
+  - explicit keys;
+  - a flow colon right after a quote;
+  - `\r`, NEL and the line separators;
+  - a BOM;
+  - document markers;
+  - `=` and `<<` as values;
+  - non-text keys.
+- **Beyond the owner's list** (anchors, aliases, merge keys, tags, and `yes`/`on` keys), the number rule and the line-break and key
+  rules follow from the same measurements. The cost is that dates must be quoted, so the kit's `accepted.yaml` examples now quote
+  `accepted_on` (`docs/admin-playbook.md`, `.agents/skills/kit-admin/evals-adjust.md`). The gate reads it with `str()`, so a quoted
+  date works the same.
 - **The kit's own YAML passes:** dev's kit.yaml, the shipped prices, suites and profiles, and the bootstrap's rendered kit.yaml (the
   quickstart's heredoc).
 - **10c adds a composer check** in its PyYAML loader, so both parsers see the same plain tree.
 
 **Tests:**
-- `ops/tests/test_deploy_change.py`, 29 tests on the release of this tree:
+- `ops/tests/test_deploy_change.py`, 34 tests on the release of this tree:
   - a change shown and planned with its config, the module's console seeing the new file and nothing else changed, with no workspace
     write;
   - kit.yaml keys named, never values;
   - the mode refusals and `--config`;
-  - the record rules;
+  - the record rules, and a kit.yaml with no `kit_folder`;
   - another release, an older base and a moved applied digest;
-  - 10 problems, each refused before any stage: a path outside the allowlist, an immutable, an unparsable kit.yaml, a bundle
-    identity override, `eval_suite`, an anchor, `on`, a suite's `agents`, an unparsable suite, `${` in `task.toml`;
+  - 10 problems, each refused before any stage;
+  - an alias bomb, and an applied kit.yaml that isn't plain, both refused with no console call;
+  - a comment-only `accepted.yaml` passing with no console call for it;
   - a required delete;
   - shadowing a release task, and an upgrade drafted on the installed release;
-  - the copy: read from the copy, a link kept and refused, a linked folder, a missing folder, a fifo, both bounds;
-  - the real `terraform console` parse, which shows `n` as `"false"`.
-- `ops/tests/test_changes.py` gains 26: one document per construct, a clean document (block scalars, comments, multi-line quotes and
-  escapes), the kit's own YAML, and every YAML input held to the rule.
+  - the copy: read from the copy, a link kept and refused, a linked `files/`, a linked folder, a missing folder, a fifo, both bounds;
+  - the real `terraform console` parse, which shows `n` as `"false"` and carries U+E0001 through base64.
+- `ops/tests/test_changes.py` gains 49:
+  - one document per construct;
+  - the verifier's bypasses;
+  - clean documents (block scalars inside sequences, comments, multi-line quotes and escapes, quoted non-text keys, flow keys after
+    quotes);
+  - the kit's own YAML;
+  - every YAML input held to the rule.
 - The `tools` fixture moved from `test_deploy.py` to `conftest.py`, so both deploy test files share it.
-- 812 ops tests pass.
+- 840 ops tests pass.
 
-**33 of 33 mutants killed:**
-- `--change` allowed with bootstrap, or without `--config`;
-- the record's status or environment unchecked;
-- the volume read instead of the copy, links copied as files, either bound dropped, other file types skipped;
-- no release paths, the change's own release as the target, the run's release as the applied one;
-- problems not refused, the config not replaced, the values not read again;
-- an unparsable file unnamed, the immutables, the inputs or `eval_suite` unchecked;
-- the diff without kit.yaml's keys, and no `change` step;
-- in the scan: anchors, tags, merge keys, directives, booleans or numbers allowed; block scalars, comments or quotes not tracked;
-  double-quote escapes ignored; an unclosed quote allowed; the inputs not held to the rule.
+**Mutants: 47 of 47 killed.**
+- **First round, 33 of 33 killed:**
+  - `--change` allowed with bootstrap, or without `--config`;
+  - the record's status or environment unchecked;
+  - the volume read instead of the copy, links copied as files, either bound dropped, other file types skipped;
+  - no release paths, the change's own release as the target, the run's release as the applied one;
+  - problems not refused, the config not replaced, the values not read again;
+  - an unparsable file unnamed, the immutables, the inputs or `eval_suite` unchecked;
+  - the diff without kit.yaml's keys, and no `change` step;
+  - in the scan: anchors, tags, merge keys, directives, booleans or numbers allowed; block scalars, comments or quotes not tracked;
+    double-quote escapes ignored; an unclosed quote allowed; the inputs not held to the rule.
+- **After the verifier's fixes, 14 more:**
+  - the parse before the scan, or the applied kit.yaml unscanned;
+  - comment-only files parsed, no base64, no `kit_folder` unnamed;
+  - bad characters, document markers or explicit keys allowed;
+  - a block scalar ended by the line's indent;
+  - no colon in flow, or flow nesting untracked;
+  - non-text keys, or `=` and `<<` as values, allowed;
+  - a linked `files/` allowed.
 
 **Not proved in a workspace:** a plan-mode run with `--change` against a real install. It reads only, and is 10d's first proof on
 harness-sandbox-test, whose finished install is release `d7e7361`.
