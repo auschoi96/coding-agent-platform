@@ -217,7 +217,7 @@ def test_s3a_template_skill_and_evals_md_contracts():
     assert "What do you want your agents to mostly do, and what are you looking to monitor and improve?" in evals_text
     assert "would you block it?" not in evals_text
     assert "pass rate only" in evals_text
-    assert "card.tokens" in evals_text and "not shown on the card" in evals_text
+    assert "card.costs_more" in evals_text and "card.tokens" not in evals_text and "not shown on the card" in evals_text
     assert "Goal → how it's measured" in evals_text
     assert "report only" in evals_text
     assert "cost_preview.py" in evals_text and '"Cost preview"' in evals_text

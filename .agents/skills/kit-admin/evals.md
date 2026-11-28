@@ -77,7 +77,7 @@ the decisions file. "I don't know" takes the default; "later" stops the intervie
    - Map each goal explicitly:
      - **Use-case goals** (bug fixing, features, refactoring, SQL/data pipelines, PII detection, ops) are measured by fixture-backed
        deterministic tasks; the gate's verdict judges **pass rate only** against the suite profile's `margin` (proposed in step 4).
-     - **Operational goals** are **report-only** and never block a rollout: token volume appears on the card's `card.tokens` (`Costs
+     - **Operational goals** are **report-only** and never block a rollout: token volume appears on the card's `card.costs_more` (`Costs
        more`) line; `$ per pass` appears in the comparison table (`gate/comparison.md`) when `envs/$KIT_ENV/prices.yaml` prices the
        model (otherwise `unknown`); latency is **not shown on the card**; tool/MCP/budget process summaries are planned separately
        (report-only `card.process`, not yet shown).
