@@ -2,6 +2,7 @@
 (version 0: --config's four files and the finished install record's release), its diff printed as the `change` step, and the stages
 planned with its config/<env>/. Plan mode writes nothing."""
 
+import base64
 import hashlib
 import json
 import os
@@ -37,12 +38,13 @@ class Changing(Reading):
     def __call__(self, cmd, env, cwd, stdin=""):
         if cmd[0] == "terraform" and "console" in cmd and "yamldecode" in stdin:
             self.calls.append({"cmd": cmd, "env": env, "cwd": Path(cwd), "stdin": stdin})
-            found = re.findall(r'"([0-9]+)" = try\(jsonencode\(yamldecode\(file\(("[^"]*")\)\)\), "!unparsable"\)', stdin)
+            found = re.findall(r'"([0-9]+)" = try\(base64encode\(jsonencode\(yamldecode\(file\(("[^"]*")\)\)\)\), "!unparsable"\)', stdin)
             self.parses.append(len(found))
             out = {}
             for key, path in found:
                 try:
-                    out[key] = json.dumps(yaml.safe_load(Path(json.loads(path)).read_text()), default=str)
+                    doc = json.dumps(yaml.safe_load(Path(json.loads(path)).read_text()), default=str)
+                    out[key] = base64.b64encode(doc.encode()).decode()
                 except yaml.YAMLError:
                     out[key] = "!unparsable"
             return 0, json.dumps(json.dumps(out)) + "\n", ""
@@ -244,6 +246,49 @@ def test_an_upgrade_is_planned_from_the_installed_release(kit_changes, tools, tm
     assert change["base"][0] == "d" * 64 and change["tree"][0] == kit["anchor"]
 
 
+def test_yaml_that_isnt_plain_never_reaches_terraform(kit_changes, tools, tmp_path):
+    """An alias bomb: yamldecode expands aliases without limit (5.7 GB at 8 levels deep, the verifier, #247), so the scan runs first."""
+    kit = kit_changes
+    bomb = "a: &a [x, x, x]\nb: &b [*a, *a, *a]\nc: &c [*b, *b, *b]\n"
+    runner = Changing(prod_values(kit["commit"]))
+    says = refused(kit, tools, tmp_path, {f"evals/harbor/envs/{ENV}/suites/own.yaml": bomb.encode()}, runner=runner)
+    assert "an anchor (&a)" in says and "an alias (*a)" in says and runner.parses == []
+
+
+def test_the_applied_kit_yaml_is_held_to_the_rule_too(kit_changes, tools, tmp_path):
+    kit = kit_changes
+    runner = Changing(prod_values(kit["commit"]))
+    config = applied(tmp_path, kit_yaml=KIT_YAML + "x: &a 1\n")
+    says = refused(kit, tools, tmp_path, {f"config/{ENV}/client.json": b"{}\n\n"}, config=config, runner=runner)
+    assert "the applied kit.yaml: line 15: an anchor (&a)" in says and runner.parses == []
+
+
+def test_a_comment_only_file_is_an_empty_document(kit_changes, tools, tmp_path):
+    """yamldecode refuses an empty document and PyYAML reads it as null, which the gate takes as no entries: it never goes to the console."""
+    kit = kit_changes
+    rc, runner, _ = plan(kit, tools, tmp_path, {f"evals/harbor/envs/{ENV}/accepted.yaml": b"# none yet\n\n"})
+    assert rc == 0 and runner.parses == [2]
+
+
+def test_a_kit_yaml_without_a_kit_folder_is_named(kit_changes, tools, tmp_path):
+    kit = kit_changes
+    v = prod_values(kit["commit"])
+    del v["vars"]["core"]["kit_folder"]
+    says = refused(kit, tools, tmp_path, {f"config/{ENV}/client.json": b"{}\n\n"}, runner=Changing(v))
+    assert "names no kit_folder" in says
+
+
+def test_a_linked_files_folder_is_refused(kit_changes, tools, tmp_path):
+    """rglob would follow files/ itself, so a delete-only change with files -> / would walk the whole container (the verifier, #247)."""
+    kit = kit_changes
+    config = applied(tmp_path)
+    change_set(kit, tmp_path / "chg", config, {f"config/{ENV}/client.json": b"{}\n\n"})
+    (tmp_path / "chg" / "files").rename(tmp_path / "real-files")
+    (tmp_path / "chg" / "files").symlink_to(tmp_path / "real-files")
+    assert "files/config is a symlink" in refused(kit, tools, tmp_path, config=config) or \
+        "files is a symlink" in refused(kit, tools, tmp_path / "again", config=applied(tmp_path / "again"), folder=tmp_path / "chg")
+
+
 def test_a_delete_of_a_required_input_is_refused(kit_changes, tools, tmp_path):
     assert "a required input" in refused(kit_changes, tools, tmp_path, {f"config/{ENV}/client.json": None})
 
@@ -309,6 +354,8 @@ def test_parse_yaml_is_terraforms_own(kit, tmp_path):
     def runner(cmd, env, cwd, stdin=""):
         calls.append(cmd)
         return kit["deploy"].run(cmd, env, cwd, stdin)
-    got = kit["deploy"].parse_yaml({"a": b'k: "v"\nnums: [1, 0.5]\n', "b": b"x: y\nn: 1\n", "c": b"tasks: [\n"}, tmp_path, env, runner)
-    assert got == {"a": {"k": "v", "nums": [1, 0.5]}, "b": {"x": True, "false": 1}, "c": kit["deploy"].UNPARSABLE}
+    wide = "a\U000e0001b"  # Go-quoted by the console as \U000e0001, which isn't JSON: base64 carries it
+    got = kit["deploy"].parse_yaml({"a": b'k: "v"\nnums: [1, 0.5]\n', "b": b"x: y\nn: 1\n", "c": b"tasks: [\n",
+                                    "d": f'w: "{wide}"\n'.encode()}, tmp_path, env, runner)
+    assert got == {"a": {"k": "v", "nums": [1, 0.5]}, "b": {"x": True, "false": 1}, "c": kit["deploy"].UNPARSABLE, "d": {"w": wide}}
     assert len(calls) == 1 and yaml.safe_load("x: y\nn: 1\n") == {"x": "y", "n": 1}  # PyYAML reads both as text

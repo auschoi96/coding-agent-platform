@@ -204,7 +204,7 @@ def test_a_deleted_file_left_in_files_is_refused(changes, tmp_path):
 def test_files_must_be_regular_and_listed(changes, tmp_path):
     write_change(changes, tmp_path / "c", inputs(), {f"config/{ENV}/kit.yaml": b"edited\n"})
     (tmp_path / "c" / "files" / "stray.txt").write_text("x")
-    with pytest.raises(changes.ChangeError, match="doesn't list for adding or modifying: stray.txt"):
+    with pytest.raises(changes.ChangeError, match="doesn't list for adding or modifying: 'stray.txt'"):
         changes.load_change(tmp_path / "c", ENV)
     (tmp_path / "c" / "files" / "stray.txt").unlink()
     target = tmp_path / "c" / "files" / "config" / ENV / "kit.yaml"
@@ -683,7 +683,7 @@ def test_kit_repo_counts_only_when_strictly_true(changes):
     ("a: !!str 12\n", "line 1: a tag (!!str)"),
     ("a: !custom x\n", "line 1: a tag (!custom)"),
     ("- !!binary eA==\n", "line 1: a tag (!!binary)"),
-    ("%YAML 1.2\n---\na: 1\n", "line 1: a directive (%YAML)"),
+    ("%YAML 1.2\na: 1\n", "line 1: a directive (%YAML)"),
     ("yes: 1\n", "line 1: 'yes' unquoted"),  # True to PyYAML, "true" to Terraform
     ("on: 1\n", "line 1: 'on' unquoted"),
     ("n: 1\n", "line 1: 'n' unquoted"),  # "false" to Terraform, "n" to PyYAML
@@ -706,11 +706,43 @@ def test_yaml_the_two_parsers_read_differently_is_refused(changes, text, says):
     assert len(problems) == 1 and problems[0].startswith(says), problems
 
 
+@pytest.mark.parametrize("text, says", [
+    # (a) a block scalar's text runs only while lines are indented past its key's column, here 2
+    ('x:\n- k: |\n    t\n  a: &a ["v"]\n  b: *a\n  c: y\n  m: 0777\n  <<: {z: 1}\n  t: !!str 5\n',
+     ["line 4: an anchor (&a)", "line 5: an alias (*a)", "line 6: 'y' unquoted", "line 7: '0777' unquoted", "line 8: a merge key",
+      "line 9: a tag (!!str)"]),
+    ("? y\n: z\n", ["line 1: an explicit key (?)"]),  # (b)
+    ('{"a":y}\n', ["line 1: 'y' unquoted"]),  # (c) a flow colon right after a quote
+    ('{"a":0777}\n', ["line 1: '0777' unquoted"]),
+    ('k: [a, "b":y]\n', ["line 1: 'y' unquoted"]),
+    ("b: y\rc: x\n", ["line 1: character U+000D"]),  # (d) line breaks other than \n
+    ("b: y\x85c: x\n", ["line 1: character U+0085"]),
+    ("b: x\nc: y\u2028d: x\n", ["line 2: character U+2028"]),
+    ("\ufeffy: 1\n", ["line 1: character U+FEFF"]),  # (e)
+    ("--- y\n", ["line 1: a document marker (---)"]),  # (f)
+    ("a: 1\n...\n", ["line 2: a document marker (...)"]),
+    ("k: =\n", ["line 1: '=' unquoted, which PyYAML refuses as a value"]),  # (g)
+    ("k: <<\n", ["line 1: '<<' unquoted, which PyYAML refuses as a value"]),
+    ("true: 1\n", ["line 1: the key 'true' unquoted"]),  # (h) keys PyYAML reads as anything but text
+    ("1: a\n", ["line 1: the key '1' unquoted"]),
+    ("1.5: a\n", ["line 1: the key '1.5' unquoted"]),
+    ("null: x\n", ["line 1: the key 'null' unquoted"]),
+    ("~: x\n", ["line 1: the key '~' unquoted"]),
+    ("{x: 1, 2: b}\n", ["line 1: the key '2' unquoted"]),
+])
+def test_the_verifiers_bypasses_are_refused(changes, text, says):
+    """Each input the verifier got past the first scan (#247), with what each problem names."""
+    problems = changes.check_plain_yaml(text)
+    for say in says:
+        assert any(p.startswith(say) for p in problems), (say, problems)
+
+
 def test_plain_yaml_passes(changes):
     text = ('a: "on"\nb: 0.5\nc: -3\nd: true\ne: "x & y"\nf: \'it\'\'s\'\ng: https://x.example/a#b\nh: x # yes &a *b\n'
             'i: |\n  yes &a *b\n  0777\nj: [1, "no"]\nk: a-b\nl: null\nm: it\'s\nn2: a*b\no:\n  - "y"\n  - 42\np: >-\n  on\n  off\nq: 0\n'
             'r: "first\n  no\n  last"\nt: "a\\"\n  no\n  b"\nu: \'x\n  off\n  y\'\n')
     assert changes.check_plain_yaml(text) == []
+    assert changes.check_plain_yaml('"true": 1\n"1": a\nk: [a, "b": "y"]\nx:\n- k: |\n    &a *b yes\n  m: 1\n') == []
     doc = yaml.safe_load(text)
     assert doc["a"] == "on" and doc["r"] == "first no last" and doc["t"] == 'a" no b' and doc["u"] == "x off y"
 

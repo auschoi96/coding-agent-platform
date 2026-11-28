@@ -270,8 +270,10 @@ def copy_change(source: str, dest: Path) -> None:
     """--change's folder, copied into this run's private folder before anything reads it (copy, then verify: what's checked is what's
     planned, whatever changes on the volume afterwards). A link is copied as a link, so load_change refuses it by name; anything but a
     folder, a file or a link stops the copy, and so does a folder of more than CHANGE_ENTRIES entries or more bytes than a change set
-    may hold."""
+    may hold. A file is opened without following a link and read only up to the bytes left, so one swapped or grown during the copy
+    can't take it past the bound."""
     import os
+    import stat
 
     src, total, entries = Path(source), 0, 0
     limit = changes.CHANGE_JSON_MAX + changes.CHANGE_MAX
@@ -291,10 +293,19 @@ def copy_change(source: str, dest: Path) -> None:
                 elif item.is_dir():
                     copy.mkdir()
                 elif item.is_file():
-                    total += item.stat().st_size
+                    fd = os.open(item, os.O_RDONLY | os.O_NOFOLLOW)
+                    try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            refuse(f"--change {source}: {here.relative_to(src) / name} isn't a regular file")
+                        with os.fdopen(fd, "rb") as handle:
+                            fd, data = None, handle.read(limit - total + 1)
+                    finally:
+                        if fd is not None:
+                            os.close(fd)
+                    total += len(data)
                     if total > limit:
                         refuse(f"--change {source} holds more than {limit} bytes")
-                    shutil.copyfile(item, copy)
+                    copy.write_bytes(data)
                 else:
                     refuse(f"--change {source}: {here.relative_to(src) / name} isn't a file, a folder or a link")
     except OSError as error:
@@ -303,7 +314,9 @@ def copy_change(source: str, dest: Path) -> None:
 
 def parse_yaml(files: dict[str, bytes], work: Path, env: dict[str, str], runner) -> dict:
     """Each file's document as Terraform's yamldecode reads it (the parser Terraform reads kit.yaml with: the owner's choice, PR-10b),
-    in one terraform console call in an empty folder; UNPARSABLE for a file it refuses."""
+    in one terraform console call in an empty folder; UNPARSABLE for a file it refuses. Call it only on files check_plain_yaml passed:
+    yamldecode expands aliases without limit, so an alias bomb would exhaust the run (the verifier, #247). Each document comes back
+    base64-encoded, since the console prints strings Go-quoted (\\x7f, \\U000e0001), which isn't JSON."""
     if not files:
         return {}
     folder = work / "yaml"
@@ -312,18 +325,22 @@ def parse_yaml(files: dict[str, bytes], work: Path, env: dict[str, str], runner)
     for i, key in enumerate(keys):
         (folder / f"{i}.yaml").write_bytes(files[key])
     expression = "jsonencode({" + ", ".join(
-        f'"{i}" = try(jsonencode(yamldecode(file({json.dumps(str(folder / f"{i}.yaml"))}))), "{UNPARSABLE}")' for i in range(len(keys))) + "})"
+        f'"{i}" = try(base64encode(jsonencode(yamldecode(file({json.dumps(str(folder / f"{i}.yaml"))})))), "{UNPARSABLE}")'
+        for i in range(len(keys))) + "})"
     rc, out, err = runner(["terraform", f"-chdir={folder}", "console", "-no-color"], env, folder, expression)
     if rc:
         refuse(f"terraform console couldn't read the change's YAML: {' '.join(scrub(err, [])[-5:])}")
     raw = json.loads(json.loads(out))
-    return {key: UNPARSABLE if raw[str(i)] == UNPARSABLE else json.loads(raw[str(i)]) for i, key in enumerate(keys)}
+    return {key: UNPARSABLE if raw[str(i)] == UNPARSABLE else json.loads(base64.b64decode(raw[str(i)]).decode("utf-8"))
+            for i, key in enumerate(keys)}
 
 
 def planned_change(a, kit: Path, record: dict | None, record_at: str | None, work: Path, env: dict[str, str], runner) -> None:
     """--change in plan mode: the change set checked against the environment's applied inputs and printed as the `change` step (the
     approver's diff), then its config/<env>/ put in place of --config's, which the stages plan with. Refused with every problem named.
     envs/, tasks and skills are checked here and reach no plan until PR-10c's wheel."""
+    if record_at is None:
+        refuse(f"--change plans a change to a finished install, and config/{a.env}/kit.yaml names no kit_folder, where its record is")
     if record is None or record["status"] != "finished" or record["environment"] != a.env:
         found = "none" if record is None else f"{record['environment']}'s, {record['status']}"
         refuse(f"--change plans a change to a finished install, and {record_at}'s record is {found}: run the install first")
@@ -338,7 +355,14 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, wor
     except changes.ChangeError as error:
         refuse(f"--change {a.change}: {error}")
     yaml_paths = sorted(path for path in new if path.endswith(".yaml") and changes.root_of(path, a.env) in ("config", "envs"))
-    docs = parse_yaml({"applied kit.yaml": applied[kit_path][1], **{path: new[path][1] for path in yaml_paths}}, work, env, runner)
+    files = {"the applied kit.yaml": applied[kit_path][1], **{path: new[path][1] for path in yaml_paths}}
+    # Every file plain before Terraform reads any (an alias bomb would exhaust it); comment-only files are empty documents, which
+    # yamldecode refuses and PyYAML reads as null.
+    if plain := [f"{path}: {p}" for path, data in files.items() for p in changes.check_plain_yaml(data.decode("utf-8", "replace"))]:
+        refuse(f"--change {a.change}: " + "; ".join(plain))
+    empty = {path for path, data in files.items()
+             if all(not x.strip() or x.lstrip().startswith("#") for x in data.decode("utf-8", "replace").split("\n"))}
+    docs = {**dict.fromkeys(empty), **parse_yaml({p: d for p, d in files.items() if p not in empty}, work, env, runner)}
     problems = [f"{path} isn't YAML Terraform reads" for path in yaml_paths if docs[path] == UNPARSABLE]
     texts = {new[path][1].decode("utf-8"): docs[path] for path in yaml_paths if docs[path] != UNPARSABLE}
 
@@ -346,7 +370,7 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, wor
         if text not in texts:
             raise ValueError("unreadable")
         return texts[text]
-    old, cur = docs["applied kit.yaml"], docs[kit_path]
+    old, cur = docs["the applied kit.yaml"], docs[kit_path]
     if not isinstance(old, dict) or not isinstance(cur, dict):
         problems.append(f"{kit_path} isn't a mapping, before or after the change")
         old, cur = old if isinstance(old, dict) else {}, cur if isinstance(cur, dict) else {}
