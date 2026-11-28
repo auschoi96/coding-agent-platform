@@ -517,8 +517,8 @@ def check_plain_yaml(text: str) -> list[str]:
                     problems.append(f"line {n}: a merge key (<<): write the keys out")
                 if not plain.strip() and was_quoted is not None and ("<<" in was_quoted or "\\" in was_quoted):
                     # Terraform merges a quoted or escaped "<<" key (it overrides the keys before it); PyYAML keeps it as text
-                    problems.append(f"line {n}: a quoted key holding << or an escape, which Terraform reads as a merge key: write the "
-                                    "keys out")
+                    problems.append(f"line {n}: a quoted key holding << or an escape (Terraform merges a quoted <<): write the key "
+                                    "plainly")
                 end(key=True)
                 plain = ""
             elif c == "-" and at_start and line[j + 1:j + 2] in ("", " ", "\t"):
