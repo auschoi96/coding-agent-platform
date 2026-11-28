@@ -32,6 +32,11 @@ A run, as cap-ci on serverless:
    - The restful provider takes the Job's token as the ephemeral ci_token, so no cap-ci secret exists here.
    - `show -json` is summarised over every action Terraform names, and an action it doesn't know stops the run.
 
+With --change (plan mode only; PR-10b), the plan is of the environment's inputs after a change set: the folder is copied into this
+run's private folder, checked by changes.py (load_change, apply_change over the applied inputs, check_kit_yaml, check_inputs) and its
+diff printed as the `change` step, and the stages then plan with the changed config/<env>/. Until PR-10d the applied inputs are
+--config's four files (version 0) and the applied release the finished install record's. YAML is read by Terraform's yamldecode.
+
 In remove mode (`--mode remove --discard-history`, every stage) it runs the stages in reverse (REMOVE_ORDER): each bundle destroyed
 (core's cap-tfstate unbound first), Terraform's KEPT_IN_PLACE addresses taken out of state and the rest destroyed by a plan that may
 only delete, then the Lakebase project purged and the install record deleted. It never runs on target dev.
@@ -57,6 +62,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import build_wheel  # this package's own copy of evals/harbor/build_wheel.py (ops/build_ops_wheel.py puts it here)
+from . import changes  # PR-10's change-set format
 
 HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
@@ -253,6 +259,107 @@ def environment_inputs(kit: Path, environment: str, folder: str | None) -> None:
         except OSError as error:
             refuse(f"--config {folder}: {name} can't be read ({type(error).__name__}: {error.strerror or error})")
     say("config", source=folder, files=INPUTS)
+
+
+# A change set's folder, copied before anything reads it: at most this many entries, and changes.py's own byte limits.
+CHANGE_ENTRIES = 10_000
+UNPARSABLE = "!unparsable"  # yamldecode's failure, as parse_yaml's console expression marks it (a JSON text never starts with "!")
+
+
+def copy_change(source: str, dest: Path) -> None:
+    """--change's folder, copied into this run's private folder before anything reads it (copy, then verify: what's checked is what's
+    planned, whatever changes on the volume afterwards). A link is copied as a link, so load_change refuses it by name; anything but a
+    folder, a file or a link stops the copy, and so does a folder of more than CHANGE_ENTRIES entries or more bytes than a change set
+    may hold."""
+    import os
+
+    src, total, entries = Path(source), 0, 0
+    limit = changes.CHANGE_JSON_MAX + changes.CHANGE_MAX
+    try:
+        if src.is_symlink() or not src.is_dir():
+            refuse(f"--change {source} isn't a folder")
+        dest.mkdir()
+        for root, dirs, files in os.walk(src):  # os.walk lists a link to a folder in dirs and never descends into it
+            here = Path(root)
+            for name in sorted(dirs + files):
+                entries += 1
+                if entries > CHANGE_ENTRIES:
+                    refuse(f"--change {source} holds more than {CHANGE_ENTRIES} entries")
+                item, copy = here / name, dest / here.relative_to(src) / name
+                if item.is_symlink():
+                    os.symlink(os.readlink(item), copy)
+                elif item.is_dir():
+                    copy.mkdir()
+                elif item.is_file():
+                    total += item.stat().st_size
+                    if total > limit:
+                        refuse(f"--change {source} holds more than {limit} bytes")
+                    shutil.copyfile(item, copy)
+                else:
+                    refuse(f"--change {source}: {here.relative_to(src) / name} isn't a file, a folder or a link")
+    except OSError as error:
+        refuse(f"--change {source} can't be copied ({type(error).__name__}: {error.strerror or error})")
+
+
+def parse_yaml(files: dict[str, bytes], work: Path, env: dict[str, str], runner) -> dict:
+    """Each file's document as Terraform's yamldecode reads it (the parser Terraform reads kit.yaml with: the owner's choice, PR-10b),
+    in one terraform console call in an empty folder; UNPARSABLE for a file it refuses."""
+    if not files:
+        return {}
+    folder = work / "yaml"
+    folder.mkdir()
+    keys = sorted(files)
+    for i, key in enumerate(keys):
+        (folder / f"{i}.yaml").write_bytes(files[key])
+    expression = "jsonencode({" + ", ".join(
+        f'"{i}" = try(jsonencode(yamldecode(file({json.dumps(str(folder / f"{i}.yaml"))}))), "{UNPARSABLE}")' for i in range(len(keys))) + "})"
+    rc, out, err = runner(["terraform", f"-chdir={folder}", "console", "-no-color"], env, folder, expression)
+    if rc:
+        refuse(f"terraform console couldn't read the change's YAML: {' '.join(scrub(err, [])[-5:])}")
+    raw = json.loads(json.loads(out))
+    return {key: UNPARSABLE if raw[str(i)] == UNPARSABLE else json.loads(raw[str(i)]) for i, key in enumerate(keys)}
+
+
+def planned_change(a, kit: Path, record: dict | None, record_at: str | None, work: Path, env: dict[str, str], runner) -> None:
+    """--change in plan mode: the change set checked against the environment's applied inputs and printed as the `change` step (the
+    approver's diff), then its config/<env>/ put in place of --config's, which the stages plan with. Refused with every problem named.
+    envs/, tasks and skills are checked here and reach no plan until PR-10c's wheel."""
+    if record is None or record["status"] != "finished" or record["environment"] != a.env:
+        found = "none" if record is None else f"{record['environment']}'s, {record['status']}"
+        refuse(f"--change plans a change to a finished install, and {record_at}'s record is {found}: run the install first")
+    config = kit / "config" / a.env
+    kit_path = f"config/{a.env}/kit.yaml"
+    applied = {f"config/{a.env}/{name}": ("100644", (config / name).read_bytes()) for name in INPUTS}
+    copy_change(a.change, work / "change")
+    release_paths = {path for path, _, _ in build_wheel.read_manifest(kit)}
+    try:
+        change = changes.load_change(work / "change", a.env)
+        new = changes.apply_change(applied, record["release"], change, a.release, release_paths, env=a.env)
+    except changes.ChangeError as error:
+        refuse(f"--change {a.change}: {error}")
+    yaml_paths = sorted(path for path in new if path.endswith(".yaml") and changes.root_of(path, a.env) in ("config", "envs"))
+    docs = parse_yaml({"applied kit.yaml": applied[kit_path][1], **{path: new[path][1] for path in yaml_paths}}, work, env, runner)
+    problems = [f"{path} isn't YAML Terraform reads" for path in yaml_paths if docs[path] == UNPARSABLE]
+    texts = {new[path][1].decode("utf-8"): docs[path] for path in yaml_paths if docs[path] != UNPARSABLE}
+
+    def load_yaml(text: str):
+        if text not in texts:
+            raise ValueError("unreadable")
+        return texts[text]
+    old, cur = docs["applied kit.yaml"], docs[kit_path]
+    if not isinstance(old, dict) or not isinstance(cur, dict):
+        problems.append(f"{kit_path} isn't a mapping, before or after the change")
+        old, cur = old if isinstance(old, dict) else {}, cur if isinstance(cur, dict) else {}
+    evals = (cur.get("bundles") or {}).get("evals") if isinstance(cur.get("bundles"), dict) else None
+    problems += changes.check_kit_yaml(old, cur)
+    problems += changes.check_inputs(new, a.env, release_paths, load_yaml, (evals or {}).get("eval_suite") if isinstance(evals, dict) else None)
+    say("change", id=change.id, base=list(change.base), tree=list(change.tree), files=len(change.files),
+        diff=changes.report(applied, new, a.env, kit_yaml=(old, cur), load_yaml=load_yaml),
+        not_planned=sorted(path for path in new if changes.root_of(path, a.env) != "config"), problems=problems)
+    if problems:
+        refuse(f"--change {a.change}: " + "; ".join(problems))
+    for name in INPUTS:
+        (config / name).write_bytes(new[f"config/{a.env}/{name}"][1])
 
 
 def module_values(kit: Path, environment: str, commit: str, env: dict[str, str], runner) -> dict:
@@ -1061,6 +1168,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--job-run", help="This run's ID in cap-deploy-<env> ({{job.run_id}}): bootstrap and remove run only as a run of it")
     p.add_argument("--config", help="The environment's inputs (kit.yaml, coding-agent-config.json, kill-switch.json, client.json), put at "
                                     "config/<env>/: the folder the bootstrap wrote. Leave it out for an environment the release carries (dev)")
+    p.add_argument("--change", help="plan mode: a change set's folder (change.json and files/, PR-10's format): plan the environment's "
+                                    "inputs after it, and print its diff")
     a = p.parse_args(argv)
     a.dry_run, a.discard_history = a.dry_run == "true", a.discard_history == "true"
     return a
@@ -1164,6 +1273,10 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                "--discard-history to say you mean it")
     if a.mode != "remove" and (a.discard_history or a.dry_run):
         refuse("--discard-history and --dry-run belong to --mode remove")
+    if a.change is not None and a.mode != "plan":
+        refuse(f"--change belongs to --mode plan: --mode {a.mode} deploys the inputs as they are, and applying a change is PR-2b's apply mode")
+    if a.change is not None and a.config is None:
+        refuse("--change needs --config, the environment's applied inputs the bootstrap wrote: a change set moves them")
     if a.mode == "bootstrap" and [s for s in STAGES if s in stages] not in BOOTSTRAP_STAGES:
         refuse(f"--mode bootstrap runs the stages from core up to any one, with none skipped ({', '.join(STAGES)}; asked: {a.stages}): "
                "each reads what the ones before it made")
@@ -1198,14 +1311,24 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         home.mkdir()
         say("tools", **fetch_tools(bindir, tools or json.loads((HERE / "tools.json").read_text(encoding="utf-8")), downloader))
 
-        values = module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
-        if values["problems"]:
-            refuse(f"config/{a.env}/kit.yaml: " + "; ".join(values["problems"]))
-        ci = values["vars"].get("core", {}).get("ci_application_id")
-        if identity != ci:
-            refuse(f"cap-deploy runs as the environment's cap-ci ({ci}, kit.yaml ci_client_id); this run's identity is {identity}")
-        if host_of(host) != host_of(values["host"]):
-            refuse(f"this run's workspace is {host}, and config/{a.env}/kit.yaml's workspace_host is {values['host']}")
+        def checked_values(after: str) -> tuple[dict, str]:
+            values = module_values(kit, a.env, commit, clean_env(bindir, home, host), runner)
+            if values["problems"]:
+                refuse(f"config/{a.env}/kit.yaml{after}: " + "; ".join(values["problems"]))
+            ci = values["vars"].get("core", {}).get("ci_application_id")
+            if identity != ci:
+                refuse(f"cap-deploy runs as the environment's cap-ci ({ci}, kit.yaml ci_client_id); this run's identity is {identity}")
+            if host_of(host) != host_of(values["host"]):
+                refuse(f"this run's workspace is {host}, and config/{a.env}/kit.yaml's workspace_host is {values['host']}")
+            return values, ci
+
+        values, ci = checked_values("")
+        if a.change is not None:  # the applied inputs passed; the change's are read the same way, and the stages plan with them
+            kit_folder = values["vars"].get("core", {}).get("kit_folder")
+            record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
+            planned_change(a, kit, read_record(client, record_at) if record_at else None, record_at, work, clean_env(bindir, home, host),
+                           runner)
+            values, ci = checked_values(" after the change")
         target = values["target"]
         if a.mode == "remove" and (target == "dev" or a.env == "dev"):
             refuse("--mode remove never runs on the kit's own dev environment (target dev): it removes an adopter's install")

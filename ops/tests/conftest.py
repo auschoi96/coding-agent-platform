@@ -4,7 +4,9 @@
 cap_kit_ops is imported the way the Job gets it: a release is written from a commit of this tree, the wheel is built from that
 release (ops/build_ops_wheel.py), and the tests import from the unpacked wheel, so the verifier they run is the package's own copy."""
 
+import hashlib
 import importlib.util
+import io
 import subprocess
 import sys
 import zipfile
@@ -66,3 +68,16 @@ def kit(tmp_path_factory) -> dict:
     import cap_kit_ops.deploy as deploy
 
     return {**made, "wheel": wheel, "site": site, "deploy": deploy}
+
+
+@pytest.fixture
+def tools():
+    """cap-deploy's pinned CLI and Terraform as test_deploy's fakes download them: stand-in zips and their pins."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("databricks", b"#!/bin/sh\n")
+        z.writestr("terraform", b"#!/bin/sh\n")
+    data = buf.getvalue()
+    pins = {name: {"version": "0", "url": f"https://example.invalid/{name}.zip", "sha256": hashlib.sha256(data).hexdigest()}
+            for name in ("databricks", "terraform")}
+    return pins, lambda url: data

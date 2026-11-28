@@ -672,3 +672,66 @@ def test_kit_repo_counts_only_when_strictly_true(changes):
     for text in (b'[metadata]\nkit_repo = "true"\n', b'[metadata]\nkit_repo = 1\n', b"not toml ["):
         new = {**old, "evals/harbor/tasks/acme/fix-1/task.toml": ("100644", text)}
         assert "integrity scope changed" not in " ".join(changes.report(old, new, ENV))
+
+
+# ---- plain YAML (the owner's rule, PR-10b): what Terraform's yamldecode and PyYAML read alike ----
+
+@pytest.mark.parametrize("text, says", [
+    ("base: &b {x: 1}\n", "line 1: an anchor (&b)"),
+    ("a: *b\n", "line 1: an alias (*b)"),
+    ("o:\n  <<: {x: 1}\n", "line 2: a merge key (<<)"),
+    ("a: !!str 12\n", "line 1: a tag (!!str)"),
+    ("a: !custom x\n", "line 1: a tag (!custom)"),
+    ("- !!binary eA==\n", "line 1: a tag (!!binary)"),
+    ("%YAML 1.2\n---\na: 1\n", "line 1: a directive (%YAML)"),
+    ("yes: 1\n", "line 1: 'yes' unquoted"),  # True to PyYAML, "true" to Terraform
+    ("on: 1\n", "line 1: 'on' unquoted"),
+    ("n: 1\n", "line 1: 'n' unquoted"),  # "false" to Terraform, "n" to PyYAML
+    ("a: Off\n", "line 1: 'Off' unquoted"),
+    ("a: y\n", "line 1: 'y' unquoted"),
+    ("a: 0777\n", "line 1: '0777' unquoted"),  # 777 to Terraform, 511 to PyYAML
+    ("a: 0o17\n", "line 1: '0o17' unquoted"),
+    ("a: 1:30\n", "line 1: '1:30' unquoted"),
+    ("a: 1_000\n", "line 1: '1_000' unquoted"),
+    ("a: 2026-11-28\n", "line 1: '2026-11-28' unquoted"),  # a date to PyYAML
+    ("a: 1e3\n", "line 1: '1e3' unquoted"),
+    ("a: +1\n", "line 1: '+1' unquoted"),
+    ("a: [x, no]\n", "line 1: 'no' unquoted"),
+    ("a: {k: on}\n", "line 1: 'on' unquoted"),
+    ("- off\n", "line 1: 'off' unquoted"),
+    ('a: "x\n', "a quoted scalar isn't closed"),
+])
+def test_yaml_the_two_parsers_read_differently_is_refused(changes, text, says):
+    problems = changes.check_plain_yaml(text)
+    assert len(problems) == 1 and problems[0].startswith(says), problems
+
+
+def test_plain_yaml_passes(changes):
+    text = ('a: "on"\nb: 0.5\nc: -3\nd: true\ne: "x & y"\nf: \'it\'\'s\'\ng: https://x.example/a#b\nh: x # yes &a *b\n'
+            'i: |\n  yes &a *b\n  0777\nj: [1, "no"]\nk: a-b\nl: null\nm: it\'s\nn2: a*b\no:\n  - "y"\n  - 42\np: >-\n  on\n  off\nq: 0\n'
+            'r: "first\n  no\n  last"\nt: "a\\"\n  no\n  b"\nu: \'x\n  off\n  y\'\n')
+    assert changes.check_plain_yaml(text) == []
+    doc = yaml.safe_load(text)
+    assert doc["a"] == "on" and doc["r"] == "first no last" and doc["t"] == 'a" no b' and doc["u"] == "x off y"
+
+
+def test_the_kits_own_yaml_is_plain(changes):
+    """Dev's kit.yaml, the shipped prices, suites and profiles, and the bootstrap's kit.yaml (the quickstart's heredoc) all pass."""
+    from test_bootstrap import bootstrap
+
+    paths = [p for p in subprocess_ls() if p.endswith(".yaml") and (p.startswith("config/") or "/envs/" in p or "/suites/" in p)]
+    assert len(paths) >= 10
+    for path in paths:
+        assert changes.check_plain_yaml((REPO / path).read_text()) == [], path
+    v = {k: "x" for k in ("catalog", "host", "workspace_id", "account_id", "warehouse_id", "kit_folder", "ci", "probe", "eval", "trial",
+                          "admin", "developers", "trace_table")}
+    assert changes.check_plain_yaml(bootstrap.kit_yaml({**v, "workspace_id": "7474655965767547", "host": "https://h.example"})) == []
+
+
+def test_every_yaml_input_is_held_to_the_rule(changes):
+    for path in (f"config/{ENV}/kit.yaml", f"evals/harbor/envs/{ENV}/prices.yaml", f"evals/harbor/envs/{ENV}/accepted.yaml",
+                 SUITE, PROFILE):
+        tree = tree_with(**{path: b"x: &a 1\n"}) if path != f"config/{ENV}/kit.yaml" else \
+            {**inputs(), path: ("100644", b"x: &a 1\n")}
+        problems = changes.check_inputs(tree, ENV, RELEASE, yaml.safe_load)
+        assert f"{path}: line 1: an anchor (&a): write the value out, quoted if it's text" in problems, (path, problems)

@@ -1694,3 +1694,95 @@ The earlier 52, re-run against this code:
   what they see left unsaid;
 - `kit_repo` counted when merely truthy;
 - the manifest's field order changed.
+
+## PR-10b: cap-deploy's `--change` in plan mode (2026-11-28; the owner's go on four decisions and the plain-YAML rule)
+**Claim:** `--mode plan --change <folder>` shows what a change set would do to an installed environment, with every PR-10a check, and
+plans every stage with the changed inputs. It writes nothing.
+
+**What it does** (`ops/cap_kit_ops/deploy.py` `planned_change`, after the applied inputs' values pass):
+- **Refuses up front:** `--change` with bootstrap or remove ("applying a change is PR-2b's apply mode"), and `--change` without
+  `--config`.
+- **Version 0** (decision 3, until 10d): the applied tree is `--config`'s four files. The applied release is the install record's,
+  which must be this environment's and `finished`; with none, or a started one, the run stops before any stage.
+- **The copy** (decision 4): `copy_change` copies the folder into the run's private folder before anything reads it, and
+  `load_change` reads only the copy:
+  - a link is copied as a link, so `load_change` refuses it by name. `os.walk` never descends into a linked folder, and
+    `Path.rglob` doesn't either (checked on Python 3.9, 3.10 and 3.12);
+  - a fifo or any other non-file type stops the copy;
+  - it's bounded at 10,000 entries and `CHANGE_JSON_MAX + CHANGE_MAX` bytes.
+- **The checks:**
+  - `apply_change` runs with the record's release as applied, this run's `--release` as the target, the run's `--env`, and the
+    release MANIFEST's full path list as `release_paths` (decision 2);
+  - then `check_kit_yaml` on the old and new kit.yaml, and `check_inputs` with the new kit.yaml's `bundles.evals.eval_suite`.
+- **The parser** (decision 1) is Terraform's `yamldecode`: `parse_yaml` runs one `terraform console` call in an empty folder (no
+  init needed) for the applied kit.yaml and every YAML file under config and envs. A file it refuses is named "isn't YAML Terraform
+  reads".
+- **The `change` step:**
+  - the id, `base`, `tree`, the file count;
+  - `report`'s diff with kit.yaml's changed keys (never their values);
+  - `not_planned`: envs, tasks and skills, which reach no plan until 10c's wheel;
+  - the problems.
+
+  Any problem stops the run before any stage.
+- **Then** the four new config files replace `--config`'s in the unpacked kit, the bundle values are read again with the same
+  identity and host checks, and every stage plans with them.
+
+**The plain-YAML rule** (`changes.check_plain_yaml`, run by `check_inputs` on every YAML file under config and envs). Measured with
+Terraform 1.17.1 and PyYAML 6.0.3:
+
+| YAML | Terraform's `yamldecode` | PyYAML's `safe_load` |
+|---|---|---|
+| `a: y` / `n: 1` | `true` / key `"false"` | `"y"` / key `"n"` |
+| `on: yes` | `{"true": true}` | `{True: True}` |
+| `a: 0777` | 777 | 511 |
+| `a: 0o17` | 15 | `"0o17"` |
+| `a: 1:30` | `"1:30"` | 90 |
+| `a: 1_000` | `"1_000"` | 1000 |
+| merge keys | merged | merged |
+| `%YAML 1.2` | refused | read |
+
+So it refuses:
+- directives, anchors, aliases, merge keys and tags;
+- unquoted `y`, `n`, `yes`, `no`, `on` and `off`, in any case, as a key or a value;
+- any unquoted number-like scalar that isn't a plain decimal (`0777`, `0o17`, `1:30`, `1_000`, dates, `1e3`, `+1`);
+- an unclosed quote.
+
+How the scan works:
+- **It's a text scan,** since cap-deploy has no YAML library. It tracks single and double quotes (with their escapes), comments and
+  block scalars, and fails closed: `key: a &b`, plain text to both parsers, is refused too.
+- **The kit's own YAML passes:** dev's kit.yaml, the shipped prices, suites and profiles, and the bootstrap's rendered kit.yaml (the
+  quickstart's heredoc).
+- **10c adds a composer check** in its PyYAML loader, so both parsers see the same plain tree.
+
+**Tests:**
+- `ops/tests/test_deploy_change.py`, 29 tests on the release of this tree:
+  - a change shown and planned with its config, the module's console seeing the new file and nothing else changed, with no workspace
+    write;
+  - kit.yaml keys named, never values;
+  - the mode refusals and `--config`;
+  - the record rules;
+  - another release, an older base and a moved applied digest;
+  - 10 problems, each refused before any stage: a path outside the allowlist, an immutable, an unparsable kit.yaml, a bundle
+    identity override, `eval_suite`, an anchor, `on`, a suite's `agents`, an unparsable suite, `${` in `task.toml`;
+  - a required delete;
+  - shadowing a release task, and an upgrade drafted on the installed release;
+  - the copy: read from the copy, a link kept and refused, a linked folder, a missing folder, a fifo, both bounds;
+  - the real `terraform console` parse, which shows `n` as `"false"`.
+- `ops/tests/test_changes.py` gains 26: one document per construct, a clean document (block scalars, comments, multi-line quotes and
+  escapes), the kit's own YAML, and every YAML input held to the rule.
+- The `tools` fixture moved from `test_deploy.py` to `conftest.py`, so both deploy test files share it.
+- 812 ops tests pass.
+
+**33 of 33 mutants killed:**
+- `--change` allowed with bootstrap, or without `--config`;
+- the record's status or environment unchecked;
+- the volume read instead of the copy, links copied as files, either bound dropped, other file types skipped;
+- no release paths, the change's own release as the target, the run's release as the applied one;
+- problems not refused, the config not replaced, the values not read again;
+- an unparsable file unnamed, the immutables, the inputs or `eval_suite` unchecked;
+- the diff without kit.yaml's keys, and no `change` step;
+- in the scan: anchors, tags, merge keys, directives, booleans or numbers allowed; block scalars, comments or quotes not tracked;
+  double-quote escapes ignored; an unclosed quote allowed; the inputs not held to the rule.
+
+**Not proved in a workspace:** a plan-mode run with `--change` against a real install. It reads only, and is 10d's first proof on
+harness-sandbox-test, whose finished install is release `d7e7361`.

@@ -76,6 +76,12 @@ PROFILE_KEYS = {"work_types", "anchors", "canaries", "max_context_increase", "ma
 TASK_ROOTS = ("evals/harbor/tasks/", "evals/kit-tests/tasks/")
 SUITE_ROOTS = ("evals/harbor/suites/", "evals/kit-tests/suites/")
 CODE_DIR = "evals/harbor"
+# Plain scalars Terraform's yamldecode and PyYAML read differently (measured, Terraform 1.17.1 and PyYAML 6.0.3): `y`/`n` are
+# booleans to Terraform and text to PyYAML, `on`/`off`/`yes`/`no` booleans to both but a key of one is "true" to Terraform and True
+# to PyYAML, and `0777`, `0o17`, `1:30`, `1_000` and dates are numbers or dates to one and text or another number to the other.
+YAML_BOOLISH = re.compile(r"(?i)y|n|yes|no|on|off")
+PLAIN_NUMBER = re.compile(r"-?(0|[1-9][0-9]*)([.][0-9]+)?")
+NUMBERISH = re.compile(r"[-+]?[.]?[0-9]")
 
 
 class ChangeError(ValueError):
@@ -419,14 +425,87 @@ def check_eval_suite(value, env: str, overlay: set[str], release_paths: set[str]
     return []
 
 
+def check_plain_yaml(text: str) -> list[str]:
+    """YAML that Terraform's yamldecode (cap-deploy) and PyYAML (Harbor, the gate) read alike, the owner's rule for every overlaid
+    YAML file: no directive, anchor, alias, merge key or tag, and no unquoted scalar the two read differently (YAML_BOOLISH, and
+    anything number-like that isn't a plain decimal). A text scan, since cap-deploy has no YAML library: it tracks quotes, comments
+    and block scalars, and fails closed, so `key: a &b`, though plain text to both, is refused too. Each problem names its line."""
+    problems, quote, block = [], None, None  # an open quoted scalar's quote; a block scalar's parent indent
+    for n, line in enumerate(text.split("\n"), 1):
+        line = line.rstrip("\r")
+        indent = len(line) - len(line.lstrip(" "))
+        if block is not None:
+            if not line.strip() or indent > block:
+                continue
+            block = None
+        if quote is None and line.startswith("%"):
+            problems.append(f"line {n}: a directive ({line.split()[0]}), which Terraform refuses and PyYAML reads")
+            continue
+        plain, tokens, j = "", [], 0
+
+        def end():
+            if plain.strip():
+                tokens.append(plain.strip())
+        while j < len(line):
+            c = line[j]
+            if quote == "'":
+                if c == "'" and line[j + 1:j + 2] == "'":
+                    j += 2
+                    continue
+                quote = None if c == "'" else quote
+                j += 1
+                continue
+            if quote == '"':
+                j += 2 if c == "\\" else 1
+                quote = None if c == '"' else quote
+                continue
+            if c == "#" and (j == 0 or line[j - 1] in " \t"):
+                break
+            at_start = not plain.strip()
+            if at_start and c in "'\"":
+                quote = c
+            elif at_start and c in "&*!":
+                what = {"&": "an anchor", "*": "an alias", "!": "a tag"}[c]
+                problems.append(f"line {n}: {what} ({line[j:].split()[0]}): write the value out, quoted if it's text")
+                plain = "x"  # the rest of the token is that construct's
+            elif at_start and c in "|>":
+                block = indent
+                break
+            elif c in ",[]{}":
+                end()
+                plain = ""
+            elif c == ":" and line[j + 1:j + 2] in ("", " ", "\t"):
+                if plain.strip() == "<<":
+                    problems.append(f"line {n}: a merge key (<<): write the keys out")
+                end()
+                plain = ""
+            elif c == "-" and at_start and line[j + 1:j + 2] in ("", " ", "\t"):
+                pass  # a sequence entry
+            else:
+                plain += c
+            j += 1
+        end()
+        for t in tokens:
+            if YAML_BOOLISH.fullmatch(t):
+                problems.append(f"line {n}: {t!r} unquoted, which Terraform and PyYAML read differently: quote it, or write true or false")
+            elif NUMBERISH.match(t) and not PLAIN_NUMBER.fullmatch(t):
+                problems.append(f"line {n}: {t!r} unquoted, which Terraform and PyYAML read differently: quote it, or write a plain "
+                                "number such as 42 or 0.5")
+    if quote is not None:
+        problems.append("a quoted scalar isn't closed")
+    return problems
+
+
 def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_suite=None) -> list[str]:
-    """The data checks on an applied inputs tree, each a refusal: every own-work suite against the Harbor-YAML allowlist and every
-    profile against the gate's keys, every task.toml for `${`, and eval_suite (bundles.evals.eval_suite from the new kit.yaml, parsed
+    """The data checks on an applied inputs tree, each a refusal: every YAML file under config and envs plain (check_plain_yaml),
+    every own-work suite against the Harbor-YAML allowlist and every profile against the gate's keys, every task.toml for `${`, and eval_suite (bundles.evals.eval_suite from the new kit.yaml, parsed
     by the caller; None when it isn't set) by check_eval_suite. load_yaml is the YAML parser (yaml.safe_load), given so this module
     imports no third-party code."""
     problems, overlay = [], set(new)
     for path, (_, data) in sorted(new.items()):
         parts = path.split("/")
+        if root_of(path, env) in ("config", "envs") and path.endswith(".yaml"):
+            problems += [f"{path}: {p}" for p in check_plain_yaml(data.decode("utf-8"))]
         kind = _own_suite(parts[4:]) if root_of(path, env) == "envs" else None
         if kind:
             try:
