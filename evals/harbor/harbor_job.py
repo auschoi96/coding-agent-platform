@@ -6,8 +6,10 @@ import os
 import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import traceback
@@ -247,23 +249,90 @@ def to_rerun(job_dir: Path) -> list[tuple[Path, str]]:
     return found
 
 
-def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
-    """Copy a run directory to the volume in parallel, directories level by level and then the files; dest must not exist yet.
+def _pack_artifacts_dir(artifacts_dir: Path, archive_path: Path) -> None:
+    """Pack a trial's artifacts/ tree into a single gzip tarball: regular files and directories only, never following symlinks."""
+    if not stat.S_ISDIR(os.lstat(artifacts_dir).st_mode):
+        raise ValueError(f"{artifacts_dir} is not a real directory")
+    with tarfile.open(archive_path, "w:gz") as tar:
+        for dirpath, dirnames, filenames in os.walk(artifacts_dir, followlinks=False):
+            dp = Path(dirpath)
+            st_dir = os.lstat(dp)
+            if not stat.S_ISDIR(st_dir.st_mode):
+                dirnames[:] = []
+                continue
+            rel_dir = Path("artifacts") / dp.relative_to(artifacts_dir)
+            tar.add(dp, arcname=rel_dir.as_posix(), recursive=False)
+            dirnames[:] = [d for d in sorted(dirnames) if stat.S_ISDIR(os.lstat(dp / d).st_mode)]
+            for fname in sorted(filenames):
+                full = dp / fname
+                st = os.lstat(full)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                tar.add(full, arcname=(rel_dir / fname).as_posix(), recursive=False)
 
-    Each write to a volume is a round trip to cloud storage. One at a time (shutil.copytree, 3.5 files a second), a customer-suite
-    run of 63 trials (126 files and 88 directories each, mostly the /app copy a separate verifier gets) took most of the 49 minutes
-    between Harbor's exit and the end of the task on 2026-11-04, and two runs hit the task timeout during it. With 32 workers the
-    same tree took 823 s (10 files a second; the volume served about 16 operations a second).
+
+def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
+    """Copy a run directory to the volume in parallel, packing each trial's artifacts/ into one artifacts.tar.gz first; dest must not exist yet.
+
+    Must run after scrub() so every file inside artifacts/ is credential-scrubbed before packing.
+
+    Each write to a volume is a round trip to cloud storage (~16-18 ops/s even at 32 workers). Packing each trial's artifacts/
+    directory (which holds /app plus .git for separate-verifier tasks, ~750 files/trial on cap-kit) into a single tarball keeps
+    copy_out under ~1-2 minutes instead of hitting the 7200 s task timeout.
     """
-    paths = sorted(src.rglob("*"))
-    dirs = [path for path in paths if path.is_dir()]
-    files = [path for path in paths if path.is_file()]
+    if dest.exists():
+        raise FileExistsError(dest)
+    if not stat.S_ISDIR(os.lstat(src).st_mode):
+        raise ValueError(f"{src} is not a real directory")
+
+    dirs: list[Path] = []
+    files: list[Path] = []
+    artifact_dirs: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        dp = Path(dirpath)
+        if not stat.S_ISDIR(os.lstat(dp).st_mode):
+            dirnames[:] = []
+            continue
+        rel = dp.relative_to(src)
+        depth = 0 if rel == Path(".") else len(rel.parts)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            child = dp / d
+            if not stat.S_ISDIR(os.lstat(child).st_mode):
+                continue
+            if depth == 2 and d == "artifacts":
+                if (dp / "artifacts.tar.gz").exists():
+                    raise FileExistsError(dp / "artifacts.tar.gz")
+                artifact_dirs.append(child)
+                continue
+            kept_dirs.append(d)
+            dirs.append(child)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            full = dp / fname
+            if stat.S_ISREG(os.lstat(full).st_mode):
+                files.append(full)
+
     dest.mkdir(parents=True)
-    with ThreadPoolExecutor(workers) as pool:
-        for depth in sorted({len(d.parts) for d in dirs}):
-            list(pool.map(lambda d: (dest / d.relative_to(src)).mkdir(), [d for d in dirs if len(d.parts) == depth]))
-        list(pool.map(lambda path: shutil.copyfile(path, dest / path.relative_to(src)), files))
-    return len(files)
+    with tempfile.TemporaryDirectory(prefix="cap-pack-artifacts-") as tmp:
+        tmp_dir = Path(tmp)
+        tar_copies: list[tuple[Path, Path]] = []
+
+        def _pack_one(idx_dir: tuple[int, Path]) -> tuple[Path, Path]:
+            idx, adir = idx_dir
+            local_tar = tmp_dir / f"artifacts-{idx}.tar.gz"
+            _pack_artifacts_dir(adir, local_tar)
+            dest_tar = dest / adir.relative_to(src).parent / "artifacts.tar.gz"
+            return local_tar, dest_tar
+
+        with ThreadPoolExecutor(workers) as pool:
+            if artifact_dirs:
+                tar_copies = list(pool.map(_pack_one, enumerate(artifact_dirs)))
+            for d_depth in sorted({len(d.parts) for d in dirs}):
+                list(pool.map(lambda d: (dest / d.relative_to(src)).mkdir(), [d for d in dirs if len(d.parts) == d_depth]))
+            file_copies = [(path, dest / path.relative_to(src)) for path in files] + tar_copies
+            list(pool.map(lambda pair: shutil.copyfile(pair[0], pair[1]), file_copies))
+    return len(file_copies)
 
 
 def scrub(root: Path, *secrets: str) -> int:
