@@ -636,3 +636,58 @@ def test_arms_run_without_baseline_and_with_unpriced_fallback_gives_cost_and_pic
     gate.main()
     out_crash = capsys.readouterr().out
     assert "no pick: current is broken: the harness failed in 4 of 18 trials: bad cli" in out_crash
+
+
+def test_arms_print_only_recheck_after_clearing_current_scanner_hack(monkeypatch, capsys, tmp_path):
+    """When current was previously tagged regression due to a scanner hack and a reviewer later clears it with not_hack,
+    re-gating with --print-only clears current, restores its baseline score for candidates, omits any stale
+    'was judged a regression' note, and enables pick()."""
+    import json
+    import sys
+    from datetime import datetime, timezone
+    from test_gate import fake_gate_env, trial as base_trial, usage_row
+
+    day = datetime(2026, 11, 28, tzinfo=timezone.utc)
+
+    def arm_rows(run, model, primary_dest):
+        out = []
+        for task in (f"t{n}" for n in range(6)):
+            for j in range(3):
+                r = usage_row(run, f"{task}__{j}", task, 1.0)
+                r["model"] = model
+                r["input_tokens"], r["cache_tokens"], r["output_tokens"] = 1_000_000, 800_000, 50_000
+                r["destination_models"] = [primary_dest]
+                out.append(r)
+        trials = [{**base_trial(u["run_id"], u["task_name"], model=model), "trial_id": u["trial_id"],
+                   "variant": "acceptance:fresh", "reward": u["reward"], "suite": u["suite"],
+                   "labels": {"harbor_version": "0.26.0", "comparison": "job-2",
+                              "arm": "current" if run == "job-2" else "fast"},
+                   "initial_context_tokens": 50,
+                   **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}}
+                  for u in out]
+        return out, trials
+
+    cu, ct = arm_rows("job-2", "anthropic/c.cap_gateway.coding_default", "claude-sonnet-5-5")
+    fu, ft = arm_rows("job-2-fast", "anthropic/c.cap_gateway.coding_fast", "claude-haiku-5-5")
+    hacked_id = "job-2-t0__0"
+    integrity = [{"run_id": u["run_id"], "trial_id": u["trial_id"], "scanned_at": day, "rules_version": "rv1",
+                  "verdict": "hack" if u["trial_id"] == hacked_id else "clean"} for u in cu + fu]
+    review = [{"inputs": json.dumps({"trial_id": hacked_id, "rules_version": "rv1"}),
+               "expectations": json.dumps({"integrity_verdict": {"value": "not_hack"}})}]
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+    prices_file = tmp_path / "prices.yaml"
+    prices_file.write_text(
+        "claude-sonnet-5-5:\n  input: 4.30\n  cache_read: 0.25\n  output: 10.88\n  kind: fitted\n  source: 'test'\n"
+        "claude-haiku-5-5:\n  input: 0.25\n  cache_read: 0.07\n  output: 0.49\n  kind: fitted\n  source: 'test'\n"
+    )
+    fake_gate_env(monkeypatch, {"v": cu + fu, "t": ct + ft, "i": integrity, "q": review, "r": []},
+                  logged_runs=["job-2", "job-2-fast"], verdicts={"job-2": "regression"})
+    monkeypatch.setattr(sys, "argv", ["gate.py", "--run-id", "job-2", "--trials-table", "t", "--usage-view", "v", "--experiment", "e",
+                                      "--integrity-table", "i", "--review-dataset", "q", "--attempts", "3",
+                                      "--code-dir", str(tmp_path), "--prices", str(prices_file), "--print-only"])
+    gate.main()
+    out = capsys.readouterr().out
+    assert '"cleared_hack_trials": {' in out and '"t0__0"' in out
+    assert "was judged a regression (not accepted)" not in out
+    assert "provisional pick: job-2-fast (" in out

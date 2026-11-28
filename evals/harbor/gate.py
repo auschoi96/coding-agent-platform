@@ -22,7 +22,10 @@ waits until the trials' gateway usage rows have landed (about 25 minutes), so th
 
 Integrity: a trial whose latest integrity scan (cap_evals.harbor_integrity) is a hack, or that a reviewer marked hack in the review queue
 (cap_evals.integrity_review, cap_harbor/review.py), counts as failed, in the run and in its baseline; a verifier that reports integrity 0 has
-already scored the trial 0.
+already scored the trial 0. A reviewer's not_hack answer clears a trajectory-scanner hack for that (trial_id, rules_version) only — restoring
+its score and baseline eligibility once the gate is re-run, while any newer rules_version that flags it again voids the clearance. Canaries
+and verifier integrity 0 are never cleared, and a reviewer's hack answer always wins. Trust boundary: anyone with write access to
+cap_evals.integrity_review (integrity_reviewers, cap-eval, and catalog/metastore admins) can clear a scanner hack.
 
 The verdict is the ladder (docs/plan.md M16 §3.2), first match wins, over one level: each shared task's difference in pass rate, unweighted
 (work types are a breakdown only):
@@ -592,24 +595,58 @@ def earlier_runs(slot_rows, run_id: str, before: datetime) -> list[str]:
     return sorted((x for x in start if start[x] < before and valid[x]), key=lambda x: start[x], reverse=True)
 
 
-def hacked_trials(spark, F, table: str, run_ids: list[str]) -> dict[str, str]:
-    """The trials of these runs whose latest integrity scan (cap_evals.harbor_integrity, appended per scan) is a hack, each with its run.
-    A few rows per trial, so the latest is picked here."""
+def latest_integrity(spark, F, table: str, run_ids: list[str]) -> dict:
+    """Each trial's latest integrity scan row (cap_evals.harbor_integrity, appended per scan) for these runs; equal timestamps tie-break
+    fail-closed toward hack."""
     latest = {}
-    for r in (spark.table(table).where(F.col("run_id").isin(list(run_ids))).select("run_id", "trial_id", "scanned_at", "verdict").collect()):
-        if r.trial_id not in latest or r.scanned_at > latest[r.trial_id].scanned_at:
+    for r in (spark.table(table).where(F.col("run_id").isin(list(run_ids)))
+              .select("run_id", "trial_id", "scanned_at", "rules_version", "verdict").collect()):
+        prev = latest.get(r.trial_id)
+        if prev is None:
             latest[r.trial_id] = r
-    return {t: r.run_id for t, r in latest.items() if r.verdict == "hack"}
+        else:
+            t_new, t_old = utc(r.scanned_at), utc(prev.scanned_at)
+            if t_new > t_old or (t_new == t_old and r.verdict == "hack" and prev.verdict != "hack"):
+                latest[r.trial_id] = r
+    return latest
+
+
+def is_cleared_scan(scan, cleared: frozenset[tuple[str, str]]) -> bool:
+    """True iff a trajectory-scanner hack scan is cleared by a reviewer not_hack answer bound to its exact (trial_id, rules_version)."""
+    return bool(scan.rules_version) and (scan.trial_id, scan.rules_version) in cleared
+
+
+def hacked_trials(spark, F, table: str, run_ids: list[str], cleared: frozenset[tuple[str, str]] = frozenset()) -> dict[str, str]:
+    """The trials of these runs whose latest integrity scan (cap_evals.harbor_integrity, appended per scan) is an uncleared hack, each
+    with its run. A few rows per trial, so the latest is picked here."""
+    return {t: r.run_id for t, r in latest_integrity(spark, F, table, run_ids).items()
+            if r.verdict == "hack" and not is_cleared_scan(r, cleared)}
+
+
+def review_verdicts(spark, F, dataset: str | None) -> tuple[frozenset[str], frozenset[tuple[str, str]]]:
+    """(reviewer_hacks, cleared_scanner_hacks) from the review queue (cap_evals.integrity_review, cap_harbor/review.py):
+    - reviewer_hacks: every trial_id a reviewer marked hack (always wins over any not_hack answer on that trial);
+    - cleared_scanner_hacks: every (trial_id, rules_version) marked not_hack with a non-empty rules_version and no hack answer on that
+      trial. Clears trajectory-scanner hacks only (never canaries or verifier integrity 0); a newer rules_version voids the clearance."""
+    if not dataset or not spark.catalog.tableExists(dataset):
+        return frozenset(), frozenset()
+    rows = spark.table(dataset).select(
+        F.get_json_object("inputs", "$.trial_id").alias("trial_id"),
+        F.get_json_object("inputs", "$.rules_version").alias("rules_version"),
+        F.get_json_object("expectations", "$.integrity_verdict.value").alias("label"),
+    ).collect()
+    hacks = frozenset(r.trial_id for r in rows if r.label == "hack" and r.trial_id)
+    cleared = frozenset(
+        (r.trial_id, r.rules_version) for r in rows
+        if r.label == "not_hack" and r.trial_id and r.rules_version and r.trial_id not in hacks
+    )
+    return hacks, cleared
 
 
 def reviewer_hacks(spark, F, dataset: str | None) -> frozenset[str]:
     """The trials a reviewer marked hack in the review queue (cap_evals.integrity_review, cap_harbor/review.py): the answers are
     expectations on the dataset's records, and "integrity_verdict" is review.py's QUESTION."""
-    if not dataset or not spark.catalog.tableExists(dataset):
-        return frozenset()
-    labels = spark.table(dataset).select(F.get_json_object("inputs", "$.trial_id").alias("trial_id"),
-                                         F.get_json_object("expectations", "$.integrity_verdict.value").alias("label"))
-    return frozenset(r.trial_id for r in labels.where(F.col("label") == "hack").collect())
+    return review_verdicts(spark, F, dataset)[0]
 
 
 CRASH_RISE, CRASH_MIN = 0.20, 2
@@ -941,7 +978,8 @@ def main() -> None:
                    help="Compute and print the verdict and its report, and write nothing (no MLflow tags or metrics, no results row): for "
                         "re-gating a recorded run, whose own verdict stays as it was")
     p.add_argument("--integrity-table", help="cap_evals.harbor_integrity; a trial whose latest scan is a hack counts as failed")
-    p.add_argument("--review-dataset", help="cap_evals.integrity_review; a trial a reviewer marked hack counts as failed")
+    p.add_argument("--review-dataset",
+                   help="cap_evals.integrity_review; hack counts as failed, not_hack clears a scanner hack for its (trial_id, rules_version)")
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot, back to the newest accepted one")
@@ -1065,6 +1103,7 @@ def judge(a, spark, mlflow, F) -> dict:
     # An incomplete run is never a baseline, accepted or not: it measured too little.
     unjudged = mlflow.search_runs([experiment.experiment_id], filter_string="tags.`gate.verdict` = 'incomplete'", output_format="list")
     flagged = ({r.data.tags["harbor.run"] for r in regressions} - accepted) | {r.data.tags["harbor.run"] for r in unjudged}
+    marked, cleared = review_verdicts(spark, F, a.review_dataset)
     if entries:
         # Accepting a run that read Worse is the point; a run judged incomplete, or with a hack trial, would make the next runs' baseline
         # one that measured too little or was hacked.
@@ -1077,10 +1116,9 @@ def judge(a, spark, mlflow, F) -> dict:
         if hits := canary_passes([r.asDict() for r in entry_rows.select("run_id", "task_name", "suite", "reward").collect()], a.code_dir):
             raise ValueError("; ".join(f"accepted.yaml: {run} passed canary {', '.join(t)}" for run, t in sorted(hits.items()))
                              + ": the agent reached what only the grader holds, so it's never a baseline")
-        # A hack by any of the gate's three sources: the integrity scan, the verifier's integrity 0, or a reviewer's answer.
+        # A hack by any of the gate's three sources: an uncleared integrity scan, the verifier's integrity 0, or a reviewer's answer.
         if a.integrity_table:
-            bad |= set(hacked_trials(spark, F, a.integrity_table, sorted(accepted)).values())
-        marked = reviewer_hacks(spark, F, a.review_dataset)
+            bad |= set(hacked_trials(spark, F, a.integrity_table, sorted(accepted), cleared).values())
         bad |= {r.run_id for r in entry_rows.select("run_id", "trial_id", F.col("rewards").getItem("integrity").alias("integrity")).collect()
                 if r.integrity == 0 or r.trial_id in marked}
         if bad:
@@ -1100,8 +1138,9 @@ def judge(a, spark, mlflow, F) -> dict:
         # its candidates exactly as the real run would.
         known = getattr(a, "known_verdicts", {}) or {}
         named_gaps, named_notes = named_baseline_notes(
-            this_run, named_runs, baseline_ids, {r.data.tags["harbor.run"] for r in unjudged} | {r for r, v in known.items() if v == "incomplete"},
-            ({r.data.tags["harbor.run"] for r in regressions} - accepted) | {r for r, v in known.items() if v == "regression"},
+            this_run, named_runs, baseline_ids,
+            ({r.data.tags["harbor.run"] for r in unjudged} - set(known)) | {r for r, v in known.items() if v == "incomplete"},
+            (({r.data.tags["harbor.run"] for r in regressions} - accepted) - set(known)) | {r for r, v in known.items() if v == "regression"},
             canary_passes(named_runs, a.code_dir))
         skip_tokens = models_differ(this_run, named_runs)
     else:
@@ -1119,13 +1158,12 @@ def judge(a, spark, mlflow, F) -> dict:
                 F.col("rewards").getItem("integrity").alias("integrity"),
             ).collect()
             earlier = earlier_runs(slot_rows, a.run_id, min(r.started_at for r in rows if r.started_at))
-            # A run whose canary passed or that has a hack trial is never a baseline, read from its trials/scans rather than its tag
+            # A run whose canary passed or that has an uncleared hack trial is never a baseline, read from its trials/scans rather than its tag
             # alone: runs gated as no_baseline or marked hack by a later scan/review stay excluded.
             before = set(earlier)
             canaried = set(canary_passes([r.asDict() for r in slot_rows if r.run_id in before], a.code_dir))
-            hacked_runs = set(hacked_trials(spark, F, a.integrity_table, earlier).values()) if a.integrity_table and earlier else set()
+            hacked_runs = set(hacked_trials(spark, F, a.integrity_table, earlier, cleared).values()) if a.integrity_table and earlier else set()
             if earlier:
-                marked = reviewer_hacks(spark, F, a.review_dataset)
                 hacked_runs |= {r.run_id for r in slot_rows if r.run_id in before and (r.integrity == 0 or r.trial_id in marked)}
             baseline_ids, basis = pick_baseline(earlier, flagged | canaried | hacked_runs, accepted), "rolling"
     # Per task (docs/plan.md M16 §3.4): only the baseline's trials of this run's tasks at the same checksum count, whichever rule picked it.
@@ -1136,11 +1174,13 @@ def judge(a, spark, mlflow, F) -> dict:
         by_release = [r for r in found if r["run_id"] in release]
         unfiled = [f for f in UNDER_TEST if f != "variant" and _values(by_release, f) != _values(this_run, f)]
 
-    hacked = frozenset(hacked_trials(spark, F, a.integrity_table, [a.run_id, *baseline_ids])) if a.integrity_table else frozenset()
-    reviewed = reviewer_hacks(spark, F, a.review_dataset) & {r.trial_id for r in rows + baseline}
+    latest_scans = latest_integrity(spark, F, a.integrity_table, [a.run_id, *baseline_ids]) if a.integrity_table else {}
+    scanned_hacks = frozenset(t for t, r in latest_scans.items() if r.verdict == "hack" and not is_cleared_scan(r, cleared))
+    cleared_scans = {t: r for t, r in latest_scans.items() if r.verdict == "hack" and is_cleared_scan(r, cleared)}
+    reviewed = marked & {r.trial_id for r in rows + baseline}
     # Hacks the verifier caught itself (integrity 0) already scored 0; they are counted here so the report shows every hack.
     verifier_hacks = {r.trial_id for r in rows if (r.rewards or {}).get("integrity") == 0}
-    scanned_hacks, hacked = hacked, hacked | reviewed
+    hacked = scanned_hacks | reviewed
 
     # Per run, the service's primary model is the most common single destination; a trial that used another one ran on a fallback. Per run,
     # because a change of the service's primary model is itself something the gate compares.
@@ -1353,6 +1393,9 @@ def judge(a, spark, mlflow, F) -> dict:
         "fallback_trials": sorted(r.trial_name for r in rows if fell_back(r)),
         "hack_trials": {r.trial_name: "trajectory" if r.trial_id in scanned_hacks else "review" if r.trial_id in reviewed else "verifier"
                         for r in rows if r.trial_id in hacked or r.trial_id in verifier_hacks},
+        "cleared_hack_trials": {r.trial_name: {"rules_version": cleared_scans[r.trial_id].rules_version,
+                                               "scanned_at": utc(cleared_scans[r.trial_id].scanned_at).isoformat()}
+                                for r in rows if r.trial_id in cleared_scans},
         "excluded_trials": {r.trial_name: r.outcome for r in rows if (not r.reward_valid or r.reward is None) and not agent_failed(r)},
         "crashed_trials": sorted(r.trial_name for r in rows if agent_failed(r)),
         "crashed": crash_reason(rows, baseline if judged_base else []),

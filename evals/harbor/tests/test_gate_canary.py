@@ -200,3 +200,26 @@ def test_a_run_judged_without_code_dir_says_its_canaries_go_unchecked(monkeypatc
     assert not any("no --code-dir" in r for r in report["reasons"])
     report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})], code_dir=False)
     assert any(r.startswith("no --code-dir: the suite's profile isn't read") for r in report["reasons"])
+
+
+def test_canary_pass_is_never_cleared_by_reviewer_not_hack(monkeypatch, capsys, tmp_path):
+    # S1b: a reviewer not_hack clears scanner hacks only — never a canary pass, on the run or on any baseline.
+    from test_gate_baselines import ACCEPT_1, WRITES
+
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text(PROFILE)
+    c2 = f"job-2-{CANARY}__0"
+    report, _ = nightly(monkeypatch, capsys, tmp_path, runs_with_canary(1), hacked=(c2,), cleared=((c2, "rv1"),), rules_version="rv1")
+    assert report["card"]["card.verdict"] == "broken" and report["verdict"] == "regression"
+    assert report["card"]["card.broken"].startswith(f"canary {CANARY} passed")
+
+    c1 = f"job-1-{CANARY}__0"
+    tasks = {"t1": ("c1", 3), "t2": ("c1", 3), CANARY: ("c9", 1)}
+    runs = [("job-1", 0, tasks, {}), ("job-2", 1, {**tasks, CANARY: ("c9", 0)}, {})]
+    rolling, _ = nightly(monkeypatch, capsys, tmp_path, runs, verdicts={"job-1": "no_baseline"},
+                         hacked=(c1,), cleared=((c1, "rv1"),), rules_version="rv1")
+    assert rolling["baseline_run_ids"] == [] and rolling["verdict"] == "no_baseline"
+    with pytest.raises(ValueError, match=f"job-1 passed canary {CANARY}"):
+        nightly(monkeypatch, capsys, tmp_path, runs, accepted=ACCEPT_1,
+                hacked=(c1,), cleared=((c1, "rv1"),), rules_version="rv1", argv=("--results-table", "r"))
+    assert WRITES[0] == ["set_experiment"]

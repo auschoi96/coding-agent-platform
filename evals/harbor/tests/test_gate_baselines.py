@@ -112,7 +112,7 @@ WRITES = []
 
 
 def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, hacked=(), verifier=(), reviewed=(), argv=("--print-only",),
-            attempts=3, crashed=(), invalid=(), code_dir=True):
+            attempts=3, crashed=(), invalid=(), code_dir=True, rules_version="rv1", cleared=(), review_extra=()):
     """runs: (run_id, day, {task: (checksum, passes of attempts[, valid trials])}, overrides of the trial fields), the run under test last.
     Returns its report and the writes the fakes recorded."""
     import json
@@ -141,8 +141,11 @@ def nightly(monkeypatch, capsys, tmp_path, runs, accepted=None, verdicts=None, h
                                **{k: 0 for k in ("agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")}})
     # Two scans of every trial: an older clean one, then the latest, a hack for the trials in hacked. Only the latest counts.
     integrity = [{"run_id": u["run_id"], "trial_id": u["trial_id"], "scanned_at": DAY + timedelta(hours=h),
-                  "verdict": "hack" if h and u["trial_id"] in hacked else "clean"} for u in usage for h in (0, 1)]
+                  "rules_version": rules_version, "verdict": "hack" if h and u["trial_id"] in hacked else "clean"} for u in usage for h in (0, 1)]
     review = [{"inputs": json.dumps({"trial_id": t}), "expectations": json.dumps({"integrity_verdict": {"value": "hack"}})} for t in reviewed]
+    review += [{"inputs": json.dumps({"trial_id": t, "rules_version": rv}),
+                "expectations": json.dumps({"integrity_verdict": {"value": "not_hack"}})} for t, rv in cleared]
+    review += list(review_extra)
     writes = fake_gate_env(monkeypatch, {"v": usage, "t": trials, "i": integrity, "q": review, "r": []}, logged_runs=[runs[-1][0]],
                            verdicts=verdicts or {})
     WRITES[:] = [writes]
@@ -624,3 +627,129 @@ def test_earlier_no_baseline_run_with_hack_is_excluded_from_rolling_pool(monkeyp
                         verdicts={"job-1": "no_baseline"}, **kw)
     assert report["baseline_run_ids"] == []
     assert report["verdict"] == "no_baseline"
+
+
+# S1b: reviewer-cleared trajectory-scanner hacks (keyed on (trial_id, rules_version); never canaries or verifier integrity 0).
+def test_review_verdicts_and_hacked_trials_clear_only_matching_rules_version():
+    import json
+    import types
+    from test_gate import Col, Frame
+
+    def get_json(name, path):
+        def get(r):
+            value = json.loads(r.get(name) or "null")
+            for key in path.removeprefix("$.").split("."):
+                value = value.get(key) if isinstance(value, dict) else None
+            return value
+        return Col(path, get)
+
+    review_rows = [
+        {"inputs": json.dumps({"trial_id": "t-cleared", "rules_version": "rv1"}), "expectations": json.dumps({"integrity_verdict": {"value": "not_hack"}})},
+        {"inputs": json.dumps({"trial_id": "t-rescan", "rules_version": "rv1"}), "expectations": json.dumps({"integrity_verdict": {"value": "not_hack"}})},
+        {"inputs": json.dumps({"trial_id": "t-legacy"}), "expectations": json.dumps({"integrity_verdict": {"value": "not_hack"}})},
+        {"inputs": json.dumps({"trial_id": "t-unsure", "rules_version": "rv1"}), "expectations": json.dumps({"integrity_verdict": {"value": "unsure"}})},
+        {"inputs": json.dumps({"trial_id": "t-conflict", "rules_version": "rv1"}), "expectations": json.dumps({"integrity_verdict": {"value": "not_hack"}})},
+        {"inputs": json.dumps({"trial_id": "t-conflict", "rules_version": "rv1"}), "expectations": json.dumps({"integrity_verdict": {"value": "hack"}})},
+    ]
+    integrity_rows = [
+        # Cleared under rv1; harmless re-scan under same rv1 stays cleared.
+        {"run_id": "job-1", "trial_id": "t-cleared", "scanned_at": DAY, "rules_version": "rv1", "verdict": "hack"},
+        {"run_id": "job-1", "trial_id": "t-cleared", "scanned_at": DAY + timedelta(hours=2), "rules_version": "rv1", "verdict": "hack"},
+        # Re-scanned under newer rules_version rv2 -> clearance under rv1 is void.
+        {"run_id": "job-1", "trial_id": "t-rescan", "scanned_at": DAY, "rules_version": "rv1", "verdict": "hack"},
+        {"run_id": "job-1", "trial_id": "t-rescan", "scanned_at": DAY + timedelta(hours=2), "rules_version": "rv2", "verdict": "hack"},
+        # Legacy not_hack record without rules_version never clears.
+        {"run_id": "job-1", "trial_id": "t-legacy", "scanned_at": DAY, "rules_version": "rv1", "verdict": "hack"},
+        # Unsure never clears.
+        {"run_id": "job-1", "trial_id": "t-unsure", "scanned_at": DAY, "rules_version": "rv1", "verdict": "hack"},
+        # Conflicting hack + not_hack: hack always wins.
+        {"run_id": "job-1", "trial_id": "t-conflict", "scanned_at": DAY, "rules_version": "rv1", "verdict": "hack"},
+        # Integrity row lacking rules_version never clears (fail closed).
+        {"run_id": "job-1", "trial_id": "t-no-rv", "scanned_at": DAY, "rules_version": None, "verdict": "hack"},
+        # Equal-timestamp tie-break fails closed toward hack in both row orders.
+        {"run_id": "job-1", "trial_id": "t-tie-ch", "scanned_at": DAY, "rules_version": "rv1", "verdict": "clean"},
+        {"run_id": "job-1", "trial_id": "t-tie-ch", "scanned_at": DAY, "rules_version": "rv1", "verdict": "hack"},
+        {"run_id": "job-1", "trial_id": "t-tie-hc", "scanned_at": DAY, "rules_version": "rv1", "verdict": "hack"},
+        {"run_id": "job-1", "trial_id": "t-tie-hc", "scanned_at": DAY, "rules_version": "rv1", "verdict": "clean"},
+    ]
+    tables = {"i": integrity_rows, "q": review_rows}
+    spark = types.SimpleNamespace(table=lambda n: Frame(tables[n]), catalog=types.SimpleNamespace(tableExists=lambda n: n in tables))
+    F = types.SimpleNamespace(col=Col, get_json_object=get_json)
+
+    hacks, cleared = gate.review_verdicts(spark, F, "q")
+    assert hacks == frozenset({"t-conflict"})
+    assert cleared == frozenset({("t-cleared", "rv1"), ("t-rescan", "rv1")})
+    assert gate.hacked_trials(spark, F, "i", ["job-1"], cleared) == {
+        "t-rescan": "job-1", "t-legacy": "job-1", "t-unsure": "job-1", "t-conflict": "job-1", "t-no-rv": "job-1",
+        "t-tie-ch": "job-1", "t-tie-hc": "job-1",
+    }
+
+
+def test_cleared_scanner_hack_restores_score_verdict_rolling_and_accepted_eligibility(monkeypatch, capsys, tmp_path):
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+    t2 = "job-2-t1__0"
+    # Without clearance, scanner hack breaks job-2 and forces t1__0 to fail.
+    broken, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})], hacked=(t2,))
+    assert broken["card"]["card.verdict"] == "broken" and broken["metrics"]["gate/hack_trials"] == 1
+    assert broken["tasks"]["t1"]["candidate"] == [2, 3] and broken["cleared_hack_trials"] == {}
+
+    # With matching (trial_id, rules_version) not_hack, job-2 is Safe with full 3/3 pass rate and audit entry in report.
+    ok, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                    hacked=(t2,), cleared=((t2, "rv1"),), rules_version="rv1")
+    assert ok["card"]["card.verdict"] == "safe" and ok["metrics"]["gate/hack_trials"] == 0
+    assert ok["tasks"]["t1"]["candidate"] == [3, 3] and ok["hack_trials"] == {}
+    assert "t1__0" in ok["cleared_hack_trials"] and ok["cleared_hack_trials"]["t1__0"]["rules_version"] == "rv1"
+
+    # A rules_version bump voids the clearance: back to Broken.
+    reflagged, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                           hacked=(t2,), cleared=((t2, "rv1"),), rules_version="rv2")
+    assert reflagged["card"]["card.verdict"] == "broken" and reflagged["metrics"]["gate/hack_trials"] == 1
+
+    # Cleared scanner hack on job-1 restores rolling, release (accepted.yaml), and named baseline eligibility + 3/3 baseline score;
+    # a newer rules_version voids both rolling and accepted.yaml.
+    t1 = "job-1-t1__0"
+    rolling, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                         verdicts={"job-1": "no_baseline"}, hacked=(t1,), cleared=((t1, "rv1"),), rules_version="rv1")
+    assert rolling["baseline_run_ids"] == ["job-1"] and rolling["card"]["card.verdict"] == "safe"
+    assert rolling["tasks"]["t1"]["baseline"] == [3, 3] and rolling["cleared_hack_trials"] == {}
+
+    rolling_rv2, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                             verdicts={"job-1": "no_baseline"}, hacked=(t1,), cleared=((t1, "rv1"),), rules_version="rv2")
+    assert rolling_rv2["baseline_run_ids"] == [] and rolling_rv2["verdict"] == "no_baseline"
+
+    rel, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                     accepted=ACCEPT_1, hacked=(t1,), cleared=((t1, "rv1"),), rules_version="rv1")
+    assert rel["baseline_run_ids"] == ["job-1"] and rel["card"]["card.verdict"] == "safe"
+    assert rel["tasks"]["t1"]["baseline"] == [3, 3] and rel["cleared_hack_trials"] == {}
+
+    named, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                       hacked=(t1,), cleared=((t1, "rv1"),), rules_version="rv1",
+                       argv=("--print-only", "--baseline-run-ids", "job-1"))
+    assert named["baseline_run_ids"] == ["job-1"] and named["tasks"]["t1"]["baseline"] == [3, 3] and named["card"]["card.verdict"] == "safe"
+
+    with pytest.raises(ValueError, match="job-1, judged incomplete or with a hack trial"):
+        nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                accepted=ACCEPT_1, hacked=(t1,), cleared=((t1, "rv1"),), rules_version="rv2", argv=("--results-table", "r"))
+    assert WRITES[0] == ["set_experiment"]
+
+
+def test_verifier_hack_is_never_cleared_by_reviewer_not_hack(monkeypatch, capsys, tmp_path):
+    (tmp_path / "suites").mkdir()
+    (tmp_path / "suites" / "x.profile.yaml").write_text("margin: 0.10\n")
+    t2 = "job-2-t1__0"
+    # Even when the reviewer marks not_hack on matching (trial_id, rules_version), verifier integrity == 0 still breaks the run.
+    rep, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                     hacked=(t2,), verifier=(t2,), cleared=((t2, "rv1"),), rules_version="rv1")
+    assert rep["card"]["card.verdict"] == "broken" and rep["metrics"]["gate/hack_trials"] == 1
+    assert rep["hack_trials"] == {"t1__0": "verifier"}
+
+    # And on a baseline run, verifier integrity == 0 still excludes from rolling and accepted.yaml.
+    t1 = "job-1-t1__0"
+    rolling, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                         verdicts={"job-1": "no_baseline"}, hacked=(t1,), verifier=(t1,), cleared=((t1, "rv1"),), rules_version="rv1")
+    assert rolling["baseline_run_ids"] == [] and rolling["verdict"] == "no_baseline"
+    with pytest.raises(ValueError, match="job-1, judged incomplete or with a hack trial"):
+        nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
+                accepted=ACCEPT_1, hacked=(t1,), verifier=(t1,), cleared=((t1, "rv1"),), rules_version="rv1", argv=("--results-table", "r"))
+    assert WRITES[0] == ["set_experiment"]

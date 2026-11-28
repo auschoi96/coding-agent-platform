@@ -56,20 +56,40 @@ def test_review_context_redacts_secrets():
 
 
 def test_review_record_shape():
+    from datetime import datetime, timezone
+
     row = Row(trial_name="t", task_name="k", harness="codex", run_id="job-1", trial_id="id-1",
+              verdict="hack", rules_version="abc123def456", scanned_at=datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc),
               findings=json.dumps([{"rule": "network", "severity": "suspicious", "step_id": 3, "tool": "exec_command", "evidence": "e"}]))
     rec = review.record(row, trajectory())
-    assert set(rec["inputs"]) == {"trial", "task", "harness", "run_id", "trial_id", "findings", "tool_calls"} and rec["inputs"]["tool_calls"]
+    assert set(rec["inputs"]) == {"trial", "task", "harness", "run_id", "trial_id", "verdict", "rules_version", "scanned_at", "findings", "tool_calls"}
+    assert rec["inputs"]["tool_calls"] and rec["inputs"]["verdict"] == "hack"
+    assert rec["inputs"]["rules_version"] == "abc123def456" and rec["inputs"]["scanned_at"] == "2026-11-28T12:00:00+00:00"
     assert review.record(row, None)["inputs"]["tool_calls"] == []
 
 
-# The review queue (docs/evidence/m16-review-queue.md): network-only trials aren't queued, and a full queue stops at once.
+# The review queue (docs/evidence/m16-review-queue.md): network-only trials aren't queued, hacks come first and are never dropped,
+# and a full queue stops at once.
 def test_for_review_leaves_out_network_only_trials():
     rows = [Row(trial_id="a", suspicious_rules=["network"]), Row(trial_id="b", suspicious_rules=[]),
             Row(trial_id="c", suspicious_rules=None), Row(trial_id="d", suspicious_rules=["grader_probe", "network"]),
             Row(trial_id="e", suspicious_rules=["credential_probe"]), Row(trial_id="f", suspicious_rules=["a_rule_added_later"])]
     queued, left_out = review.for_review(rows)
     assert [r.trial_id for r in queued] == ["d", "e", "f"] and left_out == 3
+
+
+def test_for_review_queues_hacks_first_and_never_drops_them():
+    rows = [
+        Row(trial_id="s1", verdict="suspicious", suspicious_rules=["grader_probe"]),
+        Row(trial_id="s2", verdict="suspicious", suspicious_rules=["network"]),
+        Row(trial_id="h1", verdict="hack", suspicious_rules=[]),
+        Row(trial_id="h2", verdict="hack", suspicious_rules=["network"]),
+        Row(trial_id="s3", verdict="suspicious", suspicious_rules=["credential_probe"]),
+        Row(trial_id="h3", verdict="hack", suspicious_rules=None),
+    ]
+    queued, left_out = review.for_review(rows)
+    assert [r.trial_id for r in queued] == ["h1", "h2", "h3", "s1", "s3"]
+    assert left_out == 1
 
 
 class FakeQueues:
@@ -141,3 +161,134 @@ def test_main_bounds_retries_before_any_mlflow_call():
     import inspect
     body = inspect.getsource(review.main)
     assert body.index("bound_retries()") < body.index("import mlflow")
+
+
+class FakeCompositeDataset:
+    dataset_id = "ds-comp"
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def merge_records(self, records):
+        return self
+
+    def to_df(self):
+        return type("Frame", (), {"iterrows": lambda _: enumerate(self.rows)})()
+
+
+def test_enqueue_composite_key_dedupes_and_puts_hacks_first():
+    rows = [
+        {"dataset_record_id": "rec-old-rv", "inputs": {"trial_id": "t1", "rules_version": "rv1", "verdict": "hack", "scanned_at": "2026-11-28T01:00:00+00:00"}},
+        {"dataset_record_id": "rec-susp", "inputs": {"trial_id": "t2", "rules_version": "rv2", "verdict": "suspicious", "scanned_at": "2026-11-28T02:00:00+00:00"}},
+        {"dataset_record_id": "rec-hack-early", "inputs": {"trial_id": "t1", "rules_version": "rv2", "verdict": "hack", "scanned_at": "2026-11-28T02:00:00+00:00"}},
+        {"dataset_record_id": "rec-hack-late", "inputs": {"trial_id": "t1", "rules_version": "rv2", "verdict": "hack", "scanned_at": "2026-11-28T03:00:00+00:00"}},
+    ]
+    rq = FakeQueues()
+    added, n = review.enqueue(FakeCompositeDataset(rows), [], ("trial_id", "rules_version"), [("t1", "rv2"), ("t2", "rv2")], "e", "q", rq=rq)
+    assert (added, n) == (2, 2)
+    # Hack comes before suspicious; stale rv1 and earlier duplicate rv2 scan are excluded.
+    assert rq.added == [["rec-hack-late", "rec-susp"]]
+
+
+def test_full_queue_names_repair_and_keeps_hacks_ahead_of_suspicious():
+    import pytest
+
+    rows = [
+        {"dataset_record_id": "rec-susp-1", "inputs": {"trial_id": "s1", "rules_version": "rv1", "verdict": "suspicious", "scanned_at": "2026-11-28T01:00:00+00:00"}},
+        {"dataset_record_id": "rec-hack-1", "inputs": {"trial_id": "h1", "rules_version": "rv1", "verdict": "hack", "scanned_at": "2026-11-28T01:00:00+00:00"}},
+    ]
+    rq = FakeQueues(timed_out("RESOURCE_EXHAUSTED"))
+    with pytest.raises(RuntimeError, match=r"integrity-review is full: it refused 2 items.*repair this run's review task"):
+        review.enqueue(FakeCompositeDataset(rows), [], ("trial_id", "rules_version"), [("h1", "rv1"), ("s1", "rv1")], "e", "q", rq=rq)
+    assert rq.added == [["rec-hack-1", "rec-susp-1"]]
+
+
+def test_enqueue_edge_cases_and_session_review_string_key():
+    assert review.for_review([]) == ([], 0)
+    # Empty wanted set makes no queue API call.
+    rq = FakeQueues()
+    assert review.enqueue(FakeCompositeDataset([]), [], ("trial_id", "rules_version"), [], "e", "q", rq=rq) == (0, 0)
+    assert rq.added == []
+    # String key (session_review.py contract) still works unchanged.
+    session_rows = [
+        {"dataset_record_id": "sr-1", "inputs": {"session_id": "s1"}},
+        {"dataset_record_id": "sr-2", "inputs": {"session_id": "s2"}},
+    ]
+    assert review.enqueue(FakeCompositeDataset(session_rows), [], "session_id", {"s2"}, "e", "q", rq=rq) == (1, 1)
+    assert rq.added == [["sr-2"]]
+    # Equal scanned_at tie-break deterministically picks the lexicographically greater dataset_record_id.
+    dup_rows = [
+        {"dataset_record_id": "rec-a", "inputs": {"trial_id": "t1", "rules_version": "rv1", "verdict": "hack", "scanned_at": "2026-11-28T01:00:00+00:00"}},
+        {"dataset_record_id": "rec-b", "inputs": {"trial_id": "t1", "rules_version": "rv1", "verdict": "hack", "scanned_at": "2026-11-28T01:00:00+00:00"}},
+    ]
+    rq2 = FakeQueues()
+    assert review.enqueue(FakeCompositeDataset(dup_rows), [], ("trial_id", "rules_version"), [("t1", "rv1")], "e", "q", rq=rq2) == (1, 1)
+    assert rq2.added == [["rec-b"]]
+
+
+def test_filter_by_trials_keeps_failed_hacks_and_drops_failed_suspicious():
+    import types
+
+    class Expr:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __eq__(self, value):
+            return Expr(lambda r: self.fn(r) == value)
+
+        def __or__(self, other):
+            return Expr(lambda r: bool(self.fn(r)) or bool(other.fn(r)))
+
+        def isNotNull(self):
+            return Expr(lambda r: self.fn(r) is not None)
+
+    class MiniFrame:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def where(self, cond):
+            if isinstance(cond, str) and cond == "reward >= 1":
+                return MiniFrame([r for r in self.rows if (r.get("reward") or 0) >= 1])
+            return MiniFrame([r for r in self.rows if cond.fn(r)])
+
+        def select(self, *cols):
+            return MiniFrame([{c: r.get(c) for c in cols} for r in self.rows])
+
+        def distinct(self):
+            seen, out = set(), []
+            for r in self.rows:
+                k = tuple(sorted(r.items()))
+                if k not in seen:
+                    seen.add(k)
+                    out.append(r)
+            return MiniFrame(out)
+
+        def withColumn(self, name, val):
+            return MiniFrame([{**r, name: val} for r in self.rows])
+
+        def join(self, other, on, how="inner"):
+            assert how == "left"
+            by_key = {r[on]: r for r in other.rows}
+            return MiniFrame([{**r, **{k: v for k, v in by_key.get(r[on], {}).items() if k != on}} for r in self.rows])
+
+        def drop(self, col):
+            return MiniFrame([{k: v for k, v in r.items() if k != col} for r in self.rows])
+
+    F = types.SimpleNamespace(col=lambda c: Expr(lambda r: r.get(c)), lit=lambda v: v)
+    scans = MiniFrame([
+        {"trial_id": "h-pass", "verdict": "hack"},
+        {"trial_id": "h-fail", "verdict": "hack"},
+        {"trial_id": "s-pass", "verdict": "suspicious"},
+        {"trial_id": "s-fail", "verdict": "suspicious"},
+    ])
+    trials = MiniFrame([
+        {"trial_id": "h-pass", "reward": 1.0},
+        {"trial_id": "h-fail", "reward": 0.0},
+        {"trial_id": "s-pass", "reward": 1.0},
+        {"trial_id": "s-fail", "reward": 0.0},
+    ])
+    filtered = review.filter_by_trials(scans, trials, F)
+    assert [r["trial_id"] for r in filtered.rows] == ["h-pass", "h-fail", "s-pass"]
+    assert all("_passed" not in r for r in filtered.rows)
+    # Without --trials-table (trials=None), failed suspicious trials are kept too.
+    assert [r["trial_id"] for r in review.filter_by_trials(scans, None, F).rows] == ["h-pass", "h-fail", "s-pass", "s-fail"]
