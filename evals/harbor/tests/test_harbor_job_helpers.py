@@ -88,22 +88,62 @@ def test_copy_out_never_follows_symlinks_when_packing_artifacts(tmp_path):
     (art / "app" / "ok.py").write_text("ok")
     os.symlink(secret_file, art / "app" / "file_link.txt")
     os.symlink(outside_dir, art / "app" / "dir_link")
+    os.mkfifo(art / "app" / "named_pipe")
     (src / "job" / "t__1" / "result.json").write_text("{}")
+    # Non-artifacts symlinks inside a trial must also never be followed.
+    (src / "job" / "t__1" / "agent").mkdir(parents=True)
+    os.symlink(secret_file, src / "job" / "t__1" / "agent" / "sym.txt")
+    os.symlink(outside_dir, src / "job" / "t__1" / "agent" / "sym_dir")
     # A symlinked trial-level artifacts/ directory must neither be packed nor followed into the volume.
     (src / "job" / "t__symart").mkdir(parents=True)
     (src / "job" / "t__symart" / "result.json").write_text("{}")
     os.symlink(outside_dir, src / "job" / "t__symart" / "artifacts")
+    # A symlinked <trial> directory containing a real artifacts/ dir must never be traversed.
+    outside_trial = outside / "real_trial"
+    (outside_trial / "artifacts" / "sub").mkdir(parents=True)
+    (outside_trial / "artifacts" / "sub" / "escape.txt").write_text("escape")
+    os.symlink(outside_trial, src / "job" / "t__symtrial")
 
     dest = tmp_path / "volume" / "job-sym"
     assert harbor_job.copy_out(src, dest, workers=2) == 3
     assert not (dest / "job" / "t__symart" / "artifacts").exists()
     assert not (dest / "job" / "t__symart" / "artifacts.tar.gz").exists()
+    assert not (dest / "job" / "t__symtrial").exists()
+    assert not (dest / "job" / "t__1" / "agent" / "sym.txt").exists()
+    assert not (dest / "job" / "t__1" / "agent" / "sym_dir").exists()
     with tarfile.open(dest / "job" / "t__1" / "artifacts.tar.gz", "r:gz") as tar:
         members = tar.getmembers()
         assert all(m.isfile() or m.isdir() for m in members)
-        assert not any(m.issym() or m.islnk() for m in members)
+        assert not any(m.issym() or m.islnk() or m.isfifo() for m in members)
         file_names = sorted(m.name for m in members if m.isfile())
         assert file_names == ["artifacts/app/ok.py"]
+
+    # Calling _pack_artifacts_dir directly on a symlinked directory must refuse rather than traverse its subdirs.
+    sym_top = tmp_path / "sym_top"
+    os.symlink(outside_trial / "artifacts", sym_top)
+    with pytest.raises(ValueError, match="not a real directory"):
+        harbor_job._pack_artifacts_dir(sym_top, tmp_path / "should_not_exist.tar.gz")
+
+
+def test_copy_out_handles_empty_artifacts_nested_artifacts_and_tar_collision(tmp_path):
+    src = tmp_path / "run"
+    (src / "job" / "t__empty" / "artifacts").mkdir(parents=True)
+    (src / "job" / "t__empty" / "result.json").write_text("{}")
+    (src / "job" / "t__nested" / "artifacts" / "app" / "artifacts").mkdir(parents=True)
+    (src / "job" / "t__nested" / "artifacts" / "app" / "artifacts" / "data.txt").write_text("nested")
+    (src / "job" / "t__nested" / "result.json").write_text("{}")
+
+    dest = tmp_path / "volume" / "job-edge"
+    assert harbor_job.copy_out(src, dest, workers=2) == 4
+    with tarfile.open(dest / "job" / "t__empty" / "artifacts.tar.gz", "r:gz") as tar:
+        assert [m.name for m in tar.getmembers()] == ["artifacts"]
+    with tarfile.open(dest / "job" / "t__nested" / "artifacts.tar.gz", "r:gz") as tar:
+        assert tar.extractfile("artifacts/app/artifacts/data.txt").read() == b"nested"
+
+    # Pre-existing artifacts.tar.gz beside artifacts/ is refused before writing to avoid concurrent overwrite.
+    (src / "job" / "t__empty" / "artifacts.tar.gz").write_bytes(b"existing")
+    with pytest.raises(FileExistsError):
+        harbor_job.copy_out(src, tmp_path / "volume" / "job-collision", workers=2)
 
 
 def test_run_arm_scrubs_artifacts_before_packing_tarball(tmp_path, monkeypatch):

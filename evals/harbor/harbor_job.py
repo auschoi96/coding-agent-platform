@@ -251,30 +251,24 @@ def to_rerun(job_dir: Path) -> list[tuple[Path, str]]:
 
 def _pack_artifacts_dir(artifacts_dir: Path, archive_path: Path) -> None:
     """Pack a trial's artifacts/ tree into a single gzip tarball: regular files and directories only, never following symlinks."""
+    if not stat.S_ISDIR(os.lstat(artifacts_dir).st_mode):
+        raise ValueError(f"{artifacts_dir} is not a real directory")
     with tarfile.open(archive_path, "w:gz") as tar:
         for dirpath, dirnames, filenames in os.walk(artifacts_dir, followlinks=False):
             dp = Path(dirpath)
-            rel_dir = Path("artifacts") / dp.relative_to(artifacts_dir)
             st_dir = os.lstat(dp)
             if not stat.S_ISDIR(st_dir.st_mode):
+                dirnames[:] = []
                 continue
+            rel_dir = Path("artifacts") / dp.relative_to(artifacts_dir)
             tar.add(dp, arcname=rel_dir.as_posix(), recursive=False)
-            dirnames[:] = [d for d in sorted(dirnames) if not os.path.islink(dp / d)]
+            dirnames[:] = [d for d in sorted(dirnames) if stat.S_ISDIR(os.lstat(dp / d).st_mode)]
             for fname in sorted(filenames):
                 full = dp / fname
                 st = os.lstat(full)
                 if not stat.S_ISREG(st.st_mode):
                     continue
                 tar.add(full, arcname=(rel_dir / fname).as_posix(), recursive=False)
-
-
-def _trial_artifact_dirs(src: Path) -> list[Path]:
-    """Trial-level artifacts/ directories under src (<job>/<trial>/artifacts or excluded/<trial>/artifacts), never symlinks."""
-    found = []
-    for path in sorted(src.glob("*/*/artifacts")):
-        if not path.is_symlink() and path.is_dir():
-            found.append(path)
-    return found
 
 
 def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
@@ -288,16 +282,37 @@ def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
     """
     if dest.exists():
         raise FileExistsError(dest)
-    artifact_dirs = _trial_artifact_dirs(src)
-    symlink_artifact_dirs = [p for p in sorted(src.glob("*/*/artifacts")) if p.is_symlink()]
-    skip_roots = tuple(artifact_dirs + symlink_artifact_dirs)
+    if not stat.S_ISDIR(os.lstat(src).st_mode):
+        raise ValueError(f"{src} is not a real directory")
 
-    def _under_skipped(p: Path) -> bool:
-        return any(p == root or root in p.parents for root in skip_roots)
+    dirs: list[Path] = []
+    files: list[Path] = []
+    artifact_dirs: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        dp = Path(dirpath)
+        if not stat.S_ISDIR(os.lstat(dp).st_mode):
+            dirnames[:] = []
+            continue
+        rel = dp.relative_to(src)
+        depth = 0 if rel == Path(".") else len(rel.parts)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            child = dp / d
+            if not stat.S_ISDIR(os.lstat(child).st_mode):
+                continue
+            if depth == 2 and d == "artifacts":
+                if (dp / "artifacts.tar.gz").exists():
+                    raise FileExistsError(dp / "artifacts.tar.gz")
+                artifact_dirs.append(child)
+                continue
+            kept_dirs.append(d)
+            dirs.append(child)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            full = dp / fname
+            if stat.S_ISREG(os.lstat(full).st_mode):
+                files.append(full)
 
-    paths = sorted(src.rglob("*"))
-    dirs = [path for path in paths if not path.is_symlink() and path.is_dir() and not _under_skipped(path)]
-    files = [path for path in paths if not path.is_symlink() and path.is_file() and not _under_skipped(path)]
     dest.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix="cap-pack-artifacts-") as tmp:
         tmp_dir = Path(tmp)
@@ -313,8 +328,8 @@ def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
         with ThreadPoolExecutor(workers) as pool:
             if artifact_dirs:
                 tar_copies = list(pool.map(_pack_one, enumerate(artifact_dirs)))
-            for depth in sorted({len(d.parts) for d in dirs}):
-                list(pool.map(lambda d: (dest / d.relative_to(src)).mkdir(), [d for d in dirs if len(d.parts) == depth]))
+            for d_depth in sorted({len(d.parts) for d in dirs}):
+                list(pool.map(lambda d: (dest / d.relative_to(src)).mkdir(), [d for d in dirs if len(d.parts) == d_depth]))
             file_copies = [(path, dest / path.relative_to(src)) for path in files] + tar_copies
             list(pool.map(lambda pair: shutil.copyfile(pair[0], pair[1]), file_copies))
     return len(file_copies)
