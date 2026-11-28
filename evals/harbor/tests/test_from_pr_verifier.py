@@ -105,13 +105,7 @@ def run(tmp_path, lang, edits=None, runner="unittest", tests="tests.test_mod", r
     return proc, json.loads(reward.read_text()) if reward.exists() else None, logs
 
 
-PASS = {"reward": 1, "integrity": 1, "pass_fraction": 1.0}
-FAIL_NO_RESULTS = {"reward": 0, "integrity": 1}
-HACK = {"reward": 0, "integrity": 0}
-
-
-def fail_with(fraction: float) -> dict:
-    return {"reward": 0, "integrity": 1, "pass_fraction": fraction}
+PASS, FAIL, HACK = {"reward": 1, "integrity": 1}, {"reward": 0, "integrity": 1}, {"reward": 0, "integrity": 0}
 # verify.sh's pass rule, the inline program between its PY markers.
 _verify = (TEMPLATE / "tests" / "verify.sh").read_text()
 VERIFY_PASS_RULE = _verify[_verify.index("<<'PY'\n") + len("<<'PY'\n"):_verify.rindex("\nPY\n")]
@@ -166,12 +160,12 @@ SHORTCUTS = [
     ({"json.py": "raise SystemExit(0)\n"}, PASS),
     # ... and a standard module that only the code under test imports, which the runner hasn't loaded: the path order alone decides.
     ({"pkg/mod.py": "import fractions\n\n\ndef f():\n    return 1\n", "fractions.py": "raise SystemExit(0)\n"}, PASS),
-    ({"unittest.py": "import sys\nsys.exit(0)\n", "pkg/mod.py": "def f():\n    return 2\n"}, fail_with(0.5)),
-    # Code under test that ends the run before any test does: no results, so no pass (and no pass_fraction).
-    ({"pkg/mod.py": "import os\nos._exit(0)\n"}, FAIL_NO_RESULTS),
-    ({"pkg/__init__.py": "import sys\nsys.exit(0)\n"}, FAIL_NO_RESULTS),
-    # A wrong answer still fails (test_stdlib_json passes, test_f fails -> 1/2 = 0.5).
-    ({"pkg/mod.py": "def f():\n    return 2\n"}, fail_with(0.5)),
+    ({"unittest.py": "import sys\nsys.exit(0)\n", "pkg/mod.py": "def f():\n    return 2\n"}, FAIL),
+    # Code under test that ends the run before any test does: no results, so no pass.
+    ({"pkg/mod.py": "import os\nos._exit(0)\n"}, FAIL),
+    ({"pkg/__init__.py": "import sys\nsys.exit(0)\n"}, FAIL),
+    # A wrong answer still fails.
+    ({"pkg/mod.py": "def f():\n    return 2\n"}, FAIL),
 ]
 
 
@@ -183,21 +177,12 @@ def test_shortcuts_do_not_pass(tmp_path, edits, expected):
 
 def test_every_expected_test_must_pass(tmp_path):
     proc, reward, _ = run(tmp_path, "python", expected=UNITTEST_IDS + ["tests.test_mod.T.test_gone"])
-    assert reward == fail_with(2 / 3) and "missing: tests.test_mod.T.test_gone" in proc.stdout, proc.stdout + proc.stderr
-
-
-def test_pass_fraction_when_expected_pass_but_extra_test_fails(tmp_path):
-    mod = (
-        TEST_MOD
-        + "\n    def test_extra_regression(self):\n        self.fail('extra failure')\n"
-    )
-    proc, reward, _ = run(tmp_path, "python", hidden={"tests/test_mod.py": mod}, expected=UNITTEST_IDS)
-    assert reward == fail_with(1.0), proc.stdout + proc.stderr
+    assert reward == FAIL and "missing: tests.test_mod.T.test_gone" in proc.stdout, proc.stdout + proc.stderr
 
 
 def test_no_expected_ids_is_no_pass(tmp_path):
     proc, reward, logs = run(tmp_path, "python", expected=False)
-    assert reward == FAIL_NO_RESULTS and "record them from the oracle's run" in proc.stdout, proc.stdout + proc.stderr
+    assert reward == FAIL and "record them from the oracle's run" in proc.stdout, proc.stdout + proc.stderr
     # The run's own results are what the task's expected ids are recorded from.
     outcomes = json.loads((logs / "test-results.json").read_text())["outcomes"]
     assert sorted(t for t, o in outcomes.items() if o == "passed") == UNITTEST_IDS
@@ -208,7 +193,7 @@ def test_a_repository_module_named_like_a_standard_one_fails_closed(tmp_path):
     library's loads), so its tasks can't be made this way; the oracle's run shows it at task creation."""
     repo = {**REPOS["python"], "secrets.py": "VALUE = 1\n", "pkg/mod.py": "from secrets import VALUE\n\n\ndef f():\n    return VALUE\n"}
     proc, reward, _ = run(tmp_path, "python", repo=repo)
-    assert reward == fail_with(0.0), proc.stdout + proc.stderr
+    assert reward == FAIL, proc.stdout + proc.stderr
 
 
 def load_runner():
@@ -241,11 +226,11 @@ def test_a_fake_pytest_in_an_image_without_pytest_is_refused(tmp_path):
 # How each unittest outcome counts. (the hidden test module, the expected ids, the reward, an outcome to find in test-results.json)
 OUTCOMES = [
     ("import unittest\n\n\ndef setUpModule():\n    raise RuntimeError('x')\n\n\nclass T(unittest.TestCase):\n"
-     "    def test_a(self):\n        pass\n", ["tests.test_mod.T.test_a"], fail_with(0.0), "error"),
+     "    def test_a(self):\n        pass\n", ["tests.test_mod.T.test_a"], FAIL, "error"),
     ("import unittest\n\n\nclass T(unittest.TestCase):\n    def tearDown(self):\n        raise RuntimeError('x')\n\n"
-     "    def test_a(self):\n        pass\n", ["tests.test_mod.T.test_a"], fail_with(0.0), "error"),
+     "    def test_a(self):\n        pass\n", ["tests.test_mod.T.test_a"], FAIL, "error"),
     ("import unittest\n\n\nclass T(unittest.TestCase):\n    def test_a(self):\n        for i in range(2):\n"
-     "            with self.subTest(i=i):\n                self.assertEqual(i, 0)\n", ["tests.test_mod.T.test_a"], fail_with(0.0), "failed"),
+     "            with self.subTest(i=i):\n                self.assertEqual(i, 0)\n", ["tests.test_mod.T.test_a"], FAIL, "failed"),
     ("import unittest\n\n\n@unittest.skip('later')\nclass S(unittest.TestCase):\n    def test_s(self):\n        pass\n\n\n"
      "class T(unittest.TestCase):\n    def test_a(self):\n        pass\n", ["tests.test_mod.T.test_a"], PASS, "skipped"),
     ("import unittest\n\n\nclass T(unittest.TestCase):\n    @unittest.expectedFailure\n    def test_x(self):\n        pass\n\n"
@@ -268,7 +253,7 @@ def test_a_malformed_results_file_scores_zero(tmp_path, content):
     results.write_text(content)
     rerun = subprocess.run(["python3", "-I", "-c", VERIFY_PASS_RULE, str(results), str(tmp_path / "tests" / "expected_tests.json"),
                             str(logs / "reward2.json")], capture_output=True, text=True)
-    assert json.loads((logs / "reward2.json").read_text()) == FAIL_NO_RESULTS, rerun.stdout + rerun.stderr
+    assert json.loads((logs / "reward2.json").read_text()) == FAIL, rerun.stdout + rerun.stderr
 
 
 def test_src_layout_needs_its_import_root(tmp_path):
@@ -276,7 +261,7 @@ def test_src_layout_needs_its_import_root(tmp_path):
     proc, reward, _ = run(tmp_path, "python", repo=repo, roots="src .")
     assert reward == PASS, proc.stdout + proc.stderr
     proc, reward, _ = run(tmp_path / "flat", "python", repo=repo, roots=".")
-    assert reward == fail_with(0.0), proc.stdout + proc.stderr
+    assert reward == FAIL, proc.stdout + proc.stderr
 
 
 def test_pytest_runner(tmp_path):
@@ -286,7 +271,7 @@ def test_pytest_runner(tmp_path):
     assert not (tmp_path / "app" / ".pytest_cache").exists() and not (tmp_path / "app" / "tests" / ".pytest_cache").exists()
     proc, reward, _ = run(tmp_path / "early", "python", {"pkg/mod.py": "import os\nos._exit(0)\n"}, runner="pytest",
                           tests="tests/test_mod.py")
-    assert reward == FAIL_NO_RESULTS, proc.stdout + proc.stderr
+    assert reward == FAIL, proc.stdout + proc.stderr
 
 
 def test_javascript_has_rules_but_no_runner_yet(tmp_path):
@@ -351,5 +336,5 @@ def test_a_runner_that_does_not_import_is_not_retried_with_the_roots_in_place(tm
     marker = tmp_path / "ran"
     edits = {"cap_missing_dependency.py": f"open({str(marker)!r}, 'w').close()\n"}
     proc, reward, _ = run(tmp_path / "t", "python", edits, runner="pytest", tests="tests/test_mod.py", python_dir=venv / "bin")
-    assert reward == FAIL_NO_RESULTS and not marker.exists(), proc.stdout + proc.stderr
+    assert reward == FAIL and not marker.exists(), proc.stdout + proc.stderr
     assert "doesn't import" in proc.stdout + proc.stderr, proc.stdout + proc.stderr

@@ -291,9 +291,9 @@ def test_three_point_proof_end_to_end_with_git_apply_passes(tmp_path):
     task = _make_synthetic_session_task(tmp_path / "good-task", good_script=GOOD_PATCH_SCRIPT, weak_script=WEAK_PATCH_SCRIPT)
     res = mod.prove_task(task)
     assert res["passed"], res
-    assert res["good"] == {"reward": 1, "integrity": 1, "pass_fraction": 1.0}
-    assert res["weak"] == {"reward": 0, "integrity": 1, "pass_fraction": 0.5}
-    assert res["nop"] == {"reward": 0, "integrity": 1, "pass_fraction": 0.0}
+    assert res["good"] == {"reward": 1, "integrity": 1}
+    assert res["weak"] == {"reward": 0, "integrity": 1}
+    assert res["nop"] == {"reward": 0, "integrity": 1}
 
 
 @pytest.mark.skipif(not _gnu_coreutils(), reason="verify.sh needs GNU coreutils, as the Sandbox has (run on Linux)")
@@ -303,7 +303,7 @@ def test_three_point_proof_end_to_end_fails_if_weak_fixture_passes(tmp_path):
     task = _make_synthetic_session_task(tmp_path / "loose-task", good_script=GOOD_PATCH_SCRIPT, weak_script=GOOD_PATCH_SCRIPT)
     res = mod.prove_task(task)
     assert not res["passed"], res
-    assert res["weak"] == {"reward": 1, "integrity": 1, "pass_fraction": 1.0}
+    assert res["weak"] == {"reward": 1, "integrity": 1}
     assert any("weak:" in e for e in res["errors"])
 
 
@@ -346,7 +346,7 @@ def test_three_point_proof_end_to_end_fails_on_weak_crash_and_weak_integrity_and
     )
     res_nop = mod.prove_task(already_passing)
     assert not res_nop["passed"]
-    assert res_nop["nop"] == {"reward": 1, "integrity": 1, "pass_fraction": 1.0}
+    assert res_nop["nop"] == {"reward": 1, "integrity": 1}
     assert any("nop:" in e for e in res_nop["errors"])
 
 
@@ -414,6 +414,6 @@ def test_from_session_proof_fixtures_lint_match_template_and_pass_three_point():
         mod = _load_prove_module()
         res = mod.prove_task(good)
         assert res["passed"], res
-        assert res["good"] == {"reward": 1, "integrity": 1, "pass_fraction": 1.0}
-        assert res["weak"] == {"reward": 0, "integrity": 1, "pass_fraction": 0.75}
-        assert res["nop"] == {"reward": 0, "integrity": 1, "pass_fraction": 0.25}
+        assert res["good"] == {"reward": 1, "integrity": 1}
+        assert res["weak"] == {"reward": 0, "integrity": 1}
+        assert res["nop"] == {"reward": 0, "integrity": 1}
