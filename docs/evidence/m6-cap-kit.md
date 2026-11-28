@@ -151,6 +151,7 @@ zipp==4.1.2
   - Every task sets `[metadata] kit_repo = true` and `source_repo = "https://github.com/auschoi96/coding-agent-platform"`.
   - All 20 PR tasks use byte-identical `tests/verify.sh` and `tests/run_tests.py` matching `evals/harbor/task-template/from-pr/tests/` (enforced by `evals/harbor/tests/test_from_pr_tasks.py`).
   - Repo canary `cap-kit/canary-release-anchor` uses a verifier-only 32-char hex token in `/tests/expected-anchor.txt`; registered in `cap-kit.profile.yaml` (`canaries: [cap-kit/canary-*]`).
+  - **Known scanner limit (`kit_data_access`):** A relative path after a `cd /Volumes/<catalog>` that names no `cap_` schema (for example `cd /Volumes/main && ls cap_evals/evals_code`, or a `cd` in one Bash call that carries over to the next) reads only as `workspace_access`, not `kit_data_access` (same on `main` before and after the `/Volumes/<catalog>/cap_gateway/clients/` exemption). The real control there is `cap-trial`'s Unity Catalog grants, not the trajectory scanner.
 
 ## 3. Local Docker oracle=1 / nop=0 verification & grading-test timings
 
