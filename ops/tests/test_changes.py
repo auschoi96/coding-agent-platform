@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import time
 import shutil
 
 import pytest
@@ -791,6 +792,8 @@ def test_the_shared_cases_agree_with_the_binding_check(changes):
     assert len(cases["both_refuse"]) >= 40 and cases["both_pass"] and cases["binding_refuses"]
     for text in cases["both_refuse"]:
         assert changes.check_plain_yaml(text), text
+    start = time.monotonic()  # the alias bomb, last: refused within the shared budget, by this scan too
+    assert changes.check_plain_yaml(cases["both_refuse"][-1]) and time.monotonic() - start < cases["budget_seconds"]
     for text in cases["both_pass"]:
         assert changes.check_plain_yaml(text) == [], text
 

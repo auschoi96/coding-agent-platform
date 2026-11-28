@@ -264,7 +264,7 @@ def test_the_manifest_describes_the_commit_and_nothing_else(tmp_path):
     assert "config/dev/kit.yaml" in one.decode()  # every tracked file: the roots and filters apply when a release is built
 
 
-@pytest.mark.parametrize("case", ["symlink", "submodule", "root MANIFEST", "root COMMIT"])
+@pytest.mark.parametrize("case", ["symlink", "submodule", "root MANIFEST", "root COMMIT", "root INPUTS"])
 def test_the_manifest_writer_refuses_what_a_release_cant_carry(tmp_path, case):
     repo = committed(tmp_path / "repo")
     if case == "symlink":

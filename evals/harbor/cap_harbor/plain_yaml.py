@@ -48,10 +48,12 @@ def problems(text: str) -> list[str]:
         if documents > 1:
             return ["more than one document: one a file"]
         root = yaml.compose(text, Loader=yaml.SafeLoader)
+        found: list[str] = []
+        walk(root, found)
     except yaml.YAMLError as error:
         return [f"isn't YAML ({str(error).splitlines()[0] if str(error) else type(error).__name__})"]
-    found: list[str] = []
-    walk(root, found)
+    except (RecursionError, ValueError) as error:  # nesting too deep, or an escape PyYAML can't decode (the verifier, #250)
+        return [f"isn't YAML that can be checked ({type(error).__name__})"]
     return found
 
 
@@ -63,6 +65,8 @@ def walk(node, found: list[str]) -> None:
             where = f"line {key.start_mark.line + 1}"
             if not isinstance(key, yaml.ScalarNode):
                 found.append(f"{where}: a key that isn't a scalar: write it as text")
+            elif key.value == "<<":  # quoted or escaped too: Terraform merges it, over the keys before it; PyYAML keeps it as text
+                found.append(f"{where}: a merge key (<<), quoted or not: write the keys out")
             elif key.tag != TAG + "str":  # a plain true, null, 1 or .inf resolves to bool, null, int or float
                 found.append(f"{where}: the key {key.value!r} unquoted, which PyYAML reads as {key.tag.removeprefix(TAG)} and Terraform as "
                              "text: quote it")

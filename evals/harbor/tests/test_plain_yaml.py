@@ -32,18 +32,21 @@ def test_an_alias_bomb_stops_at_its_first_anchor_within_a_budget():
     assert bomb.count("*") > 60
     start = time.monotonic()
     assert plain_yaml.problems(bomb) == ["line 1: an anchor (&a): write the value out"]
-    assert time.monotonic() - start < 0.5
+    assert time.monotonic() - start < CASES["budget_seconds"]
 
 
 @pytest.mark.parametrize("text, says", [
     (".inf: x\n", "the key '.inf' unquoted, which PyYAML reads as float"),  # the verifier's LOWs (#247), the scan's bound
     ("k: {true}\n", "the key 'true' unquoted, which PyYAML reads as bool"),
     ("k: .NaN\n", "'.NaN' unquoted"),
-    ("o:\n  <<: {x: 1}\n", "the key '<<' unquoted, which PyYAML reads as merge"),
+    ("o:\n  <<: {x: 1}\n", "line 2: a merge key (<<), quoted or not"),
     ("? [a, b]\n: c\n", "a key that isn't a scalar"),
     ("k: =\n", "'=' unquoted, which PyYAML refuses as a value"),
     ("a: 1\n---\nb: 2\n", "a directive or document marker"),
     ("a: [\n", "isn't YAML"),
+    ('"<<": {x: 1}\n', "a merge key (<<), quoted or not"),  # Terraform merges a quoted << over the keys before it (the verifier, #250)
+    ("x: " + "[" * 2000 + "]" * 2000 + "\n", "isn't YAML that can be checked (RecursionError)"),
+    ('k: "\\U00110000"\n', "isn't YAML"),
 ])
 def test_what_each_refusal_names(text, says):
     assert any(says in p for p in plain_yaml.problems(text)), plain_yaml.problems(text)

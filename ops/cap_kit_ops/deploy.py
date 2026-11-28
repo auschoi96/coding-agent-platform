@@ -383,6 +383,8 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, wor
         in_wheel=sorted(path for path in new if build_wheel.wanted(path, build_wheel.ROOTS)), problems=problems)
     if problems:
         refuse(f"--change {a.change}: " + "; ".join(problems))
+    if (kit / build_wheel.INPUTS_FILE).exists() or (kit / build_wheel.INPUTS_FILE).is_symlink():
+        refuse(f"the release carries a {build_wheel.INPUTS_FILE} of its own, which cap-deploy writes")
     for name in INPUTS:
         (config / name).write_bytes(new[f"config/{a.env}/{name}"][1])
     for path, (mode, data) in sorted(new.items()):
@@ -394,8 +396,6 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, wor
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         target.chmod(0o755 if mode == "100755" else 0o644)
-    if (kit / build_wheel.INPUTS_FILE).exists():
-        refuse(f"the release carries a {build_wheel.INPUTS_FILE} of its own, which cap-deploy writes")
     (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(new))
 
 

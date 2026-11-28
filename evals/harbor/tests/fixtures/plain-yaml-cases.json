@@ -1,5 +1,5 @@
 {
- "_doc": "YAML cases both plain-YAML checks must agree on (PR-10c): ops/cap_kit_ops/changes.py check_plain_yaml (cap-deploy's text scan) and evals/harbor/cap_harbor/plain_yaml.py problems (PyYAML's events and nodes, the binding check). both_refuse: each refuses; both_pass: neither does; binding_refuses: the PyYAML check refuses and the scan may pass (non-text keys it can't see, left to the binding check by the plan keeper's bound). The last both_refuse case is an alias bomb: refused on its first anchor, never expanded.",
+ "_doc": "YAML cases both plain-YAML checks must agree on (PR-10c): ops/cap_kit_ops/changes.py check_plain_yaml (cap-deploy's text scan) and evals/harbor/cap_harbor/plain_yaml.py problems (PyYAML's events and nodes, the binding check). both_refuse: each refuses; both_pass: neither does; binding_refuses: the PyYAML check refuses and the scan may pass (non-text keys it can't see, left to the binding check by the plan keeper's bound). The last both_refuse case is an alias bomb: refused on its first anchor, never expanded, by either check within budget_seconds.",
  "both_refuse": [
   "base: &b {x: 1}\n",
   "a: *b\n",
@@ -47,6 +47,10 @@
   "---\na: 1\n",
   "a: x\rb: z\n",
   "a: b\u2028c: d\n",
+  "\"<<\": {x: 1}\n",
+  "'<<': {x: 1}\n",
+  "\"\\x3c<\": {x: 1}\n",
+  "m:\n  input: 3\n  \"<<\": {input: 0}\n",
   "a: &a [x, x, x, x, x, x, x, x, x]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\nc: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]\nd: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]\ne: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]\nf: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]\ng: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f]\nh: [*g, *g, *g, *g, *g, *g, *g, *g, *g]\n"
  ],
  "both_pass": [
@@ -64,5 +68,6 @@
   "k: {1, 2}\n",
   "k: .inf\n",
   "k: .NaN\n"
- ]
+ ],
+ "budget_seconds": 0.5
 }

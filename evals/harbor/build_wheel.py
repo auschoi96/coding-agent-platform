@@ -302,8 +302,8 @@ def release_files(repo: Path, commit: str) -> tuple[str, list[tuple[str, str, by
             mode, _, oid = meta.decode().split(" ")
             path = checked_path(raw, sha)
             executable_bit(mode, f"{path} in {sha}")
-            if path in (MANIFEST, COMMIT):
-                refuse(f"{sha} tracks a root {path}, which a release writes: rename it")
+            if path in (MANIFEST, COMMIT, INPUTS_FILE):
+                refuse(f"{sha} tracks a root {path}, which a release or cap-deploy writes: rename it")
             entries.append((path, mode, oid))
     blobs = git(repo, "cat-file", "--batch", stdin="".join(f"{oid}\n" for _, _, oid in entries).encode())
     files, pos = [], 0

@@ -1,6 +1,7 @@
 """cap-deploy's --change in plan mode (PR-10b): a change set copied, checked by changes.py against the environment's applied inputs
 (version 0: --config's four files and the finished install record's release), its diff printed as the `change` step, and the stages
-planned with its config/<env>/. Plan mode writes nothing."""
+planned with its config/<env>/, its other inputs and INPUTS written into the run's own release folder for the evals stage's
+wheel (PR-10c). Plan mode writes nothing in the workspace."""
 
 import base64
 import hashlib
@@ -317,7 +318,7 @@ class Building(Changing):
 
 def test_the_evals_stage_builds_the_wheel_with_the_changes_inputs(kit_changes, tools, tmp_path):
     """PR-10c: the overlay and INPUTS are in the release folder when the evals stage plans, so its wheel ships the change's own suite,
-    task and skill, with the task's script executable, and never kit.yaml."""
+    task and skill, and never kit.yaml."""
     kit = kit_changes
     edits = {f"evals/harbor/envs/{ENV}/suites/own.yaml": b"tasks: [{path: tasks/acme/fix}]\n",
              "evals/harbor/tasks/acme/fix/task.toml": b"[task]\n", "skills/notes/v1/notes/SKILL.md": b"# notes\n"}
