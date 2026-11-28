@@ -1863,7 +1863,9 @@ can't refuse every `--change` plan.
 - **Then the composed nodes:**
   - a merge key, quoted or escaped too (`"<<"`, `'<<'`, `"\x3c<"`). The verifier found Terraform merges a quoted one over the keys
     before it, while PyYAML keeps it as text. So a suite could show cap-deploy a harmless task list and give Harbor a remote task
-    and registry;
+    and registry. **Reproduced** with Terraform v1.17.1, the kit's pin, in an empty folder: `k: 1` then `"<<": {x: 1}`, read by
+    `terraform console` as `jsonencode(yamldecode(file("f.yaml")))`, gives `{"k":1,"x":1}`, a merge. PyYAML 6.0.3's `safe_load`
+    gives `{'k': 1, '<<': {'x': 1}}`. `'<<'` and `"\x3c<"` read the same way;
   - a key that isn't a text scalar to PyYAML (`true`, `1`, `.inf`, `{true}`, a complex key);
   - an unquoted scalar Terraform reads differently: the YAML 1.1 booleans, any number-like or number-resolved scalar that isn't a
     plain decimal (`0777`, `0o17`, `1:30`, `1_000`, `1e3`, `+1`, dates, `.inf`, `.NaN`);
