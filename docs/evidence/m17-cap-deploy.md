@@ -1580,11 +1580,13 @@ workspace. 10b wires it into cap-deploy's plan mode; PR-2b's apply mode applies 
     name a task that's there.
   - **Names:** a Hub name is `<org>/<name>`, each part starting with a letter or digit (so never `../..`); a dataset's name is a
     registry dataset or `<org>/<name>`.
-  - **Malformed shapes are refusals, never a crash:** `tasks` or `datasets` that aren't lists, and keys that aren't text.
+  - **Malformed shapes are refusals, never a crash:** `tasks` or `datasets` that aren't lists, and keys that aren't text, in a suite
+    or a profile.
 - **`check_profile`:** only `gate.py` `load_profile`'s keys, kept equal by a test that reads `gate.py`.
 - **`check_eval_suite`:** `bundles.evals.eval_suite` is a relative path from `evals/harbor`, with no `:`, since Harbor's `-c`
-  fetches a URL, and no escape. It must be written plainly (equal to its `normpath`): the gate's slot matches the suite string
-  exactly, so `./suites/calibrated.yaml` would start a slot with no baseline (the verifier's re-check). It names one of two kinds of
+  fetches a URL, and no escape. It must be written plainly, as the shortest path from `evals/harbor` (equal to the `relpath` of
+  what it resolves to): the gate's slot matches the suite string exactly, so `./suites/calibrated.yaml` or
+  `../harbor/suites/calibrated.yaml` would start a slot with no baseline (the verifier's re-checks). It names one of two kinds of
   suite (the owner's rule):
   - a release suite under `suites/`, never a profile, and only one the release has;
   - an own-work `envs/<env>/suites/<name>.yaml`, never a profile, `accepted.yaml` or `prices.yaml`. That closes the verifier's polyglot:
@@ -1632,7 +1634,7 @@ workspace. 10b wires it into cap-deploy's plan mode; PR-2b's apply mode applies 
 
 **Not proved in a workspace:** nothing to prove; it reads no workspace.
 
-**Tests (`ops/tests/test_changes.py`, 209; 754 ops tests pass):**
+**Tests (`ops/tests/test_changes.py`, 212; 757 ops tests pass):**
 - every allowlisted path, and 41 refused ones;
 - the config inputs equal to cap-deploy's;
 - the digest against `build_wheel.read_manifest`;
@@ -1648,7 +1650,7 @@ workspace. 10b wires it into cap-deploy's plan mode; PR-2b's apply mode applies 
 - 7 task-path escapes;
 - the kit's shipped suites passing, minus `user_agent`;
 - the profile keys equal to the gate's;
-- 23 `eval_suite` values, plus seven checks that each rule refuses on its own;
+- 26 `eval_suite` values, plus eight checks that each rule refuses on its own;
 - `check_inputs` on a clean tree, and 12 bad trees (suites, profiles, `${` in a task's env, verifier env and steps, bad YAML and TOML,
   the polyglot);
 - the diff's flags, `kit_repo` counted only when strictly `true`, the kit.yaml, suite, profile, `source_repo` and `environment/`
@@ -1662,10 +1664,11 @@ suites. Its triggers gain every file the ops tests read:
 - `docs/prerequisites.md` and `docs/quickstart.md`, for the pre-flight and step-2 goldens;
 - `.github/workflows/*.yml`.
 
-**Mutants:** 21 of 21 killed in the first round, and 52 of 52 after the verifier's fixes. After its re-check, **72 of 73 killed,
-and the 73rd is equivalent:** checking paths against `change.env` instead of the run's `env` can't differ, since the environment
-check comes first. The new ones:
-- `eval_suite` left unnormalized;
+**Mutants:** 21 of 21 killed in the first round, and 52 of 52 after the verifier's fixes. After its two re-checks, **75 of 76
+killed, and the 76th is equivalent:** checking paths against `change.env` instead of the run's `env` can't differ, since the
+environment check comes first. The new ones:
+- `eval_suite` left unnormalized, or only `normpath`-ed (which keeps a leading `..`);
+- a profile's non-text keys left to crash, and an op of the wrong type left to crash `apply_change`;
 - `apply_change` without its environment check, its op and mode re-check, its 100755 rule or its data check, or its file-folder
   check;
 - a leading `-` or a `.git` folder allowed, or `.git` matched only in lower case;
