@@ -1711,8 +1711,8 @@ plans every stage with the changed inputs. It writes nothing.
   - `os.walk` never descends into a linked folder. `Path.rglob` doesn't descend into one below where it starts, but follows the
     folder it starts from, so a linked `files/` is refused before the walk (the verifier: `files -> /` would have walked the whole
     container).
-  - A file is opened without following a link, its type checked with `fstat`, and read only up to the bytes left, so one swapped
-    or grown during the copy can't pass the bound. That race has no test.
+  - A file is opened without following a link or blocking, its type checked with `fstat`, and read only up to the bytes left, so
+    one swapped (a link or a fifo) or grown during the copy can't pass the bound. That race has no test.
   - A fifo or any other type stops the copy. It's bounded at 10,000 entries and `CHANGE_JSON_MAX + CHANGE_MAX` bytes.
 - **The checks:**
   - `apply_change` runs with the record's release as applied, this run's `--release` as the target, the run's `--env`, and the
@@ -1724,8 +1724,8 @@ plans every stage with the changed inputs. It writes nothing.
   - `parse_yaml` then runs one `terraform console` call in an empty folder (no init needed) for the applied kit.yaml and every YAML
     file under config and envs. Each document comes back base64-encoded: the console prints strings Go-quoted (`\x7f`,
     `\U000e0001`), which isn't JSON;
-  - a file holding only comments and blank lines is an empty document, never sent: `yamldecode` refuses it, and PyYAML reads null,
-    which the gate takes as no entries;
+  - a file holding only comments and blank lines (spaces and tabs only: a non-breaking space is text to both) is an empty document,
+    never sent: `yamldecode` refuses it, and PyYAML reads null, which the gate takes as no entries;
   - a file Terraform refuses is named "isn't YAML Terraform reads".
 - **The `change` step:**
   - the id, `base`, `tree`, the file count;
@@ -1768,13 +1768,13 @@ How the scan works:
 - **It's a text scan,** since cap-deploy has no YAML library.
 - **It tracks:**
   - single and double quotes, with their escapes;
-  - flow nesting, where, as in PyYAML, any `:` separates a key from its value (`{a:y}` is `{a: 'y'}` to PyYAML and the key
-    `"a:y"` to YAML 1.2), across lines too;
+  - flow nesting, where any `:` separates a key from its value, across lines too. That's stricter than either parser (both read
+    `{a:y}` as the key `"a:y"`), and fails closed;
   - comments;
   - block scalars, whose text runs while lines are indented past the key's column, sequence entries included. A block scalar's
     own text isn't scanned, since both parsers read it as text.
 - **It refuses some plain text:** `key: a &b` or `reason: 3 tasks flaky` is text to both parsers. Quote it. Anything it can't tell
-  apart, it refuses.
+  apart, it refuses. A file saved with Windows line endings (CRLF) is refused for its `\r`: convert it to `\n` first.
 - **The verifier's eight bypasses of the first scan are each a test:**
   - a block scalar ended by the line's indent, not its key's;
   - explicit keys;
@@ -1790,7 +1790,12 @@ How the scan works:
   date works the same.
 - **The kit's own YAML passes:** dev's kit.yaml, the shipped prices, suites and profiles, and the bootstrap's rendered kit.yaml (the
   quickstart's heredoc).
-- **10c adds a composer check** in its PyYAML loader, so both parsers see the same plain tree.
+- **10c adds a composer check** in its PyYAML loader, so both parsers see the same plain tree. **The bound (the plan keeper):** later
+  hardening of this text scan covers only what reaches Terraform, anchors and aliases. Every other disagreement is 10c's. The
+  verifier's round-2 LOWs are 10c's for that reason: `.inf` keys, which are a float to PyYAML and text to Terraform, and a flow
+  key with no colon (`{true}`, `{1, 2}`).
+- **Before 10b, and unchanged:** `--config`'s kit.yaml goes through bundle-vars' `yamldecode` before any scan. It's the admin's file,
+  not a change set's.
 
 **Tests:**
 - `ops/tests/test_deploy_change.py`, 34 tests on the release of this tree:

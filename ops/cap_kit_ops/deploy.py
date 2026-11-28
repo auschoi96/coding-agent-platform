@@ -293,7 +293,7 @@ def copy_change(source: str, dest: Path) -> None:
                 elif item.is_dir():
                     copy.mkdir()
                 elif item.is_file():
-                    fd = os.open(item, os.O_RDONLY | os.O_NOFOLLOW)
+                    fd = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)  # a fifo swapped in can't block the open
                     try:
                         if not stat.S_ISREG(os.fstat(fd).st_mode):
                             refuse(f"--change {source}: {here.relative_to(src) / name} isn't a regular file")
@@ -361,7 +361,7 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, wor
     if plain := [f"{path}: {p}" for path, data in files.items() for p in changes.check_plain_yaml(data.decode("utf-8", "replace"))]:
         refuse(f"--change {a.change}: " + "; ".join(plain))
     empty = {path for path, data in files.items()
-             if all(not x.strip() or x.lstrip().startswith("#") for x in data.decode("utf-8", "replace").split("\n"))}
+             if all(not x.strip(" \t") or x.lstrip(" \t").startswith("#") for x in data.decode("utf-8", "replace").split("\n"))}
     docs = {**dict.fromkeys(empty), **parse_yaml({p: d for p, d in files.items() if p not in empty}, work, env, runner)}
     problems = [f"{path} isn't YAML Terraform reads" for path in yaml_paths if docs[path] == UNPARSABLE]
     texts = {new[path][1].decode("utf-8"): docs[path] for path in yaml_paths if docs[path] != UNPARSABLE}

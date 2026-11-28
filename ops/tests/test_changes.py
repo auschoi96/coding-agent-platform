@@ -725,7 +725,7 @@ def test_yaml_the_two_parsers_read_differently_is_refused(changes, text, says):
       "line 9: a tag (!!str)"]),
     ("? y\n: z\n", ["line 1: an explicit key (?)"]),  # (b)
     ('{"a":y}\n', ["line 1: 'y' unquoted"]),  # (c) a flow colon right after a quote
-    ("{a:y}\n", ["line 1: 'y' unquoted"]),  # in flow PyYAML reads {a: 'y'}, YAML 1.2 the key "a:y"
+    ("{a:y}\n", ["line 1: 'y' unquoted"]),  # both read the key "a:y"; the scan splits it anyway, failing closed
     ("k: [x:0777]\n", ["line 1: '0777' unquoted"]),
     ("k: [\n  a:on\n]\n", ["line 2: 'on' unquoted"]),  # flow nesting carries across lines
     ('{"a":0777}\n', ["line 1: '0777' unquoted"]),

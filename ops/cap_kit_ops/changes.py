@@ -440,7 +440,7 @@ def check_plain_yaml(text: str) -> list[str]:
     number-like one that isn't a plain decimal; `=` or `<<` as a value; and a plain key PyYAML reads as anything but text.
 
     A text scan, since cap-deploy has no YAML library, run before Terraform reads the file. It tracks quotes, comments, flow
-    collections (where, as in PyYAML, any colon ends a key) and block scalars (whose text runs while lines are indented past the key's column), and where it can't tell it
+    collections (where any colon ends a key, stricter than either parser) and block scalars (whose text runs while lines are indented past the key's column), and where it can't tell it
     refuses: `key: a &b`, plain text to both parsers, is refused too. A block scalar's own text isn't scanned, since both read it as
     text. Each problem names its line."""
     bad = YAML_BAD_CHARS.search(text)
@@ -501,7 +501,7 @@ def check_plain_yaml(text: str) -> list[str]:
             elif c == ",":
                 end()
                 plain = ""
-            elif c == ":" and (line[j + 1:j + 2] in ("", " ", "\t") or depth):  # in flow, any colon ends a key (PyYAML's rule)
+            elif c == ":" and (line[j + 1:j + 2] in ("", " ", "\t") or depth):  # in flow, any colon ends a key: stricter than both
                 if plain.strip() == "<<":
                     problems.append(f"line {n}: a merge key (<<): write the keys out")
                 end(key=True)

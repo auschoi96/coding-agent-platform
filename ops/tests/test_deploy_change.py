@@ -266,8 +266,11 @@ def test_the_applied_kit_yaml_is_held_to_the_rule_too(kit_changes, tools, tmp_pa
 def test_a_comment_only_file_is_an_empty_document(kit_changes, tools, tmp_path):
     """yamldecode refuses an empty document and PyYAML reads it as null, which the gate takes as no entries: it never goes to the console."""
     kit = kit_changes
-    rc, runner, _ = plan(kit, tools, tmp_path, {f"evals/harbor/envs/{ENV}/accepted.yaml": b"# none yet\n\n"})
+    rc, runner, _ = plan(kit, tools, tmp_path / "a", {f"evals/harbor/envs/{ENV}/accepted.yaml": b"# none yet\n\n"})
     assert rc == 0 and runner.parses == [2]
+    # a non-breaking space isn't YAML whitespace: both parsers read this as text, so it's parsed like any other file (the verifier, #247)
+    rc, runner, _ = plan(kit, tools, tmp_path / "b", {f"evals/harbor/envs/{ENV}/accepted.yaml": "\xa0# c\n".encode()})
+    assert rc == 0 and runner.parses == [3]
 
 
 def test_a_kit_yaml_without_a_kit_folder_is_named(kit_changes, tools, tmp_path):
