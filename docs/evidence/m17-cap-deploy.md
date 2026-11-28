@@ -2902,3 +2902,151 @@ Nothing is proved in a workspace yet: 2b-4's proof follows the skill's own steps
 - **`main`:** catching less than every ValueError.
 
 **Not proved in a workspace (2b-4):** the downloads and the upload with `databricks fs cp`, and the whole loop on harness-sandbox-test.
+
+## PR-2b-4: the workspace proof on harness-sandbox-test (2026-11-28; Austin's go, relayed by the owner)
+**Claim, as it runs:** PR-2b's path works end to end on a real install, taking clean room 4a's finished install of `d7e7361` through
+these steps:
+1. the approvals table;
+2. an upgraded change, drafted, planned, approved by a person and applied;
+3. a re-plan with no changes;
+4. an idempotent re-apply;
+5. an inputs-only change back.
+
+No model tokens: the after-change eval run is PAUSED there, the bundle default, and its kit.yaml doesn't override it. Profile
+`harness-sandbox-test` only. The script is `~/.cap-dev/tmp/m17/pr2b4/p2b4-proof.sh`, where every scripted step checks its expected state
+and stops on a mismatch. The approvals and every notebook run are Austin's.
+
+**The steps:**
+1. **Auth** (read only): `current-user me` signs in as the admin, active.
+2. **Stage release C** (main at `50f819e`, #268): `build_wheel.py --write-release`, then `--verify-release`, gave `release
+   1b87cd0fa1929c9c3eed2c2a8a4b11b171549251dc45b31da9a44b9740fb7a4d = commit 50f819e675f59330c3a63cbca658d38fb65c815e, 1036 files`.
+   The zip was uploaded to `cap_ops/releases/cap-kit-50f819e675f5.zip`.
+3. **`state before`:** OK.
+   - The record is finished on release `ff56505f333e…` (d7e7361), with no pin and version 0.
+   - The Job is on the same release, with no `--approvers-group` yet.
+   - Nobody holds `EXTERNAL_USE_SCHEMA` on `cap_obs`.
+4. **`prepare` with release C** (Austin's notebook run): no TODO, FIX or STOP.
+   - **DONE:**
+     - `store`: release C's zip and its ops wheel (RECORD SHA-256 `566b36d5…`) in `releases/1b87cd0f…/`;
+     - the `inputs` and `changes` volumes, and cap-ci's READ/WRITE and READ grants on them;
+     - the approvers group `cap-approvers-7474655965767547-prod`, created with ID `80243556428122`, with Austin added.
+   - **Already in place:** the 16 pre-flight checks (OK or INFO), the four SPs, the grants, the secret, and the stored inputs.
+   - **Then `state before` again: OK.** The record and the Job are unchanged, and nobody holds `EXTERNAL_USE_SCHEMA`.
+5. **`approvals-table`** (Austin's notebook run, with the word `create approvals table for prod on 1b87cd0fa192`):
+   - the Job `cap-deploy-prod` (`673502739227031`) was reset to release C, with `--approvers-group 80243556428122`;
+   - run `1021886210281909`, SUCCESS in 59 s;
+   - Terraform planned exactly 3 creates (`databricks_sql_table.change_approvals`, `databricks_grant.change_approvals`,
+     `databricks_grant.approvers_obs[0]`) and nothing else, applied them, and the final plan said "No changes";
+   - `catalog_access` granted the group USE_CATALOG;
+   - `table_pin` wrote `35f97a23-ba48-4259-b3a7-74e5440b0dc6`;
+   - `done` kept the record on release `ff56505f…`.
+   - **Then `state pinned`: OK.** The pin is set, the release kept, version 0; the Job is on C with the group; no EXTERNAL_USE_SCHEMA.
+6. **The draft `p2b4-up`**, the skill's own steps:
+   - version 0's four inputs were downloaded and the copy edited: kit.yaml gained `terraform.trace_view_days: "31"`, a key it didn't
+     have;
+   - then `python3 -I <release C>/ops/cap_kit_ops/changes.py draft`: one file, `modify config/prod/kit.yaml`; base
+     `(ff56505f…, 4d710419…)` and tree `(1b87cd0f…, 1b303be3…)`;
+   - uploaded with `databricks fs cp -r` to `cap_ops/changes/p2b4-up/` (change.json and files/).
+7. **`approve` without the word** (Austin's notebook run; change `p2b4-up`):
+   - the Job was reset to C, then plan run `848531794251761`, SUCCESS in 52 s;
+   - its `change` step: `modify config/prod/kit.yaml [environment values changed: terraform.trace_view_days]`, no problems;
+   - the envelope `c588a2316a04c5fa9cb6507fef5ff628ba7310631f4751b2f7630424f1667320` holds 8 changes over the 5 stages:
+     - core, admin and telemetry: none;
+     - terraform: `update databricks_sql_table.agent_session_costs` and `update databricks_sql_table.agent_turns`, the two trace views
+       whose window is `trace_view_days`;
+     - evals: the six Jobs `cap_evals_on_change`, `cap_harbor_codex`, `cap_harbor_regression`, `cap_harbor_terminus`,
+       `cap_record_trials` and `cap_session_review`, updated to C's commit and wheel.
+   - No delete, replace or access change. The notebook showed only the count rows, as #268 has it.
+   - The TODO gave the word `approve p2b4-up c588a2316a04 after plan run 848531794251761`, and its preview said what an upgrade adds.
+8. **`approve` with the word** (Austin, `approve p2b4-up c588a2316a04 after plan run 848531794251761`): `approve` DONE. "approved
+   p2b4-up's plan run 848531794251761 (envelope c588a2316a04) as the admin; it counts for 24 h", read back. Its fix:
+   "Run mode apply with change p2b4-up and plan_run 848531794251761." One row in `cap_obs.change_approvals_v1` is permanent, being
+   append-only.
+9. **`apply`** (Austin's notebook run; change `p2b4-up`, plan_run `848531794251761`): run `596811363159864`, SUCCESS in 130 s.
+   - **Before any stage:**
+     - `approved_plan` was run `848531794251761`, envelope `c588a231…`;
+     - `external_use` passed;
+     - `approval`: version 1 by the admin, approved 22:05:57Z, expiring 2026-11-29T22:05:57Z.
+   - **The stages, each inside the envelope:**
+     - core, admin and telemetry: `files_only: "upgrade, plan all skip"`, each re-planned to all skip;
+     - Terraform: the 2 view updates applied, and the final plan said "No changes";
+     - evals: the 6 Job updates deployed, then re-planned to all skip (24).
+   - **Then:**
+     - `inputs` wrote digest `1b303be3…` (4 files);
+     - `install_record` moved to release C with that digest and `applied_change: p2b4-up`;
+     - `admin_code` (`bundle run cap_admin`, then one read): SUCCEEDED from the bundle's source, and `admin_code_at` was set
+       (22:09:50Z).
+   - **The notebook:** `apply` DONE ("release 1b87cd0fa192, inputs 1b303be3b527, change p2b4-up applied"), and `command center` DONE
+     ("it runs release 1b87cd0fa192's code").
+   - **Then `state upgraded`: OK.** Release C, the applied inputs, `p2b4-up`, `admin_code_at` and the pin are all set; the Job is on C;
+     no EXTERNAL_USE_SCHEMA.
+10. **The re-plan** (one run-now of `cap-deploy-prod` in plan mode, no change): run `78666878225984`, TERMINATED SUCCESS.
+    - `applied_inputs` read digest `1b303be3…` (4 files) from `cap_ops/inputs/prod/1b303be3…`, not version 0: #261's rule, on a real
+      install.
+    - core, admin, telemetry and evals were all skip (20, 2, 8 and 24). `terraform_plan` said "No changes", 102 unchanged.
+    - `done` ok, the log not cut short. The script's `output … noop` check: "OK: no change anywhere, from the applied inputs".
+11. **The same apply, run again** (Austin, twice: runs `662696155100627` in 38 s and `799125023092474` in 37 s, both SUCCESS).
+    - Each read the applied inputs (`1b303be3…`) and ended `done` with `already_applied: p2b4-up`: "the record names this change on this
+      release: nothing is planned, checked or written again".
+    - No stage ran and nothing was written. `admin_code_at` was set, so no step was owed.
+    - The notebook's `apply` row read DONE both times.
+12. **`approve` of the applied id again** (Austin, change `p2b4-up`, confirm empty): STOP, "…install.json names p2b4-up applied already
+    (at 2026-11-28T22:09:10Z): a redrafted change needs an id of its own, or its apply would do nothing". No Job reset, no plan run.
+13. **The draft `p2b4-in`, inputs-only on release C**, the skill's steps from the applied inputs:
+    - the applied folder `inputs/prod/1b303be3…` was downloaded, with its INPUTS; the copy removed the `trace_view_days: "31"` line,
+      and nothing else;
+    - `changes.py draft --installed-digest 1b303be3…` gave base `(1b87cd0f…, 1b303be3…)` and tree `(1b87cd0f…, 4d710419…)`;
+    - **the tree digest is version 0's, byte for byte:** the change puts the inputs back exactly where the install started;
+    - uploaded to `cap_ops/changes/p2b4-in/`.
+14. **`approve` with a stale word** (Austin, change `p2b4-in`, confirm `yes`):
+    - INFO: "the word in confirm isn't one for this change: a new plan run starts, and gives its own". No approval was inserted;
+    - plan run `61521264433454`, SUCCESS in 53 s, read the applied inputs `1b303be3…`;
+    - envelope `04148c7f5c14f4523a53adfa07d847534b6e1482c944c5d3f4f4973b7bdd5fc3`: 2 changes, only Terraform's two trace views
+      (`agent_session_costs`, `agent_turns`), back to their default window;
+    - evals all skip (24), since the release is the same. No delete, replace or access change, and the TODO carried no upgrade text;
+    - the word: `approve p2b4-in 04148c7f5c14 after plan run 61521264433454`.
+15. **`approve` with the word** (Austin, `approve p2b4-in 04148c7f5c14 after plan run 61521264433454`): DONE, approved as
+    the admin and read back.
+16. **`apply`** (Austin; change `p2b4-in`, plan_run `61521264433454`): run `381894239635862`, SUCCESS in 73 s. The inputs-only path:
+    - `approval` version 2 by Austin; `external_use` passed;
+    - every bundle stage "skipped: nothing to create": no `files_only` deploy, since the release didn't move;
+    - Terraform: the 2 view updates applied, and the final plan said "No changes";
+    - `inputs` wrote digest `4d710419…`, version 0's tree, into a new applied folder;
+    - `install_record` names `p2b4-in`. No `admin_code` step: the release didn't move and nothing was owed.
+17. **`state inputs`: OK.** Release C, inputs `4d710419…`, `p2b4-in` applied, `admin_code_at` kept, the pin, the Job on C with the group,
+    no EXTERNAL_USE_SCHEMA.
+18. **Cleanup:** `cap_ops/changes/p2b4-up` and `p2b4-in` were deleted, and both read back as gone.
+
+**Proved on harness-sandbox-test:**
+- **An older install gets its approvals table:** exactly 3 creates, then the pin.
+- **The change set path end to end:**
+  - a draft made by the release's own `changes.py`;
+  - a plan run whose envelope a person approved by its word;
+  - an apply held to that envelope, which re-read the approval from the table's history (the author is a direct member);
+  - then the inputs, and the record last.
+- **An upgrade:** every bundle's files deployed even with an all-skip plan, and `bundle run cap_admin` deployed the command center's
+  code, with `admin_code_at` set.
+- **The applied-inputs rule (#261):** a plan without a change, after the apply, read the applied folder and planned nothing anywhere.
+- **The refusals and no-ops:**
+  - the same apply run again does nothing (twice);
+  - approve refuses an applied id;
+  - a stale word (`yes`) starts a new plan run and inserts nothing.
+- **An inputs-only change:** no file deploys, no `admin_code`, and the record kept `admin_code_at`. The inputs went back to version 0's
+  digest byte for byte.
+
+**No model tokens:** only cap-deploy, bundles and Terraform ran, with the after-change eval run PAUSED.
+
+**What stays:**
+- the kit, now on release C (`50f819e`), with kit.yaml back to its original bytes;
+- `cap_obs.change_approvals_v1` and its two grants, with 2 approval rows, all permanent;
+- the approvers group `cap-approvers-7474655965767547-prod` (ID `80243556428122`), with Austin in it;
+- two applied folders in `cap_ops/inputs/prod/` (`1b303be3…`, `4d710419…`);
+- release C's zip and wheel in `cap_ops/releases/`;
+- the Job's run history.
+
+**Open, not proved in a workspace** (the owner: unit-tested, and not needed for the MVP):
+- the `EXTERNAL_USE_SCHEMA` refusal, which would need a grant to a scratch principal and its revoke;
+- an `admin_code` failure and its resume, which would need a broken app deployment.
+
+**A display nit seen in the run:** the notebook's `deploy job` row says "bootstrap mode" on every reset. That's the Job's default `mode`
+parameter; each run's own `mode` is what runs, and the `deploy start` and `deploy job_run` rows show it.
