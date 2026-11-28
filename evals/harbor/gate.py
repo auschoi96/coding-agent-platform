@@ -315,8 +315,13 @@ def load_profile(path: Path) -> dict:
     """A suite's profile, checked: a mapping with optional work_types, anchors and numeric thresholds. harbor_job.py calls this before any
     trial runs, so a profile the gate would refuse fails the run at its start, not after it."""
     import yaml
+    from cap_harbor import plain_yaml
+
+    text = path.read_text()
+    if found := plain_yaml.problems(text):
+        raise ValueError(f"{path.name}: not plain YAML, which cap-deploy and this gate would read differently: {'; '.join(found)}")
     try:
-        profile = yaml.safe_load(path.read_text()) or {}
+        profile = yaml.safe_load(text) or {}
     except yaml.YAMLError as e:
         raise ValueError(f"{path.name}: not valid YAML ({e})") from None
     if not isinstance(profile, dict):
@@ -493,10 +498,15 @@ def load_accepted(path: Path | None) -> list[dict]:
     """accepted.yaml (evals/harbor/envs/<env>/accepted.yaml): the runs the admin accepted as the release, oldest first, each with run_id,
     accepted_on and reason (by is informational: in git the pull request's reviewer is the approver). A missing file has no entries."""
     import yaml
+    from cap_harbor import plain_yaml
+
     if path is None or not path.is_file():
         return []
+    text = path.read_text()
+    if found := plain_yaml.problems(text):
+        raise ValueError(f"{path.name}: not plain YAML, which cap-deploy and this gate would read differently: {'; '.join(found)}")
     try:
-        entries = yaml.safe_load(path.read_text())
+        entries = yaml.safe_load(text)
     except yaml.YAMLError as e:
         raise ValueError(f"{path.name}: not YAML ({e})") from None
     if entries is None:
@@ -625,8 +635,13 @@ def load_prices(path: Path) -> dict:
     """prices.yaml, checked: each model a mapping with finite non-negative numeric input, cache_read and output ($ per million tokens),
     a kind (fitted on billing, or a published/contracted list price) and a source."""
     import yaml
+    from cap_harbor import plain_yaml
+
+    text = path.read_text()
+    if found := plain_yaml.problems(text):
+        raise ValueError(f"{path.name}: not plain YAML, which cap-deploy and this gate would read differently: {'; '.join(found)}")
     try:
-        prices = yaml.safe_load(path.read_text())
+        prices = yaml.safe_load(text)
     except yaml.YAMLError as e:
         raise ValueError(f"{path.name}: not YAML ({e})") from None
     if prices is None:

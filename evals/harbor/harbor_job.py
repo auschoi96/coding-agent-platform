@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -86,6 +87,11 @@ def build_harbor_env(
 # "" is the setup as shipped. The gate's slot includes the variant, so a control run never becomes a product run's baseline.
 # no-policy-tier is the control without the kit's tier; other labels name a candidate component, e.g. skill:release-notes@v2.
 VARIANT = re.compile(r"[a-z0-9][a-z0-9._:@/+-]{0,79}")
+# Where --suite may lead, from evals/harbor (PR-10c; ops/cap_kit_ops/changes.py check_eval_suite is cap-deploy's copy, which also binds
+# the environment): a release suite, or an own-work suite envs/<env>/suites/<name>.yaml. Never a profile, accepted.yaml or prices.yaml,
+# which Harbor would read as a job config.
+SUITE_ROOTS = ("evals/harbor/suites/", "evals/kit-tests/suites/")
+OWN_SUITE = re.compile(r"evals/harbor/envs/[a-z][a-z0-9-]{0,39}/suites/[a-z0-9][a-z0-9_-]*[.]yaml")
 # Current + 1 candidate on registry-dataset suites (such as suites/calibrated.yaml); live 2-arm timing is measured before raising this cap.
 MAX_DATASET_ARMS = 2
 
@@ -306,6 +312,35 @@ class ArmOutcome:
     error: str = ""  # not started, or it raised: nothing of it is recorded
 
 
+def suite_problem(code_dir: str, suite: str) -> str | None:
+    """Why --suite can't run, or None: it's the shortest relative path from evals/harbor to a release suite or an own-work suite, with no
+    scheme (Harbor's -c fetches a URL), on a checkout install as with a change set; the file is there under the kit, with no link on its
+    way; and it's plain YAML (cap_harbor.plain_yaml, the check binding what cap-deploy's text scan approved)."""
+    if not suite or ":" in suite or suite.startswith("/") or "\\" in suite:
+        return f"{suite!r} is a relative path from evals/harbor, with no scheme"
+    resolved = posixpath.normpath(posixpath.join("evals/harbor", suite))
+    if suite != (plain := posixpath.relpath(resolved, "evals/harbor")):
+        return f"{suite!r} isn't written plainly: write {plain!r}"
+    release = resolved.startswith(SUITE_ROOTS) and resolved.endswith(".yaml") and not resolved.endswith(".profile.yaml")
+    if not (release or OWN_SUITE.fullmatch(resolved)):
+        return f"{suite!r} resolves to {resolved}, which is neither a release suite ({', '.join(SUITE_ROOTS)}) nor " \
+               "evals/harbor/envs/<env>/suites/<name>.yaml"
+    kit, path = Path(code_dir).parent.parent, Path(code_dir) / suite
+    for p in [path, *path.parents]:
+        if p == kit:
+            break
+        if p.is_symlink():
+            return f"{suite!r}: {p} is a link"
+    if not path.is_file():
+        return f"{suite!r} isn't a file under {code_dir}"
+    sys.path.insert(0, code_dir)
+    from cap_harbor import plain_yaml
+
+    if found := plain_yaml.problems(path.read_text()):
+        return f"{suite!r} isn't plain YAML: " + "; ".join(found)
+    return None
+
+
 def dataset_source(code_dir: str, suite: str | None, dataset: str | None) -> bool:
     """Whether the run's tasks come from a registry dataset: --dataset, or a suite with datasets (the calibrated default)."""
     if dataset:
@@ -516,6 +551,8 @@ def main() -> int:
     mcp = [s.strip() for s in a.mcp_servers.split(",") if s.strip()]
     if (skills or mcp) and not a.variant:
         p.error("--skills and --mcp-servers need a --variant that names the candidate, or its runs would join the as-shipped gate slot")
+    if a.suite and (why := suite_problem(a.code_dir, a.suite)):
+        p.error(f"--suite: {why}")
     if a.suite and (profile := Path(a.code_dir) / Path(a.suite).with_suffix(".profile.yaml")).is_file():
         # The gate reads the suite's profile after the run; check it now, before any trial costs anything.
         sys.path.insert(0, a.code_dir)

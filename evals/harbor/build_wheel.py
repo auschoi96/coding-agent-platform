@@ -15,7 +15,9 @@ same bytes).
 
 Two sources. A git checkout (or worktree) ships what git tracks, with the index's modes and the working tree's bytes. A release, which
 has no .git, ships what its MANIFEST lists, hash-checked, with MANIFEST's modes. A release of a commit builds the same wheel as a
-clean checkout of it.
+clean checkout of it. A release folder cap-deploy has applied a change set to (PR-10c) also has INPUTS beside MANIFEST: the
+environment's inputs, in MANIFEST's format. Its files under the roots ship too, each hash-checked, only at an input path
+(input_root) and never a release file's, so the release plus its inputs builds the same wheel as a checkout with them committed.
 
 A release (M17 PR-0) is a zip of the commit's files plus COMMIT (its full SHA) and MANIFEST (one "<git mode> <sha256> <path>" line
 per file, COMMIT included). MANIFEST's SHA-256, published beside the zip, is its only anchor: --verify-release checks it first, then
@@ -55,6 +57,15 @@ FIXED_TIME = (1980, 1, 1, 0, 0, 0)
 MANIFEST = "MANIFEST"
 # Beside MANIFEST in a release, listed in it: the commit the release was made from (the full SHA and a newline).
 COMMIT = "COMMIT"
+# A change set's applied inputs (PR-10c), written by cap-deploy beside MANIFEST once apply_change has checked they give the change's
+# tree digest: the whole inputs tree (ops/cap_kit_ops/changes.py manifest()). input_root is changes.root_of's copy (ops/tests keeps
+# them equal): a listed file outside it, say evals/harbor/cap_harbor/x.py, would run as cap-eval from the wheel.
+INPUTS_FILE = "INPUTS"
+INPUT_REQUIRED = ("kit.yaml", "coding-agent-config.json", "kill-switch.json", "client.json")  # changes.REQUIRED, kept equal by ops/tests
+INPUT_SEGMENT = re.compile(r"[A-Za-z0-9._@+-]+")
+INPUT_NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
+INPUT_SKILL_VERSION = re.compile(r"v[0-9]+")
+INPUT_ENVS = re.compile(r"accepted[.]yaml|prices[.]yaml|suites/[a-z0-9][a-z0-9_-]*([.]profile)?[.]yaml")
 MODES = {"100644": False, "100755": True}
 REFUSED_MODES = {"120000": "a symlink", "160000": "a submodule"}
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -125,19 +136,19 @@ def git_files(repo: Path, roots: list[str]) -> list[tuple[str, bool, bytes]]:
     return files
 
 
-def read_manifest(repo: Path) -> list[tuple[str, bool, str]]:
-    """Every MANIFEST line, checked before any listed file is read: (path, executable, sha256). A symlink or submodule line anywhere
-    refuses it; the writer never writes one."""
-    raw = (repo / MANIFEST).read_bytes()
+def read_manifest(repo: Path, name: str = MANIFEST) -> list[tuple[str, bool, str]]:
+    """Every MANIFEST line (or INPUTS_FILE's, in its format), checked before any listed file is read: (path, executable, sha256). A
+    symlink or submodule line anywhere refuses it; the writer never writes one."""
+    raw = (repo / name).read_bytes()
     try:
         text = raw.decode()
     except UnicodeDecodeError:
-        refuse(f"{repo / MANIFEST} isn't UTF-8")
+        refuse(f"{repo / name} isn't UTF-8")
     if text and not text.endswith("\n"):
-        refuse(f"{repo / MANIFEST} doesn't end with a newline (cut short?)")
+        refuse(f"{repo / name} doesn't end with a newline (cut short?)")
     listed, previous = [], ""
     for number, line in enumerate(text.split("\n")[:-1], 1):  # "\n" only: splitlines() also splits on \x0c, U+0085 and others
-        where = f"{MANIFEST} line {number}"
+        where = f"{name} line {number}"
         fields = line.split(" ", 2)
         if len(fields) != 3:
             refuse(f"{where} isn't '<mode> <sha256> <path>'")
@@ -149,34 +160,80 @@ def read_manifest(repo: Path) -> list[tuple[str, bool, str]]:
         if path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/")):
             refuse(f"{where}: {path!r} isn't a plain path inside the release (absolute, or an empty, '.' or '..' part)")
         if path <= previous:
-            refuse(f"{where}: {path} is out of order or repeated (MANIFEST is sorted by path, one line per file)")
+            refuse(f"{where}: {path} is out of order or repeated ({name} is sorted by path, one line per file)")
         previous = path
         listed.append((path, is_executable, digest))
     return listed
 
 
-def checked_file(repo: Path, root: Path, path: str, digest: str) -> bytes:
+def checked_file(repo: Path, root: Path, path: str, digest: str, name: str = MANIFEST) -> bytes:
     """A listed file's bytes, if it is a regular file inside the release (root, resolved) that matches its SHA-256."""
     src = repo / path
     try:
         real = src.resolve(strict=True)
     except (OSError, RuntimeError):
-        refuse(f"{path}: MANIFEST lists it, and the release doesn't have it")
+        refuse(f"{path}: {name} lists it, and the release doesn't have it")
     if not real.is_relative_to(root):
         refuse(f"{path} leads outside the release, to {real}")
     if src.is_symlink() or not real.is_file():
         refuse(f"{path} isn't a regular file")
     data = real.read_bytes()
     if hashlib.sha256(data).hexdigest() != digest:
-        refuse(f"{path} doesn't match MANIFEST's SHA-256: the file changed after the release was made")
+        refuse(f"{path} doesn't match {name}'s SHA-256: the file changed after it was listed")
     return data
 
 
+def input_root(path: str, env: str) -> str | None:
+    """Which input root a path is under (config, envs, tasks or skills) for environment env, or None: ops/cap_kit_ops/changes.py
+    root_of's rules, copied here because this file is standard library only, and kept equal by ops/tests."""
+    parts = path.split("/")
+    if path.startswith("/") or any(not INPUT_SEGMENT.fullmatch(p) or p in (".", "..") or p.startswith("-") or p.lower() == ".git"
+                                   for p in parts):
+        return None
+    if parts[:2] == ["config", env] and len(parts) == 3 and parts[2] in INPUT_REQUIRED:
+        return "config"
+    if parts[:4] == ["evals", "harbor", "envs", env] and INPUT_ENVS.fullmatch("/".join(parts[4:])):
+        return "envs"
+    if parts[:3] == ["evals", "harbor", "tasks"] and len(parts) >= 5 and INPUT_NAME.fullmatch(parts[3]):
+        return "tasks"
+    if parts[0] == "skills" and len(parts) >= 4 and INPUT_NAME.fullmatch(parts[1]) and INPUT_SKILL_VERSION.fullmatch(parts[2]):
+        return "skills"
+    return None
+
+
+def input_files(repo: Path, root: Path, roots: list[str], released: set[str]) -> list[tuple[str, bool, bytes]]:
+    """INPUTS_FILE's files under the roots, each checked: one environment's, the four config inputs among them, every one at an input
+    path and none a file the release lists. Without the file, none."""
+    if not (repo / INPUTS_FILE).exists() and not (repo / INPUTS_FILE).is_symlink():
+        return []
+    if (repo / INPUTS_FILE).is_symlink() or not (repo / INPUTS_FILE).is_file():
+        refuse(f"{repo / INPUTS_FILE} isn't a regular file")
+    listed = read_manifest(repo, INPUTS_FILE)
+    envs = {path.split("/")[1] for path, _, _ in listed if path.startswith("config/") and path.count("/") == 2}
+    if len(envs) != 1:
+        refuse(f"{INPUTS_FILE} holds {len(envs)} environments' config/<env>/: an install's inputs are one environment's")
+    env = envs.pop()
+    if missing := [n for n in INPUT_REQUIRED if f"config/{env}/{n}" not in {path for path, _, _ in listed}]:
+        refuse(f"{INPUTS_FILE} lacks config/{env}/{', '.join(missing)}: an environment's inputs hold all four")
+    out = []
+    for path, is_executable, digest in listed:
+        if input_root(path, env) is None:
+            refuse(f"{INPUTS_FILE}: {path} isn't an input path for {env} (config/{env}/, evals/harbor/envs/{env}/, "
+                   "evals/harbor/tasks/<repo>/ or skills/<name>/v<N>/)")
+        if path in released:
+            refuse(f"{INPUTS_FILE}: {path} is a release file, which an input never replaces")
+        data = checked_file(repo, root, path, digest, INPUTS_FILE)
+        if wanted(path, roots):
+            out.append((path, is_executable, data))
+    return out
+
+
 def manifest_files(repo: Path, roots: list[str]) -> list[tuple[str, bool, bytes]]:
-    """A release's files under the roots, each checked. A file MANIFEST doesn't list isn't shipped."""
+    """A release's files under the roots, each checked, and its applied inputs' (input_files). A file neither lists isn't shipped."""
     root = repo.resolve()
-    return [(path, is_executable, checked_file(repo, root, path, digest))
-            for path, is_executable, digest in read_manifest(repo) if wanted(path, roots)]
+    listed = read_manifest(repo)
+    files = [(path, is_executable, checked_file(repo, root, path, digest)) for path, is_executable, digest in listed if wanted(path, roots)]
+    return sorted(files + input_files(repo, root, roots, {path for path, _, _ in listed}))
 
 
 def verify_release(repo: Path, expect: str) -> tuple[str, int]:

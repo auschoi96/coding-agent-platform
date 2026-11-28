@@ -1,6 +1,6 @@
 """J2b: per-task baselines, the release baseline from accepted.yaml, segments and unfiled changes (gate.py; docs/plan.md M16 §3.4-3.5)."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace as Row
 
 import pytest
@@ -18,22 +18,22 @@ def test_a_missing_or_empty_accepted_file_has_no_entries(tmp_path):
 
 
 def test_accepted_entries_load_oldest_first(tmp_path):
-    (tmp_path / "a.yaml").write_text("- run_id: job-1\n  accepted_on: 2026-11-20\n  by: a@example.com\n  reason: first release\n"
+    (tmp_path / "a.yaml").write_text("- run_id: job-1\n  accepted_on: '2026-11-20'\n  by: a@example.com\n  reason: first release\n"
                                      "- {run_id: job-2-b, accepted_on: '2026-11-21', reason: new MCP server}\n")
     entries = gate.load_accepted(tmp_path / "a.yaml")
-    assert [e["run_id"] for e in entries] == ["job-1", "job-2-b"] and entries[0]["accepted_on"] == date(2026, 11, 20)
+    assert [e["run_id"] for e in entries] == ["job-1", "job-2-b"] and entries[0]["accepted_on"] == "2026-11-20"  # quoted: plain YAML (PR-10c)
 
 
 @pytest.mark.parametrize("text", [
     "run_id: job-1\n",                                                        # not a list
     "- job-1\n",                                                              # not a mapping
-    "- {accepted_on: 2026-11-20, reason: x}\n",                               # no run_id
-    "- {run_id: 1, accepted_on: 2026-11-20, reason: x}\n",                    # not a string
-    "- {run_id: run-1, accepted_on: 2026-11-20, reason: x}\n",                # not a gate run ID
+    "- {accepted_on: '2026-11-20', reason: x}\n",                               # no run_id
+    "- {run_id: 1, accepted_on: '2026-11-20', reason: x}\n",                    # not a string
+    "- {run_id: run-1, accepted_on: '2026-11-20', reason: x}\n",                # not a gate run ID
     "- {run_id: job-1, reason: x}\n",                                         # no date
-    "- {run_id: job-1, accepted_on: 2026-11-20}\n",                           # no reason
-    "- {run_id: job-1, accepted_on: 2026-11-20, reason: x, why: y}\n",        # unknown key
-    "- {run_id: job-1, accepted_on: 2026-11-20, reason: x}\n- {run_id: job-1, accepted_on: 2026-11-21, reason: y}\n",  # twice
+    "- {run_id: job-1, accepted_on: '2026-11-20'}\n",                           # no reason
+    "- {run_id: job-1, accepted_on: '2026-11-20', reason: x, why: y}\n",        # unknown key
+    "- {run_id: job-1, accepted_on: '2026-11-20', reason: x}\n- {run_id: job-1, accepted_on: '2026-11-21', reason: y}\n",  # twice
     ":\n bad",
 ])
 def test_a_malformed_accepted_file_is_refused(tmp_path, text):
@@ -198,7 +198,7 @@ def test_two_shared_tasks_are_judged_and_one_is_incomplete(monkeypatch, capsys, 
     assert report["verdict"] == "incomplete"
 
 
-ACCEPT_1 = "- {run_id: job-1, accepted_on: 2026-11-20, by: a@example.com, reason: first release}\n"
+ACCEPT_1 = "- {run_id: job-1, accepted_on: '2026-11-20', by: a@example.com, reason: first release}\n"
 
 
 def test_the_release_baseline_comes_from_accepted_yaml_not_the_last_runs(monkeypatch, capsys, tmp_path):
@@ -209,7 +209,7 @@ def test_the_release_baseline_comes_from_accepted_yaml_not_the_last_runs(monkeyp
 
 def test_a_release_task_missing_from_the_newest_accepted_run_comes_from_an_older_one(monkeypatch, capsys, tmp_path):
     # job-1 failed t4 every time; job-2 has no t4. The run passes t4, so its difference is +1 only if t4's baseline is job-1's.
-    accepted = ACCEPT_1 + "- {run_id: job-2, accepted_on: 2026-11-21, reason: second}\n"
+    accepted = ACCEPT_1 + "- {run_id: job-2, accepted_on: '2026-11-21', reason: second}\n"
     report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, {**SAME, "t4": ("c1", 0)}, {}),
                                                         ("job-2", 1, {t: SAME[t] for t in ("t1", "t2", "t3")}, {}), ("job-3", 2, SAME, {})],
                         accepted=accepted)
@@ -233,7 +233,7 @@ def test_an_unfiled_change_is_listed_and_still_judged(monkeypatch, capsys, tmp_p
 
 
 def test_a_run_with_a_variant_lists_no_unfiled_change(monkeypatch, capsys, tmp_path):
-    accepted = "- {run_id: job-1, accepted_on: 2026-11-20, reason: x}\n"
+    accepted = "- {run_id: job-1, accepted_on: '2026-11-20', reason: x}\n"
     report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {"variant": "arm:b", "policy_digest": "pd-old"}),
                                                         ("job-2", 1, SAME, {"variant": "arm:b"})], accepted=accepted)
     assert report["baseline_run_ids"] == ["job-1"] and report["card"]["card.unfiled_change"] == "none"
@@ -271,8 +271,8 @@ def test_without_accepted_yaml_an_unchanged_suite_pools_the_last_three_runs_as_b
 def test_rolling_pools_an_accepted_regression_and_goes_back_no_further(monkeypatch, capsys, tmp_path):
     # The newest entry (job-3) is on another Harbor version, so the run falls back to rolling inside its own segment. There, job-2 read
     # Worse and was accepted: it joins the pool, and the pool stops at it, so job-1 (before the accepted change) isn't pooled.
-    accepted = ("- {run_id: job-2, accepted_on: 2026-11-21, reason: new MCP server}\n"
-                "- {run_id: job-3, accepted_on: 2026-11-22, reason: Harbor bump}\n")
+    accepted = ("- {run_id: job-2, accepted_on: '2026-11-21', reason: new MCP server}\n"
+                "- {run_id: job-3, accepted_on: '2026-11-22', reason: Harbor bump}\n")
     runs = [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {}), ("job-3", 2, SAME, {"harbor_version": "0.27.0"}), ("job-4", 3, SAME, {})]
     report, _ = nightly(monkeypatch, capsys, tmp_path, runs, accepted=accepted, verdicts={"job-2": "regression"})
     assert report["baseline_run_ids"] == ["job-2"] and "job-3" in report["card"]["card.segment"]
@@ -285,7 +285,7 @@ def test_an_accepted_run_after_the_run_is_not_its_release():
 
 
 def test_a_rerun_of_an_older_run_ignores_releases_accepted_after_it(monkeypatch, capsys, tmp_path):
-    accepted = "- {run_id: job-3, accepted_on: 2026-11-23, reason: later}\n"
+    accepted = "- {run_id: job-3, accepted_on: '2026-11-23', reason: later}\n"
     report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-3", 2, SAME, {}), ("job-2", 1, SAME, {})],
                         accepted=accepted)
     assert report["baseline_run_ids"] == ["job-1"] and report["card"]["card.baseline"].startswith("rolling")
@@ -295,7 +295,7 @@ def test_a_rerun_of_an_older_run_ignores_releases_accepted_after_it(monkeypatch,
 def test_an_accepted_run_id_with_no_trials_is_refused(monkeypatch, capsys, tmp_path):
     with pytest.raises(ValueError, match="job-7, which has no trials"):
         nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})],
-                accepted="- {run_id: job-7, accepted_on: 2026-11-20, reason: typo}\n")
+                accepted="- {run_id: job-7, accepted_on: '2026-11-20', reason: typo}\n")
 
 
 # Proof 3 (docs/evidence/m16-gate.md, J2b): a recorded night with one task's checksum changed. The counted trials of job-198568984680639
@@ -319,7 +319,7 @@ def test_proof_3_an_edited_task_is_new_and_the_other_nine_are_judged(monkeypatch
 
 
 def test_a_run_in_its_own_release_is_never_its_own_baseline(monkeypatch, capsys, tmp_path):
-    accepted = ACCEPT_1 + "- {run_id: job-2, accepted_on: 2026-11-21, reason: re-gated after it was accepted}\n"
+    accepted = ACCEPT_1 + "- {run_id: job-2, accepted_on: '2026-11-21', reason: re-gated after it was accepted}\n"
     report, _ = nightly(monkeypatch, capsys, tmp_path, [("job-1", 0, SAME, {}), ("job-2", 1, SAME, {})], accepted=accepted)
     assert report["baseline_run_ids"] == ["job-1"]
 
