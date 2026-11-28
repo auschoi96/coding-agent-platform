@@ -61,8 +61,8 @@ Print this box, with the current suite's task count for this environment:
 > transcript files you hand me—never auto-pulled from `cap_traces`), public tasks matched to your stack, and a task for each MCP server
 > or skill your developers rely on. I'll ask six questions, write the tasks, and show you each one. Proving them uses no model tokens.
 > Before any paid run (calibration, nightly, or after-change), I'll estimate its cost and wall-clock time from your workspace's usage
-> history and `prices.yaml` via `cap_harbor/cost_preview.py`—or show **`unknown`** when history or model pricing is missing, never a
-> guessed dollar amount.
+> history and `envs/$KIT_ENV/prices.yaml` via `cap_harbor/cost_preview.py` (`evals-reference.md`, "Cost preview")—or show **`unknown`**
+> when history or model pricing is missing, never a guessed dollar amount.
 
 Then ask whether to go ahead now or later. "Later" ends this file: the summary says evals use the default suite, and the next session
 starts at step 1.
@@ -73,11 +73,15 @@ the decisions file. "I don't know" takes the default; "later" stops the intervie
 
 1. **Goals and what the agents do.** "What do you want your agents to mostly do, and what are you looking to monitor and improve? For
    example, it could be operational like token efficiency or use case driven like identifying PII better. Roughly how much of the work
-   is each one, and if a new model or skill did 10 points worse on a goal, would you block it?"
-   - Map each goal explicitly: **operational goals** (token efficiency, cost per pass, latency, tool/fallback rates) are measured by the
-     gate's existing telemetry signals; **use-case goals** (bug fixing, features, refactoring, SQL/data pipelines, PII detection, ops)
-     are measured by fixture-backed deterministic tasks. Record the acceptable risk margin per goal (default `0.10`). Default work mix:
-     the default suite's three work types, equal weights.
+   is each one?"
+   - Map each goal explicitly:
+     - **Use-case goals** (bug fixing, features, refactoring, SQL/data pipelines, PII detection, ops) are measured by fixture-backed
+       deterministic tasks; the gate's verdict judges **pass rate only** against the suite profile's `margin` (proposed in step 4).
+     - **Operational goals** are **report-only** and never block a rollout: token volume appears on the card's `card.tokens` (`Costs
+       more`) line; `$ per pass` appears in the comparison table (`gate/comparison.md`) when `envs/$KIT_ENV/prices.yaml` prices the
+       model (otherwise `unknown`); latency is **not shown on the card**; tool/MCP/budget process summaries are planned separately
+       (report-only `card.process`, not yet shown).
+   - Default work mix: the default suite's three work types, equal weights.
 2. **Where the work is.** "Which languages and repositories is that work in? For each repository, is it public or private, and may I
    clone it here to make tasks from its merged pull requests—or do you have exported good/weak example session files (MLflow exports or
    transcript files on disk) you want to turn into tasks instead?" Default: none; public sources only. Never auto-pull transcripts from
@@ -90,27 +94,30 @@ the decisions file. "I don't know" takes the default; "later" stops the intervie
    it." Default: none.
 5. **The public tasks.** "Keep the 10 public tasks alongside yours? They catch harness breakage your own tasks may not exercise."
    Default: keep.
-6. **The budget.** Preview the current suite's cost first with `evals/harbor/cap_harbor/cost_preview.py` (from `harbor_trial_usage`
-   rows and `prices.yaml`; show `unknown` with the reason when usage history or model pricing is missing—never invent a per-task dollar
-   figure), then ask: "What may a night cost? At the current suite size, our cost preview is `<median / p75 or unknown>`, and each run
-   after a change costs the same again." Default: keep the current suite size until real usage history is available.
+6. **The budget.** Preview the current suite's cost first (`evals-reference.md`, "Cost preview", running `cost_preview.py` against
+   exported `harbor_trial_usage` rows and `envs/$KIT_ENV/prices.yaml`; show `unknown` with the reason when usage history or model
+   pricing is missing—never invent a per-task dollar figure), then ask: "What may a night cost? At the current suite size, our cost
+   preview is `<median / p75 or unknown>`, and each run after a change costs the same again." Default: keep the current suite size
+   until real usage history is available.
 
 When the kit has run in this workspace for a while, offer one more source (after a yes; aggregates only, `evals-reference.md`, "Session
 hint"): which tools, MCP servers and skills developers' sessions used in the last 30 days. It suggests work types to ask about; it never
 replaces the admin's answer.
 
 ## 4. Propose the suite
-Show one table, one row per goal / work type the admin named, and recommend a source for each from `evals-reference.md`, "Task sources":
+Show one table, one row per goal / work type the admin named, and recommend a source for each from `evals-reference.md`, "Task sources".
+Default `Risk margin` to `0.10` for use-case (pass-rate) goals and `report only` for operational goals (the gate's verdict judges pass
+rate only; operational goals never block a rollout):
 
 | Goal → how it's measured | Work type | Weight | Risk margin | Source | Tasks | Needs task images? | Tested in the kit |
 |---|---|---|---|---|---|---|---|
 
 Below it, in a few lines: the number of tasks; the median/p75 cost preview per night, per after-change run, and for the one-time
-calibration run computed with `evals/harbor/cap_harbor/cost_preview.py` (showing `unknown` and the reason whenever usage history or
-`prices.yaml` pricing is absent, never a hard-coded per-task guess) plus any `timeout_risk` warning; what the gate can detect at this
-size (about 10 tasks: drops of 16 to 19 points; 20 or more: smaller ones); the work types nothing fits, which go on the open list instead
-of into the suite with a weak task; and that a new suite starts a new baseline, so the gate compares from its second run on. Ask for one
-yes for the plan.
+calibration run (`evals-reference.md`, "Cost preview", showing `unknown` and the reason whenever usage history or
+`envs/$KIT_ENV/prices.yaml` pricing is absent, never a hard-coded per-task guess) plus any `timeout_risk` warning; what the gate can
+detect at this size (about 10 tasks: drops of 16 to 19 points; 20 or more: smaller ones); the work types nothing fits, which go on the
+open list instead of into the suite with a weak task; and that a new suite starts a new baseline, so the gate compares from its second
+run on. Note that the admin can adjust any pass-rate `Risk margin` here, and ask for one yes for the plan.
 
 ## 5. Build the tasks and the suite
 On the install's branch (or a new `evals-$KIT_ENV` branch after the install), after the yes:
@@ -154,8 +161,8 @@ oracle 1 and nop 0, saying which and why. A task with no row didn't run: read it
 decisions file and in each task's README.
 
 ## 7. Calibrate, then finalize the profile
-Run `evals/harbor/cap_harbor/cost_preview.py` to show the calibration run's median/p75 cost and wall-clock preview (or **`unknown`**
-with the reason when usage history or `prices.yaml` pricing is missing, never a guessed dollar figure), and note that about a third of
+Run the preview (`evals-reference.md`, "Cost preview") to show the calibration run's median/p75 cost and wall-clock preview (or
+**`unknown`** with the reason when usage history or `envs/$KIT_ENV/prices.yaml` pricing is missing, never a guessed dollar figure), and note that about a third of
 public trials land in the integrity review queue. After a yes, start the Claude Code Job with a real agent (`evals-reference.md`,
 "Calibrate"). Then show the table of passes, tokens, minutes, and session-label alignment per task (`0/k` on a `good`-session task flags
 possible under-specification or missing context; `k/k` on a `bad`-session task flags an anchor already solved when stated cleanly;

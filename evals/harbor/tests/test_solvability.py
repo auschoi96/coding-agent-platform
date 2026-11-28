@@ -215,10 +215,20 @@ def test_s3a_template_skill_and_evals_md_contracts():
 
     evals_text = (REPO_ROOT / ".agents" / "skills" / "kit-admin" / "evals.md").read_text(encoding="utf-8")
     assert "What do you want your agents to mostly do, and what are you looking to monitor and improve?" in evals_text
+    assert "would you block it?" not in evals_text
+    assert "pass rate only" in evals_text
+    assert "card.tokens" in evals_text and "not shown on the card" in evals_text
     assert "Goal → how it's measured" in evals_text
-    assert "cost_preview.py" in evals_text
+    assert "report only" in evals_text
+    assert "cost_preview.py" in evals_text and '"Cost preview"' in evals_text
     assert "the cost from `evals-reference.md`" not in evals_text
     assert "$0.43" not in evals_text and "$4.30" not in evals_text
+
+    ref_text = (REPO_ROOT / ".agents" / "skills" / "kit-admin" / "evals-reference.md").read_text(encoding="utf-8")
+    assert "**Cost preview**" in ref_text
+    assert "cap_evals.harbor_trial_usage" in ref_text and "--from-json" in ref_text
+    assert 'envs/$KIT_ENV/prices.yaml' in ref_text
+    assert "$0.43" not in ref_text and "$4.30" not in ref_text
 
     skill_text = (HARBOR_DIR / "skills" / "task-from-session" / "SKILL.md").read_text(encoding="utf-8")
     assert "cap_harbor.solvability" in skill_text
