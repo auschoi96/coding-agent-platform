@@ -91,7 +91,9 @@ Observed live in dev on `2026-11-28` via `SHOW GRANTS ON TABLE austin_choi_codin
   - **`integrity.redact()` removes credentials, not personal data.** Personal data in stored sessions is governed by Unity Catalog access control, on-demand delete, and 30-day post-adoption retention; derived tasks (S3) carry only distilled checks.
   - **On delete (`delete_example`):** deletes `<volume_root>/<example_id>/` files (idempotent), marks `active = false`, and clears `notes` and `source_session_id` to `NULL` (since free text and session IDs can hold personal data).
   - **30-day post-adoption retention (`mark_adopted`, `find_expired`, `purge_expired`):** starts when a benchmark derived from the example is adopted (`retention_expires_at = adopted_at + 30 days`).
+  - **Not yet enforced in S2 (caller planned in S5/S6):** `save_example`, `mark_adopted`, `delete_example`, `find_expired`, and `purge_expired` are pure helpers in S2 — nothing writes `benchmark_examples` or enforces retention/delete live until callers land in **S5** (generation Job + scheduled retention purge) and **S6** (UI upload & on-demand delete).
   - **Delta history limit (follow-up):** Delta keeps old row versions in table history until `VACUUM` (7 days by default). A true purge requires running `VACUUM` after the retention window; this is recorded as a follow-up for `purge_expired` and intentionally not built in S2.
+- **Remove-mode compatibility (`ops/cap_kit_ops/deploy.py`):** Added `databricks_sql_table.benchmark_examples` to `KEPT_IN_PLACE` beside `ci_runs` and `secret_expiry` so `cap-deploy --mode remove` removes it from state before `plan -destroy` (core's schema delete takes it cleanly without tripping `prevent_destroy`).
 
 ### Verification (Zero Tokens)
 - All test fixtures in `evals/harbor/tests/test_session_intake.py` are 100% hand-built synthetic examples (zero content from `cap_traces` or real sessions).

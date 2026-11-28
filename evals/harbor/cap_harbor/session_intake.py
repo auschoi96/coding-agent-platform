@@ -12,6 +12,8 @@ Privacy & redaction boundary:
   access control (`benchmark_sessions` / `benchmark_examples` restricted to catalog admins and `cap-eval`), on-demand delete
   (`delete_example`, which removes volume files and clears `notes` and `source_session_id` to None), and 30-day post-adoption retention
   (`mark_adopted`, `find_expired`, `purge_expired`).
+- **Not yet live in S2:** these storage, adoption, delete, and retention functions are pure helpers — nothing writes `benchmark_examples`
+  or enforces retention/delete automatically until a caller lands (planned in S5's Job / scheduled purge and S6's UI delete action).
 - Delta table history retains prior row versions until `VACUUM` (7 days by default); running `VACUUM` after retention is a follow-up.
 """
 
