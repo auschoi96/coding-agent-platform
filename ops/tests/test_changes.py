@@ -297,7 +297,8 @@ def test_apply_checks_the_environment_ops_and_modes(changes):
     for f in (changes.FileChange(f"evals/harbor/envs/{ENV}/prices.yaml", "add", "120000", b"x\n"),
               changes.FileChange(f"evals/harbor/envs/{ENV}/prices.yaml", "add", "100755", b"x\n"),
               changes.FileChange(f"evals/harbor/envs/{ENV}/prices.yaml", "add", "100644", None),
-              changes.FileChange(f"evals/harbor/envs/{ENV}/prices.yaml", "rename", "100644", b"x\n")):
+              changes.FileChange(f"evals/harbor/envs/{ENV}/prices.yaml", "rename", "100644", b"x\n"),
+              changes.FileChange(f"evals/harbor/envs/{ENV}/prices.yaml", ["add"], "100644", b"x\n")):
         bad = changes.Change("c", ENV, (ANCHOR, changes.digest(applied)), (ANCHOR, "0" * 64), (f,))
         with pytest.raises(changes.ChangeError, match="add, modify or delete; 100644, or 100755"):
             changes.apply_change(applied, ANCHOR, bad, ANCHOR, set(), env=ENV)
@@ -494,13 +495,15 @@ def test_profile_keys_are_the_gates(changes):
     for path in [p for p in subprocess_ls() if p.endswith(".profile.yaml")]:
         assert changes.check_profile(yaml.safe_load((REPO / path).read_text())) == [], path
     assert changes.check_profile({"anchors": [], "import_path": "x"}) == ["key 'import_path' isn't a profile key"]
+    assert changes.check_profile({"anchors": [], 2: 1, "z": 0}) == ["key 'z' isn't a profile key", "key 2 isn't a profile key"]
 
 
 @pytest.mark.parametrize("value, ok", [
     ("suites/calibrated.yaml", True), (f"envs/{ENV}/suites/own.yaml", True), ("../kit-tests/suites/customer.yaml", True),
     # written plainly only: the gate's slot matches the suite string exactly (the verifier, #242)
     (f"envs/{ENV}/suites/../suites/own.yaml", False), ("./suites/calibrated.yaml", False), ("suites//calibrated.yaml", False),
-    ("suites/calibrated.yaml/", False),
+    ("suites/calibrated.yaml/", False), ("../harbor/suites/calibrated.yaml", False),
+    ("../../evals/harbor/suites/calibrated.yaml", False), (f"../harbor/envs/{ENV}/suites/own.yaml", False),
     ("https://example.invalid/s.yaml", False), ("file:suites/calibrated.yaml", False), ("s3://b/s.yaml", False),
     ("/evals/harbor/suites/calibrated.yaml", False), ("../../ops/x.yaml", False), ("suites/missing.yaml", False),
     ("envs/dev/suites/own.yaml", False), ("tasks/acme/fix-1/task.toml", False), ("suites\\calibrated.yaml", False), ("", False),
@@ -524,6 +527,7 @@ def test_eval_suite_rules_hold_on_their_own(changes):
     assert "is neither a release suite" in changes.check_eval_suite(f"envs/{ENV}/prices.yaml", ENV, overlay, release)[0]
     assert "with no scheme" in changes.check_eval_suite("suites/a:b.yaml", ENV, overlay, release)[0]
     assert "write 'suites/calibrated.yaml'" in changes.check_eval_suite("./suites/calibrated.yaml", ENV, overlay, release)[0]
+    assert "write 'suites/calibrated.yaml'" in changes.check_eval_suite("../harbor/suites/calibrated.yaml", ENV, overlay, release)[0]
     # a suite folder path is the release's alone: one the inputs list is never a target
     assert "names no suite in the release" in changes.check_eval_suite("suites/listed.yaml", ENV, overlay, release)[0]
 

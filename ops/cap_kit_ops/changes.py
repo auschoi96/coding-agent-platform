@@ -259,7 +259,7 @@ def apply_change(applied: Tree, applied_release: str, change: Change, release: s
     if bad := sorted(f.path for f in change.files if root_of(f.path, env) is None):
         raise ChangeError(f"paths a change set may not touch: {', '.join(bad[:5])}")
     for f in change.files:
-        if f.op not in OPS or f.op != "delete" and (f.mode not in MODES or (f.mode == "100755" and root_of(f.path, env) != "tasks")
+        if not isinstance(f.op, str) or f.op not in OPS or f.op != "delete" and (f.mode not in MODES or (f.mode == "100755" and root_of(f.path, env) != "tasks")
                                                     or not isinstance(f.data, bytes)):
             raise ChangeError(f"{f.path}: op {f.op!r}, mode {f.mode!r}: add, modify or delete; 100644, or 100755 for a task's scripts")
     if change.base[0] != applied_release:
@@ -393,7 +393,7 @@ def check_profile(doc) -> list[str]:
     """An overlaid suite profile: only gate.py load_profile's keys (the gate checks their values)."""
     if not isinstance(doc, dict):
         return ["a profile is a mapping"]
-    return [f"key {k!r} isn't a profile key" for k in sorted(set(doc) - PROFILE_KEYS)]
+    return [f"key {k!r} isn't a profile key" for k in sorted(set(doc) - PROFILE_KEYS, key=repr)]
 
 
 def check_eval_suite(value, env: str, overlay: set[str], release_paths: set[str]) -> list[str]:
@@ -402,10 +402,11 @@ def check_eval_suite(value, env: str, overlay: set[str], release_paths: set[str]
     profile, accepted.yaml or prices.yaml, which Harbor would read as a job config). check_inputs checks an own-work suite itself."""
     if not isinstance(value, str) or not value or ":" in value or value.startswith("/") or "\\" in value:
         return [f"eval_suite {value!r} is a relative path from evals/harbor, with no scheme"]
-    if value != posixpath.normpath(value):
-        # The gate's slot (gate.py) matches the suite string exactly, so `./suites/x.yaml` would start a slot with no baseline.
-        return [f"eval_suite {value!r} isn't written plainly: write {posixpath.normpath(value)!r}, the form the gate's slot matches"]
     resolved = posixpath.normpath(posixpath.join(CODE_DIR, value))
+    if value != (plain := posixpath.relpath(resolved, CODE_DIR)):
+        # The gate's slot (gate.py) matches the suite string exactly, so `./suites/x.yaml` or `../harbor/suites/x.yaml` would start a
+        # slot with no baseline: only the shortest path from evals/harbor names a suite.
+        return [f"eval_suite {value!r} isn't written plainly: write {plain!r}, the form the gate's slot matches"]
     parts = resolved.split("/")
     release_suite = any(resolved.startswith(r) for r in SUITE_ROOTS) and resolved.endswith(".yaml") \
         and not resolved.endswith(".profile.yaml")
