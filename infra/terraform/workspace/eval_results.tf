@@ -821,3 +821,122 @@ resource "databricks_grant" "harbor_trial_sessions_readers" {
   principal  = each.key
   privileges = ["SELECT"]
 }
+
+# Customer example sessions registered for benchmark derivation (S2, evals/harbor/cap_harbor/session_intake.py). Mutable (not append-only)
+# so adoption timestamps and on-demand / 30-day-retention deletes update rows in place (clearing notes and source_session_id to NULL).
+# Owned by cap-ci (catalog admin holds MANAGE); granted to cap-eval only — never cap-trial, eval_readers, session_reviewers, or transcript_readers.
+resource "databricks_sql_table" "benchmark_examples" {
+  catalog_name       = local.kit.catalog
+  schema_name        = "cap_evals"
+  name               = "benchmark_examples"
+  table_type         = "MANAGED"
+  data_source_format = "DELTA"
+  warehouse_id       = local.kit.warehouse_id
+  comment            = "Registry of normalized example sessions stored in cap_evals.benchmark_sessions (S2). Mutable for adoption and delete; catalog admins and cap-eval only."
+
+  column {
+    name     = "example_id"
+    type     = "string"
+    nullable = false
+    comment  = "Stable slug ([a-z0-9][a-z0-9_-]{0,63}) matching the subdirectory in cap_evals.benchmark_sessions."
+  }
+  column {
+    name     = "source_kind"
+    type     = "string"
+    nullable = false
+    comment  = "Intake source: claude_code, codex, mlflow, agent_turns, or session_review."
+  }
+  column {
+    name    = "source_session_id"
+    type    = "string"
+    comment = "Original session or trace ID; cleared to NULL on delete."
+  }
+  column {
+    name    = "harness"
+    type    = "string"
+    comment = "Agent name from the normalized ATIF trajectory."
+  }
+  column {
+    name     = "label"
+    type     = "string"
+    nullable = false
+    comment  = "Admin label: good, bad, or partly."
+  }
+  column {
+    name    = "suite_goal"
+    type    = "string"
+    comment = "Benchmark goal or target suite this example supports."
+  }
+  column {
+    name    = "work_type"
+    type    = "string"
+    comment = "Optional suite profile work type."
+  }
+  column {
+    name    = "notes"
+    type    = "string"
+    comment = "Admin free-text notes (credential-redacted on write; cleared to NULL on delete)."
+  }
+  column {
+    name     = "volume_path"
+    type     = "string"
+    nullable = false
+    comment  = "Directory path in cap_evals.benchmark_sessions holding trajectory.json and metadata.json."
+  }
+  column {
+    name     = "trajectory_sha256"
+    type     = "string"
+    nullable = false
+    comment  = "SHA-256 of the stored credential-redacted trajectory.json."
+  }
+  column {
+    name    = "step_count"
+    type    = "bigint"
+    comment = "Number of ATIF steps in the stored trajectory."
+  }
+  column {
+    name     = "created_at"
+    type     = "timestamp"
+    nullable = false
+  }
+  column {
+    name    = "created_by"
+    type    = "string"
+    comment = "Principal that registered the example."
+  }
+  column {
+    name    = "adopted_at"
+    type    = "timestamp"
+    comment = "When a benchmark derived from this example was adopted; starts the 30-day retention clock."
+  }
+  column {
+    name    = "retention_expires_at"
+    type    = "timestamp"
+    comment = "adopted_at + 30 days; active rows past this timestamp are eligible for retention purge."
+  }
+  column {
+    name     = "active"
+    type     = "boolean"
+    nullable = false
+    comment  = "True while the example's files exist in benchmark_sessions; false after delete or retention purge."
+  }
+  column {
+    name = "deleted_at"
+    type = "timestamp"
+  }
+  column {
+    name = "deleted_by"
+    type = "string"
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+  depends_on = [databricks_grant.evals_ci]
+}
+
+resource "databricks_grant" "benchmark_examples_eval" {
+  table      = databricks_sql_table.benchmark_examples.id
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["SELECT", "MODIFY"]
+}
