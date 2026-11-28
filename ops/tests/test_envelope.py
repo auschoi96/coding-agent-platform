@@ -140,3 +140,21 @@ def test_the_workspace_terraform_reads_only_side_effect_free_data_sources():
 
     found = {m for p in (REPO / "infra/terraform/workspace").rglob("*.tf") for m in re.findall(r'^data "([^"]+)"', p.read_text(), re.M)}
     assert found <= {"databricks_app", "databricks_group", "databricks_service_principal"}, found
+
+
+# ---- #255's rule: the approvals table only ever created ----
+
+@pytest.mark.parametrize("action, refused", [("create", False), ("update", True), ("replace", True), ("delete", True), ("forget", True)])
+def test_the_approvals_table_is_only_ever_created(env, action, refused):
+    step = made(env, stages={**STAGES, "terraform": [("databricks_sql_table.change_approvals", action), ("databricks_grant.g", "update")]})
+    found = env.create_only_problems(step)
+    assert bool(found) == refused, found
+    if refused:
+        assert found == [f"the envelope would {action} databricks_sql_table.change_approvals, which is create-only: it would ALTER the "
+                         "approvals table, and every approval after it would be refused"]
+
+
+def test_other_addresses_and_stages_never_trip_the_create_only_rule(env):
+    step = made(env, stages={**STAGES, "core": [("databricks_sql_table.change_approvals", "update")],
+                             "terraform": [("databricks_sql_table.change_approvals_v2", "update")]})
+    assert env.create_only_problems(step) == []

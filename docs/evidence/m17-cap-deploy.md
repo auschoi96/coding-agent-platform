@@ -2562,3 +2562,151 @@ yet.
   - checks that its hash is the approval row's `envelope_sha256`, and that its release, base and tree are the apply's own;
   - plans each stage and refuses any `outside` pair before that stage writes;
 - **#255's rule:** refuse an envelope with anything but a create on `databricks_sql_table.change_approvals`.
+
+## PR-2b-3a: cap-deploy's apply mode, approvals-table mode, and the table pin (2026-11-28; the owner's GO on 2b-3's mechanics)
+**Claim:** cap-deploy applies an approved change set, every stage held to its approved envelope, then the inputs and the record,
+last. An install from before 2b-1b gets its approvals table alone. Every install pins the table the approvals are read from. Nothing is
+proved in a workspace yet: the notebook's modes that start these runs are 2b-3b's, and the proofs wait for Austin.
+
+**The Job's arguments** (the owner's item 1; the notebook writes them in 2b-3b):
+- `--change-id={{job.parameters.change}}` and `--plan-run={{job.parameters.plan_run}}` (empty by default, so no value);
+- `--approvers-group <SCIM id>` as a literal in the task's argv;
+- **the checks, before any path is built** (the owner):
+  - the change id is change.json's own rule (`changes.CHANGE_ID`);
+  - the run and the group are ASCII digits;
+  - cap-deploy builds the drafts path itself;
+- **the binding:**
+  - `--approvers-group` is in `JOB_BOUND`, so a run-now can't swap it;
+  - `job_run_check` covers every write mode, and compares the run's `change` and `plan_run` with the process's when the Job has
+    them.
+
+**Apply mode** (`--mode apply`, every stage, only as a run of the Job). Before any stage:
+1. **The record:** a finished install of this environment that pins the approvals table. Without the pin, it points to the notebook's
+   approvals-table. If the record already names this change on this release, the run does nothing (a re-run after success).
+2. **The change:** checked as plan mode checks it, against the applied inputs.
+3. **The plan run, checked before its envelope is read** (the owner):
+   - this Job's run, TERMINATED SUCCESS, with job_parameters mode=plan and change=<id>, one task, its log not cut short;
+   - its `start` step on this release in plan mode;
+   - exactly one `envelope` step.
+4. **The envelope:** `verify`, `complete`, `create_only_problems` (#255's rule), and its release, base and tree equal to this apply's.
+   The run supplies only the pairs the approved hash binds.
+5. **The approval** (`approvals.check`, as cap-ci): its row binds the change, the base, the tree and the envelope's hash, and is
+   checked against the record's pinned table and the bound group. A failed read is refused by its class. It's read on the
+   *installed* kit.yaml's warehouse, so a change never picks the warehouse its own approval is read on (the verifier).
+
+Then the stages, as bootstrap runs them, with one difference: each plan must hold only what the envelope holds for that stage,
+whatever the action (`envelope.outside`), or the run stops before that stage writes.
+- An approved update, delete or replace is applied; it was signed.
+- **Terraform's retry:** it allows creates, or a replace of what this run created (its own tainted object), at the first plan's
+  creates. The final plan must be empty. An approved update the failed first apply left undone stops the stage, which fails closed:
+  a re-run goes on.
+- catalog_access adds the USE_CATALOG that's missing.
+- **The admin app isn't checked here** (bootstrap's `app_ready`), by the plan keeper's call. A stopped app would fail every apply after
+  admin's stage had written, with a fix text a finished install refuses, and it wouldn't catch an upgrade's stale code either.
+- A stage that already applied plans less and goes on.
+- If the record already names this change on this release, the run says so and does nothing: nothing is planned, checked or written
+  again.
+
+**The writes, in order:**
+1. the stages;
+2. the inputs (`write_inputs`), to `cap_ops/inputs/<env>/<digest>.partial-<run>/`, read back by `applied_inputs`' own rules (now
+   `inputs_folder`), then renamed to `<digest>/`. A `<digest>/` that already reads back as this tree is reused; one that doesn't stops
+   the run before the record, and so does a leftover partial;
+3. the record, last (`applied_record`). It's read again first and must still be the one the run started from. It moves to the tree's
+   release and commit, with `inputs_digest`, `applied_change` and `applied_at`.
+
+**approvals-table mode** (the owner's answer 1; Job-only, `--approvers-group` bound, no `--stages`):
+- **What it plans:** on a finished install with no pin, Terraform alone, with `-target` on exactly the approvals table,
+  `databricks_grant.change_approvals` and `databricks_grant.approvers_obs`. The plan must hold only their creates, and nothing at any
+  other address, even one a target pulls in.
+- **Then:** it applies, re-plans to nothing, and gives the group `cap-approvers-<workspace_id>-<env>` its add-only USE_CATALOG.
+- **The pin:** the table is read back. `table_problems` and `history_problems` must accept it, and only then is it pinned. The
+  record's release stays the installed one, and the next change, approved, moves it.
+- **Why `-target` here and nowhere else:** such an install's release has no approvals table, and only an apply can create one. The
+  alternative is the reinstall the owner ruled out. It's an exception for this one migration.
+- **On a pinned install,** it does nothing.
+
+**The pin:**
+- bootstrap pins the table's Unity Catalog ID after its Terraform stage (`pin_table`);
+- a record that pins another table stops the run: a recreated table is re-pinned by a person, with the notebook's repin (2b-3b),
+  never by a run;
+- **the record's new optional fields:** `approvals_table_id` (a UC table ID), `applied_change` (a change id), `applied_at` (a time).
+  read_record checks each.
+- kit.yaml's top-level `warehouse_id` and `workspace_id` now come from `modules/bundle-vars` through `module_values`' console
+  expression. The old-path fixture's console stdin changed only by those two keys; it was regenerated from this code, for the
+  reviewers to see.
+
+**Tests:**
+- **`test_deploy_apply.py`, 54:**
+  - the approved change applied (its approval asked with the right binding, the stage deployed, Terraform applied, the inputs read
+    back, the record moved, the checks before any stage, the record last);
+  - already applied;
+  - 3 records that can't be applied;
+  - no approval, and an approval that can't be read;
+  - 14 plan runs that aren't the approved one (none reads the approval);
+  - 4 envelopes that can't be applied, and another base or tree;
+  - a bundle's or Terraform's plan beyond the envelope (nothing written);
+  - an approved update and delete applied;
+  - a stage that already applied;
+  - inputs reused, and a digest folder holding something else (no record written);
+  - a record changed during the apply;
+  - 3 missing and 5 malformed parameters;
+  - a Job spec with another group;
+  - run parameters that aren't the process's;
+  - not a Job run;
+  - a path beside an id, and a plan run outside apply;
+  - every stage required;
+  - **approvals-table:** the targets, the pin, the release left, the group's USE_CATALOG, 2 extras and an update refused, a pinned
+    install, a table the checks wouldn't accept, and no stages;
+  - a bootstrap never moving a pin.
+- **`test_envelope.py`, 7 new:** the create-only rule over 5 actions, and other addresses and stages.
+- **The existing tests follow:**
+  - a first bootstrap's record now has 3 writes (started, the pin, finished);
+  - the test records pin a table by default, so the other tests keep their write counts;
+  - the fake answers UC `tables/get`, and the Jobs fake knows plan runs and their output;
+  - the messages for an unknown mode and a change outside plan or apply changed.
+
+**Mutants: 36 of 36 killed:**
+- the Job-only check, the bound group, the run's parameters;
+- each plan-run check, `verify`, `complete`, the create-only rule, this apply's base;
+- no approval passing, the approval never asked, the pin not required, a change applied again;
+- each stage's subset check;
+- the inputs not reused, no rename, the record before the inputs, the record not re-read, the change unnamed;
+- approvals-table's targets, its refusal of other changes and of an update, its group, the table unchecked;
+- a pin moved, no bootstrap pin;
+- the id and group unchecked, every stage not required;
+- the create-only rule off.
+
+Three survived at first, each closed by a test: a run with two tasks, two envelopes, and an update the later create-only check also
+refused, so the test now names approvals-table's own message.
+
+**Not proved in a workspace (2b-4, with 2b-3b's notebook modes):**
+- a Job run reading another run's output as cap-ci;
+- `VERSION AS OF` on the warehouse;
+- the volume's rename on UC volumes' FUSE;
+- `-target` on a real older install (harness-sandbox-test's, release d7e7361).
+
+**Limits:**
+- **The admin app's code doesn't redeploy on apply.** CI runs `bundle run cap_admin` after a deploy; apply doesn't, so an upgrade
+  leaves the command center on the old code. `bundle run` is a write the envelope can't hold, so it's an open decision for the owner,
+  before 2b-4's v4 upgrade proof (plan.md);
+- **What the envelope binds only through the release or the tree:**
+  - a bundle stage with no resource changes deploys nothing, so file-only changes don't sync;
+  - the artifacts a bundle uploads;
+  - catalog_access's USE_CATALOG;
+  - the inputs and record writes;
+- **A terminal `run-now` can start apply or approvals-table** without the notebook's word, as with remove. The word guards the notebook
+  only. Apply still needs the approval, and approvals-table its exact plan;
+- **The rename on Volumes is unproven** (2b-4):
+  - a half-renamed `<digest>/` stops later runs before the record, which fails closed but needs a manual delete of the folder;
+  - a Job repair reuses the run ID, so it meets its own `.partial-<run>` and stops, naming it: delete it, then repair;
+- **`-target` pulls in dependencies** (for example `databricks_grant.obs_ci` through `depends_on`). Any change there is refused. The
+  real test is 2b-4's run on harness-sandbox-test's install of `d7e7361`;
+- a stage's plan beyond the envelope stops the run, and only a new plan and approval go on: the same approval meets the same pair
+  again.
+
+**The notebook reads the new record fields** (the verifier's H1). Without this, reopen would refuse a partial install's record once a
+bootstrap had pinned it:
+- `cap_deploys_record` takes `approvals_table_id`, `applied_change` and `applied_at` with `read_record`'s own checks. A test runs 9
+  cases through both and keeps the constants and patterns equal;
+- reopen re-points a started, pinned record, and keeps its pin.

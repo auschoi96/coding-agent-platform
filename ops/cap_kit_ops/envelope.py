@@ -93,6 +93,16 @@ def complete(step: dict) -> bool:
     return set(step.get("stages") or {}) == set(STAGES)
 
 
+APPROVALS_TABLE = "databricks_sql_table.change_approvals"  # create-only (#255): any other action would ALTER it, which approvals.py refuses
+
+
+def create_only_problems(step: dict) -> list[str]:
+    """#255's rule on an envelope: the approvals table only ever created. Approve mode never shows an envelope that would do more, and
+    apply mode never takes one."""
+    return [f"the envelope would {action} {key}, which is create-only: it would ALTER the approvals table, and every approval after it "
+            "would be refused" for key, action in pairs_of(step, "terraform") or [] if key == APPROVALS_TABLE and action != "create"]
+
+
 def outside(step: dict, stage: str, planned: list[tuple[str, str]]) -> list[str]:
     """The subset check: each of a stage's planned pairs that the envelope doesn't hold, as "<action> <key>", sorted. A stage the envelope
     doesn't list holds nothing, so every change it plans is outside. [] means the plan is inside the envelope."""
