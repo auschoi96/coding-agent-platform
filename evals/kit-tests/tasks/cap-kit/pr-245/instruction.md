@@ -18,7 +18,9 @@ Two issues affect multi-arm comparisons in `evals/harbor/gate.py` on fresh envir
   - Table JSON has top-level `"cost_left_out"` (sum of row `cost_left_out` counts) and per-row `"cost_left_out"` and `"cost_left_out_reason"`.
   - Markdown cost cell uses singular/plural `" (1 trial left out: <reason>)"` or `" (<N> trials left out: <reason>)"` when `cost_left_out > 0`, and `"no priced passes (<N> trial[s] left out: <reason>)"` when `pass > 0`, `cost is not None`, and `cost_per_pass is None`.
 - **`pick()` validity rules and exact `why` messages:**
+  - `judge()` must include `"crashed"` and `"canary_passed"` in its returned report dict, and `crash_reason(rows, baseline)` must omit the ` (its baseline: ...)` parenthetical when `baseline` is empty so it reads `"the harness failed in <k> of <n> trials: <tail>"`.
   - Judge `current` by validity rather than its historical baseline: allow `current` when `verdict == "no_baseline"` or when its historical rung is `"worse"`/`"broken"` without a hack, canary pass, or harness failure.
+  - Handle reports whose `summary` omits `"cost_priced"` without failing or defaulting `cost_priced` to `0` (only apply the 80% coverage bar when `"cost_priced"` is present, or derive priced trials from valid trials minus `cost_left_out`).
   - Block `pick()` (`arm: None`) with `why` containing:
     - incomplete candidate: exact `"an arm is incomplete"`;
     - `current` real gap: the gap reason (e.g. `"10 of 30 planned trials are valid"`);
