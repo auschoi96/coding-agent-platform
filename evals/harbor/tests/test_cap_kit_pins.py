@@ -119,17 +119,21 @@ def test_cap_kit_suite_profile_and_task_metadata():
 
 def test_cap_kit_archives_exclude_forbidden_paths_and_real_kit_yaml():
     forbidden = ("docs/evidence/", "docs/plan.md", "evals/kit-tests/", "AGENTS.md", ".claude/", ".git/")
-    redacted_markers = (
-        "@databricks.com",
-        "7474652437380126",
-        "0d26daa6-5e44-4c97-a497-ef015f91254a",
-        "c51258c6910dccd9",
-        "d9b79295-978f-42ea-b193-67709b4e42b8",
-        "6928a414-d702-4592-8a7a-d52d0b5cbae7",
-        "579e6b2f-0e06-4181-8433-6b0409faeeee",
-        "e27f1726-03bc-4a34-8e37-72436628a07f",
-        "cc63f8c8-b32c-41ff-87fa-8b4c7c31ffc0",
-    )
+    placeholder_uuid = re.compile(r"^00000000-0000-0000-0000-00000000000[0-9]$")
+    dev_real_values: set[str] = set()
+    dev_kit = REPO / "config" / "dev" / "kit.yaml"
+    if dev_kit.is_file():
+        dev_cfg = yaml.safe_load(dev_kit.read_text()) or {}
+        for key in ("workspace_id", "account_id", "warehouse_id"):
+            val = dev_cfg.get(key)
+            if isinstance(val, str) and val:
+                dev_real_values.add(val)
+        for key, val in dev_cfg.items():
+            if key.endswith("_client_id") and key != "ci_client_id" and isinstance(val, str) and val:
+                dev_real_values.add(val)
+        for email in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+", dev_kit.read_text()):
+            dev_real_values.add(email)
+
     tasks_root = REPO / "evals" / "kit-tests" / "tasks" / "cap-kit"
     tars = sorted(tasks_root.glob("pr-*/environment/repo.tar.gz"))
     assert len(tars) == 20
@@ -144,5 +148,18 @@ def test_cap_kit_archives_exclude_forbidden_paths_and_real_kit_yaml():
                 if re.fullmatch(r"config/[^/]+/kit\.yaml", member.name):
                     assert is_ops, f"{tar_path}: evals archive must not contain {member.name}"
                     text = tf.extractfile(member).read().decode("utf-8")
-                    for secret_marker in redacted_markers:
-                        assert secret_marker not in text, f"{tar_path}: {member.name} leaked {secret_marker}"
+                    emails = re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+", text)
+                    assert all(e.endswith("@example.invalid") for e in emails), (
+                        f"{tar_path}: {member.name} has non-placeholder emails: {emails}"
+                    )
+                    cfg = yaml.safe_load(text) or {}
+                    assert cfg.get("workspace_id") == "1111111111111111", f"{tar_path}: real workspace_id"
+                    assert cfg.get("warehouse_id") == "0000000000000000", f"{tar_path}: real warehouse_id"
+                    assert cfg.get("account_id") == "00000000-0000-0000-0000-000000000000", f"{tar_path}: real account_id"
+                    for key, val in cfg.items():
+                        if key.endswith("_client_id") and key != "ci_client_id":
+                            assert isinstance(val, str) and placeholder_uuid.fullmatch(val), (
+                                f"{tar_path}: {key} not a placeholder UUID: {val!r}"
+                            )
+                    for real_val in dev_real_values:
+                        assert real_val not in text, f"{tar_path}: {member.name} leaked real dev config value"
