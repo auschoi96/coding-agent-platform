@@ -84,7 +84,7 @@ class Workspace:
     def __init__(self, root: Path, admin=True, schema_owner=None, volume_owner=None, account=ACCOUNT, well_known=None):
         self.root, self.writes = root, []
         self.owners = {f"{CATALOG}.cap_ops": schema_owner} if schema_owner else {}
-        self.volume_owner = volume_owner
+        self.volume_owners = {} if volume_owner is None else {bootstrap.VOLUME: volume_owner}  # each cap_ops volume's, by name
         groups = [SimpleNamespace(display="admins")] if admin else [SimpleNamespace(display="users")]
         self.config = SimpleNamespace(host="https://ws.example.invalid", account_id=account)
         self.get_workspace_id = lambda: 1234
@@ -254,14 +254,14 @@ class Workspace:
         self.owners[f"{catalog_name}.{name}"] = ADMIN
 
     def volume(self, name):
-        if self.volume_owner is None:
+        if name.split(".")[-1] not in self.volume_owners:
             raise NotFound(name)
-        return SimpleNamespace(owner=self.volume_owner)
+        return SimpleNamespace(owner=self.volume_owners[name.split(".")[-1]])
 
     def create_volume(self, catalog_name, schema_name, name, volume_type, comment):
         assert volume_type == bootstrap.VolumeType.MANAGED
         self.writes.append(("volume", f"{catalog_name}.{schema_name}.{name}"))
-        self.volume_owner = ADMIN
+        self.volume_owners[name] = ADMIN
         (self.root / catalog_name / schema_name / name).mkdir(parents=True)
 
     def add_sp(self, name, manager=ADMIN):
@@ -386,6 +386,8 @@ class Workspace:
             securable, full = found.groups()
             if securable == "table" and full not in self.known_tables:
                 raise NotFound(f"no table {full}")
+            if securable == "volume" and full.split(".")[-1] not in self.volume_owners:
+                raise NotFound(f"no volume {full}")
             have = sorted(self.effective(securable, full, query["principal"]))
             return {"privilege_assignments": [{"principal": "account users", "privileges": [{"privilege": p} for p in have]}]}
         if path == "/.well-known/databricks-config":
@@ -393,6 +395,8 @@ class Workspace:
                 raise NotFound(path)
             return {"account_id": self.well_known, "workspace_id": "1"}
         securable, full = re.fullmatch(r"/api/2.1/unity-catalog/permissions/(\w+)/(.+)", path).groups()
+        if securable == "volume" and full.split(".")[-1] not in self.volume_owners:  # a securable that isn't there
+            raise NotFound(f"no volume {full}")
         if method == "GET":
             have = sorted(self.grants.get((securable, full, query["principal"]), set()))
             return {"privilege_assignments": [{"principal": query["principal"], "privileges": have}] if have else []}
@@ -581,8 +585,50 @@ def test_check_only_reads(ws):
 
 def test_prepare_makes_the_volume_and_asks_for_the_anchor(ws):
     out, results = run(ws)
-    assert ws.writes == [("schema", f"{CATALOG}.cap_ops"), ("volume", f"{CATALOG}.cap_ops.releases")]
-    assert results["schema"] == results["volume"] == "DONE" and results["release"] == "TODO"
+    assert ws.writes == [("schema", f"{CATALOG}.cap_ops"), ("volume", f"{CATALOG}.cap_ops.releases"), ("volume", f"{CATALOG}.cap_ops.inputs"),
+                         ("volume", f"{CATALOG}.cap_ops.changes")]
+    assert results["schema"] == results["volume"] == results["inputs volume"] == results["changes volume"] == "DONE"
+    assert results["release"] == "TODO"
+
+
+def test_check_names_the_inputs_and_changes_volumes_prepare_would_make(tmp_path):
+    """An install from before PR-10d has only releases: check says TODO for the other two, and grants nothing on them."""
+    ws = Workspace(tmp_path / "Volumes", schema_owner=ADMIN, volume_owner=ADMIN)
+    (ws.root / CATALOG / "cap_ops" / "releases").mkdir(parents=True)
+    out, results = run(ws, mode="check")
+    assert results["volume"] == "ALREADY" and results["inputs volume"] == results["changes volume"] == "TODO" and ws.writes == []
+
+
+def test_check_on_an_install_from_before_10d_grants_nothing_on_the_volumes_it_lacks(ws, kit):
+    """A prepared install, then the two volumes PR-10d added taken away: check reaches the grant step, says TODO for each volume and
+    skips its grant, rather than stopping on a volume that isn't there."""
+    prepared(ws, kit)
+    for name in (bootstrap.INPUTS_VOLUME, bootstrap.CHANGES_VOLUME):
+        del ws.volume_owners[name]
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert results["inputs volume"] == results["changes volume"] == "TODO" and results["grant volume"] == "ALREADY"
+    assert "grant inputs volume" not in results and "grant changes volume" not in results and "stopped" not in results
+
+
+def test_every_volume_prepare_makes_is_named_in_what_removal_leaves():
+    """REMOVAL_LEAVES, the kit-admin skill's removal line and the README's prepare step name exactly prepare's volumes (the owner's
+    addition): each phrase is built from KIT_VOLUMES, so a volume added, dropped or renamed fails it."""
+    first, *rest = bootstrap.KIT_VOLUMES
+    assert f"cap_ops with its volumes {', '.join([first, *rest[:-1]])} and {rest[-1]}" in bootstrap.REMOVAL_LEAVES
+    ticked = [f"`{n}`" for n in bootstrap.KIT_VOLUMES]
+    install = (REPO / ".agents/skills/kit-admin/install.md").read_text()
+    assert f"`cap_ops` with its volumes {', '.join(ticked[:-1])} and {ticked[-1]}" in install
+    readme = (REPO / "README.md").read_text()
+    assert f"`<catalog>.cap_ops.{first}` (with {' and '.join(ticked[1:])} beside it" in readme
+
+
+@pytest.mark.parametrize("digest, ok", [(None, True), ("a" * 64, True), ("A" * 64, False), ("", False), (7, False)])
+def test_cap_deploys_record_takes_an_inputs_digest(digest, ok):
+    record = {"environment": "prod", "release": "b" * 64, "commit": "c" * 40, "status": "finished", "started_at": "t",
+              "finished_at": "t"}
+    if digest is not None:
+        record[bootstrap.INPUTS_DIGEST] = digest
+    assert bootstrap.cap_deploys_record(record) is ok
 
 
 def test_prepare_stores_the_checked_release_and_the_wheel_built_from_it(ws, kit):
@@ -635,7 +681,7 @@ def test_the_release_is_found_by_its_content_and_its_anchor_is_never_shown(ws, k
     assert results["release"] == "TODO"
     assert kit["anchor"] not in capsys.readouterr().out + repr(out)  # the admin types the release page's anchor, not ours
     out, results = run(ws, release=kit["anchor"], source=notebook(kit))
-    assert results["release"] == "OK" and "whatever-name.zip" in out["rows"][4]["detail"]
+    assert results["release"] == "OK" and "whatever-name.zip" in next(r["detail"] for r in out["rows"] if r["step"] == "release")
 
 
 def test_an_anchor_that_isnt_one_stops(ws, kit):
@@ -863,6 +909,8 @@ def test_prepare_makes_the_identities_and_their_access_and_records_them(ws, kit)
     assert ws.grants[("schema", f"{CATALOG}.cap_secrets", ev)] == {"USE_SCHEMA"}
     assert ws.grants[("secret", f"{CATALOG}.cap_secrets.cap_trial_oauth", ev)] == {"READ_SECRET"}
     assert ws.grants[("volume", f"{CATALOG}.cap_ops.releases", ci)] == {"READ_VOLUME"}
+    assert ws.grants[("volume", f"{CATALOG}.cap_ops.inputs", ci)] == {"READ_VOLUME", "WRITE_VOLUME"}  # apply mode writes it (PR-2b)
+    assert ws.grants[("volume", f"{CATALOG}.cap_ops.changes", ci)] == {"READ_VOLUME"}
     assert ("schema", f"{CATALOG}.cap_secrets") in ws.writes
     trial = ws.sps["cap-trial"][0]
     assert ws.stored_values == {f"{CATALOG}.cap_secrets.cap_trial_oauth": SECRET}
@@ -2641,7 +2689,8 @@ def test_reopen_writes_the_record_cap_deploy_reads(kit):
     deploy = kit["deploy"]
     assert bootstrap.INSTALL_RECORD_FIELDS == deploy.RECORD_FIELDS
     assert (bootstrap.REOPENED, bootstrap.REOPEN_ENTRY) == (deploy.REOPENED, deploy.REOPEN_ENTRY)
-    assert bootstrap.TF_APPLY == deploy.TF_APPLY and deploy.RECORD_OPTIONAL == {bootstrap.REOPENED, bootstrap.TF_APPLY}
+    assert bootstrap.TF_APPLY == deploy.TF_APPLY and deploy.RECORD_OPTIONAL == {bootstrap.REOPENED, bootstrap.TF_APPLY,
+                                                                                 bootstrap.INPUTS_DIGEST}
     assert "reopen" in bootstrap.MODES
 
 

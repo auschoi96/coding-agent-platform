@@ -19,6 +19,8 @@ on:
       - "skills/**"
       - "docs/prerequisites.md"
       - "docs/quickstart.md"
+      - "README.md"
+      - ".agents/skills/kit-admin/install.md"
       - "config/dev/**"
       - ".github/workflows/*.yml"
   push:
@@ -37,6 +39,8 @@ on:
       - "skills/**"
       - "docs/prerequisites.md"
       - "docs/quickstart.md"
+      - "README.md"
+      - ".agents/skills/kit-admin/install.md"
       - "config/dev/**"
       - ".github/workflows/*.yml"
   workflow_dispatch:

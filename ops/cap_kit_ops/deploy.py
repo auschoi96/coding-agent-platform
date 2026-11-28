@@ -116,7 +116,14 @@ REOPENED, REOPEN_ENTRY = "reopened_from", {"release", "commit", "at", "by"}
 # When bootstrap first started a Terraform apply for this install (null until then; absent in a record from before cap-deploy kept it).
 # remove mode reads it to tell a Terraform state never written, which it skips, from one lost after an apply, which it stops on.
 TF_APPLY = "terraform_apply_started_at"
-RECORD_OPTIONAL = {REOPENED, TF_APPLY}
+# The applied inputs' digest (PR-10d): absent until apply mode's first apply (PR-2b), which writes the folder it names. Without it the
+# environment's inputs are version 0, the --config folder the bootstrap wrote (the owner's decision).
+INPUTS_DIGEST = "inputs_digest"
+RECORD_OPTIONAL = {REOPENED, TF_APPLY, INPUTS_DIGEST}
+# The bootstrap's cap_ops volumes cap-deploy reads (ops/bootstrap.py KIT_VOLUMES; a test keeps them equal): the applied inputs, one
+# immutable folder per digest, and the drafted change sets. VOLUMES is where the Job sees Unity Catalog volumes.
+VOLUMES = Path("/Volumes")
+OPS_SCHEMA, INPUTS_VOLUME, CHANGES_VOLUME = "cap_ops", "inputs", "changes"
 MODULE = "infra/terraform/workspace/modules/bundle-vars"
 TERRAFORM = "infra/terraform/workspace"
 TFSTATE_ENDPOINT = "projects/cap-tfstate/branches/production/endpoints/primary"  # bundles/core/resources/tfstate.yml
@@ -335,7 +342,63 @@ def parse_yaml(files: dict[str, bytes], work: Path, env: dict[str, str], runner)
             for i, key in enumerate(keys)}
 
 
-def planned_change(a, kit: Path, record: dict | None, record_at: str | None, work: Path, env: dict[str, str], runner) -> None:
+def applied_inputs(record: dict, env: str, catalog: str, config: Path) -> dict:
+    """The environment's applied inputs tree (PR-10d). With the record's inputs_digest: the immutable folder
+    <VOLUMES>/<catalog>/cap_ops/inputs/<env>/<digest>/ apply mode wrote, read as --verify-release reads a release (the owner's rule):
+    its INPUTS a regular file whose SHA-256 is the digest the folder is named by, every line checked, every listed file a regular one
+    at an input path inside the folder matching its SHA-256, no link anywhere and nothing unlisted, and the four config inputs among
+    them. Without one: version 0, --config's four files (put at config/<env>/ already)."""
+    import os
+
+    digest = record.get(INPUTS_DIGEST)
+    if digest is None:
+        return {f"config/{env}/{name}": ("100644", (config / name).read_bytes()) for name in INPUTS}
+    folder = VOLUMES / catalog / OPS_SCHEMA / INPUTS_VOLUME / env / digest
+    where, listing = f"the applied inputs {folder}", build_wheel.INPUTS_FILE
+    try:
+        if folder.is_symlink() or not folder.is_dir():
+            refuse(f"{where} isn't a folder: the record's {INPUTS_DIGEST} names inputs no apply wrote")
+        if (folder / listing).is_symlink() or not (folder / listing).is_file():
+            refuse(f"{where}/{listing} isn't a regular file")
+        if hashlib.sha256((folder / listing).read_bytes()).hexdigest() != digest:
+            refuse(f"{where}: its {listing} isn't the record's {INPUTS_DIGEST} {digest[:12]}: not what was applied, or changed since")
+        root, tree = folder.resolve(), {}
+        for path, executable, sha in build_wheel.read_manifest(folder, listing):
+            if changes.root_of(path, env) is None:
+                refuse(f"{where}: {listing} lists {path}, which isn't an input path for {env}")
+            if executable and changes.root_of(path, env) != "tasks":
+                refuse(f"{where}: {listing} lists {path} executable, which only a task's own scripts are")
+            tree[path] = ("100755" if executable else "100644", build_wheel.checked_file(folder, root, path, sha, listing))
+        if changes.digest(tree) != digest:  # the tree as read gives the record's digest, end to end (the verifier, #252)
+            refuse(f"{where}: what it holds doesn't give the record's {INPUTS_DIGEST} {digest[:12]}")
+
+        def unreadable(error: OSError):  # verify_release's rule: a folder the walk can't list would be skipped, unchecked
+            refuse(f"{where}: {error.filename} can't be listed ({error.strerror or error}): every folder of the applied inputs must be "
+                   "readable")
+        parents = {"/".join(p.split("/")[:i]) for p in [*tree, listing] for i in range(1, p.count("/") + 1)}
+        present = set()
+        for top, dirs, files in os.walk(folder, onerror=unreadable):  # a link to a folder is listed in dirs and never followed
+            for name in dirs + files:
+                item, rel = Path(top) / name, (Path(top) / name).relative_to(folder).as_posix()
+                if item.is_symlink():
+                    refuse(f"{where}: {rel} is a link")
+                if name in dirs and rel not in parents:
+                    refuse(f"{where} holds a folder its {listing} lists nothing in: {rel!r}")
+                if name in files:
+                    if not item.is_file():
+                        refuse(f"{where}: {rel} isn't a regular file")
+                    present.add(rel)
+        if extra := sorted(present - set(tree) - {listing}):
+            refuse(f"{where} holds what its {listing} doesn't list: {', '.join(map(repr, extra[:5]))}")
+        if missing := [name for name in INPUTS if f"config/{env}/{name}" not in tree]:
+            refuse(f"{where} lacks config/{env}/{', '.join(missing)}: an environment's inputs hold all four")
+    except OSError as error:
+        refuse(f"{where} can't be read ({type(error).__name__}: {error.strerror or error})")
+    return tree
+
+
+def planned_change(a, kit: Path, record: dict | None, record_at: str | None, catalog: str, work: Path, env: dict[str, str],
+                   runner) -> None:
     """--change in plan mode: the change set checked against the environment's applied inputs and printed as the `change` step (the
     approver's diff), then its config/<env>/ put in place of --config's, which the stages plan with. Refused with every problem named.
     The other inputs (envs/, tasks, skills) and INPUTS, their manifest, are written into the release folder too (PR-10c), so the evals
@@ -345,13 +408,20 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, wor
     if record is None or record["status"] != "finished" or record["environment"] != a.env:
         found = "none" if record is None else f"{record['environment']}'s, {record['status']}"
         refuse(f"--change plans a change to a finished install, and {record_at}'s record is {found}: run the install first")
+    if not catalog:
+        refuse(f"--change: config/{a.env}/kit.yaml names no catalog, whose cap_ops volumes hold the drafts and the applied inputs")
+    drafts, given = VOLUMES / catalog / OPS_SCHEMA / CHANGES_VOLUME, Path(a.change)
+    if given.parent != drafts or not changes.CHANGE_ID.fullmatch(given.name):
+        refuse(f"--change {a.change} isn't a drafted change set: it's {drafts}/<id>, the folder named by its change.json id (PR-10d)")
     config = kit / "config" / a.env
     kit_path = f"config/{a.env}/kit.yaml"
-    applied = {f"config/{a.env}/{name}": ("100644", (config / name).read_bytes()) for name in INPUTS}
+    applied = applied_inputs(record, a.env, catalog, config)
     copy_change(a.change, work / "change")
     release_paths = {path for path, _, _ in build_wheel.read_manifest(kit)}
     try:
         change = changes.load_change(work / "change", a.env)
+        if change.id != given.name:
+            refuse(f"--change {a.change}: its change.json id is {change.id!r}, and a change set's folder is named by its id")
         new = changes.apply_change(applied, record["release"], change, a.release, release_paths, env=a.env)
     except changes.ChangeError as error:
         refuse(f"--change {a.change}: {error}")
@@ -1098,6 +1168,8 @@ def read_record(client, path: str) -> dict | None:
     if not isinstance(record, dict) or set(record) - RECORD_OPTIONAL != RECORD_FIELDS or record["status"] not in RECORD_STATUSES:
         refuse(f"{path} isn't an install record cap-deploy wrote: it needs exactly {', '.join(sorted(RECORD_FIELDS))}, with a status of "
                f"{' or '.join(sorted(RECORD_STATUSES))}, and at most {' and '.join(sorted(RECORD_OPTIONAL))}")
+    if INPUTS_DIGEST in record and not (isinstance(record[INPUTS_DIGEST], str) and build_wheel.SHA256.fullmatch(record[INPUTS_DIGEST])):
+        refuse(f"{path}'s {INPUTS_DIGEST} isn't a lowercase hex SHA-256")
     if TF_APPLY in record and not (record[TF_APPLY] is None or isinstance(record[TF_APPLY], str) and record[TF_APPLY]):
         refuse(f"{path}'s {TF_APPLY} isn't a time or null")
     history = record.get(REOPENED)
@@ -1363,8 +1435,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         if a.change is not None:  # the applied inputs passed; the change's are read the same way, and the stages plan with them
             kit_folder = values["vars"].get("core", {}).get("kit_folder")
             record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
-            planned_change(a, kit, read_record(client, record_at) if record_at else None, record_at, work, clean_env(bindir, home, host),
-                           runner)
+            planned_change(a, kit, read_record(client, record_at) if record_at else None, record_at,
+                           values["vars"].get("core", {}).get("catalog"), work, clean_env(bindir, home, host), runner)
             values, ci = checked_values(" after the change")
         target = values["target"]
         if a.mode == "remove" and (target == "dev" or a.env == "dev"):
