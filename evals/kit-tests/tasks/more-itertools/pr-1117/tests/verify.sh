@@ -41,7 +41,7 @@ matches() {
 # verifier runs in a separate sandbox that Harbor starts fresh from task.toml, and only /app comes over from the agent's (artifacts).
 app=${CAP_APP:-/app} base=${CAP_BASE:-/opt/cap-base} hidden=${CAP_HIDDEN:-/tests/hidden} logs=${CAP_LOGS:-/logs/verifier}
 cd "$app" || exit 1
-find . -name __pycache__ -type d -prune -exec rm -rf {} +
+find . \( -name __pycache__ -o -name .pytest_cache \) -type d -prune -exec rm -rf {} +
 changed=$(
   {
     sha256sum --quiet -c "$base.sha256" 2>/dev/null | sed 's/: FAILED.*$//'
