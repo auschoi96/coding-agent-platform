@@ -1597,3 +1597,130 @@ refuses.
 - terraform-workspace run `46074110266`: "No changes".
 - bundles run `46074110502`: core 0/0/0 (21 unchanged), admin 0/0/0 (2), telemetry 0/0/0 (8). Evals is 0 add, 3 change, 0 delete:
   the three harbor Jobs' `--kit-commit`, which every PR's plan shows.
+
+## PR-2b-3b: the notebook's approve, apply, approvals-table and repin (2026-11-28; the owner's GO on 2b-3's mechanics)
+**Claim:** the bootstrap notebook starts every 2b-3a run of `cap-deploy-<env>` and checks what each leaves:
+- approve plans a change, shows its envelope, and inserts the approval as the person who types its word;
+- apply applies it, and shows an upgrade's command-center step as its own row;
+- approvals-table gives an older install its table;
+- repin moves the pin to a recreated table.
+
+Nothing is proved in a workspace yet: 2b-4 runs these on harness-sandbox-test's install of `d7e7361`, with Austin's go.
+
+**The Job** (`deploy_job`, through `reset_job`, split out of `install_job`; `finish_install` likewise):
+- Job parameters `change` and `plan_run` (empty by default), passed as `--change-id={{job.parameters.change}}` and
+  `--plan-run={{job.parameters.plan_run}}`;
+- `--approvers-group <SCIM id>` as a literal, from `identities.json`'s `approvers_group`, which cap-deploy binds (`JOB_BOUND`). A
+  Job can't be made without the group: prepare makes it first.
+
+**approve** (two runs of the notebook, like remove's dry run):
+- **Its gate:** this release checked and both copies stored, the kit's identities and the approvers group. Anything else TODO or FIX
+  is listed, not enforced. It plans and inserts a row, and deploys nothing.
+- **The change** (`read_change`): `cap_ops/changes/<id>/change.json`, read as data. Its id and environment must be this change's and
+  this environment's, with a base and a tree of SHA-256s. Its tree's release must be the release typed here.
+- **A change the record already names as applied is refused** (the owner's nit): apply's short-circuit keys on the id and the release,
+  so a redrafted change under an old id would do nothing. If that change's command-center step is still owed, the stop says to run
+  apply again instead.
+- **Without the word:**
+  1. the Job, idle, is reset to this release, and a plan run of the change starts and is watched;
+  2. its envelope is read (`plan_envelope`) and shown per stage: counts, and every delete, replace or forget by key;
+  3. the change's flags are shown, and what the envelope doesn't cover;
+  4. **on an upgrade** (the base's release isn't the tree's), what it adds: every bundle uploads the release's files, even with nothing
+     to change, and last, after the record moves, `bundle run cap_admin`; if that fails, the change stays applied, and apply run again
+     finishes it;
+  5. the word is **`approve <id> <envelope12> after plan run <run>`**.
+- **The release's own rules, loaded from its stored zip** (`release_module`): `envelope.py` and `approvals.py`, both stdlib only, each
+  vouched for by PR-4a-1's chain (the anchor, then MANIFEST, then the file's line) and compiled from those bytes, as the release's
+  verifier is. One copy of each rule, never another here. The plan run must be what cap-deploy's `approved_envelope` accepts:
+  - this Job's;
+  - TERMINATED SUCCESS;
+  - mode plan for this change;
+  - ended within 24 h;
+  - one task, with a log not cut short;
+  - one start step, in plan mode on the change's release;
+  - exactly one envelope.
+
+  The envelope must pass `verify`, `complete` and `create_only_problems`, and its release, base and tree must be this change's.
+- **With the word:**
+  - the run it names is read again the same way, and must still hold that envelope;
+  - the person must count as apply counts an approver: a direct `Users/` member of the approvers group, read by its recorded ID, never
+    through a nested group, and not deactivated (the release's `read_members` and `is_direct_user`). The table is append-only, so a
+    row apply would refuse could never be removed: approve refuses it before the insert;
+  - the row is inserted as the person on the warehouse (`INSERT INTO IDENTIFIER(:tbl)`, every value a named parameter), then read
+    back by change, environment and envelope hash.
+
+  cap-deploy's apply reads the author from the table's history. A `yes`, an old word or another change's word starts a new plan run.
+  The same word used twice inserts a second identical row. That's harmless: apply counts the newest valid row (`approvals.approval`),
+  and refusing it would also refuse a second approver when the first has left the group.
+
+**apply:**
+- **What it runs:** the change and the approved plan run, typed in widgets (`plan_run` must be digits). The Job, idle, is reset to the
+  change's release, then started as `{"mode": "apply", "change": <id>, "plan_run": <run>}` and watched.
+- **What it checks after:** the record must name the change on this release.
+- **An upgrade whose command-center step failed** (PR-2b-3a-2):
+  - the run is FAILED, its `done` reads `failed: "admin_code", applied: true`, and the record names the change;
+  - the notebook shows `apply` DONE, then a **`command center` FIX** row: "the command center still runs the old code", to fix by
+    running apply again with the same change and plan_run. That resumes the step alone, under the same approval;
+  - any other failure stops, as before.
+- **A run that deployed the code** shows `command center` DONE, with "(finished by this run)" when it resumed the step.
+
+**approvals-table** (an install from before 2b-1b):
+- **Its rule:** a finished install with no pin. The word is `create approvals table for <env> on <release12>`.
+- **With the word:** the Job, idle, is reset to this release, and runs cap-deploy's approvals-table mode. The record must then pin the
+  table, and its release stays the installed one.
+- **On a pinned install:** ALREADY.
+
+**repin** (the owner's re-pin path):
+- **When it moves the pin:** only to a recreated table that apply would accept. The release's `read_table` reads it, as cap-deploy
+  does, and `table_problems` and `history_problems` must pass (appendOnly, row tracking, autoCompact off, the log's retention, a history
+  from version 0). Then its history must be its creation alone: a table with approvals in it isn't new.
+- **The word:** `repin <env> <old12> to <new12>`.
+- **The write:** it waits for cap-deploy to be idle, since an apply going would move the record under it (the verifier). Then the
+  record is re-read, written as the person, and read back. `cap_deploys_record` must accept it, and every other field stays as it was,
+  `admin_code_at` included.
+
+**Tests: `test_bootstrap.py`, 32 new**, plus the install-spec test for the new parameters and argv:
+- **approve:**
+  - the plan run, the envelope rows and the word;
+  - the word inserting the row as you and reading it back;
+  - words that can't approve (another hash, not a member, a nested member, deactivated, a day old), envelopes that can't be
+    approved, and a tampered or partial envelope;
+  - a plan run apply wouldn't accept (no task, another mode, another release, two starts);
+  - the release typed, the change read by id, and a change of another id or environment;
+  - a word for another change, a run of another Job or change, two envelopes, a failed plan run, and a row that doesn't read back;
+  - an applied id refused (and the owed hint);
+  - an upgrade's preview, and none for an inputs-only change.
+- **apply:**
+  - the run's parameters, a record that doesn't name the change, and the plan run's form;
+  - an upgrade whose command-center step failed (DONE plus FIX);
+  - three failed runs that aren't an applied change (stop), and a re-run that finishes the step.
+- **approvals-table:** the word, the run, the pin, ALREADY, and no finished install.
+- **repin:** the word, the move, a table with history, ALREADY, four tables apply would refuse (not append-only, no retention,
+  another table's log, a history that doesn't start at its creation), and an active run.
+- **The release carries the envelope reader** the notebook loads.
+
+**A fake that answered wrongly:** the test workspace's SQL fake matched an approval's read-back to the secret-expiry count before its
+own branch, so every read-back counted 0. `test_the_word_inserts_the_approval_as_you_and_reads_it_back` failed on it, and
+`test_an_approval_that_doesnt_read_back_says_so` passed for the wrong reason. The approvals branch now comes first. Both mean what
+they say, and the read-back mutant is killed by the second. Its `DESCRIBE HISTORY` now answers through the Statement API, as
+`approvals.sql` reads it, with version 0 a `CREATE TABLE` and the properties Terraform sets (the verifier).
+
+**Mutants:** 44 of 44 killed, all run once the fake was fixed:
+- the Job spec's parameters and bound group, and `read_change`'s checks;
+- `plan_envelope`: the run, its age, its task, its start step (any, its release, its count), the envelope count, `verify`,
+  `complete`, create-only and this change's;
+- approve: the word's hash and change, the member check (off, the active flag off, a nested group counted), the read-back, the
+  applied-id refusal and its hint, and the upgrade preview never or always shown;
+- apply: the plan run, the record, the parameters, the stale-run reading (off, without `applied`, for any failure, for a record that
+  doesn't name the change), and no `command center` DONE row;
+- approvals-table: its word, its pin, a finished install;
+- repin: its history, `table_problems` off, `history_problems` off, not waiting for idle, its word and ALREADY.
+
+**A limit (the verifier):** `read_members` reads the group with one SCIM read, unpaged. If the API pages a large group's members,
+a real direct member could be missed. approve and apply share the code, so both would refuse, which fails closed.
+
+**Not proved in a workspace (2b-4):**
+- approve's plan run, its envelope read back through `runs/get-output` as the admin, and the insert as a person on the warehouse;
+- the approvers group's members read as the admin through the account-SCIM proxy (prepare reads it the same way), and `read_table`
+  as the admin on the warehouse;
+- apply's run, approvals-table's `-target` on `d7e7361`'s install, and repin against a really recreated table.

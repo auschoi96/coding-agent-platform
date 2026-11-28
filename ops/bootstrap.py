@@ -133,6 +133,14 @@ TABLE_PIN, APPLIED_CHANGE, APPLIED_AT = "approvals_table_id", "applied_change", 
 ADMIN_CODE = "admin_code_at"  # deploy.ADMIN_CODE (PR-2b-3a-2): null while an upgrade's command-center code is still owed
 CHANGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 UC_TABLE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# PR-2b-3b: change sets approved and applied from here.
+RUN_ID = re.compile(r"[0-9]{1,30}")
+SCIM_ID = re.compile(r"[0-9]{1,30}")  # a SCIM ID, as approvals.read_members takes the approvers group's
+APPROVALS_TABLE = "cap_obs.change_approvals_v1"
+ENVELOPE = "ops/cap_kit_ops/envelope.py"  # the release's own reader of a plan envelope (PR-2b-2), loaded by its MANIFEST hash
+APPROVALS_PY = "ops/cap_kit_ops/approvals.py"  # the release's own approval checks (PR-2b-1a), loaded the same way: approve and repin
+# hold what they accept to apply's rules, read by the same code
+APPROVE_HOURS = 24  # approvals.APPROVAL_HOURS: a plan run is approved only this soon after it ended
 ACCOUNT_GROUPS = "/api/2.0/account/scim/v2/Groups"
 GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
 PATCH_OP = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
@@ -140,7 +148,7 @@ GROUP_MANAGER = "roles/group.manager"
 SECRET_DAYS, SECRET_WARN_DAYS = 90, 14
 ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # cap-deploy's, which is infra/terraform/workspace's
 ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-MODES = ["check", "prepare", "install", "reopen", "remove"]
+MODES = ["check", "prepare", "install", "reopen", "remove", "approve", "apply", "approvals-table", "repin"]
 SDK_PIN = "databricks-sdk==0.168.0"  # the %pip cell's, which cap-deploy's Job installs too (a test keeps them equal)
 DEPLOY_JOB_TIMEOUT = 3600  # s, queue time included: each stage's first deploy took at most 255 s on the scratch workspace (PR-4b-1)
 WATCH_MARGIN = 900  # s the watch outlasts the Job's own timeout, so a run the Job times out is seen to end
@@ -875,6 +883,7 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
     run_as_rule(client, account, ci, me.user_name, write, rows)
     eval_manager_rule(client, account, ci, sps["cap-eval"], write, rows)
     approvers_group(client, me, account, env, write, adopt, record, save, rows)
+    result["identities"]["approvers_group"] = record.get("approvers_group")
     grant(client, "catalog", catalog, ci["application_id"], "cap-ci", CI_CATALOG_GRANTS, write, rows)
     if admin_schema(client, catalog, SECRETS, me.user_name, write, rows, "secrets schema"):
         secret = trial_secret(client, catalog, sps["cap-trial"], write, rows, token_check, now)
@@ -1467,13 +1476,16 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
                               result.get("trial_secret"), rows)
 
 
-def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, wheel_name: str) -> dict:
+def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, wheel_name: str, approvers: str) -> dict:
     """The cap-deploy Job's settings (Jobs API 2.2), from the stored release: cap-deploy's wheel from releases/<anchor>/ on serverless
     environment 4 (Python 3.12, which the wheel needs), run as cap-ci in bootstrap mode with the environment's inputs from
     releases/config/<env>/. One run at a time, the rest queued: two deploys at once could interleave their saved plans (gap 79).
     cap-deploy's write modes run only as a run of this Job (PR-2a-7): the task passes its own run ID, and Job parameters pick the mode
     (a run-now with job_parameters {"mode": "remove", "dry_run": "true", "discard_history": "true"} lists what a removal would delete),
-    so the argv a run gets is always this spec's."""
+    so the argv a run gets is always this spec's. PR-2b-3b adds the change and the approved plan run as parameters (empty by default),
+    and the approvers group's SCIM ID as a literal, which cap-deploy binds (JOB_BOUND): a run-now can't swap it."""
+    if not SCIM_ID.fullmatch(approvers or ""):
+        raise Stop("cap-deploy's Job needs the approvers group's ID: run prepare, which makes the group")
     releases = f"/Volumes/{catalog}/{SCHEMA}/{VOLUME}"
     return {
         "name": f"cap-deploy-{env}",
@@ -1482,7 +1494,8 @@ def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, 
         "max_concurrent_runs": 1,
         "queue": {"enabled": True},
         "parameters": [{"name": "mode", "default": "bootstrap"}, {"name": "dry_run", "default": "false"},
-                       {"name": "discard_history", "default": "false"}],
+                       {"name": "discard_history", "default": "false"}, {"name": "change", "default": ""},
+                       {"name": "plan_run", "default": ""}],
         "timeout_seconds": DEPLOY_JOB_TIMEOUT,
         "environments": [{"environment_key": "deploy", "spec": {
             "environment_version": "4", "dependencies": [f"{releases}/{anchor}/{wheel_name}", SDK_PIN]}}],
@@ -1492,7 +1505,8 @@ def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, 
                        "--release-zip", f"{releases}/{anchor}/{zip_name}", "--release", anchor, "--env", env,
                        "--mode", "{{job.parameters.mode}}", "--dry-run={{job.parameters.dry_run}}",
                        "--discard-history={{job.parameters.discard_history}}", "--job-run", "{{job.run_id}}",
-                       "--config", f"{releases}/config/{env}"]}}],
+                       "--config", f"{releases}/config/{env}", "--change-id={{job.parameters.change}}",
+                       "--plan-run={{job.parameters.plan_run}}", "--approvers-group", approvers]}}],
     }
 
 
@@ -1534,13 +1548,22 @@ def install_job(client, me, catalog: str, env: str, inbox: Path, rows: list, res
     whatever the row. install is the step that deploys, so a row that can't be confirmed (cap-eval's rule set unreadable, cap-trial's
     secret about to expire) waits for the admin, as prepare's own FIX rows say."""
     not_ready(rows, "install")
+    job_id = reset_job(client, me, catalog, env, rows, result)
+    ok = start_and_watch(client, job_id, rows, result, clock, sleep)
+    finish_install(client, catalog, env, inbox, ok, rows, result, sleep)
+
+
+def reset_job(client, me, catalog: str, env: str, rows: list, result: dict) -> int:
+    """cap-deploy-<env>, made, or reset to this release's spec if this notebook made it, then read back with its access: install's first
+    part, which approve, apply and approvals-table share (each runs the Job on the release typed here). Returns its ID."""
     ci_app = cap_ci_of(result)
     names = sorted(result["stored"])
     zip_name = next((n for n in names if n.endswith(".zip")), None)
     wheel_name = next((n for n in names if n.endswith(".whl")), None)
     if not (ci_app and zip_name and wheel_name and result.get("release")):
         raise Stop("install needs the checked release, its two stored copies and cap-ci's identity: run prepare first")
-    spec = deploy_job(catalog, result["release"], env, ci_app, zip_name, wheel_name)
+    approvers = str((((result.get("identities") or {}).get("approvers_group")) or {}).get("id") or "")
+    spec = deploy_job(catalog, result["release"], env, ci_app, zip_name, wheel_name, approvers)
     name = spec["name"]
     found = jobs_named(client, name)
     if len(found) > 1:
@@ -1569,7 +1592,11 @@ def install_job(client, me, catalog: str, env: str, inbox: Path, rows: list, res
         raise Stop(f"{name} (job {job_id}) grants {', '.join(direct) or 'nobody'}: only you may manage or run it (workspace admins "
                    "can, as on every Job). Remove the others' permissions, then run install again")
     step(rows, "deploy job access", "OK", f"only you ({me.user_name}, its owner) and workspace admins")
-    ok = start_and_watch(client, job_id, rows, result, clock, sleep)
+    return job_id
+
+
+def finish_install(client, catalog: str, env: str, inbox: Path, ok: bool, rows: list, result: dict, sleep) -> None:
+    ci_app = cap_ci_of(result)
     record_at = f"{kit_folder_of(inbox, env, ci_app).rstrip('/')}/{INSTALL_RECORD}"
     record, why = install_of(client, record_at, env)
     if record is None:
@@ -1953,6 +1980,341 @@ def reopen(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
          "Run install with this release's anchor: it continues the install with this release.")
 
 
+def approvers_name(client, env: str) -> str:
+    return APPROVERS.format(workspace_id=client.get_workspace_id(), env=env)
+
+
+def plan_run_params(change_id: str) -> dict:
+    return {"mode": "plan", "dry_run": "false", "discard_history": "false", "change": change_id, "plan_run": ""}
+
+
+def apply_run_params(change_id: str, plan_run: str) -> dict:
+    return {"mode": "apply", "dry_run": "false", "discard_history": "false", "change": change_id, "plan_run": plan_run}
+
+
+TABLE_RUN = {"mode": "approvals-table", "dry_run": "false", "discard_history": "false", "change": "", "plan_run": ""}
+
+
+def gate(rows: list, result: dict, mode: str) -> None:
+    """approve needs this release checked and stored, the kit's identities and the approvers group: it plans and inserts a row, and
+    deploys nothing. Anything else TODO or FIX is listed, not enforced (remove's rule)."""
+    stores = [r for r in rows if r["step"] == "store"]
+    if not result.get("release") or len(stores) != 2 or any(r["result"] != "ALREADY" for r in stores) or not cap_ci_of(result) \
+            or not ((result.get("identities") or {}).get("approvers_group") or {}).get("id"):
+        raise Stop(f"{mode} needs this release checked and stored, the kit's identities and the approvers group: run prepare with this "
+                   "release first")
+    others = [f"{r['step']} ({r['result']})" for r in rows if r["result"] in ("TODO", "FIX")]
+    if others:
+        step(rows, f"{mode} gate", "INFO", "not needed to plan and approve, so not in its way: " + "; ".join(others))
+
+
+def read_change(volumes: Path, catalog: str, env: str, change_id: str) -> dict:
+    """A drafted change set's change.json (cap_ops/changes/<id>/), read as data: its id, environment, base and tree. cap-deploy checks
+    every byte of it when it plans (changes.load_change); here it only names the release the change moves to and what it moves from."""
+    if not CHANGE_ID.fullmatch(change_id or ""):
+        raise Stop(f"change {change_id!r} isn't a change set's id (letters, digits, '.', '_' or '-', at most 64): type it in change")
+    path = volumes / catalog / SCHEMA / CHANGES_VOLUME / change_id / "change.json"
+    try:
+        body = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise Stop(f"{path} can't be read as a change set ({type(error).__name__}): draft it there first") from None
+    pair = lambda v: isinstance(v, dict) and all(isinstance(v.get(k), str) and SHA256.fullmatch(v[k]) for k in ("release", "inputs"))  # noqa: E731
+    if not isinstance(body, dict) or body.get("id") != change_id or body.get("env") != env or not pair(body.get("base")) \
+            or not pair(body.get("tree")):
+        raise Stop(f"{path} isn't a change set of {change_id} for {env} with a base and a tree")
+    return body
+
+
+def release_module(inbox: Path, result: dict, path: str) -> types.ModuleType:
+    """One of the checked release's own stdlib-only modules (ops/cap_kit_ops/envelope.py, PR-2b-2; approvals.py, PR-2b-1a), from its
+    stored zip, by PR-4a-1's chain: the anchor vouches for MANIFEST, MANIFEST's line for the file vouches for its bytes, and the module
+    is compiled from those bytes, as the release's verifier is. One copy of each rule, the release's, never another here."""
+    zip_name = next((n for n in sorted(result["stored"]) if n.endswith(".zip")), None)
+    if not zip_name:
+        raise Stop("this release isn't stored: run prepare with it first")
+    with zipfile.ZipFile(inbox / result["release"] / zip_name) as z:
+        manifest = z.read(MANIFEST)
+        if sha256(manifest) != result["release"]:
+            raise Stop("the stored release's MANIFEST isn't the anchor you typed")
+        source = anchored(z, manifest, path)
+    module = types.ModuleType("cap_release_" + path.rsplit("/", 1)[1].removesuffix(".py"))
+    exec(compile(source, path, "exec"), module.__dict__)
+    return module
+
+
+def release_envelope(inbox: Path, result: dict) -> types.ModuleType:
+    return release_module(inbox, result, ENVELOPE)
+
+
+def notebook_job(client, me, env: str) -> int:
+    """The one cap-deploy-<env> Job this notebook made, which nothing else may run as cap-ci beside."""
+    found = jobs_named(client, f"cap-deploy-{env}")
+    mine = [j for j in found if j.get("creator_user_name") == me.user_name and ((j.get("settings") or {}).get("tags") or {}).get("cap_kit")
+            == "bootstrap"]
+    if len(found) != 1 or len(mine) != 1:
+        raise Stop(f"{len(found)} Jobs are named cap-deploy-{env}, {len(mine)} of them this notebook's: run install first")
+    return mine[0]["job_id"]
+
+
+def idle(client, job_id: int, env: str) -> None:
+    going = active_runs_of(client, job_id)
+    if going:
+        raise Stop(f"run {going[0]['run_id']} of cap-deploy-{env} is {run_state(going[0])[0]}: wait for it to end, then run again")
+
+
+def plan_envelope(client, job_id: int, run_id: int, change: dict, envelope, now: datetime) -> tuple[dict, list[dict]]:
+    """A plan run of a change, as approve reads it: this Job's, TERMINATED SUCCESS, mode plan for this change, ended no more than 24 h
+    ago; then its one envelope, which the release's own envelope.py must accept (well formed, its hash its content's, every stage,
+    create-only on the approvals table), of this change's release, base and tree. Returns it and the run's steps."""
+    run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": run_id}) or {}
+    state, how = run_state(run)
+    params = {p.get("name"): p.get("value", p.get("default")) for p in run.get("job_parameters") or []}
+    if run.get("job_id") != job_id or (state, how) != ("TERMINATED", "SUCCESS") or params.get("mode") != "plan" \
+            or params.get("change") != change["id"]:
+        raise Stop(f"run {run_id} isn't a successful plan run of {change['id']} by this environment's cap-deploy Job: plan it again "
+                   "with approve (no word)")
+    ended = run.get("end_time")
+    if not ended or now.timestamp() * 1000 - ended > APPROVE_HOURS * 3600 * 1000:
+        raise Stop(f"plan run {run_id} ended more than {APPROVE_HOURS} h ago: plan it again with approve (no word)")
+    tasks = run.get("tasks") or []
+    if len(tasks) != 1 or not tasks[0].get("run_id"):  # cap-deploy's approved_envelope reads the same way (the verifier)
+        raise Stop(f"plan run {run_id} has {len(tasks)} tasks, not cap-deploy's one")
+    output = client.api_client.do("GET", "/api/2.2/jobs/runs/get-output", query={"run_id": tasks[0]["run_id"]}) or {}
+    if output.get("logs_truncated"):
+        raise Stop(f"plan run {run_id}'s log is cut short, so its envelope can't be read whole")
+    steps = deploy_steps(output.get("logs") or "")
+    starts = [s for s in steps if s.get("step") == "start"]
+    if len(starts) != 1 or starts[0].get("release") != change["tree"]["release"] or starts[0].get("mode") != "plan":
+        raise Stop(f"plan run {run_id} didn't plan on release {change['tree']['release'][:12]}: a change is applied by the release it was "
+                   "planned with")
+    printed = [s for s in steps if s.get("step") == "envelope"]
+    if len(printed) != 1:
+        raise Stop(f"plan run {run_id} printed {len(printed)} envelopes, not one")
+    step_ = {k: v for k, v in printed[0].items() if k not in ("step", "t")}
+    problems = envelope.verify(step_)
+    if not problems:
+        if not envelope.complete(step_):
+            problems.append("it isn't of every stage")
+        problems += envelope.create_only_problems(step_)
+        if (step_["release"], step_["base"], step_["tree"]) != (change["tree"]["release"], [change["base"]["release"], change["base"][
+                "inputs"]], [change["tree"]["release"], change["tree"]["inputs"]]):
+            problems.append("its release, base or tree isn't this change's")
+    if problems:
+        raise Stop(f"plan run {run_id}'s envelope can't be approved: " + "; ".join(problems))
+    return step_, steps
+
+
+def approve_word(change_id: str, sha: str, run_id: int) -> str:
+    return f"approve {change_id} {sha[:12]} after plan run {run_id}"
+
+
+def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, typed: str, rows: list, result: dict, now: datetime,
+            clock, sleep) -> None:
+    """approve (PR-2b-3b): a change set's plan, shown, then its approval, as two runs of the notebook, like remove's dry run.
+    Without the word: the Job is reset to the change's release (the release typed here), a plan run of the change starts and is
+    watched, and its envelope is shown, with what the approver signs: the change's flags, each stage's changes (every delete or
+    replace by key), the hash, and what it doesn't cover. Then the word, which names the change, the hash and that run.
+    With the word: that run, read again, still holds that envelope, and the approval is inserted as you into the approvals table,
+    where cap-deploy's apply reads its author from the table's history."""
+    inbox = volumes / catalog / SCHEMA / VOLUME
+    gate(rows, result, "approve")
+    change = read_change(volumes, catalog, env, change_id)
+    if change["tree"]["release"] != result["release"]:
+        raise Stop(f"{change_id} moves to release {change['tree']['release'][:12]}: type that release's anchor in release (prepare stores "
+                   "it first)")
+    record_at = f"{kit_folder_of(inbox, env, cap_ci_of(result)).rstrip('/')}/{INSTALL_RECORD}"
+    record, _ = install_of(client, record_at, env)
+    if record and record.get(APPLIED_CHANGE) == change_id:  # apply's short-circuit keys on the id and the release (the owner)
+        raise Stop(f"{record_at} names {change_id} applied already (at {record.get(APPLIED_AT)}): a redrafted change needs an id of its "
+                   "own, or its apply would do nothing" + (". To finish its command center step, run apply again with the same change "
+                                                            "and plan_run" if ADMIN_CODE in record and record[ADMIN_CODE] is None else ""))
+    envelope = release_envelope(inbox, result)
+    warehouse = result.get("warehouse") or ""
+    if not warehouse:
+        raise Stop("approve inserts the approval on the kit's warehouse: type its ID in warehouse")
+    found = re.fullmatch(r"approve (\S+) ([0-9a-f]{12}) after plan run ([0-9]{1,30})", typed or "")
+    job_id = notebook_job(client, me, env)
+    if found and found[1] == change_id:
+        run_id = int(found[3])
+        step_, steps = plan_envelope(client, job_id, run_id, change, envelope, now)
+        if step_["sha256"][:12] != found[2]:
+            raise Stop(f"plan run {run_id}'s envelope is {step_['sha256'][:12]}, not the {found[2]} the word names: read what approve shows")
+        table = f"{catalog}.{APPROVALS_TABLE}"
+        params = {"tbl": table, "change_id": change_id, "env": env, "base_release": change["base"]["release"],
+                  "base_inputs": change["base"]["inputs"], "tree_release": change["tree"]["release"],
+                  "tree_inputs": change["tree"]["inputs"], "sha": step_["sha256"], "note": f"plan run {run_id}, approved in the bootstrap notebook"}
+        # apply's own rule, by the release's approvals.py: a person who's a direct Users member of the group by its recorded ID (never
+        # through a nested group) and not deactivated. The table is append-only, so a row apply would refuse could never be removed.
+        checks = release_module(inbox, result, APPROVALS_PY)
+        group_id = str(result["identities"]["approvers_group"]["id"])
+        try:
+            members = checks.read_members(client, group_id)
+        except (DatabricksError, ValueError) as error:
+            raise Stop(f"the approvers group {group_id} can't be read as you ({type(error).__name__})") from None
+        if getattr(me, "active", None) is False or not checks.is_direct_user(members, str(me.id)):
+            raise Stop(f"you aren't a direct member of {approvers_name(client, env)} (group {group_id}), so cap-deploy's apply wouldn't "
+                       "count an approval by you: whoever manages the group adds you as a user, not through another group")
+        run_sql(client, warehouse, "INSERT INTO IDENTIFIER(:tbl) (change_id, env, base_release, base_inputs, tree_release, tree_inputs, "
+                                   "envelope_sha256, note) VALUES (:change_id, :env, :base_release, :base_inputs, :tree_release, "
+                                   ":tree_inputs, :sha, :note)", params, sleep)
+        back = run_sql(client, warehouse, "SELECT count(*) FROM IDENTIFIER(:tbl) WHERE change_id = :change_id AND env = :env AND "
+                                          "envelope_sha256 = :sha", {k: params[k] for k in ("tbl", "change_id", "env", "sha")}, sleep)
+        if not back or int(back[0][0]) < 1:
+            raise Stop(f"the approval of {change_id} doesn't read back from {table}")
+        result["approved"] = {"change": change_id, "plan_run": run_id, "sha256": step_["sha256"]}
+        step(rows, "approve", "DONE", f"approved {change_id}'s plan run {run_id} (envelope {step_['sha256'][:12]}) as {me.user_name}; it "
+             f"counts for {APPROVE_HOURS} h", f"Run mode apply with change {change_id} and plan_run {run_id}.")
+        return
+    if typed:
+        step(rows, "approve", "INFO", "the word in confirm isn't one for this change: a new plan run starts, and gives its own")
+    idle(client, job_id, env)
+    job_id = reset_job(client, me, catalog, env, rows, result)
+    run_id = start_run(client, job_id, plan_run_params(change_id), rows, f"a plan of change {change_id}")
+    how, _ = watch_run(client, run_id, rows, "approve", clock, sleep)
+    if how != "SUCCESS":
+        raise Stop(f"the plan run {run_id} of {change_id} didn't succeed: the rows above say why")
+    step_, steps = plan_envelope(client, job_id, run_id, change, envelope, now)
+    flags = [d for s in steps if s.get("step") == "change" for d in s.get("diff") or []]
+    for stage, listed in step_["stages"].items():
+        counts: dict = {}
+        for c in listed:
+            counts[c.split(" ", 1)[0]] = counts.get(c.split(" ", 1)[0], 0) + 1
+        destructive = [c for c in listed if c.split(" ", 1)[0].split(":")[0] in ("delete", "replace", "recreate", "forget",
+                                                                                  "forget_and_create")]
+        step(rows, f"envelope {stage}", "INFO", json.dumps({"changes": counts, "deletes_and_replaces": destructive})[:600])
+    word = approve_word(change_id, step_["sha256"], run_id)
+    upgrade = change["base"]["release"] != change["tree"]["release"]
+    step(rows, "approve", "TODO", f"plan run {run_id} of {change_id}: envelope {step_['sha256']}, {sum(len(v) for v in step_['stages'].values())} "
+         f"changes over {len(step_['stages'])} stages. The change: " + ("; ".join(flags) or "no flags") + ". Not in the envelope: the "
+         "add-only USE_CATALOG cap-deploy grants, and the applied inputs and install record it writes, which the change's tree digest binds"
+         + (f". It upgrades release {change['base']['release'][:12]} to {change['tree']['release'][:12]}: every bundle uploads that "
+            "release's files, even with nothing to change, and last, after the record moves, cap-deploy deploys the command center's code "
+            "from it (bundle run cap_admin). If that last step fails, the change stays applied, and apply run again finishes it"
+            if upgrade else ""),
+         f"To approve exactly this, type {word} in confirm and run approve again within {APPROVE_HOURS} h.")
+
+
+def apply(client, me, catalog: str, env: str, volumes: Path, change_id: str, plan_run: str, rows: list, result: dict, clock,
+          sleep) -> None:
+    """apply (PR-2b-3b): an approved change applied by cap-deploy. The Job is reset to the change's release and run in apply mode with
+    the change and the approved plan run; cap-deploy checks the approval and holds every stage to its envelope (PR-2b-3a). Then the
+    install record must name the change."""
+    inbox = volumes / catalog / SCHEMA / VOLUME
+    not_ready(rows, "apply")
+    change = read_change(volumes, catalog, env, change_id)
+    if change["tree"]["release"] != result["release"]:
+        raise Stop(f"{change_id} moves to release {change['tree']['release'][:12]}: type that release's anchor in release")
+    if not RUN_ID.fullmatch(plan_run or ""):
+        raise Stop("apply needs the approved plan run: type its ID in plan_run, as approve printed it")
+    job_id = notebook_job(client, me, env)
+    idle(client, job_id, env)
+    job_id = reset_job(client, me, catalog, env, rows, result)
+    run_id = start_run(client, job_id, apply_run_params(change_id, plan_run), rows, f"apply of change {change_id}")
+    result["deploy_run"] = run_id
+    how, steps_ = watch_run(client, run_id, rows, "apply", clock, sleep)
+    record_at = f"{kit_folder_of(inbox, env, cap_ci_of(result)).rstrip('/')}/{INSTALL_RECORD}"
+    record, why = install_of(client, record_at, env)
+    done = next((o for o in reversed(steps_) if o["step"] == "done"), {})
+    named = bool(record) and record.get(APPLIED_CHANGE) == change_id and record["release"] == result["release"]
+    stale = how != "SUCCESS" and done.get("failed") == "admin_code" and done.get("applied") is True
+    if how != "SUCCESS" and not (stale and named):
+        raise Stop(f"cap-deploy's apply run {run_id} didn't succeed: the rows above say why; the record is "
+                   + (f"release {record['release'][:12]}" if record else why))
+    if not named:
+        raise Stop(f"apply run {run_id} succeeded, and {record_at} doesn't name {change_id} on this release")
+    step(rows, "apply", "DONE", f"{record_at}: release {record['release'][:12]}, inputs {record.get(INPUTS_DIGEST, '')[:12]}, "
+         f"change {change_id} applied at {record.get(APPLIED_AT)}")
+    if stale:  # cap-deploy's last step (PR-2b-3a-2): the record moved and the apply stands
+        step(rows, "command center", "FIX", f"change {change_id} is applied, and the command center still runs the old code: cap-deploy's "
+             "admin_code step above says why", "Run apply again with the same change and plan_run: it deploys the command center's code "
+             "alone, under the same approval")
+    elif any(o["step"] == "admin_code" and o.get("ok") is True for o in steps_):
+        step(rows, "command center", "DONE", f"it runs release {record['release'][:12]}'s code" + (
+            " (finished by this run)" if done.get("resumed") == "admin_code" else ""))
+
+
+def approvals_table(client, me, catalog: str, env: str, volumes: Path, typed: str, rows: list, result: dict, clock, sleep) -> None:
+    """approvals-table (PR-2b-3b): on an install from before the approvals table, the table and its grants alone, from the release typed
+    here, then its pin (cap-deploy's approvals-table mode, PR-2b-3a). The record's release stays the installed one, so the word names
+    both the environment and this release."""
+    inbox = volumes / catalog / SCHEMA / VOLUME
+    not_ready(rows, "approvals-table")
+    at = f"{kit_folder_of(inbox, env, cap_ci_of(result)).rstrip('/')}/{INSTALL_RECORD}"
+    record, why = install_of(client, at, env)
+    if record is None or record["status"] != "finished":
+        raise Stop(f"approvals-table works on a finished install: {why or at + ' is ' + record['status']}")
+    if record.get(TABLE_PIN):
+        step(rows, "approvals table", "ALREADY", f"{at} pins {record[TABLE_PIN]}")
+        return
+    word = f"create approvals table for {env} on {result['release'][:12]}"
+    if typed != word:
+        step(rows, "approvals table", "TODO", f"{at}: release {record['release'][:12]}, finished, with no approvals table. approvals-table "
+             f"would create {catalog}.{APPROVALS_TABLE} and its two grants alone, from release {result['release'][:12]}'s Terraform "
+             "(-target), then pin it; the record's release stays", f"To create it, type {word} in confirm and run approvals-table again.")
+        return
+    job_id = notebook_job(client, me, env)
+    idle(client, job_id, env)
+    job_id = reset_job(client, me, catalog, env, rows, result)
+    run_id = start_run(client, job_id, dict(TABLE_RUN), rows, "the approvals table, alone")
+    how, _ = watch_run(client, run_id, rows, "approvals-table", clock, sleep)
+    record, why = install_of(client, at, env)
+    if how != "SUCCESS" or not record or not record.get(TABLE_PIN):
+        raise Stop(f"run {run_id} didn't create and pin the approvals table: the rows above say why")
+    step(rows, "approvals table", "DONE", f"{catalog}.{APPROVALS_TABLE} made and pinned ({record[TABLE_PIN]}); the record stays release "
+         f"{record['release'][:12]}", "Changes can be approved now: approve, then apply.")
+
+
+def repin(client, me, catalog: str, env: str, volumes: Path, typed: str, rows: list, result: dict, sleep) -> None:
+    """repin (PR-2b-3b; the owner's re-pin path): a recreated approvals table pinned again, by a person. cap-deploy refuses a table
+    whose ID isn't the record's pin, and a recreated table always has a new one. Only a table whose history is its creation alone is
+    re-pinned: one that has taken approvals, or anything else, since isn't new."""
+    inbox = volumes / catalog / SCHEMA / VOLUME
+    if not CATALOG.fullmatch(catalog or ""):
+        raise Stop(f"the catalog {catalog!r} isn't a plain name")
+    at = f"{kit_folder_of(inbox, env, cap_ci_of(result)).rstrip('/')}/{INSTALL_RECORD}"
+    record, why = install_of(client, at, env)
+    if record is None or not cap_deploys_record(record):
+        raise Stop(f"{why or at + ' is not an install record cap-deploy reads'}: repin won't write over it")
+    table_id = (client.api_client.do("GET", f"/api/2.1/unity-catalog/tables/{catalog}.{APPROVALS_TABLE}") or {}).get("table_id")
+    if not isinstance(table_id, str) or not UC_TABLE_ID.fullmatch(table_id):
+        raise Stop(f"{catalog}.{APPROVALS_TABLE} has no table ID to pin")
+    old = record.get(TABLE_PIN)
+    if old == table_id:
+        step(rows, "repin", "ALREADY", f"{at} pins {table_id}")
+        return
+    warehouse = result.get("warehouse") or ""
+    if not warehouse:
+        raise Stop("repin reads the table's history on the kit's warehouse: type its ID in warehouse")
+    checks = release_module(inbox, result, APPROVALS_PY)  # the table held to apply's own checks, read by the same code
+    try:
+        seen, properties, history = checks.read_table(client, warehouse, catalog)
+    except Exception as error:  # the class only: a statement's or SDK error's text can carry a body
+        raise Stop(f"{catalog}.{APPROVALS_TABLE} can't be read as you on warehouse {warehouse} ({type(error).__name__})") from None
+    problems = ([] if seen == table_id else ["its ID changed while repin read it"]) + checks.table_problems(table_id, properties, table_id) \
+        + checks.history_problems(history, table_id)
+    if not problems and len(history) != 1:
+        problems.append(f"its history has {len(history)} commits: only a recreated table, with its creation alone, is re-pinned")
+    if problems:
+        raise Stop(f"{catalog}.{APPROVALS_TABLE} can't be pinned, since apply would refuse it: " + "; ".join(problems))
+    word = f"repin {env} {(old or 'none')[:12]} to {table_id[:12]}"
+    if typed != word:
+        step(rows, "repin", "TODO", f"{at} pins {old or 'no table'}, and {catalog}.{APPROVALS_TABLE} is {table_id}, new (its creation "
+             "alone). Approvals on the old table are gone with it", f"To pin the new one, type {word} in confirm and run repin again.")
+        return
+    idle(client, notebook_job(client, me, env), env)  # an apply going would move the record under this write (the verifier)
+    wanted = {**record, TABLE_PIN: table_id}
+    if not cap_deploys_record(wanted) or install_of(client, at, env)[0] != record:
+        raise Stop(f"{at} changed while repin read it, or the pin wouldn't be one cap-deploy reads: run repin again")
+    content = base64.b64encode((json.dumps(wanted, indent=2, sort_keys=True) + "\n").encode("utf-8")).decode("ascii")
+    try:
+        client.workspace.import_(at, content=content, format=ImportFormat.RAW, overwrite=True)
+    except DatabricksError as error:
+        raise Stop(f"{at} can't be written as you ({type(error).__name__})") from None
+    if install_of(client, at, env)[0] != wanted:
+        raise Stop(f"{at} doesn't read back as repin wrote it")
+    step(rows, "repin", "DONE", f"{at} pins {table_id} now (was {old or 'none'})")
+
+
 def show(rows: list) -> None:
     for row in rows:
         print(f"{row['result']:8} {row['step']}: {row['detail']}")
@@ -1972,7 +2334,9 @@ def make_widgets(dbutils, client) -> None:
     dbutils.widgets.text("warehouse", "", "SQL warehouse ID for the kit's views and alerts")
     dbutils.widgets.text("developers", "", "Developers: an account group or a user (default: you)")
     dbutils.widgets.text("trace_table", "", "Trace table the kit's views read (catalog.schema.table)")
-    dbutils.widgets.text("confirm", "", "Type the word prepare, reopen or remove shows, to accept what it lists")
+    dbutils.widgets.text("confirm", "", "Type the word prepare, reopen, remove, approve, approvals-table or repin shows, to accept what it lists")
+    dbutils.widgets.text("change", "", "Change set id (approve, apply)")
+    dbutils.widgets.text("plan_run", "", "The approved plan run (apply)")
 
 
 def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: None, token_check=None, now=None, clock=time.monotonic,
@@ -1984,7 +2348,7 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
         me = client.current_user.me()
         make_widgets(dbutils, client)
         widgets = {k: dbutils.widgets.get(k).strip() for k in ("mode", "catalog", "release", "env", "account", "adopt", "warehouse",
-                                                               "developers", "trace_table", "confirm")}
+                                                               "developers", "trace_table", "confirm", "change", "plan_run")}
         mode = widgets["mode"]
         result.update(mode=mode, catalog=widgets["catalog"], release=widgets["release"] or None, env=widgets["env"])
         if mode not in MODES:
@@ -2000,6 +2364,15 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
         if mode == "remove":
             remove(client, me, widgets["env"], volumes / widgets["catalog"] / SCHEMA / VOLUME, widgets["confirm"], rows, result,
                    now or datetime.now(timezone.utc), clock, sleep)
+        if mode == "approve":
+            approve(client, me, widgets["catalog"], widgets["env"], volumes, widgets["change"], widgets["confirm"], rows, result,
+                    now or datetime.now(timezone.utc), clock, sleep)
+        if mode == "apply":
+            apply(client, me, widgets["catalog"], widgets["env"], volumes, widgets["change"], widgets["plan_run"], rows, result, clock, sleep)
+        if mode == "approvals-table":
+            approvals_table(client, me, widgets["catalog"], widgets["env"], volumes, widgets["confirm"], rows, result, clock, sleep)
+        if mode == "repin":
+            repin(client, me, widgets["catalog"], widgets["env"], volumes, widgets["confirm"], rows, result, sleep)
     except Stop as stopped:
         step(rows, "stopped", "STOP", str(stopped))
     except DatabricksError as error:
