@@ -15,6 +15,11 @@ sql() { databricks api post /api/2.0/sql/statements -p P -o json --json "$(jq -n
 The usage views and eval tables are readable by the principals in `kit.yaml`'s `terraform.obs_readers` and `terraform.eval_readers` (the
 installing admin by default). A permission error means the person running this skill isn't in them: say so rather than working around it.
 
+## Change a workspace install
+On a workspace install (the bootstrap notebook), every change, an upgrade included, goes through the change-set loop
+(`change.md`, "Workspace installs: the change-set loop"): the agent drafts and explains, and the admin approves and applies in the
+notebook. The agent never approves.
+
 ## Status report
 The command center shows these signals on one screen, read with the admin's own rights: offer its URL
 (`databricks apps get cap-admin -p P -o json | jq -r .url`). When the admin asks how things are, run these once each and summarize in a

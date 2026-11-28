@@ -816,3 +816,124 @@ def test_build_wheels_input_roots_are_changes_own(changes):
     for env in (ENV, "dev"):
         for path in sorted(corpus):
             assert build_wheel.input_root(path, env) == changes.root_of(path, env), (env, path)
+
+
+# ---- draft: a change set made on the admin's machine (the kit-admin skill's change loop; the owner's option a) ----
+
+def put(folder, tree, listing=None):
+    for path, (_, data) in tree.items():
+        (folder / path).parent.mkdir(parents=True, exist_ok=True)
+        (folder / path).write_bytes(data)
+    if listing is not None:
+        (folder / "INPUTS").write_bytes(listing)
+    return folder
+
+
+def drafted(changes, tmp_path, tree, edit, listing=False, **kw):
+    """The installed `tree` downloaded (no executable bits, INPUTS when `listing`), a copy edited by `edit(folder)`, then draft."""
+    installed = put(tmp_path / "installed", tree, changes.manifest(tree) if listing else None)
+    edited = tmp_path / "edited"
+    shutil.copytree(installed, edited)
+    edit(edited)
+    args = {"env": ENV, "change_id": "chg-1", "base_release": ANCHOR, "tree_release": ANCHOR, "release_paths": set(), **kw}
+    return installed, edited, changes.draft(installed, edited, tmp_path / "out", **args)
+
+
+def test_a_draft_from_version_0_is_the_change_cap_deploy_applies(changes, tmp_path):
+    tree = inputs()
+    _, edited, summary = drafted(changes, tmp_path, tree, lambda e: (e / f"config/{ENV}/kit.yaml").write_bytes(b"terraform: {}\n"))
+    assert summary["files"] == [f"modify config/{ENV}/kit.yaml"] and summary["base"] == [ANCHOR, changes.digest(tree)]
+    change = changes.load_change(tmp_path / "out", ENV)
+    new = changes.apply_change(tree, ANCHOR, change, ANCHOR, set(), env=ENV)
+    assert new == {**tree, f"config/{ENV}/kit.yaml": ("100644", b"terraform: {}\n")} and summary["tree"] == [ANCHOR, changes.digest(new)]
+    assert not (tmp_path / "out.partial").exists()
+
+
+def test_a_draft_from_an_applied_folder_keeps_the_modes_its_listing_names(changes, tmp_path):
+    script, toml, suite = "evals/harbor/tasks/acme/fix/tests/test.sh", "evals/harbor/tasks/acme/fix/task.toml", \
+        f"evals/harbor/envs/{ENV}/suites/own.yaml"
+    tree = {**inputs(), script: ("100755", b"#!/bin/sh\n"), toml: ("100644", b"[task]\n")}
+
+    def edit(e):
+        (e / script).write_bytes(b"#!/bin/sh\nexit 0\n")  # its download has no executable bit, as a volume copy keeps none
+        (e / toml).unlink()
+        (e / suite).parent.mkdir(parents=True)
+        (e / suite).write_bytes(b"tasks: []\n")
+    _, _, summary = drafted(changes, tmp_path, tree, edit, listing=True, installed_digest=changes.digest(tree))
+    assert summary["files"] == [f"add {suite}", f"delete {toml}", f"modify {script}"]
+    body = json.loads((tmp_path / "out/change.json").read_text())
+    assert {f["path"]: f.get("mode") for f in body["files"]} == {suite: "100644", toml: None, script: "100755"}
+    new = changes.apply_change(tree, ANCHOR, changes.load_change(tmp_path / "out", ENV), ANCHOR, set(), env=ENV)
+    assert new[script] == ("100755", b"#!/bin/sh\nexit 0\n") and toml not in new
+
+
+def bend_link(e):
+    (e / "evals/harbor/envs").mkdir(parents=True)
+    (e / f"evals/harbor/envs/{ENV}").symlink_to(e / "config")
+
+
+@pytest.mark.parametrize("edit, kw, says", [
+    (lambda e: None, {}, "is the installed inputs unchanged: there's nothing to draft"),
+    (lambda e: (e / "bundles").mkdir() or (e / "bundles/x.yml").write_bytes(b"x: 1\n"), {}, "bundles/x.yml isn't an input path for prod"),
+    (bend_link, {}, "is a link"),
+    (lambda e: (e / f"config/{ENV}/client.json").unlink(), {}, "is a required input; a change can edit it, not delete it"),
+    (lambda e: (e / f"evals/harbor/envs/{ENV}").mkdir(parents=True) or (e / f"evals/harbor/envs/{ENV}/prices.yaml").write_bytes(b"{}\n"),
+     {"release_paths": {f"evals/harbor/envs/{ENV}/prices.yaml"}}, "would shadow the release's own files"),
+    (lambda e: (e / f"config/{ENV}/kit.yaml").write_bytes(b"x\n"), {"installed_digest": "0" * 64}, "the install record names 000000000000"),
+    (lambda e: (e / f"config/{ENV}/kit.yaml").write_bytes(b"x\n"), {"change_id": "../x"}, "isn't a change set's id"),
+    (lambda e: (e / f"config/{ENV}/kit.yaml").write_bytes(b"x\n"), {"tree_release": "X" * 64}, "--tree-release"),
+    (lambda e: (e / f"config/{ENV}/kit.yaml").write_bytes(b"terraform:\n  enabled: yes\n"), {}, "YAML that isn't plain"),
+])
+def test_a_draft_cap_deploy_would_refuse_is_never_written(changes, tmp_path, edit, kw, says):
+    with pytest.raises(changes.ChangeError, match=re.escape(says)):
+        drafted(changes, tmp_path, inputs(), edit, **kw)
+    assert not (tmp_path / "out").exists() and not (tmp_path / "out.partial").exists()
+
+
+def test_a_download_that_isnt_its_listing_or_a_folder_already_there_is_refused(changes, tmp_path):
+    tree = inputs()
+    installed = put(tmp_path / "installed", tree, changes.manifest(tree))
+    (installed / f"config/{ENV}/client.json").write_bytes(b"cut short")
+    edited = put(tmp_path / "edited", {**tree, f"config/{ENV}/kit.yaml": ("100644", b"x\n")})
+    args = {"env": ENV, "change_id": "chg-1", "base_release": ANCHOR, "tree_release": ANCHOR, "release_paths": set()}
+    with pytest.raises(changes.ChangeError, match="isn't what its INPUTS lists: download the applied inputs again, whole"):
+        changes.draft(installed, edited, tmp_path / "out", **args)
+    (tmp_path / "out").mkdir()
+    with pytest.raises(changes.ChangeError, match="exists: a draft goes to a new folder"):
+        changes.draft(put(tmp_path / "v0", tree), edited, tmp_path / "out", **args)
+    (installed / "INPUTS").write_bytes(b"100644 short config/prod/kit.yaml\n")
+    with pytest.raises(changes.ChangeError, match="INPUTS line 1 isn't `<mode> <sha256> <path>`"):
+        changes.draft(installed, edited, tmp_path / "out2", **args)
+    (tmp_path / "linked").symlink_to(edited)
+    with pytest.raises(changes.ChangeError, match="isn't a folder .a link to one isn't either."):
+        changes.draft(put(tmp_path / "v1", tree), tmp_path / "linked", tmp_path / "out3", **args)
+
+
+def test_draft_runs_as_the_release_files_script_under_an_isolated_python(changes, tmp_path):
+    import subprocess
+    import sys
+
+    tree = inputs()
+    installed = put(tmp_path / "installed", tree)
+    edited = put(tmp_path / "edited", {**tree, f"config/{ENV}/kit.yaml": ("100644", b"x\n")})
+    (tmp_path / "release").mkdir()
+    (tmp_path / "release/MANIFEST").write_text(f"100644 {'c' * 64} bundles/core/databricks.yml\n")
+    argv = [sys.executable, "-I", changes.__file__, "draft", "--env", ENV, "--id", "chg-1", "--installed", str(installed), "--edited",
+            str(edited), "--base-release", ANCHOR, "--release", str(tmp_path / "release"), "--out", str(tmp_path / "out")]
+    done = subprocess.run(argv, capture_output=True, text=True, cwd=tmp_path, env={"PATH": "/usr/bin:/bin"})
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["files"] == [f"modify config/{ENV}/kit.yaml"]
+    again = subprocess.run(argv, capture_output=True, text=True, cwd=tmp_path, env={"PATH": "/usr/bin:/bin"})
+    assert again.returncode == 1 and again.stderr.startswith("changes.py: ") and "exists" in again.stderr
+
+
+def test_draft_says_any_unreadable_download_in_one_line_never_a_traceback(changes, tmp_path, capsys):
+    tree = inputs()
+    installed = put(tmp_path / "installed", tree, b"\xff\xfe not text\n")
+    edited = put(tmp_path / "edited", {**tree, f"config/{ENV}/kit.yaml": ("100644", b"x\n")})
+    (tmp_path / "release").mkdir()
+    (tmp_path / "release/MANIFEST").write_text("")
+    rc = changes.main(["draft", "--env", ENV, "--id", "chg-1", "--installed", str(installed), "--edited", str(edited), "--base-release",
+                       ANCHOR, "--release", str(tmp_path / "release"), "--out", str(tmp_path / "out")])
+    err = capsys.readouterr().err
+    assert rc == 1 and err.startswith("changes.py: ") and len(err.strip().splitlines()) == 1 and not (tmp_path / "out").exists()
