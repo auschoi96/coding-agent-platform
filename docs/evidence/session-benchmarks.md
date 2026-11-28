@@ -39,8 +39,8 @@ Observed live in dev on `2026-11-28` via `SHOW GRANTS ON TABLE austin_choi_codin
 |---|---|---|---|
 | `6928a414-d702-4592-8a7a-d52d0b5cbae7` (`cap-eval`) | `OWNER` | `TABLE` (`MANAGED`) | Eval Job SP (creates table & enqueues review records) |
 | `78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2` (`cap-ci`) | `MANAGE` | `CATALOG` (`austin_choi_coding_agent_sandbox`) | Kit deployer SP |
-| `austin.choi@databricks.com` (`integrity_reviewers`) | `SELECT`, `MODIFY` | `TABLE` (`cap_evals.integrity_review`) | Human reviewer answering in Review Queue UI |
-| `mehul.singhal@databricks.com` | `READ METADATA` | `METASTORE` | Read-only metadata (cannot write) |
+| dev admin (`integrity_reviewers` member) | `SELECT`, `MODIFY` | `TABLE` (`cap_evals.integrity_review`) | Human reviewer answering in Review Queue UI |
+| metastore-level grantee | `READ METADATA` | `METASTORE` | Read-only metadata (cannot write) |
 
 `cap-trial` (`579e6b2f-0e06-4181-8433-6b0409faeeee`) holds **no grants** on `cap_evals.integrity_review`.
 
