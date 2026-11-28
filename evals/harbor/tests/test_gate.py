@@ -106,7 +106,17 @@ def test_ladder_incomplete_rungs():
     c = card(DROP4, BASE15, gaps=["incomplete: named baseline job-1 has no trials"])
     assert gate.legacy_verdict(c) == "incomplete" and c["reasons"] == ["incomplete: named baseline job-1 has no trials"]
     c = card({"a": (4, 5)}, {"a": (15, 15)})
-    assert c["rung"] == "incomplete" and "the interval needs 2" in c["reasons"][0]
+    assert c["rung"] == "incomplete" and gate.legacy_verdict(c) == "incomplete" and "the interval needs 2" in c["reasons"][0]
+    c = card({"a": (4, 5)}, {"b": (15, 15)})
+    assert c["rung"] == "incomplete" and gate.legacy_verdict(c) == "no_baseline"
+    assert c["reasons"] == ["incomplete: no task in common with the baseline; edited tasks start new history"]
+    # Hacked or crashed runs with no baseline or no shared tasks stay incomplete (never no_baseline) so they can't join a rolling pool.
+    c = card(DROP4, {}, hack_trials=1)
+    assert c["rung"] == "incomplete" and gate.legacy_verdict(c) == "incomplete" and any("a hack in 1 trial" in r for r in c["reasons"])
+    c = card({"a": (4, 5)}, {"b": (15, 15)}, hack_trials=2)
+    assert c["rung"] == "incomplete" and gate.legacy_verdict(c) == "incomplete" and any("a hack in 2 trials" in r for r in c["reasons"])
+    c = card({"a": (4, 5)}, {"b": (15, 15)}, crashed="the harness failed in 2 of 4 trials: boom")
+    assert c["rung"] == "incomplete" and gate.legacy_verdict(c) == "incomplete" and any("harness failed" in r for r in c["reasons"])
 
 
 def test_ladder_broken_on_a_hack_or_a_stable_task():
@@ -199,6 +209,16 @@ def test_per_task_counts_hacked_trials_as_failed():
 def test_work_types_group_tasks_for_the_breakdown():
     wt = {"feature": (3.0, ["f1", "f2"]), "debugging": (1.0, ["d1", "d2", "d3"])}
     assert gate.strata(["f1", "d1"], wt) == [(3.0, ["f1"]), (1.0, ["d1"])]
+    assert gate.strata([], wt) == []
+    assert gate.strata([], None) == []
+    assert gate.strata(["unmatched"], wt) == []
+
+
+def test_weighted_refuses_empty_or_nonpositive_strata():
+    for bad in ([], [(1.0, [])], [(0.0, ["a"])], [(-1.0, ["a"])], [(-1.0, ["a"]), (2.0, ["b"])],
+                [(float("nan"), ["a"])], [(float("inf"), ["a"])]):
+        with pytest.raises(ValueError, match="non-empty strata"):
+            gate.weighted(bad, lambda t: 1.0)
 
 
 def test_work_types_of_patterns_and_errors():
@@ -237,6 +257,13 @@ def test_token_ratio_known_answers():
     assert gate.token_ratio({t: noisy(rng, m * 1.05, 5) for t, m in tasks.items()}, base, seed=7)["ci_low"] <= 1.10
     assert gate.token_ratio({"a": [1.0]}, {"b": [1.0]}, seed=1) == {}
     assert gate.token_ratio({"a": [2.0], "b": [4.0]}, {"a": [1.0], "b": [2.0]}, seed=1)["ratio"] == 2.0
+    # Shared task not in any work type (e.g. a canary when every real task changed checksum) must return {}, not divide by zero.
+    wt = {"feature": (2.0, ["t1"]), "ops": (1.0, ["t2"])}
+    assert gate.token_ratio({"canary": [100.0]}, {"canary": [100.0]}, seed=1, work_types=wt) == {}
+    assert gate.token_ratio({"t1": [200.0]}, {"t1": [100.0]}, seed=1, work_types={"zero": (0.0, ["t1"])}) == {}
+    # One shared task in one work type while another work type has 0 shared tasks still computes cleanly.
+    one = gate.token_ratio({"t1": [200.0, 200.0], "canary": [999.0]}, {"t1": [100.0, 100.0], "canary": [1.0]}, seed=1, work_types=wt)
+    assert one["tasks"] == 1 and one["ratio"] == pytest.approx(2.0)
 
 
 def test_median_ratio():
@@ -248,6 +275,8 @@ def test_median_ratio():
     num, den = {"f1": [200.0], "d1": [100.0], "d2": [100.0]}, {"f1": [100.0], "d1": [100.0], "d2": [100.0]}
     assert abs(gate.token_ratio(num, den, seed=1, work_types=wt)["ratio"] - 2 ** 0.5) < 1e-12
     assert abs(gate.median_ratio(num, den, wt) - 2 ** 0.5) < 1e-12
+    assert gate.median_ratio({"canary": [100.0]}, {"canary": [100.0]}, wt) is None
+    assert gate.median_ratio({"f1": [200.0]}, {"f1": [100.0]}, {"zero": (0.0, ["f1"])}) is None
 
 
 def test_decide_tokens():
