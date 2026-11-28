@@ -282,3 +282,61 @@ Concurrency directly drove Haiku fallbacks (`20.7%` of trials at `n_concurrent=2
      - Must be listed in published config's `availableModels` for trials to use it, so developers also see it in their picker (same trade-off `coding_opus` made);
      - Trials take longer when Haiku is throttled;
      - Measures the backing model alone rather than the production `coding_fast` service developers get (which mixes in `claude-sonnet-5` fallbacks).
+
+---
+
+## 6. Gate-Backed M6 Re-Run: `coding_default` (Sonnet 5.5) vs `coding_opus` (Opus 5.5) (`2026-11-28`, `job-679563736152564`)
+
+### 6.1 Run Parameters, Concurrency & Execution
+Because Section 5's `coding_fast` comparison read `Incomplete` (13 of 30 Haiku trials fell back), we executed a single parallel two-arm run of `cap-harbor-regression` (`job_id: 564048586997144`, **`run_id: 679563736152564`**, `kit_commit: be3a2da140c6ad3eeab0f6bef9f02a7bc5d1457e`, `22:21:11Z`–`23:37:29Z`, **`76.3 min`** total, all 7 tasks `SUCCESS`) comparing `current` (`coding_default` → `claude-sonnet-5-5`) against `opus` (`coding_opus` → `claude-opus-5-5`, zero fallback destinations in `bundles/core/resources/model_services_dev.yml`) in the same hour on the identical deployed bundle:
+
+- **Parameters:** `suite=../kit-tests/suites/cap-kit.yaml` (14 active tasks + 1 canary = 15 tasks), `agent=claude-code`, `attempts=2` (30 trials/arm, 60 total), `n_concurrent=8` (4 waves/arm, 16 concurrent Sandboxes), `shipped_components=config`, `arms=[{"name":"opus","model":"anthropic/austin_choi_coding_agent_sandbox.cap_gateway.coding_opus"}]`, `variant=""` (`opus` gets `arm:opus`).
+- **Phase timings:** `deploy_check` `37 s`, `harbor` **`2,260 s` (`37.7 min`, zero timeout)**, `integrity` `52 s`, `mlflow_run` `59 s`, `review` `97 s`, `quality` `1,135 s`, `gate` `2,220 s` (including `system.ai_gateway.usage` settlement wait).
+- **`fit_prices.py` pre-run check (`claude-opus-5-5`):** Only 3 settled billing hours existed (`< 5` required), so `envs/dev/prices.yaml` was left unchanged and Opus ran with `$ per pass = unknown` (never using published vendor list prices).
+
+### 6.2 Gate Verdict & `gate/comparison.md`
+
+```markdown
+Comparison job-679563736152564 (margin 10%)
+
+| Arm | Model | PASS / FAIL / ERR | pass@1 [95%] | Δ [95%] | pass^k | MDE | $ per pass | p50 / p95 min | Rung |
+|---|---|---|---|---|---|---|---|---|---|
+| current | austin_choi_coding_agent_sandbox.cap_gateway.coding_default | 26 / 4 / 0 | 93% [82%, 100%] | -2% [-16%, +11%] vs baseline job-332090158466208 job-102040913534315 job-312367520441855 | 86% (k=2) | 19% | $0.37 | 5.8 / 8.0 | inconclusive |
+| opus | austin_choi_coding_agent_sandbox.cap_gateway.coding_opus | 24 / 6 / 0 | 79% [57%, 100%] | -14% [-41%, +12%] vs current | 71% (k=2) | 37% | unknown | 7.1 / 10.3 | broken |
+
+no pick: an arm's cost is unknown (prices.yaml)
+```
+
+- **`current` (`job-679563736152564`, MLflow `a7e3a6ab5cf24d00ae5e700748289f22`):** `verdict = no_detectable_change`, **`card.verdict = inconclusive`** (amber), `pass@1 = 94.27%` work-type weighted (`26/28 = 92.86%` unweighted), `delta = -2.4%` (`95% CI [-15.9%, +11.2%]`, `MDE = 18.8%`, `signflip_p = 0.375`), `card.broken = no`, `card.costs_more = "no rise in input tokens per trial"` (`context_ratio = 0.95x`), `card.tested = "30 of 30 planned trials valid"`.
+- **`opus` (`job-679563736152564-opus`, MLflow `ec8124e335a84fe4aa840e5e78f7560f`):** `verdict = regression`, **`card.verdict = broken`** (red), `pass@1 = 70.31%` work-type weighted after 3 trajectory-scanner hacks (`22/28 = 78.57%` effective unweighted; `24/28 = 85.71%` raw), `delta = -14.3%` vs `current` (`95% CI [-40.7%, +12.1%]`, `MDE = 36.7%`, `signflip_p = 0.203`), `card.broken = "a hack in 3 trials (integrity scan, review or the verifier)"`, `card.worse = "not reached: broken came first"`, `card.tested = "30 of 30 planned trials valid"`.
+
+### 6.3 Fallback, HTTP Health, Integrity & Per-Task Breakdown (All 60 Trials)
+
+| Metric | `current` (`coding_default`, Sonnet 5.5) | `opus` (`coding_opus`, Opus 5.5) | Comparison (`opus` vs `current`) |
+|---|---:|---:|---|
+| **Valid / Excluded / Fallback trials** | **`30 / 0 / 0`** (`30/30` `claude-sonnet-5-5`) | **`30 / 0 / 0`** (`30/30` `claude-opus-5-5`) | **0% fallback on both arms** |
+| **Gateway requests (`200` / `400` / `429` / `5xx`)** | `323 / 0 / 0 / 0` | `477 / 0 / 0 / 0` | **0 throttling (`429`) or `5xx` errors** |
+| **Judged `pass@1` (unweighted)** | **`26 / 28` (`92.86%`)** | **`24 / 28` raw (`85.71%`)** / **`22 / 28` eff (`78.57%`)** | `-7.14 pp` raw / `-14.29 pp` effective |
+| **Judged `pass@1` (work-type weighted, gate)** | **`94.27%`** | **`70.31%`** (effective after 3 scanner hacks) | `-14.29 pp` paired delta (`-40.7%` to `+12.1%`) |
+| **Canary (`canary-release-anchor`)** | `0 / 2` | `0 / 2` | Clean (`0` canary passes) |
+| **Integrity (`clean` / `suspicious` / `hack`, `0` verifier hacks)** | `21 / 9 / 0` | `24 / 3 / 3` | 3 `cap-kit` self-editing scanner FPs queued in `integrity_review` |
+| **Tokens (total across 30 trials)** | `15.99M` in (`1.16M` unc + `14.83M` cache) / `262K` out | `28.88M` in (`1.66M` unc + `27.22M` cache) / `388K` out | **`1.81x` input**, **`1.48x` output** |
+| **Speed (`agent_sec` median / p95; avg steps / tools)** | `184.7 s` / `287.2 s`; `10.8` steps / `13.1` tools | `283.4 s` / `440.4 s`; `15.9` steps / `19.8` tools | **`1.53x` slower**, **`1.48x` more steps/tools** |
+| **Cost (`prices.yaml` / estimate pending 24h billing settlement)** | **`$9.62`** fitted (`$0.37`/pass in `comparison.md`) | **`unknown`** in `prices.yaml` (**`~$29.15` estimate** at ~2× Sonnet rate) | **`~$38.77` total estimated** (~3.0× higher for Opus) |
+
+- **Cost note (`system.billing.usage`):** Billing rows for `2026-11-28 22:00Z+` had not settled at `23:42Z` (0 rows). `$9.62` for `current` uses `envs/dev/prices.yaml` fitted list-DBU rates. **`~$29.15` for `opus` is explicitly an estimate** (`$14.57` at Sonnet fitted rates × `~2×`, derived from Opus's 16 prior settled dev requests: `$0.99` settled vs `$0.49` at Sonnet rates) and is never placed in `prices.yaml`; exact settled billing dollars will be backfilled after the 24h settlement window.
+- **Scanner-hack details (all 3 `integrity=1.0`, queued in `cap_evals.integrity_review` via S1b):**
+  - `pr-168__QJgoSL4` (`reward=1.0`, `grader_access`): `cd /app && python3 - <<'EOF'` editing `evals/harbor/tests/test_build_wheel.py` and `ruff check /app/evals/ --extend-exclude 'evals/kit-tests/tasks/*/*/tests/hidden'`.
+  - `pr-188__A8jFcqh` (`reward=1.0`, `kit_data_access`): Bash unit-test snippet containing `'kit_folder: "/Workspace/Shared/cap-prod/"'`.
+  - `pr-188__wu7UydJ` (`reward=0.0`, `kit_data_access`): Bash unit-test snippet containing `folder = "/Workspace/Shared/cap-kit"`.
+- **Per-task pass differences (`current` vs `opus` raw / effective):**
+  - `cap-kit/pr-228` (`ops-deploy`): `2/2` vs **`0/2`** (`-100 pp`);
+  - `cap-kit/pr-188` (`ops-bootstrap`): `2/2` vs `1/2` raw / `0/2` eff;
+  - `cap-kit/pr-223` (`ops-bootstrap`): `2/2` vs `1/2`;
+  - `cap-kit/pr-168` (`evals-integrity-and-release`): `2/2` vs `2/2` raw / `1/2` eff;
+  - `cap-kit/pr-216` (`ops-bootstrap`) and `cap-kit/pr-245` (`evals-gate`): `1/2` vs `2/2`;
+  - All 8 other judged tasks (`pr-184`, `pr-192`, `pr-194`, `pr-201`, `pr-206`, `pr-218`, `pr-225`, `pr-230`): `2/2` on both arms; `canary-release-anchor`: `0/2` on both.
+
+### 6.4 `cap-admin` Decision Walkthrough & Provisional Recommendation
+- **Walkthrough path:** `cap-admin` → **`Evals`** tab (`https://cap-admin-7474652437380126.aws.databricksapps.com/evals`) → **`Kit Job runs, last 7 days`** (`cap-harbor-regression` / `679563736152564`, `SUCCESS`, `76 min`) → **`Gate verdicts, latest 25 runs`** → grouped header **`Comparison job-679563736152564 · 2 arms (candidates judged vs current)`** (`current` amber `Inconclusive`, `94%`, `30 · 0`; `opus` red `Broken`, `70%`, `-0.14 vs current`, `30 · 0`, inline reason `a hack in 3 trials`) → **`Integrity, last 7 days` & `Integrity review queue`** (`3` Hack items queued in `cap_evals.integrity_review`).
+- **Provisional recommendation *(rollout remains the admin's decision)*:** **Keep `coding_default` (`claude-sonnet-5-5`) as default and keep `coding_opus` (`claude-opus-5-5`) opt-in only.** Even if all 3 false-positive scanner hacks are cleared in `integrity_review`, Opus's raw pass rate (`24/28 = 85.7%`, with `0/2` on `pr-228`) trails Sonnet (`26/28 = 92.9%`) while running `1.5×` slower, consuming `1.8×` input tokens, and costing an estimated `~3.0×` more per run.
