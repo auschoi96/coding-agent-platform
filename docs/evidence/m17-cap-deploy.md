@@ -2959,14 +2959,14 @@ and stops on a mismatch. The approvals and every notebook run are Austin's.
    - No delete, replace or access change. The notebook showed only the count rows, as #268 has it.
    - The TODO gave the word `approve p2b4-up c588a2316a04 after plan run 848531794251761`, and its preview said what an upgrade adds.
 8. **`approve` with the word** (Austin, `approve p2b4-up c588a2316a04 after plan run 848531794251761`): `approve` DONE. "approved
-   p2b4-up's plan run 848531794251761 (envelope c588a2316a04) as austin.choi@databricks.com; it counts for 24 h", read back. Its fix:
+   p2b4-up's plan run 848531794251761 (envelope c588a2316a04) as the admin; it counts for 24 h", read back. Its fix:
    "Run mode apply with change p2b4-up and plan_run 848531794251761." One row in `cap_obs.change_approvals_v1` is permanent, being
    append-only.
 9. **`apply`** (Austin's notebook run; change `p2b4-up`, plan_run `848531794251761`): run `596811363159864`, SUCCESS in 130 s.
    - **Before any stage:**
      - `approved_plan` was run `848531794251761`, envelope `c588a231…`;
      - `external_use` passed;
-     - `approval`: version 1 by austin.choi@databricks.com, approved 22:05:57Z, expiring 2026-11-29T22:05:57Z.
+     - `approval`: version 1 by the admin, approved 22:05:57Z, expiring 2026-11-29T22:05:57Z.
    - **The stages, each inside the envelope:**
      - core, admin and telemetry: `files_only: "upgrade, plan all skip"`, each re-planned to all skip;
      - Terraform: the 2 view updates applied, and the final plan said "No changes";
@@ -3006,7 +3006,7 @@ and stops on a mismatch. The approvals and every notebook run are Austin's.
     - evals all skip (24), since the release is the same. No delete, replace or access change, and the TODO carried no upgrade text;
     - the word: `approve p2b4-in 04148c7f5c14 after plan run 61521264433454`.
 15. **`approve` with the word** (Austin, `approve p2b4-in 04148c7f5c14 after plan run 61521264433454`): DONE, approved as
-    austin.choi@databricks.com and read back.
+    the admin and read back.
 16. **`apply`** (Austin; change `p2b4-in`, plan_run `61521264433454`): run `381894239635862`, SUCCESS in 73 s. The inputs-only path:
     - `approval` version 2 by Austin; `external_use` passed;
     - every bundle stage "skipped: nothing to create": no `files_only` deploy, since the release didn't move;
