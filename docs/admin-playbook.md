@@ -398,7 +398,7 @@ has no error-code column), or the budget block (its response is undocumented). T
   - Once you've decided the change is worth it, add the run to `evals/harbor/envs/<env>/accepted.yaml` by pull request:
     ```yaml
     - run_id: job-123456789
-      accepted_on: 2026-11-24
+      accepted_on: "2026-11-24"   # quoted: a change set's YAML must be plain
       by: you@example.com        # informational: the pull request's reviewer is the approver
       reason: new MCP server; context +30% accepted
     ```

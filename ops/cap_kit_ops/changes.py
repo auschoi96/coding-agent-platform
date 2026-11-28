@@ -76,6 +76,18 @@ PROFILE_KEYS = {"work_types", "anchors", "canaries", "max_context_increase", "ma
 TASK_ROOTS = ("evals/harbor/tasks/", "evals/kit-tests/tasks/")
 SUITE_ROOTS = ("evals/harbor/suites/", "evals/kit-tests/suites/")
 CODE_DIR = "evals/harbor"
+# Plain scalars Terraform's yamldecode and PyYAML read differently (measured, Terraform 1.17.1 and PyYAML 6.0.3): `y`/`n` are
+# booleans to Terraform and text to PyYAML, `on`/`off`/`yes`/`no` booleans to both but a key of one is "true" to Terraform and True
+# to PyYAML, and `0777`, `0o17`, `1:30`, `1_000` and dates are numbers or dates to one and text or another number to the other.
+YAML_BOOLISH = re.compile(r"(?i)y|n|yes|no|on|off")
+PLAIN_NUMBER = re.compile(r"-?(0|[1-9][0-9]*)([.][0-9]+)?")
+NUMBERISH = re.compile(r"[-+]?[.]?[0-9]")
+# Every C0 control but tab and newline, DEL, NEL, the Unicode line and paragraph separators, and a byte-order mark: PyYAML breaks lines
+# on \r, NEL and the separators where Terraform doesn't, and reads a BOM's key differently (the verifier, #247).
+YAML_BAD_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029\ufeff]")
+YAML_NOT_TEXT_KEY = re.compile(r"(?i)true|false|null|~")  # keys PyYAML reads as a boolean or null, Terraform as text
+BLOCK_PARENT = re.compile(r"(?:[ ]*-(?:[ ]+|$))*[ ]*")  # a line's indent past any sequence entries: the column its key starts at
+YAML_PROPERTY = re.compile(r"[&*!][^\s,\[\]{}]*")  # an anchor, alias or tag, up to flow punctuation
 
 
 class ChangeError(ValueError):
@@ -239,10 +251,12 @@ def load_change(folder: Path, env: str) -> Change:
                 raise ChangeError(f"{path} isn't UTF-8 text, which every file under config/ and envs/ is") from None
         changes.append(FileChange(path, op, f["mode"], data))
     listed = {c.path for c in changes if c.op != "delete"}
+    if files_dir.is_symlink():  # rglob would follow the folder it starts from (the verifier, #247)
+        raise ChangeError("files is a symlink")
     present = {p.relative_to(files_dir).as_posix() for p in files_dir.rglob("*") if not p.is_dir() or p.is_symlink()} \
         if files_dir.exists() else set()
     if extra := sorted(present - listed):
-        raise ChangeError(f"files/ holds what change.json doesn't list for adding or modifying: {', '.join(extra[:5])}")
+        raise ChangeError(f"files/ holds what change.json doesn't list for adding or modifying: {', '.join(map(repr, extra[:5]))}")
     return Change(top["id"], env, _pair(top["base"], "change.json base"), _pair(top["tree"], "change.json tree"), tuple(changes),
                   top.get("note", ""))
 
@@ -419,14 +433,111 @@ def check_eval_suite(value, env: str, overlay: set[str], release_paths: set[str]
     return []
 
 
+def check_plain_yaml(text: str) -> list[str]:
+    """YAML that Terraform's yamldecode (cap-deploy) and PyYAML (Harbor, the gate) read alike, the owner's rule for every overlaid
+    YAML file. Refused: a control character, a byte-order mark or a line break other than \\n (YAML_BAD_CHARS); a directive or a
+    document marker; an anchor, an alias, a tag, an explicit key (`?`) or a merge key; an unquoted YAML_BOOLISH scalar, or a
+    number-like one that isn't a plain decimal; `=` or `<<` as a value; and a plain key PyYAML reads as anything but text.
+
+    A text scan, since cap-deploy has no YAML library, run before Terraform reads the file. It tracks quotes, comments, flow
+    collections (where any colon ends a key, stricter than either parser) and block scalars (whose text runs while lines are indented past the key's column), and where it can't tell it
+    refuses: `key: a &b`, plain text to both parsers, is refused too. A block scalar's own text isn't scanned, since both read it as
+    text. Each problem names its line."""
+    bad = YAML_BAD_CHARS.search(text)
+    if bad:
+        return [f"line {text.count(chr(10), 0, bad.start()) + 1}: character U+{ord(bad.group()):04X} (a control character, a byte-order "
+                "mark or a line break other than \\n), which the two parsers split or read differently: leave it out"]
+    problems, quote, block, depth = [], None, None, 0  # an open quoted scalar's quote; a block scalar's key column; flow nesting
+    for n, line in enumerate(text.split("\n"), 1):
+        indent = len(line) - len(line.lstrip(" "))
+        if block is not None:
+            if not line.strip() or indent > block:
+                continue
+            block = None
+        if quote is None and line.startswith("%"):
+            problems.append(f"line {n}: a directive ({line.split()[0]}): leave it out")
+            continue
+        if quote is None and line[:3] in ("---", "...") and line[3:4] in ("", " ", "\t"):
+            problems.append(f"line {n}: a document marker ({line[:3]}): one document a file, with no marker")
+            continue
+        plain, tokens, j = "", [], 0
+
+        def end(key: bool = False):
+            if plain.strip():
+                tokens.append((plain.strip(), key))
+        while j < len(line):
+            c = line[j]
+            if quote == "'":
+                if c == "'" and line[j + 1:j + 2] == "'":
+                    j += 2
+                    continue
+                quote = None if c == "'" else quote
+                j += 1
+                continue
+            if quote == '"':
+                quote = None if c == '"' else quote
+                j += 2 if c == "\\" else 1
+                continue
+            if c == "#" and (j == 0 or line[j - 1] in " \t"):
+                break
+            at_start = not plain.strip()
+            if at_start and c in "'\"":
+                quote = c
+            elif at_start and c in "&*!":
+                what = {"&": "an anchor", "*": "an alias", "!": "a tag"}[c]
+                problems.append(f"line {n}: {what} ({YAML_PROPERTY.match(line, j).group()}): write the value out, quoted if it's text")
+                plain = "x"  # the rest of the token is that construct's
+            elif at_start and c == "?" and line[j + 1:j + 2] in ("", " ", "\t"):
+                problems.append(f"line {n}: an explicit key (?): write the key plainly")
+            elif at_start and c in "|>":
+                block = BLOCK_PARENT.match(line).end()  # the key's column, past any sequence entries
+                break
+            elif c in "[{":
+                end()
+                plain, depth = "", depth + 1
+            elif c in "]}":
+                end()
+                plain, depth = "", max(depth - 1, 0)
+            elif c == ",":
+                end()
+                plain = ""
+            elif c == ":" and (line[j + 1:j + 2] in ("", " ", "\t") or depth):  # in flow, any colon ends a key: stricter than both
+                if plain.strip() == "<<":
+                    problems.append(f"line {n}: a merge key (<<): write the keys out")
+                end(key=True)
+                plain = ""
+            elif c == "-" and at_start and line[j + 1:j + 2] in ("", " ", "\t"):
+                pass  # a sequence entry
+            else:
+                plain += c
+            j += 1
+        end()
+        for t, key in tokens:
+            if YAML_BOOLISH.fullmatch(t):
+                problems.append(f"line {n}: {t!r} unquoted, which Terraform and PyYAML read differently: quote it, or write true or false")
+            elif NUMBERISH.match(t) and not PLAIN_NUMBER.fullmatch(t):
+                problems.append(f"line {n}: {t!r} unquoted, which Terraform and PyYAML read differently: quote it, or write a plain "
+                                "number such as 42 or 0.5")
+            elif key and t != "<<" and (YAML_NOT_TEXT_KEY.fullmatch(t) or PLAIN_NUMBER.fullmatch(t)):
+                problems.append(f"line {n}: the key {t!r} unquoted, which PyYAML reads as a boolean, a number or null and Terraform as "
+                                "text: quote it")
+            elif not key and t in ("=", "<<"):
+                problems.append(f"line {n}: {t!r} unquoted, which PyYAML refuses as a value: quote it")
+    if quote is not None:
+        problems.append("a quoted scalar isn't closed")
+    return problems
+
+
 def check_inputs(new: Tree, env: str, release_paths: set[str], load_yaml, eval_suite=None) -> list[str]:
-    """The data checks on an applied inputs tree, each a refusal: every own-work suite against the Harbor-YAML allowlist and every
-    profile against the gate's keys, every task.toml for `${`, and eval_suite (bundles.evals.eval_suite from the new kit.yaml, parsed
+    """The data checks on an applied inputs tree, each a refusal: every YAML file under config and envs plain (check_plain_yaml),
+    every own-work suite against the Harbor-YAML allowlist and every profile against the gate's keys, every task.toml for `${`, and eval_suite (bundles.evals.eval_suite from the new kit.yaml, parsed
     by the caller; None when it isn't set) by check_eval_suite. load_yaml is the YAML parser (yaml.safe_load), given so this module
     imports no third-party code."""
     problems, overlay = [], set(new)
     for path, (_, data) in sorted(new.items()):
         parts = path.split("/")
+        if root_of(path, env) in ("config", "envs") and path.endswith(".yaml"):
+            problems += [f"{path}: {p}" for p in check_plain_yaml(data.decode("utf-8"))]
         kind = _own_suite(parts[4:]) if root_of(path, env) == "envs" else None
         if kind:
             try:

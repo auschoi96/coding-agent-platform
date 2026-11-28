@@ -89,7 +89,7 @@ every later run would be flagged against the runs before it, every night, until 
   - **First check the run.** A wrong entry stops every gated run in the environment, named ones included, until the file is fixed. From "Explain a verdict", confirm the run
     isn't `incomplete` and has no hack trial (`card.broken` names none). Copy its `run_id` from `harbor_gate_results`, never by hand.
   - Draft the entry for the admin, with that `run_id`:
-    `- {run_id: job-<run id>, accepted_on: <today>, by: <admin>, reason: "<why the change is worth it>"}`. Add it at the end of the
+    `- {run_id: job-<run id>, accepted_on: "<today>", by: <admin>, reason: "<why the change is worth it>"}`. Add it at the end of the
     list; the file lists entries oldest first.
   - The admin reviews and merges it. `by` is informational: the pull request's reviewer is the approver.
   - Don't merge it yourself.

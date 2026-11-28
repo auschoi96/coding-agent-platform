@@ -5,14 +5,12 @@ holds."""
 import base64
 import hashlib
 import inspect
-import io
 import json
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -343,18 +341,6 @@ def boot_values(commit):
     v = values(commit)
     v["vars"]["core"]["kit_folder"] = KIT_FOLDER
     return v
-
-
-@pytest.fixture
-def tools():
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as z:
-        z.writestr("databricks", b"#!/bin/sh\n")
-        z.writestr("terraform", b"#!/bin/sh\n")
-    data = buf.getvalue()
-    pins = {name: {"version": "0", "url": f"https://example.invalid/{name}.zip", "sha256": hashlib.sha256(data).hexdigest()}
-            for name in ("databricks", "terraform")}
-    return pins, lambda url: data
 
 
 def deploy_run(kit, tools, *args, runner=None, client=None, built_for=None, work_root=None, release=None):

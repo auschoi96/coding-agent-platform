@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import shutil
 
 import pytest
 import yaml
@@ -204,7 +205,7 @@ def test_a_deleted_file_left_in_files_is_refused(changes, tmp_path):
 def test_files_must_be_regular_and_listed(changes, tmp_path):
     write_change(changes, tmp_path / "c", inputs(), {f"config/{ENV}/kit.yaml": b"edited\n"})
     (tmp_path / "c" / "files" / "stray.txt").write_text("x")
-    with pytest.raises(changes.ChangeError, match="doesn't list for adding or modifying: stray.txt"):
+    with pytest.raises(changes.ChangeError, match="doesn't list for adding or modifying: 'stray.txt'"):
         changes.load_change(tmp_path / "c", ENV)
     (tmp_path / "c" / "files" / "stray.txt").unlink()
     target = tmp_path / "c" / "files" / "config" / ENV / "kit.yaml"
@@ -212,6 +213,17 @@ def test_files_must_be_regular_and_listed(changes, tmp_path):
     target.unlink()
     target.symlink_to(tmp_path / "elsewhere")
     with pytest.raises(changes.ChangeError, match="is a symlink"):
+        changes.load_change(tmp_path / "c", ENV)
+
+
+def test_a_linked_files_folder_is_refused_with_no_file_listed(changes, tmp_path):
+    """A delete-only change reads no listed file, so only the files/ check stops rglob following files/ itself (the verifier, #247)."""
+    applied = inputs(**{f"evals/harbor/envs/{ENV}/accepted.yaml": b"[]\n"})
+    write_change(changes, tmp_path / "c", applied, {f"evals/harbor/envs/{ENV}/accepted.yaml": None})
+    (tmp_path / "empty").mkdir()
+    shutil.rmtree(tmp_path / "c" / "files", ignore_errors=True)
+    (tmp_path / "c" / "files").symlink_to(tmp_path / "empty")
+    with pytest.raises(changes.ChangeError, match="files is a symlink"):
         changes.load_change(tmp_path / "c", ENV)
 
 
@@ -672,3 +684,101 @@ def test_kit_repo_counts_only_when_strictly_true(changes):
     for text in (b'[metadata]\nkit_repo = "true"\n', b'[metadata]\nkit_repo = 1\n', b"not toml ["):
         new = {**old, "evals/harbor/tasks/acme/fix-1/task.toml": ("100644", text)}
         assert "integrity scope changed" not in " ".join(changes.report(old, new, ENV))
+
+
+# ---- plain YAML (the owner's rule, PR-10b): what Terraform's yamldecode and PyYAML read alike ----
+
+@pytest.mark.parametrize("text, says", [
+    ("base: &b {x: 1}\n", "line 1: an anchor (&b)"),
+    ("a: *b\n", "line 1: an alias (*b)"),
+    ("o:\n  <<: {x: 1}\n", "line 2: a merge key (<<)"),
+    ("a: !!str 12\n", "line 1: a tag (!!str)"),
+    ("a: !custom x\n", "line 1: a tag (!custom)"),
+    ("- !!binary eA==\n", "line 1: a tag (!!binary)"),
+    ("%YAML 1.2\na: 1\n", "line 1: a directive (%YAML)"),
+    ("yes: 1\n", "line 1: 'yes' unquoted"),  # True to PyYAML, "true" to Terraform
+    ("on: 1\n", "line 1: 'on' unquoted"),
+    ("n: 1\n", "line 1: 'n' unquoted"),  # "false" to Terraform, "n" to PyYAML
+    ("a: Off\n", "line 1: 'Off' unquoted"),
+    ("a: y\n", "line 1: 'y' unquoted"),
+    ("a: 0777\n", "line 1: '0777' unquoted"),  # 777 to Terraform, 511 to PyYAML
+    ("a: 0o17\n", "line 1: '0o17' unquoted"),
+    ("a: 1:30\n", "line 1: '1:30' unquoted"),
+    ("a: 1_000\n", "line 1: '1_000' unquoted"),
+    ("a: 2026-11-28\n", "line 1: '2026-11-28' unquoted"),  # a date to PyYAML
+    ("a: 1e3\n", "line 1: '1e3' unquoted"),
+    ("a: +1\n", "line 1: '+1' unquoted"),
+    ("a: [x, no]\n", "line 1: 'no' unquoted"),
+    ("a: {k: on}\n", "line 1: 'on' unquoted"),
+    ("- off\n", "line 1: 'off' unquoted"),
+    ('a: "x\n', "a quoted scalar isn't closed"),
+])
+def test_yaml_the_two_parsers_read_differently_is_refused(changes, text, says):
+    problems = changes.check_plain_yaml(text)
+    assert len(problems) == 1 and problems[0].startswith(says), problems
+
+
+@pytest.mark.parametrize("text, says", [
+    # (a) a block scalar's text runs only while lines are indented past its key's column, here 2
+    ('x:\n- k: |\n    t\n  a: &a ["v"]\n  b: *a\n  c: y\n  m: 0777\n  <<: {z: 1}\n  t: !!str 5\n',
+     ["line 4: an anchor (&a)", "line 5: an alias (*a)", "line 6: 'y' unquoted", "line 7: '0777' unquoted", "line 8: a merge key",
+      "line 9: a tag (!!str)"]),
+    ("? y\n: z\n", ["line 1: an explicit key (?)"]),  # (b)
+    ('{"a":y}\n', ["line 1: 'y' unquoted"]),  # (c) a flow colon right after a quote
+    ("{a:y}\n", ["line 1: 'y' unquoted"]),  # both read the key "a:y"; the scan splits it anyway, failing closed
+    ("k: [x:0777]\n", ["line 1: '0777' unquoted"]),
+    ("k: [\n  a:on\n]\n", ["line 2: 'on' unquoted"]),  # flow nesting carries across lines
+    ('{"a":0777}\n', ["line 1: '0777' unquoted"]),
+    ('k: [a, "b":y]\n', ["line 1: 'y' unquoted"]),
+    ("b: y\rc: x\n", ["line 1: character U+000D"]),  # (d) line breaks other than \n
+    ("b: y\x85c: x\n", ["line 1: character U+0085"]),
+    ("b: x\nc: y\u2028d: x\n", ["line 2: character U+2028"]),
+    ("\ufeffy: 1\n", ["line 1: character U+FEFF"]),  # (e)
+    ("--- y\n", ["line 1: a document marker (---)"]),  # (f)
+    ("a: 1\n...\n", ["line 2: a document marker (...)"]),
+    ("k: =\n", ["line 1: '=' unquoted, which PyYAML refuses as a value"]),  # (g)
+    ("k: <<\n", ["line 1: '<<' unquoted, which PyYAML refuses as a value"]),
+    ("true: 1\n", ["line 1: the key 'true' unquoted"]),  # (h) keys PyYAML reads as anything but text
+    ("1: a\n", ["line 1: the key '1' unquoted"]),
+    ("1.5: a\n", ["line 1: the key '1.5' unquoted"]),
+    ("null: x\n", ["line 1: the key 'null' unquoted"]),
+    ("~: x\n", ["line 1: the key '~' unquoted"]),
+    ("{x: 1, 2: b}\n", ["line 1: the key '2' unquoted"]),
+])
+def test_the_verifiers_bypasses_are_refused(changes, text, says):
+    """Each input the verifier got past the first scan (#247), with what each problem names."""
+    problems = changes.check_plain_yaml(text)
+    for say in says:
+        assert any(p.startswith(say) for p in problems), (say, problems)
+
+
+def test_plain_yaml_passes(changes):
+    text = ('a: "on"\nb: 0.5\nc: -3\nd: true\ne: "x & y"\nf: \'it\'\'s\'\ng: https://x.example/a#b\nh: x # yes &a *b\n'
+            'i: |\n  yes &a *b\n  0777\nj: [1, "no"]\nk: a-b\nl: null\nm: it\'s\nn2: a*b\no:\n  - "y"\n  - 42\np: >-\n  on\n  off\nq: 0\n'
+            'r: "first\n  no\n  last"\nt: "a\\"\n  no\n  b"\nu: \'x\n  off\n  y\'\n')
+    assert changes.check_plain_yaml(text) == []
+    assert changes.check_plain_yaml('"true": 1\n"1": a\nk: [a, "b": "y"]\nx:\n- k: |\n    &a *b yes\n  m: 1\n') == []
+    doc = yaml.safe_load(text)
+    assert doc["a"] == "on" and doc["r"] == "first no last" and doc["t"] == 'a" no b' and doc["u"] == "x off y"
+
+
+def test_the_kits_own_yaml_is_plain(changes):
+    """Dev's kit.yaml, the shipped prices, suites and profiles, and the bootstrap's kit.yaml (the quickstart's heredoc) all pass."""
+    from test_bootstrap import bootstrap
+
+    paths = [p for p in subprocess_ls() if p.endswith(".yaml") and (p.startswith("config/") or "/envs/" in p or "/suites/" in p)]
+    assert len(paths) >= 10
+    for path in paths:
+        assert changes.check_plain_yaml((REPO / path).read_text()) == [], path
+    v = {k: "x" for k in ("catalog", "host", "workspace_id", "account_id", "warehouse_id", "kit_folder", "ci", "probe", "eval", "trial",
+                          "admin", "developers", "trace_table")}
+    assert changes.check_plain_yaml(bootstrap.kit_yaml({**v, "workspace_id": "7474655965767547", "host": "https://h.example"})) == []
+
+
+def test_every_yaml_input_is_held_to_the_rule(changes):
+    for path in (f"config/{ENV}/kit.yaml", f"evals/harbor/envs/{ENV}/prices.yaml", f"evals/harbor/envs/{ENV}/accepted.yaml",
+                 SUITE, PROFILE):
+        tree = tree_with(**{path: b"x: &a 1\n"}) if path != f"config/{ENV}/kit.yaml" else \
+            {**inputs(), path: ("100644", b"x: &a 1\n")}
+        problems = changes.check_inputs(tree, ENV, RELEASE, yaml.safe_load)
+        assert f"{path}: line 1: an anchor (&a): write the value out, quoted if it's text" in problems, (path, problems)
