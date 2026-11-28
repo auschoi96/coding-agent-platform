@@ -42,7 +42,7 @@ Read-only, before asking anything:
   the eval layer on), and stop there.
 
 ## 2. Explain how the evals work
-Print this box, with the numbers for this environment (the current suite's task count, the cost from `evals-reference.md`):
+Print this box, with the current suite's task count for this environment:
 
 > **How the evals work.** A Job runs a suite of coding tasks with Claude Code (Codex evals are paused: Codex trials measure the
 > platform's Codex config, not yours), each in a fresh Databricks
@@ -60,8 +60,9 @@ Print this box, with the numbers for this environment (the current suite's task 
 > change, and the change's own tests grade it), tasks distilled from user-provided example good/weak sessions (MLflow exports or
 > transcript files you hand me—never auto-pulled from `cap_traces`), public tasks matched to your stack, and a task for each MCP server
 > or skill your developers rely on. I'll ask six questions, write the tasks, and show you each one. Proving them uses no model tokens.
-> Calibrating costs about $<calibration cost> once. Each night then costs about $<cost per night>, and each run after a change the same
-> again.
+> Before any paid run (calibration, nightly, or after-change), I'll estimate its cost and wall-clock time from your workspace's usage
+> history and `envs/$KIT_ENV/prices.yaml` via `cap_harbor/cost_preview.py` (`evals-reference.md`, "Cost preview")—or show **`unknown`**
+> when history or model pricing is missing, never a guessed dollar amount.
 
 Then ask whether to go ahead now or later. "Later" ends this file: the summary says evals use the default suite, and the next session
 starts at step 1.
@@ -70,12 +71,20 @@ starts at step 1.
 One question per reply, in this wording. Before each, look up what you can (read-only) and say what you found. Record every answer in
 the decisions file. "I don't know" takes the default; "later" stops the interview, keeps what's answered, and goes to the summary.
 
-1. **What the agents do.** "What do your developers mostly use coding agents for? For example: fixing bugs, building features,
-   refactoring, SQL and data pipelines, infrastructure and scripts, writing tests. Name as many as fit, and roughly how much of the work
-   each one is." Default: the default suite's three work types, equal weights.
+1. **Goals and what the agents do.** "What do you want your agents to mostly do, and what are you looking to monitor and improve? For
+   example, it could be operational like token efficiency or use case driven like identifying PII better. Roughly how much of the work
+   is each one?"
+   - Map each goal explicitly:
+     - **Use-case goals** (bug fixing, features, refactoring, SQL/data pipelines, PII detection, ops) are measured by fixture-backed
+       deterministic tasks; the gate's verdict judges **pass rate only** against the suite profile's `margin` (proposed in step 4).
+     - **Operational goals** are **report-only** and never block a rollout: token volume appears on the card's `card.costs_more` (`Costs
+       more`) line; `$ per pass` appears in the comparison table (`gate/comparison.md`) when `envs/$KIT_ENV/prices.yaml` prices the
+       model (otherwise `unknown`); latency is **not shown on the card**; tool/MCP/budget process summaries are planned separately
+       (report-only `card.process`, not yet shown).
+   - Default work mix: the default suite's three work types, equal weights.
 2. **Where the work is.** "Which languages and repositories is that work in? For each repository, is it public or private, and may I
    clone it here to make tasks from its merged pull requests—or do you have exported good/weak example session files (MLflow exports or
-   transcripts on disk) you want to turn into tasks instead?" Default: none; public sources only. Never auto-pull transcripts from
+   transcript files on disk) you want to turn into tasks instead?" Default: none; public sources only. Never auto-pull transcripts from
    `cap_traces`.
 3. **How their tests run**, per repository the admin let you clone. Clone it into a scratch folder outside this clone (after the yes in
    question 2), read its README and CI config, and ask: "This looks like the command that runs one test file: `<command>`. Is that right,
@@ -85,23 +94,30 @@ the decisions file. "I don't know" takes the default; "later" stops the intervie
    it." Default: none.
 5. **The public tasks.** "Keep the 10 public tasks alongside yours? They catch harness breakage your own tasks may not exercise."
    Default: keep.
-6. **The budget.** "What may a night cost? The current suite costs about $4.30, and each run after a change costs the same again."
-   Default: about $4.30. The suite's size follows from it: a night costs about $0.43 per task.
+6. **The budget.** Preview the current suite's cost first (`evals-reference.md`, "Cost preview", running `cost_preview.py` against
+   exported `harbor_trial_usage` rows and `envs/$KIT_ENV/prices.yaml`; show `unknown` with the reason when usage history or model
+   pricing is missing—never invent a per-task dollar figure), then ask: "What may a night cost? At the current suite size, our cost
+   preview is `<median / p75 or unknown>`, and each run after a change costs the same again." Default: keep the current suite size
+   until real usage history is available.
 
 When the kit has run in this workspace for a while, offer one more source (after a yes; aggregates only, `evals-reference.md`, "Session
 hint"): which tools, MCP servers and skills developers' sessions used in the last 30 days. It suggests work types to ask about; it never
 replaces the admin's answer.
 
 ## 4. Propose the suite
-Show one table, one row per work type the admin named, and recommend a source for each from `evals-reference.md`, "Task sources":
+Show one table, one row per goal / work type the admin named, and recommend a source for each from `evals-reference.md`, "Task sources".
+Default `Risk margin` to `0.10` for use-case (pass-rate) goals and `report only` for operational goals (the gate's verdict judges pass
+rate only; operational goals never block a rollout):
 
-| Work type | Weight | Source | Tasks | Needs task images? | Tested in the kit |
-|---|---|---|---|---|---|
+| Goal → how it's measured | Work type | Weight | Risk margin | Source | Tasks | Needs task images? | Tested in the kit |
+|---|---|---|---|---|---|---|---|
 
-Below it, in a few lines: the number of tasks; the cost per night (tasks × about $0.43) and per after-change run (the same); the calibration's
-one-time cost (candidates × about $0.43); what the gate can detect at this size (about 10 tasks: drops of 16 to 19 points; 20 or more:
-smaller ones); the work types nothing fits, which go on the open list instead of into the suite with a weak task; and that a new suite
-starts a new baseline, so the gate compares from its second run on. Ask for one yes for the plan.
+Below it, in a few lines: the number of tasks; the median/p75 cost preview per night, per after-change run, and for the one-time
+calibration run (`evals-reference.md`, "Cost preview", showing `unknown` and the reason whenever usage history or
+`envs/$KIT_ENV/prices.yaml` pricing is absent, never a hard-coded per-task guess) plus any `timeout_risk` warning; what the gate can
+detect at this size (about 10 tasks: drops of 16 to 19 points; 20 or more: smaller ones); the work types nothing fits, which go on the
+open list instead of into the suite with a weak task; and that a new suite starts a new baseline, so the gate compares from its second
+run on. Note that the admin can adjust any pass-rate `Risk margin` here, and ask for one yes for the plan.
 
 ## 5. Build the tasks and the suite
 On the install's branch (or a new `evals-$KIT_ENV` branch after the install), after the yes:
@@ -145,15 +161,18 @@ oracle 1 and nop 0, saying which and why. A task with no row didn't run: read it
 decisions file and in each task's README.
 
 ## 7. Calibrate, then finalize the profile
-Say what it costs (candidates × about $0.43), how long it takes, and that about a third of public trials land in the integrity review
-queue. After a yes, start the Claude Code Job with a real agent (`evals-reference.md`, "Calibrate"). Then show the table of passes, tokens and
-minutes per task and harness, and propose the cut: keep tasks that pass 1 to 4 times in 5 on at least one harness (they show change both
-ways), 2 or 3 cheap anchors that pass every time, and tasks no harness passes only if the admin wants a target to grow into. Drop tasks
-whose trials were often not valid, whose input tokens vary far more than the others' (`input_cv` well above the rest), or that take
-far more tokens or minutes than the others. Keep the suite's minutes inside the timeout (`evals-reference.md`, "Calibrate"). Ask, then
-write the kept set back to the suite, update the ~30% hold-out split if applicable, and finalize `<name>.profile.yaml` (`evals-reference.md`,
-"The profile") with `work_types`, `anchors`, and an explicit `margin` (default `0.10`, validated with `gate.load_profile()`). Static
-checks, commit.
+Run the preview (`evals-reference.md`, "Cost preview") to show the calibration run's median/p75 cost and wall-clock preview (or
+**`unknown`** with the reason when usage history or `envs/$KIT_ENV/prices.yaml` pricing is missing, never a guessed dollar figure), and note that about a third of
+public trials land in the integrity review queue. After a yes, start the Claude Code Job with a real agent (`evals-reference.md`,
+"Calibrate"). Then show the table of passes, tokens, minutes, and session-label alignment per task (`0/k` on a `good`-session task flags
+possible under-specification or missing context; `k/k` on a `bad`-session task flags an anchor already solved when stated cleanly;
+`1..k-1` gives discrimination headroom), and propose the cut: keep tasks that pass 1 to 4 times in 5 on at least one harness (they show
+change both ways), 2 or 3 cheap anchors that pass every time, and tasks no harness passes only if the admin wants a target to grow into.
+Drop tasks whose trials were often not valid, whose input tokens vary far more than the others' (`input_cv` well above the rest), or that
+take far more tokens or minutes than the others. Keep the suite's minutes inside the timeout (`evals-reference.md`, "Calibrate"). Ask,
+then write the kept set back to the suite, update the ~30% hold-out split if applicable, and finalize `<name>.profile.yaml`
+(`evals-reference.md`, "The profile") with `work_types`, `anchors`, and an explicit `margin` (default `0.10`, validated with
+`gate.load_profile()`). Static checks, commit.
 
 ## 8. Make it the environment's suite
 Say again that this starts a new baseline. After a yes, set `eval_suite: "suites/<name>.yaml"` under `bundles.evals` in the environment's

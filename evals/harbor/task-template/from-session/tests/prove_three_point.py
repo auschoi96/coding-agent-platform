@@ -210,6 +210,16 @@ def _template_warnings(task_dir: Path) -> list[str]:
     test_sh = task_dir / "tests" / "test.sh"
     if test_sh.is_file() and 'CAP_TESTS="tests.test_example"' in test_sh.read_text():
         warnings.append("tests/test.sh still points CAP_TESTS at 'tests.test_example'")
+    parents = Path(__file__).resolve().parents
+    solv_path = parents[3] / "cap_harbor" / "solvability.py" if len(parents) > 3 else None
+    if solv_path and solv_path.is_file():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_cap_solvability", solv_path)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            warnings.extend(mod.check_task(task_dir))
     return warnings
 
 

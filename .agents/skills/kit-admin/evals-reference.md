@@ -40,16 +40,16 @@ and the coding-agent config, so developers never get it.
 3. **Say up front what starts a new baseline:** a new suite, or a task added, removed or changed. The first run of a new digest is
    `no_baseline`; from the second on the gate compares with up to 3 earlier runs.
 4. **Cost and time, before every run with a real agent.**
-   - The default suite's trials cost about $0.09 per Claude Code trial and $0.18 per Codex trial at list price: about $1.35 per task
-     per run of both Jobs at 5 attempts. Codex evals are paused (playbook section 7), so a night or a change run is Claude Code only:
-     about $0.43 per task, $4.30 for the 10 tasks (`docs/evidence/m15-calibration.md`, "Cost and time").
-   - The admin's own tasks: estimate from their tokens against the default suite's (about 126k input and 4k output per Claude Code
-     trial, 147k and 4k per Codex trial). Not from the usage view's `est_list_cost`, which splits each day's bill by total tokens and can
-     be off about five times either way for one run.
+   - Preview cost (median and p75) and wall-clock time with `evals/harbor/cap_harbor/cost_preview.py` ("Cost preview" below), using
+     exported `$KIT_CATALOG.cap_evals.harbor_trial_usage` rows and `evals/harbor/envs/$KIT_ENV/prices.yaml`. Codex evals are paused
+     (playbook section 7), so a night or after-change run is Claude Code only. When usage history has fewer than 3 valid non-fallback
+     trials for a model or `envs/$KIT_ENV/prices.yaml` lacks a price for its destination model, show **`unknown`** with the reason —
+     never a guessed dollar figure and never the usage view's `est_list_cost` (which splits each day's bill by total tokens and can be
+     off roughly five times either way for one run).
    - Keep the 5 attempts (the stable-task rule and pass@k need them); fit a budget by the number of tasks.
-   - Each Job's Harbor task times out after 2 hours, queue time included (gap 57). A run takes about the sum of its tasks' trial minutes ×
-     attempts ÷ `n_concurrent` (4 by default), plus about 10 minutes. The default suite takes 45 to 50 minutes on Claude Code and 42 to
-     45 on Codex. Keep a suite well inside the timeout.
+   - Each Job's Harbor task times out after 2 hours, queue time included (gap 57). `cost_preview.py --n-concurrent <N>` sizes each arm
+     from its own history, sizes multi-arm runs by the slowest arm, and flags `timeout_risk` above 80% of the 7,200 s timeout. Keep a
+     suite well inside the timeout.
 5. **Images.** A sandbox replays a task's Dockerfile onto Ubuntu 24.04 unless the task sets `[environment] docker_image`. That's faithful
    only for a single-stage `FROM ubuntu:24.04` Dockerfile with no long-running service and no nested containers. Any other task needs a
    prebuilt image with a `-sandbox` copy in the admin's registry (quickstart step 7, one yes per image: versions can't be deleted). A
@@ -131,6 +131,36 @@ command as the queries that use it.
 source ~/cap-values.sh
 EVAL_WH=$(databricks warehouses list -p "$KIT_PROFILE" -o json | jq -r '.[] | select(.name == "cap-evals") | .id')
 sql() { databricks api post /api/2.0/sql/statements -p "$KIT_PROFILE" -o json --json "$(jq -n --arg w "$EVAL_WH" --arg s "$1" '{warehouse_id: $w, statement: $s, wait_timeout: "30s"}')" | jq -c '.result.data_array'; }
+```
+
+**Cost preview** (read-only export of `cap_evals.harbor_trial_usage` to JSON, then `cost_preview.py`; pass `--prices "envs/$KIT_ENV/prices.yaml"` because the default `evals/harbor/prices.yaml` carries no prices, and repeat `--model` once per arm for multi-arm runs):
+```bash
+source ~/cap-values.sh && cd "$KIT_REPO"
+EVAL_WH=$(databricks warehouses list -p "$KIT_PROFILE" -o json | jq -r '.[] | select(.name == "cap-evals") | .id')
+SUITE=suites/<name>.yaml
+HISTORY_JSON=$(mktemp "${TMPDIR:-/tmp}/cap-trial-usage.XXXXXX")
+databricks api post /api/2.0/sql/statements -p "$KIT_PROFILE" -o json --json "$(jq -n --arg w "$EVAL_WH" \
+  --arg s "SELECT suite, model, destination_models, reward_valid, reward, input_tokens, cache_tokens, output_tokens, started_at, finished_at FROM $KIT_CATALOG.cap_evals.harbor_trial_usage WHERE started_at >= current_timestamp() - INTERVAL 30 DAYS" \
+  '{warehouse_id: $w, statement: $s, wait_timeout: "50s"}')" \
+  | jq '[(.result.data_array // [])[] | {
+      suite: .[0], model: .[1],
+      destination_models: (.[2] | if type == "string" then (fromjson? // null) else . end),
+      reward_valid: (.[3] == "true" or .[3] == true),
+      reward: (.[4] | if . == null then null else tonumber end),
+      input_tokens: (.[5] | if . == null then null else tonumber end),
+      cache_tokens: (.[6] | if . == null then null else tonumber end),
+      output_tokens: (.[7] | if . == null then null else tonumber end),
+      started_at: .[8], finished_at: .[9]
+    }]' > "$HISTORY_JSON"
+python3 evals/harbor/cap_harbor/cost_preview.py \
+  --from-json "$HISTORY_JSON" \
+  --suite "$SUITE" \
+  --attempts 5 \
+  --model "$KIT_CATALOG.cap_gateway.coding_default" \
+  --n-concurrent 4 \
+  --prices "envs/$KIT_ENV/prices.yaml" \
+  --code-dir evals/harbor
+rm -f "$HISTORY_JSON"
 ```
 
 **Session hint** (aggregates only, rule 8):
