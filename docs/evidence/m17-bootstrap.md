@@ -1724,3 +1724,38 @@ a real direct member could be missed. approve and apply share the code, so both 
 - the approvers group's members read as the admin through the account-SCIM proxy (prepare reads it the same way), and `read_table`
   as the admin on the warehouse;
 - apply's run, approvals-table's `-target` on `d7e7361`'s install, and repin against a really recreated table.
+
+## approve's preview names access changes, and splits long lists (2026-11-28; the owner's follow-up on #265)
+**Claim:** before an approver types the word, approve's preview names every change to who can do what, by key, beside every delete
+and replace. A long list goes over several rows, never cut at 600 characters. The plan run and the word are unchanged.
+
+**The rows**, per stage:
+- `envelope <stage>`: the counts by action;
+- `envelope <stage> deletes and replaces`, then `(2)`, `(3)` and so on: every delete, replace, recreate and forget, by key;
+- `envelope <stage> access`, split the same way: every other change, a create or update, to an address that changes access (the input
+  diff's `changes.ACCESS_KEYS` is the same idea).
+
+  On the Terraform side, the types `databricks_grant`/`databricks_grants`, any `*_permissions`, `databricks_access_control_rule_set`,
+  `databricks_entitlements`, `databricks_group_member` and `databricks_policy_info`, and `restful_resource` (the coding-agent config),
+  with module prefixes stripped, a `for_each` key with dots in it included (the verifier). On the bundle side, any `.permissions` or `.grants` key, and every model service, whose config holds
+  its rate limits. That's a little wider than the owner's list, which named grants, permissions, rule sets, the config and rate limits:
+  entitlements, group memberships and ABAC policies change access too.
+- Each row's detail is JSON of at most `ROW_MAX` (600) characters. One key too long for a row alone gets a row of its own, whole,
+  the one row over the cap: nothing is ever cut (the verifier).
+
+**Tests:** 4 new in `test_bootstrap.py`:
+- each kind named by key, in the envelope's order, with a job update not named. A revoked grant and a removed group member are
+  named in the deletes row (the owner: a delete changes access as surely as a create);
+- 60 grant updates split over rows, each within the cap, together the whole list in order;
+- a module address whose `for_each` key has dots, named by its type;
+- a 700-character address, shown whole in a row of its own, between the rows around it.
+
+The first approve test now reads the counts and the deletes from their own rows.
+
+**Mutants: 11 of 11 killed:**
+- access never named, grants only, the config unnamed, bundle permissions unnamed, model services unnamed;
+- module prefixes kept, or their indexes unread;
+- rows cut, not split, and a long item cut;
+- deletes listed as access, deletes not listed.
+
+**Not proved in a workspace:** what a real upgrade's envelope lists (2b-4).

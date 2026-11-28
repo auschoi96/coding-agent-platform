@@ -3441,8 +3441,9 @@ def test_approve_plans_the_change_shows_its_envelope_and_gives_a_word(ws, kit):
     plan_run = max(ws.job_runs)  # the run approve started
     assert word == f"approve {CHG} {step_['sha256'][:12]} after plan run {plan_run}"
     rows = {r["step"]: r["detail"] for r in out["rows"]}
-    assert json.loads(rows["envelope core"]) == {"changes": {"update": 1}, "deletes_and_replaces": []}
-    assert json.loads(rows["envelope terraform"]) == {"changes": {"delete": 1}, "deletes_and_replaces": ["delete databricks_grant.g"]}
+    assert json.loads(rows["envelope core"]) == {"changes": {"update": 1}} and "envelope core deletes and replaces" not in rows
+    assert json.loads(rows["envelope terraform"]) == {"changes": {"delete": 1}}
+    assert json.loads(rows["envelope terraform deletes and replaces"]) == {"deletes_and_replaces": ["delete databricks_grant.g"]}
     todo = next(r for r in out["rows"] if r["step"] == "approve")
     assert "developer pins changed" in todo["detail"] and "add-only USE_CATALOG" in todo["detail"] and ws.approval_rows == []
 
@@ -3827,3 +3828,51 @@ def test_approve_of_an_inputs_only_change_names_no_upgrade(ws, kit):
     out, _ = approve_run(ws, kit)
     todo = next(r for r in out["rows"] if r["step"] == "approve")["detail"]
     assert "upgrades" not in todo and "bundle run cap_admin" not in todo
+
+
+
+# ---- approve's preview names access changes, and splits long lists (the owner, reviewing #265) ----
+
+def test_approve_names_every_change_to_access_by_key(ws, kit):
+    changed(ws, kit, core=[("resources.jobs.j", "update"), ("resources.model_services.coding_fast", "update"),
+                           ("resources.jobs.j.permissions", "update")],
+            terraform=[("databricks_grant.catalog_ci", "update"), ('module.m.databricks_permissions.p["x"]', "create"),
+                       ("restful_resource.coding_agent_config", "update"), ("databricks_access_control_rule_set.eval", "update"),
+                       ("databricks_sql_table.t", "update"), ("databricks_group_member.ci_admin", "delete"),
+                       ("databricks_grant.old_reader", "delete")])
+    out, _ = approve_run(ws, kit)
+    rows = {r["step"]: json.loads(r["detail"]) for r in out["rows"] if r["step"].startswith("envelope ")}
+    assert rows["envelope core access"] == {"access": ["update resources.jobs.j.permissions", "update resources.model_services.coding_fast"]}
+    assert rows["envelope terraform access"] == {"access": [  # by key, as the envelope lists them
+        "update databricks_access_control_rule_set.eval", "update databricks_grant.catalog_ci",
+        "create module.m.databricks_permissions.p[\"x\"]", "update restful_resource.coding_agent_config"]}
+    assert rows["envelope terraform deletes and replaces"] == {"deletes_and_replaces": [  # a revoked grant or member, named here
+        "delete databricks_grant.old_reader", "delete databricks_group_member.ci_admin"]}
+    assert "envelope admin access" not in rows
+
+
+def test_a_long_list_is_split_over_rows_never_cut(ws, kit):
+    grants = [(f"databricks_grant.g{i:03d}", "update") for i in range(60)]
+    changed(ws, kit, terraform=grants)
+    out, _ = approve_run(ws, kit)
+    split = [r for r in out["rows"] if r["step"].startswith("envelope terraform access")]
+    assert len(split) > 1 and [r["step"] for r in split][:2] == ["envelope terraform access", "envelope terraform access (2)"]
+    assert all(len(r["detail"]) <= bootstrap.ROW_MAX for r in split)
+    assert [c for r in split for c in json.loads(r["detail"])["access"]] == sorted(f"update {a}" for a, _ in grants)
+
+
+
+def test_a_module_index_with_dots_still_names_its_type(ws, kit):
+    changed(ws, kit, terraform=[('module.m["a.b"].databricks_grant.x', "update"), ('module.n["c"].module.o.databricks_sql_table.t', "update")])
+    out, _ = approve_run(ws, kit)
+    rows = {r["step"]: json.loads(r["detail"]) for r in out["rows"] if r["step"].startswith("envelope terraform")}
+    assert rows["envelope terraform access"] == {"access": ['update module.m["a.b"].databricks_grant.x']}
+
+
+def test_an_address_too_long_for_a_row_is_shown_whole_in_its_own(ws, kit):
+    long = "databricks_grant.g[\"" + "x" * 700 + "\"]"
+    changed(ws, kit, terraform=[("databricks_grant.a", "update"), (long, "update"), ("databricks_grant.z", "update")])
+    out, _ = approve_run(ws, kit)
+    split = [json.loads(r["detail"])["access"] for r in out["rows"] if r["step"].startswith("envelope terraform access")]
+    assert [c for chunk in split for c in chunk] == ["update databricks_grant.a", f"update {long}", "update databricks_grant.z"]
+    assert [f"update {long}"] in split  # alone, and whole
