@@ -102,9 +102,13 @@ VIRTUAL_ENV, VIRTUAL_ENV_PROMPT, _PIP_USE_IMPORTLIB_METADATA
 | `M10_sandbox_allow_empty_secret` | Remove `if not secret:` empty-file check | `test_trial_identity.py::test_trial_client_reads_secret_file_and_fails_closed` |
 | `M11_sandbox_allow_non_regular` | Remove `S_ISREG` regular-file check | `test_trial_identity.py::test_trial_client_reads_secret_file_and_fails_closed` |
 
-## 6. Deployed-Job Databricks Sandbox Proof (Pending Deploy Slot)
+## 6. Deployed-Job Databricks Sandbox Proof (PASSED)
 
-Per `agy.md` `22:27Z` items 6–7, this PR deploys `bundles/evals` and queues after live 2-arm re-run `678452546155226` ends and M17's `#243` deploys. Immediately after deploy, run one oracle run on `suites/smoke.yaml` through the deployed Job (0 model tokens) and append proof here that:
-1. Sandboxes start cleanly as `cap-trial` via `CAP_TRIAL_CLIENT_SECRET_FILE`;
-2. The oracle trial scores `reward = 1`;
-3. The run's saved `config.json` and `lock.json` in `harbor_runs` contain zero secret values and no `CAP_TRIAL_CLIENT_SECRET`.
+After PR `#244` merged (`457b29e33016bef61f1bf52fbe9224f2309cbef5`, `2026-11-27 23:41Z`) and deployed cleanly on dev (`bundles` run `46083870330`, `23:43:47Z`, `bundles/evals` `0/6/0`, empty post-deploy re-plan across all four bundles), we ran the deployed-Job oracle proof on `suites/smoke.yaml` with zero model tokens:
+
+- **Command:** `databricks jobs run-now --no-wait -p harness-deployment` on `cap-harbor-regression` (`job_id: 564048586997144`) with `suite=suites/smoke.yaml`, `agent=oracle`, `attempts=1`, `n_concurrent=2`, `variant=acceptance:mvp-scrubbed-env`.
+- **Run ID:** **`190307855912631`** (`2026-11-27 23:45Z–23:53Z`) — **`TERMINATED / SUCCESS`** (all 7 tasks succeeded: `deploy_check`, `harbor`, `integrity`, `mlflow_run`, `quality`, `review`, `gate`).
+- **Proof checks:**
+  1. **`cap-trial` Sandbox identity via `CAP_TRIAL_CLIENT_SECRET_FILE`:** `harbor` task logs confirmed `trials' Sandboxes are created as 579e6b2f-0e06-4181-8433-6b0409faeeee`.
+  2. **Every trial graded with 0 model tokens:** `cap_evals.harbor_trials` recorded `cap-fix-median__ro73iBR` (`cap/fix-median`, `oracle`, `kit_commit = 457b29e33016bef61f1bf52fbe9224f2309cbef5`) with **`reward = 1.0`**, `reward_valid = true`, `exception_type = null`, `input_tokens = null`, `output_tokens = null` (`51s`).
+  3. **Zero secrets persisted to volume:** scanned all 14 files under `/Volumes/austin_choi_coding_agent_sandbox/cap_evals/harbor_runs/job-190307855912631/` (including all 4 `config.json` and `lock.json` files: job-level + trial-level) for `CAP_TRIAL_CLIENT_SECRET`, `GRPC_GATEWAY_TOKEN`, `PYSPARK_GATEWAY_SECRET`, `DATABRICKS_TOKEN`, and `dkea|dapi|dose` tokens -> **`TOTAL_SECRET_HITS: 0`**.
