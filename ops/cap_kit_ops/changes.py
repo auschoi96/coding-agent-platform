@@ -440,7 +440,7 @@ def check_plain_yaml(text: str) -> list[str]:
     number-like one that isn't a plain decimal; `=` or `<<` as a value; and a plain key PyYAML reads as anything but text.
 
     A text scan, since cap-deploy has no YAML library, run before Terraform reads the file. It tracks quotes, comments, flow
-    collections and block scalars (whose text runs while lines are indented past the key's column), and where it can't tell it
+    collections (where, as in PyYAML, any colon ends a key) and block scalars (whose text runs while lines are indented past the key's column), and where it can't tell it
     refuses: `key: a &b`, plain text to both parsers, is refused too. A block scalar's own text isn't scanned, since both read it as
     text. Each problem names its line."""
     bad = YAML_BAD_CHARS.search(text)
@@ -460,7 +460,7 @@ def check_plain_yaml(text: str) -> list[str]:
         if quote is None and line[:3] in ("---", "...") and line[3:4] in ("", " ", "\t"):
             problems.append(f"line {n}: a document marker ({line[:3]}): one document a file, with no marker")
             continue
-        plain, tokens, j, closed = "", [], 0, False  # closed: the last character closed a quoted scalar
+        plain, tokens, j = "", [], 0
 
         def end(key: bool = False):
             if plain.strip():
@@ -471,16 +471,13 @@ def check_plain_yaml(text: str) -> list[str]:
                 if c == "'" and line[j + 1:j + 2] == "'":
                     j += 2
                     continue
-                if c == "'":
-                    quote, closed = None, True
+                quote = None if c == "'" else quote
                 j += 1
                 continue
             if quote == '"':
-                if c == '"':
-                    quote, closed = None, True
+                quote = None if c == '"' else quote
                 j += 2 if c == "\\" else 1
                 continue
-            was_closed, closed = closed, False
             if c == "#" and (j == 0 or line[j - 1] in " \t"):
                 break
             at_start = not plain.strip()
@@ -504,7 +501,7 @@ def check_plain_yaml(text: str) -> list[str]:
             elif c == ",":
                 end()
                 plain = ""
-            elif c == ":" and (line[j + 1:j + 2] in ("", " ", "\t") or was_closed or depth):
+            elif c == ":" and (line[j + 1:j + 2] in ("", " ", "\t") or depth):  # in flow, any colon ends a key (PyYAML's rule)
                 if plain.strip() == "<<":
                     problems.append(f"line {n}: a merge key (<<): write the keys out")
                 end(key=True)
