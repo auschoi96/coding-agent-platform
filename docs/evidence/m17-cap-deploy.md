@@ -2020,14 +2020,15 @@ drafts volume, under its own id. The notebook makes the two volumes, and names t
   tree until PR-2b writes the first digest folder. PR-2b moves every mode to `applied_inputs`.
 - Who writes drafts is the admin, for now: the app SP's write waits for the command center's drafting (PR-5, PR-15).
 
-**Tests (879 ops tests pass; 35 new):**
-- `test_deploy_change.py`, 21:
+**Tests (880 ops tests pass; 36 new):**
+- `test_deploy_change.py`, 28:
   - the drafts' path and the id;
   - a change planned against an applied folder, which then needs a rebase against version 0;
   - 12 ways the folder is refused, each on its own: no folder, INPUTS a link, INPUTS changed, a listed file missing, changed, a link
     out, or a link inside, an extra file, a linked folder, an unlisted link, a path outside the input roots, a config input missing;
   - 5 more after the verifier (#252): an unreadable top folder, an unreadable subfolder, an empty folder, a folder link pointing
-    inside, and an executable config file. Plus a kit.yaml with no catalog;
+    inside, and an executable config file. Plus a kit.yaml with no catalog, and INPUTS and a file swapped between INPUTS' hash and
+    its read (the verifier: that's testable, so the digest re-check isn't equivalent after all);
   - the folder read back, and version 0;
   - 5 bad record digests;
   - cap-deploy's volume names equal the notebook's.
@@ -2040,7 +2041,7 @@ drafts volume, under its own id. The notebook makes the two volumes, and names t
   - The fake's volume API now tracks each volume. Both of its permissions calls (the grants `grant()` reads and the effective
     privileges) refuse a volume that isn't there, as the Unity Catalog API answers a missing securable.
 
-**Mutants: 22 of 23 killed, and the 23rd is equivalent: dropping the tree's digest re-check can't be told apart by a test, since the INPUTS hash already pins the same bytes and only a race between the two reads could differ. It stays as the end-to-end binding PR-2b relies on.**
+**Mutants: 23 of 23 killed.**
 - **cap-deploy:**
   - the record's digest unchecked, or always version 0;
   - a missing folder unnamed, a linked INPUTS, INPUTS' digest unchecked;
@@ -2054,7 +2055,7 @@ drafts volume, under its own id. The notebook makes the two volumes, and names t
   - the record's digest unchecked or not allowed;
   - a volume left out of what removal leaves.
 - **After the verifier and the plan keeper (#252), 5 more:** unreadable folders skipped, folders nothing is listed in allowed, any
-  file executable, no catalog named, and the tree's digest unchecked (the equivalent one).
+  file executable, no catalog named, and the tree's digest unchecked (killed by the swap test).
 
 **Not proved in a workspace yet:** prepare's two volumes and a plan-mode `--change` on harness-sandbox-test. That's this PR's proof,
 asked of Austin.

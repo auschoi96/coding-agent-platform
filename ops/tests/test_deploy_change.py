@@ -610,3 +610,23 @@ def test_a_kit_yaml_without_a_catalog_is_named(kit_changes, tools, tmp_path):
     v = prod_values(kit["commit"])
     del v["vars"]["core"]["catalog"]
     assert "names no catalog" in refused(kit, tools, tmp_path, {f"config/{ENV}/client.json": b"{}\n\n"}, runner=Changing(v))
+
+
+def test_inputs_swapped_between_its_hash_and_its_read_is_refused(kit_changes, tmp_path, monkeypatch):
+    """The tree as read must give the record's digest, end to end: INPUTS and a file swapped after INPUTS was hashed (as on a shared,
+    writable volume) are refused, though each file then matches the INPUTS read (the verifier, #252)."""
+    kit = kit_changes
+    deploy, changes = kit["deploy"], kit["changes"]
+    config = applied(tmp_path)
+    digest, tree = applied_folder(kit, config)
+    folder = deploy.VOLUMES / "c" / "cap_ops" / "inputs" / ENV / digest
+    real = deploy.build_wheel.read_manifest
+
+    def swapped(repo, name="MANIFEST"):
+        other = {**tree, f"config/{ENV}/client.json": ("100644", b"swapped\n")}
+        (folder / f"config/{ENV}/client.json").write_bytes(b"swapped\n")
+        (folder / "INPUTS").write_bytes(changes.manifest(other))
+        return real(repo, name)
+    monkeypatch.setattr(deploy.build_wheel, "read_manifest", swapped)
+    with pytest.raises(SystemExit, match="what it holds doesn't give the record's inputs_digest"):
+        deploy.applied_inputs({"inputs_digest": digest}, ENV, "c", config)

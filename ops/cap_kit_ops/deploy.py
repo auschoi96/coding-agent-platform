@@ -373,7 +373,8 @@ def applied_inputs(record: dict, env: str, catalog: str, config: Path) -> dict:
             refuse(f"{where}: what it holds doesn't give the record's {INPUTS_DIGEST} {digest[:12]}")
 
         def unreadable(error: OSError):  # verify_release's rule: a folder the walk can't list would be skipped, unchecked
-            refuse(f"{where}: {error.filename} can't be listed ({error.strerror}): every folder of the applied inputs must be readable")
+            refuse(f"{where}: {error.filename} can't be listed ({error.strerror or error}): every folder of the applied inputs must be "
+                   "readable")
         parents = {"/".join(p.split("/")[:i]) for p in [*tree, listing] for i in range(1, p.count("/") + 1)}
         present = set()
         for top, dirs, files in os.walk(folder, onerror=unreadable):  # a link to a folder is listed in dirs and never followed
