@@ -2470,3 +2470,95 @@ The VACUUM and row-tracking results are 2b-1a's section, above.
   - the plan's Status gets the merge.
 - **The kit-admin skill's step 1 section** names the group block, so an agent-guided checkout install doesn't skip it (the plan
   keeper).
+
+## PR-2b-2: the plan envelope, and the subset check (2026-11-28; the owner's go on PR-2b's design)
+**Claim:** plan mode with `--change` prints what an approver signs about the plan, as its `envelope` step:
+- every stage's changes by key and action, never a value;
+- their hash, binding them to the release, the change's base and its tree.
+
+The subset check that apply mode (2b-3) holds each stage's plan to is a pure function. Nothing here writes, and nothing calls the check
+yet.
+
+**`ops/cap_kit_ops/envelope.py`:**
+- **The pairs:**
+  - a bundle's changes (`deploy.bundle_plan`'s "<action> <key>") become (key, action), with a state-only delete kept apart as
+    `delete:state_only`;
+  - Terraform's become (address, action), without a no-op or a data source's `read`;
+  - a bundle's `skip` was never a change.
+
+  A plan can lose pairs (a create an earlier attempt applied plans as nothing), never gain one.
+- **The hash:** SHA-256 of canonical JSON `{format, release, base, tree, stages}`, with sorted keys, no whitespace and ASCII, and
+  each stage's pairs sorted and unique. The order of the stages, of their changes, or a repeat changes nothing. Every part (release,
+  base, tree, a stage's pairs, which stages there are) changes it.
+- **`envelope()`:** the step's fields `format`, `sha256`, `release`, `base`, `tree` and `stages`, each stage as sorted
+  "<action> <key>" strings.
+- **`verify()`:** a printed envelope read back from the plan run's log, as approve and apply mode will.
+  - Its fields must be well formed: format 1 as an integer, SHA-256s, (release, inputs) pairs, lists of "<action> <key>". Its release
+    must be its tree's, as plan mode plans a change on the release it moves to.
+  - Its hash must be the hash of what it lists, so a log line can't claim one hash and list other changes.
+  - It proves an envelope is consistent with itself, not where it came from. That's approve mode's read of the real Job run (2b-3).
+- **`complete()`:** an envelope of every stage, read from its hashed stage names (`STAGES`, equal to `deploy.STAGES` by a test),
+  never from a flag beside them (the owner's choice over hashing a flag).
+- **`outside()`, the subset check:**
+  - it returns each planned pair the envelope's stage doesn't hold, as "<action> <key>";
+  - the same key with another action is outside, and a stage the envelope doesn't list holds nothing;
+  - `[]` means inside.
+
+**cap-deploy (`ops/cap_kit_ops/deploy.py`):**
+- with `--change` (plan mode only), each stage records its pairs as it plans;
+- once every stage asked for has planned, the run prints `envelope`. A plan of some stages prints one too, which `complete()` refuses;
+- a failed stage stops the run before it, and a plan without `--change` prints none;
+- `planned_change` returns the change, for its base and tree;
+- **dependent stages:** a stage is planned against the state as it is at plan time, so at apply a stage after one that changed
+  something it reads may plan more than its envelope. A likely case is Terraform's `data.databricks_app` after the admin stage
+  changes the app.
+  - That's outside, so the run stops before that stage writes; the earlier stages wrote only what was inside.
+  - The same approval would meet the same pair again, so only a new plan and a new approval converge (the verifier).
+  - The record is written last, so it's still the old one, and the new plan's base checks pass. The applied stages plan fewer
+    pairs, and the dependent stage's pair lands in the new envelope.
+  - The 24 h re-run is the recovery for a failed stage, not this.
+
+**What a pair can't show** (the verifier):
+- **Data source reads are never pairs.** That's safe while every data source is a side-effect-free lookup (today
+  `databricks_app`, `databricks_group` and `databricks_service_principal`), and a test pins that list.
+- **Pairs bind which objects change and how, not to what.** The values come from the approved release and tree, and from the state
+  at apply.
+
+**Tests:**
+- **`test_envelope.py`, 36:**
+  - pairs from both planners;
+  - the canonical form and its order independence;
+  - 7 ways the hash binds;
+  - the step's fields;
+  - the read-back;
+  - 14 tampered envelopes refused (a boolean or float format, a release not its tree's, among them);
+  - the subset check passing 4 ways and naming 7;
+  - completeness from the hashed stages, with `STAGES` equal to deploy's;
+  - the data sources pinned.
+- **`test_deploy_change.py`, 4 new:**
+  - a change plan's envelope of every stage, with a bundle update, a Terraform create and update (a key with a space), a no-op and a
+    read left out, and an evals create and state-only delete. It verifies, and its hash is recomputable from what it lists;
+  - a partial plan's envelope verifying but not complete;
+  - no envelope without `--change`;
+  - none after a failed stage.
+- **The wheel:** its file list now includes `envelope.py`.
+
+**Mutants: 17 of 17 killed:**
+- in `envelope.py`, 13:
+  - a state-only delete merged, reads kept, pairs unsorted;
+  - the release or tree unbound, the hash or format unchecked;
+  - the subset check by key only, a missing stage allowing anything;
+  - after the reviews: completeness always true, a release not its tree's allowed, the format compared loosely, a short `STAGES`;
+- in the hook, 4: no envelope, Terraform's or the bundles' pairs unrecorded, base and tree swapped.
+
+**For 2b-3** (the plan keeper's and the verifier's notes):
+- **approve mode:**
+  - reads the `envelope` step from the cap-deploy Job run's own output, and refuses one that `verify` or `complete` refuses;
+  - shows its pairs, with every delete or replace listed by key, and inserts its `sha256`;
+  - says what the envelope doesn't cover: `catalog_access`'s add-only USE_CATALOG and the writes of the inputs and the record, which
+    are bound only through the tree's digest;
+- **apply mode:**
+  - reads the same envelope back and checks it the same way;
+  - checks that its hash is the approval row's `envelope_sha256`, and that its release, base and tree are the apply's own;
+  - plans each stage and refuses any `outside` pair before that stage writes;
+- **#255's rule:** refuse an envelope with anything but a create on `databricks_sql_table.change_approvals`.
