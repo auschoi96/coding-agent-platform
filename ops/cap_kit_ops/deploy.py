@@ -39,6 +39,18 @@ diff printed as the `change` step, and the stages then plan with the changed con
 Once every stage has planned, the run prints the plan envelope (PR-2b-2, envelope.py) as its `envelope` step: each stage's changes by
 key and action, never a value, and their hash, which the approver signs. Apply mode (PR-2b-3) holds each stage's plan to it.
 
+In apply mode (PR-2b-3a; `--mode apply --change-id <id> --plan-run <run> --approvers-group <id>`, every stage, only as a run of the
+Job) it applies an approved change set. On a finished install whose record pins the approvals table:
+- the change is checked as in plan mode;
+- the plan run is checked as this Job's, TERMINATED SUCCESS, mode plan for this change, on this release, and its envelope is read back
+  (envelope.verify, complete, create-only on the approvals table, this release, base and tree);
+- the approval of that envelope's hash is read as cap-ci (approvals.check);
+- each stage is planned and applied as bootstrap does, but held to the envelope instead of to creates (envelope.outside, before the
+  stage writes);
+- then the inputs are written to cap_ops/inputs/<env>/<digest>/ (a partial folder, read back, renamed), and the record moves last.
+approvals-table mode is Terraform alone with `-target` on the approvals table and its two grants, for an install from before them,
+then the pin; bootstrap pins the table after its Terraform stage.
+
 In remove mode (`--mode remove --discard-history`, every stage) it runs the stages in reverse (REMOVE_ORDER): each bundle destroyed
 (core's cap-tfstate unbound first), Terraform's KEPT_IN_PLACE addresses taken out of state and the rest destroyed by a plan that may
 only delete, then the Lakebase project purged and the install record deleted. It never runs on target dev.
@@ -65,14 +77,17 @@ from pathlib import Path
 
 from . import build_wheel  # this package's own copy of evals/harbor/build_wheel.py (ops/build_ops_wheel.py puts it here)
 from . import changes  # PR-10's change-set format
+from . import approvals  # PR-2b-1a's approval checks
 from . import envelope  # PR-2b-2's plan envelope
 
 HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
 STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart's order: telemetry reads Terraform's views
-MODES = ["plan", "bootstrap", "remove"]
+MODES = ["plan", "bootstrap", "remove", "apply", "approvals-table"]
+# The modes that write, each only as a run of cap-deploy-<env> (job_run_check). apply and approvals-table are PR-2b-3a's.
+WRITE_MODES = ("bootstrap", "remove", "apply", "approvals-table")
 # The Job's task parameters a write mode's process must match (job_spec_values): its release, zip, environment and inputs.
-JOB_BOUND = ("--release-zip", "--release", "--env", "--config")
+JOB_BOUND = ("--release-zip", "--release", "--env", "--config", "--approvers-group")
 # remove mode's order: each stage goes before what it reads (evals runs as cap-eval, whose rule set is Terraform's; telemetry reads
 # Terraform's views; Terraform reads the admin app and grants on core's objects).
 REMOVE_ORDER = ["evals", "telemetry", "terraform", "admin", "core"]
@@ -123,7 +138,13 @@ TF_APPLY = "terraform_apply_started_at"
 # The applied inputs' digest (PR-10d): absent until apply mode's first apply (PR-2b), which writes the folder it names. Without it the
 # environment's inputs are version 0, the --config folder the bootstrap wrote (the owner's decision).
 INPUTS_DIGEST = "inputs_digest"
-RECORD_OPTIONAL = {REOPENED, TF_APPLY, INPUTS_DIGEST}
+# PR-2b-3a: the approvals table's UC ID the install trusts (bootstrap or approvals-table pins it, the notebook's repin moves it), and
+# the last change applied and when.
+TABLE_PIN, APPLIED_CHANGE, APPLIED_AT = "approvals_table_id", "applied_change", "applied_at"
+TABLE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+RECORD_OPTIONAL = {REOPENED, TF_APPLY, INPUTS_DIGEST, TABLE_PIN, APPLIED_CHANGE, APPLIED_AT}
+# approvals-table mode's whole plan (`-target`): the table 2b-1b added and its two grants, created on an install from before it.
+APPROVALS_TARGETS = ("databricks_sql_table.change_approvals", "databricks_grant.change_approvals", "databricks_grant.approvers_obs")
 # The bootstrap's cap_ops volumes cap-deploy reads (ops/bootstrap.py KIT_VOLUMES; a test keeps them equal): the applied inputs, one
 # immutable folder per digest, and the drafted change sets. VOLUMES is where the Job sees Unity Catalog volumes.
 VOLUMES = Path("/Volumes")
@@ -352,12 +373,17 @@ def applied_inputs(record: dict, env: str, catalog: str, config: Path) -> dict:
     its INPUTS a regular file whose SHA-256 is the digest the folder is named by, every line checked, every listed file a regular one
     at an input path inside the folder matching its SHA-256, no link anywhere and nothing unlisted, and the four config inputs among
     them. Without one: version 0, --config's four files (put at config/<env>/ already)."""
-    import os
-
     digest = record.get(INPUTS_DIGEST)
     if digest is None:
         return {f"config/{env}/{name}": ("100644", (config / name).read_bytes()) for name in INPUTS}
-    folder = VOLUMES / catalog / OPS_SCHEMA / INPUTS_VOLUME / env / digest
+    return inputs_folder(VOLUMES / catalog / OPS_SCHEMA / INPUTS_VOLUME / env / digest, digest, env)
+
+
+def inputs_folder(folder: Path, digest: str, env: str) -> dict:
+    """An inputs folder read as --verify-release reads a release (applied_inputs' rules; apply mode's write reads its own back the
+    same way): its tree, or a refusal naming what's wrong."""
+    import os
+
     where, listing = f"the applied inputs {folder}", build_wheel.INPUTS_FILE
     try:
         if folder.is_symlink() or not folder.is_dir():
@@ -402,7 +428,7 @@ def applied_inputs(record: dict, env: str, catalog: str, config: Path) -> dict:
 
 
 def planned_change(a, kit: Path, record: dict | None, record_at: str | None, catalog: str, work: Path, env: dict[str, str],
-                   runner) -> changes.Change:
+                   runner) -> tuple[changes.Change, dict]:
     """--change in plan mode: the change set checked against the environment's applied inputs and printed as the `change` step (the
     approver's diff), then its config/<env>/ put in place of --config's, which the stages plan with. Refused with every problem named.
     The other inputs (envs/, tasks, skills) and INPUTS, their manifest, are written into the release folder too (PR-10c), so the evals
@@ -471,11 +497,13 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
         target.write_bytes(data)
         target.chmod(0o755 if mode == "100755" else 0o644)
     (kit / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(new))
-    return change
+    return change, new
 
 
 def module_values(kit: Path, environment: str, commit: str, env: dict[str, str], runner) -> dict:
-    expression = "jsonencode({problems = local.problems, vars = local.vars, target = local.target, host = local.workspace_host})"
+    # kit.yaml's top-level warehouse_id (the approvals are read on it) and workspace_id (the approvers group's name) too (PR-2b-3a).
+    expression = ("jsonencode({problems = local.problems, vars = local.vars, target = local.target, host = local.workspace_host, "
+                  "warehouse = try(tostring(local.kit.warehouse_id), \"\"), workspace_id = try(tostring(local.kit.workspace_id), \"\")})")
     rc, out, err = runner(["terraform", f"-chdir={kit / MODULE}", "console", "-no-color", f"-var=environment={environment}",
                            f"-var=repo={kit}", f"-var=kit_commit={commit}"], env, kit, expression)
     if rc:
@@ -513,7 +541,7 @@ def bundle_plan(out: str, what: str) -> tuple[dict[str, int], list[str]]:
 
 
 def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, work: Path,
-                 runner, planned: dict | None = None) -> str:
+                 runner, planned: dict | None = None, approved: dict | None = None) -> str:
     """One bundle, validated and planned; in bootstrap mode also deployed and re-planned. Returns the failed step, or "".
 
     Bootstrap mode, after the plan:
@@ -530,7 +558,10 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
       time, and cap-deploy never passes --force-lock (a lock it can't take fails the deploy).
     - `deploy --plan` skips the build and the pre-deploy checks (cmd/bundle/utils/process.go:277-283); files are uploaded from the
       release folder, which nothing changes during a run.
-    - **The re-plan must be all skip;** anything else fails the stage, listing it."""
+    - **The re-plan must be all skip;** anything else fails the stage, listing it.
+
+    Apply mode (PR-2b-3a) goes the same way, with one difference: the plan may hold only what the approved envelope (`approved`) holds
+    for this bundle (envelope.outside), whatever the action. Anything outside stops the run before this stage writes."""
     folder = kit / "bundles" / bundle
 
     def cli(step: str, *args: str) -> tuple[int, str]:
@@ -553,7 +584,12 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
         if planned is not None:  # --change: the envelope's pairs for this stage (PR-2b-2)
             planned[bundle] = envelope.bundle_pairs(changes)
         return ""
-    others = [c for c in changes if c.split(" ", 1)[0] != "create"]
+    if mode == "apply":
+        beyond = envelope.outside(approved, bundle, envelope.bundle_pairs(changes))
+        if beyond:
+            refuse(f"{bundle}: the plan goes beyond the approved envelope: {'; '.join(beyond)}. Nothing in this stage was written: plan the "
+                   "change again, and approve that plan")
+    others = [c for c in changes if c.split(" ", 1)[0] != "create"] if mode != "apply" else []
     if others:
         refuse(f"{bundle}: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
                + f". All of them: {'; '.join(others)}. A delete or recreate is never expected from a first deploy or the same release "
@@ -717,7 +753,8 @@ def change_counts(changes: dict[str, str | None]) -> tuple[dict[str, int], list[
 
 def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner,
                     mode: str = "plan", dry_run: bool = False, record_at: str | None = None, release: str | None = None,
-                    record: dict | None = None, catalog: str | None = None, planned_pairs: dict | None = None) -> bool:
+                    record: dict | None = None, catalog: str | None = None, planned_pairs: dict | None = None,
+                    approved: dict | None = None, approvers: str | None = None) -> bool:
     """infra/terraform/workspace against the environment's state: init, plan -out, show -json. In bootstrap mode it goes on:
     - **the plan may only create** (or read a data source, or leave a resource alone): the state is a new environment's, so an update,
       delete, replace or forget means it isn't. They're refused before the apply, by address;
@@ -737,7 +774,13 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
       (Austin's rule). Nothing else may be updated.
     - **the install record** (`record_at`) says an apply started, just before the first one (mark_terraform_apply).
     In remove mode `record` is the install record read before any stage: with TF_APPLY null, a missing state, or a missing state
-    project, is one Terraform never wrote, and the stage is skipped."""
+    project, is one Terraform never wrote, and the stage is skipped.
+
+    Apply mode (PR-2b-3a) goes as bootstrap does, but the plan may hold only what the approved envelope (`approved`) holds for this
+    stage, whatever the action (envelope.outside), and nothing is imported. The retry stays creates-only, at addresses the first plan
+    created. approvals-table mode plans only APPROVALS_TARGETS (`-target`, the one exception: an install from before 2b-1b has no
+    approvals table, and only an apply can create one) and must find exactly their creates, nothing else at any address; then
+    `approvers` (the group) gets its add-only USE_CATALOG."""
     never_applied = record is not None and TF_APPLY in record and record[TF_APPLY] is None
 
     def fresh() -> dict | None:
@@ -785,9 +828,12 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         rc, out, err = runner(cmd, env, kit / TERRAFORM)
         return rc, out, err, [token, credential]
 
+    targets = [f"-target={t}" for t in APPROVALS_TARGETS] if mode == "approvals-table" else []
+
     def plan(step: str, out_file: Path | None, destroy: bool = False) -> int | None:
         """plan -detailed-exitcode: 0 no changes, 2 changes, None an error (reported)."""
         cmd = ["terraform", "plan", "-input=false", "-no-color", "-lock-timeout=120s", "-detailed-exitcode"] + (["-destroy"] if destroy else [])
+        cmd += targets
         done = tf("plan", cmd + ([f"-out={out_file}"] if out_file else []))
         if done is None:
             return None
@@ -955,9 +1001,21 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
     changes = show("summary", plan_file)
     if changes is None:
         return False
-    users = planned_catalog_users(planned["summary"])
+    users = planned_catalog_users(planned["summary"]) if mode != "approvals-table" else [approvers]
     if not catalog:
         refuse("the kit catalog can't be read from bundles/core's variables, so USE_CATALOG on it can't be checked")
+    if mode == "approvals-table":
+        wanted = {address: kind for address, kind in changes.items() if kind not in (None, "read")}
+        ours = {a for a in wanted if a == APPROVALS_TARGETS[0] or a == APPROVALS_TARGETS[1] or a.startswith(APPROVALS_TARGETS[2] + "[")}
+        others = sorted(f"{kind} {address}" for address, kind in wanted.items() if address not in ours or kind != "create")
+        if others:
+            refuse("terraform: approvals-table creates only the approvals table and its two grants, and this plan holds: "
+                   f"{'; '.join(others)}. Nothing was applied")
+    if mode == "apply":
+        beyond = envelope.outside(approved, "terraform", envelope.terraform_pairs(changes))
+        if beyond:
+            refuse(f"terraform: the plan goes beyond the approved envelope: {'; '.join(beyond)}. Nothing in this stage was written: plan the "
+                   "change again, and approve that plan")
     if mode == "plan":
         if planned_pairs is not None:  # --change: the envelope's pairs for this stage (PR-2b-2)
             planned_pairs["terraform"] = envelope.terraform_pairs(changes)
@@ -975,13 +1033,18 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
                                                      "state, and the grants stay")
     others = sorted(f"{kind} {address}" for address, kind in changes.items()
                     if kind not in (None, "create", "read") and not (replaced and address == CONFIG_ADDRESS) and address not in forgets)
+    if mode == "apply":  # inside the envelope, which the approver signed: an update, delete or replace there is approved
+        others = []
+        changed = {address for address, kind in changes.items() if kind not in (None, "read", "create")}
+    else:
+        changed = set()
     if others:
         refuse(f"terraform: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
                + f". All of them: {'; '.join(others)}. The state isn't a new environment's (cap_workspace_{environment})")
     creates = {address for address, kind in changes.items() if kind == "create"}
     if (creates or replaced or forgets) and record_at and not mark_terraform_apply(client, record_at, release):
         return False
-    if not creates and not replaced and not forgets:
+    if not creates and not replaced and not forgets and not changed:
         say("terraform_apply", ok=True, skipped="nothing to create")
     elif not apply("apply", plan_file):
         if "apply" in applied_at:
@@ -1181,6 +1244,12 @@ def read_record(client, path: str) -> dict | None:
         refuse(f"{path}'s {INPUTS_DIGEST} isn't a lowercase hex SHA-256")
     if TF_APPLY in record and not (record[TF_APPLY] is None or isinstance(record[TF_APPLY], str) and record[TF_APPLY]):
         refuse(f"{path}'s {TF_APPLY} isn't a time or null")
+    if TABLE_PIN in record and not (isinstance(record[TABLE_PIN], str) and TABLE_ID.fullmatch(record[TABLE_PIN])):
+        refuse(f"{path}'s {TABLE_PIN} isn't a Unity Catalog table ID")
+    if APPLIED_CHANGE in record and not (isinstance(record[APPLIED_CHANGE], str) and changes.CHANGE_ID.fullmatch(record[APPLIED_CHANGE])):
+        refuse(f"{path}'s {APPLIED_CHANGE} isn't a change set's id")
+    if APPLIED_AT in record and not (isinstance(record[APPLIED_AT], str) and record[APPLIED_AT]):
+        refuse(f"{path}'s {APPLIED_AT} isn't a time")
     history = record.get(REOPENED)
     if REOPENED in record and not (isinstance(history, list) and history and all(
             isinstance(h, dict) and set(h) == REOPEN_ENTRY and all(isinstance(v, str) for v in h.values()) for h in history)):
@@ -1269,6 +1338,172 @@ def mark_terraform_apply(client, path: str, release: str) -> bool:
     return True
 
 
+def steps_of(logs: str) -> list[dict]:
+    """cap-deploy's JSON steps in a run's logs."""
+    found = []
+    for line in logs.splitlines():
+        if line.startswith('{"step"'):
+            try:
+                found.append(json.loads(line))
+            except ValueError:
+                continue
+    return found
+
+
+def run_result(run: dict) -> tuple[str | None, str | None]:
+    """A Jobs API 2.2 run's lifecycle state and its result."""
+    status = run.get("status") or {}
+    state = status.get("state") or (run.get("state") or {}).get("life_cycle_state")
+    result = (status.get("termination_details") or {}).get("code") or (run.get("state") or {}).get("result_state")
+    return state, result
+
+
+def approved_envelope(client, a, job_id: int, change) -> dict:
+    """apply mode's plan run, checked before its envelope is read (the owner): a run of this Job, TERMINATED SUCCESS, with job_parameters
+    mode=plan and change=<id>, which started on this release. Then its envelope: well formed (envelope.verify), of every stage, create-only
+    on the approvals table, and of this release, base and tree. The hash binds the pairs, so the run supplies the pairs the approval
+    signed and nothing else; apply's own fresh plans stay the guard (envelope.outside, before each stage writes)."""
+    from databricks.sdk.errors import DatabricksError
+
+    name, run_id = f"cap-deploy-{a.env}", int(a.plan_run)
+    try:
+        run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": run_id}) or {}
+    except DatabricksError as error:
+        refuse(f"plan run {run_id} can't be read as cap-ci ({type(error).__name__})")
+    if run.get("job_id") != job_id:
+        refuse(f"plan run {run_id} isn't a run of {name} (job {job_id}): only that Job's plan runs are approved")
+    state, result = run_result(run)
+    if (state, result) != ("TERMINATED", "SUCCESS"):
+        refuse(f"plan run {run_id} is {state} {result or ''}".rstrip() + ", not TERMINATED SUCCESS")
+    params = {q.get("name"): q.get("value", q.get("default")) for q in run.get("job_parameters") or []}
+    if params.get("mode") != "plan" or params.get("change") != a.change_id:
+        refuse(f"plan run {run_id} ran mode {params.get('mode')!r} for change {params.get('change')!r}, not plan for {a.change_id}")
+    tasks = run.get("tasks") or []
+    if len(tasks) != 1 or not tasks[0].get("run_id"):
+        refuse(f"plan run {run_id} has {len(tasks)} tasks, not cap-deploy's one")
+    try:
+        output = client.api_client.do("GET", "/api/2.2/jobs/runs/get-output", query={"run_id": tasks[0]["run_id"]}) or {}
+    except DatabricksError as error:
+        refuse(f"plan run {run_id}'s output can't be read as cap-ci ({type(error).__name__})")
+    if output.get("logs_truncated"):
+        refuse(f"plan run {run_id}'s log is cut short, so its envelope can't be read whole")
+    found = steps_of(output.get("logs") or "")
+    starts = [s for s in found if s.get("step") == "start"]
+    printed = [s for s in found if s.get("step") == "envelope"]
+    if len(starts) != 1 or starts[0].get("release") != a.release or starts[0].get("mode") != "plan":
+        refuse(f"plan run {run_id} didn't plan on this release ({a.release[:12]}): a change is applied by the release it was planned with")
+    if len(printed) != 1:
+        refuse(f"plan run {run_id} printed {len(printed)} envelopes, not one")
+    step = {k: v for k, v in printed[0].items() if k not in ("step", "t")}
+    problems = envelope.verify(step)
+    if not problems:
+        if not envelope.complete(step):
+            problems.append(f"the envelope is of {', '.join(step['stages'])}, not every stage")
+        problems += envelope.create_only_problems(step)
+        if (step["release"], tuple(step["base"]), tuple(step["tree"])) != (a.release, tuple(change.base), tuple(change.tree)):
+            problems.append("the envelope's release, base or tree isn't this apply's")
+    if problems:
+        refuse(f"plan run {run_id}'s envelope can't be applied: " + "; ".join(problems))
+    say("approved_plan", run=run_id, sha256=step["sha256"], changes={s: len(v) for s, v in step["stages"].items()})
+    return step
+
+
+def approval_of(client, warehouse: str | None, catalog: str, record: dict, a, change, step: dict) -> dict:
+    """The approval of this plan (approvals.check, as cap-ci): its row binds the change, the base, the tree and the envelope's hash, its
+    author is a person who's a direct member of the approvers group, and it's no older than 24 h."""
+    if not warehouse:
+        refuse(f"config/{a.env}/kit.yaml names no warehouse_id, on which the approvals are read")
+    expected = {"change_id": a.change_id, "env": a.env, "base_release": change.base[0], "base_inputs": change.base[1],
+                "tree_release": change.tree[0], "tree_inputs": change.tree[1], "envelope_sha256": step["sha256"]}
+    try:
+        found, problems = approvals.check(client, warehouse, catalog, record[TABLE_PIN], a.approvers_group, expected)
+    except Exception as error:  # a refused or failed read: the class only (a statement's or SDK error's text can carry a body)
+        refuse(f"the approvals can't be read as cap-ci ({type(error).__name__})")
+    if found is None:
+        refuse("no approval of this plan counts: " + "; ".join(problems[:5]) + (f" (and {len(problems) - 5} more)" if len(problems) > 5 else ""))
+    say("approval", ok=True, **found)
+    return found
+
+
+def pin_table(client, path: str, release: str, catalog: str, warehouse: str | None = None, check: bool = False) -> bool:
+    """The approvals table's Unity Catalog ID pinned in the install record (TABLE_PIN), which apply mode then holds every read to.
+    bootstrap pins it after its Terraform stage; approvals-table mode (check) first reads the table and its history, which approvals.py
+    must accept as they are. A record pinning another table is a stop: the notebook's repin moves a pin, never a run."""
+    from databricks.sdk.errors import DatabricksError
+
+    try:
+        table_id = approvals.read_table_id(client, catalog)
+        problems = []
+        if check:
+            seen_id, properties, history = approvals.read_table(client, warehouse, catalog)
+            problems = approvals.table_problems(seen_id, properties, table_id or "") + approvals.history_problems(history, table_id or "")
+    except DatabricksError as error:
+        refuse(f"the approvals table can't be read as cap-ci ({type(error).__name__})")
+    if not isinstance(table_id, str) or not TABLE_ID.fullmatch(table_id):
+        refuse(f"{catalog}.{approvals.TABLE} has no Unity Catalog table ID to pin")
+    if problems:
+        refuse(f"{catalog}.{approvals.TABLE} isn't a table approvals can be checked against: " + "; ".join(problems))
+    record = read_record(client, path)
+    if record is None or record["release"] != release:
+        say("install_record", ok=False, path=path, reason="the record changed during this run: it no longer names the release it did")
+        return False
+    if record.get(TABLE_PIN) == table_id:
+        say("table_pin", ok=True, table_id=table_id, written=False)
+        return True
+    if TABLE_PIN in record:
+        refuse(f"{path} pins approvals table {record[TABLE_PIN]}, and {catalog}.{approvals.TABLE} is {table_id}: a recreated table is "
+               "re-pinned by a person, with the bootstrap notebook's repin, never by a run")
+    write_record(client, path, {**record, TABLE_PIN: table_id}, overwrite=True)
+    say("table_pin", ok=True, table_id=table_id, written=True)
+    return True
+
+
+def write_inputs(catalog: str, env: str, tree: dict, run: str) -> str:
+    """apply mode's inputs, before the record: to inputs/<env>/<digest>.partial-<run>/, read back by applied_inputs' own rules, then
+    renamed to <digest>/, so a failed write never half-replaces a folder a record names. A <digest>/ that already reads back as this
+    tree is reused (a re-run). Returns the digest."""
+    import os
+
+    digest = changes.digest(tree)
+    base = VOLUMES / catalog / OPS_SCHEMA / INPUTS_VOLUME / env
+    final, partial = base / digest, base / f"{digest}.partial-{run}"
+    try:
+        if final.exists() or final.is_symlink():
+            if inputs_folder(final, digest, env) != tree:
+                refuse(f"{final} exists and doesn't hold this change's inputs")
+            say("inputs", ok=True, digest=digest, written=False, reused=True)
+            return digest
+        if partial.exists() or partial.is_symlink():
+            refuse(f"{partial} exists already: another attempt of this run wrote it; delete it, then run again")
+        for path, (_, data) in sorted(tree.items()):
+            (partial / path).parent.mkdir(parents=True, exist_ok=True)
+            (partial / path).write_bytes(data)
+        (partial / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(tree))
+        if inputs_folder(partial, digest, env) != tree:
+            refuse(f"{partial} doesn't read back as written")
+        os.rename(partial, final)
+    except OSError as error:
+        refuse(f"the applied inputs can't be written to {base} ({type(error).__name__}: {error.strerror or error})")
+    if inputs_folder(final, digest, env) != tree:
+        refuse(f"{final} doesn't read back as written")
+    say("inputs", ok=True, digest=digest, written=True, files=len(tree))
+    return digest
+
+
+def applied_record(client, path: str, before: dict, release: str, commit: str, digest: str, change_id: str) -> bool:
+    """apply mode's last write: the record moves to the tree's release and inputs, naming the change and when. It's read again first, and
+    must still be what this run started from (finished, this environment, the same release and inputs)."""
+    now = read_record(client, path)
+    keys = ("environment", "status", "release", INPUTS_DIGEST)
+    if now is None or any(now.get(k) != before.get(k) for k in keys):
+        say("install_record", ok=False, path=path, reason="the record changed during this run: it isn't the one this apply started from")
+        return False
+    write_record(client, path, {**now, "release": release, "commit": commit, INPUTS_DIGEST: digest, APPLIED_CHANGE: change_id,
+                                APPLIED_AT: utc_now()}, overwrite=True)
+    say("install_record", path=path, release=release, inputs_digest=digest, applied_change=change_id, written=True)
+    return True
+
+
 def parse(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="cap-deploy", description=__doc__.split("\n\n")[0])
     p.add_argument("--release-zip", required=True, help="The release zip (cap_ops.releases), written by build_wheel.py --write-release")
@@ -1288,8 +1523,14 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
                                     "config/<env>/: the folder the bootstrap wrote. Leave it out for an environment the release carries (dev)")
     p.add_argument("--change", help="plan mode: a change set's folder (change.json and files/, PR-10's format): plan the environment's "
                                     "inputs after it, and print its diff")
+    # PR-2b-3a: the Job's parameters (empty when not given: the Job's defaults) and its bound approvers group.
+    p.add_argument("--change-id", default="", help="plan and apply modes: a drafted change set's id, read from "
+                                                   "/Volumes/<catalog>/cap_ops/changes/<id>")
+    p.add_argument("--plan-run", default="", help="apply mode: the run of this Job whose envelope the approval signed")
+    p.add_argument("--approvers-group", default="", help="the approvers account group's SCIM ID, a literal in the Job's spec")
     a = p.parse_args(argv)
     a.dry_run, a.discard_history = a.dry_run == "true", a.discard_history == "true"
+    a.change_id, a.plan_run, a.approvers_group = a.change_id or None, a.plan_run or None, a.approvers_group or None
     return a
 
 
@@ -1315,7 +1556,8 @@ def queued_after(client, job_id: int, me: str) -> None:
 
 
 def job_run_check(client, a) -> int:
-    """bootstrap and remove (a dry run too) run only as a RUNNING run of this environment's one cap-deploy-<env> Job (#190's, tagged
+    """The write modes (bootstrap, remove (a dry run too), apply, approvals-table) run only as a RUNNING run of this environment's one
+    cap-deploy-<env> Job (#190's, tagged
     cap_kit: bootstrap), whose max_concurrent_runs of 1 keeps two from overlapping: a one-time submit is invisible to the Job's runs.
     The run's parameters must be this process's, and its Job's spec must name this release, zip, environment and config, so a submit
     that copies a running run's ID with another release or mode is refused. That guards against mistakes, not spoofing: one given the
@@ -1358,11 +1600,14 @@ def job_run_check(client, a) -> int:
         refuse(f"run {a.job_run} of {name} is {state}, not RUNNING: it isn't this run")
     params = {q.get("name"): q.get("value", q.get("default")) for q in run.get("job_parameters") or []}
     mine = {"mode": a.mode, "dry_run": str(a.dry_run).lower(), "discard_history": str(a.discard_history).lower()}
+    for name_, value in (("change", a.change_id), ("plan_run", a.plan_run)):  # PR-2b-3a's parameters, on a Job whose spec has them
+        if name_ in params or value is not None:
+            mine[name_] = value or ""
     if params != mine:
         refuse(f"run {a.job_run}'s parameters are {json.dumps(params, sort_keys=True)}, and this process's are {json.dumps(mine, sort_keys=True)}")
     spec = job_spec_values(job.get("settings") or {})
-    argv = {k: v for k, v in {"--release-zip": a.release_zip, "--release": a.release, "--env": a.env, "--config": a.config}.items()
-            if v is not None}
+    argv = {k: v for k, v in {"--release-zip": a.release_zip, "--release": a.release, "--env": a.env, "--config": a.config,
+                              "--approvers-group": a.approvers_group}.items() if v is not None}
     if spec != argv:
         refuse(f"{name}'s spec names {json.dumps(spec, sort_keys=True)}, and this process was given {json.dumps(argv, sort_keys=True)}")
     if others:
@@ -1373,11 +1618,35 @@ def job_run_check(client, a) -> int:
     return job_id
 
 
+def approvals_table(a, kit: Path, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner, values: dict,
+                    catalog: str, record_at: str, record: dict, commit: str) -> int:
+    """approvals-table mode (PR-2b-3a; the owner's answer for installs from before 2b-1b): the approvals table and its two grants alone,
+    from this release's Terraform, then its pin. `-target` is the one exception, and only here: such an install's release has no
+    approvals table, only an apply can create one, and the other way would be the reinstall the owner ruled out. The record's release
+    stays the installed one; the next change, approved, moves it."""
+    if TABLE_PIN in record:
+        say("done", ok=True, already_pinned=record[TABLE_PIN])
+        return 0
+    workspace_id = values.get("workspace_id") or ""
+    if not re.fullmatch(r"[0-9]+", workspace_id):
+        refuse(f"config/{a.env}/kit.yaml names no workspace_id, which the approvers group's name carries")
+    group = f"cap-approvers-{workspace_id}-{a.env}"  # Terraform's local.approvers_group, and the notebook's APPROVERS
+    if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, "approvals-table", release=a.release,
+                           catalog=catalog, approvers=group):
+        say("done", ok=False, failed="terraform")
+        return 1
+    if not pin_table(client, record_at, record["release"], catalog, values.get("warehouse"), check=True):
+        say("done", ok=False, failed="table_pin")
+        return 1
+    say("done", ok=True, commit=commit, release=record["release"], approvers=group)
+    return 0
+
+
 def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=download, tools: dict | None = None,
          work_root: Path | None = None, built_for: str | None = None) -> int:
     a = parse(argv)
     if a.mode not in MODES:
-        refuse(f"--mode {a.mode}: it's plan, bootstrap or remove; apply arrives with PR-2b's approvals")
+        refuse(f"--mode {a.mode}: it's one of {', '.join(MODES)}")
     if not ENVIRONMENT.fullmatch(a.env):
         refuse(f"--env {a.env!r} isn't an environment name (a lowercase letter, then letters, digits and hyphens)")
     stages = a.stages.split(",")
@@ -1391,10 +1660,31 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                "--discard-history to say you mean it")
     if a.mode != "remove" and (a.discard_history or a.dry_run):
         refuse("--discard-history and --dry-run belong to --mode remove")
-    if a.change is not None and a.mode != "plan":
-        refuse(f"--change belongs to --mode plan: --mode {a.mode} deploys the inputs as they are, and applying a change is PR-2b's apply mode")
-    if a.change is not None and a.config is None:
-        refuse("--change needs --config, the environment's applied inputs the bootstrap wrote: a change set moves them")
+    # PR-2b-3a's Job parameters, each checked before any path is built from it (the owner's rule).
+    if a.change_id is not None and not changes.CHANGE_ID.fullmatch(a.change_id):
+        refuse(f"--change-id {a.change_id!r} isn't a change set's id (change.json's own rule: letters, digits, '.', '_' or '-', at most 64)")
+    if a.plan_run is not None and not re.fullmatch(r"[0-9]{1,30}", a.plan_run):
+        refuse(f"--plan-run {a.plan_run!r} isn't a run ID")
+    if a.approvers_group is not None and not re.fullmatch(r"[0-9]{1,30}", a.approvers_group):
+        refuse(f"--approvers-group {a.approvers_group!r} isn't a SCIM ID")
+    if a.change is not None and a.change_id is not None:
+        refuse("--change or --change-id, not both")
+    if (a.change is not None or a.change_id is not None) and a.mode not in ("plan", "apply"):
+        refuse(f"a change belongs to --mode plan or apply: --mode {a.mode} deploys the inputs as they are")
+    if (a.change is not None or a.change_id is not None) and a.config is None:
+        refuse("a change needs --config, the environment's applied inputs the bootstrap wrote: a change set moves them")
+    if a.plan_run is not None and a.mode != "apply":
+        refuse("--plan-run belongs to --mode apply")
+    if a.mode == "apply":
+        missing = [f for f, v in (("--change-id", a.change_id), ("--plan-run", a.plan_run), ("--approvers-group", a.approvers_group),
+                                  ("--config", a.config)) if v is None]
+        if missing or a.change is not None:
+            refuse("--mode apply applies an approved change set: it needs " + (", ".join(missing) if missing else "--change-id, not --change")
+                   + " (the notebook's apply sets them)")
+        if [s for s in STAGES if s in stages] != STAGES:
+            refuse(f"--mode apply runs every stage ({', '.join(STAGES)}); asked: {a.stages}")
+    if a.mode == "approvals-table" and (a.config is None or a.stages != ",".join(STAGES)):
+        refuse("--mode approvals-table runs Terraform alone on the installed inputs: it needs --config, and no --stages")
     if a.mode == "bootstrap" and [s for s in STAGES if s in stages] not in BOOTSTRAP_STAGES:
         refuse(f"--mode bootstrap runs the stages from core up to any one, with none skipped ({', '.join(STAGES)}; asked: {a.stages}): "
                "each reads what the ones before it made")
@@ -1409,7 +1699,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
     host = client.config.host
     say("start", release=a.release, env=a.env, mode=a.mode, stages=[s for s in STAGES if s in stages], identity=identity,
         dry_run=a.dry_run, discard_history=a.discard_history, job_run=a.job_run)
-    job_id = job_run_check(client, a) if a.mode in ("bootstrap", "remove") else None
+    job_id = job_run_check(client, a) if a.mode in WRITE_MODES else None
 
     work = Path(tempfile.mkdtemp(prefix="cap-deploy-", dir=work_root)).resolve()
     try:
@@ -1441,12 +1731,36 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             return values, ci
 
         values, ci = checked_values("")
-        if a.change is not None:  # the applied inputs passed; the change's are read the same way, and the stages plan with them
-            kit_folder = values["vars"].get("core", {}).get("kit_folder")
+        warehouse = values.get("warehouse")  # the installed kit.yaml's: a change never picks the warehouse its own approval is read on
+        catalog = values["vars"].get("core", {}).get("catalog")
+        kit_folder = values["vars"].get("core", {}).get("kit_folder")
+        if a.change_id is not None:  # the Job's form: the drafts' path built from a checked id (PR-2b-3a)
+            if not catalog:
+                refuse(f"--change-id: config/{a.env}/kit.yaml names no catalog, whose cap_ops volume holds the drafts")
+            a.change = str(VOLUMES / catalog / OPS_SCHEMA / CHANGES_VOLUME / a.change_id)
+        if a.mode in ("apply", "approvals-table"):
             record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
-            change = planned_change(a, kit, read_record(client, record_at) if record_at else None, record_at,
-                                    values["vars"].get("core", {}).get("catalog"), work, clean_env(bindir, home, host), runner)
+            record = read_record(client, record_at) if record_at else None
+            if record is None or record["status"] != "finished" or record["environment"] != a.env:
+                refuse(f"--mode {a.mode} works on a finished install of {a.env}, and {record_at}'s record is "
+                       + ("none" if record is None else f"{record['environment']}'s, {record['status']}"))
+            if a.mode == "apply" and record.get(APPLIED_CHANGE) == a.change_id and record["release"] == a.release:
+                say("done", ok=True, already_applied=a.change_id, release=a.release, applied_at=record.get(APPLIED_AT),
+                    note="the record names this change on this release: nothing is planned, checked or written again")
+                return 0
+            if a.mode == "apply" and TABLE_PIN not in record:
+                refuse(f"{record_at} pins no approvals table: run the bootstrap notebook's approvals-table first, which creates it on an "
+                       "install from before it and pins it")
+        if a.mode == "approvals-table":
+            return approvals_table(a, kit, ci, client, host, bindir, home, work, runner, values, catalog, record_at, record, commit)
+        if a.change is not None:  # the applied inputs passed; the change's are read the same way, and the stages plan with them
+            record_at = f"{kit_folder.rstrip('/')}/{RECORD}" if kit_folder else None
+            before = read_record(client, record_at) if record_at else None
+            change, new_tree = planned_change(a, kit, before, record_at, catalog, work, clean_env(bindir, home, host), runner)
             values, ci = checked_values(" after the change")
+            if a.mode == "apply":
+                approved = approved_envelope(client, a, job_id, change)
+                approval_of(client, warehouse, catalog, before, a, change, approved)
         target = values["target"]
         if a.mode == "remove" and (target == "dev" or a.env == "dev"):
             refuse("--mode remove never runs on the kit's own dev environment (target dev): it removes an adopter's install")
@@ -1490,20 +1804,25 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             queued_after(client, job_id, a.job_run)
             say("done", ok=True, commit=commit, target=target, removed=REMOVE_ORDER)
             return 0
-        record_at = install_record(client, values["vars"].get("core", {}).get("kit_folder"), a.env, a.release, commit) \
-            if a.mode == "bootstrap" else None
+        if a.mode != "apply":
+            approved = None
+        record_at = install_record(client, kit_folder, a.env, a.release, commit) if a.mode == "bootstrap" else None
 
         stages_run = [s for s in STAGES if s in stages]
-        planned: dict | None = {} if a.change is not None else None  # --change: each stage's pairs, for the envelope (PR-2b-2)
+        # --change in plan mode: each stage's pairs, for the envelope (PR-2b-2)
+        planned: dict | None = {} if a.change is not None and a.mode == "plan" else None
         for bundle in stages_run:
             if bundle == "terraform":
                 if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode, record_at=record_at,
-                                       release=a.release, catalog=values["vars"].get("core", {}).get("catalog"), planned_pairs=planned):
+                                       release=a.release, catalog=catalog, planned_pairs=planned, approved=approved):
                     say("done", ok=False, failed="terraform")
+                    return 1
+                if a.mode == "bootstrap" and not pin_table(client, record_at, a.release, catalog):  # PR-2b-3a: the table apply trusts
+                    say("done", ok=False, failed="install_record")  # the record changed under this run (pin_table says how)
                     return 1
                 continue
             failed = bundle_stage(bundle, a.mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner,
-                                  planned)
+                                  planned, approved)
             if not failed and a.mode == "bootstrap" and bundle == "admin":
                 failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
             if failed:
@@ -1512,6 +1831,14 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         if record_at and stages_run == STAGES and not finish_record(client, record_at, a.release):
             say("done", ok=False, failed="install_record")
             return 1
+        if a.mode == "apply":  # the writes after the stages, in the design's order: the inputs, then the record, last
+            apply_at = f"{kit_folder.rstrip('/')}/{RECORD}"
+            digest = write_inputs(catalog, a.env, new_tree, a.job_run)
+            if digest != change.tree[1]:
+                refuse(f"the inputs written give digest {digest[:12]}, and the change's tree is {change.tree[1][:12]}")
+            if not applied_record(client, apply_at, before, a.release, commit, digest, a.change_id):
+                say("done", ok=False, failed="install_record")
+                return 1
         if planned is not None:
             # What the approver signs (PR-2b-2): every stage planned, each one's pairs, and the hash binding them to the release, the
             # change's base and its tree. Approve mode (2b-3) takes only an envelope of every stage, read from its hashed stage names

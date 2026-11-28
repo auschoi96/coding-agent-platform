@@ -111,10 +111,17 @@ class Permissions:
         self.jobs = None  # the Jobs API the Job-only check reads (deploy_run sets one matching its argv), its own calls apart
         self.history: list[list[dict]] = []  # query history's FAILED statements: each read takes the next page; the last repeats
         self.more, self.do_history = False, None  # has_next_page on every page; or an answer of any shape
+        self.table_id = TABLE_ID  # the approvals table's UC ID tables/get answers (None: NotFound), which bootstrap pins (PR-2b-3a)
 
     def do(self, method, path, query=None, body=None):
         if path.startswith("/api/2.2/jobs/"):
             return self.jobs.do(method, path, query, body)
+        if method == "GET" and path.startswith("/api/2.1/unity-catalog/tables/") and path.endswith(".cap_obs.change_approvals_v1"):
+            from databricks.sdk.errors import NotFound
+
+            if self.table_id is None:
+                raise NotFound("no such table")
+            return {"table_id": self.table_id}
         self.calls.append((method, path, query, body))
         if method == "GET" and path.startswith("/api/2.1/unity-catalog/effective-permissions/catalog/"):
             if query["principal"] in self.refuse:
@@ -143,6 +150,7 @@ class Permissions:
 
 
 JOB, RUN = 77, 4242
+TABLE_ID = "0a0b0c0d-1111-4222-8333-444455556666"
 
 
 class Jobs:
@@ -152,14 +160,19 @@ class Jobs:
     def __init__(self, a):
         params = ["--release-zip", a.release_zip, "--release", a.release, "--env", a.env, "--mode", "{{job.parameters.mode}}",
                   "--dry-run={{job.parameters.dry_run}}", "--discard-history={{job.parameters.discard_history}}",
-                  "--job-run", "{{job.run_id}}"] + (["--config", a.config] if a.config else [])
+                  "--job-run", "{{job.run_id}}"] + (["--config", a.config] if a.config else []) + (
+                  ["--change-id={{job.parameters.change}}", "--plan-run={{job.parameters.plan_run}}", "--approvers-group",
+                   a.approvers_group] if a.approvers_group else [])
         self.list = [{"job_id": JOB, "settings": {"name": f"cap-deploy-{a.env}", "tags": {"cap_kit": "bootstrap", "cap_env": a.env}}}]
         self.job = {"job_id": JOB, "settings": {"name": f"cap-deploy-{a.env}", "max_concurrent_runs": 1,
                                                 "tasks": [{"python_wheel_task": {"parameters": params}}]}}
         self.runs = {RUN: {"run_id": RUN, "job_id": JOB, "status": {"state": "RUNNING"}, "job_parameters": [
             {"name": "mode", "default": "bootstrap", "value": a.mode},
             {"name": "dry_run", "default": "false", **({"value": "true"} if a.dry_run else {})},
-            {"name": "discard_history", "default": "false", **({"value": "true"} if a.discard_history else {})}]}}
+            {"name": "discard_history", "default": "false", **({"value": "true"} if a.discard_history else {})}] + ([
+            {"name": "change", "default": "", **({"value": a.change_id} if a.change_id else {})},
+            {"name": "plan_run", "default": "", **({"value": a.plan_run} if a.plan_run else {})}] if a.approvers_group else [])}}
+        self.outputs: dict[int, dict] = {}  # runs/get-output by task run ID (PR-2b-3a's plan runs)
         self.active = [[{"run_id": RUN, "status": {"state": "RUNNING"}}]]  # each runs/list call takes the next; the last repeats
         self.refuse, self.calls = None, []
 
@@ -175,6 +188,8 @@ class Jobs:
             return self.runs.get(query["run_id"], {})
         if path == "/api/2.2/jobs/runs/list":
             return {"runs": self.active.pop(0) if len(self.active) > 1 else self.active[0]}
+        if path == "/api/2.2/jobs/runs/get-output":
+            return self.outputs.get(query["run_id"], {})
         raise AssertionError(f"a Jobs call cap-deploy doesn't make: {method} {path}")
 
 
@@ -500,7 +515,7 @@ def test_an_environment_the_release_doesnt_carry_needs_config(kit, tools, tmp_pa
 
 
 @pytest.mark.parametrize("case, message", [
-    ("apply mode", "it's plan, bootstrap or remove; apply arrives"),
+    ("unknown mode", "it's one of plan, bootstrap, remove, apply, approvals-table"),
     ("bootstrap of admin alone", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
     ("bootstrap of core and terraform", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
     ("bootstrap without terraform", "--mode bootstrap runs the stages from core up to any one, with none skipped"),
@@ -518,8 +533,8 @@ def test_plan_mode_refuses(kit, tools, tmp_path, case, message):
     pins, downloader = tools
     kwargs = {"work_root": tmp_path}
     args = []
-    if case == "apply mode":
-        args = ["--mode", "apply"]
+    if case == "unknown mode":
+        args = ["--mode", "deploy"]
     elif case == "bootstrap without terraform":
         args = ["--mode", "bootstrap", "--stages", "core,admin,telemetry,evals"]
     elif case == "bootstrap of admin alone":
@@ -1209,8 +1224,11 @@ def test_a_refusal_names_the_first_unexpected_change_before_the_list(kit, tools,
 # The one-shot rule (PR-2a-3c): one release per install, by the kit folder's install record.
 
 def record(kit, **over) -> bytes:
+    """An install record. It pins the approvals table already (PR-2b-3a), as one of this release's would: `approvals_table_id=None`
+    leaves the pin out, for a record from before it."""
     r = {"environment": "dev", "release": kit["anchor"], "commit": kit["commit"], "status": "started", "started_at": "2026-11-23T10:00:00Z",
-         "finished_at": None, **over}
+         "finished_at": None, "approvals_table_id": TABLE_ID, **over}
+    r = {k: v for k, v in r.items() if not (k == "approvals_table_id" and v is None)}
     return (json.dumps(r, indent=2, sort_keys=True) + "\n").encode()
 
 
@@ -1243,7 +1261,9 @@ def test_a_first_bootstrap_records_its_release_before_any_stage_and_finishes_it_
     assert rc == 0
     console = [i for i, c in enumerate(runner.calls) if c["cmd"][0] == "terraform" and "console" in c["cmd"]]
     assert console == [0] and ws.writes[0] == (RECORD_AT, False, 1)  # after the values were read, before any stage's first command
-    assert ws.writes[1] == (RECORD_AT, True, len(runner.calls))  # after the last
+    assert len(ws.writes) == 3 and ws.writes[1][:2] == (RECORD_AT, True)  # the approvals table's pin, after Terraform (PR-2b-3a)
+    assert ws.writes[2] == (RECORD_AT, True, len(runner.calls))  # after the last
+    assert json.loads(ws.files[RECORD_AT])["approvals_table_id"] == TABLE_ID
     assert ("mkdirs", f"{KIT_FOLDER}/.cap-deploy") in ws.calls
     assert {c[2] for c in ws.calls if c[0] == "export"} == {"AUTO"} and {c[2] for c in ws.calls if c[0] == "import"} == {"RAW"}
     final = json.loads(ws.files[RECORD_AT])
@@ -1340,7 +1360,8 @@ def test_a_failed_or_refused_stage_leaves_the_record_started_and_its_own_release
     started = json.loads(ws.files[RECORD_AT])
     rc, _, _ = boot(kit, tools, tmp_path, ws)
     final = json.loads(ws.files[RECORD_AT])
-    assert rc == 0 and final == {**started, "status": "finished", "finished_at": final["finished_at"]} and final["finished_at"]
+    assert rc == 0 and final == {**started, "status": "finished", "finished_at": final["finished_at"], "approvals_table_id": TABLE_ID}
+    assert final["finished_at"]
 
 
 def sdk_error(name):
@@ -1954,8 +1975,8 @@ def test_the_record_says_an_apply_started_just_before_the_first_apply_and_once(k
     rc, runner, _ = deploy_run(kit, tools, "--mode", "bootstrap", "--stages", "core,admin,terraform", runner=runner,
                                client=Client(workspace=ws), work_root=tmp_path)
     assert rc == 0
-    marked = [w for w in ws.writes if w[1]]  # overwrites: the marker (the record isn't finished: not every stage ran)
-    assert len(marked) == 1 and json.loads(ws.files[RECORD_AT])["terraform_apply_started_at"]
+    marked = [w for w in ws.writes if w[1]]  # overwrites: the marker, then the table's pin (the record isn't finished: not every stage ran)
+    assert len(marked) == 2 and json.loads(ws.files[RECORD_AT])["terraform_apply_started_at"]
     applies = [i for i, c in enumerate(runner.calls) if c["cmd"][:2] == ["terraform", "apply"]]
     assert marked[0][2] <= applies[0]  # written before the first apply's command
 
@@ -2250,7 +2271,7 @@ def test_an_unresolved_job_run_or_parameter_fails_closed(kit, tools, tmp_path):
     with pytest.raises(SystemExit) as parse_error:  # argparse: not true or false
         deploy_run(kit, tools, "--mode", "bootstrap", "--dry-run={{job.parameters.dry_run}}", work_root=tmp_path)
     assert parse_error.value.code == 2
-    with pytest.raises(SystemExit, match=re.escape("--mode {{job.parameters.mode}}: it's plan, bootstrap or remove")):
+    with pytest.raises(SystemExit, match=re.escape("--mode {{job.parameters.mode}}: it's one of plan, bootstrap, remove")):
         deploy_run(kit, tools, "--mode", "{{job.parameters.mode}}", work_root=tmp_path)
 
 

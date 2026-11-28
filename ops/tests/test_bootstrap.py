@@ -666,6 +666,28 @@ def test_cap_deploys_record_takes_an_inputs_digest(digest, ok):
     assert bootstrap.cap_deploys_record(record) is ok
 
 
+@pytest.mark.parametrize("field, value, ok", [
+    ("approvals_table_id", "0a0b0c0d-1111-4222-8333-444455556666", True), ("approvals_table_id", "not-a-uuid", False),
+    ("approvals_table_id", "", False), ("applied_change", "chg-1", True), ("applied_change", "../x", False), ("applied_change", 7, False),
+    ("applied_at", "2026-11-28T10:00:00Z", True), ("applied_at", "", False), ("applied_at", None, False),
+])
+def test_cap_deploys_record_takes_the_pin_and_the_applied_change(kit, field, value, ok):
+    """PR-2b-3a's record fields, as cap-deploy's read_record takes them: the two must agree, or reopen refuses a record cap-deploy
+    wrote (the verifier's H1)."""
+    from types import SimpleNamespace as NS
+
+    record = {"environment": "prod", "release": "b" * 64, "commit": "c" * 40, "status": "started", "started_at": "t",
+              "finished_at": None, field: value}
+    assert bootstrap.cap_deploys_record(record) is ok
+    content = base64.b64encode(json.dumps(record).encode()).decode()
+    client = NS(workspace=NS(export=lambda path, format=None: NS(content=content)))
+    if ok:
+        assert kit["deploy"].read_record(client, "/r") == record
+    else:
+        with pytest.raises(SystemExit):
+            kit["deploy"].read_record(client, "/r")
+
+
 def test_prepare_stores_the_checked_release_and_the_wheel_built_from_it(ws, kit):
     upload = ready(ws, kit)
     out, results = run(ws, release=kit["anchor"], source=notebook(kit))
@@ -2982,9 +3004,23 @@ def test_reopen_writes_the_record_cap_deploy_reads(kit):
     deploy = kit["deploy"]
     assert bootstrap.INSTALL_RECORD_FIELDS == deploy.RECORD_FIELDS
     assert (bootstrap.REOPENED, bootstrap.REOPEN_ENTRY) == (deploy.REOPENED, deploy.REOPEN_ENTRY)
-    assert bootstrap.TF_APPLY == deploy.TF_APPLY and deploy.RECORD_OPTIONAL == {bootstrap.REOPENED, bootstrap.TF_APPLY,
-                                                                                 bootstrap.INPUTS_DIGEST}
+    assert bootstrap.TF_APPLY == deploy.TF_APPLY and deploy.RECORD_OPTIONAL == {
+        bootstrap.REOPENED, bootstrap.TF_APPLY, bootstrap.INPUTS_DIGEST, bootstrap.TABLE_PIN, bootstrap.APPLIED_CHANGE, bootstrap.APPLIED_AT}
+    assert (bootstrap.TABLE_PIN, bootstrap.APPLIED_CHANGE, bootstrap.APPLIED_AT) == (deploy.TABLE_PIN, deploy.APPLIED_CHANGE,
+                                                                                    deploy.APPLIED_AT)
+    assert bootstrap.CHANGE_ID.pattern == deploy.changes.CHANGE_ID.pattern and bootstrap.UC_TABLE_ID.pattern == deploy.TABLE_ID.pattern
     assert "reopen" in bootstrap.MODES
+
+
+def test_reopen_re_points_a_started_install_whose_record_pins_the_approvals_table(ws, kit):
+    """A bootstrap pins the table right after its Terraform stage (PR-2b-3a), so a partial install that got past it has a pinned,
+    started record: reopen still re-points it, and keeps the pin."""
+    pin = "0a0b0c0d-1111-4222-8333-444455556666"
+    at = partway(ws, kit, record=install_record(release=OLD, extra={bootstrap.TABLE_PIN: pin}))
+    out, results = reopen_run(ws, kit, word(kit))
+    assert results["reopen"] == "DONE", out["rows"]
+    after = json.loads(ws.files[at])
+    assert after["release"] == kit["anchor"] and after[bootstrap.TABLE_PIN] == pin
 
 
 def test_a_record_reopen_would_write_that_cap_deploy_wouldnt_read_isnt_written(ws, kit):

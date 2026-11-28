@@ -20,7 +20,7 @@
     "PATH",
     "TF_IN_AUTOMATION"
    ],
-   "stdin": "jsonencode({problems = local.problems, vars = local.vars, target = local.target, host = local.workspace_host})"
+   "stdin": "jsonencode({problems = local.problems, vars = local.vars, target = local.target, host = local.workspace_host, warehouse = try(tostring(local.kit.warehouse_id), \"\"), workspace_id = try(tostring(local.kit.workspace_id), \"\")})"
   },
   {
    "cmd": [

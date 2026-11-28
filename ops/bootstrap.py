@@ -127,6 +127,11 @@ MANAGER_ROLE = "roles/servicePrincipal.manager"
 # since account group names are account-wide. Terraform's local.approvers_group (change_approvals.tf) grants it the approvals table by
 # this name; a test keeps them equal.
 APPROVERS = "cap-approvers-{workspace_id}-{env}"
+# cap-deploy's record fields since PR-2b-3a (deploy.TABLE_PIN, APPLIED_CHANGE, APPLIED_AT), which reopen and pre-flight check 6 read:
+# the approvals table's pin, and the last change applied. CHANGE_ID is changes.CHANGE_ID; a test keeps them equal.
+TABLE_PIN, APPLIED_CHANGE, APPLIED_AT = "approvals_table_id", "applied_change", "applied_at"
+CHANGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+UC_TABLE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 ACCOUNT_GROUPS = "/api/2.0/account/scim/v2/Groups"
 GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
 PATCH_OP = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
@@ -1868,7 +1873,13 @@ def cap_deploys_record(record: dict) -> bool:
     history = record.get(REOPENED)
     if INPUTS_DIGEST in record and not (isinstance(record[INPUTS_DIGEST], str) and SHA256.fullmatch(record[INPUTS_DIGEST])):
         return False
-    return (set(record) - {REOPENED, TF_APPLY, INPUTS_DIGEST} == INSTALL_RECORD_FIELDS and record.get("status") in ("started", "finished")
+    if TABLE_PIN in record and not (isinstance(record[TABLE_PIN], str) and UC_TABLE_ID.fullmatch(record[TABLE_PIN])):
+        return False
+    if APPLIED_CHANGE in record and not (isinstance(record[APPLIED_CHANGE], str) and CHANGE_ID.fullmatch(record[APPLIED_CHANGE])):
+        return False
+    if APPLIED_AT in record and not (isinstance(record[APPLIED_AT], str) and record[APPLIED_AT]):
+        return False
+    return (set(record) - {REOPENED, TF_APPLY, INPUTS_DIGEST, TABLE_PIN, APPLIED_CHANGE, APPLIED_AT} == INSTALL_RECORD_FIELDS and record.get("status") in ("started", "finished")
             and isinstance(record.get("commit"), str) and (record.get(TF_APPLY) is None or isinstance(record[TF_APPLY], str) and bool(record[TF_APPLY]))
             and (REOPENED not in record or isinstance(history, list) and bool(history) and all(
                 isinstance(h, dict) and set(h) == REOPEN_ENTRY and all(isinstance(v, str) for v in h.values()) for h in history)))

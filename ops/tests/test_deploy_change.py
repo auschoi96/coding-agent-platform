@@ -174,8 +174,8 @@ def test_the_change_step_names_kit_yaml_keys_not_their_values(kit_changes, tools
 # ---- refusals, each before any stage ----
 
 @pytest.mark.parametrize("extra, message", [
-    (["--mode", "bootstrap"], "--change belongs to --mode plan: --mode bootstrap"),
-    (["--mode", "remove", "--discard-history"], "--change belongs to --mode plan: --mode remove"),
+    (["--mode", "bootstrap"], "a change belongs to --mode plan or apply: --mode bootstrap"),
+    (["--mode", "remove", "--discard-history"], "a change belongs to --mode plan or apply: --mode remove"),
 ])
 def test_change_is_plan_modes_only(kit_changes, tools, tmp_path, extra, message):
     with pytest.raises(SystemExit, match=re.escape(message)):
@@ -183,7 +183,7 @@ def test_change_is_plan_modes_only(kit_changes, tools, tmp_path, extra, message)
 
 
 def test_change_needs_the_applied_inputs(kit_changes, tools, tmp_path):
-    with pytest.raises(SystemExit, match="--change needs --config"):
+    with pytest.raises(SystemExit, match="a change needs --config"):
         deploy_run(kit_changes, tools, "--env", ENV, "--change", str(tmp_path), work_root=tmp_path)
 
 
