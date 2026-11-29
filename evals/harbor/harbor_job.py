@@ -445,6 +445,8 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
         source = ["-c", a.suite]
     elif a.dataset:
         source = ["-d", a.dataset, *[arg for name in a.include for arg in ("-i", name)]]
+    elif getattr(a, "task_path", None):
+        source = ["-p", a.task_path]
     else:
         source = ["-t", a.task]
     cmd = [
@@ -564,6 +566,7 @@ def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--suite", help="Harbor job config with datasets and tasks, relative to --code-dir (evals/harbor/suites)")
     p.add_argument("--task", default="hello-world/hello-world")
+    p.add_argument("--task-path", help="Local Harbor task directory passed to Harbor via -p/--path (for on-demand generation and 3-point proofs)")
     p.add_argument("--dataset", help="Harbor dataset name@version, used with --include instead of --task")
     p.add_argument("--include", action="append", default=[], help="Task name from --dataset (repeatable)")
     p.add_argument("--image-schema", help="UC schema with sandbox-ready task images (see evals/harbor/sandbox-image)")
@@ -622,6 +625,11 @@ def main() -> int:
         p.error("--skills and --mcp-servers need a --variant that names the candidate, or its runs would join the as-shipped gate slot")
     if a.suite and (why := suite_problem(a.code_dir, a.suite)):
         p.error(f"--suite: {why}")
+    if a.task_path:
+        if a.suite or a.dataset:
+            p.error("--task-path cannot be combined with --suite or --dataset")
+        if not Path(a.task_path).is_dir():
+            p.error(f"--task-path is not an existing directory: {a.task_path!r}")
     if a.suite and (profile := Path(a.code_dir) / Path(a.suite).with_suffix(".profile.yaml")).is_file():
         # The gate reads the suite's profile after the run; check it now, before any trial costs anything.
         sys.path.insert(0, a.code_dir)
@@ -728,7 +736,7 @@ def main() -> int:
 
         spark = SparkSession.builder.getOrCreate()
         for plan in recordable:
-            rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task, a.kit_commit,
+            rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,
                               digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,
                               labels={"arm": plan.arm.name, "comparison": a.run_id} if multi else None)
             # fresh: this run's first write, so any row already there for it came from somewhere else (a trial with table access).

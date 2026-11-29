@@ -1,0 +1,26 @@
+# Template Harbor task for on-demand session-to-task generation (evals/harbor/cap_harbor/benchmark_gen.py).
+# stage_generation_task() copies this directory and replaces "replace-with-task-slug" with the requested task_slug.
+schema_version = "1.4"
+artifacts = ["/app/output"]
+
+[task]
+name = "cap/gen-replace-with-task-slug"
+version = "1.0.0"
+description = "Distill redacted example sessions into a deterministic Harbor eval task."
+authors = []
+keywords = ["from-session", "generator"]
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 900.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []

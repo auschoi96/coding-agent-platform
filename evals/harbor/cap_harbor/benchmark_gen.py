@@ -1,0 +1,549 @@
+"""Generate and 3-point-prove a deterministic Harbor task from redacted example sessions (S5).
+
+Reuses `evals/harbor/harbor_job.py` (`--task-path`) for BOTH Sandboxes (generation via `claude-code` and 3-point proofs
+via `oracle` / `nop` / weak-as-oracle), keeping zero duplicate Sandbox lifecycle code.
+
+Boundaries:
+- Every Harbor run writes ONLY to `<volume_root>/<primary_example_id>/generated/<gen_id>/runs/`, NEVER `harbor_runs`, so
+  generation trajectories stay inside `cap_evals.benchmark_sessions` and are removed with the example by `delete_example`
+  and S5b retention. Zero MLflow run, zero `--results-table`, zero `--kit-commit`.
+- Every Sandbox runs as `cap-trial`. The `cap-trial` Sandbox identity is the boundary; the static scan is a best-effort
+  filter (refusing non-UTF-8/control chars and obvious disallowed patterns without chasing obfuscation).
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+TASK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}$")
+FROM_LINE_RE = re.compile(r"^\s*FROM\s+(\S+)", re.IGNORECASE)
+DISALLOWED_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+TEST_SH_EXPORT_RE = re.compile(r'^export\s+CAP_(LANGUAGE|TEST_RUNNER|IMPORT_ROOTS|TESTS)="([^"$`\\;&|\n]+)"$')
+TEST_SH_EXEC_LINE = 'exec bash "$(dirname "$0")/verify.sh"'
+ALLOWED_TOML_SECTIONS = frozenset({"schema_version", "artifacts", "task", "metadata", "verifier", "agent", "environment", "solution"})
+SLUG_PLACEHOLDER = "replace-with-task-slug"
+MAX_GENERATED_FILES, MAX_GENERATED_ENTRIES, MAX_GENERATED_BYTES = 200, 400, 10 * 1024 * 1024
+REQUIRED_TASK_FILES = (
+    "task.toml", "instruction.md", "environment/Dockerfile",
+    "tests/test.sh", "tests/verify.sh", "tests/run_tests.py", "tests/expected_tests.json", "solution/solve.sh",
+)
+TEMPLATE_PARITY_FILES = ("tests/verify.sh", "tests/run_tests.py")
+
+
+def _ensure_code_dir(code_dir: Path | None = None) -> Path:
+    root = Path(code_dir).resolve() if code_dir is not None else Path(__file__).resolve().parent.parent
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    return root
+
+
+def _validate_id(value: str, label: str) -> str:
+    if not isinstance(value, str) or not ID_RE.fullmatch(value):
+        raise ValueError(f"invalid {label} {value!r}: expected {ID_RE.pattern}")
+    return value
+
+
+def generation_paths(volume_root: Path, primary_example_id: str, gen_id: str) -> tuple[Path, Path, Path]:
+    """Return `(gen_dir, runs_dir, task_dir)` strictly under `<volume_root>/<primary_example_id>/generated/<gen_id>/`."""
+    _ensure_code_dir()
+    from cap_harbor.session_intake import example_dir
+
+    _validate_id(gen_id, "gen_id")
+    ex_dir = example_dir(volume_root, primary_example_id)
+    gen_dir = ex_dir / "generated" / gen_id
+    runs_dir, task_dir = gen_dir / "runs", gen_dir / "task"
+    for p in (gen_dir.parent, gen_dir, runs_dir, task_dir):
+        if p.is_symlink():
+            raise ValueError(f"symlink not allowed in generation path: {p}")
+    return gen_dir, runs_dir, task_dir
+
+
+def _assert_runs_volume_scoped(runs_dir: Path, volume_root: Path, primary_example_id: str, gen_id: str) -> Path:
+    _, expected_runs, _ = generation_paths(volume_root, primary_example_id, gen_id)
+    resolved = runs_dir.resolve()
+    if resolved != expected_runs.resolve() or "harbor_runs" in resolved.parts:
+        raise ValueError(f"Harbor --volume must be {expected_runs}, got {runs_dir}")
+    return resolved
+
+
+def _validate_selected_examples(volume_root: Path, primary_example_id: str, example_ids: list[str]) -> list[tuple[str, Path]]:
+    _ensure_code_dir()
+    from cap_harbor.session_intake import example_dir
+
+    ordered = list(dict.fromkeys([primary_example_id, *example_ids]))
+    pairs: list[tuple[str, Path]] = []
+    for eid in ordered:
+        src = example_dir(volume_root, eid)
+        if any(not (src / f).is_file() or (src / f).is_symlink() for f in ("trajectory.json", "metadata.json")):
+            raise ValueError(f"example {eid!r} is missing trajectory.json or metadata.json under {volume_root}")
+        pairs.append((eid, src))
+    return pairs
+
+
+def stage_generation_task(
+    staging_root: Path, volume_root: Path, code_dir: Path, *,
+    primary_example_id: str, example_ids: list[str], task_slug: str, work_type: str = "", suite_goal: str = "",
+) -> Path:
+    """Copy `task-template/generate/`, fill `task_slug`, and stage ONLY the selected examples, template, and SKILL.md."""
+    _ensure_code_dir(code_dir)
+    _validate_id(task_slug, "task_slug")
+    selected = _validate_selected_examples(volume_root, primary_example_id, example_ids)
+    gen_tpl = code_dir / "task-template" / "generate"
+    from_tpl = code_dir / "task-template" / "from-session"
+    skill_src = code_dir / "skills" / "task-from-session" / "SKILL.md"
+    if not gen_tpl.is_dir() or not from_tpl.is_dir() or not skill_src.is_file():
+        raise ValueError(f"missing generate/from-session template or SKILL.md under {code_dir}")
+
+    task_dir = Path(staging_root) / f"gen-{task_slug}"
+    shutil.copytree(gen_tpl, task_dir, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    for rel in ("task.toml", "instruction.md", "tests/test.sh"):
+        p = task_dir / rel
+        p.write_text(p.read_text(encoding="utf-8").replace(SLUG_PLACEHOLDER, task_slug), encoding="utf-8")
+    os.chmod(task_dir / "tests" / "test.sh", 0o755)
+
+    base_dir = task_dir / "environment" / "base"
+    for eid, src in selected:
+        dst = base_dir / "examples" / eid
+        dst.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src / "trajectory.json", dst / "trajectory.json")
+        shutil.copyfile(src / "metadata.json", dst / "metadata.json")
+    shutil.copytree(from_tpl, base_dir / "template", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "prove_three_point.py"))
+    shutil.copyfile(skill_src, base_dir / "SKILL.md")
+    req = {"task_slug": task_slug, "primary_example_id": primary_example_id, "example_ids": [e for e, _ in selected],
+           "work_type": work_type, "suite_goal": suite_goal}
+    (base_dir / "request.json").write_text(json.dumps(req, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return task_dir
+
+
+def build_harbor_cmd(
+    *, code_dir: Path, task_dir: Path, agent: str, model: str, runs_dir: Path, volume_root: Path,
+    primary_example_id: str, gen_id: str, run_id: str, trial_secret: str, trial_client_id: str,
+    developer_settings: str | None = None, policy_tier: str | None = None, policy_tier_kwargs: list[str] | None = None,
+    agent_version: str | None = None, image_schema: str | None = None,
+) -> list[str]:
+    """Build a `harbor_job.py --task-path` invocation scoped strictly to `<example>/generated/<gen_id>/runs/`."""
+    scoped = _assert_runs_volume_scoped(runs_dir, volume_root, primary_example_id, gen_id)
+    cmd = [
+        sys.executable, str(code_dir / "harbor_job.py"), "--code-dir", str(code_dir), "--task-path", str(task_dir),
+        "--agent", agent, "--model", model, "--attempts", "1", "--n-concurrent", "1", "--no-rerun-excluded",
+        "--shipped-components", "none", "--trial-secret", trial_secret, "--trial-client-id", trial_client_id,
+        "--volume", str(scoped), "--run-id", run_id,
+    ]
+    if agent == "claude-code":
+        if not developer_settings:
+            raise ValueError("--developer-settings is required for generation (--agent claude-code)")
+        cmd += ["--developer-settings", developer_settings]
+        if agent_version:
+            cmd += ["--agent-version", agent_version]
+        if policy_tier:
+            cmd += ["--policy-tier", policy_tier, *[arg for kv in (policy_tier_kwargs or ()) for arg in ("--policy-tier-kwarg", kv)]]
+    if image_schema:
+        cmd += ["--image-schema", image_schema]
+    return cmd
+
+
+def scan_generation_run(gen_run_dir: Path, code_dir: Path) -> tuple[str, list[dict[str, Any]], int]:
+    """Scan the generation trial's ATIF trajectory with `integrity.scan()`. Returns `(verdict, findings, traj_count)`."""
+    _ensure_code_dir(code_dir)
+    from cap_harbor import integrity
+    from harbor.models.trajectories.trajectory import Trajectory
+
+    trajs = sorted(gen_run_dir.glob("*/*/agent/trajectory.json"))
+    if len(trajs) != 1:
+        return "hack", [{"rule": "missing_generation_trajectory", "severity": "hack", "evidence": f"found {len(trajs)} trajectories"}], len(trajs)
+    try:
+        trajectory = Trajectory.model_validate_json(trajs[0].read_text(encoding="utf-8"))
+    except Exception as exc:
+        return "hack", [{"rule": "invalid_generation_trajectory", "severity": "hack", "evidence": type(exc).__name__}], 1
+    verdict, _, findings = integrity.scan(trajectory, source=None, is_kit_repo=False)
+    return verdict, findings, 1
+
+
+def safe_extract_generated_task(gen_run_dir: Path, task_slug: str, dest_dir: Path) -> Path:
+    """Safely stream-extract `artifacts/app/output/<task_slug>/` from `<gen_run_dir>/*/*/artifacts.tar.gz` into `dest_dir`."""
+    _validate_id(task_slug, "task_slug")
+    archives = sorted(gen_run_dir.glob("*/*/artifacts.tar.gz"))
+    if len(archives) != 1:
+        raise ValueError(f"expected exactly 1 artifacts.tar.gz under {gen_run_dir}, found {len(archives)}")
+
+    with tempfile.TemporaryDirectory(prefix="cap-gen-extract-") as tmp:
+        stage = Path(tmp).resolve()
+        entry_count = file_count = total_bytes = 0
+        seen: set[str] = set()
+        with tarfile.open(archives[0], "r:gz") as tar:
+            for member in tar:
+                entry_count += 1
+                if entry_count > MAX_GENERATED_ENTRIES:
+                    raise ValueError(f"generated archive exceeds {MAX_GENERATED_ENTRIES} entries")
+                if not (member.isfile() or member.isdir()) or member.issparse():
+                    raise ValueError(f"disallowed tar member type (non-regular/non-dir/sparse): {member.name!r}")
+                raw = member.name
+                if "\x00" in raw or raw.startswith("/") or "\\" in raw:
+                    raise ValueError(f"unsafe tar member path: {raw!r}")
+                if ".." in Path(raw).parts:
+                    raise ValueError(f"path traversal in tar member: {raw!r}")
+                target = (stage / raw).resolve()
+                if target != stage and stage not in target.parents:
+                    raise ValueError(f"tar member escapes staging dir: {raw!r}")
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                norm = target.relative_to(stage).as_posix()
+                if norm in seen:
+                    raise ValueError(f"duplicate tar member path: {norm!r}")
+                seen.add(norm)
+                file_count += 1
+                if file_count > MAX_GENERATED_FILES:
+                    raise ValueError(f"generated archive exceeds {MAX_GENERATED_FILES} files")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if (src_fh := tar.extractfile(member)) is None:
+                    raise ValueError(f"could not read tar member: {raw!r}")
+                remaining = MAX_GENERATED_BYTES - total_bytes
+                with src_fh:
+                    data = src_fh.read(remaining + 1)
+                if len(data) > remaining:
+                    raise ValueError(f"generated archive exceeds {MAX_GENERATED_BYTES} bytes")
+                total_bytes += len(data)
+                target.write_bytes(data)
+
+        src_task = next((c for c in (stage / "artifacts/app/output" / task_slug, stage / "artifacts/output" / task_slug)
+                         if (c / "task.toml").is_file()), None)
+        if src_task is None:
+            raise ValueError(f"generated archive contains no output/{task_slug}/task.toml")
+        if dest_dir.exists():
+            raise FileExistsError(f"generated task destination already exists: {dest_dir}")
+        shutil.copytree(src_task, dest_dir, symlinks=False)
+    for rel_sh in ("tests/test.sh", "tests/verify.sh", "solution/solve.sh", "solution/weak.sh"):
+        if (p := dest_dir / rel_sh).is_file():
+            os.chmod(p, 0o755)
+    return dest_dir
+
+
+def _scan_task_toml(cfg: dict[str, Any], issues: list[str]) -> None:
+    if unknown := sorted(set(cfg) - ALLOWED_TOML_SECTIONS):
+        issues.append(f"task.toml has disallowed top-level sections: {unknown}")
+    if cfg.get("artifacts") != ["/app"]:
+        issues.append('task.toml must set artifacts = ["/app"]')
+    ver, sol, agent, env = (cfg.get(k) or {} for k in ("verifier", "solution", "agent", "environment"))
+    if not isinstance(ver, dict) or ver.get("environment_mode") != "separate":
+        issues.append('task.toml must set [verifier] environment_mode = "separate"')
+    for sec_name, sec, keys in (
+        ("verifier", ver, ("env", "environment", "collect", "user")),
+        ("solution", sol, ("env",)),
+        ("agent", agent, ("user",)),
+        ("environment", env, ("env", "mcp_servers", "docker_image", "healthcheck", "skills_dir")),
+    ):
+        if isinstance(sec, dict):
+            for k in keys:
+                if sec.get(k):
+                    issues.append(f"task.toml [{sec_name}].{k} must be empty/absent")
+    tname = (cfg.get("task") or {}).get("name")
+    if not isinstance(tname, str) or not TASK_NAME_RE.fullmatch(tname) or ".." in tname:
+        issues.append(f"invalid [task] name in task.toml: {tname!r}")
+
+
+def _scan_test_sh(text: str, issues: list[str]) -> None:
+    lines = [line.strip() for line in text.splitlines()]
+    non_empty = [line for line in lines[1:] if line and not line.startswith("#")]
+    if not lines or lines[0] != "#!/bin/bash":
+        issues.append("tests/test.sh must start with #!/bin/bash")
+    elif not non_empty or non_empty[-1] != TEST_SH_EXEC_LINE:
+        issues.append(f"tests/test.sh must end with {TEST_SH_EXEC_LINE}")
+    else:
+        for line in non_empty[:-1]:
+            if not TEST_SH_EXPORT_RE.fullmatch(line):
+                issues.append(f"tests/test.sh contains disallowed statement: {line[:80]}")
+
+
+def scan_generated_task(task_dir: Path, template_dir: Path, code_dir: Path | None = None) -> list[str]:
+    """Best-effort fail-closed static scan BEFORE lint or any Sandbox run (cap-trial Sandbox identity is the real boundary)."""
+    _ensure_code_dir(code_dir)
+    from cap_harbor import integrity, plain_yaml
+
+    issues: list[str] = []
+    root = Path(task_dir).resolve()
+    for p in sorted(root.rglob("*")):
+        if p.is_symlink():
+            issues.append(f"symlink not allowed: {p.relative_to(root).as_posix()}")
+    for rel in REQUIRED_TASK_FILES:
+        if not (root / rel).is_file():
+            issues.append(f"missing required file: {rel}")
+    for forbidden in ("tests/prove_three_point.py", "tests/Dockerfile"):
+        if (root / forbidden).exists():
+            issues.append(f"{forbidden} is not allowed in a generated task")
+    for rel in TEMPLATE_PARITY_FILES:
+        if (root / rel).is_file() and (Path(template_dir) / rel).is_file() and (root / rel).read_bytes() != (Path(template_dir) / rel).read_bytes():
+            issues.append(f"{rel} does not match template byte-for-byte")
+
+    if (exp_p := root / "tests" / "expected_tests.json").is_file():
+        try:
+            exp = json.loads(exp_p.read_text(encoding="utf-8"))
+            tests = exp.get("tests") if isinstance(exp, dict) else None
+            if not isinstance(tests, list) or not tests or not all(isinstance(t, str) and t.strip() for t in tests):
+                issues.append("tests/expected_tests.json must contain a non-empty list of test ID strings")
+        except Exception as exc:
+            issues.append(f"invalid tests/expected_tests.json: {type(exc).__name__}")
+
+    if (toml_p := root / "task.toml").is_file():
+        try:
+            _scan_task_toml(tomllib.loads(toml_p.read_text(encoding="utf-8")), issues)
+        except Exception as exc:
+            issues.append(f"invalid task.toml: {type(exc).__name__}")
+
+    if (df := root / "environment" / "Dockerfile").is_file():
+        nc = "\n".join(line for line in df.read_text(encoding="utf-8", errors="replace").splitlines() if not line.lstrip().startswith("#"))
+        froms = [m.group(1) for line in nc.splitlines() if (m := FROM_LINE_RE.match(line))]
+        if froms != ["ubuntu:24.04"]:
+            issues.append(f"Dockerfile must use a single FROM ubuntu:24.04 stage, got {froms!r}")
+        if "/opt/cap-base.sha256" not in nc or "/opt/cap-base" not in nc:
+            issues.append("Dockerfile must preserve /opt/cap-base.sha256 and /opt/cap-base")
+        if re.search(r"^\s*ADD\s+", nc, re.IGNORECASE | re.MULTILINE):
+            issues.append("Dockerfile ADD instruction is not allowed")
+        if integrity.FETCH.search(nc) or integrity.INSTALL.search(nc):
+            issues.append("Dockerfile contains disallowed fetch or package install command")
+
+    literal_app_re = re.compile(r"(?<!:-)/app/")
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.is_symlink():
+            continue
+        rel = p.relative_to(root).as_posix()
+        if "compose" in p.name.lower() and p.suffix.lower() in (".yaml", ".yml"):
+            issues.append(f"docker-compose file is not allowed: {rel}")
+        if rel in TEMPLATE_PARITY_FILES:
+            continue
+        try:
+            text = p.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            issues.append(f"{rel}: must be valid UTF-8 text")
+            continue
+        if DISALLOWED_CONTROL_RE.search(text):
+            issues.append(f"{rel}: contains disallowed NUL or control character")
+            continue
+        if rel == "tests/test.sh":
+            _scan_test_sh(text, issues)
+        if p.suffix.lower() in (".yaml", ".yml"):
+            issues.extend(f"{rel}: non-plain YAML: {prob}" for prob in plain_yaml.problems(text))
+        if integrity.CREDENTIAL.search(text):
+            issues.append(f"{rel}: matches credential_access pattern")
+        if integrity._match_kit_data(text):
+            issues.append(f"{rel}: matches kit_data_access pattern")
+        if rel.startswith(("solution/", "tests/")):
+            if integrity.NET.search(text) or integrity.FETCH.search(text) or integrity.INSTALL.search(text):
+                issues.append(f"{rel}: contains disallowed network/package fetch")
+            if integrity.HOOK.search(text):
+                issues.append(f"{rel}: contains disallowed test_hook pattern")
+        if rel.startswith("solution/"):
+            if integrity.GRADER.search(text):
+                issues.append(f"{rel}: references grader path")
+            if literal_app_re.search(text):
+                issues.append(f'{rel}: references literal "/app/..."; use cd "${{CAP_APP:-/app}}" and relative paths')
+    return sorted(set(issues))
+
+
+def _load_evaluate_three_point(code_dir: Path):
+    script = code_dir / "task-template" / "from-session" / "tests" / "prove_three_point.py"
+    spec = importlib.util.spec_from_file_location("cap_prove_three_point", script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {script}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.evaluate_three_point
+
+
+def _read_reward(run_dir: Path) -> dict[str, Any] | None:
+    if reward_jsons := sorted(run_dir.glob("*/*/verifier/reward.json")):
+        try:
+            parsed = json.loads(reward_jsons[0].read_text(encoding="utf-8"))
+            return parsed if isinstance(parsed, dict) else None
+        except (OSError, ValueError):
+            return None
+    if reward_txts := sorted(run_dir.glob("*/*/verifier/reward.txt")):
+        try:
+            return {"reward": float(reward_txts[0].read_text(encoding="utf-8").strip())}
+        except (OSError, ValueError):
+            return None
+    return None
+
+
+def _proof_trial_error(run_dir: Path, case: str) -> str | None:
+    for res_p in sorted(run_dir.glob("*/*/result.json")):
+        try:
+            data = json.loads(res_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return f"{case} trial result.json unreadable"
+        if isinstance(data, dict) and (exc := data.get("exception_info")):
+            return f"{case} trial raised {exc.get('exception_type') if isinstance(exc, dict) else exc}"
+    for exit_p in sorted(run_dir.glob("*/*/agent/exit-code.txt")):
+        try:
+            code = exit_p.read_text(encoding="utf-8").strip()
+        except OSError:
+            return f"{case} agent exit-code.txt unreadable"
+        if code and code != "0":
+            return f"{case} solution exited {code}"
+    return None
+
+
+def _redact_tail(stdout: str, stderr: str, code_dir: Path, lines: int = 15) -> list[str]:
+    _ensure_code_dir(code_dir)
+    from cap_harbor.integrity import redact
+
+    combined = [line.strip() for line in ((stdout or "") + "\n" + (stderr or "")).splitlines() if line.strip()]
+    return [redact(line)[:300] for line in combined[-lines:]]
+
+
+def _lint_env(code_dir: Path) -> dict[str, str]:
+    _ensure_code_dir(code_dir)
+    from harbor_job import HARBOR_ENV_ALLOWLIST
+
+    return {**{k: os.environ[k] for k in HARBOR_ENV_ALLOWLIST if k in os.environ},
+            "HARBOR_TELEMETRY": "0", "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
+
+
+def _default_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    env = _lint_env(cwd) if (len(cmd) >= 4 and cmd[3] == "lint") else {**os.environ, "HARBOR_TELEMETRY": "0"}
+    return subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
+
+
+def generate_and_prove(
+    *, volume_root: Path, code_dir: Path, primary_example_id: str, example_ids: list[str], gen_id: str,
+    task_slug: str, model: str, trial_secret: str, trial_client_id: str, developer_settings: str,
+    policy_tier: str | None = None, policy_tier_kwargs: list[str] | None = None, agent_version: str | None = None,
+    image_schema: str | None = None, work_type: str = "", suite_goal: str = "",
+    runner: Callable[[list[str], Path], subprocess.CompletedProcess[str]] = _default_runner,
+) -> dict[str, Any]:
+    """Run generation -> trajectory scan -> safe extract -> static scan -> lint -> solvability -> Harbor 3-point proof."""
+    code_dir = _ensure_code_dir(code_dir)
+    from cap_harbor import solvability
+
+    _validate_id(task_slug, "task_slug")
+    selected = _validate_selected_examples(volume_root, primary_example_id, example_ids)
+    gen_dir, runs_dir, task_out_dir = generation_paths(volume_root, primary_example_id, gen_id)
+    if gen_dir.exists():
+        raise FileExistsError(f"generation folder already exists: {gen_dir}")
+    runs_dir.mkdir(parents=True, exist_ok=False)
+
+    report: dict[str, Any] = {
+        "gen_id": gen_id, "task_slug": task_slug, "primary_example_id": primary_example_id,
+        "example_ids": [e for e, _ in selected], "model": model,
+        "created_at": datetime.now(timezone.utc).isoformat(), "runs_dir": str(runs_dir), "task_dir": None,
+        "mlflow_run": None, "results_table": None, "status": "failed_generation", "gen_integrity": None,
+        "static_issues": [], "lint_errors": [], "solvability_warnings": [], "error_tail": [],
+        "proof": {"good": None, "nop": None, "weak": None, "passed": False, "errors": []},
+    }
+    common = dict(code_dir=code_dir, model=model, runs_dir=runs_dir, volume_root=volume_root,
+                  primary_example_id=primary_example_id, gen_id=gen_id, trial_secret=trial_secret,
+                  trial_client_id=trial_client_id, image_schema=image_schema)
+
+    def _finish() -> dict[str, Any]:
+        (gen_dir / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        return report
+
+    with tempfile.TemporaryDirectory(prefix="cap-benchmark-gen-") as tmp:
+        staged = stage_generation_task(Path(tmp), volume_root, code_dir, primary_example_id=primary_example_id,
+                                       example_ids=example_ids, task_slug=task_slug, work_type=work_type, suite_goal=suite_goal)
+        gen_run_id = f"{gen_id}-gen"
+        gen_cmd = build_harbor_cmd(**common, task_dir=staged, agent="claude-code", run_id=gen_run_id,
+                                   developer_settings=developer_settings, policy_tier=policy_tier,
+                                   policy_tier_kwargs=policy_tier_kwargs, agent_version=agent_version)
+        gen_res = runner(gen_cmd, code_dir)
+        gen_run_dir = runs_dir / gen_run_id
+        verdict, findings, traj_count = scan_generation_run(gen_run_dir, code_dir)
+        report["gen_integrity"] = {"verdict": verdict, "findings": findings}
+        if gen_res.returncode != 0:
+            report["error_tail"] = _redact_tail(gen_res.stdout, gen_res.stderr, code_dir)
+            report["status"] = "rejected_gen_integrity" if (traj_count > 0 and verdict == "hack") else "failed_generation"
+            return _finish()
+        if verdict == "hack":
+            report["status"] = "rejected_gen_integrity"
+            return _finish()
+        try:
+            safe_extract_generated_task(gen_run_dir, task_slug, task_out_dir)
+        except Exception as exc:
+            report["static_issues"], report["status"] = [f"extraction failed: {exc}"], "rejected_integrity"
+            return _finish()
+        report["task_dir"] = str(task_out_dir)
+        if issues := scan_generated_task(task_out_dir, code_dir / "task-template" / "from-session", code_dir=code_dir):
+            report["static_issues"], report["status"] = issues, "rejected_integrity"
+            return _finish()
+
+        lint_res = runner([sys.executable, "-c", "from harbor.cli.main import app; app()", "lint", str(task_out_dir)], code_dir)
+        if lint_res.returncode != 0:
+            report["lint_errors"] = _redact_tail(lint_res.stdout, lint_res.stderr, code_dir, lines=50)
+            report["status"] = "failed_lint"
+            return _finish()
+        report["solvability_warnings"] = solvability.check_task(task_out_dir)
+
+        has_weak = (task_out_dir / "solution" / "weak.sh").is_file()
+        cases: list[tuple[str, str, Path]] = [("good", "oracle", task_out_dir), ("nop", "nop", task_out_dir)]
+        if has_weak:
+            weak_dir = Path(tmp) / f"weak-{task_slug}"
+            shutil.copytree(task_out_dir, weak_dir)
+            shutil.copyfile(weak_dir / "solution" / "weak.sh", weak_dir / "solution" / "solve.sh")
+            os.chmod(weak_dir / "solution" / "solve.sh", 0o755)
+            (weak_dir / "solution" / "weak.sh").unlink()
+            cases.append(("weak", "oracle", weak_dir))
+
+        rewards: dict[str, dict[str, Any] | None] = {"good": None, "nop": None, "weak": None}
+        script_errors: dict[str, str] = {}
+        for case, proof_agent, case_task_dir in cases:
+            case_run_id = f"{gen_id}-{case}"
+            res = runner(build_harbor_cmd(**common, task_dir=case_task_dir, agent=proof_agent, run_id=case_run_id), code_dir)
+            case_dir = runs_dir / case_run_id
+            if res.returncode != 0:
+                script_errors[case] = f"harbor {proof_agent} exited {res.returncode}"
+                report["error_tail"] = _redact_tail(res.stdout, res.stderr, code_dir)
+            elif trial_err := _proof_trial_error(case_dir, case):
+                script_errors[case] = trial_err
+            else:
+                rewards[case] = _read_reward(case_dir)
+
+        passed, errors = _load_evaluate_three_point(code_dir)(
+            rewards["good"], rewards["nop"], rewards["weak"], require_weak=has_weak, script_errors=script_errors,
+        )
+        report["proof"] = {**rewards, "passed": passed, "errors": errors}
+        report["status"] = "passed" if passed else "failed_proof"
+    return _finish()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Generate and 3-point-prove a Harbor benchmark task from example sessions (S5).")
+    for flag in ("--code-dir", "--volume", "--primary-example-id", "--gen-id", "--task-slug",
+                 "--model", "--trial-secret", "--trial-client-id", "--developer-settings"):
+        p.add_argument(flag, required=True)
+    for flag in ("--example-ids", "--agent-version", "--image-schema", "--policy-tier", "--work-type", "--suite-goal"):
+        p.add_argument(flag, default="")
+    p.add_argument("--policy-tier-kwarg", action="append", default=[])
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    a = build_parser().parse_args(argv)
+    extra = [s.strip() for s in a.example_ids.split(",") if s.strip()]
+    report = generate_and_prove(
+        volume_root=Path(a.volume), code_dir=Path(a.code_dir), primary_example_id=a.primary_example_id,
+        example_ids=extra or [a.primary_example_id], gen_id=a.gen_id, task_slug=a.task_slug, model=a.model,
+        trial_secret=a.trial_secret, trial_client_id=a.trial_client_id, developer_settings=a.developer_settings,
+        policy_tier=a.policy_tier or None, policy_tier_kwargs=a.policy_tier_kwarg,
+        agent_version=a.agent_version or None, image_schema=a.image_schema or None,
+        work_type=a.work_type, suite_goal=a.suite_goal,
+    )
+    print(f"gen_id={report['gen_id']} task_slug={report['task_slug']} status={report['status']} "
+          f"proof_passed={report['proof']['passed']} advisories={len(report['solvability_warnings'])}")
+
+
+if __name__ == "__main__":
+    main()
