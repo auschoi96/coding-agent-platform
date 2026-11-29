@@ -10,13 +10,13 @@
   - Added `test_fit_prices_hour_aligns_token_and_billing_bounds` in `evals/harbor/tests/test_gate_arms.py` (failing on the old unaligned bounds and covering `settle_hours=0`).
   - Verified on exact head `2e7131e`: `ruff 0.15.0` clean, `evals/harbor/tests/` `1,055 passed, 65 skipped` (`72.12s`), `6/6` boundary mutants killed (`24 passed` baseline), independent Verifier `READY`.
 - **Effect on `claude-sonnet-5-5`:** With hour-aligned bounds (`< 2026-11-28 17:00:00Z`), `claude-sonnet-5-5` fitted cleanly over `95` settled hours with **1.5%** mean absolute residual (`4.2710 / 0.1182 / 10.9956` $/1M tok, within ~1% of `envs/dev/prices.yaml`).
-- **Follow-up:** Once Release E ships on `harness-sandbox-test`, re-run the `prices-prod` fit directly through the shipped `fit_prices.py` to confirm `claude-sonnet-5-5` fits without hand-aligned SQL.
+- **Follow-up:** Release E is applied on `harness-sandbox-test` (apply run `251259411654624`); re-running the `prices-prod` fit directly through the shipped `fit_prices.py` to confirm `claude-sonnet-5-5` fits without hand-aligned SQL remains open.
 
 ---
 
 ## 2. Draft `envs/prod/prices.yaml` Fit (`harness-sandbox-test`, `2026-11-29`)
 
-- **Query scope & rules:** Read-only aggregate SQL on `harness-sandbox-test` warehouse `42b7bf9d65a63468` (`cap-evals`) over `system.ai_gateway.usage`, `system.billing.usage`, and `system.billing.list_prices` (zero message contents, zero published vendor list prices). Every fitted entry in the draft `prices.yaml` comes strictly from our own deleted dev workspace (`7474652437380126`) at Databricks list DBU rates (`$0.07/DBU`, `ENTERPRISE_ANTHROPIC_MODEL_SERVING`) with hour-aligned 24-hour settlement cutoff (`< 2026-11-28 17:00:00Z`) and `--min-buckets=5`.
+- **Query scope & rules:** Read-only aggregate SQL on `harness-sandbox-test` warehouse `42b7bf9d65a63468` (`cap-evals`) over `system.ai_gateway.usage`, `system.billing.usage`, and `system.billing.list_prices` (zero message contents, zero published vendor list prices). Every fitted entry in the draft `prices.yaml` comes strictly from our own deleted dev workspace (`7474652437380126`) at Databricks's list DBU rate from `system.billing.list_prices` (`ENTERPRISE_ANTHROPIC_MODEL_SERVING`) with hour-aligned 24-hour settlement cutoff (`< 2026-11-28 17:00:00Z`) and `--min-buckets=5`.
 - **Why `prod` (`7474655965767547`) cannot be fitted directly yet:** `harness-sandbox-test` has only `4` total settled requests across all models (`claude-haiku-5-5`: `2h`, `claude-sonnet-5-5`: `1h`, `gpt-6-1-sol`: `1h`), below `--min-buckets=5`.
 
 ### Fitted vs. Unknown Models (Dev Workspace `7474652437380126` Only)
@@ -31,4 +31,4 @@
 | `claude-haiku-4-5` | **Unknown (omitted)** | 2 (`2026-11-24`) | 159 | `$1.72` | *omitted* | n/a | Below `--min-buckets=5`. |
 | `claude-opus-5` | **Unknown (omitted)** | 1 (`2026-11-24`) | 1 | `$0.00` | *omitted* | n/a | Below `--min-buckets=5`. |
 
-- **Validation & placement:** The draft (`prices.yaml`, 3 fitted models) validated clean against `cap_harbor.plain_yaml.problems()` and `gate.load_prices()` and awaits inclusion in a `prod` change set as `evals/harbor/envs/prod/prices.yaml` (not committed directly to the repository).
+- **Validation & placement:** The draft (`prices.yaml`, 3 fitted models) validated clean against `cap_harbor.plain_yaml.problems()` and `gate.load_prices()` and was applied through the command center as change set `m7-ui` (plan run `1011711357312519`, approval version `6`, apply run `646078630313363`, `2026-11-29 ~18:48Z`) in Release E's proof (not committed directly to the repository).
