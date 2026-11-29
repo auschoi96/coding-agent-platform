@@ -12,13 +12,15 @@ Privacy & redaction boundary:
   access control (`benchmark_sessions` / `benchmark_examples` restricted to catalog admins and `cap-eval`), on-demand delete
   (`delete_example`, which removes volume files and clears `notes` and `source_session_id` to None), and 30-day post-adoption retention
   (`mark_adopted`, `find_expired`, `purge_expired`).
-- **Not yet live in S2:** these storage, adoption, delete, and retention functions are pure helpers — nothing writes `benchmark_examples`
-  or enforces retention/delete automatically until a caller lands (planned in S5's Job / scheduled purge and S6's UI delete action).
+- **Retention enforcement (S5b):** Job `cap-benchmark-retention` (`bundles/evals/resources/jobs.yml`, daily, always `UNPAUSED`) runs
+  `session_intake.py --volume ... --table ...` as `cap-eval`, calling `purge_table_expired()` (deletes volume files first, then updates
+  the Delta row to `active = false`, `notes = NULL`, `source_session_id = NULL`, `deleted_by = 'retention'`).
 - Delta table history retains prior row versions until `VACUUM` (7 days by default); running `VACUUM` after retention is a follow-up.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import re
@@ -28,14 +30,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from cap_harbor.integrity import redact
-
 HARBOR_PIN_COMMIT = "3cb627394b95d3ae605f31e0d694edf508cf4b7b"
 ATIF_SCHEMA_VERSION = "ATIF-v1.7"
 SOURCE_KINDS = ("claude_code", "codex", "mlflow", "agent_turns", "session_review")
 LABELS = ("good", "bad", "partly")
 RETENTION_DAYS = 30
 EXAMPLE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+TABLE_NAME_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2}$")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -81,12 +82,19 @@ def _str_or_empty(val: Any) -> str:
     return "" if val is None else str(val)
 
 
+def _redact(text: str) -> str:
+    """Lazy import so `cap_kit_evals.run()` can execute this script for retention without `evals/harbor` on `sys.path`."""
+    from cap_harbor.integrity import redact
+
+    return redact(text)
+
+
 def redact_credentials(obj: Any) -> Any:
     """Recursively apply `integrity.redact()` to strings (values and dict keys). Removes credentials only, not personal data."""
     if isinstance(obj, str):
-        return redact(obj)
+        return _redact(obj)
     if isinstance(obj, dict):
-        return {(redact(k) if isinstance(k, str) else k): redact_credentials(v) for k, v in obj.items()}
+        return {(_redact(k) if isinstance(k, str) else k): redact_credentials(v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [redact_credentials(v) for v in obj]
     return obj
@@ -424,12 +432,12 @@ def save_example(
     row = {
         "example_id": example_id,
         "source_kind": source_kind,
-        "source_session_id": redact(source_session_id) if source_session_id else None,
+        "source_session_id": _redact(source_session_id) if source_session_id else None,
         "harness": str((clean_traj.get("agent") or {}).get("name") or "unknown"),
         "label": label,
-        "suite_goal": redact(suite_goal) if suite_goal else "",
+        "suite_goal": _redact(suite_goal) if suite_goal else "",
         "work_type": work_type or "",
-        "notes": redact(notes) if notes else "",
+        "notes": _redact(notes) if notes else "",
         "volume_path": str(target),
         "trajectory_sha256": sha,
         "step_count": len(clean_traj.get("steps") or []),
@@ -510,3 +518,84 @@ def purge_expired(
     """
     ts = _utc_now(now)
     return [delete_example(volume_root, r, deleted_by=deleted_by, now=ts) for r in find_expired(rows, now=ts)]
+
+
+def _row_dict(row: Any) -> dict[str, Any]:
+    if isinstance(row, dict):
+        return row
+    if hasattr(row, "asDict"):
+        return row.asDict()
+    return {k: getattr(row, k) for k in ("example_id", "active", "retention_expires_at") if hasattr(row, k)}
+
+
+def purge_table_expired(
+    spark: Any,
+    volume_root: Path,
+    table: str,
+    *,
+    dry_run: bool = False,
+    deleted_by: str = "retention",
+    now: datetime | None = None,
+) -> list[str]:
+    """Query expired active rows from `table`, delete `<volume_root>/<example_id>/` first, then mark each row inactive.
+
+    Deleting volume files before updating the Delta row ensures a transient SQL failure leaves the row active for the next daily
+    run, which retries `delete_example()` idempotently and completes the row update. Never selects or logs `notes` or `source_session_id`.
+    """
+    if not isinstance(table, str) or not TABLE_NAME_RE.fullmatch(table):
+        raise ValueError(f"table must be a plain three-part identifier (<catalog>.<schema>.<table>), got {table!r}")
+    if not isinstance(deleted_by, str) or not deleted_by.strip():
+        raise ValueError("deleted_by must be a non-empty string")
+    if not spark.catalog.tableExists(table):
+        return []
+
+    cutoff = _utc_now(now)
+    cutoff_iso = cutoff.isoformat()
+    raw_rows = spark.sql(
+        f"SELECT example_id, active, retention_expires_at FROM {table} "
+        "WHERE active = true AND retention_expires_at IS NOT NULL AND retention_expires_at <= CAST(:cutoff AS TIMESTAMP)",
+        args={"cutoff": cutoff_iso},
+    ).collect()
+    candidates = [_row_dict(r) for r in raw_rows]
+    expired = sorted(find_expired(candidates, now=cutoff), key=lambda r: str(r.get("example_id", "")))
+    if not expired:
+        return []
+
+    ids: list[str] = []
+    for row in expired:
+        eid = validate_example_id(row["example_id"])
+        if dry_run:
+            # Still validate example_id format and symlink safety in dry-run without touching the volume or table.
+            example_dir(volume_root, eid)
+            ids.append(eid)
+            continue
+        delete_example(volume_root, row, deleted_by=deleted_by, now=cutoff)
+        spark.sql(
+            f"UPDATE {table} SET active = false, notes = NULL, source_session_id = NULL, "
+            "deleted_at = CAST(:deleted_at AS TIMESTAMP), deleted_by = :deleted_by "
+            "WHERE example_id = :example_id AND active = true",
+            args={"deleted_at": cutoff_iso, "deleted_by": deleted_by, "example_id": eid},
+        ).collect()
+        ids.append(eid)
+    return ids
+
+
+def main(argv: list[str] | None = None) -> None:
+    from pyspark.sql import SparkSession
+
+    p = argparse.ArgumentParser(description="Enforce 30-day post-adoption retention on cap_evals.benchmark_examples and benchmark_sessions.")
+    p.add_argument("--volume", required=True, help="Volume root (/Volumes/<catalog>/cap_evals/benchmark_sessions)")
+    p.add_argument("--table", required=True, help="Metadata table (<catalog>.cap_evals.benchmark_examples)")
+    p.add_argument("--dry-run", action="store_true", help="Print expired example_ids without deleting volume files or updating rows")
+    a = p.parse_args(argv)
+
+    spark = SparkSession.builder.getOrCreate()
+    spark.conf.set("spark.sql.session.timeZone", "UTC")
+    ids = purge_table_expired(spark, Path(a.volume), a.table, dry_run=a.dry_run)
+    prefix = "dry-run" if a.dry_run else "purged"
+    suffix = f": {', '.join(ids)}" if ids else ""
+    print(f"{prefix}: {len(ids)} expired examples{suffix}")
+
+
+if __name__ == "__main__":
+    main()

@@ -805,3 +805,37 @@ resources:
               - "{{job.parameters.sample}}"
               - --seed
               - job-{{job.run_id}}
+
+    cap_benchmark_retention:
+      name: cap-benchmark-retention
+      email_notifications: *on_failure_email
+      description: >-
+        Enforces 30-day post-adoption retention on example sessions stored in cap_evals.benchmark_sessions and cap_evals.benchmark_examples
+        (evals/harbor/cap_harbor/session_intake.py). Runs daily and stays UNPAUSED as its own Job so pausing online session review
+        never quietly pauses retention. Deletes each expired example's volume folder first, then marks the Delta row inactive and clears
+        notes and source_session_id.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      schedule:
+        quartz_cron_expression: "0 30 6 * * ?"
+        timezone_id: UTC
+        pause_status: UNPAUSED
+      environments:
+        - environment_key: base
+          spec: *base_env
+      tasks:
+        - task_key: purge_expired
+          environment_key: base
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 900
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/session_intake.py
+              - --volume
+              - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --table
+              - ${var.catalog}.cap_evals.benchmark_examples
