@@ -359,3 +359,35 @@ def test_cli_from_json_single_multi_arm_and_clean_errors(tmp_path, capsys):
             cp.main(argv)
         assert exc.value.code == 2
         capsys.readouterr()
+
+
+def test_shared_cost_preview_cases_fixture_parity():
+    """Shared 1-trial generation cost-preview fixture matches cost_preview.preview() (kept equal with S6b TS port)."""
+    fixture = json.loads((HARBOR_DIR / "tests" / "fixtures" / "cost-preview-cases.json").read_text(encoding="utf-8"))
+    prices = fixture["prices"]
+    assert len(fixture["cases"]) >= 5
+    for case in fixture["cases"]:
+        res = cp.preview(
+            case["tasks"],
+            case["attempts"],
+            case["model"],
+            prices,
+            case["history"],
+            n_concurrent=case["n_concurrent"],
+        )
+        exp = case["expected"]
+        assert res["known"] is exp["known"], case["name"]
+        assert res["sample_trials"] == exp["sample_trials"], case["name"]
+        assert res["destination_model"] == exp["destination_model"], case["name"]
+        assert res["estimated_median_usd"] == exp["estimated_median_usd"], case["name"]
+        assert res["estimated_p75_usd"] == exp["estimated_p75_usd"], case["name"]
+        assert exp["display_contains"] in res["display"], (case["name"], res["display"])
+        exp_t = exp["timing"]
+        assert res["timing"]["known"] is exp_t["known"], case["name"]
+        assert res["timing"]["wall_median_sec"] == exp_t["wall_median_sec"], case["name"]
+        assert res["timing"]["wall_p75_sec"] == exp_t["wall_p75_sec"], case["name"]
+        if exp["reason_contains"]:
+            assert exp["reason_contains"] in res["reason"], (case["name"], res["reason"])
+            assert res["display"] == "unknown", case["name"]
+        else:
+            assert res["reason"] == "", case["name"]

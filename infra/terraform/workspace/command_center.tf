@@ -27,6 +27,23 @@ resource "databricks_grant" "admin_app_gateway" {
   privileges = ["USE_SCHEMA", "READ_METADATA"]
 }
 
+data "databricks_service_principal" "admin_app" {
+  count          = local.admin_app_sp == null ? 0 : 1
+  application_id = local.admin_app_sp
+}
+
+# Holds cap-admin's SP only (empty when admin_app_name is null). bundles/evals grants CAN_MANAGE_RUN to this group on
+# cap-benchmark-intake and cap-benchmark-generate only — never on regression, retention, or after-change Jobs (S6a).
+resource "databricks_group" "benchmark_runners" {
+  display_name = "cap-benchmark-runners-${var.environment}"
+}
+
+resource "databricks_group_member" "admin_app_benchmark_runner" {
+  count     = local.admin_app_sp == null ? 0 : 1
+  group_id  = databricks_group.benchmark_runners.id
+  member_id = data.databricks_service_principal.admin_app[0].id
+}
+
 resource "databricks_sql_table" "ci_runs" {
   catalog_name       = local.kit.catalog
   schema_name        = "cap_obs"
