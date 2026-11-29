@@ -132,7 +132,7 @@ BASE = ["harbor_job.py", "--model", "anthropic/c.cap_gateway.coding_default", "-
 
 @pytest.mark.parametrize("extra", [["--agent", "codex"], ["--agent", "terminus-2"], ["--agent", "claude-code"]])
 def test_harbor_job_refuses_before_touching_the_workspace(monkeypatch, extra):
-    # Codex and terminus-2 are paused (would expose cap-eval's credential into the Sandbox); Claude Code needs the developer drop-ins.
+    # terminus-2 is paused (would expose cap-eval's credential into the Sandbox); Claude Code needs developer drop-ins; Codex needs --codex-model-catalog.
     monkeypatch.setattr(sys, "argv", BASE + extra)
     monkeypatch.setattr(harbor_job, "WorkspaceClient", lambda *a, **k: pytest.fail("reached the workspace"))
     with pytest.raises(SystemExit) as e:

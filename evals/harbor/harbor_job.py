@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 import traceback
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -236,6 +237,113 @@ def copy_settings(src: Path, out: Path) -> Path:
     return out
 
 
+_CODEX_TABLE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+_TOML_HEADER = re.compile(r"^\s*\[([^\]]+)\]\s*(?:#.*)?$")
+CAP_CODEX_AGENT_PATH = "cap_harbor.codex_agent:CapCodexAgent"
+
+
+def codex_managed_config(host: str, token_command: str, mcp_servers: list[dict[str, str]]) -> str:
+    """Render trial /etc/codex/managed_config.toml: call-time Sandbox token auth for cap_gateway and Streamable HTTP MCP servers,
+    analytics off, and zero static tokens (docs/evidence/m16-codex-restore.md)."""
+    if not token_command.strip():
+        raise ValueError("token_command is empty")
+    lines = [
+        'model_provider = "cap_gateway"',
+        "",
+        "[model_providers.cap_gateway]",
+        'name = "cap_gateway"',
+        f"base_url = {json.dumps(f'{host.rstrip('/')}/ai-gateway/codex/v1')}",
+        'wire_api = "responses"',
+        "",
+        "[model_providers.cap_gateway.auth]",
+        'command = "sh"',
+        f'args = ["-c", {json.dumps(token_command)}]',
+        "refresh_interval_ms = 300000",
+        "",
+        "[analytics]",
+        "enabled = false",
+    ]
+    mcp_helper = f'printf \'{{"Authorization":"Bearer %s"}}\' "$({token_command})"'
+    for s in mcp_servers:
+        name, url = s["name"], s["url"]
+        if not _CODEX_TABLE_KEY.fullmatch(name):
+            raise ValueError(f"invalid Codex MCP server table key: {name!r}")
+        lines += [
+            "",
+            f"[mcp_servers.{name}]",
+            f"url = {json.dumps(url)}",
+            f"http_headers_helper = {json.dumps(mcp_helper)}",
+            'default_tools_approval_mode = "approve"',
+        ]
+    rendered = "\n".join(lines) + "\n"
+    tomllib.loads(rendered)
+    return rendered
+
+
+def codex_trial_requirements(tier_file: Path, mcp_servers: list[dict[str, str]]) -> str:
+    """Adapt policies/codex/standard/requirements.toml for trials: keep every policy requirement intact and replace developer `ug`
+    MCP identities with exact Streamable HTTP URL identities for the trial's MCP servers (or an empty allowlist when none)."""
+    if not tier_file.is_file():
+        raise ValueError(f"{tier_file} is missing: has Terraform published policies/codex/standard to the clients volume?")
+    raw = tier_file.read_text(encoding="utf-8")
+    tomllib.loads(raw)
+    kept: list[str] = []
+    skipping_mcp = False
+    for line in raw.splitlines():
+        if m := _TOML_HEADER.match(line):
+            header = m.group(1).strip()
+            skipping_mcp = header == "mcp_servers" or header.startswith("mcp_servers.")
+            if skipping_mcp:
+                continue
+        elif skipping_mcp:
+            continue
+        kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    if mcp_servers:
+        for s in mcp_servers:
+            name, url = s["name"], s["url"]
+            if not _CODEX_TABLE_KEY.fullmatch(name):
+                raise ValueError(f"invalid Codex MCP server table key: {name!r}")
+            kept += ["", f"[mcp_servers.{name}.identity]", f"url = {json.dumps(url)}"]
+    else:
+        kept += ["", "[mcp_servers]"]
+    rendered = "\n".join(kept) + "\n"
+    parsed = tomllib.loads(rendered)
+    expected = {s["name"]: {"identity": {"url": s["url"]}} for s in mcp_servers}
+    if (parsed.get("mcp_servers") or {}) != expected:
+        raise ValueError("rendered Codex requirements.toml MCP allowlist mismatch")
+    return rendered
+
+
+def write_codex_trial_settings(
+    out: Path,
+    host: str,
+    token_command: str,
+    model_catalog: Path,
+    mcp_servers: list[dict[str, str]],
+) -> Path:
+    """Write Codex's trial managed_config.toml and snapshot model-catalog.json once for the run."""
+    if not model_catalog.is_file():
+        raise ValueError(f"{model_catalog} is missing: has Terraform published policies/codex/<env>/model-catalog.json?")
+    catalog_bytes = model_catalog.read_bytes()
+    catalog_obj = json.loads(catalog_bytes.decode("utf-8"))
+    if not isinstance(catalog_obj, dict) or not isinstance(catalog_obj.get("models"), list):
+        raise ValueError(f"{model_catalog} is not a Codex model catalog JSON object with a 'models' list")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "managed_config.toml").write_text(codex_managed_config(host, token_command, mcp_servers), encoding="utf-8")
+    (out / "model-catalog.json").write_bytes(catalog_bytes)
+    return out
+
+
+def write_codex_policy_tier(tier_dir: Path, out: Path, mcp_servers: list[dict[str, str]]) -> Path:
+    """Snapshot and adapt the Codex policy tier's requirements.toml once for the run."""
+    rendered = codex_trial_requirements(tier_dir / "requirements.toml", mcp_servers)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "requirements.toml").write_text(rendered, encoding="utf-8")
+    return out
+
+
 def to_rerun(job_dir: Path) -> list[tuple[Path, str]]:
     """Trials whose failure Harbor would retry and whose reward it treats as invalid (sandbox and transient provider errors), read with
     Harbor's own model, so the policy is the one it applied (a suite's override_error_policy included)."""
@@ -427,18 +535,37 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
     local_out = Path("/tmp/harbor-jobs") / arm.run_id
     settings_dirs = [*a.claude_settings]
     agent_kwargs = [*a.agent_kwarg, *(a.policy_tier_kwarg if with_tier else [])]
-    if with_tier:
-        settings_dirs.append(str(copy_settings(Path(a.policy_tier), local_out / "policy-tier")))
-    if a.agent == "claude-code":
-        settings_out = write_trial_settings(Path(a.developer_settings), local_out / "trial-settings", token_command,
-                                            tuple(mcp_name(f) for f in mcp), model=arm.model.split("/", 1)[-1])
-        settings_dirs.insert(0, str(settings_out))
+    extra_eks: list[str] = []
+    if a.agent == "codex":
+        trial_servers = trial_mcp(host, mcp)
+        codex_out = write_codex_trial_settings(
+            local_out / "codex-settings", host, token_command, Path(a.codex_model_catalog), trial_servers
+        )
+        settings_dirs.append(str(codex_out))
+        extra_eks += [
+            f"codex_managed_config={codex_out / 'managed_config.toml'}",
+            f"codex_model_catalog={codex_out / 'model-catalog.json'}",
+        ]
+        if with_tier:
+            tier_out = write_codex_policy_tier(Path(a.policy_tier), local_out / "codex-policy-tier", trial_servers)
+            settings_dirs.append(str(tier_out))
+            extra_eks.append(f"codex_requirements={tier_out / 'requirements.toml'}")
+        else:
+            agent_kwargs.append("bypass_sandbox=true")
+    else:
+        if with_tier:
+            settings_dirs.append(str(copy_settings(Path(a.policy_tier), local_out / "policy-tier")))
+        if a.agent == "claude-code":
+            settings_out = write_trial_settings(Path(a.developer_settings), local_out / "trial-settings", token_command,
+                                                tuple(mcp_name(f) for f in mcp), model=arm.model.split("/", 1)[-1])
+            settings_dirs.insert(0, str(settings_out))
     component_args = [arg for d in skill_dirs for arg in ("--skill", str(d))]
     if mcp:
         component_args += ["--ek", f"mcp_servers={json.dumps(trial_mcp(host, mcp))}"]
-        # The standard tier's dontAsk mode runs only the tools it lists; trial-settings/57-trial-mcp.json allows the servers themselves.
-        extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
-        agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
+        if a.agent == "claude-code":
+            # The standard tier's dontAsk mode runs only the tools it lists; trial-settings/57-trial-mcp.json allows the servers themselves.
+            extra = ",".join(f"mcp__{mcp_name(f)}" for f in mcp)
+            agent_kwargs = [f"{kv},{extra}" if kv.startswith("allowed_tools=") else kv for kv in agent_kwargs]
     # Trials export no live traces (M16): an agent under test could read or forge them, and every signal the kit uses comes from
     # Harbor's saved trajectory (integrity, quality, results) and the gateway's own usage and trace tables.
     if a.suite:
@@ -449,8 +576,9 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
         source = ["-p", a.task_path]
     else:
         source = ["-t", a.task]
+    harbor_agent = CAP_CODEX_AGENT_PATH if a.agent == "codex" else a.agent
     cmd = [
-        *HARBOR, "run", "-y", *source, "-a", a.agent, "-m", arm.model,
+        *HARBOR, "run", "-y", *source, "-a", harbor_agent, "-m", arm.model,
         # terminus-2 installs nothing in the sandbox and refuses a version kwarg.
         *([] if a.agent == "terminus-2" else ["--ak", f"version={a.agent_version}"]),
         *[arg for kv in agent_kwargs for arg in ("--ak", kv)],
@@ -460,8 +588,10 @@ def plan_arm(a, arm, mcp: list[str], skill_dirs: list[Path], with_tier: bool, ho
     ]
     if a.image_schema:
         cmd += ["--ek", f"image_schema={a.image_schema}"]
-    if settings_dirs:
+    if settings_dirs and a.agent != "codex":
         cmd += ["--ek", f"claude_settings_dirs={':'.join(settings_dirs)}"]
+    for ek in extra_eks:
+        cmd += ["--ek", ek]
     return ArmPlan(arm, local_out, cmd, settings_dirs, agent_kwargs, skill_dirs, list(mcp),
                    log=local_out / "harbor.log" if multi else None, prefix=f"[{arm.name}] " if multi else "",
                    copy_workers=32 // n_arms)
@@ -574,9 +704,11 @@ def main() -> int:
     p.add_argument("--developer-settings", help="The environment's developer drop-ins as published to the clients volume (policies/claude/<env>/"
                                                 "managed-settings.d there); Claude Code trials get them as trial_settings makes them, in place of "
                                                 "the developer sign-in")
+    p.add_argument("--codex-model-catalog", help="The environment's rendered Codex model-catalog.json on the clients volume "
+                                                 "(policies/codex/<env>/model-catalog.json); required for codex trials")
     p.add_argument("--trial-secret", required=True, help="Full name of the UC secret with cap-trial's OAuth secret: trials' Sandboxes are created as cap-trial")
     p.add_argument("--trial-client-id", required=True, help="cap-trial's application ID")
-    p.add_argument("--policy-tier", help="Directory of the kit policy tier's Claude Code drop-ins, installed like --claude-settings unless the variant drops it")
+    p.add_argument("--policy-tier", help="Directory of the kit policy tier (Claude Code drop-ins or Codex requirements.toml), installed unless the variant drops it")
     p.add_argument("--policy-tier-kwarg", action="append", default=[], help="Agent kwarg key=value that the policy tier needs (repeatable; dropped with it)")
     p.add_argument("--skills", default="", help="Comma-separated skill roots relative to --skills-root (a version folder, skills/<name>/v<N>); empty: none")
     p.add_argument("--skills-root", help="Directory the --skills paths are relative to (the repository root in the bundle)")
@@ -605,11 +737,6 @@ def main() -> int:
                         "name and any of model, skills, mcp_servers (overriding this run's) and variant (default arm:<name>, after this run's "
                         "own as <variant>+arm:<name>). Each candidate is run <run-id>-<name>; this setup stays <run-id> (cap_harbor/arms.py)")
     a = p.parse_args()
-    if a.agent == "codex":
-        # Its route put cap-eval's token into the Sandbox (OPENAI_API_KEY, the platform provider's DATABRICKS_BEARER, MCP headers), and on
-        # default-image Sandboxes the platform's Codex config outranks the kit's (gap 64): paused until both are solved (M16 Phase 6; the
-        # Codex route from before M16 PR-G2b is in git history).
-        p.error("Codex trials are paused: they would carry cap-eval's credential into the Sandbox and measure the platform's Codex config")
     if a.agent == "terminus-2":
         # terminus-2 calls models from Harbor's process through litellm, which reads OPENAI_API_KEY (cap-eval's token) from os.environ.
         # Harbor resolves ${VAR} in task [environment|verifier] env from os.environ and exports it into the Sandbox, so keeping
@@ -617,6 +744,10 @@ def main() -> int:
         p.error("terminus-2 trials are paused: litellm requires OPENAI_API_KEY in Harbor's process env, which task env templates could exfiltrate into the Sandbox (docs/plan.md)")
     if a.agent == "claude-code" and not a.developer_settings:
         p.error("--developer-settings is required for claude-code: trials get the developer drop-ins (and their model allowlist)")
+    if a.agent == "codex" and not a.codex_model_catalog:
+        p.error("--codex-model-catalog is required for codex: trials install the environment's rendered model-catalog.json")
+    if a.agent == "codex" and not a.policy_tier and a.variant != "no-policy-tier":
+        p.error("--policy-tier is required for codex unless --variant no-policy-tier is set")
     if a.variant and not VARIANT.fullmatch(a.variant):
         p.error("--variant takes lowercase letters, digits and ._:@/+- (at most 80 characters)")
     skills = [s.strip() for s in a.skills.split(",") if s.strip()]
@@ -688,8 +819,8 @@ def main() -> int:
         where = f" (arm {arm.name})" if multi else ""
         if missing := [str(d) for d in skill_dirs if not a.skills_root or not d.is_dir()]:
             p.error(f"--skills{where}: no such folder under --skills-root: {', '.join(missing)}")
-        if arm_mcp and a.agent != "claude-code":
-            p.error(f"MCP servers go to Claude Code trials only (the provider installs them as its managed MCP config), not {a.agent}")
+        if arm_mcp and a.agent not in ("claude-code", "codex"):
+            p.error(f"MCP servers go to Claude Code and Codex trials only, not {a.agent}")
         components[arm.name] = (arm_mcp, skill_dirs)
     with_tier = a.policy_tier is not None and a.variant != "no-policy-tier"
 

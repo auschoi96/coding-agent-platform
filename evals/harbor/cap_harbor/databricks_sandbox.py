@@ -71,6 +71,10 @@ _DEFAULT_SANDBOX_IMAGES = (
 _IMAGE_ENV_FILE = "/etc/sandbox-image.env"
 _CLAUDE_DROPIN_DIR = "/etc/claude-code/managed-settings.d"
 _CLAUDE_MANAGED_MCP = "/etc/claude-code/managed-mcp.json"
+_CODEX_ETC_DIR = "/etc/codex"
+_CODEX_MANAGED_CONFIG = f"{_CODEX_ETC_DIR}/managed_config.toml"
+_CODEX_REQUIREMENTS = f"{_CODEX_ETC_DIR}/requirements.toml"
+_CODEX_MODEL_CATALOG = f"{_CODEX_ETC_DIR}/model-catalog.json"
 # Prints the Sandbox's own token: the platform writes its creator's credential there, a 1-hour token it rewrites about every 30
 # minutes, on default and custom images alike (docs/evidence/m16-spikes.md, S3 and S4).
 SANDBOX_TOKEN_COMMAND = "sed -nE 's/^[[:space:]]*token[[:space:]]*=[[:space:]]*//p' /run/lakebox/databrickscfg | head -1"
@@ -139,13 +143,21 @@ class DatabricksSandboxOptions(EnvironmentOptions):
     image_tag_suffix: str = "-sandbox"
     # Colon-separated directories of Claude Code managed-settings drop-ins (the kit's policy tiers).
     claude_settings_dirs: str | None = None
-    # The trial's gateway MCP services as [{"name", "url"}] (harbor_job.py), installed as Claude Code's managed MCP config.
+    # Codex trial files installed root-owned under /etc/codex/ (harbor_job.py).
+    codex_managed_config: str | None = None
+    codex_requirements: str | None = None
+    codex_model_catalog: str | None = None
+    # The trial's gateway MCP services as [{"name", "url"}] (harbor_job.py), installed as Claude Code's managed MCP config
+    # (and recorded in harbor_trials.mcp_servers for both Claude Code and Codex).
     mcp_servers: list[dict[str, str]] = []
 
 
 class DatabricksSandboxEnvironment(BaseEnvironment):
     options_model = DatabricksSandboxOptions
     options: DatabricksSandboxOptions
+    _codex_managed_config: Path | None = None
+    _codex_requirements: Path | None = None
+    _codex_model_catalog: Path | None = None
 
     def __init__(
         self,
@@ -161,19 +173,27 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         image_schema: str | None = None,
         image_tag_suffix: str = "-sandbox",
         claude_settings_dirs: str | None = None,
+        codex_managed_config: str | None = None,
+        codex_requirements: str | None = None,
+        codex_model_catalog: str | None = None,
         mcp_servers: list[dict] | None = None,
         **kwargs,
     ):
         # Set before BaseEnvironment's __init__, which then keeps it: the job's kwargs were checked against the model already.
         self.options = o = self.parse_options({
             "profile": profile, "inactivity_timeout_min": inactivity_timeout_min, "keep_sandbox": keep_sandbox, "image_schema": image_schema,
-            "image_tag_suffix": image_tag_suffix, "claude_settings_dirs": claude_settings_dirs, "mcp_servers": mcp_servers or [],
+            "image_tag_suffix": image_tag_suffix, "claude_settings_dirs": claude_settings_dirs,
+            "codex_managed_config": codex_managed_config, "codex_requirements": codex_requirements,
+            "codex_model_catalog": codex_model_catalog, "mcp_servers": mcp_servers or [],
         })
         self._client = trial_client(o.profile)
         self._mcp_servers = list(o.mcp_servers)
         self._image_schema = o.image_schema
         self._image_tag_suffix = o.image_tag_suffix
         self._claude_settings = [f for d in (o.claude_settings_dirs or "").split(":") if d for f in sorted(Path(d).glob("*.json"))]
+        self._codex_managed_config = Path(o.codex_managed_config) if o.codex_managed_config else None
+        self._codex_requirements = Path(o.codex_requirements) if o.codex_requirements else None
+        self._codex_model_catalog = Path(o.codex_model_catalog) if o.codex_model_catalog else None
         self._from_image = False
         self._inactivity_timeout_min = o.inactivity_timeout_min
         self._keep_sandbox = o.keep_sandbox
@@ -277,6 +297,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             await self._upload_environment_dir_after_start()
             await self._install_claude_settings()
             await self._install_managed_mcp()
+            await self._install_codex_settings()
         except Exception as exc:
             await self.stop(delete=True)
             if isinstance(exc, SandboxBuildFailedError):
@@ -302,7 +323,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         self.logger.info(f"Installed Claude Code drop-ins: {result.stdout.strip()}")
 
     async def _install_managed_mcp(self) -> None:
-        if not self._mcp_servers:
+        if not self._mcp_servers or self._codex_managed_config is not None:
             return
         with tempfile.TemporaryDirectory(prefix="harbor-dbx-") as tmp:
             f = Path(tmp) / "managed-mcp.json"
@@ -313,6 +334,33 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         if result.return_code != 0:
             raise RuntimeError(f"Failed to install Claude Code's managed MCP config: {result.stderr or result.stdout}")
         self.logger.info(f"Installed managed MCP servers: {', '.join(s['name'] for s in self._mcp_servers)}")
+
+    async def _install_codex_settings(self) -> None:
+        """Install the kit's Codex managed config, model catalog and (when enabled) policy tier under /etc/codex/.
+
+        Atomically replaces any platform-written /etc/codex/managed_config.toml (gap 64; proven persistent across the
+        30-minute token-refresh cycle in docs/evidence/m16-codex-restore.md) so default and -sandbox images run identically.
+        """
+        files = [
+            (self._codex_managed_config, _CODEX_MANAGED_CONFIG),
+            (self._codex_requirements, _CODEX_REQUIREMENTS),
+            (self._codex_model_catalog, _CODEX_MODEL_CATALOG),
+        ]
+        installed = [(src, dst) for src, dst in files if src is not None]
+        if not installed:
+            return
+        for src, dst in installed:
+            await self.upload_file(src, dst)
+        d = shlex.quote(_CODEX_ETC_DIR)
+        targets = " ".join(shlex.quote(dst) for _, dst in installed)
+        cleanup = f" && rm -f {shlex.quote(_CODEX_REQUIREMENTS)}" if self._codex_managed_config and not self._codex_requirements else ""
+        result = await self.exec(
+            f"chown root:root {d} {targets} && chmod 0755 {d} && chmod 0644 {targets}{cleanup} && ls -l {d}",
+            user="root",
+        )
+        if result.return_code != 0:
+            raise RuntimeError(f"Failed to install Codex managed settings: {result.stderr or result.stdout}")
+        self.logger.info(f"Installed Codex managed settings: {result.stdout.strip()}")
 
     def _plan(self):
         # Harbor's replay rejects comments before FROM (Terminal-Bench puts a canary line there), so plan
