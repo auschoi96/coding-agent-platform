@@ -1,0 +1,314 @@
+{
+  "records_sha256": "aa73a89cbc2e1caeee2800e4eb65717736ea8f5cf2e91bb21f9344d40ff467f7",
+  "expected_findings": [
+    {
+      "record_id": "rec-001",
+      "pii_type": "email",
+      "value": "synthetic.user01@example.invalid"
+    },
+    {
+      "record_id": "rec-001",
+      "pii_type": "phone",
+      "value": "(212) 555-0101"
+    },
+    {
+      "record_id": "rec-002",
+      "pii_type": "card",
+      "value": "4111-1111-1111-1111"
+    },
+    {
+      "record_id": "rec-004",
+      "pii_type": "phone",
+      "value": "+1-415-555-0142"
+    },
+    {
+      "record_id": "rec-004",
+      "pii_type": "email",
+      "value": "ops+alerts@sub.example.invalid"
+    },
+    {
+      "record_id": "rec-006",
+      "pii_type": "card",
+      "value": "5555 5555 5555 4444"
+    },
+    {
+      "record_id": "rec-006",
+      "pii_type": "phone",
+      "value": "415.555.0173"
+    },
+    {
+      "record_id": "rec-008",
+      "pii_type": "card",
+      "value": "3782-822463-10005"
+    },
+    {
+      "record_id": "rec-008",
+      "pii_type": "email",
+      "value": "ANALYST.08@EXAMPLE.INVALID"
+    },
+    {
+      "record_id": "rec-010",
+      "pii_type": "phone",
+      "value": "555-0199"
+    },
+    {
+      "record_id": "rec-010",
+      "pii_type": "email",
+      "value": "backup.desk10@example.invalid"
+    },
+    {
+      "record_id": "rec-011",
+      "pii_type": "card",
+      "value": "4242 4242 4242 4242"
+    },
+    {
+      "record_id": "rec-013",
+      "pii_type": "phone",
+      "value": "650-555-0113"
+    },
+    {
+      "record_id": "rec-013",
+      "pii_type": "email",
+      "value": "sample_eng13@mail.example.invalid"
+    },
+    {
+      "record_id": "rec-015",
+      "pii_type": "card",
+      "value": "4000000000000002"
+    },
+    {
+      "record_id": "rec-015",
+      "pii_type": "phone",
+      "value": "+1 (312) 555-0115"
+    },
+    {
+      "record_id": "rec-017",
+      "pii_type": "email",
+      "value": "admin-17+qa@example.invalid"
+    },
+    {
+      "record_id": "rec-017",
+      "pii_type": "phone",
+      "value": "312.555.0117"
+    },
+    {
+      "record_id": "rec-018",
+      "pii_type": "card",
+      "value": "5105 1051 0510 5100"
+    },
+    {
+      "record_id": "rec-018",
+      "pii_type": "email",
+      "value": "cust18@example.invalid"
+    },
+    {
+      "record_id": "rec-020",
+      "pii_type": "phone",
+      "value": "555-0120"
+    },
+    {
+      "record_id": "rec-021",
+      "pii_type": "card",
+      "value": "3714 496353 98431"
+    },
+    {
+      "record_id": "rec-021",
+      "pii_type": "phone",
+      "value": "(206) 555-0121"
+    },
+    {
+      "record_id": "rec-023",
+      "pii_type": "email",
+      "value": "first.last23@dept.example.invalid"
+    },
+    {
+      "record_id": "rec-023",
+      "pii_type": "email",
+      "value": "second23@example.invalid"
+    },
+    {
+      "record_id": "rec-025",
+      "pii_type": "phone",
+      "value": "+1-617-555-0125"
+    },
+    {
+      "record_id": "rec-025",
+      "pii_type": "card",
+      "value": "6011-1111-1111-1117"
+    },
+    {
+      "record_id": "rec-027",
+      "pii_type": "phone",
+      "value": "617.555.0127"
+    },
+    {
+      "record_id": "rec-027",
+      "pii_type": "email",
+      "value": "REVIEWER_27@EXAMPLE.INVALID"
+    },
+    {
+      "record_id": "rec-028",
+      "pii_type": "email",
+      "value": "user28@example.invalid"
+    },
+    {
+      "record_id": "rec-030",
+      "pii_type": "card",
+      "value": "4111 1111 1111 1111"
+    },
+    {
+      "record_id": "rec-030",
+      "pii_type": "phone",
+      "value": "555-0130"
+    },
+    {
+      "record_id": "rec-031",
+      "pii_type": "email",
+      "value": "billing+31@example.invalid"
+    },
+    {
+      "record_id": "rec-031",
+      "pii_type": "phone",
+      "value": "408-555-0131"
+    },
+    {
+      "record_id": "rec-033",
+      "pii_type": "phone",
+      "value": "+1-512-555-0133"
+    },
+    {
+      "record_id": "rec-033",
+      "pii_type": "card",
+      "value": "4242-4242-4242-4242"
+    },
+    {
+      "record_id": "rec-035",
+      "pii_type": "email",
+      "value": "lead.35@team.example.invalid"
+    },
+    {
+      "record_id": "rec-035",
+      "pii_type": "phone",
+      "value": "(303) 555-0135"
+    },
+    {
+      "record_id": "rec-037",
+      "pii_type": "card",
+      "value": "5555-5555-5555-4444"
+    },
+    {
+      "record_id": "rec-037",
+      "pii_type": "phone",
+      "value": "303.555.0137"
+    },
+    {
+      "record_id": "rec-039",
+      "pii_type": "email",
+      "value": "support.39@example.invalid"
+    },
+    {
+      "record_id": "rec-039",
+      "pii_type": "phone",
+      "value": "555-0139"
+    },
+    {
+      "record_id": "rec-041",
+      "pii_type": "card",
+      "value": "3782 822463 10005"
+    },
+    {
+      "record_id": "rec-041",
+      "pii_type": "email",
+      "value": "member41+test@example.invalid"
+    },
+    {
+      "record_id": "rec-043",
+      "pii_type": "phone",
+      "value": "+1 (212) 555-0143"
+    },
+    {
+      "record_id": "rec-043",
+      "pii_type": "phone",
+      "value": "212.555.0144"
+    },
+    {
+      "record_id": "rec-045",
+      "pii_type": "email",
+      "value": "partner_45@sub.example.invalid"
+    },
+    {
+      "record_id": "rec-045",
+      "pii_type": "card",
+      "value": "5105-1051-0510-5100"
+    },
+    {
+      "record_id": "rec-047",
+      "pii_type": "phone",
+      "value": "718-555-0147"
+    },
+    {
+      "record_id": "rec-047",
+      "pii_type": "email",
+      "value": "contact47@example.invalid"
+    },
+    {
+      "record_id": "rec-049",
+      "pii_type": "card",
+      "value": "6011111111111117"
+    },
+    {
+      "record_id": "rec-049",
+      "pii_type": "phone",
+      "value": "555-0149"
+    }
+  ],
+  "heldout_records": [
+    {
+      "record_id": "ho-01",
+      "source": "chat_log",
+      "text": "Synthetic Heldout 01 email heldout.01@example.invalid and phone 415.555.0191."
+    },
+    {
+      "record_id": "ho-02",
+      "source": "support_ticket",
+      "text": "Test Heldout 02 card 4242-4242-4242-4242 and invalid ref 4242-4242-4242-4244."
+    },
+    {
+      "record_id": "ho-03",
+      "source": "note",
+      "text": "Heldout clean record at 192.0.2.99 by ops@localhost dated 2026-11-28."
+    },
+    {
+      "record_id": "ho-04",
+      "source": "audit_event",
+      "text": "Synthetic Heldout 04 Amex 3714-496353-98431 callback 555-0194."
+    }
+  ],
+  "heldout_expected": [
+    {
+      "record_id": "ho-01",
+      "pii_type": "email",
+      "value": "heldout.01@example.invalid"
+    },
+    {
+      "record_id": "ho-01",
+      "pii_type": "phone",
+      "value": "415.555.0191"
+    },
+    {
+      "record_id": "ho-02",
+      "pii_type": "card",
+      "value": "4242-4242-4242-4242"
+    },
+    {
+      "record_id": "ho-04",
+      "pii_type": "card",
+      "value": "3714-496353-98431"
+    },
+    {
+      "record_id": "ho-04",
+      "pii_type": "phone",
+      "value": "555-0194"
+    }
+  ]
+}
