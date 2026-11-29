@@ -473,3 +473,304 @@ def test_storage_infra_grants_mutability_and_schema_parity(tmp_path):
     traj = si.convert_agent_turns([{"time": "2026-11-28T12:00:00Z", "prompt": "Hi", "reply": "Hello"}])
     row = si.save_example(tmp_path, "ex-schema", traj, source_kind="agent_turns", label="good")
     assert list(row.keys()) == tf_cols
+
+
+# ---- S5b: Daily retention purge_table_expired, main() CLI & cap-benchmark-retention Job ----
+
+
+class _FakeRow:
+    """Minimal PySpark Row fake exposing .asDict()."""
+
+    def __init__(self, data: dict):
+        self._data = dict(data)
+
+    def asDict(self) -> dict:
+        return dict(self._data)
+
+
+class _FakeRetentionSpark:
+    """Minimal in-memory Spark fake for cap_evals.benchmark_examples SELECT/UPDATE retention tests.
+
+    Parses the UPDATE SET clause and executes mutations lazily inside `.collect()` so dropping any SET assignment
+    (e.g., `notes = NULL`, `source_session_id = NULL`) or omitting `.collect()` fails tests genuinely.
+    """
+
+    def __init__(
+        self,
+        table: str,
+        rows: list[dict],
+        *,
+        exists: bool = True,
+        fail_update_for: set[str] | None = None,
+        return_naive_dt: bool = False,
+    ):
+        self.table = table
+        self.rows = [dict(r) for r in rows]
+        self.exists = exists
+        self.fail_update_for = set(fail_update_for or ())
+        self.return_naive_dt = return_naive_dt
+        self.queries: list[tuple[str, dict]] = []
+        self.table_exists_calls: list[str] = []
+        self.conf_calls: list[tuple[str, str]] = []
+        self.catalog = type("Cat", (), {"tableExists": lambda _s, name: self._table_exists(name)})()
+        self.conf = type("Conf", (), {"set": lambda _s, k, v: self.conf_calls.append((k, v))})()
+
+    def _table_exists(self, name: str) -> bool:
+        self.table_exists_calls.append(name)
+        return self.exists and name == self.table
+
+    def sql(self, query: str, args: dict | None = None):
+        params = dict(args or {})
+        self.queries.append((query, params))
+        if query.startswith("SELECT "):
+            assert "notes" not in query and "source_session_id" not in query
+            cutoff = si._parse_dt(params["cutoff"])
+            assert cutoff is not None
+            matched = []
+            for r in self.rows:
+                exp = si._parse_dt(r.get("retention_expires_at"))
+                if r.get("active") is True and exp is not None and exp <= cutoff:
+                    ret_exp = exp.replace(tzinfo=None) if self.return_naive_dt else r["retention_expires_at"]
+                    matched.append(_FakeRow({"example_id": r["example_id"], "active": r["active"], "retention_expires_at": ret_exp}))
+            return type("Res", (), {"collect": lambda _s: matched})()
+        if query.startswith("UPDATE "):
+            m = re.match(r"^UPDATE\s+\S+\s+SET\s+(.+?)\s+WHERE\s+(.+)$", query)
+            assert m, f"Unparseable UPDATE SQL: {query}"
+            assignments = [part.strip() for part in m.group(1).split(",")]
+
+            def _exec_update() -> list:
+                eid = params["example_id"]
+                if eid in self.fail_update_for:
+                    raise RuntimeError(f"transient Delta UPDATE error for {eid}")
+                for r in self.rows:
+                    if r["example_id"] == eid and r.get("active") is True:
+                        for item in assignments:
+                            col, _, expr = item.partition("=")
+                            col, expr = col.strip(), expr.strip()
+                            if expr.lower() == "false":
+                                r[col] = False
+                            elif expr.upper() == "NULL":
+                                r[col] = None
+                            elif expr == "CAST(:deleted_at AS TIMESTAMP)":
+                                dt = si._parse_dt(params["deleted_at"])
+                                assert dt is not None
+                                r[col] = dt.isoformat()
+                            elif expr == ":deleted_by":
+                                r[col] = params["deleted_by"]
+                            else:
+                                raise AssertionError(f"Unsupported UPDATE assignment: {item}")
+                return []
+
+            return type("Res", (), {"collect": lambda _s: _exec_update()})()
+        raise AssertionError(f"Unexpected SQL: {query}")
+
+
+def test_purge_table_expired_zero_rows_missing_table_and_guards(tmp_path):
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    now = datetime(2026, 12, 30, 6, 30, tzinfo=timezone.utc)
+
+    # Missing table -> returns [] and executes zero SQL queries.
+    spark_missing = _FakeRetentionSpark("cat.cap_evals.benchmark_examples", [], exists=False)
+    assert si.purge_table_expired(spark_missing, vol, "cat.cap_evals.benchmark_examples", now=now) == []
+    assert spark_missing.table_exists_calls == ["cat.cap_evals.benchmark_examples"]
+    assert spark_missing.queries == []
+
+    # Zero rows (usual adopter state) -> 1 SELECT only, zero UPDATEs, zero filesystem writes.
+    spark_empty = _FakeRetentionSpark("cat.cap_evals.benchmark_examples", [])
+    assert si.purge_table_expired(spark_empty, vol, "cat.cap_evals.benchmark_examples", now=now) == []
+    assert len(spark_empty.queries) == 1 and spark_empty.queries[0][0].startswith("SELECT ")
+    assert list(vol.iterdir()) == []
+
+    # Rejects non-plain table names (SQL injection guard) and blank deleted_by BEFORE any tableExists or sql call.
+    spark_guard = _FakeRetentionSpark("cat.cap_evals.benchmark_examples", [])
+    for bad_table in ("benchmark_examples", "cat.cap_evals.t; DROP TABLE x", "a.b.c.d", "`cat`.cap_evals.t"):
+        with pytest.raises(ValueError):
+            si.purge_table_expired(spark_guard, vol, bad_table, now=now)
+    with pytest.raises(ValueError):
+        si.purge_table_expired(spark_guard, vol, "cat.cap_evals.benchmark_examples", deleted_by="  ", now=now)
+    assert spark_guard.table_exists_calls == []
+    assert spark_guard.queries == []
+
+    # Hostile example_id (path traversal, non-string) and symlinked dir fail in BOTH --dry-run and live mode with zero UPDATEs.
+    outside = tmp_path / "escape"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("do not delete", encoding="utf-8")
+    symlink_ex = vol / "ex-symlink"
+    symlink_ex.symlink_to(outside)
+    for hostile_id in ("../escape", 123, "ex-symlink"):
+        hostile_row = {
+            "example_id": hostile_id,
+            "active": True,
+            "retention_expires_at": "2026-12-01T00:00:00+00:00",
+        }
+        for dry_run in (True, False):
+            spark_hostile = _FakeRetentionSpark("cat.cap_evals.benchmark_examples", [hostile_row])
+            with pytest.raises(ValueError):
+                si.purge_table_expired(spark_hostile, vol, "cat.cap_evals.benchmark_examples", dry_run=dry_run, now=now)
+            assert all(q.startswith("SELECT ") for q, _ in spark_hostile.queries)
+            assert (outside / "keep.txt").read_text(encoding="utf-8") == "do not delete"
+
+
+def test_purge_table_expired_naive_datetime_and_missing_volume_root(tmp_path):
+    """Handles PySpark-style naive UTC datetime rows and an absent volume_root idempotently."""
+    missing_vol = tmp_path / "does_not_exist_yet"
+    now = datetime(2026, 12, 5, 6, 30, tzinfo=timezone.utc)
+    row = {
+        "example_id": "ex-naive-dt",
+        "active": True,
+        "retention_expires_at": datetime(2026, 12, 1, 0, 0),  # PySpark naive UTC datetime
+        "notes": "Private note",
+        "source_session_id": "sess-naive",
+    }
+    spark = _FakeRetentionSpark("cat.cap_evals.benchmark_examples", [row], return_naive_dt=True)
+    assert si.purge_table_expired(spark, missing_vol, "cat.cap_evals.benchmark_examples", now=now) == ["ex-naive-dt"]
+    assert not missing_vol.exists()
+    assert spark.rows[0]["active"] is False
+    assert spark.rows[0]["notes"] is None
+    assert spark.rows[0]["source_session_id"] is None
+    assert spark.rows[0]["deleted_by"] == "retention"
+    assert spark.rows[0]["deleted_at"] == now.isoformat()
+
+
+def test_purge_table_expired_volume_first_ordering_crash_recovery_dry_run_and_cli(tmp_path, monkeypatch, capsys):
+    import sys
+    import types
+
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    traj = si.convert_agent_turns([{"time": "2026-11-28T12:00:00Z", "prompt": "Fix bug", "reply": "Fixed."}])
+    t0 = datetime(2026, 11, 1, 0, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 5, 6, 30, tzinfo=timezone.utc)
+
+    exp1 = si.mark_adopted(
+        si.save_example(vol, "ex-expired-1", traj, source_kind="agent_turns", label="good",
+                        source_session_id="secret-sess-99", notes="Personal note for Casey Rivera", now=t0),
+        now=t0,
+    )
+    # Include nested generated/<gen_id>/runs/ (S5) inside expired example dir to prove retention removes it too.
+    nested = vol / "ex-expired-1" / "generated" / "gen-1" / "runs" / "run-a"
+    nested.mkdir(parents=True)
+    (nested / "trajectory.json").write_text('{"steps": []}', encoding="utf-8")
+
+    exp2 = si.mark_adopted(
+        si.save_example(vol, "ex-expired-2", traj, source_kind="agent_turns", label="bad",
+                        source_session_id="secret-sess-88", notes="Private note", now=t0),
+        now=t0,
+    )
+    fresh = si.mark_adopted(
+        si.save_example(vol, "ex-fresh", traj, source_kind="agent_turns", label="good", notes="Keep me", now=t0),
+        now=datetime(2026, 11, 20, 0, 0, tzinfo=timezone.utc),  # expires 2026-12-20 > now
+    )
+    unadopted = si.save_example(vol, "ex-unadopted", traj, source_kind="agent_turns", label="partly", now=t0)
+    already_inactive = {**exp1, "example_id": "ex-inactive", "active": False, "notes": None, "source_session_id": None}
+
+    # 1. --dry-run deletes nothing, updates nothing, sets UTC timezone, and prints ONLY example_ids (never notes/session_id).
+    table = "cat.cap_evals.benchmark_examples"
+    spark_dry = _FakeRetentionSpark(table, [exp1, exp2, fresh, unadopted, already_inactive])
+    fake_sql = types.ModuleType("pyspark.sql")
+    fake_sql.SparkSession = types.SimpleNamespace(builder=types.SimpleNamespace(getOrCreate=lambda: spark_dry))
+    monkeypatch.setitem(sys.modules, "pyspark", types.ModuleType("pyspark"))
+    monkeypatch.setitem(sys.modules, "pyspark.sql", fake_sql)
+    orig_utc_now = si._utc_now
+    monkeypatch.setattr(si, "_utc_now", lambda dt=None: now if dt is None else orig_utc_now(dt))
+
+    assert si.main(["--volume", str(vol), "--table", table, "--dry-run"]) is None
+    assert spark_dry.conf_calls == [("spark.sql.session.timeZone", "UTC")]
+    dry_out = capsys.readouterr().out
+    assert "dry-run: 2 expired examples: ex-expired-1, ex-expired-2" in dry_out
+    assert "Casey Rivera" not in dry_out and "secret-sess" not in dry_out
+    assert (vol / "ex-expired-1").is_dir() and (vol / "ex-expired-2").is_dir()
+    assert all(q.startswith("SELECT ") for q, _ in spark_dry.queries)
+
+    # 2. Volume-delete failure happens BEFORE Delta UPDATE -> row stays active for retry.
+    bad_file = vol / "ex-bad-file"
+    bad_file.write_text("not a dir", encoding="utf-8")
+    bad_row = {**exp1, "example_id": "ex-bad-file"}
+    spark_vol_err = _FakeRetentionSpark(table, [bad_row])
+    with pytest.raises(ValueError, match="non-directory"):
+        si.purge_table_expired(spark_vol_err, vol, table, now=now)
+    assert spark_vol_err.rows[0]["active"] is True
+    assert all(q.startswith("SELECT ") for q, _ in spark_vol_err.queries)
+
+    # 3. Transient Delta UPDATE failure after volume delete -> volume dir is gone, row stays active, and next run finishes cleanly.
+    spark_retry = _FakeRetentionSpark(table, [exp1, exp2, fresh, unadopted, already_inactive], fail_update_for={"ex-expired-2"})
+    with pytest.raises(RuntimeError, match="transient Delta UPDATE"):
+        si.purge_table_expired(spark_retry, vol, table, now=now)
+    by_id = {r["example_id"]: r for r in spark_retry.rows}
+    assert not (vol / "ex-expired-1").exists() and by_id["ex-expired-1"]["active"] is False
+    assert not (vol / "ex-expired-2").exists() and by_id["ex-expired-2"]["active"] is True  # volume deleted, UPDATE pending retry
+
+    # Next run (transient error cleared) retries ex-expired-2 idempotently via main() CLI and prints only example_id.
+    spark_retry.fail_update_for.clear()
+    fake_sql.SparkSession = types.SimpleNamespace(builder=types.SimpleNamespace(getOrCreate=lambda: spark_retry))
+    assert si.main(["--volume", str(vol), "--table", table]) is None
+    assert spark_retry.conf_calls == [("spark.sql.session.timeZone", "UTC")]
+    live_out = capsys.readouterr().out
+    assert "purged: 1 expired examples: ex-expired-2" in live_out
+    assert "Casey Rivera" not in live_out and "secret-sess" not in live_out and "Private note" not in live_out
+    by_id = {r["example_id"]: r for r in spark_retry.rows}
+    for eid in ("ex-expired-1", "ex-expired-2"):
+        assert by_id[eid]["active"] is False and by_id[eid]["notes"] is None and by_id[eid]["source_session_id"] is None
+        assert by_id[eid]["deleted_by"] == "retention" and by_id[eid]["deleted_at"] == now.isoformat()
+    # Unexpired and unadopted rows + volume dirs remain intact.
+    assert by_id["ex-fresh"]["active"] is True and by_id["ex-fresh"]["notes"] == "Keep me" and (vol / "ex-fresh").is_dir()
+    assert by_id["ex-unadopted"]["active"] is True and (vol / "ex-unadopted").is_dir()
+    # Idempotent third run finds 0 expired rows and writes nothing.
+    prev_queries = len(spark_retry.queries)
+    assert si.purge_table_expired(spark_retry, vol, table, now=now) == []
+    assert len(spark_retry.queries) == prev_queries + 1
+
+
+def test_session_intake_wheel_dispatch_without_evals_harbor_on_sys_path(tmp_path, monkeypatch, capsys):
+    """Mirrors `cap_kit_evals.run()` (`sys.path = [script.parent]` + `runpy.run_path`), proving no top-level `cap_harbor` import."""
+    import runpy
+    import sys
+    import types
+
+    script = REPO_ROOT / "evals" / "harbor" / "cap_harbor" / "session_intake.py"
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    table = "cat.cap_evals.benchmark_examples"
+    spark = _FakeRetentionSpark(table, [])
+    fake_sql = types.ModuleType("pyspark.sql")
+    fake_sql.SparkSession = types.SimpleNamespace(builder=types.SimpleNamespace(getOrCreate=lambda: spark))
+
+    saved_modules = {k: v for k, v in sys.modules.items() if k == "cap_harbor" or k.startswith("cap_harbor.")}
+    for k in saved_modules:
+        monkeypatch.delitem(sys.modules, k, raising=False)
+    monkeypatch.setitem(sys.modules, "pyspark", types.ModuleType("pyspark"))
+    monkeypatch.setitem(sys.modules, "pyspark.sql", fake_sql)
+    harbor_dir = str((REPO_ROOT / "evals" / "harbor").resolve())
+    filtered_path = [p for p in sys.path if Path(p or ".").resolve() != Path(harbor_dir)]
+    monkeypatch.setattr(sys, "path", [str(script.parent), *filtered_path])
+    monkeypatch.setattr(sys, "argv", [str(script), "--volume", str(vol), "--table", table])
+
+    runpy.run_path(str(script), run_name="__main__")
+    assert "purged: 0 expired examples" in capsys.readouterr().out
+    assert spark.conf_calls == [("spark.sql.session.timeZone", "UTC")]
+    assert len(spark.queries) == 1
+
+
+def test_cap_benchmark_retention_job_is_standalone_daily_and_always_unpaused():
+    jobs = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    reg = jobs["resources"]["jobs"]["cap_harbor_regression"]
+    job = jobs["resources"]["jobs"]["cap_benchmark_retention"]
+    assert job["name"] == "cap-benchmark-retention"
+    assert job["email_notifications"] == reg["email_notifications"]
+    assert job["run_as"] == {"service_principal_name": "${var.eval_application_id}"}
+    assert job["max_concurrent_runs"] == 1
+    assert job["schedule"] == {"quartz_cron_expression": "0 30 6 * * ?", "timezone_id": "UTC", "pause_status": "UNPAUSED"}
+    assert job["environments"] == [{"environment_key": "base", "spec": reg["environments"][0]["spec"]}]
+    [task] = job["tasks"]
+    assert task["task_key"] == "purge_expired" and task["environment_key"] == "base"
+    assert task["max_retries"] == 0 and task["disable_auto_optimization"] is True and task["timeout_seconds"] == 900
+    wheel = task["python_wheel_task"]
+    assert wheel["package_name"] == "cap_kit_evals" and wheel["entry_point"] == "run"
+    assert wheel["parameters"] == [
+        "evals/harbor/cap_harbor/session_intake.py",
+        "--volume", "/Volumes/${var.catalog}/cap_evals/benchmark_sessions",
+        "--table", "${var.catalog}.cap_evals.benchmark_examples",
+    ]
+    bundle = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "databricks.yml").read_text(encoding="utf-8"))
+    assert not any("retention" in k for k in (bundle.get("variables") or {}))
