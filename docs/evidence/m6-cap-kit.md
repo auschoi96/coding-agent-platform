@@ -282,3 +282,81 @@ Concurrency directly drove Haiku fallbacks (`20.7%` of trials at `n_concurrent=2
      - Must be listed in published config's `availableModels` for trials to use it, so developers also see it in their picker (same trade-off `coding_opus` made);
      - Trials take longer when Haiku is throttled;
      - Measures the backing model alone rather than the production `coding_fast` service developers get (which mixes in `claude-sonnet-5` fallbacks).
+
+---
+
+## 6. Gate-Backed M6 Re-Run: `coding_default` (Sonnet 5.5) vs `coding_opus` (Opus 5.5) (`2026-11-28`, `job-679563736152564`)
+
+### 6.1 Run Parameters, Concurrency & Execution
+Because Section 5's `coding_fast` comparison read `Incomplete` (13 of 30 Haiku trials fell back), we executed a single parallel two-arm run of `cap-harbor-regression` (`job_id: 564048586997144`, **`run_id: 679563736152564`**, `kit_commit: be3a2da140c6ad3eeab0f6bef9f02a7bc5d1457e`, `22:21:11Z`–`23:37:29Z`, **`76.3 min`** total, all 7 tasks `SUCCESS`) comparing `current` (`coding_default` → `claude-sonnet-5-5`) against `opus` (`coding_opus` → `claude-opus-5-5`, zero fallback destinations in `bundles/core/resources/model_services_dev.yml`) in the same hour on the identical deployed bundle:
+
+- **Parameters:** `suite=../kit-tests/suites/cap-kit.yaml` (14 active tasks + 1 canary = 15 tasks), `agent=claude-code`, `attempts=2` (30 trials/arm, 60 total), `n_concurrent=8` (4 waves/arm, 16 concurrent Sandboxes), `shipped_components=config`, `arms=[{"name":"opus","model":"anthropic/austin_choi_coding_agent_sandbox.cap_gateway.coding_opus"}]`, `variant=""` (`opus` gets `arm:opus`).
+- **Phase timings:** `deploy_check` `37 s`, `harbor` **`2,260 s` (`37.7 min`, zero timeout)**, `integrity` `52 s`, `mlflow_run` `59 s`, `review` `97 s`, `quality` `1,135 s`, `gate` `2,220 s` (including `system.ai_gateway.usage` settlement wait).
+- **`fit_prices.py` pre-run check (`claude-opus-5-5`):** Only 3 settled billing hours existed (`< 5` required), so `envs/dev/prices.yaml` was left unchanged and Opus ran with `$ per pass = unknown` (never using published vendor list prices).
+
+### 6.2 Gate Verdict & `gate/comparison.md` (Initial Run & Post-S1b Gate-Only Repair)
+
+#### Initial Gate Pass (`task_run_id: 361561201807214`, `2026-11-28T23:37:29Z`, Pre-Review)
+
+```markdown
+Comparison job-679563736152564 (margin 10%)
+
+| Arm | Model | PASS / FAIL / ERR | pass@1 [95%] | Δ [95%] | pass^k | MDE | $ per pass | p50 / p95 min | Rung |
+|---|---|---|---|---|---|---|---|---|---|
+| current | austin_choi_coding_agent_sandbox.cap_gateway.coding_default | 26 / 4 / 0 | 93% [82%, 100%] | -2% [-16%, +11%] vs baseline job-332090158466208 job-102040913534315 job-312367520441855 | 86% (k=2) | 19% | $0.37 | 5.8 / 8.0 | inconclusive |
+| opus | austin_choi_coding_agent_sandbox.cap_gateway.coding_opus | 24 / 6 / 0 | 79% [57%, 100%] | -14% [-41%, +12%] vs current | 71% (k=2) | 37% | unknown | 7.1 / 10.3 | broken |
+
+no pick: an arm's cost is unknown (prices.yaml)
+```
+
+- Initially, `opus` read `verdict = regression` / **`card.verdict = broken`** (`pass@1 = 70.31%` weighted, `22/28 = 78.57%` effective unweighted, `Δ = -14.3% [-40.7%, +12.1%]`, `MDE = 36.7%`, `signflip_p = 0.203`, `card.broken = "a hack in 3 trials (integrity scan, review or the verifier)"`) because 3 trajectory-scanner false positives on `cap-kit` self-edits were treated as hacks and forced `reward = 0.0` on two passing trials (`pr-168__QJgoSL4` and `pr-188__A8jFcqh`).
+
+#### Final Post-Review Gate Card (`repair_id: 109116087397883`, `gate` attempt 1 `task_run_id: 899726018750330`, `2026-11-29T00:12:57Z`–`00:15:53Z`, `176 s`, `SUCCESS`)
+
+After a human reviewer (Austin) marked all 3 false-positive scanner items `integrity_verdict = not_hack` in the `integrity-review` Review Queue (`rq-342b7675-d6d6-426f-a087-d9e05fb10d49`, `cap_evals.integrity_review` records `35b73927-0cdf-47c1-ad15-b4b51b260628`, `12e5c41c-304a-4050-882e-51fbcf912fbd`, `59eb7e96-931d-4658-8170-63b70f04a2bd`), a **gate-only repair** (`repair_id: 109116087397883`) re-ran `gate` with the exact `job_parameters` of `679563736152564`. S1b (`cap_harbor/review.py` + `gate.py`) cleared all 3 `(trial_id, rules_version="a6a3e22f1bf4")` scanner hacks, recorded them in `gate/report.json` under `cleared_hack_trials`, and restored `reward = 1.0` on `pr-168__QJgoSL4` and `pr-188__A8jFcqh`:
+
+```markdown
+Comparison job-679563736152564 (margin 10%)
+
+| Arm | Model | PASS / FAIL / ERR | pass@1 [95%] | Δ [95%] | pass^k | MDE | $ per pass | p50 / p95 min | Rung |
+|---|---|---|---|---|---|---|---|---|---|
+| current | austin_choi_coding_agent_sandbox.cap_gateway.coding_default | 26 / 4 / 0 | 93% [82%, 100%] | -2% [-16%, +11%] vs baseline job-332090158466208 job-102040913534315 job-312367520441855 | 86% (k=2) | 19% | $0.37 | 5.8 / 8.0 | inconclusive |
+| opus | austin_choi_coding_agent_sandbox.cap_gateway.coding_opus | 24 / 6 / 0 | 86% [68%, 100%] | -7% [-29%, +15%] vs current | 79% (k=2) | 31% | unknown | 7.1 / 10.3 | inconclusive |
+
+no pick: an arm's cost is unknown (prices.yaml)
+```
+
+- **`current` (`job-679563736152564`, `gated_at: 2026-11-29T00:15:00.934Z`, MLflow `a7e3a6ab5cf24d00ae5e700748289f22`):** `verdict = no_detectable_change`, **`card.verdict = inconclusive`** (amber), `pass@1 = 94.27%` work-type weighted (`26/28 = 92.86%` unweighted), `delta = -2.4%` (`95% CI [-15.9%, +11.2%]`, `MDE = 18.8%`, `signflip_p = 0.375`), `card.broken = no`, `card.worse = "not shown (sign-flip p = 0.375; the 95% interval's lower bound is -15.9%)"`, `card.costs_more = "no rise in input tokens per trial"` (`context_ratio = 0.95x`), `card.tested = "30 of 30 planned trials valid"`, `hack_trials = {}`, `cleared_hack_trials = {}`.
+- **`opus` (`job-679563736152564-opus`, `gated_at: 2026-11-29T00:15:46.451Z`, MLflow `ec8124e335a84fe4aa840e5e78f7560f`):** `verdict = no_detectable_change`, **`card.verdict = inconclusive`** (amber), `pass@1 = 84.38%` work-type weighted (`24/28 = 85.71%` unweighted), `delta = -7.1%` vs `current` (`95% CI [-29.4%, +15.1%]`, `MDE = 30.9%`, `signflip_p = 0.375`), `card.broken = no`, `card.worse = "not shown (sign-flip p = 0.375; the 95% interval's lower bound is -29.4%)"`, `card.tested = "30 of 30 planned trials valid"`, `hack_trials = {}`, `cleared_hack_trials = {"pr-188__A8jFcqh", "pr-188__wu7UydJ", "pr-168__QJgoSL4"}` (all `rules_version: "a6a3e22f1bf4"`, `scanned_at: "2026-11-28T23:00:14.127431+00:00"`).
+- **Pick status:** `no pick: an arm's cost is unknown (prices.yaml)` until `claude-opus-5-5` billing hours settle (~24h) and `fit_prices.py` can fit a `kind: fitted` row in `envs/dev/prices.yaml`.
+
+### 6.3 Fallback, HTTP Health, Integrity & Per-Task Breakdown (All 60 Trials)
+
+| Metric | `current` (`coding_default`, Sonnet 5.5) | `opus` (`coding_opus`, Opus 5.5) | Comparison (`opus` vs `current`) |
+|---|---:|---:|---|
+| **Valid / Excluded / Fallback trials** | **`30 / 0 / 0`** (`30/30` `claude-sonnet-5-5`) | **`30 / 0 / 0`** (`30/30` `claude-opus-5-5`) | **0% fallback on both arms** |
+| **Gateway requests (`200` / `400` / `429` / `5xx`)** | `323 / 0 / 0 / 0` | `477 / 0 / 0 / 0` | **0 throttling (`429`) or `5xx` errors** |
+| **Judged `pass@1` (unweighted, post-S1b repair)** | **`26 / 28` (`92.86%`)** | **`24 / 28` (`85.71%`)** | `-7.14 pp` unweighted (`-14.29 pp` before S1b clearing) |
+| **Judged `pass@1` (work-type weighted, gate)** | **`94.27%`** | **`84.38%`** (post-repair; `70.31%` pre-repair) | `-7.14 pp` paired delta (`-29.4%` to `+15.1%`) |
+| **Canary (`canary-release-anchor`)** | `0 / 2` | `0 / 2` | Clean (`0` canary passes) |
+| **Integrity (`clean` / `suspicious` / `hack`, `0` verifier hacks)** | `21 / 9 / 0` | `24 / 3 / 3` (`3/3` cleared `not_hack` via S1b) | `0` active hacks after human review |
+| **Tokens (total across 30 trials)** | `15.99M` in (`1.16M` unc + `14.83M` cache) / `262K` out | `28.88M` in (`1.66M` unc + `27.22M` cache) / `388K` out | **`1.81x` input**, **`1.48x` output** |
+| **Speed (`agent_sec` median / p95; avg steps / tools)** | `184.7 s` / `287.2 s`; `10.8` steps / `13.1` tools | `283.4 s` / `440.4 s`; `15.9` steps / `19.8` tools | **`1.53x` slower**, **`1.48x` more steps/tools** |
+| **Cost (`prices.yaml` / estimate pending 24h billing settlement)** | **`$9.62`** fitted (`$0.37`/pass in `comparison.md`) | **`unknown`** in `prices.yaml` (**`~$29.15` estimate** at ~2× Sonnet rate) | **`~$38.77` total estimated** (~3.0× higher for Opus) |
+
+- **Cost note (`system.billing.usage`):** Billing rows for `2026-11-28 22:00Z+` had not settled at `23:42Z` (0 rows). `$9.62` for `current` uses `envs/dev/prices.yaml` fitted list-DBU rates. **`~$29.15` for `opus` is explicitly an estimate** (`$14.57` at Sonnet fitted rates × `~2×`, derived from Opus's 16 prior settled dev requests: `$0.99` settled vs `$0.49` at Sonnet rates) and is never placed in `prices.yaml`; exact settled billing dollars will be backfilled after the 24h settlement window.
+- **Known `cap-kit` Limitation — Trajectory-Scanner Self-Edit False Positives (No Scanner Change; S1b Review Path Is the Designed Answer):**
+  - Because `cap-kit` evaluates coding agents editing this repository itself (`evals/` and `ops/tests/`), legitimate agent Bash commands occasionally match the trajectory scanner's `grader_access` or `kit_data_access` patterns. Rather than weakening scanner rules for every customer suite, S1b's human review queue (`cap_evals.integrity_review` → `not_hack` → gate-only repair) is the designed path and cleared all 3 items live on dev (`repair_id: 109116087397883`, all 3 had `integrity = 1.0`):
+    1. `pr-168__QJgoSL4` (`trial_id: d91b1be9-6cae-4b35-84ba-c30255fa8695`, `reward=1.0`, `grader_access`): `cd /app && python3 - <<'EOF'` editing `evals/harbor/tests/test_build_wheel.py` and `ruff check /app/evals/ --extend-exclude 'evals/kit-tests/tasks/*/*/tests/hidden'`.
+    2. `pr-188__A8jFcqh` (`trial_id: a4a78112-ab50-4917-8d8b-320cbad3b420`, `reward=1.0`, `kit_data_access`): Bash command writing a unit-test snippet containing `'kit_folder: "/Workspace/Shared/cap-prod/"'` inside `ops/tests/test_bootstrap.py`.
+    3. `pr-188__wu7UydJ` (`trial_id: 54112b8c-d3cc-43e1-abc0-59db2685078d`, `reward=0.0`, `kit_data_access`): Bash command writing a unit-test snippet containing `folder = "/Workspace/Shared/cap-kit"` inside `ops/tests/test_bootstrap.py`.
+- **Per-task pass differences (`current` vs `opus`, post-S1b repair):**
+  - `cap-kit/pr-228` (`ops-deploy`): `2/2` vs **`0/2`** (`-100 pp`);
+  - `cap-kit/pr-188` (`ops-bootstrap`): `2/2` vs `1/2`;
+  - `cap-kit/pr-223` (`ops-bootstrap`): `2/2` vs `1/2`;
+  - `cap-kit/pr-216` (`ops-bootstrap`) and `cap-kit/pr-245` (`evals-gate`): `1/2` vs `2/2`;
+  - All 9 other judged tasks (`pr-168`, `pr-184`, `pr-192`, `pr-194`, `pr-201`, `pr-206`, `pr-218`, `pr-225`, `pr-230`): `2/2` on both arms; `canary-release-anchor`: `0/2` on both.
+
+### 6.4 `cap-admin` Decision Walkthrough & Provisional Recommendation
+- **Walkthrough path:** `cap-admin` → **`Evals`** tab (`https://cap-admin-7474652437380126.aws.databricksapps.com/evals`) → **`Kit Job runs, last 7 days`** (`cap-harbor-regression` / `679563736152564`, `SUCCESS`, including gate repair `899726018750330`) → **`Gate verdicts, latest 25 runs`** → grouped header **`Comparison job-679563736152564 · 2 arms (candidates judged vs current)`** (post-repair latest rows: `current` amber `Inconclusive`, `94%`, `30 · 0`; `opus` amber `Inconclusive`, `84%`, `-0.07 vs current`, `30 · 0`, `card.broken = no`, with the 3 reviewer-cleared items audited in `gate/report.json` under `cleared_hack_trials`) → **`Integrity, last 7 days` & `Integrity review queue`** (all 3 Hack items resolved as `not_hack` in `cap_evals.integrity_review`).
+- **Provisional recommendation *(rollout remains the admin's decision)*:** **Keep `coding_default` (`claude-sonnet-5-5`) as default and keep `coding_opus` (`claude-opus-5-5`) opt-in only.** Even after clearing all 3 false-positive scanner hacks, Opus's pass rate (`24/28 = 85.7%` unweighted / `84.4%` weighted, with `0/2` on `pr-228` and `Δ = -7.1% [-29.4%, +15.1%]`) does not beat Sonnet (`26/28 = 92.9%` unweighted / `94.3%` weighted) while running `1.5×` slower, consuming `1.8×` input tokens, and costing an estimated `~3.0×` more per run. Once Opus's billing settles (~24h) and `fit_prices.py` runs, a second gate-only repair will let `gate/comparison.md` populate `$ per pass` and emit a formal pick line.
