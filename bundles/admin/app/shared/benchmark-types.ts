@@ -1,0 +1,124 @@
+// Shared types for the S6b Benchmark Wizard (bundles/admin/app).
+// Never carries secret values or raw session contents in list responses.
+
+export type BenchmarkSourceKind = 'claude_code' | 'codex' | 'mlflow' | 'agent_turns' | 'session_review';
+export type UploadSourceKind = 'claude_code' | 'codex' | 'mlflow';
+export type WorkspaceSourceKind = 'agent_turns' | 'session_review';
+export type BenchmarkLabel = 'good' | 'bad' | 'partly';
+
+export interface BenchmarkExample {
+  exampleId: string;
+  sourceKind: string;
+  harness: string | null;
+  label: string;
+  suiteGoal: string | null;
+  workType: string | null;
+  notes: string | null;
+  volumePath: string;
+  stepCount: number | null;
+  createdAt: string;
+  createdBy: string | null;
+  adoptedAt: string | null;
+  retentionExpiresAt: string | null;
+}
+
+export interface WorkspaceSessionOption {
+  sourceKind: WorkspaceSourceKind;
+  sessionId: string;
+  codingAgent: string | null;
+  model: string | null;
+  turns: number | null;
+  lastTime: string | null;
+}
+
+export interface BenchmarkRunView {
+  run: number;
+  job: 'intake' | 'generate';
+  state: string;
+  result: string | null;
+  url: string | null;
+  startedAt: number | null;
+  params: Record<string, string>;
+}
+
+export interface BenchmarkExamplesResponse {
+  user: string | null;
+  examples: BenchmarkExample[];
+  runs: BenchmarkRunView[];
+  problem: string | null;
+}
+
+export interface WorkspaceSessionsResponse {
+  sessions: WorkspaceSessionOption[];
+  notes: string[];
+}
+
+export interface CostTimingPreview {
+  known: boolean;
+  n_concurrent: number;
+  timeout_seconds: number;
+  waves: number;
+  per_trial_median_sec: number | null;
+  per_trial_p75_sec: number | null;
+  wall_median_sec: number | null;
+  wall_p75_sec: number | null;
+  timeout_risk: boolean | null;
+  sample_trials: number;
+  display: string;
+  reason: string;
+}
+
+export interface CostPreviewResult {
+  model: string;
+  destination_model: string | null;
+  suite: string | null;
+  tasks: number;
+  attempts: number;
+  planned_trials: number;
+  sample_trials: number;
+  history_scope: 'suite' | 'model_all_suites' | 'insufficient' | 'ambiguous';
+  timing: CostTimingPreview | null;
+  known: boolean;
+  per_trial_median_usd: number | null;
+  per_trial_p75_usd: number | null;
+  estimated_median_usd: number | null;
+  estimated_p75_usd: number | null;
+  price_kind: string | null;
+  price_source: string | null;
+  display: string;
+  reason: string;
+}
+
+export interface CostPreviewResponse {
+  preview: CostPreviewResult;
+  previewDigest: string;
+}
+
+export interface ParsedGenerateSummary {
+  genId: string;
+  taskSlug: string;
+  status: string;
+  proofPassed: boolean;
+  advisories: number;
+}
+
+export interface ParsedIntakeSummary {
+  exampleId: string;
+  sourceKind: string;
+  harness: string | null;
+  label: string;
+  stepCount: number | null;
+  volumePath: string | null;
+  trajectorySha256: string | null;
+}
+
+export interface BenchmarkRunStatusResponse {
+  run: number;
+  job: 'intake' | 'generate';
+  state: string;
+  result: string | null;
+  url: string | null;
+  intakeSummary: ParsedIntakeSummary | null;
+  generateSummary: ParsedGenerateSummary | null;
+  error: string | null;
+}

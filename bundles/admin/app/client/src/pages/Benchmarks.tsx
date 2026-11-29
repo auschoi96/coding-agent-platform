@@ -1,0 +1,1267 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router';
+import {
+  Alert,
+  AlertDescription,
+  AlertTitle,
+  Badge,
+  Button,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from '@databricks/appkit-ui/react';
+import {
+  CheckCircle2,
+  ClipboardCopy,
+  Database,
+  DollarSign,
+  FileUp,
+  Play,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
+import {
+  ExternalLink,
+  Failed,
+  Loading,
+  Nothing,
+  PageHeader,
+  Panel,
+  Stat,
+  StatusBadge,
+  Stepper,
+  type StepperStep,
+} from '@/components/ui';
+import { ago, count, type Tone, utc } from '@/lib/format';
+import { useJson, useKit } from '@/lib/kit';
+import type {
+  BenchmarkExample,
+  BenchmarkExamplesResponse,
+  BenchmarkLabel,
+  BenchmarkRunStatusResponse,
+  CostPreviewResponse,
+  ParsedGenerateSummary,
+  ParsedIntakeSummary,
+  UploadSourceKind,
+  WorkspaceSessionOption,
+  WorkspaceSessionsResponse,
+} from '../../../shared/benchmark-types';
+
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
+
+type WizardStep = 1 | 2 | 3 | 4 | 5;
+type SourceMode = 'upload' | 'workspace' | 'existing';
+
+function slugify(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+/g, '-')
+    .slice(0, 48);
+  return cleaned || `ex-${Date.now().toString(36)}`;
+}
+
+function labelTone(label: string): Tone {
+  if (label === 'good') return 'good';
+  if (label === 'bad') return 'bad';
+  if (label === 'partly') return 'warn';
+  return 'neutral';
+}
+
+function runTone(state: string, result: string | null): Tone {
+  if (ACTIVE_STATES.includes(state)) return 'warn';
+  if (result === 'SUCCESS') return 'good';
+  if (result) return 'bad';
+  return 'neutral';
+}
+
+function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: BenchmarkRunStatusResponse) => void }) {
+  const [seen, setSeen] = useState<BenchmarkRunStatusResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    const tick = async () => {
+      try {
+        const r = await fetch(`/api/cc/benchmarks/runs/${run}`);
+        const body = (await r.json().catch(() => null)) as (BenchmarkRunStatusResponse & { error?: string }) | null;
+        if (!r.ok || !body) throw new Error(body?.error ?? `HTTP ${r.status}`);
+        if (!live) return;
+        setSeen(body);
+        if (ACTIVE_STATES.includes(body.state)) setTimeout(() => void tick(), 4000);
+        else onDone(body);
+      } catch (e) {
+        if (live) setError(e instanceof Error ? e.message : String(e));
+      }
+    };
+    void tick();
+    return () => {
+      live = false;
+    };
+  }, [run, onDone]);
+
+  if (error) return <Failed error={error} />;
+  if (!seen) return <Loading rows={1} />;
+  return (
+    <div className="space-y-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <StatusBadge tone={runTone(seen.state, seen.result)}>
+          {seen.state}
+          {seen.result ? ` · ${seen.result}` : ''}
+        </StatusBadge>
+        <span>
+          Run <ExternalLink href={seen.url}>{seen.run}</ExternalLink> (
+          {seen.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'})
+        </span>
+      </div>
+      {seen.error && <div className="text-xs text-destructive break-words">{seen.error}</div>}
+    </div>
+  );
+}
+
+export function BenchmarksPage() {
+  const kit = useKit();
+  const [step, setStep] = useState<WizardStep>(1);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const reload = useCallback(() => setRefreshTick((n) => n + 1), []);
+
+  const examplesRes = useJson<BenchmarkExamplesResponse>(`/api/cc/benchmarks/examples?n=${refreshTick}`);
+  const sessionsRes = useJson<WorkspaceSessionsResponse>(`/api/cc/benchmarks/sessions?n=${refreshTick}`);
+
+  // Step 1 & 2 state: source + label
+  const [sourceMode, setSourceMode] = useState<SourceMode>('upload');
+  const [uploadKind, setUploadKind] = useState<UploadSourceKind>('claude_code');
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [selectedSession, setSelectedSession] = useState<WorkspaceSessionOption | null>(null);
+  const [manualSessionKind, setManualSessionKind] = useState<'agent_turns' | 'session_review'>('agent_turns');
+  const [manualSessionId, setManualSessionId] = useState('');
+
+  const [exampleId, setExampleId] = useState(() => `ex-${Date.now().toString(36)}`);
+  const [label, setLabel] = useState<BenchmarkLabel>('good');
+  const [workType, setWorkType] = useState('');
+  const [suiteGoal, setSuiteGoal] = useState('');
+  const [notes, setNotes] = useState('');
+
+  const [intakeBusy, setIntakeBusy] = useState(false);
+  const [intakeError, setIntakeError] = useState<string | null>(null);
+  const [intakeRun, setIntakeRun] = useState<number | null>(null);
+  const [intakeResult, setIntakeResult] = useState<ParsedIntakeSummary | null>(null);
+
+  // Step 3 state: cost preview + generate
+  const [primaryExampleId, setPrimaryExampleId] = useState('');
+  const [pairedIds, setPairedIds] = useState<string[]>([]);
+  const [taskSlug, setTaskSlug] = useState('');
+  const [model, setModel] = useState(() => `anthropic/${kit.catalog}.cap_gateway.coding_default`);
+  const [genWorkType, setGenWorkType] = useState('');
+  const [genSuiteGoal, setGenSuiteGoal] = useState('');
+
+  const [previewState, setPreviewState] = useState<{
+    loading: boolean;
+    data: CostPreviewResponse | null;
+    error: string | null;
+  }>({ loading: false, data: null, error: null });
+  const [costConfirmed, setCostConfirmed] = useState(false);
+  const [genBusy, setGenBusy] = useState(false);
+  const [genError, setGenError] = useState<string | null>(null);
+  const [genRun, setGenRun] = useState<number | null>(null);
+
+  // Step 4 & 5 state: review + adopt
+  const [genStatus, setGenStatus] = useState<BenchmarkRunStatusResponse | null>(null);
+  const [genSummary, setGenSummary] = useState<ParsedGenerateSummary | null>(null);
+  const [genMeta, setGenMeta] = useState<{ genId: string; taskSlug: string; primaryExampleId: string } | null>(null);
+  const [adoptSuite, setAdoptSuite] = useState('own-work');
+  const [adoptRepo, setAdoptRepo] = useState('custom');
+  const [adoptChangeId, setAdoptChangeId] = useState('');
+  const [adoptWorkType, setAdoptWorkType] = useState('coding');
+  const [adoptMargin, setAdoptMargin] = useState('0.10');
+  const [copied, setCopied] = useState(false);
+
+  const examples = examplesRes.data?.examples ?? [];
+
+  // Fetch cost preview whenever entering Step 3 or changing model.
+  const fetchPreview = useCallback(async (targetModel: string) => {
+    const trimmed = targetModel.trim();
+    if (!trimmed) return;
+    setPreviewState({ loading: true, data: null, error: null });
+    setCostConfirmed(false);
+    try {
+      const r = await fetch(`/api/cc/benchmarks/cost-preview?model=${encodeURIComponent(trimmed)}&tasks=1&attempts=1`);
+      const body = (await r.json().catch(() => null)) as (CostPreviewResponse & { error?: string }) | null;
+      if (!r.ok || !body || !body.preview) throw new Error(body?.error ?? `HTTP ${r.status}`);
+      setPreviewState({ loading: false, data: body, error: null });
+    } catch (e) {
+      setPreviewState({ loading: false, data: null, error: e instanceof Error ? e.message : String(e) });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (step === 3) void fetchPreview(model);
+  }, [step, model, fetchPreview]);
+
+  const handleFileChange = (file: File | null) => {
+    setFileError(null);
+    if (!file) {
+      setUploadFile(null);
+      return;
+    }
+    if (file.size === 0) {
+      setFileError('The selected file is empty.');
+      setUploadFile(null);
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setFileError(`File is ${(file.size / (1024 * 1024)).toFixed(1)} MiB, which exceeds the 10 MiB staging limit.`);
+      setUploadFile(null);
+      return;
+    }
+    setUploadFile(file);
+    const stem = file.name.replace(/\.[^.]+$/, '');
+    setExampleId(slugify(stem));
+  };
+
+  const selectExistingExample = (ex: BenchmarkExample) => {
+    setPrimaryExampleId(ex.exampleId);
+    setTaskSlug((prev) => prev || slugify(`bench-${ex.exampleId}`));
+    setGenWorkType(ex.workType ?? '');
+    setGenSuiteGoal(ex.suiteGoal ?? '');
+    setStep(3);
+  };
+
+  const togglePaired = (id: string) => {
+    if (id === primaryExampleId) return;
+    setPairedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const startIntake = async () => {
+    setIntakeBusy(true);
+    setIntakeError(null);
+    setIntakeResult(null);
+    try {
+      if (sourceMode === 'upload') {
+        if (!uploadFile) throw new Error('Choose a local session file first.');
+        const qs = new URLSearchParams({
+          example_id: exampleId.trim(),
+          source_kind: uploadKind,
+          label,
+          work_type: workType.trim(),
+          suite_goal: suiteGoal.trim(),
+          notes: notes.trim(),
+        });
+        const buf = await uploadFile.arrayBuffer();
+        const r = await fetch(`/api/cc/benchmarks/upload?${qs.toString()}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream', 'X-CC-Action': 'upload' },
+          body: buf,
+        });
+        const body = (await r.json().catch(() => null)) as { run?: number; exampleId?: string; error?: string } | null;
+        if (!r.ok || !body?.run) throw new Error(body?.error ?? `HTTP ${r.status}`);
+        setIntakeRun(body.run);
+      } else {
+        const sid = selectedSession?.sessionId ?? manualSessionId.trim();
+        const kind = selectedSession?.sourceKind ?? manualSessionKind;
+        if (!sid) throw new Error('Pick a workspace session or enter its session ID.');
+        const r = await fetch('/api/cc/benchmarks/ingest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'ingest' },
+          body: JSON.stringify({
+            exampleId: exampleId.trim(),
+            sourceKind: kind,
+            sourceSessionId: sid,
+            label,
+            workType: workType.trim(),
+            suiteGoal: suiteGoal.trim(),
+            notes: notes.trim(),
+          }),
+        });
+        const body = (await r.json().catch(() => null)) as { run?: number; exampleId?: string; error?: string } | null;
+        if (!r.ok || !body?.run) throw new Error(body?.error ?? `HTTP ${r.status}`);
+        setIntakeRun(body.run);
+      }
+    } catch (e) {
+      setIntakeError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIntakeBusy(false);
+    }
+  };
+
+  const onIntakeDone = useCallback(
+    (status: BenchmarkRunStatusResponse) => {
+      setIntakeRun(null);
+      reload();
+      if (status.result === 'SUCCESS') {
+        setIntakeResult(status.intakeSummary);
+        const resolvedId = status.intakeSummary?.exampleId || exampleId.trim();
+        setPrimaryExampleId(resolvedId);
+        setTaskSlug(slugify(`bench-${resolvedId}`));
+        setGenWorkType(workType.trim());
+        setGenSuiteGoal(suiteGoal.trim());
+        setStep(3);
+      } else {
+        setIntakeError(status.error ?? `cap-benchmark-intake ended ${status.result ?? status.state}`);
+      }
+    },
+    [exampleId, workType, suiteGoal, reload]
+  );
+
+  const startGenerate = async () => {
+    if (!previewState.data || !costConfirmed) return;
+    setGenBusy(true);
+    setGenError(null);
+    setGenStatus(null);
+    setGenSummary(null);
+    try {
+      const r = await fetch('/api/cc/benchmarks/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'generate' },
+        body: JSON.stringify({
+          confirmed: true,
+          previewDigest: previewState.data.previewDigest,
+          primaryExampleId: primaryExampleId.trim(),
+          exampleIds: [primaryExampleId.trim(), ...pairedIds.filter((x) => x !== primaryExampleId.trim())],
+          taskSlug: taskSlug.trim(),
+          model: model.trim(),
+          workType: genWorkType.trim(),
+          suiteGoal: genSuiteGoal.trim(),
+        }),
+      });
+      const body = (await r.json().catch(() => null)) as {
+        run?: number;
+        genId?: string;
+        taskSlug?: string;
+        primaryExampleId?: string;
+        preview?: CostPreviewResponse['preview'];
+        previewDigest?: string;
+        error?: string;
+      } | null;
+      if (r.status === 409 && body?.preview && body.previewDigest) {
+        setPreviewState({
+          loading: false,
+          data: { preview: body.preview, previewDigest: body.previewDigest },
+          error: null,
+        });
+        setCostConfirmed(false);
+        setGenError(body.error ?? 'Cost preview changed; review and re-confirm.');
+        return;
+      }
+      if (!r.ok || !body?.run) throw new Error(body?.error ?? `HTTP ${r.status}`);
+      setGenMeta({
+        genId: body.genId ?? '',
+        taskSlug: body.taskSlug ?? taskSlug.trim(),
+        primaryExampleId: body.primaryExampleId ?? primaryExampleId.trim(),
+      });
+      setGenRun(body.run);
+    } catch (e) {
+      setGenError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setGenBusy(false);
+    }
+  };
+
+  const onGenerateDone = useCallback(
+    (status: BenchmarkRunStatusResponse) => {
+      setGenRun(null);
+      setGenStatus(status);
+      setGenSummary(status.generateSummary);
+      const slug = status.generateSummary?.taskSlug || genMeta?.taskSlug || taskSlug.trim();
+      setAdoptChangeId(`adopt-${slug || 'benchmark'}`.slice(0, 64));
+      if (genWorkType.trim()) setAdoptWorkType(genWorkType.trim());
+      reload();
+      setStep(4);
+    },
+    [genMeta, taskSlug, genWorkType, reload]
+  );
+
+  const inspectExistingGenerateRun = (runId: number, params: Record<string, string>) => {
+    setGenMeta({
+      genId: params.gen_id ?? '',
+      taskSlug: params.task_slug ?? '',
+      primaryExampleId: params.primary_example_id ?? '',
+    });
+    setGenRun(runId);
+    setStep(4);
+  };
+
+  const activeGenId = genSummary?.genId || genMeta?.genId || '<gen_id>';
+  const activeTaskSlug = genSummary?.taskSlug || genMeta?.taskSlug || taskSlug || '<task_slug>';
+  const activePrimaryId = genMeta?.primaryExampleId || primaryExampleId || '<example_id>';
+  const generatedDir = `/Volumes/${kit.catalog}/cap_evals/benchmark_sessions/${activePrimaryId}/generated/${activeGenId}`;
+
+  const adoptCommand = useMemo(() => {
+    const changeId = adoptChangeId.trim() || `adopt-${activeTaskSlug}`;
+    const wt = adoptWorkType.trim() || 'coding';
+    return [
+      `python3 evals/harbor/cap_harbor/adopt_benchmark.py \\`,
+      `  --gen-dir "${generatedDir}" \\`,
+      `  --installed /Volumes/${kit.catalog}/cap_ops/releases/config/${kit.target} \\`,
+      `  --release /path/to/verified-release \\`,
+      `  --out /Volumes/${kit.catalog}/cap_ops/changes/${changeId} \\`,
+      `  --env ${kit.target} \\`,
+      `  --id ${changeId} \\`,
+      `  --base-release <installed_release_anchor> \\`,
+      `  --task-repo ${adoptRepo.trim() || 'custom'} \\`,
+      `  --task-slug ${activeTaskSlug} \\`,
+      `  --suite ${adoptSuite.trim() || 'own-work'} \\`,
+      `  --work-type "${wt}" \\`,
+      `  --margin ${adoptMargin.trim() || '0.10'}`,
+    ].join('\n');
+  }, [
+    generatedDir,
+    kit.catalog,
+    kit.target,
+    adoptChangeId,
+    activeTaskSlug,
+    adoptRepo,
+    adoptSuite,
+    adoptWorkType,
+    adoptMargin,
+  ]);
+
+  const stepperSteps: StepperStep[] = useMemo(() => {
+    const stepState = (n: WizardStep): StepperStep['state'] => {
+      if (n === 4 && genSummary && !genSummary.proofPassed) return step === 4 ? 'error' : 'warn';
+      if (step === n) return 'active';
+      if (step > n) return 'done';
+      return 'pending';
+    };
+    return [
+      { id: 'source', label: 'Source', sub: primaryExampleId || 'Upload, pick, or reuse', state: stepState(1) },
+      {
+        id: 'label',
+        label: 'Label & Intake',
+        sub: intakeResult ? `${intakeResult.stepCount ?? 0} steps` : 'Zero tokens',
+        state: stepState(2),
+      },
+      { id: 'generate', label: 'Preview & Generate', sub: taskSlug || 'Cost check required', state: stepState(3) },
+      {
+        id: 'review',
+        label: 'Review Proof',
+        sub: genSummary ? genSummary.status : '3-point proof',
+        state: stepState(4),
+      },
+      { id: 'adopt', label: 'Adopt', sub: 'Via changes.py draft', state: stepState(5) },
+    ];
+  }, [step, primaryExampleId, intakeResult, taskSlug, genSummary]);
+
+  const copyCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(adoptCommand);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // clipboard unavailable
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        title="Benchmarks"
+        badge={
+          <Badge variant="outline" className="text-xs gap-1">
+            <Sparkles className="size-3" />
+            Session-to-eval wizard
+          </Badge>
+        }
+        description="Turn real coding-agent sessions into proven Harbor benchmark tasks, then adopt them through a governed change set."
+        actions={
+          <div className="flex items-center gap-2">
+            {([1, 2, 3, 4, 5] as WizardStep[]).map((n) => (
+              <Button key={n} size="sm" variant={step === n ? 'default' : 'outline'} onClick={() => setStep(n)}>
+                Step {n}
+              </Button>
+            ))}
+          </div>
+        }
+      />
+
+      <Stepper steps={stepperSteps} />
+
+      {examplesRes.data?.problem && (
+        <Alert>
+          <AlertTitle>Partial data warning</AlertTitle>
+          <AlertDescription className="text-xs break-words">{examplesRes.data.problem}</AlertDescription>
+        </Alert>
+      )}
+
+      {/* ---- Step 1: Source ---- */}
+      {step === 1 && (
+        <Panel
+          title="1. Choose a session source"
+          description="Upload a local session export, pick a traced workspace session, or reuse an already-redacted example."
+          source={`${kit.catalog}.cap_evals.benchmark_examples and workspace trace tables, read as you (OBO)`}
+          icon={<FileUp />}
+          iconTone="primary"
+        >
+          <Tabs value={sourceMode} onValueChange={(v) => setSourceMode(v as SourceMode)} className="space-y-4">
+            <TabsList>
+              <TabsTrigger value="upload">Upload local file</TabsTrigger>
+              <TabsTrigger value="workspace">Pick from workspace</TabsTrigger>
+              <TabsTrigger value="existing">Use existing example ({examples.length})</TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="upload" className="space-y-4">
+              <Alert>
+                <AlertTitle>Raw staging lifecycle (OBO PUT only)</AlertTitle>
+                <AlertDescription className="text-xs leading-relaxed">
+                  <p>
+                    Uploaded files are written directly under your Databricks identity (<code>WRITE_VOLUME</code> only,
+                    no read access) to <code>_staging/&lt;example_id&gt;/</code>. Raw bytes are unredacted briefly until{' '}
+                    <code>cap-benchmark-intake</code> runs immediately to redact credentials into ATIF-v1.7 and delete{' '}
+                    <code>_staging/</code>. Stale staging folders are swept automatically. Maximum size:{' '}
+                    <strong>10 MiB</strong>.
+                  </p>
+                </AlertDescription>
+              </Alert>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <label className="space-y-1.5 text-sm">
+                  <span className="font-medium text-foreground">Export format</span>
+                  <select
+                    className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                    value={uploadKind}
+                    onChange={(e) => setUploadKind(e.target.value as UploadSourceKind)}
+                  >
+                    <option value="claude_code">Claude Code session JSONL</option>
+                    <option value="codex">Codex rollout JSONL</option>
+                    <option value="mlflow">MLflow 3 trace export JSON</option>
+                  </select>
+                </label>
+
+                <label className="space-y-1.5 text-sm">
+                  <span className="font-medium text-foreground">Local file (max 10 MiB)</span>
+                  <input
+                    type="file"
+                    accept=".jsonl,.json,.txt"
+                    className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm file:mr-3 file:rounded file:border-0 file:bg-secondary file:px-2.5 file:py-1 file:text-xs file:font-medium"
+                    onChange={(e) => handleFileChange(e.target.files?.[0] ?? null)}
+                  />
+                </label>
+              </div>
+
+              {fileError && <Failed error={fileError} />}
+              {uploadFile && (
+                <div className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
+                  Ready to upload <strong className="text-foreground">{uploadFile.name}</strong> (
+                  {(uploadFile.size / 1024).toFixed(1)} KiB) as <code>{uploadKind}</code>.
+                </div>
+              )}
+
+              <div className="flex justify-end">
+                <Button disabled={!uploadFile || !!fileError} onClick={() => setStep(2)}>
+                  Continue to Step 2: Label &amp; Intake
+                </Button>
+              </div>
+            </TabsContent>
+
+            <TabsContent value="workspace" className="space-y-4">
+              {sessionsRes.data?.notes.map((note) => (
+                <div
+                  key={note}
+                  className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
+                >
+                  {note}
+                </div>
+              ))}
+
+              {sessionsRes.loading ? (
+                <Loading rows={3} />
+              ) : sessionsRes.error ? (
+                <Failed error={sessionsRes.error} />
+              ) : (sessionsRes.data?.sessions.length ?? 0) > 0 ? (
+                <div className="rounded-md border border-border overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Session ID</TableHead>
+                        <TableHead>Source</TableHead>
+                        <TableHead>Agent</TableHead>
+                        <TableHead>Model</TableHead>
+                        <TableHead className="text-right">Turns</TableHead>
+                        <TableHead>Last seen</TableHead>
+                        <TableHead />
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {sessionsRes.data?.sessions.map((s) => {
+                        const isPicked =
+                          selectedSession?.sessionId === s.sessionId && selectedSession?.sourceKind === s.sourceKind;
+                        return (
+                          <TableRow key={`${s.sourceKind}-${s.sessionId}`}>
+                            <TableCell className="font-mono text-xs whitespace-normal break-all">
+                              {s.sessionId}
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant="secondary" className="text-[11px]">
+                                {s.sourceKind}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="text-xs">{s.codingAgent ?? '—'}</TableCell>
+                            <TableCell className="font-mono text-xs whitespace-normal break-all">
+                              {s.model ?? '—'}
+                            </TableCell>
+                            <TableCell className="text-right tabular-nums text-xs">{count(s.turns)}</TableCell>
+                            <TableCell className="text-xs text-muted-foreground">
+                              {s.lastTime ? ago(s.lastTime) : '—'}
+                            </TableCell>
+                            <TableCell className="text-right">
+                              <Button
+                                size="sm"
+                                variant={isPicked ? 'default' : 'outline'}
+                                onClick={() => {
+                                  setSelectedSession(s);
+                                  setExampleId(slugify(s.sessionId));
+                                  setStep(2);
+                                }}
+                              >
+                                {isPicked ? 'Selected' : 'Select'}
+                              </Button>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
+                </div>
+              ) : (
+                <Nothing title="No traced workspace sessions visible to your account">
+                  Enter a known session ID below if you want cap-benchmark-intake to ingest it directly.
+                </Nothing>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end pt-2 border-t border-border/60">
+                <label className="space-y-1 text-xs">
+                  <span className="font-medium text-muted-foreground">Manual source table</span>
+                  <select
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm"
+                    value={manualSessionKind}
+                    onChange={(e) => setManualSessionKind(e.target.value as 'agent_turns' | 'session_review')}
+                  >
+                    <option value="agent_turns">cap_traces.agent_turns</option>
+                    <option value="session_review">cap_evals.session_review</option>
+                  </select>
+                </label>
+                <label className="space-y-1 text-xs">
+                  <span className="font-medium text-muted-foreground">Session ID</span>
+                  <input
+                    type="text"
+                    placeholder="sess-..."
+                    className="w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm font-mono"
+                    value={manualSessionId}
+                    onChange={(e) => {
+                      setSelectedSession(null);
+                      setManualSessionId(e.target.value);
+                      if (e.target.value.trim()) setExampleId(slugify(e.target.value.trim()));
+                    }}
+                  />
+                </label>
+                <Button disabled={!selectedSession && !manualSessionId.trim()} onClick={() => setStep(2)}>
+                  Continue to Step 2
+                </Button>
+              </div>
+            </TabsContent>
+
+            <TabsContent value="existing">
+              {examplesRes.loading ? (
+                <Loading rows={3} />
+              ) : examplesRes.error ? (
+                <Failed error={examplesRes.error} />
+              ) : examples.length === 0 ? (
+                <Nothing title="No registered examples yet">
+                  Upload a local session or ingest a workspace session to register your first example.
+                </Nothing>
+              ) : (
+                <div className="rounded-md border border-border overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Example ID</TableHead>
+                        <TableHead>Label</TableHead>
+                        <TableHead>Source</TableHead>
+                        <TableHead>Work type / Goal</TableHead>
+                        <TableHead className="text-right">Steps</TableHead>
+                        <TableHead>Uploaded by</TableHead>
+                        <TableHead>Uploaded</TableHead>
+                        <TableHead />
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {examples.map((ex) => (
+                        <TableRow key={ex.exampleId}>
+                          <TableCell className="font-mono text-xs font-medium">{ex.exampleId}</TableCell>
+                          <TableCell>
+                            <StatusBadge tone={labelTone(ex.label)}>{ex.label}</StatusBadge>
+                          </TableCell>
+                          <TableCell className="text-xs">{ex.sourceKind}</TableCell>
+                          <TableCell className="text-xs whitespace-normal max-w-xs">
+                            {ex.workType && (
+                              <Badge variant="secondary" className="mr-1.5 text-[10px]">
+                                {ex.workType}
+                              </Badge>
+                            )}
+                            <span className="text-muted-foreground">{ex.suiteGoal ?? '—'}</span>
+                          </TableCell>
+                          <TableCell className="text-right tabular-nums text-xs">{count(ex.stepCount)}</TableCell>
+                          <TableCell className="text-xs font-mono whitespace-normal break-all">
+                            {ex.createdBy ?? '—'}
+                          </TableCell>
+                          <TableCell className="text-xs text-muted-foreground" title={utc(ex.createdAt)}>
+                            {ago(ex.createdAt)}
+                          </TableCell>
+                          <TableCell className="text-right">
+                            <Button size="sm" variant="outline" onClick={() => selectExistingExample(ex)}>
+                              Use in Step 3
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
+            </TabsContent>
+          </Tabs>
+        </Panel>
+      )}
+
+      {/* ---- Step 2: Label & Intake ---- */}
+      {step === 2 && (
+        <Panel
+          title="2. Label example & run intake (zero model tokens)"
+          description="cap-benchmark-intake normalizes the session to ATIF-v1.7, redacts credentials, records your OBO identity as created_by, and deletes _staging/."
+          source="cap-benchmark-intake (zero tokens, no Sandbox); OBO PUT staging when uploading a file"
+          icon={<Database />}
+          iconTone="primary"
+        >
+          <div className="space-y-4">
+            <div className="rounded-md border border-border/70 bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
+              Source:{' '}
+              {sourceMode === 'upload' ? (
+                <strong className="text-foreground">
+                  Local {uploadKind} file ({uploadFile ? uploadFile.name : 'none selected'})
+                </strong>
+              ) : (
+                <strong className="text-foreground">
+                  {selectedSession?.sourceKind ?? manualSessionKind} ·{' '}
+                  <code>{selectedSession?.sessionId ?? (manualSessionId || 'none')}</code>
+                </strong>
+              )}{' '}
+              · Recorded uploader (OBO): <strong className="text-foreground">{kit.user ?? 'signed-in user'}</strong>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <label className="space-y-1 text-sm">
+                <span className="font-medium">Example ID</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
+                  value={exampleId}
+                  onChange={(e) => setExampleId(e.target.value)}
+                  placeholder="ex-fix-sql-nulls"
+                />
+                <span className="text-[11px] text-muted-foreground">
+                  Lowercase letters, digits, hyphens, underscores.
+                </span>
+              </label>
+
+              <label className="space-y-1 text-sm">
+                <span className="font-medium">Session outcome label</span>
+                <select
+                  className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                  value={label}
+                  onChange={(e) => setLabel(e.target.value as BenchmarkLabel)}
+                >
+                  <option value="good">good — agent solved it well (reference behavior)</option>
+                  <option value="bad">bad — agent failed or regressed (catch this failure)</option>
+                  <option value="partly">partly — partially correct (mixed signal)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1 text-sm">
+                <span className="font-medium">Work type (optional)</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                  value={workType}
+                  onChange={(e) => setWorkType(e.target.value)}
+                  placeholder="e.g. sql-migration, bug-fix"
+                />
+              </label>
+            </div>
+
+            <label className="block space-y-1 text-sm">
+              <span className="font-medium">Benchmark goal (what capability or failure mode should this test?)</span>
+              <input
+                type="text"
+                className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                value={suiteGoal}
+                onChange={(e) => setSuiteGoal(e.target.value)}
+                placeholder="e.g. Catch silent schema drift when rewriting Unity Catalog views"
+              />
+            </label>
+
+            <label className="block space-y-1 text-sm">
+              <span className="font-medium">Notes (optional, credential-redacted on write)</span>
+              <textarea
+                rows={3}
+                className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+                placeholder="Key expectations, edge cases, or why this session was good/bad..."
+              />
+            </label>
+
+            {intakeError && <Failed error={intakeError} />}
+            {intakeRun !== null && <BenchmarkRunWatch run={intakeRun} onDone={onIntakeDone} />}
+
+            <div className="flex items-center justify-between pt-2">
+              <Button variant="outline" onClick={() => setStep(1)}>
+                Back to Step 1
+              </Button>
+              <Button
+                disabled={intakeBusy || intakeRun !== null || !exampleId.trim()}
+                onClick={() => void startIntake()}
+              >
+                <Play className="size-3.5 mr-1.5" />
+                {sourceMode === 'upload' ? 'Upload & run intake' : 'Run intake'}
+              </Button>
+            </div>
+          </div>
+        </Panel>
+      )}
+
+      {/* ---- Step 3: Cost Preview & Generate ---- */}
+      {step === 3 && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          <div className="lg:col-span-7 space-y-4">
+            <Panel
+              title="3. Configure task generation"
+              description="Generates a Harbor benchmark task and runs the 3-point proof (oracle=1, weak<1, nop=0) inside fresh cap-trial Sandboxes."
+              source="cap-benchmark-generate (runs under cap-eval; Sandboxes run as cap-trial)"
+              icon={<Sparkles />}
+              iconTone="primary"
+            >
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <label className="space-y-1 text-sm">
+                    <span className="font-medium">Primary example ID</span>
+                    <select
+                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
+                      value={primaryExampleId}
+                      onChange={(e) => {
+                        setPrimaryExampleId(e.target.value);
+                        if (!taskSlug && e.target.value) setTaskSlug(slugify(`bench-${e.target.value}`));
+                      }}
+                    >
+                      <option value="">Select a registered example…</option>
+                      {examples.map((ex) => (
+                        <option key={ex.exampleId} value={ex.exampleId}>
+                          {ex.exampleId} ({ex.label})
+                        </option>
+                      ))}
+                      {primaryExampleId && !examples.some((ex) => ex.exampleId === primaryExampleId) && (
+                        <option value={primaryExampleId}>{primaryExampleId}</option>
+                      )}
+                    </select>
+                  </label>
+
+                  <label className="space-y-1 text-sm">
+                    <span className="font-medium">Task slug</span>
+                    <input
+                      type="text"
+                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
+                      value={taskSlug}
+                      onChange={(e) => setTaskSlug(e.target.value)}
+                      placeholder="fix-uc-view-drift"
+                    />
+                  </label>
+                </div>
+
+                <label className="block space-y-1 text-sm">
+                  <span className="font-medium">Generator model</span>
+                  <input
+                    type="text"
+                    className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                  />
+                </label>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <label className="space-y-1 text-sm">
+                    <span className="font-medium">Work type (optional)</span>
+                    <input
+                      type="text"
+                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                      value={genWorkType}
+                      onChange={(e) => setGenWorkType(e.target.value)}
+                    />
+                  </label>
+                  <label className="space-y-1 text-sm">
+                    <span className="font-medium">Suite goal (optional)</span>
+                    <input
+                      type="text"
+                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                      value={genSuiteGoal}
+                      onChange={(e) => setGenSuiteGoal(e.target.value)}
+                    />
+                  </label>
+                </div>
+
+                {examples.length > 1 && (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-medium text-muted-foreground">
+                      Optional paired examples (e.g. good + bad pair)
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {examples
+                        .filter((ex) => ex.exampleId !== primaryExampleId)
+                        .map((ex) => {
+                          const on = pairedIds.includes(ex.exampleId);
+                          return (
+                            <Button
+                              key={ex.exampleId}
+                              size="sm"
+                              type="button"
+                              variant={on ? 'default' : 'outline'}
+                              onClick={() => togglePaired(ex.exampleId)}
+                            >
+                              {ex.exampleId} ({ex.label})
+                            </Button>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </Panel>
+          </div>
+
+          <div className="lg:col-span-5 space-y-4">
+            <Panel
+              title="Cost preview & confirmation"
+              description="Recomputed server-side before launch; if it changes, the server refuses with 409 until you re-confirm."
+              source={`${kit.catalog}.cap_evals.harbor_trial_usage + installed prices.yaml (read as you)`}
+              icon={<DollarSign />}
+              iconTone={previewState.data?.preview.known ? 'good' : 'warn'}
+              action={
+                <Button size="sm" variant="outline" onClick={() => void fetchPreview(model)}>
+                  <RefreshCw className="size-3.5 mr-1" />
+                  Refresh
+                </Button>
+              }
+            >
+              <div className="space-y-3 text-sm">
+                {previewState.loading ? (
+                  <Loading rows={3} />
+                ) : previewState.error ? (
+                  <Failed error={previewState.error} />
+                ) : previewState.data ? (
+                  <>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <Stat
+                        label="Estimated cost"
+                        value={
+                          previewState.data.preview.known
+                            ? `$${previewState.data.preview.estimated_median_usd?.toFixed(2)}`
+                            : 'unknown'
+                        }
+                        tone={previewState.data.preview.known ? 'good' : 'warn'}
+                        sub={previewState.data.preview.display}
+                      />
+                      <Stat
+                        label="Sample history"
+                        value={`${previewState.data.preview.sample_trials} trials`}
+                        sub={previewState.data.preview.destination_model ?? 'destination model unresolved'}
+                      />
+                    </div>
+                    {previewState.data.preview.reason && (
+                      <div className="rounded-md border border-warning/35 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
+                        {previewState.data.preview.reason}
+                      </div>
+                    )}
+                    {previewState.data.preview.timing && (
+                      <div className="text-xs text-muted-foreground">
+                        Wall-clock estimate: <strong>{previewState.data.preview.timing.display}</strong>
+                        {previewState.data.preview.timing.reason ? ` — ${previewState.data.preview.timing.reason}` : ''}
+                      </div>
+                    )}
+                    <div className="font-mono text-[11px] text-muted-foreground">
+                      Preview digest: {previewState.data.previewDigest.slice(0, 12)}
+                    </div>
+
+                    <label className="flex items-start gap-2.5 rounded-md border border-border bg-muted/35 p-3 text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 size-4 accent-primary"
+                        checked={costConfirmed}
+                        onChange={(e) => setCostConfirmed(e.target.checked)}
+                      />
+                      <span>
+                        I have reviewed this cost preview (<strong>{previewState.data.preview.display}</strong>) and
+                        confirm starting <code>cap-benchmark-generate</code>.
+                      </span>
+                    </label>
+                  </>
+                ) : null}
+
+                {genError && <Failed error={genError} />}
+                {genRun !== null && <BenchmarkRunWatch run={genRun} onDone={onGenerateDone} />}
+
+                <Button
+                  className="w-full"
+                  disabled={
+                    genBusy ||
+                    genRun !== null ||
+                    !costConfirmed ||
+                    !previewState.data ||
+                    !primaryExampleId.trim() ||
+                    !taskSlug.trim() ||
+                    !model.trim()
+                  }
+                  onClick={() => void startGenerate()}
+                >
+                  <Play className="size-3.5 mr-1.5" />
+                  Start generation &amp; 3-point proof
+                </Button>
+              </div>
+            </Panel>
+          </div>
+        </div>
+      )}
+
+      {/* ---- Step 4: Review Proof ---- */}
+      {step === 4 && (
+        <Panel
+          title="4. Review generated task & 3-point proof"
+          description="Verify proof_passed=True (oracle=1, weak<1, nop=0, integrity=1) and check advisories before adopting."
+          source="cap-benchmark-generate run output (no raw session text read through files.files)"
+          icon={<ShieldCheck />}
+          iconTone={genSummary?.proofPassed ? 'good' : genSummary ? 'bad' : 'neutral'}
+        >
+          <div className="space-y-4">
+            {genRun !== null && <BenchmarkRunWatch run={genRun} onDone={onGenerateDone} />}
+
+            {genSummary ? (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <Stat
+                    label="Generation status"
+                    value={genSummary.status}
+                    tone={genSummary.status === 'passed' ? 'good' : 'bad'}
+                  />
+                  <Stat
+                    label="3-point proof"
+                    value={genSummary.proofPassed ? 'Passed' : 'Failed'}
+                    tone={genSummary.proofPassed ? 'good' : 'bad'}
+                    sub="oracle=1, weak<1, nop=0"
+                  />
+                  <Stat
+                    label="Solvability advisories"
+                    value={String(genSummary.advisories)}
+                    tone={genSummary.advisories === 0 ? 'good' : 'warn'}
+                    sub="AST public-symbol checks"
+                  />
+                  <Stat label="Task slug" value={genSummary.taskSlug} sub={genSummary.genId} />
+                </div>
+
+                <div className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs space-y-1">
+                  <div>
+                    Generated task directory: <code className="break-all">{generatedDir}</code>
+                  </div>
+                  {genStatus?.url && (
+                    <div>
+                      Job run: <ExternalLink href={genStatus.url}>Run {genStatus.run}</ExternalLink>
+                    </div>
+                  )}
+                </div>
+
+                {!genSummary.proofPassed && (
+                  <Alert variant="destructive">
+                    <AlertTitle>Proof did not pass</AlertTitle>
+                    <AlertDescription className="text-xs">
+                      <p>
+                        <code>adopt_benchmark.py</code> fails closed unless <code>status=passed</code> and{' '}
+                        <code>proof_passed=True</code>. Inspect the Job run logs, adjust the goal or example pair, and
+                        regenerate.
+                      </p>
+                    </AlertDescription>
+                  </Alert>
+                )}
+
+                <div className="flex items-center justify-between">
+                  <Button variant="outline" onClick={() => setStep(3)}>
+                    Back to Step 3
+                  </Button>
+                  <Button onClick={() => setStep(5)}>Continue to Step 5: Adopt</Button>
+                </div>
+              </div>
+            ) : (
+              <Nothing title="No generation run selected yet">
+                Start a generation in Step 3 or inspect a recent cap-benchmark-generate run from the table below.
+              </Nothing>
+            )}
+          </div>
+        </Panel>
+      )}
+
+      {/* ---- Step 5: Adopt (Option A) ---- */}
+      {step === 5 && (
+        <Panel
+          title="5. Adopt via change set (Option A)"
+          description="No in-app draft: run adopt_benchmark.py (or hand it to the kit-admin agent), which overlays the proven task and invokes the verified release's changes.py draft."
+          source="evals/harbor/cap_harbor/adopt_benchmark.py → changes.py draft → Change sets page"
+          icon={<CheckCircle2 />}
+          iconTone="good"
+        >
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Suite name</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={adoptSuite}
+                  onChange={(e) => setAdoptSuite(e.target.value)}
+                />
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Task repo</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={adoptRepo}
+                  onChange={(e) => setAdoptRepo(e.target.value)}
+                />
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Change ID</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={adoptChangeId}
+                  onChange={(e) => setAdoptChangeId(e.target.value)}
+                  placeholder={`adopt-${activeTaskSlug}`}
+                />
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Work type</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  value={adoptWorkType}
+                  onChange={(e) => setAdoptWorkType(e.target.value)}
+                />
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Margin</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={adoptMargin}
+                  onChange={(e) => setAdoptMargin(e.target.value)}
+                />
+              </label>
+            </div>
+
+            <div className="relative rounded-lg border border-border bg-muted/40 p-3.5">
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-medium text-muted-foreground">
+                  Run locally or ask the kit-admin agent to draft the change set:
+                </span>
+                <Button size="sm" variant="outline" onClick={() => void copyCommand()}>
+                  <ClipboardCopy className="size-3.5 mr-1.5" />
+                  {copied ? 'Copied' : 'Copy command'}
+                </Button>
+              </div>
+              <pre className="overflow-x-auto text-xs font-mono leading-relaxed text-foreground">{adoptCommand}</pre>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <Button variant="outline" onClick={() => setStep(4)}>
+                Back to Step 4
+              </Button>
+              <Button asChild>
+                <Link to="/change-sets">Open Change sets to Plan, Approve &amp; Apply</Link>
+              </Button>
+            </div>
+          </div>
+        </Panel>
+      )}
+
+      {/* ---- Recent benchmark Job runs (always visible for easy resuming) ---- */}
+      <Panel
+        title="Recent benchmark Job runs"
+        description="Latest runs of cap-benchmark-intake and cap-benchmark-generate visible to cap-admin."
+        source="Databricks Jobs API (cap-benchmark-runners CAN_MANAGE_RUN)"
+        flush
+      >
+        {examplesRes.loading ? (
+          <div className="p-4">
+            <Loading rows={2} />
+          </div>
+        ) : (examplesRes.data?.runs.length ?? 0) === 0 ? (
+          <Nothing title="No benchmark runs yet" />
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Run</TableHead>
+                <TableHead>Job</TableHead>
+                <TableHead>Target</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Started</TableHead>
+                <TableHead />
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {examplesRes.data?.runs.slice(0, 10).map((r) => (
+                <TableRow key={r.run}>
+                  <TableCell className="font-mono text-xs">
+                    <ExternalLink href={r.url}>{r.run}</ExternalLink>
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant="secondary" className="text-[11px]">
+                      {r.job === 'intake' ? 'cap-benchmark-intake' : 'cap-benchmark-generate'}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="font-mono text-xs whitespace-normal break-all">
+                    {r.job === 'intake'
+                      ? r.params.example_id || '—'
+                      : `${r.params.task_slug || '—'} (${r.params.primary_example_id || '—'})`}
+                  </TableCell>
+                  <TableCell>
+                    <StatusBadge tone={runTone(r.state, r.result)}>
+                      {r.state}
+                      {r.result ? ` · ${r.result}` : ''}
+                    </StatusBadge>
+                  </TableCell>
+                  <TableCell className="text-xs text-muted-foreground">
+                    {r.startedAt ? ago(new Date(r.startedAt).toISOString()) : '—'}
+                  </TableCell>
+                  <TableCell className="text-right">
+                    {r.job === 'generate' && (
+                      <Button size="sm" variant="outline" onClick={() => inspectExistingGenerateRun(r.run, r.params)}>
+                        Review
+                      </Button>
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </Panel>
+    </div>
+  );
+}

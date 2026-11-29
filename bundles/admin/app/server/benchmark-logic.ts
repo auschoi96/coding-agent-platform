@@ -1,0 +1,334 @@
+// Pure validation, pricing-YAML parsing, output parsing, and preview-digest binding for S6b benchmarks.
+// Kept pure and separate from HTTP/SDK calls so every guard is directly unit-tested (matching M7's change-binding.ts).
+
+import { createHash } from 'node:crypto';
+import { canonicalCostPreviewPayload, type PriceEntry } from '../shared/cost-preview';
+import type {
+  BenchmarkLabel,
+  CostPreviewResult,
+  ParsedGenerateSummary,
+  ParsedIntakeSummary,
+  UploadSourceKind,
+  WorkspaceSourceKind,
+} from '../shared/benchmark-types';
+
+// Matches evals/harbor/cap_harbor/session_intake.py MAX_STAGING_BYTES (10 MiB).
+export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+export const EXAMPLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const TASK_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const WORK_TYPE_RE = /^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,63}$/;
+export const MODEL_NAME_RE = /^[A-Za-z0-9._:/-]{1,160}$/;
+export const SESSION_ID_RE = /^[A-Za-z0-9._:/-]{1,160}$/;
+export const SHA256_RE = /^[0-9a-f]{64}$/;
+export const PLAIN_CATALOG_RE = /^[A-Za-z0-9_]+$/;
+export const RUN_ID_RE = /^[0-9]{1,30}$/;
+
+const UPLOAD_KINDS: readonly UploadSourceKind[] = ['claude_code', 'codex', 'mlflow'];
+const WORKSPACE_KINDS: readonly WorkspaceSourceKind[] = ['agent_turns', 'session_review'];
+const LABELS: readonly BenchmarkLabel[] = ['good', 'bad', 'partly'];
+
+export interface ValidationFailure {
+  ok: false;
+  status: number;
+  error: string;
+}
+
+export type ValidationResult<T> = { ok: true; value: T } | ValidationFailure;
+
+export function csrfProblem(actionHeader: string | undefined, expected: string): string | null {
+  if (actionHeader !== expected) return `missing or mismatched X-CC-Action header (expected ${expected})`;
+  return null;
+}
+
+export function previewDigestOf(preview: CostPreviewResult): string {
+  return createHash('sha256').update(canonicalCostPreviewPayload(preview)).digest('hex');
+}
+
+export function verifyPreviewDigest(submitted: string, recomputed: CostPreviewResult): ValidationFailure | null {
+  if (!SHA256_RE.test(submitted)) {
+    return { ok: false, status: 400, error: 'previewDigest must be a 64-character hex SHA-256' };
+  }
+  const expected = previewDigestOf(recomputed);
+  if (submitted !== expected) {
+    return {
+      ok: false,
+      status: 409,
+      error: `cost preview changed (${recomputed.display}): review and re-confirm the refreshed preview before starting generation`,
+    };
+  }
+  return null;
+}
+
+export interface ValidatedUpload {
+  exampleId: string;
+  sourceKind: UploadSourceKind;
+  label: BenchmarkLabel;
+  workType: string;
+  suiteGoal: string;
+  notes: string;
+  body: Buffer;
+}
+
+export function validateUploadInput(input: {
+  actionHeader: string | undefined;
+  exampleId: unknown;
+  sourceKind: unknown;
+  label: unknown;
+  workType: unknown;
+  suiteGoal: unknown;
+  notes: unknown;
+  body: Buffer;
+}): ValidationResult<ValidatedUpload> {
+  const csrf = csrfProblem(input.actionHeader, 'upload');
+  if (csrf) return { ok: false, status: 400, error: csrf };
+  if (typeof input.exampleId !== 'string' || !EXAMPLE_ID_RE.test(input.exampleId)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'example_id must match ^[a-z0-9][a-z0-9_-]{0,63}$ (lowercase letters, digits, hyphens, underscores)',
+    };
+  }
+  if (typeof input.sourceKind !== 'string' || !UPLOAD_KINDS.includes(input.sourceKind as UploadSourceKind)) {
+    return { ok: false, status: 400, error: 'source_kind must be claude_code, codex, or mlflow' };
+  }
+  if (typeof input.label !== 'string' || !LABELS.includes(input.label as BenchmarkLabel)) {
+    return { ok: false, status: 400, error: 'label must be good, bad, or partly' };
+  }
+  const workType = typeof input.workType === 'string' ? input.workType.trim() : '';
+  if (workType && !WORK_TYPE_RE.test(workType)) {
+    return { ok: false, status: 400, error: 'work_type contains disallowed characters' };
+  }
+  const suiteGoal = typeof input.suiteGoal === 'string' ? input.suiteGoal.trim().slice(0, 500) : '';
+  const notes = typeof input.notes === 'string' ? input.notes.trim().slice(0, 2000) : '';
+  if (!Buffer.isBuffer(input.body) || input.body.length === 0) {
+    return { ok: false, status: 400, error: 'upload body must not be empty' };
+  }
+  if (input.body.length > MAX_UPLOAD_BYTES) {
+    return {
+      ok: false,
+      status: 413,
+      error: `upload exceeds ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MiB limit (${input.body.length} bytes)`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      exampleId: input.exampleId,
+      sourceKind: input.sourceKind as UploadSourceKind,
+      label: input.label as BenchmarkLabel,
+      workType,
+      suiteGoal,
+      notes,
+      body: input.body,
+    },
+  };
+}
+
+export interface ValidatedIngest {
+  exampleId: string;
+  sourceKind: WorkspaceSourceKind;
+  sourceSessionId: string;
+  label: BenchmarkLabel;
+  workType: string;
+  suiteGoal: string;
+  notes: string;
+}
+
+export function validateIngestInput(
+  actionHeader: string | undefined,
+  body: Record<string, unknown>
+): ValidationResult<ValidatedIngest> {
+  const csrf = csrfProblem(actionHeader, 'ingest');
+  if (csrf) return { ok: false, status: 400, error: csrf };
+  if (typeof body.exampleId !== 'string' || !EXAMPLE_ID_RE.test(body.exampleId)) {
+    return { ok: false, status: 400, error: 'exampleId must match ^[a-z0-9][a-z0-9_-]{0,63}$' };
+  }
+  if (typeof body.sourceKind !== 'string' || !WORKSPACE_KINDS.includes(body.sourceKind as WorkspaceSourceKind)) {
+    return { ok: false, status: 400, error: 'sourceKind must be agent_turns or session_review' };
+  }
+  if (typeof body.sourceSessionId !== 'string' || !SESSION_ID_RE.test(body.sourceSessionId.trim())) {
+    return { ok: false, status: 400, error: 'sourceSessionId is required and must be a plain session identifier' };
+  }
+  if (typeof body.label !== 'string' || !LABELS.includes(body.label as BenchmarkLabel)) {
+    return { ok: false, status: 400, error: 'label must be good, bad, or partly' };
+  }
+  const workType = typeof body.workType === 'string' ? body.workType.trim() : '';
+  if (workType && !WORK_TYPE_RE.test(workType)) {
+    return { ok: false, status: 400, error: 'workType contains disallowed characters' };
+  }
+  return {
+    ok: true,
+    value: {
+      exampleId: body.exampleId,
+      sourceKind: body.sourceKind as WorkspaceSourceKind,
+      sourceSessionId: body.sourceSessionId.trim(),
+      label: body.label as BenchmarkLabel,
+      workType,
+      suiteGoal: typeof body.suiteGoal === 'string' ? body.suiteGoal.trim().slice(0, 500) : '',
+      notes: typeof body.notes === 'string' ? body.notes.trim().slice(0, 2000) : '',
+    },
+  };
+}
+
+export interface ValidatedGenerate {
+  primaryExampleId: string;
+  exampleIds: string[];
+  taskSlug: string;
+  model: string;
+  workType: string;
+  suiteGoal: string;
+  previewDigest: string;
+}
+
+export function validateGenerateInput(
+  actionHeader: string | undefined,
+  body: Record<string, unknown>
+): ValidationResult<ValidatedGenerate> {
+  const csrf = csrfProblem(actionHeader, 'generate');
+  if (csrf) return { ok: false, status: 400, error: csrf };
+  if (body.confirmed !== true) {
+    return { ok: false, status: 400, error: 'you must confirm the cost preview before starting generation' };
+  }
+  if (typeof body.previewDigest !== 'string' || !SHA256_RE.test(body.previewDigest)) {
+    return { ok: false, status: 400, error: 'previewDigest must be a 64-character hex SHA-256' };
+  }
+  if (typeof body.primaryExampleId !== 'string' || !EXAMPLE_ID_RE.test(body.primaryExampleId)) {
+    return { ok: false, status: 400, error: 'primaryExampleId must match ^[a-z0-9][a-z0-9_-]{0,63}$' };
+  }
+  const rawIds = Array.isArray(body.exampleIds) ? body.exampleIds : [body.primaryExampleId];
+  const exampleIds = [...new Set(rawIds.filter((x): x is string => typeof x === 'string' && x.length > 0))];
+  if (exampleIds.length === 0 || exampleIds.some((id) => !EXAMPLE_ID_RE.test(id))) {
+    return { ok: false, status: 400, error: 'all exampleIds must match ^[a-z0-9][a-z0-9_-]{0,63}$' };
+  }
+  if (!exampleIds.includes(body.primaryExampleId)) exampleIds.unshift(body.primaryExampleId);
+  if (typeof body.taskSlug !== 'string' || !TASK_SLUG_RE.test(body.taskSlug)) {
+    return { ok: false, status: 400, error: 'taskSlug must match ^[a-z0-9][a-z0-9_-]{0,63}$' };
+  }
+  if (typeof body.model !== 'string' || !MODEL_NAME_RE.test(body.model.trim())) {
+    return { ok: false, status: 400, error: 'model must be a valid provider/model identifier' };
+  }
+  const workType = typeof body.workType === 'string' ? body.workType.trim() : '';
+  if (workType && !WORK_TYPE_RE.test(workType)) {
+    return { ok: false, status: 400, error: 'workType contains disallowed characters' };
+  }
+  return {
+    ok: true,
+    value: {
+      primaryExampleId: body.primaryExampleId,
+      exampleIds,
+      taskSlug: body.taskSlug,
+      model: body.model.trim(),
+      workType,
+      suiteGoal: typeof body.suiteGoal === 'string' ? body.suiteGoal.trim().slice(0, 500) : '',
+      previewDigest: body.previewDigest,
+    },
+  };
+}
+
+export function stagingVolumePath(catalog: string, exampleId: string, sourceKind: UploadSourceKind): string {
+  if (!PLAIN_CATALOG_RE.test(catalog)) throw new Error('invalid catalog');
+  if (!EXAMPLE_ID_RE.test(exampleId)) throw new Error('invalid exampleId');
+  const filename = sourceKind === 'mlflow' ? 'trace.json' : 'session.jsonl';
+  return `/Volumes/${catalog}/cap_evals/benchmark_sessions/_staging/${exampleId}/${filename}`;
+}
+
+// Minimal fail-closed parser for plain prices.yaml mappings (top-level model key -> indented input/cache_read/output/kind/source).
+export function parsePricesYaml(yamlText: string): Record<string, PriceEntry> {
+  const out: Record<string, PriceEntry> = {};
+  let currentModel: string | null = null;
+  let current: Partial<PriceEntry> = {};
+
+  const flush = () => {
+    if (
+      currentModel &&
+      typeof current.input === 'number' &&
+      Number.isFinite(current.input) &&
+      typeof current.cache_read === 'number' &&
+      Number.isFinite(current.cache_read) &&
+      typeof current.output === 'number' &&
+      Number.isFinite(current.output)
+    ) {
+      out[currentModel] = {
+        input: current.input,
+        cache_read: current.cache_read,
+        output: current.output,
+        kind: current.kind,
+        source: current.source,
+      };
+    }
+    currentModel = null;
+    current = {};
+  };
+
+  for (const rawLine of yamlText.split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    if (!line.trim() || line.trimStart().startsWith('#')) continue;
+    const topMatch = /^([A-Za-z0-9._:/-]+):\s*$/.exec(line);
+    if (topMatch) {
+      flush();
+      currentModel = topMatch[1];
+      continue;
+    }
+    if (!currentModel) continue;
+    const subMatch = /^\s{2,}(input|cache_read|output|kind|source):\s*(.+)$/.exec(line);
+    if (!subMatch) continue;
+    const [, key, rawVal] = subMatch;
+    const val = rawVal.trim().replace(/^["']|["']$/g, '');
+    if (key === 'input' || key === 'cache_read' || key === 'output') {
+      const num = Number(val);
+      if (Number.isFinite(num) && num >= 0) current[key] = num;
+    } else if (key === 'kind' || key === 'source') {
+      current[key] = val;
+    }
+  }
+  flush();
+  return out;
+}
+
+// Parse benchmark_gen.py's stdout summary line:
+//   gen_id=<id> task_slug=<slug> status=<status> proof_passed=<True|False> advisories=<n>
+export function parseGenerateLogs(logs: string): ParsedGenerateSummary | null {
+  const lines = logs.split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const m = /gen_id=(\S+)\s+task_slug=(\S+)\s+status=(\S+)\s+proof_passed=(True|False)\s+advisories=(\d+)/.exec(line);
+    if (m) {
+      return {
+        genId: m[1],
+        taskSlug: m[2],
+        status: m[3],
+        proofPassed: m[4] === 'True',
+        advisories: Number(m[5]),
+      };
+    }
+  }
+  return null;
+}
+
+// Parse session_intake.py --ingest stdout JSON line.
+export function parseIntakeLogs(logs: string): ParsedIntakeSummary | null {
+  const lines = logs
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .reverse();
+  for (const line of lines) {
+    if (!line.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      if (typeof parsed.example_id === 'string' && typeof parsed.label === 'string') {
+        return {
+          exampleId: parsed.example_id,
+          sourceKind: typeof parsed.source_kind === 'string' ? parsed.source_kind : '',
+          harness: typeof parsed.harness === 'string' ? parsed.harness : null,
+          label: parsed.label,
+          stepCount: typeof parsed.step_count === 'number' ? parsed.step_count : null,
+          volumePath: typeof parsed.volume_path === 'string' ? parsed.volume_path : null,
+          trajectorySha256: typeof parsed.trajectory_sha256 === 'string' ? parsed.trajectory_sha256 : null,
+        };
+      }
+    } catch {
+      // keep scanning
+    }
+  }
+  return null;
+}

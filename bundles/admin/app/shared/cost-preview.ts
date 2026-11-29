@@ -1,0 +1,333 @@
+// Pure TypeScript port of evals/harbor/cap_harbor/cost_preview.py's single-arm preview math (S6b).
+// Pinned to evals/harbor/tests/fixtures/cost-preview-cases.json via cost-preview.test.ts.
+// Rules: "unknown" outranks any number, always with a reason. Never $0, never a hard-coded default cost.
+
+import type { CostPreviewResult, CostTimingPreview } from './benchmark-types';
+
+export const DEFAULT_MIN_TRIALS = 3;
+export const DEFAULT_TIMEOUT_SECONDS = 7200;
+export const TIMEOUT_RISK_FRACTION = 0.8;
+
+export interface PriceEntry {
+  input: number;
+  cache_read: number;
+  output: number;
+  kind?: string;
+  source?: string;
+}
+
+export interface HistoryRow {
+  model?: unknown;
+  suite?: unknown;
+  destination_models?: unknown;
+  reward_valid?: unknown;
+  reward?: unknown;
+  input_tokens?: unknown;
+  cache_tokens?: unknown;
+  output_tokens?: unknown;
+  duration_sec?: unknown;
+  started_at?: unknown;
+  finished_at?: unknown;
+}
+
+export interface PreviewOptions {
+  tasks: number;
+  attempts: number;
+  model: string;
+  prices: Record<string, PriceEntry>;
+  history: HistoryRow[];
+  suite?: string | null;
+  minTrials?: number;
+  nConcurrent?: number | null;
+  timeoutSeconds?: number;
+}
+
+const isFiniteNum = (v: unknown, nonNeg = false): v is number =>
+  typeof v === 'number' && Number.isFinite(v) && (!nonNeg || v >= 0);
+
+const roundTo = (v: number, digits: number): number => {
+  const factor = 10 ** digits;
+  return Math.round((v + Number.EPSILON) * factor) / factor;
+};
+
+const median = (sorted: number[]): number => {
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+};
+
+// Nearest-rank percentile matching Python gate.trial_summary / cost_preview._percentile.
+const percentile = (sorted: number[], pct: number): number =>
+  sorted[Math.max(0, Math.ceil((pct * sorted.length) / 100) - 1)];
+
+function singleDestination(row: HistoryRow): string | null {
+  let raw = row.destination_models;
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw) as unknown;
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(raw) || raw.length !== 1) return null;
+  const dest: unknown = raw[0];
+  return typeof dest === 'string' && dest.trim() ? dest : null;
+}
+
+function durationSec(row: HistoryRow): number | null {
+  if (row.duration_sec !== undefined && row.duration_sec !== null && typeof row.duration_sec !== 'boolean') {
+    const val = Number(row.duration_sec);
+    return Number.isFinite(val) && val >= 0 ? val : null;
+  }
+  if (typeof row.started_at === 'string' && typeof row.finished_at === 'string') {
+    const start = Date.parse(row.started_at);
+    const end = Date.parse(row.finished_at);
+    if (!Number.isNaN(start) && !Number.isNaN(end) && end >= start) return (end - start) / 1000;
+  }
+  return null;
+}
+
+function trialCost(row: HistoryRow, dest: string, prices: Record<string, PriceEntry>): number | null {
+  const entry = prices[dest];
+  if (!entry) return null;
+  const inp = Number(row.input_tokens);
+  const out = Number(row.output_tokens);
+  const cache = row.cache_tokens === null || row.cache_tokens === undefined ? 0 : Number(row.cache_tokens);
+  if (!isFiniteNum(inp, true) || !isFiniteNum(out, true) || !isFiniteNum(cache, true)) return null;
+  return (Math.max(0, inp - cache) * entry.input + cache * entry.cache_read + out * entry.output) / 1_000_000;
+}
+
+function resolvePrimary(cands: Array<{ row: HistoryRow; dest: string }>): {
+  clean: HistoryRow[];
+  primary: string | null;
+  tied: string[];
+} {
+  if (!cands.length) return { clean: [], primary: null, tied: [] };
+  const counts = new Map<string, number>();
+  for (const { dest } of cands) counts.set(dest, (counts.get(dest) ?? 0) + 1);
+  let top = 0;
+  for (const c of counts.values()) if (c > top) top = c;
+  const topDests = [...counts.entries()]
+    .filter(([, c]) => c === top)
+    .map(([d]) => d)
+    .sort();
+  if (topDests.length > 1) return { clean: [], primary: null, tied: topDests };
+  const primary = topDests[0];
+  return { clean: cands.filter((c) => c.dest === primary).map((c) => c.row), primary, tied: [] };
+}
+
+function timingPreview(
+  matched: HistoryRow[],
+  plannedTrials: number,
+  minTrials: number,
+  nConcurrent: number | null,
+  timeoutSeconds: number,
+  blockReason: string
+): CostTimingPreview | null {
+  if (nConcurrent === null) return null;
+  const waves = Math.ceil(plannedTrials / nConcurrent);
+  const durs = matched
+    .map(durationSec)
+    .filter((d): d is number => d !== null)
+    .sort((a, b) => a - b);
+  if (blockReason || durs.length < minTrials) {
+    return {
+      known: false,
+      n_concurrent: nConcurrent,
+      timeout_seconds: timeoutSeconds,
+      waves,
+      per_trial_median_sec: null,
+      per_trial_p75_sec: null,
+      wall_median_sec: null,
+      wall_p75_sec: null,
+      timeout_risk: null,
+      sample_trials: durs.length,
+      display: 'unknown',
+      reason:
+        blockReason ||
+        `insufficient timing history (${durs.length} trial${durs.length === 1 ? '' : 's'}; need at least ${minTrials})`,
+    };
+  }
+  const p50 = median(durs);
+  const p75 = percentile(durs, 75);
+  const wallP50 = roundTo(waves * p50, 1);
+  const wallP75 = roundTo(waves * p75, 1);
+  const risk = waves * p75 > TIMEOUT_RISK_FRACTION * timeoutSeconds;
+  return {
+    known: true,
+    n_concurrent: nConcurrent,
+    timeout_seconds: timeoutSeconds,
+    waves,
+    per_trial_median_sec: roundTo(p50, 1),
+    per_trial_p75_sec: roundTo(p75, 1),
+    wall_median_sec: wallP50,
+    wall_p75_sec: wallP75,
+    timeout_risk: risk,
+    sample_trials: durs.length,
+    display: `${(wallP50 / 60).toFixed(1)} min median / ${(wallP75 / 60).toFixed(1)} min p75 (${waves} waves @ ${nConcurrent} workers)`,
+    reason: risk
+      ? `p75 wall-clock (${(wallP75 / 60).toFixed(1)} min) exceeds ${Math.round(TIMEOUT_RISK_FRACTION * 100)}% of ${Math.round(timeoutSeconds / 60)} min timeout`
+      : '',
+  };
+}
+
+export function previewCost({
+  tasks,
+  attempts,
+  model,
+  prices,
+  history,
+  suite = null,
+  minTrials = DEFAULT_MIN_TRIALS,
+  nConcurrent = null,
+  timeoutSeconds = DEFAULT_TIMEOUT_SECONDS,
+}: PreviewOptions): CostPreviewResult {
+  const m = model.trim();
+  const plannedTrials = tasks * attempts;
+  const byService: Array<{ row: HistoryRow; dest: string }> = [];
+  const byDest: Array<{ row: HistoryRow; dest: string }> = [];
+  for (const row of history) {
+    if (row.reward_valid !== true || !isFiniteNum(row.reward)) continue;
+    const dest = singleDestination(row);
+    if (!dest) continue;
+    if (!isFiniteNum(row.input_tokens, true) || !isFiniteNum(row.output_tokens, true)) continue;
+    if (row.cache_tokens !== null && row.cache_tokens !== undefined && !isFiniteNum(row.cache_tokens, true)) continue;
+    if (row.model === m) byService.push({ row, dest });
+    else if (dest === m) byDest.push({ row, dest });
+  }
+  const cands = byService.length ? byService : byDest;
+
+  let matched: HistoryRow[] = [];
+  let destModel: string | null = null;
+  let scope: CostPreviewResult['history_scope'] = 'insufficient';
+  let scopeReason = '';
+
+  if (cands.length) {
+    let decided = false;
+    if (suite) {
+      const ss = cands.filter((c) => c.row.suite === suite);
+      const r = resolvePrimary(ss);
+      if (r.tied.length && ss.length >= minTrials) {
+        scope = 'ambiguous';
+        scopeReason = `ambiguous destination model for ${m} in suite ${suite}: tied between ${r.tied.join(', ')}`;
+        decided = true;
+      } else if (r.clean.length >= minTrials) {
+        matched = r.clean;
+        destModel = r.primary;
+        scope = 'suite';
+        decided = true;
+      }
+    }
+    if (!decided) {
+      const r = resolvePrimary(cands);
+      if (r.tied.length) {
+        scope = 'ambiguous';
+        scopeReason = `ambiguous destination model for ${m}: tied between ${r.tied.join(', ')}`;
+      } else {
+        matched = r.clean;
+        destModel = r.primary;
+        scope = r.clean.length >= minTrials ? 'model_all_suites' : 'insufficient';
+      }
+    }
+  }
+
+  const timing = timingPreview(matched, plannedTrials, minTrials, nConcurrent, timeoutSeconds, scopeReason);
+  const base = {
+    model: m,
+    destination_model: destModel,
+    suite,
+    tasks,
+    attempts,
+    planned_trials: plannedTrials,
+    sample_trials: matched.length,
+    history_scope: scope,
+    timing,
+  };
+
+  if (scopeReason || matched.length < minTrials || !destModel) {
+    return {
+      ...base,
+      known: false,
+      per_trial_median_usd: null,
+      per_trial_p75_usd: null,
+      estimated_median_usd: null,
+      estimated_p75_usd: null,
+      price_kind: null,
+      price_source: null,
+      display: 'unknown',
+      reason:
+        scopeReason ||
+        `insufficient usage history for ${m} (${matched.length} valid non-fallback trial${matched.length === 1 ? '' : 's'}; need at least ${minTrials})`,
+    };
+  }
+
+  const priceEntry = prices[destModel];
+  if (!priceEntry) {
+    return {
+      ...base,
+      known: false,
+      per_trial_median_usd: null,
+      per_trial_p75_usd: null,
+      estimated_median_usd: null,
+      estimated_p75_usd: null,
+      price_kind: null,
+      price_source: null,
+      display: 'unknown',
+      reason: `${destModel} has no price in prices.yaml`,
+    };
+  }
+
+  const costs = matched
+    .map((r) => trialCost(r, destModel, prices))
+    .filter((c): c is number => c !== null)
+    .sort((a, b) => a - b);
+  if (costs.length < minTrials) {
+    return {
+      ...base,
+      sample_trials: costs.length,
+      known: false,
+      per_trial_median_usd: null,
+      per_trial_p75_usd: null,
+      estimated_median_usd: null,
+      estimated_p75_usd: null,
+      price_kind: priceEntry.kind ?? null,
+      price_source: priceEntry.source ?? null,
+      display: 'unknown',
+      reason: `insufficient priceable trials for ${m} (${costs.length}; need at least ${minTrials})`,
+    };
+  }
+
+  const p50 = median(costs);
+  const p75 = percentile(costs, 75);
+  const estP50 = roundTo(p50 * plannedTrials, 2);
+  const estP75 = roundTo(p75 * plannedTrials, 2);
+  const scopeNote = suite && scope === 'model_all_suites' ? ', cross-suite' : '';
+  return {
+    ...base,
+    sample_trials: costs.length,
+    known: true,
+    per_trial_median_usd: roundTo(p50, 4),
+    per_trial_p75_usd: roundTo(p75, 4),
+    estimated_median_usd: estP50,
+    estimated_p75_usd: estP75,
+    price_kind: priceEntry.kind ?? null,
+    price_source: priceEntry.source ?? null,
+    display: `$${estP50.toFixed(2)} median / $${estP75.toFixed(2)} p75 (${plannedTrials} trials; ${priceEntry.kind ?? 'fitted'} prices, n=${costs.length}${scopeNote})`,
+    reason: '',
+  };
+}
+
+// Canonical deterministic JSON string for server-side cost-preview confirmation digest (independent of key order).
+export function canonicalCostPreviewPayload(p: CostPreviewResult): string {
+  return JSON.stringify({
+    model: p.model,
+    destination_model: p.destination_model,
+    tasks: p.tasks,
+    attempts: p.attempts,
+    known: p.known,
+    sample_trials: p.sample_trials,
+    estimated_median_usd: p.estimated_median_usd,
+    estimated_p75_usd: p.estimated_p75_usd,
+    display: p.display,
+    reason: p.reason,
+  });
+}
