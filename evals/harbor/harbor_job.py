@@ -746,6 +746,8 @@ def main() -> int:
         p.error("--developer-settings is required for claude-code: trials get the developer drop-ins (and their model allowlist)")
     if a.agent == "codex" and not a.codex_model_catalog:
         p.error("--codex-model-catalog is required for codex: trials install the environment's rendered model-catalog.json")
+    if a.agent == "codex" and not a.policy_tier and a.variant != "no-policy-tier":
+        p.error("--policy-tier is required for codex unless --variant no-policy-tier is set")
     if a.variant and not VARIANT.fullmatch(a.variant):
         p.error("--variant takes lowercase letters, digits and ._:@/+- (at most 80 characters)")
     skills = [s.strip() for s in a.skills.split(",") if s.strip()]

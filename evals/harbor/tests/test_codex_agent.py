@@ -437,8 +437,10 @@ def test_plan_arm_for_codex_with_and_without_policy_tier(tmp_path):
 
 
 def test_harbor_job_refuses_codex_without_model_catalog_before_workspace(monkeypatch):
+    tier_dir = REPO / "policies" / "codex" / "standard"
     argv = [
         "harbor_job.py", "--agent", "codex", "--model", "openai/c.cap_gateway.coding_codex",
+        "--policy-tier", str(tier_dir),
         "--code-dir", ".", "--volume", "/tmp/v", "--trial-secret", "c.s.cap_trial_oauth", "--trial-client-id", "app",
     ]
     monkeypatch.setattr(sys, "argv", argv)
@@ -446,6 +448,37 @@ def test_harbor_job_refuses_codex_without_model_catalog_before_workspace(monkeyp
     with pytest.raises(SystemExit) as exc:
         harbor_job.main()
     assert exc.value.code == 2
+
+
+def test_harbor_job_refuses_codex_without_policy_tier_unless_no_policy_tier_variant(monkeypatch, tmp_path):
+    catalog = tmp_path / "model-catalog.json"
+    catalog.write_text('{"models": [{"slug": "c.cap_gateway.coding_codex"}]}\n')
+    base = [
+        "harbor_job.py", "--agent", "codex", "--model", "openai/c.cap_gateway.coding_codex",
+        "--codex-model-catalog", str(catalog), "--code-dir", ".", "--volume", "/tmp/v",
+        "--trial-secret", "c.s.cap_trial_oauth", "--trial-client-id", "app",
+    ]
+    monkeypatch.setattr(sys, "argv", base)
+    monkeypatch.setattr(harbor_job, "WorkspaceClient", lambda *a, **k: pytest.fail("reached the workspace"))
+    with pytest.raises(SystemExit) as exc:
+        harbor_job.main()
+    assert exc.value.code == 2
+
+    # With --variant no-policy-tier, the refusal guard passes and proceeds to WorkspaceClient.
+    reached = []
+
+    class _StopAtWorkspace(RuntimeError):
+        pass
+
+    def _stop(*_a, **_k):
+        reached.append(True)
+        raise _StopAtWorkspace
+
+    monkeypatch.setattr(sys, "argv", base + ["--variant", "no-policy-tier"])
+    monkeypatch.setattr(harbor_job, "WorkspaceClient", _stop)
+    with pytest.raises(_StopAtWorkspace):
+        harbor_job.main()
+    assert reached == [True]
 
 
 # ---- results.py Codex model_mismatches --------------------------------------
