@@ -852,10 +852,6 @@ resources:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 2
       permissions:
-        - level: CAN_MANAGE
-          service_principal_name: ${var.ci_application_id}
-        - level: CAN_VIEW
-          service_principal_name: ${var.eval_application_id}
         - level: CAN_MANAGE_RUN
           group_name: cap-benchmark-runners-${var.environment}
       parameters:
@@ -915,10 +911,6 @@ resources:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 2
       permissions:
-        - level: CAN_MANAGE
-          service_principal_name: ${var.ci_application_id}
-        - level: CAN_VIEW
-          service_principal_name: ${var.eval_application_id}
         - level: CAN_MANAGE_RUN
           group_name: cap-benchmark-runners-${var.environment}
       parameters:
