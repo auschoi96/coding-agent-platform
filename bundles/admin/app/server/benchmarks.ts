@@ -1,0 +1,634 @@
+// Benchmark Wizard routes (S6b): upload or pick example sessions, normalize via cap-benchmark-intake,
+// preview generation cost with server-recomputed digest confirmation, start cap-benchmark-generate, and watch run status.
+//
+// Identity & grant boundaries:
+// - Raw uploads use OBO PUT ONLY (`files.files` scope via getExecutionContext().client.config.authenticate(headers) + global fetch,
+//   Content-Type: application/octet-stream, raw binary body, NEVER logging or returning auth headers). Zero volume grants on cap-admin's SP.
+// - Never uses `files.files` GET or DELETE (M17 Part 4 check left GET/DELETE inconclusive; reads go through OBO SQL and Jobs get-output).
+// - `created_by` comes strictly from verified OBO identity (SELECT current_user(), fallback x-forwarded-email), never client input.
+// - Starting and watching cap-benchmark-intake / cap-benchmark-generate runs uses cap-admin's SP (CAN_MANAGE_RUN via
+//   cap-benchmark-runners-<env>, S6a), strictly scoped to those two Job names only.
+
+import { randomBytes } from 'node:crypto';
+import type { Readable } from 'node:stream';
+import { getExecutionContext } from '@databricks/appkit';
+import type { Application, Request, Response } from 'express';
+import {
+  MAX_UPLOAD_BYTES,
+  MODEL_NAME_RE,
+  PLAIN_CATALOG_RE,
+  RUN_ID_RE,
+  csrfProblem,
+  parseGenerateLogs,
+  parseIntakeLogs,
+  parsePricesYaml,
+  previewDigestOf,
+  stagingVolumePath,
+  validateGenerateInput,
+  validateIngestInput,
+  validateUploadInput,
+  verifyPreviewDigest,
+} from './benchmark-logic';
+import { runParams, runState } from './change-binding';
+import { errorMessage, type KitEnv } from './kit';
+import { previewCost, type HistoryRow, type PriceEntry } from '../shared/cost-preview';
+import type {
+  BenchmarkExample,
+  BenchmarkExamplesResponse,
+  BenchmarkRunStatusResponse,
+  BenchmarkRunView,
+  CostPreviewResponse,
+  WorkspaceSessionOption,
+  WorkspaceSessionsResponse,
+} from '../shared/benchmark-types';
+
+type Json = Record<string, unknown>;
+type AsUser = <T>(req: Request, fn: () => Promise<T>) => Promise<T>;
+type Method = 'GET' | 'POST';
+
+const INTAKE_JOB_NAME = 'cap-benchmark-intake';
+const GENERATE_JOB_NAME = 'cap-benchmark-generate';
+const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
+const ENV_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
+
+const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
+const text = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '');
+const nullableText = (v: unknown): string | null => {
+  const s = text(v).trim();
+  return s ? s : null;
+};
+const nullableNum = (v: unknown): number | null => {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
+
+export class Refused extends Error {
+  constructor(
+    message: string,
+    readonly status = 409,
+    readonly details?: Record<string, unknown>
+  ) {
+    super(message);
+  }
+}
+
+async function call(method: Method, path: string, query?: Record<string, string>, payload?: unknown): Promise<unknown> {
+  return getExecutionContext().client.apiClient.request({
+    path,
+    method,
+    headers: new Headers({ 'Content-Type': 'application/json' }),
+    raw: false,
+    query,
+    payload,
+  });
+}
+
+async function sql(warehouse: string, statement: string, params: Record<string, string> = {}): Promise<string[][]> {
+  const parameters = Object.entries(params).map(([name, value]) => ({ name, value, type: 'STRING' }));
+  let r = (await call('POST', '/api/2.0/sql/statements', undefined, {
+    warehouse_id: warehouse,
+    statement,
+    parameters,
+    wait_timeout: '30s',
+  })) as Json;
+  for (let i = 0; i < 20; i++) {
+    const status = isObj(r.status) ? r.status : {};
+    const state = text(status.state);
+    if (state === 'SUCCEEDED') {
+      const result = isObj(r.result) ? r.result : {};
+      return (Array.isArray(result.data_array) ? result.data_array : []) as string[][];
+    }
+    if (state !== 'PENDING' && state !== 'RUNNING') {
+      const error = isObj(status.error) ? status.error : {};
+      throw new Error(
+        `a statement ${state.toLowerCase() || 'failed'}: ${text(error.error_code)} ${text(error.message).split('\n')[0]}`.slice(
+          0,
+          300
+        )
+      );
+    }
+    await new Promise((ok) => setTimeout(ok, 2000));
+    r = (await call('GET', `/api/2.0/sql/statements/${text(r.statement_id)}`)) as Json;
+  }
+  throw new Error('a statement took over a minute: try again');
+}
+
+// Streams raw binary upload bytes with a strict byte ceiling so oversized bodies are rejected with 413 without unbounded buffering.
+export async function readRawBody(
+  req: Readable & { body?: unknown; header?: (name: string) => string | undefined },
+  maxBytes: number = MAX_UPLOAD_BYTES
+): Promise<Buffer> {
+  const declaredLen = req.header?.('content-length');
+  if (declaredLen !== undefined) {
+    const parsed = Number(declaredLen);
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      throw new Refused(`upload exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit (${parsed} bytes)`, 413);
+    }
+  }
+  if (Buffer.isBuffer(req.body)) {
+    if (req.body.length > maxBytes) {
+      throw new Refused(
+        `upload exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit (${req.body.length} bytes)`,
+        413
+      );
+    }
+    return req.body;
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const rawChunk of req) {
+    const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array | string);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Refused(`upload exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit`, 413);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total);
+}
+
+// OBO Files API PUT using the user's execution-context authenticator and global fetch (SDK's apiClient JSON.stringifies Buffers).
+// Never logs or returns Authorization headers.
+export async function putVolumeFileAsUser(options: {
+  workspaceUrl: string;
+  volumePath: string;
+  catalog: string;
+  body: Buffer;
+  authenticate: (headers: Headers) => Promise<void> | void;
+  fetchImpl?: typeof fetch;
+}): Promise<void> {
+  const base = options.workspaceUrl.replace(/\/+$/, '');
+  if (!base.startsWith('https://') && !base.startsWith('http://')) {
+    throw new Refused('workspace URL is not configured for volume upload', 500);
+  }
+  const headers = new Headers({ 'Content-Type': 'application/octet-stream' });
+  await options.authenticate(headers);
+  const encodedPath = options.volumePath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  const url = `${base}/api/2.0/fs/files${encodedPath}?overwrite=true`;
+  const doFetch = options.fetchImpl ?? fetch;
+  const resp = await doFetch(url, {
+    method: 'PUT',
+    headers,
+    body: new Uint8Array(options.body),
+  });
+  if (resp.status === 403) {
+    throw new Refused(
+      `permission denied writing to ${options.volumePath}: your account needs WRITE_VOLUME on ${options.catalog}.cap_evals.benchmark_sessions`,
+      403
+    );
+  }
+  if (!resp.ok) {
+    throw new Refused(
+      `staging upload failed (HTTP ${resp.status}) for ${options.volumePath}`,
+      resp.status >= 400 && resp.status < 500 ? resp.status : 502
+    );
+  }
+}
+
+function toBenchmarkExample(row: string[]): BenchmarkExample {
+  return {
+    exampleId: text(row[0]),
+    sourceKind: text(row[1]),
+    harness: nullableText(row[2]),
+    label: text(row[3]),
+    suiteGoal: nullableText(row[4]),
+    workType: nullableText(row[5]),
+    notes: nullableText(row[6]),
+    volumePath: text(row[7]),
+    stepCount: nullableNum(row[8]),
+    createdAt: text(row[9]),
+    createdBy: nullableText(row[10]),
+    adoptedAt: nullableText(row[11]),
+    retentionExpiresAt: nullableText(row[12]),
+  };
+}
+
+function toHistoryRow(row: string[]): HistoryRow {
+  return {
+    model: nullableText(row[0]),
+    suite: nullableText(row[1]),
+    destination_models: row[2] ?? null,
+    reward_valid: row[3] === 'true' || row[3] === '1',
+    reward: nullableNum(row[4]),
+    input_tokens: nullableNum(row[5]),
+    cache_tokens: nullableNum(row[6]),
+    output_tokens: nullableNum(row[7]),
+    started_at: nullableText(row[8]),
+    finished_at: nullableText(row[9]),
+  };
+}
+
+function toRunView(r: Json, job: 'intake' | 'generate'): BenchmarkRunView {
+  const [state, result] = runState(r);
+  return {
+    run: Number(r.run_id),
+    job,
+    state,
+    result,
+    url: typeof r.run_page_url === 'string' ? r.run_page_url : null,
+    startedAt: typeof r.start_time === 'number' ? r.start_time : null,
+    params: runParams(r),
+  };
+}
+
+export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv & { warehouse: string }): void {
+  const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.warehouse !== '';
+  const examplesTable = `${env.catalog}.cap_evals.benchmark_examples`;
+  const usageView = `${env.catalog}.cap_evals.harbor_trial_usage`;
+  const turnsView = `${env.catalog}.cap_traces.agent_turns`;
+  const reviewTable = `${env.catalog}.cap_evals.session_review`;
+
+  const send = async (res: Response, fn: () => Promise<unknown>) => {
+    try {
+      if (!ready) {
+        throw new Refused('the app has no catalog or warehouse in its config: redeploy it from the kit', 500);
+      }
+      res.json(await fn());
+    } catch (e) {
+      if (e instanceof Refused) {
+        res.status(e.status).json({ error: e.message, ...(e.details ?? {}) });
+      } else {
+        res.status(502).json({ error: errorMessage(e) });
+      }
+    }
+  };
+
+  // ---- as the signed-in user (OBO) ----
+  const currentUser = async (req: Request): Promise<string | null> => {
+    try {
+      const rows = await sql(env.warehouse, 'SELECT current_user()');
+      const who = nullableText(rows[0]?.[0]);
+      if (who) return who;
+    } catch {
+      // Fall back to forwarded identity header if warehouse lookup fails.
+    }
+    return nullableText(req.header('x-forwarded-email'));
+  };
+
+  const loadPricesAsUser = async (): Promise<Record<string, PriceEntry>> => {
+    if (!ENV_NAME_RE.test(env.target)) return {};
+    const pricesPath = `/Volumes/${env.catalog}/cap_ops/releases/config/${env.target}/evals/harbor/envs/${env.target}/prices.yaml`;
+    try {
+      const rows = await sql(
+        env.warehouse,
+        `SELECT value FROM read_files('${pricesPath}', format => 'text', wholeText => true) LIMIT 1`
+      );
+      const raw = rows[0]?.[0];
+      return typeof raw === 'string' && raw.trim() ? parsePricesYaml(raw) : {};
+    } catch {
+      // Fail closed: missing or unreadable prices.yaml produces "unknown", never $0.
+      return {};
+    }
+  };
+
+  const computeCostPreview = async (
+    req: Request,
+    opts: { model: string; suite: string | null; tasks: number; attempts: number }
+  ): Promise<CostPreviewResponse> => {
+    const [historyRows, prices] = await asUser(req, async () => {
+      const rows = await sql(
+        env.warehouse,
+        'SELECT model, suite, to_json(destination_models), CAST(reward_valid AS STRING), CAST(reward AS STRING), ' +
+          'CAST(input_tokens AS STRING), CAST(cache_tokens AS STRING), CAST(output_tokens AS STRING), ' +
+          'CAST(started_at AS STRING), CAST(finished_at AS STRING) ' +
+          'FROM IDENTIFIER(:tbl) WHERE reward_valid = true AND reward IS NOT NULL ORDER BY finished_at DESC LIMIT 500',
+        { tbl: usageView }
+      ).catch(() => [] as string[][]);
+      const p = await loadPricesAsUser();
+      return [rows.map(toHistoryRow), p] as const;
+    });
+    const preview = previewCost({
+      tasks: opts.tasks,
+      attempts: opts.attempts,
+      model: opts.model,
+      prices,
+      history: historyRows,
+      suite: opts.suite,
+      nConcurrent: 1,
+      timeoutSeconds: 3600,
+    });
+    return { preview, previewDigest: previewDigestOf(preview) };
+  };
+
+  // ---- as the app's service principal (CAN_MANAGE_RUN on cap-benchmark-intake / cap-benchmark-generate only) ----
+  const findJobId = async (jobName: string): Promise<number> => {
+    const listed = (await call('GET', '/api/2.2/jobs/list', { name: jobName })) as Json;
+    const matches = (Array.isArray(listed.jobs) ? listed.jobs : []).filter(
+      (j) => isObj(j) && isObj(j.settings) && j.settings.name === jobName && typeof j.job_id === 'number'
+    ) as Json[];
+    if (matches.length !== 1) {
+      throw new Refused(
+        `expected 1 Job named ${jobName} accessible to cap-admin, found ${matches.length}: ensure bundles/evals is deployed and cap-benchmark-runners-${env.target} has CAN_MANAGE_RUN`,
+        503
+      );
+    }
+    return Number(matches[0].job_id);
+  };
+
+  const listJobRuns = async (jobId: number, job: 'intake' | 'generate'): Promise<BenchmarkRunView[]> => {
+    const listed = (await call('GET', '/api/2.2/jobs/runs/list', {
+      job_id: String(jobId),
+      limit: '15',
+      expand_tasks: 'false',
+    })) as Json;
+    return (Array.isArray(listed.runs) ? listed.runs : []).filter(isObj).map((r) => toRunView(r, job));
+  };
+
+  const runNow = async (jobId: number, params: Record<string, string>): Promise<number> => {
+    const r = (await call('POST', '/api/2.2/jobs/run-now', undefined, {
+      job_id: jobId,
+      job_parameters: params,
+    })) as Json;
+    return Number(r.run_id);
+  };
+
+  // ---- Routes ----
+
+  app.get('/api/cc/benchmarks/examples', (req, res) =>
+    send(res, async (): Promise<BenchmarkExamplesResponse> => {
+      const problems: string[] = [];
+      const [me, examples] = await asUser(req, async () => {
+        const who = await currentUser(req);
+        let rows: BenchmarkExample[] = [];
+        try {
+          const raw = await sql(
+            env.warehouse,
+            'SELECT example_id, source_kind, harness, label, suite_goal, work_type, notes, volume_path, ' +
+              'CAST(step_count AS STRING), CAST(created_at AS STRING), created_by, ' +
+              'CAST(adopted_at AS STRING), CAST(retention_expires_at AS STRING) ' +
+              'FROM IDENTIFIER(:tbl) WHERE active = true ORDER BY created_at DESC LIMIT 200',
+            { tbl: examplesTable }
+          );
+          rows = raw.map(toBenchmarkExample);
+        } catch (e) {
+          problems.push(`Could not read ${examplesTable}: ${errorMessage(e)}`);
+        }
+        return [who, rows] as const;
+      });
+
+      let runs: BenchmarkRunView[] = [];
+      try {
+        const [intakeId, genId] = await Promise.all([findJobId(INTAKE_JOB_NAME), findJobId(GENERATE_JOB_NAME)]);
+        const [intakeRuns, genRuns] = await Promise.all([
+          listJobRuns(intakeId, 'intake'),
+          listJobRuns(genId, 'generate'),
+        ]);
+        runs = [...intakeRuns, ...genRuns].sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0)).slice(0, 25);
+      } catch (e) {
+        problems.push(errorMessage(e));
+      }
+
+      return {
+        user: me,
+        examples,
+        runs,
+        problem: problems.length ? problems.join(' | ') : null,
+      };
+    })
+  );
+
+  app.get('/api/cc/benchmarks/sessions', (req, res) =>
+    send(res, async (): Promise<WorkspaceSessionsResponse> => {
+      const sessions: WorkspaceSessionOption[] = [];
+      const notes: string[] = [];
+
+      await asUser(req, async () => {
+        try {
+          const rows = await sql(
+            env.warehouse,
+            'SELECT client_session_id, max(coding_agent), max(destination_model), CAST(count(*) AS STRING), CAST(max(time) AS STRING) ' +
+              'FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL GROUP BY client_session_id ORDER BY max(time) DESC LIMIT 40',
+            { tbl: turnsView }
+          );
+          for (const r of rows) {
+            const sid = nullableText(r[0]);
+            if (!sid) continue;
+            sessions.push({
+              sourceKind: 'agent_turns',
+              sessionId: sid,
+              codingAgent: nullableText(r[1]),
+              model: nullableText(r[2]),
+              turns: nullableNum(r[3]),
+              lastTime: nullableText(r[4]),
+            });
+          }
+        } catch {
+          notes.push(
+            `Transcript turns (${turnsView}) unavailable: requires membership in transcript_readers and tracing enabled.`
+          );
+        }
+
+        try {
+          const rows = await sql(
+            env.warehouse,
+            "SELECT get_json_object(inputs, '$.session_id') AS sid, " +
+              "max(get_json_object(inputs, '$.coding_agent')), max(get_json_object(inputs, '$.model')), CAST(count(*) AS STRING) " +
+              "FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') IS NOT NULL GROUP BY 1 LIMIT 40",
+            { tbl: reviewTable }
+          );
+          for (const r of rows) {
+            const sid = nullableText(r[0]);
+            if (!sid) continue;
+            sessions.push({
+              sourceKind: 'session_review',
+              sessionId: sid,
+              codingAgent: nullableText(r[1]),
+              model: nullableText(r[2]),
+              turns: nullableNum(r[3]),
+              lastTime: null,
+            });
+          }
+        } catch {
+          notes.push(`Session review (${reviewTable}) unavailable: requires membership in session_reviewers.`);
+        }
+      });
+
+      return { sessions, notes };
+    })
+  );
+
+  app.get('/api/cc/benchmarks/cost-preview', (req, res) =>
+    send(res, async (): Promise<CostPreviewResponse> => {
+      const model = typeof req.query.model === 'string' ? req.query.model.trim() : '';
+      if (!MODEL_NAME_RE.test(model)) {
+        throw new Refused('model query parameter must be a valid provider/model identifier', 400);
+      }
+      const suite = typeof req.query.suite === 'string' && req.query.suite.trim() ? req.query.suite.trim() : null;
+      const tasksRaw = req.query.tasks === undefined ? 1 : Number(req.query.tasks);
+      const attemptsRaw = req.query.attempts === undefined ? 1 : Number(req.query.attempts);
+      if (!Number.isInteger(tasksRaw) || tasksRaw < 1 || tasksRaw > 50) {
+        throw new Refused('tasks must be an integer between 1 and 50', 400);
+      }
+      if (!Number.isInteger(attemptsRaw) || attemptsRaw < 1 || attemptsRaw > 20) {
+        throw new Refused('attempts must be an integer between 1 and 20', 400);
+      }
+      return computeCostPreview(req, { model, suite, tasks: tasksRaw, attempts: attemptsRaw });
+    })
+  );
+
+  // Raw file upload -> OBO PUT to _staging/<example_id>/ -> immediate cap-benchmark-intake run-now.
+  app.post('/api/cc/benchmarks/upload', (req, res) =>
+    send(res, async () => {
+      const csrf = csrfProblem(req.header('x-cc-action'), 'upload');
+      if (csrf) throw new Refused(csrf, 400);
+      const body = await readRawBody(req, MAX_UPLOAD_BYTES);
+      const checked = validateUploadInput({
+        actionHeader: req.header('x-cc-action'),
+        exampleId: req.query.example_id,
+        sourceKind: req.query.source_kind,
+        label: req.query.label,
+        workType: req.query.work_type,
+        suiteGoal: req.query.suite_goal,
+        notes: req.query.notes,
+        body,
+      });
+      if (!checked.ok) throw new Refused(checked.error, checked.status);
+      const v = checked.value;
+      const stagePath = stagingVolumePath(env.catalog, v.exampleId, v.sourceKind);
+
+      const createdBy = await asUser(req, async () => {
+        const who = await currentUser(req);
+        if (!who) throw new Refused('cannot determine signed-in user identity for upload', 401);
+        const cfg = getExecutionContext().client.config;
+        await putVolumeFileAsUser({
+          workspaceUrl: env.workspaceUrl,
+          volumePath: stagePath,
+          catalog: env.catalog,
+          body: v.body,
+          authenticate: (headers) => cfg.authenticate(headers),
+        });
+        return who;
+      });
+
+      const jobId = await findJobId(INTAKE_JOB_NAME);
+      const run = await runNow(jobId, {
+        example_id: v.exampleId,
+        source_kind: v.sourceKind,
+        label: v.label,
+        source_session_id: '',
+        work_type: v.workType,
+        suite_goal: v.suiteGoal,
+        notes: v.notes,
+        created_by: createdBy,
+      });
+      return { run, exampleId: v.exampleId, stagingPath: stagePath };
+    })
+  );
+
+  // Workspace session ingest (agent_turns or session_review) -> cap-benchmark-intake run-now.
+  app.post('/api/cc/benchmarks/ingest', (req, res) =>
+    send(res, async () => {
+      if (req.is('application/json') === false) throw new Refused('Content-Type must be application/json', 400);
+      const checked = validateIngestInput(req.header('x-cc-action'), isObj(req.body) ? req.body : {});
+      if (!checked.ok) throw new Refused(checked.error, checked.status);
+      const v = checked.value;
+
+      const createdBy = await asUser(req, async () => {
+        const who = await currentUser(req);
+        if (!who) throw new Refused('cannot determine signed-in user identity for ingest', 401);
+        return who;
+      });
+
+      const jobId = await findJobId(INTAKE_JOB_NAME);
+      const run = await runNow(jobId, {
+        example_id: v.exampleId,
+        source_kind: v.sourceKind,
+        label: v.label,
+        source_session_id: v.sourceSessionId,
+        work_type: v.workType,
+        suite_goal: v.suiteGoal,
+        notes: v.notes,
+        created_by: createdBy,
+      });
+      return { run, exampleId: v.exampleId };
+    })
+  );
+
+  // Generate & 3-point prove: recomputes cost preview server-side and refuses 409 if previewDigest changed.
+  app.post('/api/cc/benchmarks/generate', (req, res) =>
+    send(res, async () => {
+      if (req.is('application/json') === false) throw new Refused('Content-Type must be application/json', 400);
+      const checked = validateGenerateInput(req.header('x-cc-action'), isObj(req.body) ? req.body : {});
+      if (!checked.ok) throw new Refused(checked.error, checked.status);
+      const v = checked.value;
+
+      const refreshed = await computeCostPreview(req, { model: v.model, suite: null, tasks: 1, attempts: 1 });
+      const mismatch = verifyPreviewDigest(v.previewDigest, refreshed.preview);
+      if (mismatch) {
+        throw new Refused(mismatch.error, mismatch.status, {
+          preview: refreshed.preview,
+          previewDigest: refreshed.previewDigest,
+        });
+      }
+
+      const genId = `gen-${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`;
+      const jobId = await findJobId(GENERATE_JOB_NAME);
+      const run = await runNow(jobId, {
+        primary_example_id: v.primaryExampleId,
+        example_ids: v.exampleIds.join(','),
+        gen_id: genId,
+        task_slug: v.taskSlug,
+        model: v.model,
+        work_type: v.workType,
+        suite_goal: v.suiteGoal,
+      });
+      return {
+        run,
+        genId,
+        taskSlug: v.taskSlug,
+        primaryExampleId: v.primaryExampleId,
+        preview: refreshed.preview,
+        previewDigest: refreshed.previewDigest,
+      };
+    })
+  );
+
+  // Scoped run watcher: refuses any run that does not belong to cap-benchmark-intake or cap-benchmark-generate.
+  app.get('/api/cc/benchmarks/runs/:run', (req, res) =>
+    send(res, async (): Promise<BenchmarkRunStatusResponse> => {
+      const runId = String(req.params.run ?? '');
+      if (!RUN_ID_RE.test(runId)) throw new Refused('invalid run id', 400);
+      const [intakeId, genId] = await Promise.all([findJobId(INTAKE_JOB_NAME), findJobId(GENERATE_JOB_NAME)]);
+      const run = (await call('GET', '/api/2.2/jobs/runs/get', { run_id: runId })) as Json;
+      const job: 'intake' | 'generate' | null =
+        run.job_id === intakeId ? 'intake' : run.job_id === genId ? 'generate' : null;
+      if (!job) {
+        throw new Refused(`run ${runId} does not belong to ${INTAKE_JOB_NAME} or ${GENERATE_JOB_NAME}`, 404);
+      }
+
+      const [state, result] = runState(run);
+      const url = typeof run.run_page_url === 'string' ? run.run_page_url : null;
+      const tasks = Array.isArray(run.tasks) ? run.tasks : [];
+      const taskRun = isObj(tasks[0]) && typeof tasks[0].run_id === 'number' ? tasks[0].run_id : null;
+      const done = !ACTIVE_STATES.includes(state) && taskRun !== null;
+
+      let intakeSummary = null;
+      let generateSummary = null;
+      let error: string | null = null;
+      if (done) {
+        const output = (await call('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(taskRun) })) as Json;
+        const logs = typeof output.logs === 'string' ? output.logs : '';
+        if (job === 'intake') intakeSummary = parseIntakeLogs(logs);
+        else generateSummary = parseGenerateLogs(logs);
+        if (result !== 'SUCCESS') {
+          const outErr = typeof output.error === 'string' ? output.error.split('\n')[0].slice(0, 260) : null;
+          error = outErr || `run ended with ${result ?? state}`;
+        }
+      }
+      return {
+        run: Number(runId),
+        job,
+        state,
+        result,
+        url,
+        intakeSummary,
+        generateSummary,
+        error,
+      };
+    })
+  );
+}

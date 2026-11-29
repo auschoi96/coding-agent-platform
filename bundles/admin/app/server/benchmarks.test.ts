@@ -1,0 +1,363 @@
+import { Readable } from 'node:stream';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  MAX_UPLOAD_BYTES,
+  csrfProblem,
+  parseGenerateLogs,
+  parseIntakeLogs,
+  parsePricesYaml,
+  previewDigestOf,
+  stagingVolumePath,
+  validateGenerateInput,
+  validateIngestInput,
+  validateUploadInput,
+  verifyPreviewDigest,
+} from './benchmark-logic';
+import { Refused, putVolumeFileAsUser, readRawBody } from './benchmarks';
+import { previewCost } from '../shared/cost-preview';
+
+const SAMPLE_HISTORY = [
+  {
+    model: 'anthropic/cat.cap_gateway.coding_default',
+    suite: 'calibrated',
+    destination_models: ['synthetic-model-a'],
+    reward_valid: true,
+    reward: 1,
+    input_tokens: 100_000,
+    cache_tokens: 50_000,
+    output_tokens: 10_000,
+    duration_sec: 120,
+  },
+  {
+    model: 'anthropic/cat.cap_gateway.coding_default',
+    suite: 'calibrated',
+    destination_models: ['synthetic-model-a'],
+    reward_valid: true,
+    reward: 1,
+    input_tokens: 120_000,
+    cache_tokens: 60_000,
+    output_tokens: 12_000,
+    duration_sec: 150,
+  },
+  {
+    model: 'anthropic/cat.cap_gateway.coding_default',
+    suite: 'calibrated',
+    destination_models: ['synthetic-model-a'],
+    reward_valid: true,
+    reward: 0,
+    input_tokens: 90_000,
+    cache_tokens: 40_000,
+    output_tokens: 9_000,
+    duration_sec: 110,
+  },
+];
+
+// Synthetic test rates matching evals/harbor/tests/fixtures/cost-preview-cases.json (never vendor list prices).
+const SAMPLE_PRICES = {
+  'synthetic-model-a': { input: 2.0, cache_read: 0.2, output: 10.0, kind: 'fitted', source: 'synthetic-fixture' },
+};
+
+describe('S6b CSRF and upload validation (size cap, slugs, staging path)', () => {
+  it('enforces exact X-CC-Action header', () => {
+    expect(csrfProblem(undefined, 'upload')).toMatch(/X-CC-Action/);
+    expect(csrfProblem('generate', 'upload')).toMatch(/X-CC-Action/);
+    expect(csrfProblem('upload', 'upload')).toBeNull();
+  });
+
+  it('accepts an upload at exact MAX_UPLOAD_BYTES (10 MiB) and rejects 1 byte over with 413', () => {
+    const exact = Buffer.alloc(MAX_UPLOAD_BYTES, 0x61);
+    const ok = validateUploadInput({
+      actionHeader: 'upload',
+      exampleId: 'sess_01-a',
+      sourceKind: 'claude_code',
+      label: 'good',
+      workType: 'bug-fix',
+      suiteGoal: 'Catch migration bug',
+      notes: 'Worked cleanly',
+      body: exact,
+    });
+    expect(ok.ok).toBe(true);
+
+    const over = Buffer.alloc(MAX_UPLOAD_BYTES + 1, 0x61);
+    const rejected = validateUploadInput({
+      actionHeader: 'upload',
+      exampleId: 'sess_01-a',
+      sourceKind: 'claude_code',
+      label: 'good',
+      workType: '',
+      suiteGoal: '',
+      notes: '',
+      body: over,
+    });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) {
+      expect(rejected.status).toBe(413);
+      expect(rejected.error).toMatch(/10 MiB/);
+    }
+  });
+
+  it('rejects empty upload body with 400', () => {
+    const res = validateUploadInput({
+      actionHeader: 'upload',
+      exampleId: 'sess_01',
+      sourceKind: 'codex',
+      label: 'bad',
+      workType: '',
+      suiteGoal: '',
+      notes: '',
+      body: Buffer.alloc(0),
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.status).toBe(400);
+  });
+
+  it('rejects path-traversal, slash, and uppercase example_id values', () => {
+    for (const bad of ['../etc', 'a/b', 'UPPER', '-leading', '', 'a'.repeat(65)]) {
+      const res = validateUploadInput({
+        actionHeader: 'upload',
+        exampleId: bad,
+        sourceKind: 'mlflow',
+        label: 'good',
+        workType: '',
+        suiteGoal: '',
+        notes: '',
+        body: Buffer.from('{}'),
+      });
+      expect(res.ok).toBe(false);
+      expect(() => stagingVolumePath('example_cat', bad, 'mlflow')).toThrow();
+    }
+  });
+
+  it('maps staging filename to trace.json for mlflow and session.jsonl for claude_code/codex', () => {
+    expect(stagingVolumePath('example_cat', 'ex_1', 'claude_code')).toBe(
+      '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl'
+    );
+    expect(stagingVolumePath('example_cat', 'ex_1', 'codex')).toBe(
+      '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl'
+    );
+    expect(stagingVolumePath('example_cat', 'ex_1', 'mlflow')).toBe(
+      '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/trace.json'
+    );
+  });
+
+  it('streams raw body and fails fast with 413 when Content-Length, pre-buffered body, or stream exceeds limit', async () => {
+    const declaredOver = Object.assign(Readable.from([Buffer.from('ok')]), {
+      header: (name: string) => (name.toLowerCase() === 'content-length' ? String(MAX_UPLOAD_BYTES + 10) : undefined),
+    });
+    await expect(readRawBody(declaredOver, MAX_UPLOAD_BYTES)).rejects.toMatchObject({ status: 413 });
+
+    const bufferedOver = Object.assign(Readable.from([]), { body: Buffer.alloc(101, 0x62) });
+    await expect(readRawBody(bufferedOver, 100)).rejects.toMatchObject({ status: 413 });
+
+    const bufferedOk = Object.assign(Readable.from([]), { body: Buffer.from('buffered') });
+    expect((await readRawBody(bufferedOk, 100)).toString('utf8')).toBe('buffered');
+
+    const streamOver = Readable.from([Buffer.alloc(60, 0x78), Buffer.alloc(60, 0x78)]);
+    await expect(readRawBody(streamOver, 100)).rejects.toMatchObject({ status: 413 });
+
+    const streamOk = Readable.from([Buffer.from('hello '), Buffer.from('world')]);
+    const out = await readRawBody(streamOk, 100);
+    expect(out.toString('utf8')).toBe('hello world');
+  });
+});
+
+describe('S6b OBO PUT volume upload helper', () => {
+  it('sends PUT with application/octet-stream, raw binary body, overwrite=true, and user Authorization header', async () => {
+    const rawBytes = Buffer.from('{"type":"user","text":"fix bug"}\n', 'utf8');
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
+    const authToken = 'Bearer dapi_test_obo_secret_do_not_leak';
+
+    await putVolumeFileAsUser({
+      workspaceUrl: 'https://example.cloud.databricks.com/',
+      volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl',
+      catalog: 'example_cat',
+      body: rawBytes,
+      authenticate: (headers) => {
+        headers.set('Authorization', authToken);
+      },
+      fetchImpl: mockFetch,
+    });
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    const [url, init] = mockFetch.mock.calls[0];
+    expect(url).toBe(
+      'https://example.cloud.databricks.com/api/2.0/fs/files/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl?overwrite=true'
+    );
+    expect(init?.method).toBe('PUT');
+    const sentHeaders = init?.headers as Headers;
+    expect(sentHeaders.get('Content-Type')).toBe('application/octet-stream');
+    expect(sentHeaders.get('Authorization')).toBe(authToken);
+    expect(init?.body).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(init?.body as Uint8Array).equals(rawBytes)).toBe(true);
+  });
+
+  it('surfaces a clean 403 WRITE_VOLUME hint without ever leaking the Authorization header', async () => {
+    const authToken = 'Bearer super_secret_token_value_12345';
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response('Forbidden', { status: 403 }));
+
+    let caught: unknown = null;
+    try {
+      await putVolumeFileAsUser({
+        workspaceUrl: 'https://example.cloud.databricks.com',
+        volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_2/session.jsonl',
+        catalog: 'example_cat',
+        body: Buffer.from('test'),
+        authenticate: (headers) => {
+          headers.set('Authorization', authToken);
+        },
+        fetchImpl: mockFetch,
+      });
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(Refused);
+    const err = caught as Refused;
+    expect(err.status).toBe(403);
+    expect(err.message).toContain('WRITE_VOLUME');
+    expect(err.message).toContain('example_cat.cap_evals.benchmark_sessions');
+    expect(err.message).not.toContain(authToken);
+    expect(err.message).not.toContain('super_secret_token');
+  });
+});
+
+describe('S6b ingest & generate confirmation digest guards', () => {
+  it('validates workspace ingest and never accepts a client-supplied created_by field', () => {
+    const ok = validateIngestInput('ingest', {
+      exampleId: 'ws_sess_1',
+      sourceKind: 'agent_turns',
+      sourceSessionId: 'sess-abc-123',
+      label: 'partly',
+      workType: 'sql',
+      suiteGoal: 'Test join logic',
+      notes: 'Missed null check',
+      created_by: 'spoofed@evil.invalid',
+    });
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect('created_by' in ok.value).toBe(false);
+      expect('createdBy' in ok.value).toBe(false);
+    }
+
+    const badKind = validateIngestInput('ingest', {
+      exampleId: 'ws_sess_1',
+      sourceKind: 'claude_code',
+      sourceSessionId: 'sess-abc-123',
+      label: 'good',
+    });
+    expect(badKind.ok).toBe(false);
+  });
+
+  it('refuses generate when confirmed !== true (400) or when previewDigest drifts (409)', () => {
+    const previewA = previewCost({
+      tasks: 1,
+      attempts: 1,
+      model: 'anthropic/cat.cap_gateway.coding_default',
+      prices: SAMPLE_PRICES,
+      history: SAMPLE_HISTORY,
+    });
+    const digestA = previewDigestOf(previewA);
+
+    const unconfirmed = validateGenerateInput('generate', {
+      confirmed: false,
+      previewDigest: digestA,
+      primaryExampleId: 'ex_1',
+      exampleIds: ['ex_1'],
+      taskSlug: 'fix-bug-1',
+      model: 'anthropic/cat.cap_gateway.coding_default',
+    });
+    expect(unconfirmed.ok).toBe(false);
+    if (!unconfirmed.ok) expect(unconfirmed.status).toBe(400);
+
+    const valid = validateGenerateInput('generate', {
+      confirmed: true,
+      previewDigest: digestA,
+      primaryExampleId: 'ex_1',
+      exampleIds: ['ex_2'],
+      taskSlug: 'fix-bug-1',
+      model: 'anthropic/cat.cap_gateway.coding_default',
+    });
+    expect(valid.ok).toBe(true);
+    if (valid.ok) expect(valid.value.exampleIds).toEqual(['ex_1', 'ex_2']);
+
+    expect(verifyPreviewDigest(digestA, previewA)).toBeNull();
+
+    const previewDrifted = previewCost({
+      tasks: 1,
+      attempts: 1,
+      model: 'anthropic/cat.cap_gateway.coding_default',
+      prices: {},
+      history: SAMPLE_HISTORY,
+    });
+    const conflict = verifyPreviewDigest(digestA, previewDrifted);
+    expect(conflict).not.toBeNull();
+    expect(conflict?.status).toBe(409);
+    expect(conflict?.error).toContain('cost preview changed');
+  });
+});
+
+describe('S6b YAML pricing and Job log parsers', () => {
+  it('parses valid plain prices.yaml and ignores incomplete or commented entries', () => {
+    const yaml = `
+# Synthetic environment fitted prices (never vendor list prices)
+synthetic-model-a:
+  input: 2.5
+  cache_read: 0.25
+  output: 12.5
+  kind: fitted
+  source: "synthetic fixture"
+
+incomplete-model:
+  input: 1.0
+  output: 2.0
+`;
+    const parsed = parsePricesYaml(yaml);
+    expect(Object.keys(parsed)).toEqual(['synthetic-model-a']);
+    expect(parsed['synthetic-model-a']).toEqual({
+      input: 2.5,
+      cache_read: 0.25,
+      output: 12.5,
+      kind: 'fitted',
+      source: 'synthetic fixture',
+    });
+  });
+
+  it('parses benchmark_gen.py stdout summary line', () => {
+    const logs = [
+      'Running harbor generation...',
+      'gen_id=gen-abc123 task_slug=fix-null-check status=passed proof_passed=True advisories=2',
+    ].join('\n');
+    expect(parseGenerateLogs(logs)).toEqual({
+      genId: 'gen-abc123',
+      taskSlug: 'fix-null-check',
+      status: 'passed',
+      proofPassed: true,
+      advisories: 2,
+    });
+    expect(parseGenerateLogs('no summary here')).toBeNull();
+  });
+
+  it('parses session_intake.py --ingest stdout JSON summary', () => {
+    const logs = [
+      'Starting intake...',
+      JSON.stringify({
+        example_id: 'ex_01',
+        source_kind: 'claude_code',
+        harness: 'claude-code',
+        label: 'good',
+        step_count: 14,
+        volume_path: '/Volumes/cat/cap_evals/benchmark_sessions/ex_01',
+        trajectory_sha256: 'a'.repeat(64),
+      }),
+    ].join('\n');
+    expect(parseIntakeLogs(logs)).toEqual({
+      exampleId: 'ex_01',
+      sourceKind: 'claude_code',
+      harness: 'claude-code',
+      label: 'good',
+      stepCount: 14,
+      volumePath: '/Volumes/cat/cap_evals/benchmark_sessions/ex_01',
+      trajectorySha256: 'a'.repeat(64),
+    });
+  });
+});

@@ -32,6 +32,7 @@ import {
   Layers,
   LayoutDashboard,
   Rocket,
+  Sparkles,
   Users,
   type LucideIcon,
 } from 'lucide-react';
@@ -46,6 +47,7 @@ import { FleetPage } from './pages/Fleet';
 import { ChangesPage } from './pages/Changes';
 import { ChangeSetsPage } from './pages/ChangeSets';
 import { ChangeSetPage } from './pages/ChangeSet';
+import { BenchmarksPage } from './pages/Benchmarks';
 
 interface NavPage {
   path: string;
@@ -61,6 +63,7 @@ const PAGES: NavPage[] = [
   { path: '/models', label: 'Models & access', group: 'Monitor', icon: Cpu, element: <ModelsPage /> },
   { path: '/fleet', label: 'Fleet', group: 'Monitor', icon: Users, element: <FleetPage /> },
   { path: '/change-sets', label: 'Change sets', group: 'Operate', icon: GitPullRequest, element: <ChangeSetsPage /> },
+  { path: '/benchmarks', label: 'Benchmarks', group: 'Operate', icon: Sparkles, element: <BenchmarksPage /> },
   { path: '/deployments', label: 'Deployments', group: 'Operate', icon: Rocket, element: <DeploymentsPage /> },
   { path: '/changes', label: 'Changes', group: 'Operate', icon: History, element: <ChangesPage /> },
 ];

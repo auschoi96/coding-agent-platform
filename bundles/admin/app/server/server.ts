@@ -14,6 +14,7 @@ import {
 } from './kit';
 import type { ServicesResponse } from '../shared/cc-types';
 import { registerChanges } from './changes';
+import { registerBenchmarks } from './benchmarks';
 
 const env = kitEnv();
 
@@ -106,6 +107,7 @@ createApp({
       // read-only grants come from infra/terraform/workspace (admin_app_name); only admins can open the app (CAN_USE).
       app.get('/api/cc/model-services', (_req, res) => send(res, kitServices));
       registerChanges(app, asUser, { ...env, warehouse: process.env.DATABRICKS_WAREHOUSE_ID ?? '' }); // M7: plan, approve, apply
+      registerBenchmarks(app, asUser, { ...env, warehouse: process.env.DATABRICKS_WAREHOUSE_ID ?? '' }); // S6b: benchmark wizard
     });
   },
 }).catch(console.error);

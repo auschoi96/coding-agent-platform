@@ -11,11 +11,13 @@ resources:
         started: true
       # What the signed-in admin's token may reach. An app's user token can't get the Unity Catalog, Jobs, MLflow, dashboards or SCIM
       # APIs (not valid app scopes, M11 spike 2026-11-11), so everything else is read through SQL. ai-gateway has no read-only form;
-      # the app only reads the coding-agent config.
+      # the app only reads the coding-agent config. files.files is used strictly for OBO PUT uploads to cap_evals.benchmark_sessions/_staging
+      # (S6b; no volume grants on cap-admin's SP).
       user_api_scopes:
         - sql
         - ai-gateway
         - workspace.workspace:read
+        - files.files
       config:
         # DATABRICKS_WAREHOUSE_ID isn't an app resource: that would add the app's service principal to the warehouse's permissions,
         # which bundles/core manages, so core's next plan would remove it. The app's service principal runs no queries; every query
