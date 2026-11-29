@@ -1,9 +1,10 @@
-import type { ReactNode } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import {
   Alert,
   AlertDescription,
   AlertTitle,
   Badge,
+  Button,
   Card,
   CardContent,
   CardDescription,
@@ -16,47 +17,252 @@ import {
   EmptyTitle,
   Skeleton,
 } from '@databricks/appkit-ui/react';
+import { AlertCircle, Check, Moon, Sun } from 'lucide-react';
+import { useTheme } from 'next-themes';
 import { cn } from '@/lib/utils';
 import type { Tone } from '@/lib/format';
 
 const toneClass: Record<Tone, string> = {
-  good: 'bg-success text-success-foreground border-transparent',
-  bad: 'bg-destructive text-destructive-foreground border-transparent',
-  warn: 'bg-warning text-warning-foreground border-transparent',
-  neutral: '',
+  good: 'bg-success/12 text-success border-success/30 hover:bg-success/15',
+  bad: 'bg-destructive/12 text-destructive border-destructive/30 hover:bg-destructive/15',
+  warn: 'bg-warning/15 text-warning-foreground border-warning/35 hover:bg-warning/20',
+  neutral: 'bg-secondary text-secondary-foreground border-border',
 };
 
 export function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
   return (
-    <Badge variant={tone === 'neutral' ? 'outline' : 'default'} className={cn('whitespace-nowrap', toneClass[tone])}>
+    <Badge
+      variant="outline"
+      className={cn(
+        'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 font-medium whitespace-nowrap',
+        toneClass[tone]
+      )}
+    >
+      {tone !== 'neutral' && <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />}
       {children}
     </Badge>
   );
 }
+
+export function PageHeader({
+  title,
+  badge,
+  description,
+  actions,
+}: {
+  title: ReactNode;
+  badge?: ReactNode;
+  description?: ReactNode;
+  actions?: ReactNode;
+}) {
+  return (
+    <div className="flex flex-wrap items-end justify-between gap-4 pb-1">
+      <div className="min-w-0 space-y-1">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">{title}</h1>
+          {badge}
+        </div>
+        {description && <p className="text-sm text-muted-foreground break-words">{description}</p>}
+      </div>
+      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+    </div>
+  );
+}
+
+const iconToneClass: Record<Tone | 'primary', string> = {
+  good: 'bg-success/12 text-success',
+  bad: 'bg-destructive/12 text-destructive',
+  warn: 'bg-warning/15 text-warning-foreground',
+  neutral: 'bg-muted text-muted-foreground',
+  primary: 'bg-primary/12 text-primary',
+};
 
 // A card whose title states the point, with the data's source and lag in the footer.
 export function Panel({
   title,
   description,
   source,
+  icon,
+  iconTone = 'neutral',
+  action,
+  flush = false,
   className,
   children,
 }: {
   title: string;
   description?: ReactNode;
   source: ReactNode;
+  icon?: ReactNode;
+  iconTone?: Tone | 'primary';
+  action?: ReactNode;
+  flush?: boolean;
   className?: string;
   children: ReactNode;
 }) {
   return (
-    <Card className={cn('flex flex-col min-w-0', className)}>
-      <CardHeader>
-        <CardTitle className="text-base">{title}</CardTitle>
-        {description && <CardDescription>{description}</CardDescription>}
+    <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-hidden shadow-xs', className)}>
+      <CardHeader className="flex flex-row items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
+        <div className="min-w-0 space-y-0.5">
+          <CardTitle className="text-sm font-semibold tracking-tight">{title}</CardTitle>
+          {description && <CardDescription className="text-xs leading-relaxed">{description}</CardDescription>}
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          {action}
+          {icon && (
+            <span
+              className={cn(
+                'inline-flex size-7 shrink-0 items-center justify-center rounded-md [&_svg]:size-4',
+                iconToneClass[iconTone]
+              )}
+              aria-hidden="true"
+            >
+              {icon}
+            </span>
+          )}
+        </div>
       </CardHeader>
-      <CardContent className="flex-1 min-w-0">{children}</CardContent>
-      <CardFooter className="text-xs text-muted-foreground">Source: {source}</CardFooter>
+      <CardContent className={cn('flex-1 min-w-0', flush ? 'p-0' : 'px-4 py-3.5')}>{children}</CardContent>
+      <CardFooter className="border-t border-border/60 bg-muted/35 px-4 py-2 text-[11px] text-muted-foreground">
+        <span className="truncate">Source: {source}</span>
+      </CardFooter>
     </Card>
+  );
+}
+
+export function KpiCard({
+  label,
+  value,
+  badge,
+  sub,
+  icon,
+  iconTone = 'neutral',
+  source,
+  className,
+}: {
+  label: string;
+  value: ReactNode;
+  badge?: ReactNode;
+  sub?: ReactNode;
+  icon?: ReactNode;
+  iconTone?: Tone | 'primary';
+  source: ReactNode;
+  className?: string;
+}) {
+  return (
+    <Card className={cn('flex flex-col min-w-0 gap-0 py-0 overflow-hidden shadow-xs', className)}>
+      <CardContent className="flex-1 px-4 pt-3.5 pb-3">
+        <div className="flex items-center justify-between gap-2 mb-2">
+          <span className="text-xs font-medium text-muted-foreground">{label}</span>
+          {icon && (
+            <span
+              className={cn(
+                'inline-flex size-7 shrink-0 items-center justify-center rounded-md [&_svg]:size-4',
+                iconToneClass[iconTone]
+              )}
+              aria-hidden="true"
+            >
+              {icon}
+            </span>
+          )}
+        </div>
+        <div className="flex flex-wrap items-baseline gap-2 mb-1">
+          <span className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">{value}</span>
+          {badge}
+        </div>
+        {sub && <div className="text-xs text-muted-foreground truncate">{sub}</div>}
+      </CardContent>
+      <CardFooter className="border-t border-border/60 bg-muted/35 px-4 py-1.5 text-[11px] text-muted-foreground">
+        <span className="truncate">Source: {source}</span>
+      </CardFooter>
+    </Card>
+  );
+}
+
+export interface StepperStep {
+  id: string;
+  label: string;
+  sub?: ReactNode;
+  state: 'done' | 'active' | 'pending' | 'warn' | 'error';
+}
+
+export function Stepper({ steps, className }: { steps: StepperStep[]; className?: string }) {
+  return (
+    <Card className={cn('py-0 shadow-xs overflow-x-auto', className)}>
+      <CardContent className="px-5 py-3.5">
+        <ol className="flex items-center min-w-[560px]">
+          {steps.map((step, idx) => {
+            const isLast = idx === steps.length - 1;
+            const lineDone = step.state === 'done';
+            return (
+              <Fragment key={step.id}>
+                <li className="flex items-center gap-2.5 shrink-0">
+                  <span
+                    className={cn(
+                      'inline-flex size-7 shrink-0 items-center justify-center rounded-full border-2 text-xs font-semibold',
+                      step.state === 'done' && 'border-success bg-success text-success-foreground',
+                      step.state === 'active' &&
+                        'border-primary bg-primary text-primary-foreground ring-4 ring-primary/15',
+                      step.state === 'warn' &&
+                        'border-warning bg-warning/15 text-warning-foreground ring-4 ring-warning/15',
+                      step.state === 'error' &&
+                        'border-destructive bg-destructive text-destructive-foreground ring-4 ring-destructive/15',
+                      step.state === 'pending' && 'border-border bg-card text-muted-foreground'
+                    )}
+                  >
+                    {step.state === 'done' ? (
+                      <Check className="size-3.5" strokeWidth={2.5} />
+                    ) : step.state === 'error' ? (
+                      <AlertCircle className="size-3.5" />
+                    ) : (
+                      idx + 1
+                    )}
+                  </span>
+                  <div className="leading-tight">
+                    <div
+                      className={cn(
+                        'text-xs font-semibold',
+                        step.state === 'active' && 'text-primary',
+                        step.state === 'error' && 'text-destructive',
+                        step.state === 'warn' && 'text-warning-foreground',
+                        (step.state === 'done' || step.state === 'pending') && 'text-foreground'
+                      )}
+                    >
+                      {idx + 1}. {step.label}
+                    </div>
+                    {step.sub && <div className="text-[11px] text-muted-foreground mt-0.5">{step.sub}</div>}
+                  </div>
+                </li>
+                {!isLast && (
+                  <li
+                    aria-hidden="true"
+                    className={cn('mx-3.5 h-0.5 flex-1 rounded-full', lineDone ? 'bg-success' : 'bg-border')}
+                  />
+                )}
+              </Fragment>
+            );
+          })}
+        </ol>
+      </CardContent>
+    </Card>
+  );
+}
+
+export function ThemeToggle() {
+  const { resolvedTheme, setTheme } = useTheme();
+  const isDark = resolvedTheme === 'dark';
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="icon"
+      className="size-8"
+      aria-label={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+      title={isDark ? 'Switch to light theme' : 'Switch to dark theme'}
+      onClick={() => setTheme(isDark ? 'light' : 'dark')}
+    >
+      <Sun className="size-4 hidden dark:block" />
+      <Moon className="size-4 block dark:hidden" />
+    </Button>
   );
 }
 
@@ -119,12 +325,12 @@ export function DataState<T>({
 
 export function Stat({ label, value, sub, tone }: { label: string; value: ReactNode; sub?: ReactNode; tone?: Tone }) {
   return (
-    <div className="space-y-1">
-      <div className="text-xs text-muted-foreground">{label}</div>
-      <div className="text-xl font-semibold tabular-nums">
+    <div className="rounded-lg border border-border/60 bg-muted/35 px-3 py-2.5 space-y-1">
+      <div className="text-[11px] font-medium text-muted-foreground">{label}</div>
+      <div className="text-xl font-semibold tracking-tight tabular-nums">
         {tone ? <StatusBadge tone={tone}>{value}</StatusBadge> : value}
       </div>
-      {sub && <div className="text-xs text-muted-foreground">{sub}</div>}
+      {sub && <div className="text-[11px] text-muted-foreground break-words">{sub}</div>}
     </div>
   );
 }
