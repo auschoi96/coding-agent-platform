@@ -362,17 +362,15 @@ resources:
       email_notifications: *on_failure_email
       description: >-
         Codex counterpart of cap-harbor-regression: Harbor runs a suite with Codex through the kit gateway's Codex route and the org service
-        coding_codex, one Databricks Sandbox per trial, with the published config's MCP servers and skills. Trials export no live traces.
-        The kit's Codex policy tier is not installed,
-        because Harbor always starts Codex in bypass mode, which the tier refuses (gap 47). On default-image sandboxes Codex uses the
-        platform's own provider, whose fixed User-Agent misreports the Codex version in the usage rows, and gets its Genie MCP server.
+        coding_codex, one Databricks Sandbox per trial (created as cap-trial), with the published config's MCP servers and skills. Trials
+        export no live traces and carry no static cap-eval credentials: CapCodexAgent installs pinned @openai/codex under /opt/cap-codex
+        (bypassing any default-image ucode shim) and reads /run/lakebox/databrickscfg at call time via /etc/codex/managed_config.toml
+        (model_providers.cap_gateway.auth and MCP http_headers_helper), under the kit's Codex standard tier (/etc/codex/requirements.toml
+        with --sandbox workspace-write and approval_policy=never) and rendered /etc/codex/model-catalog.json.
         Results are rows in cap_evals.harbor_trials (gateway usage joined in cap_evals.harbor_trial_usage) and an MLflow run in the eval
         experiment; Harbor's own telemetry and Codex's analytics are off. Excluded trials are re-run once, the integrity task scans each trajectory
         (see cap-harbor-regression), and the gate task tags the MLflow run with its verdict against the baseline and records it in cap_evals.harbor_gate_results (see cap-harbor-regression).
-        Paused: no nightly schedule and no runs after a change, until trials can run with the kit's Codex config. On default-image Sandboxes
-        the platform's managed Codex config outranks the kit's (gap 64), and Harbor starts Codex in bypass mode (gap 47), so Codex trials
-        measure the platform's setup, not yours. Its route would also carry cap-eval's credential into the Sandbox, so the harbor task
-        refuses Codex and the run fails at once until M16 Phase 6.
+        Runs on demand only (no nightly schedule and no cap-evals-on-change trigger until opted in).
       run_as:
         service_principal_name: ${var.eval_application_id}
       # Up to 3 runs at once, so a manual run doesn't make a change run queue (queue time counts against the harbor task's timeout)
@@ -391,7 +389,7 @@ resources:
           default: "4"
         - name: baseline_run_ids
           default: ""
-        # Empty: while Codex evals are paused, cap-evals-on-change doesn't start this Job.
+        # Empty: cap-harbor-codex stays manual-only until opted in to cap-evals-on-change.
         - name: change_ref
           default: ""
         # As in cap-harbor-regression.
@@ -480,6 +478,11 @@ resources:
               - ${var.trial_secret}
               - --trial-client-id
               - ${var.trial_application_id}
+              # Trials install the rendered model catalog and Codex standard tier published to the clients volume (clients.tf).
+              - --codex-model-catalog
+              - /Volumes/${var.catalog}/cap_gateway/clients/policies/codex/${var.environment}/model-catalog.json
+              - --policy-tier
+              - /Volumes/${var.catalog}/cap_gateway/clients/policies/codex/standard
               - --run-id
               - job-{{job.run_id}}
               - --volume

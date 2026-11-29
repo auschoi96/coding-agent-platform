@@ -246,21 +246,38 @@ def _seconds(phase: TimingInfo | None) -> float | None:
     return (phase.finished_at - phase.started_at).total_seconds()
 
 
+def codex_model(trial_dir: Path) -> str | None:
+    """The model recorded in a Codex rollout's first turn_context event, or None if absent."""
+    for rollout in sorted(trial_dir.glob("agent/sessions/*/*/*/rollout-*.jsonl")):
+        if not rollout.is_file():
+            continue
+        for line in rollout.read_text(errors="replace").splitlines():
+            if not line.startswith("{") or '"turn_context"' not in line:
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get("type") == "turn_context" and isinstance(payload := ev.get("payload"), dict):
+                if model := payload.get("model"):
+                    return str(model)
+    return None
+
+
 def init_model(trial_dir: Path) -> str | None:
-    """The model in a Claude Code trial's stream-json init line (agent/claude-code.txt), None without one (another harness, or refused
-    before its init line). Agent text inside stream-json is escaped, so it can't pose as the init line, though an agent with write access
-    to the file could change it: a guard, not proof (the gateway's rows by service are).
+    """The model in a Claude Code trial's stream-json init line (agent/claude-code.txt) or a Codex rollout's turn_context,
+    None without one (another harness, or refused before its first turn). A guard, not proof (the gateway's rows by service are).
     """
     log = trial_dir / "agent" / "claude-code.txt"
-    if not log.is_file():
+    if log.is_file():
+        for line in log.read_text(errors="replace").splitlines():
+            if line.startswith("{") and '"subtype":"init"' in line.replace(" ", ""):
+                try:
+                    return json.loads(line).get("model")
+                except ValueError:
+                    return None
         return None
-    for line in log.read_text(errors="replace").splitlines():
-        if line.startswith("{") and '"subtype":"init"' in line.replace(" ", ""):
-            try:
-                return json.loads(line).get("model")
-            except ValueError:
-                return None
-    return None
+    return codex_model(trial_dir)
 
 
 def model_mismatches(run_dir: Path) -> list[str]:
