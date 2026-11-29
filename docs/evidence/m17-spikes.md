@@ -188,3 +188,43 @@ plan and apply?
 4. the table dropped, the volume deleted, then `cap_scratch_m17` deleted.
 
 4a's install is untouched.
+
+## M7's `files.files` in a volume: can the signed-in user's token write where the app's own principal can't? (2026-11-29, `harness-sandbox-test`)
+**The question** (agy's S6b, through the owner): with `files.files` in an app's user scopes, can a route call the Files API as the
+signed-in user, inside AppKit's `asUser`, and write a file into a volume the app's service principal holds no grant on? The answer
+decides whether S6b's upload needs a volume grant for cap-admin's principal.
+
+**The setup** (all scratch, deleted afterwards): schema `cap_scratch_m17` and volume `scratch_vol`, made through the API (never SQL,
+which sets the schema's owner property); a throwaway AppKit app `cap-scratch-files` (cap-admin's tracked files from main, plus one
+route file, never committed), user scopes `sql` and `files.files`; the app's service principal with no grant on the schema or the
+volume (read back: none). The admin made the volume and holds catalog MANAGE. The route PUTs `obo-check.txt` (7 bytes, `obo-ok`), GETs
+it, DELETEs it and GETs it again, once as the app's own principal (outside `asUser`) and once inside `asUser`. It returns status codes
+and the first line of an error, never a header or a token.
+
+**The result:**
+| Call | The signed-in user (`asUser`) | The app's own principal |
+|---|---|---|
+| PUT | **204** | **403** |
+| GET | 400 | 400 |
+| DELETE | 400 | 400 |
+| GET after DELETE | 400 | 400 |
+
+- **What it answers:** the user's token, with `files.files` in the app's user scopes, writes a file into a volume the app's principal
+  has no grant on, and the same call as the principal is refused. S6b's upload needs no volume grant for cap-admin's principal.
+- **What it doesn't answer:** GET and DELETE as the user. Their 400s aren't permission refusals (those are 403 or 404): the route
+  appended `?overwrite=true` to every call, and only PUT takes it. Read back as the admin through the CLI, on the file the user's PUT
+  left: a GET with it answers "Unexpected query parameters: overwrite", and a GET without it returns the file's bytes. The volume's
+  listing showed the file at 7 bytes, exactly what the route sent. The app's log held only the route's truncated line ("{"), not the
+  body, so the CLI read is the evidence for the cause. GET and DELETE as the user stay untested: the route was fixed locally and
+  not redeployed.
+- **Caveat:** the admin made the volume and holds catalog MANAGE. So this shows the mechanism (the user's own token writes, and the
+  app's principal is refused), not that every admin can write to a given volume.
+
+**Two defects in the first draft of the route (agy's snippet), for S6b's builder:**
+1. The SDK client's option is `payload`, not `body` (`api-client.d.ts`).
+2. A `payload` that isn't the SDK's own `ReadableStream` is `JSON.stringify`'d (`api-client.js:170-176`), so a `Buffer` goes up as
+   JSON text. The route used the user's `Authorization` from `getExecutionContext().client.config.authenticate(headers)` and the
+   global `fetch` instead, which sends real bytes. Put `?overwrite=true` on the PUT only.
+
+**Cleanup**, each read back as gone: the app, its folder in the admin's home, its service principal, the volume and the schema (the
+file went with the volume).
