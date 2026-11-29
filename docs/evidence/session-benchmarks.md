@@ -140,3 +140,30 @@ Observed live in dev on `2026-11-28` via `SHOW GRANTS ON TABLE austin_choi_codin
   - `nop` (`998096317617358`, task `502650484158842`, `255 s`, `SUCCESS`, trial `pii-detection__cinLQ82`): `{"reward": 0.0, "integrity": 1.0, "recall": 0.0, "precision": 0.0, "f1": 0.0, "pass_fraction": 0.0}` (`0` errors, `0` tokens).
   - **Scratch cleanup:** Deleted `/Workspace/Users/6928a414-d702-4592-8a7a-d52d0b5cbae7/scratch/s3b-proof/` (`databricks workspace delete --recursive`) and verified empty immediately after both runs finished; removed local `/tmp/s3b-scratch-dist`.
 - **Mutation & static checks:** `8/8` `verify_pii.py` mutants killed (`M1_skip_tamper`, `M2_skip_findings_match`, `M3_relax_recall`, `M4_relax_precision`, `M5_skip_heldout`, `M6_ignore_dupes`, `M7_skip_scan_text`, `M8_skip_luhn`), `harbor lint evals/kit-tests/tasks/examples/pii-detection` clean, `ruff 0.15.0` clean; clean-env local gate recorded on the exact PR head.
+
+---
+
+## S3c — Report-Only `card.process` & Calibration Alignment in `gate.py` (2026-11-29)
+
+### Design & Guardrails
+- **Bounded per-trial `labels["tools_used"]` (`evals/harbor/cap_harbor/results.py`):**
+  - Records sorted distinct tool `function_name`s called in each trial's ATIF `agent/trajectory.json` into the existing `harbor_trials.labels` MAP column (`tools_used`), with **zero Terraform/schema changes** and per-trial dict isolation.
+  - Strictly bounded at **`TOOLS_USED_MAX_NAMES = 50` names OR `TOOLS_USED_MAX_BYTES = 2048` UTF-8 bytes, whichever comes first**, appending a `,+N more` marker when truncated (sanitizing commas and lone UTF-16 surrogates so recording never crashes).
+  - Omitted completely (`"tools_used"` key absent) for `oracle`, `nop`, missing/malformed trajectories, and zero-tool-call trials.
+  - Added `--print-only` mode to `results.py` (requires `--table` unless `--print-only`; reads volume trials without creating a Spark session or writing any rows).
+- **Report-only `card.process` & `report["process"]` (`evals/harbor/gate.py`; `load_accepted` untouched):**
+  - Zero new Job parameters or bundle variables.
+  - `load_suite_task_metadata(code_dir, suite)` reads optional S3a `[metadata]` (`session_label`, `expected_tools`, `expected_mcp_servers`, `token_budget_p90`) from local tasks strictly contained inside `evals/` (running `cap_harbor.plain_yaml.problems(text)` before `yaml.safe_load` per PR-10c, checking `suite_path`, `task_dir`, and resolved `task.toml` symlinks, and guarding `.resolve()` and reads against symlink loops, NUL bytes, non-UTF-8 bytes, and malformed YAML/TOML so optional metadata never fails a gate run).
+  - `process_summary()` emits **one report-only card line (`card.process`)** plus structured detail in `gate/report.json["process"]`:
+    - Missing `--code-dir`: `card.process = "not read: no code dir"`, never an error.
+    - Non-plain-YAML suite: `card.process = "not read: suite isn't plain YAML"`, changing nothing else.
+    - No S3a metadata in suite (e.g., `calibrated.yaml`, `cap-kit.yaml`, `regression.yaml`): `card.process = "none"`.
+    - Active signals: `expected_tools` (backwards-compatible `not recorded` for older trials lacking `tools_used`), `expected_mcp_servers` (matches `mcp__<server>__<tool>` handling `__` in server names, with `(configured)` fallback to `harbor_trials.mcp_servers` when `tools_used` is absent), `token_budget_p90` (nearest-rank p90 of `input_tokens + output_tokens`), and `session_label` calibration alignment (`good` `0/k` → `under_specified`; `bad` `k/k` → `already_solved`; `partly` / `1..k-1` → `aligned`).
+
+### Verification (Zero Tokens)
+- **Live read-only proof on real volume trajectories (`cap-s3c-results-print-only-proof`, `run_id: 1026274646325320`, task `959643203442124`, `237 s`, `SUCCESS`, `run_as` `cap-eval`, `--print-only`, zero `--table` / zero writes):**
+  - `job-679563736152564` (30 real Claude Code trials read; nothing written): all 30/30 got sorted distinct `labels["tools_used"]` (e.g. `canary-release-anchor__XZHrtVA`: `Bash,Grep,Read,TaskStop,ToolSearch`; `pr-188__63yiYHp`: `Bash,Edit,Glob,Grep,Read`; `pr-184__fVh76rv`: `Bash,Edit,Grep,Read`; `pr-225__x5X3whE`: `Bash,bash`; `pr-228__gJJwTyk`: `Bash`).
+  - `scratch-s3b-oracle` (1 real `oracle` trial read; nothing written): `pii-detection__YqTyuA2` (`harness: oracle`) → `has_tools_used: false, tools_used: null` (key omitted).
+  - **Scratch cleanup:** Deleted `/Workspace/Users/78e2dd54-eb45-43ba-9ca2-4fe3f8ec7bf2/.bundle/cap-evals/dev/scratch-s3c-proof` (`databricks workspace delete --recursive`) and verified gone immediately after; removed local `/tmp/s3c-scratch-dist`.
+- **Widened invariance & unit tests (`evals/harbor/tests/test_gate_process.py`):** 2-arm end-to-end test confirms that with and without all 4 S3a metadata fields (even when every expectation is violated), every other `card.*` label, every other column of both `harbor_gate_results` rows, all MLflow tags & metrics, `gate/comparison.md`, `gate/comparison.json` (including provisional pick), and `gate/report.json` (except `process`, `profile`, `card.process`) are byte-for-byte identical.
+- **Mutation & static checks:** `15/15` mutants killed (`M1_cap_names_off`, `M2_cap_bytes_off`, `M3_drop_more_marker`, `M4_record_empty_tools`, `M5_metric_tools_off`, `M6_metric_mcp_off`, `M7_metric_budget_off`, `M8_metric_calibration_off`, `M9_none_always`, `M10_real_when_none`, `M11_no_code_dir_off`, `M12_p90_strict_lt`, `M13_skip_toml_symlink_check`, `M14_mcp_empty_tool_suffix`, `M15_skip_plain_yaml_check`); `ruff 0.15.0` clean; clean-env local checks recorded on the exact PR head.
