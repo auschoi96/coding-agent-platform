@@ -35,6 +35,9 @@ ATIF_SCHEMA_VERSION = "ATIF-v1.7"
 SOURCE_KINDS = ("claude_code", "codex", "mlflow", "agent_turns", "session_review")
 LABELS = ("good", "bad", "partly")
 RETENTION_DAYS = 30
+STAGING_DIR_NAME = "_staging"
+STAGING_MAX_AGE_HOURS = 24
+MAX_STAGING_BYTES = 10 * 1024 * 1024
 EXAMPLE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TABLE_NAME_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2}$")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -83,7 +86,12 @@ def _str_or_empty(val: Any) -> str:
 
 
 def _redact(text: str) -> str:
-    """Lazy import so `cap_kit_evals.run()` can execute this script for retention without `evals/harbor` on `sys.path`."""
+    """Lazy import so `cap_kit_evals.run()` can execute this script without `evals/harbor` on `sys.path`."""
+    import sys
+
+    harbor_dir = str(Path(__file__).resolve().parent.parent)
+    if harbor_dir not in sys.path:
+        sys.path.insert(0, harbor_dir)
     from cap_harbor.integrity import redact
 
     return redact(text)
@@ -528,6 +536,234 @@ def _row_dict(row: Any) -> dict[str, Any]:
     return {k: getattr(row, k) for k in ("example_id", "active", "retention_expires_at") if hasattr(row, k)}
 
 
+def staging_dir(volume_root: Path, example_id: str) -> Path:
+    """Resolve `<volume_root>/_staging/<example_id>` while rejecting traversal and symlinks."""
+    validate_example_id(example_id)
+    raw_root = Path(volume_root)
+    if raw_root.is_symlink():
+        raise ValueError(f"volume_root must not be a symlink: {raw_root}")
+    root = raw_root.resolve()
+    staging_root = root / STAGING_DIR_NAME
+    if staging_root.is_symlink():
+        raise ValueError(f"staging root must not be a symlink: {staging_root}")
+    target = staging_root / example_id
+    if target.is_symlink():
+        raise ValueError(f"staging path must not be a symlink: {target}")
+    resolved = target.resolve()
+    if resolved != target or resolved.parent != staging_root.resolve() or resolved.name != example_id:
+        raise ValueError(f"staging path escapes staging root: {target}")
+    return target
+
+
+def _raise_stage_walk_error(err: OSError) -> None:
+    raise ValueError(f"unreadable staging directory: {err.filename or err}") from None
+
+
+def _pick_single_staged_file(stage: Path, suffix_hint: str) -> Path:
+    import os
+
+    if stage.is_symlink() or not stage.is_dir():
+        raise ValueError(f"staging directory not found: {stage}")
+    files: list[Path] = []
+    total = 0
+    for top, dirs, names in os.walk(stage, followlinks=False, onerror=_raise_stage_walk_error):
+        top_path = Path(top)
+        for d in sorted(dirs):
+            if (top_path / d).is_symlink():
+                raise ValueError(f"symlink not allowed in staging directory: {top_path / d}")
+        for name in sorted(names):
+            item = top_path / name
+            if item.is_symlink():
+                raise ValueError(f"symlink not allowed in staging directory: {item}")
+            if not item.is_file():
+                raise ValueError(f"non-regular file not allowed in staging directory: {item}")
+            total += item.stat().st_size
+            if total > MAX_STAGING_BYTES:
+                raise ValueError(f"staged upload exceeds {MAX_STAGING_BYTES} bytes")
+            files.append(item)
+    if not files:
+        raise ValueError(f"no staged session files found in {stage}")
+    if suffix_hint == "mlflow":
+        if len(files) != 1:
+            raise ValueError(f"mlflow staging expects exactly 1 JSON file, found {len(files)}")
+        return files[0]
+    return files[0] if len(files) == 1 else stage
+
+
+def sweep_stale_staging(
+    volume_root: Path,
+    *,
+    max_age_hours: int = STAGING_MAX_AGE_HOURS,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> list[str]:
+    """Delete orphaned `<volume_root>/_staging/<example_id>/` directories older than `max_age_hours`."""
+    if isinstance(max_age_hours, bool) or not isinstance(max_age_hours, int) or max_age_hours < 1:
+        raise ValueError(f"max_age_hours must be a positive integer, got {max_age_hours!r}")
+    raw_root = Path(volume_root)
+    if raw_root.is_symlink():
+        raise ValueError(f"volume_root must not be a symlink: {raw_root}")
+    root = raw_root.resolve()
+    staging_root = root / STAGING_DIR_NAME
+    if staging_root.is_symlink():
+        raise ValueError(f"staging root must not be a symlink: {staging_root}")
+    if not staging_root.exists():
+        return []
+    if not staging_root.is_dir():
+        raise ValueError(f"expected staging directory, found non-directory: {staging_root}")
+
+    cutoff = _utc_now(now) - timedelta(hours=max_age_hours)
+    removed: list[str] = []
+    for child in sorted(staging_root.iterdir(), key=lambda p: p.name):
+        if child.is_symlink():
+            raise ValueError(f"symlink not allowed under staging root: {child}")
+        if not EXAMPLE_ID_RE.fullmatch(child.name):
+            continue
+        mtime = datetime.fromtimestamp(child.stat().st_mtime, tz=timezone.utc)
+        if mtime > cutoff:
+            continue
+        if not dry_run:
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        removed.append(child.name)
+    return removed
+
+
+def _spark_row_dict(row: Any) -> dict[str, Any]:
+    if isinstance(row, dict):
+        return row
+    if hasattr(row, "asDict"):
+        try:
+            return row.asDict(recursive=True)
+        except TypeError:
+            return row.asDict()
+    return dict(row)
+
+
+def _load_agent_turns(spark: Any, turns_view: str, session_id: str) -> list[dict[str, Any]]:
+    if not isinstance(turns_view, str) or not TABLE_NAME_RE.fullmatch(turns_view):
+        raise ValueError(f"turns_view must be a plain three-part identifier, got {turns_view!r}")
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("source_session_id is required for agent_turns ingest")
+    rows = spark.sql(
+        f"SELECT client_session_id, time, coding_agent, agent_version, destination_model, prompt, reply, tool_calls, tool_results "
+        f"FROM {turns_view} WHERE client_session_id = :sid ORDER BY time",
+        args={"sid": session_id.strip()},
+    ).collect()
+    turns = [_spark_row_dict(r) for r in rows]
+    if not turns:
+        raise ValueError(f"no turns found in {turns_view} for the requested source_session_id")
+    return turns
+
+
+def _load_session_review(spark: Any, table: str, session_id: str) -> dict[str, Any]:
+    if not isinstance(table, str) or not TABLE_NAME_RE.fullmatch(table):
+        raise ValueError(f"session_review_table must be a plain three-part identifier, got {table!r}")
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ValueError("source_session_id is required for session_review ingest")
+    rows = spark.sql(
+        f"SELECT inputs FROM {table} WHERE get_json_object(inputs, '$.session_id') = :sid LIMIT 1",
+        args={"sid": session_id.strip()},
+    ).collect()
+    if not rows:
+        raise ValueError(f"no record found in {table} for the requested source_session_id")
+    raw = _spark_row_dict(rows[0])
+    inputs = raw.get("inputs")
+    if isinstance(inputs, str):
+        try:
+            inputs = json.loads(inputs)
+        except json.JSONDecodeError:
+            raise ValueError(f"invalid JSON in {table}.inputs for the requested source_session_id") from None
+    return {"inputs": inputs}
+
+
+def _load_and_convert(
+    stage: Path, *, source_kind: str, source_session_id: str | None,
+    spark: Any, turns_view: str | None, session_review_table: str | None,
+) -> dict[str, Any]:
+    if source_kind == "claude_code":
+        return convert_claude_code(_pick_single_staged_file(stage, "claude_code"))
+    if source_kind == "codex":
+        return convert_codex(_pick_single_staged_file(stage, "codex"))
+    if source_kind == "mlflow":
+        src = _pick_single_staged_file(stage, "mlflow")
+        try:
+            raw_json = json.loads(src.read_text(encoding="utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"invalid UTF-8 JSON in staged mlflow export: {type(exc).__name__}") from None
+        return convert_mlflow(raw_json)
+    if source_kind == "agent_turns":
+        if spark is None or not turns_view:
+            raise ValueError("spark and turns_view are required for agent_turns ingest")
+        return convert_agent_turns(_load_agent_turns(spark, turns_view, source_session_id or ""), session_id=source_session_id)
+    if spark is None or not session_review_table:
+        raise ValueError("spark and session_review_table are required for session_review ingest")
+    return convert_session_review(_load_session_review(spark, session_review_table, source_session_id or ""))
+
+
+def ingest_example(
+    volume_root: Path,
+    *,
+    example_id: str,
+    source_kind: str,
+    label: str,
+    suite_goal: str = "",
+    work_type: str = "",
+    notes: str = "",
+    source_session_id: str | None = None,
+    created_by: str = "",
+    spark: Any = None,
+    turns_view: str | None = None,
+    session_review_table: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Normalize and credential-redact one staged upload or named session into `<volume_root>/<example_id>/`, cleaning `_staging/<example_id>/`."""
+    validate_example_id(example_id)
+    if source_kind not in SOURCE_KINDS:
+        raise ValueError(f"source_kind must be one of {SOURCE_KINDS}, got {source_kind!r}")
+    if label not in LABELS:
+        raise ValueError(f"label must be one of {LABELS}, got {label!r}")
+
+    stage = staging_dir(volume_root, example_id)
+    try:
+        traj = _load_and_convert(
+            stage, source_kind=source_kind, source_session_id=source_session_id,
+            spark=spark, turns_view=turns_view, session_review_table=session_review_table,
+        )
+        row = save_example(
+            volume_root,
+            example_id=example_id,
+            trajectory=traj,
+            source_kind=source_kind,
+            label=label,
+            source_session_id=source_session_id or traj.get("session_id"),
+            suite_goal=suite_goal,
+            work_type=work_type,
+            notes=notes,
+            created_by=created_by,
+            now=now,
+        )
+    finally:
+        if stage.exists() and not stage.is_symlink():
+            if stage.is_dir():
+                shutil.rmtree(stage)
+            else:
+                stage.unlink()
+
+    return {
+        "example_id": row["example_id"],
+        "source_kind": row["source_kind"],
+        "harness": row["harness"],
+        "label": row["label"],
+        "volume_path": row["volume_path"],
+        "trajectory_sha256": row["trajectory_sha256"],
+        "step_count": row["step_count"],
+        "created_at": row["created_at"],
+    }
+
+
 def purge_table_expired(
     spark: Any,
     volume_root: Path,
@@ -540,16 +776,19 @@ def purge_table_expired(
     """Query expired active rows from `table`, delete `<volume_root>/<example_id>/` first, then mark each row inactive.
 
     Deleting volume files before updating the Delta row ensures a transient SQL failure leaves the row active for the next daily
-    run, which retries `delete_example()` idempotently and completes the row update. Never selects or logs `notes` or `source_session_id`.
+    run, which retries `delete_example()` idempotently and completes the row update. Also sweeps orphaned `_staging/` folders older
+    than 24 hours. Never selects or logs `notes` or `source_session_id`.
     """
     if not isinstance(table, str) or not TABLE_NAME_RE.fullmatch(table):
         raise ValueError(f"table must be a plain three-part identifier (<catalog>.<schema>.<table>), got {table!r}")
     if not isinstance(deleted_by, str) or not deleted_by.strip():
         raise ValueError("deleted_by must be a non-empty string")
+
+    cutoff = _utc_now(now)
+    sweep_stale_staging(volume_root, dry_run=dry_run, now=cutoff)
     if not spark.catalog.tableExists(table):
         return []
 
-    cutoff = _utc_now(now)
     cutoff_iso = cutoff.isoformat()
     raw_rows = spark.sql(
         f"SELECT example_id, active, retention_expires_at FROM {table} "
@@ -580,14 +819,56 @@ def purge_table_expired(
     return ids
 
 
-def main(argv: list[str] | None = None) -> None:
-    from pyspark.sql import SparkSession
-
-    p = argparse.ArgumentParser(description="Enforce 30-day post-adoption retention on cap_evals.benchmark_examples and benchmark_sessions.")
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Enforce 30-day retention or ingest a staged benchmark session into benchmark_sessions.")
     p.add_argument("--volume", required=True, help="Volume root (/Volumes/<catalog>/cap_evals/benchmark_sessions)")
-    p.add_argument("--table", required=True, help="Metadata table (<catalog>.cap_evals.benchmark_examples)")
+    p.add_argument("--table", default="", help="Metadata table (<catalog>.cap_evals.benchmark_examples) for retention mode")
     p.add_argument("--dry-run", action="store_true", help="Print expired example_ids without deleting volume files or updating rows")
+    p.add_argument("--ingest", action="store_true", help="Normalize and credential-redact one staged upload or named session")
+    p.add_argument("--example-id", default="")
+    p.add_argument("--source-kind", default="")
+    p.add_argument("--label", default="")
+    p.add_argument("--source-session-id", default="")
+    p.add_argument("--work-type", default="")
+    p.add_argument("--suite-goal", default="")
+    p.add_argument("--notes", default="")
+    p.add_argument("--created-by", default="")
+    p.add_argument("--turns-view", default="")
+    p.add_argument("--session-review-table", default="")
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = build_parser()
     a = p.parse_args(argv)
+
+    if a.ingest:
+        spark = None
+        if a.source_kind in ("agent_turns", "session_review"):
+            from pyspark.sql import SparkSession
+
+            spark = SparkSession.builder.getOrCreate()
+            spark.conf.set("spark.sql.session.timeZone", "UTC")
+        summary = ingest_example(
+            Path(a.volume),
+            example_id=a.example_id,
+            source_kind=a.source_kind,
+            label=a.label,
+            suite_goal=a.suite_goal,
+            work_type=a.work_type,
+            notes=a.notes,
+            source_session_id=a.source_session_id or None,
+            created_by=a.created_by,
+            spark=spark,
+            turns_view=a.turns_view or None,
+            session_review_table=a.session_review_table or None,
+        )
+        print(json.dumps(summary, sort_keys=True))
+        return
+
+    if not a.table:
+        p.error("--table is required when --ingest is not set")
+    from pyspark.sql import SparkSession
 
     spark = SparkSession.builder.getOrCreate()
     spark.conf.set("spark.sql.session.timeZone", "UTC")

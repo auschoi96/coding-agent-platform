@@ -1,0 +1,347 @@
+"""Adopt a proven generated benchmark task into a PR-10 change set via the verified release's `changes.py draft` (S6a).
+
+Never writes `change.json` or `cap_ops/changes/` directly: overlays the proven task under
+`evals/harbor/tasks/<task_repo>/<task_slug>/` and updates `evals/harbor/envs/<env>/suites/<suite_name>{,.profile}.yaml` as plain
+YAML, then shells out to `python3 -I <release>/ops/cap_kit_ops/changes.py draft`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ENV_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+TASK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]{0,127}$")
+WORK_TYPE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,63}$")
+CHANGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+EXEC_TASK_FILES = ("tests/test.sh", "tests/verify.sh", "solution/solve.sh", "solution/weak.sh")
+
+
+def _ensure_harbor_path() -> None:
+    harbor_dir = str(Path(__file__).resolve().parent.parent)
+    if harbor_dir not in sys.path:
+        sys.path.insert(0, harbor_dir)
+
+
+def _check_regex(pattern: re.Pattern[str], value: str, label: str) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise ValueError(f"invalid {label} {value!r}: expected {pattern.pattern}")
+    return value
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _check_margin(margin: float) -> float:
+    val = _finite_number(margin)
+    if val is None or not (0.0 < val < 1.0):
+        raise ValueError(f"margin must be a finite float strictly between 0 and 1, got {margin!r}")
+    return round(val, 4)
+
+
+def _check_proof_entry(entry: Any, label: str, *, require_pass: bool = False, require_zero: bool = False, require_below_one: bool = False) -> None:
+    if not isinstance(entry, dict):
+        raise ValueError(f"{label} proof entry must be a dict, got {entry!r}")
+    reward = _finite_number(entry.get("reward"))
+    integrity = _finite_number(entry.get("integrity"))
+    if reward is None or integrity is None or integrity < 1.0:
+        raise ValueError(f"{label} proof has invalid reward/integrity: {entry!r}")
+    if require_pass and reward < 1.0:
+        raise ValueError(f"{label} proof did not pass (>= 1.0): {entry!r}")
+    if require_zero and reward != 0.0:
+        raise ValueError(f"{label} proof did not score 0.0: {entry!r}")
+    if require_below_one and reward >= 1.0:
+        raise ValueError(f"{label} proof scored >= 1.0 (must fail hidden tests): {entry!r}")
+
+
+def verify_generation_report(gen_dir: Path) -> dict[str, Any]:
+    """Fail closed unless `<gen_dir>/report.json` matches `benchmark_gen.py`'s passed schema (integrity, static, lint, proof)."""
+    gen_dir = Path(gen_dir)
+    if gen_dir.is_symlink() or not gen_dir.is_dir():
+        raise ValueError(f"generation directory must be a non-symlink directory: {gen_dir}")
+    report_path = gen_dir / "report.json"
+    if report_path.is_symlink() or not report_path.is_file():
+        raise ValueError(f"generation report not found: {report_path}")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict) or report.get("status") != "passed":
+        raise ValueError(f"cannot adopt generation with status={report.get('status')!r} (must be 'passed')")
+    gi = report.get("gen_integrity")
+    if not isinstance(gi, dict) or gi.get("verdict") not in ("clean", "suspicious"):
+        raise ValueError(f"cannot adopt generation with gen_integrity={gi!r}")
+    if not isinstance(report.get("static_issues"), list) or report["static_issues"]:
+        raise ValueError("cannot adopt generation with non-empty or invalid static_issues")
+    if not isinstance(report.get("lint_errors"), list) or report["lint_errors"]:
+        raise ValueError("cannot adopt generation with non-empty or invalid lint_errors")
+
+    proof = report.get("proof")
+    if not isinstance(proof, dict) or proof.get("passed") is not True or proof.get("errors") != []:
+        raise ValueError("generation report proof did not pass cleanly")
+    _check_proof_entry(proof.get("good"), "good", require_pass=True)
+    _check_proof_entry(proof.get("nop"), "nop", require_zero=True)
+
+    task_dir = gen_dir / "task"
+    sol_dir = task_dir / "solution"
+    weak_sh = sol_dir / "weak.sh"
+    for p in (task_dir, sol_dir, weak_sh):
+        if p.is_symlink():
+            raise ValueError(f"symlink not allowed in generated task: {p}")
+    has_weak = weak_sh.is_file()
+    weak_entry = proof.get("weak")
+    if has_weak and weak_entry is None:
+        raise ValueError("task has solution/weak.sh but proof.weak is missing")
+    if weak_entry is not None:
+        _check_proof_entry(weak_entry, "weak", require_below_one=True)
+    return report
+
+
+def _raise_walk_error(err: OSError) -> None:
+    raise ValueError(f"unreadable directory during copy: {err.filename or err}") from None
+
+
+def _copy_no_symlinks(src: Path, dst: Path, *, skip_root_names: set[str] | None = None) -> None:
+    if src.is_symlink() or not src.is_dir():
+        raise ValueError(f"expected non-symlink directory: {src}")
+    dst.mkdir(parents=True, exist_ok=True)
+    for top, dirs, files in os.walk(src, followlinks=False, onerror=_raise_walk_error):
+        top_path = Path(top)
+        rel_dir = top_path.relative_to(src)
+        for name in sorted(dirs):
+            p = top_path / name
+            if p.is_symlink():
+                raise ValueError(f"symlink not allowed: {p}")
+            (dst / rel_dir / name).mkdir(parents=True, exist_ok=True)
+        for name in sorted(files):
+            if rel_dir == Path(".") and skip_root_names and name in skip_root_names:
+                continue
+            p = top_path / name
+            if p.is_symlink() or not p.is_file():
+                raise ValueError(f"non-regular file or symlink not allowed: {p}")
+            shutil.copyfile(p, dst / rel_dir / name)
+
+
+def _dump_plain_yaml(data: dict[str, Any], label: str) -> str:
+    _ensure_harbor_path()
+    from cap_harbor import plain_yaml
+
+    text = yaml.safe_dump(data, sort_keys=False, default_flow_style=False, allow_unicode=False)
+    if problems := plain_yaml.problems(text):
+        raise ValueError(f"rendered {label} is not plain YAML: {'; '.join(problems)}")
+    return text
+
+
+def _load_plain_yaml_dict(path: Path, default: dict[str, Any]) -> dict[str, Any]:
+    _ensure_harbor_path()
+    from cap_harbor import plain_yaml
+
+    if not path.is_file():
+        return default
+    raw = path.read_text(encoding="utf-8")
+    if problems := plain_yaml.problems(raw):
+        raise ValueError(f"existing {path.name} is not plain YAML: {'; '.join(problems)}")
+    loaded = yaml.safe_load(raw)
+    if loaded is None:
+        return default
+    if not isinstance(loaded, dict):
+        raise ValueError(f"existing {path.name} must be a YAML mapping")
+    return loaded
+
+
+def _update_suite_files(
+    edited: Path, *, env: str, suite_name: str, task_rel_path: str, task_name: str, work_type: str, margin: float,
+) -> None:
+    _ensure_harbor_path()
+    import gate
+
+    suites_dir = edited / "evals" / "harbor" / "envs" / env / "suites"
+    suites_dir.mkdir(parents=True, exist_ok=True)
+
+    suite_path = suites_dir / f"{suite_name}.yaml"
+    suite_cfg = _load_plain_yaml_dict(suite_path, {"environment": {"force_build": True}, "tasks": []})
+    raw_tasks = suite_cfg.get("tasks", [])
+    if not isinstance(raw_tasks, list):
+        raise ValueError(f"{suite_path.name} tasks must be a list")
+    tasks = list(raw_tasks)
+    if not any(isinstance(t, dict) and t.get("path") == task_rel_path for t in tasks):
+        tasks.append({"path": task_rel_path})
+    suite_cfg["tasks"] = tasks
+    suite_path.write_text(_dump_plain_yaml(suite_cfg, suite_path.name), encoding="utf-8")
+
+    profile_path = suites_dir / f"{suite_name}.profile.yaml"
+    profile_cfg = _load_plain_yaml_dict(profile_path, {"margin": margin, "work_types": {}})
+    profile_cfg.setdefault("margin", margin)
+    raw_wt = profile_cfg.get("work_types", {})
+    if not isinstance(raw_wt, dict):
+        raise ValueError(f"{profile_path.name} work_types must be a mapping")
+    work_types = dict(raw_wt)
+    raw_entry = work_types.get(work_type, {"weight": 1, "tasks": []})
+    if not isinstance(raw_entry, dict):
+        raise ValueError(f"{profile_path.name} work_types.{work_type} must be a mapping")
+    entry = dict(raw_entry)
+    wt_tasks = entry.get("tasks", [])
+    if not isinstance(wt_tasks, list):
+        raise ValueError(f"{profile_path.name} work_types.{work_type}.tasks must be a list")
+    wt_tasks = list(wt_tasks)
+    if task_name not in wt_tasks:
+        wt_tasks.append(task_name)
+    entry["tasks"] = wt_tasks
+    work_types[work_type] = entry
+    profile_cfg["work_types"] = work_types
+    profile_path.write_text(_dump_plain_yaml(profile_cfg, profile_path.name), encoding="utf-8")
+    gate.load_profile(profile_path)
+
+
+def _read_task_name(task_src: Path) -> str:
+    toml_path = task_src / "task.toml"
+    if task_src.is_symlink() or toml_path.is_symlink() or not toml_path.is_file():
+        raise ValueError(f"generated task folder missing non-symlink task.toml: {task_src}")
+    raw = toml_path.read_text(encoding="utf-8")
+    if "${" in raw:
+        raise ValueError("generated task.toml must not contain '${' template syntax")
+    toml_cfg = tomllib.loads(raw)
+    task_name = (toml_cfg.get("task") or {}).get("name")
+    if not isinstance(task_name, str) or not TASK_NAME_RE.fullmatch(task_name) or ".." in task_name:
+        raise ValueError(f"invalid [task] name in generated task.toml: {task_name!r}")
+    return task_name
+
+
+def _resolve_changes_py(release: Path) -> Path:
+    release = Path(release)
+    ops_dir = release / "ops"
+    pkg_dir = ops_dir / "cap_kit_ops"
+    changes_py = pkg_dir / "changes.py"
+    for p in (release, ops_dir, pkg_dir, changes_py):
+        if p.is_symlink():
+            raise ValueError(f"symlink not allowed in release path: {p}")
+    if not changes_py.is_file():
+        raise ValueError(f"release is missing ops/cap_kit_ops/changes.py: {changes_py}")
+    return changes_py
+
+
+def _stage_adopted_tree(
+    installed: Path, task_src: Path, edited: Path, *,
+    env: str, task_repo: str, task_slug: str, suite_name: str, task_name: str,
+    work_type: str, margin: float, overwrite_task: bool,
+) -> None:
+    _copy_no_symlinks(installed, edited, skip_root_names={"INPUTS"})
+    task_dst = edited / "evals" / "harbor" / "tasks" / task_repo / task_slug
+    if task_dst.exists():
+        if not overwrite_task:
+            raise ValueError(f"task already exists in installed inputs: tasks/{task_repo}/{task_slug} (pass --overwrite-task to replace)")
+        shutil.rmtree(task_dst)
+    _copy_no_symlinks(task_src, task_dst)
+    for rel in EXEC_TASK_FILES:
+        if (p := task_dst / rel).is_file():
+            os.chmod(p, 0o755)
+    _update_suite_files(
+        edited, env=env, suite_name=suite_name, task_rel_path=f"tasks/{task_repo}/{task_slug}",
+        task_name=task_name, work_type=work_type, margin=margin,
+    )
+
+
+def _run_changes_draft(
+    changes_py: Path, *, installed: Path, edited: Path, release: Path, out: Path,
+    env: str, change_id: str, base_release: str, installed_digest: str | None, note: str,
+) -> dict[str, Any]:
+    cmd = [
+        sys.executable, "-I", str(changes_py), "draft",
+        "--env", env, "--id", change_id,
+        "--installed", str(installed), "--edited", str(edited),
+        "--base-release", base_release, "--release", str(release),
+        "--out", str(out),
+    ]
+    if installed_digest:
+        cmd += ["--installed-digest", installed_digest]
+    if note:
+        cmd.append(f"--note={note}")
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"changes.py draft failed (rc={proc.returncode}): {(proc.stderr or proc.stdout).strip()}")
+    return json.loads(proc.stdout)
+
+
+def adopt_benchmark(
+    *,
+    gen_dir: Path,
+    installed: Path,
+    release: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    task_repo: str,
+    task_slug: str,
+    suite_name: str,
+    work_type: str,
+    margin: float = 0.10,
+    installed_digest: str | None = None,
+    note: str = "",
+    overwrite_task: bool = False,
+) -> dict[str, Any]:
+    """Overlay a passed generated task into a copy of `installed` and invoke `<release>/ops/cap_kit_ops/changes.py draft`."""
+    _check_regex(ENV_RE, env, "env")
+    _check_regex(CHANGE_ID_RE, change_id, "change_id")
+    _check_regex(SLUG_RE, task_repo, "task_repo")
+    _check_regex(SLUG_RE, task_slug, "task_slug")
+    _check_regex(SLUG_RE, suite_name, "suite_name")
+    _check_regex(WORK_TYPE_RE, work_type, "work_type")
+    checked_margin = _check_margin(margin)
+
+    verify_generation_report(gen_dir)
+    task_src = Path(gen_dir) / "task"
+    task_name = _read_task_name(task_src)
+    changes_py = _resolve_changes_py(release)
+
+    with tempfile.TemporaryDirectory(prefix="cap-adopt-") as tmp:
+        edited = Path(tmp) / "edited"
+        _stage_adopted_tree(
+            Path(installed), task_src, edited, env=env, task_repo=task_repo, task_slug=task_slug,
+            suite_name=suite_name, task_name=task_name, work_type=work_type, margin=checked_margin,
+            overwrite_task=overwrite_task,
+        )
+        return _run_changes_draft(
+            changes_py, installed=Path(installed), edited=edited, release=Path(release), out=Path(out),
+            env=env, change_id=change_id, base_release=base_release, installed_digest=installed_digest, note=note,
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Adopt a passed generated benchmark task via the release's changes.py draft.")
+    for flag in ("--gen-dir", "--installed", "--release", "--out", "--env", "--id", "--base-release", "--task-slug", "--suite", "--work-type"):
+        p.add_argument(flag, required=True)
+    p.add_argument("--task-repo", default="custom")
+    p.add_argument("--margin", type=float, default=0.10)
+    p.add_argument("--installed-digest", default="")
+    p.add_argument("--note", default="")
+    p.add_argument("--overwrite-task", action="store_true")
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    a = build_parser().parse_args(argv)
+    summary = adopt_benchmark(
+        gen_dir=Path(a.gen_dir), installed=Path(a.installed), release=Path(a.release), out=Path(a.out),
+        env=a.env, change_id=a.id, base_release=a.base_release, task_repo=a.task_repo, task_slug=a.task_slug,
+        suite_name=a.suite, work_type=a.work_type, margin=a.margin,
+        installed_digest=a.installed_digest or None, note=a.note, overwrite_task=a.overwrite_task,
+    )
+    print(json.dumps(summary, indent=1, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

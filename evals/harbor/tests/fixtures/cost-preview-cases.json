@@ -1,0 +1,129 @@
+{
+  "description": "Shared 1-trial generation cost-preview parity cases read by Python pytest (cap_harbor/cost_preview.py) and TypeScript vitest (bundles/admin/app/server/benchmarks.ts). Uses synthetic model names and synthetic rates only (never vendor list prices).",
+  "prices": {
+    "synthetic-model-a": {
+      "input": 2.0,
+      "cache_read": 0.2,
+      "output": 10.0,
+      "kind": "fitted",
+      "source": "synthetic-fixture"
+    }
+  },
+  "cases": [
+    {
+      "name": "happy_path_single_generation_trial",
+      "model": "cat.cap_gateway.coding_default",
+      "tasks": 1,
+      "attempts": 1,
+      "n_concurrent": 1,
+      "history": [
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 300000, "cache_tokens": 200000, "output_tokens": 10000, "duration_sec": 120},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 0.0, "input_tokens": 600000, "cache_tokens": 400000, "output_tokens": 20000, "duration_sec": 180},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 900000, "cache_tokens": 600000, "output_tokens": 30000, "duration_sec": 240},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 1200000, "cache_tokens": 800000, "output_tokens": 40000, "duration_sec": 300},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 1500000, "cache_tokens": 1000000, "output_tokens": 50000, "duration_sec": 360}
+      ],
+      "expected": {
+        "known": true,
+        "sample_trials": 5,
+        "destination_model": "synthetic-model-a",
+        "estimated_median_usd": 1.02,
+        "estimated_p75_usd": 1.36,
+        "display_contains": "$1.02 median / $1.36 p75",
+        "reason_contains": "",
+        "timing": {"known": true, "wall_median_sec": 240.0, "wall_p75_sec": 300.0}
+      }
+    },
+    {
+      "name": "drops_fallback_and_invalid_rows",
+      "model": "cat.cap_gateway.coding_default",
+      "tasks": 1,
+      "attempts": 1,
+      "n_concurrent": 1,
+      "history": [
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 100000, "cache_tokens": 0, "output_tokens": 10000, "duration_sec": 100},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 0, "output_tokens": 20000, "duration_sec": 200},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 0.0, "input_tokens": 300000, "cache_tokens": 0, "output_tokens": 30000, "duration_sec": 300},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-fallback-1"], "reward_valid": true, "reward": 1.0, "input_tokens": 999999, "cache_tokens": 0, "output_tokens": 99999, "duration_sec": 999},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a", "synthetic-fallback-1"], "reward_valid": true, "reward": 1.0, "input_tokens": 999999, "cache_tokens": 0, "output_tokens": 99999, "duration_sec": 999},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": false, "reward": 0.0, "input_tokens": 999999, "cache_tokens": 0, "output_tokens": 99999, "duration_sec": 999}
+      ],
+      "expected": {
+        "known": true,
+        "sample_trials": 3,
+        "destination_model": "synthetic-model-a",
+        "estimated_median_usd": 0.6,
+        "estimated_p75_usd": 0.9,
+        "display_contains": "$0.60 median / $0.90 p75",
+        "reason_contains": "",
+        "timing": {"known": true, "wall_median_sec": 200.0, "wall_p75_sec": 300.0}
+      }
+    },
+    {
+      "name": "insufficient_history_returns_unknown",
+      "model": "cat.cap_gateway.coding_default",
+      "tasks": 1,
+      "attempts": 1,
+      "n_concurrent": 1,
+      "history": [
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 100000, "cache_tokens": 0, "output_tokens": 10000, "duration_sec": 100},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 200000, "cache_tokens": 0, "output_tokens": 20000, "duration_sec": 200}
+      ],
+      "expected": {
+        "known": false,
+        "sample_trials": 2,
+        "destination_model": "synthetic-model-a",
+        "estimated_median_usd": null,
+        "estimated_p75_usd": null,
+        "display_contains": "unknown",
+        "reason_contains": "insufficient usage history",
+        "timing": {"known": false, "wall_median_sec": null, "wall_p75_sec": null}
+      }
+    },
+    {
+      "name": "ambiguous_destination_tie_returns_unknown",
+      "model": "cat.cap_gateway.coding_default",
+      "tasks": 1,
+      "attempts": 1,
+      "n_concurrent": 1,
+      "history": [
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 100000, "cache_tokens": 0, "output_tokens": 10000, "duration_sec": 100},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-a"], "reward_valid": true, "reward": 1.0, "input_tokens": 100000, "cache_tokens": 0, "output_tokens": 10000, "duration_sec": 100},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-b"], "reward_valid": true, "reward": 1.0, "input_tokens": 100000, "cache_tokens": 0, "output_tokens": 10000, "duration_sec": 100},
+        {"model": "cat.cap_gateway.coding_default", "destination_models": ["synthetic-model-b"], "reward_valid": true, "reward": 1.0, "input_tokens": 100000, "cache_tokens": 0, "output_tokens": 10000, "duration_sec": 100}
+      ],
+      "expected": {
+        "known": false,
+        "sample_trials": 0,
+        "destination_model": null,
+        "estimated_median_usd": null,
+        "estimated_p75_usd": null,
+        "display_contains": "unknown",
+        "reason_contains": "ambiguous destination model",
+        "timing": {"known": false, "wall_median_sec": null, "wall_p75_sec": null}
+      }
+    },
+    {
+      "name": "unpriced_model_returns_unknown_never_zero",
+      "model": "cat.cap_gateway.coding_fast",
+      "tasks": 1,
+      "attempts": 1,
+      "n_concurrent": 1,
+      "history": [
+        {"model": "cat.cap_gateway.coding_fast", "destination_models": ["synthetic-unpriced"], "reward_valid": true, "reward": 1.0, "input_tokens": 100000, "cache_tokens": 0, "output_tokens": 10000, "duration_sec": 60},
+        {"model": "cat.cap_gateway.coding_fast", "destination_models": ["synthetic-unpriced"], "reward_valid": true, "reward": 1.0, "input_tokens": 120000, "cache_tokens": 0, "output_tokens": 12000, "duration_sec": 70},
+        {"model": "cat.cap_gateway.coding_fast", "destination_models": ["synthetic-unpriced"], "reward_valid": true, "reward": 1.0, "input_tokens": 140000, "cache_tokens": 0, "output_tokens": 14000, "duration_sec": 80}
+      ],
+      "expected": {
+        "known": false,
+        "sample_trials": 3,
+        "destination_model": "synthetic-unpriced",
+        "estimated_median_usd": null,
+        "estimated_p75_usd": null,
+        "display_contains": "unknown",
+        "reason_contains": "has no price in prices.yaml",
+        "timing": {"known": true, "wall_median_sec": 70.0, "wall_p75_sec": 80.0}
+      }
+    }
+  ]
+}

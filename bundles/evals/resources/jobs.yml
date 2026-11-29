@@ -840,6 +840,68 @@ resources:
               - --table
               - ${var.catalog}.cap_evals.benchmark_examples
 
+    cap_benchmark_intake:
+      name: cap-benchmark-intake
+      email_notifications: *on_failure_email
+      description: >-
+        On-demand session normalizer and credential redactor for benchmark examples (S6a, evals/harbor/cap_harbor/session_intake.py --ingest).
+        Converts one staged upload or explicitly named session into a credential-redacted ATIF-v1.7 trajectory under
+        /Volumes/<catalog>/cap_evals/benchmark_sessions/<example_id>/ and deletes _staging/<example_id>/ immediately. No Sandbox, no
+        trial_secret, and zero model tokens.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 2
+      permissions:
+        - level: CAN_MANAGE
+          service_principal_name: ${var.ci_application_id}
+        - level: CAN_VIEW
+          service_principal_name: ${var.eval_application_id}
+        - level: CAN_MANAGE_RUN
+          group_name: cap-benchmark-runners-${var.environment}
+      parameters:
+        - name: example_id
+          default: ""
+        - name: source_kind
+          default: ""
+        - name: label
+          default: ""
+        - name: source_session_id
+          default: ""
+        - name: work_type
+          default: ""
+        - name: suite_goal
+          default: ""
+        - name: notes
+          default: ""
+        - name: created_by
+          default: ""
+      environments:
+        - environment_key: harbor
+          spec: *harbor_env
+      tasks:
+        - task_key: ingest_example
+          environment_key: harbor
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 600
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/session_intake.py
+              - --ingest
+              - --volume=/Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --example-id={{job.parameters.example_id}}
+              - --source-kind={{job.parameters.source_kind}}
+              - --label={{job.parameters.label}}
+              - --source-session-id={{job.parameters.source_session_id}}
+              - --work-type={{job.parameters.work_type}}
+              - --suite-goal={{job.parameters.suite_goal}}
+              - --notes={{job.parameters.notes}}
+              - --created-by={{job.parameters.created_by}}
+              - --turns-view=${var.catalog}.cap_traces.agent_turns
+              - --session-review-table=${var.catalog}.cap_evals.session_review
+
     cap_benchmark_generate:
       name: cap-benchmark-generate
       email_notifications: *on_failure_email
@@ -852,6 +914,13 @@ resources:
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 2
+      permissions:
+        - level: CAN_MANAGE
+          service_principal_name: ${var.ci_application_id}
+        - level: CAN_VIEW
+          service_principal_name: ${var.eval_application_id}
+        - level: CAN_MANAGE_RUN
+          group_name: cap-benchmark-runners-${var.environment}
       parameters:
         - name: primary_example_id
           default: ""

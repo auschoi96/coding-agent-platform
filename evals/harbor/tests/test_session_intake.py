@@ -774,3 +774,323 @@ def test_cap_benchmark_retention_job_is_standalone_daily_and_always_unpaused():
     ]
     bundle = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "databricks.yml").read_text(encoding="utf-8"))
     assert not any("retention" in k for k in (bundle.get("variables") or {}))
+
+
+# ---- S6a: --ingest mode, stale _staging sweep, and per-Job permissions ----
+
+class _FakeIngestSpark:
+    def __init__(self, turns: list[dict] | None = None, reviews: list[dict] | None = None):
+        self.turns = list(turns or [])
+        self.reviews = list(reviews or [])
+        self.queries: list[tuple[str, dict]] = []
+        self.conf_calls: list[tuple[str, str]] = []
+        self.conf = type("Conf", (), {"set": lambda _s, k, v: self.conf_calls.append((k, v))})()
+
+    def sql(self, query: str, args: dict | None = None):
+        params = dict(args or {})
+        self.queries.append((query, params))
+        sid = params.get("sid")
+        if "FROM cat.cap_traces.agent_turns" in query:
+            assert "WHERE client_session_id = :sid" in query
+            matched = [_FakeRow(t) for t in self.turns if t.get("client_session_id") == sid]
+            return type("Res", (), {"collect": lambda _s: matched})()
+        if "FROM cat.cap_evals.session_review" in query:
+            assert "WHERE get_json_object(inputs, '$.session_id') = :sid" in query
+            matched = [_FakeRow({"inputs": json.dumps(r["inputs"])}) for r in self.reviews if r["inputs"].get("session_id") == sid]
+            return type("Res", (), {"collect": lambda _s: matched[:1]})()
+        raise AssertionError(f"Unexpected ingest SQL: {query}")
+
+
+def test_ingest_example_mlflow_claude_code_and_codex_redacts_and_cleans_staging(tmp_path, capsys):
+    vol = tmp_path / "benchmark_sessions"
+    stage = vol / "_staging" / "ex-mlflow"
+    stage.mkdir(parents=True)
+    secret_tok = "dapi" + "0123456789abcdef0123456789abcdef"
+    mlflow_doc = {
+        "info": {"trace_id": "tr-1", "tags": {"coding_agent": "claude-code"}},
+        "data": {
+            "spans": [
+                {
+                    "name": "turn",
+                    "span_type": "LLM",
+                    "inputs": {"prompt": f"Use token {secret_tok} to fix bug"},
+                    "outputs": {"reply": "Fixed it."},
+                }
+            ]
+        },
+    }
+    (stage / "trace.json").write_text(json.dumps(mlflow_doc), encoding="utf-8")
+
+    si.main([
+        "--ingest",
+        f"--volume={vol}",
+        "--example-id=ex-mlflow",
+        "--source-kind=mlflow",
+        "--label=good",
+        "--work-type=bug-fix",
+        "--suite-goal=- Catch billing regressions",
+        f"--notes=- Private note with {secret_tok}",
+        "--created-by=admin@example.invalid",
+    ])
+    stdout = capsys.readouterr().out
+    assert secret_tok not in stdout
+    assert "Private note" not in stdout
+    summary = json.loads(stdout)
+    assert summary["example_id"] == "ex-mlflow" and summary["step_count"] >= 1
+    assert not stage.exists(), "staging directory must be deleted immediately after ingest"
+    stored_traj = (vol / "ex-mlflow" / "trajectory.json").read_text(encoding="utf-8")
+    stored_meta = (vol / "ex-mlflow" / "metadata.json").read_text(encoding="utf-8")
+    assert secret_tok not in stored_traj and secret_tok not in stored_meta
+    assert "<redacted>" in stored_traj and "<redacted>" in stored_meta
+
+    # Claude Code multi-file session dir (main jsonl + subagents/*.jsonl) hits multi-file staging path & redacts.
+    cc_stage = vol / "_staging" / "ex-cc-multi"
+    _write_jsonl(cc_stage / "syn-cc-1.jsonl", _synthetic_claude_events())
+    _write_jsonl(cc_stage / "subagents" / "agent-1.jsonl", _synthetic_claude_events()[:2])
+    cc_sum = si.ingest_example(vol, example_id="ex-cc-multi", source_kind="claude_code", label="good")
+    assert cc_sum["example_id"] == "ex-cc-multi" and cc_sum["step_count"] >= 2 and not cc_stage.exists()
+    cc_stored = (vol / "ex-cc-multi" / "trajectory.json").read_text(encoding="utf-8")
+    assert FAKE_DAPI not in cc_stored and FAKE_BEARER not in cc_stored
+
+    # Codex single rollout JSONL via --ingest.
+    cx_stage = vol / "_staging" / "ex-codex"
+    _write_jsonl(cx_stage / "rollout-1.jsonl", _synthetic_codex_events())
+    cx_sum = si.ingest_example(vol, example_id="ex-codex", source_kind="codex", label="bad")
+    assert cx_sum["example_id"] == "ex-codex" and cx_sum["step_count"] >= 1 and not cx_stage.exists()
+    assert FAKE_DAPI not in (vol / "ex-codex" / "trajectory.json").read_text(encoding="utf-8")
+
+    # Malformed upload raises clean ValueError (not raw JSONDecodeError) and deletes _staging/<id>/ in finally.
+    bad_stage = vol / "_staging" / "ex-malformed"
+    bad_stage.mkdir(parents=True)
+    (bad_stage / "broken.json").write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid UTF-8 JSON"):
+        si.ingest_example(vol, example_id="ex-malformed", source_kind="mlflow", label="bad")
+    assert not bad_stage.exists()
+
+
+def test_ingest_example_agent_turns_and_session_review_query_only_named_session(tmp_path, monkeypatch, capsys):
+    import sys
+    import types
+
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    turns = [
+        {
+            "client_session_id": "sess-target",
+            "time": "2026-11-28T10:00:00Z",
+            "coding_agent": "claude-code",
+            "agent_version": "2.1.312",
+            "destination_model": "claude-sonnet-4-5",
+            "prompt": "Fix the off-by-one",
+            "reply": "Updated loop bound.",
+            "tool_calls": [],
+            "tool_results": [],
+        },
+        {
+            "client_session_id": "sess-other",
+            "time": "2026-11-28T10:01:00Z",
+            "coding_agent": "claude-code",
+            "agent_version": "2.1.312",
+            "destination_model": "claude-sonnet-4-5",
+            "prompt": "UNRELATED SECRET PROMPT",
+            "reply": "No",
+            "tool_calls": [],
+            "tool_results": [],
+        },
+    ]
+    reviews = [
+        {
+            "inputs": {
+                "session_id": "rev-42",
+                "coding_agent": "claude-code",
+                "transcript": [{"turn": 1, "prompt": "Check PII mask", "reply": "Done."}],
+            }
+        }
+    ]
+    spark = _FakeIngestSpark(turns=turns, reviews=reviews)
+
+    # Exercise CLI `main(["--ingest", ...])` Spark setup + UTC timezone for `agent_turns`.
+    fake_sql = types.ModuleType("pyspark.sql")
+    fake_sql.SparkSession = types.SimpleNamespace(builder=types.SimpleNamespace(getOrCreate=lambda: spark))
+    monkeypatch.setitem(sys.modules, "pyspark", types.ModuleType("pyspark"))
+    monkeypatch.setitem(sys.modules, "pyspark.sql", fake_sql)
+    si.main([
+        "--ingest",
+        f"--volume={vol}",
+        "--example-id=ex-turns",
+        "--source-kind=agent_turns",
+        "--label=good",
+        "--source-session-id=sess-target",
+        "--turns-view=cat.cap_traces.agent_turns",
+    ])
+    s1 = json.loads(capsys.readouterr().out)
+    assert s1["example_id"] == "ex-turns" and s1["step_count"] == 2
+    assert spark.conf_calls == [("spark.sql.session.timeZone", "UTC")]
+    assert "UNRELATED SECRET PROMPT" not in (vol / "ex-turns" / "trajectory.json").read_text(encoding="utf-8")
+
+    s2 = si.ingest_example(
+        vol,
+        example_id="ex-review",
+        source_kind="session_review",
+        label="partly",
+        source_session_id="rev-42",
+        spark=spark,
+        session_review_table="cat.cap_evals.session_review",
+    )
+    assert s2["example_id"] == "ex-review" and s2["step_count"] == 2
+
+    # Missing session does NOT echo raw session_id into error message; invalid table / empty sid refused.
+    secret_sid = "sensitive-sid-999"
+    with pytest.raises(ValueError) as exc_info:
+        si.ingest_example(vol, example_id="ex-miss", source_kind="agent_turns", label="good", source_session_id=secret_sid, spark=spark, turns_view="cat.cap_traces.agent_turns")
+    assert secret_sid not in str(exc_info.value)
+    with pytest.raises(ValueError, match="plain three-part identifier"):
+        si.ingest_example(vol, example_id="ex-bad-tbl", source_kind="agent_turns", label="good", source_session_id="x", spark=spark, turns_view="a.b; DROP")
+    with pytest.raises(ValueError, match="source_session_id"):
+        si.ingest_example(vol, example_id="ex-no-sid", source_kind="agent_turns", label="good", source_session_id="", spark=spark, turns_view="cat.cap_traces.agent_turns")
+
+
+def test_ingest_staging_symlink_regular_file_and_size_limit_refused(tmp_path):
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"data": {"spans": []}}', encoding="utf-8")
+
+    # Symlinked volume_root refused in both staging_dir() and sweep_stale_staging().
+    vol_link = tmp_path / "vol-link"
+    vol_link.symlink_to(vol)
+    with pytest.raises(ValueError, match="volume_root must not be a symlink"):
+        si.staging_dir(vol_link, "ex-a")
+    with pytest.raises(ValueError, match="volume_root must not be a symlink"):
+        si.sweep_stale_staging(vol_link)
+
+    # Symlink at _staging/<id> refused.
+    stage_sym = vol / "_staging" / "ex-sym"
+    stage_sym.parent.mkdir(parents=True)
+    stage_sym.symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="symlink"):
+        si.ingest_example(vol, example_id="ex-sym", source_kind="mlflow", label="good")
+    stage_sym.unlink()
+
+    # Nested symlink file inside _staging/<id>/ refused AND stage dir cleaned up in finally.
+    nested_sym = vol / "_staging" / "ex-nested-sym"
+    nested_sym.mkdir(parents=True)
+    (nested_sym / "evil.json").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        si.ingest_example(vol, example_id="ex-nested-sym", source_kind="mlflow", label="good")
+    assert not nested_sym.exists()
+
+    # Regular file at _staging/<id> raises ValueError (not NotADirectoryError) AND is unlinked in finally.
+    reg_file = vol / "_staging" / "ex-reg-file"
+    reg_file.write_text("raw unredacted secret", encoding="utf-8")
+    with pytest.raises(ValueError, match="staging directory not found"):
+        si.ingest_example(vol, example_id="ex-reg-file", source_kind="mlflow", label="good")
+    assert not reg_file.exists()
+
+    big_stage = vol / "_staging" / "ex-big"
+    big_stage.mkdir(parents=True)
+    (big_stage / "huge.json").write_bytes(b"a" * (si.MAX_STAGING_BYTES + 1))
+    with pytest.raises(ValueError, match="exceeds"):
+        si.ingest_example(vol, example_id="ex-big", source_kind="mlflow", label="good")
+    assert not big_stage.exists()
+
+
+def test_sweep_stale_staging_and_purge_table_expired_integration(tmp_path):
+    import os
+
+    vol = tmp_path / "benchmark_sessions"
+    old_stage = vol / "_staging" / "ex-stale"
+    fresh_stage = vol / "_staging" / "ex-fresh"
+    old_stage.mkdir(parents=True)
+    fresh_stage.mkdir(parents=True)
+    (old_stage / "raw.jsonl").write_text("stale\n", encoding="utf-8")
+    (fresh_stage / "raw.jsonl").write_text("fresh\n", encoding="utf-8")
+
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    old_ts = (now - timedelta(hours=25)).timestamp()
+    fresh_ts = (now - timedelta(hours=2)).timestamp()
+    os.utime(old_stage, (old_ts, old_ts))
+    os.utime(fresh_stage, (fresh_ts, fresh_ts))
+
+    # Dry-run lists stale without deleting.
+    assert si.sweep_stale_staging(vol, dry_run=True, now=now) == ["ex-stale"]
+    assert old_stage.exists() and fresh_stage.exists()
+
+    # purge_table_expired sweeps stale staging even when the Delta table has zero expired rows.
+    spark = _FakeRetentionSpark("cat.cap_evals.benchmark_examples", [])
+    assert si.purge_table_expired(spark, vol, "cat.cap_evals.benchmark_examples", now=now) == []
+    assert not old_stage.exists() and fresh_stage.exists()
+
+
+def test_s6a_benchmark_jobs_and_terraform_group_permissions_contract():
+    jobs = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))["resources"]["jobs"]
+    on_change = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "resources" / "on_change.yml").read_text(encoding="utf-8"))["resources"]["jobs"]
+    expected_perms = [
+        {"level": "CAN_MANAGE", "service_principal_name": "${var.ci_application_id}"},
+        {"level": "CAN_VIEW", "service_principal_name": "${var.eval_application_id}"},
+        {"level": "CAN_MANAGE_RUN", "group_name": "cap-benchmark-runners-${var.environment}"},
+    ]
+    # Only cap_benchmark_intake and cap_benchmark_generate grant CAN_MANAGE_RUN to cap-benchmark-runners.
+    for key in ("cap_benchmark_intake", "cap_benchmark_generate"):
+        assert jobs[key].get("permissions") == expected_perms, key
+    for key, spec in {**jobs, **on_change}.items():
+        if key not in ("cap_benchmark_intake", "cap_benchmark_generate"):
+            assert "permissions" not in spec, f"unexpected per-Job permissions on {key}"
+
+    intake = jobs["cap_benchmark_intake"]
+    reg = jobs["cap_harbor_regression"]
+    assert intake["name"] == "cap-benchmark-intake"
+    assert intake["run_as"] == {"service_principal_name": "${var.eval_application_id}"}
+    assert "schedule" not in intake
+    assert intake["environments"] == [{"environment_key": "harbor", "spec": reg["environments"][1]["spec"]}]
+    [task] = intake["tasks"]
+    assert task["max_retries"] == 0 and task["disable_auto_optimization"] is True and task["timeout_seconds"] == 600
+    params = task["python_wheel_task"]["parameters"]
+    assert params[0] == "evals/harbor/cap_harbor/session_intake.py" and "--ingest" in params
+    assert not any("--trial-secret" in p or "--trial-client-id" in p for p in params)
+    # Full CLI argparse parity between jobs.yml parameters and session_intake.build_parser().
+    parsed = si.build_parser().parse_args(params[1:])
+    assert parsed.ingest is True
+    assert parsed.volume == "/Volumes/${var.catalog}/cap_evals/benchmark_sessions"
+    assert parsed.turns_view == "${var.catalog}.cap_traces.agent_turns"
+    assert parsed.session_review_table == "${var.catalog}.cap_evals.session_review"
+    declared_params = {p["name"] for p in intake["parameters"]}
+    assert declared_params == {"example_id", "source_kind", "label", "source_session_id", "work_type", "suite_goal", "notes", "created_by"}
+
+    bundle = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "databricks.yml").read_text(encoding="utf-8"))
+    assert not any("benchmark" in k or "intake" in k for k in (bundle.get("variables") or {}))
+
+    tf = (REPO_ROOT / "infra" / "terraform" / "workspace" / "command_center.tf").read_text(encoding="utf-8")
+    assert 'resource "databricks_group" "benchmark_runners"' in tf
+    assert 'display_name = "cap-benchmark-runners-${var.environment}"' in tf
+    assert 'resource "databricks_group_member" "admin_app_benchmark_runner"' in tf
+    assert "benchmark_sessions" not in tf
+
+
+def test_session_intake_ingest_wheel_dispatch_without_evals_harbor_on_sys_path(tmp_path, monkeypatch, capsys):
+    """Mirrors `cap_kit_evals.run()` for `cap-benchmark-intake` (`--ingest` without `evals/harbor` on `sys.path`)."""
+    import runpy
+    import sys
+
+    script = REPO_ROOT / "evals" / "harbor" / "cap_harbor" / "session_intake.py"
+    vol = tmp_path / "benchmark_sessions"
+    stage = vol / "_staging" / "ex-wheel-ingest"
+    stage.mkdir(parents=True)
+    (stage / "trace.json").write_text(
+        json.dumps({"info": {"trace_id": "tr-w"}, "data": {"spans": [{"name": "t", "span_type": "LLM", "inputs": {"prompt": "hi"}, "outputs": {"reply": "ok"}}]}}),
+        encoding="utf-8",
+    )
+    for k in [k for k in sys.modules if k == "cap_harbor" or k.startswith("cap_harbor.")]:
+        monkeypatch.delitem(sys.modules, k, raising=False)
+    harbor_dir = str((REPO_ROOT / "evals" / "harbor").resolve())
+    filtered_path = [p for p in sys.path if Path(p or ".").resolve() != Path(harbor_dir)]
+    monkeypatch.setattr(sys, "path", [str(script.parent), *filtered_path])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [str(script), "--ingest", "--volume", str(vol), "--example-id", "ex-wheel-ingest", "--source-kind", "mlflow", "--label", "good"],
+    )
+    runpy.run_path(str(script), run_name="__main__")
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["example_id"] == "ex-wheel-ingest" and not stage.exists()
+    assert (vol / "ex-wheel-ingest" / "trajectory.json").is_file()
