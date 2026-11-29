@@ -73,6 +73,80 @@ export class Refused extends Error {
   }
 }
 
+export type SqlRunner = (statement: string, params?: Record<string, string>) => Promise<string[][]>;
+
+const PERMISSION_ERR_RE =
+  /PERMISSION_DENIED|INSUFFICIENT_PRIVILEGES|INSUFFICIENT_PERMISSIONS|ACCESS_DENIED|does not have|not authorized|unauthorized|forbidden/i;
+
+function isPermissionError(e: unknown): boolean {
+  return PERMISSION_ERR_RE.test(errorMessage(e));
+}
+
+// Verifies inside asUser that the signed-in person holds SELECT on the source table and that the named session exists.
+// Returns nothing from the query so no session content is ever exposed on this check.
+export async function assertCanReadSession(
+  runSql: SqlRunner,
+  opts: { sourceKind: 'agent_turns' | 'session_review'; table: string; sessionId: string }
+): Promise<void> {
+  const statement =
+    opts.sourceKind === 'agent_turns'
+      ? 'SELECT 1 FROM IDENTIFIER(:tbl) WHERE client_session_id = :sid LIMIT 1'
+      : "SELECT 1 FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') = :sid LIMIT 1";
+  let rows: string[][];
+  try {
+    rows = await runSql(statement, { tbl: opts.table, sid: opts.sessionId });
+  } catch (e) {
+    if (isPermissionError(e)) {
+      throw new Refused(
+        `permission denied reading ${opts.table}: your account needs SELECT on ${opts.table} to ingest from ${opts.sourceKind}`,
+        403
+      );
+    }
+    throw e;
+  }
+  if (rows.length === 0) {
+    throw new Refused(`session ${opts.sessionId} was not found in ${opts.table}`, 404);
+  }
+}
+
+// Verifies inside asUser that the signed-in person can SELECT benchmark_examples and that every requested id is an active row.
+// Refuses the entire request with 404 if any id is missing or inactive, or 403 if SELECT is denied.
+export async function assertCanReadActiveExamples(
+  runSql: SqlRunner,
+  opts: { table: string; exampleIds: string[] }
+): Promise<void> {
+  const uniqueIds = [...new Set(opts.exampleIds)];
+  if (uniqueIds.length === 0) {
+    throw new Refused('at least one exampleId is required', 400);
+  }
+  const params: Record<string, string> = { tbl: opts.table };
+  const placeholders = uniqueIds.map((id, idx) => {
+    const key = `id${idx}`;
+    params[key] = id;
+    return `:${key}`;
+  });
+  let rows: string[][];
+  try {
+    rows = await runSql(
+      `SELECT example_id FROM IDENTIFIER(:tbl) WHERE active = true AND example_id IN (${placeholders.join(', ')})`,
+      params
+    );
+  } catch (e) {
+    if (isPermissionError(e)) {
+      throw new Refused(
+        `permission denied reading ${opts.table}: your account needs SELECT on ${opts.table} to generate benchmarks`,
+        403
+      );
+    }
+    throw e;
+  }
+  const found = new Set(rows.map((r) => text(r[0])));
+  const missing = uniqueIds.filter((id) => !found.has(id));
+  if (missing.length > 0) {
+    throw new Refused(`active example(s) not found in ${opts.table}: ${missing.join(', ')}`, 404);
+  }
+}
+
 async function call(method: Method, path: string, query?: Record<string, string>, payload?: unknown): Promise<unknown> {
   return getExecutionContext().client.apiClient.request({
     path,
@@ -527,9 +601,15 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
       if (!checked.ok) throw new Refused(checked.error, checked.status);
       const v = checked.value;
 
+      const sourceTable = v.sourceKind === 'agent_turns' ? turnsView : reviewTable;
       const createdBy = await asUser(req, async () => {
         const who = await currentUser(req);
         if (!who) throw new Refused('cannot determine signed-in user identity for ingest', 401);
+        await assertCanReadSession((stmt, params) => sql(env.warehouse, stmt, params), {
+          sourceKind: v.sourceKind,
+          table: sourceTable,
+          sessionId: v.sourceSessionId,
+        });
         return who;
       });
 
@@ -555,6 +635,13 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
       const checked = validateGenerateInput(req.header('x-cc-action'), isObj(req.body) ? req.body : {});
       if (!checked.ok) throw new Refused(checked.error, checked.status);
       const v = checked.value;
+
+      await asUser(req, () =>
+        assertCanReadActiveExamples((stmt, params) => sql(env.warehouse, stmt, params), {
+          table: examplesTable,
+          exampleIds: v.exampleIds,
+        })
+      );
 
       const refreshed = await computeCostPreview(req, { model: v.model, suite: null, tasks: 1, attempts: 1 });
       const mismatch = verifyPreviewDigest(v.previewDigest, refreshed.preview);

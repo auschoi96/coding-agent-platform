@@ -13,7 +13,13 @@ import {
   validateUploadInput,
   verifyPreviewDigest,
 } from './benchmark-logic';
-import { Refused, putVolumeFileAsUser, readRawBody } from './benchmarks';
+import {
+  Refused,
+  assertCanReadActiveExamples,
+  assertCanReadSession,
+  putVolumeFileAsUser,
+  readRawBody,
+} from './benchmarks';
 import { previewCost } from '../shared/cost-preview';
 
 const SAMPLE_HISTORY = [
@@ -359,5 +365,107 @@ incomplete-model:
       volumePath: '/Volumes/cat/cap_evals/benchmark_sessions/ex_01',
       trajectorySha256: 'a'.repeat(64),
     });
+  });
+});
+
+describe('S6b OBO permission checks before starting Jobs (/ingest and /generate)', () => {
+  it('/ingest refuses with 403 when the user lacks SELECT on the session source table', async () => {
+    const runSql = vi
+      .fn()
+      .mockRejectedValue(new Error('a statement failed: PERMISSION_DENIED User does not have SELECT on table'));
+    await expect(
+      assertCanReadSession(runSql, {
+        sourceKind: 'agent_turns',
+        table: 'example_cat.cap_traces.agent_turns',
+        sessionId: 'sess-secret-1',
+      })
+    ).rejects.toMatchObject({ status: 403 });
+  });
+
+  it('/ingest refuses with 404 when the named session does not exist for the user', async () => {
+    const runSql = vi.fn().mockResolvedValue([]);
+    await expect(
+      assertCanReadSession(runSql, {
+        sourceKind: 'session_review',
+        table: 'example_cat.cap_evals.session_review',
+        sessionId: 'sess-missing-9',
+      })
+    ).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('/ingest allows when the user can read the session using named parameters and returns nothing', async () => {
+    const turnsSql = vi.fn().mockResolvedValue([['1']]);
+    const resTurns = await assertCanReadSession(turnsSql, {
+      sourceKind: 'agent_turns',
+      table: 'example_cat.cap_traces.agent_turns',
+      sessionId: 'sess-ok-1',
+    });
+    expect(resTurns).toBeUndefined();
+    expect(turnsSql).toHaveBeenCalledWith('SELECT 1 FROM IDENTIFIER(:tbl) WHERE client_session_id = :sid LIMIT 1', {
+      tbl: 'example_cat.cap_traces.agent_turns',
+      sid: 'sess-ok-1',
+    });
+
+    const reviewSql = vi.fn().mockResolvedValue([['1']]);
+    const resReview = await assertCanReadSession(reviewSql, {
+      sourceKind: 'session_review',
+      table: 'example_cat.cap_evals.session_review',
+      sessionId: 'sess-ok-2',
+    });
+    expect(resReview).toBeUndefined();
+    expect(reviewSql).toHaveBeenCalledWith(
+      "SELECT 1 FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') = :sid LIMIT 1",
+      { tbl: 'example_cat.cap_evals.session_review', sid: 'sess-ok-2' }
+    );
+  });
+
+  it('/generate refuses with 403 when the user lacks SELECT on benchmark_examples', async () => {
+    const runSql = vi
+      .fn()
+      .mockRejectedValue(new Error('a statement failed: INSUFFICIENT_PRIVILEGES User does not have SELECT'));
+    await expect(
+      assertCanReadActiveExamples(runSql, {
+        table: 'example_cat.cap_evals.benchmark_examples',
+        exampleIds: ['ex_1'],
+      })
+    ).rejects.toMatchObject({ status: 403 });
+  });
+
+  it('/generate refuses with 404 on unknown or inactive example ids', async () => {
+    const unknownSql = vi.fn().mockResolvedValue([]);
+    await expect(
+      assertCanReadActiveExamples(unknownSql, {
+        table: 'example_cat.cap_evals.benchmark_examples',
+        exampleIds: ['ex_unknown'],
+      })
+    ).rejects.toMatchObject({ status: 404 });
+
+    // Primary active, paired example inactive (filtered out by WHERE active = true): whole request refused.
+    const partialSql = vi.fn().mockResolvedValue([['ex_active']]);
+    let caught: unknown = null;
+    try {
+      await assertCanReadActiveExamples(partialSql, {
+        table: 'example_cat.cap_evals.benchmark_examples',
+        exampleIds: ['ex_active', 'ex_inactive'],
+      });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(Refused);
+    expect((caught as Refused).status).toBe(404);
+    expect((caught as Refused).message).toContain('ex_inactive');
+  });
+
+  it('/generate allows when every requested id is an active row readable by the user', async () => {
+    const runSql = vi.fn().mockResolvedValue([['ex_1'], ['ex_2']]);
+    const res = await assertCanReadActiveExamples(runSql, {
+      table: 'example_cat.cap_evals.benchmark_examples',
+      exampleIds: ['ex_1', 'ex_2'],
+    });
+    expect(res).toBeUndefined();
+    expect(runSql).toHaveBeenCalledWith(
+      'SELECT example_id FROM IDENTIFIER(:tbl) WHERE active = true AND example_id IN (:id0, :id1)',
+      { tbl: 'example_cat.cap_evals.benchmark_examples', id0: 'ex_1', id1: 'ex_2' }
+    );
   });
 });
