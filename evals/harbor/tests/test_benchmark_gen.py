@@ -139,6 +139,12 @@ def test_staging_only_copies_selected_examples_and_passes_real_harbor_cli(tmp_pa
     assert "-t" not in plan.cmd
 
     env = bg._lint_env(HARBOR_DIR)
+    # Direct harbor lint on the committed generate template folder itself (not Python strings).
+    tpl_lint = subprocess.run(
+        [sys.executable, "-c", "from harbor.cli.main import app; app()", "lint", str(HARBOR_DIR / "task-template" / "generate")],
+        env=env, capture_output=True, text=True,
+    )
+    assert tpl_lint.returncode == 0, tpl_lint.stdout + tpl_lint.stderr
     lint = subprocess.run([sys.executable, "-c", "from harbor.cli.main import app; app()", "lint", str(staged)], env=env, capture_output=True, text=True)
     assert lint.returncode == 0, lint.stdout + lint.stderr
     cfg = subprocess.run(
@@ -280,8 +286,8 @@ def test_scan_generated_task_enforces_utf8_control_chars_toml_test_sh_and_patter
     assert "tests/test.sh must end with" in cfg_issues
     assert "tests/expected_tests.json must contain a non-empty list" in cfg_issues
     assert "docker-compose file is not allowed" in cfg_issues
-    assert "[verifier.env] must be empty" in cfg_issues
-    assert "[solution.env] must be empty" in cfg_issues
+    assert "[verifier].env must be empty" in cfg_issues
+    assert "[solution].env must be empty" in cfg_issues
     assert "[environment].mcp_servers must be empty" in cfg_issues
 
     # 3. Credential access, kit data access, network fetch, hook, grader path, literal /app/, plain YAML, Dockerfile.
