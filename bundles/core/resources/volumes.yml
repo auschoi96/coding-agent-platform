@@ -19,17 +19,15 @@ resources:
         - principal: ${var.eval_application_id}
           privileges:
             - READ_VOLUME
-    # Customer example sessions for deriving eval tasks (S2). cap-ci owns it (deploying bundles/core) and the installing admin holds
-    # MANAGE on the catalog; cap-eval reads/writes normalized, credential-redacted ATIF sessions and generated drafts here. Never granted
-    # to cap-trial, eval_readers, session_reviewers, or transcript_readers. Who writes UI uploads is S6's decision with M17.
+    # Customer example sessions for deriving eval tasks (S2, S6b). cap-ci owns it (deploying bundles/core) and the installing admin
+    # holds MANAGE on the catalog. Grants are managed authoritatively in infra/terraform/workspace/eval_results.tf (not inline here,
+    # because a DAB grants: list revokes principals it does not list): cap-eval holds READ_VOLUME + WRITE_VOLUME, and
+    # local.approvers_group holds WRITE_VOLUME only for OBO staging uploads. Removing the inline grants block on upgrade plans a
+    # state-only delete in bundles/core — nothing is revoked. Never granted to cap-trial, eval_readers, session_reviewers, or
+    # transcript_readers.
     benchmark_sessions:
       catalog_name: ${var.catalog}
       schema_name: ${resources.schemas.cap_evals_schema.name}
       name: benchmark_sessions
       volume_type: MANAGED
-      comment: Normalized ATIF example sessions and generated benchmark drafts (credential-redacted; catalog admins and cap-eval only).
-      grants:
-        - principal: ${var.eval_application_id}
-          privileges:
-            - READ_VOLUME
-            - WRITE_VOLUME
+      comment: Normalized ATIF example sessions and generated benchmark drafts (credential-redacted; catalog admins, cap-eval, and approver staging uploads only).
