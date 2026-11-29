@@ -80,7 +80,8 @@ bundles and Terraform. **Not tested in a workspace yet** (ground rule 7): the lo
 
 A path the release ships, such as one of its own tasks, skill versions or `envs/` files, and anything else (`bundles/`, `infra/`,
 `policies/`, the model services files), moves only with a new release. That's an upgrade: the same loop, with the new release as its
-tree. The draft refuses a path that would shadow the release ("would shadow the release's own files"). A download keeps no executable
+tree. An upgrade needs no input edit: draft the downloaded inputs unchanged (`--edited` a plain copy) with `--tree-release` the new
+release, and the plan's change reads "upgrade only: no input changes". The same release with no edit is refused ("nothing to draft"). The draft refuses a path that would shadow the release ("would shadow the release's own files"). A download keeps no executable
 bit, so an edit can't change one: a path the installed inputs list keeps its mode, and a new task file is executable when its own bit
 is set.
 

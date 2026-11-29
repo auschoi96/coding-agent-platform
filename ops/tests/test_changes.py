@@ -121,7 +121,7 @@ def test_a_change_set_loads_and_applies_to_its_tree(changes, tmp_path):
 
 def bad(changes, tmp_path, mutate=None, edits=None, applied=None, **top):
     applied = applied or inputs()
-    write_change(changes, tmp_path / "c", applied, edits or {f"config/{ENV}/kit.yaml": b"edited\n"}, **top)
+    write_change(changes, tmp_path / "c", applied, edits if edits is not None else {f"config/{ENV}/kit.yaml": b"edited\n"}, **top)
     if mutate:
         body = json.loads((tmp_path / "c" / "change.json").read_text())
         mutate(body)
@@ -937,3 +937,42 @@ def test_draft_says_any_unreadable_download_in_one_line_never_a_traceback(change
                        ANCHOR, "--release", str(tmp_path / "release"), "--out", str(tmp_path / "out")])
     err = capsys.readouterr().err
     assert rc == 1 and err.startswith("changes.py: ") and len(err.strip().splitlines()) == 1 and not (tmp_path / "out").exists()
+
+
+# ---- an upgrade alone: another release, the same inputs (before release D: an adopter upgrades with no input change) ----
+
+def test_an_upgrade_with_no_input_change_loads_and_applies_as_the_same_tree(changes, tmp_path):
+    applied = inputs()
+    body, new = write_change(changes, tmp_path / "c", applied, {}, release=ANCHOR, tree_release=OTHER)
+    change = changes.load_change(tmp_path / "c", ENV)
+    assert change.files == () and change.base == (ANCHOR, changes.digest(applied)) and change.tree == (OTHER, changes.digest(applied))
+    assert changes.apply_change(applied, ANCHOR, change, OTHER, set(), env=ENV) == applied == new
+
+
+def test_no_files_on_the_same_release_or_with_other_inputs_is_refused(changes, tmp_path):
+    assert "lists no files and keeps the release: there's nothing to apply" in bad(changes, tmp_path / "1", edits={})
+    says = bad(changes, tmp_path / "2", lambda b: b["tree"].update(inputs="c" * 64), edits={}, tree_release=OTHER)
+    assert "lists no files, so its tree's inputs must be its base's" in says
+
+
+def test_a_draft_of_the_installed_inputs_on_another_release_is_an_upgrade_alone(changes, tmp_path):
+    tree = inputs()
+    installed, _, out = drafted(changes, tmp_path, tree, lambda e: None, tree_release=OTHER)
+    assert out["files"] == [] and out["upgrade_only"] is True and out["tree"] == [OTHER, changes.digest(tree)]
+    body = json.loads((tmp_path / "out" / "change.json").read_text())
+    assert body["files"] == [] and body["base"] == {"release": ANCHOR, "inputs": changes.digest(tree)}
+    change = changes.load_change(tmp_path / "out", ENV)
+    assert changes.apply_change(tree, ANCHOR, change, OTHER, set(), env=ENV) == tree
+
+
+def test_an_edit_keeps_its_draft_output_without_the_upgrade_mark(changes, tmp_path):
+    _, _, out = drafted(changes, tmp_path, inputs(), lambda e: (e / f"config/{ENV}/kit.yaml").write_bytes(b"x\n"), tree_release=OTHER)
+    assert out["files"] == [f"modify config/{ENV}/kit.yaml"] and "upgrade_only" not in out
+
+
+def test_the_report_names_an_upgrade_alone(changes):
+    tree = inputs()
+    assert changes.report(tree, tree, ENV, releases=(ANCHOR, OTHER)) == [changes.UPGRADE_ONLY] == ["upgrade only: no input changes"]
+    assert changes.report(tree, tree, ENV, releases=(ANCHOR, ANCHOR)) == [] and changes.report(tree, tree, ENV) == []
+    edited = {**tree, f"config/{ENV}/client.json": ("100644", b"{}\n")}
+    assert changes.UPGRADE_ONLY not in changes.report(tree, edited, ENV, releases=(ANCHOR, OTHER))

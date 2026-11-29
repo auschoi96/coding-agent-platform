@@ -264,6 +264,20 @@ def test_an_upgrade_is_planned_from_the_installed_release(kit_changes, tools, tm
     assert change["base"][0] == "d" * 64 and change["tree"][0] == kit["anchor"] and card["upgrade"] is True
 
 
+def test_an_upgrade_with_no_input_change_plans_and_says_so(kit_changes, tools, tmp_path, capsys):
+    """An adopter's plain upgrade: the installed inputs, unchanged, on the release this run deploys."""
+    kit = kit_changes
+    config = applied(tmp_path)
+    change_set(kit, draft(kit, "up"), config, {}, base_release="d" * 64)
+    workspace = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", release="d" * 64)})
+    rc, _, _ = plan(kit, tools, tmp_path, config=config, workspace=workspace, folder=draft(kit, "up"))
+    assert rc == 0
+    out = capsys.readouterr().out
+    [change], [card] = steps(out, "change"), steps(out, "card")
+    assert change["files"] == 0 and change["diff"] == ["upgrade only: no input changes"] and change["problems"] == []
+    assert change["base"][1] == change["tree"][1] and card["upgrade"] is True and card["approvable"] is True
+
+
 def test_yaml_that_isnt_plain_never_reaches_terraform(kit_changes, tools, tmp_path):
     """An alias bomb: yamldecode expands aliases without limit (5.7 GB at 8 levels deep, the verifier, #247), so the scan runs first."""
     kit = kit_changes

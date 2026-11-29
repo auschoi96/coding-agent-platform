@@ -4056,3 +4056,15 @@ def test_a_grant_that_doesnt_read_back_is_a_fix_row(ws, kit):
     ws.acl_patches_ignored = True
     out, results = good_install(ws, kit)
     assert results["command center runs"] == "FIX" and "don't read back" in next(r["detail"] for r in out["rows"] if r["step"] == "command center runs")
+
+
+def test_approve_names_an_upgrade_with_no_input_change(ws, kit):
+    """Before release D: cap-deploy's change step reads changes.UPGRADE_ONLY for the installed inputs on another release."""
+    changed(ws, kit)
+    old = json.dumps(["modify config/prod/client.json [developer pins changed]"])
+    assert old in ws.next_run["logs"]
+    ws.next_run["logs"] = ws.next_run["logs"].replace(old, json.dumps(["upgrade only: no input changes"]))
+    out, results = approve_run(ws, kit)
+    todo = next(r for r in out["rows"] if r["step"] == "approve")
+    assert results["approve"] == "TODO" and "The change: upgrade only: no input changes." in todo["detail"]
+    assert "It upgrades release" in todo["detail"]
