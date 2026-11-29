@@ -490,7 +490,7 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
     problems += changes.check_kit_yaml(old, cur)
     problems += changes.check_inputs(new, a.env, release_paths, load_yaml, (evals or {}).get("eval_suite") if isinstance(evals, dict) else None)
     say("change", id=change.id, base=list(change.base), tree=list(change.tree), files=len(change.files),
-        diff=changes.report(applied, new, a.env, kit_yaml=(old, cur), load_yaml=load_yaml),
+        diff=changes.report(applied, new, a.env, kit_yaml=(old, cur), load_yaml=load_yaml, releases=(change.base[0], change.tree[0])),
         in_wheel=sorted(path for path in new if build_wheel.wanted(path, build_wheel.ROOTS)), problems=problems)
     if problems:
         refuse(f"--change {a.change}: " + "; ".join(problems))

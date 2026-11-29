@@ -84,7 +84,7 @@ class Apply:
             record_over = {"inputs_digest": self.installed, **(record_over or {})}
         if base_release:  # an upgrade: drafted on the installed release, for this run's
             record_over = {"release": base_release, **(record_over or {})}
-        self.body = change_set(kit, draft(kit, ID), drafted_on, edits or {f"config/{ENV}/client.json": b'{"x": 1}\n'},
+        self.body = change_set(kit, draft(kit, ID), drafted_on, edits if edits is not None else {f"config/{ENV}/client.json": b'{"x": 1}\n'},
                                base_release=base_release)
         self.base = (self.body["base"]["release"], self.body["base"]["inputs"])
         self.tree = (self.body["tree"]["release"], self.body["tree"]["inputs"])
@@ -707,6 +707,23 @@ def test_an_upgrade_deploys_every_bundle_then_runs_the_command_centers_code_last
     assert all(len(steps(out, f"{b}_deploy")) == 1 for b in ("core", "admin", "telemetry", "evals"))
     assert {b: s[0].get("files_only") for b in ("core", "admin", "telemetry", "evals") for s in [steps(out, f"{b}_deploy")]} == {
         "core": None, "admin": "upgrade, plan all skip", "telemetry": "upgrade, plan all skip", "evals": "upgrade, plan all skip"}
+
+
+def test_an_upgrade_with_no_input_change_reuses_the_applied_inputs_and_moves_the_release(world, capsys):
+    """Before release D: an adopter's plain upgrade. The tree's inputs are the base's, so the applied folder is reused, never written
+    again, the record keeps its inputs_digest and moves to the release, and the command center's code still runs last."""
+    w = world(edits={}, installed=True, base_release=OLD)
+    assert w.base[1] == w.tree[1] == w.installed
+    rc, runner, _ = w.run()
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    [inputs] = steps(out, "inputs")
+    assert inputs["written"] is False and inputs["reused"] is True and inputs["digest"] == w.installed
+    after = w.record()
+    assert after["release"] == w.kit["anchor"] and after["inputs_digest"] == w.installed and after["applied_change"] == ID
+    assert after["admin_code_at"] and [c["cwd"].name for c in deployed(runner)] == ["core", "admin", "telemetry", "evals"]
+    [change] = steps(out, "change")
+    assert change["files"] == 0 and change["diff"] == ["upgrade only: no input changes"]
 
 
 def test_an_inputs_only_change_never_runs_the_command_center(world, capsys):

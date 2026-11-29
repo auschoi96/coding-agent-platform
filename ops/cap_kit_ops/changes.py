@@ -208,8 +208,12 @@ def load_change(folder: Path, env: str) -> Change:
         raise ChangeError(f"change.json id {top['id']!r} isn't letters, digits, '.', '_' or '-' (at most 64)")
     if top["env"] != env:
         raise ChangeError(f"change.json is for environment {top['env']!r}, and this run is {env!r}")
-    if not isinstance(top["files"], list) or not top["files"]:
+    if not isinstance(top["files"], list):
         raise ChangeError("change.json lists no files")
+    base, tree = _pair(top["base"], "change.json base"), _pair(top["tree"], "change.json tree")
+    if not top["files"] and (base[0] == tree[0] or base[1] != tree[1]):  # an upgrade alone: another release, the same inputs
+        raise ChangeError("change.json lists no files" + (" and keeps the release: there's nothing to apply" if base[0] == tree[0]
+                                                          else ", so its tree's inputs must be its base's"))
     if not all(isinstance(top.get(k, ""), str) for k in ("note", "author")):
         raise ChangeError("change.json's note and author are text")
     files_dir, seen, total, changes = folder / "files", set(), 0, []
@@ -262,8 +266,7 @@ def load_change(folder: Path, env: str) -> Change:
         if files_dir.exists() else set()
     if extra := sorted(present - listed):
         raise ChangeError(f"files/ holds what change.json doesn't list for adding or modifying: {', '.join(map(repr, extra[:5]))}")
-    return Change(top["id"], env, _pair(top["base"], "change.json base"), _pair(top["tree"], "change.json tree"), tuple(changes),
-                  top.get("note", ""))
+    return Change(top["id"], env, base, tree, tuple(changes), top.get("note", ""))
 
 
 def apply_change(applied: Tree, applied_release: str, change: Change, release: str, release_paths: set[str], *, env: str) -> Tree:
@@ -613,10 +616,17 @@ def _remote(doc) -> list[str]:
     return out
 
 
-def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | None = None, load_yaml=None) -> list[str]:
+UPGRADE_ONLY = "upgrade only: no input changes"
+
+
+def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | None = None, load_yaml=None,
+           releases: tuple[str, str] | None = None) -> list[str]:
     """The diff an approver reads: each changed path with its op, and a flag for each change they mustn't miss. kit_yaml is the old
     and new kit.yaml, parsed (cap-deploy's, through Terraform), so its changed keys are named; load_yaml (yaml.safe_load) lets a
-    changed own-work suite list what Harbor would download for it."""
+    changed own-work suite list what Harbor would download for it. releases (the base's and the tree's): a change of no input on
+    another release reads UPGRADE_ONLY."""
+    if applied == new and releases and releases[0] != releases[1]:
+        return [UPGRADE_ONLY]
     lines = []
     for path in sorted(set(applied) | set(new)):
         old, cur = applied.get(path), new.get(path)
@@ -743,7 +753,7 @@ def draft(installed: Path, edited: Path, out: Path, *, env: str, change_id: str,
         elif path not in old or old[path] != new[path]:
             files.append({"path": path, "op": "add" if path not in old else "modify", "mode": new[path][0],
                           "sha256": hashlib.sha256(new[path][1]).hexdigest()})
-    if not files:
+    if not files and tree_release == base_release:  # the same inputs on another release is an upgrade alone, and drafts
         raise ChangeError(f"{edited} is the installed inputs unchanged: there's nothing to draft")
     plain = [f"{path}: {problem}" for path, (_, data) in sorted(new.items())  # cap-deploy's own first check of the overlaid YAML
              if path.endswith(".yaml") and root_of(path, env) in ("config", "envs")
@@ -769,7 +779,7 @@ def draft(installed: Path, edited: Path, out: Path, *, env: str, change_id: str,
         raise
     partial.rename(out)
     return {"id": change_id, "env": env, "base": [base_release, body["base"]["inputs"]], "tree": [tree_release, body["tree"]["inputs"]],
-            "files": [f"{f['op']} {f['path']}" for f in files], "folder": str(out)}
+            "files": [f"{f['op']} {f['path']}" for f in files], **({"upgrade_only": True} if not files else {}), "folder": str(out)}
 
 
 def main(argv: list[str] | None = None) -> int:
