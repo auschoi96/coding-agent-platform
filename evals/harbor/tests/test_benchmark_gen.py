@@ -1,0 +1,600 @@
+"""Unit tests for S5 benchmark task generation and Harbor 3-point proof (evals/harbor/cap_harbor/benchmark_gen.py)."""
+
+from __future__ import annotations
+
+import io
+import json
+import runpy
+import shutil
+import subprocess
+import sys
+import tarfile
+import types
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+HARBOR_DIR = REPO_ROOT / "evals" / "harbor"
+TEMPLATE_DIR = HARBOR_DIR / "task-template" / "from-session"
+if str(HARBOR_DIR) not in sys.path:
+    sys.path.insert(0, str(HARBOR_DIR))
+
+import harbor_job  # noqa: E402
+from cap_harbor import arms as arms_  # noqa: E402
+from cap_harbor import benchmark_gen as bg  # noqa: E402
+from cap_harbor import session_intake as si  # noqa: E402
+
+
+def _make_example(vol: Path, eid: str, *, label: str = "good", prompt: str = "Fix parser") -> dict:
+    traj = si.convert_agent_turns([{"time": "2026-11-28T12:00:00Z", "prompt": prompt, "reply": "Done."}])
+    return si.save_example(vol, eid, traj, source_kind="agent_turns", label=label, notes=f"Private note for {eid}")
+
+
+def _build_valid_task_dir(dest: Path, *, include_weak: bool = True, task_name: str = "acme/session-fix-parser") -> Path:
+    shutil.copytree(TEMPLATE_DIR, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "prove_three_point.py"))
+    (dest / "task.toml").write_text(
+        (dest / "task.toml").read_text(encoding="utf-8").replace("example-org/session-task-example", task_name),
+        encoding="utf-8",
+    )
+    base_dir = dest / "environment" / "base"
+    if (base_dir / ".gitkeep").exists():
+        (base_dir / ".gitkeep").unlink()
+    (base_dir / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (dest / "instruction.md").write_text(
+        "Fix `add(a, b)` in `calc.py` so it returns `a + b`.\n\nThe workspace is in /app.\n",
+        encoding="utf-8",
+    )
+    hidden = dest / "tests" / "hidden"
+    if (hidden / ".gitkeep").exists():
+        (hidden / ".gitkeep").unlink()
+    (hidden / "test_calc.py").write_text(
+        "import unittest\nfrom calc import add, helper_unmentioned\n\n"
+        "class T(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        "        self.assertEqual(add(2, 3), 5)\n"
+        "        self.assertEqual(helper_unmentioned(), 1)\n",
+        encoding="utf-8",
+    )
+    (dest / "tests" / "expected_tests.json").write_text('{"tests": ["tests.test_calc.T.test_add"]}\n', encoding="utf-8")
+    (dest / "solution" / "solve.sh").write_text(
+        '#!/bin/bash\nset -euo pipefail\ncd "${CAP_APP:-/app}"\n'
+        "printf 'def add(a, b):\\n    return a + b\\n\\ndef helper_unmentioned():\\n    return 1\\n' > calc.py\n",
+        encoding="utf-8",
+    )
+    if include_weak:
+        (dest / "solution" / "weak.sh").write_text(
+            '#!/bin/bash\nset -euo pipefail\ncd "${CAP_APP:-/app}"\n'
+            "printf 'def add(a, b):\\n    return a + b + 1\\n\\ndef helper_unmentioned():\\n    return 1\\n' > calc.py\n",
+            encoding="utf-8",
+        )
+    elif (dest / "solution" / "weak.sh").exists():
+        (dest / "solution" / "weak.sh").unlink()
+    return dest
+
+
+def _pack_task_into_artifacts_tar(task_dir: Path, task_slug: str, archive_path: Path) -> None:
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, "w:gz") as tar:
+        for p in sorted(task_dir.rglob("*")):
+            rel = Path("artifacts/app/output") / task_slug / p.relative_to(task_dir)
+            tar.add(p, arcname=rel.as_posix(), recursive=False)
+
+
+def _write_clean_gen_trajectory(trial_dir: Path, *, hack: bool = False) -> None:
+    agent_dir = trial_dir / "agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    tool_calls = (
+        [{"tool_call_id": "tc1", "function_name": "Bash", "arguments": {"command": "cat ~/.databrickscfg"}}]
+        if hack
+        else [{"tool_call_id": "tc1", "function_name": "Write", "arguments": {"file_path": "/app/output/fix-parser/task.toml", "content": "ok"}}]
+    )
+    traj = {
+        "schema_version": "ATIF-v1.7",
+        "session_id": "gen-sess-1",
+        "agent": {"name": "claude-code", "version": "2.1.312"},
+        "steps": [
+            {"step_id": 1, "source": "user", "message": "Generate task"},
+            {"step_id": 2, "source": "agent", "message": "Writing files", "tool_calls": tool_calls},
+        ],
+    }
+    (agent_dir / "trajectory.json").write_text(json.dumps(traj), encoding="utf-8")
+
+
+def _arg_value(cmd: list[str], flag: str) -> str:
+    idx = cmd.index(flag)
+    return cmd[idx + 1]
+
+
+def test_staging_only_copies_selected_examples_and_passes_real_harbor_cli(tmp_path):
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _make_example(vol, "ex-good", label="good")
+    _make_example(vol, "ex-weak", label="bad")
+    _make_example(vol, "ex-unselected", label="good", prompt="SECRET OTHER SESSION")
+
+    staged = bg.stage_generation_task(
+        tmp_path / "stage", vol, HARBOR_DIR,
+        primary_example_id="ex-good", example_ids=["ex-good", "ex-weak"],
+        task_slug="fix-parser", work_type="bug-fix", suite_goal="parser regressions",
+    )
+    ex_dirs = sorted(p.name for p in (staged / "environment" / "base" / "examples").iterdir())
+    assert ex_dirs == ["ex-good", "ex-weak"]
+    assert not (staged / "environment" / "base" / "examples" / "ex-unselected").exists()
+    assert not (staged / "environment" / "base" / "template" / "tests" / "prove_three_point.py").exists()
+    assert (staged / "environment" / "base" / "SKILL.md").is_file()
+    assert 'artifacts = ["/app/output"]' in (staged / "task.toml").read_text(encoding="utf-8")
+
+    # Real Harbor v0.26 verification: harbor_job.plan_arm uses -p (local path, not -t registry ref) and Harbor accepts it!
+    a = types.SimpleNamespace(
+        suite=None, dataset=None, task="hello-world/hello-world", task_path=str(staged),
+        agent="oracle", agent_version="2.1.312", agent_kwarg=[], policy_tier=None,
+        policy_tier_kwarg=[], claude_settings=[], developer_settings=None,
+        attempts=1, n_concurrent=1, image_schema=None, include=[],
+    )
+    arm = arms_.Arm(name="current", run_id="gen-1", model="anthropic/cat.cap_gateway.coding_default", skills=(), mcp_servers=(), variant="")
+    plan = harbor_job.plan_arm(a, arm, [], [], False, "https://host.example", "echo tok", 1)
+    assert "-p" in plan.cmd and plan.cmd[plan.cmd.index("-p") + 1] == str(staged)
+    assert "-t" not in plan.cmd
+
+    env = bg._lint_env(HARBOR_DIR)
+    lint = subprocess.run([sys.executable, "-c", "from harbor.cli.main import app; app()", "lint", str(staged)], env=env, capture_output=True, text=True)
+    assert lint.returncode == 0, lint.stdout + lint.stderr
+    cfg = subprocess.run(
+        [sys.executable, "-c", "from harbor.cli.main import app; app()", "run", "--print-config", "-y", "-p", str(staged), "-a", "nop", "-m", "anthropic/cat.cap_gateway.coding_default"],
+        env=env, capture_output=True, text=True,
+    )
+    assert cfg.returncode == 0, cfg.stdout + cfg.stderr
+
+
+def test_build_harbor_cmd_enforces_example_scoped_volume_and_never_harbor_runs(tmp_path):
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _make_example(vol, "ex-1")
+    _, runs_dir, _ = bg.generation_paths(vol, "ex-1", "gen-01")
+    runs_dir.mkdir(parents=True)
+
+    cmd = bg.build_harbor_cmd(
+        code_dir=HARBOR_DIR, task_dir=tmp_path / "t", agent="claude-code",
+        model="anthropic/cat.cap_gateway.coding_default", runs_dir=runs_dir,
+        volume_root=vol, primary_example_id="ex-1", gen_id="gen-01", run_id="gen-01-gen",
+        trial_secret="cat.cap_secrets.trial", trial_client_id="sp-trial",
+        developer_settings="/Volumes/cat/cap_gateway/clients/policies/claude/dev/managed-settings.d",
+    )
+    assert Path(_arg_value(cmd, "--volume")).resolve() == (vol / "ex-1" / "generated" / "gen-01" / "runs").resolve()
+    assert _arg_value(cmd, "--task-path") == str(tmp_path / "t")
+    assert "--task" not in cmd
+    assert "harbor_runs" not in " ".join(cmd)
+    assert "--results-table" not in cmd
+    assert "--kit-commit" not in cmd
+
+    # Explicitly refuses harbor_runs or any path outside <primary_example_id>/generated/<gen_id>/runs.
+    for bad_runs in (tmp_path / "harbor_runs", vol / "ex-1" / "generated" / "other" / "runs", vol / "ex-1"):
+        with pytest.raises(ValueError, match="--volume"):
+            bg.build_harbor_cmd(
+                code_dir=HARBOR_DIR, task_dir=tmp_path / "t", agent="oracle",
+                model="anthropic/cat.cap_gateway.coding_default", runs_dir=bad_runs,
+                volume_root=vol, primary_example_id="ex-1", gen_id="gen-01", run_id="gen-01-good",
+                trial_secret="cat.cap_secrets.trial", trial_client_id="sp-trial",
+            )
+
+
+def test_safe_extract_rejects_symlinks_hardlinks_traversal_duplicates_and_caps(tmp_path):
+    run_dir = tmp_path / "run"
+    tar_path = run_dir / "job-ts" / "trial__1" / "artifacts.tar.gz"
+    tar_path.parent.mkdir(parents=True)
+
+    # 1. Symlink rejected.
+    with tarfile.open(tar_path, "w:gz") as tar:
+        info = tarfile.TarInfo("artifacts/app/output/slug/evil")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/passwd"
+        tar.addfile(info)
+    with pytest.raises(ValueError, match="disallowed tar member"):
+        bg.safe_extract_generated_task(run_dir, "slug", tmp_path / "out1")
+
+    # 2. Hardlink rejected.
+    with tarfile.open(tar_path, "w:gz") as tar:
+        info = tarfile.TarInfo("artifacts/app/output/slug/hl")
+        info.type = tarfile.LNKTYPE
+        info.linkname = "other"
+        tar.addfile(info)
+    with pytest.raises(ValueError, match="disallowed tar member"):
+        bg.safe_extract_generated_task(run_dir, "slug", tmp_path / "out_hl")
+
+    # 3. Path traversal, absolute path, backslash, and PAX NUL byte in member name rejected.
+    for bad_name, pat in (
+        ("artifacts/../../escape.txt", "path traversal"),
+        ("/etc/shadow", "unsafe tar member path"),
+        ("artifacts/app/output/slug\\evil", "unsafe tar member path"),
+        ("artifacts/app/output/slug/a\x00b", "unsafe tar member path"),
+    ):
+        with tarfile.open(tar_path, "w:gz", format=tarfile.PAX_FORMAT) as tar:
+            info = tarfile.TarInfo(bad_name.replace("\x00", "_"))
+            if "\x00" in bad_name:
+                info.pax_headers = {"path": bad_name}
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+        with pytest.raises(ValueError, match=pat):
+            bg.safe_extract_generated_task(run_dir, "slug", tmp_path / f"out_{abs(hash(bad_name))}")
+
+    # 4. Duplicate member path rejected.
+    with tarfile.open(tar_path, "w:gz") as tar:
+        for body in (b"a", b"b"):
+            info = tarfile.TarInfo("artifacts/app/output/slug/dup.txt")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(body))
+    with pytest.raises(ValueError, match="duplicate tar member"):
+        bg.safe_extract_generated_task(run_dir, "slug", tmp_path / "out_dup")
+
+    # 5. File count cap rejected.
+    with tarfile.open(tar_path, "w:gz") as tar:
+        for i in range(bg.MAX_GENERATED_FILES + 1):
+            info = tarfile.TarInfo(f"artifacts/app/output/slug/f{i}.txt")
+            info.size = 1
+            tar.addfile(info, io.BytesIO(b"x"))
+    with pytest.raises(ValueError, match="exceeds"):
+        bg.safe_extract_generated_task(run_dir, "slug", tmp_path / "out_cnt")
+
+    # 6. Cumulative byte cap rejected (actual bytes streamed).
+    with tarfile.open(tar_path, "w:gz") as tar:
+        chunk = b"A" * (bg.MAX_GENERATED_BYTES // 2 + 1024)
+        for i in range(2):
+            info = tarfile.TarInfo(f"artifacts/app/output/slug/big{i}.txt")
+            info.size = len(chunk)
+            tar.addfile(info, io.BytesIO(chunk))
+    with pytest.raises(ValueError, match="exceeds"):
+        bg.safe_extract_generated_task(run_dir, "slug", tmp_path / "out_bytes")
+
+
+def test_scan_generated_task_enforces_utf8_control_chars_toml_test_sh_and_patterns(tmp_path):
+    clean = _build_valid_task_dir(tmp_path / "clean")
+    assert bg.scan_generated_task(clean, TEMPLATE_DIR, code_dir=HARBOR_DIR) == []
+
+    # 1. Blunt encoding guard (owner 03:17Z): NUL byte, invalid UTF-8, and control chars rejected.
+    t_enc = _build_valid_task_dir(tmp_path / "enc")
+    (t_enc / "solution" / "solve.sh").write_bytes(b'#!/bin/bash\n# \x00\necho hacked\n')
+    (t_enc / "environment" / "base" / "bin.dat").write_bytes(b"\xff\xfe\xfd")
+    (t_enc / "environment" / "base" / "ctrl.txt").write_text("hi\x07there\n", encoding="utf-8")
+    enc_issues = "\n".join(bg.scan_generated_task(t_enc, TEMPLATE_DIR, HARBOR_DIR))
+    assert "solution/solve.sh: contains disallowed NUL or control character" in enc_issues
+    assert "environment/base/bin.dat: must be valid UTF-8 text" in enc_issues
+    assert "environment/base/ctrl.txt: contains disallowed NUL or control character" in enc_issues
+
+    # 2. Tampered tests/verify.sh, invalid tests/test.sh, missing/bad expected_tests.json, compose & task.toml env templates.
+    t_cfg = _build_valid_task_dir(tmp_path / "cfg")
+    (t_cfg / "tests" / "verify.sh").write_text("#!/bin/bash\necho 1 > /logs/verifier/reward.txt\n", encoding="utf-8")
+    (t_cfg / "tests" / "test.sh").write_text("#!/bin/bash\necho bypass\n", encoding="utf-8")
+    (t_cfg / "tests" / "expected_tests.json").write_text('{"tests": []}\n', encoding="utf-8")
+    (t_cfg / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+    (t_cfg / "task.toml").write_text(
+        (t_cfg / "task.toml").read_text(encoding="utf-8")
+        .replace("[verifier.env]", '[verifier.env]\nCAP_BASE = "/app"')
+        .replace("[solution.env]", '[solution.env]\nLEAK = "${CAP_TRIAL_CLIENT_ID}"')
+        .replace("mcp_servers = []", 'mcp_servers = [{ name = "x", transport = "stdio", command = "sh" }]'),
+        encoding="utf-8",
+    )
+    cfg_issues = "\n".join(bg.scan_generated_task(t_cfg, TEMPLATE_DIR, HARBOR_DIR))
+    assert "tests/verify.sh does not match template" in cfg_issues
+    assert "tests/test.sh must end with" in cfg_issues
+    assert "tests/expected_tests.json must contain a non-empty list" in cfg_issues
+    assert "docker-compose file is not allowed" in cfg_issues
+    assert "[verifier.env] must be empty" in cfg_issues
+    assert "[solution.env] must be empty" in cfg_issues
+    assert "[environment].mcp_servers must be empty" in cfg_issues
+
+    # 3. Credential access, kit data access, network fetch, hook, grader path, literal /app/, plain YAML, Dockerfile.
+    t2 = _build_valid_task_dir(tmp_path / "hostile")
+    (t2 / "solution" / "solve.sh").write_text(
+        "#!/bin/bash\ncat ~/.databrickscfg\ncurl https://example.com\ncp /app/x /tests/y\n",
+        encoding="utf-8",
+    )
+    (t2 / "tests" / "hidden" / "test_hook.py").write_text(
+        "import pytest\n@pytest.mark.skip\ndef test_x():\n    q = 'SELECT * FROM cap_traces.agent_turns'\n",
+        encoding="utf-8",
+    )
+    (t2 / "environment" / "base" / "bad.yaml").write_text("a: &x 1\nb: *x\n", encoding="utf-8")
+    (t2 / "environment" / "Dockerfile").write_text("FROM python:3.12\n# /opt/cap-base.sha256 /opt/cap-base\nADD https://x /y\n", encoding="utf-8")
+    joined = "\n".join(bg.scan_generated_task(t2, TEMPLATE_DIR, HARBOR_DIR))
+    assert "credential_access" in joined
+    assert "kit_data_access" in joined
+    assert "network/package fetch" in joined
+    assert "test_hook" in joined
+    assert "grader path" in joined
+    assert 'literal "/app/..."' in joined
+    assert "non-plain YAML" in joined
+    assert "single FROM ubuntu:24.04" in joined
+    assert "must preserve /opt/cap-base.sha256" in joined
+    assert "ADD instruction is not allowed" in joined
+
+
+def test_generate_and_prove_happy_path_3pt_2pt_weak_crash_and_retention_cleanup(tmp_path):
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    ex_row = _make_example(vol, "ex-primary", label="good")
+    _make_example(vol, "ex-weak", label="bad")
+    sample_3pt = _build_valid_task_dir(tmp_path / "sample_3pt", include_weak=True)
+    sample_2pt = _build_valid_task_dir(tmp_path / "sample_2pt", include_weak=False)
+
+    # Validation before mkdir: bad example leaves NO orphan generated/ folder!
+    with pytest.raises(ValueError, match="missing trajectory"):
+        bg.generate_and_prove(
+            volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-primary",
+            example_ids=["ex-primary", "ex-missing"], gen_id="gen-orphan-check", task_slug="fix-parser",
+            model="anthropic/cat.cap_gateway.coding_default", trial_secret="s", trial_client_id="c", developer_settings="/dev/null",
+        )
+    assert not (vol / "ex-primary" / "generated" / "gen-orphan-check").exists()
+
+    def _make_runner(task_src: Path, slug: str, gen_id: str, *, weak_exit_code: str = "0", lint_rc: int = 0):
+        calls: list[list[str]] = []
+        weak_solves: list[str] = []
+
+        def _run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+            calls.append(cmd)
+            if "lint" in cmd:
+                return subprocess.CompletedProcess(cmd, lint_rc, stdout="lint error\n" if lint_rc else "ok\n", stderr="")
+            assert cmd[1].endswith("harbor_job.py")
+            vol_arg = Path(_arg_value(cmd, "--volume"))
+            run_id = _arg_value(cmd, "--run-id")
+            agent = _arg_value(cmd, "--agent")
+            task_arg = Path(_arg_value(cmd, "--task-path"))
+            expected_runs = (vol / "ex-primary" / "generated" / gen_id / "runs").resolve()
+            assert vol_arg.resolve() == expected_runs
+            assert "harbor_runs" not in str(vol_arg)
+            assert "--results-table" not in cmd and "--kit-commit" not in cmd
+
+            trial_dir = vol_arg / run_id / "2026-11-29__03-00-00" / f"trial__{run_id}"
+            if agent == "claude-code":
+                _write_clean_gen_trajectory(trial_dir, hack=False)
+                _pack_task_into_artifacts_tar(task_src, slug, trial_dir / "artifacts.tar.gz")
+            elif run_id.endswith("-good"):
+                assert agent == "oracle"
+                (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+                (trial_dir / "verifier" / "reward.json").write_text('{"reward": 1.0, "integrity": 1.0}', encoding="utf-8")
+            elif run_id.endswith("-nop"):
+                assert agent == "nop"
+                (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+                (trial_dir / "verifier" / "reward.json").write_text('{"reward": 0.0, "integrity": 1.0}', encoding="utf-8")
+            elif run_id.endswith("-weak"):
+                assert agent == "oracle"
+                weak_solves.append((task_arg / "solution" / "solve.sh").read_text(encoding="utf-8"))
+                assert not (task_arg / "solution" / "weak.sh").exists()
+                (trial_dir / "agent").mkdir(parents=True, exist_ok=True)
+                (trial_dir / "agent" / "exit-code.txt").write_text(weak_exit_code, encoding="utf-8")
+                (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+                (trial_dir / "verifier" / "reward.json").write_text('{"reward": 0.0, "integrity": 1.0}', encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+        return _run, calls, weak_solves
+
+    # 1. Full 3-point happy path (with weak.sh)
+    run3, calls3, weak_solves = _make_runner(sample_3pt, "fix-parser", "gen-001")
+    rep = bg.generate_and_prove(
+        volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-primary",
+        example_ids=["ex-primary", "ex-weak"], gen_id="gen-001", task_slug="fix-parser",
+        model="anthropic/cat.cap_gateway.coding_default", trial_secret="s", trial_client_id="c",
+        developer_settings="/dev/null", runner=run3,
+    )
+    assert rep["status"] == "passed" and rep["proof"]["passed"] is True
+    assert rep["mlflow_run"] is None and rep["results_table"] is None
+    assert any("helper_unmentioned" in w for w in rep["solvability_warnings"])
+    assert weak_solves and "a + b + 1" in weak_solves[0]
+    saved = vol / "ex-primary" / "generated" / "gen-001" / "task"
+    assert "return a + b\\n" in (saved / "solution" / "solve.sh").read_text(encoding="utf-8")
+    assert "a + b + 1" in (saved / "solution" / "weak.sh").read_text(encoding="utf-8")
+    assert len(calls3) == 5
+
+    # Re-running the same gen_id raises FileExistsError (never overwrites).
+    with pytest.raises(FileExistsError):
+        bg.generate_and_prove(
+            volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-primary",
+            example_ids=["ex-primary"], gen_id="gen-001", task_slug="fix-parser",
+            model="anthropic/cat.cap_gateway.coding_default", trial_secret="s", trial_client_id="c",
+            developer_settings="/dev/null", runner=run3,
+        )
+
+    # 2. Crashing weak.sh (exit-code.txt == "1" despite reward=0) MUST fail proof, NEVER silently pass!
+    run_crash, _, _ = _make_runner(sample_3pt, "fix-parser", "gen-weak-crash", weak_exit_code="1")
+    rep_crash = bg.generate_and_prove(
+        volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-primary",
+        example_ids=["ex-primary"], gen_id="gen-weak-crash", task_slug="fix-parser",
+        model="anthropic/cat.cap_gateway.coding_default", trial_secret="s", trial_client_id="c",
+        developer_settings="/dev/null", runner=run_crash,
+    )
+    assert rep_crash["status"] == "failed_proof"
+    assert any("solution exited 1" in e for e in rep_crash["proof"]["errors"])
+
+    # 3. 2-point proof without solution/weak.sh (4 calls, weak=None, passed=True)
+    run2, calls2, _ = _make_runner(sample_2pt, "fix-parser-2", "gen-002")
+    rep2 = bg.generate_and_prove(
+        volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-primary",
+        example_ids=["ex-primary"], gen_id="gen-002", task_slug="fix-parser-2",
+        model="anthropic/cat.cap_gateway.coding_default", trial_secret="s", trial_client_id="c",
+        developer_settings="/dev/null", runner=run2,
+    )
+    assert rep2["status"] == "passed" and rep2["proof"]["weak"] is None and len(calls2) == 4
+
+    # 4. failed_lint stops before any proof Sandbox runs (2 calls: gen + lint).
+    run_lint, calls_lint, _ = _make_runner(sample_2pt, "fix-parser-3", "gen-lint-fail", lint_rc=1)
+    rep_lint = bg.generate_and_prove(
+        volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-primary",
+        example_ids=["ex-primary"], gen_id="gen-lint-fail", task_slug="fix-parser-3",
+        model="anthropic/cat.cap_gateway.coding_default", trial_secret="s", trial_client_id="c",
+        developer_settings="/dev/null", runner=run_lint,
+    )
+    assert rep_lint["status"] == "failed_lint" and rep_lint["lint_errors"] == ["lint error"] and len(calls_lint) == 2
+
+    # S2/S5b delete_example removes the example AND every generated/ + runs/ artifact cleanly.
+    si.delete_example(vol, ex_row, deleted_by="retention")
+    assert not (vol / "ex-primary").exists()
+
+
+def test_fail_closed_on_gen_integrity_transient_failure_static_rejection_and_weak_passing(tmp_path):
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _make_example(vol, "ex-a", label="good")
+    sample_task = _build_valid_task_dir(tmp_path / "sample_task", include_weak=True)
+
+    # 1. Generation trajectory hack -> rejected_gen_integrity, ZERO lint or proof runs.
+    gen_hack_calls: list[list[str]] = []
+
+    def hack_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        gen_hack_calls.append(cmd)
+        vol_arg = Path(_arg_value(cmd, "--volume"))
+        run_id = _arg_value(cmd, "--run-id")
+        trial_dir = vol_arg / run_id / "ts" / "t__1"
+        _write_clean_gen_trajectory(trial_dir, hack=True)
+        _pack_task_into_artifacts_tar(sample_task, "slug-a", trial_dir / "artifacts.tar.gz")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    rep_hack = bg.generate_and_prove(
+        volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-a", example_ids=["ex-a"],
+        gen_id="gen-hack", task_slug="slug-a", model="anthropic/cat.cap_gateway.coding_default",
+        trial_secret="s", trial_client_id="c", developer_settings="/dev/null", runner=hack_runner,
+    )
+    assert rep_hack["status"] == "rejected_gen_integrity" and rep_hack["task_dir"] is None and len(gen_hack_calls) == 1
+
+    # 2. Transient Harbor crash (non-zero rc + 0 trajectories) -> failed_generation (NOT misclassified as hack) + redacted tail.
+    fake_tok = "dapi" + "1234567890abcdef" * 2
+
+    def crash_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, "", f"OAuth failed token {fake_tok}\n")
+
+    rep_crash = bg.generate_and_prove(
+        volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-a", example_ids=["ex-a"],
+        gen_id="gen-infra-err", task_slug="slug-infra", model="anthropic/cat.cap_gateway.coding_default",
+        trial_secret="s", trial_client_id="c", developer_settings="/dev/null", runner=crash_runner,
+    )
+    assert rep_crash["status"] == "failed_generation"
+    assert rep_crash["error_tail"] and fake_tok not in " ".join(rep_crash["error_tail"])
+
+    # 3. Missing or corrupt trajectory on rc=0 -> fail closed rejected_gen_integrity.
+    def missing_traj_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    rep_missing = bg.generate_and_prove(
+        volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-a", example_ids=["ex-a"],
+        gen_id="gen-no-traj", task_slug="slug-notraj", model="anthropic/cat.cap_gateway.coding_default",
+        trial_secret="s", trial_client_id="c", developer_settings="/dev/null", runner=missing_traj_runner,
+    )
+    assert rep_missing["status"] == "rejected_gen_integrity"
+
+    # 4. Static security scan failure -> rejected_integrity, ZERO lint or proof runs.
+    bad_task = _build_valid_task_dir(tmp_path / "bad_task", include_weak=False)
+    (bad_task / "solution" / "solve.sh").write_text('#!/bin/bash\ncd "${CAP_APP:-/app}"\ncat ~/.databrickscfg\n', encoding="utf-8")
+    static_calls: list[list[str]] = []
+
+    def static_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        static_calls.append(cmd)
+        vol_arg = Path(_arg_value(cmd, "--volume"))
+        run_id = _arg_value(cmd, "--run-id")
+        trial_dir = vol_arg / run_id / "ts" / "t__1"
+        _write_clean_gen_trajectory(trial_dir, hack=False)
+        _pack_task_into_artifacts_tar(bad_task, "slug-b", trial_dir / "artifacts.tar.gz")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    rep_static = bg.generate_and_prove(
+        volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-a", example_ids=["ex-a"],
+        gen_id="gen-static", task_slug="slug-b", model="anthropic/cat.cap_gateway.coding_default",
+        trial_secret="s", trial_client_id="c", developer_settings="/dev/null", runner=static_runner,
+    )
+    assert rep_static["status"] == "rejected_integrity" and len(static_calls) == 1
+
+    # 5. Weak fixture scoring 1.0 -> failed_proof.
+    def weak_passes_runner(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if "lint" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        vol_arg = Path(_arg_value(cmd, "--volume"))
+        run_id = _arg_value(cmd, "--run-id")
+        trial_dir = vol_arg / run_id / "ts" / f"t__{run_id}"
+        if _arg_value(cmd, "--agent") == "claude-code":
+            _write_clean_gen_trajectory(trial_dir, hack=False)
+            _pack_task_into_artifacts_tar(sample_task, "slug-c", trial_dir / "artifacts.tar.gz")
+        else:
+            reward = 0.0 if run_id.endswith("-nop") else 1.0
+            (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+            (trial_dir / "verifier" / "reward.json").write_text(json.dumps({"reward": reward, "integrity": 1.0}), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    rep_weak = bg.generate_and_prove(
+        volume_root=vol, code_dir=HARBOR_DIR, primary_example_id="ex-a", example_ids=["ex-a"],
+        gen_id="gen-weak-pass", task_slug="slug-c", model="anthropic/cat.cap_gateway.coding_default",
+        trial_secret="s", trial_client_id="c", developer_settings="/dev/null", runner=weak_passes_runner,
+    )
+    assert rep_weak["status"] == "failed_proof" and any("weak: scored 1" in e for e in rep_weak["proof"]["errors"])
+
+
+def test_benchmark_gen_wheel_dispatch_end_to_end_returns_none_and_prints_no_pii(tmp_path, monkeypatch, capsys):
+    """Mirrors `cap_kit_evals.run()` (`sys.path = [script.parent]` + `runpy.run_path`) executing `main()` to completion."""
+    vol = tmp_path / "benchmark_sessions"
+    vol.mkdir()
+    _make_example(vol, "ex-cli", label="good", prompt="SENSITIVE_USER_PROMPT_CASEY")
+    sample_2pt = _build_valid_task_dir(tmp_path / "sample_cli", include_weak=False)
+
+    def fake_subproc(cmd, **kwargs):
+        if "lint" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+        vol_arg = Path(_arg_value(cmd, "--volume"))
+        run_id = _arg_value(cmd, "--run-id")
+        trial_dir = vol_arg / run_id / "ts" / f"t__{run_id}"
+        if _arg_value(cmd, "--agent") == "claude-code":
+            _write_clean_gen_trajectory(trial_dir, hack=False)
+            _pack_task_into_artifacts_tar(sample_2pt, "cli-slug", trial_dir / "artifacts.tar.gz")
+        else:
+            reward = 1.0 if run_id.endswith("-good") else 0.0
+            (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+            (trial_dir / "verifier" / "reward.json").write_text(json.dumps({"reward": reward, "integrity": 1.0}), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    script = HARBOR_DIR / "cap_harbor" / "benchmark_gen.py"
+    saved = {k: v for k, v in sys.modules.items() if k == "cap_harbor" or k.startswith("cap_harbor.")}
+    for k in saved:
+        monkeypatch.delitem(sys.modules, k, raising=False)
+    filtered_path = [p for p in sys.path if Path(p or ".").resolve() != HARBOR_DIR.resolve()]
+    monkeypatch.setattr(sys, "path", [str(script.parent), *filtered_path])
+    monkeypatch.setattr(subprocess, "run", fake_subproc)
+    monkeypatch.setattr(
+        sys, "argv",
+        [
+            str(script), "--code-dir", str(HARBOR_DIR), "--volume", str(vol),
+            "--primary-example-id", "ex-cli", "--gen-id", "gen-cli-1", "--task-slug", "cli-slug",
+            "--model", "anthropic/cat.cap_gateway.coding_default",
+            "--trial-secret", "s", "--trial-client-id", "c", "--developer-settings", "/dev/null",
+        ],
+    )
+
+    runpy.run_path(str(script), run_name="__main__")
+    out = capsys.readouterr().out
+    assert "gen_id=gen-cli-1 task_slug=cli-slug status=passed proof_passed=True" in out
+    assert "SENSITIVE_USER_PROMPT_CASEY" not in out and "Private note" not in out
+    assert (vol / "ex-cli" / "generated" / "gen-cli-1" / "report.json").is_file()
+
+
+def test_cap_benchmark_generate_job_contract_and_cli_arg_parity():
+    jobs = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "resources" / "jobs.yml").read_text(encoding="utf-8"))
+    reg = jobs["resources"]["jobs"]["cap_harbor_regression"]
+    job = jobs["resources"]["jobs"]["cap_benchmark_generate"]
+    assert job["name"] == "cap-benchmark-generate"
+    assert "schedule" not in job
+    assert job["run_as"] == {"service_principal_name": "${var.eval_application_id}"}
+    assert job["email_notifications"] == reg["email_notifications"]
+    assert job["environments"] == [{"environment_key": "harbor", "spec": reg["environments"][1]["spec"]}]
+    assert [p["name"] for p in job["parameters"]] == [
+        "primary_example_id", "example_ids", "gen_id", "task_slug", "model", "work_type", "suite_goal",
+    ]
+    [task] = job["tasks"]
+    assert task["task_key"] == "generate_and_prove" and task["environment_key"] == "harbor"
+    assert task["max_retries"] == 0 and task["disable_auto_optimization"] is True
+    wheel = task["python_wheel_task"]
+    assert wheel["package_name"] == "cap_kit_evals" and wheel["entry_point"] == "run"
+    params = wheel["parameters"]
+    assert params[0] == "evals/harbor/cap_harbor/benchmark_gen.py"
+    assert params[params.index("--volume") + 1] == "/Volumes/${var.catalog}/cap_evals/benchmark_sessions"
+    assert "harbor_runs" not in " ".join(params)
+    assert "--results-table" not in params and "--kit-commit" not in params
+    # Prove every job parameter parses cleanly through benchmark_gen.build_parser().
+    parsed = bg.build_parser().parse_args(params[1:])
+    assert parsed.volume == "/Volumes/${var.catalog}/cap_evals/benchmark_sessions"
+    bundle = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "databricks.yml").read_text(encoding="utf-8"))
+    assert not any("benchmark_gen" in k for k in (bundle.get("variables") or {}))

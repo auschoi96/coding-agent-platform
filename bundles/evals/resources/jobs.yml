@@ -839,3 +839,79 @@ resources:
               - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
               - --table
               - ${var.catalog}.cap_evals.benchmark_examples
+
+    cap_benchmark_generate:
+      name: cap-benchmark-generate
+      email_notifications: *on_failure_email
+      description: >-
+        On-demand benchmark task generator and 3-point prover from redacted example sessions
+        (evals/harbor/cap_harbor/benchmark_gen.py). Reuses harbor_job.py for both the generation Sandbox (claude-code as
+        cap-trial) and the 3-point proof Sandboxes (oracle, nop, and weak-as-oracle), writing every Harbor run strictly
+        inside /Volumes/<catalog>/cap_evals/benchmark_sessions/<primary_example_id>/generated/<gen_id>/runs/ (never
+        harbor_runs), with no MLflow run and no results table rows.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 2
+      parameters:
+        - name: primary_example_id
+          default: ""
+        - name: example_ids
+          default: ""
+        - name: gen_id
+          default: ""
+        - name: task_slug
+          default: ""
+        - name: model
+          default: anthropic/${var.catalog}.cap_gateway.coding_default
+        - name: work_type
+          default: ""
+        - name: suite_goal
+          default: ""
+      environments:
+        - environment_key: harbor
+          spec: *harbor_env
+      tasks:
+        - task_key: generate_and_prove
+          environment_key: harbor
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 3600
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/benchmark_gen.py
+              - --code-dir
+              - "@kit/evals/harbor"
+              - --volume
+              - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --primary-example-id
+              - "{{job.parameters.primary_example_id}}"
+              - --example-ids
+              - "{{job.parameters.example_ids}}"
+              - --gen-id
+              - "{{job.parameters.gen_id}}"
+              - --task-slug
+              - "{{job.parameters.task_slug}}"
+              - --model
+              - "{{job.parameters.model}}"
+              - --agent-version
+              - ${var.claude_code_version}
+              - --image-schema
+              - ${var.catalog}.cap_images
+              - --trial-secret
+              - ${var.trial_secret}
+              - --trial-client-id
+              - ${var.trial_application_id}
+              - --developer-settings
+              - /Volumes/${var.catalog}/cap_gateway/clients/policies/claude/${var.environment}/managed-settings.d
+              - --policy-tier
+              - /Volumes/${var.catalog}/cap_gateway/clients/policies/claude/standard/managed-settings.d
+              - --policy-tier-kwarg
+              - permission_mode=dontAsk
+              - --policy-tier-kwarg
+              - allowed_tools=Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,Agent,WebFetch,Skill
+              - --work-type
+              - "{{job.parameters.work_type}}"
+              - --suite-goal
+              - "{{job.parameters.suite_goal}}"
