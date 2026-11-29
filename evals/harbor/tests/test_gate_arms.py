@@ -438,6 +438,26 @@ def test_fit_prices_recovers_workspace_rates_and_guards_noisy_or_empty_data(tmp_
     assert got == [{"destination_model": "claude-sonnet-5-5", "list_cost": "10.0"}, {"destination_model": "claude-sonnet-5-5", "list_cost": "12.0"}]
 
 
+def test_fit_prices_hour_aligns_token_and_billing_bounds():
+    """Both hourly_tokens and hourly_billing align [days, settle_hours) cutoffs to whole hours (no partial-hour token/billing mismatch)."""
+    import re
+    import fit_prices
+
+    for days, settle_hours in ((30, 24), (14, 12), (7, 0)):
+        sql = fit_prices.build_query("my_catalog", days=days, settle_hours=settle_hours, workspace_id="12345")
+        lo = f"date_trunc('HOUR', current_timestamp() - INTERVAL {days} DAYS)"
+        hi = f"date_trunc('HOUR', current_timestamp() - INTERVAL {settle_hours} HOURS)"
+
+        assert f"r.event_time >= {lo}" in sql
+        assert f"r.event_time < {hi}" in sql
+        assert f"u.usage_start_time >= {lo}" in sql
+        assert f"u.usage_start_time < {hi}" in sql
+
+        # Neither CTE may compare event_time or usage_start_time against an un-truncated current_timestamp().
+        assert not re.search(r"r\.event_time\s*[<>]=?\s*current_timestamp\(\)", sql)
+        assert not re.search(r"u\.usage_start_time\s*[<>]=?\s*current_timestamp\(\)", sql)
+
+
 def test_shipped_prices_header_only_and_dev_prices_wired():
     """evals/harbor/prices.yaml ships empty (adopters inherit no dev rates), dev's fitted prices live under envs/dev/, and jobs.yml wires --prices."""
     from pathlib import Path
