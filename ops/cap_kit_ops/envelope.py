@@ -10,6 +10,10 @@ again, and approve that plan.
 What a pair leaves out: a bundle's `skip`, Terraform's no-op and a data source's `read` change nothing, so they're never in an envelope
 and never outside one. A plan can lose pairs (a create already applied by an earlier attempt plans as nothing), never gain one.
 
+What an approver reads of an envelope (card, #268's rules, moved here for M7): per stage, the count of each action, every delete or
+replace by key, and every other change to who can do what by key. The plan run prints it as its `card` step for the command
+center, and the notebook's approve shows it as rows: one copy, the release's.
+
 These are pure functions: nothing here reads a workspace.
 """
 from __future__ import annotations
@@ -108,3 +112,40 @@ def outside(step: dict, stage: str, planned: list[tuple[str, str]]) -> list[str]
     doesn't list holds nothing, so every change it plans is outside. [] means the plan is inside the envelope."""
     allowed = set(pairs_of(step, stage) or [])
     return sorted(f"{action} {key}" for key, action in {tuple(p) for p in planned} if (key, action) not in allowed)
+
+
+DESTRUCTIVE = ("delete", "replace", "recreate", "forget", "forget_and_create")  # a state-only delete is `delete:state_only`, named too
+# A change to who can do what, named even as a create or update (the owner, reviewing #265; the input diff's changes.ACCESS_KEYS is the
+# same idea): Terraform's grants, permissions, rule sets, entitlements, group memberships, ABAC policies and the coding-agent config (its
+# one restful_resource), and a bundle's permissions, grants and model services (their rate limits).
+ACCESS_TYPES = re.compile(r"databricks_grants?|[a-z_]+_permissions|databricks_access_control_rule_set|databricks_entitlements|"
+                          r"databricks_group_member|databricks_policy_info|restful_resource")
+MODULES = re.compile(r'(?:module\.[^.\[]+(?:\[(?:"[^"]*"|[^\]]*)\])?\.)*')  # module prefixes, a for_each key with dots included
+
+
+def destructive(change: str) -> bool:
+    """An "<action> <key>" that deletes or replaces something, a state-only delete included."""
+    return change.split(" ", 1)[0].split(":")[0] in DESTRUCTIVE
+
+
+def access_change(change: str) -> bool:
+    """An "<action> <key>" that changes who can do what: a bundle's permissions or grants or a model service, or a Terraform address of
+    an ACCESS_TYPES type under any module prefix."""
+    key = change.split(" ", 1)[1]
+    parts = key.split(".")
+    if parts[0] == "resources":
+        return parts[-1] in ("permissions", "grants") or parts[1:2] == ["model_services"]
+    return ACCESS_TYPES.fullmatch(key[MODULES.match(key).end():].split(".", 1)[0]) is not None
+
+
+def card(step: dict) -> dict:
+    """A printed envelope's stages, in its order, each as {counts: {action: n}, deletes_and_replaces: [...], access: [...]}: every
+    delete or replace by key, and every other access change by key, as the envelope lists them. A change is in one list at most."""
+    out = {}
+    for stage, listed in (step.get("stages") or {}).items():
+        counts: dict[str, int] = {}
+        for change in listed:
+            counts[change.split(" ", 1)[0]] = counts.get(change.split(" ", 1)[0], 0) + 1
+        gone = [c for c in listed if destructive(c)]
+        out[stage] = {"counts": counts, "deletes_and_replaces": gone, "access": [c for c in listed if c not in gone and access_change(c)]}
+    return out

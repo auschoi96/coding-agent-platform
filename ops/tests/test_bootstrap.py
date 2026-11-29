@@ -109,6 +109,10 @@ class Workspace:
         self.files: dict[str, bytes] = {}  # workspace files by path (cap-deploy's install record), read with workspace.export
         self.deploy_jobs: dict[int, dict] = {}  # the Jobs API 2.2's jobs, by ID (install's cap-deploy Job)
         self.job_acl_extra: list = []  # direct permissions someone added to a Job, besides its owner's
+        self.command_center: str | None = None  # cap-admin's service principal (apps get), or None: no app yet (M7)
+        self.command_center_error = None  # an error apps get raises
+        self.acl_puts_ignored = False  # a PUT of a Job's permissions that doesn't take
+        self.acl_patches_ignored = False  # a PATCH of them that doesn't take
         self.drop_on_read: str | None = None  # a settings field the Jobs API leaves out when read back
         self.api_paths: list[str] = []
         self.jobs_page_size = 0  # when set, jobs/list answers that many a page
@@ -411,7 +415,26 @@ class Workspace:
             job = json.loads(json.dumps(self.deploy_jobs[query["job_id"]]))
             job["settings"].pop(self.drop_on_read, None)
             return job
+        if path == f"/api/2.0/apps/{bootstrap.COMMAND_CENTER}":
+            if self.command_center_error:
+                raise self.command_center_error
+            if self.command_center is None:
+                raise NotFound(f"App with name {bootstrap.COMMAND_CENTER} does not exist")
+            return {"name": bootstrap.COMMAND_CENTER, "service_principal_client_id": self.command_center}
         found = re.fullmatch(r"/api/2.0/permissions/jobs/(\d+)", path)
+        if found and method == "PUT":  # sets the direct permissions; the notebook sends only the owner's
+            owner = self.deploy_jobs[int(found[1])]["creator_user_name"]
+            assert body == {"access_control_list": [{"user_name": owner, "permission_level": "IS_OWNER"}]}, body
+            self.writes.append(("job acl put", int(found[1])))
+            if not self.acl_puts_ignored:
+                self.job_acl_extra = []
+            return {}
+        if found and method == "PATCH":  # adds direct permissions
+            self.writes.append(("job acl patch", int(found[1]), json.dumps(body, sort_keys=True)))
+            for e in [] if self.acl_patches_ignored else body["access_control_list"]:
+                who = {k: v for k, v in e.items() if k != "permission_level"}
+                self.job_acl_extra.append({**who, "all_permissions": [{"permission_level": e["permission_level"], "inherited": False}]})
+            return {}
         if found:
             owner = self.deploy_jobs[int(found[1])]["creator_user_name"]
             return {"access_control_list": [
@@ -2635,7 +2658,7 @@ def test_anyone_but_you_on_the_jobs_permissions_stops_install(ws, kit, entry, na
     out, results = installed_job(ws, kit)
 
     assert results["deploy job"] == "DONE" and results["stopped"] == "STOP"
-    assert "only you may manage or run it" in out["rows"][-1]["detail"] and named in out["rows"][-1]["detail"]
+    assert "only you may manage it" in out["rows"][-1]["detail"] and named in out["rows"][-1]["detail"]
     assert not [w for w in ws.writes if w[0] == "run now"]  # never started
 
 
@@ -2685,7 +2708,7 @@ def test_install_starts_the_job_waits_for_its_run_and_shows_cap_deploys_steps(ws
     steps = [r["step"] for r in out["rows"]]
     assert steps[steps.index("deploy job access") + 1:] == ["deploy run", "deploy start", "deploy core_plan", "deploy core_deploy",
                                                             "deploy done", "deploy result", "install record", "secret expiry",
-                                                            "developer page"]
+                                                            "developer page", "command center runs"]  # M7: no app here yet, INFO
     assert results["deploy run"] == "DONE" and results["deploy result"] == "OK" and results["install record"] == "OK"
     assert out["deploy_run"] == 5000 and out["deploy_result"] == "SUCCESS" and [w for w in ws.writes if w[0] == "run now"] == [("run now", 1000)]
     plan = next(r for r in out["rows"] if r["step"] == "deploy core_plan")
@@ -3876,3 +3899,160 @@ def test_an_address_too_long_for_a_row_is_shown_whole_in_its_own(ws, kit):
     split = [json.loads(r["detail"])["access"] for r in out["rows"] if r["step"].startswith("envelope terraform access")]
     assert [c for chunk in split for c in chunk] == ["update databricks_grant.a", f"update {long}", "update databricks_grant.z"]
     assert [f"update {long}"] in split  # alone, and whole
+
+
+# ---- M7: cap-admin's run rights on cap-deploy-<env> (CAN_MANAGE_RUN), taken away before bootstrap, remove and approvals-table runs,
+# which cap-deploy refuses while anyone but the owner holds a permission on the Job (spike c), and given back only after a success ----
+
+CC = "cc-app-sp-application-id"
+CC_ENTRY = {"service_principal_name": CC, "all_permissions": [{"permission_level": "CAN_MANAGE_RUN", "inherited": False}]}
+
+
+def good_install(ws, kit):
+    """An install whose run succeeds and whose record then reads finished on this release (installed_job's record isn't)."""
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    record_for(ws, "finished", kit["anchor"])
+    return run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1", trace_table=INSTALL_TRACE)
+
+
+def acl_writes(ws) -> list[str]:
+    return [w[0] if w[0] != "job acl patch" else f"patch {w[2]}" for w in ws.writes if w[0] in ("job acl put", "job acl patch", "run now")]
+
+
+def test_install_gives_the_command_center_its_run_rights_after_the_run_succeeds(ws, kit):
+    ws.command_center = CC
+    out, results = good_install(ws, kit)
+    assert results["deploy result"] == "OK" and results["command center runs"] == "DONE", out["rows"]
+    patch = json.dumps({"access_control_list": [{"permission_level": "CAN_MANAGE_RUN", "service_principal_name": CC}]}, sort_keys=True)
+    assert acl_writes(ws) == ["run now", f"patch {patch}"]  # nothing to take away the first time; given after the run
+    assert ws.job_acl_extra == [CC_ENTRY]
+
+
+def test_install_takes_the_run_rights_away_before_its_run_and_back_after(ws, kit):
+    ws.command_center = CC
+    good_install(ws, kit)
+    ws.writes.clear()
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), trace_table=INSTALL_TRACE, confirm="yes",
+                       warehouse="wh1")
+    assert results["deploy job access"] == "OK" and "CAN_MANAGE_RUN (plan and apply only)" in next(
+        r["detail"] for r in out["rows"] if r["step"] == "deploy job access")
+    assert acl_writes(ws)[:2] == ["job acl put", "run now"] and acl_writes(ws)[2].startswith("patch ")  # away, run, back
+    assert ws.job_acl_extra == [CC_ENTRY] and results["command center runs"] == "DONE"
+
+
+def test_a_failed_install_run_leaves_the_command_center_without_run_rights(ws, kit):
+    ws.command_center = CC
+    good_install(ws, kit)
+    ws.writes.clear()
+    ws.next_run = {**ws.next_run, "states": [("RUNNING", None), ("TERMINATED", "FAILED")]}
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), trace_table=INSTALL_TRACE, confirm="yes",
+                       warehouse="wh1")
+    assert results["stopped"] == "STOP" and acl_writes(ws) == ["job acl put", "run now"] and ws.job_acl_extra == []  # fails closed
+
+
+def test_no_run_rights_are_given_while_a_run_of_the_job_is_going(ws, kit, monkeypatch):
+    ws.command_center = CC
+    real = bootstrap.active_runs_of
+    calls = []
+
+    def going(client, job_id):
+        calls.append(job_id)
+        return [{"run_id": 777, "status": {"state": "RUNNING"}}] if len(calls) > 1 else real(client, job_id)
+    monkeypatch.setattr(bootstrap, "active_runs_of", going)
+    out, results = good_install(ws, kit)
+    assert results["command center runs"] == "FIX" and "run 777" in next(r["detail"] for r in out["rows"] if r["step"] == "command center runs")
+    assert not [w for w in ws.writes if w[0] == "job acl patch"] and ws.job_acl_extra == []
+
+
+def test_no_command_center_yet_gives_nothing(ws, kit):
+    out, results = good_install(ws, kit)
+    assert results["command center runs"] == "INFO" and not [w for w in ws.writes if w[0].startswith("job acl")]
+
+
+def test_an_unreadable_command_center_is_a_fix_row_by_class(ws, kit):
+    ws.command_center_error = PermissionDenied("a body never shown")
+    out, results = good_install(ws, kit)
+    detail = next(r["detail"] for r in out["rows"] if r["step"] == "command center runs")
+    assert results["command center runs"] == "FIX" and "(PermissionDenied)" in detail and "body" not in detail
+    assert not [w for w in ws.writes if w[0] == "job acl patch"]
+
+
+def test_a_put_that_doesnt_take_stops_before_the_run(ws, kit):
+    ws.command_center = CC
+    good_install(ws, kit)
+    ws.writes.clear()
+    ws.acl_puts_ignored = True
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), trace_table=INSTALL_TRACE, confirm="yes",
+                       warehouse="wh1")
+    assert results["stopped"] == "STOP" and "still grants more than your ownership" in out["rows"][-1]["detail"]
+    assert acl_writes(ws) == ["job acl put"]  # never started
+
+
+@pytest.mark.parametrize("entry, named", [
+    ({"service_principal_name": "another-sp", "all_permissions": [{"permission_level": "CAN_MANAGE_RUN", "inherited": False}]},
+     "another-sp: CAN_MANAGE_RUN"),
+    ({"service_principal_name": CC, "all_permissions": [{"permission_level": "CAN_MANAGE", "inherited": False}]}, f"{CC}: CAN_MANAGE"),
+    ({"service_principal_name": CC, "all_permissions": [{"permission_level": "CAN_VIEW", "inherited": False}]}, f"{CC}: CAN_VIEW"),
+])
+def test_only_the_command_centers_run_rights_are_allowed_beside_you(ws, kit, entry, named):
+    ws.command_center = CC
+    ws.job_acl_extra = [entry]
+    out, results = installed_job(ws, kit)
+    assert results["stopped"] == "STOP" and named in out["rows"][-1]["detail"] and not [w for w in ws.writes if w[0] == "run now"]
+
+
+def test_the_command_centers_run_rights_without_its_app_stop_install(ws, kit):
+    ws.job_acl_extra = [CC_ENTRY]  # the grant, and no app to say it's cap-admin's
+    out, results = installed_job(ws, kit)
+    assert results["stopped"] == "STOP" and f"{CC}: CAN_MANAGE_RUN" in out["rows"][-1]["detail"]
+
+
+def test_remove_takes_the_run_rights_away_before_its_dry_run_and_never_gives_them_back(ws, kit):
+    ws.command_center = CC
+    good_install(ws, kit)
+    ws.writes.clear()
+    out, _ = remove_run(ws, kit)
+    assert acl_writes(ws) == ["job acl put", "run now"] and ws.job_acl_extra == []
+    out, results = remove_run(ws, kit, the_word(out))
+    assert results["remove"] == "DONE" and not [w for w in ws.writes if w[0] == "job acl patch"]
+
+
+def test_approvals_table_takes_the_run_rights_away_then_gives_them_back(ws, kit):
+    ws.command_center = CC
+    at = unpinned(ws, kit)
+    ws.job_acl_extra = [CC_ENTRY]  # granted by an earlier install
+    ws.writes.clear()
+    word = f"create approvals table for prod on {kit['anchor'][:12]}"
+    record = json.loads(ws.files[at])
+    ws.clock.on_sleep = lambda s: ws.files.__setitem__(at, json.dumps({**record, "approvals_table_id": PIN}).encode())
+    ws.next_run["logs"] = DONE_LOGS
+    out, results = table_run(ws, kit, word)
+    assert results["approvals table"] == "DONE" and results["command center runs"] == "DONE", out["rows"]
+    assert acl_writes(ws)[:2] == ["job acl put", "run now"] and acl_writes(ws)[2].startswith("patch ")
+
+
+def test_approvals_table_on_a_pinned_install_gives_the_run_rights_back_with_no_run(ws, kit):
+    ws.command_center = CC
+    changed(ws, kit)
+    ws.job_acl_extra = []  # taken away by a run that failed before its grant
+    ws.writes.clear()
+    out, results = table_run(ws, kit)
+    assert results["approvals table"] == "ALREADY" and results["command center runs"] == "DONE"
+    assert [w[0] for w in ws.writes] == ["job acl patch"] and ws.job_acl_extra == [CC_ENTRY]
+
+
+def test_approve_and_apply_leave_the_run_rights_as_they_are(ws, kit):
+    ws.command_center = CC
+    changed(ws, kit)
+    ws.job_acl_extra = [CC_ENTRY]
+    ws.writes.clear()
+    out, results = approve_run(ws, kit)
+    assert results["approve"] == "TODO" and not [w for w in ws.writes if w[0].startswith("job acl")] and ws.job_acl_extra == [CC_ENTRY]
+
+
+def test_a_grant_that_doesnt_read_back_is_a_fix_row(ws, kit):
+    ws.command_center = CC
+    ws.acl_patches_ignored = True
+    out, results = good_install(ws, kit)
+    assert results["command center runs"] == "FIX" and "don't read back" in next(r["detail"] for r in out["rows"] if r["step"] == "command center runs")
