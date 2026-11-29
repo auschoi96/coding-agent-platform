@@ -3050,3 +3050,99 @@ and stops on a mismatch. The approvals and every notebook run are Austin's.
 
 **A display nit seen in the run:** the notebook's `deploy job` row says "bootstrap mode" on every reset. That's the Job's default `mode`
 parameter; each run's own `mode` is what runs, and the `deploy start` and `deploy job_run` rows show it.
+
+## M4: one promoted baseline, end to end, on harness-sandbox-test (2026-11-28; Austin's "yes for M4", relayed by the owner)
+**Claim, as it runs:** an oracle run is promoted to the environment's accepted baseline through PR-2b's change-set loop, and the gate
+then judges the next run against it.
+1. A change set adds `evals/harbor/envs/prod/accepted.yaml`.
+2. It's planned, approved by the admin and applied, so the eval wheel ships it.
+3. A second oracle run's gate picks that run as the release.
+
+No model tokens: `agent=oracle` on `suites/smoke.yaml`, and the after-change eval run is PAUSED. Both runs carry the variant
+`m4-baseline-proof`, which makes a release slot of their own. Plan: `~/.cap-dev/tmp/m17/m4-baseline/plan.md` (the owner's approval); script
+`~/.cap-dev/tmp/m17/m4-baseline/m4-proof.sh`, plus 2b-4's for state, re-plans and cleanup.
+
+**What the proof is, and what it isn't:** run 2's card reads `card.baseline` "release: job-<run 1> (accepted …)", and its
+`baseline_run_ids` names run 1. **Its rung will read Incomplete, and that's expected, not a failure:** the smoke suite has one task, and
+a verdict's interval needs at least 2 tasks shared with the baseline (`gate.py:197-199`). What M4 asks is the pinning: which run the
+gate compares against.
+
+**The steps:**
+1. **`state`: OK.**
+   - The record is finished on release C (`1b87cd0f…`), with inputs `4d710419…`, `p2b4-in` applied and pinned. Nobody holds
+     EXTERNAL_USE_SCHEMA.
+   - `harbor_trials` holds no rows on this install, and none with the proof's variant, so the slot is empty.
+2. **Oracle run 1:** a run-now of `cap-harbor-regression` (`suite=suites/smoke.yaml`, `agent=oracle`, `attempts=1`,
+   `variant=m4-baseline-proof`), run `337034073299341`.
+   - TERMINATED SUCCESS, and every task SUCCESS: deploy_check, harbor, integrity, quality, review, gate, mlflow_run.
+3. **Run 1 checked before any draft** (the owner's rule; SQL as the admin):
+   - `harbor_trials`: 1 trial of `cap/fix-median`, reward 1.0, `reward_valid` true, harness `oracle`, variant `m4-baseline-proof`,
+     no verifier integrity score;
+   - `harbor_integrity`: `no_trajectory`, no hack rule;
+   - `harbor_gate_results`: verdict **`no_baseline`** ("no baseline: no earlier run in its slot to compare with"), `card.baseline`
+     "rolling: no earlier run in the slot", `card.verdict` incomplete.
+
+   The legacy verdict `no_baseline`, never `incomplete`, is what lets the gate accept it (`gate.py:207-209`, `:1104`). It passed.
+4. **The draft `m4-accept`**, with the release's own `changes.py draft`, from the applied inputs `4d710419…`, adds one file:
+   ```yaml
+   - run_id: "job-337034073299341"
+     accepted_on: "2026-11-28"
+     reason: "M4 proof: an oracle run of suites/smoke.yaml, variant m4-baseline-proof"
+     by: "the admin"
+   ```
+   - It moves base `(1b87cd0f…, 4d710419…)` to tree `(1b87cd0f…, 93abb26b…)`.
+   - It's uploaded to `cap_ops/changes/m4-accept/`.
+5. **`approve` without a valid word** (the admin's notebook run, change `m4-accept`): `confirm` still held 2b-4's old word, so the
+   notebook said so ("the word in confirm isn't one for this change: a new plan run starts") and approved nothing.
+   - Plan run `1065403266840135`, SUCCESS in 57 s, read the applied inputs `4d710419…`. Its `change` step:
+     `add evals/harbor/envs/prod/accepted.yaml [accepted runs changed]`, `in_wheel` now listing accepted.yaml, no problems.
+   - **The envelope** `9f4da8c5fa7aa0c73989b578b716b36d6b2fda31d6b2842a89f602ce7aeaa580` holds 6 changes, all in evals: the six Jobs
+     `cap_evals_on_change`, `cap_harbor_codex`, `cap_harbor_regression`, `cap_harbor_terminus`, `cap_record_trials` and
+     `cap_session_review`, updated for the wheel's new content-hashed name.
+   - **Nothing else:** core, admin and telemetry are all skip; Terraform has no changes (102 unchanged); no delete or access change; no
+     upgrade text.
+   - The word: `approve m4-accept 9f4da8c5fa7a after plan run 1065403266840135`.
+6. **`approve` with the word** (the admin, `approve m4-accept 9f4da8c5fa7a after plan run 1065403266840135`): DONE, "approved m4-accept's
+   plan run 1065403266840135 (envelope 9f4da8c5fa7a) as the admin; it counts for 24 h", read back. One row in
+   `change_approvals_v1`, permanent.
+7. **`apply`** (the admin's notebook run; change `m4-accept`, plan_run `1065403266840135`): run `282930062425793`, SUCCESS in 77 s.
+   - **Checks:** `approved_plan` matched (evals 6, everything else 0); `external_use` passed; `approval` version 3, by the admin.
+   - **The stages:**
+     - core, admin and telemetry: "skipped: nothing to create", since the release is the same;
+     - Terraform: no changes, and its apply skipped;
+     - evals: deployed, so the new wheel (with `envs/prod/accepted.yaml`) went to `evals_code` and the 6 Jobs were updated, then
+       re-planned to all skip (24).
+   - **Then:** `inputs` wrote digest `93abb26b…` (5 files); `install_record` names `m4-accept`. No `admin_code`, since nothing was owed.
+8. **The re-plan, no change:** run `381066332621629`, SUCCESS.
+   - `applied_inputs` read `93abb26b…` (5 files, accepted.yaml among them).
+   - core, admin, telemetry and evals were all skip (20, 2, 8 and 24). Terraform said "No changes".
+   - The evals plan being all skip shows the wheel rebuilt from those inputs is the one deployed. `output … noop`: OK.
+9. **Oracle run 2,** with the same parameters: run `788869118081295`, TERMINATED SUCCESS, every task SUCCESS. Its gate read the accepted
+   run from the new wheel:
+   - `harbor_trials`: 1 trial of `cap/fix-median`, reward 1.0, valid, harness `oracle`, variant `m4-baseline-proof`;
+   - `harbor_integrity`: `no_trajectory`, no hack rule;
+   - `harbor_gate_results`:
+     - **`card.baseline` "release: job-337034073299341 (accepted 2026-11-28)"**;
+     - **`baseline_run_ids` `["job-337034073299341"]`**, which is run 1, the release that accepted.yaml names;
+     - verdict `incomplete`, for "1 task with valid trials in both this run and its baseline; the interval needs 2".
+   - **The Incomplete verdict is expected, not a failure.** smoke has one task, and the ladder's interval needs at least 2 shared tasks
+     (`gate.py:197-199`). What this proof checks is the pinning: the gate's baseline is the accepted run, chosen by the release rule.
+
+**The undo (plan step 10) was dropped** (the owner, 2026-11-28). The accepted entry names only a run with variant
+`m4-baseline-proof`, whose release slot no other run shares. The default slot's runs never see it, and the nightly and after-change
+runs carry no variant. So it stays as the install's accepted.yaml, harmless.
+
+**Proved on harness-sandbox-test, with no model tokens:** an oracle run, checked first (`no_baseline`, valid, no hack), was promoted
+to the environment's release. The change set came from the release's own `changes.py`; the admin approved its plan (6 eval Job
+updates for the renamed wheel, nothing else) by its word; and cap-deploy applied it within that envelope. The next run's gate read
+`envs/prod/accepted.yaml` from the wheel it ships, and picked that run as its baseline.
+
+**What stays:**
+- 2 oracle runs' rows in `harbor_trials`, `harbor_integrity` and `harbor_gate_results`, and their MLflow runs and run folders. All
+  append-only; variant `m4-baseline-proof`;
+- 1 more approval row (the table holds 3);
+- the inputs folder `93abb26b…`, now the applied one, with accepted.yaml naming `job-337034073299341`;
+- the new eval wheel in `evals_code`;
+- the Job run history.
+
+**Cleanup:** the change-set folder `cap_ops/changes/m4-accept` was deleted, and read back as gone.
