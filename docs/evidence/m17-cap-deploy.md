@@ -3146,3 +3146,71 @@ updates for the renamed wheel, nothing else) by its word; and cap-deploy applied
 - the Job run history.
 
 **Cleanup:** the change-set folder `cap_ops/changes/m4-accept` was deleted, and read back as gone.
+
+## Release D: an upgrade alone, M7a's card and M7b's restore, on harness-sandbox-test (2026-11-29; the owner's plan, Austin's notebook runs)
+**Claim, as it runs:** the install moves from release C (`50f819e`, anchor `1b87cd0f…`) to main after M7a+b (#283), the release-only
+change (#284) and S6a's permissions fix (#285), by a change set with no input change, through the notebook's approve and apply. The
+plan run prints M7a's card, apply holds every stage to the envelope, and approvals-table's ALREADY path gives cap-admin its run
+rights (M7b). No model tokens; the after-change eval run is PAUSED there. Script `~/.cap-dev/tmp/m17/release-d/rd.sh` (2b-4's,
+adapted); every scripted step checks its state and stops on a mismatch.
+
+**The first cut, D (`cde82ce`, anchor `8834bc3b…`), stopped at its plan, which writes nothing:**
+- staged, prepared (both stores DONE) and `rd-up` drafted as an upgrade alone (files `[]`, base `(1b87cd0f…, 93abb26b…)`, tree
+  `(8834bc3b…, 93abb26b…)`);
+- plan run `589145970494871`: the change step read `upgrade only: no input changes`; core, admin, Terraform and telemetry planned as
+  expected; then `evals_validate` failed. `bundle validate --strict` found 4 warnings, "'jobs' already has permissions set for
+  '<cap-ci>' / '<cap-eval>' service principal name": S6a's two benchmark Jobs repeated the bundle's top-level permissions. The bundles
+  workflow was disabled, so #282 merged without that check;
+- **#285** dropped the repeats. Its proof was `bundle validate --strict -t kit` as the admin, with this install's inputs and a scratch
+  `kit_folder` (deleted afterwards): 5 warnings before (the 4, plus the scratch folder's own ACL), 1 after (that ACL alone). While CI
+  is off, any PR touching `bundles/**` runs that validate.
+
+**The second cut, D2 (`0cac659`, #285's merge, anchor `42bff435077ecff9e5acb22c67abf917ee02f30c673882998ce43352743879f8`):**
+1. **stage:** 1062 files, verified. A zip of the same name was already in `cap_ops/releases/`; it was byte for byte the one built
+   (SHA-256 `4ee80372…`), since a release build is deterministic.
+2. **`state before`: OK.** The record is finished on C, inputs `93abb26b…`, pinned, `m4-accept`; nobody holds EXTERNAL_USE_SCHEMA.
+   The Job was still on D's spec from D's plan attempt, which the next approve resets.
+3. **`prepare`:** `store` DONE twice (the zip, and the ops wheel with RECORD `fd1b69ba…`); everything else ALREADY or OK.
+4. **The draft `rd-up2`** by D2's own `changes.py`: files `[]`, `upgrade_only: true`, base `(1b87cd0f…, 93abb26b…)`, tree
+   `(42bff435…, 93abb26b…)`.
+5. **`approve`, no word:** the Job reset to D2, with `deploy job access` OK (the owner alone). Plan run `490320939282331`, SUCCESS
+   in 60 s.
+   - **The envelope** `4e844f290c62d8639c198901a8b1cd18c2640fc67592fc851642ad0eb1e2f708`, 18 changes, none a delete or replace:
+     - core 2: S5's volume `benchmark_sessions` and its grants;
+     - Terraform 4: the `benchmark_examples` table and its grant, S6a's group `benchmark_runners` and cap-admin's member;
+     - evals 12: the three benchmark Jobs and their permissions created, and the six existing Jobs updated to D2.
+   - **The card (M7a), its first real print:** the envelope's SHA-256, `approvable: true`, no problems, `upgrade: true`, the approvers
+     `[the admin]`, `approve_hours` 24. Its access rows are core's grants, Terraform's grant and group member, and the three Jobs'
+     permissions. The notebook showed the same rows from the release's `envelope.card`.
+   - The TODO read "The change: upgrade only: no input changes.", then the upgrade text, then the word
+     `approve rd-up2 4e844f290c62 after plan run 490320939282331`.
+6. **`approve` with the word:** DONE, approval version 4, by the admin, read back.
+7. **`apply`:** run `243380696663516`, SUCCESS in 129 s.
+   - **The checks:** `job_run` (mode apply, no ACL rule there); `approved_plan` matched; `external_use` passed; `approval` version 4,
+     expiring 2026-11-30T17:35:47Z.
+   - **The stages, each inside the envelope:**
+     - core: the 2 creates deployed, re-planned to all skip;
+     - admin and telemetry: `files_only: "upgrade, plan all skip"`;
+     - Terraform: the 4 creates applied, and the final plan said "No changes";
+     - evals: 6 creates and 6 updates deployed, re-planned to all skip (30).
+   - **Then:**
+     - `inputs`: digest `93abb26b…`, `written: false, reused: true` (the release-only path);
+     - the record moved to D2 with the same inputs and `applied_change: rd-up2`;
+     - `admin_code` SUCCEEDED (cap-admin from D2), then `admin_code_at` written.
+8. **`state upgraded`: OK.** The record is on D2 with inputs kept at `93abb26b…`, `rd-up2` applied, `admin_code_at` set, still pinned;
+   the Job is on D2.
+9. **The re-plan,** run `497910107351727`: no change anywhere, from the applied inputs. Every bundle all skip; Terraform 106 unchanged.
+10. **`approvals-table`, confirm empty:** `approvals table` ALREADY, then `command center runs` DONE. cap-admin's service principal
+    `08ce6057…` may start the Job's plan and apply runs (CAN_MANAGE_RUN).
+11. **`state runs`: OK.** The Job's direct ACL is exactly the owner's IS_OWNER and cap-admin's CAN_MANAGE_RUN.
+12. **Cleanup:** `cap_ops/changes/rd-up` and `rd-up2` deleted, read back as gone.
+
+**Proved on harness-sandbox-test, with no model tokens:**
+- an upgrade with no input change drafts, plans, approves and applies, and reuses the applied inputs;
+- cap-deploy's plan run prints the card, from the release's own rules, that the command center will bind its Approve to;
+- the notebook's approve shows the same card;
+- apply runs beside the guard;
+- approvals-table's ALREADY path gives cap-admin its run rights, and nothing else.
+
+**What stays:** approval row version 4 (append-only); S5's and S6a's new objects (the volume, table, group, member and the three
+Jobs); D's and D2's stored releases; the Job on D2 with cap-admin's CAN_MANAGE_RUN, which release E's proof (M7c) needs.
