@@ -1,16 +1,30 @@
 import { Fragment } from 'react';
 import {
   Badge,
+  Card,
+  CardContent,
+  CardFooter,
+  CardHeader,
+  CardTitle,
   Table,
   TableBody,
   TableCell,
   TableHead,
   TableHeader,
   TableRow,
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
   useAnalyticsQuery,
 } from '@databricks/appkit-ui/react';
-import { DataState, ExternalLink, Failed, Loading, Panel, Stat, StatusBadge } from '@/components/ui';
+import { ClipboardCheck, FileCheck2, HelpCircle, ShieldCheck } from 'lucide-react';
+import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
 import { NO_PARAMS, useCatalogParams, useKit, useReviewQueue, workspaceLink } from '@/lib/kit';
+import { cn } from '@/lib/utils';
 import {
   ago,
   conclusionTone,
@@ -36,6 +50,7 @@ function JobRuns() {
       title="Kit Job runs, last 7 days"
       description="Eval Jobs, the canary (CRON), the online review and the trial recorder. No result yet means still running."
       source="system.lakeflow.job_run_timeline and system.lakeflow.jobs (minutes behind the Jobs API)"
+      flush
     >
       <DataState
         data={data}
@@ -47,13 +62,13 @@ function JobRuns() {
         {(rows) => (
           <Table>
             <TableHeader>
-              <TableRow>
-                <TableHead>Job</TableHead>
+              <TableRow className="bg-muted/35 hover:bg-muted/35">
+                <TableHead className="pl-4">Job</TableHead>
                 <TableHead>Run</TableHead>
                 <TableHead>Trigger</TableHead>
                 <TableHead>Started</TableHead>
                 <TableHead>Duration</TableHead>
-                <TableHead>Result</TableHead>
+                <TableHead className="pr-4">Result</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -61,139 +76,33 @@ function JobRuns() {
                 const t = runTiming(r);
                 return (
                   <TableRow key={r.run_id}>
-                    <TableCell>
+                    <TableCell className="pl-4 font-medium">
                       <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}`)}>{r.job_name}</ExternalLink>
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="font-mono text-xs">
                       <ExternalLink href={workspaceLink(kit, `/jobs/${r.job_id}/runs/${r.run_id}`)}>
                         {r.run_id}
                       </ExternalLink>
                     </TableCell>
-                    <TableCell>{r.trigger_type}</TableCell>
-                    <TableCell title={utc(r.started_at)}>{ago(r.started_at)}</TableCell>
-                    <TableCell title={t.note ? `last activity ${utc(r.last_seen_at)}` : undefined}>
+                    <TableCell className="text-muted-foreground">{r.trigger_type}</TableCell>
+                    <TableCell className="text-muted-foreground" title={utc(r.started_at)}>
+                      {ago(r.started_at)}
+                    </TableCell>
+                    <TableCell
+                      className="tabular-nums"
+                      title={t.note ? `last activity ${utc(r.last_seen_at)}` : undefined}
+                    >
                       {t.duration}
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="pr-4">
                       <StatusBadge tone={r.result_state ? conclusionTone(r.result_state) : 'neutral'}>
                         {t.state}
                       </StatusBadge>
-                      {t.note && <div className="text-xs text-muted-foreground">{t.note}</div>}
+                      {t.note && <div className="text-xs text-muted-foreground mt-0.5">{t.note}</div>}
                     </TableCell>
                   </TableRow>
                 );
               })}
-            </TableBody>
-          </Table>
-        )}
-      </DataState>
-    </Panel>
-  );
-}
-
-function Gate() {
-  const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('gate_results', params);
-
-  const renderRow = (
-    r: NonNullable<typeof data>[number],
-    armMeta?: { arm: string; isCurrent: boolean; comparisonId: string }
-  ) => {
-    const v = gateVerdict(r);
-    const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
-    const missable = missableDrop(v.rung, r.mde);
-    const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
-    const isGrouped = Boolean(armMeta);
-    const suiteLabel = (r.suite ?? '').replace(/^suites\//, '') || '—';
-    return (
-      <TableRow key={r.run_id} className={isGrouped ? 'bg-muted/20' : undefined}>
-        <TableCell title={utc(r.gated_at)} className={isGrouped ? 'pl-6' : undefined}>
-          <div className="flex items-center gap-1.5">
-            {armMeta && (
-              <Badge variant={armMeta.isCurrent ? 'secondary' : 'outline'} className="whitespace-nowrap">
-                {armMeta.arm}
-              </Badge>
-            )}
-            <span>{r.run_id}</span>
-          </div>
-          <div className="text-xs text-muted-foreground">{ago(r.gated_at)}</div>
-        </TableCell>
-        <TableCell>
-          {r.harness} · {shortModel(r.model)}
-        </TableCell>
-        <TableCell className="max-w-64 truncate" title={`${r.suite ?? ''} ${r.variant ?? ''}`.trim()}>
-          {suiteLabel}
-          {r.variant && <div className="text-xs text-muted-foreground truncate">{r.variant}</div>}
-        </TableCell>
-        <TableCell>{r.trigger === 'periodic' ? 'canary' : r.trigger}</TableCell>
-        <TableCell className="text-right tabular-nums">{pct(r.pass_at_1)}</TableCell>
-        <TableCell className="text-right tabular-nums">
-          <div>{signed(r.delta)}</div>
-          {armMeta && !armMeta.isCurrent && <div className="text-xs text-muted-foreground">vs current</div>}
-        </TableCell>
-        <TableCell className="text-right tabular-nums">
-          {count(r.valid_trials)} · {count(r.excluded_trials)}
-        </TableCell>
-        <TableCell className="max-w-72" title={reasonTip}>
-          <div className="flex flex-wrap items-center gap-1">
-            <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
-            {v.costsMore && (
-              <span title={v.costsMore}>
-                <StatusBadge tone="warn">Costs more</StatusBadge>
-              </span>
-            )}
-          </div>
-          {missable && <div className="text-xs text-muted-foreground">{missable}</div>}
-          {v.costsMore && (
-            <div className="text-xs text-muted-foreground truncate" title={v.costsMore}>
-              {v.costsMore}
-            </div>
-          )}
-          {primaryReason && <div className="text-xs text-muted-foreground truncate">{primaryReason}</div>}
-        </TableCell>
-      </TableRow>
-    );
-  };
-
-  return (
-    <Panel
-      title="Gate verdicts, latest 25 runs"
-      description={`Advisory; each run against its baseline: the runs named for it, else the release's accepted runs, else the last 3 unflagged runs in its slot. Multi-arm comparisons are grouped together. ${VERDICT_LEGEND}`}
-      source="cap_evals.harbor_gate_results (latest row per run)"
-    >
-      <DataState data={data} loading={loading} error={error} empty="No eval run has been gated yet.">
-        {(rows) => (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Run</TableHead>
-                <TableHead>Harness · model</TableHead>
-                <TableHead>Suite · variant</TableHead>
-                <TableHead>Trigger</TableHead>
-                <TableHead className="text-right">pass@1</TableHead>
-                <TableHead className="text-right">vs baseline</TableHead>
-                <TableHead className="text-right">Valid · excluded</TableHead>
-                <TableHead>Verdict</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {groupGateRows(rows).map((entry) =>
-                entry.kind === 'single' ? (
-                  renderRow(entry.row)
-                ) : (
-                  <Fragment key={`comp-${entry.comparisonId}`}>
-                    <TableRow className="bg-muted/50 hover:bg-muted/50">
-                      <TableCell colSpan={8} className="py-1.5 text-xs font-medium text-muted-foreground">
-                        Comparison {entry.comparisonId} · {entry.rows.length} {entry.rows.length === 1 ? 'arm' : 'arms'}{' '}
-                        (candidates judged vs current)
-                      </TableCell>
-                    </TableRow>
-                    {entry.rows.map(({ row, arm, isCurrent }) =>
-                      renderRow(row, { arm, isCurrent, comparisonId: entry.comparisonId })
-                    )}
-                  </Fragment>
-                )
-              )}
             </TableBody>
           </Table>
         )}
@@ -216,13 +125,15 @@ function Integrity() {
         title="Integrity, last 7 days"
         description="A hack counts as a failed trial in the gate. Suspicious trials that passed go to review, unless network is their only finding."
         source="cap_evals.harbor_integrity (latest scan per trial), for trials that started in the last 7 days"
+        icon={<ShieldCheck />}
+        iconTone={s ? (Number(s.hack) > 0 ? 'bad' : Number(s.suspicious) > 0 ? 'warn' : 'good') : 'neutral'}
       >
         {scans.error ? (
           <Failed error={scans.error} />
         ) : scans.loading || !s ? (
           <Loading />
         ) : (
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Trials scanned" value={count(s.trials_scanned)} />
             <Stat label="Hack" value={count(s.hack)} tone={Number(s.hack) > 0 ? 'bad' : 'good'} />
             <Stat label="Suspicious" value={count(s.suspicious)} tone={Number(s.suspicious) > 0 ? 'warn' : 'good'} />
@@ -234,18 +145,20 @@ function Integrity() {
         title="Integrity review queue"
         description="Suspicious trials a person marks hack, not hack or unsure. Only the integrity reviewers can read the queue."
         source="cap_evals.integrity_review (the queue's MLflow dataset)"
+        icon={<ClipboardCheck />}
+        iconTone={rv ? (Number(rv.pending) > 0 ? 'warn' : 'good') : 'neutral'}
       >
         {reviews.error ? (
           <Failed error={reviews.error} />
         ) : reviews.loading ? (
           <Loading />
         ) : !reviews.created || !rv ? (
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Pending" value={count(0)} />
             <Stat label="All items" value={count(0)} sub="nothing queued yet, or not shared with you" />
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Pending" value={count(rv.pending)} tone={Number(rv.pending) > 0 ? 'warn' : 'good'} />
             <Stat label="All items" value={count(rv.items)} sub={`newest ${ago(rv.last_added)}`} />
           </div>
@@ -255,13 +168,17 @@ function Integrity() {
         title="Change quality, last 7 days"
         description="From-pr trials only; report only, never gates"
         source="cap_evals.harbor_quality (latest row per trial)"
+        icon={<FileCheck2 />}
+        iconTone={
+          q ? (Number(q.security_new_high) > 0 ? 'bad' : Number(q.secrets_new) > 0 ? 'warn' : 'good') : 'neutral'
+        }
       >
         {quality.error ? (
           <Failed error={quality.error} />
         ) : quality.loading || !q ? (
           <Loading />
         ) : (
-          <div className="grid grid-cols-2 gap-4">
+          <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Trials scored" value={count(q.trials)} />
             <Stat
               label="New high-severity findings"
@@ -277,12 +194,217 @@ function Integrity() {
   );
 }
 
+const borderByTone = {
+  good: 'border-l-success',
+  warn: 'border-l-warning',
+  bad: 'border-l-destructive',
+  neutral: 'border-l-border',
+};
+
 export function EvalsPage() {
+  const params = useCatalogParams();
+  const gate = useAnalyticsQuery('gate_results', params);
+  const latest = gate.data?.[0];
+  const latestVerdict = latest ? gateVerdict(latest) : null;
+  const latestReasons = latest ? reasonLines(latest.reasons) : [];
+  const latestMissable = latest && latestVerdict ? missableDrop(latestVerdict.rung, latest.mde) : null;
+
+  const renderRow = (
+    r: NonNullable<typeof gate.data>[number],
+    armMeta?: { arm: string; isCurrent: boolean; comparisonId: string }
+  ) => {
+    const v = gateVerdict(r);
+    const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
+    const missable = missableDrop(v.rung, r.mde);
+    const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
+    const isGrouped = Boolean(armMeta);
+    const suiteLabel = (r.suite ?? '').replace(/^suites\//, '') || '—';
+    return (
+      <TableRow key={r.run_id} className={isGrouped ? 'bg-muted/25' : undefined}>
+        <TableCell title={utc(r.gated_at)} className={cn(isGrouped ? 'border-l-2 border-l-primary pl-6' : 'pl-4')}>
+          <div className="flex items-center gap-1.5">
+            {armMeta && (
+              <Badge variant={armMeta.isCurrent ? 'secondary' : 'outline'} className="whitespace-nowrap">
+                {armMeta.arm}
+              </Badge>
+            )}
+            <span className="font-mono text-xs font-medium">{r.run_id}</span>
+          </div>
+          <div className="text-xs text-muted-foreground">{ago(r.gated_at)}</div>
+        </TableCell>
+        <TableCell>
+          <span>{r.harness}</span> · <span className="font-mono text-xs">{shortModel(r.model)}</span>
+        </TableCell>
+        <TableCell className="max-w-64 truncate" title={`${r.suite ?? ''} ${r.variant ?? ''}`.trim()}>
+          <span className="font-mono text-xs">{suiteLabel}</span>
+          {r.variant && <div className="text-xs text-muted-foreground truncate">{r.variant}</div>}
+        </TableCell>
+        <TableCell className="text-muted-foreground">{r.trigger === 'periodic' ? 'canary' : r.trigger}</TableCell>
+        <TableCell className="text-right font-medium tabular-nums">{pct(r.pass_at_1)}</TableCell>
+        <TableCell className="text-right tabular-nums">
+          <div>{signed(r.delta)}</div>
+          {armMeta && !armMeta.isCurrent && <div className="text-xs text-muted-foreground">vs current</div>}
+        </TableCell>
+        <TableCell className="text-right tabular-nums">
+          {count(r.valid_trials)} · {count(r.excluded_trials)}
+        </TableCell>
+        <TableCell className="max-w-72 pr-4 whitespace-normal" title={reasonTip}>
+          <div className="flex flex-wrap items-center gap-1">
+            <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+            {v.costsMore && (
+              <span title={v.costsMore}>
+                <StatusBadge tone="warn">Costs more</StatusBadge>
+              </span>
+            )}
+          </div>
+          {missable && <div className="text-xs text-muted-foreground mt-0.5">{missable}</div>}
+          {v.costsMore && (
+            <div className="text-xs text-muted-foreground truncate mt-0.5" title={v.costsMore}>
+              {v.costsMore}
+            </div>
+          )}
+          {primaryReason && <div className="text-xs text-muted-foreground truncate mt-0.5">{primaryReason}</div>}
+        </TableCell>
+      </TableRow>
+    );
+  };
+
   return (
-    <div className="space-y-4">
-      <JobRuns />
-      <Gate />
+    <div className="space-y-5">
+      <PageHeader
+        title="Evaluations"
+        description="Gate verdicts, integrity scans, review queue, change quality, and kit Job runs."
+        actions={
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Badge variant="outline" className="cursor-help gap-1.5 py-1 px-2.5 text-xs">
+                <HelpCircle className="size-3.5" />
+                Verdict legend
+              </Badge>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" align="end" className="max-w-sm text-xs">
+              {VERDICT_LEGEND}
+            </TooltipContent>
+          </Tooltip>
+        }
+      />
+
       <Integrity />
+
+      {latest && latestVerdict && (
+        <Card className={cn('gap-0 py-0 overflow-hidden shadow-xs border-l-4', borderByTone[latestVerdict.tone])}>
+          <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 border-b border-border/60 px-4 py-3">
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <CardTitle className="text-sm font-semibold">Latest Gate Verdict</CardTitle>
+                <StatusBadge tone={latestVerdict.tone}>{latestVerdict.label}</StatusBadge>
+                {latestVerdict.costsMore && <StatusBadge tone="warn">Costs more</StatusBadge>}
+                <Badge variant="secondary" className="font-mono text-[11px]">
+                  {latest.run_id}
+                </Badge>
+                <Badge variant="outline" className="text-[11px]">
+                  {latest.harness} · {shortModel(latest.model)}
+                </Badge>
+              </div>
+              <div className="text-xs text-muted-foreground">
+                Suite <span className="font-mono">{(latest.suite ?? '').replace(/^suites\//, '') || '—'}</span>
+                {latest.variant ? ` · ${latest.variant}` : ''} · trigger{' '}
+                {latest.trigger === 'periodic' ? 'canary' : latest.trigger}
+              </div>
+            </div>
+            <div className="text-right text-xs text-muted-foreground" title={utc(latest.gated_at)}>
+              Gated {ago(latest.gated_at)}
+            </div>
+          </CardHeader>
+          <CardContent className="px-4 py-3.5 space-y-3">
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+              <Stat label="pass@1" value={pct(latest.pass_at_1)} />
+              <Stat label="vs baseline" value={signed(latest.delta)} sub={latestMissable ?? undefined} />
+              <Stat label="Valid trials" value={count(latest.valid_trials)} />
+              <Stat label="Excluded trials" value={count(latest.excluded_trials)} />
+            </div>
+            {(latestReasons.length > 0 || latestVerdict.costsMore) && (
+              <div className="rounded-md border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground space-y-0.5">
+                {latestReasons.map((line) => (
+                  <div key={line} className="break-words">
+                    {line}
+                  </div>
+                ))}
+                {latestVerdict.costsMore && <div className="break-words">{latestVerdict.costsMore}</div>}
+              </div>
+            )}
+          </CardContent>
+          <CardFooter className="border-t border-border/60 bg-muted/35 px-4 py-1.5 text-[11px] text-muted-foreground">
+            Source: cap_evals.harbor_gate_results (latest gated run; advisory)
+          </CardFooter>
+        </Card>
+      )}
+
+      <Tabs defaultValue="gate" className="space-y-3">
+        <TabsList>
+          <TabsTrigger value="gate">Gate verdicts {gate.data ? `(${gate.data.length})` : ''}</TabsTrigger>
+          <TabsTrigger value="runs">Kit Job runs (7d)</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="gate" className="mt-0">
+          <Panel
+            title="Gate verdicts, latest 25 runs"
+            description={`Advisory; each run against its baseline: the runs named for it, else the release's accepted runs, else the last 3 unflagged runs in its slot. Multi-arm comparisons are grouped together. ${VERDICT_LEGEND}`}
+            source="cap_evals.harbor_gate_results (latest row per run)"
+            flush
+          >
+            <DataState
+              data={gate.data}
+              loading={gate.loading}
+              error={gate.error}
+              empty="No eval run has been gated yet."
+            >
+              {(rows) => (
+                <Table>
+                  <TableHeader>
+                    <TableRow className="bg-muted/35 hover:bg-muted/35">
+                      <TableHead className="pl-4">Run</TableHead>
+                      <TableHead>Harness · model</TableHead>
+                      <TableHead>Suite · variant</TableHead>
+                      <TableHead>Trigger</TableHead>
+                      <TableHead className="text-right">pass@1</TableHead>
+                      <TableHead className="text-right">vs baseline</TableHead>
+                      <TableHead className="text-right">Valid · excluded</TableHead>
+                      <TableHead className="pr-4">Verdict</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {groupGateRows(rows).map((entry) =>
+                      entry.kind === 'single' ? (
+                        renderRow(entry.row)
+                      ) : (
+                        <Fragment key={`comp-${entry.comparisonId}`}>
+                          <TableRow className="bg-muted/55 hover:bg-muted/55">
+                            <TableCell
+                              colSpan={8}
+                              className="border-l-2 border-l-primary py-1.5 pl-4 text-xs font-medium text-muted-foreground"
+                            >
+                              Comparison {entry.comparisonId} · {entry.rows.length}{' '}
+                              {entry.rows.length === 1 ? 'arm' : 'arms'} (candidates judged vs current)
+                            </TableCell>
+                          </TableRow>
+                          {entry.rows.map(({ row, arm, isCurrent }) =>
+                            renderRow(row, { arm, isCurrent, comparisonId: entry.comparisonId })
+                          )}
+                        </Fragment>
+                      )
+                    )}
+                  </TableBody>
+                </Table>
+              )}
+            </DataState>
+          </Panel>
+        </TabsContent>
+
+        <TabsContent value="runs" className="mt-0">
+          <JobRuns />
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

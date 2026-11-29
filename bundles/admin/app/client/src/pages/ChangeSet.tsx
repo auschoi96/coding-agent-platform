@@ -1,11 +1,22 @@
 import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
-import { ExternalLink, Failed, Loading, Panel, StatusBadge } from '@/components/ui';
+import { ArrowLeft } from 'lucide-react';
+import {
+  ExternalLink,
+  Failed,
+  Loading,
+  PageHeader,
+  Panel,
+  StatusBadge,
+  Stepper,
+  type StepperStep,
+} from '@/components/ui';
 import { useJson } from '@/lib/kit';
 import { ago, utc } from '@/lib/format';
-import type { ChangeDetail, RunResult, StageCard } from '@/lib/types';
+import type { ApprovalView, ChangeDetail, PlanView, RunResult, StageCard } from '@/lib/types';
 import { STATUS, short, text } from '@/lib/changes';
+import { cn } from '@/lib/utils';
 
 const STAGE: Record<string, string> = {
   core: 'Core bundle',
@@ -21,6 +32,94 @@ function counted(card: StageCard): string {
     ([action, n]) => `${n} ${action.replace(':state_only', ' (state only)')}`
   );
   return parts.length ? parts.join(', ') : 'no changes';
+}
+
+function lifecycleSteps(
+  change: ChangeDetail['change'],
+  plan: PlanView | null,
+  latest: ApprovalView[],
+  record: ChangeDetail['record']
+): StepperStep[] {
+  const st = change.status;
+  const planSub = plan?.run
+    ? `Plan run ${plan.run}${plan.endedAt ? ` · ${ago(new Date(plan.endedAt).toISOString())}` : ''}`
+    : st === 'running'
+      ? 'Run in progress'
+      : st === 'upgrade'
+        ? 'Plan in the notebook'
+        : 'Not planned yet';
+  const latestApproval = latest[0];
+  const approvalSub = latestApproval
+    ? `${latestApproval.approver ?? 'Approved'}${latestApproval.approvedAt ? ` · ${ago(latestApproval.approvedAt)}` : ''}`
+    : st === 'approval_expired'
+      ? 'Approval expired'
+      : st === 'approved_older'
+        ? 'Older plan approved'
+        : 'Waiting for approval';
+  const applySub =
+    st === 'applied'
+      ? record?.appliedChange === change.id && record.appliedAt
+        ? `Applied ${ago(record.appliedAt)}`
+        : 'Applied'
+      : st === 'approved' && plan?.envelopeSha
+        ? `Ready · envelope ${short(plan.envelopeSha)}`
+        : 'After approval';
+
+  if (st === 'applied') {
+    return [
+      { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+      { id: 'plan', label: 'Planned', sub: planSub, state: 'done' },
+      { id: 'approve', label: 'Approved', sub: approvalSub, state: 'done' },
+      { id: 'apply', label: 'Applied', sub: applySub, state: 'done' },
+    ];
+  }
+  if (st === 'approved') {
+    return [
+      { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+      { id: 'plan', label: 'Planned', sub: planSub, state: 'done' },
+      { id: 'approve', label: 'Approved', sub: approvalSub, state: 'done' },
+      { id: 'apply', label: 'Apply', sub: applySub, state: 'active' },
+    ];
+  }
+  if (st === 'planned') {
+    return [
+      { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+      { id: 'plan', label: 'Planned', sub: planSub, state: 'done' },
+      { id: 'approve', label: 'Approve', sub: 'Approve envelope', state: 'active' },
+      { id: 'apply', label: 'Apply', sub: applySub, state: 'pending' },
+    ];
+  }
+  if (st === 'plan_expired' || st === 'not_approvable') {
+    return [
+      { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+      { id: 'plan', label: 'Plan', sub: STATUS[st].label, state: st === 'not_approvable' ? 'error' : 'warn' },
+      { id: 'approve', label: 'Approve', sub: 'Blocked until re-planned', state: 'pending' },
+      { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
+    ];
+  }
+  if (st === 'approval_expired' || st === 'approved_older') {
+    return [
+      { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+      { id: 'plan', label: 'Planned', sub: planSub, state: 'done' },
+      { id: 'approve', label: 'Approve', sub: STATUS[st].label, state: 'warn' },
+      { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
+    ];
+  }
+  if (st === 'stale' || st === 'unreadable') {
+    return [
+      { id: 'draft', label: 'Draft', sub: STATUS[st].label, state: 'error' },
+      { id: 'plan', label: 'Plan', sub: 'Unavailable', state: 'pending' },
+      { id: 'approve', label: 'Approve', sub: 'Unavailable', state: 'pending' },
+      { id: 'apply', label: 'Apply', sub: 'Unavailable', state: 'pending' },
+    ];
+  }
+  // drafted, running, upgrade
+  return [
+    { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
+    { id: 'plan', label: 'Plan', sub: planSub, state: st === 'upgrade' ? 'warn' : 'active' },
+    { id: 'approve', label: 'Approve', sub: 'After plan', state: 'pending' },
+    { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
+  ];
 }
 
 // A POST to one of the change set's actions: its action in a header, so a cross-site form can't send it.
@@ -103,18 +202,35 @@ export function ChangeSetPage() {
   };
   const latest = approvals.filter((a) => plan && a.envelopeSha === plan.envelopeSha);
   const onlyApprover = plan?.approvers?.length === 1;
+  const steps = lifecycleSteps(change, plan, latest, record);
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-3">
-        <Link to="/change-sets" className="text-sm text-primary underline underline-offset-4">
-          All change sets
-        </Link>
-        <h2 className="text-lg font-semibold">{change.id}</h2>
-        <StatusBadge tone={STATUS[change.status].tone}>{STATUS[change.status].label}</StatusBadge>
-        {change.upgrade && <Badge variant="outline">upgrade to release {short(change.tree.release)}</Badge>}
-      </div>
-      <p className="text-sm text-muted-foreground break-words">{change.detail}</p>
+    <div className="space-y-5">
+      <PageHeader
+        title={<span className="font-mono">{change.id}</span>}
+        badge={
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusBadge tone={STATUS[change.status].tone}>{STATUS[change.status].label}</StatusBadge>
+            {change.upgrade && (
+              <Badge variant="outline" className="font-mono text-xs">
+                upgrade to release {short(change.tree.release)}
+              </Badge>
+            )}
+          </div>
+        }
+        description={change.detail}
+        actions={
+          <Button variant="outline" size="sm" asChild>
+            <Link to="/change-sets" className="gap-1.5">
+              <ArrowLeft className="size-3.5" />
+              All change sets
+            </Link>
+          </Button>
+        }
+      />
+
+      <Stepper steps={steps} />
+
       {problem && <Failed error={problem} />}
       {run !== null && (
         <Panel title="The run you started" source="cap-deploy's run, read as the command center">
@@ -129,151 +245,193 @@ export function ChangeSetPage() {
         </Panel>
       )}
 
-      <Panel
-        title="What it changes"
-        description={change.note || undefined}
-        source="the plan run's change step: cap-deploy's diff of the applied inputs and the change set (keys, never values)"
-      >
-        <div className="space-y-1 text-sm">
-          <div className="font-mono text-xs">
-            inputs {short(change.base.inputs)} → {short(change.tree.inputs)}, release {short(change.tree.release)}
-          </div>
-          {plan?.flags.length ? (
-            <ul className="list-disc pl-5">
-              {plan.flags.map((f) => (
-                <li key={f} className="break-words">
-                  {f}
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <div className="text-muted-foreground">Plan it to see what it changes.</div>
-          )}
-        </div>
-      </Panel>
-
-      <Panel
-        title="The plan, in plain words"
-        description="Everything apply may do, stage by stage. Apply stops before a stage writes anything outside it"
-        source={
-          plan ? (
-            <>
-              plan run <ExternalLink href={plan.url}>{plan.run}</ExternalLink>
-              {plan.endedAt ? `, ended ${ago(new Date(plan.endedAt).toISOString())}` : ''}: cap-deploy&apos;s card of
-              its envelope
-            </>
-          ) : (
-            'no plan run yet'
-          )
-        }
-      >
-        {plan?.stages ? (
-          <div className="space-y-3 text-sm">
-            {Object.entries(plan.stages).map(([stage, card]) => (
-              <div key={stage}>
-                <div className="font-medium">
-                  {STAGE[stage] ?? stage}: {counted(card)}
-                </div>
-                {card.deletes_and_replaces.length > 0 && (
-                  <div className="text-destructive break-words">
-                    Deletes and replaces: {card.deletes_and_replaces.join(', ')}
-                  </div>
-                )}
-                {card.access.length > 0 && (
-                  <div className="break-words">Changes who can do what: {card.access.join(', ')}</div>
-                )}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+        <div className="lg:col-span-7 space-y-4">
+          <Panel
+            title="What it changes"
+            description={change.note || undefined}
+            source="the plan run's change step: cap-deploy's diff of the applied inputs and the change set (keys, never values)"
+            action={
+              <Badge variant="secondary" className="font-mono text-[11px]">
+                {short(change.base.inputs)} → {short(change.tree.inputs)}
+              </Badge>
+            }
+          >
+            <div className="space-y-2 text-sm">
+              <div className="font-mono text-xs text-muted-foreground">
+                inputs {short(change.base.inputs)} → {short(change.tree.inputs)}, release {short(change.tree.release)}
               </div>
-            ))}
-            <div>
-              <span className="text-muted-foreground">Envelope (what you approve): </span>
-              <span className="font-mono text-xs break-all">{plan.envelopeSha}</span>
-            </div>
-            {plan.approveBy && (
-              <div className="text-muted-foreground">Approve by {utc(new Date(plan.approveBy).toISOString())}.</div>
-            )}
-          </div>
-        ) : (
-          <div className="text-sm text-muted-foreground">{plan?.problem ?? 'Not planned yet.'}</div>
-        )}
-      </Panel>
-
-      <Panel
-        title="Approve and apply"
-        source="the approvals table and its Delta history, read as you; the install record"
-      >
-        <div className="space-y-3 text-sm">
-          {latest.map((a) => (
-            <div key={`${a.envelopeSha}-${a.approvedAt}`}>
-              Approved by {a.approver ?? 'an approver'}
-              {a.byYou ? ' (you)' : ''} {a.approvedAt ? ago(a.approvedAt) : ''}
-              {a.expiresAt ? `; it counts until ${utc(a.expiresAt)}` : ''}.
-              {a.byYou && onlyApprover && (
-                <span className="text-warning-foreground">
-                  {' '}
-                  You&apos;re the approvers group&apos;s only member, so no second person reviewed this plan (one person
-                  may draft and approve).
-                </span>
+              {plan?.flags.length ? (
+                <ul className="list-disc pl-5 space-y-1">
+                  {plan.flags.map((f) => (
+                    <li key={f} className="break-words">
+                      {f}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="text-muted-foreground">Plan it to see what it changes.</div>
               )}
             </div>
-          ))}
-          <div className="flex flex-wrap gap-2">
-            <Button
-              disabled={busy || can.plan !== null}
-              title={can.plan ?? undefined}
-              onClick={() => void act('plan', {})}
-            >
-              Plan
-            </Button>
-            <Button
-              disabled={busy || can.approve !== null || !plan?.envelopeSha}
-              title={can.approve ?? undefined}
-              onClick={() => plan && void act('approve', { plan_run: String(plan.run), sha256: plan.envelopeSha })}
-            >
-              Approve envelope {plan?.envelopeSha ? short(plan.envelopeSha) : ''}
-            </Button>
-            <Button
-              disabled={busy || can.apply !== null || !plan}
-              title={can.apply ?? undefined}
-              onClick={() => plan && void act('apply', { plan_run: String(plan.run) })}
-            >
-              Apply
-            </Button>
-          </div>
-          {[can.plan, can.approve, can.apply]
-            .filter((why, i, all): why is string => !!why && all.indexOf(why) === i)
-            .map((why) => (
-              <div key={why} className="text-muted-foreground break-words">
-                {why}
-              </div>
-            ))}
-        </div>
-      </Panel>
+          </Panel>
 
-      {record && (
-        <Panel
-          title="The install, as its record says"
-          source="cap-deploy's install record in the kit folder, read as you"
-        >
-          <div className="space-y-1 text-sm">
-            <div className="font-mono text-xs">
-              release {short(record.release)}, inputs{' '}
-              {record.inputsDigest ? short(record.inputsDigest) : 'as installed'}, {record.status}
-            </div>
-            <div>
-              Last change applied: {record.appliedChange ?? 'none'}
-              {record.appliedAt ? `, ${ago(record.appliedAt)}` : ''}
-            </div>
-            {'adminCodeAt' in record && (
-              <div>
-                Command center code:{' '}
-                {record.adminCodeAt === null
-                  ? 'owed: the last upgrade applied, and deploying this app from it failed. Apply that change again with the same plan run'
-                  : `deployed ${ago(record.adminCodeAt ?? null)}`}
+          <Panel
+            title="The plan, in plain words"
+            description="Everything apply may do, stage by stage. Apply stops before a stage writes anything outside it"
+            source={
+              plan ? (
+                <>
+                  plan run <ExternalLink href={plan.url}>{plan.run}</ExternalLink>
+                  {plan.endedAt ? `, ended ${ago(new Date(plan.endedAt).toISOString())}` : ''}: cap-deploy&apos;s card
+                  of its envelope
+                </>
+              ) : (
+                'no plan run yet'
+              )
+            }
+          >
+            {plan?.stages ? (
+              <div className="space-y-2.5 text-sm">
+                <div className="space-y-2">
+                  {Object.entries(plan.stages).map(([stage, card]) => {
+                    const summary = counted(card);
+                    const hasChanges = summary !== 'no changes';
+                    return (
+                      <div
+                        key={stage}
+                        className={cn(
+                          'rounded-md border px-3 py-2 space-y-1',
+                          hasChanges ? 'border-border bg-card' : 'border-border/60 bg-muted/30'
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium">{STAGE[stage] ?? stage}</span>
+                          <span
+                            className={cn(
+                              'text-xs font-mono',
+                              hasChanges ? 'text-foreground font-medium' : 'text-muted-foreground'
+                            )}
+                          >
+                            {summary}
+                          </span>
+                        </div>
+                        {card.deletes_and_replaces.length > 0 && (
+                          <div className="text-xs text-destructive break-words">
+                            Deletes and replaces: {card.deletes_and_replaces.join(', ')}
+                          </div>
+                        )}
+                        {card.access.length > 0 && (
+                          <div className="text-xs break-words">Changes who can do what: {card.access.join(', ')}</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div className="rounded-md border border-border/70 bg-muted/35 px-3 py-2 space-y-1">
+                  <div className="text-xs text-muted-foreground">Envelope (what you approve):</div>
+                  <div className="font-mono text-xs font-medium break-all">{plan.envelopeSha}</div>
+                  {plan.approveBy && (
+                    <div className="text-xs text-muted-foreground pt-0.5">
+                      Approve by {utc(new Date(plan.approveBy).toISOString())}.
+                    </div>
+                  )}
+                </div>
               </div>
+            ) : (
+              <div className="text-sm text-muted-foreground">{plan?.problem ?? 'Not planned yet.'}</div>
             )}
-          </div>
-        </Panel>
-      )}
+          </Panel>
+        </div>
+
+        <div className="lg:col-span-5 space-y-4">
+          <Panel
+            title="Approve and apply"
+            source="the approvals table and its Delta history, read as you; the install record"
+          >
+            <div className="space-y-3 text-sm">
+              {latest.map((a) => (
+                <div key={`${a.envelopeSha}-${a.approvedAt}`} className="space-y-2">
+                  <div>
+                    Approved by {a.approver ?? 'an approver'}
+                    {a.byYou ? ' (you)' : ''} {a.approvedAt ? ago(a.approvedAt) : ''}
+                    {a.expiresAt ? `; it counts until ${utc(a.expiresAt)}` : ''}.
+                  </div>
+                  {a.byYou && onlyApprover && (
+                    <div className="rounded-md border border-warning/35 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
+                      You&apos;re the approvers group&apos;s only member, so no second person reviewed this plan (one
+                      person may draft and approve).
+                    </div>
+                  )}
+                </div>
+              ))}
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  variant={can.apply === null && plan ? 'outline' : can.plan === null ? 'default' : 'outline'}
+                  disabled={busy || can.plan !== null}
+                  title={can.plan ?? undefined}
+                  onClick={() => void act('plan', {})}
+                >
+                  Plan
+                </Button>
+                <Button
+                  variant={can.approve === null && plan?.envelopeSha ? 'default' : 'outline'}
+                  disabled={busy || can.approve !== null || !plan?.envelopeSha}
+                  title={can.approve ?? undefined}
+                  onClick={() => plan && void act('approve', { plan_run: String(plan.run), sha256: plan.envelopeSha })}
+                >
+                  Approve envelope {plan?.envelopeSha ? short(plan.envelopeSha) : ''}
+                </Button>
+                <Button
+                  variant={can.apply === null && plan ? 'default' : 'outline'}
+                  disabled={busy || can.apply !== null || !plan}
+                  title={can.apply ?? undefined}
+                  onClick={() => plan && void act('apply', { plan_run: String(plan.run) })}
+                >
+                  Apply
+                </Button>
+              </div>
+              {[can.plan, can.approve, can.apply]
+                .filter((why, i, all): why is string => !!why && all.indexOf(why) === i)
+                .map((why) => (
+                  <div key={why} className="text-xs text-muted-foreground break-words">
+                    {why}
+                  </div>
+                ))}
+            </div>
+          </Panel>
+
+          {record && (
+            <Panel
+              title="The install, as its record says"
+              source="cap-deploy's install record in the kit folder, read as you"
+            >
+              <div className="space-y-1.5 text-sm">
+                <div className="font-mono text-xs text-muted-foreground">
+                  release {short(record.release)}, inputs{' '}
+                  {record.inputsDigest ? short(record.inputsDigest) : 'as installed'}, {record.status}
+                </div>
+                <div>
+                  Last change applied: <span className="font-medium">{record.appliedChange ?? 'none'}</span>
+                  {record.appliedAt ? `, ${ago(record.appliedAt)}` : ''}
+                </div>
+                {'adminCodeAt' in record && (
+                  <div
+                    className={
+                      record.adminCodeAt === null ? 'text-warning-foreground text-xs' : 'text-xs text-muted-foreground'
+                    }
+                  >
+                    Command center code:{' '}
+                    {record.adminCodeAt === null
+                      ? 'owed: the last upgrade applied, and deploying this app from it failed. Apply that change again with the same plan run'
+                      : `deployed ${ago(record.adminCodeAt ?? null)}`}
+                  </div>
+                )}
+              </div>
+            </Panel>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

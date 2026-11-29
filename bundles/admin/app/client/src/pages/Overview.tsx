@@ -1,7 +1,31 @@
-import { useMemo } from 'react';
-import { useAnalyticsQuery } from '@databricks/appkit-ui/react';
+import { useMemo, type ReactNode } from 'react';
+import {
+  Badge,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+  useAnalyticsQuery,
+} from '@databricks/appkit-ui/react';
 import { sql } from '@databricks/appkit-ui/js';
-import { DataState, ExternalLink, Failed, Loading, Panel, Stat, StatusBadge } from '@/components/ui';
+import {
+  Activity,
+  ArrowUpRight,
+  BarChart3,
+  ClipboardList,
+  FlaskConical,
+  HelpCircle,
+  KeyRound,
+  Radio,
+  ShieldCheck,
+  Sparkles,
+} from 'lucide-react';
+import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
 import { NO_PARAMS, useCatalogParams, useJson, useKit, useReviewQueue, workspaceLink } from '@/lib/kit';
 import type { BundleRow, ConfigView } from '@/lib/types';
 import {
@@ -28,48 +52,76 @@ import {
 function Canary() {
   const params = useCatalogParams();
   const { data, loading, error } = useAnalyticsQuery('canary_latest', params);
+  const worstTone: Tone = data?.some((r) => gateVerdict(r).tone === 'bad')
+    ? 'bad'
+    : data?.some((r) => gateVerdict(r).tone === 'warn')
+      ? 'warn'
+      : data?.length
+        ? 'good'
+        : 'neutral';
   return (
     <Panel
       title="Nightly canary"
-      description={`The latest as-shipped gate verdict per harness. ${VERDICT_LEGEND}`}
+      description="The latest as-shipped gate verdict per harness"
       source="cap_evals.harbor_gate_results (periodic runs)"
+      icon={<ShieldCheck />}
+      iconTone={worstTone}
+      action={
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              aria-label="Verdict legend"
+              className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+            >
+              <HelpCircle className="size-3.5" />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" align="end" className="max-w-xs text-xs">
+            {VERDICT_LEGEND}
+          </TooltipContent>
+        </Tooltip>
+      }
     >
       <DataState data={data} loading={loading} error={error} empty="No nightly run gated in the last 7 days.">
         {(rows) => (
-          <div className="space-y-3">
+          <div className="space-y-2.5">
             {rows.map((r) => {
               const v = gateVerdict(r);
               const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
               const missable = missableDrop(v.rung, r.mde);
               const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
               return (
-                <div key={r.harness} className="flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="font-medium">{r.harness}</div>
-                    <div className="text-xs text-muted-foreground truncate">
-                      {shortModel(r.model)} · pass@1 {pct(r.pass_at_1)} · {count(r.valid_trials)} valid ·{' '}
-                      {count(r.excluded_trials)} excluded · {ago(r.gated_at)}
+                <div key={r.harness} className="rounded-md border border-border/60 bg-muted/30 px-3 py-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-sm font-semibold">{r.harness}</div>
+                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-1" title={reasonTip}>
+                      <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+                      {v.costsMore && (
+                        <span title={v.costsMore}>
+                          <StatusBadge tone="warn">Costs more</StatusBadge>
+                        </span>
+                      )}
                     </div>
-                    {missable && <div className="text-xs text-muted-foreground">{missable}</div>}
-                    {v.costsMore && (
-                      <div className="text-xs text-muted-foreground truncate" title={v.costsMore}>
-                        {v.costsMore}
-                      </div>
-                    )}
-                    {primaryReason && (
-                      <div className="text-xs text-muted-foreground truncate" title={reasonTip}>
-                        {primaryReason}
-                      </div>
-                    )}
                   </div>
-                  <div className="flex shrink-0 flex-wrap items-center justify-end gap-1" title={reasonTip}>
-                    <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
-                    {v.costsMore && (
-                      <span title={v.costsMore}>
-                        <StatusBadge tone="warn">Costs more</StatusBadge>
-                      </span>
-                    )}
+                  <div className="text-xs text-muted-foreground tabular-nums">
+                    <span className="font-mono text-foreground">{shortModel(r.model)}</span> · pass@1{' '}
+                    <span className="font-medium text-foreground">{pct(r.pass_at_1)}</span>
                   </div>
+                  <div className="text-[11px] text-muted-foreground tabular-nums">
+                    {count(r.valid_trials)} valid · {count(r.excluded_trials)} excluded · {ago(r.gated_at)}
+                  </div>
+                  {missable && <div className="text-xs text-muted-foreground">{missable}</div>}
+                  {v.costsMore && (
+                    <div className="text-xs text-muted-foreground break-words" title={v.costsMore}>
+                      {v.costsMore}
+                    </div>
+                  )}
+                  {primaryReason && (
+                    <div className="text-xs text-muted-foreground break-words" title={reasonTip}>
+                      {primaryReason}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -92,13 +144,15 @@ function Gateway() {
       title="Gateway, last 24 hours"
       description="Success rate: 2xx out of all requests except 403 and 429"
       source="cap_obs.gateway_requests (about 25 minutes behind)"
+      icon={<Activity />}
+      iconTone={tone}
     >
       {error ? (
         <Failed error={error} />
       ) : loading || !r ? (
         <Loading />
       ) : (
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-2 gap-2.5">
           <Stat label="Success" value={rate === null ? 'no traffic' : ratio(r.succeeded, judged)} tone={tone} />
           <Stat label="Requests" value={count(r.requests)} sub={`last ${ago(r.last_request_at)}`} />
           <Stat label="Throttled (429)" value={count(r.throttled)} />
@@ -123,13 +177,15 @@ function Probes() {
       title="Scheduled probes"
       description="The CI probes run every 30 minutes as cap-probe; a silent gap means CI or its runner is down"
       source="cap_obs.gateway_requests over the last 30 days: cap-probe's requests and its last 2xx (grey only with none in 30 days)"
+      icon={<Radio />}
+      iconTone={s?.tone ?? 'neutral'}
     >
       {error ? (
         <Failed error={error} />
       ) : loading || !r || !s ? (
         <Loading />
       ) : (
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-2 gap-2.5">
           <Stat
             label="Last successful probe"
             value={s.value}
@@ -146,26 +202,38 @@ function Probes() {
 function Secrets() {
   const params = useCatalogParams();
   const { data, loading, error } = useAnalyticsQuery('secret_expiry', params);
+  const newest = data?.filter((r) => String(r.newest) === 'true');
+  const worstTone: Tone = newest?.some((r) => expiryTone(r.days_left) === 'bad')
+    ? 'bad'
+    : newest?.some((r) => expiryTone(r.days_left) === 'warn')
+      ? 'warn'
+      : newest?.length
+        ? 'good'
+        : 'neutral';
   return (
     <Panel
       title="Service-principal secrets"
       description="Each kit SP's newest recorded secret; rotate before it expires"
       source="cap_obs.secret_expiry (recorded by the admin at mint time)"
+      icon={<KeyRound />}
+      iconTone={worstTone}
     >
-      <DataState
-        data={data?.filter((r) => String(r.newest) === 'true')}
-        loading={loading}
-        error={error}
-        empty="No secret recorded yet (quickstart section 9)."
-      >
+      <DataState data={newest} loading={loading} error={error} empty="No secret recorded yet (quickstart section 9).">
         {(rows) => (
           <div className="space-y-2">
             {rows.map((r) => (
-              <div key={r.secret_id} className="flex items-center justify-between gap-2">
-                <span className="font-medium">{r.principal_name}</span>
+              <div
+                key={r.secret_id}
+                className="flex items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/30 px-3 py-2"
+              >
+                <div className="min-w-0">
+                  <div className="font-mono text-xs font-medium text-foreground truncate">{r.principal_name}</div>
+                  <div className="text-[11px] text-muted-foreground tabular-nums">
+                    expires {utc(r.expire_time).slice(0, 10)}
+                  </div>
+                </div>
                 <StatusBadge tone={expiryTone(r.days_left)}>
-                  {Number(r.days_left) < 0 ? 'expired' : `${count(r.days_left)} days`} ·{' '}
-                  {utc(r.expire_time).slice(0, 10)}
+                  {Number(r.days_left) < 0 ? 'expired' : `${count(r.days_left)} days`}
                 </StatusBadge>
               </div>
             ))}
@@ -181,18 +249,20 @@ function EvalsNow() {
   const reviews = useReviewQueue();
   const running = runs.data?.filter((r) => !r.result_state) ?? [];
   const failed = runs.data?.filter((r) => r.result_state && r.result_state !== 'SUCCEEDED') ?? [];
+  const pendingCount = reviews.created ? Number(reviews.row?.pending ?? 0) : 0;
   return (
     <Panel
       title="Evals right now"
       description="Kit Job runs over the last 7 days, and integrity reviews waiting for a person"
       source="system.lakeflow.job_run_timeline (minutes behind), cap_evals.integrity_review"
+      action={pendingCount > 0 ? <StatusBadge tone="warn">{count(pendingCount)} pending</StatusBadge> : undefined}
     >
       {runs.error ? (
         <Failed error={runs.error} hint="Needs SELECT on system.lakeflow (docs/prerequisites.md)." />
       ) : runs.loading ? (
         <Loading />
       ) : (
-        <div className="grid grid-cols-3 gap-4">
+        <div className="grid grid-cols-3 gap-2.5">
           <Stat
             label="Running"
             value={count(running.length)}
@@ -202,6 +272,7 @@ function EvalsNow() {
           <Stat
             label="Reviews pending"
             value={reviews.error ? '—' : reviews.loading ? '…' : count(reviews.created ? reviews.row?.pending : 0)}
+            tone={!reviews.error && !reviews.loading && pendingCount > 0 ? 'warn' : undefined}
             sub={
               reviews.error
                 ? 'review queue not readable'
@@ -225,24 +296,45 @@ function Deploys() {
       description="The last deploy per target, from a merge to main or a manual run: what its plan applied"
       source="cap_obs.ci_runs (written by the bundles and terraform-workspace workflows)"
       className="lg:col-span-2"
+      flush
     >
       <DataState data={data} loading={loading} error={error} empty="No deploy recorded yet.">
         {(rows) => (
-          <div className="space-y-2">
-            {rows.map((r) => (
-              <div key={r.target} className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <span className="font-medium">{r.target}</span>{' '}
-                  <span className="text-xs text-muted-foreground">
+          <Table>
+            <TableHeader>
+              <TableRow className="bg-muted/35 hover:bg-muted/35">
+                <TableHead className="pl-4">Target</TableHead>
+                <TableHead>Commit</TableHead>
+                <TableHead>Plan</TableHead>
+                <TableHead>Recorded</TableHead>
+                <TableHead className="pr-4 text-right">Result</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map((r) => (
+                <TableRow key={r.target}>
+                  <TableCell className="pl-4 font-medium">{r.target}</TableCell>
+                  <TableCell className="font-mono text-xs">
                     <ExternalLink href={r.url}>{sha(r.commit_sha)}</ExternalLink>
-                    {r.ref && r.ref !== 'refs/heads/main' && ` (${r.ref.replace(/^refs\/heads\//, '')})`} ·{' '}
-                    {ago(r.recorded_at)} · {planCounts(r.plan_add, r.plan_change, r.plan_delete)}
-                  </span>
-                </div>
-                <StatusBadge tone={conclusionTone(r.conclusion)}>{r.conclusion}</StatusBadge>
-              </div>
-            ))}
-          </div>
+                    {r.ref && r.ref !== 'refs/heads/main' && (
+                      <span className="ml-1.5 font-sans text-muted-foreground">
+                        ({r.ref.replace(/^refs\/heads\//, '')})
+                      </span>
+                    )}
+                  </TableCell>
+                  <TableCell className="font-mono text-xs tabular-nums text-muted-foreground">
+                    {planCounts(r.plan_add, r.plan_change, r.plan_delete)}
+                  </TableCell>
+                  <TableCell className="text-xs text-muted-foreground" title={utc(r.recorded_at)}>
+                    {ago(r.recorded_at)}
+                  </TableCell>
+                  <TableCell className="pr-4 text-right">
+                    <StatusBadge tone={conclusionTone(r.conclusion)}>{r.conclusion}</StatusBadge>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         )}
       </DataState>
     </Panel>
@@ -256,6 +348,7 @@ function Config() {
       title="Published coding-agent config"
       description="What ug configure hands developers"
       source="coding-agent config API, as you"
+      action={data ? <Badge variant="secondary">{data.agents.length} harnesses</Badge> : undefined}
     >
       {error ? (
         <Failed error={error} />
@@ -264,17 +357,34 @@ function Config() {
       ) : !data ? (
         <Failed error="No coding-agent config is published in this workspace." />
       ) : (
-        <div className="space-y-2 text-sm">
-          <div>
-            Last published <span className="font-medium">{ago(data.updateTime)}</span>{' '}
-            <span className="text-muted-foreground">({utc(data.updateTime)})</span>
+        <div className="space-y-3 text-sm">
+          <div className="text-xs text-muted-foreground">
+            Last published <span className="font-medium text-foreground">{ago(data.updateTime)}</span> (
+            {utc(data.updateTime)})
           </div>
-          {data.agents.map((a) => (
-            <div key={a.agent} className="text-muted-foreground">
-              <span className="text-foreground font-medium">{agentLabel(a.agent)}</span>:{' '}
-              {a.models.map(shortModel).join(', ') || a.source}
-            </div>
-          ))}
+          <div className="space-y-2">
+            {data.agents.map((a) => (
+              <div
+                key={a.agent}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/30 px-3 py-2"
+              >
+                <span className="font-medium capitalize text-foreground">{agentLabel(a.agent)}</span>
+                <div className="flex flex-wrap gap-1">
+                  {a.models.length > 0 ? (
+                    a.models.map((m) => (
+                      <Badge key={m} variant="outline" className="font-mono text-[11px]">
+                        {shortModel(m)}
+                      </Badge>
+                    ))
+                  ) : (
+                    <Badge variant="outline" className="text-[11px]">
+                      {a.source}
+                    </Badge>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
           <div className="text-xs text-muted-foreground">
             A change reaches a machine at its next ug configure, not at launch (gap 65).
           </div>
@@ -288,23 +398,31 @@ function Links() {
   const kit = useKit();
   const { data, loading, error } = useJson<BundleRow[]>('/api/cc/bundles');
   const id = (key: string) => data?.map((b) => b.ids[key]).find(Boolean);
-  const links: [string, string | undefined][] = [
-    [
-      'Gateway dashboard (T0)',
-      id('dashboards.t0') && workspaceLink(kit, `/dashboardsv3/${id('dashboards.t0')}/published`),
-    ],
-    [
-      'Eval dashboard',
-      id('dashboards.evals') && workspaceLink(kit, `/dashboardsv3/${id('dashboards.evals')}/published`),
-    ],
-    [
-      'Gateway Genie space',
-      id('genie_spaces.gateway_debug') && workspaceLink(kit, `/genie/rooms/${id('genie_spaces.gateway_debug')}`),
-    ],
-    [
-      'Eval experiment (review queues)',
-      id('experiments.cap_evals') && workspaceLink(kit, `/ml/experiments/${id('experiments.cap_evals')}`),
-    ],
+  const links: { label: string; sub: string; icon: ReactNode; href: string | undefined }[] = [
+    {
+      label: 'Gateway dashboard (T0)',
+      sub: 'Usage, 429s and latency',
+      icon: <BarChart3 className="size-4" />,
+      href: id('dashboards.t0') && workspaceLink(kit, `/dashboardsv3/${id('dashboards.t0')}/published`),
+    },
+    {
+      label: 'Eval dashboard',
+      sub: 'pass@1 and trends',
+      icon: <FlaskConical className="size-4" />,
+      href: id('dashboards.evals') && workspaceLink(kit, `/dashboardsv3/${id('dashboards.evals')}/published`),
+    },
+    {
+      label: 'Gateway Genie space',
+      sub: 'Ask usage questions',
+      icon: <Sparkles className="size-4" />,
+      href: id('genie_spaces.gateway_debug') && workspaceLink(kit, `/genie/rooms/${id('genie_spaces.gateway_debug')}`),
+    },
+    {
+      label: 'Eval experiment (review queues)',
+      sub: 'Runs and integrity reviews',
+      icon: <ClipboardList className="size-4" />,
+      href: id('experiments.cap_evals') && workspaceLink(kit, `/ml/experiments/${id('experiments.cap_evals')}`),
+    },
   ];
   return (
     <Panel
@@ -317,17 +435,45 @@ function Links() {
       ) : loading ? (
         <Loading />
       ) : (
-        <ul className="space-y-1 text-sm">
-          {links.map(([label, href]) => (
-            <li key={label}>
-              {href ? (
-                <ExternalLink href={href}>{label}</ExternalLink>
-              ) : (
-                <span className="text-muted-foreground">{label}: not deployed</span>
-              )}
-            </li>
-          ))}
-        </ul>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {links.map((item) =>
+            item.href ? (
+              <a
+                key={item.label}
+                href={item.href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="group flex items-center justify-between gap-2.5 rounded-lg border border-border/70 bg-muted/30 px-3 py-2.5 transition-colors hover:border-primary/40 hover:bg-muted/60"
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                    {item.icon}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-medium text-foreground">{item.label}</div>
+                    <div className="truncate text-xs text-muted-foreground">{item.sub}</div>
+                  </div>
+                </div>
+                <ArrowUpRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-primary" />
+              </a>
+            ) : (
+              <div
+                key={item.label}
+                className="flex items-center justify-between gap-2.5 rounded-lg border border-dashed border-border/70 bg-muted/15 px-3 py-2.5 text-muted-foreground"
+              >
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="inline-flex size-8 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground">
+                    {item.icon}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-medium">{item.label}</div>
+                    <div className="truncate text-xs">not deployed</div>
+                  </div>
+                </div>
+              </div>
+            )
+          )}
+        </div>
       )}
     </Panel>
   );
@@ -335,7 +481,11 @@ function Links() {
 
 export function OverviewPage() {
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
+      <PageHeader
+        title="Platform Overview"
+        description="Nightly canary verdicts, gateway health, scheduled probes, SP secrets, recent deploys, and published configuration."
+      />
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
         <Canary />
         <Gateway />
