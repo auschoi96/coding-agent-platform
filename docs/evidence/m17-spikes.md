@@ -136,3 +136,55 @@ plan, "Approvals"). Does that hold for the command center's OBO writes, and can 
    author resolves to the maintenance identity and rule 1 refuses the approval: a false refusal, not a forgery (P10).
 5. **An approval expires in 24 hours** from its commit's `timestamp` in history, never a column (P2), well inside the 30-day
    history, and binds to the plan envelope's hash (the M17 plan).
+
+## M7 spikes a-d: the command center's writes (2026-11-29, `harness-sandbox-test`)
+**The questions** (the M7 design note, approved by the owner): can cap-admin's AppKit server insert an approval as the signed-in person,
+read drafted change sets, and start cap-deploy's runs as its own service principal, and what would those run rights let it do beyond
+plan and apply?
+
+**The setup** (all scratch, removed afterwards; the owner's GO under Austin's "we should start this next part"):
+- schema `cap_scratch_m17`, created by API, holding:
+  - table `m7_history` (appendOnly; one row inserted by the admin from the CLI);
+  - volume `m7_changes`, with `a/change.json` and `b/change.json`;
+- a throwaway app `cap-scratch-m7`: cap-admin's tracked files from main (`0f7589d`), plus one route file, never committed. User scope
+  `sql` only. The admin opened it and clicked once;
+- the app's service principal holding USE CATALOG, USE SCHEMA and SELECT on `m7_history`, and CAN_MANAGE_RUN on the scratch Job;
+- a scratch Job `cap-scratch-m7-job` (owner and run-as: the admin), whose one task prints its parameters. Its parameters were `mode`
+  and `dry_run`, like cap-deploy's.
+
+**Results:**
+| # | Check | Result |
+|---|---|---|
+| a1 | An INSERT inside AppKit's `appkit.asUser(req).run()`, through `/api/2.0/sql/statements` | Committed as the admin: `DESCRIBE HISTORY` version 2 is a WRITE by the admin's `userName` and `userId`, the same as the CLI insert at version 1. This closes S-D's one gap: it was AppKit's own path, not a forwarded token |
+| a2 | The same INSERT as the app SP, holding SELECT only | Refused: `PERMISSION_DENIED: … does not have INSERT` |
+| a3 | History read by a principal that isn't the table's owner and holds only SELECT (the app SP) | `DESCRIBE HISTORY` and `_metadata.row_commit_version` both read. So an approvers-group member, with SELECT and MODIFY, can show an approval's author from history |
+| b | OBO `LIST '/Volumes/…/'`, `LIST` of a folder, and `read_files(…/*/change.json, format => 'text', wholeText => true)` | All three worked with the `sql` scope alone: no `files` scope needed to list and read drafted change sets |
+| c1 | The app SP with CAN_MANAGE_RUN: `jobs/list`, `jobs/get`, `runs/list`, `runs/get-output` | All read |
+| c2 | Its `run-now` with `job_parameters` | Started (run `342609933259144`), with the parameters it sent |
+| c3 | Its `jobs/reset`, `jobs/update` and `PATCH /api/2.0/permissions/jobs/<id>` | All 403: "does not have Admin" for reset and update, "does not have Manage" for the ACL. It can't change the Job's spec, its defaults or who may run it |
+| c4 | Its `runs/repair` of the admin's own finished run (mode remove, dry_run true), with `job_parameters` dry_run false | **Succeeded** (repair `37812355664944`). The repaired task ran with `--dry-run false` |
+| c5 | `creator_user_name` | **The Job's run-as identity, not whoever started the run.** The app SP's run-now read the admin, the scratch Job's run-as. cap-deploy's apply run `282930062425793`, which the admin started from the notebook, read cap-ci's application ID. `trigger` is ONE_TIME either way, and runs/get names no caller |
+| c6 | runs/get of the repaired run | `job_parameters` still read the original dry_run true. `repair_history` (ORIGINAL, then REPAIR) appears only with `include_history=true` |
+| d | `apps create-update` with user scopes `sql` + `jobs`, `sql` + `files`, `sql` + `files.files` | `jobs`: "not a valid scope", as in M11. `files` and `files.files`: accepted. The app went back to `sql` alone |
+
+**What it means for M7** (the owner's decisions, 2026-11-29):
+- **The approval:** the app inserts it as the person, inside `asUser`. The app's SP holds no grant on `cap_obs`, and apply refuses an
+  SP's row anyway (S-D P8).
+- **The reads:** change sets through OBO SQL (`LIST`, `read_files`). The Approved badge reads its author from history.
+- **Run rights:** the app SP holds CAN_MANAGE_RUN on `cap-deploy-<env>`. That's enough to start and repair runs, never to change the
+  Job.
+- **The guard can't use `creator_user_name`** (c5), so the design note's creator rule is replaced by two rules. Bootstrap, remove and
+  approvals-table refuse unless:
+  1. the Job's direct ACL is exactly the owner's IS_OWNER. The notebook revokes the app's CAN_MANAGE_RUN before it starts one of those
+     runs, and grants it back only after a success it read back. Remove never grants it back;
+  2. the run has no REPAIR in its `repair_history` (c4).
+- **Why not the parameter check:** cap-deploy's existing check (the run's parameters equal the process's) isn't relied on against a
+  repair, because runs/get keeps the parameters from before the repair (c6).
+
+**Cleanup**, each step read back:
+1. the app SP's three grants revoked;
+2. the app deleted, and its service principal gone from SCIM;
+3. the Job deleted, and its folder in the admin's home;
+4. the table dropped, the volume deleted, then `cap_scratch_m17` deleted.
+
+4a's install is untouched.
