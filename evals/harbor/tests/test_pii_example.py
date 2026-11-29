@@ -1,4 +1,4 @@
-"""S3b tests: synthetic PII-detection reference task (3-point, tamper, edge cases, synthetic policy) and Terraform literal view parity."""
+"""S3b tests: synthetic PII-detection reference task (3-point, tamper, edge cases, and synthetic fixture policy)."""
 
 import json
 import re
@@ -11,7 +11,6 @@ from conftest import HARBOR_DIR
 
 REPO_ROOT = HARBOR_DIR.parents[1]
 TASK_DIR = REPO_ROOT / "evals" / "kit-tests" / "tasks" / "examples" / "pii-detection"
-EVAL_RESULTS_TF = REPO_ROOT / "infra" / "terraform" / "workspace" / "eval_results.tf"
 
 
 def _run_verifier(tmp_path: Path, name: str, setup_fn=None) -> dict:
@@ -182,32 +181,3 @@ def test_pii_detection_fixtures_dockerfile_and_readme_are_strictly_synthetic():
         "6011111111111117",
     }
     assert all(re.sub(r"\D", "", c) in allowed_cards for c in cards)
-
-
-def test_eval_fixture_pii_records_view_and_grants_match_eval_fixture_discounts():
-    tf = EVAL_RESULTS_TF.read_text(encoding="utf-8")
-    view_match = re.search(
-        r'resource "databricks_sql_table" "eval_fixture_pii_records"\s*\{(?P<body>.*?)\n\}',
-        tf,
-        re.S,
-    )
-    assert view_match is not None
-    body = view_match.group("body")
-    assert 'table_type      = "VIEW"' in body
-    assert 'schema_name     = "cap_evals"' in body
-    assert "FROM VALUES" in body
-    assert "@example.invalid" in body and "555-01" in body
-    assert "prevent_destroy" not in body
-
-    grants = re.findall(
-        r'resource "databricks_grant" "([^"]+)"\s*\{([^}]*eval_fixture_pii_records[^}]*)\}',
-        tf,
-        re.S,
-    )
-    assert len(grants) == 2
-    by_name = dict(grants)
-    assert set(by_name) == {"eval_fixture_pii_records_eval", "eval_fixture_pii_records_trial"}
-    assert "data.databricks_service_principal.eval.application_id" in by_name["eval_fixture_pii_records_eval"]
-    assert 'privileges = ["SELECT"]' in by_name["eval_fixture_pii_records_eval"]
-    assert "data.databricks_service_principal.trial.application_id" in by_name["eval_fixture_pii_records_trial"]
-    assert 'privileges = ["SELECT"]' in by_name["eval_fixture_pii_records_trial"]

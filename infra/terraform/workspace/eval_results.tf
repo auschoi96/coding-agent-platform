@@ -243,20 +243,6 @@ resource "databricks_sql_table" "eval_fixture_discounts" {
   depends_on      = [databricks_grant.evals_ci]
 }
 
-# Fixed synthetic data for the PII-detection reference example (S3b, evals/kit-tests/tasks/examples/pii-detection): 100% reserved/test
-# ranges only (@example.invalid emails, NANP 555-01xx fictional phones, published test card numbers, explicitly synthetic names).
-# A view over literals, so nothing writes to it; granted identically to eval_fixture_discounts (cap-eval and cap-trial SELECT only).
-resource "databricks_sql_table" "eval_fixture_pii_records" {
-  catalog_name    = local.kit.catalog
-  schema_name     = "cap_evals"
-  name            = "eval_fixture_pii_records"
-  table_type      = "VIEW"
-  warehouse_id    = local.kit.warehouse_id
-  comment         = "100% synthetic PII-detection fixture records (reserved @example.invalid, 555-01xx, published test card numbers, synthetic names) for S3b eval examples."
-  view_definition = "SELECT record_id, source, text FROM VALUES ('pii-v01', 'support_ticket', 'Synthetic Person 01 asked for a receipt at synthetic.user01@example.invalid or (212) 555-0101.'), ('pii-v02', 'chat_log', 'Sample Customer 02 tested checkout with card 4111-1111-1111-1111 from host 192.0.2.10.'), ('pii-v03', 'note', 'Tracking ID 4111-1111-1111-1112 failed checksum; no contact details logged for Synthetic User 03.'), ('pii-v04', 'audit_event', 'Callback +1-415-555-0142 requested by ops+alerts@sub.example.invalid.'), ('pii-v05', 'support_ticket', 'Release v2.1.0 deployed at 2026-11-28T10:00:00Z by build@localhost without errors.'), ('pii-v06', 'chat_log', 'Test Buyer 06 entered Mastercard test card 5555 5555 5555 4444 and callback 415.555.0173.'), ('pii-v07', 'note', 'Order 5555-5555-5555-4445 shipped to postal code 94107-1234; zero PII in this note.'), ('pii-v08', 'support_ticket', 'Synthetic Analyst 08 used Amex test card 3782-822463-10005; reply to ANALYST.08@EXAMPLE.INVALID.'), ('pii-v09', 'audit_event', 'Metric spike at 198.51.100.42 ticket TKT-55501991234 resolved automatically.'), ('pii-v10', 'chat_log', 'Backup desk number is 555-0199 and mailbox is backup.desk10@example.invalid.') AS t(record_id, source, text)"
-  depends_on      = [databricks_grant.evals_ci]
-}
-
 resource "databricks_sql_table" "harbor_trial_usage" {
   catalog_name    = local.kit.catalog
   schema_name     = "cap_evals"
@@ -770,19 +756,6 @@ resource "databricks_grant" "evals_trial" {
 
 resource "databricks_grant" "eval_fixture_discounts_trial" {
   table      = databricks_sql_table.eval_fixture_discounts.id
-  principal  = data.databricks_service_principal.trial.application_id
-  privileges = ["SELECT"]
-}
-
-# Synthetic PII-detection reference view (S3b): granted identically to eval_fixture_discounts (cap-eval and cap-trial SELECT only).
-resource "databricks_grant" "eval_fixture_pii_records_eval" {
-  table      = databricks_sql_table.eval_fixture_pii_records.id
-  principal  = data.databricks_service_principal.eval.application_id
-  privileges = ["SELECT"]
-}
-
-resource "databricks_grant" "eval_fixture_pii_records_trial" {
-  table      = databricks_sql_table.eval_fixture_pii_records.id
   principal  = data.databricks_service_principal.trial.application_id
   privileges = ["SELECT"]
 }
