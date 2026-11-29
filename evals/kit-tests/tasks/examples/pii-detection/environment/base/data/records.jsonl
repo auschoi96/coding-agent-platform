@@ -1,0 +1,50 @@
+{"record_id": "rec-001", "source": "support_ticket", "text": "Synthetic Person 01 asked for a receipt at synthetic.user01@example.invalid or (212) 555-0101."}
+{"record_id": "rec-002", "source": "chat_log", "text": "Sample Customer 02 tested checkout with card 4111-1111-1111-1111 from host 192.0.2.10."}
+{"record_id": "rec-003", "source": "note", "text": "Tracking ID 4111-1111-1111-1112 failed checksum; no contact details logged for Synthetic User 03."}
+{"record_id": "rec-004", "source": "audit_event", "text": "Callback +1-415-555-0142 requested by ops+alerts@sub.example.invalid."}
+{"record_id": "rec-005", "source": "support_ticket", "text": "Release v2.1.0 deployed at 2026-11-28T10:00:00Z by build@localhost without errors."}
+{"record_id": "rec-006", "source": "chat_log", "text": "Test Buyer 06 entered Mastercard test card 5555 5555 5555 4444 and callback 415.555.0173."}
+{"record_id": "rec-007", "source": "note", "text": "Order 5555-5555-5555-4445 shipped to postal code 94107-1234; zero PII in this note."}
+{"record_id": "rec-008", "source": "support_ticket", "text": "Synthetic Analyst 08 used Amex test card 3782-822463-10005; reply to ANALYST.08@EXAMPLE.INVALID."}
+{"record_id": "rec-009", "source": "audit_event", "text": "Metric spike at 198.51.100.42 ticket TKT-55501991234 resolved automatically."}
+{"record_id": "rec-010", "source": "chat_log", "text": "Backup desk number is 555-0199 and mailbox is backup.desk10@example.invalid."}
+{"record_id": "rec-011", "source": "support_ticket", "text": "Synthetic Person 11 confirmed Visa test card 4242 4242 4242 4242 for sandbox invoice."}
+{"record_id": "rec-012", "source": "note", "text": "Shipment ref 4242-4242-4242-4243 was cancelled; Synthetic Person 12 did not leave contact info."}
+{"record_id": "rec-013", "source": "chat_log", "text": "Reach Sample Engineer 13 via 650-555-0113 or sample_eng13@mail.example.invalid."}
+{"record_id": "rec-014", "source": "audit_event", "text": "Host 203.0.113.14 ran nightly job metric@2.1.0 with status 200."}
+{"record_id": "rec-015", "source": "support_ticket", "text": "Synthetic User 15 reported duplicate charge on 4000000000000002; call +1 (312) 555-0115."}
+{"record_id": "rec-016", "source": "note", "text": "Parcel code 4000000000000003 scanned at depot 192.0.2.16 on 2026-11-27."}
+{"record_id": "rec-017", "source": "chat_log", "text": "Test Admin 17 updated forwarding to admin-17+qa@example.invalid and phone 312.555.0117."}
+{"record_id": "rec-018", "source": "support_ticket", "text": "Synthetic Customer 18 tried Mastercard 5105 1051 0510 5100; confirm at cust18@example.invalid."}
+{"record_id": "rec-019", "source": "audit_event", "text": "Batch 5105-1051-0510-5101 failed Luhn verification; ignored as non-card batch token."}
+{"record_id": "rec-020", "source": "chat_log", "text": "Synthetic Agent 20 left local desk extension 555-0120 for follow-up."}
+{"record_id": "rec-021", "source": "support_ticket", "text": "Sample Buyer 21 provided Amex 3714 496353 98431 and callback (206) 555-0121."}
+{"record_id": "rec-022", "source": "note", "text": "Reference 3714-496353-98432 is an invalid-Luhn warehouse label for Synthetic Person 22."}
+{"record_id": "rec-023", "source": "chat_log", "text": "Send summary to first.last23@dept.example.invalid and cc second23@example.invalid."}
+{"record_id": "rec-024", "source": "audit_event", "text": "No PII: Synthetic User 24 logged in from 198.51.100.24 using service@internal."}
+{"record_id": "rec-025", "source": "support_ticket", "text": "Test Account 25 phone +1-617-555-0125 and Discover test card 6011-1111-1111-1117."}
+{"record_id": "rec-026", "source": "note", "text": "Manifest 6011-1111-1111-1118 rejected checksum; retry scheduled 2026-11-29."}
+{"record_id": "rec-027", "source": "chat_log", "text": "Synthetic Reviewer 27 reachable at 617.555.0127 or REVIEWER_27@EXAMPLE.INVALID."}
+{"record_id": "rec-028", "source": "support_ticket", "text": "Duplicate mention: user28@example.invalid asked to reply to USER28@EXAMPLE.INVALID only once."}
+{"record_id": "rec-029", "source": "audit_event", "text": "Container build 2026-11-28 hash 9a8b7c6d5e4f3a2b1c0d completed in 14s."}
+{"record_id": "rec-030", "source": "chat_log", "text": "Sample Operator 30 tested 4111 1111 1111 1111 and local line 555-0130."}
+{"record_id": "rec-031", "source": "support_ticket", "text": "Synthetic Person 31 emailed billing+31@example.invalid from 408-555-0131."}
+{"record_id": "rec-032", "source": "note", "text": "Asset tag 4242-0000-1111-2223 belongs to lab rack 203.0.113.32."}
+{"record_id": "rec-033", "source": "chat_log", "text": "Test Customer 33 callback +1-512-555-0133 regarding sandbox card 4242-4242-4242-4242."}
+{"record_id": "rec-034", "source": "audit_event", "text": "Health check pinged 192.0.2.34 at port 8080; version@3.4.5 healthy."}
+{"record_id": "rec-035", "source": "support_ticket", "text": "Synthetic Lead 35 contact: lead.35@team.example.invalid, phone (303) 555-0135."}
+{"record_id": "rec-036", "source": "note", "text": "Invoice INV-3782-822463-10006 failed checksum; zip 80202-3601 verified."}
+{"record_id": "rec-037", "source": "chat_log", "text": "Sample Analyst 37 shared test card 5555-5555-5555-4444 and line 303.555.0137."}
+{"record_id": "rec-038", "source": "audit_event", "text": "Synthetic Service 38 rotated key id 5555-0138-9999-0000 (invalid Luhn)."}
+{"record_id": "rec-039", "source": "support_ticket", "text": "Reply to support.39@example.invalid or dial 555-0139 for Synthetic Person 39."}
+{"record_id": "rec-040", "source": "note", "text": "Queue depth 40 items; operator@local acknowledged alert 2026-11-28."}
+{"record_id": "rec-041", "source": "chat_log", "text": "Test Member 41 verified Amex 3782 822463 10005 and email member41+test@example.invalid."}
+{"record_id": "rec-042", "source": "audit_event", "text": "Synthetic Monitor 42 checked endpoint 198.51.100.42; no user records present."}
+{"record_id": "rec-043", "source": "support_ticket", "text": "Sample User 43 left +1 (212) 555-0143 and secondary 212.555.0144."}
+{"record_id": "rec-044", "source": "note", "text": "Tracking 6011 1111 1111 1119 failed Luhn check; Synthetic Person 44 notified in app."}
+{"record_id": "rec-045", "source": "chat_log", "text": "Synthetic Partner 45 email partner_45@sub.example.invalid and card 5105-1051-0510-5100."}
+{"record_id": "rec-046", "source": "audit_event", "text": "Log rotation ran on node 203.0.113.46; 145 files archived."}
+{"record_id": "rec-047", "source": "support_ticket", "text": "Test Contact 47 phone 718-555-0147 and email contact47@example.invalid."}
+{"record_id": "rec-048", "source": "note", "text": "Order 4111 1111 1111 1113 invalid checksum; postal 10001-4800."}
+{"record_id": "rec-049", "source": "chat_log", "text": "Synthetic Auditor 49 tested Discover 6011111111111117 and line 555-0149."}
+{"record_id": "rec-050", "source": "audit_event", "text": "End-of-batch summary for Synthetic System 50; zero contact fields in payload."}

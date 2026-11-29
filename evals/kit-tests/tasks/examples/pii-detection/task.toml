@@ -1,0 +1,39 @@
+schema_version = "1.4"
+# The verifier runs in its own sandbox (environment_mode = "separate"), so the agent cannot read /tests/ground_truth.json
+# or edit the verifier; /app is copied to the verifier sandbox before grading.
+artifacts = ["/app"]
+
+[task]
+name = "cap/example-pii-detection"
+version = "1.0.0"
+authors = []
+keywords = ["python", "pii", "data", "precision-recall"]
+
+[metadata]
+difficulty = "medium"
+category = "data"
+tags = ["kit", "example", "from-session", "pii-detection"]
+session_label = "good"
+# Optional report-only process expectations (consumed in S3c; never gated):
+# expected_tools = ["Read", "Edit", "Bash"]
+# expected_mcp_servers = []
+# token_budget_p90 = 500000
+
+[verifier]
+timeout_sec = 120.0
+environment_mode = "separate"
+
+[agent]
+timeout_sec = 600.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+storage_mb = 10240
+gpus = 0
+mcp_servers = []
+
+[verifier.env]
+
+[solution.env]
