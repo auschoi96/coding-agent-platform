@@ -480,3 +480,58 @@ def test_missing_code_dir_sets_card_process_without_failing(tmp_path, monkeypatc
     reports = [v for k, v in cap["dicts"].items() if k[1] == "gate/report.json"]
     assert len(reports) == 2
     assert all(rep["process"] == {"status": "no_code_dir"} for rep in reports)
+
+
+def test_non_plain_yaml_suite_sets_card_process_and_changes_nothing_else(tmp_path, monkeypatch, capsys):
+    cases_path = Path(__file__).parent / "fixtures" / "plain-yaml-cases.json"
+    cases = json.loads(cases_path.read_text(encoding="utf-8"))["both_refuse"]
+    anchor_case = next(c for c in cases if "&b" in c)
+    merge_case = next(c for c in cases if "<<:" in c)
+
+    prices = tmp_path / "prices.yaml"
+    prices.write_text(
+        "model-big:\n  input: 3.0\n  cache_read: 0.3\n  output: 15.0\n  kind: fitted\n  source: test\n"
+        "model-small:\n  input: 1.0\n  cache_read: 0.1\n  output: 5.0\n  kind: fitted\n  source: test\n",
+        encoding="utf-8",
+    )
+    profile_yaml = "margin: 0.10\nkind: capability\n"
+
+    code_plain = tmp_path / "plain" / "evals" / "harbor"
+    for i in range(6):
+        _write_task(tmp_path / "plain" / "evals" / "kit-tests" / "tasks" / f"t{i}", f"t{i}")
+    _write_suite(code_plain, "suites/s.yaml", [f"../kit-tests/tasks/t{i}" for i in range(6)])
+    (code_plain / "suites" / "s.profile.yaml").write_text(profile_yaml, encoding="utf-8")
+
+    code_nonplain = tmp_path / "nonplain" / "evals" / "harbor"
+    for i in range(6):
+        _write_task(tmp_path / "nonplain" / "evals" / "kit-tests" / "tasks" / f"t{i}", f"t{i}", 'session_label = "good"\n')
+    (code_nonplain / "suites").mkdir(parents=True, exist_ok=True)
+    (code_nonplain / "suites" / "s.profile.yaml").write_text(profile_yaml, encoding="utf-8")
+
+    # Both anchor and merge-key cases from plain-yaml-cases.json fail closed before yaml.safe_load.
+    (code_nonplain / "suites" / "merge.yaml").write_text(merge_case, encoding="utf-8")
+    assert gate.load_suite_task_metadata(str(code_nonplain), "suites/merge.yaml") == ({}, "not read: suite isn't plain YAML")
+
+    (code_nonplain / "suites" / "s.yaml").write_text(anchor_case + "tasks:\n  - path: ../kit-tests/tasks/t0\n", encoding="utf-8")
+    assert gate.load_suite_task_metadata(str(code_nonplain), "suites/s.yaml") == ({}, "not read: suite isn't plain YAML")
+
+    _, cap_plain = _run_two_arm_gate(monkeypatch, capsys, code_plain, prices, "suites/s.yaml")
+    _, cap_nonplain = _run_two_arm_gate(monkeypatch, capsys, code_nonplain, prices, "suites/s.yaml")
+
+    assert len(cap_nonplain["rows"]) == 2
+    for rp, rn in zip(cap_plain["rows"], cap_nonplain["rows"]):
+        assert rn["labels"]["card.process"] == "not read: suite isn't plain YAML"
+        stripped_p = {k: v for k, v in rp.items() if k != "gated_at"}
+        stripped_n = {k: v for k, v in rn.items() if k != "gated_at"}
+        stripped_p["labels"] = {k: v for k, v in rp["labels"].items() if k != "card.process"}
+        stripped_n["labels"] = {k: v for k, v in rn["labels"].items() if k != "card.process"}
+        assert stripped_p == stripped_n
+
+    assert cap_plain["tags"] == cap_nonplain["tags"]
+    assert cap_plain["metrics"] == cap_nonplain["metrics"]
+    assert cap_plain["texts"] == cap_nonplain["texts"]
+    for key in cap_plain["dicts"]:
+        if key[1] == "gate/comparison.json":
+            assert cap_plain["dicts"][key] == cap_nonplain["dicts"][key]
+        elif key[1] == "gate/report.json":
+            assert cap_nonplain["dicts"][key]["process"] == {"status": "not_plain_yaml"}

@@ -403,30 +403,38 @@ def _contained_in(path: Path, root: Path) -> bool:
         return False
 
 
-def load_task_metadata(code_dir: str | None, suite: str | None) -> dict[str, dict]:
+def load_suite_task_metadata(code_dir: str | None, suite: str | None) -> tuple[dict[str, dict], str | None]:
     """Optional report-only [metadata] (session_label, expected_tools, expected_mcp_servers, token_budget_p90) from each local task's
-    task.toml in a suite YAML under code_dir. Returns {} for registry datasets, missing files, or suites without metadata; never fails a run."""
+    task.toml in a suite YAML under code_dir, plus an optional skip reason when the suite isn't plain YAML (PR-10c). Returns ({}, None)
+    for registry datasets, missing files, or suites without metadata; never fails a run."""
     if not code_dir or not suite or not str(suite).endswith(".yaml"):
-        return {}
+        return {}, None
     import yaml
+    from cap_harbor import plain_yaml
 
     try:
         base = Path(code_dir).resolve()
         evals_root = base.parent if (base.name == "harbor" and base.parent.name == "evals") else base
         suite_path = (base / suite).resolve()
     except (OSError, RuntimeError, ValueError):
-        return {}
+        return {}, None
     if not _contained_in(suite_path, evals_root) or not suite_path.is_file():
-        return {}
+        return {}, None
     try:
-        doc = yaml.safe_load(suite_path.read_text(encoding="utf-8")) or {}
-    except (OSError, ValueError, yaml.YAMLError):
-        return {}
+        text = suite_path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return {}, None
+    if plain_yaml.problems(text):
+        return {}, "not read: suite isn't plain YAML"
+    try:
+        doc = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return {}, None
     if not isinstance(doc, dict):
-        return {}
+        return {}, None
     tasks = doc.get("tasks")
     if not isinstance(tasks, list):
-        return {}
+        return {}, None
 
     out: dict[str, dict] = {}
     for entry in tasks:
@@ -461,7 +469,12 @@ def load_task_metadata(code_dir: str | None, suite: str | None) -> dict[str, dic
             picked["token_budget_p90"] = float(budget)
         if picked:
             out[name] = picked
-    return out
+    return out, None
+
+
+def load_task_metadata(code_dir: str | None, suite: str | None) -> dict[str, dict]:
+    """Convenience wrapper returning the task metadata map from load_suite_task_metadata."""
+    return load_suite_task_metadata(code_dir, suite)[0]
 
 
 def _parse_tools_used(value: str | None) -> tuple[set[str], bool]:
@@ -500,10 +513,12 @@ def _nearest_rank_p90(values: list[float]) -> float:
 
 
 def process_summary(trials: list, task_meta: dict[str, dict], extra: dict, judged: dict[str, tuple[int, int]],
-                    code_dir: str | None) -> tuple[str, dict]:
+                    code_dir: str | None, suite_error: str | None = None) -> tuple[str, dict]:
     """Report-only process and calibration-alignment summary from S3a task [metadata]. Never changes a verdict, rung, or pick."""
     if not code_dir:
         return "not read: no code dir", {"status": "no_code_dir"}
+    if suite_error:
+        return suite_error, {"status": "not_plain_yaml"}
     if not task_meta:
         return "none", {"status": "none"}
 
@@ -1527,8 +1542,8 @@ def judge(a, spark, mlflow, F) -> dict:
                     else ("current" if a.run_id == comparison_id else a.run_id.removeprefix(comparison_id + "-")))
         arm_labels = {"card.comparison": comparison_id, "card.arm": arm_name}
 
-    task_meta = load_task_metadata(a.code_dir, rows[0].suite)
-    process_line, process_report = process_summary(counted(rows), task_meta, run_extra, judged, a.code_dir)
+    task_meta, task_meta_err = load_suite_task_metadata(a.code_dir, rows[0].suite)
+    process_line, process_report = process_summary(counted(rows), task_meta, run_extra, judged, a.code_dir, suite_error=task_meta_err)
 
     card_labels = {
         "card.verdict": card["rung"], "card.better": "true" if card["better"] else "false",
