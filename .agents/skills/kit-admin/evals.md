@@ -79,8 +79,9 @@ the decisions file. "I don't know" takes the default; "later" stops the intervie
        deterministic tasks; the gate's verdict judges **pass rate only** against the suite profile's `margin` (proposed in step 4).
      - **Operational goals** are **report-only** and never block a rollout: token volume appears on the card's `card.costs_more` (`Costs
        more`) line; `$ per pass` appears in the comparison table (`gate/comparison.md`) when `envs/$KIT_ENV/prices.yaml` prices the
-       model (otherwise `unknown`); latency is **not shown on the card**; tool/MCP/budget process summaries are planned separately
-       (report-only `card.process`, not yet shown).
+       model (otherwise `unknown`); latency is **not shown on the card**; tool, MCP, and token-budget process summaries appear on the
+       report-only `card.process` line when `task.toml` `[metadata]` sets `expected_tools`, `expected_mcp_servers`, or
+       `token_budget_p90` (needs a release carrying S3c deployed on the workspace; never affects the verdict).
    - Default work mix: the default suite's three work types, equal weights.
 2. **Where the work is.** "Which languages and repositories is that work in? For each repository, is it public or private, and may I
    clone it here to make tasks from its merged pull requests—or do you have exported good/weak example session files (MLflow exports or
@@ -125,12 +126,21 @@ On the install's branch (or a new `evals-$KIT_ENV` branch after the install), af
   Step 3 runs the repository's tests on this machine: ask first, and run them only in the scratch clone. Step 5 (`harbor lint`) is
   optional. Its step 6 is replaced by step 6 below. Aim for 3 to 5 tasks per repository: recent, human-written, each with tests that the
   change added or changed.
-- **From user-provided example sessions:** `evals/harbor/skills/task-from-session/SKILL.md` and `evals/harbor/task-template/from-session/`.
+- **From user-provided example sessions:** `evals/harbor/skills/task-from-session/SKILL.md`, `evals/harbor/task-template/from-session/`,
+  and the synthetic reference task `evals/kit-tests/tasks/examples/pii-detection/`.
   Accept **only** explicit MLflow export files or transcript files provided by the admin—never auto-pull from `cap_traces`, and never use
-  LLM judges. Distill the sanitized goal into `instruction.md`, put deterministic assertions in `tests/hidden/` (reusing `from-pr`'s
-  `verify.sh` + `run_tests.py`), write `solution/solve.sh` (good) and optional `solution/weak.sh` (weak), and run the local 3-point proof
-  (`good = 1`, `weak < 1`, `nop = 0`, all with `integrity = 1`) **before** deploying in step 6—any task whose weak fixture passes is
-  rejected until its hidden tests are tightened.
+  LLM judges. Normalize and credential-redact examples via `evals/harbor/cap_harbor/session_intake.py` (storing in UC volume
+  `/Volumes/$KIT_CATALOG/cap_evals/benchmark_sessions` and table `$KIT_CATALOG.cap_evals.benchmark_examples`, which needs a release
+  carrying S2+ deployed on the workspace; see `evals-reference.md`, "Example sessions, generation, and retention"). Distill the sanitized
+  goal into `instruction.md`—by hand with the skill, or on Databricks via the on-demand Job `cap-benchmark-generate` (after previewing 1
+  generation trial's cost with `--tasks 1 --attempts 1 --n-concurrent 1` and getting a yes; needs a release carrying S5 deployed on the
+  workspace; `evals-reference.md`, "Generate a task from stored example sessions"). Put deterministic assertions in `tests/hidden/`
+  (reusing `from-pr`'s `verify.sh` + `run_tests.py`), write `solution/solve.sh` (good) and optional `solution/weak.sh` (weak), run the
+  advisory public-symbol check (`PYTHONPATH=evals/harbor python3 -m cap_harbor.solvability <task-dir>`), and run the local 3-point proof
+  (`python3 evals/harbor/task-template/from-session/tests/prove_three_point.py <task-dir>`: `good = 1`, `weak < 1`, `nop = 0`, all with
+  `integrity = 1`) **before** deploying in step 6—any task whose weak fixture passes is rejected until its hidden tests are tightened.
+  Set `session_label` (`good`, `bad`, or `partly`) and optional report-only `expected_tools`, `expected_mcp_servers`, and
+  `token_budget_p90` in `task.toml` `[metadata]` (never gated).
 - **From a public dataset:** `evals-reference.md`, "Task sources", with the task names listed, not a count, and the version quoted.
 - **For an MCP server or skill:** a component task (`evals-reference.md`, "Task sources", last row).
 - **The suite file and ~30% hold-out split:** `evals/harbor/suites/<name>.yaml`, with a header comment that says what it measures and
