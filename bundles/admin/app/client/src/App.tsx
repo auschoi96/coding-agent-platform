@@ -9,6 +9,8 @@ import { DeploymentsPage } from './pages/Deployments';
 import { ModelsPage } from './pages/Models';
 import { FleetPage } from './pages/Fleet';
 import { ChangesPage } from './pages/Changes';
+import { ChangeSetsPage } from './pages/ChangeSets';
+import { ChangeSetPage } from './pages/ChangeSet';
 
 const PAGES = [
   { path: '/', label: 'Overview', element: <OverviewPage /> },
@@ -17,6 +19,7 @@ const PAGES = [
   { path: '/models', label: 'Models & access', element: <ModelsPage /> },
   { path: '/fleet', label: 'Fleet', element: <FleetPage /> },
   { path: '/changes', label: 'Changes', element: <ChangesPage /> },
+  { path: '/change-sets', label: 'Change sets', element: <ChangeSetsPage /> },
 ];
 
 const navClass = ({ isActive }: { isActive: boolean }) =>
@@ -38,9 +41,10 @@ function Layout() {
           ))}
         </nav>
         <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
-          <Badge variant="outline">read-only</Badge>
+          <Badge variant="outline">approvals are yours</Badge>
           <span>
-            {kit.user ? `Signed in as ${kit.user}` : 'Signed in'}: tables, config and deploy state are read as you
+            {kit.user ? `Signed in as ${kit.user}` : 'Signed in'}: tables, config and deploy state are read as you, and
+            an approval is inserted as you
           </span>
           <span>· {kit.catalog}</span>
         </div>
@@ -53,7 +57,13 @@ function Layout() {
 }
 
 const router = createBrowserRouter([
-  { element: <Layout />, children: PAGES.map(({ path, element }) => ({ path, element })) },
+  {
+    element: <Layout />,
+    children: [
+      ...PAGES.map(({ path, element }) => ({ path, element })),
+      { path: '/change-sets/:id', element: <ChangeSetPage /> }, // one change set: its plan, Approve and Apply (M7)
+    ],
+  },
 ]);
 
 export default function App() {

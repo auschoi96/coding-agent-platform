@@ -1,0 +1,967 @@
+{
+ "about": "Writes ops/tests/fixtures/plan-run-cases.json: plan runs as runs/get and runs/get-output answer them, each with what the notebook's",
+ "job_id": 77,
+ "run_id": 4242,
+ "now_ms": 1795000000000,
+ "hours": 24,
+ "change": {
+  "id": "chg",
+  "env": "prod",
+  "base": {
+   "release": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "inputs": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "tree": {
+   "release": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "inputs": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  }
+ },
+ "cases": [
+  {
+   "name": "a plan run of this change on its release, ended an hour ago",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"change\", \"t\": 1.0, \"id\": \"chg\", \"diff\": [\"modify config/prod/client.json [developer pins changed]\"]}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "ok",
+    "app": "ok"
+   }
+  },
+  {
+   "name": "another Job's run",
+   "run": {
+    "run_id": 4242,
+    "job_id": 78,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"change\", \"t\": 1.0, \"id\": \"chg\", \"diff\": [\"modify config/prod/client.json [developer pins changed]\"]}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "job",
+    "app": "job"
+   }
+  },
+  {
+   "name": "still running",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "RUNNING"
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"change\", \"t\": 1.0, \"id\": \"chg\", \"diff\": [\"modify config/prod/client.json [developer pins changed]\"]}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "state",
+    "app": "state"
+   }
+  },
+  {
+   "name": "failed",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "FAILED"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"change\", \"t\": 1.0, \"id\": \"chg\", \"diff\": [\"modify config/prod/client.json [developer pins changed]\"]}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "state",
+    "app": "state"
+   }
+  },
+  {
+   "name": "an apply run",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "value": "apply"
+     },
+     {
+      "name": "change",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"change\", \"t\": 1.0, \"id\": \"chg\", \"diff\": [\"modify config/prod/client.json [developer pins changed]\"]}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "params",
+    "app": "params"
+   }
+  },
+  {
+   "name": "a plan of another change",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "value": "other"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"change\", \"t\": 1.0, \"id\": \"chg\", \"diff\": [\"modify config/prod/client.json [developer pins changed]\"]}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "params",
+    "app": "params"
+   }
+  },
+  {
+   "name": "ended more than 24 h ago",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794910000000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"change\", \"t\": 1.0, \"id\": \"chg\", \"diff\": [\"modify config/prod/client.json [developer pins changed]\"]}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "age",
+    "app": "age"
+   }
+  },
+  {
+   "name": "no end time",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ]
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"change\", \"t\": 1.0, \"id\": \"chg\", \"diff\": [\"modify config/prod/client.json [developer pins changed]\"]}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "age",
+    "app": "age"
+   }
+  },
+  {
+   "name": "two tasks",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     },
+     {
+      "run_id": 9002
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"change\", \"t\": 1.0, \"id\": \"chg\", \"diff\": [\"modify config/prod/client.json [developer pins changed]\"]}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "tasks",
+    "app": "tasks"
+   }
+  },
+  {
+   "name": "a log cut short",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n",
+    "logs_truncated": true
+   },
+   "expect": {
+    "notebook": "truncated",
+    "app": "truncated"
+   }
+  },
+  {
+   "name": "no start step",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "start",
+    "app": "start"
+   }
+  },
+  {
+   "name": "started on another release",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "start",
+    "app": "start"
+   }
+  },
+  {
+   "name": "started in another mode",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"bootstrap\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "start",
+    "app": "start"
+   }
+  },
+  {
+   "name": "two start steps",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "start",
+    "app": "start"
+   }
+  },
+  {
+   "name": "no envelope",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "envelopes",
+    "app": "envelopes"
+   }
+  },
+  {
+   "name": "two envelopes",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "envelopes",
+    "app": "envelopes"
+   }
+  },
+  {
+   "name": "an envelope of another base",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"8a778cff7b4644e22dc5a34097cd90ea4e99ee6d041d5f0e05a5c5036bd89192\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"8a778cff7b4644e22dc5a34097cd90ea4e99ee6d041d5f0e05a5c5036bd89192\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "envelope",
+    "app": "envelope"
+   }
+  },
+  {
+   "name": "an envelope of another tree's inputs",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f8f3701d36d20064f829a60d8b2dbbcf831b57a751d067b98f8e5f25e7c489a6\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f8f3701d36d20064f829a60d8b2dbbcf831b57a751d067b98f8e5f25e7c489a6\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "envelope",
+    "app": "envelope"
+   }
+  },
+  {
+   "name": "an envelope changed after its hash",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "envelope",
+    "app": "ok"
+   }
+  },
+  {
+   "name": "an envelope of some stages",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"378f275e788cf912263ff9d625b07501621751d24fc00d70188ce6130445ff0e\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"]}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"378f275e788cf912263ff9d625b07501621751d24fc00d70188ce6130445ff0e\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": false, \"problems\": [\"not every stage\"], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "envelope",
+    "app": "card"
+   }
+  },
+  {
+   "name": "an envelope that would alter the approvals table",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"96eeaafeb696caf26fae15cf0a84064aaee77f233adb1504726623d0080776c9\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"update databricks_sql_table.change_approvals\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"96eeaafeb696caf26fae15cf0a84064aaee77f233adb1504726623d0080776c9\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": false, \"problems\": [\"the envelope would update databricks_sql_table.change_approvals, which is create-only: it would ALTER the approvals table, and every approval after it would be refused\"], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "envelope",
+    "app": "card"
+   }
+  },
+  {
+   "name": "no card (a release before M7)",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"change\", \"t\": 1.0, \"id\": \"chg\", \"diff\": [\"modify config/prod/client.json [developer pins changed]\"]}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n"
+   },
+   "expect": {
+    "notebook": "ok",
+    "app": "card"
+   }
+  },
+  {
+   "name": "a card of another envelope",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "ok",
+    "app": "card"
+   }
+  },
+  {
+   "name": "two cards",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"chg\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "ok",
+    "app": "card"
+   }
+  },
+  {
+   "name": "a card of another change",
+   "run": {
+    "run_id": 4242,
+    "job_id": 77,
+    "status": {
+     "state": "TERMINATED",
+     "termination_details": {
+      "code": "SUCCESS"
+     }
+    },
+    "job_parameters": [
+     {
+      "name": "mode",
+      "default": "bootstrap",
+      "value": "plan"
+     },
+     {
+      "name": "change",
+      "default": "",
+      "value": "chg"
+     }
+    ],
+    "tasks": [
+     {
+      "run_id": 9001
+     }
+    ],
+    "end_time": 1794996400000
+   },
+   "output": {
+    "logs": "{\"step\": \"start\", \"t\": 0.1, \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"env\": \"prod\", \"mode\": \"plan\"}\n{\"step\": \"envelope\", \"t\": 9.0, \"format\": 1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"release\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"base\": [\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\"], \"tree\": [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"], \"stages\": {\"core\": [\"update resources.jobs.j\"], \"admin\": [], \"terraform\": [\"delete databricks_grant.g\"], \"telemetry\": [], \"evals\": []}}\n{\"step\": \"card\", \"t\": 9.1, \"sha256\": \"f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00\", \"change\": \"other\", \"upgrade\": false, \"approvable\": true, \"problems\": [], \"stages\": {\"core\": {\"counts\": {\"update\": 1}, \"deletes_and_replaces\": [], \"access\": []}, \"admin\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"terraform\": {\"counts\": {\"delete\": 1}, \"deletes_and_replaces\": [\"delete databricks_grant.g\"], \"access\": []}, \"telemetry\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}, \"evals\": {\"counts\": {}, \"deletes_and_replaces\": [], \"access\": []}}, \"approvers\": [\"admin@example.invalid\"], \"approvers_problem\": null, \"approve_hours\": 24}\n"
+   },
+   "expect": {
+    "notebook": "ok",
+    "app": "card"
+   }
+  }
+ ]
+}

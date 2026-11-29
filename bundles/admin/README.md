@@ -1,8 +1,8 @@
 # bundles/admin: the command center
 
-A read-only Databricks App (`cap-admin`) that puts the kit's state on one screen for the admin: evals, deployments, models and access,
-the fleet, and what changed. It's the kit's one custom-code UI (M11 Phase 1 in `docs/plan.md`). It writes nothing. Phase 2 would add
-config writes; that hasn't been decided.
+A Databricks App (`cap-admin`) that puts the kit's state on one screen for the admin: evals, deployments, models and access, the fleet,
+and what changed. It's the kit's one custom-code UI (M11 Phase 1 in `docs/plan.md`). Its only writes are M7's change sets: an admin
+plans, approves and applies a change set the kit-admin agent drafted, with buttons instead of the notebook's widgets and words (below).
 
 Built with AppKit 0.84.0 (TypeScript, React): `app/server/server.ts` holds four read-only routes, `app/config/queries/*.obo.sql` the
 warehouse queries, and `app/client/src/pages/` the six pages. Verdict colours: green only for `improvement`; amber for
@@ -23,6 +23,26 @@ permissions, which `bundles/core` manages). Its route exists because an app's us
 scope (M11 spike, 2026-11-11). Anyone who can open the app sees what that route returns, so only admins get `CAN_USE`
 (variable `admin_user`; workspace admins can open it anyway).
 
+## Change sets: plan, approve and apply (M7)
+
+The **Change sets** page lists what's drafted in `/Volumes/<catalog>/cap_ops/changes/`. One change set's page shows its plan in plain
+words and its envelope hash, then three buttons:
+
+| Button | What it does | As whom |
+|---|---|---|
+| Plan | Starts a plan run of `cap-deploy-<env>` for the change (`mode=plan`). The run prints cap-deploy's `card`: whether the envelope can be approved, each stage's changes, deletes and replaces, and access changes, and the approvers | The app's service principal (`CAN_MANAGE_RUN` on that Job, which the notebook grants) |
+| Approve | Re-reads the plan run, its envelope and its card, then inserts the approval into `cap_obs.change_approvals_v1`, bound to the plan run and envelope hash it showed | The signed-in admin: the row's author in Delta history is you, and cap-deploy's apply counts it only if you're a direct member of the approvers group |
+| Apply | Starts `cap-deploy-<env>` in `mode=apply` with the change and the approved plan run. cap-deploy checks the approval and the envelope again, as cap-ci | The app's service principal |
+
+- **What the app can't do:** its service principal can't reset, update or re-permission the Job (403), and cap-deploy refuses it
+  bootstrap, remove and approvals-table: those run only while one person owns the Job alone, which the notebook arranges for each.
+- **An upgrade** (a change to another release) is planned in the notebook (`approve` with no word), which resets the Job to that release.
+  Then it's approved and applied here.
+- **When the buttons can't start runs** (the notebook's last install, remove or approvals-table run took the app's run rights away and
+  didn't give them back), run install or approvals-table in the notebook.
+- **Links:** hand out page addresses (`/change-sets/<id>`), never `/api/...` ones. The Apps proxy answers an `/api/` path with 401 before
+  you've signed in, instead of the sign-in page.
+
 ## What the viewing admin needs
 
 `SELECT` on the kit's views and tables (membership in Terraform's `obs_readers` and `eval_readers`), `SELECT` on `system.lakeflow`
@@ -30,6 +50,8 @@ scope (M11 spike, 2026-11-11). Anyone who can open the app sees what that route 
 through `admins`; for anyone else, add an entry under its `permissions` in `bundles/core/resources/sql_warehouses.yml` (core's deploys
 remove grants made elsewhere). A panel whose source the admin
 can't read shows the error; the other panels still load.
+
+To plan, approve and apply change sets, an admin also needs: direct membership of the approvers account group `cap-approvers-<workspace_id>-<env>` (its SELECT and MODIFY on the approvals table come with it), and `READ VOLUME` on `cap_ops.changes`. The notebook's approve needs the same. The volume's owner, the admin who ran prepare, has it already.
 
 ## Install and deploy
 

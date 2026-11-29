@@ -87,8 +87,8 @@ is set.
 
 **The agent never approves.** An approval's author is a person, a direct member of `cap-approvers-<workspace_id>-<env>`, and cap-deploy
 reads that from the table's history. If you ran approve with the admin's credentials, the record would claim a review that didn't
-happen. You draft the change set and explain its plan; the admin runs every notebook mode (approve, apply, approvals-table, repin)
-themselves, from the handoff in your reply ("Handing a step to the admin").
+happen. You draft the change set and explain its plan; the admin plans, approves and applies it, in the command center or the notebook
+(approve, apply, approvals-table, repin), themselves, from the handoff in your reply ("Handing a step to the admin").
 
 Done when: `true` once the install record names the change applied: its `applied_change` is the id, its `inputs_digest` is the draft's
 tree digest, and, on an upgrade, `admin_code_at` is a time. When `false`, in this order:
@@ -144,8 +144,13 @@ tree digest, and, on an upgrade, `admin_code_at` is a time. When `false`, in thi
      - "exists: a draft goes to a new folder": use a new `--out`.
 6. **Upload it** as the admin: `databricks fs cp -r "$D/draft" "dbfs:/Volumes/$KIT_CATALOG/cap_ops/changes/<id>" -p P`. A draft does
    nothing until a person approves it.
-7. **Plan it:** hand off the notebook's `approve` with `release` (the anchor of the release it moves to), `change` (the id) and
-   `warehouse` set, and `confirm` empty.
+7. **In the command center** (cap-admin, on a release with M7's change-set pages): hand off its page address,
+   `https://<app URL>/change-sets/<id>`, never an `/api/` one (the proxy answers those with 401 before sign-in). The admin presses
+   **Plan**, reads the plan, **Approve envelope `<sha12>`**, then **Apply**, and the page shows the result. Explain the plan's stages
+   from the page's words or from the plan run's output (below). Steps 8 to 10 are the notebook's way, for an upgrade's plan, an older
+   release, or when the page says "the command center can't start runs".
+   **In the notebook, plan it:** hand off the notebook's `approve` with `release` (the anchor of the release it moves to), `change` (the
+   id) and `warehouse` set, and `confirm` empty.
    - **What the notebook does:** it resets `cap-deploy-<env>` to that release, starts a plan run, and shows one `envelope <stage>` row per
      stage. Its `approve` TODO row ends "To approve exactly this, type `approve <id> <envelope12> after plan run <run>` in confirm and run
      approve again within 24 h."

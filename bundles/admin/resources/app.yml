@@ -3,7 +3,7 @@ resources:
     cap_admin:
       # infra/terraform/workspace's admin_app_name must match this name.
       name: cap-admin
-      description: "Coding-agent platform command center (read-only): evals, deployments, models and access, fleet, changes."
+      description: "Coding-agent platform command center: evals, deployments, models and access, fleet, changes; approve and apply change sets."
       source_code_path: ../app
       # Starts the app's compute; a bundle deploy only ships new code when the app's settings change, so CI also runs
       # `bundle run cap_admin` after each deploy (.github/workflows/bundles.yml).
