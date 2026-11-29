@@ -37,7 +37,10 @@ run's private folder, checked by changes.py (load_change, apply_change over the 
 diff printed as the `change` step, and the stages then plan with the changed config/<env>/. Until PR-10d the applied inputs are
 --config's four files (version 0) and the applied release the finished install record's. YAML is read by Terraform's yamldecode.
 Once every stage has planned, the run prints the plan envelope (PR-2b-2, envelope.py) as its `envelope` step: each stage's changes by
-key and action, never a value, and their hash, which the approver signs. Apply mode (PR-2b-3) holds each stage's plan to it.
+key and action, never a value, and their hash, which the approver signs. Apply mode (PR-2b-3) holds each stage's plan to it. Then its
+`card` step (M7), for the command center: whether approve and apply would take that envelope and why not, each stage's counts,
+deletes and replaces, and access changes (envelope.card), the approvers group's members apply would count, by userName, and the hours
+an approval has.
 
 In apply mode (PR-2b-3a; `--mode apply --change-id <id> --plan-run <run> --approvers-group <id>`, every stage, only as a run of the
 Job) it applies an approved change set. On a finished install whose record pins the approvals table:
@@ -86,6 +89,9 @@ STAGES = ["core", "admin", "terraform", "telemetry", "evals"]  # the quickstart'
 MODES = ["plan", "bootstrap", "remove", "apply", "approvals-table"]
 # The modes that write, each only as a run of cap-deploy-<env> (job_run_check). apply and approvals-table are PR-2b-3a's.
 WRITE_MODES = ("bootstrap", "remove", "apply", "approvals-table")
+# The write modes a command-center run must never reach (M7, spike c): they run only while the Job's direct ACL is its owner's alone, and
+# never as a repair. The notebook takes cap-admin's CAN_MANAGE_RUN away before it starts one. apply is the command center's own mode.
+OWNER_ONLY_MODES = ("bootstrap", "remove", "approvals-table")
 # The Job's task parameters a write mode's process must match (job_spec_values): its release, zip, environment and inputs.
 JOB_BOUND = ("--release-zip", "--release", "--env", "--config", "--approvers-group")
 # remove mode's order: each stage goes before what it reads (evals runs as cap-eval, whose rule set is Terraform's; telemetry reads
@@ -1486,6 +1492,46 @@ def approved_envelope(client, a, job_id: int, change) -> dict:
     return step
 
 
+def approvers_of(client, group_id: str | None) -> tuple[list[str] | None, str | None]:
+    """The approvers group's members that apply would count today, by userName: direct members of type Users who are SCIM users and not
+    deactivated (approvals.row_problems' person rule), read as cap-ci. The command center's pre-check of the person who clicks Approve
+    (the M7 design's decision 3); apply reads the group again. Their userNames are all a plan run prints of them. Returns (names, None),
+    or (None, why) when the group can't be read, which never fails the plan."""
+    if group_id is None:
+        return None, "this run names no --approvers-group"
+    try:
+        members = approvals.read_members(client, group_id)
+        names = []
+        for member in members:
+            user_id = str(member.get("value") or "")
+            if not approvals.is_direct_user(members, user_id):
+                continue
+            user = approvals.read_user(client, user_id)
+            if user and user.get("active") is not False and isinstance(user.get("userName"), str):
+                names.append(user["userName"])
+    except Exception as error:  # the class only: an SDK error's text can carry a response body
+        return None, f"the approvers group {group_id} can't be read as cap-ci ({type(error).__name__})"
+    return sorted(set(names)), None
+
+
+def plan_card(client, a, change, fields: dict) -> dict:
+    """The `card` step (M7): what the command center shows and binds its Approve button to, from this release's own rules. The printed
+    envelope is read back as approve and apply read it (verify, complete, create-only on the approvals table), so `approvable` is their
+    answer; then each stage's counts, deletes and replaces, and access changes (envelope.card); the approvers (approvers_of); and the
+    hours an approval of this run has (approvals.APPROVAL_HOURS, from the run's end). The app still checks that the run is this Job's
+    plan of this change; apply checks everything again."""
+    printed = json.loads(json.dumps(fields))
+    problems = envelope.verify(printed)
+    if not problems:
+        if not envelope.complete(printed):
+            problems.append(f"the envelope is of {', '.join(printed['stages'])}, not every stage")
+        problems += envelope.create_only_problems(printed)
+    names, why = approvers_of(client, a.approvers_group)
+    return {"sha256": fields["sha256"], "change": change.id, "upgrade": change.tree[0] != change.base[0], "approvable": not problems,
+            "problems": problems, "stages": envelope.card(printed), "approvers": names, "approvers_problem": why,
+            "approve_hours": approvals.APPROVAL_HOURS}
+
+
 def approval_of(client, warehouse: str | None, catalog: str, record: dict, a, change, step: dict) -> dict:
     """The approval of this plan (approvals.check, as cap-ci): its row binds the change, the base, the tree and the envelope's hash, its
     author is a person who's a direct member of the approvers group, and it's no older than 24 h."""
@@ -1652,8 +1698,11 @@ def job_run_check(client, a) -> int:
     cap_kit: bootstrap), whose max_concurrent_runs of 1 keeps two from overlapping: a one-time submit is invisible to the Job's runs.
     The run's parameters must be this process's, and its Job's spec must name this release, zip, environment and config, so a submit
     that copies a running run's ID with another release or mode is refused. That guards against mistakes, not spoofing: one given the
-    same values would pass, and only admins can run as cap-ci (#198's re-check; PR-2a-7). Plan mode only reads, so it's free. Returns
-    the Job's ID."""
+    same values would pass, and only admins can run as cap-ci (#198's re-check; PR-2a-7). Plan mode only reads, so it's free.
+    bootstrap, remove and approvals-table (OWNER_ONLY_MODES, M7) also refuse unless the Job's direct ACL is exactly one person's
+    IS_OWNER, so a run the command center's CAN_MANAGE_RUN started is refused; and refuse a run with a REPAIR in its history, since a
+    repair takes new parameters while runs/get keeps the old ones (spike c). runs/get names no caller (creator_user_name is the Job's
+    run-as), so the ACL is the check. Returns the Job's ID."""
     from databricks.sdk.errors import DatabricksError
 
     name = f"cap-deploy-{a.env}"
@@ -1674,8 +1723,10 @@ def job_run_check(client, a) -> int:
             refuse(f"{len(found)} Jobs named {name} are tagged cap_kit: bootstrap: there must be exactly the one the notebook's install made")
         job_id = found[0]["job_id"]
         job = client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": job_id}) or {}
-        run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": int(a.job_run)}) or {}
+        run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": int(a.job_run), "include_history": "true"}) or {}
         others = [r for r in active_runs(client, job_id) if str(r.get("run_id")) != a.job_run] if a.mode == "remove" else []
+        acl = ((client.api_client.do("GET", f"/api/2.0/permissions/jobs/{job_id}") or {}).get("access_control_list") or []
+               if a.mode in OWNER_ONLY_MODES else None)
     except DatabricksError as error:  # the class only; cap-ci reads the Job as a member of admins, which the bootstrap adds
         refuse(f"the Job {name} or run {a.job_run} can't be read as cap-ci ({type(error).__name__}): cap-ci reads it as a member of "
                "admins, which the bootstrap adds")
@@ -1705,6 +1756,16 @@ def job_run_check(client, a) -> int:
         refuse(f"--mode remove won't run with other runs of {name} going or queued: " + ", ".join(
             f"run {r.get('run_id')} ({(r.get('status') or {}).get('state') or (r.get('state') or {}).get('life_cycle_state')})"
             for r in others) + ". Wait for them to end, or cancel them, then run the removal again")
+    if a.mode in OWNER_ONLY_MODES:
+        if any(h.get("type") == "REPAIR" for h in run.get("repair_history") or []):
+            refuse(f"run {a.job_run} of {name} is a repair: --mode {a.mode} never runs as one, since a repair runs with new parameters "
+                   "while the run still shows its old ones. Start a new run from the notebook")
+        direct = sorted((str(e.get("user_name") or e.get("group_name") or e.get("service_principal_name")), p.get("permission_level"),
+                         bool(e.get("user_name"))) for e in acl for p in e.get("all_permissions") or [] if not p.get("inherited"))
+        if len(direct) != 1 or not direct[0][2] or direct[0][1] != "IS_OWNER":
+            refuse(f"{name}'s own permissions are {', '.join(f'{who}: {level}' for who, level, _ in direct) or 'none'}, and --mode "
+                   f"{a.mode} runs only while one person owns the Job and nobody else may start its runs, the command center included. "
+                   "Run it from the notebook, which takes the command center's run rights away first")
     say("job_run", ok=True, job=job_id, run=int(a.job_run), state=state, **params)
     return job_id
 
@@ -1972,7 +2033,9 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             # What the approver signs (PR-2b-2): every stage planned, each one's pairs, and the hash binding them to the release, the
             # change's base and its tree. Approve mode (2b-3) takes only an envelope of every stage, read from its hashed stage names
             # (envelope.complete), never from a flag beside them.
-            say("envelope", **envelope.envelope(a.release, change.base, change.tree, {s: planned.get(s, []) for s in stages_run}))
+            fields = envelope.envelope(a.release, change.base, change.tree, {s: planned.get(s, []) for s in stages_run})
+            say("envelope", **fields)
+            say("card", **plan_card(client, a, change, fields))
         say("done", ok=True, commit=commit, target=target)
         return 0
     finally:

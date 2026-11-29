@@ -175,6 +175,17 @@ def test_an_approved_change_is_applied_inside_its_envelope_then_the_inputs_then_
     assert out.index('"step": "inputs"') < out.rindex('"step": "install_record"')  # the record last
 
 
+def test_apply_is_the_command_centers_and_never_reads_the_jobs_acl(world, capsys):
+    """M7: apply runs beside cap-admin's CAN_MANAGE_RUN, and a repaired apply run isn't refused by the guarded modes' rules."""
+    w = world()
+    w.jobs.acl = [{"user_name": "admin@example.invalid", "all_permissions": [{"permission_level": "IS_OWNER", "inherited": False}]},
+                  {"service_principal_name": "app-sp", "all_permissions": [{"permission_level": "CAN_MANAGE_RUN", "inherited": False}]}]
+    w.jobs.runs[RUN]["repair_history"] = [{"type": "ORIGINAL"}, {"type": "REPAIR", "id": 1}]
+    rc, _, client = w.run()
+    assert rc == 0, capsys.readouterr().out
+    assert not any(path.startswith("/api/2.0/permissions/jobs/") for _, path, _ in client.api_client.jobs.calls)
+
+
 def test_a_change_already_applied_does_nothing(world, capsys):
     w = world(record_over={"applied_change": ID, "applied_at": "2026-11-28T10:00:00Z"})
     rc, runner, _ = w.run()

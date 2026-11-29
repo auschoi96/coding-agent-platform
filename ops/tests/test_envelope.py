@@ -158,3 +158,43 @@ def test_other_addresses_and_stages_never_trip_the_create_only_rule(env):
     step = made(env, stages={**STAGES, "core": [("databricks_sql_table.change_approvals", "update")],
                              "terraform": [("databricks_sql_table.change_approvals_v2", "update")]})
     assert env.create_only_problems(step) == []
+
+
+# ---- the card (M7): #268's rules, one copy, the release's ----
+
+def test_the_card_counts_each_stages_actions_and_names_deletes_and_access_by_key(env):
+    step = made(env, stages={
+        "core": [("resources.jobs.j", "update"), ("resources.jobs.j.permissions", "update"), ("resources.model_services.coding_fast", "update"),
+                 ("resources.schemas.s.grants", "create"), ("resources.volumes.v", "delete:state_only")],
+        "terraform": [("databricks_grant.catalog_ci", "update"), ('module.m["a.b"].databricks_permissions.p', "create"),
+                      ("restful_resource.coding_agent_config", "update"), ("databricks_access_control_rule_set.eval", "update"),
+                      ("databricks_entitlements.e", "create"), ("databricks_group_member.ci_admin", "delete"), ("databricks_group_member.m", "create"),
+                      ("databricks_policy_info.p", "update"), ("databricks_sql_table.t", "update"), ("databricks_grants.g", "replace"),
+                      ("databricks_job.x", "forget"), ("databricks_volume.v", "forget_and_create")],
+        "admin": []})
+    card = env.card(step)
+    assert list(card) == list(step["stages"])  # the envelope's order
+    assert card["admin"] == {"counts": {}, "deletes_and_replaces": [], "access": []}
+    assert card["core"] == {"counts": {"update": 3, "create": 1, "delete:state_only": 1},
+                            "deletes_and_replaces": ["delete:state_only resources.volumes.v"],
+                            "access": ["update resources.jobs.j.permissions", "update resources.model_services.coding_fast",
+                                       "create resources.schemas.s.grants"]}
+    assert card["terraform"]["deletes_and_replaces"] == ["replace databricks_grants.g", "delete databricks_group_member.ci_admin",
+                                                         "forget databricks_job.x", "forget_and_create databricks_volume.v"]  # by key
+    assert card["terraform"]["access"] == [  # a grant replaced is named once, with the deletes and replaces
+        "update databricks_access_control_rule_set.eval", "create databricks_entitlements.e", "update databricks_grant.catalog_ci",
+        "create databricks_group_member.m", "update databricks_policy_info.p", 'create module.m["a.b"].databricks_permissions.p', "update restful_resource.coding_agent_config"]
+    assert sum(card["terraform"]["counts"].values()) == len(step["stages"]["terraform"])
+
+
+def test_a_type_only_named_inside_a_key_isnt_access(env):
+    step = made(env, stages={"terraform": [("databricks_sql_table.databricks_grant", "update"), ('module.databricks_grant.databricks_job.j', "update"),
+                                           ('module.m["x.databricks_grant.y"].databricks_sql_table.t', "update")]})
+    assert env.card(step)["terraform"]["access"] == []
+
+
+def test_the_notebook_keeps_no_copy_of_the_card_rules(kit):
+    text = (kit["release"] / "ops/bootstrap.py").read_text()
+    for name in ("ACCESS_TYPES", "MODULES", "def access_change", "forget_and_create"):
+        assert name not in text, name
+    assert "envelope.card(step_)" in text

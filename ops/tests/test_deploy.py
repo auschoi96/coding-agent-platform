@@ -118,7 +118,7 @@ class Permissions:
         self.schema_reads: list[tuple[str, dict]] = []
 
     def do(self, method, path, query=None, body=None):
-        if path.startswith("/api/2.2/jobs/"):
+        if path.startswith("/api/2.2/jobs/") or path.startswith("/api/2.0/permissions/jobs/"):
             return self.jobs.do(method, path, query, body)
         if method == "GET" and path.startswith("/api/2.1/unity-catalog/tables/") and path.endswith(".cap_obs.change_approvals_v1"):
             from databricks.sdk.errors import NotFound
@@ -186,11 +186,19 @@ class Jobs:
         self.outputs: dict[int, dict] = {}  # runs/get-output by task run ID (PR-2b-3a's plan runs)
         self.active = [[{"run_id": RUN, "status": {"state": "RUNNING"}}]]  # each runs/list call takes the next; the last repeats
         self.refuse, self.calls = None, []
+        # the Job's ACL (M7): its owner, the person who made it, and admins' CAN_MANAGE, which every Job inherits. An exception: raised
+        self.acl = [{"user_name": "admin@example.invalid", "all_permissions": [{"permission_level": "IS_OWNER", "inherited": False}]},
+                    {"group_name": "admins", "all_permissions": [{"permission_level": "CAN_MANAGE", "inherited": True,
+                                                                  "inherited_from_object": ["/jobs/"]}]}]
 
     def do(self, method, path, query=None, body=None):
         self.calls.append((method, path, query))
         if self.refuse:
             raise self.refuse
+        if path == f"/api/2.0/permissions/jobs/{self.job['job_id']}":
+            if isinstance(self.acl, Exception):
+                raise self.acl
+            return {"job_id": f"/jobs/{self.job['job_id']}", "access_control_list": self.acl}
         if path == "/api/2.2/jobs/list":
             return {"jobs": [j for j in self.list if j["settings"]["name"] == query["name"]]}
         if path == "/api/2.2/jobs/get":
@@ -2263,6 +2271,59 @@ def write_run(kit, tools, tmp_path, args, bend=None, client=None):
 def test_a_write_mode_outside_its_running_job_run_is_refused_before_anything(kit, tools, tmp_path, mode, args, bend, says):
     rc, runner, _, refused = write_run(kit, tools, tmp_path, args, bend)
     assert refused and says in refused and runner.calls == []
+
+
+# M7 (spike c): the modes the command center must never reach run only while the Job's direct ACL is one person's IS_OWNER, and never as
+# a repair. runs/get names no caller, so the ACL is the check; the notebook takes cap-admin's CAN_MANAGE_RUN away before such a run.
+
+GUARDED = WRITE_MODES + [("approvals-table", ["--env", "prod", "--mode", "approvals-table", "--config", "CFG", "--job-run", str(RUN)])]
+APP_SP = {"service_principal_name": "app-sp-application-id", "all_permissions": [{"permission_level": "CAN_MANAGE_RUN", "inherited": False}]}
+
+
+def owner(level="IS_OWNER", **who):
+    return {**(who or {"user_name": "admin@example.invalid"}), "all_permissions": [{"permission_level": level, "inherited": False}]}
+
+
+@pytest.mark.parametrize("mode, args", GUARDED, ids=[m for m, _ in GUARDED])
+@pytest.mark.parametrize("acl, says", [
+    ([owner(), APP_SP], "admin@example.invalid: IS_OWNER, app-sp-application-id: CAN_MANAGE_RUN"),
+    ([owner(), {"group_name": "users", "all_permissions": [{"permission_level": "CAN_VIEW", "inherited": False}]}], "users: CAN_VIEW"),
+    ([owner(), owner("CAN_MANAGE", user_name="someone@example.invalid")], "someone@example.invalid: CAN_MANAGE"),
+    ([{"user_name": "admin@example.invalid", "all_permissions": [{"permission_level": "IS_OWNER", "inherited": False},
+                                                                 {"permission_level": "CAN_MANAGE_RUN", "inherited": False}]}],
+     "admin@example.invalid: CAN_MANAGE_RUN, admin@example.invalid: IS_OWNER"),
+    ([owner(service_principal_name="cap-ci-application-id")], "cap-ci-application-id: IS_OWNER"),
+    ([owner("CAN_MANAGE")], "admin@example.invalid: CAN_MANAGE"),
+    ([], "are none"),
+], ids=["the app's run rights", "another grant", "another person", "the owner twice", "an SP owner", "no owner", "nothing"])
+def test_a_guarded_mode_runs_only_while_one_person_owns_the_job_alone(kit, tools, tmp_path, mode, args, acl, says):
+    rc, runner, _, refused = write_run(kit, tools, tmp_path, args, lambda j, c: setattr(j, "acl", acl))
+    assert refused and says in refused and "the command center" in refused and runner.calls == []
+
+
+@pytest.mark.parametrize("mode, args", GUARDED, ids=[m for m, _ in GUARDED])
+def test_an_unreadable_job_acl_refuses_by_class(kit, tools, tmp_path, mode, args):
+    from databricks.sdk.errors import PermissionDenied
+
+    rc, runner, _, refused = write_run(kit, tools, tmp_path, args, lambda j, c: setattr(j, "acl", PermissionDenied("a body never printed")))
+    assert refused and "can't be read as cap-ci (PermissionDenied)" in refused and "body" not in refused and runner.calls == []
+
+
+@pytest.mark.parametrize("mode, args", GUARDED, ids=[m for m, _ in GUARDED])
+def test_a_guarded_mode_never_runs_as_a_repair(kit, tools, tmp_path, mode, args):
+    history = [{"type": "ORIGINAL", "status": {"state": "TERMINATED"}}, {"type": "REPAIR", "id": 37812355664944, "status": {"state": "RUNNING"}}]
+    rc, runner, _, refused = write_run(kit, tools, tmp_path, args, lambda j, c: j.runs[RUN].__setitem__("repair_history", history))
+    assert refused and f"run {RUN} of cap-deploy-" in refused and "is a repair" in refused and runner.calls == []
+
+
+@pytest.mark.parametrize("mode, args", GUARDED, ids=[m for m, _ in GUARDED])
+def test_a_guarded_mode_asks_for_the_runs_history_and_its_acl(kit, tools, tmp_path, mode, args):
+    history = [{"type": "ORIGINAL", "status": {"state": "RUNNING"}}]  # a run never repaired lists only itself
+    rc, runner, client, refused = write_run(kit, tools, tmp_path, args, lambda j, c: j.runs[RUN].__setitem__("repair_history", history))
+    assert refused is None or "is a repair" not in refused and "own permissions" not in refused
+    calls = client.api_client.jobs.calls
+    assert ("GET", "/api/2.2/jobs/runs/get", {"run_id": RUN, "include_history": "true"}) in calls  # without it, no repair_history
+    assert ("GET", f"/api/2.0/permissions/jobs/{JOB}", None) in calls
 
 
 @pytest.mark.parametrize("mode, args", WRITE_MODES, ids=[m for m, _ in WRITE_MODES])

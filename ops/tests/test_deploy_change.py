@@ -259,8 +259,9 @@ def test_an_upgrade_is_planned_from_the_installed_release(kit_changes, tools, tm
     workspace = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", release="d" * 64)})
     rc, _, _ = plan(kit, tools, tmp_path, config=config, workspace=workspace)
     assert rc == 0
-    [change] = steps(capsys.readouterr().out, "change")
-    assert change["base"][0] == "d" * 64 and change["tree"][0] == kit["anchor"]
+    out = capsys.readouterr().out
+    [change], [card] = steps(out, "change"), steps(out, "card")
+    assert change["base"][0] == "d" * 64 and change["tree"][0] == kit["anchor"] and card["upgrade"] is True
 
 
 def test_yaml_that_isnt_plain_never_reaches_terraform(kit_changes, tools, tmp_path):
@@ -665,6 +666,85 @@ def test_a_change_plan_prints_its_envelope_of_every_stage(kit_changes, tools, tm
                                                {s: envelope.pairs_of(printed, s) for s in step["stages"]})["sha256"]
 
 
+def test_a_change_plan_prints_a_card_of_its_envelope_after_it(kit_changes, tools, tmp_path, capsys):
+    """M7: the card is the release's own read of the printed envelope (verify, complete, create-only) and envelope.card's rows."""
+    import cap_kit_ops.envelope as envelope
+    from test_deploy import bundle_plan_json
+
+    kit = kit_changes
+    show = {"resource_changes": [{"address": 'databricks_grant.k["x y"]', "change": {"actions": ["update"]}},
+                                 {"address": "databricks_sql_table.t", "change": {"actions": ["create"]}}],
+            "planned_values": {"outputs": {"catalog_users": {"sensitive": False, "value": []}}}}
+    runner = Changing(prod_values(kit["commit"]), show=show, plans={
+        "evals": [bundle_plan_json({"resources.jobs.e": "create", "resources.volumes.v": {"action": "delete", "state_only": True}})]})
+    rc, _, _ = plan(kit, tools, tmp_path, {f"config/{ENV}/client.json": b'{"x": 1}\n'}, runner=runner)
+    assert rc == 0
+    out = capsys.readouterr().out
+    names = [json.loads(line)["step"] for line in out.splitlines() if line.startswith("{")]
+    assert names.index("card") == names.index("envelope") + 1
+    [step], [card] = steps(out, "envelope"), steps(out, "card")
+    printed = {k: v for k, v in step.items() if k not in ("step", "t")}
+    assert card["sha256"] == step["sha256"] and card["change"] == "chg" and card["upgrade"] is False
+    assert card["approvable"] is True and card["problems"] == [] and card["approve_hours"] == 24
+    assert card["stages"] == envelope.card(printed)
+    assert card["stages"]["evals"]["deletes_and_replaces"] == ["delete:state_only resources.volumes.v"]
+    assert card["stages"]["terraform"]["access"] == ['update databricks_grant.k["x y"]']
+    assert card["approvers"] is None and card["approvers_problem"] == "this run names no --approvers-group"
+
+
+def test_a_card_of_some_stages_isnt_approvable(kit_changes, tools, tmp_path, capsys):
+    rc, _, _ = plan(kit_changes, tools, tmp_path, {f"config/{ENV}/client.json": b'{"x": 1}\n'}, extra=("--stages", "core"))
+    assert rc == 0
+    [card] = steps(capsys.readouterr().out, "card")
+    assert card["approvable"] is False and card["problems"] == ["the envelope is of core, not every stage"]
+
+
+@pytest.mark.parametrize("action", ["update", "replace"])
+def test_a_card_that_would_alter_the_approvals_table_isnt_approvable(kit_changes, tools, tmp_path, capsys, action):
+    kit = kit_changes
+    actions = {"update": ["update"], "replace": ["delete", "create"]}[action]
+    show = {"resource_changes": [{"address": "databricks_sql_table.change_approvals", "change": {"actions": actions}}],
+            "planned_values": {"outputs": {"catalog_users": {"sensitive": False, "value": []}}}}
+    rc, _, _ = plan(kit, tools, tmp_path, {f"config/{ENV}/client.json": b'{"x": 1}\n'}, runner=Changing(prod_values(kit["commit"]), show=show))
+    assert rc == 0
+    [card] = steps(capsys.readouterr().out, "card")
+    assert card["approvable"] is False and len(card["problems"]) == 1 and "create-only" in card["problems"][0]
+
+
+def test_the_card_names_the_approvers_apply_would_count(kit_changes, tools, tmp_path, capsys, monkeypatch):
+    kit = kit_changes
+    approvals = kit["deploy"].approvals
+    members = [{"value": "1", "$ref": "Users/1"}, {"value": "2", "$ref": "Users/2"}, {"value": "3", "$ref": "Groups/3"},
+               {"value": "4", "$ref": "ServicePrincipals/4"}, {"value": "5", "$ref": "Users/5"}, {"value": "6", "$ref": "Users/6"}]
+    users = {"1": {"id": "1", "userName": "b@example.invalid", "active": True}, "2": {"id": "2", "userName": "off@example.invalid", "active": False},
+             "6": {"id": "6", "userName": "a@example.invalid"},
+             "3": {"id": "3", "userName": "group@example.invalid"}, "4": {"id": "4", "userName": "sp@example.invalid"}}  # never by $ref
+    asked = []
+    monkeypatch.setattr(approvals, "read_members", lambda client, group_id: asked.append(group_id) or members)
+    monkeypatch.setattr(approvals, "read_user", lambda client, user_id: users.get(user_id))
+    rc, _, _ = plan(kit, tools, tmp_path, {f"config/{ENV}/client.json": b'{"x": 1}\n'}, extra=("--approvers-group", "987"))
+    assert rc == 0 and asked == ["987"]
+    [card] = steps(capsys.readouterr().out, "card")
+    # direct Users members who are SCIM users and not deactivated, by userName, sorted: never a group, a service principal or an ID
+    assert card["approvers"] == ["a@example.invalid", "b@example.invalid"] and card["approvers_problem"] is None
+
+
+def test_an_unreadable_approvers_group_never_fails_the_plan(kit_changes, tools, tmp_path, capsys, monkeypatch):
+    from databricks.sdk.errors import PermissionDenied
+
+    kit = kit_changes
+
+    def refused(client, group_id):
+        raise PermissionDenied("a body that must not be printed")
+    monkeypatch.setattr(kit["deploy"].approvals, "read_members", refused)
+    rc, _, _ = plan(kit, tools, tmp_path, {f"config/{ENV}/client.json": b'{"x": 1}\n'}, extra=("--approvers-group", "987"))
+    out = capsys.readouterr().out
+    assert rc == 0 and "a body that must not be printed" not in out
+    [card] = steps(out, "card")
+    assert card["approvers"] is None and card["approvers_problem"] == "the approvers group 987 can't be read as cap-ci (PermissionDenied)"
+    assert card["approvable"] is True
+
+
 def test_a_partial_change_plans_envelope_isnt_complete(kit_changes, tools, tmp_path, capsys):
     import cap_kit_ops.envelope as envelope
 
@@ -680,11 +760,13 @@ def test_a_plan_without_a_change_prints_no_envelope(kit_changes, tools, tmp_path
     from test_deploy import deploy_run
 
     rc, _, _ = deploy_run(kit_changes, tools, work_root=tmp_path)
-    assert rc == 0 and steps(capsys.readouterr().out, "envelope") == []
+    out = capsys.readouterr().out
+    assert rc == 0 and steps(out, "envelope") == [] and steps(out, "card") == []
 
 
 def test_a_failed_stage_prints_no_envelope(kit_changes, tools, tmp_path, capsys):
     kit = kit_changes
     runner = Changing(prod_values(kit["commit"]), plans={"telemetry": [None]})
     rc, _, _ = plan(kit, tools, tmp_path, {f"config/{ENV}/client.json": b'{"x": 1}\n'}, runner=runner)
-    assert rc == 1 and steps(capsys.readouterr().out, "envelope") == []
+    out = capsys.readouterr().out
+    assert rc == 1 and steps(out, "envelope") == [] and steps(out, "card") == []

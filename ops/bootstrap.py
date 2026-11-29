@@ -127,6 +127,8 @@ MANAGER_ROLE = "roles/servicePrincipal.manager"
 # since account group names are account-wide. Terraform's local.approvers_group (change_approvals.tf) grants it the approvals table by
 # this name; a test keeps them equal.
 APPROVERS = "cap-approvers-{workspace_id}-{env}"
+COMMAND_CENTER = "cap-admin"  # bundles/admin's app: its service principal starts plan and apply runs of cap-deploy-<env> (M7)
+CC_RUNS = "CAN_MANAGE_RUN"  # all it holds on the Job: spike c read reset, update and the ACL as 403 for it
 # cap-deploy's record fields since PR-2b-3a (deploy.TABLE_PIN, APPLIED_CHANGE, APPLIED_AT), which reopen and pre-flight check 6 read:
 # the approvals table's pin, and the last change applied. CHANGE_ID is changes.CHANGE_ID; a test keeps them equal.
 TABLE_PIN, APPLIED_CHANGE, APPLIED_AT = "approvals_table_id", "applied_change", "applied_at"
@@ -1549,8 +1551,73 @@ def install_job(client, me, catalog: str, env: str, inbox: Path, rows: list, res
     secret about to expire) waits for the admin, as prepare's own FIX rows say."""
     not_ready(rows, "install")
     job_id = reset_job(client, me, catalog, env, rows, result)
+    without_command_center(client, me, job_id, env, rows)
     ok = start_and_watch(client, job_id, rows, result, clock, sleep)
-    finish_install(client, catalog, env, inbox, ok, rows, result, sleep)
+    finish_install(client, catalog, env, inbox, ok, rows, result, sleep)  # stops unless the run succeeded and the record says so
+    with_command_center(client, me, job_id, env, rows)
+
+
+def command_center_sp(client) -> str | None:
+    """cap-admin's service principal, by its application ID (how a Job's ACL names it), or None before cap-deploy's admin stage made
+    the app."""
+    try:
+        app = client.api_client.do("GET", f"/api/2.0/apps/{COMMAND_CENTER}") or {}
+    except NotFound:
+        return None
+    sp = app.get("service_principal_client_id")
+    return sp if isinstance(sp, str) and sp else None
+
+
+def job_direct(client, job_id: int) -> list[str]:
+    """The Job's direct permissions, as "<principal>: <level>", sorted; inherited ones (admins' CAN_MANAGE, every Job's) left out."""
+    acl = (client.api_client.do("GET", f"/api/2.0/permissions/jobs/{job_id}") or {}).get("access_control_list") or []
+    return sorted(f"{a.get('user_name') or a.get('group_name') or a.get('service_principal_name')}: {p['permission_level']}"
+                  for a in acl for p in a.get("all_permissions") or [] if not p.get("inherited"))
+
+
+def without_command_center(client, me, job_id: int, env: str, rows: list) -> None:
+    """Before a bootstrap, remove or approvals-table run (M7): the Job's direct permissions set to yours alone, which takes cap-admin's
+    run rights away, then read back. cap-deploy refuses those modes while anyone else holds one (OWNER_ONLY_MODES), so a run the
+    command center started is never one of them. Only install's or approvals-table's success gives them back; until then the command
+    center can't start runs."""
+    mine = [f"{me.user_name}: IS_OWNER"]
+    if job_direct(client, job_id) != mine:
+        client.api_client.do("PUT", f"/api/2.0/permissions/jobs/{job_id}",
+                             body={"access_control_list": [{"user_name": me.user_name, "permission_level": "IS_OWNER"}]})
+        if job_direct(client, job_id) != mine:
+            raise Stop(f"cap-deploy-{env} (job {job_id}) still grants more than your ownership: take the others' permissions away, then "
+                       "run again")
+        step(rows, "command center runs", "INFO", f"taken away for this run: cap-deploy-{env} is yours alone until it succeeds")
+
+
+def with_command_center(client, me, job_id: int, env: str, rows: list) -> None:
+    """After install's or approvals-table's success, read back (M7): cap-admin's service principal may start the Job's runs again
+    (CAN_MANAGE_RUN), never while a run of it is going. A problem is a FIX row, never a stop: the install stands, and the command
+    center just can't start runs."""
+    name = f"cap-deploy-{env}"
+    going = active_runs_of(client, job_id)
+    if going:
+        step(rows, "command center runs", "FIX", f"run {going[0]['run_id']} of {name} is {run_state(going[0])[0]}, so cap-admin wasn't "
+             "given its run rights back", "Run install or approvals-table again once it has ended.")
+        return
+    try:
+        sp = command_center_sp(client)
+    except DatabricksError as error:
+        step(rows, "command center runs", "FIX", f"{COMMAND_CENTER} can't be read as you ({type(error).__name__}), so it wasn't given its "
+             "run rights back", "Run install or approvals-table again once it can be read.")
+        return
+    if sp is None:
+        step(rows, "command center runs", "INFO", f"no {COMMAND_CENTER} app yet: nothing can start {name}'s runs but you")
+        return
+    if job_direct(client, job_id) != sorted([f"{me.user_name}: IS_OWNER", f"{sp}: {CC_RUNS}"]):
+        client.api_client.do("PATCH", f"/api/2.0/permissions/jobs/{job_id}",
+                             body={"access_control_list": [{"service_principal_name": sp, "permission_level": CC_RUNS}]})
+    if job_direct(client, job_id) != sorted([f"{me.user_name}: IS_OWNER", f"{sp}: {CC_RUNS}"]):
+        step(rows, "command center runs", "FIX", f"{name}'s permissions don't read back as yours plus {COMMAND_CENTER}'s {CC_RUNS}",
+             "Run install or approvals-table again.")
+        return
+    step(rows, "command center runs", "DONE", f"{COMMAND_CENTER} ({sp}) may start {name}'s plan and apply runs ({CC_RUNS}); cap-deploy "
+         "refuses it bootstrap, remove and approvals-table")
 
 
 def reset_job(client, me, catalog: str, env: str, rows: list, result: dict) -> int:
@@ -1585,13 +1652,21 @@ def reset_job(client, me, catalog: str, env: str, rows: list, result: dict) -> i
         raise Stop(f"{name} (job {job_id}) doesn't read back as this release's spec: run install again")
     result["deploy_job"] = {"job_id": job_id, "name": name}
     step(rows, "deploy job", "DONE", f"{name}: {done}; runs cap-deploy {zip_name} as cap-ci ({ci_app}), bootstrap mode, one run at a time")
-    acl = (client.api_client.do("GET", f"/api/2.0/permissions/jobs/{job_id}") or {}).get("access_control_list") or []
-    direct = sorted(f"{a.get('user_name') or a.get('group_name') or a.get('service_principal_name')}: {p['permission_level']}"
-                    for a in acl for p in a.get("all_permissions") or [] if not p.get("inherited"))
-    if direct != [f"{me.user_name}: IS_OWNER"]:
-        raise Stop(f"{name} (job {job_id}) grants {', '.join(direct) or 'nobody'}: only you may manage or run it (workspace admins "
-                   "can, as on every Job). Remove the others' permissions, then run install again")
-    step(rows, "deploy job access", "OK", f"only you ({me.user_name}, its owner) and workspace admins")
+    direct = job_direct(client, job_id)
+    mine = f"{me.user_name}: IS_OWNER"
+    cc = None
+    if direct != [mine] and len(direct) == 2 and mine in direct:  # cap-admin's run rights (M7), by the app's own service principal
+        try:
+            sp = command_center_sp(client)
+        except DatabricksError as error:
+            raise Stop(f"{COMMAND_CENTER} can't be read as you ({type(error).__name__}), so who else may run {name} can't be told") from None
+        cc = f"{sp}: {CC_RUNS}" if sp else None
+    if direct != [mine] and direct != sorted([mine, cc or mine]):
+        raise Stop(f"{name} (job {job_id}) grants {', '.join(direct) or 'nobody'}: only you may manage it, and only you and "
+                   f"{COMMAND_CENTER} may run it (workspace admins can, as on every Job). Remove the others' permissions, then run install "
+                   "again")
+    step(rows, "deploy job access", "OK", f"only you ({me.user_name}, its owner) and workspace admins"
+         + (f", and {COMMAND_CENTER}'s {CC_RUNS} (plan and apply only)" if direct != [mine] else ""))
     return job_id
 
 
@@ -1808,6 +1883,7 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
         raise Stop(f"run {run['run_id']} of {name} is {run_state(run)[0]}: wait for it to end, then run remove again")
     named = re.fullmatch(rf"remove {re.escape(env)} {re.escape(rel[:12])} after dry run ([0-9]+)", typed)
     why_not = dry_run_ok(client, job_id, int(named[1]), rel, now) if named else "no word"
+    without_command_center(client, me, job_id, env, rows)  # never given back: a removal's last run is a person's
     if named and not why_not:
         run_id = start_run(client, job_id, REMOVE_GO, rows, f"the removal of release {rel[:12]}, after dry run {named[1]}")
         return removed(client, run_id, record_at, env, rows, result, clock, sleep)
@@ -2104,22 +2180,7 @@ def plan_envelope(client, job_id: int, run_id: int, change: dict, envelope, now:
     return step_, steps
 
 
-# An envelope change that changes who can do what, named in approve's preview even as a create or update (the owner, reviewing #265; the
-# input diff's changes.ACCESS_KEYS is the same idea): Terraform's grants, permissions, rule sets, entitlements, group memberships, ABAC
-# policies and the coding-agent config (its one restful_resource), and a bundle's permissions, grants and model services (their rate
-# limits). A delete or replace is named anyway.
-ACCESS_TYPES = re.compile(r"databricks_grants?|[a-z_]+_permissions|databricks_access_control_rule_set|databricks_entitlements|"
-                          r"databricks_group_member|databricks_policy_info|restful_resource")
 ROW_MAX = 600  # a row's detail, at most: a longer list is split over rows, never cut
-MODULES = re.compile(r'(?:module\.[^.\[]+(?:\[(?:"[^"]*"|[^\]]*)\])?\.)*')  # module prefixes, a for_each key with dots included
-
-
-def access_change(change: str) -> bool:
-    key = change.split(" ", 1)[1]
-    parts = key.split(".")
-    if parts[0] == "resources":
-        return parts[-1] in ("permissions", "grants") or parts[1:2] == ["model_services"]
-    return ACCESS_TYPES.fullmatch(key[MODULES.match(key).end():].split(".", 1)[0]) is not None
 
 
 def listed_rows(rows: list, name: str, key: str, items: list[str]) -> None:
@@ -2206,15 +2267,10 @@ def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, t
         raise Stop(f"the plan run {run_id} of {change_id} didn't succeed: the rows above say why")
     step_, steps = plan_envelope(client, job_id, run_id, change, envelope, now)
     flags = [d for s in steps if s.get("step") == "change" for d in s.get("diff") or []]
-    for stage, listed in step_["stages"].items():
-        counts: dict = {}
-        for c in listed:
-            counts[c.split(" ", 1)[0]] = counts.get(c.split(" ", 1)[0], 0) + 1
-        destructive = [c for c in listed if c.split(" ", 1)[0].split(":")[0] in ("delete", "replace", "recreate", "forget",
-                                                                                  "forget_and_create")]
-        step(rows, f"envelope {stage}", "INFO", json.dumps({"changes": counts}))
-        listed_rows(rows, f"envelope {stage} deletes and replaces", "deletes_and_replaces", destructive)
-        listed_rows(rows, f"envelope {stage} access", "access", [c for c in listed if c not in destructive and access_change(c)])
+    for stage, shown in envelope.card(step_).items():  # the release's own rules (envelope.card), shown as rows
+        step(rows, f"envelope {stage}", "INFO", json.dumps({"changes": shown["counts"]}))
+        listed_rows(rows, f"envelope {stage} deletes and replaces", "deletes_and_replaces", shown["deletes_and_replaces"])
+        listed_rows(rows, f"envelope {stage} access", "access", shown["access"])
     word = approve_word(change_id, step_["sha256"], run_id)
     upgrade = change["base"]["release"] != change["tree"]["release"]
     step(rows, "approve", "TODO", f"plan run {run_id} of {change_id}: envelope {step_['sha256']}, {sum(len(v) for v in step_['stages'].values())} "
@@ -2278,6 +2334,7 @@ def approvals_table(client, me, catalog: str, env: str, volumes: Path, typed: st
         raise Stop(f"approvals-table works on a finished install: {why or at + ' is ' + record['status']}")
     if record.get(TABLE_PIN):
         step(rows, "approvals table", "ALREADY", f"{at} pins {record[TABLE_PIN]}")
+        with_command_center(client, me, notebook_job(client, me, env), env, rows)  # no run here: what a failed earlier run took, back
         return
     word = f"create approvals table for {env} on {result['release'][:12]}"
     if typed != word:
@@ -2288,6 +2345,7 @@ def approvals_table(client, me, catalog: str, env: str, volumes: Path, typed: st
     job_id = notebook_job(client, me, env)
     idle(client, job_id, env)
     job_id = reset_job(client, me, catalog, env, rows, result)
+    without_command_center(client, me, job_id, env, rows)
     run_id = start_run(client, job_id, dict(TABLE_RUN), rows, "the approvals table, alone")
     how, _ = watch_run(client, run_id, rows, "approvals-table", clock, sleep)
     record, why = install_of(client, at, env)
@@ -2295,6 +2353,7 @@ def approvals_table(client, me, catalog: str, env: str, volumes: Path, typed: st
         raise Stop(f"run {run_id} didn't create and pin the approvals table: the rows above say why")
     step(rows, "approvals table", "DONE", f"{catalog}.{APPROVALS_TABLE} made and pinned ({record[TABLE_PIN]}); the record stays release "
          f"{record['release'][:12]}", "Changes can be approved now: approve, then apply.")
+    with_command_center(client, me, job_id, env, rows)
 
 
 def repin(client, me, catalog: str, env: str, volumes: Path, typed: str, rows: list, result: dict, sleep) -> None:
