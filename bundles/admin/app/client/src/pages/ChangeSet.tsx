@@ -2,20 +2,12 @@ import { useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { ArrowLeft } from 'lucide-react';
-import {
-  ExternalLink,
-  Failed,
-  Loading,
-  PageHeader,
-  Panel,
-  StatusBadge,
-  Stepper,
-  type StepperStep,
-} from '@/components/ui';
+import { ExternalLink, Failed, Loading, PageHeader, Panel, StatusBadge, Stepper } from '@/components/ui';
 import { useJson } from '@/lib/kit';
 import { ago, utc } from '@/lib/format';
-import type { ApprovalView, ChangeDetail, PlanView, RunResult, StageCard } from '@/lib/types';
+import type { ChangeDetail, RunResult, StageCard } from '@/lib/types';
 import { STATUS, short, text } from '@/lib/changes';
+import { changeSetSteps } from '@/lib/steps';
 import { cn } from '@/lib/utils';
 
 const STAGE: Record<string, string> = {
@@ -32,94 +24,6 @@ function counted(card: StageCard): string {
     ([action, n]) => `${n} ${action.replace(':state_only', ' (state only)')}`
   );
   return parts.length ? parts.join(', ') : 'no changes';
-}
-
-function lifecycleSteps(
-  change: ChangeDetail['change'],
-  plan: PlanView | null,
-  latest: ApprovalView[],
-  record: ChangeDetail['record']
-): StepperStep[] {
-  const st = change.status;
-  const planSub = plan?.run
-    ? `Plan run ${plan.run}${plan.endedAt ? ` · ${ago(new Date(plan.endedAt).toISOString())}` : ''}`
-    : st === 'running'
-      ? 'Run in progress'
-      : st === 'upgrade'
-        ? 'Plan in the notebook'
-        : 'Not planned yet';
-  const latestApproval = latest[0];
-  const approvalSub = latestApproval
-    ? `${latestApproval.approver ?? 'Approved'}${latestApproval.approvedAt ? ` · ${ago(latestApproval.approvedAt)}` : ''}`
-    : st === 'approval_expired'
-      ? 'Approval expired'
-      : st === 'approved_older'
-        ? 'Older plan approved'
-        : 'Waiting for approval';
-  const applySub =
-    st === 'applied'
-      ? record?.appliedChange === change.id && record.appliedAt
-        ? `Applied ${ago(record.appliedAt)}`
-        : 'Applied'
-      : st === 'approved' && plan?.envelopeSha
-        ? `Ready · envelope ${short(plan.envelopeSha)}`
-        : 'After approval';
-
-  if (st === 'applied') {
-    return [
-      { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
-      { id: 'plan', label: 'Planned', sub: planSub, state: 'done' },
-      { id: 'approve', label: 'Approved', sub: approvalSub, state: 'done' },
-      { id: 'apply', label: 'Applied', sub: applySub, state: 'done' },
-    ];
-  }
-  if (st === 'approved') {
-    return [
-      { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
-      { id: 'plan', label: 'Planned', sub: planSub, state: 'done' },
-      { id: 'approve', label: 'Approved', sub: approvalSub, state: 'done' },
-      { id: 'apply', label: 'Apply', sub: applySub, state: 'active' },
-    ];
-  }
-  if (st === 'planned') {
-    return [
-      { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
-      { id: 'plan', label: 'Planned', sub: planSub, state: 'done' },
-      { id: 'approve', label: 'Approve', sub: 'Approve envelope', state: 'active' },
-      { id: 'apply', label: 'Apply', sub: applySub, state: 'pending' },
-    ];
-  }
-  if (st === 'plan_expired' || st === 'not_approvable') {
-    return [
-      { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
-      { id: 'plan', label: 'Plan', sub: STATUS[st].label, state: st === 'not_approvable' ? 'error' : 'warn' },
-      { id: 'approve', label: 'Approve', sub: 'Blocked until re-planned', state: 'pending' },
-      { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
-    ];
-  }
-  if (st === 'approval_expired' || st === 'approved_older') {
-    return [
-      { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
-      { id: 'plan', label: 'Planned', sub: planSub, state: 'done' },
-      { id: 'approve', label: 'Approve', sub: STATUS[st].label, state: 'warn' },
-      { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
-    ];
-  }
-  if (st === 'stale' || st === 'unreadable') {
-    return [
-      { id: 'draft', label: 'Draft', sub: STATUS[st].label, state: 'error' },
-      { id: 'plan', label: 'Plan', sub: 'Unavailable', state: 'pending' },
-      { id: 'approve', label: 'Approve', sub: 'Unavailable', state: 'pending' },
-      { id: 'apply', label: 'Apply', sub: 'Unavailable', state: 'pending' },
-    ];
-  }
-  // drafted, running, upgrade
-  return [
-    { id: 'draft', label: 'Draft', sub: 'Drafted', state: 'done' },
-    { id: 'plan', label: 'Plan', sub: planSub, state: st === 'upgrade' ? 'warn' : 'active' },
-    { id: 'approve', label: 'Approve', sub: 'After plan', state: 'pending' },
-    { id: 'apply', label: 'Apply', sub: 'After approval', state: 'pending' },
-  ];
 }
 
 // A POST to one of the change set's actions: its action in a header, so a cross-site form can't send it.
@@ -202,7 +106,7 @@ export function ChangeSetPage() {
   };
   const latest = approvals.filter((a) => plan && a.envelopeSha === plan.envelopeSha);
   const onlyApprover = plan?.approvers?.length === 1;
-  const steps = lifecycleSteps(change, plan, latest, record);
+  const steps = changeSetSteps({ change, plan, approvals, active: data.active, record });
 
   return (
     <div className="space-y-5">

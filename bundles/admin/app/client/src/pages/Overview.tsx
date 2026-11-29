@@ -7,9 +7,6 @@ import {
   TableHead,
   TableHeader,
   TableRow,
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
   useAnalyticsQuery,
 } from '@databricks/appkit-ui/react';
 import { sql } from '@databricks/appkit-ui/js';
@@ -19,7 +16,6 @@ import {
   BarChart3,
   ClipboardList,
   FlaskConical,
-  HelpCircle,
   KeyRound,
   Radio,
   ShieldCheck,
@@ -66,68 +62,60 @@ function Canary() {
       source="cap_evals.harbor_gate_results (periodic runs)"
       icon={<ShieldCheck />}
       iconTone={worstTone}
-      action={
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              aria-label="Verdict legend"
-              className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-            >
-              <HelpCircle className="size-3.5" />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent side="bottom" align="end" className="max-w-xs text-xs">
-            {VERDICT_LEGEND}
-          </TooltipContent>
-        </Tooltip>
-      }
     >
-      <DataState data={data} loading={loading} error={error} empty="No nightly run gated in the last 7 days.">
-        {(rows) => (
-          <div className="space-y-2.5">
-            {rows.map((r) => {
-              const v = gateVerdict(r);
-              const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
-              const missable = missableDrop(v.rung, r.mde);
-              const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
-              return (
-                <div key={r.harness} className="rounded-md border border-border/60 bg-muted/30 px-3 py-2.5 space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-sm font-semibold">{r.harness}</div>
-                    <div className="flex shrink-0 flex-wrap items-center justify-end gap-1" title={reasonTip}>
-                      <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
-                      {v.costsMore && (
-                        <span title={v.costsMore}>
-                          <StatusBadge tone="warn">Costs more</StatusBadge>
-                        </span>
-                      )}
+      <div className="space-y-3">
+        <DataState data={data} loading={loading} error={error} empty="No nightly run gated in the last 7 days.">
+          {(rows) => (
+            <div className="space-y-2.5">
+              {rows.map((r) => {
+                const v = gateVerdict(r);
+                const reasonTip = [v.tooltip, ...reasonLines(r.reasons)].join('\n');
+                const missable = missableDrop(v.rung, r.mde);
+                const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
+                return (
+                  <div
+                    key={r.harness}
+                    className="rounded-md border border-border/60 bg-muted/30 px-3 py-2.5 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-sm font-semibold">{r.harness}</div>
+                      <div className="flex shrink-0 flex-wrap items-center justify-end gap-1" title={reasonTip}>
+                        <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
+                        {v.costsMore && (
+                          <span title={v.costsMore}>
+                            <StatusBadge tone="warn">Costs more</StatusBadge>
+                          </span>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                  <div className="text-xs text-muted-foreground tabular-nums">
-                    <span className="font-mono text-foreground">{shortModel(r.model)}</span> · pass@1{' '}
-                    <span className="font-medium text-foreground">{pct(r.pass_at_1)}</span>
-                  </div>
-                  <div className="text-[11px] text-muted-foreground tabular-nums">
-                    {count(r.valid_trials)} valid · {count(r.excluded_trials)} excluded · {ago(r.gated_at)}
-                  </div>
-                  {missable && <div className="text-xs text-muted-foreground">{missable}</div>}
-                  {v.costsMore && (
-                    <div className="text-xs text-muted-foreground break-words" title={v.costsMore}>
-                      {v.costsMore}
+                    <div className="text-xs text-muted-foreground tabular-nums">
+                      <span className="font-mono text-foreground">{shortModel(r.model)}</span> · pass@1{' '}
+                      <span className="font-medium text-foreground">{pct(r.pass_at_1)}</span>
                     </div>
-                  )}
-                  {primaryReason && (
-                    <div className="text-xs text-muted-foreground break-words" title={reasonTip}>
-                      {primaryReason}
+                    <div className="text-[11px] text-muted-foreground tabular-nums">
+                      {count(r.valid_trials)} valid · {count(r.excluded_trials)} excluded · {ago(r.gated_at)}
                     </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </DataState>
+                    {missable && <div className="text-xs text-muted-foreground">{missable}</div>}
+                    {v.costsMore && (
+                      <div className="text-xs text-muted-foreground break-words" title={v.costsMore}>
+                        {v.costsMore}
+                      </div>
+                    )}
+                    {primaryReason && (
+                      <div className="text-xs text-muted-foreground break-words" title={reasonTip}>
+                        {primaryReason}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </DataState>
+        <p className="border-t border-border/60 pt-2.5 text-[11px] leading-relaxed text-muted-foreground">
+          {VERDICT_LEGEND}
+        </p>
+      </div>
     </Panel>
   );
 }
