@@ -67,16 +67,19 @@ import argparse
 import hashlib
 import json
 import random
+import re
 import statistics
 import time
+import tomllib
 from collections import Counter, defaultdict
 from fnmatch import fnmatch
 from datetime import datetime, timedelta, timezone
-from math import comb, exp, isfinite, log
+from math import ceil, comb, exp, isfinite, log
 from pathlib import Path
 
 # What the gate reads from harbor_trials that its usage view doesn't show (the view's columns were fixed when it was created).
-SIGNALS = ("variant", "labels", "initial_context_tokens", "agent_steps", "tool_calls", "tool_hallucinations", "command_calls", "command_failures")
+SIGNALS = ("variant", "labels", "mcp_servers", "initial_context_tokens", "agent_steps", "tool_calls", "tool_hallucinations",
+           "command_calls", "command_failures")
 
 STABLE_MIN = 3
 STABLE_FAILS = 2
@@ -386,6 +389,261 @@ def suite_profile(code_dir: str | None, suite: str | None) -> tuple[Path | None,
     """A suite's profile, <suite>.profile.yaml beside it under code_dir, and its path: (None, {}) without one."""
     path = Path(code_dir) / Path(suite).with_suffix(".profile.yaml") if code_dir and (suite or "").endswith(".yaml") else None
     return path, (load_profile(path) if path and path.is_file() else {})
+
+
+_MORE_MARKER = re.compile(r"^\+\d+ more$")
+_SESSION_LABELS = frozenset({"good", "bad", "partly"})
+
+
+def _contained_in(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def load_task_metadata(code_dir: str | None, suite: str | None) -> dict[str, dict]:
+    """Optional report-only [metadata] (session_label, expected_tools, expected_mcp_servers, token_budget_p90) from each local task's
+    task.toml in a suite YAML under code_dir. Returns {} for registry datasets, missing files, or suites without metadata; never fails a run."""
+    if not code_dir or not suite or not str(suite).endswith(".yaml"):
+        return {}
+    import yaml
+
+    try:
+        base = Path(code_dir).resolve()
+        evals_root = base.parent if (base.name == "harbor" and base.parent.name == "evals") else base
+        suite_path = (base / suite).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    if not _contained_in(suite_path, evals_root) or not suite_path.is_file():
+        return {}
+    try:
+        doc = yaml.safe_load(suite_path.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError, yaml.YAMLError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    tasks = doc.get("tasks")
+    if not isinstance(tasks, list):
+        return {}
+
+    out: dict[str, dict] = {}
+    for entry in tasks:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            continue
+        try:
+            task_dir = (base / entry["path"]).resolve()
+            toml_path = (task_dir / "task.toml").resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if not _contained_in(task_dir, evals_root) or not _contained_in(toml_path, evals_root) or not toml_path.is_file():
+            continue
+        try:
+            parsed = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        meta = parsed.get("metadata") if isinstance(parsed.get("metadata"), dict) else {}
+        task_tbl = parsed.get("task") if isinstance(parsed.get("task"), dict) else {}
+        raw_name = task_tbl.get("name")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else task_dir.name
+        picked: dict = {}
+        if isinstance(meta.get("session_label"), str) and meta["session_label"] in _SESSION_LABELS:
+            picked["session_label"] = meta["session_label"]
+        for list_key in ("expected_tools", "expected_mcp_servers"):
+            raw = meta.get(list_key)
+            if isinstance(raw, list):
+                cleaned = [s.strip() for s in raw if isinstance(s, str) and s.strip()]
+                if cleaned:
+                    picked[list_key] = cleaned
+        budget = meta.get("token_budget_p90")
+        if not isinstance(budget, bool) and isinstance(budget, (int, float)) and isfinite(budget) and budget > 0:
+            picked["token_budget_p90"] = float(budget)
+        if picked:
+            out[name] = picked
+    return out
+
+
+def _parse_tools_used(value: str | None) -> tuple[set[str], bool]:
+    if not isinstance(value, str) or not value.strip():
+        return set(), False
+    tokens = [token for part in value.split(",") if (token := part.strip())]
+    if not tokens:
+        return set(), False
+    truncated = bool(_MORE_MARKER.match(tokens[-1]))
+    if truncated:
+        tokens = tokens[:-1]
+    return set(tokens), truncated
+
+
+def _mcp_server_called(server: str, tools: set[str]) -> bool:
+    prefix = f"mcp__{server}__"
+    return any(tool.startswith(prefix) and bool(tool[len(prefix):].strip()) for tool in tools)
+
+
+def _configured_mcp_servers(entries) -> set[str]:
+    if not entries:
+        return set()
+    servers: set[str] = set()
+    for entry in entries:
+        if isinstance(entry, str) and entry.strip():
+            name = entry.split("=", 1)[0].strip()
+            if name:
+                servers.add(name)
+    return servers
+
+
+def _nearest_rank_p90(values: list[float]) -> float:
+    ordered = sorted(values)
+    idx = max(0, ceil(0.90 * len(ordered)) - 1)
+    return ordered[idx]
+
+
+def process_summary(trials: list, task_meta: dict[str, dict], extra: dict, judged: dict[str, tuple[int, int]],
+                    code_dir: str | None) -> tuple[str, dict]:
+    """Report-only process and calibration-alignment summary from S3a task [metadata]. Never changes a verdict, rung, or pick."""
+    if not code_dir:
+        return "not read: no code dir", {"status": "no_code_dir"}
+    if not task_meta:
+        return "none", {"status": "none"}
+
+    by_task_trials: dict[str, list] = defaultdict(list)
+    for r in trials:
+        by_task_trials[r.task_name].append(r)
+
+    parts: list[str] = []
+    detail: dict = {"status": "ok"}
+
+    # 1. expected_tools (from harbor_trials.labels["tools_used"]).
+    tool_tasks = sorted(t for t, m in task_meta.items() if "expected_tools" in m and by_task_trials.get(t))
+    if tool_tasks:
+        matched = recorded = unrecorded = truncated_unmatched = 0
+        per_task = {}
+        for t in tool_tasks:
+            expected = set(task_meta[t]["expected_tools"])
+            t_matched = t_recorded = t_unrecorded = 0
+            for r in by_task_trials[t]:
+                sig = extra.get(r.trial_id)
+                raw = ((getattr(sig, "labels", None) or {}) if sig is not None else {}).get("tools_used")
+                if raw is None:
+                    unrecorded += 1
+                    t_unrecorded += 1
+                    continue
+                recorded += 1
+                t_recorded += 1
+                used, truncated = _parse_tools_used(raw)
+                if expected <= used:
+                    matched += 1
+                    t_matched += 1
+                elif truncated:
+                    truncated_unmatched += 1
+            per_task[t] = {"expected": sorted(expected), "matched": t_matched, "recorded": t_recorded, "unrecorded": t_unrecorded}
+        detail["expected_tools"] = {"matched": matched, "recorded": recorded, "unrecorded": unrecorded,
+                                    "truncated_unmatched": truncated_unmatched, "tasks": per_task}
+        if recorded:
+            note = []
+            if unrecorded:
+                note.append(f"{unrecorded} unrecorded")
+            if truncated_unmatched:
+                note.append("truncated")
+            suffix = f" ({', '.join(note)})" if note else ""
+            parts.append(f"tools: {matched}/{recorded} trials{suffix}")
+        elif unrecorded:
+            parts.append(f"tools: not recorded ({unrecorded} trials)")
+
+    # 2. expected_mcp_servers (called mcp__<server>__* from tools_used, else configured harbor_trials.mcp_servers).
+    mcp_tasks = sorted(t for t, m in task_meta.items() if "expected_mcp_servers" in m and by_task_trials.get(t))
+    if mcp_tasks:
+        matched = total = configured_fallback = truncated_unmatched = 0
+        per_task = {}
+        for t in mcp_tasks:
+            expected = set(task_meta[t]["expected_mcp_servers"])
+            t_matched = t_total = t_configured = 0
+            for r in by_task_trials[t]:
+                total += 1
+                t_total += 1
+                sig = extra.get(r.trial_id)
+                raw = ((getattr(sig, "labels", None) or {}) if sig is not None else {}).get("tools_used")
+                truncated = False
+                if raw is not None:
+                    used, truncated = _parse_tools_used(raw)
+                    hit = all(_mcp_server_called(srv, used) for srv in expected)
+                else:
+                    configured_fallback += 1
+                    t_configured += 1
+                    present = _configured_mcp_servers(getattr(sig, "mcp_servers", None) if sig is not None else None)
+                    hit = expected <= present
+                if hit:
+                    matched += 1
+                    t_matched += 1
+                elif truncated:
+                    truncated_unmatched += 1
+            per_task[t] = {"expected": sorted(expected), "matched": t_matched, "total": t_total, "configured_fallback": t_configured}
+        detail["expected_mcp_servers"] = {"matched": matched, "total": total, "configured_fallback": configured_fallback,
+                                          "truncated_unmatched": truncated_unmatched, "tasks": per_task}
+        note = []
+        if configured_fallback:
+            note.append("configured")
+        if truncated_unmatched:
+            note.append("truncated")
+        suffix = f" ({', '.join(note)})" if note else ""
+        parts.append(f"mcp: {matched}/{total} trials{suffix}")
+
+    # 3. token_budget_p90 (nearest-rank p90 of input_tokens + output_tokens over valid counted trials per task).
+    budget_tasks = sorted(t for t, m in task_meta.items() if "token_budget_p90" in m and by_task_trials.get(t))
+    if budget_tasks:
+        within = checked = 0
+        over_budget: list[str] = []
+        per_task = {}
+        for t in budget_tasks:
+            budget = task_meta[t]["token_budget_p90"]
+            totals = [float((r.input_tokens or 0) + (r.output_tokens or 0))
+                      for r in by_task_trials[t] if r.input_tokens is not None or r.output_tokens is not None]
+            if not totals:
+                continue
+            checked += 1
+            p90 = _nearest_rank_p90(totals)
+            ok = p90 <= budget
+            if ok:
+                within += 1
+            else:
+                over_budget.append(t)
+            per_task[t] = {"budget": budget, "p90": p90, "within_budget": ok, "trials": len(totals)}
+        if checked:
+            detail["token_budget_p90"] = {"within": within, "checked": checked, "over_budget": over_budget, "tasks": per_task}
+            parts.append(f"budget: {within}/{checked} tasks <= p90")
+
+    # 4. session_label calibration alignment (good 0/k -> under-specified; bad k/k -> already solved / anchor only).
+    cal_tasks = sorted(t for t, m in task_meta.items() if "session_label" in m and t in judged and judged[t][1] > 0)
+    if cal_tasks:
+        aligned = 0
+        flags: list[str] = []
+        per_task = {}
+        for t in cal_tasks:
+            label = task_meta[t]["session_label"]
+            passes, n = judged[t]
+            if label == "good" and passes == 0:
+                status = "under_specified"
+                flags.append(f"{t} (good 0/{n})")
+            elif label == "bad" and passes == n:
+                status = "already_solved"
+                flags.append(f"{t} (bad {n}/{n})")
+            else:
+                status = "aligned"
+                aligned += 1
+            per_task[t] = {"session_label": label, "passes": passes, "trials": n, "status": status}
+        detail["calibration"] = {"aligned": aligned, "total": len(cal_tasks), "flags": flags, "tasks": per_task}
+        cal_text = f"calibration: {aligned}/{len(cal_tasks)} aligned"
+        if flags:
+            shown = ", ".join(flags[:3]) + (f", +{len(flags) - 3} more" if len(flags) > 3 else "")
+            cal_text += f" ({shown})"
+        parts.append(cal_text)
+
+    if not parts:
+        return "none", {"status": "none"}
+    line = "; ".join(parts)
+    detail["card_line"] = line
+    return line, detail
 
 
 def canary_passes(rows: list[dict], code_dir: str | None) -> dict[str, list[str]]:
@@ -1269,6 +1527,9 @@ def judge(a, spark, mlflow, F) -> dict:
                     else ("current" if a.run_id == comparison_id else a.run_id.removeprefix(comparison_id + "-")))
         arm_labels = {"card.comparison": comparison_id, "card.arm": arm_name}
 
+    task_meta = load_task_metadata(a.code_dir, rows[0].suite)
+    process_line, process_report = process_summary(counted(rows), task_meta, run_extra, judged, a.code_dir)
+
     card_labels = {
         "card.verdict": card["rung"], "card.better": "true" if card["better"] else "false",
         "card.broken": "; ".join(card["broken"]) if card["rung"] == "broken" else "no",
@@ -1278,6 +1539,7 @@ def judge(a, spark, mlflow, F) -> dict:
             f"{card['signflip_p']:.3g}; the 95% interval's lower bound is {stats['ci_low']:+.1%})"
             if stats and card["signflip_p"] is not None else "not judged"),
         "card.costs_more": "; ".join(costs_more) or "no rise in input tokens per trial",
+        "card.process": process_line,
         "card.tested": f"{valid} of {planned} planned trials valid" if planned else f"{valid} valid trials",
         "card.margin": f"{margin}" if margin is not None else "none",
         "card.baseline": {"release": "release: " + ", ".join(f"{r} (accepted {on[r]})" for r in release),
@@ -1399,6 +1661,7 @@ def judge(a, spark, mlflow, F) -> dict:
         "excluded_trials": {r.trial_name: r.outcome for r in rows if (not r.reward_valid or r.reward is None) and not agent_failed(r)},
         "crashed_trials": sorted(r.trial_name for r in rows if agent_failed(r)),
         "crashed": crash_reason(rows, baseline if judged_base else []),
+        "process": process_report,
     }
     by_cause = defaultdict(int)
     for cause in report["excluded_trials"].values():

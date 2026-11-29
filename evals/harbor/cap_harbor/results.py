@@ -135,6 +135,51 @@ def _text(content) -> str:
     return ""
 
 
+# Bounded cap for harbor_trials.labels["tools_used"] (MAP column on an append-only Delta table).
+TOOLS_USED_MAX_NAMES = 50
+TOOLS_USED_MAX_BYTES = 2048
+
+
+def format_tools_used(names, max_names: int = TOOLS_USED_MAX_NAMES, max_bytes: int = TOOLS_USED_MAX_BYTES) -> str | None:
+    """Sorted distinct tool names, capped by max_names or max_bytes (UTF-8), whichever comes first, with a '+N more' marker."""
+    if max_bytes <= 0:
+        return None
+    cleaned = sorted({
+        s for n in (names or []) if isinstance(n, str)
+        and (s := n.encode("utf-8", "replace").decode("utf-8").replace(",", "_").strip())
+    })
+    if not cleaned:
+        return None
+    total = len(cleaned)
+    full = ",".join(cleaned)
+    if total <= max_names and len(full.encode("utf-8")) <= max_bytes:
+        return full
+    for keep in range(min(total - 1, max_names), -1, -1):
+        marker = f"+{total - keep} more"
+        candidate = ",".join([*cleaned[:keep], marker]) if keep else marker
+        if len(candidate.encode("utf-8")) <= max_bytes:
+            return candidate
+    return f"+{total} more".encode("utf-8")[:max_bytes].decode("utf-8", "ignore") or None
+
+
+def trajectory_tools(trial_dir: Path) -> list[str]:
+    """Distinct tool function_name values called in the trial's ATIF trajectory, or [] when missing/unreadable."""
+    path = trial_dir / "agent" / "trajectory.json"
+    if not path.is_file():
+        return []
+    try:
+        steps = json.loads(path.read_text()).get("steps") or []
+        if not isinstance(steps, list):
+            return []
+        return sorted({
+            name for s in steps if isinstance(s, dict)
+            for c in (s.get("tool_calls") or []) if isinstance(c, dict)
+            if isinstance(c.get("function_name"), str) and (name := c["function_name"].strip())
+        })
+    except Exception:  # noqa: BLE001 - malformed trajectory must not stop recording
+        return []
+
+
 def trajectory_signals(trial_dir: Path) -> dict:
     """What the agent did, from its ATIF trajectory (<trial>/agent/trajectory.json): the first request's context, steps, tool calls, unknown
     tools and failed shell commands. All None without a trajectory (oracle, nop) or if it can't be read: the trial is still recorded.
@@ -248,13 +293,15 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
     suite_digest = hashlib.sha256("\n".join(checksums).encode()).hexdigest() if checksums else None
     recorded_at = datetime.now(timezone.utc)
     skills = run_skills(run_dir)
-    labels = {**harbor_build(run_dir), **(labels or {})} or None
+    base_labels = {**harbor_build(run_dir), **(labels or {})}
     rows = []
     for trial_dir, r in found:
         usage = r.agent_result
         # The trial's exception, or a step's (Harbor's order); its policy is the one Harbor applied, a suite's override included.
         exc = next(iter(r.recorded_exceptions()), None)
         rewards = {k: float(v) for k, v in ((r.verifier_result.rewards if r.verifier_result else None) or {}).items()}
+        tools_used = format_tools_used(trajectory_tools(trial_dir))
+        trial_labels = {**base_labels, **({"tools_used": tools_used} if tools_used else {})} or None
         rows.append({
             "run_id": run_id,
             "kit_commit": kit_commit,
@@ -291,7 +338,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "variant": variant,
             "skills": skills,
             "mcp_servers": mcp_servers(r.config.agent, r.config.environment),
-            "labels": labels,
+            "labels": trial_labels,
             **trajectory_signals(trial_dir),
         })
     return rows
@@ -338,31 +385,38 @@ def arm_runs(volume: Path) -> dict[str, tuple[str, str]]:
 
 
 def main() -> None:
-    from databricks.sdk import WorkspaceClient
-    from pyspark.sql import SparkSession
-
     p = argparse.ArgumentParser()
     p.add_argument("--run-ids", default="", help="Space-separated job-<id> run directories; empty records every run in the volume")
     p.add_argument("--volume", required=True)
-    p.add_argument("--table", required=True)
+    p.add_argument("--table", help="cap_evals.harbor_trials (required unless --print-only)")
+    p.add_argument("--print-only", action="store_true",
+                   help="Read trial rows from the volume and print their labels (including tools_used) without writing to any table")
     a = p.parse_args()
+    if not a.print_only and not a.table:
+        p.error("--table is required unless --print-only")
 
-    w = WorkspaceClient()
-    spark = SparkSession.builder.getOrCreate()
+    w = None
+    spark = None
+    if not a.print_only:
+        from databricks.sdk import WorkspaceClient
+        from pyspark.sql import SparkSession
+        w = WorkspaceClient()
+        spark = SparkSession.builder.getOrCreate()
     run_ids = a.run_ids.split() or sorted(d.name for d in Path(a.volume).iterdir() if d.is_dir() and d.name.startswith("job-"))
     arms = arm_runs(Path(a.volume))
     for run_id in run_ids:
         comparison, arm = arms.get(run_id, (None, None))
-        if comparison and run_id != comparison:
+        if comparison and run_id != comparison and not a.print_only:
             # Its variant and labels are in the manifest, not the Job run's parameters: recorded here it would join the as-shipped slot.
             print(run_id, f"skipped: candidate arm {arm} of {comparison}; only its harbor task records it")
             continue
-        try:
-            run = w.jobs.get_run(int(run_id.removeprefix("job-")))
-            params = {x.name: x.value if x.value is not None else x.default for x in run.job_parameters or []}
-        except Exception as e:  # noqa: BLE001 - a run outside the Jobs' history (local, expired) keeps its trials, without a suite
-            print(run_id, f"no Job run parameters ({type(e).__name__})")
-            params = {}
+        params = {}
+        if w is not None:
+            try:
+                run = w.jobs.get_run(int(run_id.removeprefix("job-")))
+                params = {x.name: x.value if x.value is not None else x.default for x in run.job_parameters or []}
+            except Exception as e:  # noqa: BLE001 - a run outside the Jobs' history (local, expired) keeps its trials, without a suite
+                print(run_id, f"no Job run parameters ({type(e).__name__})")
         # The rows come from the installed Harbor's models and error policy, so a run another Harbor version made would be graded by
         # rules it didn't run under (v0.26.0 grades a non-zero agent exit that the pin excluded).
         ran = harbor_build(Path(a.volume) / run_id).get("harbor_version")
@@ -376,6 +430,15 @@ def main() -> None:
         # A control run recorded as shipped would become a later product run's baseline.
         rows = trial_rows(Path(a.volume) / run_id, run_id, suite=params.get("suite"), kit_commit=None, policy_digest=None,
                           variant=params.get("variant") or None, labels={"arm": arm, "comparison": comparison} if comparison else None)
+        if a.print_only:
+            for r in rows:
+                tools = (r.get("labels") or {}).get("tools_used")
+                print(json.dumps({
+                    "run_id": run_id, "trial_name": r["trial_name"], "harness": r["harness"],
+                    "has_tools_used": "tools_used" in (r.get("labels") or {}), "tools_used": tools,
+                }))
+            print(run_id, f"print-only: {len(rows)} trials read; nothing written")
+            continue
         print(run_id, f"recorded {append(spark, a.table, rows)} of {len(rows)} trials")
 
 
