@@ -49,6 +49,14 @@ run "minimal_file_plans_with_the_old_defaults" {
     }) && databricks_grant.change_approvals.principal == local.approvers_group
     error_message = "change_approvals_v1 is created append-only, row-tracked, not auto-compacted and keeping its log 3650 days: approvals.REQUIRED and LOG_RETENTION_DAYS refuse it otherwise, for good. The approvers group is the grant's principal."
   }
+  assert {
+    condition     = databricks_grant.benchmark_sessions_eval.volume == "${local.kit.catalog}.cap_evals.benchmark_sessions" && databricks_grant.benchmark_sessions_eval.privileges == toset(["READ_VOLUME", "WRITE_VOLUME"])
+    error_message = "cap-eval's benchmark_sessions grant must list exactly READ_VOLUME and WRITE_VOLUME (databricks_grant is authoritative per principal)."
+  }
+  assert {
+    condition     = databricks_grant.benchmark_sessions_approvers.principal == local.approvers_group && databricks_grant.benchmark_sessions_approvers.privileges == toset(["WRITE_VOLUME"]) && databricks_grant.benchmark_examples_approvers.principal == local.approvers_group && databricks_grant.benchmark_examples_approvers.privileges == toset(["SELECT"]) && length(databricks_grant.approvers_evals) == 1
+    error_message = "local.approvers_group gets WRITE_VOLUME only on benchmark_sessions (never READ_VOLUME), plus USE_SCHEMA on cap_evals and SELECT on benchmark_examples."
+  }
 }
 
 run "full_file_plans_with_its_values" {

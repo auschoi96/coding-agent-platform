@@ -453,21 +453,31 @@ def test_storage_symlinks_redaction_utc_delete_and_30_day_retention(tmp_path, mo
 
 
 def test_storage_infra_grants_mutability_and_schema_parity(tmp_path):
-    """Verify volume/table grants exclude cap-trial/readers/admins and save_example() keys match Terraform columns 1-for-1."""
+    """Verify volume/table grants live in Terraform only (excluding cap-trial/readers/admins) and save_example() matches Terraform columns."""
     vols = yaml.safe_load((REPO_ROOT / "bundles" / "core" / "resources" / "volumes.yml").read_text(encoding="utf-8"))
     bs = vols["resources"]["volumes"]["benchmark_sessions"]
     assert bs["name"] == "benchmark_sessions" and bs["volume_type"] == "MANAGED"
-    assert bs["grants"] == [{"principal": "${var.eval_application_id}", "privileges": ["READ_VOLUME", "WRITE_VOLUME"]}]
+    # Inline DAB grants removed (S6b): DAB volume grants revoke unlisted principals; both grants live in eval_results.tf.
+    assert "grants" not in bs
 
     tf = (REPO_ROOT / "infra" / "terraform" / "workspace" / "eval_results.tf").read_text(encoding="utf-8")
     block = tf[tf.index('resource "databricks_sql_table" "benchmark_examples"'):]
     assert "prevent_destroy = true" in block
     assert "delta.appendOnly" not in block
     assert 'resource "databricks_grant" "benchmark_examples_eval"' in block
-    for forbidden in ("trial.application_id", "eval_readers", '"admins"', "session_reviewers_grant", "transcript_readers_grant"):
+    assert 'resource "databricks_grant" "benchmark_sessions_eval"' in block
+    assert 'resource "databricks_grant" "benchmark_sessions_approvers"' in block
+    assert 'resource "databricks_grant" "approvers_evals"' in block
+    assert 'resource "databricks_grant" "benchmark_examples_approvers"' in block
+    # cap-eval volume grant must list exact READ_VOLUME and WRITE_VOLUME; approvers grant must be WRITE_VOLUME only.
+    eval_vol_block = block[block.index('resource "databricks_grant" "benchmark_sessions_eval"'):block.index('resource "databricks_grant" "benchmark_sessions_approvers"')]
+    assert 'privileges = ["READ_VOLUME", "WRITE_VOLUME"]' in eval_vol_block
+    approvers_vol_block = block[block.index('resource "databricks_grant" "benchmark_sessions_approvers"'):block.index('resource "databricks_grant" "approvers_evals"')]
+    assert 'privileges = ["WRITE_VOLUME"]' in approvers_vol_block
+    assert "READ_VOLUME" not in approvers_vol_block
+    for forbidden in ("trial.application_id", '"admins"', "admin_app_sp", "session_reviewers", "transcript_readers"):
         assert forbidden not in block
-    # Only one databricks_grant block in benchmark_examples section (for cap-eval).
-    assert block.count('resource "databricks_grant"') == 1
+    assert block.count('resource "databricks_grant"') == 5
 
     tf_cols = re.findall(r'column\s*\{\s*name\s*=\s*"([^"]+)"', block)
     traj = si.convert_agent_turns([{"time": "2026-11-28T12:00:00Z", "prompt": "Hi", "reply": "Hello"}])

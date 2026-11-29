@@ -940,3 +940,35 @@ resource "databricks_grant" "benchmark_examples_eval" {
   principal  = data.databricks_service_principal.eval.application_id
   privileges = ["SELECT", "MODIFY"]
 }
+
+# Volume grants for cap_evals.benchmark_sessions live here rather than inline on bundles/core/resources/volumes.yml, because a DAB
+# grants: list revokes principals it doesn't list. On upgrade, removing the inline block from volumes.yml plans a state-only delete
+# in bundles/core (nothing is revoked), and Terraform then manages both principals authoritatively (S6b).
+# cap-eval must list both READ_VOLUME and WRITE_VOLUME (databricks_grant is authoritative per principal).
+resource "databricks_grant" "benchmark_sessions_eval" {
+  volume     = "${local.kit.catalog}.cap_evals.benchmark_sessions"
+  principal  = data.databricks_service_principal.eval.application_id
+  privileges = ["READ_VOLUME", "WRITE_VOLUME"]
+}
+
+# Approvers may upload local session exports to _staging/ via cap-admin OBO PUT (files.files scope). WRITE_VOLUME only, never
+# READ_VOLUME, so an uploader cannot read unredacted staged uploads or stored trajectories directly; cap-admin's SP holds no volume grants.
+resource "databricks_grant" "benchmark_sessions_approvers" {
+  volume     = "${local.kit.catalog}.cap_evals.benchmark_sessions"
+  principal  = local.approvers_group
+  privileges = ["WRITE_VOLUME"]
+}
+
+# Approvers read cap_evals.benchmark_examples via OBO SQL in cap-admin (examples list + /generate active-example check).
+resource "databricks_grant" "approvers_evals" {
+  count      = contains(local.kit.eval_readers, local.approvers_group) ? 0 : 1
+  schema     = "${local.kit.catalog}.cap_evals"
+  principal  = local.approvers_group
+  privileges = ["USE_SCHEMA"]
+}
+
+resource "databricks_grant" "benchmark_examples_approvers" {
+  table      = databricks_sql_table.benchmark_examples.id
+  principal  = local.approvers_group
+  privileges = ["SELECT"]
+}
