@@ -3214,3 +3214,109 @@ adapted); every scripted step checks its state and stops on a mismatch.
 
 **What stays:** approval row version 4 (append-only); S5's and S6a's new objects (the volume, table, group, member and the three
 Jobs); D's and D2's stored releases; the Job on D2 with cap-admin's CAN_MANAGE_RUN, which release E's proof (M7c) needs.
+
+## Release E: M7's proof on harness-sandbox-test, approve and apply from cap-admin's pages (2026-11-29; the owner's plan, Austin's notebook runs and clicks)
+**Claim, as it runs:** an admin applies a drafted change set from cap-admin instead of the notebook. They see the plan in plain words and
+its envelope, approve with a button, apply with a button, and see the result, with no widget and no typed word. The approval is a row by
+a person in the approvers group, bound to that plan run and envelope, and apply is held to the envelope.
+1. The install moves from release D2 (`0cac659`) to main after M7c (#288), E (`b4ac161`), by the notebook, since D2's cap-admin has no
+   change-set pages.
+2. The pages then run four change sets: an input added (`m7-ui`), a stale one refused (`m7-stale`), its recovery (`m7-ui-2`), and the revert (`m7-ui-back`).
+3. The edit is taken back through the pages (`m7-ui-back`), and the re-plan is empty.
+4. Part 4, agy's `files.files` check, runs in a scratch app: its result is in `m17-spikes.md`, "M7's `files.files` check".
+
+No model tokens: the after-change eval run is PAUSED there. Scripts `~/.cap-dev/tmp/m17/release-e/re.sh` (release D's, adapted) and
+`~/.cap-dev/tmp/m17/files-check/fc.sh` (Part 4); every scripted step checks its state and stops on a mismatch.
+
+### Before staging: the new gate rule
+While CI is off, a PR touching `bundles/**` runs `bundle validate --strict -t kit` for each bundle it touches. M7c changed the admin
+bundle's `app.yml`, so all four bundles were validated at E's commit, in a clean detached worktree, as the admin, with this install's
+prod inputs and a scratch `kit_folder` (deleted afterwards, read back as gone). core, admin and telemetry: 0 warnings. evals: the
+scratch folder's own ACL warning alone.
+
+### Part 1: the upgrade to E, in the notebook
+1. **stage:** commit `b4ac16155ea65954b025a1ecdc19faa7258250d9`, 1071 files, anchor
+   `27af9f225a012a79be2e1b4caecce9574ecbba901e2fa1ba534fee5407034fda`. `state before`: OK (finished on D2, `rd-up2`, inputs
+   `93abb26b…`, pinned, no EXTERNAL_USE_SCHEMA).
+2. **A guard that refused live: the notebook's self-check.** The first `prepare` ran in an older notebook tab and stopped before
+   storing anything: "this notebook isn't this release's ops/bootstrap.py". Both imported notebooks exported byte for byte as E's file.
+   In E's own notebook, `prepare` read `notebook` OK, then `store` DONE twice (the zip, and the ops wheel with RECORD `34509078…`), and
+   every other row was ALREADY or OK. The same self-check stopped one more `prepare` typed into the older tab, before an apply.
+3. **`re-up`,** drafted by E's own `changes.py`: files `[]`, base `(42bff435…, 93abb26b…)`, tree `(27af9f22…, 93abb26b…)`.
+4. **`approve`, no word:** the Job reset to E, and `deploy job access` OK, now reading "only you … and cap-admin's CAN_MANAGE_RUN (plan
+   and apply only)": M7b's read-back accepting cap-admin's grant. Plan run `594049156742910`, SUCCESS in 53 s.
+   - **The envelope** `0d855f8c35b57db5c952bdddc1131c55e76f2a5c0576e033cf64320059f0612e`, 10 changes, all updates and no deletes: admin 1
+     (`resources.apps.cap_admin`, M7c's app description) and evals 9 (the Jobs, for E's commit and wheel). Core, Terraform (106
+     unchanged) and telemetry: none.
+   - **The card:** approvable, upgrade, no problems, the admin as approver, no access rows.
+5. **A second guard that refused live: apply before approve.** The first `apply` (run `508442499513708`) stopped at its approval
+   check, before any stage: "no approval of re-up for prod in cap_obs.change_approvals_v1". Its earlier checks had passed (`job_run`
+   with cap-admin's grant beside the owner, `approved_plan`, `external_use`). The record stayed on D2, and nothing was written.
+6. **`approve` with the word:** DONE, approval version 5 by the admin.
+7. **`apply`:** run `251259411654624`, SUCCESS in 164 s. Checks: `job_run`, `approved_plan` (admin 1, evals 9), `external_use`, `approval`
+   (version 5, 2026-11-29T18:35:26Z, valid to the next day). Stages: core and telemetry `files_only` ("upgrade, plan all skip"); admin
+   deployed the app update; Terraform "nothing to create"; evals 9 updates deployed and re-planned to all skip (30). Then `inputs`
+   reused (`93abb26b…`, `written: false`), the record moved to E (`applied_change: re-up`), and `admin_code` SUCCEEDED
+   (`admin_code_at` 2026-11-29T18:39:17Z): cap-admin now ran E's code, with the change-set pages.
+8. **`state upgraded`: OK. `state runs`: OK** (the Job's direct ACL exactly the owner's IS_OWNER and cap-admin's CAN_MANAGE_RUN: reset_job,
+   approve and apply left it as it was). **The re-plan,** run `156295697900482`: no change anywhere, from the applied inputs.
+
+### Part 2: the change-set loop, from cap-admin's pages
+Austin opened cap-admin's root, then `/change-sets`. Every change set below was drafted by the release's own `changes.py` and uploaded
+to `cap_ops/changes/`, and every button was a click: no widget, no typed word, no notebook.
+1. **`m7-ui`: an input added.** `evals/harbor/envs/prod/prices.yaml`, agy's fitted draft (three models, `claude-sonnet-5`,
+   `claude-sonnet-5-5` and `gpt-6-1-sol`, each `kind: fitted` from this workspace's own billing; no list prices, no other model),
+   checked first with E's own `plain_yaml.problems()` and `gate.load_prices()`.
+   - **Plan** (the button): run `1011711357312519`, SUCCESS in 53 s. Change `add evals/harbor/envs/prod/prices.yaml [prices changed]`;
+     envelope `b5a2d885d6be965ec7105a46d82d0e2e0d10bef8d6ba3825d8faf7e49af3744a`, evals 9 updates (the wheel's new name) and nothing
+     else; card approvable, one approver, no deletes, no access rows.
+   - **Approve** (the button, "Approve envelope b5a2d885d6be"): the page then read "Approved by the admin (you) …; it counts until
+     2026-11-30T18:48Z", with the one-approver note ("no second person reviewed this plan"). **The approval row** (version 6) reads
+     "plan run 1011711357312519, approved in the command center", and its Delta history commit is a **WRITE by the admin**: the insert
+     ran inside AppKit's `asUser`, on the real app (M7 spike a's check).
+   - **Apply** (the button): run `646078630313363`, SUCCESS in 81 s. `approved_plan` matched, `external_use` passed, approval version 6;
+     core, admin and telemetry skipped (nothing to create); evals deployed and re-planned to all skip (30); `inputs` written (digest
+     `fc9f19d6…`, 6 files); the record names `m7-ui`. The page read "m7-ui is applied already".
+   - **`state ui`: OK.** The Job's ACL unchanged.
+2. **`m7-stale`: refused.** Drafted beside `m7-ui` on the same base (inputs `93abb26b…`): `terraform.trace_view_days` `"31"`. After
+   `m7-ui` applied, Austin opened its page and confirmed it read stale, with its buttons off. The page's text for that status is
+   statusOf's: "the install moved since this change was drafted (it's release `27af9f225a01`, inputs `fc9f19d69983`): ask the kit-admin
+   agent to redraft it on the applied inputs" (Austin confirmed the status; the wording here is from the code, not a transcript of his
+   screen).
+3. **`m7-ui-2`: its recovery.** The same edit, redrafted on `m7-ui`'s inputs: base `(27af9f22…, fc9f19d6…)`, tree
+   `(27af9f22…, 45983bf2…)`.
+   - **Plan:** run `1050386920829717`, SUCCESS in 53 s. Envelope `7b9f12cd17dd…`: Terraform 2 updates, `agent_session_costs` and
+     `agent_turns` (the two trace views whose window is `trace_view_days`), and nothing else; card approvable, no deletes.
+   - **Approve:** version 7, "approved in the command center", a WRITE by the admin.
+   - **Apply:** run `601933098709258`, SUCCESS in 76 s. Terraform applied the 2 updates and its final plan said "No changes"; core,
+     admin, telemetry and evals skipped; `inputs` written (digest `45983bf2…`); the record names `m7-ui-2`. `state ui-2`: OK.
+4. **`m7-ui-back`: the edit taken back,** drafted after `m7-ui-2` applied: base `(27af9f22…, 45983bf2…)`, tree `(27af9f22…, fc9f19d6…)`,
+   so the install returns to `m7-ui`'s inputs (M4's plus `prices.yaml`).
+   - **Plan:** run `445229943758136`, SUCCESS in 60 s. Envelope `175d9438fbb3d4af1634622b5d810e0711f380528dcdc07db77f3d364748d399`:
+     Terraform 2 updates, the same two trace views, and nothing else; card approvable, no deletes.
+   - **Approve:** version 8, "approved in the command center", a WRITE by the admin.
+   - **Apply:** run `219035148751182`, SUCCESS in 71 s. Terraform applied the 2 updates and its final plan said "No changes". `inputs`
+     reported digest `fc9f19d6…` with `written: false, reused: true`: it's the same content-addressed folder `m7-ui` wrote, so
+     apply read it back as the tree instead of writing it again. The record names `m7-ui-back`.
+   - **`state ui-back`: OK.** The inputs digest equals `m7-ui`'s, saved by `state ui`.
+5. **The re-plan,** run `324740085203154`: no change anywhere, from the applied inputs. `state runs`: OK.
+6. **Cleanup:** `cap_ops/changes/` `re-up`, `m7-ui`, `m7-stale`, `m7-ui-2` and `m7-ui-back` deleted, each read back as gone.
+
+### Part 4: agy's `files.files` check
+In a scratch app, never cap-admin's; its result, and why its GET and DELETE are inconclusive, are in `m17-spikes.md`, "M7's `files.files`
+in a volume". The app, its service principal, its volume and its schema were deleted, each read back as gone.
+
+### What the proof shows
+- **The bar, met:** an admin planned, approved and applied four change sets from cap-admin's pages (`m7-ui`, `m7-ui-2` and `m7-ui-back` applied; `m7-stale` refused), with no widget and no typed word.
+  The approval is the person's: a WRITE by the admin in the table's Delta history, read back from the workspace.
+- cap-deploy's own checks ran at apply (`approved_plan`, `external_use`, `approval`), and each stage stayed inside the envelope.
+- The app held only `CAN_MANAGE_RUN` on the Job throughout. Bootstrap, remove and approvals-table have no route in the pages.
+- Two guards refused live and cost nothing: apply before approve, and the notebook's self-check on an older tab.
+- **Not shown here:** an upgrade planned from the pages (a live case needs a third release; statusOf's "upgrade" status is covered by
+  the unit tests).
+
+### What stays
+- Approval rows, versions 5 to 8 (append-only).
+- `prices.yaml` applied: the gate's table and cost previews now show `$` for the three fitted models.
+- E's stored release in `cap_ops/releases/`, and the Job on E.
+- The inputs folders `fc9f19d6…` (`m7-ui`'s, and again `m7-ui-back`'s) and `45983bf2…` (`m7-ui-2`'s). The install's current inputs are `fc9f19d6…`.
