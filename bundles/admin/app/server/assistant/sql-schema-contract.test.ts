@@ -863,8 +863,8 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
         }),
     });
 
-    // 3b. Capture v0 cap_ops/releases/config/<env> read_files paths from readInstalledInputsObo.
-    currentSource = 'input-edits.ts:readInstalledInputsObo:v0';
+    // 3b. Capture versioned cap_ops/inputs/<target>/<digest>/config/<target>/coding-agent-config.json read_files path.
+    currentSource = 'input-edits.ts:readInstalledInputsObo';
     await readInstalledInputsObo({
       catalog: TEST_CATALOG,
       target: 'prod',
@@ -872,40 +872,20 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
       apiCall: () =>
         Promise.resolve({
           content: Buffer.from(
-            JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: null }),
+            JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: 'b'.repeat(64) }),
             'utf8'
           ).toString('base64'),
         }),
       runSql: (statement, params) => {
         captured.push({ source: currentSource, statement, params });
         if (statement.includes('kit.yaml')) return Promise.resolve([['catalog: "contract_cat"\n']]);
-        return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
-      },
-      includeKillSwitch: true,
-      requireInputsDigest: false,
-    });
-
-    // 3b. Capture v0 installed-inputs read_files paths (cap_ops/releases/config/prod/...).
-    currentSource = 'input-edits.ts:readInstalledInputsObo(v0)';
-    await readInstalledInputsObo({
-      catalog: TEST_CATALOG,
-      target: 'prod',
-      kitFolder: '/Workspace/Users/admin/kit',
-      requireInputsDigest: false,
-      apiCall: () =>
-        Promise.resolve({
-          content: Buffer.from(
-            JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: null }),
-            'utf8'
-          ).toString('base64'),
-        }),
-      runSql: (statement, params) => {
-        captured.push({ source: currentSource, statement, params });
-        if (statement.includes('kit.yaml')) {
-          return Promise.resolve([['catalog: "contract_cat"\n']]);
+        if (statement.includes('coding-agent-config.json')) {
+          return Promise.resolve([[JSON.stringify({ default_agent: 'CODING_AGENT_CLAUDE_CODE', enabled_agents: [] })]]);
         }
         return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
       },
+      includeKillSwitch: false,
+      includeCodingAgentConfig: true,
     });
 
     // 4. Static coverage check: confirm every IDENTIFIER(:tbl) query in tools.ts and sessions.ts was actually captured,

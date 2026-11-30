@@ -240,8 +240,8 @@ export function DraftProposalCard({
           <ShieldAlert className="size-3.5" />
           <AlertTitle className="text-xs font-semibold">Access-impacting change</AlertTitle>
           <AlertDescription className="text-[11px]">
-            This proposal modifies workspace access settings or model kill-switch rules. Review the red access banner on
-            the plain-language approval card before approving.
+            This proposal modifies workspace access settings. Review the red access banner on the plain-language
+            approval card before approving.
           </AlertDescription>
         </Alert>
       )}

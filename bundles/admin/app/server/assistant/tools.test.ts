@@ -876,6 +876,15 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     // 1. Access-impacting edit on commented kit.yaml -> signs proposal with diffLines, touchesAccess=true, kitYamlHasComments=true
     const okRun = makeEditDeps();
     const okTools = createAssistantTools(okRun.deps);
+    const editToolDef = okTools.find((t) => t.name === 'propose_draft_edit_inputs');
+    expect(editToolDef).toBeDefined();
+    expect(editToolDef!.description).toContain('kit.yaml');
+    expect(editToolDef!.description).toContain('kill-switch.json');
+    expect(editToolDef!.description).toContain('coding-agent-config.json');
+    expect(editToolDef!.description).toContain('client.json');
+    expect(editToolDef!.description).toContain('trace_table');
+    expect(editToolDef!.description).toMatch(/immutable/i);
+
     const okRes = await callTool(okTools, 'propose_draft_edit_inputs', {
       changeId: 'edit-users-1',
       ops: [
@@ -966,5 +975,27 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       expect(String(body.error)).toMatch(tc.pattern);
       expect(proposeSpy, `must not sign confirm token for ${tc.name}`).not.toHaveBeenCalled();
     }
+
+    // 4. PERMISSION_DENIED reading cap_ops/inputs -> surfaces clear READ_VOLUME + approvers group guidance, never signs token
+    const permProposeSpy = vi.fn();
+    const { deps: permDeps } = makeDeps({
+      runSql: () =>
+        Promise.reject(
+          Object.assign(
+            new Error('PERMISSION_DENIED: User does not have READ VOLUME on Volume test_cat.cap_ops.inputs'),
+            { errorCode: 'PERMISSION_DENIED' }
+          )
+        ),
+      proposeDraft: permProposeSpy,
+    });
+    const permRes = await callTool(createAssistantTools(permDeps), 'propose_draft_edit_inputs', {
+      changeId: 'edit-perm-1',
+      ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+    });
+    expect(permRes.isError).toBe(true);
+    const permBody = unwrapUntrusted(permRes, 'propose_draft_edit_inputs');
+    expect(String(permBody.error)).toContain('your account needs READ_VOLUME on test_cat.cap_ops.inputs');
+    expect(String(permBody.error).endsWith('ask to be added to the approvers group')).toBe(true);
+    expect(permProposeSpy).not.toHaveBeenCalled();
   });
 });

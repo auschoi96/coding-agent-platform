@@ -102,12 +102,54 @@ describe('DraftProposalCard (server-rendered diff table, comment-drop notice, an
     expect(normalized).toContain('bob@example.com');
     expect(normalized).toContain('set_model_service_users');
     expect(normalized).toContain('Access-impacting change');
-    expect(normalized).toContain('data-variant="destructive"');
+    expect(normalized).toContain('<span data-variant="destructive">access</span>');
     expect(normalized).toContain(KIT_YAML_COMMENTS_DROP_NOTICE);
     expect(normalized).toContain("kit.yaml's comments will be dropped by this edit");
   });
 
-  it('omits comment-drop notice and access alert when kitYamlHasComments=false and touchesAccess=false', () => {
+  it('renders the per-row "access" badge only on access-impacting diff rows and omits it on non-access rows', () => {
+    const html = renderCard({
+      proposalToken: 'tok.mixed',
+      action: 'edit_inputs',
+      changeId: 'edit-mixed-1',
+      summary: "Edit kit.yaml (2 changes) in change set 'edit-mixed-1'",
+      touchesAccess: true,
+      params: { changeId: 'edit-mixed-1', files: ['kit.yaml'], opCount: 2 },
+      diffLines: [
+        {
+          file: 'kit.yaml',
+          path: 'terraform.model_service_users',
+          op: 'add_unique',
+          oldValue: ['alice@example.com'],
+          newValue: ['alice@example.com', 'bob@example.com'],
+          accessImpact: true,
+        },
+        {
+          file: 'kit.yaml',
+          path: 'terraform.trace_view_days',
+          op: 'set',
+          oldValue: 30,
+          newValue: 60,
+          accessImpact: false,
+        },
+      ],
+      kitYamlHasComments: false,
+      installedDigest: 'b'.repeat(64),
+      baseRelease: 'a'.repeat(64),
+      expiresAt: '2026-11-30T01:00:00Z',
+    });
+
+    const normalized = html.replace(/&#x27;/g, "'").replace(/&#39;/g, "'");
+    const badgeMatches = normalized.match(/<span data-variant="destructive">access<\/span>/g) ?? [];
+    expect(badgeMatches).toHaveLength(1);
+    const rows = normalized.split('<tr');
+    const accessRow = rows.find((r) => r.includes('terraform.model_service_users')) ?? '';
+    const nonAccessRow = rows.find((r) => r.includes('terraform.trace_view_days')) ?? '';
+    expect(accessRow).toContain('<span data-variant="destructive">access</span>');
+    expect(nonAccessRow).not.toContain('<span data-variant="destructive">access</span>');
+  });
+
+  it('omits comment-drop notice, access alert, and per-row access badge when kitYamlHasComments=false and touchesAccess=false', () => {
     const html = renderCard({
       proposalToken: 'tok.sig2',
       action: 'edit_inputs',
@@ -138,5 +180,6 @@ describe('DraftProposalCard (server-rendered diff table, comment-drop notice, an
     expect(normalized).toContain('60');
     expect(normalized).not.toContain("kit.yaml's comments will be dropped by this edit");
     expect(normalized).not.toContain('Access-impacting change');
+    expect(normalized).not.toContain('<span data-variant="destructive">access</span>');
   });
 });

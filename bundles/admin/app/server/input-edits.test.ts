@@ -4,11 +4,17 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
   ACCESS_KEYS,
+  ADMIN_ONLY_MODEL_SERVICES,
   BUNDLE_IMMUTABLE_KEYS,
+  CODING_AGENT_UPDATE_MASK_KEYS,
+  EDIT_INPUTS_FILES,
+  EDIT_INPUTS_OPS,
   IMMUTABLE_KIT_KEYS,
   InputEditError,
+  KIT_DEFAULT_MODEL_SERVICES,
   MAX_EDITS_BYTES,
   MAX_EDITS_OPS,
+  MAX_PATH_DEPTH,
   applyEditInputsAndDiff,
   applySetHarnessModelsAndDiff,
   detectYamlComments,
@@ -25,6 +31,79 @@ import {
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, '../../../..');
 const DEV_CONFIG_DIR = path.join(REPO_ROOT, 'config/dev');
+const CHANGES_PY_PATH = path.resolve(THIS_DIR, '../../../../ops/cap_kit_ops/changes.py');
+const DRAFT_CHANGE_PY_PATH = path.resolve(THIS_DIR, '../../../../evals/harbor/cap_harbor/draft_change.py');
+
+function parsePythonIntConstant(pySource: string, name: string): number {
+  const re = new RegExp(`^${name}\\s*=\\s*(\\d+)\\b`, 'm');
+  const match = re.exec(pySource);
+  if (!match) {
+    throw new Error(`Python integer constant ${name} not found`);
+  }
+  return Number(match[1]);
+}
+
+function parsePythonStringCollection(pySource: string, name: string): string[] {
+  const assignRe = new RegExp(`^${name}\\s*=\\s*(?:frozenset\\(\\s*\\{|\\(|\\{)`, 'm');
+  const match = assignRe.exec(pySource);
+  if (!match) {
+    throw new Error(`Python collection constant ${name} not found`);
+  }
+  const startIdx = match.index + match[0].indexOf(match[0].includes('{') ? '{' : '(');
+  const openChar = pySource[startIdx];
+  const closeChar = openChar === '{' ? '}' : ')';
+
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  let inComment = false;
+  let current = '';
+  const items: string[] = [];
+
+  for (let i = startIdx; i < pySource.length; i++) {
+    const ch = pySource[i];
+    if (inComment) {
+      if (ch === '\n') inComment = false;
+      continue;
+    }
+    if (quote !== null) {
+      if (escaped) {
+        current += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === quote) {
+        items.push(current);
+        current = '';
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '#') {
+      inComment = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current = '';
+      continue;
+    }
+    if (ch === openChar) {
+      depth += 1;
+    } else if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) {
+        if (items.length === 0) {
+          throw new Error(`Python collection constant ${name} parsed 0 string literals`);
+        }
+        return items;
+      }
+    }
+  }
+  throw new Error(`Unterminated Python collection constant ${name}`);
+}
 
 const SAMPLE_RELEASE = 'a'.repeat(64);
 const SAMPLE_DIGEST = 'b'.repeat(64);
@@ -194,7 +273,6 @@ describe('OBO installed inputs reader (readInstalledInputsObo)', () => {
       kitFolder: '/Workspace/Users/sp/kit',
       apiCall,
       runSql,
-      requireInputsDigest: true,
     });
 
     expect(snap.baseRelease).toBe(SAMPLE_RELEASE);
@@ -206,46 +284,120 @@ describe('OBO installed inputs reader (readInstalledInputsObo)', () => {
     ]);
   });
 
-  it('supports v0 releases path when requireInputsDigest is false and refuses with 409 when requireInputsDigest is true', async () => {
-    expect(installedInputFilePath('cap_cat', 'prod', '', 'kit.yaml')).toBe(
-      '/Volumes/cap_cat/cap_ops/releases/config/prod/kit.yaml'
+  it('refuses missing or malformed inputs_digest with 409 (no dead v0 cap_ops/releases fallback)', async () => {
+    expect(() => installedInputFilePath('cap_cat', 'prod', '', 'kit.yaml')).toThrow(
+      /not a valid 64-character SHA-256 digest/i
+    );
+    expect(() => installedInputFilePath('cap_cat', 'prod', 'not-sha256', 'kit.yaml')).toThrow(
+      /not a valid 64-character SHA-256 digest/i
     );
 
-    const apiCall = vi.fn().mockResolvedValue({
+    const runSql = vi.fn();
+    for (const badDigest of [null, '']) {
+      const apiCall = vi.fn().mockResolvedValue({
+        content: Buffer.from(
+          JSON.stringify({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: badDigest }),
+          'utf8'
+        ).toString('base64'),
+      });
+      const v0Err = await readInstalledInputsObo({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/Users/sp/kit',
+        apiCall,
+        runSql,
+      }).catch((e: unknown) => e);
+      expect(v0Err).toMatchObject({ status: 409 });
+      expect((v0Err as Error).message).toMatch(/no inputs_digest/i);
+    }
+
+    const malformedApiCall = vi.fn().mockResolvedValue({
       content: Buffer.from(
-        JSON.stringify({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: null }),
+        JSON.stringify({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: 'bad-digest' }),
         'utf8'
       ).toString('base64'),
     });
-    const runSql = vi.fn((stmt: string) => {
-      if (stmt.includes('/kit.yaml')) return Promise.resolve([[SAMPLE_KIT_YAML_NO_COMMENTS]]);
-      if (stmt.includes('/kill-switch.json')) return Promise.resolve([[SAMPLE_KILL_SWITCH]]);
-      return Promise.resolve([]);
-    });
-
-    const v0Snap = await readInstalledInputsObo({
+    const malformedErr = await readInstalledInputsObo({
       catalog: 'cap_cat',
       target: 'prod',
       kitFolder: '/Workspace/Users/sp/kit',
-      apiCall,
+      apiCall: malformedApiCall,
       runSql,
-      requireInputsDigest: false,
-    });
-    expect(v0Snap.installedDigest).toBe('');
-    expect(runSql).toHaveBeenCalledWith(
-      "SELECT value FROM read_files('/Volumes/cap_cat/cap_ops/releases/config/prod/kit.yaml', format => 'text', wholeText => true) LIMIT 1"
-    );
-
-    const v0Err = await readInstalledInputsObo({
-      catalog: 'cap_cat',
-      target: 'prod',
-      kitFolder: '/Workspace/Users/sp/kit',
-      apiCall,
-      runSql,
-      requireInputsDigest: true,
     }).catch((e: unknown) => e);
-    expect(v0Err).toMatchObject({ status: 409 });
-    expect((v0Err as Error).message).toMatch(/no inputs_digest/i);
+    expect(malformedErr).toMatchObject({ status: 409 });
+    expect((malformedErr as Error).message).toMatch(/not a valid 64-character SHA-256 digest/i);
+    expect(runSql).not.toHaveBeenCalled();
+  });
+
+  it('surfaces a clean 403 error matching benchmarks.ts READ_VOLUME shape and ending with "ask to be added to the approvers group" on PERMISSION_DENIED', async () => {
+    const apiCall = vi.fn().mockResolvedValue({
+      content: Buffer.from(
+        JSON.stringify({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: SAMPLE_DIGEST }),
+        'utf8'
+      ).toString('base64'),
+    });
+    const permErrors = [
+      Object.assign(new Error('User does not have READ VOLUME on Volume cap_cat.cap_ops.inputs'), {
+        errorCode: 'PERMISSION_DENIED',
+      }),
+      new Error('INSUFFICIENT_PERMISSIONS: User does not have READ FILES on Volume cap_cat.cap_ops.inputs'),
+    ];
+    for (const permErr of permErrors) {
+      const runSql = vi.fn().mockRejectedValue(permErr);
+      const caught = await readInstalledInputsObo({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/Users/sp/kit',
+        apiCall,
+        runSql,
+      }).catch((e: unknown) => e);
+      expect(caught).toBeInstanceOf(InputEditError);
+      expect((caught as InputEditError).status).toBe(403);
+      expect((caught as Error).message).toContain(
+        'Permission denied reading config/prod/kit.yaml: your account needs READ_VOLUME on cap_cat.cap_ops.inputs'
+      );
+      expect((caught as Error).message.endsWith('ask to be added to the approvers group')).toBe(true);
+      expect((caught as InputEditError).nextAction).toMatch(/approvers group/i);
+    }
+  });
+});
+
+describe('Contract parity against ops/cap_kit_ops/changes.py and evals/harbor/cap_harbor/draft_change.py', () => {
+  it('matches IMMUTABLE, BUNDLE_IMMUTABLE, ACCESS_KEYS in changes.py and caps/files/update_mask in draft_change.py byte-for-byte', () => {
+    const changesPy = fs.readFileSync(CHANGES_PY_PATH, 'utf8');
+    const draftChangePy = fs.readFileSync(DRAFT_CHANGE_PY_PATH, 'utf8');
+
+    const pyImmutable = parsePythonStringCollection(changesPy, 'IMMUTABLE');
+    const pyBundleImmutable = parsePythonStringCollection(changesPy, 'BUNDLE_IMMUTABLE');
+    const pyAccessKeys = parsePythonStringCollection(changesPy, 'ACCESS_KEYS');
+
+    expect([...IMMUTABLE_KIT_KEYS].sort()).toEqual([...pyImmutable].sort());
+    expect([...BUNDLE_IMMUTABLE_KEYS].sort()).toEqual([...pyBundleImmutable].sort());
+    expect([...ACCESS_KEYS].sort()).toEqual([...pyAccessKeys].sort());
+
+    const pyMaxBytes = parsePythonIntConstant(draftChangePy, 'MAX_EDITS_BYTES');
+    const pyMaxOps = parsePythonIntConstant(draftChangePy, 'MAX_EDITS_OPS');
+    const pyMaxDepth = parsePythonIntConstant(draftChangePy, 'MAX_PATH_DEPTH');
+    const pyAllowedFiles = parsePythonStringCollection(draftChangePy, 'EDIT_INPUTS_FILES');
+    const pyAllowedOps = parsePythonStringCollection(draftChangePy, 'EDIT_INPUTS_OPS');
+    const pyUpdateMaskKeys = parsePythonStringCollection(draftChangePy, 'CODING_AGENT_UPDATE_MASK_KEYS');
+    const pyDefaultModelServices = parsePythonStringCollection(draftChangePy, 'KIT_DEFAULT_MODEL_SERVICES');
+    const pyAdminOnlyServices = parsePythonStringCollection(draftChangePy, 'ADMIN_ONLY_MODEL_SERVICES');
+
+    expect(MAX_EDITS_BYTES).toBe(8192);
+    expect(MAX_EDITS_BYTES).toBe(pyMaxBytes);
+    expect(MAX_EDITS_OPS).toBe(50);
+    expect(MAX_EDITS_OPS).toBe(pyMaxOps);
+    expect(MAX_PATH_DEPTH).toBe(pyMaxDepth);
+    expect([...EDIT_INPUTS_FILES]).toEqual(pyAllowedFiles);
+    expect([...EDIT_INPUTS_OPS]).toEqual(pyAllowedOps);
+    expect(pyUpdateMaskKeys).toHaveLength(5);
+    expect([...CODING_AGENT_UPDATE_MASK_KEYS].sort()).toEqual([...pyUpdateMaskKeys].sort());
+    expect([...KIT_DEFAULT_MODEL_SERVICES].sort()).toEqual([...pyDefaultModelServices].sort());
+    expect([...ADMIN_ONLY_MODEL_SERVICES].sort()).toEqual([...pyAdminOnlyServices].sort());
+
+    // Prove parser detects drift if a key is added or removed in Python source
+    expect(parsePythonStringCollection('ACCESS_KEYS = ("a", "b")\n', 'ACCESS_KEYS')).toEqual(['a', 'b']);
   });
 });
 
@@ -283,11 +435,11 @@ describe('applyEditInputsAndDiff (L1a parity, diff computation, and security ref
       accessImpact: true,
     });
 
-    // Kill-switch-only edit -> touchesAccess=true, kitYamlHasComments=false (kit.yaml not modified!)
+    // Kill-switch-only edit -> touchesAccess=false (matches changes.py ACCESS_KEYS), kitYamlHasComments=false (kit.yaml not modified!)
     const killEdit = applyEditInputsAndDiff(snap, [
       { file: 'kill-switch.json', op: 'add_unique', path: ['killed_model_services'], value: 'coding_fast' },
     ]);
-    expect(killEdit.touchesAccess).toBe(true);
+    expect(killEdit.touchesAccess).toBe(false);
     expect(killEdit.kitChanged).toBe(false);
     expect(killEdit.killSwitchChanged).toBe(true);
     expect(killEdit.kitYamlHasComments).toBe(false);
@@ -298,7 +450,7 @@ describe('applyEditInputsAndDiff (L1a parity, diff computation, and security ref
         op: 'add_unique',
         oldValue: [],
         newValue: ['coding_fast'],
-        accessImpact: true,
+        accessImpact: false,
       },
     ]);
 
@@ -309,10 +461,11 @@ describe('applyEditInputsAndDiff (L1a parity, diff computation, and security ref
     const restoreEdit = applyEditInputsAndDiff(killedSnap, [
       { file: 'kill-switch.json', op: 'remove', path: ['killed_model_services'], value: 'coding_fast' },
     ]);
+    expect(restoreEdit.touchesAccess).toBe(false);
     expect(restoreEdit.diffLines[0]).toMatchObject({
       oldValue: ['coding_fast', 'cap_assistant'],
       newValue: ['cap_assistant'],
-      accessImpact: true,
+      accessImpact: false,
     });
 
     // Comment-free kit.yaml -> kitYamlHasComments=false
@@ -329,9 +482,12 @@ describe('applyEditInputsAndDiff (L1a parity, diff computation, and security ref
     expect(delEdit.diffLines[0]).toMatchObject({ oldValue: 30, newValue: null, accessImpact: false });
   });
 
-  it('flags every ACCESS_KEYS path (and nested grant_policies) and kill-switch.json as access-impacting', () => {
-    expect(isAccessImpactingPath('kill-switch.json', ['killed_model_services'])).toBe(true);
-    for (const key of ACCESS_KEYS) {
+  it('flags every real changes.py ACCESS_KEYS path (and nested grant_policies) as access-impacting, and does NOT flag kill-switch.json', () => {
+    const changesPy = fs.readFileSync(CHANGES_PY_PATH, 'utf8');
+    const pyAccessKeys = parsePythonStringCollection(changesPy, 'ACCESS_KEYS');
+
+    expect(isAccessImpactingPath('kill-switch.json', ['killed_model_services'])).toBe(false);
+    for (const key of pyAccessKeys) {
       expect(isAccessImpactingPath('kit.yaml', key.split('.')), `expected ${key} to be access-impacting`).toBe(true);
     }
     expect(isAccessImpactingPath('kit.yaml', ['terraform', 'grant_policies', 'devs', 'to_principals'])).toBe(true);
@@ -357,8 +513,11 @@ describe('applyEditInputsAndDiff (L1a parity, diff computation, and security ref
     ).toThrow(/edit_inputs allows only kit\.yaml and kill-switch\.json/);
   });
 
-  it('hard refuses terraform.trace_table, every IMMUTABLE key, and every BUNDLE_IMMUTABLE key', () => {
+  it('hard refuses terraform.trace_table, every real changes.py IMMUTABLE key, and every real changes.py BUNDLE_IMMUTABLE key', () => {
     const snap = makeSnapshot();
+    const changesPy = fs.readFileSync(CHANGES_PY_PATH, 'utf8');
+    const pyImmutable = parsePythonStringCollection(changesPy, 'IMMUTABLE');
+    const pyBundleImmutable = parsePythonStringCollection(changesPy, 'BUNDLE_IMMUTABLE');
 
     expect(() =>
       applyEditInputsAndDiff(snap, [
@@ -370,14 +529,14 @@ describe('applyEditInputsAndDiff (L1a parity, diff computation, and security ref
       applyEditInputsAndDiff(snap, [{ file: 'kit.yaml', op: 'delete', path: ['terraform', 'trace_table'] }])
     ).toThrow(/terraform\.trace_table cannot be edited/);
 
-    for (const key of IMMUTABLE_KIT_KEYS) {
+    for (const key of pyImmutable) {
       expect(
         () => applyEditInputsAndDiff(snap, [{ file: 'kit.yaml', op: 'set', path: [key], value: 'new-value' }]),
         `expected immutable top-level key ${key} to be refused`
       ).toThrow(/immutable/i);
     }
 
-    for (const key of BUNDLE_IMMUTABLE_KEYS) {
+    for (const key of pyBundleImmutable) {
       expect(
         () =>
           applyEditInputsAndDiff(snap, [
@@ -385,6 +544,27 @@ describe('applyEditInputsAndDiff (L1a parity, diff computation, and security ref
           ]),
         `expected BUNDLE_IMMUTABLE key bundles.evals.${key} to be refused`
       ).toThrow(/immutable/i);
+    }
+  });
+
+  it('hard refuses __proto__, constructor, and prototype path segments in parseEditInputsJson and applyEditInputsAndDiff', () => {
+    const snap = makeSnapshot();
+    const badPaths = [
+      ['terraform', '__proto__', 'polluted'],
+      ['model_labels', '__proto__'],
+      ['model_labels', 'constructor'],
+      ['model_labels', 'prototype'],
+      ['bundles', 'evals', '__proto__'],
+    ];
+    for (const badPath of badPaths) {
+      const rawJson = JSON.stringify([{ file: 'kit.yaml', op: 'set', path: badPath, value: 'polluted' }]);
+      expect(() => parseEditInputsJson(rawJson), `expected parseEditInputsJson to refuse ${badPath.join('.')}`).toThrow(
+        /path\[\d+\] must be a non-empty plain string key/
+      );
+      expect(
+        () => applyEditInputsAndDiff(snap, [{ file: 'kit.yaml', op: 'set', path: badPath, value: 'polluted' }]),
+        `expected applyEditInputsAndDiff to refuse ${badPath.join('.')}`
+      ).toThrow(/path\[\d+\] must be a non-empty plain string key/);
     }
   });
 

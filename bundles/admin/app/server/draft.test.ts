@@ -1020,13 +1020,14 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
     ].join('\n');
     const killSwitch = JSON.stringify({ killed_model_services: [] });
 
+    let currentRelease: string = release;
     let currentDigest: string | null = digest;
     const runNowPayloads: Array<Record<string, unknown>> = [];
     const apiCall = vi.fn((method: string, pathArg: string, _q?: Record<string, string>, payload?: unknown) => {
       if (pathArg === '/api/2.0/workspace/export') {
         return Promise.resolve({
           content: Buffer.from(
-            JSON.stringify({ release, status: 'finished', inputs_digest: currentDigest }),
+            JSON.stringify({ release: currentRelease, status: 'finished', inputs_digest: currentDigest }),
             'utf8'
           ).toString('base64'),
         });
@@ -1135,6 +1136,56 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
     expect(driftErr).toMatchObject({ status: 409 });
     expect((driftErr as Error).message).toMatch(/changed since this draft was proposed/i);
     expect(runNowPayloads).toHaveLength(2);
+
+    // 3b. Base-release drift on upgrade with identical inputs_digest -> HTTP 409, never calls jobs/run-now (kills D2)
+    currentDigest = digest;
+    currentRelease = 'd'.repeat(64);
+    const relDriftEditErr = await launcher
+      .launchEditInputs(fakeReq, asUser, {
+        changeId: 'edit-rel-drift',
+        editsJson: prepared.editsJson,
+        note: '',
+        expectedInstalledDigest: digest,
+        expectedBaseRelease: release,
+      })
+      .catch((e: unknown) => e);
+    expect(relDriftEditErr).toMatchObject({ status: 409 });
+    expect((relDriftEditErr as Error).message).toMatch(/installed release changed since this draft was proposed/i);
+    const relDriftHarnessErr = await launcher
+      .launchSetHarnessModels(fakeReq, asUser, {
+        changeId: 'harness-rel-drift',
+        editsJson: harnessJson,
+        note: '',
+        expectedInstalledDigest: digest,
+        expectedBaseRelease: release,
+      })
+      .catch((e: unknown) => e);
+    expect(relDriftHarnessErr).toMatchObject({ status: 409 });
+    expect((relDriftHarnessErr as Error).message).toMatch(/installed release changed since this draft was proposed/i);
+    expect(runNowPayloads).toHaveLength(2);
+    currentRelease = release;
+
+    // 3c. PERMISSION_DENIED reading cap_ops/inputs -> HTTP 403 (not 500) ending with "ask to be added to the approvers group"
+    const permErr = await prepareEditInputsDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/Users/sp/kit',
+      apiCall,
+      runSql: () =>
+        Promise.reject(
+          Object.assign(
+            new Error('PERMISSION_DENIED: User does not have READ VOLUME on Volume cap_cat.cap_ops.inputs'),
+            {
+              errorCode: 'PERMISSION_DENIED',
+            }
+          )
+        ),
+      changeId: 'edit-perm-denied',
+      ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+    }).catch((e: unknown) => e);
+    expect(permErr).toMatchObject({ status: 403 });
+    expect((permErr as Error).message).toContain('your account needs READ_VOLUME on cap_cat.cap_ops.inputs');
+    expect((permErr as Error).message.endsWith('ask to be added to the approvers group')).toBe(true);
 
     // 4. Empty/null inputs_digest -> HTTP 409 early refusal, never calls jobs/run-now
     currentDigest = null;

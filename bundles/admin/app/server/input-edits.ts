@@ -18,7 +18,6 @@ import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
   installRecordPath,
-  nextActionForPermission,
   readInstallRecord,
   type ApiCall,
   type SqlRunner,
@@ -1054,13 +1053,10 @@ export function installedInputFilePath(
   if (!INSTALLED_INPUT_FILES.includes(file)) {
     throw new InputEditError(`disallowed installed input file ${JSON.stringify(file)}`, 400);
   }
-  if (installedDigest) {
-    if (!SHA256_RE.test(installedDigest)) {
-      throw new InputEditError('install record inputs_digest is not a valid 64-character SHA-256 digest', 409);
-    }
-    return `/Volumes/${catalog}/cap_ops/inputs/${target}/${installedDigest}/config/${target}/${file}`;
+  if (!SHA256_RE.test(installedDigest)) {
+    throw new InputEditError('install record inputs_digest is not a valid 64-character SHA-256 digest', 409);
   }
-  return `/Volumes/${catalog}/cap_ops/releases/config/${target}/${file}`;
+  return `/Volumes/${catalog}/cap_ops/inputs/${target}/${installedDigest}/config/${target}/${file}`;
 }
 
 export interface ReadInstalledInputsOptions {
@@ -1071,7 +1067,6 @@ export interface ReadInstalledInputsOptions {
   runSql: SqlRunner;
   includeKillSwitch?: boolean;
   includeCodingAgentConfig?: boolean;
-  requireInputsDigest?: boolean;
 }
 
 /**
@@ -1111,27 +1106,24 @@ export async function readInstalledInputsObo(opts: ReadInstalledInputsOptions): 
   }
 
   const rawDigest = recRes.record.inputsDigest;
-  let installedDigest = '';
-  if (rawDigest !== null && rawDigest !== '') {
-    if (!SHA256_RE.test(rawDigest)) {
-      throw new InputEditError(
-        'install record inputs_digest is not a valid 64-character SHA-256 digest',
-        409,
-        `Inspect ${installRecordPath(opts.kitFolder)} before editing inputs.`
-      );
-    }
-    installedDigest = rawDigest;
-  } else if (opts.requireInputsDigest) {
+  if (rawDigest === null || rawDigest === '') {
     throw new InputEditError(
       'install record has no inputs_digest (version 0 install): input-edit change sets require a recorded inputs_digest',
       409,
       'Upgrade or re-apply this environment so .cap-deploy/install.json records inputs_digest, then retry.'
     );
   }
+  if (!SHA256_RE.test(rawDigest)) {
+    throw new InputEditError(
+      'install record inputs_digest is not a valid 64-character SHA-256 digest',
+      409,
+      `Inspect ${installRecordPath(opts.kitFolder)} before editing inputs.`
+    );
+  }
+  const installedDigest = rawDigest;
 
   const readFileText = async (file: InstalledInputFile): Promise<string> => {
     const volPath = installedInputFilePath(opts.catalog, opts.target, installedDigest, file);
-    const volName = installedDigest ? 'inputs' : 'releases';
     let rows: string[][];
     try {
       rows = await opts.runSql(
@@ -1141,16 +1133,16 @@ export async function readInstalledInputsObo(opts: ReadInstalledInputsOptions): 
       const kind = classifyDatabricksError(e);
       if (kind === 'permission_denied') {
         throw new InputEditError(
-          `permission denied reading installed config/${opts.target}/${file}: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.${volName}`,
+          `Permission denied reading config/${opts.target}/${file}: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs — ask to be added to the approvers group`,
           403,
-          nextActionForPermission(e, { catalog: opts.catalog, kitFolder: opts.kitFolder })
+          `Ask a workspace admin to add your account to the approvers group (grants READ_VOLUME on ${opts.catalog}.cap_ops.inputs and USE_SCHEMA on ${opts.catalog}.cap_ops).`
         );
       }
       if (kind === 'not_found') {
         throw new InputEditError(
           `installed config/${opts.target}/${file} was not found at ${volPath}`,
           404,
-          `Verify that ${opts.catalog}.cap_ops.${volName} contains config/${opts.target}/${file} for the active install.`
+          `Verify that ${opts.catalog}.cap_ops.inputs contains config/${opts.target}/${file} for the active install.`
         );
       }
       throw e;
@@ -1160,7 +1152,7 @@ export async function readInstalledInputsObo(opts: ReadInstalledInputsOptions): 
       throw new InputEditError(
         `installed config/${opts.target}/${file} was empty or unreadable at ${volPath}`,
         404,
-        `Verify that ${opts.catalog}.cap_ops.${volName} contains config/${opts.target}/${file}.`
+        `Verify that ${opts.catalog}.cap_ops.inputs contains config/${opts.target}/${file}.`
       );
     }
     return raw;
@@ -1212,7 +1204,6 @@ export async function readInstalledInputsObo(opts: ReadInstalledInputsOptions): 
 // ---- Access-impact classification ----
 
 export function isAccessImpactingPath(file: string, path: readonly string[]): boolean {
-  if (file === 'kill-switch.json') return true;
   if (file !== 'kit.yaml') return false;
   const dot = path.join('.');
   if (ACCESS_KEYS.has(dot)) return true;

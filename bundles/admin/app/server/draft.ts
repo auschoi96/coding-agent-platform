@@ -528,7 +528,6 @@ export async function prepareEditInputsDraft(opts: {
       runSql: opts.runSql,
       includeKillSwitch: true,
       includeCodingAgentConfig: false,
-      requireInputsDigest: true,
     });
   } catch (e) {
     if (e instanceof InputEditError) {
@@ -604,7 +603,6 @@ export async function prepareSetHarnessModelsDraft(opts: {
       runSql: opts.runSql,
       includeKillSwitch: false,
       includeCodingAgentConfig: true,
-      requireInputsDigest: true,
     });
   } catch (e) {
     if (e instanceof InputEditError) {

@@ -1299,10 +1299,15 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     });
   });
 
-  it('buildAssistantSystemPrompt explicitly states the baseline promotion eligibility rule', () => {
+  it('buildAssistantSystemPrompt explicitly states the baseline promotion eligibility rule and input-edits boundaries', () => {
     const prompt = buildAssistantSystemPrompt(ENV);
     expect(prompt).toMatch(/propose_draft_promote_baseline/);
-    expect(prompt).toMatch(/propose_draft_edit_inputs/);
+    expect(prompt).toContain('propose_draft_edit_inputs');
+    expect(prompt).toContain('edits ONLY installed `kit.yaml` and `kill-switch.json`');
+    expect(prompt).toContain('coding-agent-config.json');
+    expect(prompt).toContain('client.json');
+    expect(prompt).toContain('trace_table');
+    expect(prompt).toMatch(/immutable/i);
     expect(prompt).toContain('card.verdict');
     expect(prompt).toContain('not_tested');
     expect(prompt).toMatch(
@@ -1317,10 +1322,11 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     expect(prompt).toMatch(/cap-draft-change refuses ineligible runs/i);
   });
 
-  it('wires confirm-draft end-to-end for edit_inputs & set_harness_models and refuses with 409 on OBO installedDigest drift', async () => {
+  it('wires confirm-draft end-to-end for edit_inputs & set_harness_models and refuses with 409 on OBO baseRelease or installedDigest drift', async () => {
     const store = new DraftConfirmStore();
     const runNowPayloads: Array<Record<string, unknown>> = [];
     const baseRelease = 'a'.repeat(64);
+    let currentRelease = baseRelease;
     let currentInputsDigest: string | null = 'b'.repeat(64);
 
     const { invoke } = makeTestApp({
@@ -1331,7 +1337,7 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
             content: Buffer.from(
               JSON.stringify({
                 environment: 'prod',
-                release: baseRelease,
+                release: currentRelease,
                 status: 'finished',
                 inputs_digest: currentInputsDigest,
               }),
@@ -1363,7 +1369,7 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
       action: 'edit_inputs',
       changeId: 'kill-fast-1',
       summary: 'Kill coding_fast',
-      touchesAccess: true,
+      touchesAccess: false,
       params: { changeId: 'kill-fast-1', note: 'Incident mitigation' },
       editsJson,
       installedDigest: 'b'.repeat(64),
@@ -1375,13 +1381,25 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
           op: 'add_unique',
           oldValue: [],
           newValue: ['coding_fast'],
-          accessImpact: true,
+          accessImpact: false,
         },
       ],
       kitYamlHasComments: false,
     });
 
-    // 1. Another change applied in the meantime -> installedDigest drifted -> 409 and ZERO jobs/run-now calls
+    // 1a. Upgrade changed install.json release while keeping inputs_digest identical -> 409 and ZERO jobs/run-now calls
+    currentRelease = 'd'.repeat(64);
+    currentInputsDigest = 'b'.repeat(64);
+    const releaseDrifted = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: editProposal.proposalToken },
+    });
+    expect(releaseDrifted.status).toBe(409);
+    expect(String(releaseDrifted.body.error)).toMatch(/installed release changed since this draft was proposed/i);
+    expect(runNowPayloads).toHaveLength(0);
+
+    // 1b. Another change applied in the meantime -> installedDigest drifted -> 409 and ZERO jobs/run-now calls
+    currentRelease = baseRelease;
     currentInputsDigest = 'c'.repeat(64);
     const drifted = await invoke('POST', '/api/cc/assistant/confirm-draft', {
       headers: { 'x-forwarded-email': 'alice@example.com' },
