@@ -1267,6 +1267,11 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
   it('buildAssistantSystemPrompt explicitly states the baseline promotion eligibility rule', () => {
     const prompt = buildAssistantSystemPrompt(ENV);
     expect(prompt).toMatch(/propose_draft_promote_baseline/);
+    expect(prompt).toContain('card.verdict');
+    expect(prompt).toContain('not_tested');
+    expect(prompt).toMatch(
+      /check the card verdict \(labels card\.verdict \/ card\.broken, plus legacy verdict = incomplete\)/i
+    );
     expect(prompt).toMatch(/card\.verdict/i);
     expect(prompt).toMatch(/card\.broken/i);
     expect(prompt).toMatch(/incomplete/i);

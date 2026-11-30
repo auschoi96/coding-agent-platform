@@ -655,6 +655,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     const integritySql = firstBaselineSql.find((s) => s.includes('count_if')) ?? '';
     expect(integritySql).toContain("count_if(verdict = 'hack')");
     expect(integritySql).toContain('PARTITION BY trial_id ORDER BY scanned_at DESC');
+    expect(integritySql).toMatch(/\bWHERE\s+rn\s*=\s*1\b/i);
     expect(integritySql).not.toMatch(/LIMIT\s+200/i);
 
     // Real-shaped Worse run (legacy verdict='regression', card.verdict='worse', card.broken='no', zero hacks) IS eligible.
@@ -738,6 +739,32 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(permDeniedDeps.proposals).toHaveLength(0);
     const permBody = unwrapUntrusted(permRes, 'propose_draft_promote_baseline');
     expect(String(permBody.error)).toMatch(/PERMISSION_DENIED/i);
+
+    // Non-finite or negative hack_count values must fail closed without signing a proposal.
+    for (const badHackCount of ['abc', '-1']) {
+      const badCountDeps = makeDeps({
+        runSql: vi.fn<AssistantToolDeps['runSql']>((_stmt, params) => {
+          if (params?.tbl?.includes('harbor_gate_results')) {
+            return Promise.resolve([['job-123', 'no_detectable_change', 'safe', 'no']]);
+          }
+          if (params?.tbl?.includes('harbor_integrity')) {
+            return Promise.resolve([[badHackCount]]);
+          }
+          return Promise.resolve([]);
+        }),
+      });
+      const badCountTools = createAssistantTools(badCountDeps.deps);
+      const badCountRes = await callTool(badCountTools, 'propose_draft_promote_baseline', {
+        changeId: 'chg-promo-bad-count',
+        runId: 'job-123',
+        acceptedOn: '2026-11-30',
+        reason: 'Should fail closed on invalid hack_count',
+      });
+      expect(badCountRes.isError, `expected failure for hack_count=${badHackCount}`).toBe(true);
+      expect(badCountDeps.proposals).toHaveLength(0);
+      const badCountBody = unwrapUntrusted(badCountRes, 'propose_draft_promote_baseline');
+      expect(String(badCountBody.error)).toContain('Unexpected integrity hack count');
+    }
   });
 
   it('refuses invalid changeId and safe-id inputs before any SQL or read_files call', async () => {
