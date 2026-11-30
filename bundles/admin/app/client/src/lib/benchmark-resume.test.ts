@@ -71,7 +71,11 @@ describe('sanitizers', () => {
   it('validates exampleId/genId strictly and rejects path traversal', () => {
     expect(sanitizeId('ex-fix-sql-nulls')).toBe('ex-fix-sql-nulls');
     expect(sanitizeId('gen_123.v1')).toBe('gen_123.v1');
+    expect(sanitizeId('abc-1.2_x')).toBe('abc-1.2_x');
+    expect(sanitizeId('a'.repeat(64))).toBe('a'.repeat(64));
+    expect(sanitizeId('a'.repeat(65))).toBeUndefined();
     expect(sanitizeId('..')).toBeUndefined();
+    expect(sanitizeId('a..b')).toBeUndefined();
     expect(sanitizeId('.')).toBeUndefined();
     expect(sanitizeId('../etc/passwd')).toBeUndefined();
     expect(sanitizeId('ex/nested')).toBeUndefined();
