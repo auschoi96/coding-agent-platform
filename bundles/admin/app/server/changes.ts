@@ -542,11 +542,6 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
         const why = "your user identity couldn't be read: sign in again";
         throw new Refused(why, 403, nextActionForReason(why));
       }
-      if (d.plan?.approvers && !d.plan.approvers.includes(d.user)) {
-        const why =
-          "you aren't a direct member of the approvers group as the plan run read it: only an approver may plan this change";
-        throw new Refused(why, 403, nextActionForReason(why));
-      }
       startable(d, 'plan');
       const j = await job();
       return {
@@ -632,16 +627,16 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
         const why = "your user identity couldn't be read: sign in again";
         throw new Refused(why, 403, nextActionForReason(why));
       }
+      if (d.plan && d.plan.approvers === null) {
+        const why = `the plan run couldn't read the approvers (${d.plan.approversProblem ?? 'no reason given'}): apply it in the notebook`;
+        throw new Refused(why, 403, nextActionForReason(why));
+      }
       if (d.plan?.approvers && !d.plan.approvers.includes(d.user)) {
         const why =
           "you aren't a direct member of the approvers group as the plan run read it: only an approver may apply this change";
         throw new Refused(why, 403, nextActionForReason(why));
       }
       startable(d, 'apply');
-      if (!d.plan?.approvers || !d.plan.approvers.includes(d.user)) {
-        const why = `the plan run couldn't read the approvers (${d.plan?.approversProblem ?? 'no reason given'}): apply it in the notebook`;
-        throw new Refused(why, 403, nextActionForReason(why));
-      }
       const moved = bindingProblem(d.plan, planRun, null);
       if (moved) throw new Refused(moved, 409, nextActionForReason(moved));
       const j = await job();

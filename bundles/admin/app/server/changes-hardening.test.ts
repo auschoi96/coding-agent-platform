@@ -307,7 +307,7 @@ describe('OBO authz & error differentiation in changes.ts', () => {
     expect(res.body.record).toBeNull();
   });
 
-  it('POST /plan refuses non-approver with 403 + nextAction and never starts cap-deploy', async () => {
+  it('POST /plan allows signed-in non-approver and starts cap-deploy', async () => {
     const { runNowCalls } = mockStandardDatabricks({ user: 'viewer@example.invalid' });
     const { invoke } = makeApp();
     const res = await invoke('POST', '/api/cc/change-sets/:id/plan', {
@@ -315,10 +315,36 @@ describe('OBO authz & error differentiation in changes.ts', () => {
       headers: { 'x-cc-action': 'plan' },
       body: {},
     });
+    expect(res.status).toBe(200);
+    expect(res.body.run).toBe(9999);
+    expect(runNowCalls).toHaveLength(1);
+  });
+
+  it('POST /plan refuses null/unauthenticated user with 403 + nextAction and never starts cap-deploy', async () => {
+    const { runNowCalls } = mockStandardDatabricks({ user: null });
+    const { invoke } = makeApp();
+    const res = await invoke('POST', '/api/cc/change-sets/:id/plan', {
+      params: { id: 'chg' },
+      headers: { 'x-cc-action': 'plan' },
+      body: {},
+    });
+    expect(res.status).toBe(403);
+    expect(String(res.body.error)).toMatch(/identity couldn't be read/);
+    expect(String(res.body.nextAction)).toMatch(/Sign out/i);
+    expect(runNowCalls).toHaveLength(0);
+  });
+
+  it('POST /approve refuses non-approver with 403 + nextAction', async () => {
+    mockStandardDatabricks({ user: 'viewer@example.invalid' });
+    const { invoke } = makeApp();
+    const res = await invoke('POST', '/api/cc/change-sets/:id/approve', {
+      params: { id: 'chg' },
+      headers: { 'x-cc-action': 'approve' },
+      body: { plan_run: String(fixture.run_id), sha256: ENVELOPE_SHA },
+    });
     expect(res.status).toBe(403);
     expect(String(res.body.error)).toMatch(/aren't a direct member/);
     expect(String(res.body.nextAction)).toMatch(/cap-approvers/);
-    expect(runNowCalls).toHaveLength(0);
   });
 
   it('POST /apply refuses non-approver with 403 + nextAction even when change is approved', async () => {
@@ -354,7 +380,8 @@ describe('OBO authz & error differentiation in changes.ts', () => {
       headers: { 'x-cc-action': 'apply' },
       body: { plan_run: String(fixture.run_id) },
     });
-    expect(res.status).toBe(409);
+    expect(res.status).toBe(403);
+    expect(String(res.body.error)).toMatch(/couldn't read the approvers/i);
     expect(String(res.body.nextAction)).toMatch(/bootstrap notebook/i);
     expect(runNowCalls).toHaveLength(0);
   });

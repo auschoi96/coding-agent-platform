@@ -36,6 +36,20 @@ describe('RunWatch helpers', () => {
     expect(issues[1].nextAction).toMatch(/Apply again/i);
   });
 
+  it('gives workspace-drift nextAction (without suggesting redraft) when apply goes beyond the approved envelope', () => {
+    const issues = runIssues([
+      {
+        step: 'refused',
+        reason: 'the plan goes beyond the approved envelope (terraform: update preview); plan the change again',
+      },
+    ]);
+    expect(issues).toHaveLength(1);
+    expect(issues[0].kind).toBe('refused');
+    expect(issues[0].nextAction).toMatch(/workspace changed since this plan ran/i);
+    expect(issues[0].nextAction).toMatch(/Run Plan again, approve the new envelope, and retry Apply/i);
+    expect(issues[0].nextAction).not.toMatch(/redraft/i);
+  });
+
   it('keeps RunWatch visible on failure or refused step, and auto-clears only on clean SUCCESS', () => {
     const base: RunResult = {
       run: 101,

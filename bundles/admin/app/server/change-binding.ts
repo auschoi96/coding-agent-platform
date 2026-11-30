@@ -627,12 +627,7 @@ export function statusOf(s: StatusInput): StatusOut {
 
   const approvers = bound.card.approvers;
   const notApprover = approvers !== null && (s.user === null || !approvers.includes(s.user));
-  const planWhy =
-    s.user === null
-      ? "your user identity couldn't be read: sign in again"
-      : notApprover
-        ? "you aren't a direct member of the approvers group as the plan run read it: only an approver may plan this change"
-        : busyWhy;
+  const planWhy = userPlanWhy;
   const approveWhy =
     approvers === null
       ? `the plan run couldn't read the approvers (${bound.card.approvers_problem ?? 'no reason given'}): approve it in the notebook`

@@ -30,6 +30,8 @@ const fixture = JSON.parse(
 
 describe('bindPlanRun, by the shared plan-run cases', () => {
   it('waits the same hours as the notebook', () => {
+    expect(APPROVE_HOURS).toBe(24);
+    expect(FUTURE_MS).toBe(300_000);
     expect(fixture.hours).toBe(APPROVE_HOURS);
   });
   for (const c of fixture.cases) {
@@ -297,12 +299,14 @@ describe('PR-I2b hardening: deadlock recovery, admin_code recovery, approver aut
     expect(at({ record: rec }).status).toBe('applied');
   });
 
-  it('non-approver is refused plan and apply as well as approve', () => {
+  it('non-approver can still plan, but is refused approve and apply; null user is refused plan', () => {
     const approvals = [{ envelopeSha: sha, approver: 'admin@example.invalid', approvedMs: fixture.now_ms - H }];
     const nonApprover = at({ user: 'viewer@example.invalid', approvals });
     expect(nonApprover.status).toBe('approved');
-    expect(nonApprover.can.plan).toMatch(/aren't a direct member/);
+    expect(nonApprover.can.plan).toBeNull();
     expect(nonApprover.can.apply).toMatch(/aren't a direct member/);
+    expect(at({ user: 'viewer@example.invalid' }).can.approve).toMatch(/aren't a direct member/);
+    expect(at({ user: null }).can.plan).toMatch(/identity couldn't be read/);
 
     const blind = {
       ...bound,
@@ -427,7 +431,7 @@ describe('approvals-history.json parity with ops/cap_kit_ops/approvals.py', () =
 
   it('accepts both real Append WRITE shapes (standard + warehouse INSERT) and exact 24h / +300s clock-skew edges', () => {
     for (const shape of [writeShape, warehouseInsertShape]) {
-      for (const msAgo of [24 * H, 0, -FUTURE_MS]) {
+      for (const msAgo of [24 * 3600_000, 0, -300_000]) {
         const entries = [commit(0, historyShapes.creation, { msAgo: 48 * H }), commit(1, shape, { msAgo })];
         const out = evalStatus([{ envelopeSha: sha, rowCommitVersion: '1' }], entries);
         expect(out.status).toBe('approved');
@@ -436,15 +440,15 @@ describe('approvals-history.json parity with ops/cap_kit_ops/approvals.py', () =
     }
   });
 
-  it('rejects expired (24h + 1s) and future-skewed (+360s > FUTURE_MS) approval commits', () => {
-    const expired = [commit(0, historyShapes.creation), commit(1, writeShape, { msAgo: 24 * H + 1000 })];
+  it('rejects expired (24h + 1s) and future-skewed (+301s > 300s) approval commits', () => {
+    const expired = [commit(0, historyShapes.creation), commit(1, writeShape, { msAgo: 24 * 3600_000 + 1000 })];
     // Plan is fresh (1h old), so expired prior approval does not deadlock re-approval and never counts as approved.
     expect(evalStatus([{ envelopeSha: sha, rowCommitVersion: '1' }], expired)).toMatchObject({
       status: 'planned',
       can: { approve: null },
     });
 
-    const future = [commit(0, historyShapes.creation), commit(1, writeShape, { msAgo: -(FUTURE_MS + 60_000) })];
+    const future = [commit(0, historyShapes.creation), commit(1, writeShape, { msAgo: -301_000 })];
     const futureOut = evalStatus([{ envelopeSha: sha, rowCommitVersion: '1' }], future);
     expect(futureOut.status).toBe('planned');
     expect(futureOut.can.apply).toMatch(/approve the latest plan first/);

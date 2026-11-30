@@ -37,6 +37,9 @@ export function nextActionForRunIssue(step: string, reason: string): string {
   if (step === 'admin_code' || /admin_code/i.test(reason)) {
     return 'Click Apply again with the same plan run to resume deploying the command center code.';
   }
+  if (/beyond the approved envelope|outside the envelope|goes beyond/i.test(reason)) {
+    return 'The workspace changed since this plan ran (for example, a preview or resource shifted). Run Plan again, approve the new envelope, and retry Apply.';
+  }
   if (/expired|24 h/i.test(reason)) {
     return 'Run Plan again and approve the new plan because the previous approval expired.';
   }
