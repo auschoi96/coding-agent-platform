@@ -936,5 +936,60 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
     expect(resCanary.status).toBe(200);
     expect(String(resCanary.body.refusedReason)).toMatch(/never a baseline/);
     expect(String(resCanary.body.nextAction)).toMatch(/ineligible as a baseline/i);
+
+    // Job-log permission refusal pins the exact nextAction guidance (kills draft.ts:351 revert mutant)
+    mockDatabricks({
+      runGet: {
+        job_id: DRAFT_JOB_ID,
+        run_id: 9001,
+        status: { state: 'TERMINATED', termination_details: { code: 'FAILED' } },
+        job_parameters: [{ name: 'change_id', value: 'promote-perm' }],
+        tasks: [{ run_id: 9002 }],
+      },
+      runOutput: {
+        logs:
+          JSON.stringify({
+            step: 'refused',
+            ok: false,
+            reason: 'PERMISSION_DENIED: missing WRITE_VOLUME on cap_ops.changes',
+          }) + '\n',
+      },
+    });
+    const resPermLog = await invoke('GET', '/api/cc/draft/runs/:run', { params: { run: '9001' } });
+    expect(resPermLog.status).toBe(200);
+    expect(String(resPermLog.body.nextAction)).toMatch(/not set up in this release yet/i);
+    expect(String(resPermLog.body.nextAction)).toMatch(/cap_ops volume grants/i);
+  });
+
+  it('does not mislabel 500 or timeout errors from run-now as not set up in this release yet', async () => {
+    const { invoke } = makeApp();
+
+    // 500 outage from Databricks Jobs API must stay 502 and surface the real error
+    mockDatabricks({
+      runNowError: Object.assign(new Error('HTTP 500 Internal Server Error: jobs backend unavailable'), {
+        statusCode: 500,
+      }),
+    });
+    const res500 = await invoke('POST', '/api/cc/draft/promote-baseline', {
+      headers: { 'content-type': 'application/json', 'x-cc-action': 'draft-promote' },
+      body: validPromoteBody({ changeId: 'promote-500' }),
+    });
+    expect(res500.status).toBe(502);
+    expect(String(res500.body.error)).toMatch(/jobs backend unavailable/);
+    expect(String(res500.body.error)).not.toMatch(/not set up in this release yet/i);
+    expect(String(res500.body.nextAction)).not.toMatch(/Upgrade/i);
+
+    // Timeout error must also stay 502 and surface the real timeout error
+    mockDatabricks({
+      runNowError: new Error('ETIMEDOUT: socket timed out calling jobs/run-now'),
+    });
+    const resTimeout = await invoke('POST', '/api/cc/draft/promote-baseline', {
+      headers: { 'content-type': 'application/json', 'x-cc-action': 'draft-promote' },
+      body: validPromoteBody({ changeId: 'promote-timeout' }),
+    });
+    expect(resTimeout.status).toBe(502);
+    expect(String(resTimeout.body.error)).toMatch(/ETIMEDOUT: socket timed out/);
+    expect(String(resTimeout.body.error)).not.toMatch(/not set up in this release yet/i);
+    expect(String(resTimeout.body.nextAction)).not.toMatch(/Upgrade/i);
   });
 });

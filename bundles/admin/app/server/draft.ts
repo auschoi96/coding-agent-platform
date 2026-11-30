@@ -344,11 +344,11 @@ function nextActionForDraftRefusal(reason: string): string {
   if (/never a baseline|passed canary|hack trial|judged incomplete|has no trials/i.test(reason)) {
     return 'This eval run is ineligible as a baseline (hacked, canary-passed, incomplete, or missing trials). Select a clean completed eval run instead.';
   }
-  if (/not found|does not exist|missing/i.test(reason)) {
-    return 'Verify the generated artifacts or verified release archive exist in Unity Catalog volumes, then retry.';
-  }
   if (/permission|denied|unauthorized/i.test(reason)) {
     return 'In-app drafting is not set up in this release yet: run the latest release install or upgrade so cap-eval receives cap_ops volume grants, then retry.';
+  }
+  if (/not found|does not exist|missing/i.test(reason)) {
+    return 'Verify the generated artifacts or verified release archive exist in Unity Catalog volumes, then retry.';
   }
   return 'Inspect the cap-draft-change Job run logs, resolve the reported issue, and retry.';
 }
