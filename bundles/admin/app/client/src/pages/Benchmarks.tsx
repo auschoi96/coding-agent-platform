@@ -25,6 +25,7 @@ import {
   FileUp,
   Play,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
@@ -40,6 +41,15 @@ import {
   Stepper,
   type StepperStep,
 } from '@/components/ui';
+import {
+  clearWizardState,
+  readWizardState,
+  resolveResumePlan,
+  writeWizardState,
+  type PersistedWizardState,
+  type ResumePlan,
+  type WizardStep,
+} from '@/lib/benchmark-resume';
 import { ago, count, type Tone, utc } from '@/lib/format';
 import { useJson, useKit } from '@/lib/kit';
 import type {
@@ -58,8 +68,24 @@ import type {
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
 
-type WizardStep = 1 | 2 | 3 | 4 | 5;
 type SourceMode = 'upload' | 'workspace' | 'existing';
+
+function getSafeSessionStorage(): Storage | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
+function getInitialResumePlan(): ResumePlan {
+  if (typeof window === 'undefined') {
+    return { step: 1, resumed: false, action: { kind: 'none' }, banner: null };
+  }
+  const persisted = readWizardState(window.location.search, getSafeSessionStorage());
+  return resolveResumePlan(persisted, []);
+}
 
 function slugify(raw: string): string {
   const cleaned = raw
@@ -91,22 +117,30 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
 
   useEffect(() => {
     let live = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const ctrl = new AbortController();
     const tick = async () => {
       try {
-        const r = await fetch(`/api/cc/benchmarks/runs/${run}`);
+        const r = await fetch(`/api/cc/benchmarks/runs/${run}`, { signal: ctrl.signal });
         const body = (await r.json().catch(() => null)) as (BenchmarkRunStatusResponse & { error?: string }) | null;
         if (!r.ok || !body) throw new Error(body?.error ?? `HTTP ${r.status}`);
-        if (!live) return;
+        if (!live || ctrl.signal.aborted) return;
         setSeen(body);
-        if (ACTIVE_STATES.includes(body.state)) setTimeout(() => void tick(), 4000);
-        else onDone(body);
+        if (ACTIVE_STATES.includes(body.state)) {
+          timer = setTimeout(() => void tick(), 4000);
+        } else {
+          onDone(body);
+        }
       } catch (e) {
-        if (live) setError(e instanceof Error ? e.message : String(e));
+        if (!live || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
+        setError(e instanceof Error ? e.message : String(e));
       }
     };
     void tick();
     return () => {
       live = false;
+      ctrl.abort();
+      if (timer !== null) clearTimeout(timer);
     };
   }, [run, onDone]);
 
@@ -131,7 +165,9 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
 
 export function BenchmarksPage() {
   const kit = useKit();
-  const [step, setStep] = useState<WizardStep>(1);
+  const [initialPlan] = useState<ResumePlan>(() => getInitialResumePlan());
+  const [step, setStep] = useState<WizardStep>(initialPlan.step);
+  const [resumeBanner, setResumeBanner] = useState<string | null>(initialPlan.banner);
   const [refreshTick, setRefreshTick] = useState(0);
   const reload = useCallback(() => setRefreshTick((n) => n + 1), []);
 
@@ -147,7 +183,7 @@ export function BenchmarksPage() {
   const [manualSessionKind, setManualSessionKind] = useState<'agent_turns' | 'session_review'>('agent_turns');
   const [manualSessionId, setManualSessionId] = useState('');
 
-  const [exampleId, setExampleId] = useState(() => `ex-${Date.now().toString(36)}`);
+  const [exampleId, setExampleId] = useState(() => initialPlan.exampleId ?? `ex-${Date.now().toString(36)}`);
   const [label, setLabel] = useState<BenchmarkLabel>('good');
   const [workType, setWorkType] = useState('');
   const [suiteGoal, setSuiteGoal] = useState('');
@@ -155,13 +191,17 @@ export function BenchmarksPage() {
 
   const [intakeBusy, setIntakeBusy] = useState(false);
   const [intakeError, setIntakeError] = useState<string | null>(null);
-  const [intakeRun, setIntakeRun] = useState<number | null>(null);
+  const [intakeRun, setIntakeRun] = useState<number | null>(
+    initialPlan.action.kind === 'poll_intake' ? initialPlan.action.runId : null
+  );
   const [intakeResult, setIntakeResult] = useState<ParsedIntakeSummary | null>(null);
 
   // Step 3 state: cost preview + generate
-  const [primaryExampleId, setPrimaryExampleId] = useState('');
+  const [primaryExampleId, setPrimaryExampleId] = useState(initialPlan.step >= 3 ? (initialPlan.exampleId ?? '') : '');
   const [pairedIds, setPairedIds] = useState<string[]>([]);
-  const [taskSlug, setTaskSlug] = useState('');
+  const [taskSlug, setTaskSlug] = useState(
+    initialPlan.step >= 3 && initialPlan.exampleId ? slugify(`bench-${initialPlan.exampleId}`) : ''
+  );
   const [model, setModel] = useState(() => `anthropic/${kit.catalog}.cap_gateway.coding_default`);
   const [genWorkType, setGenWorkType] = useState('');
   const [genSuiteGoal, setGenSuiteGoal] = useState('');
@@ -174,12 +214,22 @@ export function BenchmarksPage() {
   const [costConfirmed, setCostConfirmed] = useState(false);
   const [genBusy, setGenBusy] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
-  const [genRun, setGenRun] = useState<number | null>(null);
+  const [genRun, setGenRun] = useState<number | null>(
+    initialPlan.action.kind === 'poll_generate' ? initialPlan.action.runId : null
+  );
 
   // Step 4 & 5 state: review + adopt
   const [genStatus, setGenStatus] = useState<BenchmarkRunStatusResponse | null>(null);
   const [genSummary, setGenSummary] = useState<ParsedGenerateSummary | null>(null);
-  const [genMeta, setGenMeta] = useState<{ genId: string; taskSlug: string; primaryExampleId: string } | null>(null);
+  const [genMeta, setGenMeta] = useState<{ genId: string; taskSlug: string; primaryExampleId: string } | null>(() =>
+    initialPlan.genId || (initialPlan.step >= 4 && initialPlan.exampleId)
+      ? {
+          genId: initialPlan.genId ?? '',
+          taskSlug: initialPlan.exampleId ? slugify(`bench-${initialPlan.exampleId}`) : '',
+          primaryExampleId: initialPlan.exampleId ?? '',
+        }
+      : null
+  );
   const [adoptSuite, setAdoptSuite] = useState('own-work');
   const [adoptRepo, setAdoptRepo] = useState('custom');
   const [adoptChangeId, setAdoptChangeId] = useState('');
@@ -188,10 +238,88 @@ export function BenchmarksPage() {
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
+  const hydratedExamplesRef = useRef(false);
 
   const examples = examplesRes.data?.examples ?? [];
   const installBaseRelease = examplesRes.data?.installBaseRelease ?? null;
   const installInputsDigest = examplesRes.data?.installInputsDigest ?? null;
+
+  // Hydrate from loaded examples once after mount (e.g. Step 2 without active intakeRun -> Step 3, or metadata fill).
+  useEffect(() => {
+    if (hydratedExamplesRef.current || !examplesRes.data) return;
+    hydratedExamplesRef.current = true;
+    const loaded = examplesRes.data.examples;
+    if (initialPlan.step === 2 && !initialPlan.intakeRunId && initialPlan.exampleId) {
+      const resolved = resolveResumePlan({ step: 2, exampleId: initialPlan.exampleId }, loaded);
+      if (resolved.step === 3 && resolved.exampleId) {
+        const matched = loaded.find((ex) => ex.exampleId === resolved.exampleId);
+        setPrimaryExampleId(resolved.exampleId);
+        setTaskSlug((prev) => prev || slugify(`bench-${resolved.exampleId}`));
+        if (matched?.workType) setGenWorkType((prev) => prev || matched.workType || '');
+        if (matched?.suiteGoal) setGenSuiteGoal((prev) => prev || matched.suiteGoal || '');
+        setStep(3);
+        setResumeBanner(resolved.banner);
+        return;
+      }
+    }
+    if (initialPlan.exampleId) {
+      const matched = loaded.find((ex) => ex.exampleId === initialPlan.exampleId);
+      if (matched) {
+        if (matched.workType) setGenWorkType((prev) => prev || matched.workType || '');
+        if (matched.suiteGoal) setGenSuiteGoal((prev) => prev || matched.suiteGoal || '');
+      }
+    }
+  }, [examplesRes.data, initialPlan]);
+
+  // Persist wizard state to URL search params (primary) and sessionStorage (secondary).
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const activeExampleId =
+      step >= 3
+        ? primaryExampleId.trim() || undefined
+        : step === 2 || intakeRun !== null
+          ? exampleId.trim() || undefined
+          : undefined;
+    const activeGenId = (genSummary?.genId || genMeta?.genId || '').trim() || undefined;
+    const nextState: PersistedWizardState = {
+      step,
+      ...(activeExampleId ? { exampleId: activeExampleId } : {}),
+      ...(intakeRun !== null ? { intakeRunId: String(intakeRun) } : {}),
+      ...(activeGenId ? { genId: activeGenId } : {}),
+      ...(genRun !== null ? { genRunId: String(genRun) } : {}),
+    };
+    writeWizardState(nextState, window.history, getSafeSessionStorage(), window.location.href);
+  }, [step, exampleId, primaryExampleId, intakeRun, genRun, genSummary, genMeta]);
+
+  const resetWizard = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      clearWizardState(window.history, getSafeSessionStorage(), window.location.href);
+    }
+    setStep(1);
+    setSourceMode('upload');
+    setUploadFile(null);
+    setFileError(null);
+    setSelectedSession(null);
+    setManualSessionId('');
+    setExampleId(`ex-${Date.now().toString(36)}`);
+    setIntakeBusy(false);
+    setIntakeError(null);
+    setIntakeRun(null);
+    setIntakeResult(null);
+    setPrimaryExampleId('');
+    setPairedIds([]);
+    setTaskSlug('');
+    setGenWorkType('');
+    setGenSuiteGoal('');
+    setCostConfirmed(false);
+    setGenBusy(false);
+    setGenError(null);
+    setGenRun(null);
+    setGenStatus(null);
+    setGenSummary(null);
+    setGenMeta(null);
+    setResumeBanner(null);
+  }, []);
 
   // Fetch cost preview with AbortController so rapid typing or manual refresh cancels stale in-flight requests.
   const fetchPreview = useCallback(async (targetModel: string, signal?: AbortSignal) => {
@@ -563,17 +691,36 @@ export function BenchmarksPage() {
         }
         description="Turn real coding-agent sessions into proven Harbor benchmark tasks, then adopt them through a governed change set."
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {([1, 2, 3, 4, 5] as WizardStep[]).map((n) => (
               <Button key={n} size="sm" variant={step === n ? 'default' : 'outline'} onClick={() => setStep(n)}>
                 Step {n}
               </Button>
             ))}
+            {(step > 1 || resumeBanner) && (
+              <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
+                <RotateCcw className="size-3.5 mr-1" />
+                Start over
+              </Button>
+            )}
           </div>
         }
       />
 
       <Stepper steps={stepperSteps} />
+
+      {resumeBanner && (
+        <Alert>
+          <AlertTitle className="flex items-center justify-between gap-2">
+            <span>Session restored</span>
+            <Button size="sm" variant="outline" onClick={resetWizard}>
+              <RotateCcw className="size-3.5 mr-1.5" />
+              Start over
+            </Button>
+          </AlertTitle>
+          <AlertDescription className="text-xs break-words">{resumeBanner}</AlertDescription>
+        </Alert>
+      )}
 
       {examplesRes.data?.problem && (
         <Alert>
@@ -591,6 +738,28 @@ export function BenchmarksPage() {
           icon={<FileUp />}
           iconTone="primary"
         >
+          {examples.length > 0 && (
+            <div className="mb-4 rounded-md border border-border/70 bg-muted/30 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-foreground">Resume existing example</span>
+                <span className="text-[11px] text-muted-foreground">Jump straight to Step 3</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {examples.slice(0, 6).map((ex) => (
+                  <Button
+                    key={ex.exampleId}
+                    size="sm"
+                    variant="outline"
+                    className="h-7 text-xs font-mono"
+                    onClick={() => selectExistingExample(ex)}
+                  >
+                    {ex.exampleId}
+                    <span className="ml-1.5 font-sans text-[10px] text-muted-foreground">({ex.label})</span>
+                  </Button>
+                ))}
+              </div>
+            </div>
+          )}
           <Tabs value={sourceMode} onValueChange={(v) => setSourceMode(v as SourceMode)} className="space-y-4">
             <TabsList>
               <TabsTrigger value="upload">Upload local file</TabsTrigger>
