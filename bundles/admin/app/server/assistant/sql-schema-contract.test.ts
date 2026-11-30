@@ -6,6 +6,7 @@
 // - View columns: infra/terraform/workspace/{t0,traces,eval_results}/*.sql.tftpl referenced by `view_definition = templatefile(...)`
 // - Managed UC volumes: bundles/core/resources/schemas.yml + bundles/core/resources/volumes.yml AND ops/bootstrap.py (cap_ops volumes)
 // - Benchmark generation report subpath: evals/harbor/cap_harbor/benchmark_gen.py
+// - Gate card label keys (card.verdict, card.broken): evals/harbor/gate.py
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,6 +29,7 @@ const TF_DIR = path.join(REPO_ROOT, 'infra/terraform/workspace');
 const CORE_RESOURCES_DIR = path.join(REPO_ROOT, 'bundles/core/resources');
 const BOOTSTRAP_PY_PATH = path.join(REPO_ROOT, 'ops/bootstrap.py');
 const BENCHMARK_GEN_PY_PATH = path.join(REPO_ROOT, 'evals/harbor/cap_harbor/benchmark_gen.py');
+const GATE_PY_PATH = path.join(REPO_ROOT, 'evals/harbor/gate.py');
 
 const TEST_CATALOG = 'contract_cat';
 
@@ -444,13 +446,62 @@ function extractReferencedColumns(statement: string): Set<string> {
     return referenced;
   }
 
-  // SELECT / DELETE queries:
-  // 1. Strip output alias declarations (`... AS <alias>`) at paren depth 0 so only the underlying expression
-  //    is validated (and `SELECT bogus AS bogus` still flags `bogus`).
+  // SELECT / DELETE queries (including derived-table subqueries such as `FROM (SELECT ... AS rn ...) WHERE rn = 1`):
+  const { referenced: selectRefs } = extractSelectDeleteColumns(cleaned);
+  for (const col of selectRefs) {
+    referenced.add(col);
+  }
+  return referenced;
+}
+
+function findMatchingParen(text: string, openIdx: number): number {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    if (text[i] === '(') depth += 1;
+    else if (text[i] === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Recursively extract table column references from a SELECT/DELETE query while properly scoping
+ * derived-table subquery aliases (e.g., `AS rn` declared inside `FROM (SELECT ... AS rn ...) WHERE rn = 1`).
+ * Aliases declared in a subquery are allowed in its parent scope, while `SELECT bogus AS bogus`
+ * within the same scope still flags `bogus`.
+ */
+function extractSelectDeleteColumns(cleaned: string): { referenced: Set<string>; declaredAliases: Set<string> } {
+  const referenced = new Set<string>();
+  const declaredAliases = new Set<string>();
+  const subqueryAliases = new Set<string>();
+
+  // 1. Extract and recursively analyze any parenthesized `(SELECT ...)` subqueries, replacing their
+  //    body with `()` in the outer SQL so outer validation does not double-scan inner aliases.
+  let outerSql = '';
+  for (let i = 0; i < cleaned.length; i++) {
+    if (cleaned[i] === '(' && /^\(\s*SELECT\b/i.test(cleaned.slice(i))) {
+      const closeIdx = findMatchingParen(cleaned, i);
+      if (closeIdx !== -1) {
+        const inner = cleaned.slice(i + 1, closeIdx);
+        const sub = extractSelectDeleteColumns(inner);
+        for (const col of sub.referenced) referenced.add(col);
+        for (const alias of sub.declaredAliases) subqueryAliases.add(alias);
+        outerSql += '()';
+        i = closeIdx;
+        continue;
+      }
+    }
+    outerSql += cleaned[i];
+  }
+
+  // 2. Strip output alias declarations (`... AS <alias>`) at paren depth 0 in this scope and record
+  //    each declared alias for any enclosing parent query.
   let strippedAliases = '';
   let depth = 0;
-  for (let i = 0; i < cleaned.length; i++) {
-    const ch = cleaned[i];
+  for (let i = 0; i < outerSql.length; i++) {
+    const ch = outerSql[i];
     if (ch === '(') {
       depth += 1;
       strippedAliases += ch;
@@ -458,8 +509,12 @@ function extractReferencedColumns(statement: string): Set<string> {
       depth -= 1;
       strippedAliases += ch;
     } else if (depth === 0) {
-      const asMatch = /^AS\s+[A-Za-z_][A-Za-z0-9_]*\b/i.exec(cleaned.slice(i));
-      if (asMatch && (i === 0 || !/[A-Za-z0-9_]/.test(cleaned[i - 1]))) {
+      const asMatch = /^AS\s+([A-Za-z_][A-Za-z0-9_]*)\b/i.exec(outerSql.slice(i));
+      if (asMatch && (i === 0 || !/[A-Za-z0-9_]/.test(outerSql[i - 1]))) {
+        const aliasName = asMatch[1].toLowerCase();
+        if (!SQL_KEYWORDS.has(aliasName)) {
+          declaredAliases.add(aliasName);
+        }
         strippedAliases += ' ';
         i += asMatch[0].length - 1;
       } else {
@@ -470,10 +525,11 @@ function extractReferencedColumns(statement: string): Set<string> {
     }
   }
 
-  // 2. Strip `_metadata.<field>` pseudo-column references (Delta row tracking / read_files metadata).
+  // 3. Strip `_metadata.<field>` pseudo-column references (Delta row tracking / read_files metadata).
   const withoutMetadata = strippedAliases.replace(/\b_metadata\.[A-Za-z_][A-Za-z0-9_]*/gi, ' ');
 
-  // 3. Scan every identifier token; ignore SQL keywords and function names (followed by `(`).
+  // 4. Scan every identifier token; ignore SQL keywords, function names (followed by `(`), and
+  //    derived aliases declared by a child subquery.
   const identRe = /\b([A-Za-z_][A-Za-z0-9_]*)\b(\s*\()?/g;
   let im: RegExpExecArray | null;
   while ((im = identRe.exec(withoutMetadata)) !== null) {
@@ -481,9 +537,45 @@ function extractReferencedColumns(statement: string): Set<string> {
     const isFunctionCall = Boolean(im[2]);
     if (isFunctionCall) continue;
     if (SQL_KEYWORDS.has(ident)) continue;
+    if (subqueryAliases.has(ident)) continue;
     referenced.add(ident);
   }
-  return referenced;
+  return { referenced, declaredAliases };
+}
+
+/** Parse every `card.*` label key written to `harbor_gate_results.labels` in `evals/harbor/gate.py`. */
+function loadGateCardLabelKeys(): { keys: Set<string>; source: string } {
+  const src = fs.readFileSync(GATE_PY_PATH, 'utf8');
+  const keys = new Set<string>();
+  const cardLabelsMatch = /\bcard_labels\s*=\s*\{/.exec(src);
+  if (cardLabelsMatch) {
+    const openBrace = cardLabelsMatch.index + cardLabelsMatch[0].length - 1;
+    const closeBrace = findMatchingBrace(src, openBrace);
+    if (closeBrace !== -1) {
+      const body = src.slice(openBrace + 1, closeBrace);
+      const keyRe = /"(card\.[a-z0-9_]+)"\s*:/g;
+      let m: RegExpExecArray | null;
+      while ((m = keyRe.exec(body)) !== null) {
+        keys.add(m[1]);
+      }
+    }
+  }
+  return { keys, source: src };
+}
+
+/** Extract every map label key read from `harbor_gate_results.labels` in a SQL statement. */
+function extractGateLabelKeys(statement: string): string[] {
+  const found: string[] = [];
+  const tryElemRe = /try_element_at\(\s*labels\s*,\s*'([^']+)'\s*\)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = tryElemRe.exec(statement)) !== null) {
+    found.push(m[1]);
+  }
+  const bracketRe = /\blabels\s*\[\s*'([^']+)'\s*\]/gi;
+  while ((m = bracketRe.exec(statement)) !== null) {
+    found.push(m[1]);
+  }
+  return found;
 }
 
 function extractVolumePaths(statement: string): string[] {
@@ -549,6 +641,9 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     }
     if (params?.tbl?.includes('harbor_gate_results')) {
       return Promise.resolve([['job-123', 'no_detectable_change', 'safe', 'no']]);
+    }
+    if (params?.tbl?.includes('harbor_integrity') && statement.includes('count_if')) {
+      return Promise.resolve([['0']]);
     }
     return Promise.resolve([]);
   });
@@ -827,5 +922,53 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
 
     const genSql = captured.find((q) => q.source === 'tools.ts:get_benchmark_generation')?.statement ?? '';
     expect(genSql).toContain(`/Volumes/${TEST_CATALOG}/cap_evals/benchmark_sessions/ex_1/generated/gen_1/report.json`);
+
+    // 7. Pin every harbor_gate_results.labels key (card.verdict, card.broken) directly against evals/harbor/gate.py.
+    const { keys: gateCardLabelKeys, source: gatePySrc } = loadGateCardLabelKeys();
+    expect(gateCardLabelKeys.has('card.verdict')).toBe(true);
+    expect(gateCardLabelKeys.has('card.broken')).toBe(true);
+    expect(gatePySrc).toMatch(/"card\.broken":[^,\n]+else\s+"no"/);
+
+    const gateQueries = captured.filter((q) => q.params?.tbl === `${TEST_CATALOG}.cap_evals.harbor_gate_results`);
+    expect(gateQueries.length).toBeGreaterThanOrEqual(3);
+    const allReferencedLabelKeys = new Set<string>();
+    for (const q of gateQueries) {
+      const keys = extractGateLabelKeys(q.statement);
+      expect(keys.length, `${q.source}: expected gate query to extract card.* label key(s)`).toBeGreaterThan(0);
+      for (const key of keys) {
+        expect(
+          gateCardLabelKeys.has(key),
+          `${q.source}: label key '${key}' is NOT written by evals/harbor/gate.py card_labels (known keys: ${[...gateCardLabelKeys].sort().join(', ')})`
+        ).toBe(true);
+        allReferencedLabelKeys.add(key);
+      }
+    }
+    expect(allReferencedLabelKeys.has('card.verdict')).toBe(true);
+    expect(allReferencedLabelKeys.has('card.broken')).toBe(true);
+
+    const promoteGateQuery = captured.find(
+      (q) =>
+        q.source === 'tools.ts:propose_draft_promote_baseline' &&
+        q.params?.tbl === `${TEST_CATALOG}.cap_evals.harbor_gate_results`
+    );
+    expect(promoteGateQuery).toBeDefined();
+    expect(extractGateLabelKeys(promoteGateQuery!.statement).sort()).toEqual(['card.broken', 'card.verdict']);
+
+    // 8. Verify propose_draft_promote_baseline's integrity check uses the latest-scan aggregate (no unordered LIMIT 200)
+    //    and that extractReferencedColumns validates every real column inside the subquery.
+    const promoteIntegrityQuery = captured.find(
+      (q) =>
+        q.source === 'tools.ts:propose_draft_promote_baseline' &&
+        q.params?.tbl === `${TEST_CATALOG}.cap_evals.harbor_integrity`
+    );
+    expect(promoteIntegrityQuery).toBeDefined();
+    expect(promoteIntegrityQuery!.statement).toContain("count_if(verdict = 'hack')");
+    expect(promoteIntegrityQuery!.statement).not.toMatch(/LIMIT\s+200/i);
+    expect([...extractReferencedColumns(promoteIntegrityQuery!.statement)].sort()).toEqual([
+      'run_id',
+      'scanned_at',
+      'trial_id',
+      'verdict',
+    ]);
   });
 });

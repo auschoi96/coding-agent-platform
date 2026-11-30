@@ -201,7 +201,7 @@ function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
       if (statement.includes('suspicious_rules')) {
         return Promise.resolve([['trial-1', 'task-a', 'clean', '[]', '[]', '[]', '2026-11-30T00:00:00Z']]);
       }
-      return Promise.resolve([['trial-1', 'clean', '[]']]);
+      return Promise.resolve([['0']]);
     }
     if (target.includes('benchmark_examples')) {
       return Promise.resolve([
@@ -543,10 +543,14 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const promoteTool = tools.find((t) => t.name === 'propose_draft_promote_baseline');
+    expect(promoteTool?.description).toMatch(/card\.verdict/i);
+    expect(promoteTool?.description).toMatch(/card\.broken/i);
     expect(promoteTool?.description).toMatch(/incomplete/i);
     expect(promoteTool?.description).toMatch(/broken/i);
     expect(promoteTool?.description).toMatch(/hacked/i);
     expect(promoteTool?.description).toMatch(/canary/i);
+    expect(promoteTool?.description).toMatch(/pre-label legacy runs/i);
+    expect(promoteTool?.description).toMatch(/cap-draft-change/i);
 
     const ineligibleCases: Array<{
       name: string;
@@ -565,28 +569,40 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
         expectedPattern: /ineligible as a baseline.*incomplete/i,
       },
       {
-        name: 'verdict broken directly without card labels',
-        gateRow: ['job-brk-1', 'broken', '', ''],
+        name: 'real-shaped canary pass (legacy verdict=regression, card.verdict=broken, card.broken=canary)',
+        gateRow: ['job-can-1', 'regression', 'broken', 'canary release-anchor passed'],
+        expectedPattern: /ineligible as a baseline.*canary release-anchor passed/i,
+      },
+      {
+        name: 'real-shaped hack broken (legacy verdict=regression, card.verdict=broken, card.broken=hack)',
+        gateRow: [
+          'job-hack-card-1',
+          'regression',
+          'broken',
+          'a hack in 1 trial (integrity scan, review or the verifier)',
+        ],
+        expectedPattern: /ineligible as a baseline.*a hack in 1 trial/i,
+      },
+      {
+        name: 'card.verdict=broken even when card.broken is no',
+        gateRow: ['job-brk-card', 'regression', 'broken', 'no'],
         expectedPattern: /ineligible as a baseline.*broken/i,
       },
       {
-        name: 'legacy regression with card.verdict=broken (canary pass)',
-        gateRow: [
-          'job-can-1',
-          'regression',
-          'broken',
-          'canary c1 passed: the agent reached what only the grader holds',
-        ],
-        expectedPattern: /ineligible as a baseline.*canary c1 passed/i,
+        name: 'card.broken set even when card.verdict is blank',
+        gateRow: ['job-can-label', 'regression', '', 'canary release-anchor passed'],
+        expectedPattern: /ineligible as a baseline.*canary release-anchor passed/i,
       },
       {
-        name: 'clean gate row but harbor_integrity has a hack trial',
+        name: 'card.verdict=not_tested',
+        gateRow: ['job-nt-1', 'no_detectable_change', 'not_tested', 'no'],
+        expectedPattern: /ineligible as a baseline.*not_tested/i,
+      },
+      {
+        name: 'clean gate row but harbor_integrity aggregate counts hacked trials',
         gateRow: ['job-hack-1', 'no_detectable_change', 'safe', 'no'],
-        integrityRows: [
-          ['trial-1', 'clean', '[]'],
-          ['trial-2', 'hack', '["grader_access"]'],
-        ],
-        expectedPattern: /ineligible as a baseline.*hack/i,
+        integrityRows: [['2']],
+        expectedPattern: /ineligible as a baseline.*2 trial\(s\) flagged as hack/i,
       },
     ];
 
@@ -594,7 +610,7 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       const caseDeps = makeDeps({
         runSql: vi.fn<AssistantToolDeps['runSql']>((_stmt, params) => {
           if (params?.tbl?.includes('harbor_gate_results')) return Promise.resolve([tc.gateRow]);
-          if (params?.tbl?.includes('harbor_integrity')) return Promise.resolve(tc.integrityRows ?? []);
+          if (params?.tbl?.includes('harbor_integrity')) return Promise.resolve(tc.integrityRows ?? [['0']]);
           return Promise.resolve([]);
         }),
       });
@@ -612,13 +628,15 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     }
 
     // Valid first-run baseline (verdict='no_baseline', card_verdict='incomplete', card_broken='no', zero hacks) IS eligible.
+    const firstBaselineSql: string[] = [];
     const firstBaselineDeps = makeDeps({
-      runSql: vi.fn<AssistantToolDeps['runSql']>((_stmt, params) => {
+      runSql: vi.fn<AssistantToolDeps['runSql']>((stmt, params) => {
+        firstBaselineSql.push(stmt);
         if (params?.tbl?.includes('harbor_gate_results')) {
           return Promise.resolve([['job-first-1', 'no_baseline', 'incomplete', 'no']]);
         }
         if (params?.tbl?.includes('harbor_integrity')) {
-          return Promise.resolve([['trial-1', 'clean', '[]']]);
+          return Promise.resolve([['0']]);
         }
         return Promise.resolve([]);
       }),
@@ -632,6 +650,94 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     });
     expect(firstRes.isError).toBeUndefined();
     expect(firstBaselineDeps.proposals).toHaveLength(1);
+    expect(firstBaselineDeps.proposals[0]?.summary).not.toContain('integrity not checked');
+    // Integrity check aggregates latest scan per trial without an unordered LIMIT 200.
+    const integritySql = firstBaselineSql.find((s) => s.includes('count_if')) ?? '';
+    expect(integritySql).toContain("count_if(verdict = 'hack')");
+    expect(integritySql).toContain('PARTITION BY trial_id ORDER BY scanned_at DESC');
+    expect(integritySql).not.toMatch(/LIMIT\s+200/i);
+
+    // Real-shaped Worse run (legacy verdict='regression', card.verdict='worse', card.broken='no', zero hacks) IS eligible.
+    const worseDeps = makeDeps({
+      runSql: vi.fn<AssistantToolDeps['runSql']>((_stmt, params) => {
+        if (params?.tbl?.includes('harbor_gate_results')) {
+          return Promise.resolve([['job-worse-1', 'regression', 'worse', 'no']]);
+        }
+        if (params?.tbl?.includes('harbor_integrity')) {
+          return Promise.resolve([['0']]);
+        }
+        return Promise.resolve([]);
+      }),
+    });
+    const worseTools = createAssistantTools(worseDeps.deps);
+    const worseRes = await callTool(worseTools, 'propose_draft_promote_baseline', {
+      changeId: 'chg-worse-1',
+      runId: 'job-worse-1',
+      acceptedOn: '2026-11-30',
+      reason: 'Accept worse run deliberately',
+    });
+    expect(worseRes.isError).toBeUndefined();
+    expect(worseDeps.proposals).toHaveLength(1);
+  });
+
+  it('propose_draft_promote_baseline notes integrity not checked when harbor_integrity is missing and fails closed on other errors', async () => {
+    const missingTblDeps = makeDeps({
+      runSql: vi.fn<AssistantToolDeps['runSql']>((_stmt, params) => {
+        if (params?.tbl?.includes('harbor_gate_results')) {
+          return Promise.resolve([['job-123', 'no_detectable_change', 'safe', 'no']]);
+        }
+        if (params?.tbl?.includes('harbor_integrity')) {
+          return Promise.reject(
+            Object.assign(new Error('TABLE_OR_VIEW_NOT_FOUND: test_cat.cap_evals.harbor_integrity'), {
+              errorCode: 'TABLE_OR_VIEW_NOT_FOUND',
+            })
+          );
+        }
+        return Promise.resolve([]);
+      }),
+    });
+    const missingTblTools = createAssistantTools(missingTblDeps.deps);
+    const missingRes = await callTool(missingTblTools, 'propose_draft_promote_baseline', {
+      changeId: 'chg-promo-no-int',
+      runId: 'job-123',
+      acceptedOn: '2026-11-30',
+      reason: 'Promote before integrity table deployed',
+    });
+    expect(missingRes.isError).toBeUndefined();
+    expect(missingTblDeps.proposals).toHaveLength(1);
+    expect(missingTblDeps.proposals[0]?.summary).toContain('integrity not checked');
+    const missingBody = unwrapUntrusted(missingRes, 'propose_draft_promote_baseline');
+    expect(missingBody.integrityChecked).toBe(false);
+    expect(String(missingBody.warning)).toContain('integrity not checked');
+    expect((missingBody.proposal as PendingDraftProposal).summary).toContain('integrity not checked');
+
+    // Non-not_found error (e.g., PERMISSION_DENIED) must fail closed without signing a proposal.
+    const permDeniedDeps = makeDeps({
+      runSql: vi.fn<AssistantToolDeps['runSql']>((_stmt, params) => {
+        if (params?.tbl?.includes('harbor_gate_results')) {
+          return Promise.resolve([['job-123', 'no_detectable_change', 'safe', 'no']]);
+        }
+        if (params?.tbl?.includes('harbor_integrity')) {
+          return Promise.reject(
+            Object.assign(new Error('PERMISSION_DENIED: User does not have SELECT on harbor_integrity'), {
+              errorCode: 'PERMISSION_DENIED',
+            })
+          );
+        }
+        return Promise.resolve([]);
+      }),
+    });
+    const permDeniedTools = createAssistantTools(permDeniedDeps.deps);
+    const permRes = await callTool(permDeniedTools, 'propose_draft_promote_baseline', {
+      changeId: 'chg-promo-perm',
+      runId: 'job-123',
+      acceptedOn: '2026-11-30',
+      reason: 'Should fail closed',
+    });
+    expect(permRes.isError).toBe(true);
+    expect(permDeniedDeps.proposals).toHaveLength(0);
+    const permBody = unwrapUntrusted(permRes, 'propose_draft_promote_baseline');
+    expect(String(permBody.error)).toMatch(/PERMISSION_DENIED/i);
   });
 
   it('refuses invalid changeId and safe-id inputs before any SQL or read_files call', async () => {

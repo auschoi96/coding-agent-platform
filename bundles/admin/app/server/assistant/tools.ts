@@ -780,7 +780,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 
   const proposeDraftPromoteBaseline = tool(
     'propose_draft_promote_baseline',
-    'Propose drafting a baseline promotion change set for an eligible, clean eval run (requires human click-to-confirm; never runs cap-draft-change directly). Baseline eligibility rule: never offer or attempt to promote a run with verdict incomplete or broken, or any run with a hacked trial or canary pass — cap-draft-change refuses ineligible runs.',
+    'Propose drafting a baseline promotion change set for an eligible, clean eval run (requires human click-to-confirm; never runs cap-draft-change directly). Baseline eligibility rule: check card.verdict / card.broken (plus legacy verdict = incomplete) and never offer or attempt to promote a run with card.verdict broken, not_tested, or incomplete (except clean no_baseline first runs), a non-"no" card.broken reason, legacy verdict incomplete, or any hacked trial or canary pass. Pre-label legacy runs have null card.* labels and are still checked authoritatively by cap-draft-change.',
     {
       changeId: z.string().min(1).max(64),
       runId: z.string().min(1).max(68),
@@ -801,6 +801,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         }
         const gateTbl = `${deps.catalog}.cap_evals.harbor_gate_results`;
         const integrityTbl = `${deps.catalog}.cap_evals.harbor_integrity`;
+        let integrityChecked = true;
         const [rows, integrityRows] = await Promise.all([
           deps.runSql(
             'SELECT run_id, verdict, ' +
@@ -811,13 +812,18 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           ),
           deps
             .runSql(
-              'SELECT trial_id, verdict, hack_rules ' +
+              "SELECT count_if(verdict = 'hack') AS hack_count " +
+                'FROM ( ' +
+                'SELECT verdict, row_number() OVER (PARTITION BY trial_id ORDER BY scanned_at DESC) AS rn ' +
                 'FROM IDENTIFIER(:tbl) WHERE run_id = :runId ' +
-                'QUALIFY row_number() OVER (PARTITION BY trial_id ORDER BY scanned_at DESC) = 1 LIMIT 200',
+                ') WHERE rn = 1',
               { tbl: integrityTbl, runId: validated.value.runId }
             )
             .catch((e: unknown) => {
-              if (classifyDatabricksError(e) === 'not_found') return [] as string[][];
+              if (classifyDatabricksError(e) === 'not_found') {
+                integrityChecked = false;
+                return [] as string[][];
+              }
               throw e;
             }),
         ]);
@@ -835,7 +841,10 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         const cardBroken = String(rows[0][3] ?? '').trim();
         const isBrokenCard = cardBroken !== '' && cardBroken.toLowerCase() !== 'no';
 
-        if (verdict === 'incomplete' || verdict === 'broken' || verdict === 'not_tested') {
+        // harbor_gate_results.verdict stores legacy gate values only (incomplete, no_baseline, regression,
+        // no_detectable_change, improvement); real broken/canary/hack signals live in labels['card.verdict']
+        // and labels['card.broken'].
+        if (verdict === 'incomplete') {
           return toolErr(
             wrap,
             'propose_draft_promote_baseline',
@@ -861,31 +870,44 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
             )
           );
         }
-        const hackedTrials = integrityRows.filter(
-          (r) =>
-            String(r[1] ?? '')
-              .trim()
-              .toLowerCase() === 'hack'
-        );
-        if (hackedTrials.length > 0) {
-          return toolErr(
-            wrap,
-            'propose_draft_promote_baseline',
-            new Error(
-              `Eval run '${validated.value.runId}' is ineligible as a baseline ` +
-                `(${hackedTrials.length} trial(s) flagged as hack in ${integrityTbl}): ` +
-                'hacked or canary-passed runs can never be promoted as baseline.'
-            )
-          );
+        if (integrityChecked) {
+          const rawHackCount = integrityRows[0]?.[0];
+          const hackCount = rawHackCount !== undefined && rawHackCount !== '' ? Number(rawHackCount) : 0;
+          if (!Number.isFinite(hackCount) || hackCount < 0) {
+            return toolErr(
+              wrap,
+              'propose_draft_promote_baseline',
+              new Error(`Unexpected integrity hack count '${String(rawHackCount)}' from ${integrityTbl}`)
+            );
+          }
+          if (hackCount > 0) {
+            return toolErr(
+              wrap,
+              'propose_draft_promote_baseline',
+              new Error(
+                `Eval run '${validated.value.runId}' is ineligible as a baseline ` +
+                  `(${hackCount} trial(s) flagged as hack in ${integrityTbl}): ` +
+                  'hacked or canary-passed runs can never be promoted as baseline.'
+              )
+            );
+          }
         }
+        const integrityNote = integrityChecked
+          ? null
+          : `integrity not checked (${integrityTbl} not found; cap-draft-change verifies baseline eligibility authoritatively)`;
+        const summaryBase = `Promote eval run '${validated.value.runId}' as baseline (${validated.value.acceptedOn}) in change set '${validated.value.changeId}'`;
         const proposal = await deps.proposeDraft({
           action: 'promote_baseline',
           changeId: validated.value.changeId,
-          summary: `Promote eval run '${validated.value.runId}' as baseline (${validated.value.acceptedOn}) in change set '${validated.value.changeId}'`,
+          summary: integrityNote ? `${summaryBase} — ${integrityNote}` : summaryBase,
           touchesAccess: false,
           params: { ...validated.value },
         });
-        return toolOk(wrap, 'propose_draft_promote_baseline', { proposal });
+        return toolOk(
+          wrap,
+          'propose_draft_promote_baseline',
+          integrityNote ? { proposal, integrityChecked: false, warning: integrityNote } : { proposal }
+        );
       } catch (e) {
         return toolErr(wrap, 'propose_draft_promote_baseline', e);
       }

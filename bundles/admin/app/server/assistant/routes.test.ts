@@ -371,7 +371,10 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
       runSql: (stmt, params) => {
         savedSqlCalls.push({ stmt, params });
         if (params?.tbl?.includes('harbor_gate_results')) {
-          return Promise.resolve([['job-555', 'Safe']]);
+          return Promise.resolve([['job-555', 'no_detectable_change', 'safe', 'no']]);
+        }
+        if (params?.tbl?.includes('harbor_integrity')) {
+          return Promise.resolve([['0']]);
         }
         return Promise.resolve([]);
       },
@@ -957,11 +960,14 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         }
         return Promise.resolve({});
       },
-      runSql: (stmt) => {
+      runSql: (stmt, params) => {
         if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
         if (stmt.includes('example_id = :id')) return Promise.resolve([['1']]);
+        if (params?.tbl?.includes('harbor_integrity') || stmt.includes('count_if')) {
+          return Promise.resolve([['0']]);
+        }
         if (stmt.includes('run_id = :run_id') || stmt.includes('run_id = :runId')) {
-          return Promise.resolve([['job-555', 'Safe']]);
+          return Promise.resolve([['job-555', 'no_detectable_change', 'safe', 'no']]);
         }
         if (stmt.includes('report.json')) return Promise.resolve([[JSON.stringify(passedReport)]]);
         return Promise.resolve([]);
@@ -1261,6 +1267,8 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
   it('buildAssistantSystemPrompt explicitly states the baseline promotion eligibility rule', () => {
     const prompt = buildAssistantSystemPrompt(ENV);
     expect(prompt).toMatch(/propose_draft_promote_baseline/);
+    expect(prompt).toMatch(/card\.verdict/i);
+    expect(prompt).toMatch(/card\.broken/i);
     expect(prompt).toMatch(/incomplete/i);
     expect(prompt).toMatch(/broken/i);
     expect(prompt).toMatch(/hacked/i);
