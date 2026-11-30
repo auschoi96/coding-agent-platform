@@ -618,8 +618,21 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     return Promise.resolve({});
   });
 
+  const spApiCall: AssistantToolDeps['apiCall'] = vi.fn((_method, pathArg) => {
+    if (pathArg === '/api/2.0/preview/scim/v2/Users') {
+      return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+    }
+    if (pathArg === '/api/2.0/preview/scim/v2/Groups') {
+      return Promise.resolve({ Resources: [] });
+    }
+    return Promise.resolve({});
+  });
+
   const runSql: AssistantToolDeps['runSql'] = vi.fn<AssistantToolDeps['runSql']>((statement, params) => {
     captured.push({ source: currentSource(), statement, params });
+    if (statement.includes('SELECT current_user()')) {
+      return Promise.resolve([['alice@example.com']]);
+    }
     if (statement.startsWith('LIST ')) {
       return Promise.resolve([[`/Volumes/${TEST_CATALOG}/cap_ops/changes/chg-001/`, 'chg-001/']]);
     }
@@ -668,7 +681,25 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
       ]);
     }
     if (statement.includes('/config/prod/kill-switch.json')) {
-      return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+      return Promise.resolve([[JSON.stringify({ killed_model_services: ['coding_codex'] })]]);
+    }
+    if (statement.includes('/config/prod/coding-agent-config.json')) {
+      return Promise.resolve([
+        [
+          JSON.stringify({
+            default_agent: 'CODING_AGENT_CLAUDE_CODE',
+            enabled_agents: [
+              {
+                agent: 'CODING_AGENT_CLAUDE_CODE',
+                config: {
+                  models: { model_services: [`${TEST_CATALOG}.cap_gateway.coding_default`] },
+                  default_models: { default_model: `${TEST_CATALOG}.cap_gateway.coding_default` },
+                },
+              },
+            ],
+          }),
+        ],
+      ]);
     }
     if (params?.tbl?.includes('harbor_gate_results')) {
       return Promise.resolve([['job-123', 'no_detectable_change', 'safe', 'no']]);
@@ -697,6 +728,7 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     target: 'prod',
     warehouse: 'wh-123',
     apiCall,
+    spApiCall,
     runSql,
     proposeDraft,
   };
@@ -730,6 +762,28 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
     propose_draft_edit_inputs: {
       changeId: 'chg-edit-1',
       ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+      note: 'Schema contract check',
+    },
+    propose_draft_kill_model_service: {
+      changeId: 'chg-kill-1',
+      service: 'coding_fast',
+      note: 'Schema contract check',
+    },
+    propose_draft_restore_model_service: {
+      changeId: 'chg-restore-1',
+      service: 'coding_codex',
+      note: 'Schema contract check',
+    },
+    propose_draft_set_model_service_users: {
+      changeId: 'chg-users-1',
+      add: ['bob@example.com'],
+      note: 'Schema contract check',
+    },
+    propose_draft_set_harness_models: {
+      changeId: 'chg-models-1',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      modelServices: [`${TEST_CATALOG}.cap_gateway.coding_default`, `${TEST_CATALOG}.cap_gateway.coding_fast`],
+      defaultModels: { default_model: `${TEST_CATALOG}.cap_gateway.coding_fast` },
       note: 'Schema contract check',
     },
   };
@@ -938,7 +992,11 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
         ).toBe(true);
         continue;
       }
-      if (q.statement.startsWith('LIST ') || q.statement.includes('read_files(')) {
+      if (
+        q.statement.startsWith('LIST ') ||
+        q.statement.includes('read_files(') ||
+        q.statement.trim() === 'SELECT current_user()'
+      ) {
         continue;
       }
 

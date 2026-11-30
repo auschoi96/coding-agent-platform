@@ -1,5 +1,7 @@
-import { Badge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
-import { Code2, Cpu, Terminal } from 'lucide-react';
+import { useState } from 'react';
+import { Badge, Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
+import { Code2, Cpu, Pencil, Power, Terminal, Users } from 'lucide-react';
+import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { DataState, Failed, Loading, Nothing, PageHeader, Panel } from '@/components/ui';
 import { useCatalogParams, useJson } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
@@ -13,7 +15,7 @@ const harnesses = (s: ServiceView) =>
     s.apiTypes.includes('codex/v1/responses') && 'Codex',
   ].filter((x): x is string => Boolean(x));
 
-function PublishedLists() {
+function PublishedLists({ onOpenQuickEdit }: { onOpenQuickEdit: (init: QuickEditInitialState) => void }) {
   const { data, loading, error } = useJson<ConfigView | null>('/api/cc/config');
   return (
     <Panel
@@ -48,6 +50,23 @@ function PublishedLists() {
                       <Badge variant="outline">
                         {a.source === 'model_services' ? 'static list' : a.source.replace(/_/g, ' ')}
                       </Badge>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() =>
+                          onOpenQuickEdit({
+                            kind: 'set_harness_models',
+                            agent: a.agent,
+                            modelServices: a.models,
+                            defaultModels: a.defaults,
+                          })
+                        }
+                      >
+                        <Pencil className="size-3 mr-1" />
+                        Edit models
+                      </Button>
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
@@ -92,7 +111,7 @@ function PublishedLists() {
   );
 }
 
-function Services() {
+function Services({ onOpenQuickEdit }: { onOpenQuickEdit: (init: QuickEditInitialState) => void }) {
   const { data, loading, error } = useJson<ServicesResponse>('/api/cc/model-services');
   const config = useJson<ConfigView | null>('/api/cc/config');
   const listedBy = (name: string) =>
@@ -105,6 +124,17 @@ function Services() {
       title="The kit's model services and who may call them"
       description="Routing, rate limits and who can call each service in cap_gateway: EXECUTE or ALL_PRIVILEGES, on the service or inherited, plus its owner"
       source="Unity Catalog model-services and effective-permissions APIs, as the app's service principal (read-only grants)"
+      action={
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => onOpenQuickEdit({ kind: 'set_model_service_users' })}
+        >
+          <Users className="size-3.5 mr-1.5" />
+          Edit model access
+        </Button>
+      }
       flush
     >
       <DataState
@@ -122,7 +152,8 @@ function Services() {
                 <TableHead>Routes to</TableHead>
                 <TableHead>Harnesses</TableHead>
                 <TableHead>Rate limits</TableHead>
-                <TableHead className="pr-4">Can call it</TableHead>
+                <TableHead>Can call it</TableHead>
+                <TableHead className="pr-4 text-right">Actions</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -159,7 +190,7 @@ function Services() {
                       </div>
                     ))}
                   </TableCell>
-                  <TableCell className="pr-4 text-xs">
+                  <TableCell className="text-xs">
                     {s.callers.map((c) => (
                       <div key={`${c.principal}-${c.privilege}-${c.inheritedFrom ?? ''}`}>
                         {who(c.principal)}
@@ -168,6 +199,23 @@ function Services() {
                       </div>
                     ))}
                     {s.owner && <div className="text-muted-foreground">+ owner {who(s.owner)}</div>}
+                  </TableCell>
+                  <TableCell className="pr-4 text-right">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-2 text-xs"
+                      onClick={() =>
+                        onOpenQuickEdit({
+                          kind: 'kill_model_service',
+                          service: shortModel(s.name),
+                        })
+                      }
+                    >
+                      <Power className="size-3 mr-1" />
+                      Kill / Restore
+                    </Button>
                   </TableCell>
                 </TableRow>
               ))}
@@ -254,15 +302,23 @@ function Usage() {
 }
 
 export function ModelsPage() {
+  const [quickEdit, setQuickEdit] = useState<QuickEditInitialState | null>(null);
   return (
     <div className="space-y-5">
       <PageHeader
         title="Models & access"
         description="Published harness model pickers, Unity Catalog model services, effective callers, and 7-day usage."
       />
-      <PublishedLists />
-      <Services />
+      <PublishedLists onOpenQuickEdit={setQuickEdit} />
+      <Services onOpenQuickEdit={setQuickEdit} />
       <Usage />
+      <QuickEditDraftDialog
+        open={quickEdit !== null}
+        onOpenChange={(open) => {
+          if (!open) setQuickEdit(null);
+        }}
+        initial={quickEdit}
+      />
     </div>
   );
 }

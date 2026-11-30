@@ -1,6 +1,6 @@
-import { useMemo, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import { Badge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
+import { Badge, Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { sql } from '@databricks/appkit-ui/js';
 import {
   Activity,
@@ -13,6 +13,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
+import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
 import { NO_PARAMS, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
@@ -121,7 +122,7 @@ function Canary() {
   );
 }
 
-function Gateway() {
+function Gateway({ onQuickKillRestore }: { onQuickKillRestore: () => void }) {
   const params = useCatalogParams();
   const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('gateway_24h', params);
   const r = data?.[0];
@@ -137,6 +138,11 @@ function Gateway() {
       iconTone={tone}
       asOf={asOf}
       refreshing={refreshing}
+      action={
+        <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={onQuickKillRestore}>
+          Kill / Restore service
+        </Button>
+      }
     >
       {error ? (
         <Failed error={error} />
@@ -592,6 +598,7 @@ function Links() {
 }
 
 export function OverviewPage() {
+  const [quickEdit, setQuickEdit] = useState<QuickEditInitialState | null>(null);
   return (
     <div className="space-y-5">
       <PageHeader
@@ -600,7 +607,7 @@ export function OverviewPage() {
       />
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
         <Canary />
-        <Gateway />
+        <Gateway onQuickKillRestore={() => setQuickEdit({ kind: 'kill_model_service' })} />
         <Probes />
         <Secrets />
       </div>
@@ -612,6 +619,13 @@ export function OverviewPage() {
         <Config />
         <Links />
       </div>
+      <QuickEditDraftDialog
+        open={quickEdit !== null}
+        onOpenChange={(open) => {
+          if (!open) setQuickEdit(null);
+        }}
+        initial={quickEdit}
+      />
     </div>
   );
 }

@@ -13,8 +13,11 @@
 import type { Application, Request, Response } from 'express';
 import { isValidChangeId, runParams, runState, stepsOf, type Step } from './change-binding';
 import {
+  ADMIN_ONLY_MODEL_SERVICES,
   InputEditError,
+  KIT_DEFAULT_MODEL_SERVICES,
   MAX_EDITS_BYTES,
+  SERVICE_SHORT_NAME_RE,
   applyEditInputsAndDiff,
   applySetHarnessModelsAndDiff,
   parseEditInputsJson,
@@ -37,7 +40,8 @@ import {
   type SqlRunner,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
-import type { AssistantDraftAction, InputEditDiffLine } from '../shared/assistant-types';
+import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
+import type { AssistantDraftAction, InputEditDiffLine, PendingDraftProposal } from '../shared/assistant-types';
 import type { DraftRunStatusResponse, DraftStartResponse } from '../shared/draft-types';
 
 type Json = Record<string, unknown>;
@@ -638,6 +642,581 @@ export async function prepareSetHarnessModelsDraft(opts: {
   };
 }
 
+// ---- L1c Typed Quick-Path Preparers & App-SP SCIM Existence Check ----
+
+const MAX_SCIM_PRINCIPAL_LEN = 256;
+
+function hasForbiddenScimChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (
+      code <= 0x1f ||
+      code === 0x7f ||
+      code === 0x85 ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      value[i] === '"' ||
+      value[i] === "'" ||
+      value[i] === '\\'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function escapeScimFilterValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+export function validateScimPrincipal(raw: unknown, label = 'principal'): string {
+  if (typeof raw !== 'string') {
+    throw new DraftRefused(`${label} must be a string`, 400, 'Enter a valid Databricks user email or group name.');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new DraftRefused(`${label} cannot be empty`, 400, 'Enter a valid Databricks user email or group name.');
+  }
+  if (trimmed.length > MAX_SCIM_PRINCIPAL_LEN) {
+    throw new DraftRefused(
+      `${label} exceeds maximum length of ${MAX_SCIM_PRINCIPAL_LEN} characters`,
+      400,
+      'Enter a shorter Databricks user email or group name.'
+    );
+  }
+  if (hasForbiddenScimChars(trimmed)) {
+    throw new DraftRefused(
+      `${label} contains forbidden control characters, quotes, or backslashes`,
+      400,
+      'Remove quotes, backslashes, or control characters from the principal name and retry.'
+    );
+  }
+  return trimmed;
+}
+
+function validatePrincipalList(raw: unknown, label: string): string[] {
+  if (!Array.isArray(raw)) {
+    throw new DraftRefused(
+      `${label} must be an array of principal strings`,
+      400,
+      'Provide a list of user/group names.'
+    );
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < raw.length; i++) {
+    const p = validateScimPrincipal(raw[i], `${label}[${i}]`);
+    if (!seen.has(p)) {
+      seen.add(p);
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+/**
+ * Verifies every principal being added exists in the workspace SCIM Users or Groups directory.
+ * MUST be called ONLY AFTER the OBO gate (current_user + readInstallRecord + OBO kit.yaml) passes,
+ * using cap-admin's SP `apiCall` (read-only GET).
+ */
+export async function verifyPrincipalsExistScim(spApiCall: ApiCall, principals: readonly string[]): Promise<void> {
+  for (const rawPrincipal of principals) {
+    const principal = validateScimPrincipal(rawPrincipal, 'principal');
+    const escaped = escapeScimFilterValue(principal);
+    const [usersRaw, groupsRaw] = await Promise.all([
+      spApiCall('GET', '/api/2.0/preview/scim/v2/Users', {
+        filter: `userName eq "${escaped}"`,
+        attributes: 'userName',
+        count: '5',
+      }),
+      spApiCall('GET', '/api/2.0/preview/scim/v2/Groups', {
+        filter: `displayName eq "${escaped}"`,
+        attributes: 'displayName',
+        count: '5',
+      }),
+    ]);
+
+    const userResources = isObj(usersRaw) && Array.isArray(usersRaw.Resources) ? usersRaw.Resources : [];
+    const groupResources = isObj(groupsRaw) && Array.isArray(groupsRaw.Resources) ? groupsRaw.Resources : [];
+
+    const userMatch = userResources.some(
+      (r) => isObj(r) && typeof r.userName === 'string' && r.userName.toLowerCase() === principal.toLowerCase()
+    );
+    const groupMatch = groupResources.some(
+      (r) => isObj(r) && typeof r.displayName === 'string' && r.displayName === principal
+    );
+
+    if (!userMatch && !groupMatch) {
+      throw new DraftRefused(
+        `principal ${JSON.stringify(principal)} was not found in workspace SCIM Users or Groups`,
+        400,
+        'Enter an existing Databricks user email (userName) or workspace group (displayName) and retry.'
+      );
+    }
+  }
+}
+
+function installedKillableServices(kitDoc: Record<string, unknown>): Set<string> {
+  const tf = isObj(kitDoc.terraform) ? kitDoc.terraform : {};
+  const extra = Array.isArray(tf.extra_model_services)
+    ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
+    : [];
+  return new Set([...KIT_DEFAULT_MODEL_SERVICES, ...ADMIN_ONLY_MODEL_SERVICES, ...extra]);
+}
+
+function currentKilledServices(killSwitchDoc: Record<string, unknown> | null): string[] {
+  if (!killSwitchDoc || !Array.isArray(killSwitchDoc.killed_model_services)) return [];
+  return killSwitchDoc.killed_model_services.filter((x): x is string => typeof x === 'string');
+}
+
+export async function prepareKillModelServiceDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  service: unknown;
+  note?: unknown;
+}): Promise<PreparedEditInputsDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  if (typeof opts.service !== 'string' || !SERVICE_SHORT_NAME_RE.test(opts.service.trim())) {
+    throw new DraftRefused(
+      'service must be a valid short model service name (e.g. coding_fast or cap_assistant)',
+      400,
+      'Select an installed kit model service short name and retry.'
+    );
+  }
+  const service = opts.service.trim();
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: true,
+      includeCodingAgentConfig: false,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const killable = installedKillableServices(snapshot.kitDoc);
+  if (!killable.has(service)) {
+    throw new DraftRefused(
+      `model service ${JSON.stringify(service)} is not an installed org model service (${[...killable].sort().join(', ')})`,
+      400,
+      'Choose an installed kit model service (coding_default, coding_fast, coding_codex, cap_assistant, or extra_model_services).'
+    );
+  }
+
+  const killed = currentKilledServices(snapshot.killSwitchDoc);
+  if (killed.includes(service)) {
+    throw new DraftRefused(
+      `model service ${JSON.stringify(service)} is already killed in kill-switch.json`,
+      400,
+      'Use restore_model_service if you want to restore this service.'
+    );
+  }
+
+  const ops: EditInputsOp[] = [
+    { file: 'kill-switch.json', op: 'add_unique', path: ['killed_model_services'], value: service },
+  ];
+
+  let evaluated;
+  try {
+    evaluated = applyEditInputsAndDiff(snapshot, ops);
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  return {
+    changeId,
+    ops: evaluated.ops,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: evaluated.touchesAccess,
+    kitYamlHasComments: evaluated.kitYamlHasComments,
+    filesTouched: evaluated.filesTouched,
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary: `Kill model service '${service}' in change set '${changeId}'`,
+  };
+}
+
+export async function prepareRestoreModelServiceDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  service: unknown;
+  note?: unknown;
+}): Promise<PreparedEditInputsDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  if (typeof opts.service !== 'string' || !SERVICE_SHORT_NAME_RE.test(opts.service.trim())) {
+    throw new DraftRefused(
+      'service must be a valid short model service name (e.g. coding_fast or cap_assistant)',
+      400,
+      'Select a currently killed kit model service and retry.'
+    );
+  }
+  const service = opts.service.trim();
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: true,
+      includeCodingAgentConfig: false,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const killed = currentKilledServices(snapshot.killSwitchDoc);
+  if (!killed.includes(service)) {
+    throw new DraftRefused(
+      `model service ${JSON.stringify(service)} is not currently killed in kill-switch.json`,
+      400,
+      'Only services currently listed in killed_model_services can be restored.'
+    );
+  }
+
+  const ops: EditInputsOp[] = [
+    { file: 'kill-switch.json', op: 'remove', path: ['killed_model_services'], value: service },
+  ];
+
+  let evaluated;
+  try {
+    evaluated = applyEditInputsAndDiff(snapshot, ops);
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  return {
+    changeId,
+    ops: evaluated.ops,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: evaluated.touchesAccess,
+    kitYamlHasComments: evaluated.kitYamlHasComments,
+    filesTouched: evaluated.filesTouched,
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary: `Restore model service '${service}' in change set '${changeId}'`,
+  };
+}
+
+export async function prepareSetModelServiceUsersDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  spApiCall: ApiCall;
+  changeId: unknown;
+  add?: unknown;
+  remove?: unknown;
+  users?: unknown;
+  note?: unknown;
+}): Promise<PreparedEditInputsDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  const hasUsers = opts.users !== undefined;
+  const hasAdd = opts.add !== undefined;
+  const hasRemove = opts.remove !== undefined;
+  if (hasUsers && (hasAdd || hasRemove)) {
+    throw new DraftRefused(
+      'specify either users OR add/remove, not both',
+      400,
+      'Provide either a target users list or explicit add/remove principal lists.'
+    );
+  }
+  if (!hasUsers && !hasAdd && !hasRemove) {
+    throw new DraftRefused(
+      'at least one of add, remove, or users must be provided',
+      400,
+      'Provide principals to add or remove from terraform.model_service_users.'
+    );
+  }
+
+  const requestedUsers = hasUsers ? validatePrincipalList(opts.users, 'users') : null;
+  const requestedAdd = hasAdd ? validatePrincipalList(opts.add, 'add') : [];
+  const requestedRemove = hasRemove ? validatePrincipalList(opts.remove, 'remove') : [];
+
+  if (!hasUsers && requestedAdd.length === 0 && requestedRemove.length === 0) {
+    throw new DraftRefused(
+      'add and remove cannot both be empty',
+      400,
+      'Provide at least one principal to add or remove.'
+    );
+  }
+  const overlap = requestedAdd.filter((u) => requestedRemove.includes(u));
+  if (overlap.length > 0) {
+    throw new DraftRefused(
+      `principals cannot appear in both add and remove: ${overlap.join(', ')}`,
+      400,
+      'Remove overlapping principals from either add or remove and retry.'
+    );
+  }
+
+  // CRITICAL SECURITY GATE: OBO identity + OBO install record + OBO kit.yaml MUST succeed BEFORE SP SCIM is ever called!
+  let meRows: string[][];
+  try {
+    meRows = await opts.runSql('SELECT current_user()');
+  } catch (e) {
+    if (classifyDatabricksError(e) === 'permission_denied') {
+      throw new DraftRefused(
+        errorMessage(e),
+        403,
+        nextActionForPermission(e, { catalog: opts.catalog, kitFolder: opts.kitFolder })
+      );
+    }
+    throw e;
+  }
+  if (!text(meRows[0]?.[0]).trim()) {
+    throw new DraftRefused(
+      "your user identity couldn't be read: sign in again",
+      403,
+      'Sign out and sign back into Databricks, then reload the page.'
+    );
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: false,
+      includeCodingAgentConfig: false,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const tf = isObj(snapshot.kitDoc.terraform) ? snapshot.kitDoc.terraform : {};
+  const currentUsers = Array.isArray(tf.model_service_users)
+    ? tf.model_service_users.filter((x): x is string => typeof x === 'string')
+    : [];
+
+  const toAdd = requestedUsers ? requestedUsers.filter((u) => !currentUsers.includes(u)) : requestedAdd;
+  const toRemove = requestedUsers ? currentUsers.filter((u) => !requestedUsers.includes(u)) : requestedRemove;
+
+  if (toAdd.length === 0 && toRemove.length === 0) {
+    throw new DraftRefused(
+      'nothing to draft: terraform.model_service_users already matches the requested principals',
+      400,
+      'Add or remove at least one principal and retry.'
+    );
+  }
+
+  // SP SCIM existence check runs strictly AFTER the OBO gate passes, only for principals being added.
+  if (toAdd.length > 0) {
+    await verifyPrincipalsExistScim(opts.spApiCall, toAdd);
+  }
+
+  const ops: EditInputsOp[] = [
+    ...toAdd.map(
+      (u): EditInputsOp => ({
+        file: 'kit.yaml',
+        op: 'add_unique',
+        path: ['terraform', 'model_service_users'],
+        value: u,
+      })
+    ),
+    ...toRemove.map(
+      (u): EditInputsOp => ({
+        file: 'kit.yaml',
+        op: 'remove',
+        path: ['terraform', 'model_service_users'],
+        value: u,
+      })
+    ),
+  ];
+
+  let evaluated;
+  try {
+    evaluated = applyEditInputsAndDiff(snapshot, ops);
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  return {
+    changeId,
+    ops: evaluated.ops,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: evaluated.touchesAccess,
+    kitYamlHasComments: evaluated.kitYamlHasComments,
+    filesTouched: evaluated.filesTouched,
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary: `Update model_service_users (+${toAdd.length} / -${toRemove.length}) in change set '${changeId}'`,
+  };
+}
+
+export interface QuickEditHarnessAgentContext {
+  agent: string;
+  modelServices: string[];
+  defaultModels: Record<string, string>;
+}
+
+export interface QuickEditContextResponse {
+  catalog: string;
+  killableServices: string[];
+  killedModelServices: string[];
+  grantedHarnessServices: string[];
+  modelServiceUsers: string[];
+  harnessAgents: QuickEditHarnessAgentContext[];
+  kitYamlHasComments: boolean;
+  installedDigest: string;
+  baseRelease: string;
+}
+
+export async function readQuickEditContextObo(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+}): Promise<QuickEditContextResponse> {
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: true,
+      includeCodingAgentConfig: true,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const catalog = typeof snapshot.kitDoc.catalog === 'string' ? snapshot.kitDoc.catalog : opts.catalog;
+  const tf = isObj(snapshot.kitDoc.terraform) ? snapshot.kitDoc.terraform : {};
+  const extraServices = Array.isArray(tf.extra_model_services)
+    ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
+    : [];
+  const killableServices = [
+    ...new Set([...KIT_DEFAULT_MODEL_SERVICES, ...ADMIN_ONLY_MODEL_SERVICES, ...extraServices]),
+  ];
+  const grantedHarnessServices = [...new Set([...KIT_DEFAULT_MODEL_SERVICES, ...extraServices])].map(
+    (s) => `${catalog}.cap_gateway.${s}`
+  );
+  const modelServiceUsers = Array.isArray(tf.model_service_users)
+    ? tf.model_service_users.filter((x): x is string => typeof x === 'string')
+    : [];
+  const killedModelServices = currentKilledServices(snapshot.killSwitchDoc);
+
+  const enabledAgents =
+    snapshot.codingAgentConfigDoc && Array.isArray(snapshot.codingAgentConfigDoc.enabled_agents)
+      ? snapshot.codingAgentConfigDoc.enabled_agents
+      : [];
+  const harnessAgents: QuickEditHarnessAgentContext[] = [];
+  for (const entry of enabledAgents) {
+    if (!isObj(entry) || typeof entry.agent !== 'string') continue;
+    const cfg = isObj(entry.config) ? entry.config : {};
+    const modelsSection = isObj(cfg.models) ? cfg.models : {};
+    const modelServices = Array.isArray(modelsSection.model_services)
+      ? modelsSection.model_services.filter((x): x is string => typeof x === 'string')
+      : [];
+    const defaultModels: Record<string, string> = {};
+    if (isObj(cfg.default_models)) {
+      for (const [k, v] of Object.entries(cfg.default_models)) {
+        if (typeof v === 'string') defaultModels[k] = v;
+      }
+    }
+    harnessAgents.push({ agent: entry.agent, modelServices, defaultModels });
+  }
+
+  return {
+    catalog,
+    killableServices,
+    killedModelServices,
+    grantedHarnessServices,
+    modelServiceUsers,
+    harnessAgents,
+    kitYamlHasComments: snapshot.kitYamlHasComments,
+    installedDigest: snapshot.installedDigest,
+    baseRelease: snapshot.baseRelease,
+  };
+}
+
 function nextActionForDraftRefusal(reason: string): string {
   if (/already exists/i.test(reason)) {
     return 'Choose a new Change ID (existing drafts are never overwritten) and retry.';
@@ -1136,8 +1715,42 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
   };
 }
 
-export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEnv & { warehouse: string }): void {
-  const launcher = createDraftLauncher(env);
+export const QUICK_UI_SESSION_ID = 'cc-ui-quick-path';
+
+export type QuickDraftKind =
+  | 'kill_model_service'
+  | 'restore_model_service'
+  | 'set_model_service_users'
+  | 'set_harness_models';
+
+export interface DraftRoutesDeps {
+  draftConfirmStore?: DraftConfirmStore;
+  apiCall?: ApiCall;
+  spApiCall?: ApiCall;
+  runSql?: SqlRunner;
+  now?: () => number;
+}
+
+function extractQuickCallerUserId(req: Request): string {
+  const email = req.header('x-forwarded-email')?.trim();
+  if (email) return email.toLowerCase();
+  const preferred = req.header('x-forwarded-preferred-username')?.trim();
+  if (preferred) return preferred.toLowerCase();
+  return '';
+}
+
+export function registerDraftRoutes(
+  app: Application,
+  asUser: AsUser,
+  env: KitEnv & { warehouse: string },
+  deps: DraftRoutesDeps = {}
+): void {
+  const apiCallImpl: ApiCall = deps.apiCall ?? databricksRequest;
+  const spApiCallImpl: ApiCall = deps.spApiCall ?? databricksRequest;
+  const runSqlImpl: SqlRunner =
+    deps.runSql ?? ((statement, params = {}) => runSqlStatement(env.warehouse, statement, params, apiCallImpl));
+  const launcher = createDraftLauncher(env, { apiCall: apiCallImpl, runSql: runSqlImpl });
+  const draftConfirmStore = deps.draftConfirmStore ?? new DraftConfirmStore({ now: deps.now });
 
   const send = async (res: Response, statusOnOk: number, fn: () => Promise<unknown>) => {
     try {
@@ -1200,6 +1813,297 @@ export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEn
       return { run: started.runId, url: started.url, changeId: started.changeId };
     })
   );
+
+  // ---- Route 2b: GET /api/cc/draft/quick-context ----
+  app.get('/api/cc/draft/quick-context', (req, res) =>
+    send(res, 200, async (): Promise<QuickEditContextResponse> => {
+      return asUser(req, async () => {
+        await launcher.readCurrentUserObo();
+        return readQuickEditContextObo({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: apiCallImpl,
+          runSql: runSqlImpl,
+        });
+      });
+    })
+  );
+
+  // ---- Route 2c: POST /api/cc/draft/quick-preview ----
+  app.post('/api/cc/draft/quick-preview', (req, res) =>
+    send(res, 200, async (): Promise<PendingDraftProposal> => {
+      checkCsrfAndJson(req, 'draft-quick-preview');
+      const userId = extractQuickCallerUserId(req);
+      if (!userId) {
+        throw new DraftRefused(
+          'Signed-in user identity is unavailable — sign in again and reload the page',
+          401,
+          'Reload the page or sign in again before previewing a change.'
+        );
+      }
+
+      const body = isObj(req.body) ? req.body : {};
+      const kind = typeof body.kind === 'string' ? body.kind.trim() : '';
+      if (
+        kind !== 'kill_model_service' &&
+        kind !== 'restore_model_service' &&
+        kind !== 'set_model_service_users' &&
+        kind !== 'set_harness_models'
+      ) {
+        throw new DraftRefused(
+          `unsupported quick-preview kind ${JSON.stringify(kind || '(empty)')}`,
+          400,
+          'Select a valid quick-edit action (kill_model_service, restore_model_service, set_model_service_users, or set_harness_models).'
+        );
+      }
+
+      const oboApiCall: ApiCall = (method, path, query, payload) =>
+        asUser(req, () => apiCallImpl(method, path, query, payload));
+      const oboRunSql: SqlRunner = (statement, params) => asUser(req, () => runSqlImpl(statement, params));
+
+      await asUser(req, () => launcher.readCurrentUserObo());
+
+      if (kind === 'kill_model_service') {
+        const prepared = await prepareKillModelServiceDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          service: body.service,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'edit_inputs',
+          displayAction: 'kill_model_service',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            service: typeof body.service === 'string' ? body.service.trim() : '',
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      if (kind === 'restore_model_service') {
+        const prepared = await prepareRestoreModelServiceDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          service: body.service,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'edit_inputs',
+          displayAction: 'restore_model_service',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            service: typeof body.service === 'string' ? body.service.trim() : '',
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      if (kind === 'set_model_service_users') {
+        const prepared = await prepareSetModelServiceUsersDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          spApiCall: spApiCallImpl,
+          changeId: body.changeId,
+          add: body.add,
+          remove: body.remove,
+          users: body.users,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'edit_inputs',
+          displayAction: 'set_model_service_users',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            ...(Array.isArray(body.add) && body.add.length > 0 ? { add: body.add } : {}),
+            ...(Array.isArray(body.remove) && body.remove.length > 0 ? { remove: body.remove } : {}),
+            ...(Array.isArray(body.users) ? { users: body.users } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      const prepared = await prepareSetHarnessModelsDraft({
+        catalog: env.catalog,
+        target: env.target,
+        kitFolder: env.kitFolder,
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        changeId: body.changeId,
+        payload: {
+          agent: body.agent,
+          model_services: body.modelServices,
+          ...(body.defaultModels !== undefined ? { default_models: body.defaultModels } : {}),
+        },
+        note: body.note,
+      });
+      return draftConfirmStore.signDraftProposal({
+        userId,
+        sessionId: QUICK_UI_SESSION_ID,
+        action: 'set_harness_models',
+        displayAction: 'set_harness_models',
+        changeId: prepared.changeId,
+        summary: prepared.summary,
+        touchesAccess: prepared.touchesAccess,
+        params: {
+          changeId: prepared.changeId,
+          agent: prepared.payload.agent,
+          modelServices: prepared.payload.model_services,
+          ...(prepared.payload.default_models ? { defaultModels: prepared.payload.default_models } : {}),
+          ...(prepared.note ? { note: prepared.note } : {}),
+        },
+        editsJson: prepared.editsJson,
+        installedDigest: prepared.installedDigest,
+        baseRelease: prepared.baseRelease,
+        diffLines: prepared.diffLines,
+        kitYamlHasComments: prepared.kitYamlHasComments,
+      });
+    })
+  );
+
+  // ---- Route 2d: POST /api/cc/draft/quick-confirm ----
+  app.post('/api/cc/draft/quick-confirm', async (req, res) => {
+    try {
+      launcher.assertReady();
+      checkCsrfAndJson(req, 'draft-quick-confirm');
+    } catch (e) {
+      if (e instanceof DraftRefused) {
+        res.status(e.status).json({ error: errorMessage(e), nextAction: e.nextAction });
+        return;
+      }
+      res.status(500).json({ error: errorMessage(e) });
+      return;
+    }
+
+    const userId = extractQuickCallerUserId(req);
+    if (!userId) {
+      res.status(401).json({
+        error: 'Signed-in user identity is unavailable — sign in again and reload the page',
+        nextAction: 'Reload the page or sign in again before confirming a draft.',
+      });
+      return;
+    }
+
+    const body = isObj(req.body) ? req.body : {};
+    const proposalToken = typeof body.proposalToken === 'string' ? body.proposalToken.trim() : '';
+    if (!proposalToken) {
+      res.status(400).json({ error: 'proposalToken is required' });
+      return;
+    }
+
+    const started = draftConfirmStore.beginDraftConfirm(proposalToken, userId, QUICK_UI_SESSION_ID);
+    if (!started.ok) {
+      res.status(started.status).json({
+        error: started.status === 410 ? DRAFT_EXPIRED_ERROR : started.error,
+      });
+      return;
+    }
+
+    const proposal = started.proposal;
+
+    try {
+      let launched: LaunchedDraftRun;
+      if (proposal.action === 'edit_inputs') {
+        const checked = validateEditInputsDraftInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await launcher.launchEditInputs(req, asUser, checked.value);
+      } else if (proposal.action === 'set_harness_models') {
+        const checked = validateSetHarnessModelsDraftInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await launcher.launchSetHarnessModels(req, asUser, checked.value);
+      } else {
+        throw new DraftRefused(
+          `unsupported quick-confirm action ${JSON.stringify(proposal.action)}`,
+          400,
+          'Preview the edit again from the Command Center UI.'
+        );
+      }
+
+      started.commit();
+      res.status(202).json({
+        runId: launched.runId,
+        jobId: launched.jobId,
+        url: launched.url,
+        changeId: launched.changeId,
+        changeUrl: launched.changeUrl,
+      });
+    } catch (e) {
+      started.release();
+      if (e instanceof DraftRefused) {
+        res.status(e.status).json({ error: errorMessage(e), nextAction: e.nextAction });
+        return;
+      }
+      if (classifyDatabricksError(e) === 'permission_denied') {
+        res.status(403).json({
+          error: errorMessage(e),
+          nextAction: nextActionForPermission(e, { catalog: env.catalog, kitFolder: env.kitFolder }),
+        });
+        return;
+      }
+      res.status(502).json({
+        error: errorMessage(e),
+        nextAction: 'Retry in a few seconds; if this persists, verify the SQL warehouse and cap-draft-change Job.',
+      });
+    }
+  });
 
   // ---- Route 3: GET /api/cc/draft/runs/:run ----
   app.get('/api/cc/draft/runs/:run', (req, res) =>

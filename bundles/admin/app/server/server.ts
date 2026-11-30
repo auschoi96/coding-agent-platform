@@ -17,6 +17,7 @@ import { registerChanges } from './changes';
 import { registerWorkspaceStatus } from './install-record';
 import { registerBenchmarks } from './benchmarks';
 import { registerDraftRoutes } from './draft';
+import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerAssistantRoutes } from './assistant/routes';
 
 const env = kitEnv();
@@ -110,11 +111,12 @@ createApp({
       // read-only grants come from infra/terraform/workspace (admin_app_name); only admins can open the app (CAN_USE).
       app.get('/api/cc/model-services', (_req, res) => send(res, kitServices));
       const warehouse = process.env.DATABRICKS_WAREHOUSE_ID ?? '';
+      const draftConfirmStore = new DraftConfirmStore();
       registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
       registerWorkspaceStatus(app, asUser, { ...env, warehouse }); // Clean Room 4a: workspace-mode deploy visibility
       registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
-      registerDraftRoutes(app, asUser, { ...env, warehouse }); // Option A: cap-draft-change adopt & promote-baseline
-      registerAssistantRoutes(app, asUser, { ...env, warehouse }, { spGet: get }); // M17 Phase 2: In-App Kit Assistant
+      registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore }); // Option A + L1c: cap-draft-change
+      registerAssistantRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore, spGet: get }); // M17 Phase 2: In-App Kit Assistant
     });
   },
 }).catch(console.error);

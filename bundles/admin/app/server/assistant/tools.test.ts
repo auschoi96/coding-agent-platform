@@ -287,9 +287,12 @@ function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
     return {
       proposalToken: 'tok_test_123',
       action: input.action,
+      ...(input.displayAction ? { displayAction: input.displayAction } : {}),
       changeId: input.changeId,
       summary: input.summary,
       touchesAccess: input.touchesAccess,
+      ...(input.diffLines ? { diffLines: input.diffLines } : {}),
+      ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
       params: input.params,
       expiresAt: '2026-11-30T01:00:00Z',
     };
@@ -328,15 +331,19 @@ function unwrapUntrusted(res: ToolResult, expectedSource: string): Record<string
 }
 
 describe('PR-8 Assistant Tools Catalog & Subagents', () => {
-  it('registers exact 13 tools (10 read + 3 draft) and zero forbidden or unimplemented tools', () => {
+  it('registers exact 17 tools (10 read + 7 draft) and zero forbidden or unimplemented tools', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
 
     expect(prefixedNames).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);
     expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(10);
-    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(3);
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(7);
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_inputs');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_kill_model_service');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_restore_model_service');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_model_service_users');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_harness_models');
     expect(ASSISTANT_READ_TOOL_NAMES).not.toContain('mcp__cap-kit__propose_draft_edit_inputs');
     expect(prefixedNames).not.toContain('mcp__cap-kit__propose_draft_model_service_users');
 
@@ -997,5 +1004,361 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(String(permBody.error)).toContain('your account needs READ_VOLUME on test_cat.cap_ops.inputs');
     expect(String(permBody.error).endsWith('ask to be added to the approvers group')).toBe(true);
     expect(permProposeSpy).not.toHaveBeenCalled();
+  });
+
+  it('propose_draft_kill_model_service and propose_draft_restore_model_service validate services and compile to kill-switch ops', async () => {
+    const sampleKitYaml = [
+      'catalog: "test_cat"',
+      'workspace_host: "https://example.databricks.com"',
+      'workspace_id: "123"',
+      'account_id: "acc-1"',
+      'warehouse_id: "wh-1"',
+      'kit_folder: "/Workspace/Users/sp/kit"',
+      'ci_client_id: "ci-1"',
+      'probe_client_id: "pr-1"',
+      'eval_client_id: "ev-1"',
+      'trial_client_id: "tr-1"',
+      'terraform:',
+      '  eval_job_deployers: ["alice@example.com"]',
+      '  obs_readers: ["alice@example.com"]',
+      '  model_service_users: ["alice@example.com"]',
+      '  eval_readers: ["alice@example.com"]',
+      '  trace_table: "test_cat.cap_obs.spans"',
+      '  extra_model_services: ["coding_extra"]',
+      '',
+    ].join('\n');
+    const sampleKillSwitch = JSON.stringify({ killed_model_services: ['coding_codex'] });
+
+    const makeQuickDeps = (killSwitchJson = sampleKillSwitch) =>
+      makeDeps({
+        apiCall: vi.fn<AssistantToolDeps['apiCall']>((_m, path) => {
+          if (path.includes('/workspace/export')) {
+            return Promise.resolve({
+              content: Buffer.from(
+                JSON.stringify({
+                  version: 1,
+                  status: 'finished',
+                  release: 'a'.repeat(64),
+                  inputs_digest: 'b'.repeat(64),
+                }),
+                'utf8'
+              ).toString('base64'),
+            });
+          }
+          return Promise.resolve({});
+        }),
+        runSql: vi.fn<AssistantToolDeps['runSql']>((stmt) => {
+          if (stmt.includes('current_user()')) return Promise.resolve([['alice@example.com']]);
+          if (stmt.includes('/kit.yaml')) return Promise.resolve([[sampleKitYaml]]);
+          if (stmt.includes('/kill-switch.json')) return Promise.resolve([[killSwitchJson]]);
+          return Promise.resolve([]);
+        }),
+      });
+
+    // Kill coding_fast (valid, not killed) -> add_unique, touchesAccess: false (matches changes.py ACCESS_KEYS)
+    const killRun = makeQuickDeps();
+    const killRes = await callTool(createAssistantTools(killRun.deps), 'propose_draft_kill_model_service', {
+      changeId: 'kill-fast-1',
+      service: 'coding_fast',
+      note: 'Incident',
+    });
+    expect(killRes.isError).toBeUndefined();
+    const killProp = unwrapUntrusted(killRes, 'propose_draft_kill_model_service').proposal as PendingDraftProposal;
+    expect(killProp.action).toBe('edit_inputs');
+    expect(killProp.displayAction).toBe('kill_model_service');
+    expect(killProp.touchesAccess).toBe(false);
+    expect(killProp.diffLines).toEqual([
+      {
+        file: 'kill-switch.json',
+        path: 'killed_model_services',
+        op: 'add_unique',
+        oldValue: ['coding_codex'],
+        newValue: ['coding_codex', 'coding_fast'],
+        accessImpact: false,
+      },
+    ]);
+
+    // Kill cap_assistant (admin-only service IS killable) and extra_model_services
+    const killExtra = makeQuickDeps();
+    const extraRes = await callTool(createAssistantTools(killExtra.deps), 'propose_draft_kill_model_service', {
+      changeId: 'kill-extra-1',
+      service: 'cap_assistant',
+    });
+    expect(extraRes.isError).toBeUndefined();
+
+    // Refuse unknown service or already-killed service
+    const unknownKill = makeQuickDeps();
+    const unknownRes = await callTool(createAssistantTools(unknownKill.deps), 'propose_draft_kill_model_service', {
+      changeId: 'kill-bad-1',
+      service: 'nonexistent_svc',
+    });
+    expect(unknownRes.isError).toBe(true);
+    expect(unknownKill.proposals).toHaveLength(0);
+
+    const alreadyKilled = makeQuickDeps();
+    const alreadyRes = await callTool(createAssistantTools(alreadyKilled.deps), 'propose_draft_kill_model_service', {
+      changeId: 'kill-bad-2',
+      service: 'coding_codex',
+    });
+    expect(alreadyRes.isError).toBe(true);
+    expect(alreadyKilled.proposals).toHaveLength(0);
+
+    // Restore coding_codex (currently killed) -> remove, touchesAccess: false (matches changes.py ACCESS_KEYS)
+    const restoreRun = makeQuickDeps();
+    const restoreRes = await callTool(createAssistantTools(restoreRun.deps), 'propose_draft_restore_model_service', {
+      changeId: 'restore-codex-1',
+      service: 'coding_codex',
+    });
+    expect(restoreRes.isError).toBeUndefined();
+    const restoreProp = unwrapUntrusted(restoreRes, 'propose_draft_restore_model_service')
+      .proposal as PendingDraftProposal;
+    expect(restoreProp.action).toBe('edit_inputs');
+    expect(restoreProp.displayAction).toBe('restore_model_service');
+    expect(restoreProp.touchesAccess).toBe(false);
+    expect(restoreProp.diffLines).toEqual([
+      {
+        file: 'kill-switch.json',
+        path: 'killed_model_services',
+        op: 'remove',
+        oldValue: ['coding_codex'],
+        newValue: [],
+        accessImpact: false,
+      },
+    ]);
+
+    // Refuse restore on non-killed service
+    const notKilledRun = makeQuickDeps();
+    const notKilledRes = await callTool(
+      createAssistantTools(notKilledRun.deps),
+      'propose_draft_restore_model_service',
+      {
+        changeId: 'restore-bad-1',
+        service: 'coding_fast',
+      }
+    );
+    expect(notKilledRes.isError).toBe(true);
+    expect(notKilledRun.proposals).toHaveLength(0);
+  });
+
+  it('propose_draft_set_model_service_users enforces OBO gate BEFORE SP SCIM, checks SCIM existence, and compiles to add_unique/remove', async () => {
+    const sampleKitYaml = [
+      '# header comment',
+      'catalog: "test_cat"',
+      'workspace_host: "https://example.databricks.com"',
+      'workspace_id: "123"',
+      'account_id: "acc-1"',
+      'warehouse_id: "wh-1"',
+      'kit_folder: "/Workspace/Users/sp/kit"',
+      'ci_client_id: "ci-1"',
+      'probe_client_id: "pr-1"',
+      'eval_client_id: "ev-1"',
+      'trial_client_id: "tr-1"',
+      'terraform:',
+      '  eval_job_deployers: ["alice@example.com"]',
+      '  obs_readers: ["alice@example.com"]',
+      '  model_service_users: ["alice@example.com", "old-group"]',
+      '  eval_readers: ["alice@example.com"]',
+      '  trace_table: "test_cat.cap_obs.spans"',
+      '',
+    ].join('\n');
+
+    // MUTANT 1: SP SCIM must NEVER be called when OBO gate fails (current_user or install record)
+    const spNeverCalled = vi.fn<AssistantToolDeps['apiCall']>(() => Promise.resolve({ Resources: [] }));
+    const oboFailDeps = makeDeps({
+      spApiCall: spNeverCalled,
+      runSql: vi.fn<AssistantToolDeps['runSql']>(() =>
+        Promise.reject(Object.assign(new Error('PERMISSION_DENIED'), { errorCode: 'PERMISSION_DENIED' }))
+      ),
+    });
+    const oboFailRes = await callTool(createAssistantTools(oboFailDeps.deps), 'propose_draft_set_model_service_users', {
+      changeId: 'users-obo-fail',
+      add: ['bob@example.com'],
+    });
+    expect(oboFailRes.isError).toBe(true);
+    expect(spNeverCalled).not.toHaveBeenCalled();
+
+    // MUTANT 3: Unknown principal refused by SCIM
+    const scimMissingSp = vi.fn<AssistantToolDeps['apiCall']>(() => Promise.resolve({ Resources: [] }));
+    const missingDeps = makeDeps({
+      spApiCall: scimMissingSp,
+      apiCall: vi.fn<AssistantToolDeps['apiCall']>((_m, path) => {
+        if (path.includes('/workspace/export')) {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                status: 'finished',
+                release: 'a'.repeat(64),
+                inputs_digest: 'b'.repeat(64),
+              }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        return Promise.resolve({});
+      }),
+      runSql: vi.fn<AssistantToolDeps['runSql']>((stmt) => {
+        if (stmt.includes('current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[sampleKitYaml]]);
+        return Promise.resolve([]);
+      }),
+    });
+    const missingRes = await callTool(createAssistantTools(missingDeps.deps), 'propose_draft_set_model_service_users', {
+      changeId: 'users-unknown',
+      add: ['nobody@example.com'],
+    });
+    expect(missingRes.isError).toBe(true);
+    expect(String(unwrapUntrusted(missingRes, 'propose_draft_set_model_service_users').error)).toMatch(
+      /not found in workspace SCIM/i
+    );
+    expect(missingDeps.proposals).toHaveLength(0);
+
+    // SCIM filter injection attempt (quotes/backslashes/control chars) is refused before any SCIM call
+    const injSp = vi.fn<AssistantToolDeps['apiCall']>(() => Promise.resolve({ Resources: [] }));
+    const injDeps = makeDeps({
+      spApiCall: injSp,
+      runSql: vi.fn<AssistantToolDeps['runSql']>((stmt) => {
+        if (stmt.includes('current_user()')) return Promise.resolve([['alice@example.com']]);
+        return Promise.resolve([]);
+      }),
+    });
+    const injRes = await callTool(createAssistantTools(injDeps.deps), 'propose_draft_set_model_service_users', {
+      changeId: 'users-inj',
+      add: ['bob" or userName ne "'],
+    });
+    expect(injRes.isError).toBe(true);
+    expect(injSp).not.toHaveBeenCalled();
+
+    // Happy path with target `users` list -> compiles to add_unique + remove (never whole-array set!)
+    const scimOkSp = vi.fn<AssistantToolDeps['apiCall']>((_m, path, q) => {
+      if (path === '/api/2.0/preview/scim/v2/Users' && q?.filter?.includes('bob@example.com')) {
+        return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+      }
+      return Promise.resolve({ Resources: [] });
+    });
+    const okRun = makeDeps({
+      spApiCall: scimOkSp,
+      apiCall: vi.fn<AssistantToolDeps['apiCall']>((_m, path) => {
+        if (path.includes('/workspace/export')) {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                status: 'finished',
+                release: 'a'.repeat(64),
+                inputs_digest: 'b'.repeat(64),
+              }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        return Promise.resolve({});
+      }),
+      runSql: vi.fn<AssistantToolDeps['runSql']>((stmt) => {
+        if (stmt.includes('current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[sampleKitYaml]]);
+        return Promise.resolve([]);
+      }),
+    });
+    const okRes = await callTool(createAssistantTools(okRun.deps), 'propose_draft_set_model_service_users', {
+      changeId: 'users-ok-1',
+      users: ['alice@example.com', 'bob@example.com'],
+      note: 'Swap old-group for bob',
+    });
+    expect(okRes.isError).toBeUndefined();
+    const okProp = unwrapUntrusted(okRes, 'propose_draft_set_model_service_users').proposal as PendingDraftProposal;
+    expect(okProp.touchesAccess).toBe(true);
+    expect(okProp.kitYamlHasComments).toBe(true);
+    expect(okProp.diffLines?.map((l) => l.op)).toEqual(['add_unique', 'remove']);
+  });
+
+  it('propose_draft_set_harness_models enforces cap_assistant exclusion, granted services, default_models subset, and update_mask', async () => {
+    const sampleKitYaml = [
+      'catalog: "test_cat"',
+      'workspace_host: "https://example.databricks.com"',
+      'workspace_id: "123"',
+      'account_id: "acc-1"',
+      'warehouse_id: "wh-1"',
+      'kit_folder: "/Workspace/Users/sp/kit"',
+      'ci_client_id: "ci-1"',
+      'probe_client_id: "pr-1"',
+      'eval_client_id: "ev-1"',
+      'trial_client_id: "tr-1"',
+      'terraform:',
+      '  eval_job_deployers: ["alice@example.com"]',
+      '  obs_readers: ["alice@example.com"]',
+      '  model_service_users: ["alice@example.com"]',
+      '  eval_readers: ["alice@example.com"]',
+      '  trace_table: "test_cat.cap_obs.spans"',
+      '',
+    ].join('\n');
+    const sampleCodingAgentConfig = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['test_cat.cap_gateway.coding_default'] },
+            default_models: { default_model: 'test_cat.cap_gateway.coding_default' },
+          },
+        },
+      ],
+    });
+
+    const makeHarnessDeps = () =>
+      makeDeps({
+        apiCall: vi.fn<AssistantToolDeps['apiCall']>((_m, path) => {
+          if (path.includes('/workspace/export')) {
+            return Promise.resolve({
+              content: Buffer.from(
+                JSON.stringify({
+                  version: 1,
+                  status: 'finished',
+                  release: 'a'.repeat(64),
+                  inputs_digest: 'b'.repeat(64),
+                }),
+                'utf8'
+              ).toString('base64'),
+            });
+          }
+          return Promise.resolve({});
+        }),
+        runSql: vi.fn<AssistantToolDeps['runSql']>((stmt) => {
+          if (stmt.includes('/kit.yaml')) return Promise.resolve([[sampleKitYaml]]);
+          if (stmt.includes('/coding-agent-config.json')) return Promise.resolve([[sampleCodingAgentConfig]]);
+          return Promise.resolve([]);
+        }),
+      });
+
+    // MUTANT 2: Hard refuse cap_assistant (FQDN, short, [1m])
+    for (const badModel of [
+      'test_cat.cap_gateway.cap_assistant',
+      'cap_assistant',
+      'test_cat.cap_gateway.cap_assistant[1m]',
+    ]) {
+      const badRun = makeHarnessDeps();
+      const badRes = await callTool(createAssistantTools(badRun.deps), 'propose_draft_set_harness_models', {
+        changeId: 'harness-bad-cap',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        modelServices: ['test_cat.cap_gateway.coding_default', badModel],
+      });
+      expect(badRes.isError, `expected cap_assistant refusal for ${badModel}`).toBe(true);
+      expect(String(unwrapUntrusted(badRes, 'propose_draft_set_harness_models').error)).toMatch(/cap_assistant/i);
+      expect(badRun.proposals).toHaveLength(0);
+    }
+
+    // Happy path
+    const okRun = makeHarnessDeps();
+    const okRes = await callTool(createAssistantTools(okRun.deps), 'propose_draft_set_harness_models', {
+      changeId: 'harness-ok-1',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      modelServices: ['test_cat.cap_gateway.coding_default', 'test_cat.cap_gateway.coding_fast'],
+      defaultModels: { default_model: 'test_cat.cap_gateway.coding_fast' },
+    });
+    expect(okRes.isError).toBeUndefined();
+    const okProp = unwrapUntrusted(okRes, 'propose_draft_set_harness_models').proposal as PendingDraftProposal;
+    expect(okProp.action).toBe('set_harness_models');
+    expect(okProp.touchesAccess).toBe(false);
+    expect(okProp.diffLines).toHaveLength(2);
   });
 });

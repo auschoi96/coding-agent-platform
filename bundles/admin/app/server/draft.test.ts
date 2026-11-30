@@ -1238,4 +1238,318 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
       expect(parsed.nextAction, `refusal hint for "${reason}" must not mention volumes`).not.toMatch(/volume/i);
     }
   });
+
+  describe('L1c quick-preview, quick-confirm, and quick-context routes', () => {
+    const QUICK_KIT_YAML = [
+      '# header comment',
+      'catalog: "cap_cat"',
+      'workspace_host: "https://workspace.example.invalid"',
+      'workspace_id: "7474655965767547"',
+      'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+      'warehouse_id: "wh-1"',
+      'kit_folder: "/Workspace/kit"',
+      'ci_client_id: "ci-1"',
+      'probe_client_id: "pr-1"',
+      'eval_client_id: "ev-1"',
+      'trial_client_id: "tr-1"',
+      'terraform:',
+      '  eval_job_deployers: ["alice@example.com"]',
+      '  obs_readers: ["alice@example.com"]',
+      '  model_service_users: ["alice@example.com"]',
+      '  eval_readers: ["alice@example.com"]',
+      '  trace_table: "cap_cat.cap_obs.spans"',
+      '',
+    ].join('\n');
+    const QUICK_KILL_SWITCH = JSON.stringify({ killed_model_services: [] });
+    const QUICK_CODING_CONFIG = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+            default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+          },
+        },
+      ],
+    });
+
+    function setupQuickMocks(
+      opts: {
+        digest?: string;
+        oboFail?: boolean;
+        scimUsers?: string[];
+        scimGroups?: string[];
+      } = {}
+    ) {
+      let currentDigest = opts.digest ?? INPUTS_SHA;
+      const scimCalls: Array<{ path: string; asUser: boolean }> = [];
+      const runNowCalls: Array<Record<string, unknown>> = [];
+
+      apiMock.mockImplementation((req, asUserContext) => {
+        if (req.path === '/api/2.0/workspace/export') {
+          expect(asUserContext).toBe(true);
+          return Promise.resolve(
+            b64Json({
+              version: 1,
+              status: 'finished',
+              environment: 'prod',
+              release: RELEASE_SHA,
+              inputs_digest: currentDigest,
+            })
+          );
+        }
+        if (req.path === '/api/2.0/sql/statements') {
+          expect(asUserContext).toBe(true);
+          const rawStmt = (req.payload as Record<string, unknown> | undefined)?.statement;
+          const stmt = typeof rawStmt === 'string' ? rawStmt : '';
+          if (stmt.includes('current_user()')) {
+            if (opts.oboFail) {
+              return Promise.reject(Object.assign(new Error('PERMISSION_DENIED'), { errorCode: 'PERMISSION_DENIED' }));
+            }
+            return Promise.resolve(sqlOk([['alice@example.com']]));
+          }
+          if (stmt.includes('/kit.yaml')) return Promise.resolve(sqlOk([[QUICK_KIT_YAML]]));
+          if (stmt.includes('/kill-switch.json')) return Promise.resolve(sqlOk([[QUICK_KILL_SWITCH]]));
+          if (stmt.includes('/coding-agent-config.json')) return Promise.resolve(sqlOk([[QUICK_CODING_CONFIG]]));
+          return Promise.resolve(sqlOk([]));
+        }
+        if (req.path === '/api/2.0/preview/scim/v2/Users') {
+          scimCalls.push({ path: req.path, asUser: asUserContext });
+          const filter = req.query?.filter ?? '';
+          const matched = (opts.scimUsers ?? []).filter((u) => filter.includes(u));
+          return Promise.resolve({ Resources: matched.map((userName) => ({ userName })) });
+        }
+        if (req.path === '/api/2.0/preview/scim/v2/Groups') {
+          scimCalls.push({ path: req.path, asUser: asUserContext });
+          const filter = req.query?.filter ?? '';
+          const matched = (opts.scimGroups ?? []).filter((g) => filter.includes(g));
+          return Promise.resolve({ Resources: matched.map((displayName) => ({ displayName })) });
+        }
+        if (req.path === '/api/2.2/jobs/list') {
+          return Promise.resolve({ jobs: [{ job_id: DRAFT_JOB_ID, settings: { name: DRAFT_JOB_NAME } }] });
+        }
+        if (req.path === '/api/2.2/jobs/run-now') {
+          runNowCalls.push((req.payload ?? {}) as Record<string, unknown>);
+          return Promise.resolve({ run_id: 9501 });
+        }
+        return Promise.resolve({});
+      });
+
+      return {
+        scimCalls,
+        runNowCalls,
+        setDigest(next: string) {
+          currentDigest = next;
+        },
+      };
+    }
+
+    it('enforces CSRF, caller identity, OBO-before-SCIM, and SCIM existence on quick-preview', async () => {
+      const mock = setupQuickMocks({ scimUsers: ['bob@example.com'] });
+      const { invoke } = makeApp();
+
+      // Missing CSRF header -> 400
+      const noCsrf = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: { 'content-type': 'application/json', 'x-forwarded-email': 'alice@example.com' },
+        body: { kind: 'kill_model_service', changeId: 'chg-q-1', service: 'coding_fast' },
+      });
+      expect(noCsrf.status).toBe(400);
+
+      // Missing caller identity -> 401
+      const noUser = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: { 'content-type': 'application/json', 'x-cc-action': 'draft-quick-preview' },
+        body: { kind: 'kill_model_service', changeId: 'chg-q-1', service: 'coding_fast' },
+      });
+      expect(noUser.status).toBe(401);
+
+      // Valid kill_model_service -> 200 PendingDraftProposal with touchesAccess: false & diffLines
+      const killRes = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'kill_model_service', changeId: 'chg-q-kill', service: 'coding_fast', note: 'Incident' },
+      });
+      expect(killRes.status).toBe(200);
+      expect(killRes.body.action).toBe('edit_inputs');
+      expect(killRes.body.displayAction).toBe('kill_model_service');
+      expect(killRes.body.touchesAccess).toBe(false);
+      expect(typeof killRes.body.proposalToken).toBe('string');
+
+      // MUTANT 2: cap_assistant refused in set_harness_models quick-preview
+      const capRes = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_harness_models',
+          changeId: 'chg-q-cap',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          modelServices: ['cap_cat.cap_gateway.cap_assistant'],
+        },
+      });
+      expect(capRes.status).toBe(400);
+      expect(String(capRes.body.error)).toMatch(/cap_assistant/i);
+
+      // MUTANT 3: Unknown principal refused in set_model_service_users quick-preview
+      const unknownUserRes = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_model_service_users',
+          changeId: 'chg-q-unknown',
+          add: ['ghost@example.com'],
+        },
+      });
+      expect(unknownUserRes.status).toBe(400);
+      expect(String(unknownUserRes.body.error)).toMatch(/not found in workspace SCIM/i);
+
+      // Valid set_model_service_users -> SP SCIM called AFTER OBO
+      const okUsersRes = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_model_service_users',
+          changeId: 'chg-q-users',
+          add: ['bob@example.com'],
+        },
+      });
+      expect(okUsersRes.status).toBe(200);
+      expect(okUsersRes.body.touchesAccess).toBe(true);
+      expect(okUsersRes.body.kitYamlHasComments).toBe(true);
+      expect(mock.scimCalls.length).toBeGreaterThan(0);
+
+      // MUTANT 1: OBO failure -> SP SCIM MUST NEVER be called
+      const failMock = setupQuickMocks({ oboFail: true, scimUsers: ['bob@example.com'] });
+      const oboFailRes = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_model_service_users',
+          changeId: 'chg-q-obofail',
+          add: ['bob@example.com'],
+        },
+      });
+      expect(oboFailRes.status).toBe(403);
+      expect(failMock.scimCalls).toHaveLength(0);
+    });
+
+    it('quick-confirm enforces HMAC, caller identity, installedDigest drift (409), and single-use replay (409)', async () => {
+      const mock = setupQuickMocks();
+      const { invoke } = makeApp();
+
+      // Preview 1: kill_model_service
+      const prev1 = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'kill_model_service', changeId: 'chg-qc-1', service: 'coding_fast' },
+      });
+      expect(prev1.status).toBe(200);
+      const token1 = String(prev1.body.proposalToken);
+
+      // User mismatch -> 403, no launch
+      const wrongUser = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'mallory@example.com',
+        },
+        body: { proposalToken: token1 },
+      });
+      expect(wrongUser.status).toBe(403);
+      expect(mock.runNowCalls).toHaveLength(0);
+
+      // Valid confirm -> 202
+      const okConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: token1 },
+      });
+      expect(okConfirm.status).toBe(202);
+      expect(okConfirm.body).toMatchObject({
+        runId: 9501,
+        jobId: DRAFT_JOB_ID,
+        changeId: 'chg-qc-1',
+        changeUrl: '/change-sets/chg-qc-1',
+      });
+      expect(mock.runNowCalls).toHaveLength(1);
+
+      // MUTANT 5a: Replay -> 409, no second launch
+      const replayConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: token1 },
+      });
+      expect(replayConfirm.status).toBe(409);
+      expect(mock.runNowCalls).toHaveLength(1);
+
+      // MUTANT 5c: installedDigest drift between preview and confirm -> 409, no launch
+      const prev2 = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { kind: 'kill_model_service', changeId: 'chg-qc-2', service: 'coding_fast' },
+      });
+      expect(prev2.status).toBe(200);
+      mock.setDigest('c'.repeat(64));
+      const driftConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: String(prev2.body.proposalToken) },
+      });
+      expect(driftConfirm.status).toBe(409);
+      expect(mock.runNowCalls).toHaveLength(1);
+
+      // Tampered/expired token -> 410
+      const badSig = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: `${token1.split('.')[0]}.tampered` },
+      });
+      expect(badSig.status).toBe(410);
+    });
+
+    it('GET /api/cc/draft/quick-context returns OBO-gated installed quick-edit context', async () => {
+      setupQuickMocks();
+      const { invoke } = makeApp();
+      const res = await invoke('GET', '/api/cc/draft/quick-context');
+      expect(res.status).toBe(200);
+      expect(res.body.catalog).toBe('cap_cat');
+      expect(res.body.killableServices).toEqual(
+        expect.arrayContaining(['coding_default', 'coding_fast', 'coding_codex', 'cap_assistant'])
+      );
+      expect(res.body.modelServiceUsers).toEqual(['alice@example.com']);
+      expect(res.body.kitYamlHasComments).toBe(true);
+    });
+  });
 });

@@ -24,12 +24,17 @@ import {
   SAFE_ID_RE,
   hasPathMeta,
   prepareEditInputsDraft,
+  prepareKillModelServiceDraft,
+  prepareRestoreModelServiceDraft,
+  prepareSetHarnessModelsDraft,
+  prepareSetModelServiceUsersDraft,
   validateAdoptInput,
   validatePromoteBaselineInput,
 } from '../draft';
 import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
+  databricksRequest,
   readInstallRecord,
   readRecentApprovals,
   type ApiCall,
@@ -64,6 +69,10 @@ export const ASSISTANT_DRAFT_TOOL_NAMES = [
   'mcp__cap-kit__propose_draft_adopt',
   'mcp__cap-kit__propose_draft_promote_baseline',
   'mcp__cap-kit__propose_draft_edit_inputs',
+  'mcp__cap-kit__propose_draft_kill_model_service',
+  'mcp__cap-kit__propose_draft_restore_model_service',
+  'mcp__cap-kit__propose_draft_set_model_service_users',
+  'mcp__cap-kit__propose_draft_set_harness_models',
 ] as const;
 
 export const ASSISTANT_ALL_TOOL_NAMES = [...ASSISTANT_READ_TOOL_NAMES, ...ASSISTANT_DRAFT_TOOL_NAMES] as const;
@@ -128,6 +137,7 @@ export interface AssistantToolDeps {
   target: string;
   warehouse: string;
   apiCall: ApiCall;
+  spApiCall?: ApiCall;
   runSql: SqlRunner;
   proposeDraft: (input: ProposeDraftInput) => Promise<PendingDraftProposal> | PendingDraftProposal;
   wrapOutput?: (source: string, raw: unknown) => string;
@@ -989,6 +999,210 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: draftOnly }
   );
 
+  const proposeDraftKillModelService = tool(
+    'propose_draft_kill_model_service',
+    'Propose drafting a change set that kills (disables) an installed kit model service in kill-switch.json (requires human click-to-confirm; never runs cap-draft-change directly). ' +
+      'Validates service against installed org services (coding_default, coding_fast, coding_codex, cap_assistant, or extra_model_services) and refuses unknown or already-killed services.',
+    {
+      changeId: z.string().min(1).max(64),
+      service: z.string().min(1).max(64),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareKillModelServiceDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          service: args.service,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_inputs',
+          displayAction: 'kill_model_service',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            service: args.service.trim(),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_kill_model_service', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_kill_model_service', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftRestoreModelService = tool(
+    'propose_draft_restore_model_service',
+    'Propose drafting a change set that restores a currently killed model service in kill-switch.json (requires human click-to-confirm; never runs cap-draft-change directly). ' +
+      'Refuses if the service is not currently in killed_model_services.',
+    {
+      changeId: z.string().min(1).max(64),
+      service: z.string().min(1).max(64),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareRestoreModelServiceDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          service: args.service,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_inputs',
+          displayAction: 'restore_model_service',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            service: args.service.trim(),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_restore_model_service', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_restore_model_service', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetModelServiceUsers = tool(
+    'propose_draft_set_model_service_users',
+    'Propose drafting a change set that updates kit.yaml terraform.model_service_users (requires human click-to-confirm; never runs cap-draft-change directly). ' +
+      'Accepts add/remove principal lists or a target users list (compiled to add_unique/remove ops). ' +
+      'Verifies every added principal exists in workspace SCIM Users or Groups after OBO validation.',
+    {
+      changeId: z.string().min(1).max(64),
+      add: z.array(z.string().min(1).max(256)).max(50).optional(),
+      remove: z.array(z.string().min(1).max(256)).max(50).optional(),
+      users: z.array(z.string().min(1).max(256)).max(50).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetModelServiceUsersDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          spApiCall: deps.spApiCall ?? databricksRequest,
+          changeId: args.changeId,
+          add: args.add,
+          remove: args.remove,
+          users: args.users,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_inputs',
+          displayAction: 'set_model_service_users',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            ...(args.add?.length ? { add: args.add } : {}),
+            ...(args.remove?.length ? { remove: args.remove } : {}),
+            ...(args.users ? { users: args.users } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_model_service_users', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_model_service_users', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetHarnessModels = tool(
+    'propose_draft_set_harness_models',
+    'Propose drafting a change set that updates a harness model_services list (and optional default_models) in coding-agent-config.json (requires human click-to-confirm; never runs cap-draft-change directly). ' +
+      'Hard refuses admin-only cap_assistant anywhere in modelServices or defaultModels, validates every service against installed granted org services, and enforces defaultModels subset.',
+    {
+      changeId: z.string().min(1).max(64),
+      agent: z.string().min(1).max(64),
+      modelServices: z.array(z.string().min(1).max(256)).min(1).max(50),
+      defaultModels: z.record(z.string().min(1).max(64), z.string().min(1).max(256)).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetHarnessModelsDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          payload: {
+            agent: args.agent,
+            model_services: args.modelServices,
+            ...(args.defaultModels !== undefined ? { default_models: args.defaultModels } : {}),
+          },
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'set_harness_models',
+          displayAction: 'set_harness_models',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            agent: prepared.payload.agent,
+            modelServices: prepared.payload.model_services,
+            ...(prepared.payload.default_models ? { defaultModels: prepared.payload.default_models } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_harness_models', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_harness_models', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
   // Unused SHA256_RE check kept referenced if needed for future change validation
   void SHA256_RE;
 
@@ -1006,6 +1220,10 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     proposeDraftAdopt,
     proposeDraftPromoteBaseline,
     proposeDraftEditInputs,
+    proposeDraftKillModelService,
+    proposeDraftRestoreModelService,
+    proposeDraftSetModelServiceUsers,
+    proposeDraftSetHarnessModels,
   ];
 }
 

@@ -967,11 +967,17 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
             priceStatus: 'unknown',
           },
         }),
-      apiCall: (method, path, _query, payload) => {
+      apiCall: (method, path, query, payload) => {
         if (path === '/api/2.0/workspace/export') {
           return Promise.resolve({
             content: Buffer.from(JSON.stringify(installPayload), 'utf8').toString('base64'),
           });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users' && query?.filter?.includes('bob@example.com')) {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users' || path === '/api/2.0/preview/scim/v2/Groups') {
+          return Promise.resolve({ Resources: [] });
         }
         if (path === '/api/2.2/jobs/list') {
           return Promise.resolve({ jobs: [{ job_id: 888, settings: { name: 'cap-draft-change' } }] });
@@ -980,6 +986,12 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
           const params = (payload as { job_parameters?: { action?: string } } | undefined)?.job_parameters;
           runNowActions.push(String(params?.action ?? ''));
           return Promise.resolve({ run_id: 9555 + runNowActions.length });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users') {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Groups') {
+          return Promise.resolve({ Resources: [] });
         }
         return Promise.resolve({});
       },
@@ -1021,7 +1033,25 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
           ]);
         }
         if (stmt.includes('/kill-switch.json')) {
-          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+          return Promise.resolve([[JSON.stringify({ killed_model_services: ['coding_codex'] })]]);
+        }
+        if (stmt.includes('/coding-agent-config.json')) {
+          return Promise.resolve([
+            [
+              JSON.stringify({
+                default_agent: 'CODING_AGENT_CLAUDE_CODE',
+                enabled_agents: [
+                  {
+                    agent: 'CODING_AGENT_CLAUDE_CODE',
+                    config: {
+                      models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+                      default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+                    },
+                  },
+                ],
+              }),
+            ],
+          ]);
         }
         return Promise.resolve([]);
       },
@@ -1054,6 +1084,28 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         changeId: 'edit-trace-days-1',
         ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
         note: 'Extend trace retention',
+      },
+      propose_draft_kill_model_service: {
+        changeId: 'kill-fast-1',
+        service: 'coding_fast',
+        note: 'Incident',
+      },
+      propose_draft_restore_model_service: {
+        changeId: 'restore-codex-1',
+        service: 'coding_codex',
+        note: 'Recovered',
+      },
+      propose_draft_set_model_service_users: {
+        changeId: 'users-add-bob',
+        add: ['bob@example.com'],
+        note: 'Grant bob',
+      },
+      propose_draft_set_harness_models: {
+        changeId: 'harness-models-1',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        modelServices: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
+        defaultModels: { default_model: 'cap_cat.cap_gateway.coding_fast' },
+        note: 'Enable fast model',
       },
     };
 
@@ -1108,6 +1160,12 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
               'base64'
             ),
           });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users') {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Groups') {
+          return Promise.resolve({ Resources: [] });
         }
         return Promise.resolve({});
       },
@@ -1258,11 +1316,17 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
 
     const { invoke } = makeTestApp({
       draftConfirmStore: store,
-      apiCall: (method, path, _query, payload) => {
+      apiCall: (method, path, query, payload) => {
         if (path === '/api/2.0/workspace/export') {
           return Promise.resolve({
             content: Buffer.from(JSON.stringify(installPayload), 'utf8').toString('base64'),
           });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users' && query?.filter?.includes('bob@example.com')) {
+          return Promise.resolve({ Resources: [{ userName: 'bob@example.com' }] });
+        }
+        if (path === '/api/2.0/preview/scim/v2/Users' || path === '/api/2.0/preview/scim/v2/Groups') {
+          return Promise.resolve({ Resources: [] });
         }
         if (path === '/api/2.2/jobs/list') {
           return Promise.resolve({ jobs: [{ job_id: 888, settings: { name: 'cap-draft-change' } }] });
