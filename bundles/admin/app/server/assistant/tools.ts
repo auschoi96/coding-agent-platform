@@ -54,6 +54,7 @@ export const MAX_TOOL_OUTPUT_BYTES = 16 * 1024;
 
 export const ASSISTANT_READ_TOOL_NAMES = [
   'mcp__cap-kit__get_install_status',
+  'mcp__cap-kit__get_release_status',
   'mcp__cap-kit__list_change_sets',
   'mcp__cap-kit__get_change_set',
   'mcp__cap-kit__list_eval_runs',
@@ -136,6 +137,8 @@ export interface AssistantToolDeps {
   kitFolder: string;
   target: string;
   warehouse: string;
+  workspaceHost?: string;
+  releasePageUrl?: string;
   apiCall: ApiCall;
   spApiCall?: ApiCall;
   runSql: SqlRunner;
@@ -239,6 +242,46 @@ function parseEnvelopeStages(raw: unknown): Record<string, string[]> | null {
   return out;
 }
 
+export const ADMIN_UPGRADE_RIGHTS_SENTENCE =
+  "Upgrades need you as a workspace admin, because the notebook stores the release, resets the deploy Job and adds grants. That's the admin-only part, explained in the notebook's first cell. I can't do it, and I won't run anything with admin rights.";
+
+export function validateHttpsUrl(raw: string | undefined): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (
+    /\s/.test(trimmed) ||
+    [...trimmed].some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 0x20 || code === 0x7f;
+    })
+  ) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function parseModifiedAtMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return -1;
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? n : -1;
+    }
+    const ms = Date.parse(trimmed);
+    return Number.isFinite(ms) ? ms : -1;
+  }
+  return -1;
+}
+
 export type AssistantToolsList = NonNullable<Parameters<typeof createSdkMcpServer>[0]['tools']>;
 
 export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsList {
@@ -260,6 +303,192 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         return toolOk(wrap, 'get_install_status', { record, approvals });
       } catch (e) {
         return toolErr(wrap, 'get_install_status', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
+  const getReleaseStatus = tool(
+    'get_release_status',
+    'Read-only upgrade guide: inspect installed kit release, uploaded releases in cap_ops/releases, deep links, and the admin upgrade checklist.',
+    {},
+    async () => {
+      try {
+        assertCatalog(deps.catalog);
+
+        // Step A — Installed release (OBO readInstallRecord; degrades gracefully if missing or unreadable)
+        const installResult = await readInstallRecord(deps.apiCall, deps.kitFolder, deps.catalog);
+        const record = installResult.ok ? installResult.record : null;
+        const installedRelease = record?.release ?? null;
+        const installedCommit = null as string | null;
+        const installed = {
+          ok: installResult.ok,
+          release: installedRelease,
+          commit: installedCommit,
+          inputsDigest: record?.inputsDigest ?? null,
+          deployedAt: record?.appliedAt ?? null,
+          appliedChange: record?.appliedChange ?? null,
+          environment: deps.target,
+          status: record?.status ?? null,
+          ...(installResult.ok ? {} : { warning: installResult.error, nextAction: installResult.nextAction }),
+        };
+
+        // Step B — Volume listing (OBO SQL only, zero writes)
+        const releasesVolumePath = `/Volumes/${deps.catalog}/cap_ops/releases`;
+        let volumeReadable = false;
+        let volumeWarning: string | null = null;
+        let newestUploadedZip: { filename: string; commit: string; modifiedAt: string | null } | null = null;
+        let newestStoredRelease: {
+          anchor: string;
+          commit: string | null;
+          filename: string | null;
+          modifiedAt: string | null;
+          matchesInstalled: boolean;
+        } | null = null;
+
+        try {
+          const rows = await deps.runSql(`LIST '${releasesVolumePath}'`);
+          volumeReadable = true;
+          let bestZipMs = -Infinity;
+          let bestAnchorMs = -Infinity;
+
+          for (const row of rows) {
+            const entryName = String(row[1] ?? '').trim();
+            const modRaw = row[3];
+            const modStr =
+              modRaw !== undefined && modRaw !== null && String(modRaw).trim() ? String(modRaw).trim() : null;
+            const modMs = parseModifiedAtMs(modRaw);
+
+            const zipMatch = /^cap-kit-([0-9a-f]{7,40})\.zip$/i.exec(entryName);
+            if (zipMatch) {
+              if (modMs >= bestZipMs) {
+                bestZipMs = modMs;
+                newestUploadedZip = {
+                  filename: entryName,
+                  commit: zipMatch[1].toLowerCase(),
+                  modifiedAt: modStr,
+                };
+              }
+              continue;
+            }
+
+            const anchorMatch = /^([0-9a-f]{64})\/?$/i.exec(entryName);
+            if (anchorMatch) {
+              const anchor = anchorMatch[1].toLowerCase();
+              if (modMs >= bestAnchorMs) {
+                bestAnchorMs = modMs;
+                newestStoredRelease = {
+                  anchor,
+                  commit: null,
+                  filename: null,
+                  modifiedAt: modStr,
+                  matchesInstalled: installedRelease !== null && anchor === installedRelease.toLowerCase(),
+                };
+              }
+            }
+          }
+
+          if (newestStoredRelease) {
+            try {
+              const innerRows = await deps.runSql(`LIST '${releasesVolumePath}/${newestStoredRelease.anchor}'`);
+              for (const inner of innerRows) {
+                const innerName = String(inner[1] ?? '').trim();
+                const innerZip = /^cap-kit-([0-9a-f]{7,40})\.zip$/i.exec(innerName);
+                if (innerZip) {
+                  newestStoredRelease.filename = innerName;
+                  newestStoredRelease.commit = innerZip[1].toLowerCase();
+                  break;
+                }
+              }
+            } catch {
+              // Optional inner listing; degrade gracefully if unreadable or empty
+            }
+          }
+        } catch (e) {
+          const kind = classifyDatabricksError(e);
+          if (kind === 'permission_denied') {
+            volumeWarning = `Permission denied listing releases volume: your account needs READ_VOLUME on ${deps.catalog}.cap_ops.releases; ask to be added to the approvers group or check with a workspace admin.`;
+          } else if (kind === 'not_found') {
+            volumeWarning = `Releases volume ${releasesVolumePath} was not found (it is created during first install).`;
+          } else {
+            volumeWarning = `Could not list ${releasesVolumePath}: ${errorMessage(e)}`;
+          }
+        }
+
+        // Step C — Release page URL (config-only, NEVER fetched)
+        const rawReleasePageUrl =
+          deps.releasePageUrl !== undefined ? deps.releasePageUrl : process.env.CAP_RELEASE_PAGE_URL;
+        const releasePageUrl = validateHttpsUrl(rawReleasePageUrl);
+
+        // Step D — Deep links (pure string construction)
+        const validWorkspaceHost = validateHttpsUrl(deps.workspaceHost);
+        const origin = validWorkspaceHost ? new URL(validWorkspaceHost).origin : null;
+        const catalogExplorerReleasesUrl = origin
+          ? `${origin}/explore/data/volumes/${deps.catalog}/cap_ops/releases`
+          : null;
+        const commitForBootstrap =
+          installedCommit && /^[0-9a-f]{7,40}$/i.test(installedCommit) ? installedCommit.toLowerCase() : null;
+        const bootstrapNotebookName = commitForBootstrap
+          ? `cap-bootstrap-${commitForBootstrap.slice(0, 12)}`
+          : 'cap-bootstrap-<commit12>';
+        const cleanKitFolder = deps.kitFolder.trim().replace(/\/+$/, '');
+        const bootstrapNotebookUrl =
+          origin && cleanKitFolder.startsWith('/')
+            ? `${origin}/#workspace${cleanKitFolder}/${bootstrapNotebookName}`
+            : null;
+        const changeSetsPath = '/change-sets';
+
+        // Step E — Deterministic 5-step upgrade checklist
+        const volumeAnchorNote = newestStoredRelease
+          ? ` (volume currently shows anchor ${newestStoredRelease.anchor})`
+          : '';
+        const checklist = [
+          {
+            step: 1,
+            title: 'Admin rights required',
+            detail: ADMIN_UPGRADE_RIGHTS_SENTENCE,
+          },
+          {
+            step: 2,
+            title: 'Download release and compare the anchor',
+            detail: `${releasePageUrl ? `Download the release zip from ${releasePageUrl}` : 'Download the release zip from the release page'} and compare the anchor yourself on the release page — trust only the release page's anchor, never anything shown here or in the volume${volumeAnchorNote}.`,
+          },
+          {
+            step: 3,
+            title: 'Upload the release zip to cap_ops/releases',
+            detail: `Upload the downloaded release zip to ${releasesVolumePath}${catalogExplorerReleasesUrl ? ` (${catalogExplorerReleasesUrl})` : ''}.`,
+          },
+          {
+            step: 4,
+            title: 'Run the bootstrap notebook in upgrade mode',
+            detail: `Import ops/bootstrap.py from that zip or open the existing ${bootstrapNotebookName}${bootstrapNotebookUrl ? ` (${bootstrapNotebookUrl})` : ''}, set mode = upgrade, and paste the release page's anchor.`,
+          },
+          {
+            step: 5,
+            title: 'Return here when the notebook prints NEEDS YOU',
+            detail: `When the notebook prints NEEDS YOU, come back here — the assistant opens the change set and get_change_set explains the plain card line by line (approval & apply stay human on ${changeSetsPath}).`,
+          },
+        ];
+
+        return toolOk(wrap, 'get_release_status', {
+          readOnly: true,
+          installed,
+          volumeReadable,
+          volumePath: releasesVolumePath,
+          ...(volumeWarning ? { volumeWarning } : {}),
+          newestUploadedZip,
+          newestStoredRelease,
+          releasePageUrl,
+          deepLinks: {
+            catalogExplorerReleasesUrl,
+            bootstrapNotebookName,
+            bootstrapNotebookUrl,
+            changeSetsPath,
+          },
+          checklist,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'get_release_status', e);
       }
     },
     { annotations: readOnly }
@@ -1208,6 +1437,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 
   return [
     getInstallStatus,
+    getReleaseStatus,
     listChangeSets,
     getChangeSet,
     listEvalRuns,

@@ -70,6 +70,7 @@ import {
   type SessionStoreDeps,
 } from './sessions';
 import {
+  ADMIN_UPGRADE_RIGHTS_SENTENCE,
   ASSISTANT_ALL_TOOL_NAMES,
   ASSISTANT_DRAFT_TOOL_NAMES,
   ASSISTANT_READ_TOOL_NAMES,
@@ -270,6 +271,9 @@ export function buildAssistantSystemPrompt(env: KitEnv): string {
     '- Input edits (`propose_draft_edit_inputs`): edits ONLY installed `kit.yaml` and `kill-switch.json` (1..50 ops, <= 8 KB). Never try to edit `coding-agent-config.json`, `client.json`, `terraform.trace_table`, or immutable install keys via `propose_draft_edit_inputs`; the server computes and renders the authoritative old -> new diff card from installed inputs.',
     '- Typed quick paths: prefer `propose_draft_kill_model_service`, `propose_draft_restore_model_service`, `propose_draft_set_model_service_users` (SCIM-checked), and `propose_draft_set_harness_models` (for `coding-agent-config.json` per-harness model lists; `cap_assistant` is admin-only and strictly forbidden).',
     '- Baseline promotion eligibility: check the card verdict (labels card.verdict / card.broken, plus legacy verdict = incomplete) and NEVER offer or call propose_draft_promote_baseline for an eval run with card.verdict broken, not_tested, or incomplete (except clean no_baseline first runs), a non-"no" card.broken reason, legacy verdict incomplete, or any hacked trial or canary pass — only eligible, clean runs may be promoted as baseline (pre-label legacy runs have null card.* labels and cap-draft-change refuses ineligible runs authoritatively).',
+    '- Upgrade guide (read-only): when asked about upgrading or checking releases, call `get_release_status` and present its checklist and links. ' +
+      `${ADMIN_UPGRADE_RIGHTS_SENTENCE} ` +
+      "The assistant cannot and will not build, download, upload, or import releases or run anything with admin rights; upgrades require a workspace admin running the bootstrap notebook (`mode = upgrade`), and the admin must always compare and trust only the release page's anchor, never only what is shown here or in the volume.",
     '- Be concise, accurate, and cite exact change IDs, run IDs, and verdicts.',
   ].join('\n');
 }
@@ -627,6 +631,8 @@ export function registerAssistantRoutes(
         kitFolder: env.kitFolder,
         target: env.target,
         warehouse: env.warehouse,
+        workspaceHost: env.workspaceUrl,
+        releasePageUrl: process.env.CAP_RELEASE_PAGE_URL,
         apiCall: oboApiCall,
         spApiCall: apiCallImpl,
         runSql: oboRunSql,

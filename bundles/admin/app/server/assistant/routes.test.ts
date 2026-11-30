@@ -1677,6 +1677,15 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     const lastOboIdx = toolCallLog.reduce((acc, c, idx) => (c.asUser ? idx : acc), -1);
     expect(firstScimIdx).toBeGreaterThan(lastOboIdx);
   });
+
+  it('buildAssistantSystemPrompt includes L2 read-only upgrade guide instructions and mandatory sentences', () => {
+    const prompt = buildAssistantSystemPrompt(ENV);
+    expect(prompt).toContain('get_release_status');
+    expect(prompt).toContain('Upgrades need you as a workspace admin');
+    expect(prompt).toContain("I can't do it, and I won't run anything with admin rights");
+    expect(prompt).toContain('mode = upgrade');
+    expect(prompt).toMatch(/trust only the release page's anchor/i);
+  });
 });
 
 describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC primary destination -> cost unknown)', () => {

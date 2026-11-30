@@ -332,14 +332,16 @@ function unwrapUntrusted(res: ToolResult, expectedSource: string): Record<string
 }
 
 describe('PR-8 Assistant Tools Catalog & Subagents', () => {
-  it('registers exact 17 tools (10 read + 7 draft) and zero forbidden or unimplemented tools', () => {
+  it('registers exact 18 tools (11 read + 7 draft) and zero forbidden or unimplemented tools', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
 
     expect(prefixedNames).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);
-    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(10);
+    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(11);
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(7);
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_inputs');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_kill_model_service');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_restore_model_service');
@@ -1394,5 +1396,182 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       model_services: ['test_cat.cap_gateway.coding_default', 'test_cat.cap_gateway.coding_fast'],
       default_models: { default_model: 'test_cat.cap_gateway.coding_fast' },
     });
+  });
+});
+
+describe('Release L2 get_release_status (read-only upgrade guide)', () => {
+  it('proves zero writes and zero external network fetches with a read-only runSql + throwing apiCall/fetch', async () => {
+    const fetchSpy = vi.fn(() => {
+      throw new Error('external network fetch is forbidden');
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    try {
+      const { deps } = makeDeps({
+        workspaceHost: 'https://workspace.example.invalid',
+        releasePageUrl: 'https://github.com/databricks/coding-agent-platform-kit/releases',
+        apiCall: vi.fn(() => Promise.reject(new Error('apiCall unavailable'))),
+        runSql: vi.fn<AssistantToolDeps['runSql']>((stmt) => {
+          if (!stmt.startsWith('LIST ')) {
+            throw new Error(`Unexpected non-LIST SQL: ${stmt}`);
+          }
+          return Promise.resolve([]);
+        }),
+      });
+      const res = await callTool(createAssistantTools(deps), 'get_release_status', {});
+      expect(res.isError).toBeUndefined();
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      const body = unwrapUntrusted(res, 'get_release_status');
+      expect(body.readOnly).toBe(true);
+      expect(body.volumeReadable).toBe(true);
+      expect(body.releasePageUrl).toBe('https://github.com/databricks/coding-agent-platform-kit/releases');
+
+      const checklistText = JSON.stringify(body.checklist);
+      expect(body.checklist).toHaveLength(5);
+      expect(checklistText).toContain('Upgrades need you as a workspace admin');
+      expect(checklistText).toContain("I can't do it, and I won't run anything with admin rights");
+      expect(checklistText).toMatch(/trust only the release page's anchor/i);
+      expect(checklistText).toContain('NEEDS YOU');
+      expect(checklistText).toContain('get_change_set');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('picks newest uploaded zip and newest 64-hex anchor dir by modification_time and detects matchesInstalled', async () => {
+    const installedAnchor = 'a'.repeat(64);
+    const newerAnchor = 'f'.repeat(64);
+    const { deps } = makeDeps({
+      workspaceHost: 'https://workspace.example.invalid',
+      releasePageUrl: 'https://github.com/org/repo/releases',
+      runSql: vi.fn((stmt) => {
+        if (stmt === "LIST '/Volumes/test_cat/cap_ops/releases'") {
+          return Promise.resolve([
+            [
+              '/Volumes/test_cat/cap_ops/releases/cap-kit-1111111.zip',
+              'cap-kit-1111111.zip',
+              '100',
+              '2026-11-28T00:00:00Z',
+            ],
+            [
+              '/Volumes/test_cat/cap_ops/releases/cap-kit-2222222abcdef.zip',
+              'cap-kit-2222222abcdef.zip',
+              '100',
+              '2026-11-30T12:00:00Z',
+            ],
+            [
+              `/Volumes/test_cat/cap_ops/releases/${installedAnchor}/`,
+              `${installedAnchor}/`,
+              '0',
+              '2026-11-28T00:00:00Z',
+            ],
+            [`/Volumes/test_cat/cap_ops/releases/${newerAnchor}/`, `${newerAnchor}/`, '0', '2026-11-30T12:05:00Z'],
+            ['/Volumes/test_cat/cap_ops/releases/notes.txt', 'notes.txt', '12', '2026-11-30T13:00:00Z'],
+          ]);
+        }
+        if (stmt === `LIST '/Volumes/test_cat/cap_ops/releases/${newerAnchor}'`) {
+          return Promise.resolve([
+            [
+              `/Volumes/test_cat/cap_ops/releases/${newerAnchor}/cap-kit-2222222abcdef.zip`,
+              'cap-kit-2222222abcdef.zip',
+              '100',
+              '2026-11-30T12:05:00Z',
+            ],
+          ]);
+        }
+        return Promise.resolve([]);
+      }),
+    });
+
+    const res = await callTool(createAssistantTools(deps), 'get_release_status', {});
+    expect(res.isError).toBeUndefined();
+    const body = unwrapUntrusted(res, 'get_release_status');
+    expect(body.volumeReadable).toBe(true);
+    expect(body.newestUploadedZip).toEqual({
+      filename: 'cap-kit-2222222abcdef.zip',
+      commit: '2222222abcdef',
+      modifiedAt: '2026-11-30T12:00:00Z',
+    });
+    expect(body.newestStoredRelease).toEqual({
+      anchor: newerAnchor,
+      commit: '2222222abcdef',
+      filename: 'cap-kit-2222222abcdef.zip',
+      modifiedAt: '2026-11-30T12:05:00Z',
+      matchesInstalled: false,
+    });
+    expect(body.deepLinks).toEqual({
+      catalogExplorerReleasesUrl: 'https://workspace.example.invalid/explore/data/volumes/test_cat/cap_ops/releases',
+      bootstrapNotebookName: 'cap-bootstrap-<commit12>',
+      bootstrapNotebookUrl:
+        'https://workspace.example.invalid/#workspace/Workspace/Users/admin/kit/cap-bootstrap-<commit12>',
+      changeSetsPath: '/change-sets',
+    });
+  });
+
+  it('detects matchesInstalled=true when newestStoredRelease anchor matches installed.release', async () => {
+    const installedAnchor = 'a'.repeat(64);
+    const { deps } = makeDeps({
+      runSql: vi.fn((stmt) => {
+        if (stmt === "LIST '/Volumes/test_cat/cap_ops/releases'") {
+          return Promise.resolve([
+            [`/Volumes/test_cat/cap_ops/releases/${installedAnchor}`, installedAnchor, '0', '2026-11-30T00:00:00Z'],
+          ]);
+        }
+        return Promise.resolve([]);
+      }),
+    });
+    const res = await callTool(createAssistantTools(deps), 'get_release_status', {});
+    expect(res.isError).toBeUndefined();
+    const body = unwrapUntrusted(res, 'get_release_status');
+    expect((body.newestStoredRelease as Record<string, unknown>).matchesInstalled).toBe(true);
+  });
+
+  it('validates CAP_RELEASE_PAGE_URL strictly as https-only and rejects unsafe schemes', async () => {
+    for (const bad of [
+      'http://github.com/org/repo/releases',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'data:text/html,hi',
+      '',
+      '   ',
+      'https://example.com/with space',
+    ]) {
+      const { deps } = makeDeps({ releasePageUrl: bad });
+      const res = await callTool(createAssistantTools(deps), 'get_release_status', {});
+      expect(res.isError).toBeUndefined();
+      const body = unwrapUntrusted(res, 'get_release_status');
+      expect(body.releasePageUrl, `expected null for ${bad}`).toBeNull();
+    }
+
+    const { deps: goodDeps } = makeDeps({ releasePageUrl: 'https://github.com/org/repo/releases' });
+    const goodRes = await callTool(createAssistantTools(goodDeps), 'get_release_status', {});
+    expect(unwrapUntrusted(goodRes, 'get_release_status').releasePageUrl).toBe('https://github.com/org/repo/releases');
+  });
+
+  it('handles PERMISSION_DENIED and missing volume gracefully without throwing 500', async () => {
+    const { deps: deniedDeps } = makeDeps({
+      runSql: vi.fn(() =>
+        Promise.reject(Object.assign(new Error('PERMISSION_DENIED: no READ_VOLUME'), { statusCode: 403 }))
+      ),
+    });
+    const deniedRes = await callTool(createAssistantTools(deniedDeps), 'get_release_status', {});
+    expect(deniedRes.isError).toBeUndefined();
+    const deniedBody = unwrapUntrusted(deniedRes, 'get_release_status');
+    expect(deniedBody.volumeReadable).toBe(false);
+    expect(String(deniedBody.volumeWarning)).toContain('READ_VOLUME on test_cat.cap_ops.releases');
+    expect(deniedBody.newestUploadedZip).toBeNull();
+    expect(deniedBody.newestStoredRelease).toBeNull();
+
+    const { deps: missingDeps } = makeDeps({
+      runSql: vi.fn(() =>
+        Promise.reject(new Error('PATH_NOT_FOUND: /Volumes/test_cat/cap_ops/releases does not exist'))
+      ),
+    });
+    const missingRes = await callTool(createAssistantTools(missingDeps), 'get_release_status', {});
+    expect(missingRes.isError).toBeUndefined();
+    const missingBody = unwrapUntrusted(missingRes, 'get_release_status');
+    expect(missingBody.volumeReadable).toBe(false);
+    expect(missingBody.newestUploadedZip).toBeNull();
+    expect(missingBody.newestStoredRelease).toBeNull();
   });
 });

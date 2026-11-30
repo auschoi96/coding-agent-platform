@@ -737,6 +737,7 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
 async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s: string) => void): Promise<void> {
   const sampleArgs: Record<string, Record<string, unknown>> = {
     get_install_status: {},
+    get_release_status: {},
     list_change_sets: { limit: 10 },
     get_change_set: { changeId: 'chg-001' },
     list_eval_runs: { limit: 10, harness: 'claude-code' },
@@ -1032,7 +1033,29 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
     }
 
     expect(validatedTableQueries).toBeGreaterThanOrEqual(16);
-    expect(validatedVolumePaths).toBeGreaterThanOrEqual(6);
+    expect(validatedVolumePaths).toBeGreaterThanOrEqual(7);
+
+    // 5b. Explicitly assert get_release_status lists /Volumes/<catalog>/cap_ops/releases matching ops/bootstrap.py.
+    const releaseStatusSql = captured.find((q) => q.source === 'tools.ts:get_release_status')?.statement ?? '';
+    expect(releaseStatusSql).toContain(`/Volumes/${TEST_CATALOG}/cap_ops/releases`);
+    expect(declaredVolumes.has('cap_ops/releases')).toBe(true);
+
+    // 5c. Static scan of tools.ts: extract EVERY /Volumes/<catalog>/<schema>/<volume> literal (including
+    //     template literals like `/Volumes/${deps.catalog}/cap_ops/releases`) and verify each <schema>/<volume>
+    //     is declared in bundles/core/resources/volumes.yml or ops/bootstrap.py.
+    const staticVolumeLitRe = /\/Volumes\/(?:\$\{[^}]+\}|[A-Za-z0-9_]+)\/([A-Za-z0-9_]+)\/([A-Za-z0-9_]+)/g;
+    const staticToolVolumes: string[] = [];
+    let volLitMatch: RegExpExecArray | null;
+    while ((volLitMatch = staticVolumeLitRe.exec(toolsSrc)) !== null) {
+      const schemaVol = `${volLitMatch[1]}/${volLitMatch[2]}`;
+      staticToolVolumes.push(schemaVol);
+      expect(
+        declaredVolumes.has(schemaVol),
+        `tools.ts static literal '${volLitMatch[0]}': volume '${schemaVol}' is not declared in bundles/core/resources/volumes.yml or ops/bootstrap.py (declared: ${[...declaredVolumes].sort().join(', ')})`
+      ).toBe(true);
+    }
+    expect(staticToolVolumes.length).toBeGreaterThanOrEqual(4);
+    expect(staticToolVolumes).toContain('cap_ops/releases');
 
     // 6. Explicitly assert get_benchmark_generation volume path matches benchmark_gen.py's layout.
     const benchmarkGenPy = fs.readFileSync(BENCHMARK_GEN_PY_PATH, 'utf8');
