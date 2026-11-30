@@ -1,0 +1,421 @@
+// In-process loopback HTTP broker (127.0.0.1:0) isolating the Claude Agent SDK subprocess from OBO credentials.
+//
+// Security invariants:
+// - Binds strictly to 127.0.0.1:0 (never 0.0.0.0).
+// - Per-turn random 256-bit hex brokerKey mapped in memory to { oboToken, host, model, expiresAt }; wiped in finally.
+// - Constant-time authentication using crypto.timingSafeEqual over Authorization: Bearer or x-api-key.
+// - Accepts ONLY POST /ai-gateway/anthropic/v1/messages and POST /ai-gateway/anthropic/v1/messages/count_tokens (all else 404).
+// - Force-overwrites body.model = session.model (preventing model switching) and caps max_tokens <= 4096.
+// - Attaches the real oboToken ONLY on the outbound HTTPS hop to Databricks Unity Gateway. Zero tokens ever logged.
+
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { redactSecrets } from './hooks';
+
+export const BROKER_MAX_TOKENS = 4096;
+export const BROKER_MAX_BODY_BYTES = 10 * 1024 * 1024;
+export const BROKER_DEFAULT_TTL_MS = 180_000;
+
+export const BROKER_ALLOWED_PATHS = new Set([
+  '/ai-gateway/anthropic/v1/messages',
+  '/ai-gateway/anthropic/v1/messages/count_tokens',
+]);
+
+const MESSAGES_PATH = '/ai-gateway/anthropic/v1/messages';
+
+export type BrokerFetch = (input: string, init: RequestInit) => Promise<Response>;
+
+export interface BrokerTurnConfig {
+  oboToken: string;
+  host: string;
+  model: string;
+  ttlMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface BrokerTurnHandle {
+  brokerKey: string;
+  baseUrl: string;
+  revoke: () => void;
+}
+
+interface StoredBrokerSession {
+  keyBuf: Buffer;
+  keyHash: Buffer;
+  oboToken: string;
+  origin: string;
+  model: string;
+  expiresAt: number;
+  signal?: AbortSignal;
+}
+
+export interface LoopbackBrokerOptions {
+  upstreamFetch?: BrokerFetch;
+  now?: () => number;
+  maxTokens?: number;
+  maxBodyBytes?: number;
+}
+
+function sha256(buf: Buffer): Buffer {
+  return createHash('sha256').update(buf).digest();
+}
+
+export function normalizeGatewayOrigin(host: string): string {
+  const trimmed = host.trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    throw new Error('Broker host must be non-empty');
+  }
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error('Broker host must be a valid HTTPS URL or hostname');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Broker upstream host must use https:');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Broker upstream host must not include embedded credentials');
+  }
+  return parsed.origin;
+}
+
+function extractPresentedKey(req: IncomingMessage): string | null {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string') {
+    const match = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+    if (match?.[1]) return match[1];
+  }
+  const apiKey = req.headers['x-api-key'];
+  if (typeof apiKey === 'string' && apiKey.trim().length > 0) {
+    return apiKey.trim();
+  }
+  return null;
+}
+
+function sendJson(res: ServerResponse, status: number, payload: Record<string, unknown>): void {
+  if (res.headersSent) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(Buffer.byteLength(body)),
+    'cache-control': 'no-store',
+  });
+  res.end(body);
+}
+
+async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw Object.assign(new Error('Request body too large'), { code: 'PAYLOAD_TOO_LARGE' });
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+export class LoopbackBroker {
+  private readonly sessions = new Map<string, StoredBrokerSession>();
+  private readonly upstreamFetch: BrokerFetch;
+  private readonly now: () => number;
+  private readonly maxTokens: number;
+  private readonly maxBodyBytes: number;
+  private server: Server | null = null;
+  private port: number | null = null;
+  private boundAddress: string | null = null;
+
+  constructor(options: LoopbackBrokerOptions = {}) {
+    this.upstreamFetch = options.upstreamFetch ?? ((input, init) => globalThis.fetch(input, init));
+    this.now = options.now ?? (() => Date.now());
+    this.maxTokens = options.maxTokens ?? BROKER_MAX_TOKENS;
+    this.maxBodyBytes = options.maxBodyBytes ?? BROKER_MAX_BODY_BYTES;
+  }
+
+  async start(): Promise<void> {
+    if (this.server) return;
+    const srv = createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+    await new Promise<void>((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        srv.off('error', reject);
+        resolve();
+      });
+    });
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') {
+      srv.close();
+      throw new Error('Failed to bind loopback broker to 127.0.0.1:0');
+    }
+    this.port = addr.port;
+    this.boundAddress = addr.address;
+    this.server = srv;
+  }
+
+  async stop(): Promise<void> {
+    this.sessions.clear();
+    const srv = this.server;
+    this.server = null;
+    this.port = null;
+    this.boundAddress = null;
+    if (!srv) return;
+    await new Promise<void>((resolve) => {
+      srv.close(() => resolve());
+    });
+  }
+
+  get baseUrl(): string {
+    if (this.port === null) {
+      throw new Error('Loopback broker is not started');
+    }
+    return `http://127.0.0.1:${this.port}/ai-gateway/anthropic`;
+  }
+
+  get listenPort(): number | null {
+    return this.port;
+  }
+
+  get listenAddress(): string | null {
+    return this.boundAddress;
+  }
+
+  activeSessionCount(): number {
+    this.pruneExpired();
+    return this.sessions.size;
+  }
+
+  registerTurn(config: BrokerTurnConfig): BrokerTurnHandle {
+    if (this.port === null) {
+      throw new Error('Loopback broker must be started before registering a turn');
+    }
+    if (!config.oboToken.trim()) {
+      throw new Error('OBO token is required for broker turn');
+    }
+    if (!config.model.trim()) {
+      throw new Error('Model is required for broker turn');
+    }
+    const origin = normalizeGatewayOrigin(config.host);
+    const brokerKey = randomBytes(32).toString('hex');
+    const keyBuf = Buffer.from(brokerKey, 'utf8');
+    const ttlMs = config.ttlMs ?? BROKER_DEFAULT_TTL_MS;
+    const session: StoredBrokerSession = {
+      keyBuf,
+      keyHash: sha256(keyBuf),
+      oboToken: config.oboToken,
+      origin,
+      model: config.model.trim(),
+      expiresAt: this.now() + ttlMs,
+      signal: config.signal,
+    };
+    this.sessions.set(brokerKey, session);
+
+    const revoke = () => {
+      const existing = this.sessions.get(brokerKey);
+      if (existing) {
+        existing.keyBuf.fill(0);
+        existing.keyHash.fill(0);
+        this.sessions.delete(brokerKey);
+      }
+    };
+
+    if (config.signal) {
+      if (config.signal.aborted) {
+        revoke();
+      } else {
+        config.signal.addEventListener('abort', revoke, { once: true });
+      }
+    }
+
+    return {
+      brokerKey,
+      baseUrl: this.baseUrl,
+      revoke,
+    };
+  }
+
+  async withTurn<T>(config: BrokerTurnConfig, fn: (handle: BrokerTurnHandle) => Promise<T>): Promise<T> {
+    const handle = this.registerTurn(config);
+    try {
+      return await fn(handle);
+    } finally {
+      handle.revoke();
+    }
+  }
+
+  private pruneExpired(): void {
+    const t = this.now();
+    for (const [key, sess] of this.sessions.entries()) {
+      if (t > sess.expiresAt) {
+        sess.keyBuf.fill(0);
+        sess.keyHash.fill(0);
+        this.sessions.delete(key);
+      }
+    }
+  }
+
+  private authenticate(presentedKey: string | null): StoredBrokerSession | null {
+    if (!presentedKey) return null;
+    const presentedBuf = Buffer.from(presentedKey, 'utf8');
+    const presentedHash = sha256(presentedBuf);
+    const t = this.now();
+    let matched: StoredBrokerSession | null = null;
+    // Scan every active session without early exit to avoid timing side channels.
+    for (const sess of this.sessions.values()) {
+      const hashMatches = timingSafeEqual(presentedHash, sess.keyHash);
+      const exactMatches =
+        presentedBuf.byteLength === sess.keyBuf.byteLength && timingSafeEqual(presentedBuf, sess.keyBuf);
+      if (hashMatches && exactMatches && t <= sess.expiresAt) {
+        matched = sess;
+      }
+    }
+    return matched;
+  }
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const rawUrl = req.url ?? '/';
+    let pathname: string;
+    try {
+      pathname = new URL(rawUrl, 'http://127.0.0.1').pathname;
+    } catch {
+      sendJson(res, 404, { error: { type: 'not_found_error', message: 'Not found' } });
+      return;
+    }
+
+    if (req.method !== 'POST' || !BROKER_ALLOWED_PATHS.has(pathname)) {
+      sendJson(res, 404, { error: { type: 'not_found_error', message: 'Route not permitted by assistant broker' } });
+      return;
+    }
+
+    const session = this.authenticate(extractPresentedKey(req));
+    if (!session) {
+      sendJson(res, 401, { error: { type: 'authentication_error', message: 'Unauthorized' } });
+      return;
+    }
+
+    let rawBody: Buffer;
+    try {
+      rawBody = await readRequestBody(req, this.maxBodyBytes);
+    } catch (e) {
+      const code = typeof e === 'object' && e !== null && 'code' in e ? (e as { code?: unknown }).code : undefined;
+      if (code === 'PAYLOAD_TOO_LARGE') {
+        sendJson(res, 413, { error: { type: 'invalid_request_error', message: 'Request body exceeds limit' } });
+        return;
+      }
+      sendJson(res, 400, { error: { type: 'invalid_request_error', message: 'Failed to read request body' } });
+      return;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      sendJson(res, 400, { error: { type: 'invalid_request_error', message: 'Request body must be valid JSON' } });
+      return;
+    }
+    if (!isPlainObject(parsed)) {
+      sendJson(res, 400, { error: { type: 'invalid_request_error', message: 'Request body must be a JSON object' } });
+      return;
+    }
+
+    // Force-overwrite model and cap max_tokens regardless of what the subprocess requested.
+    const outboundBody: Record<string, unknown> = {
+      ...parsed,
+      model: session.model,
+    };
+    if (pathname === MESSAGES_PATH) {
+      const requestedMax = parsed.max_tokens;
+      if (typeof requestedMax === 'number' && Number.isFinite(requestedMax) && requestedMax > 0) {
+        outboundBody.max_tokens = Math.min(Math.floor(requestedMax), this.maxTokens);
+      } else {
+        outboundBody.max_tokens = this.maxTokens;
+      }
+    } else if (parsed.max_tokens !== undefined) {
+      const requestedMax = parsed.max_tokens;
+      if (typeof requestedMax === 'number' && Number.isFinite(requestedMax) && requestedMax > 0) {
+        outboundBody.max_tokens = Math.min(Math.floor(requestedMax), this.maxTokens);
+      } else {
+        outboundBody.max_tokens = this.maxTokens;
+      }
+    }
+
+    const upstreamHeaders: Record<string, string> = {
+      authorization: `Bearer ${session.oboToken}`,
+      'content-type': 'application/json',
+      accept: typeof req.headers.accept === 'string' ? req.headers.accept : 'application/json',
+      'anthropic-version':
+        typeof req.headers['anthropic-version'] === 'string' ? req.headers['anthropic-version'] : '2023-06-01',
+    };
+    if (typeof req.headers['anthropic-beta'] === 'string') {
+      upstreamHeaders['anthropic-beta'] = req.headers['anthropic-beta'];
+    }
+
+    const abortController = new AbortController();
+    const onAbort = () => abortController.abort();
+    req.once('close', onAbort);
+    session.signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const upstreamUrl = `${session.origin}${pathname}`;
+      const upstreamRes = await this.upstreamFetch(upstreamUrl, {
+        method: 'POST',
+        headers: upstreamHeaders,
+        body: JSON.stringify(outboundBody),
+        signal: abortController.signal,
+      });
+
+      const responseHeaders: Record<string, string> = {
+        'cache-control': 'no-store',
+      };
+      const contentType = upstreamRes.headers.get('content-type');
+      if (contentType) responseHeaders['content-type'] = contentType;
+      const requestId = upstreamRes.headers.get('request-id');
+      if (requestId) responseHeaders['request-id'] = requestId;
+
+      res.writeHead(upstreamRes.status, responseHeaders);
+
+      if (upstreamRes.body) {
+        const reader = upstreamRes.body.getReader();
+        try {
+          for (;;) {
+            const step = await reader.read();
+            if (step.done) break;
+            const value: unknown = step.value;
+            if (value instanceof Uint8Array && value.byteLength > 0 && !res.destroyed) {
+              res.write(Buffer.from(value));
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } else {
+        const text = await upstreamRes.text();
+        if (text && !res.destroyed) {
+          res.write(text);
+        }
+      }
+      if (!res.destroyed) {
+        res.end();
+      }
+    } catch (e) {
+      if (abortController.signal.aborted) {
+        if (!res.destroyed) res.end();
+        return;
+      }
+      const safeMsg = redactSecrets(e instanceof Error ? e.message : 'Upstream gateway request failed').slice(0, 200);
+      sendJson(res, 502, { error: { type: 'api_error', message: safeMsg } });
+    } finally {
+      req.off('close', onAbort);
+      session.signal?.removeEventListener('abort', onAbort);
+    }
+  }
+}
