@@ -3677,3 +3677,139 @@ account's default". That's an inference, not shown by the audit or the settings 
 - `s6b_proof_syn_03` (two files and an active row), beside `_01` and `_02`: synthetic, harmless, no retention date, so retention won't
   remove them; deleting them is a person's call.
 - `cap_ops/changes/i-up` was deleted, read back as gone.
+
+## Release J: the simpler bootstrap notebook's upgrade, the recovery notebook, cap_ops read grants and the draft Job, on harness-sandbox-test (2026-11-30; the owner's plan, Austin's notebook runs and clicks)
+**Claim, as it runs:** the install moves from I to main after #304 to #310 as an upgrade alone. It is started from J's main notebook with
+`mode = upgrade` and the anchor only, and approved and applied from cap-admin's Change sets page. The upgrade adds J's read grants on
+`cap_ops` and takes nothing away. The recovery notebook loads J's own `ops/bootstrap.py` and shows its 11 widgets. The command center's new
+draft buttons reach the new `cap-draft-change` Job. No model tokens. Script `~/.cap-dev/tmp/m17/release-j/rj.sh` (release I's `ri.sh`,
+adapted: J's `upgrade` drafts and plans the change itself).
+
+**The result, in one line:**
+- **Passed:** the plan matched the prediction exactly; a re-run of the upgrade changed nothing and planned the same envelope; the apply and
+  the empty re-plan; all 7 read grants added; the 11-widget recovery bar; both page checks.
+- **Not captured:** the printed layout (Austin pasted the exit JSON), the row count and the recovery notebook's own lines.
+
+### Before staging
+1. **The commit:** `6516f247e31865767a797e1157f00b9080c09f5f`, main after #304 (I's evidence), #305 (PR-J1, the generator-safe integrity
+   post-filter), #306 (PR-J3, jobs.yml quoting), #307 (J's notebooks), #308 (the `cap-draft-change` Job), #309 (the command center's draft
+   routes and pages) and #310 (the workspace README's placeholders).
+   - `git diff --name-only ad4c06c 6516f24` lists 29 files: `bundles/admin` 8, `evals/harbor` 8, `docs` 4, `ops` 3, the kit-admin
+     skill 3, `bundles/evals` 1, `infra/terraform` 1 (its README) and `README.md` 1.
+   - Nothing under `bundles/core`, `bundles/telemetry`, `config`, `policies`, `clients` or the top-level `skills`.
+2. **The combined gate, on a clean checkout of that commit:**
+   - ruff 0.15.0 clean.
+   - `ops/tests` without the notebook suite: 926 passed. #307's files are unchanged on main, and its own gate ran the notebook suite's 523.
+   - `evals/harbor/tests` on Harbor 0.26's venv: 1175 passed, 65 skipped.
+   - The admin app: typecheck, lint, ast-grep, 268 tests, prettier and build all pass.
+   - The first evals run stopped at collection: `test_from_session_verifier.py`'s coreutils probe runs `sha256sum` without catching its
+     absence, and a PATH of `/usr/bin:/bin` on macOS has none. Re-run with `/usr/sbin:/sbin` added, it passed. The file is unchanged since
+     #233, so this isn't the cut's.
+3. **The predicted envelope, sent to the owner before staging:**
+   - evals: 2 creates (`resources.jobs.cap_draft_change` and its `.permissions`), 9 updates, 21 skips, 32 in all. The 9 updates are every
+     existing evals Job: the eval wheel's version is `0.1.0+<content hash>`, and #305 and #308 change files under its roots.
+   - core 21 skip, admin 2 skip (the app's code goes through `admin_code`, as in I), telemetry 8 skip, Terraform 110 unchanged.
+   - The plain card: 1 access change (the new Job's permissions), 0 developer-facing, 0 destructive.
+4. **`rj.sh validate`** (Austin), before staging this time (I's was run after): it first checked that the validate script's cached config
+   equals the applied inputs' (`fc9f19d6…`). Then `bundle validate --strict -t kit` on all four bundles: the only warning is the scratch
+   folder's own ACL, on evals. The scratch folder was deleted and read back as gone.
+
+### Part 1: the upgrade, from the main notebook
+1. **`stage`** (Austin): zip `cap-kit-6516f247e318.zip`, 1102 files, anchor
+   `66ff37063984180865d3934edfebfa91934eab4da212913afac25eeb3ff1c8de`. The notebooks `cap-bootstrap-6516f247e318` and
+   `cap-recovery-6516f247e318` were imported to the admin's home.
+2. **The reads before the upgrade** (16:05Z):
+   - `imported`: both notebooks, exported again, equal the release's `ops/bootstrap.py` and `ops/recovery.py` byte for byte.
+   - `state before`: OK. Finished on I (`37f3ecb427ad`), inputs `fc9f19d6…`, last change `i-up`, pinned, the Job on I,
+     `admin_code_at` 07:55:49Z, no `EXTERNAL_USE_SCHEMA` holder on `cap_obs`.
+   - `grants before`: no direct grant on schema `cap_ops`. cap-ci has READ_VOLUME on `releases` and `changes`, and READ_VOLUME and
+     WRITE_VOLUME on `inputs`.
+3. **The upgrade** (Austin, 18:21Z; quoted from the exit JSON):
+   - **The bar:** Austin set 2 widgets (mode and release) and pasted 1 value (the anchor). No word was typed, and no row asked for one.
+     The `stored widgets` row (INFO) took the warehouse and trace table "from the applied kit.yaml, since the widgets are empty".
+   - **The rows:**
+     - `store` DONE twice (the zip, the ops wheel);
+     - the 7 `cap_ops` grants DONE;
+     - `upgrade change` DONE ("drafted by the release's changes.py");
+     - `deploy job` DONE (the Job reset to this release's spec);
+     - the plan run `1069484097032965` SUCCESS in 61 s;
+     - pre-flight's 16 checks all OK, except INFO for 5 and 9.
+   - **The summary:** NEEDS YOU, "Plan run 1069484097032965 of up-37f3ecb427ad-66ff37063984 is ready: 11 change(s), envelope
+     c9b951c45ad4."; next "Open cap-admin, check the plan, then approve and apply it there."; the link is the change's page.
+   - **Not captured:** how the three lines printed above the first table, and the row count.
+4. **The plan: exactly the prediction.**
+   - Envelope `c9b951c45ad480364e796b3d2295d50270f946d24264ee0daaed66ee9f052b9f`.
+   - evals {skip 21, update 9, create 2}:
+     - created: `cap_draft_change` and `cap_draft_change.permissions`;
+     - updated: `cap_benchmark_generate`, `cap_benchmark_intake`, `cap_benchmark_retention`, `cap_evals_on_change`, `cap_harbor_codex`,
+       `cap_harbor_regression`, `cap_harbor_terminus`, `cap_record_trials`, `cap_session_review`.
+   - core skip 21, admin skip 2, telemetry skip 8, Terraform 110 unchanged.
+   - The card: approvable, no problems, one approver. Its one access entry is `create resources.jobs.cap_draft_change.permissions`, which
+     holds the bundle's CAN_MANAGE for cap-ci and CAN_VIEW for cap-eval, and the Job's CAN_MANAGE_RUN for `cap-benchmark-runners-prod`. No
+     delete or replace.
+5. **`grants after`:** OK. All 7 lines were added, 8 privileges in all:
+   - the approvers group: USE_SCHEMA on `cap_ops`, READ_VOLUME on `inputs` and `changes`;
+   - cap-eval: USE_SCHEMA on `cap_ops`, READ_VOLUME on `releases` and `inputs`, READ_VOLUME and WRITE_VOLUME on `changes`.
+
+   cap-ci's grants are unchanged. Nothing was taken away and nothing else was added.
+6. **The upgrade run again** (Austin, 18:34Z):
+   - `store` ALREADY twice, all 7 grants ALREADY, `upgrade change` ALREADY ("the inputs unchanged");
+   - `deploy job` DONE (reset again);
+   - plan run `257437234767142` SUCCESS in 55 s, **the same envelope** `c9b951c45ad4…`;
+   - NEEDS YOU for that plan run.
+
+   That makes a re-run idempotent; this plan run is the one approved.
+
+### Part 2: the recovery notebook
+Austin ran `cap-recovery-6516f247e318`: a first Run all, then release and catalog set and mode left at `check`, then Run all again.
+Before approving, he said: "recovery notebook only shows 11 now". The bar holds all 11 widgets. Its printed lines and its `notebook`
+row weren't captured.
+
+### Part 3: approve and apply from the page, then the checks
+1. **Approve:** version 12, note "plan run 257437234767142, approved in the command center", a WRITE by the admin in the table's history
+   (18:38:21Z; it counts for 24 hours).
+2. **Apply**, run `1112830669161980`, SUCCESS in 142 s (18:38:29Z to 18:40:51Z).
+   - The checks: `job_run`, `approved_plan` (that plan run, changes 0/0/0/0/11), `external_use`, `approval` v12.
+   - core, admin and telemetry uploaded their files and re-planned all skip. Terraform had "No changes" and "nothing to create". evals
+     deployed {skip 21, update 9, create 2} and re-planned skip 32.
+   - `inputs` reused `fc9f19d6…`. The record moved to J (`applied_change: up-37f3ecb427ad-66ff37063984`). `admin_code` SUCCEEDED
+     (`admin_code_at` 18:40:46Z).
+3. **After:**
+   - `state upgraded` OK: on J, the inputs kept, still pinned, the Job on J, `admin_code_at` later than before (07:55:49Z, then
+     18:40:46Z).
+   - The re-plan, run `765927060208817`: no change anywhere (core 21, admin 2, Terraform 110 unchanged, telemetry 8, evals 32).
+   - `state runs` OK: the Job's direct access list is the admin's `IS_OWNER` and cap-admin's `CAN_MANAGE_RUN` only.
+   - `author`: the approval row as above, written by the admin.
+4. **The page checks** (Austin, after the apply: "yes to both bullets"):
+   - **The draft buttons reach the new Job:** neither Benchmarks Step 5's Draft nor Evals' Promote Baseline says "not set up in this
+     release yet".
+   - **The run watcher through the app's restart:** the Change sets page followed the apply through the restart at `admin_code` to
+     SUCCESS, with no refresh and no "Unexpected token" (H's page showed that error during H's second apply and I's apply). This is
+     I's retry (#301), shown for the first time.
+
+### PR-J1's Sandbox proof (#305, in this cut)
+The generator-safe integrity post-filter in `benchmark_gen.py` was proved in a Databricks Sandbox before this release, with zero model
+tokens: [pr-j1-sandbox-proof.md](pr-j1-sandbox-proof.md).
+- A legitimate generator's two grader events are exempt, so the verdict is clean, and in the Sandbox nop scores 0 and oracle 1.
+- A hostile generator's trajectory is refused (`rejected_gen_integrity`, verdict `hack`, three rules).
+
+### What the proof shows
+- **The upgrade from J's main notebook:** 2 widgets set and 1 value pasted, with no word typed. The stored warehouse and trace table came
+  from the applied inputs. The notebook drafted and planned the change, and a re-run changed nothing and planned the same envelope.
+- **The plan:** the envelope matched the prediction made from the merged commit, entry for entry. The card showed its one access change.
+  The apply held every stage to it, the re-plan is empty, and the Job's access list is unchanged.
+- **J's grants:** all 7 read grants added, none taken away.
+- **The recovery notebook:** 11 widgets after one Run all with release and catalog set.
+- **The command center:** the draft buttons reach `cap-draft-change`, and the run watcher survives the app's own restart.
+- **Not shown:**
+  - the printed layout and the row count;
+  - a `cap-draft-change` run (page check only; no draft was started);
+  - the removal cell on a real bar (the optional `legacy` step wasn't run, and I's notebook is untouched).
+
+### What stays
+- Approval row version 12 (append-only).
+- J's stored release in `cap_ops/releases/`, the Job on J, the install's inputs unchanged (`fc9f19d6…`).
+- The 7 read grants on `cap_ops` (add-only: the notebook never revokes them).
+- The `cap-draft-change` Job and its access list.
+- Both notebooks in the admin's home.
+- `cap_ops/changes/up-37f3ecb427ad-66ff37063984` was deleted, read back as gone.
