@@ -1,3 +1,4 @@
+import { Link } from 'react-router';
 import {
   Table,
   TableBody,
@@ -7,19 +8,155 @@ import {
   TableRow,
   useAnalyticsQuery,
 } from '@databricks/appkit-ui/react';
-import { Package } from 'lucide-react';
-import { DataState, ExternalLink, PageHeader, Panel, StatusBadge } from '@/components/ui';
+import { Package, ShieldCheck } from 'lucide-react';
+import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
 import { useCatalogParams, useJson } from '@/lib/kit';
-import type { BundleRow } from '@/lib/types';
-import { ago, ciEventLabel, conclusionTone, planCounts, sha, utc } from '@/lib/format';
+import type { BundleRow, WorkspaceStatusResponse } from '@/lib/types';
+import { ago, ciEventLabel, conclusionTone, planCounts, sha, utc, type Tone } from '@/lib/format';
 
 const commitUrl = (b: BundleRow) =>
   b.originUrl && b.commit && /^https:\/\/github\.com\//.test(b.originUrl)
     ? `${b.originUrl.replace(/\.git$/, '')}/commit/${b.commit}`
     : null;
 
+function WorkspaceInstall({ ws }: { ws: ReturnType<typeof useJson<WorkspaceStatusResponse>> }) {
+  if (ws.loading) {
+    return (
+      <Panel
+        title="Workspace install record & recent approvals"
+        description="Live cap-deploy install state and approved change envelopes"
+        source="<kit_folder>/.cap-deploy/install.json and cap_obs.change_approvals_v1, read as you"
+        icon={<ShieldCheck />}
+      >
+        <Loading rows={3} />
+      </Panel>
+    );
+  }
+  const rec = ws.data?.record ?? null;
+  const approvals = ws.data?.approvals ?? [];
+  const hasContent =
+    ws.error !== null || rec !== null || !!ws.data?.recordError || !!ws.data?.approvalsError || approvals.length > 0;
+  if (!hasContent) return null;
+
+  const tone: Tone = !rec ? 'bad' : rec.status === 'finished' && rec.adminCodeAt !== null ? 'good' : 'warn';
+
+  return (
+    <Panel
+      title="Workspace install record & recent approvals"
+      description="Live cap-deploy release, inputs digest, last applied change, and recent change_approvals_v1 rows"
+      source="<kit_folder>/.cap-deploy/install.json and cap_obs.change_approvals_v1, read as you"
+      icon={<ShieldCheck />}
+      iconTone={tone}
+      action={
+        <Link to="/change-sets" className="text-xs font-medium text-primary underline underline-offset-4">
+          Open change sets
+        </Link>
+      }
+    >
+      <div className="space-y-4">
+        {ws.error && <Failed error={ws.error} nextAction={ws.nextAction} />}
+        {ws.data?.recordError && <Failed error={ws.data.recordError} nextAction={ws.data.recordNextAction} />}
+
+        {rec && (
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <Stat label="Install status" value={rec.status} tone={tone} />
+              <Stat label="Installed release" value={<span className="font-mono text-base">{sha(rec.release)}</span>} />
+              <Stat
+                label="Inputs digest"
+                value={
+                  <span className="font-mono text-base">
+                    {rec.inputsDigest ? sha(rec.inputsDigest) : 'as installed'}
+                  </span>
+                }
+              />
+              <Stat
+                label="Last applied change"
+                value={
+                  rec.appliedChange ? (
+                    <Link
+                      to={`/change-sets/${encodeURIComponent(rec.appliedChange)}`}
+                      className="font-mono text-base text-primary underline underline-offset-4"
+                    >
+                      {rec.appliedChange}
+                    </Link>
+                  ) : (
+                    'initial install'
+                  )
+                }
+                sub={rec.appliedAt ? `${ago(rec.appliedAt)} · ${utc(rec.appliedAt)}` : undefined}
+              />
+            </div>
+            {rec.adminCodeAt === null && (
+              <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
+                Command center code deployment is owed (admin_code_at is null). Open{' '}
+                {rec.appliedChange ? (
+                  <Link
+                    to={`/change-sets/${encodeURIComponent(rec.appliedChange)}`}
+                    className="underline underline-offset-4 font-medium"
+                  >
+                    {rec.appliedChange}
+                  </Link>
+                ) : (
+                  'the change set'
+                )}{' '}
+                and apply again with the same plan run to finish deploying the app.
+              </div>
+            )}
+          </div>
+        )}
+
+        {ws.data?.approvalsError ? (
+          <Failed error={ws.data.approvalsError} nextAction={ws.data.approvalsNextAction} />
+        ) : approvals.length > 0 ? (
+          <div className="rounded-md border border-border/70 overflow-hidden">
+            <Table>
+              <TableHeader>
+                <TableRow className="bg-muted/35 hover:bg-muted/35">
+                  <TableHead className="pl-3">Approved</TableHead>
+                  <TableHead>Change</TableHead>
+                  <TableHead>Approver</TableHead>
+                  <TableHead>Envelope</TableHead>
+                  <TableHead className="pr-3">Note</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {approvals.map((a) => (
+                  <TableRow key={`${a.changeId}-${a.envelopeSha}-${a.approvedAt ?? 'none'}`}>
+                    <TableCell
+                      className="pl-3 text-xs text-muted-foreground whitespace-nowrap"
+                      title={utc(a.approvedAt)}
+                    >
+                      {ago(a.approvedAt)}
+                    </TableCell>
+                    <TableCell className="font-mono text-xs font-medium">
+                      <Link
+                        to={`/change-sets/${encodeURIComponent(a.changeId)}`}
+                        className="text-primary underline underline-offset-4 hover:text-primary/80"
+                      >
+                        {a.changeId}
+                      </Link>
+                    </TableCell>
+                    <TableCell className="text-xs">{a.approver ?? '—'}</TableCell>
+                    <TableCell className="font-mono text-xs text-muted-foreground">{sha(a.envelopeSha)}</TableCell>
+                    <TableCell className="pr-3 text-xs text-muted-foreground whitespace-normal break-words">
+                      {a.note ?? '—'}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        ) : (
+          rec && <div className="text-xs text-muted-foreground">No rows recorded in change_approvals_v1 yet.</div>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
 function Bundles() {
-  const { data, loading, error } = useJson<BundleRow[]>('/api/cc/bundles');
+  const { data, loading, error, nextAction } = useJson<BundleRow[]>('/api/cc/bundles');
   return (
     <Panel
       title="What each bundle has deployed"
@@ -28,7 +165,7 @@ function Bundles() {
       icon={<Package />}
       iconTone="primary"
     >
-      <DataState data={data} loading={loading} error={error} empty="No bundle state found.">
+      <DataState data={data} loading={loading} error={error} nextAction={nextAction} empty="No bundle state found.">
         {(rows) => (
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
             {rows.map((b) => (
@@ -67,7 +204,7 @@ function Bundles() {
   );
 }
 
-function CiRuns() {
+function CiRuns({ workspaceMode }: { workspaceMode: boolean }) {
   const params = useCatalogParams();
   const { data, loading, error } = useAnalyticsQuery('ci_runs', params);
   return (
@@ -83,7 +220,16 @@ function CiRuns() {
       source="cap_obs.ci_runs (the last step of the bundles and terraform-workspace workflows, as cap-ci)"
       flush
     >
-      <DataState data={data} loading={loading} error={error} empty="No CI run recorded yet.">
+      <DataState
+        data={data}
+        loading={loading}
+        error={error}
+        empty={
+          workspaceMode
+            ? 'No GitHub Actions CI runs recorded — this environment deploys in workspace mode via cap-deploy (shown above).'
+            : 'No CI run recorded yet.'
+        }
+      >
         {(rows) => (
           <Table>
             <TableHeader>
@@ -124,14 +270,16 @@ function CiRuns() {
 }
 
 export function DeploymentsPage() {
+  const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
   return (
     <div className="space-y-5">
       <PageHeader
         title="Deployments"
-        description="Live bundle deployment state in the kit folder and recent CI plan and deploy runs."
+        description="Live workspace install record, bundle deployment state in the kit folder, and recent CI plan and deploy runs."
       />
+      <WorkspaceInstall ws={ws} />
       <Bundles />
-      <CiRuns />
+      <CiRuns workspaceMode={ws.data?.mode === 'workspace'} />
     </div>
   );
 }

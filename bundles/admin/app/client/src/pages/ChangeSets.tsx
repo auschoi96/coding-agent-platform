@@ -6,14 +6,14 @@ import { STATUS, short } from '@/lib/changes';
 import type { ChangeList } from '@/lib/types';
 
 export function ChangeSetsPage() {
-  const { data, loading, error } = useJson<ChangeList>('/api/cc/change-sets');
+  const { data, loading, error, nextAction } = useJson<ChangeList>('/api/cc/change-sets');
   return (
     <div className="space-y-5">
       <PageHeader
         title="Change sets"
         description="Review drafted kit changes, inspect their stage-by-stage plans, approve envelopes, and apply them."
       />
-      {data?.problem && <Failed error={data.problem} />}
+      {data?.problem && <Failed error={data.problem} nextAction={data.problemNextAction} />}
       <Panel
         title="Change sets drafted for this environment"
         description="The kit-admin agent drafts them. Open one to plan it, read its plan, approve it and apply it: an approval is yours, inserted as you"
@@ -24,6 +24,7 @@ export function ChangeSetsPage() {
           data={data?.changes}
           loading={loading}
           error={error}
+          nextAction={nextAction}
           empty="No change set drafted yet: ask the kit-admin agent for one."
         >
           {(changes) => (
@@ -61,7 +62,12 @@ export function ChangeSetsPage() {
                       <StatusBadge tone={STATUS[c.status].tone}>{STATUS[c.status].label}</StatusBadge>
                     </TableCell>
                     <TableCell className="pr-4 max-w-md whitespace-normal break-words text-sm text-muted-foreground">
-                      {c.detail}
+                      <div>{c.detail}</div>
+                      {c.nextAction && (
+                        <div className="mt-1 text-xs text-foreground">
+                          <span className="font-medium">Next step:</span> {c.nextAction}
+                        </div>
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}

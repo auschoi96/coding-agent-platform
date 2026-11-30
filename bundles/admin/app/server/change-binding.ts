@@ -17,6 +17,113 @@ export type BindingKey =
   | 'card';
 
 export const APPROVE_HOURS = 24; // approvals.APPROVAL_HOURS: a plan run is approved only this soon after it ended
+export const FUTURE_MS = 300 * 1000; // approvals.FUTURE_SECONDS: clock skew tolerance for Delta commit timestamps
+
+// Mirror of ops/cap_kit_ops/approvals.py MAINTENANCE & STATS_PROPERTY for parity against fixtures/approvals-history.json.
+const HISTORY_MAINTENANCE: Record<string, ReadonlySet<string>> = {
+  OPTIMIZE: new Set(['auto', 'batchId', 'clusterBy', 'predicate', 'zOrderBy']),
+  'COMPUTE STATS': new Set(['buildFromFooter', 'incremental', 'predicate']),
+  'VACUUM START': new Set(['defaultRetentionMillis', 'retentionCheckEnabled']),
+  'VACUUM END': new Set(['status']),
+};
+const STATS_PROPERTY = 'delta.workloadBasedColumns.deltaFileStatistics';
+const DIGITS = /^[0-9]+$/;
+const HAS_TIMEZONE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+export interface HistoryCommit {
+  version?: unknown;
+  operation?: unknown;
+  operationParameters?: unknown;
+  userId?: unknown;
+  userName?: unknown;
+  timestamp?: unknown;
+}
+
+function parseCommitParams(raw: unknown): Record<string, unknown> | null {
+  if (isObj(raw)) return raw;
+  if (raw === undefined || raw === null || raw === '') return {};
+  if (typeof raw !== 'string') return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isObj(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function sameKeySet(obj: Record<string, unknown>, wanted: ReadonlySet<string>): boolean {
+  const keys = Object.keys(obj);
+  return keys.length === wanted.size && keys.every((k) => wanted.has(k));
+}
+
+// Exact mirror of ops/cap_kit_ops/approvals.py:allowed(entry) for WRITE commits.
+export function isAppendWriteCommit(entry: HistoryCommit): boolean {
+  if (entry.operation !== 'WRITE') return false;
+  const params = parseCommitParams(entry.operationParameters);
+  return params !== null && params.mode === 'Append';
+}
+
+// Exact mirror of ops/cap_kit_ops/approvals.py:allowed(entry) for post-creation history commits.
+export function isAllowedHistoryCommit(entry: HistoryCommit): boolean {
+  const op = typeof entry.operation === 'string' ? entry.operation : '';
+  const params = parseCommitParams(entry.operationParameters);
+  if (params === null) return false;
+  if (op === 'WRITE') return params.mode === 'Append';
+  const expectedKeys = HISTORY_MAINTENANCE[op];
+  if (expectedKeys) return sameKeySet(params, expectedKeys);
+  if (op === 'SET TBLPROPERTIES' && Object.keys(params).length === 1 && typeof params.properties === 'string') {
+    try {
+      const changed: unknown = JSON.parse(params.properties);
+      return isObj(changed) && Object.keys(changed).length === 1 && STATS_PROPERTY in changed;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+// Parse a Delta commit timestamp with mandatory timezone (never assuming UTC on a zoneless timestamp; approvals.py:instant).
+export function parseCommitInstantMs(raw: unknown): number | null {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw !== 'string') return null;
+  const normalized = raw.trim().replace(' ', 'T');
+  if (!HAS_TIMEZONE.test(normalized)) return null;
+  const ms = Date.parse(normalized);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+// Pair change_approvals_v1 rows with DESCRIBE HISTORY entries using approvals.py's commit-version and Append-WRITE rules.
+export function approvalRowsFromHistory(
+  rows: Array<{ envelopeSha: string; rowCommitVersion: unknown }>,
+  history: HistoryCommit[]
+): ApprovalRow[] {
+  const byVersion = new Map<number, HistoryCommit>();
+  for (const entry of history) {
+    const vText =
+      typeof entry.version === 'number'
+        ? String(entry.version)
+        : typeof entry.version === 'string'
+          ? entry.version
+          : '';
+    if (DIGITS.test(vText)) byVersion.set(Number(vText), entry);
+  }
+  return rows.map((row) => {
+    const vText =
+      typeof row.rowCommitVersion === 'number'
+        ? String(row.rowCommitVersion)
+        : typeof row.rowCommitVersion === 'string'
+          ? row.rowCommitVersion
+          : '';
+    const commitVersion = DIGITS.test(vText) ? Number(vText) : null;
+    const entry = commitVersion !== null ? byVersion.get(commitVersion) : undefined;
+    if (!entry || !isAppendWriteCommit(entry)) {
+      return { envelopeSha: row.envelopeSha, approver: null, approvedMs: null, commitVersion };
+    }
+    const approver = typeof entry.userName === 'string' && entry.userName ? entry.userName : null;
+    const approvedMs = parseCommitInstantMs(entry.timestamp);
+    return { envelopeSha: row.envelopeSha, approver, approvedMs, commitVersion };
+  });
+}
 
 export interface ChangeRef {
   id: string;
@@ -57,7 +164,83 @@ export interface Step {
 
 export type Bound =
   | { ok: true; envelope: Envelope; card: Card; steps: Step[]; endedMs: number; taskRun: number }
-  | { ok: false; key: BindingKey; message: string };
+  | { ok: false; key: BindingKey; message: string; nextAction?: string };
+
+export function nextActionForBinding(key: BindingKey): string {
+  switch (key) {
+    case 'age':
+      return `Run Plan again because the previous plan is older than ${APPROVE_HOURS}h.`;
+    case 'job':
+    case 'state':
+    case 'params':
+    case 'tasks':
+      return 'Run Plan again on this change set to generate a valid plan run.';
+    case 'truncated':
+      return 'Reduce the size of the change set or approve it in the bootstrap notebook where full logs can be inspected.';
+    case 'start':
+      return 'Update cap-deploy-<env> to the target release in the bootstrap notebook, then run Plan again.';
+    case 'envelopes':
+    case 'envelope':
+    case 'card':
+      return 'Open the plan run logs to resolve the blocking problem, redraft if needed, and run Plan again.';
+  }
+}
+
+export function isApproverRefusal(reason: string): boolean {
+  return /aren't a direct member of the approvers group|user identity couldn't be read/i.test(reason);
+}
+
+export function nextActionForReason(reason: string): string {
+  if (/user identity couldn't be read/i.test(reason)) {
+    return 'Sign out and sign back into Databricks, then reload the page.';
+  }
+  if (/aren't a direct member of the approvers group/i.test(reason)) {
+    return 'Check the cap-approvers group membership: ask a group manager to add your user directly, then run Plan again (or have an existing approver run Plan).';
+  }
+  if (/couldn't read the approvers/i.test(reason)) {
+    return "Open the bootstrap notebook to approve or apply this change, and verify cap-ci's account SCIM read access.";
+  }
+  if (/approval expired/i.test(reason)) {
+    return `Run Plan again and approve the new plan because the previous approval is older than ${APPROVE_HOURS}h.`;
+  }
+  if (/ended more than|older than 24/i.test(reason)) {
+    return `Run Plan again because the previous plan is older than ${APPROVE_HOURS}h.`;
+  }
+  if (/cap-deploy is busy/i.test(reason)) {
+    return 'Wait for the active cap-deploy run to finish, then retry.';
+  }
+  if (/admin_code_at is null|finish deploying|finish recovery|complete recovery/i.test(reason)) {
+    return 'Click Apply with the same plan run to finish deploying the command center code (or run apply from the bootstrap notebook if no recent plan run is available).';
+  }
+  if (/is applied already/i.test(reason)) {
+    return 'No further action is needed; ask the kit-admin agent to draft a new change set if you need another change.';
+  }
+  if (/install moved|redraft/i.test(reason)) {
+    return 'Ask the kit-admin agent to redraft this change set on top of the latest applied inputs.';
+  }
+  if (/plan it in the notebook/i.test(reason)) {
+    return 'Run approve (without a confirm word) in the bootstrap notebook to point cap-deploy-<env> at the new release, then approve and apply here.';
+  }
+  if (/approve the latest plan first/i.test(reason)) {
+    return 'Review the plan card and click Approve envelope before applying.';
+  }
+  if (/plan it first/i.test(reason)) {
+    return 'Click Plan to generate a fresh plan for this change set.';
+  }
+  if (/not a command-center request/i.test(reason)) {
+    return 'Retry the action directly from the Command Center UI.';
+  }
+  if (/isn't a change set's id/i.test(reason)) {
+    return "Use a valid change set ID (starts with a letter or digit, up to 64 characters of letters, digits, '.', '_' or '-', and no '..').";
+  }
+  if (/isn't this change's latest plan|isn't the approved latest plan/i.test(reason)) {
+    return 'Reload the page to review the latest plan run and envelope hash, then retry.';
+  }
+  if (/approve takes|apply takes/i.test(reason)) {
+    return 'Reload the page so the button carries the latest plan run and envelope hash, then retry.';
+  }
+  return 'Reload the page and check the change set status and plan run logs for details.';
+}
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -145,13 +328,14 @@ export function bindPlanRun(
   checkAge = true
 ): Bound {
   const first = runProblem(run, jobId, change.id, runId, nowMs, checkAge);
-  if ('key' in first) return { ok: false, ...first };
+  if ('key' in first) return { ok: false, ...first, nextAction: nextActionForBinding(first.key) };
   const out = isObj(output) ? output : {};
   if (out.logs_truncated) {
     return {
       ok: false,
       key: 'truncated',
       message: `plan run ${runId}'s log is cut short, so its envelope can't be read whole`,
+      nextAction: nextActionForBinding('truncated'),
     };
   }
   const steps = stepsOf(typeof out.logs === 'string' ? out.logs : '');
@@ -161,11 +345,17 @@ export function bindPlanRun(
       ok: false,
       key: 'start',
       message: `plan run ${runId} didn't plan on release ${change.tree.release.slice(0, 12)}: a change is applied by the release it was planned with`,
+      nextAction: nextActionForBinding('start'),
     };
   }
   const envelopes = steps.filter((s) => s.step === 'envelope');
   if (envelopes.length !== 1) {
-    return { ok: false, key: 'envelopes', message: `plan run ${runId} printed ${envelopes.length} envelopes, not one` };
+    return {
+      ok: false,
+      key: 'envelopes',
+      message: `plan run ${runId} printed ${envelopes.length} envelopes, not one`,
+      nextAction: nextActionForBinding('envelopes'),
+    };
   }
   const e = envelopes[0];
   const pair = (v: unknown): v is [string, string] =>
@@ -186,6 +376,7 @@ export function bindPlanRun(
       ok: false,
       key: 'envelope',
       message: `plan run ${runId}'s envelope isn't of this change's release, base and tree`,
+      nextAction: nextActionForBinding('envelope'),
     };
   }
   const cards = steps.filter((s) => s.step === 'card');
@@ -197,11 +388,20 @@ export function bindPlanRun(
         cards.length === 0
           ? `plan run ${runId} printed no card: its release's cap-deploy predates the command center's approvals. Approve it in the notebook`
           : `plan run ${runId} printed ${cards.length} cards, not one`,
+      nextAction:
+        cards.length === 0
+          ? 'Approve this change in the bootstrap notebook, or upgrade cap-deploy to a release that emits approval cards.'
+          : nextActionForBinding('card'),
     };
   }
   const c = cards[0];
   if (c.sha256 !== e.sha256 || c.change !== change.id) {
-    return { ok: false, key: 'card', message: `plan run ${runId}'s card isn't of its envelope for ${change.id}` };
+    return {
+      ok: false,
+      key: 'card',
+      message: `plan run ${runId}'s card isn't of its envelope for ${change.id}`,
+      nextAction: nextActionForBinding('card'),
+    };
   }
   if (c.approvable !== true) {
     const problems = Array.isArray(c.problems) ? c.problems.filter((p): p is string => typeof p === 'string') : [];
@@ -209,6 +409,7 @@ export function bindPlanRun(
       ok: false,
       key: 'card',
       message: `plan run ${runId}'s envelope can't be approved: ${problems.join('; ') || 'no reason given'}`,
+      nextAction: nextActionForBinding('card'),
     };
   }
   return {
@@ -267,12 +468,19 @@ export interface ApprovalRow {
   envelopeSha: string;
   approver: string | null;
   approvedMs: number | null;
+  commitVersion?: number | null;
 }
 
 export interface StatusInput {
   change: ChangeRef;
   user: string | null;
-  record: { release: string; inputsDigest: string | null; appliedChange: string | null } | null;
+  record: {
+    release: string;
+    status?: string;
+    inputsDigest: string | null;
+    appliedChange: string | null;
+    adminCodeAt?: string | null;
+  } | null;
   jobRelease: string | null;
   active: Array<{ run: number; mode: string | null; change: string | null; state: string }>;
   lastPlan: { run: number; state: string; result: string | null } | null; // the latest plan run of this change
@@ -300,16 +508,74 @@ export interface StatusOut {
 
 const short = (sha: string) => sha.slice(0, 12);
 
+const byNewestApproval = (a: ApprovalRow, b: ApprovalRow): number => {
+  const aVer = typeof a.commitVersion === 'number' ? a.commitVersion : -1;
+  const bVer = typeof b.commitVersion === 'number' ? b.commitVersion : -1;
+  if (aVer !== bVer) return bVer - aVer;
+  return (b.approvedMs ?? 0) - (a.approvedMs ?? 0);
+};
+
 export function statusOf(s: StatusInput): StatusOut {
   const { change, record } = s;
   const no = (why: string) => ({ plan: why, approve: why, apply: why });
-  if (record && record.appliedChange === change.id) {
+  const isFinished = !record || record.status === undefined || record.status === 'finished';
+  const adminCodeOwed = !!record && record.adminCodeAt === null;
+
+  if (record && record.appliedChange === change.id && isFinished && !adminCodeOwed) {
     return {
       status: 'applied',
       detail: 'applied: the install record names it',
       can: no(`${change.id} is applied already`),
     };
   }
+
+  // Recovery path: cap-deploy applied this change and moved the install record, but either deploying the command
+  // center's code failed (admin_code_at === null) or the record isn't marked finished yet. Never classify as
+  // applied or stale here so recovery apply with the same plan run remains possible (matches deploy.py).
+  if (record && record.appliedChange === change.id && (adminCodeOwed || !isFinished)) {
+    if (s.jobRelease !== change.tree.release) {
+      const why =
+        `an upgrade to release ${short(change.tree.release)}, and cap-deploy-<env> runs release ${short(s.jobRelease ?? 'none')}: ` +
+        'plan it in the notebook (approve, with no word), which resets the Job to that release. Then approve and apply it here';
+      return { status: 'upgrade', detail: why, can: no(why) };
+    }
+    const busy = s.active[0];
+    const busyWhy = busy
+      ? `cap-deploy is busy (run ${busy.run}, ${busy.mode ?? 'a run'}, ${busy.state}): wait for it to end`
+      : null;
+    const mine = s.active.find((r) => r.change === change.id);
+    if (mine) {
+      return {
+        status: 'running',
+        detail: `run ${mine.run} (${mine.mode}) is ${mine.state}`,
+        can: no(busyWhy as string),
+      };
+    }
+    const cardApprovers = s.bound && s.bound.ok ? s.bound.card.approvers : undefined;
+    const cardApproversProblem = s.bound && s.bound.ok ? s.bound.card.approvers_problem : null;
+    const recoveryApplyWhy =
+      !s.lastPlan || s.lastPlan.result !== 'SUCCESS'
+        ? 'no recent successful plan run found: apply in the notebook to finish recovery'
+        : s.user === null
+          ? "your user identity couldn't be read: sign in again"
+          : cardApprovers === null
+            ? `the plan run couldn't read the approvers (${cardApproversProblem ?? 'no reason given'}): apply it in the notebook`
+            : cardApprovers !== undefined && !cardApprovers.includes(s.user)
+              ? "you aren't a direct member of the approvers group as the plan run read it: only an approver may apply this change"
+              : busyWhy;
+    return {
+      status: 'approved',
+      detail: adminCodeOwed
+        ? 'applied, but deploying the command center code failed (admin_code_at is null): apply again with the same plan run to finish deploying the app'
+        : `install record status is "${record.status ?? 'unknown'}", not "finished": apply again to complete recovery`,
+      can: {
+        plan: 'already applied: apply again with the same plan run to finish recovery',
+        approve: 'approved already',
+        apply: recoveryApplyWhy,
+      },
+    };
+  }
+
   if (
     record &&
     (record.release !== change.base.release ||
@@ -335,18 +601,19 @@ export function statusOf(s: StatusInput): StatusOut {
   if (mine) {
     return { status: 'running', detail: `run ${mine.run} (${mine.mode}) is ${mine.state}`, can: no(busyWhy as string) };
   }
+  const userPlanWhy = s.user === null ? "your user identity couldn't be read: sign in again" : busyWhy;
   const plan = s.lastPlan;
   if (!plan)
     return {
       status: 'drafted',
       detail: 'not planned yet',
-      can: { plan: busyWhy, approve: 'plan it first', apply: 'plan it first' },
+      can: { plan: userPlanWhy, approve: 'plan it first', apply: 'plan it first' },
     };
   if (plan.result !== 'SUCCESS' || !s.bound) {
     return {
       status: 'drafted',
       detail: `the last plan run, ${plan.run}, ended ${plan.result ?? plan.state}: open it for why, then plan again`,
-      can: { plan: busyWhy, approve: 'plan it first', apply: 'plan it first' },
+      can: { plan: userPlanWhy, approve: 'plan it first', apply: 'plan it first' },
     };
   }
   const bound = s.bound;
@@ -354,54 +621,105 @@ export function statusOf(s: StatusInput): StatusOut {
     return {
       status: bound.key === 'age' ? 'plan_expired' : 'not_approvable',
       detail: bound.message,
-      can: { plan: busyWhy, approve: bound.message, apply: bound.message },
+      can: { plan: userPlanWhy, approve: bound.message, apply: bound.message },
     };
   }
-  const hours = APPROVE_HOURS * 3600 * 1000;
-  const mineRows = s.approvals.filter((a) => a.envelopeSha === bound.envelope.sha256 && a.approvedMs !== null);
-  const newest = mineRows.sort((a, b) => (b.approvedMs ?? 0) - (a.approvedMs ?? 0))[0];
-  if (newest && newest.approvedMs !== null) {
-    if (s.nowMs - newest.approvedMs > hours) {
-      const why = `the approval expired ${APPROVE_HOURS} h after it was given: plan again and approve that plan`;
-      return { status: 'approval_expired', detail: why, can: { plan: busyWhy, approve: why, apply: why } };
-    }
-    return {
-      status: 'approved',
-      detail: `approved by ${newest.approver ?? 'an approver'}; apply by ${new Date(newest.approvedMs + hours).toISOString()}`,
-      can: { plan: busyWhy, approve: 'approved already', apply: busyWhy },
-    };
-  }
-  if (s.nowMs - bound.endedMs > hours) {
-    const why = `plan run ${plan.run} ended more than ${APPROVE_HOURS} h ago: plan it again`;
-    return { status: 'plan_expired', detail: why, can: { plan: busyWhy, approve: why, apply: why } };
-  }
+
   const approvers = bound.card.approvers;
+  const notApprover = approvers !== null && (s.user === null || !approvers.includes(s.user));
+  const planWhy = userPlanWhy;
   const approveWhy =
     approvers === null
       ? `the plan run couldn't read the approvers (${bound.card.approvers_problem ?? 'no reason given'}): approve it in the notebook`
-      : s.user === null || !approvers.includes(s.user)
+      : notApprover
         ? "you aren't a direct member of the approvers group as the plan run read it: whoever manages the group adds you as a user, then plan again"
         : busyWhy;
+  const applyAuthWhy =
+    approvers === null
+      ? `the plan run couldn't read the approvers (${bound.card.approvers_problem ?? 'no reason given'}): apply it in the notebook`
+      : notApprover
+        ? "you aren't a direct member of the approvers group as the plan run read it: only an approver may apply this change"
+        : busyWhy;
+
+  // Match ops/cap_kit_ops/approvals.py: evaluate matching append-only rows newest-commit-first and accept the
+  // newest row that has a valid commit version, is within [-FUTURE_MS, 24 h], AND is authored by a current direct
+  // member of the approvers group. If every existing row for this deterministic envelope hash is expired, skewed,
+  // or by a revoked approver, a fresh plan (< 24 h) MUST remain approvable so appending a new row resolves the
+  // deadlock cleanly.
+  const hours = (bound.card.approve_hours || APPROVE_HOURS) * 3600 * 1000;
+  const mineRows = s.approvals
+    .filter((a) => a.envelopeSha === bound.envelope.sha256 && a.approvedMs !== null && a.commitVersion !== null)
+    .sort(byNewestApproval);
+  const valid = mineRows.find(
+    (a) =>
+      a.approvedMs !== null &&
+      a.approver !== null &&
+      a.approvedMs <= s.nowMs + FUTURE_MS &&
+      s.nowMs - a.approvedMs <= hours &&
+      (approvers === null || approvers.includes(a.approver))
+  );
+  if (valid && valid.approvedMs !== null) {
+    return {
+      status: 'approved',
+      detail: `approved by ${valid.approver ?? 'an approver'}; apply by ${new Date(valid.approvedMs + hours).toISOString()}`,
+      can: { plan: planWhy, approve: 'approved already', apply: applyAuthWhy },
+    };
+  }
+
+  const newest = mineRows[0];
+  const planFresh = s.nowMs - bound.endedMs <= hours;
+  if (!planFresh) {
+    if (newest && newest.approvedMs !== null && s.nowMs - newest.approvedMs > hours) {
+      const why = `the approval expired ${APPROVE_HOURS} h after it was given: plan again and approve that plan`;
+      return { status: 'approval_expired', detail: why, can: { plan: planWhy, approve: why, apply: why } };
+    }
+    if (newest && newest.approvedMs !== null && newest.approvedMs > s.nowMs + FUTURE_MS) {
+      const why = `the previous approval's commit timestamp is ahead of now and plan run ${plan.run} ended more than ${APPROVE_HOURS} h ago: plan it again`;
+      return { status: 'plan_expired', detail: why, can: { plan: planWhy, approve: why, apply: why } };
+    }
+    if (newest) {
+      const why = `the previous approval by ${newest.approver ?? 'an approver'} no longer counts (not a direct member of the approvers group) and plan run ${plan.run} ended more than ${APPROVE_HOURS} h ago: plan it again`;
+      return { status: 'plan_expired', detail: why, can: { plan: planWhy, approve: why, apply: why } };
+    }
+    const why = `plan run ${plan.run} ended more than ${APPROVE_HOURS} h ago: plan it again`;
+    return { status: 'plan_expired', detail: why, can: { plan: planWhy, approve: why, apply: why } };
+  }
+
   const older = s.approvals.some((a) => a.envelopeSha !== bound.envelope.sha256);
+  const prefix =
+    newest && newest.approvedMs !== null && s.nowMs - newest.approvedMs > hours
+      ? 'an earlier approval expired; '
+      : newest && newest.approvedMs !== null && newest.approvedMs > s.nowMs + FUTURE_MS
+        ? 'the previous approval had a future commit timestamp and does not count; '
+        : newest
+          ? `the previous approval by ${newest.approver ?? 'an approver'} no longer counts (not a direct member of the approvers group); `
+          : older
+            ? 'an approval of an older plan exists; this one, the latest, is not approved. '
+            : '';
   return {
-    status: older ? 'approved_older' : 'planned',
-    detail:
-      (older ? 'an approval of an older plan exists; this one, the latest, is not approved. ' : '') +
-      `planned by run ${plan.run}; approve by ${new Date(bound.endedMs + hours).toISOString()}`,
-    can: { plan: busyWhy, approve: approveWhy, apply: 'approve the latest plan first' },
+    status: !newest && older ? 'approved_older' : 'planned',
+    detail: `${prefix}planned by run ${plan.run}; approve by ${new Date(bound.endedMs + hours).toISOString()}`,
+    can: { plan: planWhy, approve: approveWhy, apply: 'approve the latest plan first' },
   };
 }
 
 // ---- the routes' own checks, before any read (M7): a POST is the command center's, and its button's binding still holds ----
 
-const ID = /^[A-Za-z0-9._-]{1,64}$/; // changes.CHANGE_ID
+// Matches ops/cap_kit_ops/changes.py CHANGE_ID exactly, plus explicit path-traversal rejection.
+export const CHANGE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const RUN = /^[0-9]{1,30}$/;
+
+export function isValidChangeId(id: string): boolean {
+  if (!CHANGE_ID_RE.test(id)) return false;
+  if (id === '.' || id === '..' || id.includes('..')) return false;
+  return true;
+}
 
 // A POST carries its action in a header a cross-site form can't set (it would need a CORS preflight, which nothing here answers), and
 // JSON, and names a change set by its id. Returns why not, or null.
 export function requestProblem(header: string | undefined, wanted: string, json: boolean, id: string): string | null {
   if (header !== wanted || !json) return 'not a command-center request';
-  if (!ID.test(id)) return `${id} isn't a change set's id`;
+  if (!isValidChangeId(id)) return `${id} isn't a change set's id`;
   return null;
 }
 

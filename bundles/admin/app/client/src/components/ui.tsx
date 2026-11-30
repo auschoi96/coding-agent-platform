@@ -276,12 +276,17 @@ export function Loading({ rows = 3 }: { rows?: number }) {
   );
 }
 
-export function Failed({ error, hint }: { error: string; hint?: ReactNode }) {
+export function Failed({ error, nextAction, hint }: { error: string; nextAction?: string | null; hint?: ReactNode }) {
   return (
     <Alert variant="destructive">
       <AlertTitle>Couldn&apos;t load this</AlertTitle>
       <AlertDescription>
         <p className="break-words">{error}</p>
+        {nextAction && (
+          <p className="mt-1.5 font-medium break-words">
+            Next step: <span className="font-normal">{nextAction}</span>
+          </p>
+        )}
         {hint && <p className="mt-1">{hint}</p>}
       </AlertDescription>
     </Alert>
@@ -304,6 +309,7 @@ export function DataState<T>({
   data,
   loading,
   error,
+  nextAction,
   empty,
   hint,
   rows,
@@ -312,12 +318,13 @@ export function DataState<T>({
   data: T[] | null | undefined;
   loading: boolean;
   error: string | null;
+  nextAction?: string | null;
   empty: string;
   hint?: ReactNode;
   rows?: number;
   children: (rows: T[]) => ReactNode;
 }) {
-  if (error) return <Failed error={error} hint={hint} />;
+  if (error) return <Failed error={error} nextAction={nextAction} hint={hint} />;
   if (loading || !data) return <Loading rows={rows} />;
   if (data.length === 0) return <Nothing title={empty} />;
   return <>{children(data)}</>;
