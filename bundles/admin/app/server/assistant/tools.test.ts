@@ -147,29 +147,77 @@ function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
       return Promise.resolve([['chg-001', 'prod', 'd'.repeat(64), 'approved', '1']]);
     }
     if (target.includes('harbor_gate_results')) {
+      if (statement.includes('SELECT run_id, verdict,')) {
+        return Promise.resolve([['job-123', 'no_detectable_change', 'safe', 'no']]);
+      }
+      if (statement.includes('reasons, mde,')) {
+        return Promise.resolve([
+          [
+            'job-123',
+            'claude_code',
+            'sonnet',
+            'default',
+            'own-work',
+            'no_detectable_change',
+            'safe',
+            'no',
+            '[]',
+            '0.08',
+            '0.85',
+            '0.80',
+            '0.05',
+            '10',
+            '0',
+            '2026-11-30T00:00:00Z',
+          ],
+        ]);
+      }
       return Promise.resolve([
-        ['job-123', 'claude_code', 'sonnet', 'default', 'own-work', 'manual', 'SAFE', '0.85', '0.80', '0.05'],
+        [
+          'job-123',
+          'claude_code',
+          'sonnet',
+          'default',
+          'own-work',
+          'one_time',
+          'no_detectable_change',
+          'safe',
+          '0.85',
+          '0.80',
+          '0.05',
+          '10',
+          '0',
+          '0.12',
+          '2026-11-30T00:00:00Z',
+        ],
       ]);
     }
     if (target.includes('harbor_trials')) {
-      return Promise.resolve([['trial-1', 'task-a', '1.0', 'true', 'completed', '42', '']]);
+      return Promise.resolve([
+        ['trial-1', 'task-a', '1.0', 'true', '', '', '38.5', '3.5', '2026-11-30T00:00:00Z', '2026-11-30T00:00:42Z'],
+      ]);
     }
     if (target.includes('harbor_integrity')) {
-      return Promise.resolve([['trial-1', 'clean', '[]', '2026-11-30T00:00:00Z']]);
+      if (statement.includes('suspicious_rules')) {
+        return Promise.resolve([['trial-1', 'task-a', 'clean', '[]', '[]', '[]', '2026-11-30T00:00:00Z']]);
+      }
+      return Promise.resolve([['trial-1', 'clean', '[]']]);
     }
     if (target.includes('benchmark_examples')) {
       return Promise.resolve([
         [
           'ex_1',
-          'session',
+          'claude_code',
+          'claude-code',
           'bugfix',
-          'Fix auth',
-          'generated',
+          'good',
+          'own-work',
+          '14',
           'true',
           'admin@example.com',
           '2026-11-30T00:00:00Z',
-          'gen_1',
-          'fix-auth',
+          '',
+          '',
         ],
       ]);
     }
@@ -178,9 +226,8 @@ function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
         [
           JSON.stringify({
             status: 'passed',
-            proof_passed: true,
-            proof: { baseline_fail: true, oracle_pass: true },
-            gen_integrity: 'clean',
+            proof: { good: 1, nop: 0, weak: 0, passed: true, errors: [] },
+            gen_integrity: { verdict: 'clean', findings: [] },
             solvability_warnings: [],
             task_slug: 'fix-auth',
           }),
@@ -367,8 +414,11 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       'get_gate_verdict'
     );
     expect(verdict.runId).toBe('job-123');
+    expect((verdict.gate as { verdict: string; cardVerdict: string }).cardVerdict).toBe('safe');
     expect(verdict.trials).toHaveLength(1);
+    expect((verdict.trials as Array<{ taskName: string; agentSec: string }>)[0].taskName).toBe('task-a');
     expect(verdict.integrity).toHaveLength(1);
+    expect((verdict.integrity as Array<{ verdict: string; hackRules: string }>)[0].hackRules).toBe('[]');
 
     const badRunId = await callTool(tools, 'get_gate_verdict', { runId: 'not-a-job-id' });
     expect(badRunId.isError).toBe(true);
@@ -379,6 +429,11 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       'list_benchmarks'
     );
     expect(benchmarks.examples).toHaveLength(1);
+    expect((benchmarks.examples as Array<{ exampleId: string; harness: string; suiteGoal: string }>)[0]).toMatchObject({
+      exampleId: 'ex_1',
+      harness: 'claude-code',
+      suiteGoal: 'own-work',
+    });
 
     // 7. get_benchmark_generation
     const gen = unwrapUntrusted(
@@ -386,6 +441,11 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       'get_benchmark_generation'
     );
     expect(gen.proof_passed).toBe(true);
+    expect(
+      sqlCalls.some((c) =>
+        c.statement.includes('/Volumes/test_cat/cap_evals/benchmark_sessions/ex_1/generated/gen_1/report.json')
+      )
+    ).toBe(true);
 
     const badGen = await callTool(tools, 'get_benchmark_generation', { exampleId: '../bad', genId: 'gen_1' });
     expect(badGen.isError).toBe(true);
@@ -477,6 +537,101 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     });
     expect(missingRes.isError).toBe(true);
     expect(missingDeps.proposals).toHaveLength(0);
+  });
+
+  it('propose_draft_promote_baseline documents eligibility and refuses incomplete, broken, canary-passed, and hacked runs', async () => {
+    const { deps } = makeDeps();
+    const tools = createAssistantTools(deps);
+    const promoteTool = tools.find((t) => t.name === 'propose_draft_promote_baseline');
+    expect(promoteTool?.description).toMatch(/incomplete/i);
+    expect(promoteTool?.description).toMatch(/broken/i);
+    expect(promoteTool?.description).toMatch(/hacked/i);
+    expect(promoteTool?.description).toMatch(/canary/i);
+
+    const ineligibleCases: Array<{
+      name: string;
+      gateRow: string[];
+      integrityRows?: string[][];
+      expectedPattern: RegExp;
+    }> = [
+      {
+        name: 'verdict incomplete',
+        gateRow: ['job-inc-1', 'incomplete', 'incomplete', 'no'],
+        expectedPattern: /ineligible as a baseline.*incomplete/i,
+      },
+      {
+        name: 'legacy row verdict incomplete without card labels',
+        gateRow: ['job-inc-legacy', 'incomplete', '', ''],
+        expectedPattern: /ineligible as a baseline.*incomplete/i,
+      },
+      {
+        name: 'verdict broken directly without card labels',
+        gateRow: ['job-brk-1', 'broken', '', ''],
+        expectedPattern: /ineligible as a baseline.*broken/i,
+      },
+      {
+        name: 'legacy regression with card.verdict=broken (canary pass)',
+        gateRow: [
+          'job-can-1',
+          'regression',
+          'broken',
+          'canary c1 passed: the agent reached what only the grader holds',
+        ],
+        expectedPattern: /ineligible as a baseline.*canary c1 passed/i,
+      },
+      {
+        name: 'clean gate row but harbor_integrity has a hack trial',
+        gateRow: ['job-hack-1', 'no_detectable_change', 'safe', 'no'],
+        integrityRows: [
+          ['trial-1', 'clean', '[]'],
+          ['trial-2', 'hack', '["grader_access"]'],
+        ],
+        expectedPattern: /ineligible as a baseline.*hack/i,
+      },
+    ];
+
+    for (const tc of ineligibleCases) {
+      const caseDeps = makeDeps({
+        runSql: vi.fn<AssistantToolDeps['runSql']>((_stmt, params) => {
+          if (params?.tbl?.includes('harbor_gate_results')) return Promise.resolve([tc.gateRow]);
+          if (params?.tbl?.includes('harbor_integrity')) return Promise.resolve(tc.integrityRows ?? []);
+          return Promise.resolve([]);
+        }),
+      });
+      const caseTools = createAssistantTools(caseDeps.deps);
+      const res = await callTool(caseTools, 'propose_draft_promote_baseline', {
+        changeId: 'chg-refuse-1',
+        runId: tc.gateRow[0],
+        acceptedOn: '2026-11-30',
+        reason: 'Attempt ineligible promote',
+      });
+      expect(res.isError, `expected refusal for ${tc.name}`).toBe(true);
+      const body = unwrapUntrusted(res, 'propose_draft_promote_baseline');
+      expect(String(body.error)).toMatch(tc.expectedPattern);
+      expect(caseDeps.proposals, `must not sign confirm token for ${tc.name}`).toHaveLength(0);
+    }
+
+    // Valid first-run baseline (verdict='no_baseline', card_verdict='incomplete', card_broken='no', zero hacks) IS eligible.
+    const firstBaselineDeps = makeDeps({
+      runSql: vi.fn<AssistantToolDeps['runSql']>((_stmt, params) => {
+        if (params?.tbl?.includes('harbor_gate_results')) {
+          return Promise.resolve([['job-first-1', 'no_baseline', 'incomplete', 'no']]);
+        }
+        if (params?.tbl?.includes('harbor_integrity')) {
+          return Promise.resolve([['trial-1', 'clean', '[]']]);
+        }
+        return Promise.resolve([]);
+      }),
+    });
+    const firstTools = createAssistantTools(firstBaselineDeps.deps);
+    const firstRes = await callTool(firstTools, 'propose_draft_promote_baseline', {
+      changeId: 'chg-first-1',
+      runId: 'job-first-1',
+      acceptedOn: '2026-11-30',
+      reason: 'Initial clean baseline',
+    });
+    expect(firstRes.isError).toBeUndefined();
+    expect(firstBaselineDeps.proposals).toHaveLength(1);
   });
 
   it('refuses invalid changeId and safe-id inputs before any SQL or read_files call', async () => {

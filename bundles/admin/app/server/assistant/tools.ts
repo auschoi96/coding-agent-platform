@@ -393,7 +393,8 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         const params: Record<string, string> = { tbl, ...(harness ? { harness } : {}) };
         const whereClause = harness ? 'WHERE harness = :harness ' : '';
         const rows = await deps.runSql(
-          'SELECT run_id, harness, model, variant, suite, trigger, verdict, pass_at_1, baseline_pass_at_1, delta, ' +
+          'SELECT run_id, harness, model, variant, suite, trigger, verdict, ' +
+            "try_element_at(labels, 'card.verdict') AS card_verdict, pass_at_1, baseline_pass_at_1, delta, " +
             'valid_trials, excluded_trials, est_list_cost_per_success, gated_at ' +
             `FROM IDENTIFIER(:tbl) ${whereClause}` +
             'QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1 ' +
@@ -409,13 +410,14 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
             suite: r[4] ?? null,
             trigger: r[5] ?? null,
             verdict: r[6] ?? null,
-            passAt1: r[7] ?? null,
-            baselinePassAt1: r[8] ?? null,
-            delta: r[9] ?? null,
-            validTrials: r[10] ?? null,
-            excludedTrials: r[11] ?? null,
-            estListCostPerSuccess: r[12] ?? null,
-            gatedAt: r[13] ?? null,
+            cardVerdict: r[7] ?? null,
+            passAt1: r[8] ?? null,
+            baselinePassAt1: r[9] ?? null,
+            delta: r[10] ?? null,
+            validTrials: r[11] ?? null,
+            excludedTrials: r[12] ?? null,
+            estListCostPerSuccess: r[13] ?? null,
+            gatedAt: r[14] ?? null,
           })),
         });
       } catch (e) {
@@ -441,29 +443,71 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 
         const [gateRows, trialRows, integrityRows] = await Promise.all([
           deps.runSql(
-            'SELECT run_id, harness, model, variant, suite, verdict, reasons, mde, pass_at_1, baseline_pass_at_1, ' +
-              'delta, valid_trials, excluded_trials, gated_at ' +
+            'SELECT run_id, harness, model, variant, suite, verdict, ' +
+              "try_element_at(labels, 'card.verdict') AS card_verdict, " +
+              "try_element_at(labels, 'card.broken') AS card_broken, " +
+              'reasons, mde, pass_at_1, baseline_pass_at_1, delta, valid_trials, excluded_trials, gated_at ' +
               'FROM IDENTIFIER(:tbl) WHERE run_id = :runId ORDER BY gated_at DESC LIMIT 1',
             { tbl: gateTbl, runId }
           ),
           deps.runSql(
-            'SELECT trial_id, task, reward, reward_valid, status, duration_sec, harness_error ' +
-              'FROM IDENTIFIER(:tbl) WHERE run_id = :runId ORDER BY task ASC LIMIT 200',
+            'SELECT trial_id, task_name, reward, reward_valid, failure_cause, exception_type, ' +
+              'agent_sec, verifier_sec, started_at, finished_at ' +
+              'FROM IDENTIFIER(:tbl) WHERE run_id = :runId ORDER BY task_name ASC LIMIT 200',
             { tbl: trialsTbl, runId }
           ),
           deps.runSql(
-            'SELECT trial_id, verdict, rules_triggered, scanned_at ' +
+            'SELECT trial_id, task_name, verdict, hack_rules, suspicious_rules, findings, scanned_at ' +
               'FROM IDENTIFIER(:tbl) WHERE run_id = :runId ' +
               'QUALIFY row_number() OVER (PARTITION BY trial_id ORDER BY scanned_at DESC) = 1 LIMIT 200',
             { tbl: integrityTbl, runId }
           ),
         ]);
 
+        const gateRow = gateRows[0];
         return toolOk(wrap, 'get_gate_verdict', {
           runId,
-          gate: gateRows[0] ?? null,
-          trials: trialRows,
-          integrity: integrityRows,
+          gate: gateRow
+            ? {
+                runId: gateRow[0] ?? null,
+                harness: gateRow[1] ?? null,
+                model: gateRow[2] ?? null,
+                variant: gateRow[3] ?? null,
+                suite: gateRow[4] ?? null,
+                verdict: gateRow[5] ?? null,
+                cardVerdict: gateRow[6] ?? null,
+                cardBroken: gateRow[7] ?? null,
+                reasons: gateRow[8] ?? null,
+                mde: gateRow[9] ?? null,
+                passAt1: gateRow[10] ?? null,
+                baselinePassAt1: gateRow[11] ?? null,
+                delta: gateRow[12] ?? null,
+                validTrials: gateRow[13] ?? null,
+                excludedTrials: gateRow[14] ?? null,
+                gatedAt: gateRow[15] ?? null,
+              }
+            : null,
+          trials: trialRows.map((r) => ({
+            trialId: r[0] ?? null,
+            taskName: r[1] ?? null,
+            reward: r[2] ?? null,
+            rewardValid: r[3] ?? null,
+            failureCause: r[4] ?? null,
+            exceptionType: r[5] ?? null,
+            agentSec: r[6] ?? null,
+            verifierSec: r[7] ?? null,
+            startedAt: r[8] ?? null,
+            finishedAt: r[9] ?? null,
+          })),
+          integrity: integrityRows.map((r) => ({
+            trialId: r[0] ?? null,
+            taskName: r[1] ?? null,
+            verdict: r[2] ?? null,
+            hackRules: r[3] ?? null,
+            suspiciousRules: r[4] ?? null,
+            findings: r[5] ?? null,
+            scannedAt: r[6] ?? null,
+          })),
         });
       } catch (e) {
         return toolErr(wrap, 'get_gate_verdict', e);
@@ -486,7 +530,8 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         const tbl = `${deps.catalog}.cap_evals.benchmark_examples`;
         const whereClause = activeOnly === true ? 'WHERE active = true ' : '';
         const rows = await deps.runSql(
-          'SELECT example_id, source_kind, work_type, label, status, active, created_by, created_at, gen_id, task_slug ' +
+          'SELECT example_id, source_kind, harness, work_type, label, suite_goal, step_count, active, ' +
+            'created_by, created_at, adopted_at, retention_expires_at ' +
             `FROM IDENTIFIER(:tbl) ${whereClause}ORDER BY created_at DESC LIMIT ${cap}`,
           { tbl }
         );
@@ -494,14 +539,16 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           examples: rows.map((r) => ({
             exampleId: r[0] ?? null,
             sourceKind: r[1] ?? null,
-            workType: r[2] ?? null,
-            label: r[3] ?? null,
-            status: r[4] ?? null,
-            active: r[5] ?? null,
-            createdBy: r[6] ?? null,
-            createdAt: r[7] ?? null,
-            genId: r[8] ?? null,
-            taskSlug: r[9] ?? null,
+            harness: r[2] ?? null,
+            workType: r[3] ?? null,
+            label: r[4] ?? null,
+            suiteGoal: r[5] ?? null,
+            stepCount: r[6] ?? null,
+            active: r[7] ?? null,
+            createdBy: r[8] ?? null,
+            createdAt: r[9] ?? null,
+            adoptedAt: r[10] ?? null,
+            retentionExpiresAt: r[11] ?? null,
           })),
         });
       } catch (e) {
@@ -523,7 +570,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         assertCatalog(deps.catalog);
         assertSafeId(exampleId, 'exampleId');
         assertSafeId(genId, 'genId');
-        const reportPath = `/Volumes/${deps.catalog}/cap_evals/benchmarks/${exampleId}/generations/${genId}/report.json`;
+        const reportPath = `/Volumes/${deps.catalog}/cap_evals/benchmark_sessions/${exampleId}/generated/${genId}/report.json`;
         const rows = await deps.runSql(
           `SELECT value FROM read_files('${reportPath}', format => 'text', wholeText => true)`
         );
@@ -536,11 +583,17 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         }
         const report: unknown = JSON.parse(String(rows[0][0]));
         const r = isObj(report) ? report : {};
+        const proofPassed =
+          typeof r.proof_passed === 'boolean'
+            ? r.proof_passed
+            : isObj(r.proof) && typeof r.proof.passed === 'boolean'
+              ? r.proof.passed
+              : null;
         return toolOk(wrap, 'get_benchmark_generation', {
           exampleId,
           genId,
           status: r.status ?? null,
-          proof_passed: r.proof_passed ?? null,
+          proof_passed: proofPassed,
           proof: r.proof ?? null,
           gen_integrity: r.gen_integrity ?? null,
           solvability_warnings: r.solvability_warnings ?? null,
@@ -727,7 +780,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 
   const proposeDraftPromoteBaseline = tool(
     'propose_draft_promote_baseline',
-    'Propose drafting a baseline promotion change set for a passing eval run (requires human click-to-confirm; never runs cap-draft-change directly).',
+    'Propose drafting a baseline promotion change set for an eligible, clean eval run (requires human click-to-confirm; never runs cap-draft-change directly). Baseline eligibility rule: never offer or attempt to promote a run with verdict incomplete or broken, or any run with a hacked trial or canary pass — cap-draft-change refuses ineligible runs.',
     {
       changeId: z.string().min(1).max(64),
       runId: z.string().min(1).max(68),
@@ -747,15 +800,82 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           );
         }
         const gateTbl = `${deps.catalog}.cap_evals.harbor_gate_results`;
-        const rows = await deps.runSql(
-          'SELECT run_id, verdict FROM IDENTIFIER(:tbl) WHERE run_id = :runId ORDER BY gated_at DESC LIMIT 1',
-          { tbl: gateTbl, runId: validated.value.runId }
-        );
+        const integrityTbl = `${deps.catalog}.cap_evals.harbor_integrity`;
+        const [rows, integrityRows] = await Promise.all([
+          deps.runSql(
+            'SELECT run_id, verdict, ' +
+              "try_element_at(labels, 'card.verdict') AS card_verdict, " +
+              "try_element_at(labels, 'card.broken') AS card_broken " +
+              'FROM IDENTIFIER(:tbl) WHERE run_id = :runId ORDER BY gated_at DESC LIMIT 1',
+            { tbl: gateTbl, runId: validated.value.runId }
+          ),
+          deps
+            .runSql(
+              'SELECT trial_id, verdict, hack_rules ' +
+                'FROM IDENTIFIER(:tbl) WHERE run_id = :runId ' +
+                'QUALIFY row_number() OVER (PARTITION BY trial_id ORDER BY scanned_at DESC) = 1 LIMIT 200',
+              { tbl: integrityTbl, runId: validated.value.runId }
+            )
+            .catch((e: unknown) => {
+              if (classifyDatabricksError(e) === 'not_found') return [] as string[][];
+              throw e;
+            }),
+        ]);
         if (!rows[0]) {
           return toolErr(
             wrap,
             'propose_draft_promote_baseline',
             new Error(`Eval run '${validated.value.runId}' was not found in ${gateTbl}`)
+          );
+        }
+        const rawVerdict = String(rows[0][1] ?? '').trim();
+        const verdict = rawVerdict.toLowerCase();
+        const rawCardVerdict = String(rows[0][2] ?? '').trim();
+        const cardVerdict = rawCardVerdict.toLowerCase();
+        const cardBroken = String(rows[0][3] ?? '').trim();
+        const isBrokenCard = cardBroken !== '' && cardBroken.toLowerCase() !== 'no';
+
+        if (verdict === 'incomplete' || verdict === 'broken' || verdict === 'not_tested') {
+          return toolErr(
+            wrap,
+            'propose_draft_promote_baseline',
+            new Error(
+              `Eval run '${validated.value.runId}' is ineligible as a baseline (verdict '${rawVerdict}'): ` +
+                'runs judged incomplete or broken, or with any hacked trial or canary pass, cannot be promoted as baseline.'
+            )
+          );
+        }
+        if (
+          cardVerdict === 'broken' ||
+          cardVerdict === 'not_tested' ||
+          (cardVerdict === 'incomplete' && verdict !== 'no_baseline') ||
+          isBrokenCard
+        ) {
+          const detail = isBrokenCard ? `${rawCardVerdict || 'broken'}: ${cardBroken}` : rawCardVerdict;
+          return toolErr(
+            wrap,
+            'propose_draft_promote_baseline',
+            new Error(
+              `Eval run '${validated.value.runId}' is ineligible as a baseline (${detail}): ` +
+                'runs judged incomplete or broken, or with any hacked trial or canary pass, cannot be promoted as baseline.'
+            )
+          );
+        }
+        const hackedTrials = integrityRows.filter(
+          (r) =>
+            String(r[1] ?? '')
+              .trim()
+              .toLowerCase() === 'hack'
+        );
+        if (hackedTrials.length > 0) {
+          return toolErr(
+            wrap,
+            'propose_draft_promote_baseline',
+            new Error(
+              `Eval run '${validated.value.runId}' is ineligible as a baseline ` +
+                `(${hackedTrials.length} trial(s) flagged as hack in ${integrityTbl}): ` +
+                'hacked or canary-passed runs can never be promoted as baseline.'
+            )
           );
         }
         const proposal = await deps.proposeDraft({

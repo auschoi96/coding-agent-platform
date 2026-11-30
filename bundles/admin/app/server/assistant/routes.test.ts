@@ -23,6 +23,7 @@ import {
 import {
   ASSISTANT_ACCESS_DENIED_ERROR,
   MAX_CHAT_MESSAGE_BYTES,
+  buildAssistantSystemPrompt,
   registerAssistantRoutes,
   type AssistantRouteDeps,
 } from './routes';
@@ -1255,5 +1256,15 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         by: 'alice@example.com',
       },
     });
+  });
+
+  it('buildAssistantSystemPrompt explicitly states the baseline promotion eligibility rule', () => {
+    const prompt = buildAssistantSystemPrompt(ENV);
+    expect(prompt).toMatch(/propose_draft_promote_baseline/);
+    expect(prompt).toMatch(/incomplete/i);
+    expect(prompt).toMatch(/broken/i);
+    expect(prompt).toMatch(/hacked/i);
+    expect(prompt).toMatch(/canary/i);
+    expect(prompt).toMatch(/cap-draft-change refuses ineligible runs/i);
   });
 });
