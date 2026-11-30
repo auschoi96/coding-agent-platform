@@ -3823,8 +3823,8 @@ The new Assistant drawer then answers through `cap_gateway.cap_assistant` and ke
 
 **The result, in one line:**
 - **Passed:** the plan matched the prediction on every entry but one; the apply and the empty re-plan; the grants and the table's
-  attachment; the assistant's first chat, a reload, and a refusal of a draft with no eligible target; the row filter's logic and a
-  same-principal round trip.
+  attachment; the assistant's first chat, a reload, deleting conversations, and a refusal of a draft with no eligible target; the row
+  filter's logic and a same-principal round trip.
 - **Not shown:** the click-to-confirm Draft card live (no eligible target), a live second approver, and the gateway's own usage row for
   the chat (the table was still catching up).
 
@@ -3915,9 +3915,13 @@ The new Assistant drawer then answers through `cap_gateway.cap_assistant` and ke
 3. **A turn that needed a draft declined, correctly.** No run qualified: `job-788869118081295` is incomplete and `job-337034073299341`
    has no baseline. So no Draft card was shown, and `cap-draft-change` has had **0 runs in all**, read afterwards: none started during
    the turn.
-4. **Delete conversation:** Austin: "the delete conversation worked". The table's history shows the app's own delete (a DELETE by the
-   admin at 20:35:43Z) after two saves (20:21:32Z and 20:25:23Z). One session row from the first chat is still there (created 20:21:18Z;
-   not deleted), so the delete removed a different session. Recorded as it reads; a delete of that one is Austin's.
+4. **Delete conversation,** the app's own delete, by the admin, on both sessions the step made:
+   - The table's history shows two saves (20:21:32Z, the first chat, and 20:25:23Z), then a DELETE at 20:35:43Z (version 3) that removed
+     the second. The first chat's row (`sess-55ac12d6…`, created 20:21:18Z) was still there.
+   - After Austin checked the dropdown, a second DELETE committed at 20:41:41Z (version 6). The first chat's row now reads 0, and the
+     admin has no saved session left (`assistant_sessions_v1`, as the row filter shows it).
+   - Austin: "it's not there, it does take awhile to load and delete to process but it all works". The delay is **observed, not
+     measured**: the table's history gives when each DELETE committed, not when it was clicked.
 5. **The row filter, in three parts** (no row was ever written under another `owner_user`, since a filtered DELETE couldn't remove it):
    1. **Attachment:** the table's `row_filter` is the kit's function (`assistant` above).
    2. **Logic:** one SELECT as the admin, who may execute the function, with no table write: `…assistant_session_owner_only(current_user())`
@@ -3945,19 +3949,19 @@ The new Assistant drawer then answers through `cap_gateway.cap_assistant` and ke
 - **The upgrade from the main notebook,** with two widgets set and one value pasted, no word typed; the plan held to the prediction on
   every entry but one, and that one is explained and harmless; the apply held every stage to it; the re-plan is empty, with no drift on
   the row filter.
-- **The assistant's data path:** a real chat through the admin-only model service, saved under an owner-only row filter and read back;
-  only the approvers group can reach either.
+- **The assistant's data path:** a real chat through the admin-only model service, saved under an owner-only row filter, read back and
+  deleted; only the approvers group can reach either.
 - **Not shown:**
   - the click-to-confirm Draft card live;
   - a live second approver (cross-user isolation rests on the filter's logic, its attachment and the unit tests);
-  - the gateway's own usage row for the chat, which the table hadn't yet received (its newest event for this workspace was 20:18:36Z
-    when read at 20:37Z);
+  - the gateway's own usage row for the chat, which the table hadn't yet received (its newest event for this workspace was still
+    20:18:36Z when read at 20:42Z);
   - the notebook's printed layout and row count.
 
 ### What stays
 - Approval row version 13 (append-only).
 - K's stored release in `cap_ops/releases/`, the Job on K, the install's inputs unchanged (`fc9f19d6…`).
 - The `cap_assistant` model service and schema, the sessions table, its row filter function and the five grants.
-- One saved session from the first chat, in the admin's own rows (it expires in 90 days).
+- No saved session: both chats were deleted from the drawer. The table, its row filter and its grants stay.
 - The new change manifest on the clients volume (the old one was replaced).
 - `cap_ops/changes/up-66ff37063984-0f5d23060dc4` was deleted, read back as gone.
