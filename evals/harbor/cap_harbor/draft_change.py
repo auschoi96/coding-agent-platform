@@ -261,8 +261,14 @@ def _verify_baseline_eligibility(
     if baseline_validator is not None:
         baseline_validator(run_ids)
         return
-    if not trials_table:
-        raise ValueError("promote_baseline requires --trials-table to verify baseline eligibility via gate.py")
+    for flag, value in (
+        ("--trials-table", trials_table),
+        ("--integrity-table", integrity_table),
+        ("--gate-results-table", gate_results_table),
+        ("--review-dataset", review_dataset),
+    ):
+        if not value:
+            raise ValueError(f"promote_baseline requires {flag} to verify baseline eligibility via gate.py")
     _ensure_harbor_path()
     import gate
     from pyspark.sql import SparkSession
@@ -275,10 +281,10 @@ def _verify_baseline_eligibility(
         F,
         run_ids,
         trials_table=trials_table,
-        integrity_table=integrity_table or None,
-        review_dataset=review_dataset or None,
+        integrity_table=integrity_table,
+        review_dataset=review_dataset,
         code_dir=resolved_code_dir,
-        gate_results_table=gate_results_table or None,
+        gate_results_table=gate_results_table,
     )
 
 

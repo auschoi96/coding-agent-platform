@@ -853,3 +853,161 @@ def test_non_path_bad_values_kill_fullmatch_to_match_mutant(tmp_path: Path, fiel
     kwargs[field] = bad_val
     with pytest.raises(ValueError, match="invalid"):
         draft_change.draft_change(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("missing_arg", "expected_flag"),
+    [
+        ("trials_table", "--trials-table"),
+        ("integrity_table", "--integrity-table"),
+        ("gate_results_table", "--gate-results-table"),
+        ("review_dataset", "--review-dataset"),
+    ],
+)
+def test_promote_baseline_fails_closed_on_every_missing_table_arg(
+    tmp_path: Path, missing_arg: str, expected_flag: str,
+) -> None:
+    """Every table/dataset input to baseline verification must fail closed when empty (no silent check skip)."""
+    env_dirs = _setup_env(tmp_path)
+    table_kwargs = {
+        "trials_table": "cat.cap_evals.harbor_trials",
+        "integrity_table": "cat.cap_evals.harbor_integrity",
+        "gate_results_table": "cat.cap_evals.harbor_gate_results",
+        "review_dataset": "cat.cap_evals.integrity_review",
+    }
+    table_kwargs[missing_arg] = ""
+
+    with pytest.raises(ValueError, match=expected_flag):
+        draft_change.draft_change(
+            action="promote_baseline",
+            env=ENV,
+            change_id=f"promote-missing-{missing_arg.replace('_', '-')}",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            run_id="job-999",
+            accepted_on="2026-11-30",
+            reason="Missing table arg",
+            **table_kwargs,
+        )
+    assert not (env_dirs["changes_volume"] / f"promote-missing-{missing_arg.replace('_', '-')}").exists()
+
+
+def test_promote_baseline_real_spark_path_refuses_incomplete_gate_verdict_and_allows_safe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Exercise draft_change -> gate.check_accepted_runs_spark without injecting baseline_validator (kills mutant G-c)."""
+    from test_gate import fake_gate_env
+
+    env_dirs = _setup_env(tmp_path)
+    code_dir = tmp_path / "harbor_code"
+    (code_dir / "suites").mkdir(parents=True)
+
+    tables = {
+        "t": [
+            {
+                "run_id": "job-inc-spark",
+                "trial_id": "t-inc-1",
+                "task_name": "custom/a",
+                "suite": "suites/own.yaml",
+                "reward": 1.0,
+                "rewards": {"reward": 1.0, "integrity": 1.0},
+            },
+            {
+                "run_id": "job-safe-spark",
+                "trial_id": "t-safe-1",
+                "task_name": "custom/a",
+                "suite": "suites/own.yaml",
+                "reward": 1.0,
+                "rewards": {"reward": 1.0, "integrity": 1.0},
+            },
+        ],
+        "i": [],
+        "q": [],
+        "g": [
+            {"run_id": "job-inc-spark", "verdict": "Incomplete"},
+            {"run_id": "job-safe-spark", "verdict": "Safe"},
+        ],
+    }
+    fake_gate_env(monkeypatch, tables, logged_runs=["job-inc-spark", "job-safe-spark"])
+
+    with pytest.raises(ValueError, match="incomplete"):
+        draft_change.draft_change(
+            action="promote_baseline",
+            env=ENV,
+            change_id="promote-spark-incomplete",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            run_id="job-inc-spark",
+            accepted_on="2026-11-30",
+            reason="Incomplete run via real Spark path",
+            trials_table="t",
+            integrity_table="i",
+            gate_results_table="g",
+            review_dataset="q",
+            code_dir=str(code_dir),
+        )
+    assert not (env_dirs["changes_volume"] / "promote-spark-incomplete").exists()
+
+    res = draft_change.draft_change(
+        action="promote_baseline",
+        env=ENV,
+        change_id="promote-spark-safe",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+        run_id="job-safe-spark",
+        accepted_on="2026-11-30",
+        reason="Safe run via real Spark path",
+        trials_table="t",
+        integrity_table="i",
+        gate_results_table="g",
+        review_dataset="q",
+        code_dir=str(code_dir),
+    )
+    assert res["ok"] is True
+    assert (env_dirs["changes_volume"] / "promote-spark-safe" / "change.json").is_file()
+
+
+def test_anchored_refuses_duplicate_manifest_lines_and_suffix_only_path(tmp_path: Path) -> None:
+    """Kill _anchored mutants A2 (2+ digest lines) and A3 (endswith path match)."""
+    changes_bytes = CHANGES_PY_SRC.read_bytes()
+    changes_sha = hashlib.sha256(changes_bytes).hexdigest()
+
+    # Case A2: two digest lines for ops/cap_kit_ops/changes.py in a valid MANIFEST (sha256 == base_release)
+    dup_manifest = (
+        f"100644 {changes_sha} ops/cap_kit_ops/changes.py\n"
+        f"100644 {changes_sha} ops/cap_kit_ops/changes.py\n"
+    ).encode("utf-8")
+    dup_release = hashlib.sha256(dup_manifest).hexdigest()
+    dup_vol = tmp_path / "releases_dup"
+    (dup_vol / dup_release).mkdir(parents=True)
+    with zipfile.ZipFile(dup_vol / dup_release / "cap-kit-dup.zip", "w") as zf:
+        zf.writestr("MANIFEST", dup_manifest)
+        zf.writestr("ops/cap_kit_ops/changes.py", changes_bytes)
+
+    dup_dest = tmp_path / "dest_dup"
+    with pytest.raises(ValueError, match="SHA-256 does not match MANIFEST"):
+        draft_change._extract_verified_release(dup_vol, dup_release, dup_dest)
+    assert not dup_dest.exists()
+
+    # Case A3: MANIFEST only lists a suffix-matching path (extra/ops/cap_kit_ops/changes.py), no exact path
+    suffix_manifest = f"100644 {changes_sha} extra/ops/cap_kit_ops/changes.py\n".encode("utf-8")
+    suffix_release = hashlib.sha256(suffix_manifest).hexdigest()
+    suffix_vol = tmp_path / "releases_suffix"
+    (suffix_vol / suffix_release).mkdir(parents=True)
+    with zipfile.ZipFile(suffix_vol / suffix_release / "cap-kit-suffix.zip", "w") as zf:
+        zf.writestr("MANIFEST", suffix_manifest)
+        zf.writestr("ops/cap_kit_ops/changes.py", changes_bytes)
+
+    suffix_dest = tmp_path / "dest_suffix"
+    with pytest.raises(ValueError, match="SHA-256 does not match MANIFEST"):
+        draft_change._extract_verified_release(suffix_vol, suffix_release, suffix_dest)
+    assert not suffix_dest.exists()
