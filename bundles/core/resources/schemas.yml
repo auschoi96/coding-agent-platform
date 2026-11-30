@@ -31,3 +31,8 @@ resources:
       catalog_name: ${var.catalog}
       name: cap_images
       comment: "Coding-agent platform kit: container images for Databricks Sandbox (Harbor eval task environments)"
+    # Key cap_assistant_schema: the model service cap_gateway.cap_assistant has the key cap_assistant.
+    cap_assistant_schema:
+      catalog_name: ${var.catalog}
+      name: cap_assistant
+      comment: Coding-agent platform kit - in-app kit assistant session storage (strictly owner-isolated, separate from cap_obs and cap_traces).

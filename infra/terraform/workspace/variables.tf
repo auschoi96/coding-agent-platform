@@ -46,3 +46,14 @@ variable "kit_file" {
     error_message = "kit_file is for this module's tests only (a file under tests/fixtures/); an environment's values are config/<environment>/kit.yaml."
   }
 }
+
+variable "kill_switch_file" {
+  description = "Tests only (tests/*.tftest.hcl): read this file instead of config/<environment>/kill-switch.json. Leave null."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.kill_switch_file == null || (startswith(coalesce(var.kill_switch_file, "-"), "tests/fixtures/") && !strcontains(coalesce(var.kill_switch_file, "-"), ".."))
+    error_message = "kill_switch_file is for this module's tests only (a file under tests/fixtures/); an environment's kill switch is config/<environment>/kill-switch.json."
+  }
+}
