@@ -3825,8 +3825,7 @@ The new Assistant drawer then answers through `cap_gateway.cap_assistant` and ke
 - **Passed:** the plan matched the prediction on every entry but one; the apply and the empty re-plan; the grants and the table's
   attachment; the assistant's first chat, a reload, deleting conversations, and a refusal of a draft with no eligible target; the row
   filter's logic and a same-principal round trip.
-- **Not shown:** the click-to-confirm Draft card live (no eligible target), a live second approver, and the gateway's own usage row for
-  the chat (the table was still catching up).
+- **Not shown:** the click-to-confirm Draft card live (no eligible target), and a live second approver.
 
 **A correction to the prediction:** it listed 20 changes and 0 destructive. The plan had 21 and one replace, below.
 
@@ -3902,7 +3901,7 @@ The new Assistant drawer then answers through `cap_gateway.cap_assistant` and ke
      EXECUTE, ALL_PRIVILEGES and MANAGE on the service, and SELECT, MODIFY, ALL_PRIVILEGES and MANAGE on the table.
    - `author`: the approval row above, written by the admin.
 
-### Part 3: the assistant, live (Austin in cap-admin; model tokens: one turn, cost unknown)
+### Part 3: the assistant, live (Austin in cap-admin; model tokens: two turns, five gateway requests, cost unknown)
 1. **The first chat:** the drawer opened and one turn ran through `cap_gateway.cap_assistant`. It made one tool call, `get_install_status`,
    a read, in 1323 ms. The answer was accurate: release `0f5d23060dc4…`, applied change `up-66ff37063984-0f5d23060dc4` applied at
    20:12:58Z, admin code at 20:14:10Z, inputs `fc9f19d6…`, 13 approvals with the newest five listed, "consistent with the approval record".
@@ -3911,8 +3910,15 @@ The new Assistant drawer then answers through `cap_gateway.cap_assistant` and ke
      service name; it didn't read $0 with tokens above 0.
    - **The saved row agrees with the footer:** the session's row in `assistant_sessions_v1` holds 4 input, 5,888 cache-read and 662 output
      tokens.
+   - **So does the gateway's own usage table** (`system.ai_gateway.usage`, counts and tokens only, no content), which received the
+     requests by 20:48Z: this turn is two requests to `cap_gateway.cap_assistant` (`claude-sonnet-5-5`, status 200, requester type
+     USER, the admin's), at 20:21:21Z and 20:21:24Z. Their input is 5,890 + 8,789 = 14,679, which is the footer's 4 + 8,787 cache write +
+     5,888 cache read; their output is 38 + 624 = 662, the footer's. The usage table records `claude-sonnet-5-5` as the destination
+     model; the footer's cost still read "cost unknown", and why is the footer's own logic, not checked here.
 2. **A resumed session:** after a reload, the conversation loaded from the dropdown.
-3. **A turn that needed a draft declined, correctly.** No run qualified: `job-788869118081295` is incomplete and `job-337034073299341`
+3. **A turn that needed a draft declined, correctly** (a second model turn: three requests, 25,965 input and 1,049 output tokens, at
+   20:25:09Z, 20:25:13Z and 20:25:15Z, so five requests, 40,644 input and 1,711 output in all, every one status 200 and the admin's).
+   No run qualified: `job-788869118081295` is incomplete and `job-337034073299341`
    has no baseline. So no Draft card was shown, and `cap-draft-change` has had **0 runs in all**, read afterwards: none started during
    the turn.
 4. **Delete conversation,** the app's own delete, by the admin, on both sessions the step made:
@@ -3954,8 +3960,6 @@ The new Assistant drawer then answers through `cap_gateway.cap_assistant` and ke
 - **Not shown:**
   - the click-to-confirm Draft card live;
   - a live second approver (cross-user isolation rests on the filter's logic, its attachment and the unit tests);
-  - the gateway's own usage row for the chat, which the table hadn't yet received (its newest event for this workspace was still
-    20:18:36Z when read at 20:42Z);
   - the notebook's printed layout and row count.
 
 ### What stays
