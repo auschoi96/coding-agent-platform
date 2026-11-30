@@ -583,6 +583,7 @@ export function BenchmarksPage() {
   const hasRealAdoptIds =
     !activeGenId.startsWith('<') && !activeTaskSlug.startsWith('<') && !activePrimaryId.startsWith('<');
   const canLaunchDraftAdopt =
+    canAdopt &&
     hasRealAdoptIds &&
     !draftBusy &&
     resolvedChangeId.length > 0 &&

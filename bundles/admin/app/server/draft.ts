@@ -338,11 +338,17 @@ function nextActionForDraftRefusal(reason: string): string {
   if (/proof_passed|status=passed|report\.json/i.test(reason)) {
     return 'Confirm the generated task passed the 3-point proof in Step 4 before drafting.';
   }
+  if (/printed no draft result/i.test(reason)) {
+    return 'Open the Databricks Job run link above to inspect its logs before retrying.';
+  }
+  if (/never a baseline|passed canary|hack trial|judged incomplete|has no trials/i.test(reason)) {
+    return 'This eval run is ineligible as a baseline (hacked, canary-passed, incomplete, or missing trials). Select a clean completed eval run instead.';
+  }
   if (/not found|does not exist|missing/i.test(reason)) {
     return 'Verify the generated artifacts or verified release archive exist in Unity Catalog volumes, then retry.';
   }
   if (/permission|denied|unauthorized/i.test(reason)) {
-    return 'Check cap-eval grants on cap_ops.{releases,inputs,changes} and retry.';
+    return 'In-app drafting is not set up in this release yet: run the latest release install or upgrade so cap-eval receives cap_ops volume grants, then retry.';
   }
   return 'Inspect the cap-draft-change Job run logs, resolve the reported issue, and retry.';
 }
@@ -386,6 +392,8 @@ export function parseDraftSteps(opts: {
   if (terminal && !refusedReason && opts.result !== 'SUCCESS') {
     const errLine = opts.outputError ? opts.outputError.split('\n')[0].trim().slice(0, 260) : '';
     refusedReason = errLine || `cap-draft-change ended with ${opts.result ?? opts.state}`;
+  } else if (terminal && !refusedReason && opts.result === 'SUCCESS' && !changeUrl) {
+    refusedReason = 'cap-draft-change finished but printed no draft result';
   }
 
   if (refusedReason) {
@@ -575,8 +583,22 @@ export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEn
   };
 
   // ---- App SP helpers (CAN_MANAGE_RUN strictly on cap-draft-change) ----
+  const wrapNotSetUpOn403 = <T>(fn: () => Promise<T>): Promise<T> =>
+    fn().catch((e: unknown) => {
+      if (classifyDatabricksError(e) === 'permission_denied') {
+        throw new DraftRefused(
+          `in-app drafting is not set up in this release yet (${errorMessage(e)})`,
+          403,
+          `Upgrade this environment to a release that deploys ${DRAFT_JOB_NAME} and grants cap-eval access to cap_ops, then retry.`
+        );
+      }
+      throw e;
+    });
+
   const findDraftJobId = async (): Promise<number> => {
-    const listed = (await databricksRequest('GET', '/api/2.2/jobs/list', { name: DRAFT_JOB_NAME })) as Json;
+    const listed = (await wrapNotSetUpOn403(() =>
+      databricksRequest('GET', '/api/2.2/jobs/list', { name: DRAFT_JOB_NAME })
+    )) as Json;
     const matches = (Array.isArray(listed.jobs) ? listed.jobs : []).filter(
       (j) => isObj(j) && isObj(j.settings) && j.settings.name === DRAFT_JOB_NAME && typeof j.job_id === 'number'
     ) as Json[];
@@ -596,10 +618,12 @@ export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEn
     jobId: number,
     params: Record<string, string>
   ): Promise<{ run: number; url: string | null }> => {
-    const r = (await databricksRequest('POST', '/api/2.2/jobs/run-now', undefined, {
-      job_id: jobId,
-      job_parameters: params,
-    })) as Json;
+    const r = (await wrapNotSetUpOn403(() =>
+      databricksRequest('POST', '/api/2.2/jobs/run-now', undefined, {
+        job_id: jobId,
+        job_parameters: params,
+      })
+    )) as Json;
     const run = Number(r.run_id);
     return { run, url: buildRunUrl(env.workspaceUrl, jobId, run, r.run_page_url) };
   };

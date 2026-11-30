@@ -142,6 +142,7 @@ function mockDatabricks(
     gateRunFound?: boolean;
     gateRunError?: Error;
     jobs?: Array<{ job_id: number; settings: { name: string } }>;
+    runNowError?: Error;
     runGet?: Record<string, unknown>;
     runOutput?: Record<string, unknown>;
   } = {}
@@ -195,6 +196,7 @@ function mockDatabricks(
       });
     }
     if (req.path === '/api/2.2/jobs/run-now') {
+      if (opts.runNowError) return Promise.reject(opts.runNowError);
       runNowCalls.push({ payload: (req.payload ?? {}) as Record<string, unknown>, asUser: isUser });
       return Promise.resolve({ run_id: 9001 });
     }
@@ -728,5 +730,211 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
     expect(res.body.changeUrl).toBeNull();
     expect(res.body.refusedReason).toBeNull();
     expect(mock.wasGetOutputCalled()).toBe(false);
+  });
+
+  it('treats QUEUED runs as active and does not call get-output', async () => {
+    const mock = mockDatabricks({
+      runGet: {
+        job_id: DRAFT_JOB_ID,
+        run_id: 9001,
+        status: { state: 'QUEUED' },
+        job_parameters: [{ name: 'change_id', value: 'adopt-fix-nulls' }],
+        tasks: [{ run_id: 9002 }],
+      },
+    });
+    const { invoke } = makeApp();
+    const res = await invoke('GET', '/api/cc/draft/runs/:run', { params: { run: '9001' } });
+    expect(res.status).toBe(200);
+    expect(res.body.state).toBe('QUEUED');
+    expect(res.body.result).toBeNull();
+    expect(res.body.refusedReason).toBeNull();
+    expect(mock.wasGetOutputCalled()).toBe(false);
+  });
+
+  it('reports FAILED runs without a refused JSON line using error output or fallback', async () => {
+    mockDatabricks({
+      runGet: {
+        job_id: DRAFT_JOB_ID,
+        run_id: 9001,
+        status: { state: 'TERMINATED', termination_details: { code: 'FAILED' } },
+        job_parameters: [{ name: 'change_id', value: 'adopt-fix-nulls' }],
+        tasks: [{ run_id: 9002 }],
+      },
+      runOutput: {
+        logs: 'plain log line only\n',
+        error: 'RuntimeError: volume read failed\nTraceback...',
+      },
+    });
+    const { invoke } = makeApp();
+    const res = await invoke('GET', '/api/cc/draft/runs/:run', { params: { run: '9001' } });
+    expect(res.status).toBe(200);
+    expect(res.body.changeUrl).toBeNull();
+    expect(res.body.refusedReason).toBe('RuntimeError: volume read failed');
+    expect(typeof res.body.nextAction).toBe('string');
+
+    mockDatabricks({
+      runGet: {
+        job_id: DRAFT_JOB_ID,
+        run_id: 9001,
+        status: { state: 'TERMINATED', termination_details: { code: 'FAILED' } },
+        job_parameters: [{ name: 'change_id', value: 'adopt-fix-nulls' }],
+        tasks: [{ run_id: 9002 }],
+      },
+      runOutput: { logs: '' },
+    });
+    const res2 = await invoke('GET', '/api/cc/draft/runs/:run', { params: { run: '9001' } });
+    expect(res2.status).toBe(200);
+    expect(String(res2.body.refusedReason)).toMatch(/ended with FAILED/);
+  });
+
+  it('reports TERMINATED SUCCESS with no draft result line as a refusal with run-log guidance', async () => {
+    mockDatabricks({
+      runGet: {
+        job_id: DRAFT_JOB_ID,
+        run_id: 9001,
+        status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+        job_parameters: [{ name: 'change_id', value: 'adopt-fix-nulls' }],
+        tasks: [{ run_id: 9002 }],
+      },
+      runOutput: { logs: 'no json step line emitted\n' },
+    });
+    const { invoke } = makeApp();
+    const res = await invoke('GET', '/api/cc/draft/runs/:run', { params: { run: '9001' } });
+    expect(res.status).toBe(200);
+    expect(res.body.changeUrl).toBeNull();
+    expect(String(res.body.refusedReason)).toMatch(/finished but printed no draft result/i);
+    expect(String(res.body.nextAction)).toMatch(/Job run link/i);
+  });
+
+  it('rejects unanchored absolute or query-bearing change_url values from Job logs', async () => {
+    // Prefix injection (kills missing ^ anchor in SAFE_CHANGE_URL_RE)
+    mockDatabricks({
+      runGet: {
+        job_id: DRAFT_JOB_ID,
+        run_id: 9001,
+        status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+        job_parameters: [],
+        tasks: [{ run_id: 9002 }],
+      },
+      runOutput: {
+        logs:
+          JSON.stringify({
+            step: 'draft',
+            ok: true,
+            change_url: 'https://evil.invalid/change-sets/adopt-safe',
+          }) + '\n',
+      },
+    });
+    const { invoke } = makeApp();
+    const resPrefix = await invoke('GET', '/api/cc/draft/runs/:run', { params: { run: '9001' } });
+    expect(resPrefix.status).toBe(200);
+    expect(resPrefix.body.changeUrl).toBeNull();
+    expect(String(resPrefix.body.refusedReason)).toMatch(/finished but printed no draft result/i);
+
+    // Suffix injection (kills missing $ anchor in SAFE_CHANGE_URL_RE)
+    mockDatabricks({
+      runGet: {
+        job_id: DRAFT_JOB_ID,
+        run_id: 9001,
+        status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+        job_parameters: [],
+        tasks: [{ run_id: 9002 }],
+      },
+      runOutput: {
+        logs:
+          JSON.stringify({
+            step: 'draft',
+            ok: true,
+            change_url: '/change-sets/adopt-safe?redirect=https://evil.invalid',
+          }) + '\n',
+      },
+    });
+    const resSuffix = await invoke('GET', '/api/cc/draft/runs/:run', { params: { run: '9001' } });
+    expect(resSuffix.status).toBe(200);
+    expect(resSuffix.body.changeUrl).toBeNull();
+  });
+
+  it('filters jobs/list strictly by exact DRAFT_JOB_NAME ignoring loose-match decoys', async () => {
+    // Only decoys present (CAP-DRAFT-CHANGE, cap-draft-change-x) -> 409 found 0!
+    mockDatabricks({
+      jobs: [
+        { job_id: 111, settings: { name: 'CAP-DRAFT-CHANGE' } },
+        { job_id: 222, settings: { name: 'cap-draft-change-x' } },
+      ],
+    });
+    const { invoke } = makeApp();
+    const resNone = await invoke('POST', '/api/cc/draft/promote-baseline', {
+      headers: { 'content-type': 'application/json', 'x-cc-action': 'draft-promote' },
+      body: validPromoteBody({ changeId: 'promote-1' }),
+    });
+    expect(resNone.status).toBe(409);
+    expect(String(resNone.body.error)).toMatch(/found 0/);
+
+    // Decoys alongside exact match -> launches ONLY exact DRAFT_JOB_ID
+    const mockExact = mockDatabricks({
+      jobs: [
+        { job_id: 111, settings: { name: 'CAP-DRAFT-CHANGE' } },
+        { job_id: DRAFT_JOB_ID, settings: { name: 'cap-draft-change' } },
+        { job_id: 222, settings: { name: 'cap-draft-change-x' } },
+      ],
+    });
+    const resExact = await invoke('POST', '/api/cc/draft/promote-baseline', {
+      headers: { 'content-type': 'application/json', 'x-cc-action': 'draft-promote' },
+      body: validPromoteBody({ changeId: 'promote-1' }),
+    });
+    expect(resExact.status).toBe(202);
+    expect(mockExact.runNowCalls[0]?.payload.job_id).toBe(DRAFT_JOB_ID);
+  });
+
+  it('rejects unanchored SAFE_ID_RE bad values (prefix, suffix, newline, 65 chars) on adopt', async () => {
+    mockDatabricks();
+    const { invoke } = makeApp();
+    for (const field of ['primaryExampleId', 'genId', 'taskRepo', 'taskSlug', 'suiteName'] as const) {
+      for (const bad of ['!ok', 'ok!', 'ok\n', 'a'.repeat(65)]) {
+        const res = await invoke('POST', '/api/cc/draft/adopt', {
+          headers: { 'content-type': 'application/json', 'x-cc-action': 'draft-adopt' },
+          body: validAdoptBody({ [field]: bad }),
+        });
+        expect(res.status, `${field}=${JSON.stringify(bad)}`).toBe(400);
+      }
+    }
+  });
+
+  it('turns 403 PERMISSION_DENIED on cap-draft-change or cap_ops into not-set-up-in-this-release guidance', async () => {
+    mockDatabricks({
+      runNowError: Object.assign(new Error('PERMISSION_DENIED: missing CAN_MANAGE_RUN'), { statusCode: 403 }),
+    });
+    const { invoke } = makeApp();
+    const res = await invoke('POST', '/api/cc/draft/promote-baseline', {
+      headers: { 'content-type': 'application/json', 'x-cc-action': 'draft-promote' },
+      body: validPromoteBody({ changeId: 'promote-403' }),
+    });
+    expect(res.status).toBe(403);
+    expect(String(res.body.error)).toMatch(/not set up in this release yet/i);
+    expect(String(res.body.nextAction)).toMatch(/Upgrade/i);
+
+    // Baseline eligibility refusal from Job output surfaces clearly
+    mockDatabricks({
+      runGet: {
+        job_id: DRAFT_JOB_ID,
+        run_id: 9001,
+        status: { state: 'TERMINATED', termination_details: { code: 'FAILED' } },
+        job_parameters: [{ name: 'change_id', value: 'promote-bad' }],
+        tasks: [{ run_id: 9002 }],
+      },
+      runOutput: {
+        logs:
+          JSON.stringify({
+            step: 'refused',
+            ok: false,
+            reason:
+              "accepted.yaml: job-12345 passed canary c/1: the agent reached what only the grader holds, so it's never a baseline",
+          }) + '\n',
+      },
+    });
+    const resCanary = await invoke('GET', '/api/cc/draft/runs/:run', { params: { run: '9001' } });
+    expect(resCanary.status).toBe(200);
+    expect(String(resCanary.body.refusedReason)).toMatch(/never a baseline/);
+    expect(String(resCanary.body.nextAction)).toMatch(/ineligible as a baseline/i);
   });
 });
