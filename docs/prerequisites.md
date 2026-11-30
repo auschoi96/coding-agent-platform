@@ -97,7 +97,7 @@ source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KI
 echo "1. workspace admin: $(databricks current-user me -o json | jq '[.groups[]?.display] | index("admins") != null')"
 
 for k in unity_gateway_managed_config ai_gateway_ga_ws unity_ai_gateway_service_policies governed_vibe_coding agent_monitoring genie_uc_skills; do
-  echo "2. preview $k: $(databricks workspace-settings-v2 get-public-workspace-setting $k -o json | jq .effective_boolean_val.value)"
+  echo "2. preview $k: $(databricks workspace-settings-v2 get-public-workspace-setting $k -o json | jq -c '{effective: .effective_boolean_val.value, explicit: (.boolean_val.value // "unset")}')"
 done
 
 echo "3. kit catalog: $(databricks catalogs get $KIT_CATALOG -o json | jq -c '{owner, storage_root, storage_location}')"
@@ -148,7 +148,7 @@ echo "16. metastore owner: $owner; you hold it: $(databricks current-user me -o 
 | Check | Good answer | If the answer is wrong |
 |---|---|---|
 | 1 | `true` | Find a workspace admin for steps 1 and 3 to 5. |
-| 2 | `true` for each preview | Turn the preview on in the workspace's Previews page (or ask your account team). |
+| 2 | `effective` `true` for each preview, and an `explicit` value (not `unset`) on a Beta one | Turn the preview on in the workspace's Previews page (or ask your account team). A Beta preview that reads `unset` is on by default only, so an account change can switch it off mid-deploy; turning it on there gives it a value of its own. |
 | 3 | the owner and its storage; no schemas besides `information_schema` and `default`; `0` tables; `0` `cap_*` schemas. Neither line counts the bootstrap notebook's own `cap_ops` and `cap_secrets` when you (`KIT_ADMIN_EMAIL`) own them. On a re-run, the notebook also leaves out `bundles/core`'s seven schemas when `cap-ci` owns them and this environment's install record (`<kit_folder>/.cap-deploy/install.json`, which cap-deploy writes before it deploys anything) exists. The block above doesn't, so after an install its check-3 lines list those seven: expected there | An error: create the catalog, or choose another (quickstart step 0 lists the ones you own). Anything besides `information_schema` and `default` on the second line, or a table in `default` that isn't the trace table (the third line's count; a new catalog has an empty `default`), or any `cap_*` schema on the fourth: another install or other data is there, so choose a catalog that holds nothing else. Step 1 gives `cap-ci` `MANAGE` on the catalog, which lets it change any grant in it. The owner shown (or a metastore admin) makes step 1's grant. Both `null`: the catalog has no storage of its own, and the kit's volume, experiments and tables fail. Use a catalog on Default Storage or a managed location; a catalog's storage can't be changed later. |
 | 4 | `ok` for each model | `MISSING`: your region doesn't serve that model. Change the destination or fallback in `bundles/core/resources/model_services.yml` (and the names in `config/<env>/`) to one it does. |
 | 5 | informational: `true` is the default | Informational. `true` means anyone can bypass the org services by calling `system.ai` directly; `docs/admin-playbook.md` section 3 covers removing it. |

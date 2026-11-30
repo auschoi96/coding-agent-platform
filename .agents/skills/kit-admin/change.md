@@ -69,7 +69,7 @@ The live reads recipes name (`sha` is the recorded commit: `sha=$(cat .kit-admin
 On a workspace install (the bootstrap notebook and `cap-deploy-<env>`; its record is `<kit_folder>/.cap-deploy/install.json`), a change
 is a **change set**: the Edit half edits a downloaded copy of the installed inputs, and the Ship half is this loop, in place of a commit,
 bundles and Terraform. The change set is drafted with `changes.py`, uploaded to `/Volumes/<catalog>/cap_ops/changes/<id>`, and then
-planned, approved, and applied using the Command Center `Change sets` buttons (proved for same-release changes and upgrades in `docs/evidence/m17-cap-deploy.md`, "Release H"; for upgrades, run a no-word `approve` in the bootstrap notebook first to reset the deployment Job and plan it before approving and applying in the Command Center) or via the bootstrap notebook. *(Caveat: the skill's literal `databricks fs cp` download/upload draft commands have not been run end-to-end yet; workspace proofs in releases D, E, G, and H ran the equivalent steps via the helper script.)*
+planned, approved, and applied using the Command Center `Change sets` buttons (proved for same-release changes and upgrades in `docs/evidence/m17-cap-deploy.md`, "Release H"; for upgrades, the admin first runs the bootstrap notebook's mode `upgrade` with the new release's anchor, which resets the deployment Job and plans it, before approving and applying in the Command Center) or via the recovery notebook's `approve` and `apply` (`ops/recovery.py`). *(Caveat: the skill's literal `databricks fs cp` download/upload draft commands have not been run end-to-end yet; workspace proofs in releases D, E, G, and H ran the equivalent steps via the helper script.)*
 
 **What a change set can change:**
 - `config/<env>/`'s four files, always;
@@ -102,8 +102,10 @@ tree digest, and, on an upgrade, `admin_code_at` is a time. When `false`, in thi
      without a word, it prints its own: "To create it, type `create approvals table for <env> on <release12>` in confirm and run
      approvals-table again."
 2. **The code: the release the change moves to, verified from trusted code** (AGENTS' rule: the verifier never runs from the
-   release itself). For an inputs-only change that's the record's release and commit. For an upgrade, the admin first runs the
-   notebook's `prepare` with the new release's published anchor, which stores it. Its anchor and commit are on the release page.
+   release itself). For an inputs-only change that's the record's release and commit. For an upgrade alone, the admin runs the
+   notebook's mode `upgrade` with the new release's published anchor: it stores the release, drafts `up-<from12>-<to12>`, plans it
+   and links the command center's page, so no draft by an agent is needed. For an upgrade with input edits, `upgrade` (or the
+   recovery notebook's `prepare`) stores it first. Its anchor and commit are on the release page.
    ```bash
    git worktree add "$D/trusted" <commit> && git -C "$D/trusted" rev-parse HEAD
    databricks fs ls "dbfs:/Volumes/$KIT_CATALOG/cap_ops/releases/<anchor>" -p P

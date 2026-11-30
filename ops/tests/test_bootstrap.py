@@ -2,6 +2,7 @@
 against a release of this tree with the workspace faked: the volume is a folder, and the client records every write."""
 
 import base64
+import hashlib
 import importlib.util
 import inspect
 import json
@@ -48,6 +49,11 @@ class Widgets:
 
     def get(self, name):
         return self.values[name]
+
+    def remove(self, name):
+        if name not in self.values:
+            raise ValueError(f"no widget {name}")  # dbutils raises when there's no such widget
+        del self.values[name]
 
 
 def stamp(when: datetime) -> str:
@@ -101,9 +107,14 @@ class Workspace:
         self.schemas = SimpleNamespace(get=self.schema, create=self.create_schema, list=self.list_schemas)
         # PR-4a-4's pre-flight reads: a workspace where every check is good, unless a test says otherwise
         self.previews = {k: True for k in bootstrap.PREVIEWS}
+        self.explicit_previews = set(self.previews)  # the keys with a value of their own in this workspace; the rest follow a default (J)
         self.workspace_settings_v2 = SimpleNamespace(
-            list_workspace_settings_metadata=lambda: [SimpleNamespace(name=k, display_name=f"Title of {k}") for k in self.previews],
-            get_public_workspace_setting=lambda name: SimpleNamespace(effective_boolean_val=SimpleNamespace(value=self.previews[name])))
+            list_workspace_settings_metadata=lambda: [SimpleNamespace(name=k, display_name=f"Title of {k}",
+                                                                      preview_phase="GA" if k == "ai_gateway_ga_ws" else "BETA")
+                                                      for k in self.previews],
+            get_public_workspace_setting=lambda name: SimpleNamespace(
+                effective_boolean_val=SimpleNamespace(value=self.previews[name]),
+                boolean_val=SimpleNamespace(value=self.previews[name]) if name in self.explicit_previews else None))
         self.known_tables = {"other_catalog.traces.unity_gateway_otel_spans"}  # a test adds one in the kit's catalog
         self.extra_schemas: dict[str, list] = {}  # catalog -> [(name, owner)], besides the ones the notebook made
         self.files: dict[str, bytes] = {}  # workspace files by path (cap-deploy's install record), read with workspace.export
@@ -111,6 +122,7 @@ class Workspace:
         self.job_acl_extra: list = []  # direct permissions someone added to a Job, besides its owner's
         self.command_center: str | None = None  # cap-admin's service principal (apps get), or None: no app yet (M7)
         self.command_center_error = None  # an error apps get raises
+        self.app_url = {"url": "https://cap-admin-1234.example.invalid"}  # what apps get says of its address (J's upgrade links to it)
         self.acl_puts_ignored = False  # a PUT of a Job's permissions that doesn't take
         self.acl_patches_ignored = False  # a PATCH of them that doesn't take
         self.drop_on_read: str | None = None  # a settings field the Jobs API leaves out when read back
@@ -160,6 +172,8 @@ class Workspace:
         self.everyone = {"system.ai": {"EXECUTE", "USE_SCHEMA"}, "system.ai_gateway": {"USE_SCHEMA", "SELECT"},
                          "system.billing": {"USE_SCHEMA", "SELECT"}, "system.lakeflow": {"USE_SCHEMA", "SELECT"}}
         self.refuse_grants: set[str] = set()  # securables whose grants you can't change
+        self.refuse_grant_if = None  # J: (full name, principal) -> True for a grant that's refused, so one line of a list can fail
+        self.grant_bodies: list[tuple] = []  # J: every grant PATCH's payload, (securable, full name, body), refused or not
         self.refuse_reads: set[str] = set()  # securables whose grants you can't even read
         self.volumes = SimpleNamespace(read=self.volume, create=self.create_volume)
         self.sps: dict[str, list] = {}
@@ -389,8 +403,9 @@ class Workspace:
         if path == "/api/2.2/jobs/run-now":
             run_id = 5000 + 2 * len(self.job_runs)
             params = self.deploy_jobs[body["job_id"]]["settings"]["tasks"][0]["python_wheel_task"]["parameters"]
-            logs = self.next_run["logs"].replace("RELEASE", params[params.index("--release") + 1])
             given = body.get("job_parameters") or {}
+            logs = self.next_run["logs"]
+            logs = logs(given) if callable(logs) else logs.replace("RELEASE", params[params.index("--release") + 1])  # J: a plan of a drafted change
             self.job_runs[run_id] = {"states": list(self.next_run["states"]), "logs": logs, "task": run_id + 1, "end": self.now_ms,
                                      "params": [{"name": k, "value": v} for k, v in given.items()], "job": body["job_id"]}
             self.run_now_params.append(given)
@@ -420,7 +435,7 @@ class Workspace:
                 raise self.command_center_error
             if self.command_center is None:
                 raise NotFound(f"App with name {bootstrap.COMMAND_CENTER} does not exist")
-            return {"name": bootstrap.COMMAND_CENTER, "service_principal_client_id": self.command_center}
+            return {"name": bootstrap.COMMAND_CENTER, "service_principal_client_id": self.command_center, **self.app_url}
         found = re.fullmatch(r"/api/2.0/permissions/jobs/(\d+)", path)
         if found and method == "PUT":  # sets the direct permissions; the notebook sends only the owner's
             owner = self.deploy_jobs[int(found[1])]["creator_user_name"]
@@ -483,7 +498,8 @@ class Workspace:
         if method == "GET":
             have = sorted(self.grants.get((securable, full, query["principal"]), set()))
             return {"privilege_assignments": [{"principal": query["principal"], "privileges": have}] if have else []}
-        if full in self.refuse_grants:
+        self.grant_bodies.append((securable, full, json.loads(json.dumps(body))))
+        if full in self.refuse_grants or (self.refuse_grant_if and any(self.refuse_grant_if(full, c["principal"]) for c in body["changes"])):
             raise PermissionDenied(f"User does not have MANAGE on {securable} '{full}'")
         for change in body["changes"]:
             self.grants.setdefault((securable, full, change["principal"]), set()).update(change["add"])
@@ -534,9 +550,16 @@ def inbox(ws) -> Path:
 
 def run(ws, mode="prepare", release="", source=None, token_check=lambda client_id, secret: None, now=NOW, **widgets):
     """One run of the notebook. source is what the Workspace export of the notebook returns (None: it couldn't be read)."""
+    recovery = widgets.pop("recovery", mode not in bootstrap.MAIN_MODES)  # the recovery notebook's modes run there
+    if recovery:
+        source = RECOVERY_SOURCES.get(source, source)  # this release's recovery notebook, which checks itself against ops/recovery.py
     out = bootstrap.main(SimpleNamespace(widgets=Widgets({"mode": mode, "release": release, **widgets})), ws, volumes=ws.root,
-                         own_source=lambda: source, token_check=token_check, now=now, clock=ws.clock.now, sleep=ws.clock.sleep)
+                         own_source=lambda: source, token_check=token_check, now=now, clock=ws.clock.now, sleep=ws.clock.sleep,
+                         recovery=recovery)
     return out, {row["step"]: row["result"] for row in out["rows"]}
+
+
+RECOVERY_SOURCES: dict[str, str] = {}  # notebook(kit)'s text -> that release's ops/recovery.py, filled by notebook()
 
 
 def ready(ws, kit, data=None, name="cap-kit-upload.zip") -> Path:
@@ -549,7 +572,9 @@ def ready(ws, kit, data=None, name="cap-kit-upload.zip") -> Path:
 
 
 def notebook(kit) -> str:
-    return (kit["release"] / "ops/bootstrap.py").read_text()
+    text = (kit["release"] / "ops/bootstrap.py").read_text()
+    RECOVERY_SOURCES[text] = (kit["release"] / bootstrap.RECOVERY_NOTEBOOK).read_text()
+    return text
 
 
 def zip_of(release: Path, out: Path, edit=None, extra=None) -> bytes:
@@ -588,8 +613,7 @@ def test_the_widgets_cell_makes_every_widget_main_reads_with_the_notebooks_dbuti
     monkeypatch.setattr(databricks.sdk, "WorkspaceClient", lambda: client)
     exec(last_cell(2), {"dbutils": SimpleNamespace(widgets=widgets), "make_widgets": bootstrap.make_widgets})
     assert made[0] == ("mode", "check") and ("catalog", "kit_cat") in made
-    read = re.search(r"widgets = \{k: dbutils\.widgets\.get\(k\)\.strip\(\) for k in \(([^)]*)\)", inspect.getsource(bootstrap.main))
-    assert [n for n, _ in made] == re.findall(r'"([a-z_]+)"', read[1])
+    assert [n for n, _ in made] == list(bootstrap.MAIN_WIDGETS) and "MAIN_WIDGETS" in inspect.getsource(bootstrap.main)
     exec(last_cell(2), {"make_widgets": lambda *a: made.append("again")})  # outside a notebook, nothing
     assert "again" not in made
 
@@ -641,7 +665,7 @@ def test_a_notebook_imported_in_the_ui_is_still_this_releases(tmp_path):
     assert not bootstrap.same_notebook(moved, tmp_path)
     extra = imported.replace('# environment_version = "6"\n', '# environment_version = "6"\n# dependencies = ["other"]\n', 1)
     assert not bootstrap.same_notebook(extra, tmp_path)  # a block with more than the UI writes is compared, so it differs
-    md = imported.replace("# MAGIC %md\n# MAGIC # Coding-agent platform kit: bootstrap", "%md\n# Coding-agent platform kit: bootstrap", 1)
+    md = imported.replace("# MAGIC %md\n# MAGIC # Coding-agent platform kit: the admin steps", "%md\n# Coding-agent platform kit: the admin steps", 1)
     assert md != imported and not bootstrap.same_notebook(md, tmp_path)  # only %python cells are unwrapped
 
 
@@ -824,14 +848,14 @@ def test_a_changed_verifier_never_runs(ws, kit, tmp_path):
 
 def test_a_notebook_from_another_release_stops_it(ws, kit):
     ready(ws, kit)
-    out, results = run(ws, release=kit["anchor"], source=notebook(kit) + "\nprint('another release')\n")
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit) + "\nprint('another release')\n")
     assert results["stopped"] == "STOP" and "isn't this release's ops/bootstrap.py" in out["rows"][-1]["detail"]
     assert not (inbox(ws) / kit["anchor"]).exists()
 
 
 def test_the_notebook_check_allows_the_exports_line_endings(ws, kit):
     ready(ws, kit)
-    _, results = run(ws, release=kit["anchor"], source=notebook(kit).replace("\n", "\r\n") + "\n\n")
+    _, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit).replace("\n", "\r\n") + "\n\n")
     assert results["notebook"] == "OK"
 
 
@@ -1152,12 +1176,12 @@ def test_a_recorded_sp_that_is_gone_or_another_stops_it(ws, kit):
 
 def test_the_account_id_comes_from_the_workspace_or_the_widget_and_they_must_agree(ws, kit, tmp_path):
     out, results = prepared(ws, kit, account="11111111-0000-4000-8000-000000000000")
-    assert results["stopped"] == "STOP" and "the account widget says" in out["rows"][-1]["detail"] and "sp cap-ci" not in results
+    assert results["stopped"] == "STOP" and "the recovery notebook's account widget says" in out["rows"][-1]["detail"] and "sp cap-ci" not in results
     unknown = Workspace(tmp_path / "other", account=None)
     out, results = prepared(unknown, kit)
-    assert results["stopped"] == "STOP" and "wasn't read (NotFound): type it in the account widget" in out["rows"][-1]["detail"]
+    assert results["stopped"] == "STOP" and "wasn't read (NotFound): type it in the recovery notebook's account widget" in out["rows"][-1]["detail"]
     out, results = prepared(unknown, kit, account=ACCOUNT)
-    assert results["sp cap-ci"] == "DONE" and record_of(unknown)["account_id_source"] == "the account widget"
+    assert results["sp cap-ci"] == "DONE" and record_of(unknown)["account_id_source"] == "the recovery notebook's account widget"
     unknown.config.account_id = "22222222-0000-4000-8000-000000000000"
     out, results = prepared(unknown, kit)
     assert results["stopped"] == "STOP" and "another account's record" in out["rows"][-1]["detail"]
@@ -1734,10 +1758,11 @@ def test_the_word_names_the_release_the_environment_and_a_trace_table_outside_th
     "for staging",  # filled in below: another environment's
     "and another_catalog.t.s",  # filled in below: another table's
     "without the table",  # filled in below: the word without its trace part
+    "in another case",  # filled in below: this run's word, its first letter capitalized
 ])
 def test_a_yes_or_another_runs_word_accepts_nothing(ws, kit, stale):
     stale = {"for staging": accept_word(kit, "staging", OTHER_TRACE), "and another_catalog.t.s": accept_word(kit, trace="another_catalog.t.s"),
-             "without the table": accept_word(kit)}.get(stale, stale)
+             "without the table": accept_word(kit), "in another case": accept_word(kit, trace=OTHER_TRACE).capitalize()}.get(stale, stale)
     out, results = prepared(ws, kit, trace_table=OTHER_TRACE, confirm=stale)
     stop = out["rows"][-1]["detail"]
     assert results["stopped"] == "STOP" and f"type `{accept_word(kit, trace=OTHER_TRACE)}` in confirm" in stop
@@ -1840,13 +1865,15 @@ def test_a_release_whose_preflight_table_isnt_this_notebooks_stops(tmp_path):
 
 
 def test_every_client_call_the_notebook_makes_is_one_the_sdk_has():
-    """The fake answers whatever it's asked, so a wrong name would pass every test above: each client.<service>.<method> in the notebook
-    must be a WorkspaceClient property and a method of that service's class in the pinned SDK."""
+    """The fake answers whatever it's asked, so a wrong name would pass every test above: each client.<service>.<method> in the
+    notebook, and each workspace.<service>.<method> in the recovery notebook, must be a WorkspaceClient property and a method of that
+    service's class in the pinned SDK."""
     from databricks.sdk import WorkspaceClient
 
     calls = set(re.findall(r"\bclient\.(\w+)\.(\w+)\(", (OPS / "bootstrap.py").read_text()))
-    assert len(calls) > 20
-    for service, method in sorted(calls):
+    recovery = set(re.findall(r"\bworkspace\.(\w+)\.(\w+)\(", (OPS / "recovery.py").read_text()))
+    assert len(calls) > 20 and recovery >= {("metastores", "current"), ("workspace", "export")}
+    for service, method in sorted(calls | recovery):
         prop = getattr(WorkspaceClient, service, None)
         assert isinstance(prop, property), f"WorkspaceClient has no {service}"
         api = inspect.signature(prop.fget, eval_str=True).return_annotation
@@ -2071,7 +2098,7 @@ def test_check_mode_never_adopts(ws, kit):
     record = record_of(ws)
     gid = record.pop("approvers_group")["id"]
     (inbox(ws) / "config/prod/identities.json").write_text(json.dumps(record))
-    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1", adopt=gid)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1", adopt=gid, recovery=True)
     assert results["approvers group"] == "TODO" and "approvers_group" not in record_of(ws)
 
 
@@ -2289,7 +2316,7 @@ def test_check_6_with_nothing_published_reads_no_install_record(ws, kit):
     ws.workspace.export = lambda path, format=None: reads.append(path) or export(path, format=format)
     out, _ = prepared(ws, kit)
     assert out["preflight"]["6"] == "OK" and "coding-agent config: none published" in [r["detail"] for r in preflight_rows(out, 6)]
-    assert reads.count(at) == 1  # check 3's read only
+    assert reads.count(at) == 2  # the stored-widgets read (release J: the applied kit.yaml's digest is in the record) and check 3's
 
 
 @pytest.mark.parametrize("case, why", [
@@ -2387,7 +2414,11 @@ def test_a_schema_listing_that_fails_reads_no_record_and_the_lines_name_the_erro
     _, at = reinstalled(ws, kit)
     ws.files[at] = install_record()
     calls = []
-    ws.workspace = SimpleNamespace(export=lambda path, format=None: calls.append(path))
+
+    def export(path, format=None):
+        calls.append(path)
+        raise NotFound(path)
+    ws.workspace = SimpleNamespace(export=export)
 
     def refused(catalog_name):
         raise PermissionDenied("User does not have USE_CATALOG on the catalog")  # every pre-flight line names its error's first line (failed())
@@ -2397,7 +2428,8 @@ def test_a_schema_listing_that_fails_reads_no_record_and_the_lines_name_the_erro
     rows = preflight_rows(out, 3)
     assert out["preflight"]["3"] == "FIX" and rows[1]["detail"].startswith("schemas besides information_schema, default and the "
                                                                             "bootstrap's own: PermissionDenied: User does not have")
-    assert "left out" not in json.dumps(rows) and "counted:" not in json.dumps(rows) and calls == []
+    assert "left out" not in json.dumps(rows) and "counted:" not in json.dumps(rows)
+    assert calls == [at]  # the stored-widgets read (release J) alone: check 3 reads none when it can't list the schemas
 
 
 def test_the_kits_schemas_and_the_record_are_cores_and_cap_deploys():
@@ -2490,7 +2522,7 @@ def test_install_records_the_expiry_after_its_run(ws, kit):
     out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), trace_table=INSTALL_TRACE, confirm="yes",
                        warehouse="wh1")
     expiry = [r["result"] for r in out["rows"] if r["step"] == "secret expiry"]
-    assert expiry == ["DONE"] and "stopped" not in results and results["deploy result"] == "OK" and len(ws.expiry_rows) == 1
+    assert expiry == ["DONE", "ALREADY"] and "stopped" not in results and results["deploy result"] == "OK" and len(ws.expiry_rows) == 1
 
 
 def test_a_failed_statement_stops_with_its_state_and_first_line(ws):
@@ -2608,12 +2640,12 @@ def test_install_again_resets_the_job_it_made_to_the_spec(ws, kit):
     assert [w for w in ws.writes if w[0] == "run now"] == [("run now", 1000), ("run now", 1000)]  # nothing was going: a new run each
 
 
-def test_install_before_prepare_has_made_everything_stops_and_makes_no_job(ws, kit):
+def test_install_on_a_fresh_environment_makes_what_prepare_made_and_stops_at_the_word_before_any_job(ws, kit):
     ready(ws, kit)
     out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1")
 
-    assert results["stopped"] == "STOP" and "install needs everything prepare makes, in place: run prepare" in out["rows"][-1]["detail"]
-    assert "store (TODO)" in out["rows"][-1]["detail"] and ws.deploy_jobs == {}
+    assert first_of(out, "store") == "DONE" and first_of(out, "sp cap-ci") == "DONE"  # since release J, install does prepare's steps
+    assert results["stopped"] == "STOP" and "in confirm" in out["rows"][-1]["detail"] and ws.deploy_jobs == {}
 
 
 @pytest.mark.parametrize("creator, tags, message", [
@@ -2980,7 +3012,7 @@ def test_a_second_reopen_appends_to_what_the_first_one_recorded(ws, kit):
     ("empty history", "is not an install record cap-deploy reads: reopen won't write over it"),
     ("jobs refused", "cap-deploy-prod's runs can't be listed as you (PermissionDenied), so a run going can't be ruled out"),
     ("a run going", "run 4000 of cap-deploy-prod (job 1000) is RUNNING: wait for it to end, then run reopen again"),
-    ("not prepared", "reopen needs everything prepare makes, in place: run prepare, and fix what it shows. Not ready: store (TODO)"),
+    ("not prepared", "reopen needs everything prepare makes, in place: run the recovery notebook's prepare, and fix what it shows. Not ready: store (TODO)"),
     ("refused write", "can't be written as you (PermissionDenied)"),
     ("garbled write", "doesn't read back as reopen wrote it"),
 ])
@@ -3286,9 +3318,10 @@ def test_a_removal_that_leaves_the_record_stops(ws, kit):
 
 
 def test_remove_isnt_held_up_by_a_fix_a_removal_doesnt_need(ws, kit):
-    """The verifier's and plan keeper's case: a trace table left out of the widget makes pre-flight check 14 a FIX, which install refuses
-    and remove only lists."""
+    """The verifier's and plan keeper's case: a FIX that install refuses and remove only lists. It was a trace table left out of the
+    widget; since release J that's read from the stored kit.yaml, so it's a preview that went off now (pre-flight check 2)."""
     installed_for_removal(ws, kit)
+    ws.previews["agent_monitoring"] = False
     out, results = run(ws, mode="remove", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table="")
     assert ws.run_now_params[-1] == bootstrap.REMOVE_DRY and results["remove gate"] == "INFO" and "stopped" not in results
     assert "not needed for a removal" in next(r["detail"] for r in out["rows"] if r["step"] == "remove gate")
@@ -4068,3 +4101,1175 @@ def test_approve_names_an_upgrade_with_no_input_change(ws, kit):
     todo = next(r for r in out["rows"] if r["step"] == "approve")
     assert results["approve"] == "TODO" and "The change: upgrade only: no input changes." in todo["detail"]
     assert "It upgrades release" in todo["detail"]
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# Release J: the notebook's upgrade path. Stored widgets, mode upgrade, check's banner, the cap_ops grants of the approvers group and
+# cap-eval, and pre-flight 2's explicit-versus-effective row. The notebook never approves or applies in upgrade; a grant is only added.
+
+FROM = "e" * 64  # an older release's anchor: the one the installed environment runs (OLD, above, is reopen's)
+
+
+def upgrade_scene(ws, kit, status="finished", release=FROM, pin=PIN, digest=None, **widgets):
+    """An install of an older release: prepare and install with the warehouse and trace table typed once, then its record reading
+    `status` on `release`, the approvals table pinned. From here the widgets are left empty: they come from the stored kit.yaml."""
+    ws.command_center = CC  # the app exists, so its address is there to link
+    installed_job(ws, kit, **widgets)
+    at = f"/Workspace/Users/{app(ws, 'cap-ci')}/.cap-deploy/install.json"
+    ws.files[at] = json.dumps({"environment": "prod", "release": release, "commit": "c" * 40, "status": status,
+                               "started_at": "2026-11-21T20:00:00Z", "finished_at": "2026-11-21T20:10:00Z" if status == "finished" else None,
+                               **({"approvals_table_id": pin} if pin else {}), **({"inputs_digest": digest} if digest else {})}).encode()
+    return at
+
+
+def upgrade_plan_logs(ws, **pairs):
+    """The log of a plan run of whatever change the run names: its envelope from the drafted change.json's own base and tree."""
+    import cap_kit_ops.envelope as envelope
+
+    def logs(given):
+        change = json.loads((ws.root / CATALOG / "cap_ops" / "changes" / given["change"] / "change.json").read_text())
+        base, tree = change["base"], change["tree"]
+        stages = {s: [] for s in envelope.STAGES}
+        stages.update({"evals": [("resources.jobs.j", "update")]}, **pairs)
+        step_ = envelope.envelope(tree["release"], (base["release"], base["inputs"]), (tree["release"], tree["inputs"]), stages)
+        return "\n".join([json.dumps({"step": "start", "t": 0.0, "release": tree["release"], "env": "prod", "mode": "plan"}),
+                          json.dumps({"step": "change", "t": 1.0, "id": given["change"], "diff": ["upgrade only: no input changes"]}),
+                          json.dumps({"step": "envelope", "t": 9.0, **step_}), json.dumps({"step": "done", "t": 9.5, "ok": True}), ""])
+
+    ws.next_run["logs"] = logs
+
+
+def upgrade_run(ws, kit, **widgets):
+    return run(ws, mode="upgrade", release=kit["anchor"], source=notebook(kit), **widgets)  # no warehouse, no trace_table typed
+
+
+def upgrade_id_of(kit) -> str:
+    return bootstrap.upgrade_id(FROM, kit["anchor"])
+
+
+def changes_dir(ws) -> Path:
+    return ws.root / CATALOG / "cap_ops" / "changes"
+
+
+# -- check's banner -----------------------------------------------------------------------------------------------------------------
+
+def test_check_leads_with_a_banner_saying_it_only_reads(ws, kit, capsys):
+    ready(ws, kit)
+    capsys.readouterr()  # what the volume's prepare printed isn't this run's
+    out, _ = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert list(out)[:2] == ["mode", "banner"]
+    assert out["banner"].startswith("READ ONLY: mode = check stores nothing and changes nothing.")
+    assert capsys.readouterr().out.splitlines()[0] == out["banner"]
+
+
+@pytest.mark.parametrize("scene, says", [
+    ("none", "To install release {a}, set mode = install."),
+    ("started", "An install of release {old} started and hasn't finished: to resume it with this release, run mode reopen in the recovery "
+                "notebook (ops/recovery.py)."),
+    ("same", "This environment already runs release {a}: there's nothing to store."),
+    ("other", "This environment runs release {old}. To upgrade it to {a}, set mode = upgrade."),
+])
+def test_the_banner_says_what_to_set_by_what_is_installed(ws, kit, scene, says):
+    prepared(ws, kit)
+    if scene != "none":
+        record_for(ws, "started" if scene == "started" else "finished", kit["anchor"] if scene == "same" else FROM)
+    out, _ = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert out["banner"] == "READ ONLY: mode = check stores nothing and changes nothing. " + says.format(a=kit["anchor"][:12], old=FROM[:12])
+
+
+def test_the_banner_without_an_anchor_says_to_type_one(ws):
+    out, _ = run(ws, mode="check")
+    assert "type its anchor, then set mode = install (or upgrade, on an installed environment)" in out["banner"]
+
+
+def test_the_banner_never_raises_whatever_it_cant_read(ws):
+    assert bootstrap.check_banner(ws, ws.root, {}).startswith("READ ONLY: mode = check stores nothing")
+    assert bootstrap.check_banner(ws, ws.root, {"release": "a" * 64, "catalog": "no such", "env": "prod"}).startswith("READ ONLY")
+
+
+@pytest.mark.parametrize("mode", ["prepare", "upgrade", "install", "approve", "remove"])
+def test_only_check_carries_a_banner(ws, kit, mode):
+    out, _ = run(ws, mode=mode, release=kit["anchor"], source=notebook(kit))
+    assert "banner" not in out
+
+
+# -- stored widgets -----------------------------------------------------------------------------------------------------------------
+
+def test_a_rerun_with_empty_widgets_takes_the_warehouse_and_trace_table_from_the_stored_kit_yaml(ws, kit):
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    writes = list(ws.writes)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit))  # neither widget typed
+    detail = next(r["detail"] for r in out["rows"] if r["step"] == "stored widgets")
+    assert results["stored widgets"] == "INFO" and f"warehouse wh1, trace_table {INSTALL_TRACE}" in detail
+    assert results["input kit.yaml"] == "ALREADY" and out["preflight"]["14"] == "OK" and ws.writes == writes
+    out, results = run(ws, mode="prepare", release=kit["anchor"], source=notebook(kit))
+    assert "stopped" not in results and results["input kit.yaml"] == "ALREADY" and out["warehouse"] == "wh1"
+
+
+def test_a_typed_value_wins_and_the_stored_file_is_not_rewritten(ws, kit):
+    other = f"{CATALOG}.default.another_spans"
+    ws.known_tables.update({INSTALL_TRACE, other})
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    path = inbox(ws) / "config/prod/kit.yaml"
+    before = path.read_bytes()
+    out, results = run(ws, mode="prepare", release=kit["anchor"], source=notebook(kit), trace_table=other)
+    detail = " | ".join(r["detail"] for r in out["rows"] if r["step"] == "stored widgets")  # the warehouse is taken, the table typed
+    assert "typed, and not the stored kit.yaml's, which isn't rewritten" in detail and f"trace_table {other} (kit.yaml: {INSTALL_TRACE})" in detail
+    assert "from the stored kit.yaml, since the widgets are empty: warehouse wh1" in detail
+    assert results["access " + other] in ("DONE", "ALREADY") and path.read_bytes() == before and results["input kit.yaml"] == "KEPT"
+
+
+def test_the_trace_table_is_still_never_filled_in_when_the_stored_kit_yaml_names_none(ws, kit):
+    prepared(ws, kit)  # no trace table typed: kit.yaml leaves the key out
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit))
+    detail = next(r["detail"] for r in out["rows"] if r["step"] == "stored widgets")
+    assert "trace_table" not in detail and "warehouse wh1" in detail and out["preflight"]["14"] == "FIX"
+
+
+@pytest.mark.parametrize("text, found", [
+    ('catalog: "kit_catalog"\nwarehouse_id: "abc123"\nterraform:\n  eval_job_deployers: []\n  trace_table: "kit_catalog.default.spans"\n  x: "y"\n',
+     {"warehouse": "abc123", "trace_table": "kit_catalog.default.spans"}),
+    ('catalog: "kit_catalog"\nwarehouse_id: "abc123"\nterraform:\n  eval_job_deployers: []\n', {"warehouse": "abc123"}),  # none typed: left out
+    ('catalog: "kit_catalog"\nwarehouse_id: "wh9"\n', {"warehouse": "wh9"}),  # a valid quoted edit still parses
+    ('catalog: "kit_catalog"\nwarehouse_id: \'abc123\'\n', {}),  # single-quoted: valid YAML, not this notebook's render: not trusted
+    ('catalog: "kit_catalog"\nwarehouse_id: abc123\n', {}),  # not quoted
+    ('catalog: "kit_catalog"\nwarehouse_id: "a b"\nterraform:\n  trace_table: "not a table"\n', {}),  # neither is a name
+    ('catalog: "kit_catalog"\nwarehouse_id: ""\n', {}),
+    ('catalog: "kit_catalog"\nbundles:\n  evals:\n    trace_table: "kit_catalog.default.spans"\n', {}),  # only terraform:'s counts
+    ('catalog: "kit_catalog"\nterraform:\n  obs_readers: []\ntrace_table: "kit_catalog.default.spans"\n', {}),  # not indented under it
+    ('warehouse_id: "abc123"\n', {}),  # no catalog line: not trusted
+    ('catalog: "another_catalog"\nwarehouse_id: "abc123"\n', {}),  # another catalog's file
+])
+def test_a_kit_yaml_gives_only_what_this_notebooks_render_has_and_only_for_this_catalog(text, found):
+    assert bootstrap.kit_widgets(text, CATALOG)[0] == found
+
+
+def test_a_kit_yaml_for_another_catalog_says_why_it_isnt_used():
+    assert bootstrap.kit_widgets('catalog: "another_catalog"\nwarehouse_id: "abc123"\n', CATALOG) == (
+        {}, "names catalog another_catalog, not kit_catalog")
+    assert bootstrap.kit_widgets('warehouse_id: "abc123"\n', CATALOG)[1] == "names no catalog this notebook can read, not kit_catalog"
+
+
+def test_no_stored_kit_yaml_gives_nothing_and_no_reason(ws):
+    assert bootstrap.stored_inputs(ws, ws.root, CATALOG, "prod") == ({}, "the stored kit.yaml", "")
+
+
+def edit_kit_yaml(path: Path, old: str, new: str) -> None:
+    text = path.read_text()
+    assert text.count(old) == 1
+    path.write_text(text.replace(old, new))
+
+
+def test_a_stored_kit_yaml_for_another_catalog_is_not_used_and_the_row_says_so(ws, kit):
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    edit_kit_yaml(inbox(ws) / "config/prod/kit.yaml", f'catalog: "{CATALOG}"', 'catalog: "another_catalog"')
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit))
+    detail = next(r["detail"] for r in out["rows"] if r["step"] == "stored widgets")
+    assert detail == "the stored kit.yaml names catalog another_catalog, not kit_catalog: not used, so the widgets decide"
+    assert out["preflight"]["14"] == "FIX"  # nothing typed, nothing trusted
+
+
+def applied_inputs(ws, kit, warehouse="wh1", trace=INSTALL_TRACE):
+    """An applied inputs folder holding a kit.yaml that differs from version 0's, named by the install record: what a config change set
+    leaves. Returns the folder."""
+    import cap_kit_ops.changes as changes
+
+    at = upgrade_scene(ws, kit)
+    text = (inbox(ws) / "config/prod/kit.yaml").read_text()
+    text = text.replace('warehouse_id: "wh1"', f'warehouse_id: "{warehouse}"').replace(f'trace_table: "{INSTALL_TRACE}"', f'trace_table: "{trace}"')
+    tree = {f"config/prod/{n}": ("100644", (inbox(ws) / "config/prod" / n).read_bytes()) for n in bootstrap.INPUT_FILES}
+    tree["config/prod/kit.yaml"] = ("100644", text.encode())
+    digest = changes.digest(tree)
+    folder = ws.root / CATALOG / "cap_ops" / "inputs" / "prod" / digest
+    for path, (_, data) in tree.items():
+        (folder / path).parent.mkdir(parents=True, exist_ok=True)
+        (folder / path).write_bytes(data)
+    (folder / "INPUTS").write_bytes(changes.manifest(tree))
+    ws.files[at] = json.dumps({**json.loads(ws.files[at]), "inputs_digest": digest}).encode()
+    return folder
+
+
+def test_once_inputs_are_applied_the_live_kit_yaml_is_the_applied_one_not_version_0s(ws, kit):
+    ws.known_tables.update({INSTALL_TRACE, f"{CATALOG}.default.applied_spans"})
+    applied_inputs(ws, kit, trace=f"{CATALOG}.default.applied_spans")  # version 0's kit.yaml still names INSTALL_TRACE
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit))
+    detail = next(r["detail"] for r in out["rows"] if r["step"] == "stored widgets")
+    assert detail == f"from the applied kit.yaml, since the widgets are empty: warehouse wh1, trace_table {CATALOG}.default.applied_spans"
+
+
+def test_an_applied_digest_whose_kit_yaml_cant_be_read_gives_nothing_not_version_0s(ws, kit):
+    folder = applied_inputs(ws, kit)
+    (folder / "config/prod/kit.yaml").unlink()
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit))
+    detail = next(r["detail"] for r in out["rows"] if r["step"] == "stored widgets")
+    assert detail == "the applied kit.yaml can't be read: not used, so the widgets decide" and out["preflight"]["14"] == "FIX"
+
+
+@pytest.mark.parametrize("typed", [{"warehouse": "wh2"}, {"trace_table": f"{CATALOG}.default.other_spans"}])
+def test_a_typed_value_that_disagrees_with_the_applied_kit_yaml_stops_an_upgrade_and_only_shows_in_check_and_prepare(ws, kit, typed):
+    ws.known_tables.update({INSTALL_TRACE, f"{CATALOG}.default.other_spans"})
+    applied_inputs(ws, kit)
+    upgrade_plan_logs(ws)
+    runs = len(ws.run_now_params)
+    out, results = upgrade_run(ws, kit, **typed)
+    key = next(iter(typed))
+    assert results["stopped"] == "STOP" and f"{key} typed as {typed[key]!r}, and the applied kit.yaml has " in out["rows"][-1]["detail"]
+    assert out["rows"][-1]["detail"].endswith("leave it blank for an upgrade, or change it with a config change set")
+    assert len(ws.run_now_params) == runs and not [p for p in changes_dir(ws).iterdir()]
+    if key == "trace_table":  # check only says so (a typed warehouse the fake doesn't know would stop it for its own reason)
+        out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), **typed)
+        assert "stopped" not in results and any("typed, and not the applied kit.yaml's" in r["detail"] for r in out["rows"] if r["step"] == "stored widgets")
+
+
+def test_an_upgrade_with_the_same_values_typed_is_fine(ws, kit):
+    applied_inputs(ws, kit)
+    upgrade_plan_logs(ws)
+    out, results = upgrade_run(ws, kit, warehouse="wh1", trace_table=INSTALL_TRACE)
+    assert "stopped" not in results and results["next"] == "INFO"
+
+
+def test_the_confirm_word_is_built_from_the_effective_trace_table(ws, kit):
+    word = accept_word(kit, trace=OTHER_TRACE)
+    prepared(ws, kit, trace_table=OTHER_TRACE, confirm=word)
+    for key in [k for k in ws.grants if k[1].startswith("other_catalog")]:  # an admin took cap-ci's access to it away again
+        del ws.grants[key]
+    out, results = run(ws, mode="prepare", release=kit["anchor"], source=notebook(kit), confirm=word)  # trace_table left empty
+    assert "stopped" not in results and results[f"access {OTHER_TRACE}"] == "DONE"
+    assert next(r["detail"] for r in out["rows"] if r["step"] == f"access {OTHER_TRACE}").endswith(f"(accepted by `{word}`)")
+    for key in [k for k in ws.grants if k[1].startswith("other_catalog")]:
+        del ws.grants[key]
+    out, results = run(ws, mode="prepare", release=kit["anchor"], source=notebook(kit), confirm=accept_word(kit))  # the word without its table
+    assert results["stopped"] == "STOP" and f"type `{word}` in confirm" in out["rows"][-1]["detail"]
+    assert not [k for k in ws.grants if k[1].startswith("other_catalog")]
+
+
+# -- the cap_ops grants -------------------------------------------------------------------------------------------------------------
+
+APPROVERS_GROUP = "cap-approvers-1234-prod"
+CAP_OPS = f"{CATALOG}.cap_ops"
+# The owner's list, written out here so a change to it has to change this test as well (Option A's cap-eval grants, J's approvers').
+WANTED_OPS = {
+    ("schema", CAP_OPS, "approvers"): {"USE_SCHEMA"},
+    ("volume", f"{CAP_OPS}.inputs", "approvers"): {"READ_VOLUME"},
+    ("volume", f"{CAP_OPS}.changes", "approvers"): {"READ_VOLUME"},
+    ("schema", CAP_OPS, "cap-eval"): {"USE_SCHEMA"},
+    ("volume", f"{CAP_OPS}.releases", "cap-eval"): {"READ_VOLUME"},
+    ("volume", f"{CAP_OPS}.inputs", "cap-eval"): {"READ_VOLUME"},
+    ("volume", f"{CAP_OPS}.changes", "cap-eval"): {"READ_VOLUME", "WRITE_VOLUME"},
+}
+
+
+def ops_grants(ws) -> dict:
+    """Every direct grant on cap_ops or its volumes held by the approvers group or cap-eval, by (securable, name, who)."""
+    who = {APPROVERS_GROUP: "approvers", app(ws, "cap-eval"): "cap-eval"}
+    return {(s, f, who[p]): set(v) for (s, f, p), v in ws.grants.items() if f.startswith(CAP_OPS) and p in who}
+
+
+def test_prepare_gives_the_approvers_and_cap_eval_exactly_these_grants_on_cap_ops(ws, kit):
+    out, results = prepared(ws, kit)
+    assert ops_grants(ws) == WANTED_OPS
+    for label in ("approvers cap_ops", "approvers inputs", "approvers changes", "cap-eval cap_ops", "cap-eval releases", "cap-eval inputs",
+                  "cap-eval changes"):
+        assert results[f"grant {label}"] == "DONE"
+    assert all(p != "ALL_PRIVILEGES" for v in ops_grants(ws).values() for p in v)
+
+
+def test_a_second_prepare_grants_nothing_again(ws, kit):
+    prepared(ws, kit)
+    ws.writes.clear()
+    out, results = prepared(ws, kit)
+    assert not [w for w in ws.writes if w[0] == "grant"] and results["grant cap-eval changes"] == "ALREADY"
+
+
+def test_the_command_centers_principal_is_never_granted_on_cap_ops(ws, kit):
+    ws.command_center = CC
+    prepared(ws, kit)
+    assert not [k for k in ws.grants if k[2] == CC] and not [w for w in ws.writes if w[0] == "grant" and CC in w]
+
+
+def test_every_grant_prepare_makes_on_cap_ops_adds_only_to_the_wanted_principals(ws, kit):
+    prepared(ws, kit)
+    allowed = {app(ws, "cap-ci"), app(ws, "cap-eval"), APPROVERS_GROUP}
+    made = [w for w in ws.writes if w[0] == "grant" and w[2].startswith(CAP_OPS)]
+    assert made and all(w[3] in allowed for w in made)
+    assert not [w for w in made if w[3] == app(ws, "cap-ci") and set(w[4]) - {"READ_VOLUME", "WRITE_VOLUME"}]
+    assert not [w for w in made if w[3] != app(ws, "cap-ci") and w[1] == "volume" and w[2].endswith(("releases", "inputs"))
+                and "WRITE_VOLUME" in w[4]]  # nobody but cap-ci writes releases or inputs
+
+
+def test_check_shows_a_todo_per_missing_grant_and_writes_nothing(ws, kit):
+    prepared(ws, kit)
+    for key in [k for k in ws.grants if k[2] in (APPROVERS_GROUP, app(ws, "cap-eval")) and k[1].startswith(CAP_OPS)]:  # an install from before J
+        del ws.grants[key]
+    writes = list(ws.writes)
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    for label in ("approvers cap_ops", "approvers inputs", "approvers changes", "cap-eval cap_ops", "cap-eval releases", "cap-eval inputs",
+                  "cap-eval changes"):
+        row = next(r for r in out["rows"] if r["step"] == f"grant {label}")
+        assert row["result"] == "TODO" and row["fix"] == "Run install or upgrade once: it grants them."
+    assert ws.writes == writes and ops_grants(ws) == {}
+
+
+def test_a_later_prepare_gives_an_older_install_the_grants_it_lacks_and_leaves_the_others(ws, kit):
+    prepared(ws, kit)
+    ws.grants.pop(("volume", f"{CAP_OPS}.changes", APPROVERS_GROUP))
+    ws.grants[("volume", f"{CAP_OPS}.changes", app(ws, "cap-eval"))] = {"READ_VOLUME"}  # WRITE_VOLUME missing
+    ws.grants[("volume", f"{CAP_OPS}.changes", "someone-else")] = {"READ_VOLUME"}  # not the kit's: untouched
+    ws.writes.clear()
+    out, results = prepared(ws, kit)
+    assert [w for w in ws.writes if w[0] == "grant"] == [
+        ("grant", "volume", f"{CAP_OPS}.changes", APPROVERS_GROUP, ("READ_VOLUME",)),
+        ("grant", "volume", f"{CAP_OPS}.changes", app(ws, "cap-eval"), ("WRITE_VOLUME",))]
+    assert ops_grants(ws) == WANTED_OPS and ws.grants[("volume", f"{CAP_OPS}.changes", "someone-else")] == {"READ_VOLUME"}
+
+
+def test_a_grant_refused_half_way_is_a_fix_with_its_command_and_takes_nothing_away(ws, kit):
+    ws.refuse_grant_if = lambda full, principal: full == f"{CAP_OPS}.inputs" and principal == APPROVERS_GROUP  # the second volume's, the approvers'
+    out, results = prepared(ws, kit)
+    assert "stopped" not in results and results["grant approvers inputs"] == "FIX"
+    row = next(r for r in out["rows"] if r["step"] == "grant approvers inputs")
+    assert row["detail"] == f"you can't grant the approvers group READ_VOLUME on {CAP_OPS}.inputs"
+    assert row["fix"] == (f"A metastore admin or its owner runs: databricks grants update volume {CAP_OPS}.inputs --json "
+                          f"'{{\"changes\": [{{\"principal\": \"{APPROVERS_GROUP}\", \"add\": [\"READ_VOLUME\"]}}]}}'")
+    held = ops_grants(ws)
+    assert held == {k: v for k, v in WANTED_OPS.items() if k != ("volume", f"{CAP_OPS}.inputs", "approvers")}  # the first and the rest stand
+    ws.refuse_grant_if = None
+    out, results = prepared(ws, kit)
+    assert ops_grants(ws) == WANTED_OPS and results["grant approvers inputs"] == "DONE" and results["grant approvers cap_ops"] == "ALREADY"
+
+
+def test_every_grant_payload_on_cap_ops_only_adds_exactly_what_is_wanted(ws, kit):
+    prepared(ws, kit)
+    ws.grant_bodies.clear()
+    for key in [k for k in ws.grants if k[1].startswith(CAP_OPS) and k[2] in (APPROVERS_GROUP, app(ws, "cap-eval"))]:
+        del ws.grants[key]
+    prepared(ws, kit)
+    who = {APPROVERS_GROUP: "approvers", app(ws, "cap-eval"): "cap-eval"}
+    sent = {}
+    for securable, full, body in ws.grant_bodies:
+        assert set(body) == {"changes"} and len(body["changes"]) == 1, body
+        change = body["changes"][0]
+        assert set(change) == {"principal", "add"}, change  # no remove, nothing else
+        sent[(securable, full, who[change["principal"]])] = set(change["add"])
+    assert sent == WANTED_OPS
+
+
+def test_the_approvers_group_is_granted_only_when_this_run_verified_it_by_its_recorded_id(ws, kit):
+    prepared(ws, kit)
+    for key in [k for k in ws.grants if k[2] == APPROVERS_GROUP]:
+        del ws.grants[key]
+    record = record_of(ws)
+    record["approvers_group"]["id"] = "not-the-accounts-id"  # the account's group of that name is another one now
+    bootstrap.write_record(inbox(ws) / "config/prod/identities.json", record)
+    ws.writes.clear()
+    ws.grant_bodies.clear()
+    out, results = prepared(ws, kit)
+    assert results["approvers group"] == "FIX" and results["grant approvers cap_ops"] == "TODO"
+    assert not [b for b in ws.grant_bodies if b[2]["changes"][0]["principal"] == APPROVERS_GROUP]
+    assert results["grant cap-eval cap_ops"] == "ALREADY"
+
+
+def test_use_catalog_is_only_read_never_granted_and_is_never_in_the_way(ws, kit):
+    out, results = prepared(ws, kit)
+    assert results["catalog access approvers"] == results["catalog access cap-eval"] == "INFO"
+    row = next(r for r in out["rows"] if r["step"] == "catalog access approvers")
+    assert row["detail"].endswith(f"has no USE_CATALOG on {CATALOG}: cap-deploy adds it, add-only, when it installs or applies; this row is "
+                                  "informational") and "databricks grants update catalog" in row["fix"]
+    assert not [b for b in ws.grant_bodies if b[0] == "catalog" and b[2]["changes"][0]["principal"] in (APPROVERS_GROUP, app(ws, "cap-eval"))]
+    ws.everyone[CATALOG] = {"USE_CATALOG"}
+    out, results = prepared(ws, kit)
+    assert results["catalog access approvers"] == results["catalog access cap-eval"] == "ALREADY"
+
+
+def test_reopen_is_not_held_up_by_the_cap_ops_grants_it_doesnt_use(ws, kit):
+    at = partway(ws, kit)
+    for key in [k for k in ws.grants if k[1].startswith(CAP_OPS) and k[2] in (APPROVERS_GROUP, app(ws, "cap-eval"))]:
+        del ws.grants[key]
+    out, results = reopen_run(ws, kit, word(kit))
+    assert results["reopen"] == "DONE", out["rows"][-1]
+    gate = next(r for r in out["rows"] if r["step"] == "reopen gate")
+    assert gate["result"] == "INFO" and "grant approvers changes (TODO)" in gate["detail"] and "grant cap-eval changes (TODO)" in gate["detail"]
+    assert json.loads(ws.files[at])["release"] == kit["anchor"]
+
+
+def test_reopen_still_waits_for_anything_else_prepare_makes(ws, kit):
+    partway(ws, kit)
+    ws.previews["agent_monitoring"] = False  # a FIX that isn't a cap_ops grant
+    out, results = reopen_run(ws, kit, word(kit))
+    assert results["stopped"] == "STOP" and "pre-flight 2 (FIX)" in out["rows"][-1]["detail"] and "reopen" not in results
+
+
+def test_the_approvers_grants_wait_for_the_group_and_say_so(ws, kit):
+    prepared(ws, kit)
+    record = record_of(ws)
+    record.pop("approvers_group")  # the group is gone: deleted, or never made
+    bootstrap.write_record(inbox(ws) / "config/prod/identities.json", record)
+    ws.account_groups.clear()
+    out, results = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
+    assert results["approvers group"] == "TODO" and results["grant approvers cap_ops"] == "TODO"
+    assert "waits for approvers" in next(r["detail"] for r in out["rows"] if r["step"] == "grant approvers cap_ops")
+    assert results["grant cap-eval cap_ops"] == "ALREADY"  # cap-eval's don't wait for it
+
+
+def test_install_makes_a_missing_cap_ops_grant_before_its_job(ws, kit):
+    ws.known_tables.add(INSTALL_TRACE)
+    prepared(ws, kit, trace_table=INSTALL_TRACE)
+    ws.grants.pop(("volume", f"{CAP_OPS}.changes", APPROVERS_GROUP))
+    record_for(ws, "finished", kit["anchor"])
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), confirm="yes", warehouse="wh1", trace_table=INSTALL_TRACE)
+    assert first_of(out, "grant approvers changes") == "DONE" and results["deploy job"] == "DONE" and "stopped" not in results
+    assert [r["step"] for r in out["rows"]].index("grant approvers changes") < [r["step"] for r in out["rows"]].index("deploy job")
+
+
+# -- pre-flight 2: explicit versus effective --------------------------------------------------------------------------------------
+
+def test_a_beta_preview_that_is_on_only_by_default_reads_info_and_says_so(ws, kit):
+    ws.explicit_previews -= {"unity_gateway_managed_config"}
+    out, results = prepared(ws, kit)
+    rows = [r for r in preflight_rows(out, 2) if "unity_gateway_managed_config" in r["detail"]]
+    assert [r["result"] for r in rows] == ["INFO"] and rows[0]["detail"].endswith(
+        "on: true, by default only (no value set in this workspace), so an account change can switch it off mid-deploy; set it explicitly "
+        "on the Previews page")
+    assert rows[0]["fix"].startswith("Turn the preview on in the workspace's Previews page") and out["preflight"]["2"] == "INFO"
+    assert "stopped" not in results  # an INFO never stops a run
+
+
+@pytest.mark.parametrize("unset, outcome", [("ai_gateway_ga_ws", "OK"), ("governed_vibe_coding", "INFO"), (None, "OK")])
+def test_only_an_unset_beta_preview_reads_info(ws, kit, unset, outcome):
+    if unset:
+        ws.explicit_previews -= {unset}
+    out, _ = prepared(ws, kit)
+    assert out["preflight"]["2"] == outcome
+
+
+def test_a_preview_that_is_off_is_still_a_fix_whatever_its_explicit_value(ws, kit):
+    ws.previews["unity_ai_gateway_service_policies"] = False
+    ws.explicit_previews -= {"unity_ai_gateway_service_policies"}
+    out, _ = prepared(ws, kit)
+    row = next(r for r in preflight_rows(out, 2) if "unity_ai_gateway_service_policies" in r["detail"])
+    assert row["result"] == "FIX" and "on: false" in row["detail"] and out["preflight"]["2"] == "FIX"
+
+
+def test_the_docs_block_for_check_2_prints_the_explicit_value_beside_the_effective_one():
+    line = next(x for x in preflight_block().splitlines() if '"2. preview' in x)
+    program = re.search(r"jq -c '(.*?)'\)", line)[1]
+    for given, want in [({"effective_boolean_val": {"value": True}}, {"effective": True, "explicit": "unset"}),
+                        ({"boolean_val": {"value": True}, "effective_boolean_val": {"value": True}}, {"effective": True, "explicit": True}),
+                        ({"effective_boolean_val": {"value": False}}, {"effective": False, "explicit": "unset"})]:
+        shown = subprocess.run(["jq", "-c", program], input=json.dumps(given), capture_output=True, text=True, check=True).stdout
+        assert json.loads(shown) == want
+
+
+# -- mode upgrade -------------------------------------------------------------------------------------------------------------------
+
+def test_upgrade_stores_drafts_plans_and_says_where_to_approve_and_approves_nothing(ws, kit):
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    runs, statements = len(ws.run_now_params), len(ws.statements)
+    out, results = upgrade_run(ws, kit)
+    cid = upgrade_id_of(kit)
+    assert "stopped" not in results, out["rows"][-1]
+    assert results["upgrade change"] == "DONE" and results["envelope evals"] == "INFO" and results["next"] == "INFO"
+    assert ws.run_now_params[runs:] == [{"mode": "plan", "dry_run": "false", "discard_history": "false", "change": cid, "plan_run": ""}]
+    assert ws.approval_rows == [] and not [s for s, _ in ws.statements[statements:] if "change_approvals" in s or "(change_id" in s]
+    assert re.fullmatch(r"[0-9a-f]{12}", out["next"]["envelope12"])
+    assert out["next"] == {"change": cid, "plan_run": max(ws.job_runs), "envelope12": out["next"]["envelope12"],
+                           "changes": 1, "page": f"https://cap-admin-1234.example.invalid/change-sets/{cid}"}
+    text = next(r["detail"] for r in out["rows"] if r["step"] == "next")
+    assert "https://cap-admin-1234.example.invalid/ first, then https://cap-admin-1234.example.invalid/change-sets/" + cid in text
+    assert "approve it and apply it there" in text and "adds an app user scope" in text and "/.auth/sign_out" in text
+    assert f"the recovery notebook's approve, change {cid} (ops/recovery.py)" in text and not any(r["result"] in ("TODO", "FIX") for r in out["rows"])
+
+
+def test_the_change_upgrade_drafts_is_the_releases_own_changes_py_output(ws, kit, tmp_path):
+    import cap_kit_ops.changes as changes
+
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    upgrade_run(ws, kit)
+    installed = tmp_path / "in"
+    (installed / "config/prod").mkdir(parents=True)
+    for name in bootstrap.INPUT_FILES:
+        (installed / "config/prod" / name).write_bytes((inbox(ws) / "config/prod" / name).read_bytes())
+    paths = {line.split(" ", 2)[2] for line in (kit["release"] / "MANIFEST").read_text().splitlines() if line}
+    changes.draft(installed, installed, tmp_path / "out", env="prod", change_id=upgrade_id_of(kit), base_release=FROM, tree_release=kit["anchor"],
+                  release_paths=paths, note=f"upgrade {FROM[:12]} to {kit['anchor'][:12]}, drafted by the bootstrap notebook")
+    assert (changes_dir(ws) / upgrade_id_of(kit) / "change.json").read_bytes() == (tmp_path / "out/change.json").read_bytes()
+    body = json.loads((tmp_path / "out/change.json").read_text())
+    assert body["files"] == [] and body["base"]["inputs"] == body["tree"]["inputs"] and sorted(p.name for p in (changes_dir(ws) / upgrade_id_of(kit)).iterdir()) == ["change.json"]
+
+
+def test_upgrade_stores_the_release_it_hasnt_got_in_the_same_run(ws, kit):
+    """A new release isn't stored yet: upgrade's own prepare stores it (DONE, not ALREADY), and the gate lets that count."""
+    upgrade_scene(ws, kit)
+    shutil.rmtree(inbox(ws) / kit["anchor"])
+    upgrade_plan_logs(ws)
+    out, results = upgrade_run(ws, kit)
+    assert [r["result"] for r in out["rows"] if r["step"] == "store"] == ["DONE", "DONE"]
+    assert "stopped" not in results and results["upgrade change"] == "DONE" and results["next"] == "INFO"
+
+
+def test_a_second_upgrade_finds_the_same_change_and_plans_again(ws, kit):
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    upgrade_run(ws, kit)
+    path = changes_dir(ws) / upgrade_id_of(kit) / "change.json"
+    before = path.read_bytes()
+    out, results = upgrade_run(ws, kit)
+    assert results["upgrade change"] == "ALREADY" and results["next"] == "INFO" and path.read_bytes() == before
+
+
+def test_other_content_under_the_upgrades_id_is_never_overwritten(ws, kit):
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    folder = changes_dir(ws) / upgrade_id_of(kit)
+    folder.mkdir(parents=True)
+    (folder / "change.json").write_text('{"someone": "else"}')
+    runs = len(ws.run_now_params)
+    out, results = upgrade_run(ws, kit)
+    assert results["stopped"] == "STOP" and "isn't this upgrade's draft" in out["rows"][-1]["detail"]
+    assert (folder / "change.json").read_text() == '{"someone": "else"}' and len(ws.run_now_params) == runs
+    (folder / "change.json").unlink()  # an empty folder a crash left: it's drafted into
+    out, results = upgrade_run(ws, kit)
+    assert results["upgrade change"] == "DONE"
+    (folder / "extra.txt").write_text("x")  # the same change.json, with something beside it
+    out, results = upgrade_run(ws, kit)
+    assert results["stopped"] == "STOP" and "isn't this upgrade's draft" in out["rows"][-1]["detail"]
+
+
+@pytest.mark.parametrize("scene, says", [
+    ("none", "nothing to upgrade: no install record at"),
+    ("started", "hasn't finished: run the recovery notebook's reopen with this release, then install"),
+    ("same", "already: there's nothing to upgrade"),
+    ("unpinned", "no approvals table pinned: run the recovery notebook's approvals-table first"),
+    ("running", "run 4000 of cap-deploy-prod is RUNNING: wait for it to end"),
+])
+def test_upgrade_refuses_what_isnt_a_finished_install_on_another_release_and_writes_nothing(ws, kit, scene, says):
+    at = upgrade_scene(ws, kit, status="started" if scene == "started" else "finished", release=kit["anchor"] if scene == "same" else FROM,
+                       pin=None if scene == "unpinned" else PIN)
+    if scene == "none":
+        del ws.files[at]
+    if scene == "running":
+        ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": "RUNNING"}}]
+    upgrade_plan_logs(ws)
+    runs = len(ws.run_now_params)
+    out, results = upgrade_run(ws, kit)
+    assert results["stopped"] == "STOP" and says in out["rows"][-1]["detail"], out["rows"][-1]
+    assert not list(changes_dir(ws).iterdir()) and len(ws.run_now_params) == runs and ws.approval_rows == []
+
+
+def test_upgrade_stops_where_prepare_shows_something_to_fix(ws, kit):
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    ws.previews["unity_ai_gateway_service_policies"] = False  # a preview that went off (release H): a FIX row
+    out, results = upgrade_run(ws, kit)
+    assert results["stopped"] == "STOP" and "upgrade needs everything prepare makes, in place" in out["rows"][-1]["detail"]
+    assert "pre-flight 2 (FIX)" in out["rows"][-1]["detail"] and not (changes_dir(ws) / upgrade_id_of(kit)).exists()
+
+
+def test_upgrade_never_shows_a_plan_that_cant_be_approved(ws, kit):
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws, terraform=[("databricks_sql_table.change_approvals", "update")])
+    out, results = upgrade_run(ws, kit)
+    assert results["stopped"] == "STOP" and "create-only" in out["rows"][-1]["detail"] and "next" not in results and "next" not in out
+
+
+def test_upgrade_with_a_valid_approve_word_and_apply_widgets_set_approves_and_applies_nothing(ws, kit):
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    out, _ = upgrade_run(ws, kit)
+    cid, plan_run = upgrade_id_of(kit), out["next"]["plan_run"]
+    word = bootstrap.approve_word(cid, ws.job_runs[plan_run]["logs"].split('"sha256": "')[1][:12], plan_run)  # the word approve would give
+    runs, statements = list(ws.run_now_params), len(ws.statements)
+    out, results = upgrade_run(ws, kit, confirm=word, change=cid, plan_run=str(plan_run))
+    assert results["next"] == "INFO" and ws.approval_rows == [] and "approve" not in results and "apply" not in results
+    assert [p["mode"] for p in ws.run_now_params[len(runs):]] == ["plan"]  # one more plan run, never an apply
+    assert not [s for s, _ in ws.statements[statements:] if "change_approvals" in s or "(change_id" in s]
+
+
+def test_a_second_draft_of_the_same_move_is_never_added_beside_the_first(ws, kit):
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    folder = changes_dir(ws) / "hand-drafted"  # an agent's or an admin's own draft of this very move
+    folder.mkdir(parents=True)
+    (folder / "change.json").write_text(json.dumps({"format": 1, "id": "hand-drafted", "env": "prod", "base": {"release": FROM, "inputs": "b" * 64},
+                                                    "tree": {"release": kit["anchor"], "inputs": "d" * 64}, "files": []}))
+    runs = len(ws.run_now_params)
+    out, results = upgrade_run(ws, kit)
+    assert results["stopped"] == "STOP" and "hand-drafted already moves release" in out["rows"][-1]["detail"]
+    assert "the recovery notebook's approve, change hand-drafted" in out["rows"][-1]["detail"]
+    assert not (changes_dir(ws) / upgrade_id_of(kit)).exists() and len(ws.run_now_params) == runs
+    (folder / "change.json").write_text(json.dumps({"id": "x", "base": {"release": "9" * 64}, "tree": {"release": kit["anchor"]}}))  # another move
+    (changes_dir(ws) / "unreadable").mkdir()
+    out, results = upgrade_run(ws, kit)
+    assert "stopped" not in results and results["upgrade change"] == "DONE"
+
+
+def test_an_upgrade_that_was_planned_and_expired_or_refused_is_run_again_with_the_same_change(ws, kit):
+    """Release H's first apply was refused and its plan could have expired: the same up-<from>-<to> change is found, never refused as
+    'unfinished', and planned again."""
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    first, _ = upgrade_run(ws, kit)
+    ws.now_ms += 3 * 24 * 3600 * 1000  # days later: the first plan run is long past its 24 h
+    again, results = upgrade_run(ws, kit, now=NOW + timedelta(days=3))
+    assert results["upgrade change"] == "ALREADY" and again["next"]["plan_run"] > first["next"]["plan_run"] and again["next"]["change"] == first["next"]["change"]
+
+
+def test_upgrade_says_where_to_open_the_command_center_when_it_cant_read_its_address(ws, kit):
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    ws.app_url = {}
+    out, results = upgrade_run(ws, kit)
+    text = next(r["detail"] for r in out["rows"] if r["step"] == "next")
+    assert "open cap-admin from the workspace's Apps page, then Change sets, then " + upgrade_id_of(kit) in text and out["next"]["page"] is None
+
+
+def test_upgrade_works_on_an_install_with_applied_inputs(ws, kit):
+    """An install whose record names an inputs digest: the draft reads that applied folder, where it is."""
+    import cap_kit_ops.changes as changes
+
+    at = upgrade_scene(ws, kit)
+    tree = {f"config/prod/{n}": ("100644", (inbox(ws) / "config/prod" / n).read_bytes()) for n in bootstrap.INPUT_FILES}
+    digest = changes.digest(tree)
+    folder = ws.root / CATALOG / "cap_ops" / "inputs" / "prod" / digest
+    for path, (_, data) in tree.items():
+        (folder / path).parent.mkdir(parents=True, exist_ok=True)
+        (folder / path).write_bytes(data)
+    (folder / "INPUTS").write_bytes(changes.manifest(tree))
+    ws.files[at] = json.dumps({**json.loads(ws.files[at]), "inputs_digest": digest}).encode()
+    upgrade_plan_logs(ws)
+    out, results = upgrade_run(ws, kit)
+    assert "stopped" not in results, out["rows"][-1]
+    body = json.loads((changes_dir(ws) / upgrade_id_of(kit) / "change.json").read_text())
+    assert body["base"]["inputs"] == digest == body["tree"]["inputs"] and body["base"]["release"] == FROM and body["tree"]["release"] == kit["anchor"]
+
+
+def test_upgrade_is_a_mode_the_dropdown_offers_and_check_stays_the_default(ws):
+    assert "upgrade" in bootstrap.MODES and bootstrap.MODES[0] == "check"
+    widgets = Widgets({})
+    bootstrap.make_widgets(SimpleNamespace(widgets=widgets), ws)
+    assert widgets.values["mode"] == "check"
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# Release J, the split (why-admin.md, Austin 2026-11-30): the main notebook offers check, install and upgrade with seven widgets; the
+# recovery notebook (ops/recovery.py) loads this file from the anchor-checked release and offers the rest; install does prepare's steps
+# first; the output leads with three lines.
+
+def cell_with(text: str, path: str = "bootstrap.py") -> str:
+    cells = (OPS / path).read_text().split("# COMMAND ----------\n")
+    [found] = [c for c in cells if text in c]
+    return found
+
+
+class Bar:
+    """dbutils.widgets as a notebook's bar: what's made, what's removed, and whether a cell made any."""
+
+    def __init__(self, names=()):
+        self.values = {n: "" for n in names}
+        self.made = []
+        self.calls = []  # (kind, name, default, choices, label), in order
+
+    def dropdown(self, name, default, choices, label):
+        assert default in choices
+        self.made.append(name)
+        self.calls.append(("dropdown", name, default, tuple(choices), label))
+        self.values.setdefault(name, default)
+
+    def text(self, name, default, label):
+        self.made.append(name)
+        self.calls.append(("text", name, default, None, label))
+        self.values.setdefault(name, default)
+
+    def remove(self, name):
+        if name not in self.values:
+            raise ValueError(f"no widget {name}")
+        del self.values[name]
+
+    def get(self, name):
+        return self.values[name]
+
+
+OLD_BAR = ("mode", "catalog", "release", "env", "account", "adopt", "warehouse", "developers", "trace_table", "confirm", "change", "plan_run")
+
+
+def test_an_import_over_an_older_notebook_ends_with_exactly_the_seven_widgets(monkeypatch):
+    import databricks.sdk
+
+    bar = Bar(OLD_BAR)  # what an older release's notebook left in the bar
+    exec(cell_with("LEGACY_WIDGETS:\n"), {"dbutils": SimpleNamespace(widgets=bar), "LEGACY_WIDGETS": bootstrap.LEGACY_WIDGETS})
+    assert bar.made == []  # the removal cell makes no widget
+    client = SimpleNamespace(metastores=SimpleNamespace(current=lambda: SimpleNamespace(default_catalog_name="kit_cat")))
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", lambda: client)
+    exec(last_cell(2), {"dbutils": SimpleNamespace(widgets=bar), "make_widgets": bootstrap.make_widgets})
+    assert sorted(bar.values) == sorted(bootstrap.MAIN_WIDGETS)
+
+
+def test_the_removal_cell_leaves_a_fresh_bar_alone_and_does_nothing_outside_a_notebook():
+    bar = Bar(bootstrap.MAIN_WIDGETS)
+    exec(cell_with("LEGACY_WIDGETS:\n"), {"dbutils": SimpleNamespace(widgets=bar), "LEGACY_WIDGETS": bootstrap.LEGACY_WIDGETS})
+    assert sorted(bar.values) == sorted(bootstrap.MAIN_WIDGETS) and bar.made == []
+    exec(cell_with("LEGACY_WIDGETS:\n"), {"LEGACY_WIDGETS": bootstrap.LEGACY_WIDGETS})  # no dbutils: nothing
+
+
+def test_the_removal_cell_comes_before_the_widgets_cell_and_removes_only_what_the_main_notebook_no_longer_makes():
+    cells = (OPS / "bootstrap.py").read_text().split("# COMMAND ----------\n")
+    removal = next(i for i, c in enumerate(cells) if "LEGACY_WIDGETS:\n" in c)
+    widgets = next(i for i, c in enumerate(cells) if "make_widgets(globals()" in c)
+    assert removal < widgets and not set(bootstrap.LEGACY_WIDGETS) & set(bootstrap.MAIN_WIDGETS)
+    assert set(bootstrap.LEGACY_WIDGETS) == set(OLD_BAR) - set(bootstrap.MAIN_WIDGETS)
+
+
+def test_the_main_notebook_makes_seven_widgets_and_the_recovery_notebook_eleven():
+    client = SimpleNamespace(metastores=SimpleNamespace(current=lambda: SimpleNamespace(default_catalog_name="kit_cat")))
+    main_bar, recovery_bar = Bar(), Bar()
+    bootstrap.make_widgets(SimpleNamespace(widgets=main_bar), client)
+    bootstrap.make_widgets(SimpleNamespace(widgets=recovery_bar), client, recovery=True)
+    assert main_bar.made == list(bootstrap.MAIN_WIDGETS) and len(main_bar.made) == 7
+    assert recovery_bar.made == list(bootstrap.MAIN_WIDGETS + bootstrap.RECOVERY_WIDGETS) and "developers" not in recovery_bar.made
+
+
+@pytest.mark.parametrize("recovery, offered", [(False, ["check", "install", "upgrade"]),
+                                                (True, ["check", "prepare", "reopen", "remove", "approve", "apply", "approvals-table", "repin"])])
+def test_each_notebook_offers_its_own_modes_and_together_they_are_every_mode(recovery, offered):
+    choices = []
+    widgets = SimpleNamespace(dropdown=lambda name, default, values, label: choices.extend(values), text=lambda *a: None)
+    client = SimpleNamespace(metastores=SimpleNamespace(current=lambda: SimpleNamespace(default_catalog_name="c")))
+    bootstrap.make_widgets(SimpleNamespace(widgets=widgets), client, recovery=recovery)
+    assert choices == offered
+    assert sorted(set(bootstrap.MAIN_MODES) | set(bootstrap.RECOVERY_MODES)) == sorted(bootstrap.MODES)
+
+
+@pytest.mark.parametrize("mode, recovery, says", [
+    ("approve", False, "mode 'approve' is the recovery notebook's: import ops/recovery.py from the same release"),
+    ("prepare", False, "mode 'prepare' is the recovery notebook's"),
+    ("install", True, "mode 'install' is the main notebook's (ops/bootstrap.py): run it there"),
+    ("── recovery ──", False, "mode '── recovery ──': it's one of check, install, upgrade"),
+    ("nonsense", True, "mode 'nonsense': it's one of check, prepare, reopen"),
+])
+def test_a_mode_the_notebook_doesnt_offer_stops_before_anything_is_read_or_written(ws, mode, recovery, says):
+    out, results = run(ws, mode=mode, recovery=recovery)
+    assert results == {"stopped": "STOP"} and says in out["rows"][-1]["detail"], out["rows"]
+    assert ws.writes == [] and ws.api_paths == []
+
+
+def test_the_main_notebook_never_reads_the_recovery_widgets_or_developers(ws, kit):
+    ws.known_tables.add(INSTALL_TRACE)
+    out, results = run(ws, mode="install", adopt="should-be-ignored", account="also", developers="someone@example.invalid")
+    assert out["catalog"] == CATALOG  # ran; the stray values weren't widgets of this notebook
+    ready(ws, kit)
+    out, results = run(ws, mode="install", release=kit["anchor"], source=notebook(kit), warehouse="wh1", trace_table=INSTALL_TRACE,
+                       confirm=accept_word(kit, trace=INSTALL_TRACE), developers="someone@example.invalid")
+    assert f'model_service_users: ["{ADMIN}"]' in (inbox(ws) / "config/prod/kit.yaml").read_text()  # the admin: developers is the app's
+
+
+# -- install does prepare's steps -------------------------------------------------------------------------------------------------
+
+def first_of(out, step: str) -> str:
+    """A step's result in install's first pass (prepare's steps); `results` keeps the last, the second read's."""
+    return next(r["result"] for r in out["rows"] if r["step"] == step)
+
+
+def install_run(ws, kit, **widgets):
+    widgets.setdefault("warehouse", "wh1")
+    return run(ws, mode="install", release=kit["anchor"], source=notebook(kit), **widgets)
+
+
+def test_a_first_install_is_one_mode_and_installs(ws, kit):
+    ws.known_tables.add(INSTALL_TRACE)
+    out, results = run(ws, mode="install")  # the volume made, the release asked for
+    assert first_of(out, "volume") == "DONE" and results["release"] == "TODO" and results["stopped"] == "STOP" and "deploy job" not in results
+    ready(ws, kit)
+    record_for_after_run(ws, kit)
+    out, results = install_run(ws, kit, trace_table=INSTALL_TRACE, confirm=accept_word(kit))
+    assert first_of(out, "sp cap-ci") == "DONE" and first_of(out, "input kit.yaml") == "DONE" and results["deploy job"] == "DONE", out["rows"][-1]
+    assert results["sp cap-ci"] == "ALREADY" and results["read again"] == "INFO"  # the second read, before the Job
+    assert results["deploy result"] == "OK" and "stopped" not in results
+    before = [r for r in out["rows"][:out["judged_from"]] if r["result"] == "FIX"]
+    assert [r["step"] for r in before] == ["pre-flight 14"]  # cap-ci couldn't read the table until this run granted it
+    assert out["summary"]["status"] == "DONE"  # judged on the second read, which found it all in place
+
+
+def record_for_after_run(ws, kit):
+    """cap-deploy's run, faked, finishes the install: its record reads finished on this release once the run has started."""
+    real = ws.api
+
+    def api(method, path, query=None, body=None):
+        reply = real(method, path, query, body)
+        if path == "/api/2.2/jobs/run-now":
+            record_for(ws, "finished", kit["anchor"])
+        return reply
+
+    ws.api_client = SimpleNamespace(do=api)
+
+
+@pytest.mark.parametrize("why", ["a trace table in another catalog", "the config's changes"])
+def test_an_install_that_stops_for_its_word_makes_no_job_runs_nothing_and_grants_nothing_outside(ws, kit, why):
+    trace = OTHER_TRACE if why == "a trace table in another catalog" else INSTALL_TRACE
+    ws.known_tables.add(trace)
+    ready(ws, kit)
+    out, results = install_run(ws, kit, trace_table=trace, confirm="yes")  # a stale word, or none
+    assert results["stopped"] == "STOP" and "in confirm" in out["rows"][-1]["detail"]
+    assert not [w for w in ws.writes if w[0] in ("job create", "job reset", "run now")]
+    assert not [k for k in ws.grants if k[1].startswith("other_catalog")] and "deploy job" not in results
+    assert not (inbox(ws) / "config/prod/kit.yaml").exists()
+    record_for_after_run(ws, kit)
+    out, results = install_run(ws, kit, trace_table=trace, confirm=accept_word(kit, trace=trace))
+    assert "stopped" not in results and results["deploy job"] == "DONE" and first_of(out, "input kit.yaml") == "DONE", out["rows"][-1]
+
+
+def test_an_install_on_a_preview_that_is_off_stops_before_the_job(ws, kit):
+    ws.known_tables.add(INSTALL_TRACE)
+    ready(ws, kit)
+    ws.previews["agent_monitoring"] = False
+    out, results = install_run(ws, kit, trace_table=INSTALL_TRACE, confirm=accept_word(kit))
+    assert results["stopped"] == "STOP" and "pre-flight 2 (FIX)" in out["rows"][-1]["detail"]
+    assert not [w for w in ws.writes if w[0] in ("job create", "job reset", "run now")]
+
+
+# -- the three lines --------------------------------------------------------------------------------------------------------------
+
+def row(result, step="s", detail="d", fix=""):
+    return {"step": step, "result": result, "detail": detail, "fix": fix}
+
+
+@pytest.mark.parametrize("rows, waiting, status", [
+    ([row("OK"), row("STOP", "stopped", "it stopped")], {}, "STOPPED"),
+    ([row("FIX"), row("STOP", "stopped", "it stopped")], {"plan_run": 1}, "STOPPED"),  # a stop outranks everything
+    ([row("OK"), row("FIX", "pre-flight 2", "off", "turn it on")], {}, "NEEDS YOU"),
+    ([row("OK"), row("TODO", "store", "x", "run install")], {}, "NEEDS YOU"),
+    ([row("OK"), row("INFO")], {"change": "c", "plan_run": 5, "envelope12": "a" * 12, "changes": 3, "page": "p"}, "NEEDS YOU"),
+    ([row("OK"), row("INFO"), row("DONE"), row("ALREADY")], {}, "DONE"),
+])
+def test_the_status_is_stopped_then_needs_you_then_done(rows, waiting, status):
+    result = {"mode": "install", "next": waiting} if waiting else {"mode": "install"}
+    assert bootstrap.summary(rows, result)["status"] == status
+
+
+@pytest.mark.parametrize("bad", ["STOP", "FIX", "TODO"])
+def test_done_never_comes_with_anything_to_fix(bad):
+    for at in range(3):
+        rows = [row("OK"), row("ALREADY"), row("DONE")]
+        rows.insert(at, row(bad))
+        assert bootstrap.summary(rows, {"mode": "upgrade"})["status"] != "DONE"
+
+
+def test_an_upgrade_leads_with_three_lines_then_what_needs_you_then_every_row(ws, kit, capsys):
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    capsys.readouterr()
+    out, results = run(ws, mode="upgrade", release=kit["anchor"], source=notebook(kit))  # release and mode: nothing else set
+    lines = capsys.readouterr().out.splitlines()
+    cid = upgrade_id_of(kit)
+    assert lines[0].startswith(f"NEEDS YOU  Plan run {out['next']['plan_run']} of {cid} is ready: 1 change(s), envelope ")
+    assert lines[1] == "NEXT       Open cap-admin, check the plan, then approve and apply it there."
+    assert lines[2] == f"LINK       https://cap-admin-1234.example.invalid/change-sets/{cid}"
+    assert lines[3] == "" and lines[4] == "Needs you: nothing." and lines[6].startswith("Every row (")
+    assert out["summary"] == {"status": "NEEDS YOU", "what": lines[0][11:], "next": lines[1][11:], "link": lines[2][11:]}
+
+
+def test_a_stop_leads_with_its_own_words_and_every_row_that_needs_you_is_printed_in_full(ws, kit, capsys):
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    ws.previews["agent_monitoring"] = False
+    ws.explicit_previews -= {"governed_vibe_coding"}  # a Beta preview on by default only: an INFO the person reads too
+    capsys.readouterr()
+    out, results = run(ws, mode="upgrade", release=kit["anchor"], source=notebook(kit))
+    lines = capsys.readouterr().out.splitlines()
+    stop = out["rows"][-1]["detail"]
+    assert lines[0] == f"STOPPED    {stop}" and lines[1] == "NEXT       Do what the line above says, then Run all again." and lines[2] == "LINK       -"
+    needs = lines[lines.index(next(x for x in lines if x.startswith("Needs you ("))) + 1:lines.index(next(x for x in lines if x.startswith("Every row (")))]
+    shown = "\n".join(needs)
+    assert "FIX      pre-flight 2: preview 'Title of agent_monitoring'" in shown and "INFO     pre-flight 2: preview 'Title of governed_vibe_coding'" in shown
+    assert f"STOP     stopped: {stop}" in shown
+
+
+def test_check_leads_with_its_banner_then_the_three_lines(ws, kit, capsys):
+    ready(ws, kit)
+    capsys.readouterr()
+    out, _ = run(ws, mode="check", release=kit["anchor"], source=notebook(kit))
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == out["banner"] and lines[1].startswith("NEEDS YOU  ") and lines[2].startswith("NEXT       ") and lines[3].startswith("LINK ")
+
+
+def test_the_bar_for_an_upgrade_is_two_widgets_set_one_pasted_and_three_lines(ws, kit, capsys):
+    """Austin's measure (why-admin.md): an upgrade sets mode and release and pastes one value; three lines come before any table."""
+    upgrade_scene(ws, kit)
+    upgrade_plan_logs(ws)
+    capsys.readouterr()
+    set_by_person = {"mode": "upgrade", "release": kit["anchor"]}
+    out, results = run(ws, source=notebook(kit), **set_by_person)
+    lines = capsys.readouterr().out.splitlines()
+    assert "stopped" not in results and len(set_by_person) == 2 and lines.index("") == 3
+
+
+# -- the recovery notebook --------------------------------------------------------------------------------------------------------
+
+_rspec = importlib.util.spec_from_file_location("recovery_notebook", OPS / "recovery.py")
+recovery = importlib.util.module_from_spec(_rspec)
+_rspec.loader.exec_module(recovery)
+
+
+def test_the_recovery_notebook_is_databricks_notebook_source_with_the_same_sdk_pin_and_ships_in_the_release(kit):
+    text = (OPS / "recovery.py").read_text()
+    assert text.startswith("# Databricks notebook source\n")
+    assert re.findall(r"^# MAGIC %pip install -q (databricks-sdk==[0-9.]+)$", text, re.M) == [bootstrap.SDK_PIN]
+    assert (kit["release"] / bootstrap.RECOVERY_NOTEBOOK).read_text() == text and recovery.BOOTSTRAP == bootstrap.NOTEBOOK
+    assert recovery.CATALOG.pattern == bootstrap.NAME
+
+
+def stored(ws, kit) -> Path:
+    prepared(ws, kit)
+    return inbox(ws)
+
+
+def test_the_recovery_notebook_loads_the_releases_own_bootstrap_from_the_stored_zip(ws, kit):
+    volume = stored(ws, kit)
+    module = recovery.bootstrap_of(volume, kit["anchor"])
+    assert module.RECOVERY_MODES == bootstrap.RECOVERY_MODES and module.NOTEBOOK == "ops/bootstrap.py" and hasattr(module, "main")
+
+
+def test_the_recovery_notebook_finds_an_uploaded_zip_by_its_anchor_when_none_is_stored(ws, kit):
+    ready(ws, kit)  # uploaded, not stored
+    assert hasattr(recovery.bootstrap_of(inbox(ws), kit["anchor"]), "main")
+
+
+def rezip(src: Path, out: Path, edit=None, extra=()) -> Path:
+    with zipfile.ZipFile(src) as z, zipfile.ZipFile(out, "w") as w:
+        for name in z.namelist():
+            data = z.read(name)
+            w.writestr(name, edit(name, data) if edit else data)
+        for name, data in extra:
+            w.writestr(name, data)
+    return out
+
+
+def test_the_recovery_notebook_refuses_a_bootstrap_its_manifest_doesnt_list(ws, kit, tmp_path):
+    volume = tmp_path / "releases"
+    volume.mkdir()
+    rezip(kit["zip"], volume / "cap-kit-x.zip", edit=lambda n, d: d + b"\n# changed\n" if n == "ops/bootstrap.py" else d)
+    with pytest.raises(recovery.Refused, match="isn't the one its MANIFEST lists"):
+        recovery.bootstrap_of(volume, kit["anchor"])
+
+
+def test_the_recovery_notebook_refuses_a_duplicate_bootstrap_entry(ws, kit, tmp_path):
+    volume = tmp_path / "releases"
+    volume.mkdir()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # zipfile warns of the duplicate name
+        rezip(kit["zip"], volume / "cap-kit-x.zip", extra=[("ops/bootstrap.py", b"print('another')\n")])
+    with pytest.raises(recovery.Refused, match="don't list ops/bootstrap.py exactly once"):
+        recovery.bootstrap_of(volume, kit["anchor"])
+
+
+@pytest.mark.parametrize("second", ["the same line", "another hash"])
+def test_the_recovery_notebook_refuses_a_manifest_that_lists_bootstrap_on_two_lines(ws, kit, tmp_path, second):
+    """The anchor vouches for MANIFEST as it is, so a release built with ops/bootstrap.py on two lines hashes to its own anchor: two
+    lines are refused even when both name the same bytes."""
+    volume = tmp_path / "releases"
+    volume.mkdir()
+    with zipfile.ZipFile(kit["zip"]) as z:
+        manifest = z.read(recovery.MANIFEST).decode()
+    line = next(x for x in manifest.splitlines() if x.endswith(" " + recovery.BOOTSTRAP))
+    mode, sha, path = line.split(" ", 2)
+    extra = line if second == "the same line" else f"{mode} {'0' * 64} {path}"
+    doubled = (manifest.rstrip("\n") + "\n" + extra + "\n").encode()
+    rezip(kit["zip"], volume / "cap-kit-x.zip", edit=lambda n, d: doubled if n == recovery.MANIFEST else d)
+    with pytest.raises(recovery.Refused, match="don't list ops/bootstrap.py exactly once"):
+        recovery.bootstrap_of(volume, hashlib.sha256(doubled).hexdigest())
+
+
+def test_the_recovery_notebook_loads_nothing_for_another_anchor_a_link_or_a_bad_anchor(ws, kit, tmp_path):
+    volume = tmp_path / "releases"
+    volume.mkdir()
+    shutil.copy(kit["zip"], tmp_path / "elsewhere.zip")
+    (volume / "linked.zip").symlink_to(tmp_path / "elsewhere.zip")
+    with pytest.raises(recovery.Refused, match="no zip in"):
+        recovery.bootstrap_of(volume, kit["anchor"])  # only a link to it: never read
+    shutil.copy(kit["zip"], volume / "cap-kit-x.zip")
+    with pytest.raises(recovery.Refused, match="no zip in"):
+        recovery.bootstrap_of(volume, "f" * 64)
+    with pytest.raises(recovery.Refused, match="64 lowercase hex"):
+        recovery.bootstrap_of(volume, kit["anchor"][:12])
+
+
+class Exited(Exception):
+    pass
+
+
+def run_cells(path: Path, dbutils, client, volumes: Path) -> tuple[list[list[str]], dict, list[list[tuple]]]:
+    """A notebook's cells run in order in one namespace, as Run all does, with the widgets made by each cell recorded. Returns the
+    widgets each cell made for the first time, the exit value, and each cell's widget calls."""
+    import databricks.sdk
+
+    cells = path.read_text().split("# COMMAND ----------\n")
+    space = {"__name__": "notebook", "dbutils": dbutils}
+    made, before, exit_value, calls = [], set(), {}, []
+
+    def exit_(value):
+        exit_value["v"] = json.loads(value)
+        raise Exited()
+
+    dbutils.notebook = SimpleNamespace(exit=exit_, entry_point=None)
+    real = databricks.sdk.WorkspaceClient
+    databricks.sdk.WorkspaceClient = lambda: client
+    try:
+        for cell in cells:
+            if cell.lstrip().startswith("# MAGIC"):
+                made.append([])
+                calls.append([])
+                continue
+            start = len(dbutils.widgets.calls)
+            if "VOLUMES" in space:
+                space["VOLUMES"] = volumes  # the test's volumes, once the code cell defined the name
+            try:
+                exec(compile(cell, str(path), "exec"), space)
+            except Exited:
+                pass
+            now = set(dbutils.widgets.values)
+            made.append(sorted(now - before))
+            calls.append(dbutils.widgets.calls[start:])
+            before = now
+    finally:
+        databricks.sdk.WorkspaceClient = real
+    return made, exit_value.get("v", {}), calls
+
+
+def test_the_recovery_notebook_makes_every_widget_before_the_cell_that_exits_and_runs_the_releases_main(ws, kit):
+    """Clean room 4a: widgets made only inside the cell that ends with exit never reached the bar. The recovery notebook makes its two
+    first widgets in a cell of their own, the release's widgets in the loader's cell, and none in the run cell."""
+    stored(ws, kit)
+    bar = Bar()
+    bar.values.update({"release": kit["anchor"], "catalog": CATALOG, "mode": "check", "warehouse": "wh1"})  # what the person typed
+    made, out, _ = run_cells(OPS / "recovery.py", SimpleNamespace(widgets=bar), ws, ws.root)
+    code = [m for m in made if m is not None]
+    assert code[-1] == [] and set(bootstrap.MAIN_WIDGETS + bootstrap.RECOVERY_WIDGETS) <= set(bar.values)  # the exit cell made none
+    results = {r["step"]: r["result"] for r in out["rows"]}
+    assert results["notebook"] == "INFO" and out["mode"] == "check"  # no notebook path in a test: the self-check says it couldn't read
+    assert out["summary"]["status"] in ("NEEDS YOU", "DONE")
+    bar.values["mode"] = "approve"  # a recovery mode: the run cell runs the release's main as the recovery notebook
+    made, out, _ = run_cells(OPS / "recovery.py", SimpleNamespace(widgets=bar), ws, ws.root)
+    assert "is the recovery notebook's" not in out["rows"][-1]["detail"] and out["mode"] == "approve"
+
+
+def test_the_recovery_notebooks_cells_make_the_widgets_make_widgets_makes_in_its_order_before_the_exit_cell(ws, kit):
+    """The bar the person fills is the one main reads: the loader's cell makes exactly what make_widgets(recovery=True) makes (names,
+    kinds, defaults, choices, labels, order), the widgets cell's two are the same widgets as make_widgets' own, both cells come before
+    the one cell that exits, and that cell asks for nothing the cells before it didn't make."""
+    stored(ws, kit)
+    bar = Bar()
+    bar.values.update({"release": kit["anchor"], "catalog": CATALOG})
+    made, out, calls = run_cells(OPS / "recovery.py", SimpleNamespace(widgets=bar), ws, ws.root)
+    want = Bar()
+    bootstrap.make_widgets(SimpleNamespace(widgets=want), ws, recovery=True)
+    cells = (OPS / "recovery.py").read_text().split("# COMMAND ----------\n")
+    assert [i for i, c in enumerate(cells) if "notebook.exit(" in c] == [len(cells) - 1] and out["mode"] == "check"
+    first, loader, run_cell = calls[-3], calls[-2], calls[-1]
+    assert [c[1] for c in first] == ["release", "catalog"] and set(first) <= set(want.calls)
+    assert loader == want.calls and [c[1] for c in loader] == list(bootstrap.MAIN_WIDGETS + bootstrap.RECOVERY_WIDGETS)
+    assert ("dropdown", "mode", "check", tuple(bootstrap.RECOVERY_MODES), "Mode") in loader
+    assert set(bar.values) == set(bootstrap.MAIN_WIDGETS + bootstrap.RECOVERY_WIDGETS) and made[-1] == []
+    assert set(run_cell) <= set(first + loader) and not any(calls[:-3])
+
+
+def test_the_recovery_notebook_on_a_first_run_makes_its_two_widgets_and_stops_saying_why(ws):
+    bar = Bar()
+    made, out, _ = run_cells(OPS / "recovery.py", SimpleNamespace(widgets=bar), ws, ws.root)
+    assert set(bar.values) == {"release", "catalog"} and out["summary"]["status"] == "STOPPED"
+    assert "type the release's anchor in release" in out["summary"]["what"]
+
+
+def test_the_bootstrap_notebook_makes_every_widget_before_the_cell_that_exits(monkeypatch):
+    """The same rule for the main notebook: the widgets cell makes every widget main reads, so main's own call makes none."""
+    bar = Bar(OLD_BAR)
+    client = SimpleNamespace(metastores=SimpleNamespace(current=lambda: SimpleNamespace(default_catalog_name="kit_cat")))
+    import databricks.sdk
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", lambda: client)
+    exec(cell_with("LEGACY_WIDGETS:\n"), {"dbutils": SimpleNamespace(widgets=bar), "LEGACY_WIDGETS": bootstrap.LEGACY_WIDGETS})
+    exec(last_cell(2), {"dbutils": SimpleNamespace(widgets=bar), "make_widgets": bootstrap.make_widgets})
+    before = set(bar.values)
+    bootstrap.make_widgets(SimpleNamespace(widgets=bar), client)  # what main does in the exit cell
+    assert set(bar.values) == before == set(bootstrap.MAIN_WIDGETS)
+
+
+def test_the_recovery_notebook_refuses_a_catalog_that_isnt_a_name(ws):
+    bar = Bar()
+    bar.values.update({"release": "a" * 64, "catalog": "a.b"})
+    with pytest.raises(recovery.Refused, match="letters, digits and underscores"):
+        recovery.load(SimpleNamespace(widgets=bar), ws, ws.root)
+
+
+def test_the_recovery_notebook_checks_itself_against_ops_recovery_py(ws, kit):
+    stored(ws, kit)
+    bar = Bar()
+    bar.values.update({"release": kit["anchor"], "catalog": CATALOG, "mode": "check", "warehouse": "wh1"})
+    module = recovery.load(SimpleNamespace(widgets=bar), ws, ws.root)
+    own = (kit["release"] / bootstrap.RECOVERY_NOTEBOOK).read_text()
+    out = module.main(SimpleNamespace(widgets=bar), ws, volumes=ws.root, own_source=lambda: own, recovery=True)
+    assert next(r for r in out["rows"] if r["step"] == "notebook")["detail"].endswith("ops/recovery.py")
+    out = module.main(SimpleNamespace(widgets=bar), ws, volumes=ws.root, own_source=lambda: notebook(kit), recovery=True)
+    assert out["rows"][-1]["result"] == "STOP" and "isn't this release's ops/recovery.py" in out["rows"][-1]["detail"]
+
+
+# -- no dead ends: the main notebook never sends a person to a mode or widget it doesn't have -------------------------------------
+
+RECOVERY_ONLY_FUNCTIONS = {"reopen", "remove", "approve", "apply", "approvals_table", "repin", "removed", "ended_removal", "removal_ready"}
+DEAD_ENDS = [re.compile(r"\bmode (prepare|reopen|remove|approve|apply|approvals-table|repin)\b"),
+             re.compile(r"\b(run|with) (prepare|reopen|remove|approve|apply|approvals-table|repin)\b"),
+             re.compile(r"\b(prepare|reopen|remove|approvals-table|repin) again\b"),
+             re.compile(r"\b(account|adopt|change|plan_run) widget\b"), re.compile(r"\bin (account|adopt)\b")]
+
+
+def printed_texts(path: Path) -> list[tuple[str, int, str]]:
+    """Every string literal the notebook can print, with the function it's in: docstrings and comments left out, f-strings and adjacent
+    literals joined (an f-string's fields as {})."""
+    import ast
+
+    def text(node) -> str:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.JoinedStr):
+            return "".join(v.value if isinstance(v, ast.Constant) else "{}" for v in node.values)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return text(node.left) + text(node.right)
+        return ""
+
+    found = []
+
+    def walk(function: str, node) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.FunctionDef):
+                walk(child.name, child)
+            elif isinstance(child, ast.Expr) and isinstance(child.value, ast.Constant):
+                continue  # a docstring
+            elif isinstance(child, (ast.Constant, ast.JoinedStr, ast.BinOp)) and text(child):
+                found.append((function, child.lineno, text(child)))
+            else:
+                walk(function, child)
+
+    walk("<module>", ast.parse(path.read_text()))
+    return found
+
+
+def test_the_main_notebook_never_names_a_mode_or_widget_it_doesnt_have_unless_it_names_the_recovery_notebook():
+    dead = [(f, line, s) for f, line, s in printed_texts(OPS / "bootstrap.py") if f not in RECOVERY_ONLY_FUNCTIONS and "recovery" not in s
+            and any(p.search(s) for p in DEAD_ENDS)]
+    assert dead == []
+
+
+def test_the_dead_end_scan_finds_one():
+    """The scan itself: each kind of dead end it refuses, and the words that pass."""
+    for bad in ("Run with mode prepare.", "type it in the adopt widget", "then run reopen", "run approvals-table again", "use it with approve"):
+        assert any(p.search(bad) for p in DEAD_ENDS), bad
+    for fine in ("run install again", "run it again", "set mode = upgrade", "the recovery notebook's prepare"):
+        assert "recovery" in fine or not any(p.search(fine) for p in DEAD_ENDS), fine
+
+
+def test_the_first_cell_says_why_it_needs_an_admin_and_the_docs_say_the_same():
+    why = "does only the steps that need a workspace, metastore or account admin"
+    assert why in (OPS / "bootstrap.py").read_text().split("# COMMAND ----------\n")[0]
+    for doc in ("docs/quickstart.md", "docs/admin-playbook.md"):
+        assert why in (REPO / doc).read_text().replace("\n", " "), doc
