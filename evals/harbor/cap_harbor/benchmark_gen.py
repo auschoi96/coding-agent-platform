@@ -367,7 +367,7 @@ def scan_generation_run(
 
     remaining = []
     exempted: list[dict[str, Any]] = []
-    for finding, (c_rule, c_sev, c_step, c_tool, tc, arguments, raw, text, c_idx) in zip(findings, correlated):
+    for finding, (c_rule, c_sev, c_step, c_tool, tc, arguments, raw, text, c_idx) in zip(findings, correlated, strict=True):
         if (c_rule, c_sev, c_step, c_tool) != (
             finding.get("rule"), finding.get("severity"), finding.get("step_id"), finding.get("tool"),
         ):

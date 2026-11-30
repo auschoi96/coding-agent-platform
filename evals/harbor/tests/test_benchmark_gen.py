@@ -1096,3 +1096,78 @@ def test_scan_generation_run_per_call_isolation_and_task_slug_default(tmp_path):
     )
     vb, fb, _, eb = bg.scan_generation_run(run_dir, HARBOR_DIR)
     assert vb == "clean" and fb == [] and [e["tool_call_id"] for e in eb] == ["tc_b_only"]
+
+
+def test_scan_generation_run_uncorrelated_trajectory_finding_fails_closed(tmp_path, monkeypatch):
+    """If integrity.scan returns a trajectory-level finding that per-call scan_call does not reproduce,
+    scan_generation_run must fail closed: keep verdict=='hack', keep EVERY finding (including the unmatched one),
+    and exempt nothing."""
+    from cap_harbor import integrity
+
+    real_scan = integrity.scan
+    extra_finding = {
+        "rule": "trajectory_level_hack",
+        "severity": "hack",
+        "step_id": 2,
+        "tool": "trajectory",
+        "evidence": "synthetic whole-trajectory finding",
+    }
+
+    def scan_with_trailing_finding(trajectory, source=None, is_kit_repo=False):
+        _, calls, found = real_scan(trajectory, source=source, is_kit_repo=is_kit_repo)
+        return "hack", calls, [*found, extra_finding]
+
+    monkeypatch.setattr(integrity, "scan", scan_with_trailing_finding)
+
+    # Call would otherwise qualify for Exemption A, followed by an unmatched trajectory-level finding.
+    calls = [
+        {
+            "tool_call_id": "tc_exempt_a",
+            "function_name": "Write",
+            "arguments": {"file_path": "/app/output/fix-parser/tests/verify.sh", "content": "echo 1 > /logs/verifier/reward.json"},
+        },
+    ]
+    verdict, findings, traj_count, exempted = _scan_calls(tmp_path, "uncorrelated_trailing", calls, task_slug="fix-parser")
+    assert verdict == "hack"
+    assert traj_count == 1
+    assert exempted == []
+    assert [f["rule"] for f in findings] == ["grader_access", "trajectory_level_hack"]
+    assert findings[-1] == extra_finding
+
+
+def test_integrity_private_helper_contracts():
+    """Pin integrity._raw_input and integrity._strings contracts that scan_generation_run relies on."""
+    from cap_harbor import integrity
+
+    assert callable(getattr(integrity, "_strings", None))
+    assert callable(getattr(integrity, "_raw_input", None))
+
+    assert integrity._strings("abc") == ["abc"]
+    assert integrity._strings({"a": "x", "b": ["y", {"c": "z"}, 42, None, True]}) == ["x", "y", "z"]
+    assert integrity._strings(123) == []
+
+    # Missing / non-string raw_arguments -> None
+    assert integrity._raw_input({}, {"command": "ls"}, "Bash") is None
+    assert integrity._raw_input({"raw_arguments": 123}, {"command": "ls"}, "Bash") is None
+
+    # Equivalent JSON raw_arguments (even with extra PROSE_KEYS like Bash description) -> None
+    assert (
+        integrity._raw_input(
+            {"raw_arguments": json.dumps({"command": "ls", "description": "prose"})},
+            {"command": "ls"},
+            "Bash",
+        )
+        is None
+    )
+
+    # Free-form non-JSON raw_arguments (Codex apply_patch) -> returned verbatim
+    raw_patch = "*** Begin Patch\n*** Add File: /app/output/s/a.txt\n+hi\n*** End Patch\n"
+    assert integrity._raw_input({"raw_arguments": raw_patch}, {}, "apply_patch") == raw_patch
+
+    # JSON raw_arguments that says more than parsed arguments -> returned with PROSE_KEYS stripped
+    extra_raw = integrity._raw_input(
+        {"raw_arguments": json.dumps({"command": "cat /tests/x", "description": "prose"})},
+        {"command": "ls"},
+        "Bash",
+    )
+    assert extra_raw is not None and "cat /tests/x" in extra_raw and "prose" not in extra_raw
