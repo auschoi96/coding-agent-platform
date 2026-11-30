@@ -294,8 +294,16 @@ export function ThemeToggle() {
   );
 }
 
-export function Loading({ rows = 3, warming = false }: { rows?: number; warming?: boolean }) {
-  const label = warming ? 'Warming the SQL warehouse…' : 'Loading…';
+export function Loading({
+  rows = 3,
+  warming = false,
+  loadingMessage,
+}: {
+  rows?: number;
+  warming?: boolean;
+  loadingMessage?: string;
+}) {
+  const label = loadingMessage ?? (warming ? 'Warming the SQL warehouse…' : 'Loading…');
   return (
     <div className="space-y-2.5" role="status" aria-live="polite" aria-label={label}>
       <div className="flex items-center gap-2 text-xs text-muted-foreground transition-colors duration-300">
@@ -344,6 +352,7 @@ export function DataState<T>({
   data,
   loading,
   warming = false,
+  loadingMessage,
   error,
   nextAction,
   empty,
@@ -354,6 +363,7 @@ export function DataState<T>({
   data: T[] | null | undefined;
   loading: boolean;
   warming?: boolean;
+  loadingMessage?: string;
   error: string | null;
   nextAction?: string | null;
   empty: string;
@@ -362,7 +372,7 @@ export function DataState<T>({
   children: (rows: T[]) => ReactNode;
 }) {
   if (error) return <Failed error={error} nextAction={nextAction} hint={hint} />;
-  if (loading || !data) return <Loading rows={rows} warming={warming} />;
+  if (loading || !data) return <Loading rows={rows} warming={warming} loadingMessage={loadingMessage} />;
   if (data.length === 0) return <Nothing title={empty} />;
   return <>{children(data)}</>;
 }

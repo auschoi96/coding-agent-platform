@@ -135,6 +135,7 @@ export function FleetPage() {
           data={sessions.data}
           loading={sessions.loading}
           warming={sessions.warming}
+          loadingMessage="Reading 7 days of sessions. The first load can take up to 30 seconds."
           error={sessions.error}
           empty="No agent session in the last 7 days."
         >
