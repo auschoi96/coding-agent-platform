@@ -1,0 +1,323 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { BROKER_MAX_TOKENS, LoopbackBroker, normalizeGatewayOrigin, type BrokerFetch } from './broker';
+
+function jsonResponse(payload: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json', ...headers },
+  });
+}
+
+describe('LoopbackBroker', () => {
+  let broker: LoopbackBroker;
+  let capturedCalls: Array<{ url: string; init: RequestInit }>;
+  let mockFetch: BrokerFetch;
+
+  beforeEach(async () => {
+    capturedCalls = [];
+    mockFetch = vi.fn((url: string, init: RequestInit) => {
+      capturedCalls.push({ url, init });
+      return Promise.resolve(
+        jsonResponse({ id: 'msg_test', type: 'message', content: [{ type: 'text', text: 'ok' }] })
+      );
+    });
+    broker = new LoopbackBroker({ upstreamFetch: mockFetch });
+    await broker.start();
+  });
+
+  afterEach(async () => {
+    await broker.stop();
+  });
+
+  it('rejects missing or wrong broker key with 401 and never calls upstream', async () => {
+    const turn = broker.registerTurn({
+      oboToken: 'dapi_real_obo_secret_123456',
+      host: 'dbc-test.cloud.databricks.com',
+      model: 'prod_cat.cap_gateway.cap_assistant',
+    });
+
+    const missing = await fetch(`${turn.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'claude-opus-4-8', max_tokens: 100, messages: [] }),
+    });
+    expect(missing.status).toBe(401);
+
+    const wrongBearer = await fetch(`${turn.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: 'Bearer 0000000000000000000000000000000000000000000000000000000000000000',
+      },
+      body: JSON.stringify({ model: 'claude-opus-4-8', max_tokens: 100, messages: [] }),
+    });
+    expect(wrongBearer.status).toBe(401);
+
+    const wrongApiKey = await fetch(`${turn.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': 'not-a-valid-key',
+      },
+      body: JSON.stringify({ model: 'claude-opus-4-8', max_tokens: 100, messages: [] }),
+    });
+    expect(wrongApiKey.status).toBe(401);
+    expect(capturedCalls).toHaveLength(0);
+    turn.revoke();
+  });
+
+  it('rejects non-messages paths and non-POST methods with 404', async () => {
+    const turn = broker.registerTurn({
+      oboToken: 'dapi_real_obo_secret_123456',
+      host: 'dbc-test.cloud.databricks.com',
+      model: 'prod_cat.cap_gateway.cap_assistant',
+    });
+    const rootOrigin = `http://127.0.0.1:${broker.listenPort}`;
+
+    const badPaths = [
+      { method: 'POST', url: `${rootOrigin}/api/2.0/clusters/list` },
+      { method: 'POST', url: `${turn.baseUrl}/v1/complete` },
+      { method: 'POST', url: `${turn.baseUrl}/v1/models` },
+      { method: 'GET', url: `${turn.baseUrl}/v1/messages` },
+      { method: 'DELETE', url: `${turn.baseUrl}/v1/messages` },
+    ];
+
+    for (const req of badPaths) {
+      const res = await fetch(req.url, {
+        method: req.method,
+        headers: {
+          authorization: `Bearer ${turn.brokerKey}`,
+          'content-type': 'application/json',
+        },
+        body: req.method === 'POST' ? '{}' : undefined,
+      });
+      expect(res.status).toBe(404);
+    }
+    expect(capturedCalls).toHaveLength(0);
+    turn.revoke();
+  });
+
+  it('force-overwrites body.model, caps max_tokens <= 4096, and attaches real OBO token only outbound', async () => {
+    const oboToken = 'dapi_super_secret_obo_token_99999';
+    const pinnedModel = 'prod_cat.cap_gateway.cap_assistant';
+
+    await broker.withTurn(
+      {
+        oboToken,
+        host: 'https://dbc-test.cloud.databricks.com/',
+        model: pinnedModel,
+      },
+      async (turn) => {
+        expect(turn.brokerKey).toMatch(/^[0-9a-f]{64}$/);
+        expect(turn.brokerKey).not.toBe(oboToken);
+
+        const res = await fetch(`${turn.baseUrl}/v1/messages`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-api-key': turn.brokerKey,
+            'anthropic-version': '2023-06-01',
+          },
+          body: JSON.stringify({
+            model: 'system.ai.claude-opus-4-8',
+            max_tokens: 99_999,
+            messages: [{ role: 'user', content: 'hi' }],
+          }),
+        });
+        expect(res.status).toBe(200);
+        expect(capturedCalls).toHaveLength(1);
+
+        const call = capturedCalls[0];
+        expect(call.url).toBe('https://dbc-test.cloud.databricks.com/ai-gateway/anthropic/v1/messages');
+        const headers = call.init.headers as Record<string, string>;
+        expect(headers.authorization).toBe(`Bearer ${oboToken}`);
+        expect(headers['x-api-key']).toBeUndefined();
+        expect(JSON.stringify(headers)).not.toContain(turn.brokerKey);
+
+        const forwardedBody = JSON.parse(typeof call.init.body === 'string' ? call.init.body : '') as Record<
+          string,
+          unknown
+        >;
+        expect(forwardedBody.model).toBe(pinnedModel);
+        expect(forwardedBody.max_tokens).toBe(BROKER_MAX_TOKENS);
+      }
+    );
+
+    // Key must be wiped in finally.
+    expect(broker.activeSessionCount()).toBe(0);
+  });
+
+  it('preserves valid max_tokens <= 4096 and supports count_tokens route via Bearer auth', async () => {
+    await broker.withTurn(
+      {
+        oboToken: 'dapi_obo_token_abcdef1234',
+        host: 'dbc-test.cloud.databricks.com',
+        model: 'prod_cat.cap_gateway.cap_assistant',
+      },
+      async (turn) => {
+        const resMsg = await fetch(`${turn.baseUrl}/v1/messages`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${turn.brokerKey}`,
+          },
+          body: JSON.stringify({
+            model: 'other-model',
+            max_tokens: 512,
+            messages: [{ role: 'user', content: 'hello' }],
+          }),
+        });
+        expect(resMsg.status).toBe(200);
+        const rawBody1 = capturedCalls[0].init.body;
+        const body1 = JSON.parse(typeof rawBody1 === 'string' ? rawBody1 : '') as Record<string, unknown>;
+        expect(body1.max_tokens).toBe(512);
+        expect(body1.model).toBe('prod_cat.cap_gateway.cap_assistant');
+
+        const resCount = await fetch(`${turn.baseUrl}/v1/messages/count_tokens`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${turn.brokerKey}`,
+          },
+          body: JSON.stringify({
+            model: 'other-model',
+            messages: [{ role: 'user', content: 'count me' }],
+          }),
+        });
+        expect(resCount.status).toBe(200);
+        expect(capturedCalls[1].url).toBe(
+          'https://dbc-test.cloud.databricks.com/ai-gateway/anthropic/v1/messages/count_tokens'
+        );
+        const rawBody2 = capturedCalls[1].init.body;
+        const body2 = JSON.parse(typeof rawBody2 === 'string' ? rawBody2 : '') as Record<string, unknown>;
+        expect(body2.model).toBe('prod_cat.cap_gateway.cap_assistant');
+      }
+    );
+  });
+
+  it('wipes brokerKey immediately after turn completes or aborts', async () => {
+    let leakedKey = '';
+    let leakedUrl = '';
+    await broker.withTurn(
+      {
+        oboToken: 'dapi_obo_token_abcdef1234',
+        host: 'dbc-test.cloud.databricks.com',
+        model: 'prod_cat.cap_gateway.cap_assistant',
+      },
+      (turn) => {
+        leakedKey = turn.brokerKey;
+        leakedUrl = turn.baseUrl;
+        expect(broker.activeSessionCount()).toBe(1);
+        return Promise.resolve();
+      }
+    );
+    expect(broker.activeSessionCount()).toBe(0);
+
+    const afterRes = await fetch(`${leakedUrl}/v1/messages`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${leakedKey}`,
+      },
+      body: JSON.stringify({ model: 'x', messages: [] }),
+    });
+    expect(afterRes.status).toBe(401);
+
+    // AbortSignal revocation
+    const ac = new AbortController();
+    const turn2 = broker.registerTurn({
+      oboToken: 'dapi_obo_token_abcdef1234',
+      host: 'dbc-test.cloud.databricks.com',
+      model: 'prod_cat.cap_gateway.cap_assistant',
+      signal: ac.signal,
+    });
+    expect(broker.activeSessionCount()).toBe(1);
+    ac.abort();
+    expect(broker.activeSessionCount()).toBe(0);
+
+    const afterAbort = await fetch(`${turn2.baseUrl}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${turn2.brokerKey}` },
+      body: JSON.stringify({ model: 'x', messages: [] }),
+    });
+    expect(afterAbort.status).toBe(401);
+  });
+
+  it('streams SSE chunks and redacts secrets on upstream errors', async () => {
+    const streamBroker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('event: content_block_delta\ndata: {"text":"hello"}\n\n'));
+            controller.enqueue(encoder.encode('event: message_stop\ndata: {}\n\n'));
+            controller.close();
+          },
+        });
+        return Promise.resolve(
+          new Response(stream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        );
+      }),
+    });
+    await streamBroker.start();
+    try {
+      await streamBroker.withTurn(
+        {
+          oboToken: 'dapi_secret_token_stream_1234',
+          host: 'dbc-test.cloud.databricks.com',
+          model: 'prod_cat.cap_gateway.cap_assistant',
+        },
+        async (turn) => {
+          const res = await fetch(`${turn.baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+            body: JSON.stringify({ model: 'x', messages: [] }),
+          });
+          expect(res.status).toBe(200);
+          expect(res.headers.get('content-type')).toContain('text/event-stream');
+          const text = await res.text();
+          expect(text).toContain('content_block_delta');
+          expect(text).toContain('message_stop');
+        }
+      );
+    } finally {
+      await streamBroker.stop();
+    }
+
+    const errBroker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() => Promise.reject(new Error('upstream failed with Bearer dapi_secret_leak_999999'))),
+    });
+    await errBroker.start();
+    try {
+      await errBroker.withTurn(
+        {
+          oboToken: 'dapi_secret_leak_999999',
+          host: 'dbc-test.cloud.databricks.com',
+          model: 'prod_cat.cap_gateway.cap_assistant',
+        },
+        async (turn) => {
+          const res = await fetch(`${turn.baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+            body: JSON.stringify({ model: 'x', messages: [] }),
+          });
+          expect(res.status).toBe(502);
+          const body = await res.text();
+          expect(body).not.toContain('dapi_secret_leak_999999');
+          expect(body).toContain('[REDACTED]');
+        }
+      );
+    } finally {
+      await errBroker.stop();
+    }
+  });
+
+  it('rejects non-HTTPS upstream hosts and embedded credentials', () => {
+    expect(() => normalizeGatewayOrigin('http://insecure.example.com')).toThrow(/https:/);
+    expect(() => normalizeGatewayOrigin('https://user:pass@dbc.cloud.databricks.com')).toThrow(/credentials/);
+    expect(normalizeGatewayOrigin('dbc-test.cloud.databricks.com/')).toBe('https://dbc-test.cloud.databricks.com');
+  });
+});
