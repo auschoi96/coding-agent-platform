@@ -131,6 +131,7 @@ export class LoopbackBroker {
   private readonly maxBodyBytes: number;
   private server: Server | null = null;
   private port: number | null = null;
+  private boundAddress: string | null = null;
 
   constructor(options: LoopbackBrokerOptions = {}) {
     this.upstreamFetch = options.upstreamFetch ?? ((input, init) => globalThis.fetch(input, init));
@@ -157,6 +158,7 @@ export class LoopbackBroker {
       throw new Error('Failed to bind loopback broker to 127.0.0.1:0');
     }
     this.port = addr.port;
+    this.boundAddress = addr.address;
     this.server = srv;
   }
 
@@ -165,6 +167,7 @@ export class LoopbackBroker {
     const srv = this.server;
     this.server = null;
     this.port = null;
+    this.boundAddress = null;
     if (!srv) return;
     await new Promise<void>((resolve) => {
       srv.close(() => resolve());
@@ -180,6 +183,10 @@ export class LoopbackBroker {
 
   get listenPort(): number | null {
     return this.port;
+  }
+
+  get listenAddress(): string | null {
+    return this.boundAddress;
   }
 
   activeSessionCount(): number {

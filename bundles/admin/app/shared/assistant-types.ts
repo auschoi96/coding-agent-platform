@@ -7,7 +7,7 @@ export interface AssistantPageContext {
   runId?: string | null;
 }
 
-export type AssistantDraftAction = 'adopt' | 'promote_baseline' | 'set_model_service_users';
+export type AssistantDraftAction = 'adopt' | 'promote_baseline';
 
 export interface PendingDraftProposal {
   proposalToken: string;

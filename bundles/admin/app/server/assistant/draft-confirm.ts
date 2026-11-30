@@ -15,11 +15,7 @@ export const DRAFT_EXPIRED_ERROR = 'Draft confirmation expired — ask the assis
 export const DRAFT_REPLAY_ERROR = 'Draft confirmation was already used — ask the assistant to propose it again';
 export const DRAFT_USER_MISMATCH_ERROR = 'Draft confirmation belongs to a different signed-in user';
 
-const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
-  'adopt',
-  'promote_baseline',
-  'set_model_service_users',
-]);
+const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>(['adopt', 'promote_baseline']);
 
 export interface SignDraftProposalInput {
   userId: string;
@@ -44,6 +40,15 @@ export interface VerifiedDraftProposal {
 
 export type VerifyDraftProposalResult =
   | { ok: true; proposal: VerifiedDraftProposal }
+  | { ok: false; status: 400 | 403 | 409 | 410; error: string };
+
+export type BeginDraftConfirmResult =
+  | {
+      ok: true;
+      proposal: VerifiedDraftProposal;
+      commit: () => void;
+      release: () => void;
+    }
   | { ok: false; status: 400 | 403 | 409 | 410; error: string };
 
 interface SignedPayload {
@@ -100,6 +105,7 @@ export class DraftConfirmStore {
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly consumedNonces = new Map<string, number>();
+  private readonly inFlightNonces = new Set<string>();
 
   constructor(options: DraftConfirmStoreOptions = {}) {
     this.secret = options.secret ? Buffer.from(options.secret) : randomBytes(32);
@@ -139,11 +145,11 @@ export class DraftConfirmStore {
     };
   }
 
-  verifyDraftProposal(
+  beginDraftConfirm(
     proposalToken: string,
     expectedUserId: string,
     expectedSessionId?: string
-  ): VerifyDraftProposalResult {
+  ): BeginDraftConfirmResult {
     this.pruneConsumedNonces();
     if (typeof proposalToken !== 'string' || !proposalToken.includes('.')) {
       return { ok: false, status: 400, error: 'Invalid draft confirmation token' };
@@ -187,9 +193,26 @@ export class DraftConfirmStore {
     if (this.consumedNonces.has(payload.nonce)) {
       return { ok: false, status: 409, error: DRAFT_REPLAY_ERROR };
     }
+    if (this.inFlightNonces.has(payload.nonce)) {
+      return { ok: false, status: 409, error: DRAFT_REPLAY_ERROR };
+    }
 
-    // Consume nonce on successful verification so the proposal cannot be replayed.
-    this.consumedNonces.set(payload.nonce, expiresMs);
+    // Reserve nonce while launch is in flight so concurrent confirms cannot double-launch.
+    this.inFlightNonces.add(payload.nonce);
+    let settled = false;
+
+    const commit = () => {
+      if (settled) return;
+      settled = true;
+      this.inFlightNonces.delete(payload.nonce);
+      this.consumedNonces.set(payload.nonce, expiresMs);
+    };
+
+    const release = () => {
+      if (settled) return;
+      settled = true;
+      this.inFlightNonces.delete(payload.nonce);
+    };
 
     return {
       ok: true,
@@ -203,7 +226,22 @@ export class DraftConfirmStore {
         params: payload.params,
         expiresAt: payload.expiresAt,
       },
+      commit,
+      release,
     };
+  }
+
+  verifyDraftProposal(
+    proposalToken: string,
+    expectedUserId: string,
+    expectedSessionId?: string
+  ): VerifyDraftProposalResult {
+    const started = this.beginDraftConfirm(proposalToken, expectedUserId, expectedSessionId);
+    if (!started.ok) {
+      return started;
+    }
+    started.commit();
+    return { ok: true, proposal: started.proposal };
   }
 
   private pruneConsumedNonces(): void {

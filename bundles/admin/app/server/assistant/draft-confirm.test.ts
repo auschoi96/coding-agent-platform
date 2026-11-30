@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DRAFT_EXPIRED_ERROR, DRAFT_PROPOSAL_TTL_MS, DraftConfirmStore } from './draft-confirm';
+import { DRAFT_EXPIRED_ERROR, DRAFT_PROPOSAL_TTL_MS, DRAFT_REPLAY_ERROR, DraftConfirmStore } from './draft-confirm';
 
 describe('DraftConfirmStore (ephemeral HMAC-SHA256 & replay protection)', () => {
   it('verifies a valid proposal exactly once and rejects replay', () => {
@@ -43,11 +43,11 @@ describe('DraftConfirmStore (ephemeral HMAC-SHA256 & replay protection)', () => 
     const proposal = store.signDraftProposal({
       userId: 'alice@example.com',
       sessionId: 'sess-1',
-      action: 'set_model_service_users',
-      changeId: 'chg-access-1',
-      summary: 'Update model_service_users',
-      touchesAccess: true,
-      params: { principals: ['devs-group'] },
+      action: 'promote_baseline',
+      changeId: 'chg-promote-1',
+      summary: 'Promote baseline run',
+      touchesAccess: false,
+      params: { runId: 'job-123', acceptedOn: '2026-11-30', reason: 'clean pass' },
     });
 
     const wrongUser = store.verifyDraftProposal(proposal.proposalToken, 'bob@example.com', 'sess-1');
@@ -143,5 +143,45 @@ describe('DraftConfirmStore (ephemeral HMAC-SHA256 & replay protection)', () => 
     if (!malformed.ok) {
       expect(malformed.status).toBe(400);
     }
+  });
+
+  it('tracks in-flight confirms: blocks concurrent replay, releases on failure, and consumes on commit', () => {
+    const store = new DraftConfirmStore();
+    const proposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-1',
+      action: 'adopt',
+      changeId: 'chg-inflight',
+      summary: 'Adopt task',
+      touchesAccess: false,
+      params: { primaryExampleId: 'ex-1', genId: 'gen-1' },
+    });
+
+    const first = store.beginDraftConfirm(proposal.proposalToken, 'alice@example.com');
+    expect(first.ok).toBe(true);
+    if (!first.ok) throw new Error('expected ok');
+
+    // Concurrent confirm while first is in flight is refused with 409.
+    const concurrent = store.beginDraftConfirm(proposal.proposalToken, 'alice@example.com');
+    expect(concurrent).toEqual({
+      ok: false,
+      status: 409,
+      error: DRAFT_REPLAY_ERROR,
+    });
+
+    // Release on transient failure lets a retry succeed.
+    first.release();
+    const retry = store.beginDraftConfirm(proposal.proposalToken, 'alice@example.com');
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) throw new Error('expected retry ok');
+
+    // Commit permanently consumes the nonce.
+    retry.commit();
+    const afterCommit = store.beginDraftConfirm(proposal.proposalToken, 'alice@example.com');
+    expect(afterCommit).toEqual({
+      ok: false,
+      status: 409,
+      error: DRAFT_REPLAY_ERROR,
+    });
   });
 });

@@ -320,4 +320,17 @@ describe('LoopbackBroker', () => {
     expect(() => normalizeGatewayOrigin('https://user:pass@dbc.cloud.databricks.com')).toThrow(/credentials/);
     expect(normalizeGatewayOrigin('dbc-test.cloud.databricks.com/')).toBe('https://dbc-test.cloud.databricks.com');
   });
+
+  it('binds exclusively to loopback 127.0.0.1 and never 0.0.0.0', async () => {
+    const b = new LoopbackBroker();
+    expect(b.listenAddress).toBeNull();
+    await b.start();
+    try {
+      expect(b.listenAddress).toBe('127.0.0.1');
+      expect(b.listenPort).toBeGreaterThan(0);
+    } finally {
+      await b.stop();
+    }
+    expect(b.listenAddress).toBeNull();
+  });
 });

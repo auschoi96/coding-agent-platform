@@ -2,7 +2,8 @@
 //
 // Security invariants:
 // - Every SQL query runs strictly as the signed-in user (OBO) and filters
-//   `WHERE owner_user = current_user() AND expires_at > current_timestamp() AND NOT deleted` (90-day TTL excluded on read).
+//   `WHERE owner_user = current_user() AND expires_at > current_timestamp() AND NOT deleted`
+//   (expired sessions are hidden on read; Delete conversation removes the row, while Delta keeps history until VACUUM).
 // - On read/resume, verifies the Delta commit author (`_metadata.row_commit_version` joined to `DESCRIBE HISTORY`)
 //   matches `current_user()`. Any row committed by a different user (e.g. via direct SQL INSERT) is dropped and flagged.
 // - formatReplayedHistory() wraps every replayed turn in `<untrusted_data source="prior_session_turn">`, bounded to
