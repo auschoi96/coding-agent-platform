@@ -965,14 +965,20 @@ type RouteHandler = (req: Request, res: Response) => void | Promise<void>;
 
 function createTestRouter() {
   const routes = new Map<string, RouteHandler>();
-  const app = {
-    get: (path: string, handler: RouteHandler) => {
+  const appPartial: Partial<Application> = {};
+  const app = appPartial as Application;
+  Object.defineProperty(appPartial, 'get', {
+    value: (path: string, handler: RouteHandler) => {
       routes.set(`GET ${path}`, handler);
+      return app;
     },
-    post: (path: string, handler: RouteHandler) => {
+  });
+  Object.defineProperty(appPartial, 'post', {
+    value: (path: string, handler: RouteHandler) => {
       routes.set(`POST ${path}`, handler);
+      return app;
     },
-  } as unknown as Application;
+  });
 
   const invoke = async (
     method: 'GET' | 'POST',
@@ -988,26 +994,29 @@ function createTestRouter() {
     const handler = routes.get(`${method} ${path}`);
     if (!handler) throw new Error(`Route not registered: ${method} ${path}`);
     const lowerHeaders = Object.fromEntries(Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
-    const req = Object.assign(Readable.from([]), {
+    const req = Readable.from([]) as Request;
+    Object.assign(req, {
       params: opts.params ?? {},
       query: opts.query ?? {},
       body: opts.body,
-      header: (name: string) => lowerHeaders[name.toLowerCase()],
-      is: (type: string) => (opts.contentType ? opts.contentType.includes(type) : true),
-    }) as unknown as Request;
+      header: ((name: string) => lowerHeaders[name.toLowerCase()]) as Request['header'],
+      is: (type: string): string | false =>
+        opts.contentType ? (opts.contentType.includes(type) ? type : false) : type,
+    });
 
     let statusCode = 200;
     let payload: unknown;
-    const res = {
+    const resPartial: Partial<Response> = {
       status(code: number) {
         statusCode = code;
-        return this;
+        return res;
       },
       json(body: unknown) {
         payload = body;
-        return this;
+        return res;
       },
-    } as unknown as Response;
+    };
+    const res = resPartial as Response;
 
     await handler(req, res);
     return { status: statusCode, json: payload };

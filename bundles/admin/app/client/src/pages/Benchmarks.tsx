@@ -1295,6 +1295,11 @@ export function BenchmarksPage() {
               </label>
             </div>
 
+            <p className="text-xs text-muted-foreground">
+              Note: <code>R=&quot;/path/to/verified-release&quot;</code> in the shell command snippet below is a
+              placeholder that you must replace with the local path to your unpacked verified release folder.
+            </p>
+
             <div className="relative rounded-lg border border-border bg-muted/40 p-3.5">
               <div className="flex items-center justify-between mb-2">
                 <span className="text-xs font-medium text-muted-foreground">
