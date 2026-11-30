@@ -8,11 +8,13 @@
 // It decides nothing a run doesn't check again: the plan run printed the release's own verdict on its envelope (the card), and
 // cap-deploy's apply reads the approval, its author and its envelope again as cap-ci. change-binding.ts holds the binding the Approve
 // button carries: the plan run and envelope hash shown, re-read before the insert.
-import { getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
 import {
   bindingProblem,
   bindPlanRun,
+  isApproverRefusal,
+  isValidChangeId,
+  nextActionForReason,
   requestProblem,
   runParams,
   runState,
@@ -21,7 +23,16 @@ import {
   type ApprovalRow,
   type Bound,
 } from './change-binding';
-import { decodeExport, errorMessage, type KitEnv } from './kit';
+import {
+  PLAIN_CATALOG_RE,
+  classifyDatabricksError,
+  databricksRequest,
+  nextActionForPermission,
+  readInstallRecord,
+  runSqlStatement,
+  type AsUser,
+} from './install-record';
+import { errorMessage, type KitEnv } from './kit';
 import type {
   ApprovalView,
   ChangeDetail,
@@ -35,13 +46,10 @@ import type {
 } from '../shared/change-types';
 
 type Json = Record<string, unknown>;
-type AsUser = <T>(req: Request, fn: () => Promise<T>) => Promise<T>;
 type Method = 'GET' | 'POST';
 
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
 const text = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '');
-const CHANGE_ID = /^[A-Za-z0-9._-]{1,64}$/; // changes.CHANGE_ID
-const PLAIN = /^[A-Za-z0-9_]+$/; // kit.yaml's catalog rule (#238)
 const SHA = /^[0-9a-f]{64}$/;
 const RUN_ID = /^[0-9]{1,30}$/;
 const TABLE = 'cap_obs.change_approvals_v1';
@@ -51,56 +59,23 @@ const ACTIVE = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITI
 class Refused extends Error {
   constructor(
     message: string,
-    readonly status = 409
+    readonly status = 409,
+    readonly nextAction?: string
   ) {
     super(message);
   }
 }
 
 async function call(method: Method, path: string, query?: Record<string, string>, payload?: unknown): Promise<unknown> {
-  return getExecutionContext().client.apiClient.request({
-    path,
-    method,
-    headers: new Headers({ 'Content-Type': 'application/json' }),
-    raw: false,
-    query,
-    payload,
-  });
+  return databricksRequest(method, path, query, payload);
 }
 
-// One statement on the app's warehouse, as whoever the execution context is (inside asUser: the signed-in admin); its rows.
 async function sql(warehouse: string, statement: string, params: Record<string, string> = {}): Promise<string[][]> {
-  const parameters = Object.entries(params).map(([name, value]) => ({ name, value, type: 'STRING' }));
-  let r = (await call('POST', '/api/2.0/sql/statements', undefined, {
-    warehouse_id: warehouse,
-    statement,
-    parameters,
-    wait_timeout: '30s',
-  })) as Json;
-  for (let i = 0; i < 20; i++) {
-    const status = isObj(r.status) ? r.status : {};
-    const state = text(status.state);
-    if (state === 'SUCCEEDED') {
-      const result = isObj(r.result) ? r.result : {};
-      return (Array.isArray(result.data_array) ? result.data_array : []) as string[][];
-    }
-    if (state !== 'PENDING' && state !== 'RUNNING') {
-      const error = isObj(status.error) ? status.error : {};
-      throw new Error(
-        `a statement ${state.toLowerCase() || 'failed'}: ${text(error.error_code)} ${text(error.message).split('\n')[0]}`.slice(
-          0,
-          300
-        )
-      );
-    }
-    await new Promise((ok) => setTimeout(ok, 2000));
-    r = (await call('GET', `/api/2.0/sql/statements/${text(r.statement_id)}`)) as Json;
-  }
-  throw new Error('a statement took over a minute: try again');
+  return runSqlStatement(warehouse, statement, params, call);
 }
 
-function changeOf(id: string, text: string, env: string): ChangeRef & { note: string } {
-  const body: unknown = JSON.parse(text);
+function changeOf(id: string, rawText: string, env: string): ChangeRef & { note: string } {
+  const body: unknown = JSON.parse(rawText);
   const pair = (v: unknown) =>
     isObj(v) &&
     typeof v.release === 'string' &&
@@ -113,21 +88,6 @@ function changeOf(id: string, text: string, env: string): ChangeRef & { note: st
   const base = body.base as { release: string; inputs: string };
   const tree = body.tree as { release: string; inputs: string };
   return { id, base, tree, note: typeof body.note === 'string' ? body.note.slice(0, 500) : '' };
-}
-
-function recordOf(response: unknown): RecordView {
-  const r = decodeExport(response);
-  if (!isObj(r) || typeof r.release !== 'string' || typeof r.status !== 'string')
-    throw new Error("the install record isn't cap-deploy's");
-  const field = (k: string) => (typeof r[k] === 'string' ? r[k] : null);
-  return {
-    release: r.release,
-    status: r.status,
-    inputsDigest: field('inputs_digest'),
-    appliedChange: field('applied_change'),
-    appliedAt: field('applied_at'),
-    ...('admin_code_at' in r ? { adminCodeAt: field('admin_code_at') } : {}),
-  };
 }
 
 function runView(r: Json): RunView {
@@ -143,74 +103,165 @@ function runView(r: Json): RunView {
   };
 }
 
+type DraftedEntry =
+  | { ok: true; change: ChangeRef & { note: string } }
+  | { ok: false; id: string; error: string; nextAction: string };
+
 export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & { warehouse: string }): void {
   const name = `cap-deploy-${env.target}`;
   const changesDir = `/Volumes/${env.catalog}/cap_ops/changes`;
   const table = `${env.catalog}.${TABLE}`;
-  const recordPath = `${env.kitFolder.replace(/\/+$/, '')}/.cap-deploy/install.json`;
-  const ready = PLAIN.test(env.catalog) && env.kitFolder.startsWith('/') && env.warehouse !== '';
+  const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.kitFolder.startsWith('/') && env.warehouse !== '';
 
-  // ---- as the signed-in admin ----
+  // ---- as the signed-in admin (OBO) ----
   const user = async () => (await sql(env.warehouse, 'SELECT current_user()'))[0]?.[0] ?? null;
+
   const record = async (): Promise<RecordView | null> => {
+    const res = await readInstallRecord(call, env.kitFolder, env.catalog);
+    if (!res.ok) throw new Refused(res.error, res.status, res.nextAction);
+    return res.record;
+  };
+
+  const drafted = async (): Promise<DraftedEntry[]> => {
+    let listed: string[][];
     try {
-      return recordOf(await call('GET', '/api/2.0/workspace/export', { path: recordPath, format: 'SOURCE' }));
+      listed = await sql(env.warehouse, `LIST '${changesDir}/'`);
     } catch (e) {
-      if (/does not exist|RESOURCE_DOES_NOT_EXIST|not found/i.test(errorMessage(e))) return null;
+      const kind = classifyDatabricksError(e);
+      if (kind === 'not_found') return [];
+      if (kind === 'permission_denied') {
+        throw new Refused(
+          errorMessage(e),
+          403,
+          nextActionForPermission(e, { catalog: env.catalog, kitFolder: env.kitFolder, resource: 'cap_ops/changes' })
+        );
+      }
       throw e;
     }
-  };
-  const drafted = async (): Promise<Array<ChangeRef & { note: string }>> => {
-    const listed = await sql(env.warehouse, `LIST '${changesDir}/'`);
-    const ids = listed.map((row) => String(row[1] ?? '').replace(/\/$/, '')).filter((id) => CHANGE_ID.test(id));
-    if (ids.length === 0) return [];
-    const files = await sql(
-      env.warehouse,
-      `SELECT _metadata.file_path, value FROM read_files('${changesDir}/*/change.json', format => 'text', wholeText => true)`
+    const ids = Array.from(
+      new Set(listed.map((row) => String(row[1] ?? '').replace(/\/$/, '')).filter((id) => isValidChangeId(id)))
     );
-    const out: Array<ChangeRef & { note: string }> = [];
-    for (const [path, text] of files) {
-      const id = String(path).split('/').slice(-2)[0];
-      if (!ids.includes(id)) continue;
+    if (ids.length === 0) return [];
+    let files: string[][];
+    try {
+      files = await sql(
+        env.warehouse,
+        `SELECT _metadata.file_path, value FROM read_files('${changesDir}/*/change.json', format => 'text', wholeText => true)`
+      );
+    } catch (e) {
+      const kind = classifyDatabricksError(e);
+      if (kind === 'not_found') return [];
+      if (kind === 'permission_denied') {
+        throw new Refused(
+          errorMessage(e),
+          403,
+          nextActionForPermission(e, { catalog: env.catalog, kitFolder: env.kitFolder, resource: 'cap_ops/changes' })
+        );
+      }
+      throw e;
+    }
+    const idSet = new Set(ids);
+    const out: DraftedEntry[] = [];
+    for (const [path, rawText] of files) {
+      const id = String(path).split('/').slice(-2)[0] ?? '';
+      if (!isValidChangeId(id) || !idSet.has(id)) continue;
       try {
-        out.push(changeOf(id, String(text), env.target));
-      } catch {
-        // listed as unreadable below
+        out.push({ ok: true, change: changeOf(id, String(rawText), env.target) });
+      } catch (e) {
+        out.push({
+          ok: false,
+          id,
+          error: errorMessage(e),
+          nextAction: `Inspect ${changesDir}/${id}/change.json and ask the kit-admin agent to redraft a valid change set for ${env.target}.`,
+        });
       }
     }
     return out;
   };
+
   const one = async (id: string) => {
-    const [row] = await sql(
-      env.warehouse,
-      `SELECT value FROM read_files('${changesDir}/${id}/change.json', format => 'text', wholeText => true)`
-    );
-    if (!row) throw new Refused(`no drafted change set ${id} in ${changesDir}`, 404);
-    return changeOf(id, String(row[0]), env.target);
+    let rows: string[][];
+    try {
+      rows = await sql(
+        env.warehouse,
+        `SELECT value FROM read_files('${changesDir}/${id}/change.json', format => 'text', wholeText => true)`
+      );
+    } catch (e) {
+      const kind = classifyDatabricksError(e);
+      if (kind === 'not_found') {
+        throw new Refused(
+          `no drafted change set ${id} in ${changesDir}`,
+          404,
+          `Ask the kit-admin agent to draft ${id} into ${changesDir}/${id}/change.json, or return to All change sets.`
+        );
+      }
+      if (kind === 'permission_denied') {
+        throw new Refused(
+          errorMessage(e),
+          403,
+          nextActionForPermission(e, { catalog: env.catalog, kitFolder: env.kitFolder, resource: 'cap_ops/changes' })
+        );
+      }
+      throw e;
+    }
+    const [row] = rows;
+    if (!row) {
+      throw new Refused(
+        `no drafted change set ${id} in ${changesDir}`,
+        404,
+        `Ask the kit-admin agent to draft ${id} into ${changesDir}/${id}/change.json, or return to All change sets.`
+      );
+    }
+    try {
+      return changeOf(id, String(row[0]), env.target);
+    } catch (e) {
+      throw new Refused(
+        errorMessage(e),
+        400,
+        `Inspect ${changesDir}/${id}/change.json and ask the kit-admin agent to redraft a valid change set for ${env.target}.`
+      );
+    }
   };
+
   const approvals = async (id: string | null): Promise<Map<string, ApprovalRow[]>> => {
-    const rows = await sql(
-      env.warehouse,
-      'SELECT change_id, envelope_sha256, _metadata.row_commit_version FROM IDENTIFIER(:tbl) WHERE env = :env' +
-        (id ? ' AND change_id = :id' : ''),
-      { tbl: table, env: env.target, ...(id ? { id } : {}) }
-    );
-    const history = new Map(
-      (
-        await sql(
-          env.warehouse,
-          `SELECT version, userName, unix_millis(timestamp) FROM (DESCRIBE HISTORY ${table}) WHERE operation = 'WRITE'`
-        )
-      ).map((h) => [String(h[0]), { approver: h[1] ?? null, at: Number(h[2]) }])
-    );
+    let rows: string[][];
+    let histRows: string[][];
+    try {
+      rows = await sql(
+        env.warehouse,
+        'SELECT change_id, envelope_sha256, _metadata.row_commit_version FROM IDENTIFIER(:tbl) WHERE env = :env' +
+          (id ? ' AND change_id = :id' : ''),
+        { tbl: table, env: env.target, ...(id ? { id } : {}) }
+      );
+      histRows = await sql(
+        env.warehouse,
+        `SELECT version, userName, unix_millis(timestamp) FROM (DESCRIBE HISTORY ${table}) WHERE operation = 'WRITE'`
+      );
+    } catch (e) {
+      if (classifyDatabricksError(e) === 'permission_denied') {
+        throw new Refused(
+          errorMessage(e),
+          403,
+          nextActionForPermission(e, {
+            catalog: env.catalog,
+            kitFolder: env.kitFolder,
+            resource: 'change_approvals_v1',
+          })
+        );
+      }
+      throw e;
+    }
+    const history = new Map(histRows.map((h) => [String(h[0]), { approver: h[1] ?? null, at: Number(h[2]) }]));
     const by = new Map<string, ApprovalRow[]>();
     for (const [changeId, sha, version] of rows) {
       const h = history.get(String(version));
+      const verNum = Number(version);
       const list = by.get(changeId) ?? [];
       list.push({
         envelopeSha: sha,
         approver: h?.approver ?? null,
         approvedMs: h && !Number.isNaN(h.at) ? h.at : null,
+        commitVersion: Number.isFinite(verNum) ? verNum : null,
       });
       by.set(changeId, list);
     }
@@ -226,7 +277,9 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     if (jobs.length !== 1) {
       throw new Refused(
         `${jobs.length} Jobs named ${name} that the command center may run: the notebook's install gives it run rights on its one Job. ` +
-          "If it's 1 there and 0 here, the command center can't start runs: run install or approvals-table in the notebook to restore it"
+          "If it's 1 there and 0 here, the command center can't start runs: run install or approvals-table in the notebook to restore it",
+        409,
+        `Run install or approvals-table in the bootstrap notebook so exactly one ${name} Job exists and grants CAN_MANAGE_RUN to cap-admin.`
       );
     }
     const got = (await call('GET', '/api/2.2/jobs/get', { job_id: String(jobs[0].job_id) })) as Json;
@@ -236,6 +289,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     const i = argv.indexOf('--release');
     return { id: Number(jobs[0].job_id), release: i >= 0 && i + 1 < argv.length ? argv[i + 1] : null };
   };
+
   const runs = async (jobId: number): Promise<Json[]> => {
     const listed = (await call('GET', '/api/2.2/jobs/runs/list', {
       job_id: String(jobId),
@@ -255,6 +309,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     }
     return all;
   };
+
   const bind = async (
     jobId: number,
     change: ChangeRef,
@@ -303,9 +358,11 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       envelopeSha: b && b.ok ? b.envelope.sha256 : null,
       flags: steps.filter((s) => s.step === 'change').flatMap((s) => (Array.isArray(s.diff) ? s.diff.map(String) : [])),
       stages: b && b.ok ? b.card.stages : null,
+      envelopeStages: b && b.ok ? b.envelope.stages : null,
       approvers: b && b.ok ? b.card.approvers : null,
       approversProblem: b && b.ok ? b.card.approvers_problem : null,
       problem: b && !b.ok ? b.message : null,
+      ...(b && !b.ok && b.nextAction ? { problemNextAction: b.nextAction } : {}),
     };
     const views: ApprovalView[] = approvalRows.map((a) => ({
       envelopeSha: a.envelopeSha,
@@ -334,27 +391,50 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
 
   const send = async (res: Response, fn: () => Promise<unknown>) => {
     try {
-      if (!ready)
+      if (!ready) {
         throw new Refused(
           'the app has no catalog, kit folder or warehouse in its config: redeploy it from the kit',
-          500
+          500,
+          'Redeploy cap-admin from the kit so CAP_CATALOG, CAP_KIT_FOLDER, and DATABRICKS_WAREHOUSE_ID are configured.'
         );
+      }
       res.json(await fn());
     } catch (e) {
-      res.status(e instanceof Refused ? e.status : 502).json({ error: errorMessage(e) });
+      if (e instanceof Refused) {
+        res.status(e.status).json({
+          error: errorMessage(e),
+          nextAction: e.nextAction ?? nextActionForReason(errorMessage(e)),
+        });
+        return;
+      }
+      if (classifyDatabricksError(e) === 'permission_denied') {
+        res.status(403).json({
+          error: errorMessage(e),
+          nextAction: nextActionForPermission(e, { catalog: env.catalog, kitFolder: env.kitFolder }),
+        });
+        return;
+      }
+      res.status(502).json({
+        error: errorMessage(e),
+        nextAction:
+          'Retry in a few seconds; if this persists, check the SQL warehouse and cap-deploy Job status in Databricks.',
+      });
     }
   };
+
   // A POST carries its action in a header a cross-site form can't set (it would need a CORS preflight, which nothing here answers).
   const action = (req: Request, wanted: string) => {
     const id = String(req.params.id ?? '');
     const why = requestProblem(req.header('x-cc-action'), wanted, req.is('application/json') !== false, id);
-    if (why) throw new Refused(why, 400);
+    if (why) throw new Refused(why, 400, nextActionForReason(why));
     return id;
   };
+
   const startable = (d: ChangeDetail, what: 'plan' | 'approve' | 'apply') => {
     const why = d.can[what];
-    if (why) throw new Refused(why);
+    if (why) throw new Refused(why, isApproverRefusal(why) ? 403 : 409, nextActionForReason(why));
   };
+
   const runNow = async (jobId: number, params: Record<string, string>) => {
     const r = (await call('POST', '/api/2.2/jobs/run-now', undefined, {
       job_id: jobId,
@@ -371,20 +451,50 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       let j: { id: number; release: string | null } | null = null;
       let recent: Json[] = [];
       let problem: string | null = null;
+      let problemNextAction: string | null = null;
       try {
         j = await job();
         recent = await runs(j.id);
       } catch (e) {
         problem = errorMessage(e);
+        problemNextAction =
+          e instanceof Refused && e.nextAction
+            ? e.nextAction
+            : 'Check cap-deploy Job permissions and retry in a few seconds.';
       }
       const active = recent.filter((r) => ACTIVE.includes(runState(r)[0])).map(runView);
+      const recentViews = recent.map(runView);
       const changes: ChangeSummary[] = [];
-      for (const change of found) {
+      for (const entry of found) {
+        if (!entry.ok) {
+          changes.push({
+            id: entry.id,
+            base: { release: '', inputs: '' },
+            tree: { release: '', inputs: '' },
+            note: '',
+            upgrade: false,
+            status: 'unreadable',
+            detail: entry.error,
+            nextAction: entry.nextAction,
+          });
+          continue;
+        }
+        const change = entry.change;
         const lastPlan =
-          recent.map(runView).find((r) => r.mode === 'plan' && r.change === change.id && !ACTIVE.includes(r.state)) ??
-          null;
-        const planned =
-          j && lastPlan && lastPlan.result === 'SUCCESS' ? await bind(j.id, change, lastPlan.run, false) : null;
+          recentViews.find((r) => r.mode === 'plan' && r.change === change.id && !ACTIVE.includes(r.state)) ?? null;
+        let bound: Bound | null = null;
+        if (j && lastPlan && lastPlan.result === 'SUCCESS') {
+          try {
+            bound = (await bind(j.id, change, lastPlan.run, false)).bound;
+          } catch (e) {
+            bound = {
+              ok: false,
+              key: 'state',
+              message: `couldn't read plan run ${lastPlan.run}: ${errorMessage(e)}`,
+              nextAction: 'Open this change set to inspect the plan run or run Plan again.',
+            };
+          }
+        }
         const out = statusOf({
           change,
           user: me,
@@ -392,7 +502,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           jobRelease: j?.release ?? null,
           active,
           lastPlan,
-          bound: planned?.bound ?? null,
+          bound,
           approvals: rows.get(change.id) ?? [],
           nowMs: Date.now(),
         });
@@ -401,16 +511,25 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           upgrade: change.base.release !== change.tree.release,
           status: out.status,
           detail: out.detail,
+          ...(bound && !bound.ok && bound.nextAction ? { nextAction: bound.nextAction } : {}),
         });
       }
-      return { user: me, changes, problem };
+      return {
+        user: me,
+        changes,
+        problem,
+        ...(problemNextAction ? { problemNextAction } : {}),
+      };
     })
   );
 
   app.get('/api/cc/change-sets/:id', (req, res) =>
     send(res, async () => {
       const id = String(req.params.id ?? '');
-      if (!CHANGE_ID.test(id)) throw new Refused(`${id} isn't a change set's id`, 400);
+      if (!isValidChangeId(id)) {
+        const why = `${id} isn't a change set's id`;
+        throw new Refused(why, 400, nextActionForReason(why));
+      }
       return detail(req, id);
     })
   );
@@ -419,6 +538,15 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     send(res, async () => {
       const id = action(req, 'plan');
       const d = await detail(req, id);
+      if (!d.user) {
+        const why = "your user identity couldn't be read: sign in again";
+        throw new Refused(why, 403, nextActionForReason(why));
+      }
+      if (d.plan?.approvers && !d.plan.approvers.includes(d.user)) {
+        const why =
+          "you aren't a direct member of the approvers group as the plan run read it: only an approver may plan this change";
+        throw new Refused(why, 403, nextActionForReason(why));
+      }
       startable(d, 'plan');
       const j = await job();
       return {
@@ -435,12 +563,13 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       const planRun = text(body.plan_run);
       const sha = text(body.sha256);
       const malformed = bindingProblem({ run: Number(planRun), envelopeSha: sha }, planRun, sha);
-      if (malformed) throw new Refused(malformed, 400);
+      if (malformed) throw new Refused(malformed, 400, nextActionForReason(malformed));
       const d = await detail(req, id);
       startable(d, 'approve');
       const moved = bindingProblem(d.plan, planRun, sha);
-      if (moved) throw new Refused(moved);
+      if (moved) throw new Refused(moved, 409, nextActionForReason(moved));
       const change = d.change;
+      const prevCount = d.approvals.filter((a) => a.envelopeSha === sha).length;
       await asUser(req, async () => {
         const params = {
           tbl: table,
@@ -453,19 +582,39 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
           sha,
           note: `plan run ${planRun}, approved in the command center`,
         };
-        await sql(
-          env.warehouse,
-          'INSERT INTO IDENTIFIER(:tbl) (change_id, env, base_release, base_inputs, tree_release, tree_inputs, envelope_sha256, note) ' +
-            'VALUES (:change_id, :env, :base_release, :base_inputs, :tree_release, :tree_inputs, :sha, :note)',
-          params
-        );
+        try {
+          await sql(
+            env.warehouse,
+            'INSERT INTO IDENTIFIER(:tbl) (change_id, env, base_release, base_inputs, tree_release, tree_inputs, envelope_sha256, note) ' +
+              'VALUES (:change_id, :env, :base_release, :base_inputs, :tree_release, :tree_inputs, :sha, :note)',
+            params
+          );
+        } catch (e) {
+          if (classifyDatabricksError(e) === 'permission_denied') {
+            throw new Refused(
+              errorMessage(e),
+              403,
+              nextActionForPermission(e, {
+                catalog: env.catalog,
+                kitFolder: env.kitFolder,
+                resource: 'change_approvals_v1',
+              })
+            );
+          }
+          throw e;
+        }
         const [back] = await sql(
           env.warehouse,
           'SELECT count(*) FROM IDENTIFIER(:tbl) WHERE change_id = :change_id AND env = :env AND envelope_sha256 = :sha',
           { tbl: table, change_id: id, env: env.target, sha }
         );
-        if (!back || Number(back[0]) < 1)
-          throw new Refused(`the approval of ${id} doesn't read back from ${table}`, 502);
+        if (!back || Number(back[0]) < prevCount + 1) {
+          throw new Refused(
+            `the approval of ${id} doesn't read back from ${table}`,
+            502,
+            `Reload the page to verify whether your approval row was committed to ${table}, then retry Approve if needed.`
+          );
+        }
       });
       return { approved: id, plan_run: Number(planRun), sha256: sha };
     })
@@ -477,11 +626,24 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
       const body: Json = isObj(req.body) ? req.body : {};
       const planRun = text(body.plan_run);
       const malformed = bindingProblem({ run: Number(planRun), envelopeSha: null }, planRun, null);
-      if (malformed) throw new Refused(malformed, 400);
+      if (malformed) throw new Refused(malformed, 400, nextActionForReason(malformed));
       const d = await detail(req, id);
+      if (!d.user) {
+        const why = "your user identity couldn't be read: sign in again";
+        throw new Refused(why, 403, nextActionForReason(why));
+      }
+      if (d.plan?.approvers && !d.plan.approvers.includes(d.user)) {
+        const why =
+          "you aren't a direct member of the approvers group as the plan run read it: only an approver may apply this change";
+        throw new Refused(why, 403, nextActionForReason(why));
+      }
       startable(d, 'apply');
+      if (!d.plan?.approvers || !d.plan.approvers.includes(d.user)) {
+        const why = `the plan run couldn't read the approvers (${d.plan?.approversProblem ?? 'no reason given'}): apply it in the notebook`;
+        throw new Refused(why, 403, nextActionForReason(why));
+      }
       const moved = bindingProblem(d.plan, planRun, null);
-      if (moved) throw new Refused(moved);
+      if (moved) throw new Refused(moved, 409, nextActionForReason(moved));
       const j = await job();
       return {
         run: await runNow(j.id, {
@@ -495,15 +657,36 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
     })
   );
 
+  // Strictly OBO-gated: verifies the signed-in user can read this change set via asUser before the app's SP
+  // fetches cap-deploy's Jobs run state and logs (user tokens cannot hold the Jobs scope in Databricks Apps).
   app.get('/api/cc/change-sets/:id/runs/:run', (req, res) =>
     send(res, async (): Promise<RunResult> => {
       const id = String(req.params.id ?? '');
       const runId = String(req.params.run ?? '');
-      if (!CHANGE_ID.test(id) || !RUN_ID.test(runId)) throw new Refused('not a change set and run', 400);
+      if (!isValidChangeId(id) || !RUN_ID.test(runId)) {
+        throw new Refused(
+          'not a change set and run',
+          400,
+          'Check the change set ID and numeric run ID, then reload the page.'
+        );
+      }
+      const me = await asUser(req, async () => {
+        const [u] = await Promise.all([user(), one(id)]);
+        return u;
+      });
+      if (!me) {
+        const why = "your user identity couldn't be read: sign in again";
+        throw new Refused(why, 403, nextActionForReason(why));
+      }
       const j = await job();
       const run = (await call('GET', '/api/2.2/jobs/runs/get', { run_id: runId })) as Json;
-      if (run.job_id !== j.id || runParams(run).change !== id)
-        throw new Refused(`run ${runId} isn't ${name}'s run of ${id}`, 404);
+      if (run.job_id !== j.id || runParams(run).change !== id) {
+        throw new Refused(
+          `run ${runId} isn't ${name}'s run of ${id}`,
+          404,
+          'Reload the change set page to view the latest run for this change set.'
+        );
+      }
       const view = runView(run);
       const tasks = Array.isArray(run.tasks) ? run.tasks : [];
       const task = isObj(tasks[0]) ? tasks[0].run_id : null;

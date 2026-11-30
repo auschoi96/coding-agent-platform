@@ -14,6 +14,7 @@ import {
 } from './kit';
 import type { ServicesResponse } from '../shared/cc-types';
 import { registerChanges } from './changes';
+import { registerWorkspaceStatus } from './install-record';
 import { registerBenchmarks } from './benchmarks';
 
 const env = kitEnv();
@@ -106,8 +107,10 @@ createApp({
       // As the app's service principal: an app's user token can't reach the Unity Catalog APIs (no such app scope). The SP's
       // read-only grants come from infra/terraform/workspace (admin_app_name); only admins can open the app (CAN_USE).
       app.get('/api/cc/model-services', (_req, res) => send(res, kitServices));
-      registerChanges(app, asUser, { ...env, warehouse: process.env.DATABRICKS_WAREHOUSE_ID ?? '' }); // M7: plan, approve, apply
-      registerBenchmarks(app, asUser, { ...env, warehouse: process.env.DATABRICKS_WAREHOUSE_ID ?? '' }); // S6b: benchmark wizard
+      const warehouse = process.env.DATABRICKS_WAREHOUSE_ID ?? '';
+      registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
+      registerWorkspaceStatus(app, asUser, { ...env, warehouse }); // Clean Room 4a: workspace-mode deploy visibility
+      registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
     });
   },
 }).catch(console.error);

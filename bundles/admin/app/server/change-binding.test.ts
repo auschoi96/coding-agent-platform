@@ -2,12 +2,18 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   APPROVE_HOURS,
+  FUTURE_MS,
+  approvalRowsFromHistory,
   bindingProblem,
   bindPlanRun,
+  isAllowedHistoryCommit,
+  isAppendWriteCommit,
+  isValidChangeId,
   requestProblem,
   statusOf,
   stepsOf,
   type ChangeRef,
+  type HistoryCommit,
   type StatusInput,
 } from './change-binding';
 
@@ -174,5 +180,316 @@ describe("the routes' own checks", () => {
     expect(bindingProblem(plan, '4241', null)).toMatch(/isn't the approved latest plan/);
     expect(bindingProblem(null, '4242', null)).toMatch(/isn't the approved latest plan/);
     expect(bindingProblem(plan, '', null)).toBe('apply takes the approved plan run');
+  });
+});
+
+describe('PR-I2b hardening: deadlock recovery, admin_code recovery, approver authz, and CHANGE_ID guard', () => {
+  const good = fixture.cases[0];
+  const bound = bindPlanRun(
+    good.run,
+    good.output,
+    fixture.job_id,
+    fixture.change,
+    fixture.run_id,
+    fixture.now_ms,
+    false
+  );
+  if (!bound.ok) throw new Error("the fixture's first case must bind");
+  const sha = bound.envelope.sha256;
+  const H = 3600 * 1000;
+  const base: StatusInput = {
+    change: fixture.change,
+    user: 'admin@example.invalid',
+    record: {
+      release: fixture.change.base.release,
+      status: 'finished',
+      inputsDigest: fixture.change.base.inputs,
+      appliedChange: null,
+    },
+    jobRelease: fixture.change.tree.release,
+    active: [],
+    lastPlan: { run: fixture.run_id, state: 'TERMINATED', result: 'SUCCESS' },
+    bound,
+    approvals: [],
+    nowMs: fixture.now_ms,
+  };
+  const at = (over: Partial<StatusInput>) => statusOf({ ...base, ...over });
+
+  it('re-planning after a 24h expired approval unblocks Approve even with the same deterministic envelope hash', () => {
+    // Old approval expired 25h ago; admin ran a brand-new plan 10 min ago producing the same envelopeSha.
+    const oldApproval = [{ envelopeSha: sha, approver: 'admin@example.invalid', approvedMs: fixture.now_ms - 25 * H }];
+    const freshPlan = { ...bound, endedMs: fixture.now_ms - 600_000 };
+    const out = at({ approvals: oldApproval, bound: freshPlan });
+    expect(out.status).toBe('planned');
+    expect(out.can.approve).toBeNull();
+    expect(out.can.apply).toMatch(/approve the latest plan first/);
+    expect(out.detail).toMatch(/earlier approval expired/);
+  });
+
+  it('revoked approver does not deadlock a fresh plan — a current approver can re-approve', () => {
+    const revokedApproval = [
+      { envelopeSha: sha, approver: 'former-admin@example.invalid', approvedMs: fixture.now_ms - H },
+    ];
+    const out = at({ approvals: revokedApproval });
+    expect(out.status).toBe('planned');
+    expect(out.can.approve).toBeNull();
+    expect(out.can.apply).toMatch(/approve the latest plan first/);
+    expect(out.detail).toMatch(/no longer counts/);
+  });
+
+  it('revoked approver on a stale (>24h) plan asks to plan again rather than treating as approved', () => {
+    // Approved 23h after plan ended (still <24h old at T+25h), so only revocation + stale plan disqualify it.
+    const revokedApproval = [
+      { envelopeSha: sha, approver: 'former-admin@example.invalid', approvedMs: bound.endedMs + 23 * H },
+    ];
+    const out = at({ approvals: revokedApproval, nowMs: bound.endedMs + 25 * H });
+    expect(out.status).toBe('plan_expired');
+    expect(out.can.approve).toMatch(/plan it again/);
+    expect(out.can.plan).toBeNull();
+  });
+
+  it('accepts the newest valid approval row even if a newer commit row was by a revoked user (matches approvals.py)', () => {
+    const approvals = [
+      { envelopeSha: sha, approver: 'admin@example.invalid', approvedMs: fixture.now_ms - 2 * H, commitVersion: 4 },
+      { envelopeSha: sha, approver: 'revoked@example.invalid', approvedMs: fixture.now_ms - H, commitVersion: 5 },
+    ];
+    const out = at({ approvals });
+    expect(out.status).toBe('approved');
+    expect(out.can.apply).toBeNull();
+    expect(out.detail).toMatch(/approved by admin@example\.invalid/);
+  });
+
+  it('admin_code_at === null keeps recovery apply possible instead of marking applied or stale', () => {
+    const rec = {
+      release: fixture.change.tree.release,
+      status: 'finished',
+      inputsDigest: fixture.change.tree.inputs,
+      appliedChange: 'chg',
+      adminCodeAt: null,
+    };
+    const out = at({ record: rec });
+    expect(out.status).toBe('approved');
+    expect(out.can.apply).toBeNull();
+    expect(out.detail).toMatch(/admin_code_at is null/);
+  });
+
+  it('record.status !== finished keeps recovery apply possible instead of marking applied or stale', () => {
+    const rec = {
+      release: fixture.change.tree.release,
+      status: 'started',
+      inputsDigest: fixture.change.tree.inputs,
+      appliedChange: 'chg',
+    };
+    const out = at({ record: rec });
+    expect(out.status).toBe('approved');
+    expect(out.can.apply).toBeNull();
+    expect(out.detail).toMatch(/not "finished"/);
+  });
+
+  it('record with finished status and non-null adminCodeAt is marked applied', () => {
+    const rec = {
+      release: fixture.change.tree.release,
+      status: 'finished',
+      inputsDigest: fixture.change.tree.inputs,
+      appliedChange: 'chg',
+      adminCodeAt: '2026-11-29T00:00:00Z',
+    };
+    expect(at({ record: rec }).status).toBe('applied');
+  });
+
+  it('non-approver is refused plan and apply as well as approve', () => {
+    const approvals = [{ envelopeSha: sha, approver: 'admin@example.invalid', approvedMs: fixture.now_ms - H }];
+    const nonApprover = at({ user: 'viewer@example.invalid', approvals });
+    expect(nonApprover.status).toBe('approved');
+    expect(nonApprover.can.plan).toMatch(/aren't a direct member/);
+    expect(nonApprover.can.apply).toMatch(/aren't a direct member/);
+
+    const blind = {
+      ...bound,
+      card: { ...bound.card, approvers: null, approvers_problem: 'SCIM unreadable' },
+    };
+    expect(at({ bound: blind, approvals }).can.apply).toMatch(/apply it in the notebook/);
+  });
+
+  it('CHANGE_ID guard matches Python ops/cap_kit_ops/changes.py and rejects dot/traversal segments', () => {
+    for (const bad of ['', '.', '..', '.hidden', 'a..b', 'a..', '-dash', '_under', '../x', 'a/b', 'a'.repeat(65)]) {
+      expect(isValidChangeId(bad), `expected ${JSON.stringify(bad)} to be rejected`).toBe(false);
+      expect(requestProblem('plan', 'plan', true, bad)).toMatch(/isn't a change set's id/);
+    }
+    for (const ok of ['a', '0', 'chg-1.2_ok', 'A'.repeat(64)]) {
+      expect(isValidChangeId(ok), `expected ${JSON.stringify(ok)} to be valid`).toBe(true);
+      expect(requestProblem('plan', 'plan', true, ok)).toBeNull();
+    }
+  });
+
+  it('binding failures carry an actionable nextAction', () => {
+    const aged = bindPlanRun(
+      good.run,
+      good.output,
+      fixture.job_id,
+      fixture.change,
+      fixture.run_id,
+      fixture.now_ms + 30 * H,
+      true
+    );
+    expect(aged.ok).toBe(false);
+    if (!aged.ok) {
+      expect(aged.key).toBe('age');
+      expect(aged.nextAction).toMatch(/Run Plan again/i);
+    }
+  });
+});
+
+// Direct parity suite pinned to ops/tests/fixtures/approvals-history.json (the same fixture ops/tests/test_approvals.py uses).
+interface ApprovalsHistoryFixture {
+  creation: HistoryCommit;
+  allowed: HistoryCommit[];
+  refused: HistoryCommit[];
+}
+
+const historyShapes = JSON.parse(
+  readFileSync(new URL('../../../../ops/tests/fixtures/approvals-history.json', import.meta.url), 'utf8')
+) as ApprovalsHistoryFixture;
+
+describe('approvals-history.json parity with ops/cap_kit_ops/approvals.py', () => {
+  const good = fixture.cases[0];
+  const bound = bindPlanRun(
+    good.run,
+    good.output,
+    fixture.job_id,
+    fixture.change,
+    fixture.run_id,
+    fixture.now_ms,
+    false
+  );
+  if (!bound.ok) throw new Error("the fixture's first case must bind");
+  const sha = bound.envelope.sha256;
+  const H = 3600 * 1000;
+  const NOW = fixture.now_ms;
+
+  const isoAgo = (msAgo: number) => new Date(NOW - msAgo).toISOString();
+  const commit = (
+    version: number,
+    shape: HistoryCommit,
+    opts: { userName?: string; msAgo?: number; timestamp?: string } = {}
+  ): HistoryCommit => ({
+    ...shape,
+    version: String(version),
+    userName: opts.userName ?? 'admin@example.invalid',
+    timestamp: opts.timestamp ?? isoAgo(opts.msAgo ?? H),
+  });
+  const writeShape = historyShapes.allowed[0]; // Delta WRITE mode=Append
+  const warehouseInsertShape = historyShapes.allowed[4]; // Warehouse INSERT WRITE mode=Append
+  const optimizeShape = historyShapes.allowed[1]; // OPTIMIZE
+
+  const evalStatus = (rows: Array<{ envelopeSha: string; rowCommitVersion: unknown }>, entries: HistoryCommit[]) =>
+    statusOf({
+      change: fixture.change,
+      user: 'admin@example.invalid',
+      record: {
+        release: fixture.change.base.release,
+        status: 'finished',
+        inputsDigest: fixture.change.base.inputs,
+        appliedChange: null,
+      },
+      jobRelease: fixture.change.tree.release,
+      active: [],
+      lastPlan: { run: fixture.run_id, state: 'TERMINATED', result: 'SUCCESS' },
+      bound,
+      approvals: approvalRowsFromHistory(rows, entries),
+      nowMs: NOW,
+    });
+
+  it('classifies every commit shape in ops/tests/fixtures/approvals-history.json identically to approvals.py', () => {
+    expect(historyShapes.allowed.length).toBeGreaterThanOrEqual(7);
+    expect(historyShapes.refused.length).toBeGreaterThanOrEqual(3);
+
+    for (const entry of historyShapes.allowed) {
+      expect(isAllowedHistoryCommit(entry), `expected allowed: ${String(entry.operation)}`).toBe(true);
+    }
+    // Only the two Append WRITE shapes (allowed[0] and allowed[4]) may vouch for an approval row's author.
+    expect(historyShapes.allowed.filter((e) => isAppendWriteCommit(e))).toHaveLength(2);
+    expect(isAppendWriteCommit(writeShape)).toBe(true);
+    expect(isAppendWriteCommit(warehouseInsertShape)).toBe(true);
+    expect(isAppendWriteCommit(optimizeShape)).toBe(false);
+
+    for (const entry of historyShapes.refused) {
+      expect(isAllowedHistoryCommit(entry), `expected refused: ${String(entry.operation)}`).toBe(false);
+      expect(isAppendWriteCommit(entry)).toBe(false);
+    }
+
+    // Non-Append WRITE and malformed operationParameters are refused just like test_approvals.py:118-136,358-361.
+    expect(isAppendWriteCommit({ operation: 'WRITE', operationParameters: '{"mode":"Overwrite"}' })).toBe(false);
+    expect(isAppendWriteCommit({ operation: 'WRITE', operationParameters: '{"partitionBy":"[]"}' })).toBe(false);
+    expect(isAppendWriteCommit({ operation: 'WRITE', operationParameters: '{not json' })).toBe(false);
+    expect(isAllowedHistoryCommit({ operation: 'WRITE', operationParameters: '{"mode":"Overwrite"}' })).toBe(false);
+  });
+
+  it('accepts both real Append WRITE shapes (standard + warehouse INSERT) and exact 24h / +300s clock-skew edges', () => {
+    for (const shape of [writeShape, warehouseInsertShape]) {
+      for (const msAgo of [24 * H, 0, -FUTURE_MS]) {
+        const entries = [commit(0, historyShapes.creation, { msAgo: 48 * H }), commit(1, shape, { msAgo })];
+        const out = evalStatus([{ envelopeSha: sha, rowCommitVersion: '1' }], entries);
+        expect(out.status).toBe('approved');
+        expect(out.can.apply).toBeNull();
+      }
+    }
+  });
+
+  it('rejects expired (24h + 1s) and future-skewed (+360s > FUTURE_MS) approval commits', () => {
+    const expired = [commit(0, historyShapes.creation), commit(1, writeShape, { msAgo: 24 * H + 1000 })];
+    // Plan is fresh (1h old), so expired prior approval does not deadlock re-approval and never counts as approved.
+    expect(evalStatus([{ envelopeSha: sha, rowCommitVersion: '1' }], expired)).toMatchObject({
+      status: 'planned',
+      can: { approve: null },
+    });
+
+    const future = [commit(0, historyShapes.creation), commit(1, writeShape, { msAgo: -(FUTURE_MS + 60_000) })];
+    const futureOut = evalStatus([{ envelopeSha: sha, rowCommitVersion: '1' }], future);
+    expect(futureOut.status).toBe('planned');
+    expect(futureOut.can.apply).toMatch(/approve the latest plan first/);
+    expect(futureOut.detail).toMatch(/future commit timestamp/);
+  });
+
+  it('rejects rows pointing to OPTIMIZE, Overwrite WRITE, missing/non-numeric versions, or zoneless timestamps', () => {
+    const entries: HistoryCommit[] = [
+      commit(0, historyShapes.creation),
+      commit(1, writeShape),
+      commit(2, optimizeShape),
+      commit(3, { operation: 'WRITE', operationParameters: '{"mode":"Overwrite"}' }),
+      commit(4, writeShape, { timestamp: '2026-12-01T11:00:00' }), // no timezone, never assumed UTC
+    ];
+    for (const badVersion of [null, 'x', '7', '2', '3', '4']) {
+      const out = evalStatus([{ envelopeSha: sha, rowCommitVersion: badVersion }], entries);
+      expect(out.status, `version ${String(badVersion)} must not count as approved`).toBe('planned');
+      expect(out.can.apply).toMatch(/approve the latest plan first/);
+    }
+  });
+
+  it('selects newest valid commitVersion first and lets an older valid approval survive a newer revoked commit', () => {
+    const entries = [
+      commit(0, historyShapes.creation, { msAgo: 48 * H }),
+      commit(1, writeShape, { userName: 'admin@example.invalid', msAgo: 3 * H }),
+      commit(2, writeShape, { userName: 'admin@example.invalid', msAgo: 2 * H }),
+      commit(3, writeShape, { userName: 'revoked@example.invalid', msAgo: H }),
+    ];
+    // Commit 3 is revoked, so commit 2 (newest valid) wins — matching test_approvals.py:222-228 & 344-347.
+    const mixed = evalStatus(
+      [
+        { envelopeSha: sha, rowCommitVersion: '1' },
+        { envelopeSha: sha, rowCommitVersion: '2' },
+        { envelopeSha: sha, rowCommitVersion: '3' },
+      ],
+      entries
+    );
+    expect(mixed.status).toBe('approved');
+    expect(mixed.can.apply).toBeNull();
+    expect(mixed.detail).toContain(new Date(NOW - 2 * H + 24 * H).toISOString());
+
+    // When only commit 3 (revoked) exists, it is rejected AND fresh plan stays approvable (no deadlock).
+    const onlyRevoked = evalStatus([{ envelopeSha: sha, rowCommitVersion: '3' }], entries);
+    expect(onlyRevoked.status).toBe('planned');
+    expect(onlyRevoked.can.approve).toBeNull();
+    expect(onlyRevoked.can.apply).toMatch(/approve the latest plan first/);
   });
 });

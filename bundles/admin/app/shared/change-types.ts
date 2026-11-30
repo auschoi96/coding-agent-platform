@@ -31,6 +31,7 @@ export interface ChangeSummary extends ChangeRef {
   upgrade: boolean;
   status: ChangeStatus;
   detail: string;
+  nextAction?: string | null;
 }
 
 export interface ApprovalView {
@@ -51,9 +52,11 @@ export interface PlanView {
   envelopeSha: string | null;
   flags: string[];
   stages: Record<string, StageCard> | null;
+  envelopeStages?: Record<string, string[]> | null;
   approvers: string[] | null;
   approversProblem: string | null;
   problem: string | null;
+  problemNextAction?: string | null;
 }
 
 export interface RecordView {
@@ -90,8 +93,28 @@ export interface ChangeList {
   user: string | null;
   changes: ChangeSummary[];
   problem: string | null;
+  problemNextAction?: string | null;
 }
 
 export interface RunResult extends RunView {
   steps: Array<Record<string, unknown>>;
+}
+
+export interface WorkspaceApprovalRow {
+  changeId: string;
+  env: string;
+  envelopeSha: string;
+  approver: string | null;
+  approvedAt: string | null;
+  note: string | null;
+}
+
+export interface WorkspaceStatusResponse {
+  mode: 'workspace' | 'ci' | 'unknown';
+  record: RecordView | null;
+  recordError?: string | null;
+  recordNextAction?: string | null;
+  approvals: WorkspaceApprovalRow[];
+  approvalsError?: string | null;
+  approvalsNextAction?: string | null;
 }
