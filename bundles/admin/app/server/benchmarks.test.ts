@@ -17,6 +17,8 @@ import {
   Refused,
   assertCanReadActiveExamples,
   assertCanReadSession,
+  classifyUploadFailure,
+  listActiveExamples,
   putVolumeFileAsUser,
   readRawBody,
 } from './benchmarks';
@@ -197,33 +199,174 @@ describe('S6b OBO PUT volume upload helper', () => {
     expect(Buffer.from(init?.body as Uint8Array).equals(rawBytes)).toBe(true);
   });
 
-  it('surfaces a clean 403 WRITE_VOLUME hint without ever leaking the Authorization header', async () => {
+  it('surfaces a clean 403 WRITE_VOLUME hint on UC PERMISSION_DENIED and logs status + error_class without leaking headers', async () => {
     const authToken = 'Bearer super_secret_token_value_12345';
-    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response('Forbidden', { status: 403 }));
+    const mockFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify({ error_code: 'PERMISSION_DENIED', message: 'User does not have WRITE VOLUME on Volume' }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        )
+      );
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     let caught: unknown = null;
     try {
-      await putVolumeFileAsUser({
-        workspaceUrl: 'https://example.cloud.databricks.com',
-        volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_2/session.jsonl',
-        catalog: 'example_cat',
-        body: Buffer.from('test'),
-        authenticate: (headers) => {
-          headers.set('Authorization', authToken);
-        },
-        fetchImpl: mockFetch,
-      });
-    } catch (e) {
-      caught = e;
+      try {
+        await putVolumeFileAsUser({
+          workspaceUrl: 'https://example.cloud.databricks.com',
+          volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_2/session.jsonl',
+          catalog: 'example_cat',
+          body: Buffer.from('test'),
+          authenticate: (headers) => {
+            headers.set('Authorization', authToken);
+          },
+          fetchImpl: mockFetch,
+        });
+      } catch (e) {
+        caught = e;
+      }
+
+      expect(caught).toBeInstanceOf(Refused);
+      const err = caught as Refused;
+      expect(err.status).toBe(403);
+      expect(err.message).toContain('PERMISSION_DENIED');
+      expect(err.message).toContain('WRITE_VOLUME');
+      expect(err.message).toContain('example_cat.cap_evals.benchmark_sessions');
+      expect(err.message).not.toContain('sign out of cap-admin');
+      expect(err.message).not.toContain(authToken);
+      expect(err.message).not.toContain('super_secret_token');
+
+      expect(errSpy).toHaveBeenCalledTimes(1);
+      const logged = String(errSpy.mock.calls[0][0]);
+      expect(logged).toContain('"status":403');
+      expect(logged).toContain('"error_code":"PERMISSION_DENIED"');
+      expect(logged).not.toContain('User does not have');
+      expect(logged).not.toContain(authToken);
+      expect(logged).not.toContain('super_secret_token');
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('surfaces a sign-out / re-auth hint on 403 Invalid scope without blaming WRITE_VOLUME or leaking headers/body', async () => {
+    const authToken = 'Bearer super_secret_token_scope_67890';
+    // Databricks answers a missing OBO scope with 403 plain-text (often Content-Type: text/html).
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response('Invalid scope, required scopes: files; internal-body-marker-xyz', {
+        status: 403,
+        headers: { 'Content-Type': 'text/html' },
+      })
+    );
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    let caught: unknown = null;
+    try {
+      try {
+        await putVolumeFileAsUser({
+          workspaceUrl: 'https://example.cloud.databricks.com',
+          volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_3/session.jsonl',
+          catalog: 'example_cat',
+          body: Buffer.from('test'),
+          authenticate: (headers) => {
+            headers.set('Authorization', authToken);
+          },
+          fetchImpl: mockFetch,
+        });
+      } catch (e) {
+        caught = e;
+      }
+
+      expect(caught).toBeInstanceOf(Refused);
+      const err = caught as Refused;
+      expect(err.status).toBe(403);
+      expect(err.message).toContain('sign out of cap-admin and back in');
+      expect(err.message).toContain('/.auth/sign_out');
+      expect(err.message).toContain('open it in a new window');
+      expect(err.message).toContain('consent prompt');
+      expect(err.message).not.toContain('WRITE_VOLUME');
+      expect(err.message).not.toContain('user-consent');
+      expect(err.message).not.toContain('internal-body-marker-xyz');
+      expect(err.message).not.toContain(authToken);
+      expect(err.message).not.toContain('super_secret_token');
+
+      expect(errSpy).toHaveBeenCalledTimes(1);
+      const logged = String(errSpy.mock.calls[0][0]);
+      expect(logged).toContain('"status":403');
+      expect(logged).toContain('"error_code":"INVALID_SCOPE"');
+      expect(logged).not.toContain('internal-body-marker-xyz');
+      expect(logged).not.toContain(authToken);
+      expect(logged).not.toContain('super_secret_token');
+    } finally {
+      errSpy.mockRestore();
     }
 
-    expect(caught).toBeInstanceOf(Refused);
-    const err = caught as Refused;
-    expect(err.status).toBe(403);
-    expect(err.message).toContain('WRITE_VOLUME');
-    expect(err.message).toContain('example_cat.cap_evals.benchmark_sessions');
-    expect(err.message).not.toContain(authToken);
-    expect(err.message).not.toContain('super_secret_token');
+    expect(
+      classifyUploadFailure(
+        403,
+        JSON.stringify({ error_code: 'INVALID_SCOPE', message: 'Invalid scope, required scopes: files.files' })
+      )
+    ).toEqual({
+      kind: 'missing_scope',
+      errorCode: 'INVALID_SCOPE',
+    });
+  });
+
+  it('names both possibilities on any other 403 and logs only status + error_code without leaking body or headers', async () => {
+    const authToken = 'Bearer super_secret_token_other_99999';
+    const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ error_code: 'FORBIDDEN', message: 'sensitive-upstream-body-detail' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    let caught: unknown = null;
+    try {
+      try {
+        await putVolumeFileAsUser({
+          workspaceUrl: 'https://example.cloud.databricks.com',
+          volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_4/session.jsonl',
+          catalog: 'example_cat',
+          body: Buffer.from('test'),
+          authenticate: (headers) => {
+            headers.set('Authorization', authToken);
+          },
+          fetchImpl: mockFetch,
+        });
+      } catch (e) {
+        caught = e;
+      }
+
+      expect(caught).toBeInstanceOf(Refused);
+      const err = caught as Refused;
+      expect(err.status).toBe(403);
+      expect(err.message).toContain('/.auth/sign_out');
+      expect(err.message).toContain('consent prompt');
+      expect(err.message).toContain('WRITE_VOLUME');
+      expect(err.message).toContain('example_cat.cap_evals.benchmark_sessions');
+      expect(err.message).not.toContain('user-consent');
+      expect(err.message).not.toContain('sensitive-upstream-body-detail');
+      expect(err.message).not.toContain(authToken);
+      expect(err.message).not.toContain('super_secret_token');
+
+      expect(errSpy).toHaveBeenCalledTimes(1);
+      const logged = String(errSpy.mock.calls[0][0]);
+      expect(logged).toContain('"status":403');
+      expect(logged).toContain('"error_code":"FORBIDDEN"');
+      expect(logged).not.toContain('sensitive-upstream-body-detail');
+      expect(logged).not.toContain(authToken);
+      expect(logged).not.toContain('super_secret_token');
+    } finally {
+      errSpy.mockRestore();
+    }
+
+    expect(classifyUploadFailure(403, '')).toEqual({
+      kind: 'ambiguous_403',
+      errorCode: 'FORBIDDEN',
+    });
   });
 });
 
@@ -467,5 +610,59 @@ describe('S6b OBO permission checks before starting Jobs (/ingest and /generate)
       'SELECT example_id FROM IDENTIFIER(:tbl) WHERE active = true AND example_id IN (:id0, :id1)',
       { tbl: 'example_cat.cap_evals.benchmark_examples', id0: 'ex_1', id1: 'ex_2' }
     );
+  });
+
+  it('shows a freshly ingested active example (NULL adopted_at/retention_expires_at, created_by set) in the examples list and admits it at /generate', async () => {
+    const table = 'example_cat.cap_evals.benchmark_examples';
+    const listSql = vi
+      .fn()
+      .mockResolvedValue([
+        [
+          's6b_proof_syn_02',
+          'claude_code',
+          'claude-code',
+          'good',
+          'Synthetic Release H S6b proof',
+          'bug-fix',
+          'synthetic proof upload, safe to delete',
+          '/Volumes/example_cat/cap_evals/benchmark_sessions/s6b_proof_syn_02',
+          '3',
+          '2026-11-30T01:20:00+00:00',
+          'admin@example.invalid',
+          null,
+          null,
+        ],
+      ]);
+
+    const examples = await listActiveExamples(listSql, table);
+    expect(listSql).toHaveBeenCalledWith(
+      'SELECT example_id, source_kind, harness, label, suite_goal, work_type, notes, volume_path, ' +
+        'CAST(step_count AS STRING), CAST(created_at AS STRING), created_by, ' +
+        'CAST(adopted_at AS STRING), CAST(retention_expires_at AS STRING) ' +
+        'FROM IDENTIFIER(:tbl) WHERE active = true ORDER BY created_at DESC LIMIT 200',
+      { tbl: table }
+    );
+    expect(examples).toEqual([
+      {
+        exampleId: 's6b_proof_syn_02',
+        sourceKind: 'claude_code',
+        harness: 'claude-code',
+        label: 'good',
+        suiteGoal: 'Synthetic Release H S6b proof',
+        workType: 'bug-fix',
+        notes: 'synthetic proof upload, safe to delete',
+        volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/s6b_proof_syn_02',
+        stepCount: 3,
+        createdAt: '2026-11-30T01:20:00+00:00',
+        createdBy: 'admin@example.invalid',
+        adoptedAt: null,
+        retentionExpiresAt: null,
+      },
+    ]);
+
+    const genSql = vi.fn().mockResolvedValue([[examples[0].exampleId]]);
+    await expect(
+      assertCanReadActiveExamples(genSql, { table, exampleIds: [examples[0].exampleId] })
+    ).resolves.toBeUndefined();
   });
 });

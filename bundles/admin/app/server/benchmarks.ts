@@ -73,7 +73,8 @@ export class Refused extends Error {
   }
 }
 
-export type SqlRunner = (statement: string, params?: Record<string, string>) => Promise<string[][]>;
+export type SqlCell = string | null;
+export type SqlRunner = (statement: string, params?: Record<string, string>) => Promise<SqlCell[][]>;
 
 const PERMISSION_ERR_RE =
   /PERMISSION_DENIED|INSUFFICIENT_PRIVILEGES|INSUFFICIENT_PERMISSIONS|ACCESS_DENIED|does not have|not authorized|unauthorized|forbidden/i;
@@ -92,7 +93,7 @@ export async function assertCanReadSession(
     opts.sourceKind === 'agent_turns'
       ? 'SELECT 1 FROM IDENTIFIER(:tbl) WHERE client_session_id = :sid LIMIT 1'
       : "SELECT 1 FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') = :sid LIMIT 1";
-  let rows: string[][];
+  let rows: SqlCell[][];
   try {
     rows = await runSql(statement, { tbl: opts.table, sid: opts.sessionId });
   } catch (e) {
@@ -107,6 +108,18 @@ export async function assertCanReadSession(
   if (rows.length === 0) {
     throw new Refused(`session ${opts.sessionId} was not found in ${opts.table}`, 404);
   }
+}
+
+// Lists active registered examples for the Benchmarks page as the signed-in user (OBO SQL).
+export async function listActiveExamples(runSql: SqlRunner, table: string): Promise<BenchmarkExample[]> {
+  const raw = await runSql(
+    'SELECT example_id, source_kind, harness, label, suite_goal, work_type, notes, volume_path, ' +
+      'CAST(step_count AS STRING), CAST(created_at AS STRING), created_by, ' +
+      'CAST(adopted_at AS STRING), CAST(retention_expires_at AS STRING) ' +
+      'FROM IDENTIFIER(:tbl) WHERE active = true ORDER BY created_at DESC LIMIT 200',
+    { tbl: table }
+  );
+  return raw.map(toBenchmarkExample);
 }
 
 // Verifies inside asUser that the signed-in person can SELECT benchmark_examples and that every requested id is an active row.
@@ -125,7 +138,7 @@ export async function assertCanReadActiveExamples(
     params[key] = id;
     return `:${key}`;
   });
-  let rows: string[][];
+  let rows: SqlCell[][];
   try {
     rows = await runSql(
       `SELECT example_id FROM IDENTIFIER(:tbl) WHERE active = true AND example_id IN (${placeholders.join(', ')})`,
@@ -158,7 +171,7 @@ async function call(method: Method, path: string, query?: Record<string, string>
   });
 }
 
-async function sql(warehouse: string, statement: string, params: Record<string, string> = {}): Promise<string[][]> {
+async function sql(warehouse: string, statement: string, params: Record<string, string> = {}): Promise<SqlCell[][]> {
   const parameters = Object.entries(params).map(([name, value]) => ({ name, value, type: 'STRING' }));
   let r = (await call('POST', '/api/2.0/sql/statements', undefined, {
     warehouse_id: warehouse,
@@ -171,7 +184,7 @@ async function sql(warehouse: string, statement: string, params: Record<string, 
     const state = text(status.state);
     if (state === 'SUCCEEDED') {
       const result = isObj(r.result) ? r.result : {};
-      return (Array.isArray(result.data_array) ? result.data_array : []) as string[][];
+      return (Array.isArray(result.data_array) ? result.data_array : []) as SqlCell[][];
     }
     if (state !== 'PENDING' && state !== 'RUNNING') {
       const error = isObj(status.error) ? status.error : {};
@@ -222,8 +235,48 @@ export async function readRawBody(
   return Buffer.concat(chunks, total);
 }
 
+const SAFE_ERROR_CODE_RE = /^[A-Z0-9_.-]{1,64}$/;
+const INVALID_SCOPE_RE = /invalid scope|insufficient_scope/i;
+
+export interface UploadFailureInfo {
+  kind: 'missing_scope' | 'permission_denied' | 'ambiguous_403' | 'other';
+  errorCode: string;
+}
+
+// Classifies a Databricks Files API non-2xx response from its status and bounded body text without exposing raw body or headers.
+// Keys on HTTP status first, then checks explicit signals: "Invalid scope" (stale OBO token scope), error_code PERMISSION_DENIED
+// (missing UC privilege), or an ambiguous 403 fallback naming both causes.
+export function classifyUploadFailure(status: number, bodyText: string): UploadFailureInfo {
+  const snippet = bodyText.trim().slice(0, 4096);
+  let rawCode = '';
+  let message = snippet;
+  if (snippet.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(snippet);
+      if (isObj(parsed)) {
+        rawCode = text(parsed.error_code).trim().toUpperCase();
+        message = text(parsed.message).trim() || snippet;
+      }
+    } catch {
+      // Fall back to plain-text inspection.
+    }
+  }
+  const safeCode = SAFE_ERROR_CODE_RE.test(rawCode) ? rawCode : '';
+
+  if (status === 403) {
+    if (safeCode === 'INVALID_SCOPE' || INVALID_SCOPE_RE.test(snippet) || INVALID_SCOPE_RE.test(message)) {
+      return { kind: 'missing_scope', errorCode: safeCode || 'INVALID_SCOPE' };
+    }
+    if (safeCode === 'PERMISSION_DENIED') {
+      return { kind: 'permission_denied', errorCode: 'PERMISSION_DENIED' };
+    }
+    return { kind: 'ambiguous_403', errorCode: safeCode || 'FORBIDDEN' };
+  }
+  return { kind: 'other', errorCode: safeCode || `HTTP_${status}` };
+}
+
 // OBO Files API PUT using the user's execution-context authenticator and global fetch (SDK's apiClient JSON.stringifies Buffers).
-// Never logs or returns Authorization headers.
+// Never logs or returns Authorization headers, tokens, or raw response body text beyond the sanitized error_code.
 export async function putVolumeFileAsUser(options: {
   workspaceUrl: string;
   volumePath: string;
@@ -249,21 +302,42 @@ export async function putVolumeFileAsUser(options: {
     headers,
     body: new Uint8Array(options.body),
   });
-  if (resp.status === 403) {
-    throw new Refused(
-      `permission denied writing to ${options.volumePath}: your account needs WRITE_VOLUME on ${options.catalog}.cap_evals.benchmark_sessions`,
-      403
-    );
-  }
   if (!resp.ok) {
+    const rawBody = await resp.text().catch(() => '');
+    const info = classifyUploadFailure(resp.status, rawBody);
+    console.error(
+      JSON.stringify({
+        event: 'benchmark_upload_failed',
+        status: resp.status,
+        error_code: info.errorCode,
+      })
+    );
+    if (resp.status === 403 && info.kind === 'missing_scope') {
+      throw new Refused(
+        'your cap-admin session is missing the required permission scope: sign out of cap-admin and back in (visit /.auth/sign_out), or open it in a new window, then accept the consent prompt',
+        403
+      );
+    }
+    if (resp.status === 403 && info.kind === 'permission_denied') {
+      throw new Refused(
+        `permission denied (PERMISSION_DENIED) writing to ${options.volumePath}: your account needs WRITE_VOLUME on ${options.catalog}.cap_evals.benchmark_sessions`,
+        403
+      );
+    }
+    if (resp.status === 403) {
+      throw new Refused(
+        `upload forbidden (403) for ${options.volumePath}: either your cap-admin session needs a refreshed permission scope (sign out via /.auth/sign_out or open in a new window, then accept the consent prompt) or your account needs WRITE_VOLUME on ${options.catalog}.cap_evals.benchmark_sessions`,
+        403
+      );
+    }
     throw new Refused(
-      `staging upload failed (HTTP ${resp.status}) for ${options.volumePath}`,
+      `staging upload failed (HTTP ${resp.status}, ${info.errorCode}) for ${options.volumePath}`,
       resp.status >= 400 && resp.status < 500 ? resp.status : 502
     );
   }
 }
 
-function toBenchmarkExample(row: string[]): BenchmarkExample {
+function toBenchmarkExample(row: SqlCell[]): BenchmarkExample {
   return {
     exampleId: text(row[0]),
     sourceKind: text(row[1]),
@@ -281,7 +355,7 @@ function toBenchmarkExample(row: string[]): BenchmarkExample {
   };
 }
 
-function toHistoryRow(row: string[]): HistoryRow {
+function toHistoryRow(row: SqlCell[]): HistoryRow {
   return {
     model: nullableText(row[0]),
     suite: nullableText(row[1]),
@@ -429,15 +503,7 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
         const who = await currentUser(req);
         let rows: BenchmarkExample[] = [];
         try {
-          const raw = await sql(
-            env.warehouse,
-            'SELECT example_id, source_kind, harness, label, suite_goal, work_type, notes, volume_path, ' +
-              'CAST(step_count AS STRING), CAST(created_at AS STRING), created_by, ' +
-              'CAST(adopted_at AS STRING), CAST(retention_expires_at AS STRING) ' +
-              'FROM IDENTIFIER(:tbl) WHERE active = true ORDER BY created_at DESC LIMIT 200',
-            { tbl: examplesTable }
-          );
-          rows = raw.map(toBenchmarkExample);
+          rows = await listActiveExamples((stmt, params) => sql(env.warehouse, stmt, params), examplesTable);
         } catch (e) {
           problems.push(`Could not read ${examplesTable}: ${errorMessage(e)}`);
         }
