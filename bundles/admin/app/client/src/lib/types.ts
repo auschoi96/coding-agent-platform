@@ -16,4 +16,6 @@ export type {
   RunResult,
   RunView,
   StageCard,
+  WorkspaceApprovalRow,
+  WorkspaceStatusResponse,
 } from '../../../shared/change-types';

@@ -41,26 +41,43 @@ export interface Fetched<T> {
   data: T | null;
   loading: boolean;
   error: string | null;
+  nextAction: string | null;
+}
+
+class FetchError extends Error {
+  readonly nextAction: string | null;
+  constructor(message: string, nextAction: string | null = null) {
+    super(message);
+    this.nextAction = nextAction;
+  }
 }
 
 // For the app's own read-only routes (/api/cc/*); warehouse queries go through useAnalyticsQuery instead.
 export function useJson<T>(path: string): Fetched<T> {
-  const [state, setState] = useState<Fetched<T>>({ data: null, loading: true, error: null });
+  const [state, setState] = useState<Fetched<T>>({ data: null, loading: true, error: null, nextAction: null });
   useEffect(() => {
     let live = true;
     fetch(path)
       .then(async (r) => {
         const body: unknown = await r.json().catch(() => null);
         if (!r.ok) {
-          const msg = body && typeof body === 'object' && 'error' in body ? String(body.error) : `HTTP ${r.status}`;
-          throw new Error(msg);
+          const obj = body && typeof body === 'object' ? (body as Record<string, unknown>) : null;
+          const msg = obj && 'error' in obj ? String(obj.error) : `HTTP ${r.status}`;
+          const nextAction = obj && typeof obj.nextAction === 'string' && obj.nextAction ? obj.nextAction : null;
+          throw new FetchError(msg, nextAction);
         }
         return body as T;
       })
-      .then((data) => live && setState({ data, loading: false, error: null }))
+      .then((data) => live && setState({ data, loading: false, error: null, nextAction: null }))
       .catch(
         (e: unknown) =>
-          live && setState({ data: null, loading: false, error: e instanceof Error ? e.message : String(e) })
+          live &&
+          setState({
+            data: null,
+            loading: false,
+            error: e instanceof Error ? e.message : String(e),
+            nextAction: e instanceof FetchError ? e.nextAction : null,
+          })
       );
     return () => {
       live = false;

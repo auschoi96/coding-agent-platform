@@ -1,0 +1,54 @@
+// Tests for client/src/lib/changes.ts RunWatch resilience helpers (PR-I2b).
+import { describe, expect, it } from 'vitest';
+import { isTransientHttpStatus, runIssues, shouldKeepRunVisible } from './changes';
+import type { RunResult } from './types';
+
+describe('RunWatch helpers', () => {
+  it('classifies 502/503/504 as transient restart statuses and 4xx/500 as non-transient', () => {
+    expect(isTransientHttpStatus(502)).toBe(true);
+    expect(isTransientHttpStatus(503)).toBe(true);
+    expect(isTransientHttpStatus(504)).toBe(true);
+    expect(isTransientHttpStatus(400)).toBe(false);
+    expect(isTransientHttpStatus(403)).toBe(false);
+    expect(isTransientHttpStatus(404)).toBe(false);
+    expect(isTransientHttpStatus(500)).toBe(false);
+  });
+
+  it('extracts step === "refused" (even without ok: false) and ok === false with actionable nextAction', () => {
+    const issues = runIssues([
+      { step: 'start', t: 0.1 },
+      { step: 'refused', t: 0.2, reason: 'approval expired after 24 h' },
+      { step: 'admin_code', ok: false, reason: 'bundle run cap_admin failed' },
+      { step: 'done', ok: true },
+    ]);
+    expect(issues).toHaveLength(2);
+    expect(issues[0]).toMatchObject({
+      step: 'refused',
+      kind: 'refused',
+      reason: 'approval expired after 24 h',
+    });
+    expect(issues[0].nextAction).toMatch(/Run Plan again/i);
+    expect(issues[1]).toMatchObject({
+      step: 'admin_code',
+      kind: 'failed',
+      reason: 'bundle run cap_admin failed',
+    });
+    expect(issues[1].nextAction).toMatch(/Apply again/i);
+  });
+
+  it('keeps RunWatch visible on failure or refused step, and auto-clears only on clean SUCCESS', () => {
+    const base: RunResult = {
+      run: 101,
+      mode: 'apply',
+      change: 'chg',
+      state: 'TERMINATED',
+      result: 'SUCCESS',
+      url: null,
+      steps: [{ step: 'done', ok: true }],
+    };
+    expect(shouldKeepRunVisible(base)).toBe(false);
+    expect(shouldKeepRunVisible({ ...base, result: 'FAILED' })).toBe(true);
+    expect(shouldKeepRunVisible({ ...base, steps: [{ step: 'refused', reason: 'rebase needed' }] })).toBe(true);
+    expect(shouldKeepRunVisible({ ...base, steps: [{ step: 'admin_code', ok: false, reason: 'timeout' }] })).toBe(true);
+  });
+});

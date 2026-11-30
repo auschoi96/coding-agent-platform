@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { Link } from 'react-router';
 import {
   Badge,
   Table,
@@ -9,10 +10,10 @@ import {
   TableRow,
   useAnalyticsQuery,
 } from '@databricks/appkit-ui/react';
-import { DataState, ExternalLink, PageHeader, Panel, StatusBadge } from '@/components/ui';
+import { DataState, ExternalLink, Failed, PageHeader, Panel, StatusBadge } from '@/components/ui';
 import { useCatalogParams, useJson } from '@/lib/kit';
-import type { ConfigView } from '@/lib/types';
-import { ago, count, expiryTone, utc } from '@/lib/format';
+import type { ConfigView, WorkspaceStatusResponse } from '@/lib/types';
+import { ago, count, expiryTone, sha, utc } from '@/lib/format';
 import { cn } from '@/lib/utils';
 
 interface Change {
@@ -21,10 +22,12 @@ interface Change {
   what: string;
   detail: string;
   url: string | null;
+  internalTo?: string | null;
 }
 
 const kindBadgeClass = (kind: string) => {
   if (kind === 'deploy' || kind === 'apply') return 'bg-primary/10 text-primary border-primary/25';
+  if (kind === 'approval') return 'bg-success/12 text-success border-success/30';
   if (kind === 'secret') return 'bg-warning/15 text-warning-foreground border-warning/35';
   return 'bg-secondary text-secondary-foreground border-border';
 };
@@ -33,9 +36,16 @@ function Timeline() {
   const params = useCatalogParams();
   const { data, loading, error } = useAnalyticsQuery('changes', params);
   const config = useJson<ConfigView | null>('/api/cc/config');
+  const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
   const rows = useMemo<Change[] | null>(() => {
-    if (!data) return null;
-    const all: Change[] = data.map((r) => ({ at: r.at, kind: r.kind, what: r.what, detail: r.detail, url: r.url }));
+    if (!data && ws.loading) return null;
+    const all: Change[] = (data ?? []).map((r) => ({
+      at: r.at,
+      kind: r.kind,
+      what: r.what,
+      detail: r.detail,
+      url: r.url,
+    }));
     if (config.data?.updateTime) {
       all.push({
         at: config.data.updateTime,
@@ -45,16 +55,48 @@ function Timeline() {
         url: null,
       });
     }
+    const rec = ws.data?.record;
+    if (rec?.appliedAt) {
+      all.push({
+        at: rec.appliedAt,
+        kind: 'apply',
+        what: rec.appliedChange ? `change ${rec.appliedChange}` : 'workspace install',
+        detail: `release ${sha(rec.release)}, inputs ${rec.inputsDigest ? sha(rec.inputsDigest) : 'as installed'} (${rec.status}${rec.adminCodeAt === null ? ', admin_code owed' : ''})`,
+        url: null,
+        internalTo: rec.appliedChange ? `/change-sets/${encodeURIComponent(rec.appliedChange)}` : '/change-sets',
+      });
+    }
+    for (const a of ws.data?.approvals ?? []) {
+      if (!a.approvedAt) continue;
+      all.push({
+        at: a.approvedAt,
+        kind: 'approval',
+        what: `change ${a.changeId}`,
+        detail: `approved by ${a.approver ?? 'an approver'} (envelope ${sha(a.envelopeSha)})${a.note ? ` — ${a.note}` : ''}`,
+        url: null,
+        internalTo: `/change-sets/${encodeURIComponent(a.changeId)}`,
+      });
+    }
     return all.sort((a, b) => b.at.localeCompare(a.at));
-  }, [data, config.data]);
+  }, [data, config.data, ws.data, ws.loading]);
+
   return (
     <Panel
       title="What changed, newest first"
-      description="Deploys and applies (merges to main and manual runs), secrets recorded at mint, and the last config publish"
-      source="cap_obs.ci_runs, cap_obs.secret_expiry, the coding-agent config API. Config and grant edits aren't in the audit log (gap 29)."
+      description="Deploys, workspace applies, change approvals, secrets recorded at mint, and the last config publish"
+      source="cap_obs.ci_runs, cap_obs.change_approvals_v1, install.json, cap_obs.secret_expiry, and the coding-agent config API. Config and grant edits aren't in the audit log (gap 29)."
       flush
     >
-      <DataState data={rows} loading={loading} error={error} empty="Nothing recorded yet.">
+      {(ws.error || ws.data?.recordError || ws.data?.approvalsError) && (
+        <div className="p-4 pb-0 space-y-2">
+          {ws.error && <Failed error={ws.error} nextAction={ws.nextAction} />}
+          {ws.data?.recordError && <Failed error={ws.data.recordError} nextAction={ws.data.recordNextAction} />}
+          {ws.data?.approvalsError && (
+            <Failed error={ws.data.approvalsError} nextAction={ws.data.approvalsNextAction} />
+          )}
+        </div>
+      )}
+      <DataState data={rows} loading={loading && ws.loading} error={error} empty="Nothing recorded yet.">
         {(items) => (
           <Table>
             <TableHeader>
@@ -67,7 +109,7 @@ function Timeline() {
             </TableHeader>
             <TableBody>
               {items.map((c) => (
-                <TableRow key={`${c.at}-${c.kind}-${c.what}`}>
+                <TableRow key={`${c.at}-${c.kind}-${c.what}-${c.detail}`}>
                   <TableCell className="pl-4 text-muted-foreground whitespace-nowrap" title={utc(c.at)}>
                     {ago(c.at)}
                   </TableCell>
@@ -76,7 +118,18 @@ function Timeline() {
                       {c.kind}
                     </Badge>
                   </TableCell>
-                  <TableCell className="font-medium">{c.what}</TableCell>
+                  <TableCell className="font-medium">
+                    {c.internalTo ? (
+                      <Link
+                        to={c.internalTo}
+                        className="text-primary underline underline-offset-4 hover:text-primary/80"
+                      >
+                        {c.what}
+                      </Link>
+                    ) : (
+                      c.what
+                    )}
+                  </TableCell>
                   <TableCell className="pr-4 whitespace-normal break-words">
                     <ExternalLink href={c.url}>{c.detail}</ExternalLink>
                   </TableCell>
@@ -149,7 +202,7 @@ export function ChangesPage() {
     <div className="space-y-5">
       <PageHeader
         title="Changes"
-        description="Audit timeline of deploys, config publishes, and every recorded service-principal secret."
+        description="Audit timeline of deploys, workspace applies, approvals, config publishes, and every recorded service-principal secret."
       />
       <Timeline />
       <Secrets />

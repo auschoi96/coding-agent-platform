@@ -1,14 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
-import { ArrowLeft } from 'lucide-react';
+import { ArrowLeft, ChevronDown } from 'lucide-react';
 import { ExternalLink, Failed, Loading, PageHeader, Panel, StatusBadge, Stepper } from '@/components/ui';
 import { useJson } from '@/lib/kit';
 import { ago, utc } from '@/lib/format';
 import type { ChangeDetail, RunResult, StageCard } from '@/lib/types';
-import { STATUS, short, text } from '@/lib/changes';
+import { STATUS, isTransientHttpStatus, runIssues, short, shouldKeepRunVisible } from '@/lib/changes';
 import { changeSetSteps } from '@/lib/steps';
 import { cn } from '@/lib/utils';
+import { summarizePlanCard } from '../../../shared/plain-card';
 
 const STAGE: Record<string, string> = {
   core: 'Core bundle',
@@ -18,12 +19,36 @@ const STAGE: Record<string, string> = {
   evals: 'Evals bundle',
 };
 const ACTIVE = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
+const MAX_TRANSIENT_RETRIES = 24; // ~2 minutes at 5s intervals while bundle run cap_admin restarts the app
 
 function counted(card: StageCard): string {
   const parts = Object.entries(card.counts).map(
     ([action, n]) => `${n} ${action.replace(':state_only', ' (state only)')}`
   );
   return parts.length ? parts.join(', ') : 'no changes';
+}
+
+function actionCounts(actions: Record<string, number>): string {
+  const parts = Object.entries(actions).map(([action, n]) => `${n} ${action.replace(':state_only', ' (state only)')}`);
+  return parts.length ? parts.join(', ') : 'no changes';
+}
+
+class ActionError extends Error {
+  readonly nextAction: string | null;
+  constructor(message: string, nextAction: string | null = null) {
+    super(message);
+    this.nextAction = nextAction;
+  }
+}
+
+function extractErrorFields(body: unknown, fallback: string): { error: string; nextAction: string | null } {
+  if (body && typeof body === 'object') {
+    const rec = body as Record<string, unknown>;
+    const err = typeof rec.error === 'string' && rec.error ? rec.error : fallback;
+    const next = typeof rec.nextAction === 'string' && rec.nextAction ? rec.nextAction : null;
+    return { error: err, nextAction: next };
+  }
+  return { error: fallback, nextAction: null };
 }
 
 // A POST to one of the change set's actions: its action in a header, so a cross-site form can't send it.
@@ -34,47 +59,137 @@ async function post(id: string, action: 'plan' | 'approve' | 'apply', body: obje
     body: JSON.stringify(body),
   });
   const out: unknown = await r.json().catch(() => null);
-  if (!r.ok) throw new Error(out && typeof out === 'object' && 'error' in out ? String(out.error) : `HTTP ${r.status}`);
+  if (!r.ok) {
+    const parsed = extractErrorFields(out, `HTTP ${r.status}`);
+    throw new ActionError(parsed.error, parsed.nextAction);
+  }
   return (out ?? {}) as { run?: number };
 }
 
-function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: () => void }) {
+function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: (result: RunResult) => void }) {
   const [seen, setSeen] = useState<RunResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState<number>(0);
+  const [error, setError] = useState<{ message: string; nextAction: string | null } | null>(null);
+  const onEndRef = useRef(onEnd);
+  onEndRef.current = onEnd;
+
   useEffect(() => {
     let live = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let transientCount = 0;
+
+    const schedule = (fn: () => void, ms: number) => {
+      if (!live) return;
+      timer = setTimeout(fn, ms);
+    };
+
     const tick = async () => {
       try {
         const r = await fetch(`/api/cc/change-sets/${encodeURIComponent(id)}/runs/${run}`);
-        const body = (await r.json()) as RunResult & { error?: string };
-        if (!r.ok) throw new Error(body.error ?? `HTTP ${r.status}`);
+        const raw: unknown = await r.json().catch(() => null);
+        if (!r.ok) {
+          if (isTransientHttpStatus(r.status) && transientCount < MAX_TRANSIENT_RETRIES) {
+            transientCount += 1;
+            if (live) setRetrying(transientCount);
+            schedule(() => void tick(), 5000);
+            return;
+          }
+          const parsed = extractErrorFields(raw, `HTTP ${r.status}`);
+          throw new ActionError(
+            parsed.error,
+            parsed.nextAction ??
+              (isTransientHttpStatus(r.status)
+                ? 'The command center did not finish restarting in time. Reload the page to check the latest run state.'
+                : null)
+          );
+        }
         if (!live) return;
+        transientCount = 0;
+        setRetrying(0);
+        const body = raw as RunResult;
         setSeen(body);
-        if (ACTIVE.includes(body.state)) setTimeout(() => void tick(), 5000);
-        else onEnd();
+        if (ACTIVE.includes(body.state)) {
+          schedule(() => void tick(), 5000);
+        } else {
+          onEndRef.current(body);
+        }
       } catch (e) {
-        if (live) setError(e instanceof Error ? e.message : String(e));
+        if (!live) return;
+        if (!(e instanceof ActionError) && transientCount < MAX_TRANSIENT_RETRIES) {
+          transientCount += 1;
+          setRetrying(transientCount);
+          schedule(() => void tick(), 5000);
+          return;
+        }
+        setRetrying(0);
+        setError({
+          message: e instanceof Error ? e.message : String(e),
+          nextAction:
+            e instanceof ActionError
+              ? e.nextAction
+              : 'If the app was restarting during an upgrade apply, reload the page in a few seconds.',
+        });
       }
     };
     void tick();
     return () => {
       live = false;
+      if (timer !== null) clearTimeout(timer);
     };
-  }, [id, run, onEnd]);
-  if (error) return <Failed error={error} />;
+  }, [id, run]);
+
+  if (error) return <Failed error={error.message} nextAction={error.nextAction} />;
+  if (!seen && retrying > 0) {
+    return (
+      <div className="space-y-1 text-sm">
+        <div className="font-medium text-warning-foreground">
+          App restarting, retrying… (attempt {retrying}/{MAX_TRANSIENT_RETRIES})
+        </div>
+        <div className="text-xs text-muted-foreground">
+          During an upgrade apply, deploying the command center briefly restarts this app. Polling will resume
+          automatically.
+        </div>
+      </div>
+    );
+  }
   if (!seen) return <Loading rows={1} />;
-  const failed = seen.steps.filter((s) => s.ok === false);
+  const issues = runIssues(seen.steps);
   return (
-    <div className="space-y-1 text-sm">
+    <div className="space-y-2 text-sm">
       <div>
         Run <ExternalLink href={seen.url}>{run}</ExternalLink> ({seen.mode}): {seen.state}
         {seen.result ? `, ${seen.result}` : ''}
       </div>
-      {failed.map((s) => (
-        <div key={text(s.step)} className="text-destructive break-words">
-          {text(s.step)}: {text(s.reason) || text(s.failed) || 'failed'}
+      {retrying > 0 && (
+        <div className="rounded-md border border-warning/35 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
+          App restarting, retrying… (attempt {retrying}/{MAX_TRANSIENT_RETRIES}). Polling will resume once the command
+          center is back online.
+        </div>
+      )}
+      {issues.map((issue) => (
+        <div
+          key={`${issue.step}-${issue.kind}-${issue.reason}`}
+          className="rounded-md border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs space-y-1"
+        >
+          <div className="font-semibold text-destructive break-words">
+            {issue.kind === 'refused' ? 'Refused' : `Failed (${issue.step})`}: {issue.reason}
+          </div>
+          <div className="text-foreground break-words">
+            <span className="font-medium">Next step:</span> {issue.nextAction}
+          </div>
         </div>
       ))}
+      {issues.length === 0 && !ACTIVE.includes(seen.state) && seen.result !== 'SUCCESS' && (
+        <div className="rounded-md border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs space-y-1">
+          <div className="font-semibold text-destructive">
+            Run ended {seen.result ?? seen.state} without a structured step error.
+          </div>
+          <div className="text-foreground">
+            <span className="font-medium">Next step:</span> Open the Databricks Job run link above for full task logs,
+            then retry.
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -82,13 +197,30 @@ function RunWatch({ id, run, onEnd }: { id: string; run: number; onEnd: () => vo
 export function ChangeSetPage() {
   const id = useParams().id ?? '';
   const [n, setN] = useState(0);
-  const { data, loading, error } = useJson<ChangeDetail>(`/api/cc/change-sets/${encodeURIComponent(id)}?n=${n}`);
+  const { data, loading, error, nextAction } = useJson<ChangeDetail>(
+    `/api/cc/change-sets/${encodeURIComponent(id)}?n=${n}`
+  );
   const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [problem, setProblem] = useState<{ error: string; nextAction: string | null } | null>(null);
   const [run, setRun] = useState<number | null>(null);
-  const reload = () => setN((x) => x + 1);
+  const [runEndedWithIssue, setRunEndedWithIssue] = useState(false);
+  const reload = useCallback(() => setN((x) => x + 1), []);
 
-  if (error) return <Failed error={error} hint={<Link to="/change-sets">All change sets</Link>} />;
+  const planSummary = useMemo(
+    () =>
+      data?.plan?.stages
+        ? summarizePlanCard({
+            cardStages: data.plan.stages,
+            envelopeStages: data.plan.envelopeStages,
+            flags: data.plan.flags,
+          })
+        : null,
+    [data?.plan?.stages, data?.plan?.envelopeStages, data?.plan?.flags]
+  );
+
+  if (error) {
+    return <Failed error={error} nextAction={nextAction} hint={<Link to="/change-sets">All change sets</Link>} />;
+  }
   if (loading || !data) return <Loading rows={6} />;
   const { change, plan, can, record, approvals } = data;
   const act = async (action: 'plan' | 'approve' | 'apply', body: object) => {
@@ -96,10 +228,17 @@ export function ChangeSetPage() {
     setProblem(null);
     try {
       const out = await post(id, action, body);
-      if (out.run) setRun(out.run);
-      else reload();
+      if (out.run) {
+        setRunEndedWithIssue(false);
+        setRun(out.run);
+      } else {
+        reload();
+      }
     } catch (e) {
-      setProblem(e instanceof Error ? e.message : String(e));
+      setProblem({
+        error: e instanceof Error ? e.message : String(e),
+        nextAction: e instanceof ActionError ? e.nextAction : null,
+      });
     } finally {
       setBusy(false);
     }
@@ -135,15 +274,37 @@ export function ChangeSetPage() {
 
       <Stepper steps={steps} />
 
-      {problem && <Failed error={problem} />}
+      {problem && <Failed error={problem.error} nextAction={problem.nextAction} />}
       {run !== null && (
-        <Panel title="The run you started" source="cap-deploy's run, read as the command center">
+        <Panel
+          title="The run you started"
+          source="cap-deploy's run, read as the command center"
+          action={
+            runEndedWithIssue ? (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setRun(null);
+                  setRunEndedWithIssue(false);
+                }}
+              >
+                Dismiss
+              </Button>
+            ) : undefined
+          }
+        >
           <RunWatch
             id={id}
             run={run}
-            onEnd={() => {
-              setRun(null);
+            onEnd={(result) => {
               reload();
+              if (shouldKeepRunVisible(result)) {
+                setRunEndedWithIssue(true);
+              } else {
+                setRun(null);
+                setRunEndedWithIssue(false);
+              }
             }}
           />
         </Panel>
@@ -181,56 +342,118 @@ export function ChangeSetPage() {
 
           <Panel
             title="The plan, in plain words"
-            description="Everything apply may do, stage by stage. Apply stops before a stage writes anything outside it"
+            description="Everything apply may do, summarized first by access and destructive risk, then by resource group. Apply stops before any stage writes outside this envelope."
             source={
               plan ? (
                 <>
                   plan run <ExternalLink href={plan.url}>{plan.run}</ExternalLink>
                   {plan.endedAt ? `, ended ${ago(new Date(plan.endedAt).toISOString())}` : ''}: cap-deploy&apos;s card
-                  of its envelope
+                  and envelope
                 </>
               ) : (
                 'no plan run yet'
               )
             }
           >
-            {plan?.stages ? (
-              <div className="space-y-2.5 text-sm">
-                <div className="space-y-2">
-                  {Object.entries(plan.stages).map(([stage, card]) => {
-                    const summary = counted(card);
-                    const hasChanges = summary !== 'no changes';
-                    return (
-                      <div
-                        key={stage}
-                        className={cn(
-                          'rounded-md border px-3 py-2 space-y-1',
-                          hasChanges ? 'border-border bg-card' : 'border-border/60 bg-muted/30'
-                        )}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-medium">{STAGE[stage] ?? stage}</span>
-                          <span
-                            className={cn(
-                              'text-xs font-mono',
-                              hasChanges ? 'text-foreground font-medium' : 'text-muted-foreground'
+            {plan?.stages && planSummary ? (
+              <div className="space-y-3 text-sm">
+                {/* RED BANNERS FIRST, UNHEDGED */}
+                {planSummary.accessChanges.length > 0 && (
+                  <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3.5 py-2.5 space-y-1.5">
+                    <div className="text-xs font-semibold uppercase tracking-wide text-destructive">
+                      Changes who can do what ({planSummary.accessChanges.length})
+                    </div>
+                    <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
+                      {planSummary.accessChanges.map((item) => (
+                        <li key={`${item.stage}-${item.raw}`}>
+                          <span className="font-sans font-medium">{STAGE[item.stage] ?? item.stage}:</span> {item.raw}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {planSummary.destructiveChanges.length > 0 && (
+                  <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3.5 py-2.5 space-y-1.5">
+                    <div className="text-xs font-semibold uppercase tracking-wide text-destructive">
+                      Deletes or replaces ({planSummary.destructiveChanges.length})
+                    </div>
+                    <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
+                      {planSummary.destructiveChanges.map((item) => (
+                        <li key={`${item.stage}-${item.raw}`}>
+                          <span className="font-sans font-medium">{STAGE[item.stage] ?? item.stage}:</span> {item.raw}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* UNCLASSIFIED CATCH-ALL WARNING (BLOCKS BOTH REASSURANCE LINES) */}
+                {planSummary.unclassifiedNote && (
+                  <div className="rounded-md border border-warning/40 bg-warning/15 px-3.5 py-2 text-xs text-warning-foreground">
+                    {planSummary.unclassifiedNote}
+                  </div>
+                )}
+
+                {/* ACCURATELY HEDGED ALL-CLEAR LINES */}
+                {(planSummary.noAccessChangesLine || planSummary.noDeveloperChangesLine) && (
+                  <div
+                    className="rounded-md border border-success/30 bg-success/10 px-3.5 py-2 space-y-1 text-xs"
+                    title={planSummary.reassuranceSource}
+                  >
+                    {planSummary.noAccessChangesLine && (
+                      <div className="font-medium text-success">{planSummary.noAccessChangesLine}</div>
+                    )}
+                    {planSummary.noDeveloperChangesLine && (
+                      <div className="font-medium text-success">{planSummary.noDeveloperChangesLine}</div>
+                    )}
+                    <div className="text-[11px] text-muted-foreground">{planSummary.reassuranceSource}</div>
+                  </div>
+                )}
+
+                {planSummary.developerFacingFlags.length > 0 && (
+                  <div className="rounded-md border border-warning/35 bg-warning/10 px-3.5 py-2 space-y-1 text-xs">
+                    <div className="font-medium text-warning-foreground">Developer-facing inputs changed</div>
+                    <ul className="list-disc pl-5 space-y-0.5 text-muted-foreground">
+                      {planSummary.developerFacingFlags.map((f) => (
+                        <li key={f} className="break-words">
+                          {f}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* PLAIN-LANGUAGE RESOURCE BUCKETS */}
+                {planSummary.buckets.length > 0 ? (
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-medium text-muted-foreground">
+                      Summary ({planSummary.totalChanges} {planSummary.totalChanges === 1 ? 'change' : 'changes'})
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {planSummary.buckets.map((bucket) => (
+                        <div
+                          key={bucket.id}
+                          className="rounded-md border border-border/70 bg-muted/25 px-3 py-2 flex items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-medium text-foreground truncate">{bucket.label}</div>
+                            {Object.keys(bucket.actions).length > 0 && (
+                              <div className="text-[11px] font-mono text-muted-foreground">
+                                {actionCounts(bucket.actions)}
+                              </div>
                             )}
-                          >
-                            {summary}
-                          </span>
-                        </div>
-                        {card.deletes_and_replaces.length > 0 && (
-                          <div className="text-xs text-destructive break-words">
-                            Deletes and replaces: {card.deletes_and_replaces.join(', ')}
                           </div>
-                        )}
-                        {card.access.length > 0 && (
-                          <div className="text-xs break-words">Changes who can do what: {card.access.join(', ')}</div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                          <Badge variant="secondary" className="font-mono text-xs shrink-0">
+                            {bucket.count}
+                          </Badge>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-xs text-muted-foreground">No resource changes in this envelope.</div>
+                )}
 
                 <div className="rounded-md border border-border/70 bg-muted/35 px-3 py-2 space-y-1">
                   <div className="text-xs text-muted-foreground">Envelope (what you approve):</div>
@@ -241,9 +464,65 @@ export function ChangeSetPage() {
                     </div>
                   )}
                 </div>
+
+                {/* FULL RAW ENVELOPE & PER-STAGE BREAKDOWN FOR AUDITORS */}
+                <details
+                  open={planSummary.expandRawByDefault}
+                  className="rounded-md border border-border/70 bg-card/50"
+                >
+                  <summary className="flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs font-medium text-muted-foreground hover:text-foreground">
+                    <span>Raw envelope &amp; per-stage breakdown</span>
+                    <ChevronDown className="size-3.5" />
+                  </summary>
+                  <div className="border-t border-border/60 p-3 space-y-2">
+                    {Object.entries(plan.stages).map(([stage, card]) => {
+                      const summary = counted(card);
+                      const hasChanges = summary !== 'no changes';
+                      const rawEntries = plan.envelopeStages?.[stage] ?? [];
+                      return (
+                        <div
+                          key={stage}
+                          className={cn(
+                            'rounded-md border px-3 py-2 space-y-1',
+                            hasChanges ? 'border-border bg-card' : 'border-border/60 bg-muted/30'
+                          )}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-medium text-xs">{STAGE[stage] ?? stage}</span>
+                            <span
+                              className={cn(
+                                'text-xs font-mono',
+                                hasChanges ? 'text-foreground font-medium' : 'text-muted-foreground'
+                              )}
+                            >
+                              {summary}
+                            </span>
+                          </div>
+                          {card.deletes_and_replaces.length > 0 && (
+                            <div className="text-xs text-destructive break-words">
+                              Deletes and replaces: {card.deletes_and_replaces.join(', ')}
+                            </div>
+                          )}
+                          {card.access.length > 0 && (
+                            <div className="text-xs break-words">Changes who can do what: {card.access.join(', ')}</div>
+                          )}
+                          {rawEntries.length > 0 && (
+                            <ul className="mt-1 space-y-0.5 font-mono text-[11px] text-muted-foreground break-all">
+                              {rawEntries.map((entry) => (
+                                <li key={entry}>{entry}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </details>
               </div>
+            ) : plan?.problem ? (
+              <Failed error={plan.problem} nextAction={plan.problemNextAction} />
             ) : (
-              <div className="text-sm text-muted-foreground">{plan?.problem ?? 'Not planned yet.'}</div>
+              <div className="text-sm text-muted-foreground">Not planned yet.</div>
             )}
           </Panel>
         </div>

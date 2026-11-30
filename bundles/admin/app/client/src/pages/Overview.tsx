@@ -1,4 +1,5 @@
 import { useMemo, type ReactNode } from 'react';
+import { Link } from 'react-router';
 import {
   Badge,
   Table,
@@ -23,7 +24,7 @@ import {
 } from 'lucide-react';
 import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
 import { NO_PARAMS, useCatalogParams, useJson, useKit, useReviewQueue, workspaceLink } from '@/lib/kit';
-import type { BundleRow, ConfigView } from '@/lib/types';
+import type { BundleRow, ConfigView, WorkspaceStatusResponse } from '@/lib/types';
 import {
   ago,
   agentLabel,
@@ -278,6 +279,105 @@ function EvalsNow() {
 function Deploys() {
   const params = useCatalogParams();
   const { data, loading, error } = useAnalyticsQuery('latest_deploys', params);
+  const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
+  const rec = ws.data?.record ?? null;
+  const hasCiRows = (data?.length ?? 0) > 0;
+  const showWorkspaceMode = !hasCiRows && (rec !== null || ws.error !== null || !!ws.data?.recordError);
+
+  if (showWorkspaceMode) {
+    const tone: Tone = !rec ? 'bad' : rec.status === 'finished' && rec.adminCodeAt !== null ? 'good' : 'warn';
+    const latestApproval = ws.data?.approvals[0] ?? null;
+    return (
+      <Panel
+        title="Latest deploys (workspace mode)"
+        description="Live install state from cap-deploy's install record and recent change approvals"
+        source="<kit_folder>/.cap-deploy/install.json and cap_obs.change_approvals_v1, read as you"
+        className="lg:col-span-2"
+        action={
+          <Link to="/change-sets" className="text-xs font-medium text-primary underline underline-offset-4">
+            Change sets
+          </Link>
+        }
+      >
+        <div className="space-y-3 text-sm">
+          {ws.error ? (
+            <Failed error={ws.error} nextAction={ws.nextAction} />
+          ) : ws.data?.recordError ? (
+            <Failed error={ws.data.recordError} nextAction={ws.data.recordNextAction} />
+          ) : rec ? (
+            <>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                <Stat label="Status" value={rec.status} tone={tone} />
+                <Stat label="Release" value={<span className="font-mono text-base">{sha(rec.release)}</span>} />
+                <Stat
+                  label="Inputs digest"
+                  value={
+                    <span className="font-mono text-base">
+                      {rec.inputsDigest ? sha(rec.inputsDigest) : 'as installed'}
+                    </span>
+                  }
+                />
+                <Stat
+                  label="Last applied change"
+                  value={
+                    rec.appliedChange ? (
+                      <Link
+                        to={`/change-sets/${encodeURIComponent(rec.appliedChange)}`}
+                        className="font-mono text-base text-primary underline underline-offset-4"
+                      >
+                        {rec.appliedChange}
+                      </Link>
+                    ) : (
+                      'initial install'
+                    )
+                  }
+                  sub={rec.appliedAt ? ago(rec.appliedAt) : undefined}
+                />
+              </div>
+              {rec.adminCodeAt === null && (
+                <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
+                  Command center code deployment is still owed (admin_code_at is null). Open{' '}
+                  {rec.appliedChange ? (
+                    <Link
+                      to={`/change-sets/${encodeURIComponent(rec.appliedChange)}`}
+                      className="underline underline-offset-4 font-medium"
+                    >
+                      {rec.appliedChange}
+                    </Link>
+                  ) : (
+                    'the latest change set'
+                  )}{' '}
+                  and click Apply with the same plan run.
+                </div>
+              )}
+              {ws.data?.approvalsError ? (
+                <Failed error={ws.data.approvalsError} nextAction={ws.data.approvalsNextAction} />
+              ) : latestApproval ? (
+                <div className="rounded-md border border-border/60 bg-muted/25 px-3 py-2 text-xs text-muted-foreground">
+                  Latest approval:{' '}
+                  <Link
+                    to={`/change-sets/${encodeURIComponent(latestApproval.changeId)}`}
+                    className="font-mono font-medium text-foreground underline underline-offset-4"
+                  >
+                    {latestApproval.changeId}
+                  </Link>{' '}
+                  by <span className="text-foreground">{latestApproval.approver ?? 'an approver'}</span>
+                  {latestApproval.approvedAt ? ` (${ago(latestApproval.approvedAt)})` : ''} · envelope{' '}
+                  <span className="font-mono">{sha(latestApproval.envelopeSha)}</span> ({ws.data?.approvals.length ?? 0}{' '}
+                  recent)
+                </div>
+              ) : (
+                <div className="text-xs text-muted-foreground">No change approvals recorded yet.</div>
+              )}
+            </>
+          ) : (
+            <Loading />
+          )}
+        </div>
+      </Panel>
+    );
+  }
+
   return (
     <Panel
       title="Latest deploys"
@@ -286,7 +386,7 @@ function Deploys() {
       className="lg:col-span-2"
       flush
     >
-      <DataState data={data} loading={loading} error={error} empty="No deploy recorded yet.">
+      <DataState data={data} loading={loading || ws.loading} error={error} empty="No deploy recorded yet.">
         {(rows) => (
           <Table>
             <TableHeader>
