@@ -979,8 +979,9 @@ resources:
       email_notifications: *on_failure_email
       description: >-
         Deterministic change-set drafter for benchmark adoption and baseline promotion (evals/harbor/cap_harbor/draft_change.py).
-        Extracts MANIFEST and ops/cap_kit_ops/changes.py from the verified release zip in /Volumes/<catalog>/cap_ops/releases/<base_release>/,
-        verifies MANIFEST SHA-256 == base_release, and writes a new change set under /Volumes/<catalog>/cap_ops/changes/<change_id>/.
+        Verifies both MANIFEST SHA-256 == base_release and ops/cap_kit_ops/changes.py against MANIFEST before extracting from
+        /Volumes/<catalog>/cap_ops/releases/<base_release>/, enforces gate.py's baseline eligibility rule on promote_baseline,
+        and writes a new change set under /Volumes/<catalog>/cap_ops/changes/<change_id>/.
         No Sandbox, no trial_secret, and zero model tokens.
       run_as:
         service_principal_name: ${var.eval_application_id}
@@ -1040,6 +1041,11 @@ resources:
               - --inputs-volume=/Volumes/${var.catalog}/cap_ops/inputs
               - --changes-volume=/Volumes/${var.catalog}/cap_ops/changes
               - --sessions-volume=/Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --trials-table=${var.catalog}.cap_evals.harbor_trials
+              - --integrity-table=${var.catalog}.cap_evals.harbor_integrity
+              - --gate-results-table=${var.catalog}.cap_evals.harbor_gate_results
+              - --review-dataset=${var.catalog}.cap_evals.integrity_review
+              - --code-dir=@kit/evals/harbor
               - --action={{job.parameters.action}}
               - --change-id={{job.parameters.change_id}}
               - --base-release={{job.parameters.base_release}}

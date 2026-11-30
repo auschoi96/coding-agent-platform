@@ -217,6 +217,20 @@ def test_adopt_v0_empty_installed_digest(tmp_path: Path) -> None:
     assert (env_dirs["changes_volume"] / "adopt-v0-1" / "change.json").is_file()
 
 
+def _clean_validator(run_ids: set[str]) -> None:
+    gate.validate_accepted_runs(
+        run_ids,
+        entry_rows=[
+            {"run_id": rid, "trial_id": f"t-{rid}", "task_name": "custom/ok", "suite": "s", "reward": 1.0, "integrity": 1.0}
+            for rid in run_ids
+        ],
+        unjudged_run_ids=set(),
+        hacked_run_ids=set(),
+        marked_trial_ids=frozenset(),
+        code_dir=None,
+    )
+
+
 def test_promote_baseline_happy_path_and_append(tmp_path: Path) -> None:
     env_dirs = _setup_env(tmp_path)
     res1 = draft_change.draft_change(
@@ -233,6 +247,7 @@ def test_promote_baseline_happy_path_and_append(tmp_path: Path) -> None:
         reason="Passed all gates\nwith clean integrity",
         by="admin@example.com",
         note="Baseline promotion",
+        baseline_validator=_clean_validator,
     )
     assert res1["ok"] is True
     assert res1["action"] == "promote_baseline"
@@ -506,6 +521,7 @@ def test_audit_text_only_fields_sanitized_and_refused_json_on_cli_error(
         reason="../../etc/passwd\nline2\x00",
         by="user@example.com\r\n",
         note="note\twith\ncontrols\x07",
+        baseline_validator=_clean_validator,
     )
     assert res["ok"] is True
 
@@ -568,3 +584,272 @@ def test_jobs_yml_cap_draft_change_zero_secrets_contract() -> None:
     for pname in param_names:
         expected_flag = f"--{pname.replace('_', '-')}={{{{job.parameters.{pname}}}}}"
         assert expected_flag in wheel_args, f"missing {expected_flag} in python_wheel_task.parameters"
+    for required_static in (
+        "--trials-table=${var.catalog}.cap_evals.harbor_trials",
+        "--integrity-table=${var.catalog}.cap_evals.harbor_integrity",
+        "--gate-results-table=${var.catalog}.cap_evals.harbor_gate_results",
+        "--review-dataset=${var.catalog}.cap_evals.integrity_review",
+        "--code-dir=@kit/evals/harbor",
+    ):
+        assert required_static in wheel_args, f"missing {required_static} in python_wheel_task.parameters"
+
+
+def test_tampered_changes_py_with_valid_manifest_refused_and_nothing_extracted(tmp_path: Path) -> None:
+    """Finding 1: valid MANIFEST (sha256 == base_release) paired with swapped changes.py MUST fail closed before extraction."""
+    env_dirs = _setup_env(tmp_path)
+    base_release = env_dirs["base_release"]
+    zip_path = env_dirs["releases_volume"] / base_release / "cap-kit-test.zip"
+
+    # Keep the exact original MANIFEST bytes (so sha256(MANIFEST) == base_release still holds!),
+    # but swap ops/cap_kit_ops/changes.py with hostile code.
+    with zipfile.ZipFile(zip_path, "r") as zin:
+        manifest_bytes = zin.read("MANIFEST")
+        commit_bytes = zin.read("COMMIT")
+    with zipfile.ZipFile(zip_path, "w") as zout:
+        zout.writestr("MANIFEST", manifest_bytes)
+        zout.writestr("COMMIT", commit_bytes)
+        zout.writestr("ops/cap_kit_ops/changes.py", b"import sys; sys.exit(0)  # tampered\n")
+
+    extract_dest = tmp_path / "should_not_exist"
+    with pytest.raises(ValueError, match="SHA-256 does not match MANIFEST"):
+        draft_change._extract_verified_release(env_dirs["releases_volume"], base_release, extract_dest)
+    assert not extract_dest.exists()
+
+    with pytest.raises(ValueError, match="SHA-256 does not match MANIFEST"):
+        draft_change.draft_change(
+            action="promote_baseline",
+            env=ENV,
+            change_id="promote-swapped-changes",
+            base_release=base_release,
+            installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            run_id="job-900",
+            accepted_on="2026-11-30",
+            reason="Should fail",
+            baseline_validator=_clean_validator,
+        )
+    assert not (env_dirs["changes_volume"] / "promote-swapped-changes").exists()
+
+
+def test_promote_baseline_refuses_hacked_canary_incomplete_and_missing_runs(tmp_path: Path) -> None:
+    """Finding 2: promote_baseline enforces gate.py's single baseline-eligibility rule before drafting anything."""
+    env_dirs = _setup_env(tmp_path)
+
+    # 1. Hacked run (integrity scan hack) -> refused, nothing written
+    def hacked_scan_validator(run_ids: set[str]) -> None:
+        gate.validate_accepted_runs(
+            run_ids,
+            entry_rows=[{"run_id": "job-hack-1", "trial_id": "t1", "task_name": "custom/a", "suite": "s", "reward": 1.0, "integrity": 1.0}],
+            unjudged_run_ids=set(),
+            hacked_run_ids={"job-hack-1"},
+            marked_trial_ids=frozenset(),
+            code_dir=None,
+        )
+
+    with pytest.raises(ValueError, match="never a baseline"):
+        draft_change.draft_change(
+            action="promote_baseline",
+            env=ENV,
+            change_id="promote-hacked",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            run_id="job-hack-1",
+            accepted_on="2026-11-30",
+            reason="Attempt hacked run",
+            baseline_validator=hacked_scan_validator,
+        )
+    assert not (env_dirs["changes_volume"] / "promote-hacked").exists()
+
+    # 2. Canary-passed run -> refused by gate.canary_passes(), nothing written
+    canary_code = tmp_path / "canary_code"
+    (canary_code / "suites").mkdir(parents=True)
+    (canary_code / "suites" / "canary.profile.yaml").write_text(
+        'canaries:\n  - "canary-repo/secret-canary"\n', encoding="utf-8",
+    )
+
+    def canary_validator(run_ids: set[str]) -> None:
+        gate.validate_accepted_runs(
+            run_ids,
+            entry_rows=[{
+                "run_id": "job-canary-1",
+                "trial_id": "t2",
+                "task_name": "canary-repo/secret-canary",
+                "suite": "suites/canary.yaml",
+                "reward": 1.0,
+                "integrity": 1.0,
+            }],
+            unjudged_run_ids=set(),
+            hacked_run_ids=set(),
+            marked_trial_ids=frozenset(),
+            code_dir=str(canary_code),
+        )
+
+    with pytest.raises(ValueError, match="passed canary"):
+        draft_change.draft_change(
+            action="promote_baseline",
+            env=ENV,
+            change_id="promote-canary",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            run_id="job-canary-1",
+            accepted_on="2026-11-30",
+            reason="Attempt canary run",
+            baseline_validator=canary_validator,
+        )
+    assert not (env_dirs["changes_volume"] / "promote-canary").exists()
+
+    # 3. Incomplete run -> refused, nothing written
+    def incomplete_validator(run_ids: set[str]) -> None:
+        gate.validate_accepted_runs(
+            run_ids,
+            entry_rows=[{"run_id": "job-inc-1", "trial_id": "t3", "task_name": "custom/a", "suite": "s", "reward": 1.0, "integrity": 1.0}],
+            unjudged_run_ids={"job-inc-1"},
+            hacked_run_ids=set(),
+            marked_trial_ids=frozenset(),
+            code_dir=None,
+        )
+
+    with pytest.raises(ValueError, match="incomplete"):
+        draft_change.draft_change(
+            action="promote_baseline",
+            env=ENV,
+            change_id="promote-incomplete",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            run_id="job-inc-1",
+            accepted_on="2026-11-30",
+            reason="Attempt incomplete run",
+            baseline_validator=incomplete_validator,
+        )
+    assert not (env_dirs["changes_volume"] / "promote-incomplete").exists()
+
+    # 4. Fail closed when neither trials_table nor baseline_validator is provided
+    with pytest.raises(ValueError, match="requires --trials-table"):
+        draft_change.draft_change(
+            action="promote_baseline",
+            env=ENV,
+            change_id="promote-no-validator",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            run_id="job-999",
+            accepted_on="2026-11-30",
+            reason="No validator",
+        )
+    assert not (env_dirs["changes_volume"] / "promote-no-validator").exists()
+
+
+def test_containment_blocks_symlinked_component_outside_and_inside_root(tmp_path: Path) -> None:
+    """Finding 3: kill both realpath containment (:109) and component symlink loop (:119) mutants."""
+    root = tmp_path / "fixed_root"
+    root.mkdir()
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    (outside / "gen-1").mkdir()
+
+    # Symlinked intermediate component pointing OUTSIDE root (exercises both :109 realpath check and :119 loop).
+    ex_outside = root / "ex-escape"
+    ex_outside.mkdir()
+    (ex_outside / "generated").symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes fixed root|symlink not allowed"):
+        draft_change._check_contained(root, ex_outside / "generated" / "gen-1", "gen_dir")
+
+    # Symlinked intermediate component pointing INSIDE root (realpath is inside root, so ONLY :119 loop catches it!).
+    inside_real = root / "real_target"
+    inside_real.mkdir()
+    (inside_real / "gen-1").mkdir()
+    ex_inside = root / "ex-inside"
+    ex_inside.mkdir()
+    (ex_inside / "generated").symlink_to(inside_real)
+    with pytest.raises(ValueError, match="symlink not allowed"):
+        draft_change._check_contained(root, ex_inside / "generated" / "gen-1", "gen_dir")
+
+    # Also test end-to-end adopt with symlinked intermediate component escaping sessions_volume.
+    env_dirs = _setup_env(tmp_path / "e2e")
+    escaped_gen = _make_passed_gen_dir(tmp_path / "escaped_sessions", "ex-escape", "gen-1")
+    (env_dirs["sessions_volume"] / "ex-escape").mkdir(parents=True)
+    (env_dirs["sessions_volume"] / "ex-escape" / "generated").symlink_to(escaped_gen.parent)
+    with pytest.raises(ValueError, match="escapes fixed root|symlink not allowed"):
+        draft_change.draft_change(
+            action="adopt",
+            env=ENV,
+            change_id="adopt-symlink-escape",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+            sessions_volume=env_dirs["sessions_volume"],
+            primary_example_id="ex-escape",
+            gen_id="gen-1",
+            task_slug="sample-task",
+            work_type="bug-fix",
+        )
+    assert not (env_dirs["changes_volume"] / "adopt-symlink-escape").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_val"),
+    [
+        # Kill fullmatch -> match mutant across every SAFE_ID field and change_id (no '/' or '..' in any value!)
+        ("change_id", "ok-id\n"),
+        ("change_id", "bad id"),
+        ("change_id", "a" * 65),
+        ("primary_example_id", "ex-1\n"),
+        ("primary_example_id", "ExUpper"),
+        ("primary_example_id", "ex 1"),
+        ("primary_example_id", "a" * 65),
+        ("gen_id", "gen-1\n"),
+        ("gen_id", "GenUpper"),
+        ("gen_id", "gen 1"),
+        ("gen_id", "g" * 65),
+        ("task_repo", "custom\n"),
+        ("task_repo", "CustomRepo"),
+        ("task_repo", "bad repo"),
+        ("task_repo", "r" * 65),
+        ("task_slug", "sample-task\n"),
+        ("task_slug", "SampleTask"),
+        ("task_slug", "sample task"),
+        ("task_slug", "s" * 65),
+        ("suite_name", "own-work\n"),
+        ("suite_name", "OwnWork"),
+        ("suite_name", "own work"),
+        ("suite_name", "w" * 65),
+    ],
+)
+def test_non_path_bad_values_kill_fullmatch_to_match_mutant(tmp_path: Path, field: str, bad_val: str) -> None:
+    """Finding 3: reject trailing newline, uppercase, space, and 65-char values without path separators."""
+    env_dirs = _setup_env(tmp_path)
+    kwargs: dict[str, Any] = {
+        "action": "adopt",
+        "env": ENV,
+        "change_id": "adopt-ok",
+        "base_release": env_dirs["base_release"],
+        "installed_digest": env_dirs["installed_digest"],
+        "releases_volume": env_dirs["releases_volume"],
+        "inputs_volume": env_dirs["inputs_volume"],
+        "changes_volume": env_dirs["changes_volume"],
+        "sessions_volume": env_dirs["sessions_volume"],
+        "primary_example_id": "ex-1",
+        "gen_id": "gen-1",
+        "task_repo": "custom",
+        "task_slug": "sample-task",
+        "suite_name": "own-work",
+        "work_type": "bug-fix",
+    }
+    kwargs[field] = bad_val
+    with pytest.raises(ValueError, match="invalid"):
+        draft_change.draft_change(**kwargs)

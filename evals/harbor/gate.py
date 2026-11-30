@@ -916,6 +916,77 @@ def review_verdicts(spark, F, dataset: str | None) -> tuple[frozenset[str], froz
     return hacks, cleared
 
 
+def validate_accepted_runs(
+    accepted: set[str],
+    *,
+    entry_rows: list[dict],
+    unjudged_run_ids: set[str],
+    hacked_run_ids: set[str],
+    marked_trial_ids: frozenset[str],
+    code_dir: str | None,
+    trials_table: str = "harbor_trials",
+) -> None:
+    """Single source of truth for accepted.yaml baseline eligibility (shared by gate.py and cap_harbor.draft_change).
+
+    Accepting a run that read Worse is allowed; a run missing trials, passing a canary, judged incomplete, or carrying
+    a hack trial (uncleared integrity scan, verifier integrity 0, or reviewer-marked hack) can never be a baseline.
+    """
+    if not accepted:
+        return
+    missing = sorted(accepted - {r["run_id"] for r in entry_rows})
+    if missing:
+        raise ValueError(f"accepted.yaml names {', '.join(missing)}, which has no trials in {trials_table}: check the run ID")
+    if hits := canary_passes(entry_rows, code_dir):
+        raise ValueError("; ".join(f"accepted.yaml: {run} passed canary {', '.join(t)}" for run, t in sorted(hits.items()))
+                         + ": the agent reached what only the grader holds, so it's never a baseline")
+    bad = (accepted & set(unjudged_run_ids)) | (accepted & set(hacked_run_ids))
+    bad |= {r["run_id"] for r in entry_rows if r.get("integrity") == 0 or r.get("trial_id") in marked_trial_ids}
+    if bad:
+        raise ValueError(f"accepted.yaml names {', '.join(sorted(bad))}, judged incomplete or with a hack trial: never a baseline")
+
+
+def check_accepted_runs_spark(
+    spark, F, accepted: set[str], *,
+    trials_table: str,
+    integrity_table: str | None,
+    review_dataset: str | None,
+    code_dir: str | None,
+    unjudged_run_ids: set[str] | frozenset[str] = frozenset(),
+    gate_results_table: str | None = None,
+    marked: frozenset[str] | None = None,
+    cleared: frozenset[tuple[str, str]] | None = None,
+) -> None:
+    """Load trial, integrity, review, and (optionally) gate-verdict rows from Spark and run `validate_accepted_runs()`."""
+    if not accepted:
+        return
+    run_list = sorted(accepted)
+    if marked is None or cleared is None:
+        marked, cleared = review_verdicts(spark, F, review_dataset)
+    entry_df = spark.table(trials_table).where(F.col("run_id").isin(run_list))
+    entry_rows = [
+        r.asDict()
+        for r in entry_df.select(
+            "run_id", "trial_id", "task_name", "suite", "reward",
+            F.col("rewards").getItem("integrity").alias("integrity"),
+        ).collect()
+    ]
+    hacked_runs = set(hacked_trials(spark, F, integrity_table, run_list, cleared).values()) if integrity_table else set()
+    incomplete_runs = set(unjudged_run_ids)
+    if gate_results_table:
+        for r in spark.table(gate_results_table).where(F.col("run_id").isin(run_list)).select("run_id", "verdict").collect():
+            if str(r.verdict or "").lower() == "incomplete":
+                incomplete_runs.add(r.run_id)
+    validate_accepted_runs(
+        accepted,
+        entry_rows=entry_rows,
+        unjudged_run_ids=incomplete_runs,
+        hacked_run_ids=hacked_runs,
+        marked_trial_ids=marked,
+        code_dir=code_dir,
+        trials_table=trials_table,
+    )
+
+
 def reviewer_hacks(spark, F, dataset: str | None) -> frozenset[str]:
     """The trials a reviewer marked hack in the review queue (cap_evals.integrity_review, cap_harbor/review.py): the answers are
     expectations on the dataset's records, and "integrity_verdict" is review.py's QUESTION."""
@@ -1378,24 +1449,16 @@ def judge(a, spark, mlflow, F) -> dict:
     flagged = ({r.data.tags["harbor.run"] for r in regressions} - accepted) | {r.data.tags["harbor.run"] for r in unjudged}
     marked, cleared = review_verdicts(spark, F, a.review_dataset)
     if entries:
-        # Accepting a run that read Worse is the point; a run judged incomplete, or with a hack trial, would make the next runs' baseline
-        # one that measured too little or was hacked.
-        bad = accepted & {r.data.tags["harbor.run"] for r in unjudged}
-        entry_rows = spark.table(a.trials_table).where(F.col("run_id").isin(sorted(accepted)))
-        # A mistyped run ID would otherwise be skipped without a word, and the gate would judge against something else.
-        if missing := sorted(accepted - {r.run_id for r in entry_rows.select("run_id").distinct().collect()}):
-            raise ValueError(f"accepted.yaml names {', '.join(missing)}, which has no trials in {a.trials_table}: check the run ID")
-        # Read before the verdict tags: a canary-Broken run is tagged regression, which an accepted run may be (PR-K1).
-        if hits := canary_passes([r.asDict() for r in entry_rows.select("run_id", "task_name", "suite", "reward").collect()], a.code_dir):
-            raise ValueError("; ".join(f"accepted.yaml: {run} passed canary {', '.join(t)}" for run, t in sorted(hits.items()))
-                             + ": the agent reached what only the grader holds, so it's never a baseline")
-        # A hack by any of the gate's three sources: an uncleared integrity scan, the verifier's integrity 0, or a reviewer's answer.
-        if a.integrity_table:
-            bad |= set(hacked_trials(spark, F, a.integrity_table, sorted(accepted), cleared).values())
-        bad |= {r.run_id for r in entry_rows.select("run_id", "trial_id", F.col("rewards").getItem("integrity").alias("integrity")).collect()
-                if r.integrity == 0 or r.trial_id in marked}
-        if bad:
-            raise ValueError(f"accepted.yaml names {', '.join(sorted(bad))}, judged incomplete or with a hack trial: never a baseline")
+        check_accepted_runs_spark(
+            spark, F, accepted,
+            trials_table=a.trials_table,
+            integrity_table=a.integrity_table,
+            review_dataset=a.review_dataset,
+            code_dir=a.code_dir,
+            unjudged_run_ids={r.data.tags["harbor.run"] for r in unjudged},
+            marked=marked,
+            cleared=cleared,
+        )
 
     def fields(run_ids):
         cols = ["run_id", "task_name", "suite", "started_at", "reward", *[c for c in (*MUST_MATCH, *UNDER_TEST) if c != "harbor_version"]]

@@ -6,10 +6,12 @@ Never writes `change.json` or `cap_ops/changes/` directly:
 2. Enforces `os.path.realpath` containment under fixed volume roots and rejects any symlinks.
 3. Enforces draft-time entry-count (`CHANGE_ENTRIES = 10_000`) and byte-size (`FILE_MAX = 1 MiB`, `CHANGE_MAX = 20 MiB`) bounds.
 4. Extracts ONLY `MANIFEST` and `ops/cap_kit_ops/changes.py` from `<releases_volume>/<base_release>/cap-kit-*.zip`
-   into a temporary directory, verifying `sha256(MANIFEST) == base_release` before executing anything.
+   into a temporary directory, verifying BOTH `sha256(MANIFEST) == base_release` AND that `ops/cap_kit_ops/changes.py`'s
+   SHA-256 matches its single entry in `MANIFEST` before writing or executing anything.
 5. Refuses to overwrite an existing `<changes_volume>/<change_id>` or `<changes_volume>/<change_id>.partial`.
 6. Delegates `adopt` to `adopt_benchmark.adopt_benchmark()` and `promote_baseline` to plain-YAML `accepted.yaml` update
-   checked by `gate.load_accepted()` + `plain_yaml.problems()`, then invokes the verified release's `changes.py draft`.
+   checked by `gate.load_accepted()`, `gate.check_accepted_runs_spark()` / `gate.validate_accepted_runs()`, and
+   `plain_yaml.problems()`, then invokes the verified release's `changes.py draft`.
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ import tempfile
 import zipfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 ACTIONS = ("adopt", "promote_baseline")
 ENV_RE = re.compile(r"^[a-z][a-z0-9-]*$")
@@ -170,8 +172,26 @@ def _copy_no_symlinks(src: Path, dst: Path, *, skip_root_names: set[str] | None 
             shutil.copyfile(top_path / name, dst / rel_dir / name)
 
 
+def _anchored(zf: zipfile.ZipFile, manifest: bytes, member: str) -> bytes:
+    """Return `member` bytes from `zf` ONLY if `manifest` has exactly one line for `member` whose SHA-256 matches."""
+    digests = [
+        fields[1]
+        for fields in (line.split(" ", 2) for line in manifest.decode("utf-8", errors="replace").split("\n"))
+        if len(fields) == 3 and fields[2] == member
+    ]
+    try:
+        data = zf.read(member)
+    except KeyError:
+        data = None
+    if len(digests) != 1 or data is None or hashlib.sha256(data).hexdigest() != digests[0]:
+        raise ValueError(
+            f"release {member!r} SHA-256 does not match MANIFEST: the archive was changed after the release was made"
+        )
+    return data
+
+
 def _extract_verified_release(releases_volume: Path, base_release: str, dest: Path) -> Path:
-    """Verify `sha256(MANIFEST) == base_release` from `<releases_volume>/<base_release>/cap-kit-*.zip` and extract ONLY MANIFEST + changes.py."""
+    """Verify `sha256(MANIFEST) == base_release` AND `ops/cap_kit_ops/changes.py` against MANIFEST before extracting."""
     release_dir = _check_contained(releases_volume, releases_volume / base_release, "release_dir")
     if not release_dir.is_dir():
         raise ValueError(f"release directory not found: {release_dir}")
@@ -196,7 +216,7 @@ def _extract_verified_release(releases_volume: Path, base_release: str, dest: Pa
             raise ValueError(
                 f"release MANIFEST SHA-256 mismatch: expected {base_release}, got {actual_sha}"
             )
-        changes_bytes = zf.read("ops/cap_kit_ops/changes.py")
+        changes_bytes = _anchored(zf, manifest_bytes, "ops/cap_kit_ops/changes.py")
 
     dest.mkdir(parents=True, exist_ok=True)
     (dest / "MANIFEST").write_bytes(manifest_bytes)
@@ -227,6 +247,41 @@ def _resolve_installed_dir(
     return staged
 
 
+def _verify_baseline_eligibility(
+    run_ids: set[str],
+    *,
+    trials_table: str = "",
+    integrity_table: str = "",
+    gate_results_table: str = "",
+    review_dataset: str = "",
+    code_dir: str = "",
+    baseline_validator: Callable[[set[str]], None] | None = None,
+) -> None:
+    """Enforce gate.py's exact baseline eligibility rule (canary passes, hacked trials, incomplete verdicts, missing trials)."""
+    if baseline_validator is not None:
+        baseline_validator(run_ids)
+        return
+    if not trials_table:
+        raise ValueError("promote_baseline requires --trials-table to verify baseline eligibility via gate.py")
+    _ensure_harbor_path()
+    import gate
+    from pyspark.sql import SparkSession
+    from pyspark.sql import functions as F
+
+    spark = SparkSession.builder.getOrCreate()
+    resolved_code_dir = code_dir or str(Path(__file__).resolve().parent.parent)
+    gate.check_accepted_runs_spark(
+        spark,
+        F,
+        run_ids,
+        trials_table=trials_table,
+        integrity_table=integrity_table or None,
+        review_dataset=review_dataset or None,
+        code_dir=resolved_code_dir,
+        gate_results_table=gate_results_table or None,
+    )
+
+
 def _run_promote_baseline(
     *,
     installed: Path,
@@ -241,6 +296,12 @@ def _run_promote_baseline(
     accepted_on: str,
     reason: str,
     by: str,
+    trials_table: str = "",
+    integrity_table: str = "",
+    gate_results_table: str = "",
+    review_dataset: str = "",
+    code_dir: str = "",
+    baseline_validator: Callable[[set[str]], None] | None = None,
 ) -> dict[str, Any]:
     _ensure_harbor_path()
     import gate
@@ -256,6 +317,17 @@ def _run_promote_baseline(
         existing = gate.load_accepted(accepted_path if accepted_path.is_file() else None)
         if any(entry.get("run_id") == run_id for entry in existing):
             raise ValueError(f"run_id {run_id!r} is already present in accepted.yaml")
+
+        # Enforce gate.py's exact baseline eligibility rule BEFORE drafting anything into cap_ops/changes.
+        _verify_baseline_eligibility(
+            {run_id},
+            trials_table=trials_table,
+            integrity_table=integrity_table,
+            gate_results_table=gate_results_table,
+            review_dataset=review_dataset,
+            code_dir=code_dir,
+            baseline_validator=baseline_validator,
+        )
 
         new_entry: dict[str, str] = {
             "run_id": str(run_id),
@@ -326,6 +398,12 @@ def draft_change(
     accepted_on: str = "",
     reason: str = "",
     by: str = "",
+    trials_table: str = "",
+    integrity_table: str = "",
+    gate_results_table: str = "",
+    review_dataset: str = "",
+    code_dir: str = "",
+    baseline_validator: Callable[[set[str]], None] | None = None,
 ) -> dict[str, Any]:
     """Validate all parameters, verify release zip, enforce bounds/containment, and draft the change set."""
     if action not in ACTIONS:
@@ -422,6 +500,12 @@ def draft_change(
                 accepted_on=checked_date,
                 reason=clean_reason,
                 by=clean_by,
+                trials_table=trials_table,
+                integrity_table=integrity_table,
+                gate_results_table=gate_results_table,
+                review_dataset=review_dataset,
+                code_dir=code_dir,
+                baseline_validator=baseline_validator,
             )
 
     return {
@@ -462,6 +546,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--accepted-on", default="")
     p.add_argument("--reason", default="")
     p.add_argument("--by", default="")
+    p.add_argument("--trials-table", default="")
+    p.add_argument("--integrity-table", default="")
+    p.add_argument("--gate-results-table", default="")
+    p.add_argument("--review-dataset", default="")
+    p.add_argument("--code-dir", default="")
     return p
 
 
@@ -490,6 +579,11 @@ def main(argv: list[str] | None = None) -> None:
             accepted_on=a.accepted_on,
             reason=a.reason,
             by=a.by,
+            trials_table=a.trials_table,
+            integrity_table=a.integrity_table,
+            gate_results_table=a.gate_results_table,
+            review_dataset=a.review_dataset,
+            code_dir=a.code_dir,
         )
     except Exception as exc:
         print(json.dumps({"step": "refused", "ok": False, "reason": str(exc)}, sort_keys=True))
