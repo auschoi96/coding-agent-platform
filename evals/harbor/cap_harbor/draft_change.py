@@ -1388,7 +1388,7 @@ def _run_set_harness_models(
     rel_changes = _load_verified_changes_module(release)
     listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
     old_tree = rel_changes.read_tree(installed, env, listing)
-    if False:
+    if listing is not None and rel_changes.manifest(old_tree) != listing:
         raise ValueError("installed inputs directory does not match its INPUTS manifest")
     if rel_changes.digest(old_tree) != installed_digest:
         raise ValueError(
