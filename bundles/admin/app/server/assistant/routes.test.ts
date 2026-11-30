@@ -582,6 +582,8 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
       status: 403,
       error: ASSISTANT_ACCESS_DENIED_ERROR,
     });
+    expect(String(errEvt?.nextAction ?? '')).toContain('cap-approvers-');
+    expect(forbidden.rawText).not.toContain('assistant_users');
     expect(stopSpy).toHaveBeenCalledTimes(1);
 
     // Non-403 error containing raw token/Bearer must be redacted in SSE output
@@ -773,6 +775,27 @@ describe('GET/DELETE /api/cc/assistant/sessions (OBO isolation & missing table h
       params: { sessionId: 'sess-1' },
     });
     expect(get.status).toBe(404);
+  });
+
+  it('returns 403 with cap-approvers guidance (and never assistant_users) on session list permission_denied', async () => {
+    const { invoke } = makeTestApp({
+      runSql: () =>
+        Promise.reject(
+          Object.assign(
+            new Error('PERMISSION_DENIED: User does not have SELECT on Table cap_assistant.assistant_sessions_v1'),
+            {
+              status: 403,
+            }
+          )
+        ),
+    });
+
+    const list = await invoke('GET', '/api/cc/assistant/sessions', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+    });
+    expect(list.status).toBe(403);
+    expect(list.body.nextAction).toEqual(expect.stringContaining('cap-approvers-'));
+    expect(list.rawText).not.toContain('assistant_users');
   });
 });
 

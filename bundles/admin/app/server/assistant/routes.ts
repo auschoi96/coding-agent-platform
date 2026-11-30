@@ -422,7 +422,7 @@ export function registerAssistantRoutes(
         res.status(403).json({
           error: safeErrorText(e),
           nextAction:
-            'Ask a workspace admin to verify your membership in cap-approvers (or assistant_users) so your account holds SELECT/MODIFY on cap_assistant.assistant_sessions_v1.',
+            'Ask a workspace admin to verify your membership in the workspace approvers group (cap-approvers-<workspace_id>-<env>) so your account holds SELECT/MODIFY on cap_assistant.assistant_sessions_v1.',
         });
         return;
       }
@@ -711,7 +711,7 @@ export function registerAssistantRoutes(
       if (!abortController.signal.aborted) {
         if (isGatewayAccessDeniedError(e)) {
           const nextAction =
-            'Ask a workspace admin to verify your membership in cap-approvers (or assistant_users) and check kill-switch.json for cap_assistant.';
+            'Ask a workspace admin to verify your membership in the workspace approvers group (cap-approvers-<workspace_id>-<env>) and check kill-switch.json for cap_assistant.';
           if (!sseStarted) {
             res.status(403).json({ error: ASSISTANT_ACCESS_DENIED_ERROR, nextAction });
           } else {
