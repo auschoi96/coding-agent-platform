@@ -512,16 +512,16 @@ run "assistant_resources_plan_with_mandatory_row_filter_and_isolated_grants" {
     kit_file = "tests/fixtures/good-minimal.yaml"
   }
   assert {
-    condition     = databricks_sql_table.assistant_sessions.schema_name == "cap_assistant" && databricks_sql_table.assistant_sessions.name == "assistant_sessions_v1" && databricks_sql_table.assistant_sessions.properties == tomap({ "delta.enableRowTracking" = "true", "delta.logRetentionDuration" = "interval 90 days" })
-    error_message = "assistant_sessions_v1 must live in cap_assistant (separate from cap_obs and cap_traces) with row tracking and 90-day log retention."
+    condition     = databricks_sql_table.assistant_sessions.schema_name == "cap_assistant" && databricks_sql_table.assistant_sessions.name == "assistant_sessions_v1" && databricks_sql_table.assistant_sessions.properties == tomap({ "delta.enableRowTracking" = "true" }) && !strcontains(databricks_sql_table.assistant_sessions.comment, "TTL")
+    error_message = "assistant_sessions_v1 must live in cap_assistant (separate from cap_obs and cap_traces) with row tracking only and no false TTL claim."
   }
   assert {
-    condition     = strcontains(restful_operation.assistant_session_owner_filter_fn.body.statement, "CREATE OR REPLACE FUNCTION cat.cap_assistant.assistant_session_owner_only(owner_user STRING) RETURNS BOOLEAN") && strcontains(restful_operation.assistant_session_owner_filter_fn.body.statement, "lower(owner_user) = lower(current_user())")
-    error_message = "The mandatory assistant row-filter SQL UDF must enforce lower(owner_user) = lower(current_user())."
+    condition     = strcontains(restful_operation.assistant_session_owner_filter_fn.body.statement, "CREATE OR REPLACE FUNCTION cat.cap_assistant.assistant_session_owner_only(owner_user STRING) RETURNS BOOLEAN") && strcontains(restful_operation.assistant_session_owner_filter_fn.body.statement, "lower(owner_user) = lower(current_user())") && restful_operation.assistant_session_owner_filter_fn.body.on_wait_timeout == "CONTINUE" && restful_operation.assistant_session_owner_filter_fn.poll.status.success == lower(local.assistant_filter_fn_name)
+    error_message = "The mandatory assistant row-filter SQL UDF must enforce lower(owner_user) = lower(current_user()), use on_wait_timeout=CONTINUE, and compare UC poll status in lowercase."
   }
   assert {
-    condition     = restful_operation.assistant_session_owner_row_filter.body.statement == "ALTER TABLE cat.cap_assistant.assistant_sessions_v1 SET ROW FILTER cat.cap_assistant.assistant_session_owner_only ON (owner_user)" && restful_operation.assistant_session_owner_row_filter.poll.status_locator == "body.row_filter.function_name"
-    error_message = "The owner-only row filter must always be attached to assistant_sessions_v1 and verified via UC GET."
+    condition     = restful_operation.assistant_session_owner_row_filter.body.statement == "ALTER TABLE cat.cap_assistant.assistant_sessions_v1 SET ROW FILTER cat.cap_assistant.assistant_session_owner_only ON (owner_user)" && restful_operation.assistant_session_owner_row_filter.body.on_wait_timeout == "CONTINUE" && restful_operation.assistant_session_owner_row_filter.poll.status_locator == "body.row_filter.function_name" && restful_operation.assistant_session_owner_row_filter.poll.status.success == lower(local.assistant_filter_fn_name)
+    error_message = "The owner-only row filter must always be attached to assistant_sessions_v1, use on_wait_timeout=CONTINUE, and verify via lowercase UC GET."
   }
   assert {
     condition     = length(databricks_grant.gateway_approvers) == 1 && databricks_grant.gateway_approvers[local.approvers_group].privileges == toset(["USE_SCHEMA"]) && length(databricks_grant.model_service_assistant) == 1 && databricks_grant.model_service_assistant[0].model_service == "cat.cap_gateway.cap_assistant" && databricks_grant.model_service_assistant[0].principal == local.approvers_group && databricks_grant.model_service_assistant[0].privileges == toset(["EXECUTE"])
@@ -530,6 +530,38 @@ run "assistant_resources_plan_with_mandatory_row_filter_and_isolated_grants" {
   assert {
     condition     = !contains(local.model_services, "cap_assistant") && databricks_grant.assistant_approvers_schema.principal == local.approvers_group && databricks_grant.assistant_sessions_approvers.principal == local.approvers_group && databricks_grant.assistant_sessions_approvers.privileges == toset(["SELECT", "MODIFY"])
     error_message = "cap_assistant must stay outside developer local.model_services and only local.approvers_group gets cap_assistant table access."
+  }
+  assert {
+    condition = databricks_grant.assistant_sessions_approvers.principal == local.approvers_group && toset(flatten([
+      for f in fileset(".", "*.tf") : [
+        for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+        m[0]
+        if strcontains(m[1], "assistant_sessions") || strcontains(m[1], "assistant_sessions_v1") || strcontains(m[1], "assistant_sessions_fqn")
+      ]
+    ])) == toset(["assistant_sessions_approvers"])
+    error_message = "Only databricks_grant.assistant_sessions_approvers may hold grants on assistant_sessions_v1 (never obs_readers or other principals)."
+  }
+  assert {
+    condition = databricks_grant.assistant_approvers_schema.principal == local.approvers_group && toset(flatten([
+      for f in fileset(".", "*.tf") : [
+        for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+        m[0]
+        if strcontains(m[1], "assistant_schema") || strcontains(m[1], "cap_assistant")
+      ]
+    ])) == toset(["assistant_ci", "assistant_approvers_schema"])
+    error_message = "Only assistant_ci and assistant_approvers_schema may hold grants on the cap_assistant schema."
+  }
+  assert {
+    condition = restful_operation.assistant_session_owner_row_filter.path == "/api/2.0/sql/statements" && alltrue(flatten([
+      for f in fileset(".", "*.tf") : [
+        for m in regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"assistant_sessions_approvers\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+        can(regex("(?s)depends_on\\s*=\\s*\\[[^\\]]*restful_operation\\.assistant_session_owner_row_filter[^\\]]*\\]", m[0]))
+      ]
+      ])) && length(flatten([
+      for f in fileset(".", "*.tf") :
+      regexall("(?m)^resource\\s+\"databricks_grant\"\\s+\"assistant_sessions_approvers\"\\s*\\{([\\s\\S]*?)^\\}", file(f))
+    ])) == 1
+    error_message = "databricks_grant.assistant_sessions_approvers must exist once and depend_on restful_operation.assistant_session_owner_row_filter so table grants never precede the mandatory row filter."
   }
 }
 

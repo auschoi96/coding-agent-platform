@@ -96,15 +96,16 @@ jobs:
           done
       # Every org service (<catalog>.cap_gateway.<name>) the config names is in the environment's catalog, is created by bundles/core
       # for that target, and gets Terraform's EXECUTE grants (the kit's three, or terraform.extra_model_services in config/<env>/kit.yaml); every
-      # extra service exists; the kill switch names only org services, so a typo can't kill nothing; and the Codex catalog lists exactly
-      # Codex's models. Direct system.ai entries are skipped: the kit neither creates nor grants them. Uses jq, yq (v4) and perl, which
-      # GitHub's ubuntu-latest image has.
+      # extra service exists; the kill switch names only org services Terraform grants on (including admin-only cap_assistant), so a typo can't
+      # kill nothing; and the Codex catalog lists exactly Codex's models. Direct system.ai entries are skipped: the kit neither creates nor grants
+      # them. Uses jq, yq (v4) and perl, which GitHub's ubuntu-latest image has.
       - name: Model services exist, get grants, and match the Codex catalog
         shell: bash
         run: |
           status=0
           fail() { echo "::error file=$1::$2"; status=1; }
           kit="coding_default coding_fast coding_codex"
+          admin_only="cap_assistant"
           for cfg in config/*/coding-agent-config.json; do
             env=$(basename "$(dirname "$cfg")")
             kitfile="config/$env/kit.yaml"
@@ -113,6 +114,7 @@ jobs:
             catalog=$(yq -r '.catalog' "$kitfile")
             extra=$(yq -r '.terraform.extra_model_services[]?' "$kitfile")
             granted=" $kit $(echo $extra) "
+            killable=" $kit $admin_only $(echo $extra) "
             defined=$(for f in bundles/core/databricks.yml bundles/core/resources/*.yml; do
               E="$env" yq -r '((.resources.model_services // {}), (.targets[env(E)].resources.model_services // {})) | to_entries | .[] | (.value.model_service_id // .key)' "$f"
             done | sort -u)
@@ -126,9 +128,12 @@ jobs:
             for short in $extra; do
               grep -qxF "$short" <<< "$defined" || fail "$kitfile" "$env: terraform.extra_model_services lists $short, which bundles/core doesn't create for target $env"
             done
+            for short in $admin_only; do
+              grep -qxF "$short" <<< "$defined" || fail "$kitfile" "$env: $short isn't a model service bundles/core creates for target $env"
+            done
             ks="config/$env/kill-switch.json"
             for short in $(jq -r '.killed_model_services[]?' "$ks" 2>/dev/null); do
-              case "$granted" in *" $short "*) ;; *) fail "$ks" "$env: the kill switch lists $short, which isn't one of this environment's org services, so it kills nothing" ;; esac
+              case "$killable" in *" $short "*) ;; *) fail "$ks" "$env: the kill switch lists $short, which isn't one of this environment's org services, so it kills nothing" ;; esac
             done
             cat_file="$RENDERED/policies/codex/$env/model-catalog.json"
             if [ -f "$cat_file" ] && jq -e 'any(.enabled_agents[]; .agent == "CODING_AGENT_CODEX" and (.config.models.model_services | type) == "array")' "$cfg" > /dev/null; then

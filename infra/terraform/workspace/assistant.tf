@@ -49,10 +49,9 @@ resource "databricks_sql_table" "assistant_sessions" {
   table_type         = "MANAGED"
   data_source_format = "DELTA"
   warehouse_id       = local.kit.warehouse_id
-  comment            = "Per-user conversation sessions for the in-app kit assistant (M17 Phase 2). Protected by mandatory owner_user = current_user() row filter and Delta commit-author verification. 90-day TTL."
+  comment            = "Per-user conversation sessions for the in-app kit assistant (M17 Phase 2). Protected by mandatory owner_user = current_user() row filter and Delta commit-author verification. Expired sessions are hidden; Delete conversation removes the row (Delta keeps history until VACUUM)."
   properties = {
-    "delta.enableRowTracking"    = "true"
-    "delta.logRetentionDuration" = "interval 90 days"
+    "delta.enableRowTracking" = "true"
   }
 
   column {
@@ -127,14 +126,14 @@ resource "restful_operation" "assistant_session_owner_filter_fn" {
   body = {
     warehouse_id    = local.kit.warehouse_id
     wait_timeout    = "50s"
-    on_wait_timeout = "CANCEL"
+    on_wait_timeout = "CONTINUE"
     statement       = "CREATE OR REPLACE FUNCTION ${local.assistant_filter_fn_name}(owner_user STRING) RETURNS BOOLEAN COMMENT 'Mandatory row filter for cap_assistant.assistant_sessions_v1: each user sees only their own rows.' RETURN lower(owner_user) = lower(current_user())"
   }
   poll = {
-    url_locator    = "exact./api/2.1/unity-catalog/functions/${local.assistant_filter_fn_name}"
+    url_locator    = "exact./api/2.1/unity-catalog/functions/${lower(local.assistant_filter_fn_name)}"
     status_locator = "body.full_name"
     status = {
-      success = local.assistant_filter_fn_name
+      success = lower(local.assistant_filter_fn_name)
     }
   }
   delete_path   = "/api/2.0/sql/statements"
@@ -142,7 +141,7 @@ resource "restful_operation" "assistant_session_owner_filter_fn" {
   delete_body = {
     warehouse_id    = local.kit.warehouse_id
     wait_timeout    = "50s"
-    on_wait_timeout = "CANCEL"
+    on_wait_timeout = "CONTINUE"
     statement       = "DROP FUNCTION IF EXISTS ${local.assistant_filter_fn_name}"
   }
   output_attrs = ["status.state"]
@@ -157,14 +156,14 @@ resource "restful_operation" "assistant_session_owner_row_filter" {
   body = {
     warehouse_id    = local.kit.warehouse_id
     wait_timeout    = "50s"
-    on_wait_timeout = "CANCEL"
+    on_wait_timeout = "CONTINUE"
     statement       = "ALTER TABLE ${local.assistant_sessions_fqn} SET ROW FILTER ${local.assistant_filter_fn_name} ON (owner_user)"
   }
   poll = {
-    url_locator    = "exact./api/2.1/unity-catalog/tables/${local.assistant_sessions_fqn}"
+    url_locator    = "exact./api/2.1/unity-catalog/tables/${lower(local.assistant_sessions_fqn)}"
     status_locator = "body.row_filter.function_name"
     status = {
-      success = local.assistant_filter_fn_name
+      success = lower(local.assistant_filter_fn_name)
     }
   }
   delete_path   = "/api/2.0/sql/statements"
@@ -172,7 +171,7 @@ resource "restful_operation" "assistant_session_owner_row_filter" {
   delete_body = {
     warehouse_id    = local.kit.warehouse_id
     wait_timeout    = "50s"
-    on_wait_timeout = "CANCEL"
+    on_wait_timeout = "CONTINUE"
     statement       = "ALTER TABLE ${local.assistant_sessions_fqn} DROP ROW FILTER"
   }
   output_attrs = ["status.state"]
