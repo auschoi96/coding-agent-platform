@@ -21,7 +21,7 @@ output "killed_model_services" {
   value       = local.killed_model_services
 
   precondition {
-    condition     = length(setsubtract(local.killed_model_services, local.model_services)) == 0
+    condition     = length(setsubtract(local.killed_model_services, concat(local.model_services, [local.assistant_service]))) == 0
     error_message = "kill-switch.json names a model service this module doesn't grant on: a typo would leave the service live."
   }
 

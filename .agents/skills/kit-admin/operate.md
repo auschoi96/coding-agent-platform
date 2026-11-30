@@ -76,11 +76,14 @@ the file. The config's `update_time` and `updated_user_id` (same API call) say w
   test the first refusal came 11 seconds after the apply and every call was refused from 35 seconds; a restore settled within 82 seconds.
   The kill doesn't stop the service's owner (`cap-ci`), metastore admins, or grants made outside Terraform, and refused calls don't reach
   the usage table. Costs nothing; it's reversed by removing the name.
-- **Files:** add the service's short name (`coding_fast`, not the full name) to `killed_model_services` in `config/$KIT_ENV/kill-switch.json`,
-  or remove it to restore. The static checks reject a name that isn't one of the environment's org services.
-- **Ship:** Terraform, as `cap-ci` (a handoff). The same change must reach `main` by pull request with `KIT_CI=github`, or CI's next apply
-  reverts it. To kill an MCP server, take it out of the config and the allowlists (`change.md`, "MCP servers").
-- **Check:** the admin's gateway call returns `404` (kill) or `200` (restore), after the wait above. Usage rows don't show refused calls.
+- **Files:** add the service's short name (`coding_fast`, or `cap_assistant` to kill only the in-app Command Center assistant without
+  affecting developer services — not the full name) to `killed_model_services` in `config/$KIT_ENV/kill-switch.json`, or remove it to
+  restore. The static checks reject a name that isn't one of the environment's org services (including `cap_assistant`).
+- **Ship:** Terraform, as `cap-ci` (a handoff), or a change set on a workspace install. The same change must reach `main` by pull request
+  with `KIT_CI=github`, or CI's next apply reverts it. To kill an MCP server, take it out of the config and the allowlists (`change.md`,
+  "MCP servers").
+- **Check:** the admin's gateway call returns `404` (kill) or `200` (restore), after the wait above; for `cap_assistant`, an approver's
+  message in the Command Center assistant fails with `404` while killed and succeeds once restored. Usage rows don't show refused calls.
 
 ## Run an eval
 | Job | Harness | Parameters |

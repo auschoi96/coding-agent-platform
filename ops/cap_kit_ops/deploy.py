@@ -109,6 +109,7 @@ KEPT_IN_PLACE = {
     "databricks_sql_table.secret_expiry": "prevent_destroy: core's schema delete takes it",
     "databricks_sql_table.benchmark_examples": "prevent_destroy: core's schema delete takes it",
     "databricks_sql_table.change_approvals": "prevent_destroy (append-only; its history is the approvals' proof): core's schema delete takes it",
+    "databricks_sql_table.assistant_sessions": "prevent_destroy: core's schema delete takes it",
     "databricks_group_member.ci_admin": "the bootstrap notebook's too: cap-ci stays in admins",
     "databricks_grant.catalog_ci": "the bootstrap notebook's too: cap-ci keeps its catalog grants, which core's destroy needs",
     # The provider's delete of a rule set sends it with no rules at all (permissions/resource_access_control_rule_set.go @1.140.0)

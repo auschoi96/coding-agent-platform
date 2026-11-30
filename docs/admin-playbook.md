@@ -43,8 +43,10 @@ An agent can do most of this with you: the admin skill (`.agents/skills/kit-admi
 **Kill switch.** The merge removes every `EXECUTE` grant Terraform manages on the service. Callers then get `404 NOT_FOUND` ("does not exist"),
 not a 403, so treat a sudden 404 on a kit service as a possible kill. In the test, the first refusal came 11 seconds after the apply and
 every call was refused from 35 seconds; a restore settled within 82 seconds. It does not stop the service's owner, metastore admins, or
-grants made outside Terraform, and the refused calls do not appear in the usage table. To kill an MCP server, remove it from `mcp_servers`
-in the coding-agent config instead.
+grants made outside Terraform, and the refused calls do not appear in the usage table. To kill the in-app Command Center assistant alone
+without affecting developer coding services, add `"cap_assistant"` to `killed_model_services` in `config/<env>/kill-switch.json` and apply
+(dropping the approvers' `EXECUTE` grant on `cap_gateway.cap_assistant`); remove `"cap_assistant"` and apply again to restore it. To kill an
+MCP server, remove it from `mcp_servers` in the coding-agent config instead.
 
 **Limit models to the org services (`system.ai`).** By default every account user can run every model in `system.ai`, past the org
 services and the kill switch (seen: a probe got 200 from `system.ai.claude-haiku-5-5`). The documented fix is a metastore-admin job. **Not

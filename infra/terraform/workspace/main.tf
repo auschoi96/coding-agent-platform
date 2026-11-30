@@ -5,11 +5,15 @@ provider "databricks" {
 locals {
   gateway_schema = "${local.kit.catalog}.cap_gateway"
   # The kit's three org services (bundles/core) plus the environment's own (bundles/core target resources, local.kit.extra_model_services).
-  model_services = concat(["coding_default", "coding_fast", "coding_codex"], local.kit.extra_model_services)
+  # cap_assistant (assistant.tf) stays outside local.model_services so developers, cap-probe, cap-eval, cap-trial and provisioning
+  # never get EXECUTE on it; it honors killed_model_services independently via local.assistant_live.
+  model_services    = concat(["coding_default", "coding_fast", "coding_codex"], local.kit.extra_model_services)
+  assistant_service = "cap_assistant"
   # Kill switch: every EXECUTE grant below is dropped for the services listed in config/<environment>/kill-switch.json.
   # UC DENY policies can't deny EXECUTE (only MANAGE ACCESS CONTROL), so revoking is the server-side kill.
-  killed_model_services = jsondecode(file("${path.module}/../../../config/${var.environment}/kill-switch.json")).killed_model_services
+  killed_model_services = jsondecode(file(coalesce(var.kill_switch_file, "${path.module}/../../../config/${var.environment}/kill-switch.json"))).killed_model_services
   live_model_services   = setsubtract(local.model_services, local.killed_model_services)
+  assistant_live        = !contains(local.killed_model_services, local.assistant_service)
   # Trace location of MLflow experiment cap-coding-agents (bundles/core), table prefix "cap_agents": where the MLflow tracing plugin
   # (policies/claude/tracing) writes Claude Code sessions, prompts and responses included.
   agent_trace_tables = ["cap_agents_otel_spans", "cap_agents_otel_logs", "cap_agents_otel_metrics", "cap_agents_otel_annotations"]
