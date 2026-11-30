@@ -950,16 +950,11 @@ resources:
               - "@kit/evals/harbor"
               - --volume
               - /Volumes/${var.catalog}/cap_evals/benchmark_sessions
-              - --primary-example-id
-              - "{{job.parameters.primary_example_id}}"
-              - --example-ids
-              - "{{job.parameters.example_ids}}"
-              - --gen-id
-              - "{{job.parameters.gen_id}}"
-              - --task-slug
-              - "{{job.parameters.task_slug}}"
-              - --model
-              - "{{job.parameters.model}}"
+              - --primary-example-id={{job.parameters.primary_example_id}}
+              - --example-ids={{job.parameters.example_ids}}
+              - --gen-id={{job.parameters.gen_id}}
+              - --task-slug={{job.parameters.task_slug}}
+              - --model={{job.parameters.model}}
               - --agent-version
               - ${var.claude_code_version}
               - --image-schema
@@ -976,7 +971,5 @@ resources:
               - permission_mode=dontAsk
               - --policy-tier-kwarg
               - allowed_tools=Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,Agent,WebFetch,Skill
-              - --work-type
-              - "{{job.parameters.work_type}}"
-              - --suite-goal
-              - "{{job.parameters.suite_goal}}"
+              - --work-type={{job.parameters.work_type}}
+              - --suite-goal={{job.parameters.suite_goal}}
