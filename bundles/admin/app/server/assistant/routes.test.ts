@@ -1,8 +1,9 @@
 // Comprehensive unit tests for server/assistant/routes.ts (PR-9 — zero live tokens, zero live Databricks calls).
 // Covers SSE streaming (session, delta, tool, subagent, draft_proposal, usage with parent+subagent modelUsage, done),
 // rate limits & concurrency (429 + Retry-After), client disconnect/error cleanup (broker.stop + rateLimiter.release),
-// OBO session isolation & missing-table graceful handling, confirm-draft (202 launch, 409 replay, 403 user mismatch,
-// 410 expired & restarted-key, 501 set_model_service_users), 403 gateway access denial, and zero secret leakage.
+// OBO session isolation & missing-table graceful handling, confirm-draft (202 launch, 409 replay & concurrent lock,
+// transient failure release/retry, 403 user mismatch, 410 expired & restarted-key, every registered draft tool confirmed),
+// strict OBO tool execution (R1), 403 gateway access denial, and zero secret leakage.
 
 import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
@@ -13,6 +14,12 @@ import type { PriceEntry } from '../../shared/cost-preview';
 import { LoopbackBroker } from './broker';
 import { DRAFT_EXPIRED_ERROR, DRAFT_PROPOSAL_TTL_MS, DraftConfirmStore } from './draft-confirm';
 import { AssistantRateLimiter, type QueryRunner } from './runtime';
+import {
+  ASSISTANT_DRAFT_TOOL_NAMES,
+  createAssistantMcpServer,
+  createAssistantTools,
+  type AssistantToolDeps,
+} from './tools';
 import {
   ASSISTANT_ACCESS_DENIED_ERROR,
   MAX_CHAT_MESSAGE_BYTES,
@@ -885,28 +892,293 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     expect(launchDraft).not.toHaveBeenCalled();
   });
 
-  it('returns HTTP 501 for set_model_service_users instead of silently pretending it ran', async () => {
+  it('every registered draft tool in ASSISTANT_DRAFT_TOOL_NAMES has a working confirm-draft path', async () => {
     const store = new DraftConfirmStore();
-    const launchDraft = vi.fn();
-    const { invoke } = makeTestApp({ draftConfirmStore: store, launchDraft });
+    const runNowActions: string[] = [];
+    const installPayload = {
+      environment: 'prod',
+      release: 'a'.repeat(64),
+      status: 'finished',
+      inputs_digest: 'b'.repeat(64),
+    };
+    const passedReport = {
+      gen_id: 'gen-1',
+      primary_example_id: 'ex-1',
+      status: 'passed',
+      proof: { nop: { reward: 0, integrity: 1 }, oracle: { reward: 1, integrity: 1 } },
+    };
 
+    let capturedDeps: AssistantToolDeps | null = null;
+    const { invoke } = makeTestApp({
+      draftConfirmStore: store,
+      getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      createMcpServer: (toolDeps) => {
+        capturedDeps = toolDeps;
+        return createAssistantMcpServer(toolDeps);
+      },
+      runTurn: () =>
+        Promise.resolve({
+          message: {
+            id: 'msg-ready',
+            role: 'assistant',
+            text: 'ready',
+            createdAt: '2026-11-30T00:00:00.000Z',
+            toolEvents: [],
+            pendingDrafts: [],
+          },
+          toolEvents: [],
+          pendingDrafts: [],
+          gateAuditLog: [],
+          timedOut: false,
+          usage: {
+            inputTokens: 10,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 5,
+            estimatedUsd: null,
+            priceStatus: 'unknown',
+          },
+        }),
+      apiCall: (method, path, _query, payload) => {
+        if (path === '/api/2.0/workspace/export') {
+          return Promise.resolve({
+            content: Buffer.from(JSON.stringify(installPayload), 'utf8').toString('base64'),
+          });
+        }
+        if (path === '/api/2.2/jobs/list') {
+          return Promise.resolve({ jobs: [{ job_id: 888, settings: { name: 'cap-draft-change' } }] });
+        }
+        if (path === '/api/2.2/jobs/run-now' && method === 'POST') {
+          const params = (payload as { job_parameters?: { action?: string } } | undefined)?.job_parameters;
+          runNowActions.push(String(params?.action ?? ''));
+          return Promise.resolve({ run_id: 9555 + runNowActions.length });
+        }
+        return Promise.resolve({});
+      },
+      runSql: (stmt) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('example_id = :id')) return Promise.resolve([['1']]);
+        if (stmt.includes('run_id = :run_id') || stmt.includes('run_id = :runId')) {
+          return Promise.resolve([['job-555', 'Safe']]);
+        }
+        if (stmt.includes('report.json')) return Promise.resolve([[JSON.stringify(passedReport)]]);
+        return Promise.resolve([]);
+      },
+    });
+
+    // Run a chat turn so routes.ts wires the real tool deps & DraftConfirmStore.
+    const chatRes = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Inspect draft tools' },
+    });
+    expect(chatRes.status).toBe(200);
+    if (!capturedDeps) throw new Error('expected createMcpServer to capture tool deps');
+
+    const tools = createAssistantTools(capturedDeps);
+    const sampleInputs: Record<string, Record<string, unknown>> = {
+      propose_draft_adopt: {
+        changeId: 'adopt-ex-1',
+        primaryExampleId: 'ex-1',
+        genId: 'gen-1',
+        taskSlug: 'fix-auth',
+        workType: 'bug-fix',
+      },
+      propose_draft_promote_baseline: {
+        changeId: 'promote-job-555',
+        runId: 'job-555',
+        acceptedOn: '2026-11-30',
+        reason: 'Clean pass',
+      },
+    };
+
+    for (const prefixedName of ASSISTANT_DRAFT_TOOL_NAMES) {
+      const shortName = prefixedName.replace(/^mcp__cap-kit__/, '');
+      const toolDef = tools.find((t) => t.name === shortName);
+      expect(toolDef, `expected registered draft tool ${shortName}`).toBeDefined();
+      const args = sampleInputs[shortName];
+      expect(args, `missing sample input for registered draft tool ${shortName}`).toBeDefined();
+      const raw = (await toolDef!.handler(args, {})) as {
+        content: Array<{ text: string }>;
+        isError?: boolean;
+      };
+      expect(raw.isError).toBeUndefined();
+      const text = raw.content[0].text;
+      const inner = text.slice(text.indexOf('\n') + 1, text.lastIndexOf('\n</untrusted_data>'));
+      const parsed = JSON.parse(inner) as { proposal: { proposalToken: string; action: string } };
+      const confirmRes = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+        headers: { 'x-forwarded-email': 'alice@example.com' },
+        body: { proposalToken: parsed.proposal.proposalToken },
+      });
+      expect(confirmRes.status, `confirm-draft failed for ${shortName}`).toBe(202);
+      expect(confirmRes.body.action).toBe(parsed.proposal.action);
+    }
+
+    expect(runNowActions).toHaveLength(ASSISTANT_DRAFT_TOOL_NAMES.length);
+  });
+
+  it('runs tool runSql and apiCall strictly inside asUser OBO context (never as SP)', async () => {
+    let spViolation: string | null = null;
+    let oboSqlCount = 0;
+    let oboApiCount = 0;
+    let capturedDeps: AssistantToolDeps | null = null;
+
+    let checkInAsUser = () => false;
+    const app = makeTestApp({
+      getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      createMcpServer: (toolDeps) => {
+        capturedDeps = toolDeps;
+        return createAssistantMcpServer(toolDeps);
+      },
+      apiCall: (_method, path) => {
+        if (!checkInAsUser()) {
+          spViolation = `apiCall outside asUser: ${path}`;
+          return Promise.reject(new Error(spViolation));
+        }
+        oboApiCount += 1;
+        if (path === '/api/2.0/workspace/export') {
+          return Promise.resolve({
+            content: Buffer.from(JSON.stringify({ release: 'a'.repeat(64), status: 'finished' }), 'utf8').toString(
+              'base64'
+            ),
+          });
+        }
+        return Promise.resolve({});
+      },
+      runSql: (stmt) => {
+        if (!checkInAsUser()) {
+          spViolation = `runSql outside asUser: ${stmt}`;
+          return Promise.reject(new Error(spViolation));
+        }
+        oboSqlCount += 1;
+        return Promise.resolve([]);
+      },
+      runTurn: async () => {
+        if (!capturedDeps) throw new Error('expected captured tool deps');
+        const tools = createAssistantTools(capturedDeps);
+        const sqlTool = tools.find((t) => t.name === 'list_eval_runs');
+        const apiTool = tools.find((t) => t.name === 'get_install_status');
+        expect(sqlTool).toBeDefined();
+        expect(apiTool).toBeDefined();
+        const sqlRes = (await sqlTool!.handler({ limit: 5 }, {})) as { isError?: boolean };
+        const apiRes = (await apiTool!.handler({}, {})) as { isError?: boolean };
+        expect(sqlRes.isError).toBeUndefined();
+        expect(apiRes.isError).toBeUndefined();
+        return {
+          message: {
+            id: 'msg-obo',
+            role: 'assistant',
+            text: 'OBO ok',
+            createdAt: '2026-11-30T00:00:00.000Z',
+            toolEvents: [],
+            pendingDrafts: [],
+          },
+          toolEvents: [],
+          pendingDrafts: [],
+          gateAuditLog: [],
+          timedOut: false,
+          usage: {
+            inputTokens: 10,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 5,
+            estimatedUsd: null,
+            priceStatus: 'unknown',
+          },
+        };
+      },
+    });
+    checkInAsUser = app.isInAsUser;
+
+    const res = await app.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Check runs and install status' },
+    });
+    expect(res.status).toBe(200);
+    expect(spViolation).toBeNull();
+    expect(oboSqlCount).toBeGreaterThan(0);
+    expect(oboApiCount).toBeGreaterThan(0);
+  });
+
+  it('releases confirm token on transient launch error and allows exactly one launch on concurrent confirms', async () => {
+    const store = new DraftConfirmStore();
+    let attempts = 0;
+    let releaseDeferred: (() => void) | null = null;
+    const launchDraft = vi.fn(() => {
+      attempts += 1;
+      if (attempts === 1) {
+        return Promise.reject(new Error('transient 503 from Databricks jobs/run-now'));
+      }
+      return new Promise<{
+        runId: number;
+        jobId: number;
+        url: string | null;
+        changeId: string;
+        action: 'adopt' | 'promote_baseline';
+        changeUrl: string;
+      }>((resolve) => {
+        releaseDeferred = () =>
+          resolve({
+            runId: 7777,
+            jobId: 888,
+            url: 'https://workspace.example.invalid/jobs/888/runs/7777',
+            changeId: 'promote-retry-1',
+            action: 'promote_baseline',
+            changeUrl: '/change-sets/promote-retry-1',
+          });
+      });
+    });
+
+    const { invoke } = makeTestApp({ draftConfirmStore: store, launchDraft });
     const proposal = store.signDraftProposal({
       userId: 'alice@example.com',
       sessionId: 'sess-1',
-      action: 'set_model_service_users',
-      changeId: 'update-users-1',
-      summary: 'Update model_service_users',
-      touchesAccess: true,
-      params: { changeId: 'update-users-1', principals: ['devs-group'] },
+      action: 'promote_baseline',
+      changeId: 'promote-retry-1',
+      summary: 'Promote job-777',
+      touchesAccess: false,
+      params: {
+        changeId: 'promote-retry-1',
+        runId: 'job-777',
+        acceptedOn: '2026-11-30',
+        reason: 'Clean pass',
+      },
     });
 
-    const res = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+    // 1. Transient failure -> HTTP 502 and token is released (NOT consumed).
+    const failed = await invoke('POST', '/api/cc/assistant/confirm-draft', {
       headers: { 'x-forwarded-email': 'alice@example.com' },
       body: { proposalToken: proposal.proposalToken },
     });
-    expect(res.status).toBe(501);
-    expect(String(res.body.error)).toContain('Release K');
-    expect(launchDraft).not.toHaveBeenCalled();
+    expect(failed.status).toBe(502);
+    expect(launchDraft).toHaveBeenCalledTimes(1);
+
+    // 2. Two concurrent retries with the same token -> exactly one launch starts; second immediately gets 409.
+    const firstRetryPromise = invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: proposal.proposalToken },
+    });
+    const concurrentSecond = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: proposal.proposalToken },
+    });
+    expect(concurrentSecond.status).toBe(409);
+    expect(launchDraft).toHaveBeenCalledTimes(2);
+
+    // Resolve the in-flight launch -> first retry returns 202 and permanently consumes the token.
+    releaseDeferred!();
+    const firstRetry = await firstRetryPromise;
+    expect(firstRetry.status).toBe(202);
+    expect(firstRetry.body.runId).toBe(7777);
+
+    // 3. Replay after success -> HTTP 409, no third launch.
+    const afterSuccess = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: proposal.proposalToken },
+    });
+    expect(afterSuccess.status).toBe(409);
+    expect(launchDraft).toHaveBeenCalledTimes(2);
   });
 
   it('wires default Option A cap-draft-change launcher end-to-end for promote_baseline', async () => {

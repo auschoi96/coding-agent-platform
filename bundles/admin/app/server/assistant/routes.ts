@@ -106,6 +106,7 @@ export interface AssistantRouteDeps {
   runSql?: SqlRunner;
   getOboToken?: (req: Request, asUser: AsUser) => Promise<string>;
   loadPrices?: (oboRunSql: SqlRunner, oboApiCall: ApiCall) => Promise<Record<string, PriceEntry>>;
+  createMcpServer?: typeof createAssistantMcpServer;
   runTurn?: (params: RunAssistantTurnParams) => Promise<RunAssistantTurnResult>;
   queryFn?: QueryRunner;
   launchDraft?: (req: Request, asUser: AsUser, proposal: VerifiedDraftProposal) => Promise<LaunchedDraftRun>;
@@ -567,7 +568,7 @@ export function registerAssistantRoutes(
       });
 
       const pendingDrafts: PendingDraftProposal[] = [];
-      const mcpServer = createAssistantMcpServer({
+      const mcpServer = (deps.createMcpServer ?? createAssistantMcpServer)({
         catalog: env.catalog,
         kitFolder: env.kitFolder,
         target: env.target,
@@ -704,27 +705,15 @@ export function registerAssistantRoutes(
       return;
     }
 
-    const verified = draftConfirmStore.verifyDraftProposal(proposalToken, userId);
-    if (!verified.ok) {
-      res.status(verified.status).json({
-        error: verified.status === 410 ? DRAFT_EXPIRED_ERROR : verified.error,
+    const started = draftConfirmStore.beginDraftConfirm(proposalToken, userId);
+    if (!started.ok) {
+      res.status(started.status).json({
+        error: started.status === 410 ? DRAFT_EXPIRED_ERROR : started.error,
       });
       return;
     }
 
-    const proposal = verified.proposal;
-
-    if (proposal.action === 'set_model_service_users') {
-      res.status(501).json({
-        error:
-          "Draft action 'set_model_service_users' requires Release K cap-draft-change Job support, which is not enabled yet.",
-        action: proposal.action,
-        changeId: proposal.changeId,
-        nextAction:
-          'Upgrade to Release K with set_model_service_users Job support, or draft this access change with the kit-admin workflow.',
-      });
-      return;
-    }
+    const proposal = started.proposal;
 
     try {
       let launched: LaunchedDraftRun;
@@ -746,6 +735,9 @@ export function registerAssistantRoutes(
         launched = await draftLauncher.launchPromoteBaseline(req, asUser, validatedPromote);
       }
 
+      // Launch succeeded — permanently consume the one-time nonce.
+      started.commit();
+
       const responseBody: ConfirmDraftResponse = {
         runId: launched.runId,
         jobId: launched.jobId,
@@ -756,6 +748,8 @@ export function registerAssistantRoutes(
       };
       res.status(202).json(responseBody);
     } catch (e) {
+      // Transient launch failure — release in-flight lock so the admin can retry without re-proposing.
+      started.release();
       if (e instanceof DraftRefused) {
         res.status(e.status).json({ error: safeErrorText(e), nextAction: e.nextAction });
         return;
