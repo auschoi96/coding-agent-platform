@@ -45,6 +45,8 @@ export interface BenchmarkExamplesResponse {
   user: string | null;
   examples: BenchmarkExample[];
   runs: BenchmarkRunView[];
+  installBaseRelease?: string | null;
+  installInputsDigest?: string | null;
   problem: string | null;
 }
 
@@ -92,6 +94,8 @@ export interface CostPreviewResult {
 export interface CostPreviewResponse {
   preview: CostPreviewResult;
   previewDigest: string;
+  pricesNote?: string | null;
+  pricesWarning?: string | null;
 }
 
 export interface ParsedGenerateSummary {

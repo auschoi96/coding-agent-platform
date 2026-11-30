@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream';
-import { describe, expect, it, vi } from 'vitest';
+import type { Application, Request, Response } from 'express';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   MAX_UPLOAD_BYTES,
   csrfProblem,
@@ -15,14 +16,30 @@ import {
 } from './benchmark-logic';
 import {
   Refused,
+  SESSION_REVIEW_LIST_SQL,
+  assertCanAccessBenchmarks,
   assertCanReadActiveExamples,
   assertCanReadSession,
+  assertExampleIdAvailable,
   classifyUploadFailure,
   listActiveExamples,
+  loadPricesAsUser,
   putVolumeFileAsUser,
+  readInstallRecordAsUser,
   readRawBody,
+  registerBenchmarks,
+  scrubRunParams,
+  toRunView,
 } from './benchmarks';
 import { previewCost } from '../shared/cost-preview';
+
+const { getExecutionContextMock } = vi.hoisted(() => ({
+  getExecutionContextMock: vi.fn(),
+}));
+
+vi.mock('@databricks/appkit', () => ({
+  getExecutionContext: getExecutionContextMock,
+}));
 
 const SAMPLE_HISTORY = [
   {
@@ -170,7 +187,7 @@ describe('S6b CSRF and upload validation (size cap, slugs, staging path)', () =>
 });
 
 describe('S6b OBO PUT volume upload helper', () => {
-  it('sends PUT with application/octet-stream, raw binary body, overwrite=true, and user Authorization header', async () => {
+  it('sends PUT with application/octet-stream, raw binary body, overwrite=false, and user Authorization header', async () => {
     const rawBytes = Buffer.from('{"type":"user","text":"fix bug"}\n', 'utf8');
     const mockFetch = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
     const authToken = 'Bearer dapi_test_obo_secret_do_not_leak';
@@ -189,7 +206,7 @@ describe('S6b OBO PUT volume upload helper', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const [url, init] = mockFetch.mock.calls[0];
     expect(url).toBe(
-      'https://example.cloud.databricks.com/api/2.0/fs/files/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl?overwrite=true'
+      'https://example.cloud.databricks.com/api/2.0/fs/files/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_1/session.jsonl?overwrite=false'
     );
     expect(init?.method).toBe('PUT');
     const sentHeaders = init?.headers as Headers;
@@ -197,6 +214,51 @@ describe('S6b OBO PUT volume upload helper', () => {
     expect(sentHeaders.get('Authorization')).toBe(authToken);
     expect(init?.body).toBeInstanceOf(Uint8Array);
     expect(Buffer.from(init?.body as Uint8Array).equals(rawBytes)).toBe(true);
+  });
+
+  it('refuses with 409 Conflict when overwrite=false hits an existing staged file (409 or RESOURCE_ALREADY_EXISTS)', async () => {
+    const authToken = 'Bearer super_secret_token_conflict_111';
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      for (const [status, body] of [
+        [409, JSON.stringify({ error_code: 'RESOURCE_ALREADY_EXISTS', message: 'File already exists secret-detail' })],
+        [400, JSON.stringify({ error_code: 'RESOURCE_ALREADY_EXISTS', message: 'File already exists secret-detail' })],
+      ] as const) {
+        const mockFetch = vi
+          .fn<typeof fetch>()
+          .mockResolvedValue(new Response(body, { status, headers: { 'Content-Type': 'application/json' } }));
+
+        let caught: unknown = null;
+        try {
+          await putVolumeFileAsUser({
+            workspaceUrl: 'https://example.cloud.databricks.com',
+            volumePath: '/Volumes/example_cat/cap_evals/benchmark_sessions/_staging/ex_dup/session.jsonl',
+            catalog: 'example_cat',
+            body: Buffer.from('test'),
+            authenticate: (headers) => {
+              headers.set('Authorization', authToken);
+            },
+            fetchImpl: mockFetch,
+          });
+        } catch (e) {
+          caught = e;
+        }
+
+        expect(caught).toBeInstanceOf(Refused);
+        const err = caught as Refused;
+        expect(err.status).toBe(409);
+        expect(err.message).toContain('RESOURCE_ALREADY_EXISTS');
+        expect(err.message).not.toContain('secret-detail');
+        expect(err.message).not.toContain(authToken);
+      }
+    } finally {
+      errSpy.mockRestore();
+    }
+
+    expect(classifyUploadFailure(409, '')).toEqual({
+      kind: 'already_exists',
+      errorCode: 'RESOURCE_ALREADY_EXISTS',
+    });
   });
 
   it('surfaces a clean 403 WRITE_VOLUME hint on UC PERMISSION_DENIED and logs status + error_class without leaking headers', async () => {
@@ -664,5 +726,624 @@ describe('S6b OBO permission checks before starting Jobs (/ingest and /generate)
     await expect(
       assertCanReadActiveExamples(genSql, { table, exampleIds: [examples[0].exampleId] })
     ).resolves.toBeUndefined();
+  });
+});
+
+const SAMPLE_RELEASE = 'a'.repeat(64);
+const SAMPLE_DIGEST = 'b'.repeat(64);
+
+function encodeInstallRecord(obj: Record<string, unknown>): { content: string } {
+  return { content: Buffer.from(JSON.stringify(obj), 'utf8').toString('base64') };
+}
+
+describe('PR-I1 P0-2 install record and applied prices.yaml resolution', () => {
+  it('handles version 0 install (inputs_digest absent/null) without querying any volume path', async () => {
+    const runSql = vi.fn();
+    const exportWorkspace = vi
+      .fn()
+      .mockResolvedValue(encodeInstallRecord({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: null }));
+
+    const res = await loadPricesAsUser({
+      catalog: 'example_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap-kit/',
+      runSql,
+      exportWorkspace,
+    });
+
+    expect(exportWorkspace).toHaveBeenCalledWith('/Workspace/cap-kit/.cap-deploy/install.json');
+    expect(runSql).not.toHaveBeenCalled();
+    expect(res).toEqual({
+      prices: {},
+      installBaseRelease: SAMPLE_RELEASE,
+      installInputsDigest: null,
+      note: 'No prices.yaml applied yet (version 0 install)',
+      warning: null,
+    });
+  });
+
+  it('loads prices.yaml from /Volumes/<cat>/cap_ops/inputs/<env>/<inputs_digest>/... post-apply', async () => {
+    const yaml = `
+synthetic-model-a:
+  input: 2.0
+  cache_read: 0.2
+  output: 10.0
+  kind: fitted
+  source: synthetic-fixture
+`;
+    const runSql = vi.fn().mockResolvedValue([[yaml]]);
+    const exportWorkspace = vi.fn().mockResolvedValue(
+      encodeInstallRecord({
+        release: SAMPLE_RELEASE,
+        status: 'finished',
+        inputs_digest: SAMPLE_DIGEST,
+      })
+    );
+
+    const res = await loadPricesAsUser({
+      catalog: 'example_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap-kit',
+      runSql,
+      exportWorkspace,
+    });
+
+    expect(runSql).toHaveBeenCalledTimes(1);
+    expect(runSql).toHaveBeenCalledWith(
+      `SELECT value FROM read_files('/Volumes/example_cat/cap_ops/inputs/prod/${SAMPLE_DIGEST}/evals/harbor/envs/prod/prices.yaml', format => 'text', wholeText => true) LIMIT 1`
+    );
+    expect(res.installBaseRelease).toBe(SAMPLE_RELEASE);
+    expect(res.installInputsDigest).toBe(SAMPLE_DIGEST);
+    expect(res.note).toBeNull();
+    expect(res.warning).toBeNull();
+    expect(res.prices['synthetic-model-a']).toEqual({
+      input: 2.0,
+      cache_read: 0.2,
+      output: 10.0,
+      kind: 'fitted',
+      source: 'synthetic-fixture',
+    });
+  });
+
+  it('treats PATH_NOT_FOUND in applied inputs as normal unknown pricing with no warning', async () => {
+    const runSql = vi
+      .fn()
+      .mockRejectedValue(new Error('a statement failed: PATH_NOT_FOUND Path does not exist: prices.yaml'));
+    const exportWorkspace = vi
+      .fn()
+      .mockResolvedValue(
+        encodeInstallRecord({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: SAMPLE_DIGEST })
+      );
+
+    const res = await loadPricesAsUser({
+      catalog: 'example_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap-kit',
+      runSql,
+      exportWorkspace,
+    });
+
+    expect(res).toEqual({
+      prices: {},
+      installBaseRelease: SAMPLE_RELEASE,
+      installInputsDigest: SAMPLE_DIGEST,
+      note: null,
+      warning: null,
+    });
+  });
+
+  it('surfaces a clear READ_VOLUME warning on PERMISSION_DENIED instead of swallowing', async () => {
+    const runSql = vi
+      .fn()
+      .mockRejectedValue(new Error('a statement failed: PERMISSION_DENIED User does not have READ VOLUME'));
+    const exportWorkspace = vi
+      .fn()
+      .mockResolvedValue(
+        encodeInstallRecord({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: SAMPLE_DIGEST })
+      );
+
+    const res = await loadPricesAsUser({
+      catalog: 'example_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap-kit',
+      runSql,
+      exportWorkspace,
+    });
+
+    expect(res.prices).toEqual({});
+    expect(res.note).toBeNull();
+    expect(res.warning).toContain('READ_VOLUME');
+    expect(res.warning).toContain('example_cat.cap_ops.inputs');
+  });
+
+  it('refuses malformed non-SHA inputs_digest without executing SQL', async () => {
+    const runSql = vi.fn();
+    const exportWorkspace = vi
+      .fn()
+      .mockResolvedValue(encodeInstallRecord({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: '../etc' }));
+
+    const res = await loadPricesAsUser({
+      catalog: 'example_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap-kit',
+      runSql,
+      exportWorkspace,
+    });
+
+    expect(runSql).not.toHaveBeenCalled();
+    expect(res.prices).toEqual({});
+    expect(res.warning).toMatch(/invalid inputs_digest/i);
+  });
+
+  it('returns null install refs when install.json does not exist yet', async () => {
+    const exportWorkspace = vi.fn().mockRejectedValue(new Error('RESOURCE_DOES_NOT_EXIST: Path does not exist'));
+    const rec = await readInstallRecordAsUser(exportWorkspace, '/Workspace/cap-kit');
+    expect(rec).toEqual({ installBaseRelease: null, installInputsDigest: null });
+  });
+});
+
+describe('PR-I1 P1 #1, #8, #9 unit guards', () => {
+  it('assertCanAccessBenchmarks checks OBO SELECT on benchmark_examples and returns 403 on PERMISSION_DENIED', async () => {
+    const deniedSql = vi.fn().mockRejectedValue(new Error('a statement failed: PERMISSION_DENIED User lacks SELECT'));
+    await expect(
+      assertCanAccessBenchmarks(deniedSql, 'example_cat.cap_evals.benchmark_examples')
+    ).rejects.toMatchObject({
+      status: 403,
+    });
+
+    const okSql = vi.fn().mockResolvedValue([['1']]);
+    await expect(assertCanAccessBenchmarks(okSql, 'example_cat.cap_evals.benchmark_examples')).resolves.toBeUndefined();
+    expect(okSql).toHaveBeenCalledWith('SELECT 1 FROM IDENTIFIER(:tbl) LIMIT 1', {
+      tbl: 'example_cat.cap_evals.benchmark_examples',
+    });
+  });
+
+  it('scrubRunParams and toRunView remove notes and source_session_id while preserving non-sensitive params', () => {
+    expect(
+      scrubRunParams({
+        example_id: 'ex_1',
+        notes: 'sensitive prompt notes',
+        source_session_id: 'sess-private-99',
+        work_type: 'bug-fix',
+      })
+    ).toEqual({
+      example_id: 'ex_1',
+      work_type: 'bug-fix',
+    });
+
+    const view = toRunView(
+      {
+        run_id: 42,
+        run_page_url: 'https://example.cloud.databricks.com/jobs/1/runs/42',
+        start_time: 1700000000000,
+        status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+        job_parameters: [
+          { name: 'example_id', value: 'ex_1' },
+          { name: 'notes', value: 'contains sensitive notes' },
+          { name: 'source_session_id', value: 'sess-secret-123' },
+        ],
+      },
+      'intake'
+    );
+    expect(view.params).toEqual({ example_id: 'ex_1' });
+    expect('notes' in view.params).toBe(false);
+    expect('source_session_id' in view.params).toBe(false);
+  });
+
+  it('assertExampleIdAvailable refuses 409 when active row exists and 403 on PERMISSION_DENIED', async () => {
+    const dupSql = vi.fn().mockResolvedValue([['1']]);
+    await expect(
+      assertExampleIdAvailable(dupSql, { table: 'example_cat.cap_evals.benchmark_examples', exampleId: 'ex_dup' })
+    ).rejects.toMatchObject({ status: 409 });
+    expect(dupSql).toHaveBeenCalledWith(
+      'SELECT 1 FROM IDENTIFIER(:tbl) WHERE example_id = :id AND active = true LIMIT 1',
+      { tbl: 'example_cat.cap_evals.benchmark_examples', id: 'ex_dup' }
+    );
+
+    const deniedSql = vi.fn().mockRejectedValue(new Error('PERMISSION_DENIED'));
+    await expect(
+      assertExampleIdAvailable(deniedSql, { table: 'example_cat.cap_evals.benchmark_examples', exampleId: 'ex_ok' })
+    ).rejects.toMatchObject({ status: 403 });
+
+    const freeSql = vi.fn().mockResolvedValue([]);
+    await expect(
+      assertExampleIdAvailable(freeSql, { table: 'example_cat.cap_evals.benchmark_examples', exampleId: 'ex_new' })
+    ).resolves.toBeUndefined();
+  });
+
+  it('SESSION_REVIEW_LIST_SQL coalesces $.harness/$.coding_agent and $.signals.models[0]/$.model', () => {
+    expect(SESSION_REVIEW_LIST_SQL).toContain(
+      "coalesce(get_json_object(inputs, '$.harness'), get_json_object(inputs, '$.coding_agent'))"
+    );
+    expect(SESSION_REVIEW_LIST_SQL).toContain(
+      "coalesce(get_json_object(inputs, '$.signals.models[0]'), get_json_object(inputs, '$.model'))"
+    );
+  });
+});
+
+type RouteHandler = (req: Request, res: Response) => void | Promise<void>;
+
+function createTestRouter() {
+  const routes = new Map<string, RouteHandler>();
+  const appPartial: Partial<Application> = {};
+  const app = appPartial as Application;
+  Object.defineProperty(appPartial, 'get', {
+    value: (path: string, handler: RouteHandler) => {
+      routes.set(`GET ${path}`, handler);
+      return app;
+    },
+  });
+  Object.defineProperty(appPartial, 'post', {
+    value: (path: string, handler: RouteHandler) => {
+      routes.set(`POST ${path}`, handler);
+      return app;
+    },
+  });
+
+  const invoke = async (
+    method: 'GET' | 'POST',
+    path: string,
+    opts: {
+      params?: Record<string, string>;
+      query?: Record<string, string>;
+      headers?: Record<string, string>;
+      body?: unknown;
+      contentType?: string;
+    } = {}
+  ): Promise<{ status: number; json: unknown }> => {
+    const handler = routes.get(`${method} ${path}`);
+    if (!handler) throw new Error(`Route not registered: ${method} ${path}`);
+    const lowerHeaders = Object.fromEntries(Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+    const req = Readable.from([]) as Request;
+    Object.assign(req, {
+      params: opts.params ?? {},
+      query: opts.query ?? {},
+      body: opts.body,
+      header: ((name: string) => lowerHeaders[name.toLowerCase()]) as Request['header'],
+      is: (type: string): string | false =>
+        opts.contentType ? (opts.contentType.includes(type) ? type : false) : type,
+    });
+
+    let statusCode = 200;
+    let payload: unknown;
+    const resPartial: Partial<Response> = {
+      status(code: number) {
+        statusCode = code;
+        return res;
+      },
+      json(body: unknown) {
+        payload = body;
+        return res;
+      },
+    };
+    const res = resPartial as Response;
+
+    await handler(req, res);
+    return { status: statusCode, json: payload };
+  };
+
+  return { app, invoke };
+}
+
+function sqlSucceeded(rows: Array<Array<string | null>>) {
+  return { status: { state: 'SUCCEEDED' }, result: { data_array: rows } };
+}
+
+function sqlFailed(errorCode: string, message: string) {
+  return { status: { state: 'FAILED', error: { error_code: errorCode, message } } };
+}
+
+interface MockRequestArg {
+  path: string;
+  query?: Record<string, string>;
+  payload?: { statement?: string };
+}
+
+describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', () => {
+  const env = {
+    catalog: 'example_cat',
+    kitFolder: '/Workspace/cap-kit',
+    target: 'prod',
+    probeAppId: '',
+    workspaceUrl: 'https://example.cloud.databricks.com',
+    warehouse: 'wh-123',
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    getExecutionContextMock.mockReset();
+  });
+
+  it('GET /api/cc/benchmarks/runs/:run enforces OBO SELECT on benchmark_examples BEFORE Jobs API calls', async () => {
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (
+        path === '/api/2.0/sql/statements' &&
+        payload?.statement?.includes('SELECT 1 FROM IDENTIFIER(:tbl) LIMIT 1')
+      ) {
+        return Promise.resolve(sqlFailed('PERMISSION_DENIED', 'User does not have SELECT on benchmark_examples'));
+      }
+      return Promise.reject(new Error(`Unexpected SP call after OBO failure: ${path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    let asUserCalls = 0;
+    const asUser = <T>(_req: Request, fn: () => Promise<T>): Promise<T> => {
+      asUserCalls += 1;
+      return fn();
+    };
+    registerBenchmarks(app, asUser, env);
+
+    const res = await invoke('GET', '/api/cc/benchmarks/runs/:run', { params: { run: '999' } });
+    expect(res.status).toBe(403);
+    expect(asUserCalls).toBe(1);
+    expect(requestMock).toHaveBeenCalledTimes(1);
+    expect(requestMock.mock.calls[0][0].path).toBe('/api/2.0/sql/statements');
+  });
+
+  it('GET /api/cc/benchmarks/examples skips listJobRuns when OBO listActiveExamples fails', async () => {
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+        return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+      }
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('SELECT example_id, source_kind')) {
+        return Promise.resolve(sqlFailed('PERMISSION_DENIED', 'User lacks SELECT on benchmark_examples'));
+      }
+      if (path === '/api/2.0/workspace/export') {
+        return Promise.resolve(
+          encodeInstallRecord({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: null })
+        );
+      }
+      return Promise.reject(new Error(`Should not call Jobs API when OBO examples read fails: ${path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    const res = await invoke('GET', '/api/cc/benchmarks/examples');
+    expect(res.status).toBe(200);
+    const body = res.json as Record<string, unknown>;
+    expect(body.runs).toEqual([]);
+    expect(body.examples).toEqual([]);
+    expect(body.installBaseRelease).toBe(SAMPLE_RELEASE);
+    expect(body.installInputsDigest).toBeNull();
+    expect(String(body.problem)).toContain('PERMISSION_DENIED');
+    expect(requestMock.mock.calls.some(([arg]) => arg.path.includes('/jobs/'))).toBe(false);
+  });
+
+  it('GET /api/cc/benchmarks/examples returns live installBaseRelease/installInputsDigest and scrubs run params', async () => {
+    const requestMock = vi
+      .fn<(arg: MockRequestArg) => Promise<unknown>>()
+      .mockImplementation(({ path, query, payload }) => {
+        if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+          return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+        }
+        if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('SELECT example_id, source_kind')) {
+          return Promise.resolve(sqlSucceeded([]));
+        }
+        if (path === '/api/2.0/workspace/export') {
+          return Promise.resolve(
+            encodeInstallRecord({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: SAMPLE_DIGEST })
+          );
+        }
+        if (path === '/api/2.2/jobs/list') {
+          const name = query?.name ?? '';
+          return Promise.resolve({ jobs: [{ job_id: name === 'cap-benchmark-intake' ? 10 : 20, settings: { name } }] });
+        }
+        if (path === '/api/2.2/jobs/runs/list') {
+          if (query?.job_id === '10') {
+            return Promise.resolve({
+              runs: [
+                {
+                  run_id: 101,
+                  start_time: 1000,
+                  status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+                  job_parameters: [
+                    { name: 'example_id', value: 'ex_1' },
+                    { name: 'notes', value: 'PRIVATE_NOTE_TEXT' },
+                    { name: 'source_session_id', value: 'PRIVATE_SESSION_ID' },
+                  ],
+                },
+              ],
+            });
+          }
+          return Promise.resolve({ runs: [] });
+        }
+        return Promise.reject(new Error(`Unexpected path: ${path}`));
+      });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    const res = await invoke('GET', '/api/cc/benchmarks/examples');
+    expect(res.status).toBe(200);
+    const body = res.json as {
+      installBaseRelease: string | null;
+      installInputsDigest: string | null;
+      runs: Array<{ params: Record<string, string> }>;
+    };
+    expect(body.installBaseRelease).toBe(SAMPLE_RELEASE);
+    expect(body.installInputsDigest).toBe(SAMPLE_DIGEST);
+    expect(body.runs).toHaveLength(1);
+    expect(body.runs[0].params).toEqual({ example_id: 'ex_1' });
+  });
+
+  it('POST /api/cc/benchmarks/upload returns 409 before PUT when example_id already exists as active row', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+        return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+      }
+      if (
+        path === '/api/2.0/sql/statements' &&
+        payload?.statement?.includes('WHERE example_id = :id AND active = true')
+      ) {
+        return Promise.resolve(sqlSucceeded([['1']]));
+      }
+      return Promise.reject(new Error(`Unexpected call after duplicate check: ${path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    const res = await invoke('POST', '/api/cc/benchmarks/upload', {
+      headers: { 'x-cc-action': 'upload' },
+      query: { example_id: 'ex_dup', source_kind: 'claude_code', label: 'good' },
+      body: Buffer.from('{"type":"user"}\n'),
+    });
+
+    expect(res.status).toBe(409);
+    expect(String((res.json as { error: string }).error)).toContain('ex_dup');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('POST /api/cc/benchmarks/upload returns 409 cleanly on ?overwrite=false collision without starting intake job', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ error_code: 'RESOURCE_ALREADY_EXISTS', message: 'already staged' }), {
+        status: 409,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
+        return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
+      }
+      if (
+        path === '/api/2.0/sql/statements' &&
+        payload?.statement?.includes('WHERE example_id = :id AND active = true')
+      ) {
+        return Promise.resolve(sqlSucceeded([]));
+      }
+      return Promise.reject(new Error(`Jobs API must not run after PUT conflict: ${path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    try {
+      const { app, invoke } = createTestRouter();
+      registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+      const res = await invoke('POST', '/api/cc/benchmarks/upload', {
+        headers: { 'x-cc-action': 'upload' },
+        query: { example_id: 'ex_race', source_kind: 'claude_code', label: 'good' },
+        body: Buffer.from('{"type":"user"}\n'),
+      });
+
+      expect(res.status).toBe(409);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const putUrl = fetchSpy.mock.calls[0][0];
+      expect(typeof putUrl === 'string' ? putUrl : '').toContain('?overwrite=false');
+      expect(requestMock.mock.calls.some(([arg]) => arg.path.includes('/jobs/'))).toBe(false);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('GET /api/cc/benchmarks/sessions queries session_review with $.harness and $.signals.models[0] coalesce', async () => {
+    const seenStatements: string[] = [];
+    const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement) {
+        seenStatements.push(payload.statement);
+        if (payload.statement.includes('client_session_id')) return Promise.resolve(sqlSucceeded([]));
+        if (payload.statement.includes('$.signals.models[0]')) {
+          return Promise.resolve(sqlSucceeded([['sess-rev-1', 'claude-code', 'claude-sonnet-4-5', '6']]));
+        }
+      }
+      return Promise.reject(new Error(`Unexpected SQL: ${payload?.statement}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: requestMock }, config: { authenticate: vi.fn() } },
+    });
+
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+
+    const res = await invoke('GET', '/api/cc/benchmarks/sessions');
+    expect(res.status).toBe(200);
+    const body = res.json as { sessions: Array<Record<string, unknown>>; notes: string[] };
+    expect(body.sessions).toEqual([
+      {
+        sourceKind: 'session_review',
+        sessionId: 'sess-rev-1',
+        codingAgent: 'claude-code',
+        model: 'claude-sonnet-4-5',
+        turns: 6,
+        lastTime: null,
+      },
+    ]);
+    expect(seenStatements.some((s) => s.includes("coalesce(get_json_object(inputs, '$.harness')"))).toBe(true);
+    expect(seenStatements.some((s) => s.includes("coalesce(get_json_object(inputs, '$.signals.models[0]')"))).toBe(
+      true
+    );
+  });
+
+  it('GET /api/cc/benchmarks/cost-preview surfaces pricesWarning on READ_VOLUME denial and pricesNote on v0', async () => {
+    // 1. Version 0
+    const v0Request = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('FROM IDENTIFIER(:tbl)')) {
+        return Promise.resolve(sqlSucceeded([]));
+      }
+      if (path === '/api/2.0/workspace/export') {
+        return Promise.resolve(
+          encodeInstallRecord({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: null })
+        );
+      }
+      return Promise.reject(new Error(`Unexpected call in v0 cost-preview: ${path} ${payload?.statement ?? ''}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: v0Request }, config: { authenticate: vi.fn() } },
+    });
+    const { app: appV0, invoke: invokeV0 } = createTestRouter();
+    registerBenchmarks(appV0, async (_req, fn) => fn(), env);
+    const v0Res = await invokeV0('GET', '/api/cc/benchmarks/cost-preview', {
+      query: { model: 'anthropic/example_cat.cap_gateway.coding_default' },
+    });
+    expect(v0Res.status).toBe(200);
+    expect((v0Res.json as { pricesNote: string | null }).pricesNote).toBe(
+      'No prices.yaml applied yet (version 0 install)'
+    );
+    expect((v0Res.json as { pricesWarning: string | null }).pricesWarning).toBeNull();
+
+    // 2. Post-apply PERMISSION_DENIED on prices.yaml
+    const deniedRequest = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
+      if (path === '/api/2.0/sql/statements' && payload?.statement?.includes('read_files')) {
+        return Promise.resolve(
+          sqlFailed('PERMISSION_DENIED', 'User does not have READ VOLUME on example_cat.cap_ops.inputs')
+        );
+      }
+      if (path === '/api/2.0/sql/statements') {
+        return Promise.resolve(sqlSucceeded([]));
+      }
+      if (path === '/api/2.0/workspace/export') {
+        return Promise.resolve(
+          encodeInstallRecord({ release: SAMPLE_RELEASE, status: 'finished', inputs_digest: SAMPLE_DIGEST })
+        );
+      }
+      return Promise.reject(new Error(`Unexpected call: ${path}`));
+    });
+    getExecutionContextMock.mockReturnValue({
+      client: { apiClient: { request: deniedRequest }, config: { authenticate: vi.fn() } },
+    });
+    const { app: appDenied, invoke: invokeDenied } = createTestRouter();
+    registerBenchmarks(appDenied, async (_req, fn) => fn(), env);
+    const deniedRes = await invokeDenied('GET', '/api/cc/benchmarks/cost-preview', {
+      query: { model: 'anthropic/example_cat.cap_gateway.coding_default' },
+    });
+    expect(deniedRes.status).toBe(200);
+    expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).toContain('READ_VOLUME');
+    expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).toContain('example_cat.cap_ops.inputs');
   });
 });

@@ -18,6 +18,7 @@ import {
   MODEL_NAME_RE,
   PLAIN_CATALOG_RE,
   RUN_ID_RE,
+  SHA256_RE,
   csrfProblem,
   parseGenerateLogs,
   parseIntakeLogs,
@@ -30,7 +31,7 @@ import {
   verifyPreviewDigest,
 } from './benchmark-logic';
 import { runParams, runState } from './change-binding';
-import { errorMessage, type KitEnv } from './kit';
+import { decodeExport, errorMessage, type KitEnv } from './kit';
 import { previewCost, type HistoryRow, type PriceEntry } from '../shared/cost-preview';
 import type {
   BenchmarkExample,
@@ -75,12 +76,191 @@ export class Refused extends Error {
 
 export type SqlCell = string | null;
 export type SqlRunner = (statement: string, params?: Record<string, string>) => Promise<SqlCell[][]>;
+export type WorkspaceExporter = (path: string) => Promise<unknown>;
+
+export interface InstallRecordRef {
+  installBaseRelease: string | null;
+  installInputsDigest: string | null;
+  invalidInputsDigest?: boolean;
+}
+
+export interface LoadPricesResult {
+  prices: Record<string, PriceEntry>;
+  installBaseRelease: string | null;
+  installInputsDigest: string | null;
+  note: string | null;
+  warning: string | null;
+}
+
+export const SESSION_REVIEW_LIST_SQL =
+  "SELECT get_json_object(inputs, '$.session_id') AS sid, " +
+  "max(coalesce(get_json_object(inputs, '$.harness'), get_json_object(inputs, '$.coding_agent'))), " +
+  "max(coalesce(get_json_object(inputs, '$.signals.models[0]'), get_json_object(inputs, '$.model'))), " +
+  'CAST(count(*) AS STRING) ' +
+  "FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') IS NOT NULL GROUP BY 1 LIMIT 40";
 
 const PERMISSION_ERR_RE =
   /PERMISSION_DENIED|INSUFFICIENT_PRIVILEGES|INSUFFICIENT_PERMISSIONS|ACCESS_DENIED|does not have|not authorized|unauthorized|forbidden/i;
+const PATH_NOT_FOUND_ERR_RE = /PATH_NOT_FOUND|FILE_NOT_FOUND|RESOURCE_DOES_NOT_EXIST|does not exist|not found/i;
+const WORKSPACE_NOT_FOUND_ERR_RE = /does not exist|RESOURCE_DOES_NOT_EXIST|not found/i;
 
 function isPermissionError(e: unknown): boolean {
   return PERMISSION_ERR_RE.test(errorMessage(e));
+}
+
+// Mirrors changes.ts:150-162 workspace export + SHA validation; PR-I2 will extract a shared install-record helper.
+export async function readInstallRecordAsUser(
+  exportWorkspace: WorkspaceExporter,
+  kitFolder: string
+): Promise<InstallRecordRef> {
+  if (!kitFolder.startsWith('/')) {
+    return { installBaseRelease: null, installInputsDigest: null };
+  }
+  const recordPath = `${kitFolder.replace(/\/+$/, '')}/.cap-deploy/install.json`;
+  let raw: unknown;
+  try {
+    raw = await exportWorkspace(recordPath);
+  } catch (e) {
+    if (WORKSPACE_NOT_FOUND_ERR_RE.test(errorMessage(e))) {
+      return { installBaseRelease: null, installInputsDigest: null };
+    }
+    throw e;
+  }
+  const decoded = decodeExport(raw);
+  if (!isObj(decoded) || typeof decoded.release !== 'string' || typeof decoded.status !== 'string') {
+    throw new Error("the install record isn't cap-deploy's");
+  }
+  const installBaseRelease = SHA256_RE.test(decoded.release) ? decoded.release : null;
+  const rawDigest = decoded.inputs_digest;
+  if (rawDigest === undefined || rawDigest === null || rawDigest === '') {
+    return { installBaseRelease, installInputsDigest: null };
+  }
+  if (typeof rawDigest === 'string' && SHA256_RE.test(rawDigest)) {
+    return { installBaseRelease, installInputsDigest: rawDigest };
+  }
+  return { installBaseRelease, installInputsDigest: null, invalidInputsDigest: true };
+}
+
+// Loads prices.yaml from the currently applied inputs tree (<catalog>/cap_ops/inputs/<target>/<inputs_digest>/...) as the signed-in user.
+// Never reads /Volumes/.../releases/config/... and distinguishes version 0, PATH_NOT_FOUND, and PERMISSION_DENIED cleanly.
+export async function loadPricesAsUser(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  runSql: SqlRunner;
+  exportWorkspace: WorkspaceExporter;
+}): Promise<LoadPricesResult> {
+  if (!PLAIN_CATALOG_RE.test(opts.catalog) || !ENV_NAME_RE.test(opts.target)) {
+    return { prices: {}, installBaseRelease: null, installInputsDigest: null, note: null, warning: null };
+  }
+  let record: InstallRecordRef;
+  try {
+    record = await readInstallRecordAsUser(opts.exportWorkspace, opts.kitFolder);
+  } catch (e) {
+    const warning = isPermissionError(e)
+      ? `Permission denied reading install record (${opts.kitFolder}/.cap-deploy/install.json): prices.yaml could not be resolved`
+      : `Could not read install record: ${errorMessage(e)}`;
+    return { prices: {}, installBaseRelease: null, installInputsDigest: null, note: null, warning };
+  }
+  if (record.invalidInputsDigest) {
+    return {
+      prices: {},
+      installBaseRelease: record.installBaseRelease,
+      installInputsDigest: null,
+      note: null,
+      warning: 'Install record has an invalid inputs_digest; refusing to read prices.yaml',
+    };
+  }
+  if (!record.installInputsDigest) {
+    return {
+      prices: {},
+      installBaseRelease: record.installBaseRelease,
+      installInputsDigest: null,
+      note: 'No prices.yaml applied yet (version 0 install)',
+      warning: null,
+    };
+  }
+  const pricesPath = `/Volumes/${opts.catalog}/cap_ops/inputs/${opts.target}/${record.installInputsDigest}/evals/harbor/envs/${opts.target}/prices.yaml`;
+  try {
+    const rows = await opts.runSql(
+      `SELECT value FROM read_files('${pricesPath}', format => 'text', wholeText => true) LIMIT 1`
+    );
+    const raw = rows[0]?.[0];
+    return {
+      prices: typeof raw === 'string' && raw.trim() ? parsePricesYaml(raw) : {},
+      installBaseRelease: record.installBaseRelease,
+      installInputsDigest: record.installInputsDigest,
+      note: null,
+      warning: null,
+    };
+  } catch (e) {
+    if (isPermissionError(e)) {
+      return {
+        prices: {},
+        installBaseRelease: record.installBaseRelease,
+        installInputsDigest: record.installInputsDigest,
+        note: null,
+        warning: `Permission denied reading prices.yaml: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs`,
+      };
+    }
+    if (PATH_NOT_FOUND_ERR_RE.test(errorMessage(e))) {
+      // Normal when applied inputs do not include prices.yaml -> cost preview stays "unknown".
+      return {
+        prices: {},
+        installBaseRelease: record.installBaseRelease,
+        installInputsDigest: record.installInputsDigest,
+        note: null,
+        warning: null,
+      };
+    }
+    return {
+      prices: {},
+      installBaseRelease: record.installBaseRelease,
+      installInputsDigest: record.installInputsDigest,
+      note: null,
+      warning: `Could not read prices.yaml from ${opts.catalog}.cap_ops.inputs: ${errorMessage(e)}`,
+    };
+  }
+}
+
+// Verifies inside asUser that the signed-in person holds SELECT on benchmark_examples before calling Jobs API as SP.
+export async function assertCanAccessBenchmarks(runSql: SqlRunner, table: string): Promise<void> {
+  try {
+    await runSql('SELECT 1 FROM IDENTIFIER(:tbl) LIMIT 1', { tbl: table });
+  } catch (e) {
+    if (isPermissionError(e)) {
+      throw new Refused(
+        `permission denied reading ${table}: your account needs SELECT on ${table} to view benchmark runs`,
+        403
+      );
+    }
+    throw e;
+  }
+}
+
+// Verifies inside asUser that example_id is not already registered as an active row before staging a raw upload.
+export async function assertExampleIdAvailable(
+  runSql: SqlRunner,
+  opts: { table: string; exampleId: string }
+): Promise<void> {
+  let rows: SqlCell[][];
+  try {
+    rows = await runSql('SELECT 1 FROM IDENTIFIER(:tbl) WHERE example_id = :id AND active = true LIMIT 1', {
+      tbl: opts.table,
+      id: opts.exampleId,
+    });
+  } catch (e) {
+    if (isPermissionError(e)) {
+      throw new Refused(
+        `permission denied reading ${opts.table}: your account needs SELECT on ${opts.table} to upload examples`,
+        403
+      );
+    }
+    throw e;
+  }
+  if (rows.length > 0) {
+    throw new Refused(`example_id ${opts.exampleId} already exists`, 409);
+  }
 }
 
 // Verifies inside asUser that the signed-in person holds SELECT on the source table and that the named session exists.
@@ -239,13 +419,13 @@ const SAFE_ERROR_CODE_RE = /^[A-Z0-9_.-]{1,64}$/;
 const INVALID_SCOPE_RE = /invalid scope|insufficient_scope/i;
 
 export interface UploadFailureInfo {
-  kind: 'missing_scope' | 'permission_denied' | 'ambiguous_403' | 'other';
+  kind: 'missing_scope' | 'permission_denied' | 'ambiguous_403' | 'already_exists' | 'other';
   errorCode: string;
 }
 
 // Classifies a Databricks Files API non-2xx response from its status and bounded body text without exposing raw body or headers.
 // Keys on HTTP status first, then checks explicit signals: "Invalid scope" (stale OBO token scope), error_code PERMISSION_DENIED
-// (missing UC privilege), or an ambiguous 403 fallback naming both causes.
+// (missing UC privilege), an ambiguous 403 fallback naming both causes, or 409/RESOURCE_ALREADY_EXISTS from overwrite=false.
 export function classifyUploadFailure(status: number, bodyText: string): UploadFailureInfo {
   const snippet = bodyText.trim().slice(0, 4096);
   let rawCode = '';
@@ -272,10 +452,14 @@ export function classifyUploadFailure(status: number, bodyText: string): UploadF
     }
     return { kind: 'ambiguous_403', errorCode: safeCode || 'FORBIDDEN' };
   }
+  if (status === 409 || safeCode === 'RESOURCE_ALREADY_EXISTS' || safeCode === 'ALREADY_EXISTS') {
+    return { kind: 'already_exists', errorCode: safeCode || 'RESOURCE_ALREADY_EXISTS' };
+  }
   return { kind: 'other', errorCode: safeCode || `HTTP_${status}` };
 }
 
 // OBO Files API PUT using the user's execution-context authenticator and global fetch (SDK's apiClient JSON.stringifies Buffers).
+// Uses overwrite=false to prevent concurrent uploads from silently clobbering another user's staged file.
 // Never logs or returns Authorization headers, tokens, or raw response body text beyond the sanitized error_code.
 export async function putVolumeFileAsUser(options: {
   workspaceUrl: string;
@@ -295,7 +479,7 @@ export async function putVolumeFileAsUser(options: {
     .split('/')
     .map((seg) => encodeURIComponent(seg))
     .join('/');
-  const url = `${base}/api/2.0/fs/files${encodedPath}?overwrite=true`;
+  const url = `${base}/api/2.0/fs/files${encodedPath}?overwrite=false`;
   const doFetch = options.fetchImpl ?? fetch;
   const resp = await doFetch(url, {
     method: 'PUT',
@@ -328,6 +512,12 @@ export async function putVolumeFileAsUser(options: {
       throw new Refused(
         `upload forbidden (403) for ${options.volumePath}: either your cap-admin session needs a refreshed permission scope (sign out via /.auth/sign_out or open in a new window, then accept the consent prompt) or your account needs WRITE_VOLUME on ${options.catalog}.cap_evals.benchmark_sessions`,
         403
+      );
+    }
+    if (info.kind === 'already_exists') {
+      throw new Refused(
+        `staging file already exists at ${options.volumePath} (${info.errorCode}): choose a different example_id`,
+        409
       );
     }
     throw new Refused(
@@ -370,7 +560,17 @@ function toHistoryRow(row: SqlCell[]): HistoryRow {
   };
 }
 
-function toRunView(r: Json, job: 'intake' | 'generate'): BenchmarkRunView {
+const SCRUBBED_RUN_PARAMS = new Set(['notes', 'source_session_id']);
+
+export function scrubRunParams(params: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (!SCRUBBED_RUN_PARAMS.has(k)) out[k] = v;
+  }
+  return out;
+}
+
+export function toRunView(r: Json, job: 'intake' | 'generate'): BenchmarkRunView {
   const [state, result] = runState(r);
   return {
     run: Number(r.run_id),
@@ -379,7 +579,7 @@ function toRunView(r: Json, job: 'intake' | 'generate'): BenchmarkRunView {
     result,
     url: typeof r.run_page_url === 'string' ? r.run_page_url : null,
     startedAt: typeof r.start_time === 'number' ? r.start_time : null,
-    params: runParams(r),
+    params: scrubRunParams(runParams(r)),
   };
 }
 
@@ -417,27 +617,15 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
     return nullableText(req.header('x-forwarded-email'));
   };
 
-  const loadPricesAsUser = async (): Promise<Record<string, PriceEntry>> => {
-    if (!ENV_NAME_RE.test(env.target)) return {};
-    const pricesPath = `/Volumes/${env.catalog}/cap_ops/releases/config/${env.target}/evals/harbor/envs/${env.target}/prices.yaml`;
-    try {
-      const rows = await sql(
-        env.warehouse,
-        `SELECT value FROM read_files('${pricesPath}', format => 'text', wholeText => true) LIMIT 1`
-      );
-      const raw = rows[0]?.[0];
-      return typeof raw === 'string' && raw.trim() ? parsePricesYaml(raw) : {};
-    } catch {
-      // Fail closed: missing or unreadable prices.yaml produces "unknown", never $0.
-      return {};
-    }
-  };
+  const runSql: SqlRunner = (statement, params) => sql(env.warehouse, statement, params);
+  const exportWorkspace: WorkspaceExporter = (path) =>
+    call('GET', '/api/2.0/workspace/export', { path, format: 'SOURCE' });
 
   const computeCostPreview = async (
     req: Request,
     opts: { model: string; suite: string | null; tasks: number; attempts: number }
   ): Promise<CostPreviewResponse> => {
-    const [historyRows, prices] = await asUser(req, async () => {
+    const [historyRows, priceResult] = await asUser(req, async () => {
       const rows = await sql(
         env.warehouse,
         'SELECT model, suite, to_json(destination_models), CAST(reward_valid AS STRING), CAST(reward AS STRING), ' +
@@ -446,20 +634,31 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
           'FROM IDENTIFIER(:tbl) WHERE reward_valid = true AND reward IS NOT NULL ORDER BY finished_at DESC LIMIT 500',
         { tbl: usageView }
       ).catch(() => [] as string[][]);
-      const p = await loadPricesAsUser();
+      const p = await loadPricesAsUser({
+        catalog: env.catalog,
+        target: env.target,
+        kitFolder: env.kitFolder,
+        runSql,
+        exportWorkspace,
+      });
       return [rows.map(toHistoryRow), p] as const;
     });
     const preview = previewCost({
       tasks: opts.tasks,
       attempts: opts.attempts,
       model: opts.model,
-      prices,
+      prices: priceResult.prices,
       history: historyRows,
       suite: opts.suite,
       nConcurrent: 1,
       timeoutSeconds: 3600,
     });
-    return { preview, previewDigest: previewDigestOf(preview) };
+    return {
+      preview,
+      previewDigest: previewDigestOf(preview),
+      pricesNote: priceResult.note,
+      pricesWarning: priceResult.warning,
+    };
   };
 
   // ---- as the app's service principal (CAN_MANAGE_RUN on cap-benchmark-intake / cap-benchmark-generate only) ----
@@ -499,33 +698,45 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
   app.get('/api/cc/benchmarks/examples', (req, res) =>
     send(res, async (): Promise<BenchmarkExamplesResponse> => {
       const problems: string[] = [];
-      const [me, examples] = await asUser(req, async () => {
+      let examplesOk = false;
+      const [me, examples, installRecord] = await asUser(req, async () => {
         const who = await currentUser(req);
         let rows: BenchmarkExample[] = [];
         try {
-          rows = await listActiveExamples((stmt, params) => sql(env.warehouse, stmt, params), examplesTable);
+          rows = await listActiveExamples(runSql, examplesTable);
+          examplesOk = true;
         } catch (e) {
           problems.push(`Could not read ${examplesTable}: ${errorMessage(e)}`);
         }
-        return [who, rows] as const;
+        let rec: InstallRecordRef = { installBaseRelease: null, installInputsDigest: null };
+        try {
+          rec = await readInstallRecordAsUser(exportWorkspace, env.kitFolder);
+        } catch (e) {
+          problems.push(`Could not read install record: ${errorMessage(e)}`);
+        }
+        return [who, rows, rec] as const;
       });
 
       let runs: BenchmarkRunView[] = [];
-      try {
-        const [intakeId, genId] = await Promise.all([findJobId(INTAKE_JOB_NAME), findJobId(GENERATE_JOB_NAME)]);
-        const [intakeRuns, genRuns] = await Promise.all([
-          listJobRuns(intakeId, 'intake'),
-          listJobRuns(genId, 'generate'),
-        ]);
-        runs = [...intakeRuns, ...genRuns].sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0)).slice(0, 25);
-      } catch (e) {
-        problems.push(errorMessage(e));
+      if (examplesOk) {
+        try {
+          const [intakeId, genId] = await Promise.all([findJobId(INTAKE_JOB_NAME), findJobId(GENERATE_JOB_NAME)]);
+          const [intakeRuns, genRuns] = await Promise.all([
+            listJobRuns(intakeId, 'intake'),
+            listJobRuns(genId, 'generate'),
+          ]);
+          runs = [...intakeRuns, ...genRuns].sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0)).slice(0, 25);
+        } catch (e) {
+          problems.push(errorMessage(e));
+        }
       }
 
       return {
         user: me,
         examples,
         runs,
+        installBaseRelease: installRecord.installBaseRelease,
+        installInputsDigest: installRecord.installInputsDigest,
         problem: problems.length ? problems.join(' | ') : null,
       };
     })
@@ -563,13 +774,7 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
         }
 
         try {
-          const rows = await sql(
-            env.warehouse,
-            "SELECT get_json_object(inputs, '$.session_id') AS sid, " +
-              "max(get_json_object(inputs, '$.coding_agent')), max(get_json_object(inputs, '$.model')), CAST(count(*) AS STRING) " +
-              "FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') IS NOT NULL GROUP BY 1 LIMIT 40",
-            { tbl: reviewTable }
-          );
+          const rows = await sql(env.warehouse, SESSION_REVIEW_LIST_SQL, { tbl: reviewTable });
           for (const r of rows) {
             const sid = nullableText(r[0]);
             if (!sid) continue;
@@ -633,6 +838,7 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
       const createdBy = await asUser(req, async () => {
         const who = await currentUser(req);
         if (!who) throw new Refused('cannot determine signed-in user identity for upload', 401);
+        await assertExampleIdAvailable(runSql, { table: examplesTable, exampleId: v.exampleId });
         const cfg = getExecutionContext().client.config;
         await putVolumeFileAsUser({
           workspaceUrl: env.workspaceUrl,
@@ -715,6 +921,8 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
         throw new Refused(mismatch.error, mismatch.status, {
           preview: refreshed.preview,
           previewDigest: refreshed.previewDigest,
+          pricesNote: refreshed.pricesNote ?? null,
+          pricesWarning: refreshed.pricesWarning ?? null,
         });
       }
 
@@ -740,11 +948,13 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
     })
   );
 
-  // Scoped run watcher: refuses any run that does not belong to cap-benchmark-intake or cap-benchmark-generate.
+  // Scoped run watcher: requires OBO SELECT on benchmark_examples before calling Jobs API as SP,
+  // and refuses any run that does not belong to cap-benchmark-intake or cap-benchmark-generate.
   app.get('/api/cc/benchmarks/runs/:run', (req, res) =>
     send(res, async (): Promise<BenchmarkRunStatusResponse> => {
       const runId = String(req.params.run ?? '');
       if (!RUN_ID_RE.test(runId)) throw new Refused('invalid run id', 400);
+      await asUser(req, () => assertCanAccessBenchmarks(runSql, examplesTable));
       const [intakeId, genId] = await Promise.all([findJobId(INTAKE_JOB_NAME), findJobId(GENERATE_JOB_NAME)]);
       const run = (await call('GET', '/api/2.2/jobs/runs/get', { run_id: runId })) as Json;
       const job: 'intake' | 'generate' | null =

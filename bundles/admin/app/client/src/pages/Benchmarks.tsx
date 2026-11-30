@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import {
   Alert,
@@ -186,27 +186,60 @@ export function BenchmarksPage() {
   const [adoptWorkType, setAdoptWorkType] = useState('coding');
   const [adoptMargin, setAdoptMargin] = useState('0.10');
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
 
   const examples = examplesRes.data?.examples ?? [];
+  const installBaseRelease = examplesRes.data?.installBaseRelease ?? null;
+  const installInputsDigest = examplesRes.data?.installInputsDigest ?? null;
 
-  // Fetch cost preview whenever entering Step 3 or changing model.
-  const fetchPreview = useCallback(async (targetModel: string) => {
+  // Fetch cost preview with AbortController so rapid typing or manual refresh cancels stale in-flight requests.
+  const fetchPreview = useCallback(async (targetModel: string, signal?: AbortSignal) => {
     const trimmed = targetModel.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      setPreviewState({ loading: false, data: null, error: null });
+      setCostConfirmed(false);
+      return;
+    }
+    let activeSignal = signal;
+    if (!activeSignal) {
+      previewAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      previewAbortRef.current = ctrl;
+      activeSignal = ctrl.signal;
+    }
     setPreviewState({ loading: true, data: null, error: null });
     setCostConfirmed(false);
     try {
-      const r = await fetch(`/api/cc/benchmarks/cost-preview?model=${encodeURIComponent(trimmed)}&tasks=1&attempts=1`);
+      const r = await fetch(`/api/cc/benchmarks/cost-preview?model=${encodeURIComponent(trimmed)}&tasks=1&attempts=1`, {
+        signal: activeSignal,
+      });
       const body = (await r.json().catch(() => null)) as (CostPreviewResponse & { error?: string }) | null;
+      if (activeSignal.aborted) return;
       if (!r.ok || !body || !body.preview) throw new Error(body?.error ?? `HTTP ${r.status}`);
       setPreviewState({ loading: false, data: body, error: null });
     } catch (e) {
+      if (activeSignal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
       setPreviewState({ loading: false, data: null, error: e instanceof Error ? e.message : String(e) });
     }
   }, []);
 
   useEffect(() => {
-    if (step === 3) void fetchPreview(model);
+    if (step !== 3) {
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      return;
+    }
+    const ctrl = new AbortController();
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = ctrl;
+    const timer = setTimeout(() => {
+      void fetchPreview(model, ctrl.signal);
+    }, 450);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
   }, [step, model, fetchPreview]);
 
   const handleFileChange = (file: File | null) => {
@@ -342,12 +375,19 @@ export function BenchmarksPage() {
         primaryExampleId?: string;
         preview?: CostPreviewResponse['preview'];
         previewDigest?: string;
+        pricesNote?: string | null;
+        pricesWarning?: string | null;
         error?: string;
       } | null;
       if (r.status === 409 && body?.preview && body.previewDigest) {
         setPreviewState({
           loading: false,
-          data: { preview: body.preview, previewDigest: body.previewDigest },
+          data: {
+            preview: body.preview,
+            previewDigest: body.previewDigest,
+            pricesNote: body.pricesNote ?? null,
+            pricesWarning: body.pricesWarning ?? null,
+          },
           error: null,
         });
         setCostConfirmed(false);
@@ -396,40 +436,83 @@ export function BenchmarksPage() {
   const activeTaskSlug = genSummary?.taskSlug || genMeta?.taskSlug || taskSlug || '<task_slug>';
   const activePrimaryId = genMeta?.primaryExampleId || primaryExampleId || '<example_id>';
   const generatedDir = `/Volumes/${kit.catalog}/cap_evals/benchmark_sessions/${activePrimaryId}/generated/${activeGenId}`;
+  const resolvedChangeId = adoptChangeId.trim() || `adopt-${activeTaskSlug}`;
+  const changeSetPath = /^[A-Za-z0-9._-]{1,64}$/.test(resolvedChangeId)
+    ? `/change-sets/${encodeURIComponent(resolvedChangeId)}`
+    : '/change-sets';
+  const canAdopt = genSummary?.status === 'passed' && genSummary?.proofPassed === true;
+  const hasIntakeSource =
+    sourceMode === 'upload'
+      ? Boolean(uploadFile) && !fileError
+      : sourceMode === 'workspace'
+        ? Boolean(selectedSession || manualSessionId.trim())
+        : false;
 
   const adoptCommand = useMemo(() => {
-    const changeId = adoptChangeId.trim() || `adopt-${activeTaskSlug}`;
-    const wt = adoptWorkType.trim() || 'coding';
-    return [
-      `python3 evals/harbor/cap_harbor/adopt_benchmark.py \\`,
-      `  --gen-dir "${generatedDir}" \\`,
-      `  --installed /Volumes/${kit.catalog}/cap_ops/releases/config/${kit.target} \\`,
-      `  --release /path/to/verified-release \\`,
-      `  --out /Volumes/${kit.catalog}/cap_ops/changes/${changeId} \\`,
+    const changeId = resolvedChangeId;
+    const wt = (adoptWorkType.trim() || 'coding').replace(/["`$\\]/g, '');
+    const baseRelease = installBaseRelease ?? '<installed_release_anchor>';
+    const downloadInputsLines = installInputsDigest
+      ? [
+          `databricks fs cp -r "dbfs:/Volumes/${kit.catalog}/cap_ops/inputs/${kit.target}/${installInputsDigest}" "$D/installed"`,
+        ]
+      : [
+          `mkdir -p "$D/installed/config/${kit.target}"`,
+          'for f in kit.yaml coding-agent-config.json kill-switch.json client.json; do',
+          `  databricks fs cp "dbfs:/Volumes/${kit.catalog}/cap_ops/releases/config/${kit.target}/$f" "$D/installed/config/${kit.target}/$f"`,
+          'done',
+        ];
+    const adoptLines = [
+      'python3 evals/harbor/cap_harbor/adopt_benchmark.py \\',
+      '  --gen-dir "$D/gen" \\',
+      '  --installed "$D/installed" \\',
+      ...(installInputsDigest ? [`  --installed-digest ${installInputsDigest} \\`] : []),
+      '  --release "$R" \\',
+      '  --out "$D/draft" \\',
       `  --env ${kit.target} \\`,
       `  --id ${changeId} \\`,
-      `  --base-release <installed_release_anchor> \\`,
+      `  --base-release ${baseRelease} \\`,
       `  --task-repo ${adoptRepo.trim() || 'custom'} \\`,
       `  --task-slug ${activeTaskSlug} \\`,
       `  --suite ${adoptSuite.trim() || 'own-work'} \\`,
       `  --work-type "${wt}" \\`,
       `  --margin ${adoptMargin.trim() || '0.10'}`,
+    ];
+    return [
+      '# 0. Working folder and verified release folder $R (see kit-admin change.md step 2)',
+      'D="$(mktemp -d)"',
+      'R="/path/to/verified-release"',
+      '',
+      '# 1. Download installed inputs and the proven generated task',
+      ...downloadInputsLines,
+      `databricks fs cp -r "dbfs:${generatedDir}" "$D/gen"`,
+      '',
+      "# 2. Draft the change set via the verified release's changes.py",
+      ...adoptLines,
+      '',
+      '# 3. Upload the draft to cap_ops/changes',
+      `databricks fs cp -r "$D/draft" "dbfs:/Volumes/${kit.catalog}/cap_ops/changes/${changeId}"`,
+      '',
+      `# 4. Open ${changeSetPath} in Command Center to Plan -> Approve -> Apply`,
     ].join('\n');
   }, [
-    generatedDir,
+    resolvedChangeId,
+    adoptWorkType,
+    installBaseRelease,
+    installInputsDigest,
     kit.catalog,
     kit.target,
-    adoptChangeId,
-    activeTaskSlug,
+    generatedDir,
     adoptRepo,
+    activeTaskSlug,
     adoptSuite,
-    adoptWorkType,
     adoptMargin,
+    changeSetPath,
   ]);
 
   const stepperSteps: StepperStep[] = useMemo(() => {
     const stepState = (n: WizardStep): StepperStep['state'] => {
-      if (n === 4 && genSummary && !genSummary.proofPassed) return step === 4 ? 'error' : 'warn';
+      if (n === 4 && genSummary && !canAdopt) return step === 4 ? 'error' : 'warn';
       if (step === n) return 'active';
       if (step > n) return 'done';
       return 'pending';
@@ -451,15 +534,20 @@ export function BenchmarksPage() {
       },
       { id: 'adopt', label: 'Adopt', sub: 'Via changes.py draft', state: stepState(5) },
     ];
-  }, [step, primaryExampleId, intakeResult, taskSlug, genSummary]);
+  }, [step, primaryExampleId, intakeResult, taskSlug, genSummary, canAdopt]);
 
   const copyCommand = async () => {
+    setCopyError(null);
     try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API unavailable');
+      }
       await navigator.clipboard.writeText(adoptCommand);
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch {
-      // clipboard unavailable
+      setCopied(false);
+      setCopyError('Clipboard unavailable — select and copy the commands below manually.');
     }
   };
 
@@ -829,7 +917,7 @@ export function BenchmarksPage() {
                 Back to Step 1
               </Button>
               <Button
-                disabled={intakeBusy || intakeRun !== null || !exampleId.trim()}
+                disabled={intakeBusy || intakeRun !== null || !exampleId.trim() || !hasIntakeSource}
                 onClick={() => void startIntake()}
               >
                 <Play className="size-3.5 mr-1.5" />
@@ -893,7 +981,10 @@ export function BenchmarksPage() {
                     type="text"
                     className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm font-mono"
                     value={model}
-                    onChange={(e) => setModel(e.target.value)}
+                    onChange={(e) => {
+                      setModel(e.target.value);
+                      setCostConfirmed(false);
+                    }}
                   />
                 </label>
 
@@ -985,6 +1076,19 @@ export function BenchmarksPage() {
                         sub={previewState.data.preview.destination_model ?? 'destination model unresolved'}
                       />
                     </div>
+                    {previewState.data.pricesWarning && (
+                      <Alert variant="destructive">
+                        <AlertTitle>Pricing unavailable</AlertTitle>
+                        <AlertDescription className="text-xs break-words">
+                          {previewState.data.pricesWarning}
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                    {previewState.data.pricesNote && (
+                      <div className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
+                        {previewState.data.pricesNote}
+                      </div>
+                    )}
                     {previewState.data.preview.reason && (
                       <div className="rounded-md border border-warning/35 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
                         {previewState.data.preview.reason}
@@ -1086,7 +1190,7 @@ export function BenchmarksPage() {
                   )}
                 </div>
 
-                {!genSummary.proofPassed && (
+                {!canAdopt && (
                   <Alert variant="destructive">
                     <AlertTitle>Proof did not pass</AlertTitle>
                     <AlertDescription className="text-xs">
@@ -1103,7 +1207,9 @@ export function BenchmarksPage() {
                   <Button variant="outline" onClick={() => setStep(3)}>
                     Back to Step 3
                   </Button>
-                  <Button onClick={() => setStep(5)}>Continue to Step 5: Adopt</Button>
+                  <Button disabled={!canAdopt} onClick={() => setStep(5)}>
+                    Continue to Step 5: Adopt
+                  </Button>
                 </div>
               </div>
             ) : (
@@ -1115,16 +1221,31 @@ export function BenchmarksPage() {
         </Panel>
       )}
 
-      {/* ---- Step 5: Adopt (Option A) ---- */}
+      {/* ---- Step 5: Adopt (Option B) ---- */}
       {step === 5 && (
         <Panel
-          title="5. Adopt via change set (Option A)"
-          description="No in-app draft: run adopt_benchmark.py (or hand it to the kit-admin agent), which overlays the proven task and invokes the verified release's changes.py draft."
-          source="evals/harbor/cap_harbor/adopt_benchmark.py → changes.py draft → Change sets page"
+          title="5. Adopt via change set (Option B)"
+          description="Download installed inputs and the proven generated task locally, draft the change set via adopt_benchmark.py and the verified release's changes.py, upload to cap_ops/changes, then Plan, Approve, and Apply in Command Center."
+          source="databricks fs cp → evals/harbor/cap_harbor/adopt_benchmark.py → changes.py draft → Change sets page"
           icon={<CheckCircle2 />}
           iconTone="good"
         >
           <div className="space-y-4">
+            <div className="rounded-md border border-border/70 bg-muted/35 px-3 py-2 text-xs text-muted-foreground flex flex-wrap gap-x-4 gap-y-1">
+              <span>
+                Base release:{' '}
+                <code className="text-foreground" title={installBaseRelease ?? undefined}>
+                  {installBaseRelease ? `${installBaseRelease.slice(0, 12)}…` : 'not detected'}
+                </code>
+              </span>
+              <span>
+                Installed inputs:{' '}
+                <code className="text-foreground" title={installInputsDigest ?? undefined}>
+                  {installInputsDigest ? `${installInputsDigest.slice(0, 12)}…` : 'version 0 (no prior change set)'}
+                </code>
+              </span>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
               <label className="space-y-1 text-xs">
                 <span className="font-medium text-muted-foreground">Suite name</span>
@@ -1174,16 +1295,22 @@ export function BenchmarksPage() {
               </label>
             </div>
 
+            <p className="text-xs text-muted-foreground">
+              Note: <code>R=&quot;/path/to/verified-release&quot;</code> in the shell command snippet below is a
+              placeholder that you must replace with the local path to your unpacked verified release folder.
+            </p>
+
             <div className="relative rounded-lg border border-border bg-muted/40 p-3.5">
               <div className="flex items-center justify-between mb-2">
                 <span className="text-xs font-medium text-muted-foreground">
-                  Run locally or ask the kit-admin agent to draft the change set:
+                  Run locally (or hand to the kit-admin agent) to download, draft, and upload the change set:
                 </span>
                 <Button size="sm" variant="outline" onClick={() => void copyCommand()}>
                   <ClipboardCopy className="size-3.5 mr-1.5" />
-                  {copied ? 'Copied' : 'Copy command'}
+                  {copied ? 'Copied' : 'Copy commands'}
                 </Button>
               </div>
+              {copyError && <div className="mb-2 text-xs text-warning-foreground">{copyError}</div>}
               <pre className="overflow-x-auto text-xs font-mono leading-relaxed text-foreground">{adoptCommand}</pre>
             </div>
 
@@ -1192,7 +1319,7 @@ export function BenchmarksPage() {
                 Back to Step 4
               </Button>
               <Button asChild>
-                <Link to="/change-sets">Open Change sets to Plan, Approve &amp; Apply</Link>
+                <Link to={changeSetPath}>Open {changeSetPath} to Plan, Approve &amp; Apply</Link>
               </Button>
             </div>
           </div>
