@@ -9,10 +9,12 @@ import {
   AssistantApiError,
   DRAFT_EXPIRED_MESSAGE,
   EMPTY_USAGE_TOTALS,
+  KIT_YAML_COMMENTS_DROP_NOTICE,
   TRACE_TRANSPARENCY_NOTE,
   addUsageTotals,
   confirmAssistantDraft,
   extractPageContext,
+  formatDiffValue,
   formatUsageFooter,
   parseSseChunk,
   safeRelativeChangeUrl,
@@ -182,6 +184,12 @@ describe('shouldToggleAssistantShortcut & helpers', () => {
     expect(shortToolName('mcp__cap-kit__get_gate_verdict')).toBe('get_gate_verdict');
     expect(shortToolName('Agent')).toBe('Agent');
     expect(TRACE_TRANSPARENCY_NOTE).toBe("Prompts and replies are recorded in your workspace's unified trace table");
+    expect(KIT_YAML_COMMENTS_DROP_NOTICE).toBe("kit.yaml's comments will be dropped by this edit");
+    expect(formatDiffValue(null, 'old')).toBe('(unset)');
+    expect(formatDiffValue(null, 'new')).toBe('(deleted)');
+    expect(formatDiffValue('hello', 'new')).toBe('"hello"');
+    expect(formatDiffValue(45, 'new')).toBe('45');
+    expect(formatDiffValue(['a', 'b'], 'new')).toBe('["a","b"]');
   });
 });
 

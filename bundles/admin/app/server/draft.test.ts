@@ -25,7 +25,7 @@ vi.mock('@databricks/appkit', () => ({
   }),
 }));
 
-import { DRAFT_JOB_NAME, registerDraftRoutes } from './draft';
+import { DRAFT_JOB_NAME, parseDraftSteps, registerDraftRoutes } from './draft';
 
 const ENV = {
   catalog: 'cap_cat',
@@ -991,5 +991,200 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
     expect(String(resTimeout.body.error)).toMatch(/ETIMEDOUT: socket timed out/);
     expect(String(resTimeout.body.error)).not.toMatch(/not set up in this release yet/i);
     expect(String(resTimeout.body.nextAction)).not.toMatch(/Upgrade/i);
+  });
+
+  it('createDraftLauncher supports edit_inputs and set_harness_models with OBO base_release/installed_digest, refuses empty inputs_digest and digest drift with 409', async () => {
+    const { createDraftLauncher, prepareEditInputsDraft } = await import('./draft');
+    const release = 'a'.repeat(64);
+    const digest = 'b'.repeat(64);
+    const kitYaml = [
+      '# Commented kit.yaml',
+      'catalog: "cap_cat"',
+      'workspace_host: "https://ws.example.invalid"',
+      'workspace_id: "7474655965767547"',
+      'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+      'warehouse_id: "wh123"',
+      'kit_folder: "/Workspace/Users/sp/kit"',
+      'ci_client_id: "11111111-1111-1111-1111-111111111111"',
+      'probe_client_id: "22222222-2222-2222-2222-222222222222"',
+      'eval_client_id: "33333333-3333-3333-3333-333333333333"',
+      'trial_client_id: "44444444-4444-4444-4444-444444444444"',
+      'terraform:',
+      '  eval_job_deployers: ["users/alice@example.com"]',
+      '  obs_readers: ["alice@example.com"]',
+      '  eval_readers: ["alice@example.com"]',
+      '  model_service_users: ["alice@example.com"]',
+      '  trace_table: "cap_cat.default.otel_spans"',
+      '  trace_view_days: 30',
+      '',
+    ].join('\n');
+    const killSwitch = JSON.stringify({ killed_model_services: [] });
+
+    let currentDigest: string | null = digest;
+    const runNowPayloads: Array<Record<string, unknown>> = [];
+    const apiCall = vi.fn((method: string, pathArg: string, _q?: Record<string, string>, payload?: unknown) => {
+      if (pathArg === '/api/2.0/workspace/export') {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({ release, status: 'finished', inputs_digest: currentDigest }),
+            'utf8'
+          ).toString('base64'),
+        });
+      }
+      if (pathArg === '/api/2.2/jobs/list') {
+        return Promise.resolve({ jobs: [{ job_id: 777, settings: { name: 'cap-draft-change' } }] });
+      }
+      if (pathArg === '/api/2.2/jobs/run-now' && method === 'POST') {
+        runNowPayloads.push((payload ?? {}) as Record<string, unknown>);
+        return Promise.resolve({ run_id: 4200 + runNowPayloads.length });
+      }
+      return Promise.reject(new Error(`Unexpected API call: ${method} ${pathArg}`));
+    });
+    const runSql = vi.fn((stmt: string) => {
+      if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+      if (stmt.includes('/kit.yaml')) return Promise.resolve([[kitYaml]]);
+      if (stmt.includes('/kill-switch.json')) return Promise.resolve([[killSwitch]]);
+      return Promise.resolve([]);
+    });
+
+    const prepared = await prepareEditInputsDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/Users/sp/kit',
+      apiCall,
+      runSql,
+      changeId: 'edit-days-1',
+      ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+      note: 'Extend trace window',
+    });
+    expect(prepared.kitYamlHasComments).toBe(true);
+    expect(prepared.touchesAccess).toBe(false);
+    expect(prepared.installedDigest).toBe(digest);
+    expect(prepared.baseRelease).toBe(release);
+
+    const launcher = createDraftLauncher(
+      {
+        catalog: 'cap_cat',
+        kitFolder: '/Workspace/Users/sp/kit',
+        target: 'prod',
+        probeAppId: '',
+        workspaceUrl: 'https://ws.example.invalid',
+        warehouse: 'wh123',
+      },
+      { apiCall, runSql }
+    );
+    const asUser = <T>(_req: Request, fn: () => Promise<T>): Promise<T> => fn();
+    const fakeReq = {} as Request;
+
+    // 1. Happy path edit_inputs launch
+    const launchedEdit = await launcher.launchEditInputs(fakeReq, asUser, {
+      changeId: prepared.changeId,
+      editsJson: prepared.editsJson,
+      note: prepared.note,
+      expectedInstalledDigest: digest,
+      expectedBaseRelease: release,
+    });
+    expect(launchedEdit.action).toBe('edit_inputs');
+    expect(runNowPayloads[0]).toMatchObject({
+      job_id: 777,
+      job_parameters: {
+        action: 'edit_inputs',
+        change_id: 'edit-days-1',
+        base_release: release,
+        installed_digest: digest,
+        edits_json: prepared.editsJson,
+        by: 'alice@example.com',
+      },
+    });
+
+    // 2. Happy path set_harness_models launch
+    const harnessJson = JSON.stringify({
+      agent: 'CODING_AGENT_CODEX',
+      model_services: ['cap_cat.cap_gateway.coding_codex'],
+    });
+    const launchedHarness = await launcher.launchSetHarnessModels(fakeReq, asUser, {
+      changeId: 'harness-1',
+      editsJson: harnessJson,
+      note: 'Update codex',
+      expectedInstalledDigest: digest,
+      expectedBaseRelease: release,
+    });
+    expect(launchedHarness.action).toBe('set_harness_models');
+    expect(runNowPayloads[1]).toMatchObject({
+      job_parameters: {
+        action: 'set_harness_models',
+        change_id: 'harness-1',
+        base_release: release,
+        installed_digest: digest,
+        edits_json: harnessJson,
+        by: 'alice@example.com',
+      },
+    });
+
+    // 3. Digest drift -> HTTP 409, never calls jobs/run-now
+    currentDigest = 'c'.repeat(64);
+    const driftErr = await launcher
+      .launchEditInputs(fakeReq, asUser, {
+        changeId: 'edit-drift',
+        editsJson: prepared.editsJson,
+        note: '',
+        expectedInstalledDigest: digest,
+        expectedBaseRelease: release,
+      })
+      .catch((e: unknown) => e);
+    expect(driftErr).toMatchObject({ status: 409 });
+    expect((driftErr as Error).message).toMatch(/changed since this draft was proposed/i);
+    expect(runNowPayloads).toHaveLength(2);
+
+    // 4. Empty/null inputs_digest -> HTTP 409 early refusal, never calls jobs/run-now
+    currentDigest = null;
+    const v0LaunchErr = await launcher
+      .launchEditInputs(fakeReq, asUser, {
+        changeId: 'edit-v0',
+        editsJson: prepared.editsJson,
+        note: '',
+      })
+      .catch((e: unknown) => e);
+    expect(v0LaunchErr).toMatchObject({ status: 409 });
+    expect((v0LaunchErr as Error).message).toMatch(/no inputs_digest/i);
+
+    const v0PrepErr = await prepareEditInputsDraft({
+      catalog: 'cap_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/Users/sp/kit',
+      apiCall,
+      runSql,
+      changeId: 'edit-v0',
+      ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+    }).catch((e: unknown) => e);
+    expect(v0PrepErr).toMatchObject({ status: 409 });
+    expect((v0PrepErr as Error).message).toMatch(/no inputs_digest/i);
+    expect(runNowPayloads).toHaveLength(2);
+  });
+
+  it('gives edit-specific nextAction hints for edit_inputs and set_harness_models refusals without wrongly mentioning volumes', () => {
+    const editRefusals = [
+      "cannot delete missing path 'terraform.admin_app_name'",
+      "path 'terraform.missing_key' does not exist (missing 'terraform.missing_key')",
+      'kit.yaml terraform.grant_policies.p1 is missing required attributes: schema',
+      "value 'bob@example.com' not present in 'terraform.model_service_users'",
+      'no entry matching {"id": 1} found in \'items\'',
+      "coding-agent-config.json is not editable via edit_inputs; use action='set_harness_models'",
+      'kit.yaml terraform.trace_table cannot be edited via edit_inputs (never auto-filled)',
+      'nothing to draft: changes.py draft refused unchanged inputs',
+      "model_services[0]: 'cat.cap_gateway.foo' is not a defined model service in bundles/core",
+      'cap_assistant is admin-only and cannot be added',
+    ];
+    for (const reason of editRefusals) {
+      const parsed = parseDraftSteps({
+        steps: [{ step: 'refused', ok: false, reason }],
+        paramChangeId: 'chg-edit-refused',
+        state: 'TERMINATED',
+        result: 'FAILED',
+        outputError: null,
+      });
+      expect(parsed.refusedReason).toBe(reason);
+      expect(parsed.nextAction, `refusal hint for "${reason}" must not mention volumes`).not.toMatch(/volume/i);
+    }
   });
 });

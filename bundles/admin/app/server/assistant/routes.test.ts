@@ -970,6 +970,36 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
           return Promise.resolve([['job-555', 'no_detectable_change', 'safe', 'no']]);
         }
         if (stmt.includes('report.json')) return Promise.resolve([[JSON.stringify(passedReport)]]);
+        if (stmt.includes('/kit.yaml')) {
+          return Promise.resolve([
+            [
+              [
+                '# kit.yaml',
+                'catalog: "cap_cat"',
+                'workspace_host: "https://workspace.example.invalid"',
+                'workspace_id: "7474655965767547"',
+                'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+                'warehouse_id: "wh-1"',
+                'kit_folder: "/Workspace/Users/admin/kit"',
+                'ci_client_id: "ci-1"',
+                'probe_client_id: "probe-1"',
+                'eval_client_id: "eval-1"',
+                'trial_client_id: "trial-1"',
+                'terraform:',
+                '  eval_job_deployers: ["users/alice@example.com"]',
+                '  obs_readers: ["alice@example.com"]',
+                '  eval_readers: ["alice@example.com"]',
+                '  model_service_users: ["alice@example.com"]',
+                '  trace_table: "cap_cat.default.otel_spans"',
+                '  trace_view_days: 30',
+                '',
+              ].join('\n'),
+            ],
+          ]);
+        }
+        if (stmt.includes('/kill-switch.json')) {
+          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+        }
         return Promise.resolve([]);
       },
     });
@@ -996,6 +1026,11 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         runId: 'job-555',
         acceptedOn: '2026-11-30',
         reason: 'Clean pass',
+      },
+      propose_draft_edit_inputs: {
+        changeId: 'edit-trace-days-1',
+        ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+        note: 'Extend trace retention',
       },
     };
 
@@ -1267,6 +1302,7 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
   it('buildAssistantSystemPrompt explicitly states the baseline promotion eligibility rule', () => {
     const prompt = buildAssistantSystemPrompt(ENV);
     expect(prompt).toMatch(/propose_draft_promote_baseline/);
+    expect(prompt).toMatch(/propose_draft_edit_inputs/);
     expect(prompt).toContain('card.verdict');
     expect(prompt).toContain('not_tested');
     expect(prompt).toMatch(
@@ -1279,5 +1315,145 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     expect(prompt).toMatch(/hacked/i);
     expect(prompt).toMatch(/canary/i);
     expect(prompt).toMatch(/cap-draft-change refuses ineligible runs/i);
+  });
+
+  it('wires confirm-draft end-to-end for edit_inputs & set_harness_models and refuses with 409 on OBO installedDigest drift', async () => {
+    const store = new DraftConfirmStore();
+    const runNowPayloads: Array<Record<string, unknown>> = [];
+    const baseRelease = 'a'.repeat(64);
+    let currentInputsDigest: string | null = 'b'.repeat(64);
+
+    const { invoke } = makeTestApp({
+      draftConfirmStore: store,
+      apiCall: (method, path, _query, payload) => {
+        if (path === '/api/2.0/workspace/export') {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({
+                environment: 'prod',
+                release: baseRelease,
+                status: 'finished',
+                inputs_digest: currentInputsDigest,
+              }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        if (path === '/api/2.2/jobs/list') {
+          return Promise.resolve({ jobs: [{ job_id: 888, settings: { name: 'cap-draft-change' } }] });
+        }
+        if (path === '/api/2.2/jobs/run-now' && method === 'POST') {
+          runNowPayloads.push((payload ?? {}) as Record<string, unknown>);
+          return Promise.resolve({ run_id: 9600 + runNowPayloads.length });
+        }
+        return Promise.reject(new Error(`Unexpected API call: ${method} ${path}`));
+      },
+      runSql: (stmt) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        return Promise.resolve([]);
+      },
+    });
+
+    const editsJson = JSON.stringify([
+      { file: 'kill-switch.json', op: 'add_unique', path: ['killed_model_services'], value: 'coding_fast' },
+    ]);
+    const editProposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-edit',
+      action: 'edit_inputs',
+      changeId: 'kill-fast-1',
+      summary: 'Kill coding_fast',
+      touchesAccess: true,
+      params: { changeId: 'kill-fast-1', note: 'Incident mitigation' },
+      editsJson,
+      installedDigest: 'b'.repeat(64),
+      baseRelease,
+      diffLines: [
+        {
+          file: 'kill-switch.json',
+          path: 'killed_model_services',
+          op: 'add_unique',
+          oldValue: [],
+          newValue: ['coding_fast'],
+          accessImpact: true,
+        },
+      ],
+      kitYamlHasComments: false,
+    });
+
+    // 1. Another change applied in the meantime -> installedDigest drifted -> 409 and ZERO jobs/run-now calls
+    currentInputsDigest = 'c'.repeat(64);
+    const drifted = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: editProposal.proposalToken },
+    });
+    expect(drifted.status).toBe(409);
+    expect(String(drifted.body.error)).toMatch(/changed since this draft was proposed/i);
+    expect(runNowPayloads).toHaveLength(0);
+
+    // 2. When installedDigest matches, confirm-draft launches cap-draft-change with OBO base_release, installed_digest, by, and edits_json
+    currentInputsDigest = 'b'.repeat(64);
+    const okEdit = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: editProposal.proposalToken },
+    });
+    expect(okEdit.status).toBe(202);
+    expect(okEdit.body.action).toBe('edit_inputs');
+    expect(runNowPayloads).toHaveLength(1);
+    expect(runNowPayloads[0]).toMatchObject({
+      job_id: 888,
+      job_parameters: {
+        action: 'edit_inputs',
+        change_id: 'kill-fast-1',
+        base_release: baseRelease,
+        installed_digest: 'b'.repeat(64),
+        edits_json: editsJson,
+        note: 'Incident mitigation',
+        by: 'alice@example.com',
+      },
+    });
+
+    // 3. set_harness_models confirm-draft launches cap-draft-change cleanly
+    const harnessJson = JSON.stringify({
+      agent: 'CODING_AGENT_CODEX',
+      model_services: ['cap_cat.cap_gateway.coding_codex'],
+    });
+    const harnessProposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-harness',
+      action: 'set_harness_models',
+      changeId: 'set-codex-1',
+      summary: 'Update Codex models',
+      touchesAccess: false,
+      params: { changeId: 'set-codex-1' },
+      editsJson: harnessJson,
+      installedDigest: 'b'.repeat(64),
+      baseRelease,
+      diffLines: [
+        {
+          file: 'coding-agent-config.json',
+          path: 'enabled_agents[CODING_AGENT_CODEX].config.models.model_services',
+          op: 'set',
+          oldValue: [],
+          newValue: ['cap_cat.cap_gateway.coding_codex'],
+          accessImpact: false,
+        },
+      ],
+      kitYamlHasComments: false,
+    });
+    const okHarness = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: harnessProposal.proposalToken },
+    });
+    expect(okHarness.status).toBe(202);
+    expect(okHarness.body.action).toBe('set_harness_models');
+    expect(runNowPayloads[1]).toMatchObject({
+      job_parameters: {
+        action: 'set_harness_models',
+        change_id: 'set-codex-1',
+        edits_json: harnessJson,
+        by: 'alice@example.com',
+      },
+    });
   });
 });

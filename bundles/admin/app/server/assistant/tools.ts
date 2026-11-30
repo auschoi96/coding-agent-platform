@@ -19,7 +19,14 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { isValidChangeId } from '../change-binding';
-import { EVAL_RUN_ID_RE, SAFE_ID_RE, hasPathMeta, validateAdoptInput, validatePromoteBaselineInput } from '../draft';
+import {
+  EVAL_RUN_ID_RE,
+  SAFE_ID_RE,
+  hasPathMeta,
+  prepareEditInputsDraft,
+  validateAdoptInput,
+  validatePromoteBaselineInput,
+} from '../draft';
 import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
@@ -29,7 +36,7 @@ import {
   type SqlRunner,
 } from '../install-record';
 import { errorMessage, kitServiceNames, summarizeService, trimConfig } from '../kit';
-import type { AssistantDraftAction, PendingDraftProposal } from '../../shared/assistant-types';
+import type { AssistantDraftAction, InputEditDiffLine, PendingDraftProposal } from '../../shared/assistant-types';
 import type { StageCard } from '../../shared/change-types';
 import { summarizePlanCard } from '../../shared/plain-card';
 import { redactSecrets, sanitizeSourceLabel, wrapUntrustedData } from './hooks';
@@ -56,6 +63,7 @@ export const ASSISTANT_READ_TOOL_NAMES = [
 export const ASSISTANT_DRAFT_TOOL_NAMES = [
   'mcp__cap-kit__propose_draft_adopt',
   'mcp__cap-kit__propose_draft_promote_baseline',
+  'mcp__cap-kit__propose_draft_edit_inputs',
 ] as const;
 
 export const ASSISTANT_ALL_TOOL_NAMES = [...ASSISTANT_READ_TOOL_NAMES, ...ASSISTANT_DRAFT_TOOL_NAMES] as const;
@@ -102,10 +110,16 @@ export const ASSISTANT_SUBAGENTS: Record<AllowedSubagentType, AgentDefinition> =
 
 export interface ProposeDraftInput {
   action: AssistantDraftAction;
+  displayAction?: string;
   changeId: string;
   summary: string;
   touchesAccess: boolean;
   params: Record<string, unknown>;
+  editsJson?: string;
+  installedDigest?: string;
+  baseRelease?: string;
+  diffLines?: InputEditDiffLine[];
+  kitYamlHasComments?: boolean;
 }
 
 export interface AssistantToolDeps {
@@ -915,6 +929,66 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: draftOnly }
   );
 
+  const proposeDraftEditInputs = tool(
+    'propose_draft_edit_inputs',
+    'Propose drafting a change set that edits installed kit.yaml or kill-switch.json (requires human click-to-confirm; never runs cap-draft-change directly). ' +
+      'Supports set, delete, add_unique, and remove (by scalar value or object match) with 1..50 ops (<= 8192 bytes UTF-8). ' +
+      'Refuses coding-agent-config.json, client.json, terraform.trace_table, immutable install keys, missing deletes/removes, and no-op edits. ' +
+      'Computes a server-side diff from the currently installed inputs and flags access-impacting changes and kit.yaml comment drops.',
+    {
+      changeId: z.string().min(1).max(64),
+      ops: z
+        .array(
+          z.object({
+            file: z.string().min(1).max(64),
+            op: z.string().min(1).max(32),
+            path: z.array(z.string().min(1).max(128)).min(1).max(8),
+            value: z.unknown().optional(),
+            match: z.record(z.string(), z.unknown()).optional(),
+          })
+        )
+        .min(1)
+        .max(50),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareEditInputsDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          ops: args.ops,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_inputs',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            files: prepared.filesTouched,
+            opCount: prepared.ops.length,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_edit_inputs', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_edit_inputs', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
   // Unused SHA256_RE check kept referenced if needed for future change validation
   void SHA256_RE;
 
@@ -931,6 +1005,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     listSessionsSummary,
     proposeDraftAdopt,
     proposeDraftPromoteBaseline,
+    proposeDraftEditInputs,
   ];
 }
 

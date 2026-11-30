@@ -8,33 +8,61 @@
 // - Constant-time HMAC verification via crypto.timingSafeEqual.
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { AssistantDraftAction, PendingDraftProposal } from '../../shared/assistant-types';
+import type {
+  AssistantDraftAction,
+  InputEditDiffLine,
+  InputEditOpName,
+  PendingDraftProposal,
+} from '../../shared/assistant-types';
+import { MAX_EDITS_BYTES, SHA256_RE } from '../input-edits';
 
 export const DRAFT_PROPOSAL_TTL_MS = 10 * 60 * 1000;
 export const DRAFT_EXPIRED_ERROR = 'Draft confirmation expired — ask the assistant to propose it again';
 export const DRAFT_REPLAY_ERROR = 'Draft confirmation was already used — ask the assistant to propose it again';
 export const DRAFT_USER_MISMATCH_ERROR = 'Draft confirmation belongs to a different signed-in user';
 
-const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>(['adopt', 'promote_baseline']);
+const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
+  'adopt',
+  'promote_baseline',
+  'edit_inputs',
+  'set_harness_models',
+]);
+const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['set', 'delete', 'add_unique', 'remove']);
+
+function isInputEditAction(action: AssistantDraftAction): boolean {
+  return action === 'edit_inputs' || action === 'set_harness_models';
+}
 
 export interface SignDraftProposalInput {
   userId: string;
   sessionId: string;
   action: AssistantDraftAction;
+  displayAction?: string;
   changeId: string;
   summary: string;
   touchesAccess: boolean;
   params: Record<string, unknown>;
+  editsJson?: string;
+  installedDigest?: string;
+  baseRelease?: string;
+  diffLines?: InputEditDiffLine[];
+  kitYamlHasComments?: boolean;
 }
 
 export interface VerifiedDraftProposal {
   userId: string;
   sessionId: string;
   action: AssistantDraftAction;
+  displayAction?: string;
   changeId: string;
   summary: string;
   touchesAccess: boolean;
   params: Record<string, unknown>;
+  editsJson?: string;
+  installedDigest?: string;
+  baseRelease?: string;
+  diffLines?: InputEditDiffLine[];
+  kitYamlHasComments?: boolean;
   expiresAt: string;
 }
 
@@ -57,10 +85,16 @@ interface SignedPayload {
   userId: string;
   sessionId: string;
   action: AssistantDraftAction;
+  displayAction?: string;
   changeId: string;
   summary: string;
   touchesAccess: boolean;
   params: Record<string, unknown>;
+  editsJson?: string;
+  installedDigest?: string;
+  baseRelease?: string;
+  diffLines?: InputEditDiffLine[];
+  kitYamlHasComments?: boolean;
   expiresAt: string;
 }
 
@@ -74,6 +108,29 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function parseDiffLines(raw: unknown): InputEditDiffLine[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: InputEditDiffLine[] = [];
+  for (const item of raw) {
+    if (!isPlainObject(item)) return null;
+    if (typeof item.file !== 'string' || !item.file.trim()) return null;
+    if (typeof item.path !== 'string' || !item.path.trim()) return null;
+    if (typeof item.op !== 'string' || !VALID_EDIT_OPS.has(item.op)) return null;
+    if (typeof item.accessImpact !== 'boolean') return null;
+    if (!Object.prototype.hasOwnProperty.call(item, 'oldValue')) return null;
+    if (!Object.prototype.hasOwnProperty.call(item, 'newValue')) return null;
+    out.push({
+      file: item.file,
+      path: item.path,
+      op: item.op as InputEditOpName,
+      oldValue: item.oldValue,
+      newValue: item.newValue,
+      accessImpact: item.accessImpact,
+    });
+  }
+  return out;
+}
+
 function parseSignedPayload(raw: unknown): SignedPayload | null {
   if (!isPlainObject(raw)) return null;
   if (raw.v !== 1) return null;
@@ -81,21 +138,71 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
   if (typeof raw.userId !== 'string' || !raw.userId.trim()) return null;
   if (typeof raw.sessionId !== 'string' || !raw.sessionId.trim()) return null;
   if (typeof raw.action !== 'string' || !VALID_ACTIONS.has(raw.action)) return null;
+  if (raw.displayAction !== undefined && (typeof raw.displayAction !== 'string' || !raw.displayAction.trim())) {
+    return null;
+  }
   if (typeof raw.changeId !== 'string' || !raw.changeId.trim()) return null;
   if (typeof raw.summary !== 'string') return null;
   if (typeof raw.touchesAccess !== 'boolean') return null;
   if (!isPlainObject(raw.params)) return null;
   if (typeof raw.expiresAt !== 'string' || Number.isNaN(Date.parse(raw.expiresAt))) return null;
+
+  const action = raw.action as AssistantDraftAction;
+  let editsJson: string | undefined;
+  let installedDigest: string | undefined;
+  let baseRelease: string | undefined;
+  let diffLines: InputEditDiffLine[] | undefined;
+  let kitYamlHasComments: boolean | undefined;
+
+  if (raw.editsJson !== undefined) {
+    if (typeof raw.editsJson !== 'string' || !raw.editsJson.trim()) return null;
+    if (Buffer.byteLength(raw.editsJson, 'utf8') > MAX_EDITS_BYTES) return null;
+    editsJson = raw.editsJson;
+  }
+  if (raw.installedDigest !== undefined) {
+    if (typeof raw.installedDigest !== 'string') return null;
+    if (raw.installedDigest !== '' && !SHA256_RE.test(raw.installedDigest)) return null;
+    installedDigest = raw.installedDigest;
+  }
+  if (raw.baseRelease !== undefined) {
+    if (typeof raw.baseRelease !== 'string' || !SHA256_RE.test(raw.baseRelease)) return null;
+    baseRelease = raw.baseRelease;
+  }
+  if (raw.diffLines !== undefined) {
+    const parsedDiff = parseDiffLines(raw.diffLines);
+    if (!parsedDiff) return null;
+    diffLines = parsedDiff;
+  }
+  if (raw.kitYamlHasComments !== undefined) {
+    if (typeof raw.kitYamlHasComments !== 'boolean') return null;
+    kitYamlHasComments = raw.kitYamlHasComments;
+  }
+
+  if (isInputEditAction(action)) {
+    if (!editsJson || !installedDigest || !baseRelease || !diffLines || diffLines.length === 0) {
+      return null;
+    }
+    if (kitYamlHasComments === undefined) {
+      return null;
+    }
+  }
+
   return {
     v: 1,
     nonce: raw.nonce,
     userId: raw.userId,
     sessionId: raw.sessionId,
-    action: raw.action as AssistantDraftAction,
+    action,
+    ...(raw.displayAction !== undefined ? { displayAction: raw.displayAction } : {}),
     changeId: raw.changeId,
     summary: raw.summary,
     touchesAccess: raw.touchesAccess,
     params: raw.params,
+    ...(editsJson !== undefined ? { editsJson } : {}),
+    ...(installedDigest !== undefined ? { installedDigest } : {}),
+    ...(baseRelease !== undefined ? { baseRelease } : {}),
+    ...(diffLines !== undefined ? { diffLines } : {}),
+    ...(kitYamlHasComments !== undefined ? { kitYamlHasComments } : {}),
     expiresAt: raw.expiresAt,
   };
 }
@@ -119,6 +226,27 @@ export class DraftConfirmStore {
     if (!VALID_ACTIONS.has(input.action)) throw new Error(`Unsupported draft action: ${String(input.action)}`);
     if (!input.changeId.trim()) throw new Error('changeId is required to sign a draft proposal');
 
+    if (isInputEditAction(input.action)) {
+      if (typeof input.editsJson !== 'string' || !input.editsJson.trim()) {
+        throw new Error(`editsJson is required to sign a ${input.action} proposal`);
+      }
+      if (Buffer.byteLength(input.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+        throw new Error(`editsJson exceeds maximum size of ${MAX_EDITS_BYTES} bytes`);
+      }
+      if (typeof input.baseRelease !== 'string' || !SHA256_RE.test(input.baseRelease)) {
+        throw new Error(`baseRelease SHA-256 is required to sign a ${input.action} proposal`);
+      }
+      if (typeof input.installedDigest !== 'string' || !SHA256_RE.test(input.installedDigest)) {
+        throw new Error(`installedDigest SHA-256 is required to sign a ${input.action} proposal`);
+      }
+      if (!Array.isArray(input.diffLines) || input.diffLines.length === 0) {
+        throw new Error(`non-empty diffLines are required to sign a ${input.action} proposal`);
+      }
+      if (typeof input.kitYamlHasComments !== 'boolean') {
+        throw new Error(`kitYamlHasComments boolean is required to sign a ${input.action} proposal`);
+      }
+    }
+
     const expiresAt = new Date(this.now() + this.ttlMs).toISOString();
     const payload: SignedPayload = {
       v: 1,
@@ -126,10 +254,16 @@ export class DraftConfirmStore {
       userId: input.userId,
       sessionId: input.sessionId,
       action: input.action,
+      ...(input.displayAction ? { displayAction: input.displayAction } : {}),
       changeId: input.changeId,
       summary: input.summary,
       touchesAccess: input.touchesAccess,
       params: input.params,
+      ...(input.editsJson !== undefined ? { editsJson: input.editsJson } : {}),
+      ...(input.installedDigest !== undefined ? { installedDigest: input.installedDigest } : {}),
+      ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
+      ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
+      ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
       expiresAt,
     };
     const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -137,10 +271,15 @@ export class DraftConfirmStore {
     return {
       proposalToken: `${payloadB64}.${sigB64}`,
       action: input.action,
+      ...(input.displayAction ? { displayAction: input.displayAction } : {}),
       changeId: input.changeId,
       summary: input.summary,
       touchesAccess: input.touchesAccess,
       params: input.params,
+      ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
+      ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
+      ...(input.installedDigest !== undefined ? { installedDigest: input.installedDigest } : {}),
+      ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
       expiresAt,
     };
   }
@@ -220,10 +359,16 @@ export class DraftConfirmStore {
         userId: payload.userId,
         sessionId: payload.sessionId,
         action: payload.action,
+        ...(payload.displayAction !== undefined ? { displayAction: payload.displayAction } : {}),
         changeId: payload.changeId,
         summary: payload.summary,
         touchesAccess: payload.touchesAccess,
         params: payload.params,
+        ...(payload.editsJson !== undefined ? { editsJson: payload.editsJson } : {}),
+        ...(payload.installedDigest !== undefined ? { installedDigest: payload.installedDigest } : {}),
+        ...(payload.baseRelease !== undefined ? { baseRelease: payload.baseRelease } : {}),
+        ...(payload.diffLines !== undefined ? { diffLines: payload.diffLines } : {}),
+        ...(payload.kitYamlHasComments !== undefined ? { kitYamlHasComments: payload.kitYamlHasComments } : {}),
         expiresAt: payload.expiresAt,
       },
       commit,

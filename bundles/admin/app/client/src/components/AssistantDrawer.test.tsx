@@ -1,0 +1,142 @@
+import type { ReactNode } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { MemoryRouter } from 'react-router';
+import { describe, expect, it, vi } from 'vitest';
+import type { PendingDraftProposal } from '../../../shared/assistant-types';
+import { KIT_YAML_COMMENTS_DROP_NOTICE } from '../../../shared/assistant-types';
+
+vi.mock('@databricks/appkit-ui/react', () => {
+  const passthrough = (tag: 'div' | 'span' | 'button' | 'textarea' | 'hr') => {
+    function MockUi({
+      children,
+      variant,
+      value,
+    }: {
+      children?: ReactNode;
+      variant?: string;
+      value?: string;
+      [k: string]: unknown;
+    }) {
+      const attrs = variant ? { 'data-variant': variant } : {};
+      if (tag === 'hr') return <hr {...attrs} />;
+      if (tag === 'textarea') return <textarea readOnly value={typeof value === 'string' ? value : ''} />;
+      if (tag === 'button') return <button type="button">{children}</button>;
+      if (tag === 'span') return <span {...attrs}>{children}</span>;
+      return <div {...attrs}>{children}</div>;
+    }
+    return MockUi;
+  };
+  return {
+    Alert: passthrough('div'),
+    AlertDescription: passthrough('div'),
+    AlertTitle: passthrough('div'),
+    Badge: passthrough('span'),
+    Button: passthrough('button'),
+    Collapsible: passthrough('div'),
+    CollapsibleContent: passthrough('div'),
+    CollapsibleTrigger: passthrough('div'),
+    DropdownMenu: passthrough('div'),
+    DropdownMenuContent: passthrough('div'),
+    DropdownMenuItem: passthrough('div'),
+    DropdownMenuLabel: passthrough('div'),
+    DropdownMenuSeparator: passthrough('hr'),
+    DropdownMenuTrigger: passthrough('div'),
+    Separator: passthrough('hr'),
+    Sheet: passthrough('div'),
+    SheetContent: passthrough('div'),
+    SheetDescription: passthrough('div'),
+    SheetHeader: passthrough('div'),
+    SheetTitle: passthrough('div'),
+    Spinner: passthrough('span'),
+    Textarea: passthrough('textarea'),
+  };
+});
+
+import { DraftProposalCard } from './AssistantDrawer';
+
+function renderCard(proposal: PendingDraftProposal): string {
+  return renderToStaticMarkup(
+    <MemoryRouter>
+      <DraftProposalCard
+        proposal={proposal}
+        state={{ status: 'idle' }}
+        onConfirm={vi.fn()}
+        onRequestRepropose={vi.fn()}
+        onNavigate={vi.fn()}
+      />
+    </MemoryRouter>
+  );
+}
+
+describe('DraftProposalCard (server-rendered diff table, comment-drop notice, and access alert)', () => {
+  it('renders the server-computed diff table, exact kit.yaml comment-drop notice, and red access banner', () => {
+    const html = renderCard({
+      proposalToken: 'tok.sig',
+      action: 'edit_inputs',
+      displayAction: 'set_model_service_users',
+      changeId: 'edit-users-1',
+      summary: "Edit kit.yaml (1 change) in change set 'edit-users-1'",
+      touchesAccess: true,
+      params: { changeId: 'edit-users-1', files: ['kit.yaml'], opCount: 1 },
+      diffLines: [
+        {
+          file: 'kit.yaml',
+          path: 'terraform.model_service_users',
+          op: 'add_unique',
+          oldValue: ['alice@example.com'],
+          newValue: ['alice@example.com', 'bob@example.com'],
+          accessImpact: true,
+        },
+      ],
+      kitYamlHasComments: true,
+      installedDigest: 'b'.repeat(64),
+      baseRelease: 'a'.repeat(64),
+      expiresAt: '2026-11-30T01:00:00Z',
+    });
+
+    const normalized = html.replace(/&#x27;/g, "'").replace(/&#39;/g, "'");
+    expect(normalized).toContain('Server-computed diff from installed inputs');
+    expect(normalized).toContain('kit.yaml');
+    expect(normalized).toContain('terraform.model_service_users');
+    expect(normalized).toContain('alice@example.com');
+    expect(normalized).toContain('bob@example.com');
+    expect(normalized).toContain('set_model_service_users');
+    expect(normalized).toContain('Access-impacting change');
+    expect(normalized).toContain('data-variant="destructive"');
+    expect(normalized).toContain(KIT_YAML_COMMENTS_DROP_NOTICE);
+    expect(normalized).toContain("kit.yaml's comments will be dropped by this edit");
+  });
+
+  it('omits comment-drop notice and access alert when kitYamlHasComments=false and touchesAccess=false', () => {
+    const html = renderCard({
+      proposalToken: 'tok.sig2',
+      action: 'edit_inputs',
+      changeId: 'edit-days-1',
+      summary: "Edit kit.yaml (1 change) in change set 'edit-days-1'",
+      touchesAccess: false,
+      params: { changeId: 'edit-days-1' },
+      diffLines: [
+        {
+          file: 'kit.yaml',
+          path: 'terraform.trace_view_days',
+          op: 'set',
+          oldValue: 30,
+          newValue: 60,
+          accessImpact: false,
+        },
+      ],
+      kitYamlHasComments: false,
+      installedDigest: 'b'.repeat(64),
+      baseRelease: 'a'.repeat(64),
+      expiresAt: '2026-11-30T01:00:00Z',
+    });
+
+    const normalized = html.replace(/&#x27;/g, "'").replace(/&#39;/g, "'");
+    expect(normalized).toContain('Server-computed diff from installed inputs');
+    expect(normalized).toContain('terraform.trace_view_days');
+    expect(normalized).toContain('30');
+    expect(normalized).toContain('60');
+    expect(normalized).not.toContain("kit.yaml's comments will be dropped by this edit");
+    expect(normalized).not.toContain('Access-impacting change');
+  });
+});

@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import type { PendingDraftProposal } from '../../shared/assistant-types';
 import { loadPricesAsUser } from '../benchmarks';
+import { readInstalledInputsObo } from '../input-edits';
 import { deleteSession, getSession, listSessions, saveSession, type AssistantSqlRunner } from './sessions';
 import {
   ASSISTANT_ALL_TOOL_NAMES,
@@ -639,6 +640,36 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
     if (statement.includes('report.json')) {
       return Promise.resolve([[JSON.stringify({ status: 'passed', proof: { passed: true }, task_slug: 'fix-auth' })]]);
     }
+    if (statement.includes('/config/prod/kit.yaml')) {
+      return Promise.resolve([
+        [
+          [
+            '# contract test kit.yaml',
+            `catalog: "${TEST_CATALOG}"`,
+            'workspace_host: "https://workspace.example.invalid"',
+            'workspace_id: "7474655965767547"',
+            'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+            'warehouse_id: "wh-123"',
+            'kit_folder: "/Workspace/Users/admin/kit"',
+            'ci_client_id: "ci-1"',
+            'probe_client_id: "probe-1"',
+            'eval_client_id: "eval-1"',
+            'trial_client_id: "trial-1"',
+            'terraform:',
+            '  eval_job_deployers: ["users/alice@example.com"]',
+            '  obs_readers: ["alice@example.com"]',
+            '  eval_readers: ["alice@example.com"]',
+            '  model_service_users: ["alice@example.com"]',
+            `  trace_table: "${TEST_CATALOG}.default.otel_spans"`,
+            '  trace_view_days: 30',
+            '',
+          ].join('\n'),
+        ],
+      ]);
+    }
+    if (statement.includes('/config/prod/kill-switch.json')) {
+      return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+    }
     if (params?.tbl?.includes('harbor_gate_results')) {
       return Promise.resolve([['job-123', 'no_detectable_change', 'safe', 'no']]);
     }
@@ -695,6 +726,11 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       runId: 'job-123',
       acceptedOn: '2026-11-30',
       reason: 'Clean pass',
+    },
+    propose_draft_edit_inputs: {
+      changeId: 'chg-edit-1',
+      ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 45 }],
+      note: 'Schema contract check',
     },
   };
 
@@ -825,6 +861,51 @@ describe('Assistant SQL & Volume Schema Contract (parsed live from Terraform, bu
             'utf8'
           ).toString('base64'),
         }),
+    });
+
+    // 3b. Capture v0 cap_ops/releases/config/<env> read_files paths from readInstalledInputsObo.
+    currentSource = 'input-edits.ts:readInstalledInputsObo:v0';
+    await readInstalledInputsObo({
+      catalog: TEST_CATALOG,
+      target: 'prod',
+      kitFolder: '/Workspace/Users/admin/kit',
+      apiCall: () =>
+        Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: null }),
+            'utf8'
+          ).toString('base64'),
+        }),
+      runSql: (statement, params) => {
+        captured.push({ source: currentSource, statement, params });
+        if (statement.includes('kit.yaml')) return Promise.resolve([['catalog: "contract_cat"\n']]);
+        return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+      },
+      includeKillSwitch: true,
+      requireInputsDigest: false,
+    });
+
+    // 3b. Capture v0 installed-inputs read_files paths (cap_ops/releases/config/prod/...).
+    currentSource = 'input-edits.ts:readInstalledInputsObo(v0)';
+    await readInstalledInputsObo({
+      catalog: TEST_CATALOG,
+      target: 'prod',
+      kitFolder: '/Workspace/Users/admin/kit',
+      requireInputsDigest: false,
+      apiCall: () =>
+        Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: null }),
+            'utf8'
+          ).toString('base64'),
+        }),
+      runSql: (statement, params) => {
+        captured.push({ source: currentSource, statement, params });
+        if (statement.includes('kit.yaml')) {
+          return Promise.resolve([['catalog: "contract_cat"\n']]);
+        }
+        return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+      },
     });
 
     // 4. Static coverage check: confirm every IDENTIFIER(:tbl) query in tools.ts and sessions.ts was actually captured,

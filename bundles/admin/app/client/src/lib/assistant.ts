@@ -1,18 +1,34 @@
 // Client-side SSE parser, page-context extractor, usage/cost formatter, relative-URL guard,
 // keyboard-shortcut predicate, and API client for the In-App Kit Assistant (PR-9).
 
-import type {
-  AssistantDraftAction,
-  AssistantPageContext,
-  AssistantSessionDetail,
-  AssistantSessionSummary,
-  AssistantSseEvent,
-  AssistantUsageTotals,
+import {
+  KIT_YAML_COMMENTS_DROP_NOTICE,
+  type AssistantDraftAction,
+  type AssistantPageContext,
+  type AssistantSessionDetail,
+  type AssistantSessionSummary,
+  type AssistantSseEvent,
+  type AssistantUsageTotals,
 } from '../../../shared/assistant-types';
+
+export { KIT_YAML_COMMENTS_DROP_NOTICE };
 
 export const DRAFT_EXPIRED_MESSAGE = 'Draft confirmation expired — ask the assistant to propose it again';
 export const TRACE_TRANSPARENCY_NOTE = "Prompts and replies are recorded in your workspace's unified trace table";
 export const MAX_CHAT_MESSAGE_BYTES = 8 * 1024;
+
+export function formatDiffValue(value: unknown, side: 'old' | 'new'): string {
+  if (value === null || value === undefined) {
+    return side === 'old' ? '(unset)' : '(deleted)';
+  }
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return '(unserializable)';
+  }
+}
 
 const SAFE_CHANGE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;

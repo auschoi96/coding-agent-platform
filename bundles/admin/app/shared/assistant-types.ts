@@ -7,15 +7,33 @@ export interface AssistantPageContext {
   runId?: string | null;
 }
 
-export type AssistantDraftAction = 'adopt' | 'promote_baseline';
+export type AssistantDraftAction = 'adopt' | 'promote_baseline' | 'edit_inputs' | 'set_harness_models';
+
+export type InputEditOpName = 'set' | 'delete' | 'add_unique' | 'remove';
+
+export interface InputEditDiffLine {
+  file: string;
+  path: string;
+  op: InputEditOpName;
+  oldValue: unknown;
+  newValue: unknown;
+  accessImpact: boolean;
+}
+
+export const KIT_YAML_COMMENTS_DROP_NOTICE = "kit.yaml's comments will be dropped by this edit";
 
 export interface PendingDraftProposal {
   proposalToken: string;
   action: AssistantDraftAction;
+  displayAction?: string;
   changeId: string;
   summary: string;
   touchesAccess: boolean;
   params: Record<string, unknown>;
+  diffLines?: InputEditDiffLine[];
+  kitYamlHasComments?: boolean;
+  installedDigest?: string;
+  baseRelease?: string;
   expiresAt: string;
 }
 

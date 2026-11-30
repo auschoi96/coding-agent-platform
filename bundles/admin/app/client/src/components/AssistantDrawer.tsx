@@ -48,12 +48,14 @@ import {
   AssistantApiError,
   DRAFT_EXPIRED_MESSAGE,
   EMPTY_USAGE_TOTALS,
+  KIT_YAML_COMMENTS_DROP_NOTICE,
   MAX_CHAT_MESSAGE_BYTES,
   TRACE_TRANSPARENCY_NOTE,
   addUsageTotals,
   confirmAssistantDraft,
   deleteAssistantSession,
   extractPageContext,
+  formatDiffValue,
   formatUsageFooter,
   getAssistantSession,
   listAssistantSessions,
@@ -192,7 +194,7 @@ function ToolActivityCollapsible({
   );
 }
 
-function DraftProposalCard({
+export function DraftProposalCard({
   proposal,
   state,
   onConfirm,
@@ -208,6 +210,8 @@ function DraftProposalCard({
   const safeChangeLink = state.result
     ? safeRelativeChangeUrl(state.result.changeUrl, state.result.changeId)
     : safeRelativeChangeUrl(null, proposal.changeId);
+  const diffLines = proposal.diffLines ?? [];
+  const hasDiffLines = diffLines.length > 0;
   const paramEntries = Object.entries(proposal.params).filter(([, v]) => v !== '' && v !== null && v !== undefined);
 
   return (
@@ -223,7 +227,7 @@ function DraftProposalCard({
           <FilePlus2 className="size-3.5 text-primary shrink-0" />
           <span className="font-semibold text-foreground">Proposed Draft Change Set</span>
           <Badge variant="secondary" className="font-mono text-[10px]">
-            {proposal.action}
+            {proposal.displayAction ?? proposal.action}
           </Badge>
         </div>
         <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
@@ -236,15 +240,78 @@ function DraftProposalCard({
           <ShieldAlert className="size-3.5" />
           <AlertTitle className="text-xs font-semibold">Access-impacting change</AlertTitle>
           <AlertDescription className="text-[11px]">
-            This proposal modifies workspace model access grants. Review the red access banner on the plain-language
-            approval card before approving.
+            This proposal modifies workspace access settings or model kill-switch rules. Review the red access banner on
+            the plain-language approval card before approving.
           </AlertDescription>
+        </Alert>
+      )}
+
+      {proposal.kitYamlHasComments && (
+        <Alert className="border-warning/50 bg-warning/10 py-2">
+          <AlertTriangle className="size-3.5 text-warning-foreground" />
+          <AlertTitle className="text-xs font-semibold">YAML comments notice</AlertTitle>
+          <AlertDescription className="text-[11px]">{KIT_YAML_COMMENTS_DROP_NOTICE}</AlertDescription>
         </Alert>
       )}
 
       <p className="text-foreground leading-relaxed">{proposal.summary}</p>
 
-      {paramEntries.length > 0 && (
+      {hasDiffLines && (
+        <div className="rounded border border-border/70 bg-background/90 overflow-hidden">
+          <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-muted/40 px-2.5 py-1.5 text-[10.5px] font-medium text-muted-foreground">
+            <span>Server-computed diff from installed inputs</span>
+            <span className="font-mono">
+              {diffLines.length} change{diffLines.length === 1 ? '' : 's'}
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-[11px]">
+              <thead>
+                <tr className="border-b border-border/50 bg-muted/20 text-left text-[10px] uppercase tracking-wider text-muted-foreground">
+                  <th className="px-2 py-1 font-medium">File</th>
+                  <th className="px-2 py-1 font-medium">Path</th>
+                  <th className="px-2 py-1 font-medium">Old → New</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/40">
+                {diffLines.map((line) => (
+                  <tr
+                    key={`${line.file}:${line.path}:${line.op}:${formatDiffValue(line.oldValue, 'old')}:${formatDiffValue(line.newValue, 'new')}`}
+                    className={line.accessImpact ? 'bg-destructive/5' : undefined}
+                  >
+                    <td className="px-2 py-1.5 align-top font-mono text-[10.5px] text-muted-foreground whitespace-nowrap">
+                      {line.file}
+                    </td>
+                    <td className="px-2 py-1.5 align-top font-mono text-[10.5px] text-foreground break-all">
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span>{line.path}</span>
+                        {line.accessImpact && (
+                          <Badge variant="destructive" className="text-[9px] px-1 py-0 leading-tight">
+                            access
+                          </Badge>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-2 py-1.5 align-top font-mono text-[10.5px] break-all">
+                      <span className="inline-block rounded bg-destructive/10 px-1 py-0.5 text-destructive line-through decoration-destructive/60">
+                        {formatDiffValue(line.oldValue, 'old')}
+                      </span>
+                      <span className="mx-1 text-muted-foreground" aria-label="to">
+                        →
+                      </span>
+                      <span className="inline-block rounded bg-success/15 px-1 py-0.5 text-foreground font-medium">
+                        {formatDiffValue(line.newValue, 'new')}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {!hasDiffLines && paramEntries.length > 0 && (
         <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded border border-border/60 bg-background/80 px-2.5 py-2 text-[11px]">
           {paramEntries.map(([k, v]) => (
             <div key={k} className="contents">

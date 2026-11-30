@@ -13,6 +13,18 @@
 import type { Application, Request, Response } from 'express';
 import { isValidChangeId, runParams, runState, stepsOf, type Step } from './change-binding';
 import {
+  InputEditError,
+  MAX_EDITS_BYTES,
+  applyEditInputsAndDiff,
+  applySetHarnessModelsAndDiff,
+  parseEditInputsJson,
+  parseSetHarnessModelsJson,
+  readInstalledInputsObo,
+  type EditInputsFile,
+  type EditInputsOp,
+  type SetHarnessModelsPayload,
+} from './input-edits';
+import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
   databricksRequest,
@@ -25,6 +37,7 @@ import {
   type SqlRunner,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
+import type { AssistantDraftAction, InputEditDiffLine } from '../shared/assistant-types';
 import type { DraftRunStatusResponse, DraftStartResponse } from '../shared/draft-types';
 
 type Json = Record<string, unknown>;
@@ -185,6 +198,49 @@ export interface ValidatedPromoteInput {
   note: string;
 }
 
+export interface ValidatedEditInputsInput {
+  changeId: string;
+  editsJson: string;
+  note: string;
+  expectedInstalledDigest?: string;
+  expectedBaseRelease?: string;
+}
+
+export interface ValidatedSetHarnessModelsInput {
+  changeId: string;
+  editsJson: string;
+  note: string;
+  expectedInstalledDigest?: string;
+  expectedBaseRelease?: string;
+}
+
+export interface PreparedEditInputsDraft {
+  changeId: string;
+  ops: EditInputsOp[];
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: boolean;
+  kitYamlHasComments: boolean;
+  filesTouched: EditInputsFile[];
+  baseRelease: string;
+  installedDigest: string;
+  note: string;
+  summary: string;
+}
+
+export interface PreparedSetHarnessModelsDraft {
+  changeId: string;
+  payload: SetHarnessModelsPayload;
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: boolean;
+  kitYamlHasComments: boolean;
+  baseRelease: string;
+  installedDigest: string;
+  note: string;
+  summary: string;
+}
+
 export type DraftValidationResult<T> = { ok: true; value: T } | { ok: false; error: string; nextAction: string };
 
 export function validateAdoptInput(body: Json): DraftValidationResult<ValidatedAdoptInput> {
@@ -333,9 +389,282 @@ export function validatePromoteBaselineInput(body: Json): DraftValidationResult<
   };
 }
 
+export function validateEditInputsDraftInput(body: Json): DraftValidationResult<ValidatedEditInputsInput> {
+  const changeIdErr = validateChangeIdField(body.changeId);
+  if (changeIdErr) {
+    return {
+      ok: false,
+      error: changeIdErr,
+      nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
+    };
+  }
+  if (typeof body.editsJson !== 'string' || !body.editsJson.trim()) {
+    return {
+      ok: false,
+      error: 'editsJson is required and must be a JSON array of input edit operations',
+      nextAction: 'Provide valid edit_inputs operations for kit.yaml or kill-switch.json.',
+    };
+  }
+  let canonicalEditsJson: string;
+  try {
+    canonicalEditsJson = parseEditInputsJson(body.editsJson).editsJson;
+  } catch (e) {
+    return {
+      ok: false,
+      error: errorMessage(e),
+      nextAction:
+        e instanceof InputEditError
+          ? e.nextAction
+          : `Keep edits_json under ${MAX_EDITS_BYTES} UTF-8 bytes and target only kit.yaml or kill-switch.json.`,
+    };
+  }
+  const noteRes = sanitizeAuditText(body.note, 'note', false);
+  if (!noteRes.ok) {
+    return {
+      ok: false,
+      error: noteRes.error,
+      nextAction: `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      changeId: body.changeId as string,
+      editsJson: canonicalEditsJson,
+      note: noteRes.value,
+      ...(typeof body.expectedInstalledDigest === 'string'
+        ? { expectedInstalledDigest: body.expectedInstalledDigest }
+        : {}),
+      ...(typeof body.expectedBaseRelease === 'string' ? { expectedBaseRelease: body.expectedBaseRelease } : {}),
+    },
+  };
+}
+
+export function validateSetHarnessModelsDraftInput(body: Json): DraftValidationResult<ValidatedSetHarnessModelsInput> {
+  const changeIdErr = validateChangeIdField(body.changeId);
+  if (changeIdErr) {
+    return {
+      ok: false,
+      error: changeIdErr,
+      nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
+    };
+  }
+  if (typeof body.editsJson !== 'string' || !body.editsJson.trim()) {
+    return {
+      ok: false,
+      error: 'editsJson is required and must be a JSON object for set_harness_models',
+      nextAction: 'Provide a valid agent and model_services payload for coding-agent-config.json.',
+    };
+  }
+  let canonicalEditsJson: string;
+  try {
+    canonicalEditsJson = parseSetHarnessModelsJson(body.editsJson).editsJson;
+  } catch (e) {
+    return {
+      ok: false,
+      error: errorMessage(e),
+      nextAction:
+        e instanceof InputEditError
+          ? e.nextAction
+          : `Keep edits_json under ${MAX_EDITS_BYTES} UTF-8 bytes and specify a valid agent and org model services.`,
+    };
+  }
+  const noteRes = sanitizeAuditText(body.note, 'note', false);
+  if (!noteRes.ok) {
+    return {
+      ok: false,
+      error: noteRes.error,
+      nextAction: `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      changeId: body.changeId as string,
+      editsJson: canonicalEditsJson,
+      note: noteRes.value,
+      ...(typeof body.expectedInstalledDigest === 'string'
+        ? { expectedInstalledDigest: body.expectedInstalledDigest }
+        : {}),
+      ...(typeof body.expectedBaseRelease === 'string' ? { expectedBaseRelease: body.expectedBaseRelease } : {}),
+    },
+  };
+}
+
+/**
+ * Shared server-side preparer for `edit_inputs` (reused by both the assistant's `propose_draft_edit_inputs`
+ * tool and L1 quick-path UI buttons). Must be called with OBO `apiCall` and `runSql`.
+ */
+export async function prepareEditInputsDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  ops: unknown;
+  note?: unknown;
+}): Promise<PreparedEditInputsDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: true,
+      includeCodingAgentConfig: false,
+      requireInputsDigest: true,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  let evaluated;
+  try {
+    evaluated = applyEditInputsAndDiff(snapshot, opts.ops);
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  const fileList = evaluated.filesTouched.join(', ');
+  const count = evaluated.diffLines.length;
+  const summary = `Edit ${fileList} (${count} change${count === 1 ? '' : 's'}) in change set '${changeId}'`;
+
+  return {
+    changeId,
+    ops: evaluated.ops,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: evaluated.touchesAccess,
+    kitYamlHasComments: evaluated.kitYamlHasComments,
+    filesTouched: evaluated.filesTouched,
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary,
+  };
+}
+
+/**
+ * Shared server-side preparer for `set_harness_models` (reused by L1 quick-path UI buttons and assistant tools).
+ * Must be called with OBO `apiCall` and `runSql`.
+ */
+export async function prepareSetHarnessModelsDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  payload: unknown;
+  note?: unknown;
+}): Promise<PreparedSetHarnessModelsDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: false,
+      includeCodingAgentConfig: true,
+      requireInputsDigest: true,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  let evaluated;
+  try {
+    evaluated = applySetHarnessModelsAndDiff(snapshot, opts.payload);
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  const summary = `Update ${evaluated.payload.agent} models (${evaluated.payload.model_services.length} service${evaluated.payload.model_services.length === 1 ? '' : 's'}) in change set '${changeId}'`;
+
+  return {
+    changeId,
+    payload: evaluated.payload,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: evaluated.touchesAccess,
+    kitYamlHasComments: false,
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary,
+  };
+}
+
 function nextActionForDraftRefusal(reason: string): string {
   if (/already exists/i.test(reason)) {
     return 'Choose a new Change ID (existing drafts are never overwritten) and retry.';
+  }
+  if (/nothing to draft|unchanged value/i.test(reason)) {
+    return 'The installed inputs already match this edit — adjust the requested change and retry.';
+  }
+  if (/digest mismatch|inputs have changed|inputs_digest|no inputs_digest/i.test(reason)) {
+    return 'Another change was applied since this draft was prepared, or inputs_digest is missing. Refresh installed inputs and re-propose.';
+  }
+  if (/trace_table|immutable|can't change after install|can't be set or changed/i.test(reason)) {
+    return 'That setting cannot be edited in a change set (identity and trace_table keys are immutable).';
+  }
+  if (/cap_assistant/i.test(reason)) {
+    return 'cap_assistant is admin-only and cannot be exposed to developer harnesses.';
+  }
+  if (/not editable via edit_inputs|coding-agent-config\.json|client\.json/i.test(reason)) {
+    return 'edit_inputs only modifies kit.yaml and kill-switch.json; use set_harness_models for harness models and release upgrades for client.json.';
+  }
+  if (
+    /cannot delete missing path|path .* does not exist|not present in|no entry matching|missing required (?:attributes|key)|unknown (?:key|terraform key|bundle|grant policy|attributes)|type mismatch|cannot create unknown|enabled_agents|not a defined model service|not in granted org services|not in kit services|model_services|default_models|codex-models template|update_mask|exceeds maximum allowed size|at most \d+ operations/i.test(
+      reason
+    )
+  ) {
+    return 'Review the edit operations and target keys against the currently installed kit.yaml, kill-switch.json, or coding-agent-config.json, then re-propose.';
   }
   if (/proof_passed|status=passed|report\.json/i.test(reason)) {
     return 'Confirm the generated task passed the 3-point proof in Step 4 before drafting.';
@@ -432,7 +761,7 @@ export interface LaunchedDraftRun {
   jobId: number;
   url: string | null;
   changeId: string;
-  action: 'adopt' | 'promote_baseline';
+  action: AssistantDraftAction;
   changeUrl: string;
 }
 
@@ -684,6 +1013,118 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     };
   };
 
+  const assertInputsDigestAndNoDrift = (
+    install: { baseRelease: string; installedDigest: string },
+    expectedInstalledDigest?: string,
+    expectedBaseRelease?: string
+  ): void => {
+    if (!install.installedDigest) {
+      throw new DraftRefused(
+        'install record has no inputs_digest (version 0 install): input-edit change sets require a recorded inputs_digest',
+        409,
+        'Upgrade or re-apply this environment so .cap-deploy/install.json records inputs_digest, then retry.'
+      );
+    }
+    if (expectedBaseRelease !== undefined && install.baseRelease !== expectedBaseRelease) {
+      throw new DraftRefused(
+        `installed release changed since this draft was proposed (${expectedBaseRelease.slice(0, 12)} -> ${install.baseRelease.slice(0, 12)})`,
+        409,
+        'Another upgrade or change was applied in the meantime. Ask the assistant to propose a fresh draft.'
+      );
+    }
+    if (expectedInstalledDigest !== undefined && install.installedDigest !== expectedInstalledDigest) {
+      throw new DraftRefused(
+        'installed inputs changed since this draft was proposed (another change applied in the meantime)',
+        409,
+        'Re-read the latest installed inputs and ask the assistant to propose a fresh draft.'
+      );
+    }
+  };
+
+  const launchEditInputs = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedEditInputsInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_EDITS_BYTES} bytes`,
+        400,
+        'Split the edits into smaller change sets and retry.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'edit_inputs',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: v.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'edit_inputs',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
+  const launchSetHarnessModels = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedSetHarnessModelsInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_EDITS_BYTES} bytes`,
+        400,
+        'Keep the harness model payload within 8 KB and retry.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'set_harness_models',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: v.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'set_harness_models',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
   return {
     ready,
     assertReady,
@@ -692,6 +1133,8 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     findDraftJobId,
     launchAdopt,
     launchPromoteBaseline,
+    launchEditInputs,
+    launchSetHarnessModels,
   };
 }
 

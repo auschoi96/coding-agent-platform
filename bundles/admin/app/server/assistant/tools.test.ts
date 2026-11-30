@@ -17,6 +17,33 @@ import {
 
 type ToolResult = { content: Array<{ type: string; text: string }>; isError?: boolean };
 
+const SAMPLE_KIT_YAML = [
+  '# Installed kit.yaml with comments',
+  'catalog: "test_cat"',
+  'workspace_host: "https://workspace.example.invalid"',
+  'workspace_id: "7474655965767547"',
+  'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+  'warehouse_id: "wh-123"',
+  'kit_folder: "/Workspace/Users/admin/kit"',
+  'ci_client_id: "ci-1"',
+  'probe_client_id: "probe-1"',
+  'eval_client_id: "eval-1"',
+  'trial_client_id: "trial-1"',
+  'model_labels:',
+  '  coding_default: "Coding default"',
+  'terraform:',
+  '  eval_job_deployers: ["users/alice@example.com"]',
+  '  obs_readers: ["alice@example.com"]',
+  '  eval_readers: ["alice@example.com"]',
+  '  model_service_users: ["alice@example.com"]',
+  '  extra_model_services: ["coding_opus"]',
+  '  trace_table: "test_cat.default.otel_spans"',
+  '  trace_view_days: 30',
+  '',
+].join('\n');
+
+const SAMPLE_KILL_SWITCH_JSON = JSON.stringify({ killed_model_services: [] }, null, 2) + '\n';
+
 function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
   deps: AssistantToolDeps;
   apiCalls: Array<{ method: string; path: string; query?: Record<string, string> }>;
@@ -139,6 +166,12 @@ function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
           }),
         ],
       ]);
+    }
+    if (statement.includes('/config/prod/kit.yaml')) {
+      return Promise.resolve([[SAMPLE_KIT_YAML]]);
+    }
+    if (statement.includes('/config/prod/kill-switch.json')) {
+      return Promise.resolve([[SAMPLE_KILL_SWITCH_JSON]]);
     }
     if (target.includes('DESCRIBE HISTORY')) {
       return Promise.resolve([['1', 'admin@example.com', '1764460800000']]);
@@ -295,14 +328,16 @@ function unwrapUntrusted(res: ToolResult, expectedSource: string): Record<string
 }
 
 describe('PR-8 Assistant Tools Catalog & Subagents', () => {
-  it('registers exact 12 tools (10 read + 2 draft) and zero forbidden or unimplemented tools', () => {
+  it('registers exact 13 tools (10 read + 3 draft) and zero forbidden or unimplemented tools', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
 
     expect(prefixedNames).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);
     expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(10);
-    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(2);
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(3);
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_inputs');
+    expect(ASSISTANT_READ_TOOL_NAMES).not.toContain('mcp__cap-kit__propose_draft_edit_inputs');
     expect(prefixedNames).not.toContain('mcp__cap-kit__propose_draft_model_service_users');
 
     const forbidden = [
@@ -787,6 +822,149 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       expect(res.isError, `expected get_benchmark_generation to reject ${JSON.stringify(badId)}`).toBe(true);
       expect(sqlCalls).toHaveLength(0);
       expect(apiCalls).toHaveLength(0);
+    }
+  });
+
+  it('propose_draft_edit_inputs computes server-side diff, kitYamlHasComments, and touchesAccess and refuses forbidden/immutable/no-op edits before signing', async () => {
+    const sampleKitYaml = [
+      '# Installed kit config comment',
+      'catalog: "test_cat"',
+      'workspace_host: "https://ws.example.invalid"',
+      'workspace_id: "7474655965767547"',
+      'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+      'warehouse_id: "wh-123"',
+      'kit_folder: "/Workspace/Users/admin/kit"',
+      'ci_client_id: "ci-1"',
+      'probe_client_id: "probe-1"',
+      'eval_client_id: "eval-1"',
+      'trial_client_id: "trial-1"',
+      'terraform:',
+      '  eval_job_deployers: ["users/alice@example.com"]',
+      '  obs_readers: ["alice@example.com"]',
+      '  eval_readers: ["alice@example.com"]',
+      '  model_service_users: ["alice@example.com"]',
+      '  trace_table: "test_cat.default.otel_spans"',
+      '  trace_view_days: 30',
+      '',
+    ].join('\n');
+    const sampleKillSwitch = JSON.stringify({ killed_model_services: [] });
+
+    const makeEditDeps = () =>
+      makeDeps({
+        runSql: vi.fn<AssistantToolDeps['runSql']>((stmt) => {
+          if (stmt.includes('/kit.yaml')) return Promise.resolve([[sampleKitYaml]]);
+          if (stmt.includes('/kill-switch.json')) return Promise.resolve([[sampleKillSwitch]]);
+          return Promise.resolve([]);
+        }),
+        proposeDraft: vi.fn(
+          (input: ProposeDraftInput): PendingDraftProposal => ({
+            proposalToken: `tok_${input.changeId}`,
+            action: input.action,
+            changeId: input.changeId,
+            summary: input.summary,
+            touchesAccess: input.touchesAccess,
+            params: input.params,
+            diffLines: input.diffLines,
+            kitYamlHasComments: input.kitYamlHasComments,
+            installedDigest: input.installedDigest,
+            baseRelease: input.baseRelease,
+            expiresAt: '2026-11-30T01:00:00Z',
+          })
+        ),
+      });
+
+    // 1. Access-impacting edit on commented kit.yaml -> signs proposal with diffLines, touchesAccess=true, kitYamlHasComments=true
+    const okRun = makeEditDeps();
+    const okTools = createAssistantTools(okRun.deps);
+    const okRes = await callTool(okTools, 'propose_draft_edit_inputs', {
+      changeId: 'edit-users-1',
+      ops: [
+        { file: 'kit.yaml', op: 'add_unique', path: ['terraform', 'model_service_users'], value: 'bob@example.com' },
+      ],
+      note: 'Grant bob model access',
+    });
+    expect(okRes.isError).toBeUndefined();
+    const okBody = unwrapUntrusted(okRes, 'propose_draft_edit_inputs');
+    const okProp = okBody.proposal as PendingDraftProposal;
+    expect(okProp.action).toBe('edit_inputs');
+    expect(okProp.touchesAccess).toBe(true);
+    expect(okProp.kitYamlHasComments).toBe(true);
+    expect(okProp.installedDigest).toBe('b'.repeat(64));
+    expect(okProp.baseRelease).toBe('a'.repeat(64));
+    expect(okProp.diffLines).toEqual([
+      {
+        file: 'kit.yaml',
+        path: 'terraform.model_service_users',
+        op: 'add_unique',
+        oldValue: ['alice@example.com'],
+        newValue: ['alice@example.com', 'bob@example.com'],
+        accessImpact: true,
+      },
+    ]);
+    expect(okRun.apiCalls.some((c) => c.path.includes('jobs/run-now'))).toBe(false);
+
+    // 2. Non-access edit -> touchesAccess=false
+    const nonAccessRun = makeEditDeps();
+    const nonAccessRes = await callTool(createAssistantTools(nonAccessRun.deps), 'propose_draft_edit_inputs', {
+      changeId: 'edit-days-1',
+      ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 60 }],
+    });
+    expect(nonAccessRes.isError).toBeUndefined();
+    const nonAccessProp = unwrapUntrusted(nonAccessRes, 'propose_draft_edit_inputs').proposal as PendingDraftProposal;
+    expect(nonAccessProp.touchesAccess).toBe(false);
+    expect(nonAccessProp.kitYamlHasComments).toBe(true);
+
+    // 3. Refusals: coding-agent-config.json, client.json, trace_table, immutable key, no-op, >8192 bytes -> ZERO proposals signed
+    const refusalCases: Array<{ name: string; ops: unknown[]; pattern: RegExp }> = [
+      {
+        name: 'coding-agent-config.json',
+        ops: [{ file: 'coding-agent-config.json', op: 'set', path: ['default_agent'], value: 'CODING_AGENT_CODEX' }],
+        pattern: /coding-agent-config\.json is not editable via edit_inputs/i,
+      },
+      {
+        name: 'client.json',
+        ops: [{ file: 'client.json', op: 'set', path: ['codex_version'], value: '1.0.0' }],
+        pattern: /client\.json is not editable via edit_inputs/i,
+      },
+      {
+        name: 'terraform.trace_table',
+        ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_table'], value: 'other.tbl.spans' }],
+        pattern: /trace_table cannot be edited/i,
+      },
+      {
+        name: 'immutable catalog',
+        ops: [{ file: 'kit.yaml', op: 'set', path: ['catalog'], value: 'other_cat' }],
+        pattern: /immutable/i,
+      },
+      {
+        name: 'no-op unchanged set',
+        ops: [{ file: 'kit.yaml', op: 'set', path: ['terraform', 'trace_view_days'], value: 30 }],
+        pattern: /unchanged value/i,
+      },
+      {
+        name: 'oversized > 8192 bytes',
+        ops: [{ file: 'kit.yaml', op: 'set', path: ['model_labels', 'coding_default'], value: 'x'.repeat(8200) }],
+        pattern: /exceeds maximum allowed size of 8192 bytes/i,
+      },
+    ];
+    for (const tc of refusalCases) {
+      const proposeSpy = vi.fn();
+      const { deps } = makeDeps({
+        runSql: vi.fn<AssistantToolDeps['runSql']>((stmt) => {
+          if (stmt.includes('/kit.yaml')) return Promise.resolve([[sampleKitYaml]]);
+          if (stmt.includes('/kill-switch.json')) return Promise.resolve([[sampleKillSwitch]]);
+          return Promise.resolve([]);
+        }),
+        proposeDraft: proposeSpy,
+      });
+      const res = await callTool(createAssistantTools(deps), 'propose_draft_edit_inputs', {
+        changeId: 'edit-bad-1',
+        ops: tc.ops,
+      });
+      expect(res.isError, `expected refusal for ${tc.name}`).toBe(true);
+      const body = unwrapUntrusted(res, 'propose_draft_edit_inputs');
+      expect(String(body.error)).toMatch(tc.pattern);
+      expect(proposeSpy, `must not sign confirm token for ${tc.name}`).not.toHaveBeenCalled();
     }
   });
 });
