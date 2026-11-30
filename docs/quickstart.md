@@ -6,7 +6,7 @@ with the workspace-first install instead: the bootstrap notebook `ops/bootstrap.
 changes (one input file per environment, `config/<env>/kit.yaml`, among others), so report anything that doesn't match.
 
 You end with the org model services behind Unity Gateway, the workspace's coding-agent config published, usage dashboards and alerts,
-the policy files for developers' machines, a read-only command center app, and (optionally) the eval Jobs. Developers then get `ug`, the
+the policy files for developers' machines, the command center app (with governed change-set approvals and benchmarks), and (optionally) the eval Jobs. Developers then get `ug`, the
 harnesses and the managed files on their machines, from your MDM or with the kit's installer (step 8).
 
 ## Before you start
