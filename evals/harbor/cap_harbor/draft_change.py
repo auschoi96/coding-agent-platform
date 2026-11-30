@@ -189,6 +189,15 @@ def _check_margin(value: str) -> float:
     return round(val, 4)
 
 
+def _format_change_note(note: str, by: str) -> str:
+    """Fold validated `by` into the change note passed to `changes.py draft`."""
+    if by and note:
+        return f"by {by}: {note}"
+    if by:
+        return f"by {by}"
+    return note
+
+
 def _sanitize_audit_text(value: str, label: str, *, max_len: int = 512, required: bool = False) -> str:
     if not isinstance(value, str):
         raise ValueError(f"invalid {label}: expected string")
@@ -330,7 +339,8 @@ def _detect_json_format(raw_text: str) -> tuple[int | str, bool]:
 
 def _dump_json_preserving_format(doc: Any, raw_text: str) -> str:
     indent, trailing_newline = _detect_json_format(raw_text)
-    rendered = json.dumps(doc, indent=indent, sort_keys=False)
+    ensure_ascii = "\\u" in raw_text
+    rendered = json.dumps(doc, indent=indent, sort_keys=False, ensure_ascii=ensure_ascii)
     if trailing_newline:
         rendered += "\n"
     return rendered
@@ -1163,7 +1173,7 @@ def _run_edit_inputs(
     env: str,
     change_id: str,
     base_release: str,
-    installed_digest: str | None,
+    installed_digest: str,
     note: str,
     ops: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -1171,12 +1181,17 @@ def _run_edit_inputs(
     import yaml
     from cap_harbor import plain_yaml
 
+    if not installed_digest:
+        raise ValueError(
+            "installed_digest is required for edit_inputs/set_harness_models: "
+            "run bootstrap/upgrade before editing inputs"
+        )
     rel_changes = _load_verified_changes_module(release)
     listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
     old_tree = rel_changes.read_tree(installed, env, listing)
     if listing is not None and rel_changes.manifest(old_tree) != listing:
         raise ValueError("installed inputs directory does not match its INPUTS manifest")
-    if installed_digest and rel_changes.digest(old_tree) != installed_digest:
+    if rel_changes.digest(old_tree) != installed_digest:
         raise ValueError(
             f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
         )
@@ -1368,19 +1383,24 @@ def _run_set_harness_models(
     env: str,
     change_id: str,
     base_release: str,
-    installed_digest: str | None,
+    installed_digest: str,
     note: str,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
     _ensure_harbor_path()
     import yaml
 
+    if not installed_digest:
+        raise ValueError(
+            "installed_digest is required for edit_inputs/set_harness_models: "
+            "run bootstrap/upgrade before editing inputs"
+        )
     rel_changes = _load_verified_changes_module(release)
     listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
     old_tree = rel_changes.read_tree(installed, env, listing)
     if listing is not None and rel_changes.manifest(old_tree) != listing:
         raise ValueError("installed inputs directory does not match its INPUTS manifest")
-    if installed_digest and rel_changes.digest(old_tree) != installed_digest:
+    if rel_changes.digest(old_tree) != installed_digest:
         raise ValueError(
             f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
         )
@@ -1399,7 +1419,7 @@ def _run_set_harness_models(
         if not cfg_path.is_file():
             raise ValueError(f"installed inputs missing config/{env}/coding-agent-config.json")
 
-        _, old_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        old_kit_raw, old_kit = _read_plain_kit_yaml(kit_path, rel_changes)
         catalog = old_kit.get("catalog")
         if not isinstance(catalog, str) or not catalog.strip():
             raise ValueError("installed kit.yaml is missing a valid catalog")
@@ -1524,10 +1544,13 @@ def _run_set_harness_models(
             rendered_cfg = _dump_json_preserving_format(new_cfg, old_cfg_text)
             cfg_path.write_text(rendered_cfg, encoding="utf-8")
 
+        edited_kit_raw, edited_kit = _read_plain_kit_yaml(kit_path, rel_changes)
+        if edited_kit_raw != old_kit_raw or not _strict_equal(old_kit, edited_kit):
+            raise ValueError("set_harness_models must not modify kit.yaml")
         new_tree = rel_changes.read_tree(edited, env, listing)
-        evals_cfg = (old_kit.get("bundles") or {}).get("evals") if isinstance(old_kit.get("bundles"), dict) else None
+        evals_cfg = (edited_kit.get("bundles") or {}).get("evals") if isinstance(edited_kit.get("bundles"), dict) else None
         eval_suite = (evals_cfg or {}).get("eval_suite") if isinstance(evals_cfg, dict) else None
-        problems = rel_changes.check_kit_yaml(old_kit, old_kit)
+        problems = rel_changes.check_kit_yaml(old_kit, edited_kit)
         problems += rel_changes.check_inputs(new_tree, env, release_paths, yaml.safe_load, eval_suite=eval_suite)
         if problems:
             raise ValueError("; ".join(problems))
@@ -1610,9 +1633,19 @@ def draft_change(
         clean_reason = _sanitize_audit_text(reason, "reason", required=True)
         clean_by = _sanitize_audit_text(by, "by")
     elif action == "edit_inputs":
+        if not installed_digest:
+            raise ValueError(
+                "installed_digest is required for edit_inputs/set_harness_models: "
+                "run bootstrap/upgrade before editing inputs"
+            )
         clean_by = _sanitize_audit_text(by, "by")
         parsed_ops = _parse_edit_inputs_payload(edits_json)
     else:  # set_harness_models
+        if not installed_digest:
+            raise ValueError(
+                "installed_digest is required for edit_inputs/set_harness_models: "
+                "run bootstrap/upgrade before editing inputs"
+            )
         clean_by = _sanitize_audit_text(by, "by")
         parsed_harness_payload = _parse_set_harness_models_payload(edits_json)
 
@@ -1696,8 +1729,8 @@ def draft_change(
                 env=env,
                 change_id=change_id,
                 base_release=base_release,
-                installed_digest=installed_digest or None,
-                note=clean_note,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
                 ops=parsed_ops,
             )
         else:
@@ -1708,8 +1741,8 @@ def draft_change(
                 env=env,
                 change_id=change_id,
                 base_release=base_release,
-                installed_digest=installed_digest or None,
-                note=clean_note,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
                 payload=parsed_harness_payload,
             )
 
