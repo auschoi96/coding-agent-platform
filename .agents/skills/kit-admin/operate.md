@@ -68,6 +68,7 @@ the file. The config's `update_time` and `updated_user_id` (same API call) say w
   `bundles/core/resources/sql_warehouses.yml` (a core deploy removes a grant made anywhere else): `change.md`.
 - **The app's service principal sees no services:** `kit.yaml` has no `terraform.admin_app_name`, or Terraform hasn't been applied since
   the app was created. Deleting and redeploying the app gives it a new service principal, so after that, Terraform must apply again (a handoff).
+- **The in-app assistant returns `403` or `404`:** `403` means the signed-in user isn't a direct member of `cap-approvers-<workspace_id>-<env>` (or lacks `EXECUTE` on `cap_gateway.cap_assistant` / `SELECT, MODIFY` on `cap_assistant.assistant_sessions_v1`), or `"cap_assistant"` is disabled by `config/$KIT_ENV/kill-switch.json` (kill switch, below). `404` is only for session not found or missing table.
 
 ## Kill or restore a model
 - **Done when:** `true` once the kill switch matches the admin's answer: `jq -c .killed_model_services config/$KIT_ENV/kill-switch.json` lists the

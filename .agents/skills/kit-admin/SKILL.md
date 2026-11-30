@@ -66,7 +66,7 @@ summary lists it as open and the next session starts there.
 | Change models, harnesses, MCP servers, skills, external providers, who may use them, policy tiers, tracing, alerts, eval schedules, or the harness and `ug` versions | `change.md` |
 | Build evals for their own work, from nothing or after the install | `evals.md` |
 | Change weights, work types, anchors or thresholds; add, retire or recalibrate tasks; switch the suite; accept an intended change; read a verdict | `evals-adjust.md` |
-| See health, usage, cost, drift, eval verdicts or expiring secrets; kill or restore a model; run an eval; rotate secrets; handle an incident; see history; remove the kit | `operate.md` |
+| See health, usage, cost, drift, eval verdicts or expiring secrets; kill or restore a model (or `cap_assistant`); use or troubleshoot the in-app assistant; run an eval; rotate secrets; handle an incident; see history; remove the kit | `operate.md` |
 
 ## The loop
 Every step, recipe and check runs it. Two kinds of check, one meaning each:
@@ -180,7 +180,7 @@ Offer the rows a chosen option needs, with the click path, when you reach that c
 | Admin | Mint `cap-ci`'s and `cap-probe`'s secrets; `cap-provisioning` for MDM | quickstart step 1 and section 9 (the mint is shown once) | mint tested on macOS |
 | Admin | MDM package, pilot machines, the script's upload | quickstart step 8, "With MDM" (written for Jamf Pro) | not tested |
 | Repository admin | Repository secrets, the runner, CI set-up | quickstart step 2, "CI" | not tested here |
-| Approver (a direct member of `cap-approvers-<workspace_id>-<env>`) | Approve a change set, and run apply, approvals-table and repin: the agent never runs them | the Command Center `Change sets` buttons (or the recovery notebook, `ops/recovery.py`, with its word in `confirm`; upgrades run the bootstrap notebook's mode `upgrade` first, which resets the Job and plans, before Command Center approve/apply; `change.md`, "Workspace installs") | same-release & upgrade buttons + notebook proved (`docs/evidence/m17-cap-deploy.md`, "Release H"); skill literal `fs cp` draft proof pending (helper ran equivalent steps in D/E/G/H) |
+| Approver (a direct member of `cap-approvers-<workspace_id>-<env>`) | Approve a change set, and run apply, approvals-table and repin: the agent (including the Command Center's in-app assistant, which proposes drafts for click-to-confirm only) never runs them | the Command Center `Change sets` buttons (or the recovery notebook, `ops/recovery.py`, with its word in `confirm`; upgrades run the bootstrap notebook's mode `upgrade` first, which resets the Job and plans, before Command Center approve/apply; `change.md`, "Workspace installs") | same-release & upgrade buttons + notebook proved (`docs/evidence/m17-cap-deploy.md`, "Release H"); skill literal `fs cp` draft proof pending (helper ran equivalent steps in D/E/G/H) |
 
 ## Answers given up front, and unattended runs
 If the admin gave answers in the request or a file, map them, ask only what's missing, show the summary once and get one yes. If nobody
