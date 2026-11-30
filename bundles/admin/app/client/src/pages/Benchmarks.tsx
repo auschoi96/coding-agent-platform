@@ -25,10 +25,12 @@ import {
   FileUp,
   Play,
   RefreshCw,
+  Rocket,
   RotateCcw,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
+import { DraftRunWatch } from '@/components/DraftRunWatch';
 import {
   ExternalLink,
   Failed,
@@ -64,6 +66,7 @@ import type {
   WorkspaceSessionOption,
   WorkspaceSessionsResponse,
 } from '../../../shared/benchmark-types';
+import type { DraftStartResponse } from '../../../shared/draft-types';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
@@ -235,6 +238,10 @@ export function BenchmarksPage() {
   const [adoptChangeId, setAdoptChangeId] = useState('');
   const [adoptWorkType, setAdoptWorkType] = useState('coding');
   const [adoptMargin, setAdoptMargin] = useState('0.10');
+  const [adoptNote, setAdoptNote] = useState('');
+  const [draftBusy, setDraftBusy] = useState(false);
+  const [draftError, setDraftError] = useState<{ message: string; nextAction: string | null } | null>(null);
+  const [draftRun, setDraftRun] = useState<DraftStartResponse | null>(null);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
@@ -318,6 +325,10 @@ export function BenchmarksPage() {
     setGenStatus(null);
     setGenSummary(null);
     setGenMeta(null);
+    setAdoptNote('');
+    setDraftBusy(false);
+    setDraftError(null);
+    setDraftRun(null);
     setResumeBanner(null);
   }, []);
 
@@ -569,12 +580,63 @@ export function BenchmarksPage() {
     ? `/change-sets/${encodeURIComponent(resolvedChangeId)}`
     : '/change-sets';
   const canAdopt = genSummary?.status === 'passed' && genSummary?.proofPassed === true;
+  const hasRealAdoptIds =
+    !activeGenId.startsWith('<') && !activeTaskSlug.startsWith('<') && !activePrimaryId.startsWith('<');
+  const canLaunchDraftAdopt =
+    hasRealAdoptIds &&
+    !draftBusy &&
+    resolvedChangeId.length > 0 &&
+    !resolvedChangeId.includes('<') &&
+    adoptWorkType.trim().length > 0;
   const hasIntakeSource =
     sourceMode === 'upload'
       ? Boolean(uploadFile) && !fileError
       : sourceMode === 'workspace'
         ? Boolean(selectedSession || manualSessionId.trim())
         : false;
+
+  const startDraftAdopt = async () => {
+    setDraftBusy(true);
+    setDraftError(null);
+    setDraftRun(null);
+    try {
+      const r = await fetch('/api/cc/draft/adopt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'draft-adopt' },
+        body: JSON.stringify({
+          changeId: resolvedChangeId,
+          primaryExampleId: activePrimaryId,
+          genId: activeGenId,
+          taskRepo: adoptRepo.trim() || 'custom',
+          taskSlug: activeTaskSlug,
+          suiteName: adoptSuite.trim() || 'own-work',
+          workType: adoptWorkType.trim(),
+          margin: adoptMargin.trim() || '0.10',
+          note: adoptNote.trim(),
+        }),
+      });
+      const raw: unknown = await r.json().catch(() => null);
+      const body = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+      if (!r.ok || !body || typeof body.run !== 'number') {
+        const message = typeof body?.error === 'string' && body.error ? body.error : `HTTP ${r.status}`;
+        const nextAction = typeof body?.nextAction === 'string' && body.nextAction ? body.nextAction : null;
+        setDraftError({ message, nextAction });
+        return;
+      }
+      setDraftRun({
+        run: body.run,
+        url: typeof body.url === 'string' ? body.url : null,
+        changeId: typeof body.changeId === 'string' ? body.changeId : resolvedChangeId,
+      });
+    } catch (e) {
+      setDraftError({
+        message: e instanceof Error ? e.message : String(e),
+        nextAction: 'Verify network connectivity and retry drafting the change set.',
+      });
+    } finally {
+      setDraftBusy(false);
+    }
+  };
 
   const adoptCommand = useMemo(() => {
     const changeId = resolvedChangeId;
@@ -1390,12 +1452,12 @@ export function BenchmarksPage() {
         </Panel>
       )}
 
-      {/* ---- Step 5: Adopt (Option B) ---- */}
+      {/* ---- Step 5: Adopt (Option A one-click draft + Option B CLI fallback) ---- */}
       {step === 5 && (
         <Panel
-          title="5. Adopt via change set (Option B)"
-          description="Download installed inputs and the proven generated task locally, draft the change set via adopt_benchmark.py and the verified release's changes.py, upload to cap_ops/changes, then Plan, Approve, and Apply in Command Center."
-          source="databricks fs cp → evals/harbor/cap_harbor/adopt_benchmark.py → changes.py draft → Change sets page"
+          title="5. Adopt via change set"
+          description="Draft the governed change set directly in Databricks via cap-draft-change (zero terminal commands, zero model tokens), then Plan, Approve, and Apply in Command Center."
+          source="cap-draft-change (runs under cap-eval; verified release changes.py draft) → Change sets page"
           icon={<CheckCircle2 />}
           iconTone="good"
         >
@@ -1413,9 +1475,38 @@ export function BenchmarksPage() {
                   {installInputsDigest ? `${installInputsDigest.slice(0, 12)}…` : 'version 0 (no prior change set)'}
                 </code>
               </span>
+              <span>
+                Example: <code className="text-foreground">{activePrimaryId}</code>
+              </span>
+              <span>
+                Generation: <code className="text-foreground">{activeGenId}</code>
+              </span>
+              <span>
+                Task: <code className="text-foreground">{activeTaskSlug}</code>
+              </span>
             </div>
 
+            {genSummary && !canAdopt && (
+              <Alert variant="destructive">
+                <AlertTitle>3-point proof did not pass</AlertTitle>
+                <AlertDescription className="text-xs">
+                  <code>cap-draft-change</code> fails closed unless <code>status=passed</code> and{' '}
+                  <code>proof_passed=True</code>. Return to Step 3/4 to regenerate a passing task before drafting.
+                </AlertDescription>
+              </Alert>
+            )}
+
             <div className="grid grid-cols-1 md:grid-cols-5 gap-3">
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Change ID</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={adoptChangeId}
+                  onChange={(e) => setAdoptChangeId(e.target.value)}
+                  placeholder={`adopt-${activeTaskSlug}`}
+                />
+              </label>
               <label className="space-y-1 text-xs">
                 <span className="font-medium text-muted-foreground">Suite name</span>
                 <input
@@ -1432,16 +1523,6 @@ export function BenchmarksPage() {
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
                   value={adoptRepo}
                   onChange={(e) => setAdoptRepo(e.target.value)}
-                />
-              </label>
-              <label className="space-y-1 text-xs">
-                <span className="font-medium text-muted-foreground">Change ID</span>
-                <input
-                  type="text"
-                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
-                  value={adoptChangeId}
-                  onChange={(e) => setAdoptChangeId(e.target.value)}
-                  placeholder={`adopt-${activeTaskSlug}`}
                 />
               </label>
               <label className="space-y-1 text-xs">
@@ -1464,30 +1545,70 @@ export function BenchmarksPage() {
               </label>
             </div>
 
-            <p className="text-xs text-muted-foreground">
-              Note: <code>R=&quot;/path/to/verified-release&quot;</code> in the shell command snippet below is a
-              placeholder that you must replace with the local path to your unpacked verified release folder.
-            </p>
+            <label className="block space-y-1 text-xs">
+              <span className="font-medium text-muted-foreground">Audit note (optional, max 500 chars)</span>
+              <input
+                type="text"
+                maxLength={500}
+                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                value={adoptNote}
+                onChange={(e) => setAdoptNote(e.target.value)}
+                placeholder="Why this benchmark task is being added to the suite..."
+              />
+            </label>
 
-            <div className="relative rounded-lg border border-border bg-muted/40 p-3.5">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-medium text-muted-foreground">
-                  Run locally (or hand to the kit-admin agent) to download, draft, and upload the change set:
+            <div className="flex flex-wrap items-center gap-3">
+              <Button disabled={!canLaunchDraftAdopt} onClick={() => void startDraftAdopt()}>
+                <Rocket className="size-3.5 mr-1.5" />
+                {draftBusy ? 'Starting cap-draft-change…' : 'Draft Change in Databricks'}
+              </Button>
+              {!hasRealAdoptIds && (
+                <span className="text-xs text-muted-foreground">
+                  Complete or select a Step 3/4 generation run first so primary example, generation ID, and task slug
+                  are populated.
                 </span>
-                <Button size="sm" variant="outline" onClick={() => void copyCommand()}>
-                  <ClipboardCopy className="size-3.5 mr-1.5" />
-                  {copied ? 'Copied' : 'Copy commands'}
-                </Button>
-              </div>
-              {copyError && <div className="mb-2 text-xs text-warning-foreground">{copyError}</div>}
-              <pre className="overflow-x-auto text-xs font-mono leading-relaxed text-foreground">{adoptCommand}</pre>
+              )}
             </div>
+
+            {draftError && <Failed error={draftError.message} nextAction={draftError.nextAction} />}
+
+            {draftRun && (
+              <DraftRunWatch run={draftRun.run} initialUrl={draftRun.url} initialChangeId={draftRun.changeId} />
+            )}
+
+            <details className="rounded-lg border border-border bg-muted/25 p-3">
+              <summary className="cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground">
+                Manual CLI fallback (Option B)
+              </summary>
+              <div className="mt-3 space-y-3">
+                <p className="text-xs text-muted-foreground">
+                  Note: <code>R=&quot;/path/to/verified-release&quot;</code> in the shell command snippet below is a
+                  placeholder that you must replace with the local path to your unpacked verified release folder.
+                </p>
+
+                <div className="relative rounded-lg border border-border bg-muted/40 p-3.5">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-medium text-muted-foreground">
+                      Run locally (or hand to the kit-admin agent) to download, draft, and upload the change set:
+                    </span>
+                    <Button size="sm" variant="outline" onClick={() => void copyCommand()}>
+                      <ClipboardCopy className="size-3.5 mr-1.5" />
+                      {copied ? 'Copied' : 'Copy commands'}
+                    </Button>
+                  </div>
+                  {copyError && <div className="mb-2 text-xs text-warning-foreground">{copyError}</div>}
+                  <pre className="overflow-x-auto text-xs font-mono leading-relaxed text-foreground">
+                    {adoptCommand}
+                  </pre>
+                </div>
+              </div>
+            </details>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <Button variant="outline" onClick={() => setStep(4)}>
                 Back to Step 4
               </Button>
-              <Button asChild>
+              <Button asChild variant="outline">
                 <Link to={changeSetPath}>Open {changeSetPath} to Plan, Approve &amp; Apply</Link>
               </Button>
             </div>
