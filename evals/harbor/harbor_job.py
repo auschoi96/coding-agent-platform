@@ -249,6 +249,7 @@ def codex_managed_config(host: str, token_command: str, mcp_servers: list[dict[s
         raise ValueError("token_command is empty")
     lines = [
         'model_provider = "cap_gateway"',
+        'model_catalog_json = "/etc/codex/model-catalog.json"',
         "",
         "[model_providers.cap_gateway]",
         'name = "cap_gateway"',

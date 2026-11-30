@@ -490,8 +490,8 @@ def _parse_tools_used(value: str | None) -> tuple[set[str], bool]:
 
 
 def _mcp_server_called(server: str, tools: set[str]) -> bool:
-    prefix = f"mcp__{server}__"
-    return any(tool.startswith(prefix) and bool(tool[len(prefix):].strip()) for tool in tools)
+    prefixes = {f"mcp__{server}__", f"mcp__{server.replace('-', '_')}__"}
+    return any(tool.startswith(prefix) and bool(tool[len(prefix):].strip()) for prefix in prefixes for tool in tools)
 
 
 def _configured_mcp_servers(entries) -> set[str]:
