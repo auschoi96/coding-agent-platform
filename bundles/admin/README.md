@@ -2,8 +2,9 @@
 
 A Databricks App (`cap-admin`) that puts the kit's state on one screen for the admin: evals, deployments, models and access, the fleet,
 and what changed. It's the kit's one custom-code UI (M11 in `docs/plan.md`). Its writes are strictly governed: planning, approving, and
-applying change sets (M7) drafted by the kit-admin agent or `changes.py` with human OBO Delta approvals, and uploading, ingesting, and
-generating session benchmarks through the Benchmarks wizard (S6b).
+applying change sets (M7) drafted by the kit-admin agent or `changes.py` with human OBO Delta approvals, uploading, ingesting, and
+generating session benchmarks through the Benchmarks wizard (S6b), and an approver-only **in-app kit assistant** (`app/server/assistant/`,
+`app/client/src/components/AssistantDrawer.tsx`).
 
 Built with AppKit 0.84.0 (TypeScript, React): `app/server/` holds the API routes, `app/config/queries/*.obo.sql` the warehouse
 queries, and `app/client/src/pages/` the eight pages (`Overview`, `Evals`, `Fleet`, `Models`, `Deployments`, `Change sets`, `Changes`,
@@ -18,6 +19,7 @@ and `Benchmarks`). The Evals page renders the M16 7-rung verdict ladder (`Safe`,
 | The published coding-agent config | The signed-in admin | `ai-gateway` scope (it has no read-only form; the app only reads) |
 | Each bundle's deployment state in `kit_folder` | The signed-in admin | `workspace.workspace:read` scope |
 | Session benchmark uploads | The signed-in admin | `files.files` OBO scope: PUT uploads to `cap_evals.benchmark_sessions/_staging` (no volume grants on the app SP) |
+| In-app kit assistant (`cap_gateway.cap_assistant`, `cap_assistant.assistant_sessions_v1`) | The signed-in approver | Strictly OBO via `ai-gateway` and `sql` scopes (never as the app's SP) |
 | The kit's model services, their routing and limits, who can call them (effective `EXECUTE`/`ALL_PRIVILEGES`, direct or inherited); kit SP names | The app's service principal | Its read-only grants (`USE_CATALOG`, `USE_SCHEMA`, `READ_METADATA` on `cap_gateway`), from `infra/terraform/workspace` once `admin_app_name = "cap-admin"` |
 
 The app's service principal runs no queries and has no warehouse permission (an app resource would add it to the warehouse's
@@ -44,6 +46,15 @@ words and its envelope hash, then three buttons:
   didn't give them back), run install or approvals-table in the notebook.
 - **Links:** hand out page addresses (`/change-sets/<id>`), never `/api/...` ones. The Apps proxy answers an `/api/` path with 401 before
   you've signed in, instead of the sign-in page.
+
+## In-app kit assistant
+
+The top-bar `Assistant` button (`Cmd+K`) opens a collapsible assistant drawer for members of `cap-approvers-<workspace_id>-<env>`:
+- **Dedicated gateway service:** Routed through `<catalog>.cap_gateway.cap_assistant` (`30 req/min/user`, kill-switchable independently via `config/<env>/kill-switch.json`), never added to developer coding-agent configs.
+- **Isolated runtime:** Runs in an isolated subprocess behind a `127.0.0.1` loopback broker with zero `DATABRICKS_*` or OBO credentials in the child environment and zero shell, filesystem, or web tools.
+- **Tools and draft proposals:** Exposes 10 read-only OBO tools, 2 read-only subagents, and 2 click-to-confirm draft tools (benchmark adoption and baseline promotion, HMAC-confirmed via **Confirm & Draft**); it never plans directly, approves, applies, or accesses secrets.
+- **Session storage:** Persisted in `<catalog>.cap_assistant.assistant_sessions_v1` with a mandatory `lower(owner_user) = lower(current_user())` Unity Catalog row filter and Delta commit-author verification. Expired sessions are hidden on read; **Delete conversation** removes the row (Delta keeps history until `VACUUM`).
+- **Gateway traces:** Because calls route through Unity Gateway, prompts and replies are logged in the unified trace table (`cap_traces.agent_turns`, `model_service = 'cap_assistant'`), readable by `transcript_readers`.
 
 ## What the viewing admin needs
 

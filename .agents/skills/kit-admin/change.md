@@ -50,12 +50,12 @@ The live reads recipes name (`sha` is the recorded commit: `sha=$(cat .kit-admin
 
 **Files by environment** (`<env>`):
 - `config/<env>/coding-agent-config.json`: what `ug` gives developers (agents, models, defaults, MCP servers, skills, smart defaults).
-- `config/<env>/kill-switch.json`: org services whose grants are cut.
+- `config/<env>/kill-switch.json`: org services whose grants are cut (including admin-only `cap_assistant`).
 - `config/<env>/client.json`: the versions developer machines get (`ug`, Claude Code, Codex, the Databricks CLI) and, without MDM, the
   Claude Code tiers (`policy_tiers`, default `["standard"]`). Terraform publishes it to `cap_gateway.clients`.
 - `config/<env>/kit.yaml`: the environment's IDs at the top, and under `terraform:` who gets access, extra org services and tracing.
   Quote every value (`config/dev/kit.yaml` has a comment on each key).
-- `bundles/core/resources/model_services.yml`: the kit's three org services, shared by every environment.
+- `bundles/core/resources/model_services.yml`: the kit's three developer org services plus admin-only `cap_assistant`, shared by every environment.
   `bundles/core/resources/model_services_<env>.yml`: an environment's own services.
 - The developers' client files aren't edited by hand: Terraform renders them from the config and `kit.yaml`
   (`infra/terraform/workspace/modules/client-files`) and publishes them under `policies/claude/<env>/` (routing and the model list without
@@ -266,8 +266,8 @@ delete it from `model_services_<env>.yml` and ship `bundles/core` (a bundle hand
 switch (`operate.md`).
 
 ### Recipe: rate limits
-- **Edit:** `user_requests_per_minute` under `bundles.core` in the environment's `kit.yaml` (a quoted number). Done when: `true` once
-  `yq '.bundles.core.user_requests_per_minute' config/<env>/kit.yaml` prints the admin's number. Leave the root default alone. The model services also support per-group and per-principal limits (playbook
+- **Edit:** `user_requests_per_minute` (default `120` for developer org services) or `assistant_requests_per_minute` (default `30` for `cap_assistant`) under `bundles.core` in the environment's `kit.yaml` (a quoted number). Done when: `true` once
+  `yq '.bundles.core.user_requests_per_minute' config/<env>/kit.yaml` (or `.bundles.core.assistant_requests_per_minute`) prints the admin's number. Leave the root default alone. The model services also support per-group and per-principal limits (playbook
   section 3); the kit sets only the per-user limit, so a finer one is a change to `model_services.yml`, offered as its own choice.
 - **Ship:** a bundle handoff for `bundles/core` (`SKILL.md` rule 5). Done when: `true` once the service read below shows the admin's number. A
   change took 80 to 115 seconds to take effect in the kit's test.

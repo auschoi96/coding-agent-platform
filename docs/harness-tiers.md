@@ -22,6 +22,11 @@ terminus-2 (Harbor's minimal harness) appears only in evals, as a neutral harnes
 requires `OPENAI_API_KEY` (`cap-eval`'s token) in Harbor's process environment, where task `[environment|verifier] env` templates could
 exfiltrate it into the Sandbox; tracked as a known limit in `docs/plan.md` until a non-env credential path exists.
 
+The Command Center's in-app assistant (`cap-admin`) is an admin operations assistant routed through a separate admin-only service (`cap_gateway.cap_assistant`, approvers only) and is never added to developers' `coding-agent-config.json` or harness tiers.
+
+The Command Center's in-app assistant (`cap-admin`) is an admin operations assistant routed through a separate admin-only service
+(`cap_gateway.cap_assistant`, approvers only) and is never added to developers' `coding-agent-config.json` or harness tiers.
+
 **How a Claude Code trial differs from a developer machine.** The model sees the same settings, models and MCP tool names. Three
 things differ, by design:
 - **Auth:** the key is the Sandbox's own token (`cap-trial`'s), read by `apiKeyHelper`, not `ug auth-token`.

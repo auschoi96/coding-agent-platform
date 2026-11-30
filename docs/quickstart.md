@@ -6,7 +6,7 @@ with the workspace-first install instead: the bootstrap notebook `ops/bootstrap.
 changes (one input file per environment, `config/<env>/kit.yaml`, among others), so report anything that doesn't match.
 
 You end with the org model services behind Unity Gateway, the workspace's coding-agent config published, usage dashboards and alerts,
-the policy files for developers' machines, the command center app (with governed change-set approvals and benchmarks), and (optionally) the eval Jobs. Developers then get `ug`, the
+the policy files for developers' machines, the command center app (with governed change sets, benchmark drafting, and an approver-only in-app assistant), and (optionally) the eval Jobs. Developers then get `ug`, the
 harnesses and the managed files on their machines, from your MDM or with the kit's installer (step 8).
 
 ## Before you start
@@ -47,6 +47,7 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 | The command center app's service principal (created with the app in step 3) | `USE CATALOG`, plus `USE SCHEMA` and `READ_METADATA` on `cap_gateway`: enough to list the org services and read who can call them, not to call them. Everything else the app reads, it reads as the admin who opens it. |
 | Your developers (`KIT_DEVELOPERS`) | `USE CATALOG` (added in step 4 where it's missing, never by Terraform), `USE SCHEMA` on `cap_gateway`, `EXECUTE` on the three services, `READ VOLUME` on `cap_gateway.clients` (what their machines install, step 8), and `USE SCHEMA` and `READ VOLUME` on the skills schemas (to download published skills). The kill switch removes the `EXECUTE` grants (`docs/admin-playbook.md`). |
 | Your readers (`KIT_ADMIN_EMAIL`) | `USE CATALOG` (as for developers), plus `SELECT` on the usage and session views and the eval tables (not the transcripts: Terraform `transcript_readers`, empty by default). |
+| Your approvers (`cap-approvers-<workspace_id>-<env>`) | `USE CATALOG`, `USE SCHEMA` on `cap_obs` and `SELECT`/`MODIFY` on `cap_obs.change_approvals_v1` (change-set approvals); `USE SCHEMA` on `cap_evals`, `WRITE VOLUME` on `cap_evals.benchmark_sessions`, and `SELECT` on `cap_evals.benchmark_examples`; `USE SCHEMA` on `cap_gateway` and `EXECUTE` on `cap_gateway.cap_assistant` (governed by the kill switch); `USE SCHEMA` on `cap_assistant` and `SELECT`/`MODIFY` on `cap_assistant.assistant_sessions_v1` (protected by a mandatory `owner_user = current_user()` row filter). |
 
 **What it creates:**
 - In the kit catalog:
@@ -59,8 +60,8 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
   - two MLflow experiments, each with its own trace tables.
 - A SQL warehouse `cap-evals` (2X-Small serverless).
 - A Lakebase project `cap-tfstate`, which holds Terraform's state.
-- A Databricks App `cap-admin`, the command center: read-only pages for evals, deployments, models and access, the fleet and what
-  changed (`bundles/admin/README.md`).
+- A Databricks App `cap-admin`, the command center: monitoring pages for evals, deployments, models and access, the fleet and what
+  changed, plus governed change-set plan/approve/apply, Benchmarks drafting, and an approver-only in-app assistant (`bundles/admin/README.md`).
 - Two dashboards, ten SQL alerts, one Genie space, and six eval Jobs. The five usage alerts, the Job with a nightly schedule (`cap-harbor-regression`) and the
   change trigger (`cap-evals-on-change`) start paused, and so does the canary-missing alert, which watches the nightly canary. Once a day
   run the two other eval alerts (eval regression, eval infra errors) and the two online alerts, plus the online review
@@ -89,7 +90,7 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 - **The session views** parse every request's messages when they're queried: each request repeats the whole conversation, so they read
   a lot of text. They look back 30 days (Terraform `trace_view_days`). The eval dashboard's session pages and the two online alerts
   query them on `cap-evals`; the daily review reads them from its Job's serverless compute.
-- **Model tokens:** pay per token, for everything developers send through the org services.
+- **Model tokens:** pay per token, for everything developers send through the org services, plus approver turns in the Command Center's in-app assistant (`cap_gateway.cap_assistant`, bounded at 30 requests/min/user; typical 5-turn admin chat `~$0.06–$0.15` at list DBU estimates).
 - **The nightly eval run,** once you unpause it (step 6): about $4.30 a night at list price on the default suite (`suites/calibrated.yaml`, 10 tasks × 5 attempts,
   Claude Code), plus about an hour of serverless compute. Each run after an applied change costs the same. Codex evals are paused
   (`docs/admin-playbook.md` section 7), so they cost nothing.
