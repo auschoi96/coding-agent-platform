@@ -232,7 +232,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   that environment's `client.json` or `kit.yaml` says which version it runs.
 
 ## 7. Routine work
-- **Rotate service-principal secrets before they expire.** `cap-trial`'s OAuth secret (minted into `<catalog>.cap_secrets` for 90 days; tracked in `cap_obs.secret_expiry` and flagged on the Command Center at 14 days remaining) applies to every install with evals. In terminal / Git CI mode, `cap-ci` and `cap-probe` secrets also last 30 days (mint a new one into Unity Catalog and copy to the repo secret without printing it; command in `infra/terraform/workspace/README.md`). Workspace-first installs mint no `cap-ci` or `cap-probe` secrets.
+- **Rotate service-principal secrets before they expire:** see [Rotating secrets](#rotating-secrets) for each secret, where its expiry
+  shows and how to check a rotation took.
 - **Probes and the runner.** The scheduled probes need a runner that can reach the workspace, in your network if the workspace has an IP
   access list. In a quiet workspace the probes may be the only traffic, so a runner outage can trip the freshness alert, if it's running. In the dev
   workspace the runner is a container on a laptop because hosted runners are blocked; that is a dev exception, not the design. GitHub
@@ -520,13 +521,108 @@ has no error-code column), or the budget block (its response is undocumented). T
   orchestrator also removes the run's own token from every output file before the copy. Credentials you put in agent kwargs (such as Codex's
   `config`) are saved as given (`docs/evidence/m6-harbor-run-secrets.md`).
 
+### Rotating secrets
+Every secret below is an OAuth client secret of one of the kit's service principals. Minting a new one doesn't end the old one: the old
+secret keeps working until its own expiry unless you delete it, so every rotation ends with a delete, after the new one is checked.
+Nothing else the kit runs holds a long-lived credential: Jobs mint their own runtime tokens, cap-deploy uses its Job's token, and
+developers' `ug` sessions sign in with OAuth. Pass a secret only through a pipe or standard input, as the commands below do, never on a
+command line, and turn the CLI's debug logging off first (`unset DATABRICKS_LOG_LEVEL DATABRICKS_LOG_FILE`): it prints request and
+response bodies, which hold the value.
+
+| Secret | Install mode | Lifetime | Where it lives | Who reads it |
+|---|---|---|---|---|
+| cap-trial's | both | 90 days | `<catalog>.cap_secrets.cap_trial_oauth` (a Unity Catalog secret) | the eval Jobs, as cap-eval, to start trial Sandboxes as cap-trial |
+| cap-provisioning's | MDM rollout only | 30 days | your MDM policy | the provisioning script on each device |
+| cap-ci's | terminal / Git CI only | 90 days | your password manager or CI's secret store (GitHub: `DATABRICKS_CLIENT_SECRET`) | CI's plans, deploys and applies |
+| cap-probe's | terminal / Git CI, if its workflows run | 90 days | your CI's secret store (`CAP_PROBE_CLIENT_SECRET`) | the scheduled probes, and the policy-accept and installer workflows |
+| cap-image-publisher's | only if you push your own task images | as short as the push | your CI's secret store (`CAP_IMAGE_PUBLISHER_CLIENT_SECRET`) | the image workflow |
+
+A workspace-first install has no cap-ci or cap-probe secret: cap-deploy runs with its Job's own token.
+
+**Where an expiry shows:**
+- **The command center's Overview** shows each kit SP's newest recorded secret with the days it has left: amber under 21 days, red under
+  7. It reads `<catalog>.cap_obs.secret_expiry`, where each mint is recorded (the bootstrap notebook records cap-trial's; you record the
+  others, quickstart section 9). The Changes page lists every recorded one.
+- **The bootstrap notebook's `secret` row** turns FIX when cap-trial's secret has 14 days or less.
+- **The live secrets:** a recorded list can't show an old secret nobody deleted. `databricks service-principal-secrets-proxy list <SP id>
+  -o json | jq -c '.[] | {id, expire_time}'` lists each of the SP's secrets by ID and expiry, never by value, as does the SP's **Secrets**
+  tab (Workspace settings, Identity and access, Service principals). `<SP id>` is the SP's SCIM ID (`databricks service-principals list`).
+
+#### cap-trial's secret, workspace-first (no terminal)
+1. **Pick a quiet time:** outside the nightly canary if it runs (`canary_cron`, 07:00 UTC by default) and not just after an apply, which
+   starts the after-change eval when it's on. A running eval Job keeps the value it read at its start; one that starts between steps 3 and 4 fails
+   at its start.
+2. **Note the current SP secret's ID**, on cap-trial's Secrets tab or with the `list` command above.
+3. **Delete the Unity Catalog secret.** In Catalog Explorer: your kit catalog, schema `cap_secrets`, **Secrets** in the Overview pane,
+   `cap_trial_oauth`, then the kebab menu, **Delete**, and type its full name. (Or `databricks secrets-uc delete-secret
+   <catalog>.cap_secrets.cap_trial_oauth`.)
+4. **Mint the new one with the recovery notebook** (`ops/recovery.py`): mode `prepare`, with the installed release's anchor. It mints a new
+   secret straight into the Unity Catalog secret, checks it by minting one token with it, grants cap-eval `READ_SECRET` on it again and
+   records its expiry. Nothing shows the value. The main notebook's `upgrade` does the same, but only when you're moving to a newer
+   release anyway: on the installed release it stops with "there's nothing to upgrade".
+5. **Check it took:** `prepare`'s `secret` row reads DONE with the new expiry (a later `check` reads ALREADY), and the command center shows
+   it. The mint already proved the secret works (step 4's token); the next eval run proves it end to end.
+6. **Delete the old SP secret** (step 2's ID) on cap-trial's Secrets tab, or `databricks service-principal-secrets-proxy delete <SP id>
+   <old secret id>`.
+
+Don't replace this secret's value in place: the notebook names the SP secret it minted in the Unity Catalog secret's comment, and an
+in-place update keeps that comment, so once the old SP secret is deleted the notebook's `secret` row turns FIX ("cap-trial has no SP
+secret its comment names").
+
+**If it's missed:** eval runs can't start their trial Sandboxes and fail at their start; nothing developers use is affected.
+
+#### cap-trial's secret, terminal / Git CI
+The quickstart's step 1 made this secret, so the notebook's comment rule above doesn't apply. Replace the value in place, which keeps its
+grants:
+1. Pick a quiet time, as above, and note the current SP secret's ID with the `list` command.
+2. Run quickstart section 9's pipe: step 1's mint block (its first line turns debug logging off), ending in `databricks secrets-uc
+   update-secret $KIT_CATALOG.cap_secrets.cap_trial_oauth value --json @/dev/stdin` in place of `create-secret`. It changes the value only:
+   the secret's comment and expiry fields stay as they were.
+3. Record the new secret's expiry (quickstart section 9).
+4. **Check it took:** the command center shows the new expiry; the next eval run starts its Sandboxes.
+5. Delete the old SP secret with the `delete` command above.
+
+#### cap-provisioning's secret (MDM rollout)
+1. Mint a new one with only the two read scopes and a short lifetime, as in the quickstart's step 8:
+   ```bash
+   unset DATABRICKS_LOG_LEVEL DATABRICKS_LOG_FILE
+   databricks service-principal-secrets-proxy create $CAP_PROVISIONING_ID -o json \
+     --json '{"lifetime": "2592000s", "scopes": ["ai-gateway:read", "unity-catalog:read"]}' | jq -r .secret | pbcopy
+   ```
+2. Paste it into the MDM policy in place of the old one, then clear the clipboard: `pbcopy < /dev/null`.
+3. Record its expiry (quickstart section 9; the `list` command prints its ID and `expire_time`), or the command center keeps showing the
+   old one.
+4. **Check it took:** wait for the policy to reach your devices; on one device, the next provisioning run writes the kit's settings (its
+   log ends without an authentication error). It reads the config and lists models; it calls no model.
+5. Delete the old one with the `delete` command above.
+
+**If it's missed:** new and re-provisioned devices stop getting the kit's settings. Devices already set keep working until their next
+daily run, which then fails to refresh them.
+
+#### cap-ci's and cap-probe's secrets (terminal / Git CI)
+1. Mint a new secret with the quickstart's step 1 block (its first line turns debug logging off), and pipe it straight into where you
+   keep it: your password manager, or your CI's secret store (GitHub: `gh secret set DATABRICKS_CLIENT_SECRET`, or
+   `CAP_PROBE_CLIENT_SECRET`), never printing it.
+2. Record its expiry (quickstart section 9), so the command center shows it.
+3. **Check it took:** cap-ci: the next CI plan run, or a zero-change bundle plan as cap-ci. cap-probe: the next run of a workflow that
+   reads it (the scheduled probes send a few small gateway requests).
+4. Delete the old one with the `delete` command above.
+
+**If it's missed:** without cap-ci's, CI can't plan, deploy or apply. Without cap-probe's, the probes, policy-accept and installer
+workflows fail; in a quiet workspace, where the probes may be the only traffic, the freshness alert can fire too, if it's running.
+
+#### cap-image-publisher's secret
+Mint it just before you push images (the quickstart's step 1 block, into `CAP_IMAGE_PUBLISHER_CLIENT_SECRET`), and delete it after the
+push: nothing else reads it. If it's expired, only the next image push fails.
+
 ## 8. When things go wrong
 **All kit service principals were deleted** (an automated account-wide sweep did this once, on 2026-11-01; recovery took about an hour).
 The order that worked then, with a human admin doing the first steps. Since 2026-11-04 Terraform no longer creates the principals: step 1
 is now the admin re-creating them as in `docs/quickstart.md` step 1, and the rest follows with the new IDs.
 1. Remove stale Terraform state for rule sets whose principal is gone, then apply, targeted, the principals, the CI principal's admin
    membership and the eval principal's rule set.
-2. Mint new 30-day secrets into the CI and probe Unity Catalog secrets and copy them to the repo secrets.
+2. Mint new 90-day secrets for cap-ci and cap-probe (quickstart step 1) straight into where you keep them (your password manager
+   or CI's secret store), and record their expiry (quickstart section 9).
 3. Put the new principal IDs into the repo (bundle variables, the Terraform CI client ID, the workflows). Leave `kit_folder` alone.
 4. Apply Terraform in full as the human admin. The bundles' plan cannot run until the CI principal has catalog `MANAGE`.
 5. Merge a bundles PR so CI deploys as the new principal, which recreates its database role. Then grant the new role membership in the
