@@ -31,8 +31,16 @@ import {
   verifyPreviewDigest,
 } from './benchmark-logic';
 import { runParams, runState } from './change-binding';
-import { decodeExport, errorMessage, type KitEnv } from './kit';
+import {
+  classifyDatabricksError,
+  databricksRequest,
+  installRecordPath,
+  readInstallRecord,
+  type ApiCall,
+} from './install-record';
+import { errorMessage, type KitEnv } from './kit';
 import { previewCost, type HistoryRow, type PriceEntry } from '../shared/cost-preview';
+import type { RecordView } from '../shared/change-types';
 import type {
   BenchmarkExample,
   BenchmarkExamplesResponse,
@@ -99,43 +107,24 @@ export const SESSION_REVIEW_LIST_SQL =
   'CAST(count(*) AS STRING) ' +
   "FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') IS NOT NULL GROUP BY 1 LIMIT 40";
 
-const PERMISSION_ERR_RE =
-  /PERMISSION_DENIED|INSUFFICIENT_PRIVILEGES|INSUFFICIENT_PERMISSIONS|ACCESS_DENIED|does not have|not authorized|unauthorized|forbidden/i;
-const PATH_NOT_FOUND_ERR_RE = /PATH_NOT_FOUND|FILE_NOT_FOUND|RESOURCE_DOES_NOT_EXIST|does not exist|not found/i;
-const WORKSPACE_NOT_FOUND_ERR_RE = /does not exist|RESOURCE_DOES_NOT_EXIST|not found/i;
-
 function isPermissionError(e: unknown): boolean {
-  return PERMISSION_ERR_RE.test(errorMessage(e));
+  return classifyDatabricksError(e) === 'permission_denied';
 }
 
-// Mirrors changes.ts:150-162 workspace export + SHA validation; PR-I2 will extract a shared install-record helper.
-export async function readInstallRecordAsUser(
-  exportWorkspace: WorkspaceExporter,
-  kitFolder: string
-): Promise<InstallRecordRef> {
-  if (!kitFolder.startsWith('/')) {
+function apiCallFromExporter(exportWorkspace: WorkspaceExporter): ApiCall {
+  return (_method, _path, query) => exportWorkspace(query?.path ?? '');
+}
+
+export function toInstallRecordRef(record: RecordView | null): InstallRecordRef {
+  if (!record) {
     return { installBaseRelease: null, installInputsDigest: null };
   }
-  const recordPath = `${kitFolder.replace(/\/+$/, '')}/.cap-deploy/install.json`;
-  let raw: unknown;
-  try {
-    raw = await exportWorkspace(recordPath);
-  } catch (e) {
-    if (WORKSPACE_NOT_FOUND_ERR_RE.test(errorMessage(e))) {
-      return { installBaseRelease: null, installInputsDigest: null };
-    }
-    throw e;
-  }
-  const decoded = decodeExport(raw);
-  if (!isObj(decoded) || typeof decoded.release !== 'string' || typeof decoded.status !== 'string') {
-    throw new Error("the install record isn't cap-deploy's");
-  }
-  const installBaseRelease = SHA256_RE.test(decoded.release) ? decoded.release : null;
-  const rawDigest = decoded.inputs_digest;
-  if (rawDigest === undefined || rawDigest === null || rawDigest === '') {
+  const installBaseRelease = SHA256_RE.test(record.release) ? record.release : null;
+  const rawDigest = record.inputsDigest;
+  if (rawDigest === null || rawDigest === '') {
     return { installBaseRelease, installInputsDigest: null };
   }
-  if (typeof rawDigest === 'string' && SHA256_RE.test(rawDigest)) {
+  if (SHA256_RE.test(rawDigest)) {
     return { installBaseRelease, installInputsDigest: rawDigest };
   }
   return { installBaseRelease, installInputsDigest: null, invalidInputsDigest: true };
@@ -153,14 +142,17 @@ export async function loadPricesAsUser(opts: {
   if (!PLAIN_CATALOG_RE.test(opts.catalog) || !ENV_NAME_RE.test(opts.target)) {
     return { prices: {}, installBaseRelease: null, installInputsDigest: null, note: null, warning: null };
   }
-  let record: InstallRecordRef;
-  try {
-    record = await readInstallRecordAsUser(opts.exportWorkspace, opts.kitFolder);
-  } catch (e) {
-    const warning = isPermissionError(e)
-      ? `Permission denied reading install record (${opts.kitFolder}/.cap-deploy/install.json): prices.yaml could not be resolved`
-      : `Could not read install record: ${errorMessage(e)}`;
-    return { prices: {}, installBaseRelease: null, installInputsDigest: null, note: null, warning };
+  let record: InstallRecordRef = { installBaseRelease: null, installInputsDigest: null };
+  if (opts.kitFolder.startsWith('/')) {
+    const recRes = await readInstallRecord(apiCallFromExporter(opts.exportWorkspace), opts.kitFolder, opts.catalog);
+    if (!recRes.ok) {
+      const warning =
+        recRes.kind === 'permission_denied'
+          ? `Permission denied reading install record (${installRecordPath(opts.kitFolder)}): prices.yaml could not be resolved. ${recRes.nextAction}`
+          : `Could not read install record: ${recRes.error}`;
+      return { prices: {}, installBaseRelease: null, installInputsDigest: null, note: null, warning };
+    }
+    record = toInstallRecordRef(recRes.record);
   }
   if (record.invalidInputsDigest) {
     return {
@@ -194,7 +186,8 @@ export async function loadPricesAsUser(opts: {
       warning: null,
     };
   } catch (e) {
-    if (isPermissionError(e)) {
+    const kind = classifyDatabricksError(e);
+    if (kind === 'permission_denied') {
       return {
         prices: {},
         installBaseRelease: record.installBaseRelease,
@@ -203,7 +196,7 @@ export async function loadPricesAsUser(opts: {
         warning: `Permission denied reading prices.yaml: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs`,
       };
     }
-    if (PATH_NOT_FOUND_ERR_RE.test(errorMessage(e))) {
+    if (kind === 'not_found') {
       // Normal when applied inputs do not include prices.yaml -> cost preview stays "unknown".
       return {
         prices: {},
@@ -709,10 +702,15 @@ export function registerBenchmarks(app: Application, asUser: AsUser, env: KitEnv
           problems.push(`Could not read ${examplesTable}: ${errorMessage(e)}`);
         }
         let rec: InstallRecordRef = { installBaseRelease: null, installInputsDigest: null };
-        try {
-          rec = await readInstallRecordAsUser(exportWorkspace, env.kitFolder);
-        } catch (e) {
-          problems.push(`Could not read install record: ${errorMessage(e)}`);
+        if (env.kitFolder.startsWith('/')) {
+          const recRes = await readInstallRecord(databricksRequest, env.kitFolder, env.catalog);
+          if (recRes.ok) {
+            rec = toInstallRecordRef(recRes.record);
+          } else if (recRes.kind === 'permission_denied') {
+            problems.push(`${recRes.error}. ${recRes.nextAction}`);
+          } else {
+            problems.push(`Could not read install record: ${recRes.error}`);
+          }
         }
         return [who, rows, rec] as const;
       });

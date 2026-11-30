@@ -560,7 +560,7 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       expect(readFilesCall).toBeUndefined();
     });
 
-    it('filters out changes drafted for another target environment (multi-env filtering)', async () => {
+    it('surfaces changes drafted for another target environment as unreadable without failing route', async () => {
       const devChange = {
         ...defaultChange,
         id: 'dev_chg',
@@ -577,12 +577,17 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
 
       const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
       expect(res.status).toBe(200);
-      const body = res.body as { changes: Array<{ id: string }> };
-      expect(body.changes).toHaveLength(1);
-      expect(body.changes[0].id).toBe('chg');
+      const body = res.body as {
+        changes: Array<{ id: string; status: string; detail: string; nextAction?: string }>;
+      };
+      expect(body.changes).toHaveLength(2);
+      expect(body.changes[0]).toMatchObject({ id: 'chg', status: 'planned' });
+      expect(body.changes[1]).toMatchObject({ id: 'dev_chg', status: 'unreadable' });
+      expect(body.changes[1].detail).toContain('for prod');
+      expect(typeof body.changes[1].nextAction).toBe('string');
     });
 
-    it('silently ignores corrupted or non-JSON change files in volume without failing route', async () => {
+    it('surfaces corrupted or non-JSON change files as unreadable without failing route', async () => {
       mockVolumeList = [
         [null, 'chg/'],
         [null, 'corrupt/'],
@@ -594,12 +599,16 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
 
       const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
       expect(res.status).toBe(200);
-      const body = res.body as { changes: Array<{ id: string }> };
-      expect(body.changes).toHaveLength(1);
-      expect(body.changes[0].id).toBe('chg');
+      const body = res.body as {
+        changes: Array<{ id: string; status: string; detail: string; nextAction?: string }>;
+      };
+      expect(body.changes).toHaveLength(2);
+      expect(body.changes[0]).toMatchObject({ id: 'chg', status: 'planned' });
+      expect(body.changes[1]).toMatchObject({ id: 'corrupt', status: 'unreadable' });
+      expect(typeof body.changes[1].nextAction).toBe('string');
     });
 
-    it('filters out change files where directory id does not match change.json id', async () => {
+    it('surfaces change files where directory id does not match change.json id as unreadable', async () => {
       const mismatchedChange = {
         ...defaultChange,
         id: 'chg_other',
@@ -615,12 +624,16 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
 
       const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
       expect(res.status).toBe(200);
-      const body = res.body as { changes: Array<{ id: string }> };
-      expect(body.changes).toHaveLength(1);
-      expect(body.changes[0].id).toBe('chg');
+      const body = res.body as {
+        changes: Array<{ id: string; status: string; detail: string; nextAction?: string }>;
+      };
+      expect(body.changes).toHaveLength(2);
+      expect(body.changes[0]).toMatchObject({ id: 'chg', status: 'planned' });
+      expect(body.changes[1]).toMatchObject({ id: 'dir_mismatch', status: 'unreadable' });
+      expect(typeof body.changes[1].nextAction).toBe('string');
     });
 
-    it('filters out change files with non-SHA hashes', async () => {
+    it('surfaces change files with non-SHA hashes as unreadable without failing route', async () => {
       const nonShaChange = {
         ...defaultChange,
         id: 'bad_sha',
@@ -637,9 +650,13 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
 
       const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
       expect(res.status).toBe(200);
-      const body = res.body as { changes: Array<{ id: string }> };
-      expect(body.changes).toHaveLength(1);
-      expect(body.changes[0].id).toBe('chg');
+      const body = res.body as {
+        changes: Array<{ id: string; status: string; detail: string; nextAction?: string }>;
+      };
+      expect(body.changes).toHaveLength(2);
+      expect(body.changes[0]).toMatchObject({ id: 'chg', status: 'planned' });
+      expect(body.changes[1]).toMatchObject({ id: 'bad_sha', status: 'unreadable' });
+      expect(typeof body.changes[1].nextAction).toBe('string');
     });
 
     it('marks upgrade: true when tree release differs from base release, false when identical', async () => {
@@ -943,7 +960,7 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       );
     });
 
-    it('refuses with 409 when user is not an approver (startable check)', async () => {
+    it('refuses with 403 when user is not an approver (startable check)', async () => {
       currentUser = 'not_an_approver@example.invalid';
       const res = await harness.dispatch({
         method: 'POST',
@@ -952,8 +969,9 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         contentType: 'application/json',
         body: validApproveBody,
       });
-      expect(res.status).toBe(409);
+      expect(res.status).toBe(403);
       expect((res.body as { error: string }).error).toContain("you aren't a direct member of the approvers group");
+      expect((res.body as { nextAction?: string }).nextAction).toContain('cap-approvers');
     });
 
     it('refuses with 409 when plan run is stale/moved compared to re-read detail', async () => {

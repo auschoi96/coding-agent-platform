@@ -39,6 +39,7 @@ const PERMISSION_CODES = new Set([
 const NOT_FOUND_CODES = new Set([
   'RESOURCE_DOES_NOT_EXIST',
   'PATH_NOT_FOUND',
+  'FILE_NOT_FOUND',
   'NOT_FOUND',
   'TABLE_OR_VIEW_NOT_FOUND',
   'SCHEMA_NOT_FOUND',
@@ -47,7 +48,7 @@ const NOT_FOUND_CODES = new Set([
 const PERMISSION_RE =
   /PERMISSION_DENIED|INSUFFICIENT_PRIVILEGES|INSUFFICIENT_PERMISSIONS|ACCESS_DENIED|does not have|not authorized|unauthorized|forbidden/i;
 const NOT_FOUND_RE =
-  /RESOURCE_DOES_NOT_EXIST|PATH_NOT_FOUND|TABLE_OR_VIEW_NOT_FOUND|SCHEMA_NOT_FOUND|does not exist|doesn't exist|not found/i;
+  /RESOURCE_DOES_NOT_EXIST|PATH_NOT_FOUND|FILE_NOT_FOUND|TABLE_OR_VIEW_NOT_FOUND|SCHEMA_NOT_FOUND|does not exist|doesn't exist|not found/i;
 
 // Classify Databricks API / SQL errors cleanly. Permission checks ALWAYS run first so a permission refusal whose
 // text happens to include "not found" is never swallowed as a missing file or table.

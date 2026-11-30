@@ -25,7 +25,6 @@ import {
   listActiveExamples,
   loadPricesAsUser,
   putVolumeFileAsUser,
-  readInstallRecordAsUser,
   readRawBody,
   registerBenchmarks,
   scrubRunParams,
@@ -876,9 +875,23 @@ synthetic-model-a:
   });
 
   it('returns null install refs when install.json does not exist yet', async () => {
+    const runSql = vi.fn();
     const exportWorkspace = vi.fn().mockRejectedValue(new Error('RESOURCE_DOES_NOT_EXIST: Path does not exist'));
-    const rec = await readInstallRecordAsUser(exportWorkspace, '/Workspace/cap-kit');
-    expect(rec).toEqual({ installBaseRelease: null, installInputsDigest: null });
+    const res = await loadPricesAsUser({
+      catalog: 'example_cat',
+      target: 'prod',
+      kitFolder: '/Workspace/cap-kit',
+      runSql,
+      exportWorkspace,
+    });
+    expect(runSql).not.toHaveBeenCalled();
+    expect(res).toEqual({
+      prices: {},
+      installBaseRelease: null,
+      installInputsDigest: null,
+      note: 'No prices.yaml applied yet (version 0 install)',
+      warning: null,
+    });
   });
 });
 
