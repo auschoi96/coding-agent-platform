@@ -180,7 +180,7 @@ Offer the rows a chosen option needs, with the click path, when you reach that c
 | Admin | Mint `cap-ci`'s and `cap-probe`'s secrets; `cap-provisioning` for MDM | quickstart step 1 and section 9 (the mint is shown once) | mint tested on macOS |
 | Admin | MDM package, pilot machines, the script's upload | quickstart step 8, "With MDM" (written for Jamf Pro) | not tested |
 | Repository admin | Repository secrets, the runner, CI set-up | quickstart step 2, "CI" | not tested here |
-| Approver (a direct member of `cap-approvers-<workspace_id>-<env>`) | Approve a change set, and run apply, approvals-table and repin: the agent never runs them | the bootstrap notebook, its word in `confirm` (`change.md`, "Workspace installs") | not tested in a workspace yet |
+| Approver (a direct member of `cap-approvers-<workspace_id>-<env>`) | Approve a change set, and run apply, approvals-table and repin: the agent never runs them | the Command Center `Change sets` buttons (or the bootstrap notebook with its word in `confirm`; `change.md`, "Workspace installs") | same-release buttons & notebook proved; skill `fs cp` draft & UI upgrade proof pending |
 
 ## Answers given up front, and unattended runs
 If the admin gave answers in the request or a file, map them, ask only what's missing, show the summary once and get one yes. If nobody

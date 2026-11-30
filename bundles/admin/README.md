@@ -1,13 +1,14 @@
 # bundles/admin: the command center
 
 A Databricks App (`cap-admin`) that puts the kit's state on one screen for the admin: evals, deployments, models and access, the fleet,
-and what changed. It's the kit's one custom-code UI (M11 Phase 1 in `docs/plan.md`). Its only writes are M7's change sets: an admin
-plans, approves and applies a change set the kit-admin agent drafted, with buttons instead of the notebook's widgets and words (below).
+and what changed. It's the kit's one custom-code UI (M11 in `docs/plan.md`). Its writes are strictly governed: planning, approving, and
+applying change sets (M7) drafted by the kit-admin agent or `changes.py` with human OBO Delta approvals, and uploading, ingesting, and
+generating session benchmarks through the Benchmarks wizard (S6b).
 
-Built with AppKit 0.84.0 (TypeScript, React): `app/server/server.ts` holds four read-only routes, `app/config/queries/*.obo.sql` the
-warehouse queries, and `app/client/src/pages/` the six pages. Verdict colours: green only for `improvement`; amber for
-`no_detectable_change`, since drops under the MDE can still be there; red for `regression` and `incomplete` (too few valid trials to
-judge); grey for nothing to compare yet. Each verdict shows its first reason.
+Built with AppKit 0.84.0 (TypeScript, React): `app/server/` holds the API routes, `app/config/queries/*.obo.sql` the warehouse
+queries, and `app/client/src/pages/` the eight pages (`Overview`, `Evals`, `Fleet`, `Models`, `Deployments`, `Change sets`, `Changes`,
+and `Benchmarks`). The Evals page renders the M16 7-rung verdict ladder (`Safe`, `Better`, `Inconclusive`, `No breakage`, `Worse`, `Broken`,
+`Incomplete`; runs without a baseline show a neutral `No baseline` badge). Each verdict displays its first reason and comparison details.
 
 ## Who it reads as
 
@@ -16,12 +17,13 @@ judge); grey for nothing to compare yet. Each verdict shows its first reason.
 | Every table and view (`cap_evals`, `cap_obs`, `system.lakeflow`) | The signed-in admin | `*.obo.sql` queries through the app's `sql` scope, on the `cap-evals` warehouse |
 | The published coding-agent config | The signed-in admin | `ai-gateway` scope (it has no read-only form; the app only reads) |
 | Each bundle's deployment state in `kit_folder` | The signed-in admin | `workspace.workspace:read` scope |
+| Session benchmark uploads | The signed-in admin | `files.files` OBO scope: PUT uploads to `cap_evals.benchmark_sessions/_staging` (no volume grants on the app SP) |
 | The kit's model services, their routing and limits, who can call them (effective `EXECUTE`/`ALL_PRIVILEGES`, direct or inherited); kit SP names | The app's service principal | Its read-only grants (`USE_CATALOG`, `USE_SCHEMA`, `READ_METADATA` on `cap_gateway`), from `infra/terraform/workspace` once `admin_app_name = "cap-admin"` |
 
 The app's service principal runs no queries and has no warehouse permission (an app resource would add it to the warehouse's
 permissions, which `bundles/core` manages). Its route exists because an app's user token can't reach the Unity Catalog APIs: `unity-catalog` isn't a valid app
 scope (M11 spike, 2026-11-11). Anyone who can open the app sees what that route returns, so only admins get `CAN_USE`
-(variable `admin_user`; workspace admins can open it anyway).
+(variable `admin_user`; workspace admins can open it anyway). To trigger benchmark intake and generation Jobs (`cap_benchmark_intake` and `cap_benchmark_generate`), the app's service principal belongs to the workspace group `cap-benchmark-runners-${var.environment}`, which holds `CAN_MANAGE_RUN` strictly on those two Jobs.
 
 ## Change sets: plan, approve and apply (M7)
 
