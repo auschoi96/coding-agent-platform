@@ -3587,3 +3587,93 @@ reported success. No 403 or other refusal was reported this time.
 - `s6b_proof_syn_02` (two files, an active row) and `s6b_proof_syn_01` (two files, no row): synthetic and harmless. Neither has a retention
   date, so retention won't remove them; deleting them is a person's call.
 - `cap_ops/changes/h-up` was deleted, read back as gone.
+
+## Release I: the command center's plain card, resume after a refresh, and the applied prices, on harness-sandbox-test (2026-11-30; the owner's plan, Austin's notebook runs and clicks)
+**Claim, as it runs:** the install moves from H to main after #299 to #303 as an upgrade alone, planned in the notebook and approved and
+applied from cap-admin's Change sets page. The new command center then shows the plan in plain words, resumes the Benchmarks wizard after a
+refresh without starting a second run, and reads prices from the applied inputs. No model tokens: "Start generation" was never clicked.
+Scripts `~/.cap-dev/tmp/m17/release-i/ri.sh` (release H's, adapted) and `~/.cap-dev/tmp/m17/evals-perms/validate.sh`.
+
+**The result, in one line:** the upgrade, the card, the resume and the registry passed; **a price was not shown** (this workspace has no
+trial history to price from), and the deploy pages showed only the current release.
+
+**A correction to release H's section:** its "Found, for later design" bullet says a workspace preview with no explicit value "follows the
+account's default". That's an inference, not shown by the audit or the settings API. What was shown: such a preview can change under you.
+
+### Before staging
+1. **The commit:** `ad4c06c6adf6ef7f01bd8f2aca2b17bf7531a091`, main after #298 (H's evidence), #299 (Benchmarks prices and adopt paths),
+   #300 (ChangeSets route tests), #301 (ChangeSets hardening, workspace deploy status, refusals, plain cards), #302 (the wizard's state kept
+   across refreshes) and #303 (docs). `git diff --name-only f2fcfb3 ad4c06c` lists 36 files: `bundles/admin` 29, the kit-admin skill 3,
+   `docs` 3, `README.md` 1. Nothing under `bundles/core`, `bundles/evals`, `bundles/telemetry`, `infra`, `ops`, `evals`, `config`,
+   `policies` or `clients`.
+2. **The predicted envelope, written before the plan ran:** core, Terraform and telemetry 0; admin 0 (the app's code changed, its
+   settings didn't); evals exactly 3, the Jobs that take `--kit-commit` (`cap_harbor_codex`, `cap_harbor_regression`,
+   `cap_harbor_terminus`). The eval wheel's file name is a hash of its contents, and none of its folders (`evals/harbor`, `config`,
+   `bundles/core/resources`, `skills`) changed, so no other Job should move.
+3. **`bundle validate --strict -t kit`, all four bundles, at that commit:** core, admin and telemetry 0 warnings; evals the scratch folder's
+   own ACL warning alone. **Run after the upgrade, not before staging** (missed then); the scratch folder was deleted and read back as gone.
+
+### Part 1: the plan, in the notebook
+1. **stage:** 1094 files, MANIFEST SHA-256 and anchor `37f3ecb427ad8db09077e0e440a3162d87a90e83b55a343aeffdd415d13e4dca`, zip
+   `0fad09b776eb…bd1e01` (20,758,101 bytes), byte-identical in the volume to the local build; the imported notebook identical to the
+   release's `ops/bootstrap.py`. `state before`: OK (finished on H `b4f4f85f9d68`, inputs `fc9f19d69983`, last change `h-up`, pinned, the
+   Job on H, no `EXTERNAL_USE_SCHEMA` holder).
+2. **`prepare`** (mode set to `prepare` this time): both `store` rows DONE (the zip; the ops wheel, RECORD `1021a5201592…d8fa`), every
+   pre-flight row OK or INFO, no TODO, FIX or STOP.
+3. **`i-up`,** drafted by I's own `changes.py` as an upgrade alone: files `[]`, base `(b4f4f85f…, fc9f19d6…)`, tree `(37f3ecb4…, fc9f19d6…)`.
+4. **The page before the reset,** read on Austin's screen: status upgrade, every button off, and "an upgrade to release 37f3ecb427ad, and
+   cap-deploy-<env> runs release b4f4f85f9d68: plan it in the notebook (approve, with no word), which resets the Job to that release. Then
+   approve and apply it here". (In H this went unrecorded.)
+5. **`approve`, no word:** the Job reset to I; `deploy job access` OK. Plan run `86811938180566`, SUCCESS in 57 s. Envelope
+   `4701943bfdb22cc903d50317d9a76569980b7abdc04b73e1116878e19f737aa6`: **exactly the prediction**, evals 3 updates (`cap_harbor_codex`,
+   `cap_harbor_regression`, `cap_harbor_terminus`; 27 skip) and nothing else (core 21 skip, admin 2, Terraform 110 unchanged, telemetry 8).
+   No replace, revoke, grant or access row; the card approvable, one approver.
+
+### Part 2: approve and apply from the page
+1. **The plain card,** Austin's words: "This plan lists no access changes", "This plan lists no developer-facing changes", "Based on the kit's
+   access and resource rules; expand the raw envelope below to inspect every resource key."
+2. **Approve:** both previews read explicitly on and the coding-agent config API answered, read just before. Approval version 11, note "plan
+   run 86811938180566, approved in the command center", a WRITE by the admin in the table's history (2026-11-30T07:53:29Z).
+3. **Apply,** run `664768708779963`, SUCCESS in 134 s. Checks: `job_run`, `approved_plan` 0/0/0/0/3, `external_use`, `approval` v11. core,
+   admin and telemetry uploaded their files and re-planned all skip; Terraform "No changes" and "nothing to create"; evals deployed the 3 and
+   re-planned all skip (30). `inputs` reused `fc9f19d6…`; the record moved to I (`applied_change: i-up`); `admin_code` SUCCEEDED
+   (`admin_code_at` 07:55:49Z; the deployment 07:55:01Z).
+4. **What the page showed during the apply:** "Couldn't load this — Unexpected token '<', "<!DOCTYPE "... is not valid JSON". The app's log
+   says why: the apply's last step replaced the app itself (`[appkit:lifecycle] Starting graceful shutdown...` at 07:55:18Z), and the page's
+   next poll of the run, `GET /api/cc/change-sets/i-up/runs/664768708779963` at 07:55:20Z, got a 502 with an 11,545-byte HTML body from the
+   Apps proxy, which it read as JSON. H's second apply did the same at 05:10:04Z, unreported then. **The apply was unaffected**, and a reload
+   showed "applied". The page that broke was H's app; **I's run watcher retries a 502, 503 or 504 with "App restarting, retrying…"** (#301),
+   to be shown on the next upgrade. The app log's `[BUILD] [ERROR] Security scan failed: scanner run failed` is the platform's build step,
+   seen on both deploys, each of which SUCCEEDED: nothing of the kit's.
+5. **After:** `state upgraded` OK (on I, inputs kept, pinned, no `EXTERNAL_USE_SCHEMA` holder); `state runs` OK (the Job's direct ACL the
+   owner's `IS_OWNER` and cap-admin's `CAN_MANAGE_RUN` only); `grants` OK, unchanged from G; the re-plan, run `1120676439264398`: no change
+   anywhere (core 21, admin 2, Terraform 110 unchanged, telemetry 8, evals 30).
+
+### Part 3: the command center's new pages (Austin's clicks; agy's `s6b_proof_syn_03.jsonl`, the same bytes as `_02`)
+1. **Overview and Deployments: only release I showed,** not H beside it. Recorded as seen. Whether that's intended (the current install on
+   those pages, the approvals `h-up` v10 and `i-up` v11 in the Changes timeline) is the command center's design to say; not checked here.
+2. **Resume after a refresh: proven.** Austin uploaded the file as `s6b_proof_syn_03` (label `good`, work type `bug-fix`) and refreshed the
+   page while the intake ran; it came back to the same run. Read back: **one** intake run for the id (`694794345016822`, SUCCESS, started
+   08:07:50Z), so the refresh started no second one; one active `benchmark_examples` row (`claude_code`, `claude-code`, `good`, `bug-fix`,
+   3 steps, `trajectory_sha256` `266f8d29…98bb8`, `created_by` the admin, `adopted_at`, `retention_expires_at`, `deleted_at` and `deleted_by`
+   null); the volume's two files with neither fake token and 3 `<redacted>` markers; `_staging/` empty. `cap-benchmark-generate` has 0 runs.
+3. **The cost panel: a price was not shown.** For `coding_default` it read "insufficient usage history for
+   anthropic/harness_sandbox_test_catalog.cap_gateway.coding_default (0 valid non-fallback trials; need at least 3)". So the read of
+   `prices.yaml` from the applied inputs (#299) is shown only indirectly: the earlier "not found at releases/config" error is gone. An
+   unpriced model, `claude-opus-5-5`, read "unknown", never $0. Showing a price needs trial history, which needs model tokens and Austin's
+   yes: not done. "Start generation" was never clicked.
+
+### What the proof shows
+- **The upgrade, from the page again:** the envelope matched the prediction exactly; the approval is the person's; apply held every stage to
+  the envelope; the re-plan is empty; the Job's access list is unchanged.
+- **The command center:** the plain card reads as designed; the wizard resumes after a refresh with no second run; the registry row is
+  written; an unpriced model never reads $0.
+- **Not shown:** a price estimate (no trial history); the run watcher's restart retry (I's own code wasn't serving during I's apply); H on
+  the deploy pages.
+
+### What stays
+- Approval row version 11 (append-only).
+- I's stored release in `cap_ops/releases/`, the Job on I, the install's inputs unchanged (`fc9f19d6…`).
+- `s6b_proof_syn_03` (two files and an active row), beside `_01` and `_02`: synthetic, harmless, no retention date, so retention won't
+  remove them; deleting them is a person's call.
+- `cap_ops/changes/i-up` was deleted, read back as gone.
