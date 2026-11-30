@@ -140,6 +140,7 @@ export class LoopbackBroker {
   private port: number | null = null;
   private boundAddress: string | null = null;
   private lastObservedModel: string | null = null;
+  private lastPeakSseBufferBytes = 0;
 
   constructor(options: LoopbackBrokerOptions = {}) {
     this.upstreamFetch = options.upstreamFetch ?? ((input, init) => globalThis.fetch(input, init));
@@ -173,6 +174,7 @@ export class LoopbackBroker {
   async stop(): Promise<void> {
     this.sessions.clear();
     this.lastObservedModel = null;
+    this.lastPeakSseBufferBytes = 0;
     const srv = this.server;
     this.server = null;
     this.port = null;
@@ -202,6 +204,10 @@ export class LoopbackBroker {
     return this.lastObservedModel;
   }
 
+  getLastPeakSseBufferBytes(): number {
+    return this.lastPeakSseBufferBytes;
+  }
+
   private recordObservedModel(candidate: unknown): void {
     if (typeof candidate !== 'string') return;
     const trimmed = candidate.trim();
@@ -227,6 +233,7 @@ export class LoopbackBroker {
     }
     this.lastObservedModel = null;
     const origin = normalizeGatewayOrigin(config.host);
+    this.lastPeakSseBufferBytes = 0;
     const brokerKey = randomBytes(32).toString('hex');
     const keyBuf = Buffer.from(brokerKey, 'utf8');
     const ttlMs = config.ttlMs ?? BROKER_DEFAULT_TTL_MS;
@@ -446,6 +453,9 @@ export class LoopbackBroker {
         const decoder = isSse ? new TextDecoder('utf-8') : null;
         let sseBuffer = '';
         let sseDiscardingOversizedLine = false;
+        if (isSse) {
+          this.lastPeakSseBufferBytes = 0;
+        }
         const jsonChunks: Buffer[] = [];
         let jsonBytes = 0;
         const MAX_INSPECT_BYTES = 65_536;
@@ -466,6 +476,9 @@ export class LoopbackBroker {
             if (nlIdx === -1) {
               if (sseBuffer.length + rest.length <= MAX_INSPECT_BYTES) {
                 sseBuffer += rest;
+                if (sseBuffer.length > this.lastPeakSseBufferBytes) {
+                  this.lastPeakSseBufferBytes = sseBuffer.length;
+                }
               } else {
                 // Model capture is skipped for oversized (> 64 KB) SSE lines; never buffer unboundedly.
                 sseBuffer = '';

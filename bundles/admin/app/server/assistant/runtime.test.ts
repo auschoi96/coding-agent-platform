@@ -709,11 +709,19 @@ describe('runtime: date-suffix normalization and observedModel cost resolution',
     // Exact/date-stripped match only — never prefix-match a shorter key like "claude-sonnet-5-5" for "claude-sonnet-5-5-mini"
     expect(lookupPrice(['claude-sonnet-5-5-mini'], APPLIED_PRICES)).toBeNull();
 
-    // Non-finite or negative price fields are rejected
-    const badPrices = {
+    // Non-finite or negative price fields are rejected (input, cache_read, and output independently)
+    const badPrices: Record<string, PriceEntry> = {
       badNeg: { input: -1, cache_read: 0, output: 1 },
       badNaN: { input: Number.NaN, cache_read: 0, output: 1 },
+      badNegCacheRead: { input: 1, cache_read: -0.5, output: 1 },
+      badNaNCacheRead: { input: 1, cache_read: Number.NaN, output: 1 },
+      badNegOutput: { input: 1, cache_read: 0, output: -1 },
+      badInfOutput: { input: 1, cache_read: 0, output: Number.POSITIVE_INFINITY },
     };
     expect(lookupPrice(['badNeg', 'badNaN'], badPrices)).toBeNull();
+    expect(lookupPrice(['badNegCacheRead'], badPrices)).toBeNull();
+    expect(lookupPrice(['badNaNCacheRead'], badPrices)).toBeNull();
+    expect(lookupPrice(['badNegOutput'], badPrices)).toBeNull();
+    expect(lookupPrice(['badInfOutput'], badPrices)).toBeNull();
   });
 });

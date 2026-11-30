@@ -563,6 +563,7 @@ describe('LoopbackBroker', () => {
             })
           ).text();
           expect(broker.getObservedModel()).toBe('claude-sonnet-5-5');
+          expect(broker.getLastPeakSseBufferBytes()).toBe(40_000);
         }
       );
 
@@ -574,9 +575,87 @@ describe('LoopbackBroker', () => {
       });
       try {
         expect(broker.getObservedModel()).toBeNull();
+        expect(broker.getLastPeakSseBufferBytes()).toBe(0);
       } finally {
         handle.revoke();
       }
+    } finally {
+      await broker.stop();
+    }
+  });
+
+  it('bounds peak SSE buffer <= 64KB on >64KB chunk without newline and discards oversized tail across chunks (B5a/B5c)', async () => {
+    let nextResponse: () => Response = () => new Response('', { status: 200 });
+    const broker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() => Promise.resolve(nextResponse())),
+    });
+    await broker.start();
+    try {
+      // Sub-case 1: >64KB chunk with NO newline, followed by oversized-line tail ending in \n, followed by valid line.
+      nextResponse = () => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('x'.repeat(70_000)));
+            controller.enqueue(
+              encoder.encode('data: {"type":"message_start","message":{"model":"claude-oversized-tail"}}\n')
+            );
+            controller.enqueue(
+              encoder.encode('data: {"type":"message_start","message":{"model":"claude-haiku-4-5"}}\n')
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      };
+
+      await broker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          await (
+            await fetch(`${turn.baseUrl}/v1/messages`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+              body: JSON.stringify({ model: 'x', messages: [] }),
+            })
+          ).text();
+          expect(broker.getObservedModel()).toBe('claude-haiku-4-5');
+          expect(broker.getObservedModel()).not.toBe('claude-oversized-tail');
+          expect(broker.getLastPeakSseBufferBytes()).toBe(0);
+          expect(broker.getLastPeakSseBufferBytes()).toBeLessThanOrEqual(65_536);
+        }
+      );
+
+      // Sub-case 2: >64KB chunk with NO newline, followed ONLY by oversized-line tail ending in \n -> observedModel stays null.
+      nextResponse = () => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('x'.repeat(70_000)));
+            controller.enqueue(
+              encoder.encode('data: {"type":"message_start","message":{"model":"claude-oversized-tail"}}\n')
+            );
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      };
+
+      await broker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          await (
+            await fetch(`${turn.baseUrl}/v1/messages`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+              body: JSON.stringify({ model: 'x', messages: [] }),
+            })
+          ).text();
+          expect(broker.getObservedModel()).toBeNull();
+          expect(broker.getLastPeakSseBufferBytes()).toBe(0);
+          expect(broker.getLastPeakSseBufferBytes()).toBeLessThanOrEqual(65_536);
+        }
+      );
     } finally {
       await broker.stop();
     }
