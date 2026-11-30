@@ -12,8 +12,8 @@ advisory locks. The password is a Lakebase OAuth credential that lasts 1 hour; m
 
 ```bash
 EP=projects/cap-tfstate/branches/production/endpoints/primary
-HOST=$(databricks postgres get-endpoint $EP --profile harness-deployment -o json | jq -r .status.hosts.host)
-export PGPASSWORD=$(databricks postgres generate-database-credential $EP --profile harness-deployment -o json | jq -r .token)
+HOST=$(databricks postgres get-endpoint $EP --profile <your CLI profile> -o json | jq -r .status.hosts.host)
+export PGPASSWORD=$(databricks postgres generate-database-credential $EP --profile <your CLI profile> -o json | jq -r .token)
 # The role is your Databricks user name (URL-encode @ as %40), or the SP's application ID in CI.
 export PG_CONN_STR="postgres://<role>@$HOST:5432/databricks_postgres?sslmode=verify-full"
 export TF_VAR_databricks_profile=<your CLI profile>
@@ -240,43 +240,40 @@ must go through a PR. Direct pushes to `main` that touch these paths fail at app
 - `USE_SCHEMA`, `CREATE_TABLE` on `cap_evals`, to create and own the eval results table and view (`databricks_grant.evals_ci`).
 - a Lakebase role on `cap-tfstate`: the one it gets for creating the project (`bundles/core`), or in dev, where a developer created it, the dev target's `postgres_roles.cap_tfstate_ci` plus membership in `cap_tfstate_owner` (`state-owner.sql`).
 
-In the kit's own workspace, a repo admin copies the secret from its UC secret to the repo secret without printing it (an installation
-mints it straight into its secret store: `docs/quickstart.md` step 1):
+In a terminal / Git CI installation, mint `cap-ci`'s OAuth secret straight into your CI secret store (`docs/quickstart.md` step 1). If you also keep a copy in a Unity Catalog secret, a repo admin can copy it to the repo secret without printing it (unset CLI debug logging first):
 
 ```bash
-databricks api get "/api/2.1/unity-catalog/secrets/austin_choi_coding_agent_sandbox.cap_secrets.cap_ci_oauth?include_value=true" \
-  --profile harness-deployment -o json | jq -r .effective_value \
-  | gh secret set DATABRICKS_CLIENT_SECRET --repo auschoi96/coding-agent-platform
+unset DATABRICKS_LOG_LEVEL DATABRICKS_LOG_FILE
+databricks api get "/api/2.1/unity-catalog/secrets/<catalog>.cap_secrets.cap_ci_oauth?include_value=true" \
+  --profile <admin-profile> -o json | jq -r .effective_value \
+  | gh secret set DATABRICKS_CLIENT_SECRET --repo <owner>/<repo>
 ```
 
-The secret expires 30 days after minting (2026-11-30). Rotate it by minting a new one into the same UC secret and re-running the copy.
+Secrets minted per `docs/quickstart.md` step 1 expire after 90 days (`7776000s`). Rotate before expiry by minting a new secret straight into your CI secret store (or into the UC secret and re-running the copy pipe above), recording its expiry (`docs/quickstart.md` section 9), and deleting the old SP secret.
 
 ### Runner
 
-The dev workspace's only IP access list (`fevm-managed-allowlist-DoNotModify`, FE-managed) blocks GitHub-hosted runners
-(`Source IP address: … is blocked by Databricks IP ACL`). The workflow therefore runs on a self-hosted runner (labels `self-hosted`, `cap-dev`)
-inside an allowed network. Customers with IP access lists or Private Link need the same thing in their own network.
+If your workspace has an IP access list or Private Link that blocks GitHub-hosted runners (`Source IP address: … is blocked by Databricks IP ACL`), register a self-hosted runner inside an allowed network and set the workflow's `runs-on` labels to match.
 
-For dev, the official `actions/runner` image runs in Colima, using Colima's Docker for dflook's container actions. The work directory has the
-same path in the VM and the runner, so action containers mount the workspace correctly:
+For containerized runners, the official `actions/runner` image can run with host Docker mounted for dflook's container actions. Keep the work directory at the same path on the host and inside the runner container so action containers mount the workspace correctly:
 
 ```bash
 IMG=ghcr.io/actions/actions-runner:2.338.2
 SOCKGID=$(docker run --rm -v /var/run/docker.sock:/s --entrypoint stat $IMG -c %g /s)
 docker run --rm --user 0 -v /tmp/cap-runner:/tmp/cap-runner --entrypoint bash $IMG -c "mkdir -p /tmp/cap-runner/work && chown -R 1001:1001 /tmp/cap-runner"
-export ACTIONS_RUNNER_INPUT_TOKEN=$(gh api -X POST repos/auschoi96/coding-agent-platform/actions/runners/registration-token --jq .token)
+export ACTIONS_RUNNER_INPUT_TOKEN=$(gh api -X POST repos/<owner>/<repo>/actions/runners/registration-token --jq .token)
 docker run -d --name cap-gh-runner --group-add "$SOCKGID" -v /var/run/docker.sock:/var/run/docker.sock -v /tmp/cap-runner:/tmp/cap-runner \
-  -e ACTIONS_RUNNER_INPUT_TOKEN --entrypoint bash $IMG -c './config.sh --url https://github.com/auschoi96/coding-agent-platform \
-  --name cap-dev-laptop --labels cap-dev --work /tmp/cap-runner/work --unattended --disableupdate --replace \
+  -e ACTIONS_RUNNER_INPUT_TOKEN --entrypoint bash $IMG -c './config.sh --url https://github.com/<owner>/<repo> \
+  --name <runner-name> --labels <runner-label> --work /tmp/cap-runner/work --unattended --disableupdate --replace \
   && unset ACTIONS_RUNNER_INPUT_TOKEN && exec ./run.sh'
 unset ACTIONS_RUNNER_INPUT_TOKEN
 ```
 
-Behind TLS inspection that breaks Docker Hub pulls inside Colima, pre-load dflook's base image (`FROM danielflook/terraform-github-actions-base:latest`) from the host:
+Behind TLS inspection that breaks Docker Hub pulls inside the container runtime, pre-load dflook's base image (`FROM danielflook/terraform-github-actions-base:latest`) from the host:
 `crane pull --platform linux/arm64 danielflook/terraform-github-actions-base:latest base.tar && docker load -i base.tar`.
-Where policy blocks `pypi.org` (Databricks laptops map it to 127.0.0.1 and use `pypi-proxy.dev.databricks.com`), dflook's image build fails at
+Where network policy blocks `pypi.org` in favor of an internal mirror, dflook's image build fails at
 `pip install`. Layer the mirror onto the pre-loaded base, which the build then uses as its `FROM`:
 `docker tag danielflook/terraform-github-actions-base:latest cap/dflook-base-upstream:latest`, then build
 `FROM cap/dflook-base-upstream:latest` + `RUN printf "[global]\nindex-url = <mirror>/simple\n" > /etc/pip.conf` and tag it
 `danielflook/terraform-github-actions-base:latest`.
-Remove the runner with `docker rm -f cap-gh-runner`, then delete `cap-dev-laptop` under the repo's Settings → Actions → Runners.
+Remove the runner with `docker rm -f cap-gh-runner`, then delete `<runner-name>` under the repo's Settings → Actions → Runners.
