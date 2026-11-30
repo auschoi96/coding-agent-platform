@@ -1,0 +1,987 @@
+// Comprehensive unit tests for server/assistant/routes.ts (PR-9 — zero live tokens, zero live Databricks calls).
+// Covers SSE streaming (session, delta, tool, subagent, draft_proposal, usage with parent+subagent modelUsage, done),
+// rate limits & concurrency (429 + Retry-After), client disconnect/error cleanup (broker.stop + rateLimiter.release),
+// OBO session isolation & missing-table graceful handling, confirm-draft (202 launch, 409 replay, 403 user mismatch,
+// 410 expired & restarted-key, 501 set_model_service_users), 403 gateway access denial, and zero secret leakage.
+
+import { EventEmitter } from 'node:events';
+import { describe, expect, it, vi } from 'vitest';
+import type { Application, Request, Response } from 'express';
+import type { SDKMessage, SDKResultSuccess } from '@anthropic-ai/claude-agent-sdk';
+import type { AssistantSseEvent } from '../../shared/assistant-types';
+import type { PriceEntry } from '../../shared/cost-preview';
+import { LoopbackBroker } from './broker';
+import { DRAFT_EXPIRED_ERROR, DRAFT_PROPOSAL_TTL_MS, DraftConfirmStore } from './draft-confirm';
+import { AssistantRateLimiter, type QueryRunner } from './runtime';
+import {
+  ASSISTANT_ACCESS_DENIED_ERROR,
+  MAX_CHAT_MESSAGE_BYTES,
+  registerAssistantRoutes,
+  type AssistantRouteDeps,
+} from './routes';
+
+const ENV = {
+  catalog: 'cap_cat',
+  kitFolder: '/Workspace/kit',
+  target: 'prod',
+  probeAppId: '',
+  workspaceUrl: 'https://workspace.example.invalid',
+  warehouse: 'wh-1',
+};
+
+const FITTED_PRICES: Record<string, PriceEntry> = {
+  'claude-sonnet-5-5': {
+    input: 4.271,
+    cache_read: 0.1182,
+    output: 10.9956,
+    kind: 'fitted',
+    source: 'prices.yaml',
+  },
+  'claude-sonnet-5': {
+    input: 4.4,
+    cache_read: 0.2199,
+    output: 10.9992,
+    kind: 'fitted',
+    source: 'prices.yaml',
+  },
+};
+
+type RouteHandler = (req: Request, res: Response) => unknown;
+
+interface InvokeResult {
+  status: number;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+  rawText: string;
+  sseEvents: AssistantSseEvent[];
+}
+
+function parseSsePayload(raw: string): AssistantSseEvent[] {
+  const events: AssistantSseEvent[] = [];
+  for (const frame of raw.split('\n\n')) {
+    const trimmed = frame.trim();
+    if (!trimmed) continue;
+    const dataLines: string[] = [];
+    for (const line of trimmed.split('\n')) {
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length > 0) {
+      events.push(JSON.parse(dataLines.join('\n')) as AssistantSseEvent);
+    }
+  }
+  return events;
+}
+
+function makeTestApp(deps: AssistantRouteDeps = {}) {
+  const routes = new Map<string, RouteHandler>();
+  const appStub = {
+    get: (path: string, handler: RouteHandler) => {
+      routes.set(`GET ${path}`, handler);
+    },
+    post: (path: string, handler: RouteHandler) => {
+      routes.set(`POST ${path}`, handler);
+    },
+    delete: (path: string, handler: RouteHandler) => {
+      routes.set(`DELETE ${path}`, handler);
+    },
+  };
+
+  let inAsUser = false;
+  let currentAsUserEmail = '';
+  const asUserCalls: string[] = [];
+  const asUser = async <T>(req: Request, fn: () => Promise<T>): Promise<T> => {
+    const email = req.header('x-forwarded-email') ?? req.header('x-forwarded-preferred-username') ?? '';
+    asUserCalls.push(email);
+    const prev = inAsUser;
+    const prevEmail = currentAsUserEmail;
+    inAsUser = true;
+    currentAsUserEmail = email;
+    try {
+      return await fn();
+    } finally {
+      inAsUser = prev;
+      currentAsUserEmail = prevEmail;
+    }
+  };
+
+  registerAssistantRoutes(appStub as Application, asUser, ENV, deps);
+
+  function invoke(
+    method: 'GET' | 'POST' | 'DELETE',
+    route: string,
+    opts: {
+      params?: Record<string, string>;
+      body?: unknown;
+      headers?: Record<string, string>;
+      onResCreated?: (resEmitter: EventEmitter, reqEmitter: EventEmitter) => void;
+    } = {}
+  ): Promise<InvokeResult> {
+    const handler = routes.get(`${method} ${route}`);
+    if (!handler) throw new Error(`Route not registered: ${method} ${route}`);
+    const normHeaders = Object.fromEntries(Object.entries(opts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+
+    const reqEmitter = new EventEmitter();
+    const reqStub = Object.assign(reqEmitter, {
+      params: opts.params ?? {},
+      body: opts.body,
+      header: (name: string) => normHeaders[name.toLowerCase()],
+    });
+
+    const resEmitter = new EventEmitter();
+    let statusCode = 200;
+    const outHeaders: Record<string, string> = {};
+    let jsonBody: Record<string, unknown> = {};
+    let rawText = '';
+    let ended = false;
+
+    const resStub = Object.assign(resEmitter, {
+      get writableEnded() {
+        return ended;
+      },
+      destroyed: false,
+      status(code: number) {
+        statusCode = code;
+        return this;
+      },
+      setHeader(name: string, value: string | number | readonly string[]) {
+        outHeaders[name.toLowerCase()] = Array.isArray(value) ? value.join(', ') : String(value);
+        return this;
+      },
+      flushHeaders() {
+        // no-op in test stub
+      },
+      write(chunk: string) {
+        rawText += chunk;
+        return true;
+      },
+      json(payload: Record<string, unknown>) {
+        jsonBody = payload;
+        ended = true;
+        return this;
+      },
+      end(chunk?: string) {
+        if (chunk) rawText += chunk;
+        ended = true;
+        return this;
+      },
+    });
+
+    opts.onResCreated?.(resEmitter, reqEmitter);
+
+    return Promise.resolve(handler(reqStub as Request, resStub as Response)).then(() => ({
+      status: statusCode,
+      headers: outHeaders,
+      body: jsonBody,
+      rawText,
+      sseEvents: parseSsePayload(rawText),
+    }));
+  }
+
+  return {
+    invoke,
+    asUserCalls,
+    isInAsUser: () => inAsUser,
+    getCurrentAsUserEmail: () => currentAsUserEmail,
+  };
+}
+
+function makeSuccessResult(
+  modelUsage: SDKResultSuccess['modelUsage'],
+  resultText = 'All checks green.'
+): SDKResultSuccess {
+  return {
+    type: 'result',
+    subtype: 'success',
+    duration_ms: 420,
+    duration_api_ms: 350,
+    is_error: false,
+    num_turns: 2,
+    result: resultText,
+    stop_reason: 'end_turn',
+    total_cost_usd: 0,
+    usage: {
+      input_tokens: 100, // Deliberately smaller than modelUsage to prove result.modelUsage is used!
+      output_tokens: 50,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 },
+      fallback_credit: null,
+      inference_geo: 'us',
+      iterations: [],
+      output_tokens_details: { thinking_tokens: 0 },
+      server_tool_use: { web_fetch_requests: 0, web_search_requests: 0 },
+      service_tier: 'standard',
+      speed: 'standard',
+    },
+    modelUsage,
+    permission_denials: [],
+    uuid: '00000000-0000-4000-8000-000000000001',
+    session_id: 'sdk-sess-1',
+  };
+}
+
+describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails)', () => {
+  it('streams session, delta, tool, subagent, draft_proposal, usage (parent + subagent tokens from modelUsage), and done', async () => {
+    const store = new DraftConfirmStore({ now: () => 1_700_000_000_000 });
+    const stopSpy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const startSpy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    const realBroker = new LoopbackBroker();
+    const createBroker = () => {
+      const origStart = realBroker.start.bind(realBroker);
+      const origStop = realBroker.stop.bind(realBroker);
+      vi.spyOn(realBroker, 'start').mockImplementation(async () => {
+        await startSpy();
+        await origStart();
+      });
+      vi.spyOn(realBroker, 'stop').mockImplementation(async () => {
+        await stopSpy();
+        await origStop();
+      });
+      return realBroker;
+    };
+
+    const savedSqlCalls: Array<{ stmt: string; params?: Record<string, string> }> = [];
+    const queryFn: QueryRunner = ({ options }) => {
+      async function* stream(): AsyncGenerator<SDKMessage> {
+        // Trigger PostToolUse hook to emit a tool event
+        const hookMatcher = options.hooks?.PostToolUse?.[0];
+        if (hookMatcher?.hooks[0]) {
+          await hookMatcher.hooks[0](
+            {
+              hook_event_name: 'PostToolUse',
+              session_id: 'sdk-1',
+              transcript_path: '',
+              cwd: options.cwd ?? '/tmp',
+              tool_name: 'mcp__cap-kit__get_gate_verdict',
+              tool_input: { runId: 'job-555' },
+              tool_response: { verdict: 'Safe' },
+              tool_use_id: 'tu-1',
+              duration_ms: 85,
+            },
+            'tu-1',
+            { signal: new AbortController().signal }
+          );
+        }
+
+        // Trigger subagent started + completed events
+        yield {
+          type: 'system',
+          subtype: 'task_started',
+          task_id: 'sub-1',
+          description: 'Triaging eval regression',
+          subagent_type: 'eval-analyst',
+          uuid: '00000000-0000-4000-8000-000000000002',
+          session_id: 'sdk-sess-1',
+        } as SDKMessage;
+
+        yield {
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: 'sub-1',
+          status: 'completed',
+          output_file: '',
+          summary: 'eval-analyst completed triage',
+          uuid: '00000000-0000-4000-8000-000000000003',
+          session_id: 'sdk-sess-1',
+        } as SDKMessage;
+
+        // Invoke propose_draft_promote_baseline tool handler on the wired MCP server to emit a real signed proposal!
+        const mcpServer = options.mcpServers?.['cap-kit'];
+        if (mcpServer && 'instance' in mcpServer) {
+          const inst: object = mcpServer.instance;
+          if ('_registeredTools' in inst && inst._registeredTools && typeof inst._registeredTools === 'object') {
+            const toolsRec = inst._registeredTools as Record<
+              string,
+              { handler?: (args: Record<string, unknown>, extra: Record<string, unknown>) => Promise<unknown> }
+            >;
+            await toolsRec.propose_draft_promote_baseline?.handler?.(
+              {
+                changeId: 'promote-job-555',
+                runId: 'job-555',
+                acceptedOn: '2026-11-30',
+                reason: 'Clean pass across all tasks',
+              },
+              {}
+            );
+          }
+        }
+
+        // Stream prose deltas
+        yield {
+          type: 'stream_event',
+          event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Gate verdict is ' } },
+          parent_tool_use_id: null,
+          uuid: '00000000-0000-4000-8000-000000000004',
+          session_id: 'sdk-sess-1',
+        } as SDKMessage;
+        yield {
+          type: 'stream_event',
+          event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Safe.' } },
+          parent_tool_use_id: null,
+          uuid: '00000000-0000-4000-8000-000000000005',
+          session_id: 'sdk-sess-1',
+        } as SDKMessage;
+
+        // Emit final result with BOTH parent and subagent token entries in result.modelUsage!
+        yield makeSuccessResult(
+          {
+            'claude-sonnet-5-5': {
+              inputTokens: 4000,
+              outputTokens: 600,
+              cacheReadInputTokens: 2000,
+              cacheCreationInputTokens: 500,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 200000,
+              maxOutputTokens: 4096,
+            },
+            'claude-sonnet-5': {
+              // Subagent tokens! Must be summed into streamed usage & done events.
+              inputTokens: 3000,
+              outputTokens: 400,
+              cacheReadInputTokens: 1000,
+              cacheCreationInputTokens: 200,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 200000,
+              maxOutputTokens: 4096,
+            },
+          },
+          'Gate verdict is Safe.'
+        );
+      }
+      return stream();
+    };
+
+    const { invoke } = makeTestApp({
+      createBroker,
+      draftConfirmStore: store,
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      queryFn,
+      runSql: (stmt, params) => {
+        savedSqlCalls.push({ stmt, params });
+        if (params?.tbl?.includes('harbor_gate_results')) {
+          return Promise.resolve([['job-555', 'Safe']]);
+        }
+        return Promise.resolve([]);
+      },
+      now: () => 1_700_000_000_000,
+    });
+
+    const res = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: {
+        'x-forwarded-email': 'Alice@Example.com',
+        'x-forwarded-access-token': 'dapiSECRET_OBO_TOKEN_123456',
+      },
+      body: {
+        message: 'Check job-555 and draft baseline promotion',
+        pageContext: { pathname: '/evals', runId: 'job-555' },
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toContain('text/event-stream');
+    expect(startSpy).toHaveBeenCalledTimes(1);
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+
+    // Ensure OBO token never appears anywhere in streamed SSE payload
+    expect(res.rawText).not.toContain('dapiSECRET_OBO_TOKEN_123456');
+
+    const types = res.sseEvents.map((e) => e.type);
+    expect(types[0]).toBe('session');
+    expect(types).toContain('tool');
+    expect(types).toContain('subagent');
+    expect(types).toContain('delta');
+    expect(types).toContain('draft_proposal');
+    expect(types).toContain('usage');
+    expect(types[types.length - 1]).toBe('done');
+
+    // Condition 5: verify parent (4000+3000=7000 in, 500+200=700 cache write, 2000+1000=3000 cache read, 600+400=1000 out)
+    // subagent tokens from result.modelUsage are included in BOTH usage and done SSE frames!
+    const usageEvt = res.sseEvents.find((e) => e.type === 'usage');
+    expect(usageEvt?.type).toBe('usage');
+    if (usageEvt?.type === 'usage') {
+      expect(usageEvt.usage.inputTokens).toBe(7000);
+      expect(usageEvt.usage.cacheCreationTokens).toBe(700);
+      expect(usageEvt.usage.cacheReadTokens).toBe(3000);
+      expect(usageEvt.usage.outputTokens).toBe(1000);
+      expect(usageEvt.usage.priceStatus).toBe('fitted');
+      expect(usageEvt.usage.estimatedUsd).toBeGreaterThan(0);
+    }
+
+    const doneEvt = res.sseEvents.find((e) => e.type === 'done');
+    expect(doneEvt?.type).toBe('done');
+    if (doneEvt?.type === 'done') {
+      expect(doneEvt.message.text).toBe('Gate verdict is Safe.');
+      expect(doneEvt.usage.inputTokens).toBe(7000);
+      expect(doneEvt.usage.outputTokens).toBe(1000);
+      expect(doneEvt.message.pendingDrafts).toHaveLength(1);
+      expect(doneEvt.message.pendingDrafts?.[0]?.changeId).toBe('promote-job-555');
+    }
+
+    const draftEvt = res.sseEvents.find((e) => e.type === 'draft_proposal');
+    expect(draftEvt?.type).toBe('draft_proposal');
+    if (draftEvt?.type === 'draft_proposal') {
+      expect(draftEvt.proposal.action).toBe('promote_baseline');
+      expect(draftEvt.proposal.changeId).toBe('promote-job-555');
+      expect(draftEvt.proposal.proposalToken).toContain('.');
+    }
+
+    // Session was saved via OBO MERGE
+    expect(savedSqlCalls.some((c) => c.stmt.includes('MERGE INTO IDENTIFIER(:tbl)'))).toBe(true);
+  });
+
+  it('enforces per-user rate limit (429 + Retry-After) and concurrent turn refusal with cleanup on abort', async () => {
+    let clock = 1_700_000_000_000;
+    const limiter = new AssistantRateLimiter({
+      maxTurnsPerMinute: 2,
+      maxConcurrentPerUser: 1,
+      now: () => clock,
+    });
+
+    const stopSpy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    let releaseFirstTurn!: () => void;
+    let firstTurnStarted!: () => void;
+    const firstStartedPromise = new Promise<void>((resolve) => {
+      firstTurnStarted = resolve;
+    });
+    const firstTurnGate = new Promise<void>((resolve) => {
+      releaseFirstTurn = resolve;
+    });
+
+    let capturedSignal: AbortSignal | undefined;
+    const { invoke } = makeTestApp({
+      rateLimiter: limiter,
+      createBroker: () => {
+        const b = new LoopbackBroker();
+        const origStop = b.stop.bind(b);
+        vi.spyOn(b, 'stop').mockImplementation(async () => {
+          await stopSpy();
+          await origStop();
+        });
+        return b;
+      },
+      loadPrices: () => Promise.resolve({}),
+      runSql: () => Promise.resolve([]),
+      runTurn: async (params) => {
+        capturedSignal = params.signal;
+        firstTurnStarted();
+        await firstTurnGate;
+        const usage = {
+          inputTokens: 100,
+          cacheCreationTokens: 0,
+          cacheReadTokens: 0,
+          outputTokens: 20,
+          estimatedUsd: null,
+          priceStatus: 'unknown' as const,
+        };
+        const msg = { id: 'm1', role: 'assistant' as const, text: 'ok', createdAt: new Date(clock).toISOString() };
+        params.onEvent?.({ type: 'usage', usage });
+        params.onEvent?.({ type: 'done', sessionId: params.sessionId, message: msg, usage });
+        return { message: msg, usage, toolEvents: [], gateAuditLog: [], pendingDrafts: [], timedOut: false };
+      },
+      now: () => clock,
+    });
+
+    let resEmitterRef!: EventEmitter;
+    const firstPromise = invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com', 'x-forwarded-access-token': 'tok-1' },
+      body: { message: 'first turn' },
+      onResCreated: (resEmitter) => {
+        resEmitterRef = resEmitter;
+      },
+    });
+
+    await firstStartedPromise;
+
+    // Concurrent turn while first is still running -> HTTP 429 + Retry-After
+    const concurrent = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com', 'x-forwarded-access-token': 'tok-1' },
+      body: { message: 'concurrent turn' },
+    });
+    expect(concurrent.status).toBe(429);
+    expect(Number(concurrent.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+    expect(String(concurrent.body.error)).toContain('already running');
+
+    // Simulate client disconnect -> aborts turn, stops broker, releases rateLimiter slot
+    resEmitterRef.emit('close');
+    expect(capturedSignal?.aborted).toBe(true);
+    releaseFirstTurn();
+    await firstPromise;
+
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(limiter.activeCount('alice@example.com')).toBe(0);
+
+    // Second turn succeeds (uses 2nd of 2 RPM slots)
+    const second = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com', 'x-forwarded-access-token': 'tok-1' },
+      body: { message: 'second turn' },
+    });
+    expect(second.status).toBe(200);
+    expect(stopSpy).toHaveBeenCalledTimes(2);
+
+    // Third turn within 60s -> HTTP 429 + Retry-After
+    const third = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com', 'x-forwarded-access-token': 'tok-1' },
+      body: { message: 'third turn over rpm' },
+    });
+    expect(third.status).toBe(429);
+    expect(Number(third.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+    expect(String(third.body.error)).toContain('rate limit');
+
+    // After 61s window expires, alice can chat again
+    clock += 61_000;
+    const fourth = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com', 'x-forwarded-access-token': 'tok-1' },
+      body: { message: 'fourth turn after window' },
+    });
+    expect(fourth.status).toBe(200);
+  });
+
+  it('maps 403 from cap_gateway.cap_assistant to clean approver/kill-switch SSE error and redacts secrets on other errors', async () => {
+    const stopSpy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+    let nextError: Error = Object.assign(new Error('403 PERMISSION_DENIED on cap_gateway.cap_assistant'), {
+      status: 403,
+    });
+
+    const { invoke } = makeTestApp({
+      createBroker: () => {
+        const b = new LoopbackBroker();
+        const origStop = b.stop.bind(b);
+        vi.spyOn(b, 'stop').mockImplementation(async () => {
+          await stopSpy();
+          await origStop();
+        });
+        return b;
+      },
+      loadPrices: () => Promise.resolve({}),
+      runSql: () => Promise.resolve([]),
+      runTurn: () => Promise.reject(nextError),
+    });
+
+    const forbidden = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'dev@example.com', 'x-forwarded-access-token': 'tok-dev' },
+      body: { message: 'hello' },
+    });
+    const errEvt = forbidden.sseEvents.find((e) => e.type === 'error');
+    expect(errEvt).toMatchObject({
+      type: 'error',
+      status: 403,
+      error: ASSISTANT_ACCESS_DENIED_ERROR,
+    });
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+
+    // Non-403 error containing raw token/Bearer must be redacted in SSE output
+    nextError = new Error('Upstream failed with token=dapiSUPERSECRET999999 and Bearer eyJhbGciOiJIUzI1NiJ9');
+    const leaked = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'admin@example.com', 'x-forwarded-access-token': 'tok-admin' },
+      body: { message: 'hello' },
+    });
+    expect(leaked.rawText).not.toContain('dapiSUPERSECRET999999');
+    expect(leaked.rawText).not.toContain('eyJhbGciOiJIUzI1NiJ9');
+    expect(leaked.rawText).toContain('[REDACTED]');
+    expect(stopSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects empty, oversized (>8 KB), and unsafe pageContext chat payloads with 400', async () => {
+    const { invoke } = makeTestApp();
+    const headers = { 'x-forwarded-email': 'alice@example.com', 'x-forwarded-access-token': 'tok-1' };
+
+    const empty = await invoke('POST', '/api/cc/assistant/chat', { headers, body: { message: '   ' } });
+    expect(empty.status).toBe(400);
+
+    const tooBig = await invoke('POST', '/api/cc/assistant/chat', {
+      headers,
+      body: { message: 'a'.repeat(MAX_CHAT_MESSAGE_BYTES + 1) },
+    });
+    expect(tooBig.status).toBe(400);
+
+    const badPath = await invoke('POST', '/api/cc/assistant/chat', {
+      headers,
+      body: { message: 'hi', pageContext: { pathname: '//evil.example/phish' } },
+    });
+    expect(badPath.status).toBe(400);
+
+    const badChangeId = await invoke('POST', '/api/cc/assistant/chat', {
+      headers,
+      body: { message: 'hi', pageContext: { pathname: '/change-sets/x', changeId: '../etc/passwd' } },
+    });
+    expect(badChangeId.status).toBe(400);
+  });
+});
+
+describe('GET/DELETE /api/cc/assistant/sessions (OBO isolation & missing table handling)', () => {
+  it('isolates sessions strictly per signed-in OBO user (user B cannot read or delete user A session)', async () => {
+    interface StoredRow {
+      sessionId: string;
+      owner: string;
+      title: string;
+      commitVersion: string;
+      messagesJson: string;
+    }
+    const db = new Map<string, StoredRow>([
+      [
+        'sess-alice-1',
+        {
+          sessionId: 'sess-alice-1',
+          owner: 'alice@example.com',
+          title: 'Alice eval triage',
+          commitVersion: '1',
+          messagesJson: JSON.stringify([{ id: 'm1', role: 'user', text: 'hello', createdAt: '2026-11-30T00:00:00Z' }]),
+        },
+      ],
+    ]);
+
+    const appRef: { getUser: () => string; isObo: () => boolean } = {
+      getUser: () => '',
+      isObo: () => false,
+    };
+
+    const { invoke, isInAsUser, getCurrentAsUserEmail } = makeTestApp({
+      now: () => Date.parse('2026-11-30T01:00:00Z'),
+      runSql: (stmt, params) => {
+        // Assert EVERY session query runs inside asUser (zero SP fallback)
+        expect(appRef.isObo()).toBe(true);
+        const me = appRef.getUser().toLowerCase();
+        if (stmt.includes('DESCRIBE HISTORY')) {
+          return Promise.resolve([['1', 'alice@example.com']]);
+        }
+        if (stmt.startsWith('DELETE FROM')) {
+          const sid = params?.sid ?? '';
+          const row = db.get(sid);
+          if (row && row.owner === me) {
+            db.delete(sid);
+          }
+          return Promise.resolve([]);
+        }
+        if (stmt.includes('WHERE session_id = :sid')) {
+          const row = db.get(params?.sid ?? '');
+          if (!row || row.owner !== me) return Promise.resolve([]);
+          return Promise.resolve([
+            [
+              row.sessionId,
+              row.title,
+              '2026-11-30T00:00:00Z',
+              '2026-11-30T00:05:00Z',
+              '2027-02-28T00:00:00Z',
+              row.messagesJson,
+              '500',
+              '100',
+              '80',
+              row.commitVersion,
+              me,
+            ],
+          ]);
+        }
+        // listSessions
+        const matching = [...db.values()].filter((r) => r.owner === me);
+        return Promise.resolve(
+          matching.map((row) => [
+            row.sessionId,
+            row.title,
+            '2026-11-30T00:00:00Z',
+            '2026-11-30T00:05:00Z',
+            '2027-02-28T00:00:00Z',
+            '500',
+            '100',
+            '80',
+            row.commitVersion,
+            me,
+          ])
+        );
+      },
+    });
+    appRef.getUser = getCurrentAsUserEmail;
+    appRef.isObo = isInAsUser;
+
+    // Alice lists and reads her own session
+    const aliceList = await invoke('GET', '/api/cc/assistant/sessions', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+    });
+    expect(aliceList.status).toBe(200);
+    expect(aliceList.body.sessions).toHaveLength(1);
+
+    const aliceDetail = await invoke('GET', '/api/cc/assistant/sessions/:sessionId', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      params: { sessionId: 'sess-alice-1' },
+    });
+    expect(aliceDetail.status).toBe(200);
+    expect(aliceDetail.body.sessionId).toBe('sess-alice-1');
+
+    // Bob sees 0 sessions, gets 404 reading Alice's session, and gets 404 trying to delete Alice's session
+    const bobList = await invoke('GET', '/api/cc/assistant/sessions', {
+      headers: { 'x-forwarded-email': 'bob@example.com' },
+    });
+    expect(bobList.status).toBe(200);
+    expect(bobList.body.sessions).toHaveLength(0);
+
+    const bobGet = await invoke('GET', '/api/cc/assistant/sessions/:sessionId', {
+      headers: { 'x-forwarded-email': 'bob@example.com' },
+      params: { sessionId: 'sess-alice-1' },
+    });
+    expect(bobGet.status).toBe(404);
+
+    const bobDelete = await invoke('DELETE', '/api/cc/assistant/sessions/:sessionId', {
+      headers: { 'x-forwarded-email': 'bob@example.com' },
+      params: { sessionId: 'sess-alice-1' },
+    });
+    expect(bobDelete.status).toBe(404);
+    expect(db.has('sess-alice-1')).toBe(true);
+
+    // Alice deletes her own session cleanly
+    const aliceDelete = await invoke('DELETE', '/api/cc/assistant/sessions/:sessionId', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      params: { sessionId: 'sess-alice-1' },
+    });
+    expect(aliceDelete.status).toBe(200);
+    expect(aliceDelete.body).toEqual({ deleted: true, sessionId: 'sess-alice-1' });
+    expect(db.has('sess-alice-1')).toBe(false);
+  });
+
+  it('degrades gracefully when cap_assistant.assistant_sessions_v1 does not exist yet without SP fallback', async () => {
+    const { invoke } = makeTestApp({
+      runSql: () =>
+        Promise.reject(
+          Object.assign(new Error('TABLE_OR_VIEW_NOT_FOUND: cap_cat.cap_assistant.assistant_sessions_v1'), {
+            errorCode: 'TABLE_OR_VIEW_NOT_FOUND',
+          })
+        ),
+    });
+
+    const list = await invoke('GET', '/api/cc/assistant/sessions', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+    });
+    expect(list.status).toBe(200);
+    expect(list.body.sessions).toEqual([]);
+    expect(list.body.tableMissing).toBe(true);
+
+    const get = await invoke('GET', '/api/cc/assistant/sessions/:sessionId', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      params: { sessionId: 'sess-1' },
+    });
+    expect(get.status).toBe(404);
+  });
+});
+
+describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/restart, 403, 409, launch)', () => {
+  it('launches cap-draft-change on valid proposal, rejects replay with 409, and rejects different user with 403', async () => {
+    const clock = 1_700_000_000_000;
+    const store = new DraftConfirmStore({ now: () => clock });
+    const launchDraft = vi.fn().mockResolvedValue({
+      runId: 9001,
+      jobId: 777,
+      url: 'https://workspace.example.invalid/jobs/777/runs/9001',
+      changeId: 'adopt-fix-nulls',
+      action: 'adopt',
+      changeUrl: '/change-sets/adopt-fix-nulls',
+    });
+
+    const { invoke } = makeTestApp({
+      draftConfirmStore: store,
+      launchDraft,
+      now: () => clock,
+    });
+
+    const proposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-1',
+      action: 'adopt',
+      changeId: 'adopt-fix-nulls',
+      summary: 'Adopt fix-nulls benchmark',
+      touchesAccess: false,
+      params: {
+        changeId: 'adopt-fix-nulls',
+        primaryExampleId: 'ex-101',
+        genId: 'gen-abc',
+        taskSlug: 'fix-nulls',
+        workType: 'sql-migration',
+      },
+    });
+
+    // Different signed-in user -> 403 and launcher NEVER called
+    const wrongUser = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'bob@example.com' },
+      body: { proposalToken: proposal.proposalToken },
+    });
+    expect(wrongUser.status).toBe(403);
+    expect(launchDraft).not.toHaveBeenCalled();
+
+    // Valid signed-in user -> 202 and launches cap-draft-change
+    const ok = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: proposal.proposalToken },
+    });
+    expect(ok.status).toBe(202);
+    expect(ok.body).toEqual({
+      runId: 9001,
+      jobId: 777,
+      url: 'https://workspace.example.invalid/jobs/777/runs/9001',
+      changeId: 'adopt-fix-nulls',
+      action: 'adopt',
+      changeUrl: '/change-sets/adopt-fix-nulls',
+    });
+    expect(launchDraft).toHaveBeenCalledTimes(1);
+
+    // Replay of same token -> 409 and launcher NOT called again
+    const replay = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: proposal.proposalToken },
+    });
+    expect(replay.status).toBe(409);
+    expect(launchDraft).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns HTTP 410 with exact expiry message on expired token AND on rotated key after app restart', async () => {
+    let clock = 1_700_000_000_000;
+    const storeBeforeRestart = new DraftConfirmStore({ now: () => clock });
+    const proposal = storeBeforeRestart.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-1',
+      action: 'promote_baseline',
+      changeId: 'promote-job-555',
+      summary: 'Promote job-555',
+      touchesAccess: false,
+      params: {
+        changeId: 'promote-job-555',
+        runId: 'job-555',
+        acceptedOn: '2026-11-30',
+        reason: 'Clean pass',
+      },
+    });
+
+    // Simulate app restart: fresh DraftConfirmStore with brand-new ephemeral key
+    const storeAfterRestart = new DraftConfirmStore({ now: () => clock });
+    const launchDraft = vi.fn();
+    const restartedApp = makeTestApp({
+      draftConfirmStore: storeAfterRestart,
+      launchDraft,
+      now: () => clock,
+    });
+
+    const afterRestart = await restartedApp.invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: proposal.proposalToken },
+    });
+    expect(afterRestart.status).toBe(410);
+    expect(afterRestart.body.error).toBe(DRAFT_EXPIRED_ERROR);
+    expect(afterRestart.body.error).toBe('Draft confirmation expired — ask the assistant to propose it again');
+    expect(launchDraft).not.toHaveBeenCalled();
+
+    // Advance clock past TTL on original store -> HTTP 410 with exact message
+    clock += DRAFT_PROPOSAL_TTL_MS + 1;
+    const expiredApp = makeTestApp({
+      draftConfirmStore: storeBeforeRestart,
+      launchDraft,
+      now: () => clock,
+    });
+    const expired = await expiredApp.invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: proposal.proposalToken },
+    });
+    expect(expired.status).toBe(410);
+    expect(expired.body.error).toBe('Draft confirmation expired — ask the assistant to propose it again');
+    expect(launchDraft).not.toHaveBeenCalled();
+  });
+
+  it('returns HTTP 501 for set_model_service_users instead of silently pretending it ran', async () => {
+    const store = new DraftConfirmStore();
+    const launchDraft = vi.fn();
+    const { invoke } = makeTestApp({ draftConfirmStore: store, launchDraft });
+
+    const proposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-1',
+      action: 'set_model_service_users',
+      changeId: 'update-users-1',
+      summary: 'Update model_service_users',
+      touchesAccess: true,
+      params: { changeId: 'update-users-1', principals: ['devs-group'] },
+    });
+
+    const res = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: proposal.proposalToken },
+    });
+    expect(res.status).toBe(501);
+    expect(String(res.body.error)).toContain('Release K');
+    expect(launchDraft).not.toHaveBeenCalled();
+  });
+
+  it('wires default Option A cap-draft-change launcher end-to-end for promote_baseline', async () => {
+    const store = new DraftConfirmStore();
+    const runNowPayloads: Array<Record<string, unknown>> = [];
+    const installPayload = {
+      environment: 'prod',
+      release: 'a'.repeat(64),
+      status: 'finished',
+      inputs_digest: 'b'.repeat(64),
+    };
+
+    const { invoke } = makeTestApp({
+      draftConfirmStore: store,
+      apiCall: (method, path, _query, payload) => {
+        if (path === '/api/2.0/workspace/export') {
+          return Promise.resolve({
+            content: Buffer.from(JSON.stringify(installPayload), 'utf8').toString('base64'),
+          });
+        }
+        if (path === '/api/2.2/jobs/list') {
+          return Promise.resolve({ jobs: [{ job_id: 888, settings: { name: 'cap-draft-change' } }] });
+        }
+        if (path === '/api/2.2/jobs/run-now' && method === 'POST') {
+          runNowPayloads.push((payload ?? {}) as Record<string, unknown>);
+          return Promise.resolve({ run_id: 9555 });
+        }
+        return Promise.reject(new Error(`Unexpected API call: ${method} ${path}`));
+      },
+      runSql: (stmt) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('run_id = :run_id')) return Promise.resolve([['1']]);
+        return Promise.resolve([]);
+      },
+    });
+
+    const proposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-1',
+      action: 'promote_baseline',
+      changeId: 'promote-job-555',
+      summary: 'Promote job-555',
+      touchesAccess: false,
+      params: {
+        changeId: 'promote-job-555',
+        runId: 'job-555',
+        acceptedOn: '2026-11-30',
+        reason: 'Zero regressions',
+        note: 'Confirmed in drawer',
+      },
+    });
+
+    const res = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { proposalToken: proposal.proposalToken },
+    });
+    expect(res.status).toBe(202);
+    expect(res.body).toEqual({
+      runId: 9555,
+      jobId: 888,
+      url: 'https://workspace.example.invalid/jobs/888/runs/9555',
+      changeId: 'promote-job-555',
+      action: 'promote_baseline',
+      changeUrl: '/change-sets/promote-job-555',
+    });
+    expect(runNowPayloads).toHaveLength(1);
+    expect(runNowPayloads[0]).toMatchObject({
+      job_id: 888,
+      job_parameters: {
+        action: 'promote_baseline',
+        change_id: 'promote-job-555',
+        run_id: 'job-555',
+        accepted_on: '2026-11-30',
+        by: 'alice@example.com',
+      },
+    });
+  });
+});

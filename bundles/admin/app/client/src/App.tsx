@@ -1,9 +1,11 @@
-import type { ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { createBrowserRouter, NavLink, Outlet, RouterProvider, useLocation } from 'react-router';
 import {
   Avatar,
   AvatarFallback,
   Badge,
+  Button,
+  Kbd,
   Separator,
   Sidebar,
   SidebarContent,
@@ -37,7 +39,9 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { Failed, Loading, ThemeToggle } from '@/components/ui';
+import { AssistantDrawer } from '@/components/AssistantDrawer';
 import { KitProvider } from '@/components/KitProvider';
+import { shouldToggleAssistantShortcut } from '@/lib/assistant';
 import { useKit } from '@/lib/kit';
 import { OverviewPage } from './pages/Overview';
 import { EvalsPage } from './pages/Evals';
@@ -97,6 +101,20 @@ function Layout() {
   const kit = useKit();
   const { pathname } = useLocation();
   const crumb = crumbFor(pathname);
+  const [assistantOpen, setAssistantOpen] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (shouldToggleAssistantShortcut(e, target)) {
+        e.preventDefault();
+        setAssistantOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const signedInNote = `${
     kit.user ? `Signed in as ${kit.user}` : 'Signed in'
   }: tables, config and deploy state are read as you, and an approval is inserted as you`;
@@ -206,6 +224,18 @@ function Layout() {
                   {signedInNote}
                 </TooltipContent>
               </Tooltip>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-8 gap-1.5 px-2.5 text-xs"
+                onClick={() => setAssistantOpen(true)}
+                aria-label="Open Kit Assistant"
+              >
+                <Sparkles className="size-3.5 text-primary" />
+                <span className="hidden sm:inline">Ask Assistant</span>
+                <Kbd className="hidden md:inline-flex text-[10px]">⌘K</Kbd>
+              </Button>
               <ThemeToggle />
             </div>
           </header>
@@ -213,6 +243,7 @@ function Layout() {
           <main className="flex-1 px-4 py-5 md:px-6 md:py-6 w-full max-w-[1600px] mx-auto">
             <Outlet />
           </main>
+          <AssistantDrawer open={assistantOpen} onOpenChange={setAssistantOpen} />
         </SidebarInset>
       </SidebarProvider>
     </TooltipProvider>

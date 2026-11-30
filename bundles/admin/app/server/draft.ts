@@ -20,7 +20,9 @@ import {
   nextActionForPermission,
   readInstallRecord,
   runSqlStatement,
+  type ApiCall,
   type AsUser,
+  type SqlRunner,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
 import type { DraftRunStatusResponse, DraftStartResponse } from '../shared/draft-types';
@@ -420,52 +422,34 @@ function buildRunUrl(workspaceUrl: string, jobId: number, runId: number, apiUrl:
   return `${base}/jobs/${jobId}/runs/${runId}`;
 }
 
-export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEnv & { warehouse: string }): void {
+export interface DraftLauncherDeps {
+  apiCall?: ApiCall;
+  runSql?: SqlRunner;
+}
+
+export interface LaunchedDraftRun {
+  runId: number;
+  jobId: number;
+  url: string | null;
+  changeId: string;
+  action: 'adopt' | 'promote_baseline';
+  changeUrl: string;
+}
+
+export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: DraftLauncherDeps = {}) {
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.kitFolder.startsWith('/') && env.warehouse !== '';
   const examplesTable = `${env.catalog}.cap_evals.benchmark_examples`;
   const gateResultsTable = `${env.catalog}.cap_evals.harbor_gate_results`;
+  const apiCall: ApiCall = deps.apiCall ?? databricksRequest;
+  const runSql: SqlRunner =
+    deps.runSql ?? ((statement, params = {}) => runSqlStatement(env.warehouse, statement, params, apiCall));
 
-  const runSql = (statement: string, params: Record<string, string> = {}) =>
-    runSqlStatement(env.warehouse, statement, params, databricksRequest);
-
-  const send = async (res: Response, statusOnOk: number, fn: () => Promise<unknown>) => {
-    try {
-      if (!ready) {
-        throw new DraftRefused(
-          'the app has no catalog, kit folder or warehouse in its config: redeploy it from the kit',
-          500,
-          'Redeploy cap-admin from the kit so CAP_CATALOG, CAP_KIT_FOLDER, and DATABRICKS_WAREHOUSE_ID are configured.'
-        );
-      }
-      const body = await fn();
-      res.status(statusOnOk).json(body);
-    } catch (e) {
-      if (e instanceof DraftRefused) {
-        res.status(e.status).json({ error: errorMessage(e), nextAction: e.nextAction });
-        return;
-      }
-      if (classifyDatabricksError(e) === 'permission_denied') {
-        res.status(403).json({
-          error: errorMessage(e),
-          nextAction: nextActionForPermission(e, { catalog: env.catalog, kitFolder: env.kitFolder }),
-        });
-        return;
-      }
-      res.status(502).json({
-        error: errorMessage(e),
-        nextAction: 'Retry in a few seconds; if this persists, verify the SQL warehouse and cap-draft-change Job.',
-      });
-    }
-  };
-
-  const checkCsrfAndJson = (req: Request, expectedAction: string): void => {
-    const header = req.header('x-cc-action');
-    const isJson = Boolean(req.is('application/json'));
-    if (header !== expectedAction || !isJson) {
+  const assertReady = (): void => {
+    if (!ready) {
       throw new DraftRefused(
-        `not a valid command-center request (requires Content-Type: application/json and X-CC-Action: ${expectedAction})`,
-        400,
-        'Retry this action directly from the Command Center UI.'
+        'the app has no catalog, kit folder or warehouse in its config: redeploy it from the kit',
+        500,
+        'Redeploy cap-admin from the kit so CAP_CATALOG, CAP_KIT_FOLDER, and DATABRICKS_WAREHOUSE_ID are configured.'
       );
     }
   };
@@ -497,7 +481,7 @@ export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEn
   };
 
   const readRequiredInstallRecordObo = async (): Promise<{ baseRelease: string; installedDigest: string }> => {
-    const recRes = await readInstallRecord(databricksRequest, env.kitFolder, env.catalog);
+    const recRes = await readInstallRecord(apiCall, env.kitFolder, env.catalog);
     if (!recRes.ok) {
       throw new DraftRefused(recRes.error, recRes.status, recRes.nextAction);
     }
@@ -597,7 +581,7 @@ export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEn
 
   const findDraftJobId = async (): Promise<number> => {
     const listed = (await wrapNotSetUpOn403(() =>
-      databricksRequest('GET', '/api/2.2/jobs/list', { name: DRAFT_JOB_NAME })
+      apiCall('GET', '/api/2.2/jobs/list', { name: DRAFT_JOB_NAME })
     )) as Json;
     const matches = (Array.isArray(listed.jobs) ? listed.jobs : []).filter(
       (j) => isObj(j) && isObj(j.settings) && j.settings.name === DRAFT_JOB_NAME && typeof j.job_id === 'number'
@@ -619,13 +603,135 @@ export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEn
     params: Record<string, string>
   ): Promise<{ run: number; url: string | null }> => {
     const r = (await wrapNotSetUpOn403(() =>
-      databricksRequest('POST', '/api/2.2/jobs/run-now', undefined, {
+      apiCall('POST', '/api/2.2/jobs/run-now', undefined, {
         job_id: jobId,
         job_parameters: params,
       })
     )) as Json;
     const run = Number(r.run_id);
     return { run, url: buildRunUrl(env.workspaceUrl, jobId, run, r.run_page_url) };
+  };
+
+  const launchAdopt = async (req: Request, asUser: AsUser, v: ValidatedAdoptInput): Promise<LaunchedDraftRun> => {
+    assertReady();
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      await assertActiveExampleReadableObo(v.primaryExampleId);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'adopt',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      primary_example_id: v.primaryExampleId,
+      gen_id: v.genId,
+      task_repo: v.taskRepo,
+      task_slug: v.taskSlug,
+      suite_name: v.suiteName,
+      work_type: v.workType,
+      margin: v.margin,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'adopt',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
+  const launchPromoteBaseline = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedPromoteInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      await assertGateRunReadableObo(v.runId);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'promote_baseline',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      run_id: v.runId,
+      accepted_on: v.acceptedOn,
+      reason: v.reason,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'promote_baseline',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
+  return {
+    ready,
+    assertReady,
+    readCurrentUserObo,
+    readRequiredInstallRecordObo,
+    findDraftJobId,
+    launchAdopt,
+    launchPromoteBaseline,
+  };
+}
+
+export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEnv & { warehouse: string }): void {
+  const launcher = createDraftLauncher(env);
+
+  const send = async (res: Response, statusOnOk: number, fn: () => Promise<unknown>) => {
+    try {
+      launcher.assertReady();
+      const body = await fn();
+      res.status(statusOnOk).json(body);
+    } catch (e) {
+      if (e instanceof DraftRefused) {
+        res.status(e.status).json({ error: errorMessage(e), nextAction: e.nextAction });
+        return;
+      }
+      if (classifyDatabricksError(e) === 'permission_denied') {
+        res.status(403).json({
+          error: errorMessage(e),
+          nextAction: nextActionForPermission(e, { catalog: env.catalog, kitFolder: env.kitFolder }),
+        });
+        return;
+      }
+      res.status(502).json({
+        error: errorMessage(e),
+        nextAction: 'Retry in a few seconds; if this persists, verify the SQL warehouse and cap-draft-change Job.',
+      });
+    }
+  };
+
+  const checkCsrfAndJson = (req: Request, expectedAction: string): void => {
+    const header = req.header('x-cc-action');
+    const isJson = Boolean(req.is('application/json'));
+    if (header !== expectedAction || !isJson) {
+      throw new DraftRefused(
+        `not a valid command-center request (requires Content-Type: application/json and X-CC-Action: ${expectedAction})`,
+        400,
+        'Retry this action directly from the Command Center UI.'
+      );
+    }
   };
 
   // ---- Route 1: POST /api/cc/draft/adopt ----
@@ -636,33 +742,8 @@ export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEn
       if (!checked.ok) {
         throw new DraftRefused(checked.error, 400, checked.nextAction);
       }
-      const v = checked.value;
-
-      const { me, install } = await asUser(req, async () => {
-        const who = await readCurrentUserObo();
-        const rec = await readRequiredInstallRecordObo();
-        await assertActiveExampleReadableObo(v.primaryExampleId);
-        return { me: who, install: rec };
-      });
-
-      const jobId = await findDraftJobId();
-      const started = await launchDraftJob(jobId, {
-        action: 'adopt',
-        change_id: v.changeId,
-        base_release: install.baseRelease,
-        installed_digest: install.installedDigest,
-        primary_example_id: v.primaryExampleId,
-        gen_id: v.genId,
-        task_repo: v.taskRepo,
-        task_slug: v.taskSlug,
-        suite_name: v.suiteName,
-        work_type: v.workType,
-        margin: v.margin,
-        note: v.note,
-        by: me,
-      });
-
-      return { run: started.run, url: started.url, changeId: v.changeId };
+      const started = await launcher.launchAdopt(req, asUser, checked.value);
+      return { run: started.runId, url: started.url, changeId: started.changeId };
     })
   );
 
@@ -674,29 +755,8 @@ export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEn
       if (!checked.ok) {
         throw new DraftRefused(checked.error, 400, checked.nextAction);
       }
-      const v = checked.value;
-
-      const { me, install } = await asUser(req, async () => {
-        const who = await readCurrentUserObo();
-        const rec = await readRequiredInstallRecordObo();
-        await assertGateRunReadableObo(v.runId);
-        return { me: who, install: rec };
-      });
-
-      const jobId = await findDraftJobId();
-      const started = await launchDraftJob(jobId, {
-        action: 'promote_baseline',
-        change_id: v.changeId,
-        base_release: install.baseRelease,
-        installed_digest: install.installedDigest,
-        run_id: v.runId,
-        accepted_on: v.acceptedOn,
-        reason: v.reason,
-        note: v.note,
-        by: me,
-      });
-
-      return { run: started.run, url: started.url, changeId: v.changeId };
+      const started = await launcher.launchPromoteBaseline(req, asUser, checked.value);
+      return { run: started.runId, url: started.url, changeId: started.changeId };
     })
   );
 
@@ -714,11 +774,11 @@ export function registerDraftRoutes(app: Application, asUser: AsUser, env: KitEn
 
       // Strict OBO gate FIRST — never falls back to SP.
       await asUser(req, async () => {
-        await readCurrentUserObo();
-        await readRequiredInstallRecordObo();
+        await launcher.readCurrentUserObo();
+        await launcher.readRequiredInstallRecordObo();
       });
 
-      const draftJobId = await findDraftJobId();
+      const draftJobId = await launcher.findDraftJobId();
       const run = (await databricksRequest('GET', '/api/2.2/jobs/runs/get', { run_id: runId })) as Json;
       if (!isObj(run) || run.job_id !== draftJobId) {
         throw new DraftRefused(
