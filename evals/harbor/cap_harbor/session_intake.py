@@ -703,6 +703,57 @@ def _load_and_convert(
     return convert_session_review(_load_session_review(spark, session_review_table, source_session_id or ""))
 
 
+def _validate_table_name(table: str, label: str = "table") -> str:
+    if not isinstance(table, str) or not TABLE_NAME_RE.fullmatch(table):
+        raise ValueError(f"{label} must be a plain three-part identifier (<catalog>.<schema>.<table>), got {table!r}")
+    return table
+
+
+def register_example_row(spark: Any, table: str, row: dict[str, Any]) -> None:
+    """Insert one active `benchmark_examples` row into `table` using parameterized Spark SQL.
+
+    At intake time, `active=true`, `adopted_at=NULL`, `retention_expires_at=NULL`, `deleted_at=NULL`, and `deleted_by=NULL`
+    (the 30-day retention clock starts only when a derived benchmark is adopted). Never passes Python `None` in Spark SQL
+    `args` so Serverless Spark Connect does not reject untyped NULL bindings.
+    """
+    _validate_table_name(table)
+    if spark is None:
+        raise ValueError("spark is required to register a benchmark_examples row")
+
+    args: dict[str, Any] = {
+        "example_id": str(row["example_id"]),
+        "source_kind": str(row["source_kind"]),
+        "harness": str(row["harness"]),
+        "label": str(row["label"]),
+        "suite_goal": str(row.get("suite_goal") or ""),
+        "work_type": str(row.get("work_type") or ""),
+        "notes": str(row.get("notes") or ""),
+        "volume_path": str(row["volume_path"]),
+        "trajectory_sha256": str(row["trajectory_sha256"]),
+        "step_count": int(row["step_count"]),
+        "created_at": str(row["created_at"]),
+        "created_by": str(row.get("created_by") or ""),
+    }
+    if row.get("source_session_id") is not None:
+        sid_expr = ":source_session_id"
+        args["source_session_id"] = str(row["source_session_id"])
+    else:
+        sid_expr = "CAST(NULL AS STRING)"
+
+    spark.sql(
+        f"INSERT INTO {table} ("
+        "example_id, source_kind, source_session_id, harness, label, suite_goal, work_type, notes, "
+        "volume_path, trajectory_sha256, step_count, created_at, created_by, "
+        "adopted_at, retention_expires_at, active, deleted_at, deleted_by"
+        ") VALUES ("
+        f":example_id, :source_kind, {sid_expr}, :harness, :label, :suite_goal, :work_type, :notes, "
+        ":volume_path, :trajectory_sha256, CAST(:step_count AS BIGINT), CAST(:created_at AS TIMESTAMP), :created_by, "
+        "CAST(NULL AS TIMESTAMP), CAST(NULL AS TIMESTAMP), true, CAST(NULL AS TIMESTAMP), CAST(NULL AS STRING)"
+        ")",
+        args=args,
+    ).collect()
+
+
 def ingest_example(
     volume_root: Path,
     *,
@@ -715,19 +766,38 @@ def ingest_example(
     source_session_id: str | None = None,
     created_by: str = "",
     spark: Any = None,
+    table: str | None = None,
     turns_view: str | None = None,
     session_review_table: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Normalize and credential-redact one staged upload or named session into `<volume_root>/<example_id>/`, cleaning `_staging/<example_id>/`."""
+    """Normalize and credential-redact one staged upload or named session into `<volume_root>/<example_id>/`, optionally
+    registering the active row in `table` (`cap_evals.benchmark_examples`), and cleaning `_staging/<example_id>/`."""
     validate_example_id(example_id)
     if source_kind not in SOURCE_KINDS:
         raise ValueError(f"source_kind must be one of {SOURCE_KINDS}, got {source_kind!r}")
     if label not in LABELS:
         raise ValueError(f"label must be one of {LABELS}, got {label!r}")
+    if table is not None:
+        _validate_table_name(table)
+        if spark is None:
+            raise ValueError("spark is required when table is set for --ingest")
 
     stage = staging_dir(volume_root, example_id)
+    target = example_dir(volume_root, example_id)
     try:
+        if table is not None:
+            existing = spark.sql(
+                f"SELECT 1 FROM {table} WHERE example_id = :example_id AND active = true LIMIT 1",
+                args={"example_id": example_id},
+            ).collect()
+            if existing:
+                raise ValueError(f"active example {example_id!r} already exists in {table}")
+        if target.exists():
+            raise FileExistsError(
+                f"volume directory already exists for example {example_id!r} ({target}) with no active table row: "
+                "refusing to overwrite existing files; choose a fresh example_id"
+            )
         traj = _load_and_convert(
             stage, source_kind=source_kind, source_session_id=source_session_id,
             spark=spark, turns_view=turns_view, session_review_table=session_review_table,
@@ -745,6 +815,12 @@ def ingest_example(
             created_by=created_by,
             now=now,
         )
+        if table is not None:
+            try:
+                register_example_row(spark, table, row)
+            except Exception:
+                shutil.rmtree(target, ignore_errors=True)
+                raise
     finally:
         if stage.exists() and not stage.is_symlink():
             if stage.is_dir():
@@ -822,7 +898,11 @@ def purge_table_expired(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Enforce 30-day retention or ingest a staged benchmark session into benchmark_sessions.")
     p.add_argument("--volume", required=True, help="Volume root (/Volumes/<catalog>/cap_evals/benchmark_sessions)")
-    p.add_argument("--table", default="", help="Metadata table (<catalog>.cap_evals.benchmark_examples) for retention mode")
+    p.add_argument(
+        "--table",
+        default="",
+        help="Metadata table (<catalog>.cap_evals.benchmark_examples) for retention mode and --ingest row registration",
+    )
     p.add_argument("--dry-run", action="store_true", help="Print expired example_ids without deleting volume files or updating rows")
     p.add_argument("--ingest", action="store_true", help="Normalize and credential-redact one staged upload or named session")
     p.add_argument("--example-id", default="")
@@ -844,7 +924,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if a.ingest:
         spark = None
-        if a.source_kind in ("agent_turns", "session_review"):
+        if a.source_kind in ("agent_turns", "session_review") or a.table:
             from pyspark.sql import SparkSession
 
             spark = SparkSession.builder.getOrCreate()
@@ -860,6 +940,7 @@ def main(argv: list[str] | None = None) -> None:
             source_session_id=a.source_session_id or None,
             created_by=a.created_by,
             spark=spark,
+            table=a.table or None,
             turns_view=a.turns_view or None,
             session_review_table=a.session_review_table or None,
         )

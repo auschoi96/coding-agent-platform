@@ -849,8 +849,8 @@ resources:
       description: >-
         On-demand session normalizer and credential redactor for benchmark examples (S6a, evals/harbor/cap_harbor/session_intake.py --ingest).
         Converts one staged upload or explicitly named session into a credential-redacted ATIF-v1.7 trajectory under
-        /Volumes/<catalog>/cap_evals/benchmark_sessions/<example_id>/ and deletes _staging/<example_id>/ immediately. No Sandbox, no
-        trial_secret, and zero model tokens.
+        /Volumes/<catalog>/cap_evals/benchmark_sessions/<example_id>/, registers the active row in <catalog>.cap_evals.benchmark_examples,
+        and deletes _staging/<example_id>/ immediately. No Sandbox, no trial_secret, and zero model tokens.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 2
@@ -890,6 +890,7 @@ resources:
               - evals/harbor/cap_harbor/session_intake.py
               - --ingest
               - --volume=/Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --table=${var.catalog}.cap_evals.benchmark_examples
               - --example-id={{job.parameters.example_id}}
               - --source-kind={{job.parameters.source_kind}}
               - --label={{job.parameters.label}}

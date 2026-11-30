@@ -789,9 +789,26 @@ def test_cap_benchmark_retention_job_is_standalone_daily_and_always_unpaused():
 # ---- S6a: --ingest mode, stale _staging sweep, and per-Job permissions ----
 
 class _FakeIngestSpark:
-    def __init__(self, turns: list[dict] | None = None, reviews: list[dict] | None = None):
+    """In-memory Spark fake supporting agent_turns, session_review, and benchmark_examples SELECT/INSERT.
+
+    Parses INSERT INTO column lists and VALUES expressions lazily inside `.collect()` so omitting `.collect()`,
+    dropping a column, or passing Python `None` in Spark Connect `args` fails tests genuinely.
+    """
+
+    def __init__(
+        self,
+        turns: list[dict] | None = None,
+        reviews: list[dict] | None = None,
+        *,
+        examples_table: str = "cat.cap_evals.benchmark_examples",
+        examples: list[dict] | None = None,
+        fail_insert: bool = False,
+    ):
         self.turns = list(turns or [])
         self.reviews = list(reviews or [])
+        self.examples_table = examples_table
+        self.examples: list[dict] = [dict(r) for r in (examples or [])]
+        self.fail_insert = fail_insert
         self.queries: list[tuple[str, dict]] = []
         self.conf_calls: list[tuple[str, str]] = []
         self.conf = type("Conf", (), {"set": lambda _s, k, v: self.conf_calls.append((k, v))})()
@@ -808,6 +825,48 @@ class _FakeIngestSpark:
             assert "WHERE get_json_object(inputs, '$.session_id') = :sid" in query
             matched = [_FakeRow({"inputs": json.dumps(r["inputs"])}) for r in self.reviews if r["inputs"].get("session_id") == sid]
             return type("Res", (), {"collect": lambda _s: matched[:1]})()
+        if query.startswith(f"SELECT 1 FROM {self.examples_table} "):
+            assert "WHERE example_id = :example_id AND active = true" in query
+            eid = params["example_id"]
+            matched = [_FakeRow({"1": 1}) for r in self.examples if r.get("example_id") == eid and r.get("active") is True]
+            return type("Res", (), {"collect": lambda _s: matched[:1]})()
+        if query.startswith(f"INSERT INTO {self.examples_table} "):
+            # Serverless Spark Connect rejects untyped Python None values in named SQL args.
+            for k, v in params.items():
+                assert v is not None, f"Spark SQL arg {k!r} must not be None (use CAST(NULL AS ...))"
+            m = re.match(r"^INSERT INTO\s+\S+\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)$", query)
+            assert m, f"Unparseable INSERT SQL: {query}"
+            cols = [c.strip() for c in m.group(1).split(",")]
+            exprs = [e.strip() for e in m.group(2).split(",")]
+            assert len(cols) == len(exprs), f"Column/value count mismatch: {len(cols)} vs {len(exprs)}"
+
+            def _exec_insert() -> list:
+                if self.fail_insert:
+                    raise RuntimeError("transient Delta INSERT error")
+                row: dict[str, object] = {}
+                for col, expr in zip(cols, exprs, strict=True):
+                    if expr in ("CAST(NULL AS TIMESTAMP)", "CAST(NULL AS STRING)", "NULL"):
+                        row[col] = None
+                    elif expr == "true":
+                        row[col] = True
+                    elif expr == "false":
+                        row[col] = False
+                    elif expr.startswith("CAST(:") and expr.endswith(" AS TIMESTAMP)"):
+                        key = expr[len("CAST(:"):-len(" AS TIMESTAMP)")]
+                        dt = si._parse_dt(params[key])
+                        assert dt is not None
+                        row[col] = dt.isoformat()
+                    elif expr.startswith("CAST(:") and expr.endswith(" AS BIGINT)"):
+                        key = expr[len("CAST(:"):-len(" AS BIGINT)")]
+                        row[col] = int(params[key])
+                    elif expr.startswith(":"):
+                        row[col] = params[expr[1:]]
+                    else:
+                        raise AssertionError(f"Unsupported INSERT value expression for {col}: {expr}")
+                self.examples.append(row)
+                return []
+
+            return type("Res", (), {"collect": lambda _s: _exec_insert()})()
         raise AssertionError(f"Unexpected ingest SQL: {query}")
 
 
@@ -1065,6 +1124,7 @@ def test_s6a_benchmark_jobs_and_terraform_group_permissions_contract():
     parsed = si.build_parser().parse_args(params[1:])
     assert parsed.ingest is True
     assert parsed.volume == "/Volumes/${var.catalog}/cap_evals/benchmark_sessions"
+    assert parsed.table == "${var.catalog}.cap_evals.benchmark_examples"
     assert parsed.turns_view == "${var.catalog}.cap_traces.agent_turns"
     assert parsed.session_review_table == "${var.catalog}.cap_evals.session_review"
     declared_params = {p["name"] for p in intake["parameters"]}
@@ -1107,3 +1167,128 @@ def test_session_intake_ingest_wheel_dispatch_without_evals_harbor_on_sys_path(t
     summary = json.loads(capsys.readouterr().out)
     assert summary["example_id"] == "ex-wheel-ingest" and not stage.exists()
     assert (vol / "ex-wheel-ingest" / "trajectory.json").is_file()
+
+
+def test_ingest_example_registers_active_row_in_benchmark_examples_and_rolls_back_on_sql_error(tmp_path, monkeypatch, capsys):
+    """`--ingest --table` inserts one active row matching Terraform's 18 columns with `created_by` set, NULL adoption/retention, and rollback on SQL failure."""
+    import sys
+    import types
+
+    vol = tmp_path / "benchmark_sessions"
+    table = "cat.cap_evals.benchmark_examples"
+    stage = vol / "_staging" / "ex-reg-01"
+    _write_jsonl(stage / "session.jsonl", _synthetic_claude_events())
+
+    spark = _FakeIngestSpark(examples_table=table)
+    fake_sql = types.ModuleType("pyspark.sql")
+    fake_sql.SparkSession = types.SimpleNamespace(builder=types.SimpleNamespace(getOrCreate=lambda: spark))
+    monkeypatch.setitem(sys.modules, "pyspark", types.ModuleType("pyspark"))
+    monkeypatch.setitem(sys.modules, "pyspark.sql", fake_sql)
+
+    si.main([
+        "--ingest",
+        f"--volume={vol}",
+        f"--table={table}",
+        "--example-id=ex-reg-01",
+        "--source-kind=claude_code",
+        "--label=good",
+        "--work-type=bug-fix",
+        "--suite-goal=Catch median regressions",
+        f"--notes=Synthetic upload with {FAKE_DAPI}",
+        "--created-by=admin@example.invalid",
+    ])
+    stdout = capsys.readouterr().out
+    summary = json.loads(stdout)
+    assert summary["example_id"] == "ex-reg-01" and summary["step_count"] == 3
+    assert FAKE_DAPI not in stdout and "Synthetic upload" not in stdout
+    assert spark.conf_calls == [("spark.sql.session.timeZone", "UTC")]
+    assert not stage.exists() and (vol / "ex-reg-01" / "trajectory.json").is_file()
+
+    # Exact 1 active row inserted matching Terraform's 18 columns and metadata.json.
+    assert len(spark.examples) == 1
+    row = spark.examples[0]
+    tf = (REPO_ROOT / "infra" / "terraform" / "workspace" / "eval_results.tf").read_text(encoding="utf-8")
+    tf_cols = re.findall(r'column\s*\{\s*name\s*=\s*"([^"]+)"', tf[tf.index('resource "databricks_sql_table" "benchmark_examples"'):])
+    assert list(row.keys()) == tf_cols
+    meta = json.loads((vol / "ex-reg-01" / "metadata.json").read_text(encoding="utf-8"))
+    assert row == meta
+    assert row["example_id"] == "ex-reg-01"
+    assert row["active"] is True
+    assert row["created_by"] == "admin@example.invalid"
+    assert row["adopted_at"] is None
+    assert row["retention_expires_at"] is None
+    assert row["deleted_at"] is None
+    assert row["deleted_by"] is None
+    assert row["step_count"] == 3
+    assert row["trajectory_sha256"] == summary["trajectory_sha256"]
+    assert FAKE_DAPI not in row["notes"] and "<redacted>" in row["notes"]
+
+    # Nullable source_session_id (None) uses CAST(NULL AS STRING) without putting None in Spark SQL args.
+    si.register_example_row(spark, table, {**row, "example_id": "ex-null-sid", "source_session_id": None})
+    assert spark.examples[-1]["example_id"] == "ex-null-sid"
+    assert spark.examples[-1]["source_session_id"] is None
+
+    # Duplicate active example_id is refused BEFORE creating volume files, and staging is still cleaned up.
+    dup_stage = vol / "_staging" / "ex-reg-01"
+    _write_jsonl(dup_stage / "session.jsonl", _synthetic_claude_events())
+    with pytest.raises(ValueError, match="already exists"):
+        si.ingest_example(
+            vol,
+            example_id="ex-reg-01",
+            source_kind="claude_code",
+            label="good",
+            created_by="admin@example.invalid",
+            spark=spark,
+            table=table,
+        )
+    assert not dup_stage.exists()
+    assert len(spark.examples) == 2
+
+    # Invalid table name or missing spark is refused BEFORE touching disk.
+    bad_stage = vol / "_staging" / "ex-bad-table"
+    _write_jsonl(bad_stage / "session.jsonl", _synthetic_claude_events())
+    with pytest.raises(ValueError, match="plain three-part identifier"):
+        si.ingest_example(vol, example_id="ex-bad-table", source_kind="claude_code", label="good", spark=spark, table="a.b; DROP TABLE x")
+    with pytest.raises(ValueError, match="spark is required"):
+        si.ingest_example(vol, example_id="ex-bad-table", source_kind="claude_code", label="good", spark=None, table=table)
+    assert not (vol / "ex-bad-table").exists()
+
+    # Transient Delta INSERT failure rolls back `<volume_root>/<example_id>/` and deletes `_staging/<example_id>/`.
+    fail_spark = _FakeIngestSpark(examples_table=table, fail_insert=True)
+    rb_stage = vol / "_staging" / "ex-rollback"
+    _write_jsonl(rb_stage / "session.jsonl", _synthetic_claude_events())
+    with pytest.raises(RuntimeError, match="transient Delta INSERT"):
+        si.ingest_example(
+            vol,
+            example_id="ex-rollback",
+            source_kind="claude_code",
+            label="good",
+            created_by="admin@example.invalid",
+            spark=fail_spark,
+            table=table,
+        )
+    assert not (vol / "ex-rollback").exists(), "volume dir must be removed when Delta registration fails"
+    assert not rb_stage.exists()
+    assert fail_spark.examples == []
+
+    # Pre-existing orphan volume directory (no row in benchmark_examples, e.g. s6b_proof_syn_01 from Release G) is
+    # refused with a clear message, never overwritten or deleted by rollback, inserts 0 rows, and cleans _staging/.
+    orphan_dir = vol / "ex-orphan-on-disk"
+    orphan_dir.mkdir(parents=True)
+    (orphan_dir / "trajectory.json").write_text('{"sentinel": "keep-untouched"}\n', encoding="utf-8")
+    orphan_stage = vol / "_staging" / "ex-orphan-on-disk"
+    _write_jsonl(orphan_stage / "session.jsonl", _synthetic_claude_events())
+    orphan_spark = _FakeIngestSpark(examples_table=table)
+    with pytest.raises(FileExistsError, match="refusing to overwrite"):
+        si.ingest_example(
+            vol,
+            example_id="ex-orphan-on-disk",
+            source_kind="claude_code",
+            label="good",
+            created_by="admin@example.invalid",
+            spark=orphan_spark,
+            table=table,
+        )
+    assert (orphan_dir / "trajectory.json").read_text(encoding="utf-8") == '{"sentinel": "keep-untouched"}\n'
+    assert orphan_spark.examples == []
+    assert not orphan_stage.exists()
