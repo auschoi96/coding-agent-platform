@@ -3459,3 +3459,131 @@ the code, and not exercised in the workspace:
 - `s6b_proof_syn_01` in `benchmark_sessions` (its two files): synthetic, harmless, left on purpose with no hand-written row and no delete.
   Retention won't remove it (no row), and it's re-uploaded after release H.
 - `cap_ops/changes/g-up` was deleted, read back as gone.
+
+## Release H: the registry row, the upload's 403 text, the first upgrade approved and applied from the page, and a preview flip the envelope guard caught, on harness-sandbox-test (2026-11-30; the owner's plan, Austin's notebook runs and clicks)
+**Claim, as it runs:** the install moves from G to main after #295, #296 and #297 as an upgrade alone, planned in the notebook and then
+approved and applied by Austin from cap-admin's Change sets page (the first upgrade done that way; release E's pages covered same-release
+changes only). Then one upload from the Benchmarks page registers its example in `cap_evals.benchmark_examples`, which G showed nothing
+inserted, and the page's list and the generate gate see it. No model tokens: "Start generation" was never clicked. Scripts
+`~/.cap-dev/tmp/m17/release-h/rh.sh` (release G's, with a stricter `upload` check) and `~/.cap-dev/tmp/m17/evals-perms/validate.sh`.
+
+**The result, in one line:** everything passed, **but the first apply was refused live**: between the plan and the apply, two Unity Gateway
+previews turned off, Terraform's plan gained a create outside the approved envelope, and cap-deploy's guard stopped before writing anything
+in that stage. After Austin turned both previews back on, the same approval applied cleanly.
+
+### Before staging
+1. **The commit:** `f2fcfb3ec555aff86a4903a6f264fb204eeecd43`, main after #295 (`b728188`, G's evidence), #296 (`bacccb5`, the intake registers
+   its example) and #297 (`f2fcfb3`, the 403 classification and logging, plus tests of the examples list and the generate gate).
+   `git diff --stat 63eed5b f2fcfb3` lists six files and nothing else: `bundles/admin/app/server/benchmarks.ts` and `benchmarks.test.ts`,
+   `bundles/evals/resources/jobs.yml` (the intake Job's description and one argument, `--table=<catalog>.cap_evals.benchmark_examples`),
+   `docs/evidence/m17-cap-deploy.md` (+139), `evals/harbor/cap_harbor/session_intake.py` and `evals/harbor/tests/test_session_intake.py`;
+   720 insertions and 51 deletions.
+2. **`bundle validate --strict -t kit`, all four bundles,** in a clean detached worktree at that commit, as the admin, with this install's
+   prod inputs and a scratch `kit_folder`: core, admin and telemetry 0 warnings (rc 0); evals the scratch folder's own ACL warning
+   alone (rc 1 under strict). The scratch folder was deleted and read back as gone.
+
+### Part 1: staging, and the plan in the notebook
+1. **stage:** 1084 files, MANIFEST SHA-256 and anchor `b4f4f85f9d6883e4da01ff78e127140206027ccf7cd8cd4c5314ae5021a4fe43`, zip SHA-256
+   `fba7b3b35f3c…d2930b` (20,689,640 bytes). Austin ran it from his own terminal after a first attempt failed on a full disk (it left
+   no partial worktree; about 22 GB were free after clearing). The staged zip is byte-identical to the local build, and the imported notebook is
+   identical to the release's `ops/bootstrap.py`. `state before`: OK (finished on G `06b0b611933d`, inputs `fc9f19d69983`, last change
+   `g-up`, pinned, the Job on G, no `EXTERNAL_USE_SCHEMA` holder).
+2. **A mistake the notebook made harmless:** the first `prepare` ran with the `mode` widget still on `check`, which only reads: both `store`
+   rows read TODO and nothing was stored. Re-run with `mode` = `prepare`: both `store` rows DONE (the zip; the ops wheel, RECORD
+   `e009f37da84d…14b6ab`), no TODO, FIX or STOP.
+3. **`h-up`,** drafted by H's own `changes.py` as an upgrade alone: files `[]`, base `(06b0b611…, fc9f19d6…)`, tree `(b4f4f85f…, fc9f19d6…)`.
+4. **`approve`, no word:** the Job reset to H; `deploy job access` OK (the owner and cap-admin's `CAN_MANAGE_RUN`). Plan run
+   `474274278836198`, SUCCESS in 57 s, ended 2026-11-30T04:16:31Z.
+   - **The envelope** `545af16cbca461d6c5133c139af0df2774ad4f3da28fb289efa7ab38a94e9418`: 9 changes, all `update resources.jobs.*` in evals
+     (`cap_benchmark_generate`, `cap_benchmark_intake`, `cap_benchmark_retention`, `cap_evals_on_change`, `cap_harbor_codex`,
+     `cap_harbor_regression`, `cap_harbor_terminus`, `cap_record_trials`, `cap_session_review`). core, admin, Terraform (110 unchanged)
+     and telemetry: 0. **admin read 0, not the 1 the design allowed:** the app resource's own config didn't change, since only server code
+     did and no scope. The upgrade still uploads every bundle's files, and `admin_code` deploys the new app code last.
+   - **The card:** approvable, upgrade, no problems, the admin as the one approver, 24 h. No replace, no revoke, no grant, no access row.
+   - **The page's status before the reset: not observed.** Its text comes from the code, not from Austin's screen: an "upgrade" status
+     with every button off, reading "an upgrade to release `b4f4f85f9d68`, and cap-deploy-<env> runs release `06b0b611933d`: plan it in
+     the notebook (approve, with no word) … then approve and apply it here" (`change-binding.ts:324-329`).
+5. **A hold:** the owner held H for a plan change (the message reached this session at 04:22Z) and lifted it at 04:55Z. Read back at 04:55Z, nothing had moved: the
+   record on G, the Job on H, no `h-up` approval row, no active run.
+
+### Part 2: approve and apply from the Change sets page
+1. **Approve:** on `h-up`'s page Austin pressed "Approve envelope" (I had asked him to check the envelope prefix `545af16cbca4` and the
+   nine evals updates first; he didn't report what he saw). The page read "Approved by <the admin> (you) just now; it counts until 2026-12-01 04:56Z", with the one-approver note
+   ("You're the approvers group's only member, so no second person reviewed this plan"). **The approval row,** version 10: note "plan run
+   474274278836198, approved in the command center", and its Delta history commit is a **WRITE by the admin**.
+2. **The first Apply was refused,** run `269975497868717`, 04:57:17Z to 04:58:49Z, RUN_EXECUTION_ERROR. Its checks passed (`job_run`,
+   `approved_plan` 0/0/0/0/9, `external_use`, `approval` v10); core and admin uploaded their files and re-planned all skip. At Terraform it
+   printed "Plan: 1 to add" with 109 unchanged: **`create restful_resource.coding_agent_config`**. The guard stopped the run: "terraform: the
+   plan goes beyond the approved envelope: create restful_resource.coding_agent_config. Nothing in this stage was written: plan the change
+   again, and approve that plan". Not reached: telemetry, evals, `inputs`, the record and `admin_code`. **What the page showed Austin for
+   the failed run (its status word and text) wasn't recorded.** That apply's Terraform plan ran about 42 minutes after the approved plan
+   ended (04:16:31Z).
+3. **The cause, as far as it was read** (all read only):
+   - The coding-agent config API answered every read with "Coding agent configuration requires the Unity Gateway Managed Configuration
+     preview; ask your workspace administrator to enroll this workspace", so the `restful` provider saw the resource as missing.
+   - At 05:00Z `unity_gateway_managed_config` and `unity_ai_gateway_service_policies` read **effective false with no explicit value**.
+     `governed_vibe_coding`, `agent_monitoring` and `genie_uc_skills` were explicit true; `ai_gateway_ga_ws` (GA) was unset and effective
+     true, and stayed so. The notebook's pre-flight 2 had read all six on at H's `prepare` and at the no-word `approve` (04:16Z). So the two
+     Beta previews, which had no explicit value, read effective false by 05:00Z after reading true at 04:16Z; why is unknown.
+   - **The audit shows one account-level change in that window:** `system.access.audit`, this account, `setSetting`, `ai_gateway_v2_preview`
+     with value `{"enabled": false}`, scope `account`, status 200, at **04:38:41.872Z**, by a person (not looked up). Earlier account events
+     since 11-28 are `govhub_security` and `account_gov_hub`. **That the account change caused the flip is not proven;** it fits the timing
+     and the two Beta previews' behaviour, and nothing else changed in the window.
+4. **The recovery:** Austin turned both previews on at workspace level, which the audit shows as `setSetting` events at **05:03:52Z**
+   (`unity_gateway_managed_config`) and **05:05:38Z** (`unity_ai_gateway_service_policies`). A 30-second watch first saw the config API
+   readable at 05:05:44Z. Read back at 05:06:04Z: both explicit true and effective true; the API answers with 1 config (`spec_version` 1).
+   **No account-level event follows the 04:38Z one** (the audit was current to 05:24Z), so the account value may still be off: an explicit
+   workspace value held without it. Approval v10 was unused and in date.
+5. **The second Apply** (the same approval, from the page), run `382228240675197`, 05:08:25Z, SUCCESS in 127 s. Checks: `job_run`,
+   `approved_plan` 0/0/0/0/9, `external_use`, `approval` v10. core, admin and telemetry uploaded files and re-planned all skip; Terraform
+   planned "No changes" (110 unchanged), applied "nothing to create", and its final plan said "No changes"; evals deployed 9 updates and
+   re-planned all skip (30). `inputs` reused `fc9f19d6…` (`written: false`), the record moved to H (`applied_change: h-up`), and
+   `admin_code` SUCCEEDED (`admin_code_at` 2026-11-30T05:10:27Z); cap-admin's deployment SUCCEEDED at 05:09:48Z from the bundle path, with
+   its scopes unchanged.
+6. **After:** `state upgraded` OK (on H, inputs kept, pinned, no `EXTERNAL_USE_SCHEMA` holder); `state runs` OK (the Job's direct ACL exactly
+   the owner's `IS_OWNER` and cap-admin's `CAN_MANAGE_RUN`); `grants` OK, identical to G's read-back; **the re-plan,** run
+   `1101055418076670`: core 21 skip, admin 2, Terraform "No changes" (110), telemetry 8, evals 30, so no change anywhere.
+
+### Part 3: the registry row, the list and the generate gate (agy's synthetic file `s6b_proof_syn_02.jsonl`, the same 1,199 bytes as G's)
+Austin uploaded the file from the Benchmarks page as `s6b_proof_syn_02` (label `good`, work type `bug-fix`) and the page
+reported success. No 403 or other refusal was reported this time.
+- **The intake run** `435935442051905`: SUCCESS in 236 s, `created_by` the admin.
+- **The registry:** `cap_evals.benchmark_examples` holds **exactly one row** for the id, `active` true, `source_kind` `claude_code`,
+  `harness` `claude-code`, label `good`, work type `bug-fix`, `step_count` 3, `trajectory_sha256`
+  `266f8d2930150cb2125aa470d789dbc205ff8f922413ef92326a5ab671f98bb8`, `created_by` the admin, `created_at` 2026-11-30T05:21:26.676Z;
+  `adopted_at`, `retention_expires_at`, `deleted_at` and `deleted_by` all null.
+- **The volume:** `s6b_proof_syn_02/` holds `trajectory.json` (1,691 bytes) and `metadata.json` (737 bytes); `_staging/` is empty. The
+  file's SHA-256 equals the row's and agy's expected value; 3 steps; 3 `<redacted>` markers; **neither fake token is in either file**
+  (the Job's logs weren't searched). G's `s6b_proof_syn_01/` is untouched.
+- **The list:** Austin confirmed Step 1's "Use existing example" tab shows what the proof steps expected (his words: "yes I see what's
+  expected"); I didn't see the screen, so the fields on it aren't recorded.
+- **The generate gate, one probe** (the owner's condition: one request, a wrong digest, no Start generation): from the signed-in page's
+  console, `POST /api/cc/benchmarks/generate` with `confirmed: true`, `previewDigest` 64 zeros and `exampleIds` the new id. **HTTP 409**, body
+  keys `error`, `preview`, `previewDigest`, error "cost preview changed (unknown): review and re-confirm the refreshed preview before
+  starting generation", no `run` key. In the route (`server/benchmarks.ts:698-741`) the 409 comes after `assertCanReadActiveExamples` as
+  the person (a 404 if the id isn't an active row) and before `findJobId` and `runNow`, so the gate admitted the id and nothing started.
+  `cap-benchmark-generate` has 0 runs, before (01:54Z) and after (05:34Z).
+- **The cost panel read "unknown":** expected. It reads `prices.yaml` from `releases/config/<env>/…`, which never holds it (a fix for
+  release I), and the workspace has no usage history for the model. Start generation was not clicked.
+- **The 403 text of #297 wasn't provoked:** it can't be on purpose, so its new classification and logging stay unproven by a live run.
+
+### What the proof shows
+- **The upgrade, approved and applied from the page:** the approval is the person's (a WRITE by the admin in the table's history), apply
+  held every stage to the envelope, and the record, inputs and `admin_code` followed. The Job's access list stayed the owner plus
+  cap-admin's run rights throughout.
+- **The guard, live:** an apply on a 42-minute-old approved plan, with the world changed under it, wrote nothing in the stage that
+  changed, and said what to do.
+- **S6b's registry:** the intake registers its example, the list and the generate gate see it, and the row's fields are as designed.
+- **Not shown:** the page's status words for the refused run, and the pre-reset "upgrade" status; why the account setting changed, and its
+  value now (no read of it; no later audit event); the new 403 message; the Job's logs free of the fake tokens; generation itself and its
+  cost; retention (the row has no `retention_expires_at`, which starts at adoption).
+- **Found, for later design:** a workspace preview with no explicit value follows the account's default, and pre-flight 2 reads the
+  effective value, so a flip shows only at apply. Explicit workspace values held through the account change.
+
+### What stays
+- Approval row version 10 (append-only).
+- H's stored release in `cap_ops/releases/`, the Job on H, and the install's inputs unchanged (`fc9f19d6…`).
+- Both previews set explicitly true at workspace level; `ai_gateway_ga_ws` left unset on purpose.
+- `s6b_proof_syn_02` (two files, an active row) and `s6b_proof_syn_01` (two files, no row): synthetic and harmless. Neither has a retention
+  date, so retention won't remove them; deleting them is a person's call.
+- `cap_ops/changes/h-up` was deleted, read back as gone.
