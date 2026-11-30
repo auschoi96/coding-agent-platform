@@ -944,7 +944,8 @@ model change.
   you keep it, then delete the old one: `databricks service-principal-secrets-proxy delete <SP id> <secret id>`. For `cap-trial`, its
   owner (you, from step 1) replaces the value in place, so the grants stay: step 1's mint pipe, ending in `databricks secrets-uc
   update-secret $KIT_CATALOG.cap_secrets.cap_trial_oauth value --json @/dev/stdin` in place of `create-secret`. Then, once no eval run is
-  running, delete the old SP secret: a running Job keeps using the value it read at its start.
+  running, delete the old SP secret: a running Job keeps using the value it read at its start. Per secret, with where its expiry shows
+  and how to check it took: the admin playbook's [Rotating secrets](admin-playbook.md#rotating-secrets).
 - **Record each secret's expiry** for the admin command center, in your own terminal (step 2 put you in `secret_recorders`, which
   gives `MODIFY` on this one table): after step 4 for the secrets from step 1, and after every mint or rotation. Step 1's `list` command prints each secret's `id`
   and `expire_time`; for each one, with the SP's name and application ID:

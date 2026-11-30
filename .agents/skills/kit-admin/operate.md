@@ -160,7 +160,10 @@ something else minted a secret: flag it at once), put the new secret where the o
 DATABRICKS_CLIENT_SECRET` or `CAP_PROBE_CLIENT_SECRET`, the MDM policy), check that the thing using it still works (a CI run, a probe, an
 MDM run), and only then delete the old one (`databricks service-principal-secrets-proxy delete <SP id> <secret id>`). After the mint,
 prepare the new secret's expiry record (quickstart section 9's `INSERT`). The admin runs it, or you do after a yes: it holds only the
-ID and the date. You can run the expiry listing and the check; the rest is the admin's.
+ID and the date. You can run the expiry listing and the check; the rest is the admin's. Per secret, the steps, where its expiry shows
+and how to check it took: `docs/admin-playbook.md`, Rotating secrets. On a workspace-first install, cap-trial's secret rotates by deleting
+the Unity Catalog secret and running the recovery notebook's `prepare`, never by `update-secret`: the notebook's comment on it names the
+SP secret it minted.
 
 ## When something breaks
 Playbook section 8, plus what to check first:
