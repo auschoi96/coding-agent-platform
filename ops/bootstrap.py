@@ -1,67 +1,51 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # Coding-agent platform kit: bootstrap
+# MAGIC # Coding-agent platform kit: the admin steps
 # MAGIC
-# MAGIC Run this as a workspace admin, on serverless. Import it from the kit release you downloaded from the release page: it's
-# MAGIC `ops/bootstrap.py` in `cap-kit-<sha12>.zip`.
+# MAGIC This notebook does only the steps that need a workspace, metastore or account admin: the kit's service principals and their
+# MAGIC access, its release store, and the Job that deploys it. Everything else is in the **cap-admin** app. Run it as a workspace admin,
+# MAGIC on serverless. Import it from the release you downloaded (`ops/bootstrap.py` in `cap-kit-<sha12>.zip`), each release to its own
+# MAGIC path, `cap-bootstrap-<sha12>`.
 # MAGIC
-# MAGIC 0. **Run all** once. The widgets appear at the top, with **mode** `check`, which only reads. Importing a new release's notebook
-# MAGIC    over this one resets them: type them again.
-# MAGIC 1. Run it with **mode** `prepare`. It creates the volumes `<catalog>.cap_ops.releases`, which only you write to, and `inputs` and
-# MAGIC    `changes` for change sets (cap-ci writes `inputs` when it applies one).
-# MAGIC 2. Upload the release zip to that volume: Catalog Explorer, the volume, **Upload to this volume**.
-# MAGIC 3. Type the release's **anchor** and run `prepare` again. The anchor is the SHA-256 in `cap-kit-<sha12>.manifest.sha256` on the
-# MAGIC    release page: type it from there, never from anything this notebook shows. The notebook checks the zip against it, then stores
-# MAGIC    the checked copy, with cap-deploy's wheel built from it, in `releases/<anchor>/`.
+# MAGIC - **First install:** set **mode** to `install` and Run all. It makes the volume `<catalog>.cap_ops.releases`, which only you write,
+# MAGIC   and asks for the release. Upload the release zip there (Catalog Explorer, the volume, **Upload to this volume**), paste its anchor
+# MAGIC   in **release**, type **warehouse** and **trace_table**, and Run all again.
+# MAGIC - **Upgrade:** paste the new release's anchor in **release**, set **mode** to `upgrade`, Run all, then approve and apply in cap-admin.
+# MAGIC - **Not sure:** leave **mode** on `check` and Run all. It changes nothing and says which of these you need.
+# MAGIC - **Anything else** (an install that stopped partway, a removal, the fallbacks for approve and apply): a row names it, in the
+# MAGIC   recovery notebook, `ops/recovery.py` from the same release.
 # MAGIC
-# MAGIC With the release checked, the notebook runs the pre-flight checks of the release's `docs/prerequisites.md` (it only reads), and
-# MAGIC shows the doc's own words for each answer that isn't good.
+# MAGIC The output starts with three lines: the status, the next step and a link. Below them come the rows that need you, then every row.
 # MAGIC
-# MAGIC `prepare` then makes what the kit's deployer needs before its first run. It deploys nothing.
-# MAGIC - **The kit's service principals:** `cap-ci`, `cap-probe`, `cap-eval` and `cap-trial`, recorded in
-# MAGIC   `releases/config/<env>/identities.json`. An existing one this notebook didn't create stops the run, until you type its
-# MAGIC   application ID into **adopt**.
-# MAGIC - **cap-ci's access:**
-# MAGIC   - cap-ci joins the workspace `admins` group;
-# MAGIC   - you get `servicePrincipal.user` on cap-ci, so you can start runs as cap-ci;
-# MAGIC   - cap-ci gets `servicePrincipal.manager` on cap-eval, whose rule set Terraform takes over;
-# MAGIC   - cap-ci gets its grants on the catalog, read access to the `releases` and `changes` volumes, and read and write on `inputs`.
-# MAGIC - **`<catalog>.cap_secrets`:** it holds cap-trial's OAuth secret, minted straight into it and shown nowhere, which cap-eval can read.
-# MAGIC - **The approvers group:** the account group `cap-approvers-<workspace_id>-<env>`, with you as its first direct member. Its direct
-# MAGIC   members approve this environment's change sets (PR-2b). Unity Catalog grants nothing to a workspace-local group, so it's an
-# MAGIC   account group, made through this workspace; you get Manage on it, and only you, its other managers and account admins change who's
-# MAGIC   in it. If your account doesn't let workspace admins make account groups, an account admin makes it (that exact name), empty, with
-# MAGIC   Manage for you only; type its ID into **adopt**. Approval is single-person for now: whoever drafts a change can approve it.
-# MAGIC - **The grants a metastore admin makes** (quickstart step 1), each only if it's missing: cap-ci reads `system.ai_gateway`,
-# MAGIC   `system.billing` and the trace table you type in **trace_table**, and you read `system.lakeflow`. A grant you can't make is shown
-# MAGIC   with the command for whoever can. A trace table in another catalog waits for **confirm**: the kit's views copy its prompts and
-# MAGIC   replies (this workspace's requests only) into views others read.
-# MAGIC - **confirm** takes the word prepare shows you, such as `accept 1a2b3c4d5e6f for prod`, which names what it accepts: the release,
-# MAGIC   the environment and a trace table outside the kit's catalog. Widgets keep their values between runs, so a `yes`, or a word
-# MAGIC   for another release or table, accepts nothing.
-# MAGIC - **The environment's inputs** in `releases/config/<env>/`, which cap-deploy takes with `--config`.
+# MAGIC **Why each step is here and not in the app:**
+# MAGIC - The kit's service principals, cap-ci in `admins`, your run-as on cap-ci and cap-trial's secret need a workspace admin before
+# MAGIC   cap-ci exists, and an app can't hold the scopes they need.
+# MAGIC - The approvers group is an account group, made through this workspace.
+# MAGIC - Grants on `system.ai_gateway`, `system.billing` and the trace table need a metastore admin, and the kit never manages grants on
+# MAGIC   what it doesn't own.
+# MAGIC - The release store, `<catalog>.cap_ops`, is yours alone: the anchor you type vouches for everything cap-ci runs, so nothing the
+# MAGIC   kit deploys can write it.
+# MAGIC - The Job `cap-deploy-<env>`, run as cap-ci, is yours to own, so the app can only start its plans and applies.
 # MAGIC
-# MAGIC **env** names the environment (default `prod`). **account** is needed only if the notebook asks: the workspace usually says its own.
+# MAGIC **The widgets:**
+# MAGIC - **mode:** `check` (reads only), `install` or `upgrade`.
+# MAGIC - **release:** the anchor (the SHA-256 in `cap-kit-<sha12>.manifest.sha256` on the release page). Type it from there, never from
+# MAGIC   anything this notebook shows.
+# MAGIC - **catalog:** where the kit lives (default: the metastore's default catalog).
+# MAGIC - **env:** the environment's name (default `prod`).
+# MAGIC - **warehouse** and **trace_table:** typed for a first install, never guessed, then read from the environment's `kit.yaml`.
+# MAGIC - **confirm:** the word a stop asks for, such as `accept 1a2b3c4d5e6f for prod`, naming what it accepts. A `yes`, or a word for
+# MAGIC   another release, accepts nothing.
 # MAGIC
-# MAGIC The default mode, `check`, only reads. It says what's there and what `prepare` would do.
+# MAGIC **What install makes, and stops on:**
+# MAGIC - It first checks the release against the anchor, then runs the release's pre-flight checks (`docs/prerequisites.md`).
+# MAGIC - Then it makes the kit's four service principals (cap-ci, cap-probe, cap-eval, cap-trial), their access, cap-trial's secret, the
+# MAGIC   approvers group (you its first member) and the environment's inputs.
+# MAGIC - It stops for the confirm word wherever the config would change or a trace table sits in another catalog.
+# MAGIC - Only when every check passes does it make `cap-deploy-<env>` and start its first run, watching it to the end.
 # MAGIC
-# MAGIC Once `prepare` has made everything, mode `install` makes the Job `cap-deploy-<env>`, which runs cap-deploy as cap-ci from the
-# MAGIC stored release, and only you may manage or run. It first checks, as `check` does, that everything `prepare` makes is in place,
-# MAGIC and stops if anything isn't. Then it starts the Job and shows cap-deploy's steps as it runs: every stage, core to evals, each
-# MAGIC deploying only what its plan creates. A run that's already going is watched, never started twice: if this notebook stops while
-# MAGIC it watches, run `install` again.
-# MAGIC
-# MAGIC To remove an install, run mode `remove` with the release it names. It runs cap-deploy's removal through `cap-deploy-<env>`:
-# MAGIC first a dry run, which lists what the removal would delete, core's schemas with every table in them (the eval history)
-# MAGIC included, and gives a word naming that dry run. Type the word in **confirm** and run `remove` again, within a day and with
-# MAGIC nothing run since, to remove it. Each run without the word is a new dry run. The rows end with what a removal leaves, for you
-# MAGIC to remove by hand if you mean to.
-# MAGIC
-# MAGIC If an install stopped partway and a fixed release is out, `prepare` that release, then run mode `reopen` with its anchor. It
-# MAGIC re-points the started install to it (cap-deploy runs only the release an install started with) and shows what it would change
-# MAGIC first: type the word it asks for in **confirm** and run it again. The install record keeps what it named before, with who
-# MAGIC re-pointed it and when. Then run `install`. cap-deploy still only creates: what the earlier release made and this one doesn't
-# MAGIC change is left as it is, and a change to any of it is refused, so reopen helps only before the stage that would change it.
+# MAGIC **Upgrade** stores the new release, drafts the upgrade as a change set (`up-<from12>-<to12>`) and has `cap-deploy-<env>` plan it.
+# MAGIC It approves and applies nothing: that's yours, in cap-admin's Change sets page.
 
 # COMMAND ----------
 
@@ -103,6 +87,22 @@ SCHEMA, VOLUME = "cap_ops", "releases"
 # approval (cap-ci reads them). REMOVAL_LEAVES names each; a test keeps them equal.
 INPUTS_VOLUME, CHANGES_VOLUME = "inputs", "changes"
 KIT_VOLUMES = {VOLUME: ["READ_VOLUME"], INPUTS_VOLUME: ["READ_VOLUME", "WRITE_VOLUME"], CHANGES_VOLUME: ["READ_VOLUME"]}
+# Who else reads cap_ops, besides cap-ci (KIT_VOLUMES), one add-only list for one function (ops_access): (who, row, securable, the object
+# under cap_ops, "" for the schema itself, privileges). The approvers group reads change sets and applied inputs as the people who open
+# the command center's Change sets page (its OBO SQL lists and reads them); cap-eval reads the stored releases and inputs, and reads and
+# writes change sets, for the draft Job (the owner approved this list; never ALL_PRIVILEGES, never WRITE_VOLUME on releases or inputs,
+# nothing for the command center's own service principal). cap_ops is the bootstrap's own, outside Terraform: a databricks_grant there
+# would be authoritative for its principal (#203), so the notebook only adds.
+OPS_ACCESS = (
+    ("approvers", "grant approvers cap_ops", "schema", "", ["USE_SCHEMA"]),
+    ("approvers", "grant approvers inputs", "volume", INPUTS_VOLUME, ["READ_VOLUME"]),
+    ("approvers", "grant approvers changes", "volume", CHANGES_VOLUME, ["READ_VOLUME"]),
+    ("cap-eval", "grant cap-eval cap_ops", "schema", "", ["USE_SCHEMA"]),
+    ("cap-eval", "grant cap-eval releases", "volume", VOLUME, ["READ_VOLUME"]),
+    ("cap-eval", "grant cap-eval inputs", "volume", INPUTS_VOLUME, ["READ_VOLUME"]),
+    ("cap-eval", "grant cap-eval changes", "volume", CHANGES_VOLUME, ["READ_VOLUME", "WRITE_VOLUME"]),
+)
+RUN_ONCE = "Run install or upgrade once: it grants them."  # what a missing OPS_ACCESS grant says to do, on an install from before it
 SECRETS, TRIAL_SECRET = "cap_secrets", "cap_trial_oauth"
 CLIENTS_INSTALLER = "cap_gateway/clients/clients/install.sh"  # Terraform publishes it (clients.tf)
 EXPIRY_TABLE = "cap_obs.secret_expiry"  # Terraform's (command_center.tf); the admin appends to it as a secret_recorder
@@ -141,6 +141,7 @@ SCIM_ID = re.compile(r"[0-9]{1,30}")  # a SCIM ID, as approvals.read_members tak
 APPROVALS_TABLE = "cap_obs.change_approvals_v1"
 ENVELOPE = "ops/cap_kit_ops/envelope.py"  # the release's own reader of a plan envelope (PR-2b-2), loaded by its MANIFEST hash
 APPROVALS_PY = "ops/cap_kit_ops/approvals.py"  # the release's own approval checks (PR-2b-1a), loaded the same way: approve and repin
+CHANGES_PY = "ops/cap_kit_ops/changes.py"  # the release's own change-set format (PR-10a): upgrade drafts its change with it, never its own copy
 # hold what they accept to apply's rules, read by the same code
 APPROVE_HOURS = 24  # approvals.APPROVAL_HOURS: a plan run is approved only this soon after it ended
 ACCOUNT_GROUPS = "/api/2.0/account/scim/v2/Groups"
@@ -150,7 +151,17 @@ GROUP_MANAGER = "roles/group.manager"
 SECRET_DAYS, SECRET_WARN_DAYS = 90, 14
 ENVIRONMENT = re.compile(r"[a-z][a-z0-9-]{0,39}")  # cap-deploy's, which is infra/terraform/workspace's
 ACCOUNT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-MODES = ["check", "prepare", "install", "reopen", "remove", "approve", "apply", "approvals-table", "repin"]
+# The main notebook offers what an install and its upgrades need; the recovery notebook (ops/recovery.py, from the same release) offers
+# the rest, nothing removed (why-admin.md, Austin 2026-11-30). main() knows every mode; each notebook offers its own.
+MAIN_MODES = ["check", "install", "upgrade"]
+RECOVERY_MODES = ["check", "prepare", "reopen", "remove", "approve", "apply", "approvals-table", "repin"]
+MODES = MAIN_MODES + [m for m in RECOVERY_MODES if m not in MAIN_MODES]
+RECOVERY_NOTEBOOK = "ops/recovery.py"
+MAIN_WIDGETS = ("mode", "release", "catalog", "env", "warehouse", "trace_table", "confirm")  # each one's reason: the notebook's first cell
+RECOVERY_WIDGETS = ("account", "adopt", "change", "plan_run")  # the recovery notebook's, on top of the main notebook's
+# An older release's main notebook made these; an import over it keeps its widgets, so its first code cell removes them (developers
+# is now the app's: kit.yaml's model_service_users, by a config change set, with the admin as the first render's default).
+LEGACY_WIDGETS = ("account", "adopt", "developers", "change", "plan_run")
 SDK_PIN = "databricks-sdk==0.168.0"  # the %pip cell's, which cap-deploy's Job installs too (a test keeps them equal)
 DEPLOY_JOB_TIMEOUT = 3600  # s, queue time included: each stage's first deploy took at most 255 s on the scratch workspace (PR-4b-1)
 WATCH_MARGIN = 900  # s the watch outlasts the Job's own timeout, so a run the Job times out is seen to end
@@ -208,7 +219,7 @@ def admin_schema(client, catalog: str, name: str, admin: str, write: bool, rows:
         step(rows, label, "ALREADY", schema)
     except NotFound:
         if not write:
-            step(rows, label, "TODO", f"{schema} doesn't exist yet", "Run with mode prepare: it creates it.")
+            step(rows, label, "TODO", f"{schema} doesn't exist yet", "Run with mode install (or upgrade): it creates it.")
             return False
         client.schemas.create(name=name, catalog_name=catalog, comment=COMMENT)
         step(rows, label, "DONE", f"created {schema}")
@@ -229,7 +240,7 @@ def release_volume(client, catalog: str, admin: str, write: bool, rows: list) ->
             found[name] = True
         except NotFound:
             if not write:
-                step(rows, label, "TODO", f"{volume} doesn't exist yet", "Run with mode prepare: it creates the volume.")
+                step(rows, label, "TODO", f"{volume} doesn't exist yet", "Run with mode install (or upgrade): it creates the volume.")
                 found[name] = False
                 continue
             client.volumes.create(catalog_name=catalog, schema_name=SCHEMA, name=name, volume_type=VolumeType.MANAGED, comment=COMMENT)
@@ -336,7 +347,7 @@ def wheel_content(wheel: Path) -> str:
         return sha256(z.read(records[0])) if len(records) == 1 else ""
 
 
-def same_notebook(source: str, kit: Path) -> bool:
+def same_notebook(source: str, kit: Path, notebook: str = NOTEBOOK) -> bool:
     """Whether this notebook is the release's ops/bootstrap.py. A check against mistakes (a notebook imported from another release),
     not a security check: whoever could change this notebook could change this check too, so the root of trust is where the admin
     downloaded it from. The Workspace export of an imported notebook may differ in line endings and the last newline, and an import in
@@ -362,7 +373,7 @@ def same_notebook(source: str, kit: Path) -> bool:
             cell = []
         return f"\n{CELL}\n".join(cells)
 
-    return plain(source) == plain((kit / NOTEBOOK).read_text())
+    return plain(source) == plain((kit / notebook).read_text())
 
 
 def store(folder: Path, name: str, data: bytes, write: bool) -> str:
@@ -371,9 +382,9 @@ def store(folder: Path, name: str, data: bytes, write: bool) -> str:
     zip and the wheel leaves the zip alone, which cap-deploy can't use without its wheel; the next prepare stores what's missing."""
     target = folder / name
     if folder.exists() and not folder.is_dir():
-        raise Stop(f"{folder} isn't a folder: remove it, then run prepare again")
+        raise Stop(f"{folder} isn't a folder: remove it, then run it again")
     if target.exists() and not target.is_file():
-        raise Stop(f"{target} isn't a file: remove it, then run prepare again")
+        raise Stop(f"{target} isn't a file: remove it, then run it again")
     if target.is_file() and sha256(target.read_bytes()) == sha256(data):
         return "ALREADY"
     if not write:
@@ -382,7 +393,7 @@ def store(folder: Path, name: str, data: bytes, write: bool) -> str:
     folder.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
     if sha256(target.read_bytes()) != sha256(data):
-        raise Stop(f"{target} reads back differently from what was written: run prepare again, which stores what's missing")
+        raise Stop(f"{target} reads back differently from what was written: run it again, which stores what's missing")
     return "REPLACED" if replaced else "DONE"
 
 
@@ -412,11 +423,12 @@ def account_of(found: str | None, typed: str, recorded: str | None, why: str = "
     disagree, or one other than the recorded, stop the run."""
     found, typed = (found or "").strip(), typed.strip()
     if found and typed and found != typed:
-        raise Stop(f"the account widget says {typed}, and the workspace says its account is {found}: clear the widget, or check it")
-    account, source = (found, "the workspace's host metadata") if found else (typed, "the account widget")
+        raise Stop(f"the recovery notebook's account widget says {typed}, and the workspace says its account is {found}: clear the widget, "
+                   "or check it")
+    account, source = (found, "the workspace's host metadata") if found else (typed, "the recovery notebook's account widget")
     if not account:
-        raise Stop(f"the workspace's account ID wasn't read ({why or 'its host metadata names none'}): type it in the account widget "
-                   "(the account console shows it)")
+        raise Stop(f"the workspace's account ID wasn't read ({why or 'its host metadata names none'}): type it in the recovery notebook's account widget "
+                   "(ops/recovery.py, mode prepare; the account console shows it)")
     if not ACCOUNT_ID.fullmatch(account):
         raise Stop(f"{account!r} isn't an account ID (a lowercase UUID)")
     if recorded and recorded != account:
@@ -443,7 +455,7 @@ def write_record(path: Path, record: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
     if path.read_bytes() != data:
-        raise Stop(f"{path} reads back differently from what was written: run prepare again")
+        raise Stop(f"{path} reads back differently from what was written: run it again")
 
 
 def service_principals(client, write: bool, adopt: set[str], record: dict, save, rows: list) -> dict:
@@ -469,19 +481,19 @@ def service_principals(client, write: bool, adopt: set[str], record: dict, save,
                            f"{sp.application_id}: fix the record or the workspace, then run again")
             elif sp.application_id in adopt:
                 if not write:
-                    step(rows, f"sp {name}", "TODO", f"application ID {sp.application_id}", "Run with mode prepare to adopt it.")
+                    step(rows, f"sp {name}", "TODO", f"application ID {sp.application_id}", "Run the recovery notebook's mode prepare to adopt it (ops/recovery.py, from the same release).")
                     continue
                 known[name] = {"application_id": sp.application_id, "id": sp.id}
                 save()
-                step(rows, f"sp {name}", "ADOPTED", f"application ID {sp.application_id}, as you typed in the adopt widget")
+                step(rows, f"sp {name}", "ADOPTED", f"application ID {sp.application_id}, as you typed in the recovery notebook's adopt widget")
             else:
                 raise Stop(f"a service principal named {name} exists that this notebook didn't create (application ID "
-                           f"{sp.application_id}). If it's the kit's, type that ID in the adopt widget and run again; if not, rename it")
+                           f"{sp.application_id}). If it's the kit's, type that ID in the recovery notebook's adopt widget (ops/recovery.py) and run its prepare; if not, rename it")
         elif mine:
             raise Stop(f"the record names {mine['application_id']} as {name}, and no service principal of that name exists: it was "
                        "deleted or renamed. Remove its entry from the record to create a new one, then run again")
         elif not write:
-            step(rows, f"sp {name}", "TODO", "doesn't exist yet", "Run with mode prepare: it creates it.")
+            step(rows, f"sp {name}", "TODO", "doesn't exist yet", "Run with mode install (or upgrade): it creates it.")
         else:
             sp = client.service_principals.create(display_name=name, active=True)
             known[name] = {"application_id": sp.application_id, "id": sp.id}
@@ -511,14 +523,14 @@ def in_admins(client, ci: dict, write: bool, rows: list, save) -> None:
                  "Expected only for a cap-ci you adopted: check that its membership is the kit's.")
         return
     if not write:
-        step(rows, "admins", "TODO", "cap-ci isn't in admins", "Run with mode prepare: it adds it.")
+        step(rows, "admins", "TODO", "cap-ci isn't in admins", "Run with mode install (or upgrade): it adds it.")
         return
     ci["admins"] = "added"  # recorded before the change: a run that stops after the patch still says who added it
     save()
     client.groups.patch(group.id, operations=[Patch(op=PatchOp.ADD, path="members", value=[{"value": ci["id"]}])],
                         schemas=[PatchSchema.URN_IETF_PARAMS_SCIM_API_MESSAGES_2_0_PATCH_OP])
     if not any(m.value == ci["id"] for m in admins().members or []):
-        raise Stop("cap-ci was added to admins, and the group doesn't show it: run prepare again")
+        raise Stop("cap-ci was added to admins, and the group doesn't show it: run it again")
     step(rows, "admins", "DONE", "added cap-ci to admins")
 
 
@@ -546,7 +558,7 @@ def sp_role(client, account: str, sp: dict, sp_name: str, role: str, principal: 
             step(rows, label, "ALREADY", f"{who} {holds} {role} on {sp_name}")
             return
         if not write:
-            step(rows, label, "TODO", f"{who} {lacks} {role} on {sp_name}", "Run with mode prepare: it grants it.")
+            step(rows, label, "TODO", f"{who} {lacks} {role} on {sp_name}", "Run with mode install (or upgrade): it grants it.")
             return
         merged = [GrantRule(role=r.role, principals=list(r.principals or []) + ([principal] if r.role == role else [])) for r in rules]
         if not any(r.role == role for r in rules):
@@ -559,7 +571,7 @@ def sp_role(client, account: str, sp: dict, sp_name: str, role: str, principal: 
             return refused("change")
         step(rows, label, "DONE", f"granted {who} {role} on {sp_name}, keeping its {len(rules)} rule(s)")
         return
-    raise Stop(f"{sp_name}'s rule set changed three times while this step ran: run prepare again")
+    raise Stop(f"{sp_name}'s rule set changed three times while this step ran: run it again")
 
 
 def group_managers(client, account: str, group_id: str) -> list[str] | None:
@@ -593,7 +605,7 @@ def approvers_group(client, me, account: str, env: str, write: bool, adopt: set[
     name = APPROVERS.format(workspace_id=client.get_workspace_id(), env=env)
     mine = record.get("approvers_group")
     made_by_admin = (f"An account admin creates the account group {name} (account console, User management, Groups) with no members, "
-                     "and gives you Manage on it, and no one else; then type its ID in the adopt widget and run prepare again.")
+                     "and gives you Manage on it, and no one else; then type its ID in the recovery notebook's adopt widget (ops/recovery.py) and run its prepare.")
 
     def fix(detail: str, how: str) -> None:
         step(rows, "approvers group", "FIX", detail, how)
@@ -604,10 +616,10 @@ def approvers_group(client, me, account: str, env: str, write: bool, adopt: set[
         found = [g for g in listed if g.get("displayName") == name]  # SCIM's eq is case-insensitive; the kit's name is exact
         if len(found) != len(listed):
             return fix(f"an account group whose name differs from {name} only in case exists, so {name} can't be made", "An account "
-                       "admin renames or deletes it, then run prepare again.")
+                       "admin renames or deletes it, then run it again.")
         if len(found) > 1:
             return fix(f"{len(found)} account groups are named {name} (IDs {', '.join(str(g.get('id')) for g in found)})",
-                       "Delete or rename all but the kit's, then run prepare again.")
+                       "Delete or rename all but the kit's, then run it again.")
         if found:
             gid = str(found[0].get("id"))
             if mine and str(mine.get("id")) == gid:
@@ -615,34 +627,34 @@ def approvers_group(client, me, account: str, env: str, write: bool, adopt: set[
                 step(rows, "approvers group", "ALREADY", f"{name}, ID {gid}" + (f"; also managed by {', '.join(others)}" if others else ""))
             elif mine:
                 return fix(f"the record names group {mine.get('id')} as {name}, and the account's {name} is {gid}",
-                           "Fix the record or the account, then run prepare again.")
+                           "Fix the record or the account, then run it again.")
             elif gid in adopt:
                 managers = group_managers(client, account, gid)
                 if managers is None or f"users/{me.user_name}" not in managers:
                     return fix(f"{name} (ID {gid}) is an account group you don't manage, so you couldn't add approvers to it",
-                               "An account admin gives you Manage on it (its Permissions tab), then run prepare again.")
+                               "An account admin gives you Manage on it (its Permissions tab), then run it again.")
                 others = [p for p in managers if p != f"users/{me.user_name}"]
                 members = [str(m.get("value")) for m in group_members(client, gid) if str(m.get("value")) != str(me.id)]
                 if others or members:
                     return fix(f"{name} (ID {gid}) has {len(members)} member(s) besides you and is also managed by "
                                f"{', '.join(others) or 'no one else'}: whoever made it would keep a say in who approves",
                                "An account admin removes the other members and managers (or deletes it and makes it again, empty), "
-                               "then run prepare again.")
+                               "then run it again.")
                 if not write:
-                    step(rows, "approvers group", "TODO", f"{name}, ID {gid}", "Run with mode prepare to adopt it.")
+                    step(rows, "approvers group", "TODO", f"{name}, ID {gid}", "Run the recovery notebook's mode prepare to adopt it (ops/recovery.py, from the same release).")
                     return
                 record["approvers_group"] = {"name": name, "id": gid, "made": "adopted"}
                 save()
-                step(rows, "approvers group", "ADOPTED", f"{name}, ID {gid}, as you typed in the adopt widget")
+                step(rows, "approvers group", "ADOPTED", f"{name}, ID {gid}, as you typed in the recovery notebook's adopt widget")
             else:
                 return fix(f"an account group named {name} exists that this install's record doesn't name (ID {gid}): someone else's, "
                            "or one a lost answer left behind", "If it's this install's, made empty by an account admin or by an "
-                           "earlier prepare, type that ID in the adopt widget and run again; if not, have it renamed.")
+                           "earlier prepare, type that ID in the recovery notebook's adopt widget (ops/recovery.py) and run its prepare; if not, have it renamed.")
         elif mine:
             return fix(f"the record names group {mine.get('id')} as {name}, and no account group of that name exists: it was deleted "
-                       "or renamed", "Remove approvers_group from the record to create a new one, then run prepare again.")
+                       "or renamed", "Remove approvers_group from the record to create a new one, then run it again.")
         elif not write:
-            step(rows, "approvers group", "TODO", f"{name} doesn't exist yet", "Run with mode prepare: it creates it.")
+            step(rows, "approvers group", "TODO", f"{name} doesn't exist yet", "Run with mode install (or upgrade): it creates it.")
             return
         else:
             try:
@@ -652,7 +664,7 @@ def approvers_group(client, me, account: str, env: str, write: bool, adopt: set[
             gid = str(made.get("id") or "")
             if not gid:
                 return fix(f"the account group {name} was created and its ID wasn't returned",
-                           "Find it in the account console, type its ID in the adopt widget and run prepare again.")
+                           "Find it in the account console, type its ID in the recovery notebook's adopt widget (ops/recovery.py) and run its prepare.")
             record["approvers_group"] = {"name": name, "id": gid, "made": "created"}
             save()
             step(rows, "approvers group", "DONE", f"created {name}, ID {gid}")
@@ -662,7 +674,7 @@ def approvers_group(client, me, account: str, env: str, write: bool, adopt: set[
                    "and cap-deploy reads it the same way: ask an account admin whether workspace admins may use the account groups API "
                    "here.")
     except DatabricksError as error:  # its class only: an SDK error's text can carry a response body
-        return fix(f"the account groups API answered {type(error).__name__} for {name}", "Run prepare again; if it persists, an "
+        return fix(f"the account groups API answered {type(error).__name__} for {name}", "Run it again; if it persists, an "
                    "account admin checks the group.")
     if people:
         mine = any(str(m.get("value")) == str(me.id) for m in people)
@@ -670,7 +682,7 @@ def approvers_group(client, me, account: str, env: str, write: bool, adopt: set[
              "" if mine else "Whoever manages the group adds you, if you're to approve change sets.")
         return
     if not write:
-        step(rows, "approver", "TODO", f"{name} has no direct member who can approve yet", "Run with mode prepare: it adds you.")
+        step(rows, "approver", "TODO", f"{name} has no direct member who can approve yet", "Run with mode install (or upgrade): it adds you.")
         return
     try:
         client.api_client.do("PATCH", f"{ACCOUNT_GROUPS}/{gid}", body={
@@ -682,10 +694,10 @@ def approvers_group(client, me, account: str, env: str, write: bool, adopt: set[
         return
     except DatabricksError as error:  # its class only, as in the lookup
         step(rows, "approver", "FIX", f"the account groups API answered {type(error).__name__} when adding you to {name}",
-             "Run prepare again; if it persists, whoever manages the group adds you.")
+             "Run it again; if it persists, whoever manages the group adds you.")
         return
     if not any(str(m.get("value")) == str(me.id) for m in members):
-        raise Stop(f"you were added to {name}, and its members don't show you: run prepare again")
+        raise Stop(f"you were added to {name}, and its members don't show you: run it again")
     step(rows, "approver", "DONE", f"added you to {name}: you can approve this environment's change sets")
 
 
@@ -716,7 +728,7 @@ def privileges(client, securable: str, full_name: str, principal: str) -> set[st
 
 
 def grant(client, securable: str, full_name: str, principal: str, who: str, wanted: list[str], write: bool, rows: list,
-          label: str = "") -> None:
+          label: str = "", how: str = "Run with mode install (or upgrade): it grants them.") -> None:
     if full_name.lower() == "system.ai" or full_name.lower().startswith("system.ai."):  # system.ai_gateway is another schema
         raise Stop(f"the kit never grants on system.ai ({full_name}): its model access is the org's own decision")
     missing = [p for p in wanted if p not in privileges(client, securable, full_name, principal)]
@@ -725,14 +737,53 @@ def grant(client, securable: str, full_name: str, principal: str, who: str, want
         step(rows, label, "ALREADY", f"{who}: {', '.join(wanted)} on {full_name}")
         return
     if not write:
-        step(rows, label, "TODO", f"{who} lacks {', '.join(missing)} on {full_name}", "Run with mode prepare: it grants them.")
+        step(rows, label, "TODO", f"{who} lacks {', '.join(missing)} on {full_name}", how)
         return
     client.api_client.do("PATCH", f"/api/2.1/unity-catalog/permissions/{securable}/{full_name}",
                          body={"changes": [{"principal": principal, "add": missing}]})
     still = [p for p in missing if p not in privileges(client, securable, full_name, principal)]
     if still:
-        raise Stop(f"{who} was granted {', '.join(missing)} on {full_name}, and still lacks {', '.join(still)}: run prepare again")
+        raise Stop(f"{who} was granted {', '.join(missing)} on {full_name}, and still lacks {', '.join(still)}: run it again")
     step(rows, label, "DONE", f"{who}: granted {', '.join(missing)} on {full_name}")
+
+
+def ops_access(client, catalog: str, principals: dict[str, str], write: bool, rows: list) -> None:
+    """OPS_ACCESS: the approvers group's and cap-eval's access to cap_ops, one add-only grant per line, each only where the principal
+    lacks it (grant reads the principal's direct privileges, adds what's missing and reads them back). principals maps who -> the
+    principal Unity Catalog knows it by: the group's name (a group this run verified by its recorded ID) and cap-eval's application ID.
+    An object that isn't there yet (check, before prepare made it) is skipped, as its own row says TODO; a principal that isn't there
+    yet is one row saying what it waits for. A grant you can't make is a FIX row with the command for whoever can, and the rest go on:
+    nothing is ever taken away. USE_CATALOG on the catalog is only read, never granted: cap-deploy's catalog_access adds it for the
+    principals Terraform names, so a row says when one lacks it, and nothing waits on it (a first install would wait on itself)."""
+    for who in dict.fromkeys(line[0] for line in OPS_ACCESS):
+        if who not in principals:
+            step(rows, f"grant {who} cap_ops", "TODO", f"the rest of {who}'s access to cap_ops waits for {who}",
+                 "Run with mode install (or upgrade): it makes the approvers group and the service principals." if who == "approvers" else
+                 "Run with mode install (or upgrade): it makes the service principals.")
+    for who, label, securable, name, wanted in OPS_ACCESS:
+        if who not in principals:
+            continue
+        full = f"{catalog}.{SCHEMA}" + (f".{name}" if name else "")
+        if name:
+            try:
+                client.volumes.read(full)
+            except NotFound:
+                continue
+        grant_or_fix(client, securable, full, principals[who], who if who != "approvers" else "the approvers group", wanted, write, rows,
+                     label, how=RUN_ONCE)
+    for who, principal in principals.items():
+        name = "the approvers group" if who == "approvers" else who
+        try:
+            missing = lacks(client, "catalog", catalog, principal, ["USE_CATALOG"])
+        except DatabricksError as error:
+            step(rows, f"catalog access {who}", "INFO", f"couldn't read whether {name} has USE_CATALOG on {catalog}: {failed(error)}")
+            continue
+        if missing:
+            step(rows, f"catalog access {who}", "INFO", f"{name} has no USE_CATALOG on {catalog}: cap-deploy adds it, add-only, when it "
+                 "installs or applies; this row is informational", f"If your catalog's owner doesn't allow that, a metastore admin or the owner runs: databricks "
+                 f"grants update catalog {catalog} --json '{{\"changes\": [{{\"principal\": \"{principal}\", \"add\": [\"USE_CATALOG\"]}}]}}'")
+        else:
+            step(rows, f"catalog access {who}", "ALREADY", f"{name} has USE_CATALOG on {catalog} (directly, through a group or a parent)")
 
 
 def trial_secret(client, catalog: str, trial: dict, write: bool, rows: list, token_check, now: datetime) -> dict | None:
@@ -752,21 +803,21 @@ def trial_secret(client, catalog: str, trial: dict, write: bool, rows: list, tok
         live = {s.id: s.expire_time for s in proxy.list(trial["id"])}
         if not named or named[1] not in live:
             step(rows, "secret", "FIX", f"{full} exists, and cap-trial has no SP secret its comment names",
-                 "Rotate it: delete the UC secret, then run prepare again, which mints a new one.")
+                 "Rotate it: delete the UC secret, then run upgrade, or the recovery notebook's prepare, which mints a new one.")
             return {"secret_id": None, "expire_time": None}
         expires = instant(live[named[1]])
         left = expires - now
         if left <= timedelta(0):
             step(rows, "secret", "FIX", f"{full}: cap-trial's secret expired at {expires:%Y-%m-%d %H:%M}Z",
-                 "Rotate it: delete the UC secret, then run prepare again, which mints a new one.")
+                 "Rotate it: delete the UC secret, then run upgrade, or the recovery notebook's prepare, which mints a new one.")
         elif left <= timedelta(days=SECRET_WARN_DAYS):
             step(rows, "secret", "FIX", f"{full}: cap-trial's secret expires at {expires:%Y-%m-%d %H:%M}Z, in {left.days} days",
-                 "Rotate it before then: delete the UC secret, then run prepare again, which mints a new one.")
+                 "Rotate it before then: delete the UC secret, then run upgrade, or the recovery notebook's prepare, which mints a new one.")
         else:
             step(rows, "secret", "ALREADY", f"{full}, expires {expires:%Y-%m-%d %H:%M}Z")
         return {"secret_id": named[1], "expire_time": f"{expires:%Y-%m-%dT%H:%M:%SZ}"}
     if not write:
-        step(rows, "secret", "TODO", f"{full} doesn't exist yet", "Run with mode prepare: it mints cap-trial's secret into it.")
+        step(rows, "secret", "TODO", f"{full} doesn't exist yet", "Run with mode install (or upgrade): it mints cap-trial's secret into it.")
         return None
     before = {s.id for s in proxy.list(trial["id"])}
     created = None
@@ -791,8 +842,8 @@ def trial_secret(client, catalog: str, trial: dict, write: bool, rows: list, tok
         except Exception as cleanup:
             raise Stop(f"minting or storing cap-trial's new secret failed ({why}), and deleting what was minted failed too "
                        f"({type(cleanup).__name__}): delete cap-trial's secrets created just now, then run again") from None
-        raise Stop(f"minting or storing cap-trial's new secret failed ({why}); {len(new)} minted SP secret(s) deleted again: run "
-                   "prepare again") from None
+        raise Stop(f"minting or storing cap-trial's new secret failed ({why}); {len(new)} minted SP secret(s) deleted again: run it "
+                   "again") from None
     step(rows, "secret", "DONE", f"minted cap-trial's secret into {full}, expires {created.expire_time} (its value is shown nowhere)")
     return {"secret_id": created.id, "expire_time": f"{instant(created.expire_time):%Y-%m-%dT%H:%M:%SZ}"}
 
@@ -856,7 +907,7 @@ def secret_expiry(client, catalog: str, warehouse: str, trial: dict, secret: dic
         step(rows, "secret expiry", "DONE", f"recorded {which}, in {full}, where the command center warns before it runs out")
         return
     step(rows, "secret expiry", "FIX", f"couldn't record {which} in {full} ({why})",
-         "Run prepare again once that's fixed: it records it. The command center can't warn before it runs out until then.")
+         "Run it again once that's fixed: it records it. The command center can't warn before it runs out until then.")
 
 
 def identities(client, me, write: bool, catalog: str, env: str, typed_account: str, adopt: set[str], inbox: Path, token_check,
@@ -876,7 +927,7 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
     sps = service_principals(client, write, adopt, record, save, rows)
     result["identities"] = {"account_id": account, "account_id_source": source, "service_principals": sps}
     if len(sps) < len(SERVICE_PRINCIPALS):
-        step(rows, "access", "TODO", "the rest waits for the service principals", "Run with mode prepare.")
+        step(rows, "access", "TODO", "the rest waits for the service principals", "Run with mode install (or upgrade).")
         return None
     ci = record["service_principals"]["cap-ci"]  # the record's own entry: in_admins notes in it how the membership came about
     in_admins(client, ci, write, rows, save)
@@ -884,7 +935,9 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
         save()  # a found membership is recorded too
     run_as_rule(client, account, ci, me.user_name, write, rows)
     eval_manager_rule(client, account, ci, sps["cap-eval"], write, rows)
+    seen = len(rows)
     approvers_group(client, me, account, env, write, adopt, record, save, rows)
+    verified = any(r["step"] == "approvers group" and r["result"] in ("ALREADY", "ADOPTED", "DONE") for r in rows[seen:])
     result["identities"]["approvers_group"] = record.get("approvers_group")
     grant(client, "catalog", catalog, ci["application_id"], "cap-ci", CI_CATALOG_GRANTS, write, rows)
     if admin_schema(client, catalog, SECRETS, me.user_name, write, rows, "secrets schema"):
@@ -905,6 +958,8 @@ def identities(client, me, write: bool, catalog: str, env: str, typed_account: s
             continue
         grant(client, "volume", full, ci["application_id"], "cap-ci", wanted, write, rows,
               "grant volume" if name == VOLUME else f"grant {name} volume")
+    group = (record.get("approvers_group") or {}).get("name") if verified else None  # the name is what Unity Catalog takes: never an unverified one
+    ops_access(client, catalog, {"cap-eval": sps["cap-eval"]["application_id"], **({"approvers": group} if group else {})}, write, rows)
     if write:
         save()
     return record
@@ -1095,7 +1150,7 @@ def env_inputs(client, me, write: bool, catalog: str, env: str, record: dict, wi
         if typed:
             step(rows, "confirm", "TODO", f"confirm holds `{typed}`, which isn't this run's word"
                  + (": a yes counts for nothing, since it may be left from an earlier run" if typed == "yes" else ""))
-        raise Stop(". Also, ".join(pending) + f". If that's what you want, type `{word}` in confirm and run prepare again")
+        raise Stop(". Also, ".join(pending) + f". If that's what you want, type `{word}` in confirm and run it again")
     for name in INPUT_FILES:
         path, data = folder / name, files[name]
         if name in stored:
@@ -1104,14 +1159,14 @@ def env_inputs(client, me, write: bool, catalog: str, env: str, record: dict, wi
             else:
                 step(rows, f"input {name}", "KEPT", f"{path} isn't what this notebook renders: it was edited, or a widget "
                      "changed since it was written, and stays as it is",
-                     "To re-render it, delete it and run prepare again.")
+                     "To re-render it, delete it and run it again.")
         elif not write:
-            step(rows, f"input {name}", "TODO", f"{path} doesn't exist yet", "Run with mode prepare: it renders it.")
+            step(rows, f"input {name}", "TODO", f"{path} doesn't exist yet", "Run with mode install (or upgrade): it renders it.")
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
             if path.read_bytes() != data:
-                raise Stop(f"{path} reads back differently from what was written: run prepare again")
+                raise Stop(f"{path} reads back differently from what was written: run it again")
             step(rows, f"input {name}", "DONE", str(path))
     # What cap-deploy will read: a kept file's own bytes, not the render's.
     result["inputs"] = {"folder": str(folder), "sha256": {n: sha256(stored.get(n, files[n])) for n in INPUT_FILES}}
@@ -1152,6 +1207,56 @@ def kit_folder_of(inbox: Path, env: str, ci_app: str) -> str:
     kit = inbox / "config" / env / "kit.yaml"
     found = re.search(r'^kit_folder: "([^"]+)"$', kit.read_text(encoding="utf-8"), re.M) if kit.is_file() else None
     return found[1] if found else f"/Workspace/Users/{ci_app}"
+
+
+WAREHOUSE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def kit_widgets(text: str, catalog: str) -> tuple[dict[str, str], str]:
+    """The warehouse and trace table a kit.yaml names, read by this notebook's own render rules (every string quoted, the trace table
+    under terraform: and left out when none was typed) and only from a file for this catalog. Returns them and, when the file can't be
+    trusted, why: a catalog that isn't this one's, or a value that isn't a warehouse ID or a table name, gives nothing for it (the
+    widget decides then, as before). Single-quoted or otherwise odd YAML is valid for Terraform and not read here."""
+    named = re.search(r'^catalog: "([^"]*)"$', text, re.MULTILINE)
+    if not named or named[1] != catalog:
+        return {}, f"names {'catalog ' + named[1] if named else 'no catalog this notebook can read'}, not {catalog}"
+    found: dict[str, str] = {}
+    warehouse = re.search(r'^warehouse_id: "([^"]*)"$', text, re.MULTILINE)
+    if warehouse and WAREHOUSE_ID.fullmatch(warehouse[1]):
+        found["warehouse"] = warehouse[1]
+    block = re.search(r"^terraform:\n((?:  .*\n?)*)", text, re.MULTILINE)
+    trace = re.search(r'^  trace_table: "([^"]*)"$', block[1], re.MULTILINE) if block else None
+    if trace and TABLE.fullmatch(trace[1]):
+        found["trace_table"] = trace[1]
+    return found, ""
+
+
+def stored_inputs(client, volumes: Path, catalog: str, env: str) -> tuple[dict[str, str], str, str]:
+    """What the environment's live kit.yaml says of the warehouse and trace table, so a re-run needs neither retyped, and where it
+    came from: (the values, the file's name for a row, what's wrong with it). Once the install record names an inputs digest the live
+    file is the applied one (cap_ops/inputs/<env>/<digest>/config/<env>/kit.yaml), which a config change set may have edited; before
+    that it's version 0's (releases/config/<env>/kit.yaml). A file that's there and can't be read or trusted gives nothing and a
+    reason; one that isn't there yet gives nothing and no reason."""
+    inbox = volumes / catalog / SCHEMA / VOLUME
+    version0 = inbox / "config" / env / "kit.yaml"
+    where, source = version0, "the stored kit.yaml"
+    try:
+        ci = (read_record(inbox / "config" / env / "identities.json").get("service_principals") or {}).get("cap-ci") or {}
+        if ci.get("application_id"):
+            record, _ = install_of(client, f"{kit_folder_of(inbox, env, ci['application_id']).rstrip('/')}/{INSTALL_RECORD}", env)
+            digest = (record or {}).get(INPUTS_DIGEST)
+            if isinstance(digest, str) and SHA256.fullmatch(digest):
+                where, source = volumes / catalog / SCHEMA / INPUTS_VOLUME / env / digest / "config" / env / "kit.yaml", "the applied kit.yaml"
+    except (Stop, OSError, ValueError):
+        pass  # no record to read: version 0's file, if any
+    try:
+        text = where.read_text(encoding="utf-8") if where.is_file() else None
+    except (OSError, ValueError):
+        text = None
+    if text is None:
+        return {}, source, "" if where == version0 and not version0.exists() else f"{source} can't be read"
+    found, why = kit_widgets(text, catalog)
+    return found, source, f"{source} {why}" if why else ""
 
 
 def install_of(client, path: str, env: str) -> tuple[dict | None, str]:
@@ -1204,18 +1309,32 @@ def preflight(client, me, catalog: str, trace: str, ci_app: str | None, table: d
     row(1, "OK", f"{me.user_name} is a workspace admin")
 
     titles: dict = {}
+    phases: dict = {}
     try:
         for m in client.workspace_settings_v2.list_workspace_settings_metadata():
-            titles.update({m.name: m.display_name} if m.name in PREVIEWS else {})
+            if m.name in PREVIEWS:
+                titles[m.name] = m.display_name
+                phases[m.name] = str(getattr(getattr(m, "preview_phase", None), "value", getattr(m, "preview_phase", None)) or "")
             if len(titles) == len(PREVIEWS):
                 break  # the rest of the pages aren't needed
     except DatabricksError:
         pass  # the keys are shown instead
     for key in PREVIEWS:
-        def on(k=key):
-            v = client.workspace_settings_v2.get_public_workspace_setting(k).effective_boolean_val
-            return bool(v and v.value)
-        answer(2, f"preview '{titles.get(key) or key}' ({key}) on", on, bool)
+        what = f"preview '{titles.get(key) or key}' ({key}) on"
+        try:
+            setting = client.workspace_settings_v2.get_public_workspace_setting(key)
+        except DatabricksError as error:
+            row(2, "FIX", f"{what}: {failed(error)}")
+            continue
+        on = bool(setting.effective_boolean_val and setting.effective_boolean_val.value)
+        explicit = getattr(setting, "boolean_val", None)
+        # A Beta preview that's on only because nothing says otherwise has no value of its own to hold: a change of default under it
+        # turns it off with no setting changed in this workspace. That's an INFO, never a stop: the preview is on. Turning it on in
+        # the Previews page gives it a value.
+        by_default = on and explicit is None and phases.get(key, "").upper() == "BETA"
+        row(2, "INFO" if by_default else "OK" if on else "FIX",
+            f"{what}: {json.dumps(on)}" + (", by default only (no value set in this workspace), so an account change can switch it off "
+                                           "mid-deploy; set it explicitly on the Previews page" if by_default else ""))
 
     def catalog_storage():
         c = client.catalogs.get(catalog)
@@ -1322,11 +1441,11 @@ def preflight(client, me, catalog: str, trace: str, ci_app: str | None, table: d
 
 
 def grant_or_fix(client, securable: str, full_name: str, principal: str, who: str, wanted: list[str], write: bool, rows: list,
-                 label: str) -> None:
+                 label: str, how: str = "Run with mode install (or upgrade): it grants them.") -> None:
     """A grant quickstart step 1 has a metastore admin make. Made here when the admin may, read back as every grant is; one the admin
     can't make is a FIX row with the exact grant for whoever can, never a stop."""
     try:
-        grant(client, securable, full_name, principal, who, wanted, write, rows, label)
+        grant(client, securable, full_name, principal, who, wanted, write, rows, label, how)
     except PermissionDenied:
         step(rows, label, "FIX", f"you can't grant {who} {', '.join(wanted)} on {full_name}",
              f"A metastore admin or its owner runs: databricks grants update {securable} {full_name} --json "
@@ -1393,12 +1512,22 @@ def step1_access(client, me, write: bool, catalog: str, ci_app: str, trace: str,
 
 
 def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, token_check, now: datetime, rows: list,
-           result: dict) -> None:
-    catalog, anchor, env, trace = widgets["catalog"], widgets["release"], widgets["env"], widgets["trace_table"]
+           result: dict, upgrading: bool = False, notebook: str = NOTEBOOK) -> None:
+    catalog, anchor, env = widgets["catalog"], widgets["release"], widgets["env"]
     if not ENVIRONMENT.fullmatch(env):
         raise Stop(f"environment {env!r}: a lowercase letter, then lowercase letters, digits and hyphens, at most 40 characters")
     if not CATALOG.fullmatch(catalog):
         raise Stop(f"catalog {catalog!r}: the kit's catalog is a name of letters, digits and underscores, since its views name it in SQL")
+    # A value typed in a widget wins; a widget left empty takes the stored kit.yaml's (a re-run, an upgrade). The stored file is never
+    # rewritten here, and the confirm word is built from these effective values, so a word read in check still holds in prepare.
+    stored, source, trouble = stored_inputs(client, volumes, catalog, env)
+    taken = {k: v for k, v in stored.items() if not widgets[k]}
+    differs = {k: v for k, v in stored.items() if widgets[k] and widgets[k] != v}
+    if upgrading and differs:  # an upgrade changes no input: a different value is a config change's, never a typed widget's
+        k, v = next(iter(differs.items()))
+        raise Stop(f"{k} typed as {widgets[k]!r}, and {source} has {v!r}: leave it blank for an upgrade, or change it with a config change set")
+    widgets = {**widgets, **taken}
+    trace = widgets["trace_table"]
     if trace and not TABLE.fullmatch(trace):
         raise Stop(f"trace_table {trace!r}: it's <catalog>.<schema>.<table>, each a name of letters, digits and underscores, since the "
                    "kit's views name it in SQL")
@@ -1415,6 +1544,13 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
     except DatabricksError as error:
         raise Stop(f"you can't read catalog {catalog!r} ({type(error).__name__}): the kit's catalog must be one you can use") from None
     step(rows, "catalog", "OK", catalog)
+    if trouble:
+        step(rows, "stored widgets", "INFO", f"{trouble}: not used, so the widgets decide")
+    if taken:
+        step(rows, "stored widgets", "INFO", f"from {source}, since the widgets are empty: " + ", ".join(f"{k} {v}" for k, v in taken.items()))
+    if differs:
+        step(rows, "stored widgets", "INFO", f"typed, and not {source}'s, which isn't rewritten: " + ", ".join(
+            f"{k} {widgets[k]} (kit.yaml: {v})" for k, v in differs.items()))
     if not release_volume(client, catalog, me.user_name, write, rows):
         return
     inbox = volumes / catalog / SCHEMA / VOLUME
@@ -1447,10 +1583,10 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
         source = own_source()
         if source is None:
             step(rows, "notebook", "INFO", "couldn't read this notebook's own source, so it can't tell whether it's this release's")
-        elif not same_notebook(source, checked["kit"]):
-            raise Stop(f"this notebook isn't this release's {NOTEBOOK}: import the notebook from the same release zip, and run that")
+        elif not same_notebook(source, checked["kit"], notebook):
+            raise Stop(f"this notebook isn't this release's {notebook}: import the notebook from the same release zip, and run that")
         else:
-            step(rows, "notebook", "OK", f"this notebook is the release's {NOTEBOOK}")
+            step(rows, "notebook", "OK", f"this notebook is the release's {notebook}")
         ci = read_record(inbox / "config" / env / "identities.json").get("service_principals", {}).get("cap-ci") or {}
         ci_app = ci.get("application_id")
         record_at = f"{kit_folder_of(inbox, env, ci_app).rstrip('/')}/{INSTALL_RECORD}" if ci_app else None
@@ -1462,7 +1598,7 @@ def intake(client, me, write: bool, widgets: dict, volumes: Path, own_source, to
             outcome = store(folder, name, payload, write)
             result["stored"][name] = {"sha256": sha256(payload), **({"record_sha256": content} if name == wheel.name else {})}
             step(rows, "store", outcome, str(folder / name) + (f" (its RECORD's SHA-256: {content})" if name == wheel.name else ""),
-                 "Run with mode prepare to store it." if outcome == "TODO" else "")
+                 "Run with mode install (or upgrade) to store it." if outcome == "TODO" else "")
         adopt = {a.strip() for a in widgets["adopt"].split(",") if a.strip()}
         if write:  # the inputs need it: stop before the identities are made, not after
             typed_warehouse(client, widgets)
@@ -1487,7 +1623,7 @@ def deploy_job(catalog: str, anchor: str, env: str, ci_app: str, zip_name: str, 
     so the argv a run gets is always this spec's. PR-2b-3b adds the change and the approved plan run as parameters (empty by default),
     and the approvers group's SCIM ID as a literal, which cap-deploy binds (JOB_BOUND): a run-now can't swap it."""
     if not SCIM_ID.fullmatch(approvers or ""):
-        raise Stop("cap-deploy's Job needs the approvers group's ID: run prepare, which makes the group")
+        raise Stop("cap-deploy's Job needs the approvers group's ID: run install (or the recovery notebook's prepare), which makes the group")
     releases = f"/Volumes/{catalog}/{SCHEMA}/{VOLUME}"
     return {
         "name": f"cap-deploy-{env}",
@@ -1522,10 +1658,19 @@ def holds(actual, wanted) -> bool:
 
 
 def not_ready(rows: list, mode: str) -> None:
-    """install and reopen go on only once a check of everything prepare makes found it all in place: any TODO, FIX or STOP stops them."""
+    """install, upgrade and reopen go on only once a check of everything prepare makes found it all in place: any TODO, FIX or STOP
+    stops them. reopen is emergency recovery of a started install: the cap_ops grants for approvers and cap-eval (OPS_ACCESS) are listed
+    for it, never in its way."""
     waiting = [f"{r['step']} ({r['result']})" for r in rows if r["result"] in ("TODO", "FIX", "STOP")]
+    if mode == "reopen":
+        labels = {line[1] for line in OPS_ACCESS} | {f"grant {who} cap_ops" for who in ("approvers", "cap-eval")}
+        later = [f"{r['step']} ({r['result']})" for r in rows if r["step"] in labels and r["result"] in ("TODO", "FIX", "STOP")]
+        if later:
+            step(rows, "reopen gate", "INFO", "not needed to resume a started install, so not in its way: " + "; ".join(later))
+        waiting = [w for w in waiting if w not in later]
     if waiting:
-        raise Stop(f"{mode} needs everything prepare makes, in place: run prepare, and fix what it shows. Not ready: " + "; ".join(waiting))
+        again = f"fix what the rows show, then run {mode} again" if mode in MAIN_MODES else "run the recovery notebook's prepare, and fix what it shows"
+        raise Stop(f"{mode} needs everything prepare makes, in place: {again}. Not ready: " + "; ".join(waiting))
 
 
 def cap_ci_of(result: dict) -> str | None:
@@ -1549,7 +1694,7 @@ def install_job(client, me, catalog: str, env: str, inbox: Path, rows: list, res
     back. It starts nothing. Only after a check of everything prepare makes found it all in place: any TODO, FIX or STOP stops it,
     whatever the row. install is the step that deploys, so a row that can't be confirmed (cap-eval's rule set unreadable, cap-trial's
     secret about to expire) waits for the admin, as prepare's own FIX rows say."""
-    not_ready(rows, "install")
+    not_ready(rows[result.get("judged_from", 0):], "install")
     job_id = reset_job(client, me, catalog, env, rows, result)
     without_command_center(client, me, job_id, env, rows)
     ok = start_and_watch(client, job_id, rows, result, clock, sleep)
@@ -1598,13 +1743,13 @@ def with_command_center(client, me, job_id: int, env: str, rows: list) -> None:
     going = active_runs_of(client, job_id)
     if going:
         step(rows, "command center runs", "FIX", f"run {going[0]['run_id']} of {name} is {run_state(going[0])[0]}, so cap-admin wasn't "
-             "given its run rights back", "Run install or approvals-table again once it has ended.")
+             "given its run rights back", "Run install again, or the recovery notebook's approvals-table, once it has ended.")
         return
     try:
         sp = command_center_sp(client)
     except DatabricksError as error:
         step(rows, "command center runs", "FIX", f"{COMMAND_CENTER} can't be read as you ({type(error).__name__}), so it wasn't given its "
-             "run rights back", "Run install or approvals-table again once it can be read.")
+             "run rights back", "Run install again, or the recovery notebook's approvals-table, once it can be read.")
         return
     if sp is None:
         step(rows, "command center runs", "INFO", f"no {COMMAND_CENTER} app yet: nothing can start {name}'s runs but you")
@@ -1614,7 +1759,7 @@ def with_command_center(client, me, job_id: int, env: str, rows: list) -> None:
                              body={"access_control_list": [{"service_principal_name": sp, "permission_level": CC_RUNS}]})
     if job_direct(client, job_id) != sorted([f"{me.user_name}: IS_OWNER", f"{sp}: {CC_RUNS}"]):
         step(rows, "command center runs", "FIX", f"{name}'s permissions don't read back as yours plus {COMMAND_CENTER}'s {CC_RUNS}",
-             "Run install or approvals-table again.")
+             "Run install again, or the recovery notebook's approvals-table.")
         return
     step(rows, "command center runs", "DONE", f"{COMMAND_CENTER} ({sp}) may start {name}'s plan and apply runs ({CC_RUNS}); cap-deploy "
          "refuses it bootstrap, remove and approvals-table")
@@ -1628,7 +1773,7 @@ def reset_job(client, me, catalog: str, env: str, rows: list, result: dict) -> i
     zip_name = next((n for n in names if n.endswith(".zip")), None)
     wheel_name = next((n for n in names if n.endswith(".whl")), None)
     if not (ci_app and zip_name and wheel_name and result.get("release")):
-        raise Stop("install needs the checked release, its two stored copies and cap-ci's identity: run prepare first")
+        raise Stop("install needs the checked release, its two stored copies and cap-ci's identity: run install again")
     approvers = str((((result.get("identities") or {}).get("approvers_group")) or {}).get("id") or "")
     spec = deploy_job(catalog, result["release"], env, ci_app, zip_name, wheel_name, approvers)
     name = spec["name"]
@@ -1823,7 +1968,7 @@ def removal_ready(rows: list, result: dict) -> None:
     table not typed) isn't in a removal's way: it's listed, not enforced."""
     stores = [r for r in rows if r["step"] == "store"]
     if not result.get("release") or len(stores) != 2 or any(r["result"] != "ALREADY" for r in stores) or not cap_ci_of(result):
-        raise Stop("remove needs this release checked and stored, and the kit's identities: run prepare with this release first")
+        raise Stop("remove needs this release checked and stored, and the kit's identities: run install or upgrade with this release first (or the recovery notebook's prepare)")
     others = [f"{r['step']} ({r['result']})" for r in rows if r["result"] in ("TODO", "FIX")]
     if others:
         step(rows, "remove gate", "INFO", "not needed for a removal, so not in its way: " + "; ".join(others))
@@ -2071,14 +2216,15 @@ def apply_run_params(change_id: str, plan_run: str) -> dict:
 TABLE_RUN = {"mode": "approvals-table", "dry_run": "false", "discard_history": "false", "change": "", "plan_run": ""}
 
 
-def gate(rows: list, result: dict, mode: str) -> None:
+def gate(rows: list, result: dict, mode: str, stored: tuple = ("ALREADY",)) -> None:
     """approve needs this release checked and stored, the kit's identities and the approvers group: it plans and inserts a row, and
-    deploys nothing. Anything else TODO or FIX is listed, not enforced (remove's rule)."""
+    deploys nothing. Anything else TODO or FIX is listed, not enforced (remove's rule). upgrade stores in the same run, so a store it
+    just made counts too (`stored`)."""
     stores = [r for r in rows if r["step"] == "store"]
-    if not result.get("release") or len(stores) != 2 or any(r["result"] != "ALREADY" for r in stores) or not cap_ci_of(result) \
+    if not result.get("release") or len(stores) != 2 or any(r["result"] not in stored for r in stores) or not cap_ci_of(result) \
             or not ((result.get("identities") or {}).get("approvers_group") or {}).get("id"):
-        raise Stop(f"{mode} needs this release checked and stored, the kit's identities and the approvers group: run prepare with this "
-                   "release first")
+        raise Stop(f"{mode} needs this release checked and stored, the kit's identities and the approvers group: run upgrade (or the "
+                   "recovery notebook's prepare) with this release first")
     others = [f"{r['step']} ({r['result']})" for r in rows if r["result"] in ("TODO", "FIX")]
     if others:
         step(rows, f"{mode} gate", "INFO", "not needed to plan and approve, so not in its way: " + "; ".join(others))
@@ -2107,14 +2253,19 @@ def release_module(inbox: Path, result: dict, path: str) -> types.ModuleType:
     is compiled from those bytes, as the release's verifier is. One copy of each rule, the release's, never another here."""
     zip_name = next((n for n in sorted(result["stored"]) if n.endswith(".zip")), None)
     if not zip_name:
-        raise Stop("this release isn't stored: run prepare with it first")
+        raise Stop("this release isn't stored: run install or upgrade with it first (or the recovery notebook's prepare)")
     with zipfile.ZipFile(inbox / result["release"] / zip_name) as z:
         manifest = z.read(MANIFEST)
         if sha256(manifest) != result["release"]:
             raise Stop("the stored release's MANIFEST isn't the anchor you typed")
         source = anchored(z, manifest, path)
-    module = types.ModuleType("cap_release_" + path.rsplit("/", 1)[1].removesuffix(".py"))
-    exec(compile(source, path, "exec"), module.__dict__)
+    name = "cap_release_" + path.rsplit("/", 1)[1].removesuffix(".py")
+    module = types.ModuleType(name)
+    sys.modules[name] = module  # a dataclass in the release's module looks its own module up while it's built (changes.py has some)
+    try:
+        exec(compile(source, path, "exec"), module.__dict__)
+    finally:
+        del sys.modules[name]  # not kept: the next run, or another release's, loads its own
     return module
 
 
@@ -2148,10 +2299,10 @@ def plan_envelope(client, job_id: int, run_id: int, change: dict, envelope, now:
     if run.get("job_id") != job_id or (state, how) != ("TERMINATED", "SUCCESS") or params.get("mode") != "plan" \
             or params.get("change") != change["id"]:
         raise Stop(f"run {run_id} isn't a successful plan run of {change['id']} by this environment's cap-deploy Job: plan it again "
-                   "with approve (no word)")
+                   "(upgrade, or the recovery notebook's approve with no word)")
     ended = run.get("end_time")
     if not ended or now.timestamp() * 1000 - ended > APPROVE_HOURS * 3600 * 1000:
-        raise Stop(f"plan run {run_id} ended more than {APPROVE_HOURS} h ago: plan it again with approve (no word)")
+        raise Stop(f"plan run {run_id} ended more than {APPROVE_HOURS} h ago: plan it again (upgrade, or the recovery notebook's approve with no word)")
     tasks = run.get("tasks") or []
     if len(tasks) != 1 or not tasks[0].get("run_id"):  # cap-deploy's approved_envelope reads the same way (the verifier)
         raise Stop(f"plan run {run_id} has {len(tasks)} tasks, not cap-deploy's one")
@@ -2198,6 +2349,26 @@ def listed_rows(rows: list, name: str, key: str, items: list[str]) -> None:
 
 def approve_word(change_id: str, sha: str, run_id: int) -> str:
     return f"approve {change_id} {sha[:12]} after plan run {run_id}"
+
+
+def plan_change(client, me, catalog: str, env: str, change_id: str, change: dict, job_id: int, envelope, mode: str, rows: list,
+                result: dict, now: datetime, clock, sleep) -> tuple[int, dict, list[str]]:
+    """The plan half of approve, and all of upgrade's: no other run going, the Job reset to the change's release, a plan run of the
+    change watched to its end and read as apply will read it, and its envelope shown as the release's own envelope.card rows. Returns
+    the run, its envelope and the change's flags. It approves nothing."""
+    idle(client, job_id, env)
+    job_id = reset_job(client, me, catalog, env, rows, result)
+    run_id = start_run(client, job_id, plan_run_params(change_id), rows, f"a plan of change {change_id}")
+    how, _ = watch_run(client, run_id, rows, mode, clock, sleep)
+    if how != "SUCCESS":
+        raise Stop(f"the plan run {run_id} of {change_id} didn't succeed: the rows above say why")
+    step_, steps = plan_envelope(client, job_id, run_id, change, envelope, now)
+    flags = [d for s in steps if s.get("step") == "change" for d in s.get("diff") or []]
+    for stage, shown in envelope.card(step_).items():  # the release's own rules (envelope.card), shown as rows
+        step(rows, f"envelope {stage}", "INFO", json.dumps({"changes": shown["counts"]}))
+        listed_rows(rows, f"envelope {stage} deletes and replaces", "deletes_and_replaces", shown["deletes_and_replaces"])
+        listed_rows(rows, f"envelope {stage} access", "access", shown["access"])
+    return run_id, step_, flags
 
 
 def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, typed: str, rows: list, result: dict, now: datetime,
@@ -2259,18 +2430,8 @@ def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, t
         return
     if typed:
         step(rows, "approve", "INFO", "the word in confirm isn't one for this change: a new plan run starts, and gives its own")
-    idle(client, job_id, env)
-    job_id = reset_job(client, me, catalog, env, rows, result)
-    run_id = start_run(client, job_id, plan_run_params(change_id), rows, f"a plan of change {change_id}")
-    how, _ = watch_run(client, run_id, rows, "approve", clock, sleep)
-    if how != "SUCCESS":
-        raise Stop(f"the plan run {run_id} of {change_id} didn't succeed: the rows above say why")
-    step_, steps = plan_envelope(client, job_id, run_id, change, envelope, now)
-    flags = [d for s in steps if s.get("step") == "change" for d in s.get("diff") or []]
-    for stage, shown in envelope.card(step_).items():  # the release's own rules (envelope.card), shown as rows
-        step(rows, f"envelope {stage}", "INFO", json.dumps({"changes": shown["counts"]}))
-        listed_rows(rows, f"envelope {stage} deletes and replaces", "deletes_and_replaces", shown["deletes_and_replaces"])
-        listed_rows(rows, f"envelope {stage} access", "access", shown["access"])
+    run_id, step_, flags = plan_change(client, me, catalog, env, change_id, change, job_id, envelope, "approve", rows, result, now, clock,
+                                       sleep)
     word = approve_word(change_id, step_["sha256"], run_id)
     upgrade = change["base"]["release"] != change["tree"]["release"]
     step(rows, "approve", "TODO", f"plan run {run_id} of {change_id}: envelope {step_['sha256']}, {sum(len(v) for v in step_['stages'].values())} "
@@ -2281,6 +2442,128 @@ def approve(client, me, catalog: str, env: str, volumes: Path, change_id: str, t
             "from it (bundle run cap_admin). If that last step fails, the change stays applied, and apply run again finishes it"
             if upgrade else ""),
          f"To approve exactly this, type {word} in confirm and run approve again within {APPROVE_HOURS} h.")
+
+
+def release_paths(inbox: Path, result: dict) -> set[str]:
+    """The paths the checked release holds, from its MANIFEST in the stored zip (the anchor vouches for it), as changes.draft takes them."""
+    zip_name = next((n for n in sorted(result["stored"]) if n.endswith(".zip")), None)
+    if not zip_name:
+        raise Stop("this release isn't stored: run install or upgrade with it first (or the recovery notebook's prepare)")
+    with zipfile.ZipFile(inbox / result["release"] / zip_name) as z:
+        manifest = z.read(MANIFEST)
+    if sha256(manifest) != result["release"]:
+        raise Stop("the stored release's MANIFEST isn't the anchor you typed")
+    return {line.split(" ", 2)[2] for line in manifest.decode("utf-8").splitlines() if line}
+
+
+def upgrade_id(old: str, new: str) -> str:
+    return f"up-{old[:12]}-{new[:12]}"
+
+
+def other_changes(volumes: Path, catalog: str, change_id: str, record: dict, result: dict) -> list[str]:
+    """Change sets other than `change_id` that move the installed release to this one and aren't the applied one: two drafts of the same
+    move would be two things to approve, so upgrade shows them instead of adding a third."""
+    base = volumes / catalog / SCHEMA / CHANGES_VOLUME
+    found = []
+    for folder in sorted(base.iterdir()) if base.is_dir() else []:
+        if folder.name == change_id or not CHANGE_ID.fullmatch(folder.name) or record.get(APPLIED_CHANGE) == folder.name:
+            continue
+        try:
+            body = json.loads((folder / "change.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(body, dict) and (body.get("base") or {}).get("release") == record["release"] \
+                and (body.get("tree") or {}).get("release") == result["release"]:
+            found.append(folder.name)
+    return found
+
+
+def upgrade_draft(volumes: Path, catalog: str, env: str, record: dict, result: dict, rows: list) -> str:
+    """The upgrade alone as a change set: this release's own changes.py drafts it (the format has one copy, the release's), with the
+    applied inputs unchanged, into cap_ops/changes/up-<from12>-<to12>/. The same bytes already there are ALREADY; other content under
+    that id, or a folder with more than a change.json, stops the run: nothing under an id is ever overwritten."""
+    inbox = volumes / catalog / SCHEMA / VOLUME
+    change_id = upgrade_id(record["release"], result["release"])
+    others = other_changes(volumes, catalog, change_id, record, result)
+    if others:
+        raise Stop(f"{', '.join(others)} already moves release {record['release'][:12]} to {result['release'][:12]}: approve it on "
+                   f"cap-admin's Change sets page (or the recovery notebook's approve, change {others[0]}), or have it removed, and upgrade "
+                   "drafts none beside it")
+    changes = release_module(inbox, result, CHANGES_PY)
+    digest = record.get(INPUTS_DIGEST)
+    with tempfile.TemporaryDirectory(prefix="cap-upgrade-") as tmp:
+        if digest:  # the applied folder itself, read where it is
+            installed = volumes / catalog / SCHEMA / INPUTS_VOLUME / env / digest
+        else:  # version 0: --config's four, laid out as the applied folder is
+            installed = Path(tmp) / "in"
+            (installed / "config" / env).mkdir(parents=True)
+            for name in INPUT_FILES:
+                (installed / "config" / env / name).write_bytes((inbox / "config" / env / name).read_bytes())
+        try:
+            changes.draft(installed, installed, Path(tmp) / "draft", env=env, change_id=change_id, base_release=record["release"],
+                          tree_release=result["release"], release_paths=release_paths(inbox, result), installed_digest=digest,
+                          note=f"upgrade {record['release'][:12]} to {result['release'][:12]}, drafted by the bootstrap notebook")
+        except (changes.ChangeError, OSError) as error:
+            raise Stop(f"the release's changes.py can't draft the upgrade ({type(error).__name__}): {error}") from None
+        body = (Path(tmp) / "draft" / "change.json").read_bytes()
+    folder = volumes / catalog / SCHEMA / CHANGES_VOLUME / change_id
+    target = folder / "change.json"
+    if target.is_file():
+        if sorted(p.name for p in folder.iterdir()) != ["change.json"] or target.read_bytes() != body:
+            raise Stop(f"{folder} holds a change set that isn't this upgrade's draft: approve it on cap-admin's Change sets page (or the recovery "
+                       "notebook's approve), or have it removed")
+        step(rows, "upgrade change", "ALREADY", f"{change_id}: {record['release'][:12]} to {result['release'][:12]}, the inputs unchanged")
+        return change_id
+    folder.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(body)
+    if target.read_bytes() != body:
+        raise Stop(f"{target} doesn't read back as it was written")
+    step(rows, "upgrade change", "DONE", f"{change_id}: {record['release'][:12]} to {result['release'][:12]}, the inputs unchanged, "
+         f"drafted by the release's changes.py into {folder}")
+    return change_id
+
+
+def upgrade(client, me, catalog: str, env: str, volumes: Path, rows: list, result: dict, now: datetime, clock, sleep) -> None:
+    """upgrade: prepare for an installed environment, then the upgrade's change drafted and planned, and where to approve it. It runs
+    prepare's intake (the release checked and stored, what prepare makes in place), then: a finished install of another release,
+    its approvals table pinned, a change set for the move (upgrade_draft), and approve's no-word plan (plan_change). It stops there:
+    the person who approves does it, by the command center's page (or this notebook's approve), so it types and accepts no word,
+    approves and applies nothing."""
+    inbox = volumes / catalog / SCHEMA / VOLUME
+    gate(rows, result, "upgrade", ("ALREADY", "DONE"))
+    not_ready(rows, "upgrade")
+    record_at = f"{kit_folder_of(inbox, env, cap_ci_of(result)).rstrip('/')}/{INSTALL_RECORD}"
+    record, why = install_of(client, record_at, env)
+    if record is None:
+        raise Stop(f"nothing to upgrade: {why}" + (". A new environment is mode install's" if why.startswith(NO_RECORD) else ""))
+    if record["status"] != "finished":
+        raise Stop(f"the install of release {record['release'][:12]} hasn't finished: run the recovery notebook's reopen with this release, then install")
+    if record["release"] == result["release"]:
+        raise Stop(f"this environment runs release {result['release'][:12]} already: there's nothing to upgrade")
+    if not record.get(TABLE_PIN):
+        raise Stop("this install has no approvals table pinned: run the recovery notebook's approvals-table first, which makes it")
+    job_id = notebook_job(client, me, env)
+    idle(client, job_id, env)
+    change_id = upgrade_draft(volumes, catalog, env, record, result, rows)
+    change = read_change(volumes, catalog, env, change_id)
+    envelope = release_envelope(inbox, result)
+    run_id, step_, flags = plan_change(client, me, catalog, env, change_id, change, job_id, envelope, "upgrade", rows, result, now, clock,
+                                       sleep)
+    root = ""
+    try:
+        root = str((client.api_client.do("GET", f"/api/2.0/apps/{COMMAND_CENTER}") or {}).get("url") or "").rstrip("/")
+    except DatabricksError:
+        pass
+    count = sum(len(v) for v in step_["stages"].values())
+    where = (f"open {root}/ first, then {root}/change-sets/{change_id}" if root else
+             f"open {COMMAND_CENTER} from the workspace's Apps page, then Change sets, then {change_id}")
+    step(rows, "next", "INFO", f"plan run {run_id} of {change_id}: envelope {step_['sha256'][:12]}, {count} changes over "
+         f"{len(step_['stages'])} stages" + ("; " + "; ".join(flags) if flags else "") + f". Read the plan on the page, then approve it and "
+         f"apply it there: {where}. If this release adds an app user scope, open {COMMAND_CENTER} in a new window"
+         + (f" (or sign out at {root}/.auth/sign_out)" if root else "") + " and accept the prompt first. If the page can't be used: the recovery "
+         f"notebook's approve, change {change_id} (ops/recovery.py).")
+    result["next"] = {"change": change_id, "plan_run": run_id, "envelope12": step_["sha256"][:12], "changes": count,
+                      "page": f"{root}/change-sets/{change_id}" if root else None}
 
 
 def apply(client, me, catalog: str, env: str, volumes: Path, change_id: str, plan_run: str, rows: list, result: dict, clock,
@@ -2407,46 +2690,138 @@ def repin(client, me, catalog: str, env: str, volumes: Path, typed: str, rows: l
     step(rows, "repin", "DONE", f"{at} pins {table_id} now (was {old or 'none'})")
 
 
-def show(rows: list) -> None:
-    for row in rows:
+def attention(row: dict) -> bool:
+    """A row the person has to read: a STOP, a FIX or a TODO, or a Beta preview that's on by default only (pre-flight 2's INFO)."""
+    return row["result"] in ("STOP", "FIX", "TODO") or (row["step"] == "pre-flight 2" and row["result"] == "INFO")
+
+
+def summary(rows: list, result: dict) -> dict:
+    """The run in three lines: its status and what happened, the one next action, and the link. STOPPED if any row is a STOP; else
+    NEEDS YOU if any is a FIX or a TODO, or a person's next step remains (an upgrade planned and waiting for approval); else DONE. So
+    DONE never comes with anything to fix, and a stop always outranks a planned upgrade."""
+    stops = [r for r in rows if r["result"] == "STOP"]
+    todo = [r for r in rows[result.get("judged_from", 0):] if r["result"] in ("FIX", "TODO")]  # install: its second read's
+    waiting = result.get("next") or {}
+    link = waiting.get("page") or ""
+    if stops:
+        return {"status": "STOPPED", "what": stops[-1]["detail"], "next": "Do what the line above says, then Run all again.", "link": link}
+    if todo:
+        first = todo[0]
+        return {"status": "NEEDS YOU", "what": f"{first['step']}: {first['detail']}", "next": first["fix"] or "See the rows below.",
+                "link": link}
+    if waiting:
+        return {"status": "NEEDS YOU", "what": f"Plan run {waiting['plan_run']} of {waiting['change']} is ready: {waiting['changes']} "
+                f"change(s), envelope {waiting['envelope12']}.", "next": "Open cap-admin, check the plan, then approve and apply it there.",
+                "link": link}
+    what = result.get("banner") if result.get("mode") == "check" else f"mode {result.get('mode')} finished, with nothing to fix."
+    return {"status": "DONE", "what": what or "Nothing to fix.", "next": "Nothing else here: the rest is in the cap-admin app.", "link": link}
+
+
+def show(rows: list, outline: dict | None = None, judged_from: int = 0) -> None:
+    """The cell's output: the three lines, then every row that needs the person, in full, then every row (the exit value keeps them all)."""
+    def print_row(row: dict) -> None:
         print(f"{row['result']:8} {row['step']}: {row['detail']}")
         if row["fix"]:
             print(f"{'':9}-> {row['fix']}")
 
+    if outline:
+        print(f"{outline['status']:10} {outline['what']}")
+        print(f"{'NEXT':10} {outline['next']}")
+        print(f"{'LINK':10} {outline['link'] or '-'}")
+        needs = [r for r in rows[judged_from:] if attention(r)] + [r for r in rows[:judged_from] if r["result"] == "STOP"]
+        print(f"\nNeeds you ({len(needs)}):" if needs else "\nNeeds you: nothing.")
+        for row in needs:
+            print_row(row)
+        print(f"\nEvery row ({len(rows)}):")
+    for row in rows:
+        print_row(row)
 
-def make_widgets(dbutils, client) -> None:
-    """Every widget the notebook reads. The widgets cell calls it, so the bar shows them on the first Run all, and main calls it again,
-    which changes nothing once they exist."""
-    dbutils.widgets.dropdown("mode", "check", MODES, "Mode")
-    dbutils.widgets.text("catalog", client.metastores.current().default_catalog_name or "", "Kit catalog")
+
+def make_widgets(dbutils, client, recovery: bool = False) -> None:
+    """Every widget this notebook reads: the main notebook's seven, and the recovery notebook's four more. The widgets cell calls it, so
+    the bar shows them on the first Run all, and main calls it again, which changes nothing once they exist."""
+    dbutils.widgets.dropdown("mode", "check", RECOVERY_MODES if recovery else MAIN_MODES, "Mode")
     dbutils.widgets.text("release", "", "Release anchor (the SHA-256 on the release page)")
+    dbutils.widgets.text("catalog", client.metastores.current().default_catalog_name or "", "Kit catalog")
     dbutils.widgets.text("env", "prod", "Environment name")
-    dbutils.widgets.text("account", "", "Account ID (only if the notebook asks)")
-    dbutils.widgets.text("adopt", "", "Adopt these existing SPs or approvers group (application IDs or the group's ID, comma-separated)")
-    dbutils.widgets.text("warehouse", "", "SQL warehouse ID for the kit's views and alerts")
-    dbutils.widgets.text("developers", "", "Developers: an account group or a user (default: you)")
-    dbutils.widgets.text("trace_table", "", "Trace table the kit's views read (catalog.schema.table)")
-    dbutils.widgets.text("confirm", "", "Type the word prepare, reopen, remove, approve, approvals-table or repin shows, to accept what it lists")
-    dbutils.widgets.text("change", "", "Change set id (approve, apply)")
-    dbutils.widgets.text("plan_run", "", "The approved plan run (apply)")
+    dbutils.widgets.text("warehouse", "", "SQL warehouse ID (first install; read from kit.yaml after)")
+    dbutils.widgets.text("trace_table", "", "Trace table, catalog.schema.table (first install; read from kit.yaml after)")
+    dbutils.widgets.text("confirm", "", "The word a stop asks for, to accept what it lists")
+    if recovery:
+        dbutils.widgets.text("account", "", "Account ID (only if the notebook asks)")
+        dbutils.widgets.text("adopt", "", "Adopt these existing SPs or approvers group (application IDs or the group's ID, comma-separated)")
+        dbutils.widgets.text("change", "", "Change set id (approve, apply)")
+        dbutils.widgets.text("plan_run", "", "The approved plan run (apply)")
+
+
+def check_banner(client, volumes: Path, widgets: dict) -> str:
+    """mode check's first line, and the exit value's second key: it only reads, and says what to set to store a release, by what's
+    installed (the install record, read as intake reads it). Clean room H: a check was run for a prepare, and the only sign was a key in
+    the exit value. It never raises: whatever can't be read leaves the generic words."""
+    head = "READ ONLY: mode = check stores nothing and changes nothing."
+    try:
+        anchor, catalog, env = widgets["release"], widgets["catalog"], widgets["env"]
+        if not anchor:
+            return head + " To store a release, type its anchor, then set mode = install (or upgrade, on an installed environment)."
+        inbox = volumes / catalog / SCHEMA / VOLUME
+        ci = (read_record(inbox / "config" / env / "identities.json").get("service_principals") or {}).get("cap-ci") or {}
+        record = None
+        if ci.get("application_id"):
+            record, _ = install_of(client, f"{kit_folder_of(inbox, env, ci['application_id']).rstrip('/')}/{INSTALL_RECORD}", env)
+        wanted = anchor[:12]
+        if record is None:
+            return head + f" To install release {wanted}, set mode = install."
+        if record["status"] != "finished":
+            return head + (f" An install of release {record['release'][:12]} started and hasn't finished: to resume it with this release, run "
+                           f"mode reopen in the recovery notebook ({RECOVERY_NOTEBOOK}).")
+        if record["release"] == anchor:
+            return head + f" This environment already runs release {wanted}: there's nothing to store."
+        return head + f" This environment runs release {record['release'][:12]}. To upgrade it to {wanted}, set mode = upgrade."
+    except Exception:  # whatever it was, the intake below shows its own rows and stops by its own rules
+        return head + " To store a release, set mode = install (or upgrade, on an installed environment)."
 
 
 def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: None, token_check=None, now=None, clock=time.monotonic,
-         sleep=time.sleep) -> dict:
+         sleep=time.sleep, recovery: bool = False) -> dict:
+    """One run of the notebook: the main one (recovery False), or ops/recovery.py, which loads this file from the anchor-checked release
+    and runs it with recovery True. Each offers and reads only its own widgets and modes."""
     rows: list = []
-    result = {"mode": None, "catalog": None, "release": None, "commit": None, "stored": {}, "rows": rows,
+    result = {"mode": None, "banner": None, "catalog": None, "release": None, "commit": None, "stored": {}, "rows": rows,
               "python": sys.version.split()[0], "zlib": zlib.ZLIB_RUNTIME_VERSION}
     try:
         me = client.current_user.me()
-        make_widgets(dbutils, client)
-        widgets = {k: dbutils.widgets.get(k).strip() for k in ("mode", "catalog", "release", "env", "account", "adopt", "warehouse",
-                                                               "developers", "trace_table", "confirm", "change", "plan_run")}
+        make_widgets(dbutils, client, recovery)
+        mine = MAIN_WIDGETS + (RECOVERY_WIDGETS if recovery else ())
+        widgets = {k: dbutils.widgets.get(k).strip() if k in mine else "" for k in MAIN_WIDGETS + RECOVERY_WIDGETS + ("developers",)}
         mode = widgets["mode"]
         result.update(mode=mode, catalog=widgets["catalog"], release=widgets["release"] or None, env=widgets["env"])
-        if mode not in MODES:
-            raise Stop(f"mode {mode!r}: it's one of {', '.join(MODES)}")
-        intake(client, me, mode == "prepare", widgets, volumes, own_source, token_check or m2m_check(client.config.host),
-               now or datetime.now(timezone.utc), rows, result)
+        if mode != "check":
+            del result["banner"]
+        offered = RECOVERY_MODES if recovery else MAIN_MODES
+        if mode not in offered:  # before anything is read or written
+            if not recovery and mode in RECOVERY_MODES:
+                raise Stop(f"mode {mode!r} is the recovery notebook's: import {RECOVERY_NOTEBOOK} from the same release, and run it there")
+            if recovery and mode in MAIN_MODES:
+                raise Stop(f"mode {mode!r} is the main notebook's ({NOTEBOOK}): run it there")
+            raise Stop(f"mode {mode!r}: it's one of {', '.join(offered)}")
+        if mode == "check":  # the second key of the exit value and the cell's first line: check reads, and stores nothing
+            result["banner"] = check_banner(client, volumes, widgets)
+            print(result["banner"])
+        # install does prepare's steps first, in the same run, and stops wherever prepare would (its confirm word included). Then it
+        # reads everything again, as the old install's own check did: a pre-flight line can be a FIX until a grant this run made (cap-ci
+        # on the trace table, say), and nothing of install's own (the Job, its run) happens until that second read is all in place.
+        def take_in(write: bool) -> None:
+            intake(client, me, write, widgets, volumes, own_source, token_check or m2m_check(client.config.host),
+                   now or datetime.now(timezone.utc), rows, result, upgrading=mode == "upgrade", notebook=RECOVERY_NOTEBOOK if recovery else NOTEBOOK)
+
+        take_in(mode in ("prepare", "install", "upgrade"))
+        if mode == "install":
+            result["judged_from"] = len(rows)
+            step(rows, "read again", "INFO", "prepare's steps are done: everything they make is read again, and install goes on only if it's "
+                 "all in place")
+            take_in(False)
+        if mode == "upgrade":
+            upgrade(client, me, widgets["catalog"], widgets["env"], volumes, rows, result, now or datetime.now(timezone.utc), clock, sleep)
         if mode == "install":
             install_job(client, me, widgets["catalog"], widgets["env"], volumes / widgets["catalog"] / SCHEMA / VOLUME, rows, result,
                         clock, sleep)
@@ -2474,7 +2849,8 @@ def main(dbutils, client, volumes: Path = Path("/Volumes"), own_source=lambda: N
     except Exception as error:  # anything else: its class only, since an SDK error's text can carry a response body
         step(rows, "stopped", "STOP", f"an unexpected {type(error).__name__} stopped the notebook")
     finally:
-        show(rows)  # on every path: what was done, then why it stopped
+        result["summary"] = summary(rows, result)
+        show(rows, result["summary"], result.get("judged_from", 0))  # on every path: the three lines, what needs you, then every row
     result.pop("developer_pages", None)  # the pages themselves stay out of the exit value: install wrote them, or nothing does
     return result
 
@@ -2504,6 +2880,18 @@ def own_source(dbutils, client) -> str | None:
     except Exception:  # no path or no export (a job run of a copy, say): the mistake check is skipped, and the notebook says so
         return None
 
+
+# COMMAND ----------
+
+# Widgets an older release's notebook made and this one doesn't (LEGACY_WIDGETS): a notebook imported over an older one keeps its
+# widgets, so they're removed here. In a cell of their own, since a widget can't be made in the cell that removed one; nothing is made
+# again, so a value one held is gone with it.
+if "dbutils" in globals():
+    for legacy in LEGACY_WIDGETS:
+        try:
+            globals()["dbutils"].widgets.remove(legacy)
+        except Exception:  # not there: nothing to remove
+            pass
 
 # COMMAND ----------
 

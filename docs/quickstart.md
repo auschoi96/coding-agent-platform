@@ -2,7 +2,7 @@
 
 **This is the second install path: from a terminal, with the CLI and Terraform, or from your Git CI.** In a fresh workspace, start
 with the workspace-first install instead: the bootstrap notebook `ops/bootstrap.py`, with no terminal and no secret a person sees
-(README, "Start here"; `docs/evidence/m17-cleanroom-4a.md`). This page's last end-to-end run in a fresh workspace came before later
+(README, "Start here"; `docs/evidence/m17-cleanroom-4a.md`). The bootstrap notebook does only the steps that need a workspace, metastore or account admin: the kit's service principals and their access, its release store, and the Job that deploys it. Everything else is in the cap-admin app. Its main modes are `check`, `install` and `upgrade`; the rest are in `ops/recovery.py`, from the same release. This page's last end-to-end run in a fresh workspace came before later
 changes (one input file per environment, `config/<env>/kit.yaml`, among others), so report anything that doesn't match.
 
 You end with the org model services behind Unity Gateway, the workspace's coding-agent config published, usage dashboards and alerts,
