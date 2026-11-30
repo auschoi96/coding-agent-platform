@@ -1,6 +1,7 @@
-import { Fragment } from 'react';
+import { Fragment, useState } from 'react';
 import {
   Badge,
+  Button,
   Card,
   CardContent,
   CardFooter,
@@ -21,8 +22,10 @@ import {
   TooltipTrigger,
   useAnalyticsQuery,
 } from '@databricks/appkit-ui/react';
-import { ClipboardCheck, FileCheck2, HelpCircle, ShieldCheck } from 'lucide-react';
+import { Award, ClipboardCheck, FileCheck2, HelpCircle, Rocket, ShieldCheck, X } from 'lucide-react';
+import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
+import type { DraftStartResponse } from '../../../shared/draft-types';
 import { NO_PARAMS, useCatalogParams, useKit, useReviewQueue, workspaceLink } from '@/lib/kit';
 import { cn } from '@/lib/utils';
 import {
@@ -201,6 +204,40 @@ const borderByTone = {
   neutral: 'border-l-border',
 };
 
+const PROMOTABLE_RUN_RE = /^job-[A-Za-z0-9._-]{1,64}$/;
+const PROMOTABLE_RUNGS = new Set([
+  'safe',
+  'better',
+  'improvement',
+  'no_breakage',
+  'no_baseline',
+  'no_detectable_change',
+]);
+
+function isPromotableRun(runId: string | null | undefined, rung: string): boolean {
+  return (
+    typeof runId === 'string' && PROMOTABLE_RUN_RE.test(runId) && !runId.includes('..') && PROMOTABLE_RUNGS.has(rung)
+  );
+}
+
+function todayUtc(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function defaultPromoteChangeId(runId: string): string {
+  const cleaned = runId.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/\.\.+/g, '-');
+  return `promote-${cleaned}`.slice(0, 64);
+}
+
+interface PromoteTarget {
+  runId: string;
+  harness: string;
+  model: string;
+  suite: string;
+  passAt1: string;
+  verdictLabel: string;
+}
+
 export function EvalsPage() {
   const params = useCatalogParams();
   const gate = useAnalyticsQuery('gate_results', params);
@@ -208,6 +245,79 @@ export function EvalsPage() {
   const latestVerdict = latest ? gateVerdict(latest) : null;
   const latestReasons = latest ? reasonLines(latest.reasons) : [];
   const latestMissable = latest && latestVerdict ? missableDrop(latestVerdict.rung, latest.mde) : null;
+
+  const [promoteTarget, setPromoteTarget] = useState<PromoteTarget | null>(null);
+  const [promoteChangeId, setPromoteChangeId] = useState('');
+  const [promoteAcceptedOn, setPromoteAcceptedOn] = useState(() => todayUtc());
+  const [promoteReason, setPromoteReason] = useState('');
+  const [promoteNote, setPromoteNote] = useState('');
+  const [promoteBusy, setPromoteBusy] = useState(false);
+  const [promoteError, setPromoteError] = useState<{ message: string; nextAction: string | null } | null>(null);
+  const [promoteRun, setPromoteRun] = useState<DraftStartResponse | null>(null);
+
+  const openPromoteDrawer = (r: NonNullable<typeof gate.data>[number], verdictLabel: string) => {
+    const suiteLabel = (r.suite ?? '').replace(/^suites\//, '') || 'default';
+    setPromoteTarget({
+      runId: r.run_id,
+      harness: r.harness ?? '—',
+      model: shortModel(r.model),
+      suite: suiteLabel,
+      passAt1: pct(r.pass_at_1),
+      verdictLabel,
+    });
+    setPromoteChangeId(defaultPromoteChangeId(r.run_id));
+    setPromoteAcceptedOn(todayUtc());
+    setPromoteReason('');
+    setPromoteNote('');
+    setPromoteError(null);
+    setPromoteRun(null);
+  };
+
+  const closePromoteDrawer = () => {
+    setPromoteTarget(null);
+    setPromoteError(null);
+    setPromoteRun(null);
+  };
+
+  const startPromoteBaseline = async () => {
+    if (!promoteTarget) return;
+    setPromoteBusy(true);
+    setPromoteError(null);
+    setPromoteRun(null);
+    try {
+      const r = await fetch('/api/cc/draft/promote-baseline', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'draft-promote' },
+        body: JSON.stringify({
+          changeId: promoteChangeId.trim(),
+          runId: promoteTarget.runId,
+          acceptedOn: promoteAcceptedOn.trim(),
+          reason: promoteReason.trim(),
+          note: promoteNote.trim(),
+        }),
+      });
+      const raw: unknown = await r.json().catch(() => null);
+      const body = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+      if (!r.ok || !body || typeof body.run !== 'number') {
+        const message = typeof body?.error === 'string' && body.error ? body.error : `HTTP ${r.status}`;
+        const nextAction = typeof body?.nextAction === 'string' && body.nextAction ? body.nextAction : null;
+        setPromoteError({ message, nextAction });
+        return;
+      }
+      setPromoteRun({
+        run: body.run,
+        url: typeof body.url === 'string' ? body.url : null,
+        changeId: typeof body.changeId === 'string' ? body.changeId : promoteChangeId.trim(),
+      });
+    } catch (e) {
+      setPromoteError({
+        message: e instanceof Error ? e.message : String(e),
+        nextAction: 'Verify network connectivity and retry drafting the baseline promotion.',
+      });
+    } finally {
+      setPromoteBusy(false);
+    }
+  };
 
   const renderRow = (
     r: NonNullable<typeof gate.data>[number],
@@ -219,6 +329,7 @@ export function EvalsPage() {
     const primaryReason = v.tone === 'bad' ? firstReason(r.reasons) : null;
     const isGrouped = Boolean(armMeta);
     const suiteLabel = (r.suite ?? '').replace(/^suites\//, '') || '—';
+    const promotable = isPromotableRun(r.run_id, v.rung);
     return (
       <TableRow key={r.run_id} className={isGrouped ? 'bg-muted/25' : undefined}>
         <TableCell title={utc(r.gated_at)} className={cn(isGrouped ? 'border-l-2 border-l-primary pl-6' : 'pl-4')}>
@@ -248,7 +359,7 @@ export function EvalsPage() {
         <TableCell className="text-right tabular-nums">
           {count(r.valid_trials)} · {count(r.excluded_trials)}
         </TableCell>
-        <TableCell className="max-w-72 pr-4 whitespace-normal" title={reasonTip}>
+        <TableCell className="max-w-72 whitespace-normal" title={reasonTip}>
           <div className="flex flex-wrap items-center gap-1">
             <StatusBadge tone={v.tone}>{v.label}</StatusBadge>
             {v.costsMore && (
@@ -264,6 +375,20 @@ export function EvalsPage() {
             </div>
           )}
           {primaryReason && <div className="text-xs text-muted-foreground truncate mt-0.5">{primaryReason}</div>}
+        </TableCell>
+        <TableCell className="pr-4 text-right whitespace-nowrap">
+          {promotable ? (
+            <Button
+              size="sm"
+              variant={promoteTarget?.runId === r.run_id ? 'default' : 'outline'}
+              onClick={() => openPromoteDrawer(r, v.label)}
+            >
+              <Award className="size-3.5 mr-1" />
+              Promote to Baseline
+            </Button>
+          ) : (
+            <span className="text-xs text-muted-foreground">—</span>
+          )}
         </TableCell>
       </TableRow>
     );
@@ -312,8 +437,16 @@ export function EvalsPage() {
                 {latest.trigger === 'periodic' ? 'canary' : latest.trigger}
               </div>
             </div>
-            <div className="text-right text-xs text-muted-foreground" title={utc(latest.gated_at)}>
-              Gated {ago(latest.gated_at)}
+            <div className="flex items-center gap-2.5">
+              {isPromotableRun(latest.run_id, latestVerdict.rung) && (
+                <Button size="sm" variant="outline" onClick={() => openPromoteDrawer(latest, latestVerdict.label)}>
+                  <Award className="size-3.5 mr-1.5" />
+                  Promote to Baseline
+                </Button>
+              )}
+              <div className="text-right text-xs text-muted-foreground" title={utc(latest.gated_at)}>
+                Gated {ago(latest.gated_at)}
+              </div>
             </div>
           </CardHeader>
           <CardContent className="px-4 py-3.5 space-y-3">
@@ -338,6 +471,106 @@ export function EvalsPage() {
             Source: cap_evals.harbor_gate_results (latest gated run; advisory)
           </CardFooter>
         </Card>
+      )}
+
+      {promoteTarget && (
+        <Panel
+          title={`Promote ${promoteTarget.runId} to accepted baseline`}
+          description="Drafts an accepted.yaml update via cap-draft-change (zero model tokens, no Sandbox), then opens Change sets to Plan, Approve, and Apply."
+          source="cap-draft-change (promote_baseline) → Change sets page"
+          icon={<Award />}
+          iconTone="primary"
+          action={
+            <Button size="sm" variant="ghost" onClick={closePromoteDrawer} aria-label="Close Promote to Baseline">
+              <X className="size-4" />
+            </Button>
+          }
+        >
+          <div className="space-y-4">
+            <div className="rounded-md border border-border/70 bg-muted/35 px-3 py-2 text-xs text-muted-foreground flex flex-wrap gap-x-4 gap-y-1">
+              <span>
+                Run: <code className="text-foreground">{promoteTarget.runId}</code>
+              </span>
+              <span>
+                Target: <strong className="text-foreground">{promoteTarget.harness}</strong> ·{' '}
+                <code className="text-foreground">{promoteTarget.model}</code>
+              </span>
+              <span>
+                Suite: <code className="text-foreground">{promoteTarget.suite}</code>
+              </span>
+              <span>
+                pass@1: <strong className="text-foreground">{promoteTarget.passAt1}</strong> (
+                {promoteTarget.verdictLabel})
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Change ID</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={promoteChangeId}
+                  onChange={(e) => setPromoteChangeId(e.target.value)}
+                  placeholder="promote-job-..."
+                />
+              </label>
+              <label className="space-y-1 text-xs">
+                <span className="font-medium text-muted-foreground">Accepted on (UTC YYYY-MM-DD)</span>
+                <input
+                  type="text"
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm font-mono"
+                  value={promoteAcceptedOn}
+                  onChange={(e) => setPromoteAcceptedOn(e.target.value)}
+                  placeholder="2026-11-30"
+                />
+              </label>
+            </div>
+
+            <label className="block space-y-1 text-xs">
+              <span className="font-medium text-muted-foreground">Reason (required audit text, max 500 chars)</span>
+              <input
+                type="text"
+                maxLength={500}
+                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                value={promoteReason}
+                onChange={(e) => setPromoteReason(e.target.value)}
+                placeholder={`Accepted passing baseline for ${promoteTarget.suite} on ${promoteTarget.model}`}
+              />
+            </label>
+
+            <label className="block space-y-1 text-xs">
+              <span className="font-medium text-muted-foreground">Note (optional audit text, max 500 chars)</span>
+              <input
+                type="text"
+                maxLength={500}
+                className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                value={promoteNote}
+                onChange={(e) => setPromoteNote(e.target.value)}
+                placeholder="Additional context for the change-set review..."
+              />
+            </label>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                disabled={promoteBusy || !promoteChangeId.trim() || !promoteAcceptedOn.trim() || !promoteReason.trim()}
+                onClick={() => void startPromoteBaseline()}
+              >
+                <Rocket className="size-3.5 mr-1.5" />
+                {promoteBusy ? 'Starting cap-draft-change…' : 'Draft Baseline Promotion'}
+              </Button>
+              <Button variant="outline" onClick={closePromoteDrawer}>
+                Cancel
+              </Button>
+            </div>
+
+            {promoteError && <Failed error={promoteError.message} nextAction={promoteError.nextAction} />}
+
+            {promoteRun && (
+              <DraftRunWatch run={promoteRun.run} initialUrl={promoteRun.url} initialChangeId={promoteRun.changeId} />
+            )}
+          </div>
+        </Panel>
       )}
 
       <Tabs defaultValue="gate" className="space-y-3">
@@ -370,7 +603,8 @@ export function EvalsPage() {
                       <TableHead className="text-right">pass@1</TableHead>
                       <TableHead className="text-right">vs baseline</TableHead>
                       <TableHead className="text-right">Valid · excluded</TableHead>
-                      <TableHead className="pr-4">Verdict</TableHead>
+                      <TableHead>Verdict</TableHead>
+                      <TableHead className="pr-4 text-right">Action</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -381,7 +615,7 @@ export function EvalsPage() {
                         <Fragment key={`comp-${entry.comparisonId}`}>
                           <TableRow className="bg-muted/55 hover:bg-muted/55">
                             <TableCell
-                              colSpan={8}
+                              colSpan={9}
                               className="border-l-2 border-l-primary py-1.5 pl-4 text-xs font-medium text-muted-foreground"
                             >
                               Comparison {entry.comparisonId} · {entry.rows.length}{' '}

@@ -16,6 +16,7 @@ import type { ServicesResponse } from '../shared/cc-types';
 import { registerChanges } from './changes';
 import { registerWorkspaceStatus } from './install-record';
 import { registerBenchmarks } from './benchmarks';
+import { registerDraftRoutes } from './draft';
 
 const env = kitEnv();
 
@@ -111,6 +112,7 @@ createApp({
       registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
       registerWorkspaceStatus(app, asUser, { ...env, warehouse }); // Clean Room 4a: workspace-mode deploy visibility
       registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
+      registerDraftRoutes(app, asUser, { ...env, warehouse }); // Option A: cap-draft-change adopt & promote-baseline
     });
   },
 }).catch(console.error);
