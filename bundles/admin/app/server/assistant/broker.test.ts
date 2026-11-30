@@ -333,4 +333,108 @@ describe('LoopbackBroker', () => {
     }
     expect(b.listenAddress).toBeNull();
   });
+
+  it('records observed destination model from SSE message_start, JSON body, or header while ignoring 3-part *.cap_gateway.* echoes', async () => {
+    const sseBroker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('event: message_start\ndata: {"type":"message_start","message":'));
+            controller.enqueue(
+              encoder.encode(
+                '{"id":"msg_1","model":"claude-sonnet-5-5-20260929"}}\n\nevent: message_stop\ndata: {}\n\n'
+              )
+            );
+            controller.close();
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+      }),
+    });
+    await sseBroker.start();
+    try {
+      await sseBroker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          expect(sseBroker.getObservedModel()).toBeNull();
+          const res = await fetch(`${turn.baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+            body: JSON.stringify({ model: 'x', messages: [] }),
+          });
+          await res.text();
+          expect(sseBroker.getObservedModel()).toBe('claude-sonnet-5-5-20260929');
+        }
+      );
+    } finally {
+      await sseBroker.stop();
+    }
+    expect(sseBroker.getObservedModel()).toBeNull();
+
+    const echoBroker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: message_start\ndata: {"type":"message_start","message":{"model":"harness_sandbox_test_catalog.cap_gateway.cap_assistant"}}\n\n'
+              )
+            );
+            controller.close();
+          },
+        });
+        return Promise.resolve(
+          new Response(stream, {
+            status: 200,
+            headers: {
+              'content-type': 'text/event-stream',
+              'x-databricks-destination-model': 'models/system.ai.databricks-claude-sonnet-5-5',
+            },
+          })
+        );
+      }),
+    });
+    await echoBroker.start();
+    try {
+      await echoBroker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          const res = await fetch(`${turn.baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+            body: JSON.stringify({ model: 'x', messages: [] }),
+          });
+          await res.text();
+          expect(echoBroker.getObservedModel()).toBe('models/system.ai.databricks-claude-sonnet-5-5');
+        }
+      );
+    } finally {
+      await echoBroker.stop();
+    }
+
+    const jsonEchoBroker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() =>
+        Promise.resolve(jsonResponse({ id: 'msg_2', type: 'message', model: 'cat.cap_gateway.cap_assistant' }))
+      ),
+    });
+    await jsonEchoBroker.start();
+    try {
+      await jsonEchoBroker.withTurn(
+        { oboToken: 'dapi_obo_123456', host: 'dbc-test.cloud.databricks.com', model: 'cat.cap_gateway.cap_assistant' },
+        async (turn) => {
+          const res = await fetch(`${turn.baseUrl}/v1/messages`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', authorization: `Bearer ${turn.brokerKey}` },
+            body: JSON.stringify({ model: 'x', messages: [] }),
+          });
+          await res.text();
+          expect(jsonEchoBroker.getObservedModel()).toBeNull();
+        }
+      );
+    } finally {
+      await jsonEchoBroker.stop();
+    }
+  });
 });

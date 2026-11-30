@@ -331,27 +331,29 @@ export function buildAssistantQueryOptions(params: BuildAssistantQueryOptionsPar
   };
 }
 
-function resolvePriceEntry(
-  modelKey: string,
-  usage: ModelUsage,
-  prices: Record<string, PriceEntry>,
-  destinationModel?: string | null
+export function lookupPrice(
+  candidates: readonly (string | null | undefined)[],
+  prices: Record<string, PriceEntry>
 ): PriceEntry | null {
-  const candidates: string[] = [modelKey];
-  if (usage.canonicalModel) candidates.push(usage.canonicalModel);
-  if (destinationModel) candidates.push(destinationModel);
-
   const expanded: string[] = [];
+  const pushWithDateStrip = (value: string) => {
+    if (!value) return;
+    expanded.push(value);
+    const noDate = value.replace(/(?:-|@)\d{8}$/, '');
+    if (noDate !== value && noDate) expanded.push(noDate);
+  };
+
   for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
     const trimmed = raw.trim();
     if (!trimmed) continue;
-    expanded.push(trimmed);
+    pushWithDateStrip(trimmed);
     const noModels = trimmed.replace(/^models\//, '');
-    if (noModels !== trimmed) expanded.push(noModels);
+    if (noModels !== trimmed) pushWithDateStrip(noModels);
     const noSystemAi = noModels.replace(/^system\.ai\./, '');
-    if (noSystemAi !== noModels) expanded.push(noSystemAi);
+    if (noSystemAi !== noModels) pushWithDateStrip(noSystemAi);
     const noDatabricks = noSystemAi.replace(/^databricks-/, '');
-    if (noDatabricks !== noSystemAi) expanded.push(noDatabricks);
+    if (noDatabricks !== noSystemAi) pushWithDateStrip(noDatabricks);
   }
 
   for (const key of expanded) {
@@ -359,6 +361,16 @@ function resolvePriceEntry(
     if (entry) return entry;
   }
   return null;
+}
+
+function resolvePriceEntry(
+  modelKey: string,
+  usage: ModelUsage,
+  prices: Record<string, PriceEntry>,
+  destinationModel?: string | null,
+  observedModel?: string | null
+): PriceEntry | null {
+  return lookupPrice([modelKey, usage.canonicalModel, observedModel, destinationModel], prices);
 }
 
 function roundUsd(value: number): number {
@@ -370,7 +382,8 @@ function roundUsd(value: number): number {
 export function computeUsageTotals(
   modelUsage: Record<string, ModelUsage> | undefined,
   prices: Record<string, PriceEntry>,
-  destinationModel?: string | null
+  destinationModel?: string | null,
+  observedModel?: string | null
 ): AssistantUsageTotals {
   let inputTokens = 0;
   let cacheCreationTokens = 0;
@@ -424,7 +437,7 @@ export function computeUsageTotals(
       sawAnyTokens = true;
     }
 
-    const price = resolvePriceEntry(modelKey, usage, prices, destinationModel);
+    const price = resolvePriceEntry(modelKey, usage, prices, destinationModel, observedModel);
     if (!price) {
       allPriced = false;
       continue;
@@ -772,7 +785,12 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
         }
       }
 
-      const usage = computeUsageTotals(finalResult?.modelUsage, params.prices, params.destinationModel);
+      const usage = computeUsageTotals(
+        finalResult?.modelUsage,
+        params.prices,
+        params.destinationModel,
+        params.broker.getObservedModel()
+      );
       params.onEvent?.({ type: 'usage', usage });
 
       const resultText =

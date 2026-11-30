@@ -15,6 +15,7 @@ import {
   buildSubprocessEnv,
   computeUsageTotals,
   createCanUseToolGate,
+  lookupPrice,
   runAssistantTurn,
   type QueryRunner,
 } from './runtime';
@@ -664,5 +665,33 @@ describe('runtime: runAssistantTurn end-to-end orchestration (0 live calls)', ()
     } finally {
       await broker.stop();
     }
+  });
+});
+
+describe('runtime: date-suffix normalization and observedModel cost resolution', () => {
+  it('lookupPrice strips models/, system.ai., databricks-, and -YYYYMMDD / @YYYYMMDD suffixes', () => {
+    expect(lookupPrice(['claude-sonnet-5-5-20260929'], APPLIED_PRICES)).toEqual(APPLIED_PRICES['claude-sonnet-5-5']);
+    expect(lookupPrice(['models/system.ai.databricks-claude-sonnet-5-5@20260929'], APPLIED_PRICES)).toEqual(
+      APPLIED_PRICES['claude-sonnet-5-5']
+    );
+    expect(lookupPrice(['unknown-model-20260929'], APPLIED_PRICES)).toBeNull();
+  });
+
+  it('computeUsageTotals uses observedModel when modelKey is a 3-part service name and keeps unpriced unknown (never $0)', () => {
+    const usage = {
+      'cat.cap_gateway.cap_assistant': makeModelUsage({ inputTokens: 1_000_000, outputTokens: 0 }),
+    };
+
+    const priced = computeUsageTotals(usage, APPLIED_PRICES, null, 'claude-sonnet-5-5-20260929');
+    expect(priced.priceStatus).toBe('fitted');
+    expect(priced.estimatedUsd).toBe(4.271);
+
+    const unknown = computeUsageTotals(usage, APPLIED_PRICES, null, 'claude-unpriced-9-9-20260929');
+    expect(unknown.priceStatus).toBe('unknown');
+    expect(unknown.estimatedUsd).toBeNull();
+
+    const emptyPrices = computeUsageTotals(usage, {}, 'claude-sonnet-5-5', 'claude-sonnet-5-5-20260929');
+    expect(emptyPrices.priceStatus).toBe('unknown');
+    expect(emptyPrices.estimatedUsd).toBeNull();
   });
 });

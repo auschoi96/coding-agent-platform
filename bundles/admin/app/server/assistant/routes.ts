@@ -80,6 +80,7 @@ import {
 
 export const MAX_CHAT_MESSAGE_BYTES = 8 * 1024;
 export const MAX_PAGE_PATHNAME_CHARS = 256;
+export const DESTINATION_MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 export const ASSISTANT_ACCESS_DENIED_ERROR = 'Assistant access is restricted to approvers or disabled by kill-switch';
 
 type Json = Record<string, unknown>;
@@ -113,6 +114,7 @@ export interface AssistantRouteDeps {
   queryFn?: QueryRunner;
   launchDraft?: (req: Request, asUser: AsUser, proposal: VerifiedDraftProposal) => Promise<LaunchedDraftRun>;
   destinationModel?: string | null;
+  spGet?: (path: string, query?: Record<string, string>) => Promise<unknown>;
   now?: () => number;
 }
 
@@ -296,6 +298,21 @@ function safeErrorText(err: unknown): string {
   return redactSecrets(errorMessage(err)).slice(0, 300);
 }
 
+export function extractPrimaryDestinationModel(service: unknown): string | null {
+  if (!isObj(service)) return null;
+  const config = isObj(service.config) ? service.config : null;
+  const routing = config && isObj(config.routing) ? config.routing : null;
+  const destinations = routing && Array.isArray(routing.destinations) ? routing.destinations : [];
+  for (const dst of destinations) {
+    if (!isObj(dst) || dst.is_deleted === true) continue;
+    const ppt = isObj(dst.pay_per_token_config) ? dst.pay_per_token_config : null;
+    if (ppt && typeof ppt.model === 'string' && ppt.model.trim()) {
+      return ppt.model.trim();
+    }
+  }
+  return null;
+}
+
 export function registerAssistantRoutes(
   app: Application,
   asUser: AsUser,
@@ -313,7 +330,37 @@ export function registerAssistantRoutes(
   const createBroker = deps.createBroker ?? (() => new LoopbackBroker());
   const runTurnImpl = deps.runTurn ?? runAssistantTurn;
   const now = deps.now ?? (() => Date.now());
-  const destinationModel = deps.destinationModel ?? (process.env.CAP_ASSISTANT_DESTINATION_MODEL || null);
+  const spGetImpl =
+    deps.spGet ??
+    ((path: string, query?: Record<string, string>) =>
+      getExecutionContext().client.apiClient.request({
+        path,
+        method: 'GET',
+        headers: new Headers(),
+        raw: false,
+        query,
+      }));
+  let destCache: { model: string; expiresAt: number } | null = null;
+
+  const resolveDestinationModel = async (): Promise<string | null> => {
+    if (deps.destinationModel !== undefined) return deps.destinationModel;
+    const fromEnv = process.env.CAP_ASSISTANT_DESTINATION_MODEL?.trim();
+    if (fromEnv) return fromEnv;
+    if (destCache && now() < destCache.expiresAt) {
+      return destCache.model;
+    }
+    try {
+      const service = await spGetImpl(`/api/2.1/unity-catalog/model-services/${env.catalog}.cap_gateway.cap_assistant`);
+      const resolved = extractPrimaryDestinationModel(service);
+      if (resolved) {
+        destCache = { model: resolved, expiresAt: now() + DESTINATION_MODEL_CACHE_TTL_MS };
+        return resolved;
+      }
+    } catch {
+      // Fail-open to null so chat never fails if UC metadata lookup is unavailable.
+    }
+    return null;
+  };
 
   const draftLauncher = createDraftLauncher(env, { apiCall: apiCallImpl, runSql: runSqlImpl });
 
@@ -549,7 +596,10 @@ export function registerAssistantRoutes(
         asUser(req, () => apiCallImpl(method, path, query, payload));
       const oboRunSql: SqlRunner = (statement, params) => asUser(req, () => runSqlImpl(statement, params));
 
-      const prices = await loadPrices(oboRunSql, oboApiCall);
+      const [prices, destinationModel] = await Promise.all([
+        loadPrices(oboRunSql, oboApiCall),
+        resolveDestinationModel(),
+      ]);
 
       await broker.start();
 

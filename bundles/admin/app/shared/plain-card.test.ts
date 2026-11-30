@@ -220,3 +220,87 @@ describe('plain-card: Condition 3 (unknown key catch-all blocks BOTH reassurance
     expect(summary.expandRawByDefault).toBe(true);
   });
 });
+
+describe('plain-card: Release L4 cap_assistant admin-only vs developer-facing model_services', () => {
+  it('places resources.model_services.cap_assistant in admin_app (not developer-facing) while keeping it in accessChanges', () => {
+    const summary = summarizePlanCard({
+      cardStages: {
+        core: {
+          counts: { create: 1 },
+          deletes_and_replaces: [],
+          access: ['create resources.model_services.cap_assistant'],
+        },
+        terraform: {
+          counts: { create: 1 },
+          deletes_and_replaces: [],
+          access: ['create databricks_grant.model_service_assistant[0]'],
+        },
+      },
+      envelopeStages: {
+        core: ['create resources.model_services.cap_assistant'],
+        terraform: ['create databricks_grant.model_service_assistant[0]'],
+      },
+    });
+
+    expect(summary.totalChanges).toBe(2);
+    expect(summary.unknownCount).toBe(0);
+    expect(summary.developerFacingCount).toBe(0);
+    expect(summary.noDeveloperChangesLine).toBe(NO_DEVELOPER_CHANGES_TEXT);
+
+    const adminBucket = summary.buckets.find((b) => b.id === 'admin_app');
+    expect(adminBucket).toBeDefined();
+    expect(adminBucket?.items.map((i) => i.key)).toEqual(['resources.model_services.cap_assistant']);
+    expect(summary.buckets.find((b) => b.id === 'developer_config')).toBeUndefined();
+
+    expect(isAccessEntry('create resources.model_services.cap_assistant')).toBe(true);
+    expect(summary.accessChanges.map((a) => a.raw)).toEqual([
+      'create resources.model_services.cap_assistant',
+      'create databricks_grant.model_service_assistant[0]',
+    ]);
+    expect(summary.noAccessChangesLine).toBeNull();
+    expect(summary.expandRawByDefault).toBe(true);
+  });
+
+  it('still marks developer model services like resources.model_services.coding_fast as developerFacing in developer_config', () => {
+    const summary = summarizePlanCard({
+      cardStages: {
+        core: {
+          counts: { create: 1 },
+          deletes_and_replaces: [],
+          access: ['create resources.model_services.coding_fast'],
+        },
+      },
+      envelopeStages: {
+        core: ['create resources.model_services.coding_fast'],
+      },
+    });
+
+    expect(summary.developerFacingCount).toBe(1);
+    expect(summary.noDeveloperChangesLine).toBeNull();
+    const devBucket = summary.buckets.find((b) => b.id === 'developer_config');
+    expect(devBucket).toBeDefined();
+    expect(devBucket?.items.map((i) => i.key)).toEqual(['resources.model_services.coding_fast']);
+  });
+
+  it('shows red access banner when edit_inputs changes terraform.model_service_users', () => {
+    const summary = summarizePlanCard({
+      cardStages: {
+        terraform: {
+          counts: { update: 1 },
+          deletes_and_replaces: [],
+          access: ['update databricks_grant.model_service_users["coding_fast"]'],
+        },
+      },
+      envelopeStages: {
+        terraform: ['update databricks_grant.model_service_users["coding_fast"]'],
+      },
+    });
+
+    expect(summary.accessChanges.length).toBeGreaterThan(0);
+    expect(summary.accessChanges.map((a) => a.raw)).toEqual([
+      'update databricks_grant.model_service_users["coding_fast"]',
+    ]);
+    expect(summary.noAccessChangesLine).toBeNull();
+    expect(summary.expandRawByDefault).toBe(true);
+  });
+});

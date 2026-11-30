@@ -1475,3 +1475,217 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     });
   });
 });
+
+describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC primary destination -> cost unknown)', () => {
+  it('prices SSE message_start dated model (claude-sonnet-5-5-20260929) via broker.getObservedModel() without needing UC lookup', async () => {
+    const sseBroker = new LoopbackBroker({
+      upstreamFetch: vi.fn(() => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-5-5-20260929"}}\n\n'
+              )
+            );
+            controller.close();
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+      }),
+    });
+
+    const queryFn: QueryRunner = ({ options }) => {
+      async function* stream(): AsyncGenerator<SDKMessage> {
+        const baseUrl = options.env?.ANTHROPIC_BASE_URL ?? '';
+        const brokerKey = options.env?.ANTHROPIC_AUTH_TOKEN ?? '';
+        const res = await fetch(`${baseUrl}/v1/messages`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${brokerKey}` },
+          body: JSON.stringify({ model: 'cap_cat.cap_gateway.cap_assistant', messages: [] }),
+        });
+        await res.text();
+        yield makeSuccessResult({
+          'cap_cat.cap_gateway.cap_assistant': {
+            inputTokens: 1_000_000,
+            outputTokens: 0,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: 200_000,
+            maxOutputTokens: 4096,
+          },
+        });
+      }
+      return stream();
+    };
+
+    const { invoke } = makeTestApp({
+      getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+      createBroker: () => sseBroker,
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      spGet: () => Promise.resolve({}), // Returns no destination; observed SSE model must price it!
+      queryFn,
+    });
+
+    const res = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Check status' },
+    });
+
+    const usageEv = res.sseEvents.find((e) => e.type === 'usage');
+    expect(usageEv).toBeDefined();
+    if (usageEv?.type === 'usage') {
+      expect(usageEv.usage.priceStatus).toBe('fitted');
+      expect(usageEv.usage.estimatedUsd).toBe(4.271);
+    }
+  });
+
+  it('falls back to live UC cap_assistant primary destination (and caches 5m) when SSE echoes 3-part service name', async () => {
+    let nowMs = 1_700_000_000_000;
+    const spPaths: string[] = [];
+    const makeEchoBroker = () =>
+      new LoopbackBroker({
+        upstreamFetch: vi.fn(() => {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","model":"cap_cat.cap_gateway.cap_assistant"}}\n\n'
+                )
+              );
+              controller.close();
+            },
+          });
+          return Promise.resolve(
+            new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+          );
+        }),
+      });
+
+    const queryFn: QueryRunner = ({ options }) => {
+      async function* stream(): AsyncGenerator<SDKMessage> {
+        const baseUrl = options.env?.ANTHROPIC_BASE_URL ?? '';
+        const brokerKey = options.env?.ANTHROPIC_AUTH_TOKEN ?? '';
+        const res = await fetch(`${baseUrl}/v1/messages`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${brokerKey}` },
+          body: JSON.stringify({ model: 'cap_cat.cap_gateway.cap_assistant', messages: [] }),
+        });
+        await res.text();
+        yield makeSuccessResult({
+          'cap_cat.cap_gateway.cap_assistant': {
+            inputTokens: 1_000_000,
+            outputTokens: 0,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: 200_000,
+            maxOutputTokens: 4096,
+          },
+        });
+      }
+      return stream();
+    };
+
+    const { invoke } = makeTestApp({
+      getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+      createBroker: makeEchoBroker,
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      spGet: (path) => {
+        spPaths.push(path);
+        return Promise.resolve({
+          config: {
+            routing: {
+              destinations: [{ pay_per_token_config: { model: 'models/system.ai.databricks-claude-sonnet-5-5' } }],
+            },
+          },
+        });
+      },
+      now: () => nowMs,
+      queryFn,
+    });
+
+    const res1 = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Turn 1' },
+    });
+    expect(spPaths).toEqual(['/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.cap_assistant']);
+    const usage1 = res1.sseEvents.find((e) => e.type === 'usage');
+    expect(usage1?.type === 'usage' ? usage1.usage.priceStatus : null).toBe('fitted');
+    expect(usage1?.type === 'usage' ? usage1.usage.estimatedUsd : null).toBe(4.271);
+
+    // Within 5 minutes, cached UC destination is reused (no second spGet call).
+    nowMs += 60_000;
+    const res2 = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Turn 2' },
+    });
+    expect(spPaths).toHaveLength(1);
+    const usage2 = res2.sseEvents.find((e) => e.type === 'usage');
+    expect(usage2?.type === 'usage' ? usage2.usage.priceStatus : null).toBe('fitted');
+  });
+
+  it('keeps estimatedUsd: null and priceStatus: "unknown" (never $0) when model is unpriced or UC lookup fails', async () => {
+    const queryFn: QueryRunner = () => {
+      async function* stream(): AsyncGenerator<SDKMessage> {
+        await Promise.resolve();
+        yield makeSuccessResult({
+          'cap_cat.cap_gateway.cap_assistant': {
+            inputTokens: 5000,
+            outputTokens: 500,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: 200_000,
+            maxOutputTokens: 4096,
+          },
+        });
+      }
+      return stream();
+    };
+
+    const { invoke } = makeTestApp({
+      getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      spGet: () => Promise.reject(new Error('UC unavailable')),
+      queryFn,
+    });
+
+    const res = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Unpriced turn' },
+    });
+
+    expect(res.status).toBe(200);
+    const usageEv = res.sseEvents.find((e) => e.type === 'usage');
+    expect(usageEv?.type === 'usage' ? usageEv.usage : null).toEqual({
+      inputTokens: 5000,
+      cacheCreationTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 500,
+      estimatedUsd: null,
+      priceStatus: 'unknown',
+    });
+  });
+
+  it('never calls SP metadata (spGet) before the OBO gate passes', async () => {
+    const spGet = vi.fn(() => Promise.resolve({}));
+    const { invoke } = makeTestApp({
+      getOboToken: () => Promise.resolve(''),
+      spGet,
+    });
+
+    const res = await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Should fail 401 before SP lookup' },
+    });
+
+    expect(res.status).toBe(401);
+    expect(spGet).not.toHaveBeenCalled();
+  });
+});
