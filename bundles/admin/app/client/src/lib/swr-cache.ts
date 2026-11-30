@@ -2,7 +2,7 @@ export const SWR_KEY_PREFIX = 'cap-admin:swr:';
 export const SWR_ENTRY_PREFIX = 'cap-admin:swr:v1:';
 export const SWR_ACTIVE_USER_KEY = 'cap-admin:swr:active-user';
 export const WARMING_THRESHOLD_MS = 2000;
-export const DEFAULT_SWR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_SWR_MAX_AGE_MS = 30 * 60 * 1000;
 const MAX_ENTRY_CHARS = 512 * 1024;
 
 /**
@@ -190,6 +190,10 @@ export function readSwrCacheByHash<T>(options: {
       return null;
     }
     const entry = parsed as SwrCacheEntry<T>;
+    if (entry.savedAt > now) {
+      store.removeItem(key);
+      return null;
+    }
     if (maxAgeMs >= 0 && now - entry.savedAt > maxAgeMs) {
       store.removeItem(key);
       return null;

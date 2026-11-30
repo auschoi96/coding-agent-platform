@@ -3,6 +3,7 @@ import {
   buildSwrCacheKey,
   canonicalizeParams,
   clearSwrCache,
+  DEFAULT_SWR_MAX_AGE_MS,
   formatAsOf,
   isAllowedSwrQueryKey,
   isAuthFailure,
@@ -391,6 +392,92 @@ describe('swr-query', () => {
         })
       ).toBeNull();
       expect(store.getItem(key)).toBeNull();
+
+      // Unsupported version (v: 2) is rejected and evicted (S10)
+      store.setItem(key, JSON.stringify({ v: 2, savedAt: oldTime, data: [{ requests: 1 }] }));
+      expect(
+        readSwrCache({
+          catalog: 'prod_cat',
+          user: 'admin@example.com',
+          queryKey: 'gateway_24h',
+          params: {},
+          now: oldTime + 1_000,
+          storage: store,
+        })
+      ).toBeNull();
+      expect(store.getItem(key)).toBeNull();
+
+      // Future savedAt is treated as expired and evicted
+      store.setItem(key, JSON.stringify({ v: 1, savedAt: oldTime + 60_000, data: [{ requests: 1 }] }));
+      expect(
+        readSwrCache({
+          catalog: 'prod_cat',
+          user: 'admin@example.com',
+          queryKey: 'gateway_24h',
+          params: {},
+          now: oldTime,
+          storage: store,
+        })
+      ).toBeNull();
+      expect(store.getItem(key)).toBeNull();
+    });
+
+    it('enforces the 30-minute default max age cap', () => {
+      expect(DEFAULT_SWR_MAX_AGE_MS).toBe(30 * 60 * 1000);
+      const store = new MemoryStorage();
+      const savedAt = 1_700_000_000_000;
+      writeSwrCache({
+        catalog: 'prod_cat',
+        user: 'admin@example.com',
+        queryKey: 'gateway_24h',
+        params: {},
+        data: [{ requests: 7 }],
+        now: savedAt,
+        storage: store,
+      });
+
+      // 29 minutes later: still fresh
+      expect(
+        readSwrCache({
+          catalog: 'prod_cat',
+          user: 'admin@example.com',
+          queryKey: 'gateway_24h',
+          params: {},
+          now: savedAt + 29 * 60 * 1000,
+          storage: store,
+        })?.data
+      ).toEqual([{ requests: 7 }]);
+
+      // 31 minutes later: expired and evicted
+      expect(
+        readSwrCache({
+          catalog: 'prod_cat',
+          user: 'admin@example.com',
+          queryKey: 'gateway_24h',
+          params: {},
+          now: savedAt + 31 * 60 * 1000,
+          storage: store,
+        })
+      ).toBeNull();
+      expect(store.getItem(buildSwrCacheKey('prod_cat', 'admin@example.com', 'gateway_24h', {}))).toBeNull();
+    });
+
+    it('rejects a manually planted valid v1 entry for a non-allowlisted query key on read (S4a)', () => {
+      const store = new MemoryStorage();
+      const now = 1_700_000_000_000;
+      store.setItem(SWR_ACTIVE_USER_KEY, 'alice@example.com');
+      const plantedKey = buildSwrCacheKey('cat', 'alice@example.com', 'assistant_sessions', {});
+      store.setItem(plantedKey, JSON.stringify({ v: 1, savedAt: now, data: [{ session_id: 's1' }] }));
+
+      const hit = readSwrCache({
+        catalog: 'cat',
+        user: 'alice@example.com',
+        queryKey: 'assistant_sessions',
+        params: {},
+        now: now + 1_000,
+        storage: store,
+      });
+      expect(hit).toBeNull();
     });
 
     it('refuses oversized entries to protect sessionStorage quota', () => {
