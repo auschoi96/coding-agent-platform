@@ -10,7 +10,6 @@ import {
   createAssistantMcpServer,
   createAssistantTools,
   defaultWrapOutput,
-  validatePrincipal,
   type AssistantToolDeps,
   type AssistantToolsList,
   type ProposeDraftInput,
@@ -249,14 +248,15 @@ function unwrapUntrusted(res: ToolResult, expectedSource: string): Record<string
 }
 
 describe('PR-8 Assistant Tools Catalog & Subagents', () => {
-  it('registers exact 13 tools (10 read + 3 draft) and zero forbidden tools', () => {
+  it('registers exact 12 tools (10 read + 2 draft) and zero forbidden or unimplemented tools', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
 
     expect(prefixedNames).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);
     expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(10);
-    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(3);
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(2);
+    expect(prefixedNames).not.toContain('mcp__cap-kit__propose_draft_model_service_users');
 
     const forbidden = [
       'approve',
@@ -479,44 +479,26 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(missingDeps.proposals).toHaveLength(0);
   });
 
-  it('propose_draft_model_service_users sets touchesAccess: true and rejects YAML-unsafe or traversal principals', async () => {
-    const { deps, proposals } = makeDeps();
-    const tools = createAssistantTools(deps);
-
-    const res = await callTool(tools, 'propose_draft_model_service_users', {
-      changeId: 'chg-users-1',
-      principals: ['alice@example.com', 'cap-devs-123', 'alice@example.com'],
-      note: 'Grant access to alice',
-    });
-    expect(res.isError).toBeUndefined();
-    const body = unwrapUntrusted(res, 'propose_draft_model_service_users');
-    const proposal = body.proposal as PendingDraftProposal;
-    expect(proposal.action).toBe('set_model_service_users');
-    expect(proposal.touchesAccess).toBe(true);
-    expect(proposal.params.principals).toEqual(['alice@example.com', 'cap-devs-123']);
-    expect(proposals).toHaveLength(1);
-
-    const badPrincipals = [
-      '',
-      ' alice@example.com',
-      'alice: admin',
-      '"alice"',
-      "alice's",
-      'alice#comment',
-      'alice\nbob',
-      '../admin',
-      'a/b',
-      'alice,bob',
-      'alice[0]',
-    ];
-    for (const bad of badPrincipals) {
-      expect(validatePrincipal(bad)).not.toBeNull();
-      const errRes = await callTool(tools, 'propose_draft_model_service_users', {
-        changeId: 'chg-users-2',
-        principals: [bad],
-      });
-      expect(errRes.isError).toBe(true);
+  it('refuses invalid changeId and safe-id inputs before any SQL or read_files call', async () => {
+    const badChangeIds = ['../x', "bad'id", '%2e%2e', 'ok-id\n', 'bad id', 'a/b', 'a..b'];
+    for (const badId of badChangeIds) {
+      const { deps, sqlCalls, apiCalls } = makeDeps();
+      const tools = createAssistantTools(deps);
+      const res = await callTool(tools, 'get_change_set', { changeId: badId });
+      expect(res.isError, `expected get_change_set to reject ${JSON.stringify(badId)}`).toBe(true);
+      expect(sqlCalls).toHaveLength(0);
+      expect(apiCalls).toHaveLength(0);
     }
-    expect(proposals).toHaveLength(1);
+
+    // SAFE_ID_RE fields (exampleId / genId) additionally reject uppercase characters.
+    const badSafeIds = ['../x', "bad'id", '%2e%2e', 'ExUpper', 'ok-id\n'];
+    for (const badId of badSafeIds) {
+      const { deps, sqlCalls, apiCalls } = makeDeps();
+      const tools = createAssistantTools(deps);
+      const res = await callTool(tools, 'get_benchmark_generation', { exampleId: badId, genId: 'gen-1' });
+      expect(res.isError, `expected get_benchmark_generation to reject ${JSON.stringify(badId)}`).toBe(true);
+      expect(sqlCalls).toHaveLength(0);
+      expect(apiCalls).toHaveLength(0);
+    }
   });
 });

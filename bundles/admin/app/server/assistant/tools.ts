@@ -19,14 +19,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { isValidChangeId } from '../change-binding';
-import {
-  EVAL_RUN_ID_RE,
-  SAFE_ID_RE,
-  hasPathMeta,
-  sanitizeAuditText,
-  validateAdoptInput,
-  validatePromoteBaselineInput,
-} from '../draft';
+import { EVAL_RUN_ID_RE, SAFE_ID_RE, hasPathMeta, validateAdoptInput, validatePromoteBaselineInput } from '../draft';
 import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
@@ -63,7 +56,6 @@ export const ASSISTANT_READ_TOOL_NAMES = [
 export const ASSISTANT_DRAFT_TOOL_NAMES = [
   'mcp__cap-kit__propose_draft_adopt',
   'mcp__cap-kit__propose_draft_promote_baseline',
-  'mcp__cap-kit__propose_draft_model_service_users',
 ] as const;
 
 export const ASSISTANT_ALL_TOOL_NAMES = [...ASSISTANT_READ_TOOL_NAMES, ...ASSISTANT_DRAFT_TOOL_NAMES] as const;
@@ -127,7 +119,6 @@ export interface AssistantToolDeps {
   wrapOutput?: (source: string, raw: unknown) => string;
 }
 
-const PRINCIPAL_RE = /^[A-Za-z0-9][A-Za-z0-9_.@+-]{0,127}$/;
 const HARNESS_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const WINDOW_DAYS = new Set([1, 7, 30]);
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -172,20 +163,6 @@ function assertEvalRunId(runId: string): void {
   if (hasPathMeta(runId) || !EVAL_RUN_ID_RE.test(runId)) {
     throw new Error("runId must match ^job-[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ with no '..' or path separators");
   }
-}
-
-export function validatePrincipal(principal: string): string | null {
-  if (typeof principal !== 'string') return 'Principal must be a string';
-  if (principal !== principal.trim() || principal.length === 0) {
-    return 'Principal cannot be empty or have leading/trailing whitespace';
-  }
-  if (hasPathMeta(principal)) {
-    return 'Principal contains forbidden path characters';
-  }
-  if (!PRINCIPAL_RE.test(principal)) {
-    return 'Principal contains disallowed characters (must match ^[A-Za-z0-9][A-Za-z0-9_.@+-]{0,127}$)';
-  }
-  return null;
 }
 
 type TextToolResult = {
@@ -796,46 +773,6 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: draftOnly }
   );
 
-  const proposeDraftModelServiceUsers = tool(
-    'propose_draft_model_service_users',
-    'Propose updating terraform.model_service_users in kit.yaml (touches access grants; requires human click-to-confirm).',
-    {
-      changeId: z.string().min(1).max(64),
-      principals: z.array(z.string().min(1).max(128)).min(1).max(100),
-      note: z.string().max(500).optional(),
-    },
-    async ({ changeId, principals, note }) => {
-      try {
-        assertChangeId(changeId);
-        if (!Array.isArray(principals) || principals.length === 0 || principals.length > 100) {
-          throw new Error('principals must contain between 1 and 100 entries');
-        }
-        for (const p of principals) {
-          const err = validatePrincipal(p);
-          if (err) throw new Error(`Invalid principal '${String(p)}': ${err}`);
-        }
-        const noteRes = sanitizeAuditText(note, 'note', false);
-        if (!noteRes.ok) throw new Error(noteRes.error);
-        const deduped = Array.from(new Set(principals));
-        const proposal = await deps.proposeDraft({
-          action: 'set_model_service_users',
-          changeId,
-          summary: `Update model_service_users (${deduped.length} principal${deduped.length === 1 ? '' : 's'}) in change set '${changeId}'`,
-          touchesAccess: true,
-          params: {
-            changeId,
-            principals: deduped,
-            note: noteRes.value,
-          },
-        });
-        return toolOk(wrap, 'propose_draft_model_service_users', { proposal });
-      } catch (e) {
-        return toolErr(wrap, 'propose_draft_model_service_users', e);
-      }
-    },
-    { annotations: draftOnly }
-  );
-
   // Unused SHA256_RE check kept referenced if needed for future change validation
   void SHA256_RE;
 
@@ -852,7 +789,6 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     listSessionsSummary,
     proposeDraftAdopt,
     proposeDraftPromoteBaseline,
-    proposeDraftModelServiceUsers,
   ];
 }
 
