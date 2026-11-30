@@ -1,0 +1,1374 @@
+import { readFileSync } from 'node:fs';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Application, Request, Response } from 'express';
+import { registerChanges } from './changes';
+import type { KitEnv } from './kit';
+import type { ChangeRef } from './change-binding';
+
+interface Case {
+  name: string;
+  run: Record<string, unknown>;
+  output: Record<string, unknown>;
+  expect: { notebook: string; app: string };
+}
+
+interface FixtureData {
+  job_id: number;
+  run_id: number;
+  now_ms: number;
+  hours: number;
+  change: ChangeRef;
+  cases: Case[];
+}
+
+const fixture = JSON.parse(
+  readFileSync(new URL('../../../../ops/tests/fixtures/plan-run-cases.json', import.meta.url), 'utf8')
+) as FixtureData;
+
+const GOOD_CASE = fixture.cases[0];
+const GOOD_ENVELOPE_SHA = 'f7b1f3d5fc37e861441913d08ab423e34fd93cdbdca1acfc89d28c9cb4d44e00';
+
+interface ApiRequestOptions {
+  path: string;
+  method: string;
+  headers?: Headers;
+  raw?: boolean;
+  query?: Record<string, string>;
+  payload?: unknown;
+}
+
+interface SqlCallRecord {
+  warehouse: string;
+  statement: string;
+  params: Record<string, string>;
+  inUserContext: boolean;
+}
+
+interface ApiCallRecord {
+  method: string;
+  path: string;
+  inUserContext: boolean;
+  query?: Record<string, string>;
+  payload?: unknown;
+}
+
+const mockRequest = vi.fn<(options: ApiRequestOptions) => Promise<unknown>>();
+
+vi.mock('@databricks/appkit', () => ({
+  getExecutionContext: () => ({
+    client: {
+      apiClient: {
+        request: async (options: ApiRequestOptions): Promise<unknown> => mockRequest(options),
+      },
+    },
+  }),
+}));
+
+interface TestResponse {
+  status: number;
+  body: unknown;
+}
+
+interface TestRequestOptions {
+  method: 'GET' | 'POST';
+  path: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  contentType?: string | false;
+}
+
+type RouteHandler = (req: Request, res: Response) => void | Promise<void>;
+
+interface RouteRegistration {
+  method: 'GET' | 'POST';
+  pattern: RegExp;
+  paramKeys: string[];
+  handler: RouteHandler;
+}
+
+function createTestHarness(envOverrides?: Partial<KitEnv & { warehouse: string }>) {
+  const routes: RouteRegistration[] = [];
+  const appPartial: Partial<Application> = {};
+  const app = appPartial as Application;
+  Object.defineProperty(appPartial, 'get', {
+    value: (routePath: string, handler: RouteHandler) => {
+      const paramKeys: string[] = [];
+      const regexStr = routePath.replace(/:([a-zA-Z0-9_]+)/g, (_, key: string) => {
+        paramKeys.push(key);
+        return '([^/]+)';
+      });
+      routes.push({
+        method: 'GET',
+        pattern: new RegExp(`^${regexStr}$`),
+        paramKeys,
+        handler,
+      });
+      return app;
+    },
+  });
+  Object.defineProperty(appPartial, 'post', {
+    value: (routePath: string, handler: RouteHandler) => {
+      const paramKeys: string[] = [];
+      const regexStr = routePath.replace(/:([a-zA-Z0-9_]+)/g, (_, key: string) => {
+        paramKeys.push(key);
+        return '([^/]+)';
+      });
+      routes.push({
+        method: 'POST',
+        pattern: new RegExp(`^${regexStr}$`),
+        paramKeys,
+        handler,
+      });
+      return app;
+    },
+  });
+
+  let inUserContext = false;
+  const asUser = async <T>(_req: Request, fn: () => Promise<T>): Promise<T> => {
+    const prev = inUserContext;
+    inUserContext = true;
+    try {
+      return await fn();
+    } finally {
+      inUserContext = prev;
+    }
+  };
+
+  const defaultEnv: KitEnv & { warehouse: string } = {
+    workspaceUrl: 'https://example.cloud.databricks.com',
+    target: 'prod',
+    catalog: 'cap_cat',
+    kitFolder: '/Workspace/cap',
+    probeAppId: 'app_probe_test_id',
+    warehouse: 'wh_test_123',
+    ...envOverrides,
+  };
+
+  registerChanges(app, asUser, defaultEnv);
+
+  async function dispatch(opts: TestRequestOptions): Promise<TestResponse> {
+    const route = routes.find((r) => r.method === opts.method && r.pattern.test(opts.path));
+    if (!route) {
+      return { status: 404, body: { error: `Route not found: ${opts.method} ${opts.path}` } };
+    }
+
+    const match = route.pattern.exec(opts.path);
+    const params: Record<string, string> = {};
+    if (match) {
+      route.paramKeys.forEach((key, idx) => {
+        params[key] = match[idx + 1];
+      });
+    }
+
+    const headers = opts.headers ?? {};
+    const reqObj: Partial<Request> = {
+      params,
+      header: ((name: string): string | undefined => {
+        const lc = name.toLowerCase();
+        for (const [k, v] of Object.entries(headers)) {
+          if (k.toLowerCase() === lc) return v;
+        }
+        return undefined;
+      }) as Request['header'],
+      is: (type: string): string | false | null => {
+        if (opts.contentType === false) return false;
+        if (!opts.contentType) return null;
+        return opts.contentType.toLowerCase().includes(type.toLowerCase()) ? type : false;
+      },
+      body: opts.body,
+    };
+
+    let resStatus = 200;
+    return new Promise<TestResponse>((resolve) => {
+      const resObj: Partial<Response> = {
+        status: (code: number) => {
+          resStatus = code;
+          return resObj as Response;
+        },
+        json: (data: unknown) => {
+          resolve({ status: resStatus, body: data });
+          return resObj as Response;
+        },
+      };
+
+      try {
+        void route.handler(reqObj as Request, resObj as Response);
+      } catch (e: unknown) {
+        resolve({
+          status: 500,
+          body: { error: e instanceof Error ? e.message : String(e) },
+        });
+      }
+    });
+  }
+
+  return { dispatch, getInUserContext: () => inUserContext };
+}
+
+describe('bundles/admin/app/server/changes.ts unit test suite', () => {
+  let apiCalls: ApiCallRecord[];
+  let sqlCalls: SqlCallRecord[];
+  let currentUser: string;
+  let mockRecord: Record<string, unknown> | null;
+  let mockExportError: Error | null;
+  let mockVolumeList: Array<Array<string | null>>;
+  let mockReadFilesAll: string[][];
+  let mockReadFilesOne: string[][];
+  let mockApprovalRows: string[][];
+  let mockHistoryRows: string[][];
+  let mockApprovalCount: number;
+  let mockJobs: Array<Record<string, unknown>>;
+  let mockRuns: Array<Record<string, unknown>>;
+  let mockOutputs: Record<number, Record<string, unknown>>;
+  let mockNextRunNowId: number;
+  let customSqlHandler: ((statement: string, params: Record<string, string>) => unknown) | null;
+  let customSqlPollHandler: ((path: string) => unknown) | null;
+  let harness: ReturnType<typeof createTestHarness>;
+
+  const defaultChange = {
+    id: 'chg',
+    env: 'prod',
+    base: fixture.change.base,
+    tree: fixture.change.tree,
+    note: 'Drafted change for unit tests',
+  };
+
+  const defaultJob = {
+    job_id: 77,
+    settings: {
+      name: 'cap-deploy-prod',
+      tags: { cap_kit: 'bootstrap' },
+      tasks: [
+        {
+          python_wheel_task: {
+            parameters: ['--release', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'],
+          },
+        },
+      ],
+    },
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.useRealTimers();
+
+    apiCalls = [];
+    sqlCalls = [];
+    currentUser = 'admin@example.invalid';
+    mockRecord = {
+      release: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      status: 'applied',
+      inputs_digest: 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc',
+      applied_change: null,
+      applied_at: '2026-11-20T00:00:00Z',
+    };
+    mockExportError = null;
+    mockVolumeList = [[null, 'chg/']];
+    mockReadFilesAll = [['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)]];
+    mockReadFilesOne = [[JSON.stringify(defaultChange)]];
+    mockApprovalRows = [];
+    mockHistoryRows = [];
+    mockApprovalCount = 1;
+    mockJobs = [defaultJob];
+    const freshRun = {
+      ...GOOD_CASE.run,
+      end_time: Date.now() - 3600_000,
+    };
+    mockRuns = [freshRun];
+    mockOutputs = { 9001: GOOD_CASE.output };
+    mockNextRunNowId = 8888;
+    customSqlHandler = null;
+    customSqlPollHandler = null;
+
+    mockRequest.mockImplementation(async (options: ApiRequestOptions) => {
+      await Promise.resolve();
+      const inUserContext = harness.getInUserContext();
+      apiCalls.push({
+        method: options.method,
+        path: options.path,
+        inUserContext,
+        query: options.query,
+        payload: options.payload,
+      });
+
+      if (options.path === '/api/2.0/sql/statements' && options.method === 'POST') {
+        const p = options.payload as {
+          warehouse_id: string;
+          statement: string;
+          parameters?: Array<{ name: string; value: string }>;
+          wait_timeout: string;
+        };
+        const paramsObj: Record<string, string> = {};
+        for (const item of p.parameters ?? []) {
+          paramsObj[item.name] = item.value;
+        }
+        sqlCalls.push({
+          warehouse: p.warehouse_id,
+          statement: p.statement,
+          params: paramsObj,
+          inUserContext,
+        });
+
+        if (customSqlHandler) {
+          const custom = customSqlHandler(p.statement, paramsObj);
+          if (custom !== undefined) return custom;
+        }
+
+        if (p.statement === 'SELECT current_user()') {
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: [[currentUser]] } };
+        }
+        if (p.statement.startsWith("LIST '")) {
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: mockVolumeList } };
+        }
+        if (p.statement.includes('read_files') && p.statement.includes('/*/change.json')) {
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: mockReadFilesAll } };
+        }
+        if (p.statement.includes('read_files') && p.statement.includes('/change.json')) {
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: mockReadFilesOne } };
+        }
+        if (p.statement.includes('IDENTIFIER(:tbl)') && p.statement.startsWith('SELECT change_id, envelope_sha256')) {
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: mockApprovalRows } };
+        }
+        if (p.statement.includes('DESCRIBE HISTORY')) {
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: mockHistoryRows } };
+        }
+        if (p.statement.startsWith('INSERT INTO IDENTIFIER(:tbl)')) {
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: [] } };
+        }
+        if (p.statement.startsWith('SELECT count(*) FROM IDENTIFIER(:tbl)')) {
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: [[String(mockApprovalCount)]] } };
+        }
+        return { status: { state: 'SUCCEEDED' }, result: { data_array: [] } };
+      }
+
+      if (options.path.startsWith('/api/2.0/sql/statements/') && options.method === 'GET') {
+        if (customSqlPollHandler) {
+          return customSqlPollHandler(options.path);
+        }
+        return { status: { state: 'SUCCEEDED' }, result: { data_array: [] } };
+      }
+
+      if (options.path === '/api/2.0/workspace/export') {
+        if (mockExportError) throw mockExportError;
+        if (mockRecord === null) {
+          throw new Error('RESOURCE_DOES_NOT_EXIST: path does not exist');
+        }
+        return { content: Buffer.from(JSON.stringify(mockRecord)).toString('base64') };
+      }
+
+      if (options.path === '/api/2.2/jobs/list') {
+        return { jobs: mockJobs };
+      }
+
+      if (options.path === '/api/2.2/jobs/get') {
+        const jobId = Number(options.query?.job_id);
+        const found = mockJobs.find((j) => j.job_id === jobId);
+        return found ?? mockJobs[0];
+      }
+
+      if (options.path === '/api/2.2/jobs/runs/list') {
+        return { runs: mockRuns };
+      }
+
+      if (options.path === '/api/2.2/jobs/runs/get') {
+        const runId = Number(options.query?.run_id);
+        const found = mockRuns.find((r) => r.run_id === runId);
+        return found ?? mockRuns[0];
+      }
+
+      if (options.path === '/api/2.2/jobs/runs/get-output') {
+        const runId = Number(options.query?.run_id);
+        return mockOutputs[runId] ?? { logs: '' };
+      }
+
+      if (options.path === '/api/2.2/jobs/run-now') {
+        return { run_id: mockNextRunNowId++ };
+      }
+
+      throw new Error(`Unhandled mock API request: ${options.method} ${options.path}`);
+    });
+
+    harness = createTestHarness();
+  });
+
+  describe('1. Configuration & Readiness', () => {
+    it('returns 500 when catalog violates PLAIN catalog identifier regex (e.g. contains hyphens)', async () => {
+      const badHarness = createTestHarness({ catalog: 'cap-with-hyphen' });
+      const res = await badHarness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(500);
+      expect((res.body as { error: string }).error).toContain(
+        'the app has no catalog, kit folder or warehouse in its config'
+      );
+    });
+
+    it('returns 500 when kitFolder is relative', async () => {
+      const badHarness = createTestHarness({ kitFolder: 'relative/cap' });
+      const res = await badHarness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(500);
+      expect((res.body as { error: string }).error).toContain(
+        'the app has no catalog, kit folder or warehouse in its config'
+      );
+    });
+
+    it('returns 500 when warehouse ID is empty string', async () => {
+      const badHarness = createTestHarness({ warehouse: '' });
+      const res = await badHarness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(500);
+      expect((res.body as { error: string }).error).toContain(
+        'the app has no catalog, kit folder or warehouse in its config'
+      );
+    });
+  });
+
+  describe('2. SQL Polling & Error Handling (sql())', () => {
+    it('returns rows directly when statement succeeds on the first poll check', async () => {
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const userSql = sqlCalls.find((c) => c.statement === 'SELECT current_user()');
+      expect(userSql).toBeDefined();
+    });
+
+    it('polls GET /api/2.0/sql/statements/:id when statement returns PENDING and RUNNING before SUCCEEDED', async () => {
+      vi.useFakeTimers();
+      let pollCount = 0;
+      customSqlHandler = (stmt) => {
+        if (stmt === 'SELECT current_user()') {
+          return {
+            status: { state: 'PENDING' },
+            statement_id: 'stmt_async_123',
+          };
+        }
+        return undefined;
+      };
+
+      customSqlPollHandler = (path) => {
+        expect(path).toBe('/api/2.0/sql/statements/stmt_async_123');
+        pollCount++;
+        if (pollCount === 1) {
+          return { status: { state: 'RUNNING' }, statement_id: 'stmt_async_123' };
+        }
+        return {
+          status: { state: 'SUCCEEDED' },
+          statement_id: 'stmt_async_123',
+          result: { data_array: [['polled_admin@example.invalid']] },
+        };
+      };
+
+      const promise = harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      await vi.advanceTimersByTimeAsync(2000);
+      await vi.advanceTimersByTimeAsync(2000);
+      const res = await promise;
+
+      expect(res.status).toBe(200);
+      const body = res.body as { user: string };
+      expect(body.user).toBe('polled_admin@example.invalid');
+      expect(pollCount).toBe(2);
+    });
+
+    it('truncates failed statement error to 300 chars and keeps only first line of error message', async () => {
+      const longMessage = 'First line of failure\nSecond line with secrets\n' + 'x'.repeat(400);
+      customSqlHandler = (stmt) => {
+        if (stmt === 'SELECT current_user()') {
+          return {
+            status: {
+              state: 'FAILED',
+              error: {
+                error_code: 'TABLE_OR_VIEW_NOT_FOUND',
+                message: longMessage,
+              },
+            },
+          };
+        }
+        return undefined;
+      };
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(502);
+      const errorMsg = (res.body as { error: string }).error;
+      expect(errorMsg).toContain('a statement failed: TABLE_OR_VIEW_NOT_FOUND First line of failure');
+      expect(errorMsg).not.toContain('Second line with secrets');
+      expect(errorMsg.length).toBeLessThanOrEqual(300);
+    });
+
+    it('handles CANCELED statement status and converts to 502 with lowercase state prefix', async () => {
+      customSqlHandler = (stmt) => {
+        if (stmt === 'SELECT current_user()') {
+          return {
+            status: {
+              state: 'CANCELED',
+              error: {
+                error_code: 'STATEMENT_CANCELED',
+                message: 'Query cancelled by user',
+              },
+            },
+          };
+        }
+        return undefined;
+      };
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(502);
+      expect((res.body as { error: string }).error).toContain(
+        'a statement canceled: STATEMENT_CANCELED Query cancelled by user'
+      );
+    });
+
+    it('times out after 20 polling attempts when statement remains in RUNNING state', async () => {
+      vi.useFakeTimers();
+      customSqlHandler = (stmt) => {
+        if (stmt === 'SELECT current_user()') {
+          return {
+            status: { state: 'RUNNING' },
+            statement_id: 'stmt_forever_999',
+          };
+        }
+        return undefined;
+      };
+
+      customSqlPollHandler = () => ({ status: { state: 'RUNNING' }, statement_id: 'stmt_forever_999' });
+
+      const promise = harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      for (let i = 0; i < 21; i++) {
+        await vi.advanceTimersByTimeAsync(2000);
+      }
+      const res = await promise;
+
+      expect(res.status).toBe(502);
+      expect((res.body as { error: string }).error).toBe('a statement took over a minute: try again');
+    });
+  });
+
+  describe('3. GET /api/cc/change-sets (drafted list)', () => {
+    it('returns drafted changes with user and problem: null on clean workspace', async () => {
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as { user: string; changes: Array<{ id: string; status: string }>; problem: string | null };
+      expect(body.user).toBe('admin@example.invalid');
+      expect(body.problem).toBeNull();
+      expect(body.changes).toHaveLength(1);
+      expect(body.changes[0].id).toBe('chg');
+      expect(body.changes[0].status).toBe('planned');
+    });
+
+    it('returns empty changes without querying read_files when LIST returns empty volume', async () => {
+      mockVolumeList = [];
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as { changes: unknown[] };
+      expect(body.changes).toEqual([]);
+      const readFilesCall = sqlCalls.find((c) => c.statement.includes('read_files'));
+      expect(readFilesCall).toBeUndefined();
+    });
+
+    it('filters out changes drafted for another target environment (multi-env filtering)', async () => {
+      const devChange = {
+        ...defaultChange,
+        id: 'dev_chg',
+        env: 'dev',
+      };
+      mockVolumeList = [
+        [null, 'chg/'],
+        [null, 'dev_chg/'],
+      ];
+      mockReadFilesAll = [
+        ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
+        ['/Volumes/cap_cat/cap_ops/changes/dev_chg/change.json', JSON.stringify(devChange)],
+      ];
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as { changes: Array<{ id: string }> };
+      expect(body.changes).toHaveLength(1);
+      expect(body.changes[0].id).toBe('chg');
+    });
+
+    it('silently ignores corrupted or non-JSON change files in volume without failing route', async () => {
+      mockVolumeList = [
+        [null, 'chg/'],
+        [null, 'corrupt/'],
+      ];
+      mockReadFilesAll = [
+        ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
+        ['/Volumes/cap_cat/cap_ops/changes/corrupt/change.json', '{ bad json'],
+      ];
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as { changes: Array<{ id: string }> };
+      expect(body.changes).toHaveLength(1);
+      expect(body.changes[0].id).toBe('chg');
+    });
+
+    it('filters out change files where directory id does not match change.json id', async () => {
+      const mismatchedChange = {
+        ...defaultChange,
+        id: 'chg_other',
+      };
+      mockVolumeList = [
+        [null, 'chg/'],
+        [null, 'dir_mismatch/'],
+      ];
+      mockReadFilesAll = [
+        ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
+        ['/Volumes/cap_cat/cap_ops/changes/dir_mismatch/change.json', JSON.stringify(mismatchedChange)],
+      ];
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as { changes: Array<{ id: string }> };
+      expect(body.changes).toHaveLength(1);
+      expect(body.changes[0].id).toBe('chg');
+    });
+
+    it('filters out change files with non-SHA hashes', async () => {
+      const nonShaChange = {
+        ...defaultChange,
+        id: 'bad_sha',
+        base: { release: 'not-a-sha', inputs: 'not-a-sha' },
+      };
+      mockVolumeList = [
+        [null, 'chg/'],
+        [null, 'bad_sha/'],
+      ];
+      mockReadFilesAll = [
+        ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
+        ['/Volumes/cap_cat/cap_ops/changes/bad_sha/change.json', JSON.stringify(nonShaChange)],
+      ];
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as { changes: Array<{ id: string }> };
+      expect(body.changes).toHaveLength(1);
+      expect(body.changes[0].id).toBe('chg');
+    });
+
+    it('marks upgrade: true when tree release differs from base release, false when identical', async () => {
+      const sameReleaseChange = {
+        ...defaultChange,
+        id: 'config_only',
+        base: { ...defaultChange.base, release: defaultChange.tree.release },
+      };
+      mockVolumeList = [
+        [null, 'chg/'],
+        [null, 'config_only/'],
+      ];
+      mockReadFilesAll = [
+        ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
+        ['/Volumes/cap_cat/cap_ops/changes/config_only/change.json', JSON.stringify(sameReleaseChange)],
+      ];
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as { changes: Array<{ id: string; upgrade: boolean }> };
+      const chg = body.changes.find((c) => c.id === 'chg');
+      const configOnly = body.changes.find((c) => c.id === 'config_only');
+      expect(chg?.upgrade).toBe(true);
+      expect(configOnly?.upgrade).toBe(false);
+    });
+
+    it('degrades gracefully with problem populated when 0 bootstrap jobs are found', async () => {
+      mockJobs = [];
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as { changes: Array<{ id: string }>; problem: string | null };
+      expect(body.changes).toHaveLength(1);
+      expect(body.problem).toContain('0 Jobs named cap-deploy-prod that the command center may run');
+    });
+
+    it('degrades gracefully with problem populated when multiple bootstrap jobs are found', async () => {
+      mockJobs = [defaultJob, { ...defaultJob, job_id: 78 }];
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      const body = res.body as { changes: Array<{ id: string }>; problem: string | null };
+      expect(body.changes).toHaveLength(1);
+      expect(body.problem).toContain('2 Jobs named cap-deploy-prod that the command center may run');
+    });
+  });
+
+  describe('4. GET /api/cc/change-sets/:id (change detail)', () => {
+    it('refuses with 400 when change ID is malformed or invalid', async () => {
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/invalid/id/slash' });
+      expect(res.status).toBe(404); // does not match route pattern with slash
+
+      const badIdRes = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/bad$id!' });
+      expect(badIdRes.status).toBe(400);
+      expect((badIdRes.body as { error: string }).error).toContain("bad$id! isn't a change set's id");
+    });
+
+    it('returns 404 when drafted change set is not found in volume', async () => {
+      mockReadFilesOne = [];
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg_missing' });
+      expect(res.status).toBe(404);
+      expect((res.body as { error: string }).error).toContain(
+        'no drafted change set chg_missing in /Volumes/cap_cat/cap_ops/changes'
+      );
+    });
+
+    it('treats missing install.json export as clean record: null without failing route', async () => {
+      mockRecord = null;
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg' });
+      expect(res.status).toBe(200);
+      const body = res.body as { record: unknown };
+      expect(body.record).toBeNull();
+    });
+
+    it('returns 502 when workspace export fails with unexpected error', async () => {
+      mockExportError = new Error('500 Internal Server Error: workspace storage failure');
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg' });
+      expect(res.status).toBe(502);
+      expect((res.body as { error: string }).error).toContain('workspace storage failure');
+    });
+
+    it('returns full change detail including plan, approvals, record, and permissions', async () => {
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg' });
+      expect(res.status).toBe(200);
+      const body = res.body as {
+        user: string;
+        change: { id: string; status: string; upgrade: boolean };
+        plan: { run: number; envelopeSha: string; approvers: string[] | null } | null;
+        approvals: unknown[];
+        can: { plan: string | null; approve: string | null; apply: string | null };
+      };
+      expect(body.user).toBe('admin@example.invalid');
+      expect(body.change.id).toBe('chg');
+      expect(body.plan?.run).toBe(4242);
+      expect(body.plan?.envelopeSha).toBe(GOOD_ENVELOPE_SHA);
+      expect(body.can.plan).toBeNull();
+      expect(body.can.approve).toBeNull();
+      expect(body.can.apply).toContain('approve the latest plan first');
+    });
+
+    it('denies can.approve when signed-in user is not in the plan approvers group', async () => {
+      currentUser = 'non_approver@example.invalid';
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg' });
+      expect(res.status).toBe(200);
+      const body = res.body as { can: { approve: string | null } };
+      expect(body.can.approve).toContain("you aren't a direct member of the approvers group");
+    });
+
+    it('sends can.approve to the notebook when plan card approvers is null', async () => {
+      const blindLogs = String(GOOD_CASE.output.logs).replace(
+        '"approvers": ["admin@example.invalid"], "approvers_problem": null',
+        '"approvers": null, "approvers_problem": "group read failed"'
+      );
+      mockOutputs[9001] = { logs: blindLogs };
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg' });
+      expect(res.status).toBe(200);
+      const body = res.body as { can: { approve: string | null } };
+      expect(body.can.approve).toContain(
+        "the plan run couldn't read the approvers (group read failed): approve it in the notebook"
+      );
+    });
+
+    it('reflects active running jobs and reports busyWhy in can permissions', async () => {
+      const activeRun = {
+        job_id: 77,
+        run_id: 9901,
+        job_parameters: [
+          { name: 'mode', value: 'plan' },
+          { name: 'change', value: 'chg' },
+        ],
+        status: { state: 'RUNNING' },
+      };
+      mockRuns = [activeRun, GOOD_CASE.run];
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg' });
+      expect(res.status).toBe(200);
+      const body = res.body as {
+        active: Array<{ run: number; state: string }>;
+        can: { plan: string | null; approve: string | null; apply: string | null };
+      };
+      expect(body.active).toHaveLength(1);
+      expect(body.active[0].run).toBe(9901);
+      expect(body.can.plan).toContain('cap-deploy is busy (run 9901, plan, RUNNING): wait for it to end');
+      expect(body.can.approve).toContain('cap-deploy is busy (run 9901, plan, RUNNING): wait for it to end');
+    });
+
+    it('preserves adminCodeAt in record view when present in install.json', async () => {
+      mockRecord = {
+        ...mockRecord,
+        admin_code_at: '2026-11-25T12:00:00Z',
+      };
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg' });
+      expect(res.status).toBe(200);
+      const body = res.body as { record: { adminCodeAt?: string } };
+      expect(body.record.adminCodeAt).toBe('2026-11-25T12:00:00Z');
+    });
+  });
+
+  describe('5. POST /api/cc/change-sets/:id/plan', () => {
+    it('refuses with 400 when X-CC-Action header is missing', async () => {
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/plan',
+        contentType: 'application/json',
+      });
+      expect(res.status).toBe(400);
+      expect((res.body as { error: string }).error).toBe('not a command-center request');
+    });
+
+    it('refuses with 400 when X-CC-Action header is mismatched', async () => {
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/plan',
+        headers: { 'X-CC-Action': 'approve' },
+        contentType: 'application/json',
+      });
+      expect(res.status).toBe(400);
+      expect((res.body as { error: string }).error).toBe('not a command-center request');
+    });
+
+    it('refuses with 400 when Content-Type is not application/json', async () => {
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/plan',
+        headers: { 'X-CC-Action': 'plan' },
+        contentType: false, // explicitly non-JSON content type
+      });
+      expect(res.status).toBe(400);
+      expect((res.body as { error: string }).error).toBe('not a command-center request');
+    });
+
+    it('refuses with 400 when change ID is invalid', async () => {
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/bad$id/plan',
+        headers: { 'X-CC-Action': 'plan' },
+        contentType: 'application/json',
+      });
+      expect(res.status).toBe(400);
+      expect((res.body as { error: string }).error).toContain("bad$id isn't a change set's id");
+    });
+
+    it('refuses with 409 when plan action is not startable (e.g. active run already busy)', async () => {
+      const activeRun = {
+        job_id: 77,
+        run_id: 9901,
+        job_parameters: [
+          { name: 'mode', value: 'plan' },
+          { name: 'change', value: 'chg' },
+        ],
+        status: { state: 'RUNNING' },
+      };
+      mockRuns = [activeRun, GOOD_CASE.run];
+
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/plan',
+        headers: { 'X-CC-Action': 'plan' },
+        contentType: 'application/json',
+      });
+      expect(res.status).toBe(409);
+      expect((res.body as { error: string }).error).toContain(
+        'cap-deploy is busy (run 9901, plan, RUNNING): wait for it to end'
+      );
+    });
+
+    it('triggers plan run with expected job parameters and returns run ID', async () => {
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/plan',
+        headers: { 'X-CC-Action': 'plan' },
+        contentType: 'application/json',
+      });
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ run: 8888 });
+
+      const runNowCall = apiCalls.find((c) => c.path === '/api/2.2/jobs/run-now');
+      expect(runNowCall).toBeDefined();
+      expect(runNowCall?.payload).toEqual({
+        job_id: 77,
+        job_parameters: {
+          mode: 'plan',
+          dry_run: 'false',
+          discard_history: 'false',
+          change: 'chg',
+          plan_run: '',
+        },
+      });
+    });
+  });
+
+  describe('6. POST /api/cc/change-sets/:id/approve', () => {
+    const validApproveBody = {
+      plan_run: '4242',
+      sha256: GOOD_ENVELOPE_SHA,
+    };
+
+    it('refuses with 400 when X-CC-Action header is missing or mismatched', async () => {
+      const missingRes = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/approve',
+        contentType: 'application/json',
+        body: validApproveBody,
+      });
+      expect(missingRes.status).toBe(400);
+
+      const mismatchedRes = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/approve',
+        headers: { 'X-CC-Action': 'plan' },
+        contentType: 'application/json',
+        body: validApproveBody,
+      });
+      expect(mismatchedRes.status).toBe(400);
+    });
+
+    it('refuses with 400 when plan_run is missing or malformed', async () => {
+      const badRunRes = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/approve',
+        headers: { 'X-CC-Action': 'approve' },
+        contentType: 'application/json',
+        body: { plan_run: 'not-a-number', sha256: GOOD_ENVELOPE_SHA },
+      });
+      expect(badRunRes.status).toBe(400);
+      expect((badRunRes.body as { error: string }).error).toBe(
+        'approve takes the plan run and the envelope hash it shows'
+      );
+    });
+
+    it('refuses with 400 when sha256 is missing or malformed', async () => {
+      const badShaRes = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/approve',
+        headers: { 'X-CC-Action': 'approve' },
+        contentType: 'application/json',
+        body: { plan_run: '4242', sha256: 'short-sha' },
+      });
+      expect(badShaRes.status).toBe(400);
+      expect((badShaRes.body as { error: string }).error).toBe(
+        'approve takes the plan run and the envelope hash it shows'
+      );
+    });
+
+    it('refuses with 409 when user is not an approver (startable check)', async () => {
+      currentUser = 'not_an_approver@example.invalid';
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/approve',
+        headers: { 'X-CC-Action': 'approve' },
+        contentType: 'application/json',
+        body: validApproveBody,
+      });
+      expect(res.status).toBe(409);
+      expect((res.body as { error: string }).error).toContain("you aren't a direct member of the approvers group");
+    });
+
+    it('refuses with 409 when plan run is stale/moved compared to re-read detail', async () => {
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/approve',
+        headers: { 'X-CC-Action': 'approve' },
+        contentType: 'application/json',
+        body: { plan_run: '9999', sha256: GOOD_ENVELOPE_SHA },
+      });
+      expect(res.status).toBe(409);
+      expect((res.body as { error: string }).error).toContain(
+        "isn't this change's latest plan any more: reload and read it again"
+      );
+    });
+
+    it('refuses with 409 when envelope sha256 has moved compared to re-read detail', async () => {
+      const otherSha = 'a'.repeat(64);
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/approve',
+        headers: { 'X-CC-Action': 'approve' },
+        contentType: 'application/json',
+        body: { plan_run: '4242', sha256: otherSha },
+      });
+      expect(res.status).toBe(409);
+      expect((res.body as { error: string }).error).toContain(
+        "isn't this change's latest plan any more: reload and read it again"
+      );
+    });
+
+    it('re-reads detail before executing insert, passes IDENTIFIER(:tbl) params, and verifies read-back', async () => {
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/approve',
+        headers: { 'X-CC-Action': 'approve' },
+        contentType: 'application/json',
+        body: validApproveBody,
+      });
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({
+        approved: 'chg',
+        plan_run: 4242,
+        sha256: GOOD_ENVELOPE_SHA,
+      });
+
+      const insertSql = sqlCalls.find((c) => c.statement.startsWith('INSERT INTO IDENTIFIER(:tbl)'));
+      expect(insertSql).toBeDefined();
+      expect(insertSql?.params).toEqual({
+        tbl: 'cap_cat.cap_obs.change_approvals_v1',
+        change_id: 'chg',
+        env: 'prod',
+        base_release: fixture.change.base.release,
+        base_inputs: fixture.change.base.inputs,
+        tree_release: fixture.change.tree.release,
+        tree_inputs: fixture.change.tree.inputs,
+        sha: GOOD_ENVELOPE_SHA,
+        note: 'plan run 4242, approved in the command center',
+      });
+      expect(insertSql?.inUserContext).toBe(true);
+
+      const countSql = sqlCalls.find((c) => c.statement.startsWith('SELECT count(*) FROM IDENTIFIER(:tbl)'));
+      expect(countSql).toBeDefined();
+      expect(countSql?.params).toEqual({
+        tbl: 'cap_cat.cap_obs.change_approvals_v1',
+        change_id: 'chg',
+        env: 'prod',
+        sha: GOOD_ENVELOPE_SHA,
+      });
+      expect(countSql?.inUserContext).toBe(true);
+    });
+
+    it('returns 502 when read-back verification count is 0', async () => {
+      mockApprovalCount = 0;
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/approve',
+        headers: { 'X-CC-Action': 'approve' },
+        contentType: 'application/json',
+        body: validApproveBody,
+      });
+      expect(res.status).toBe(502);
+      expect((res.body as { error: string }).error).toBe(
+        "the approval of chg doesn't read back from cap_cat.cap_obs.change_approvals_v1"
+      );
+    });
+
+    it('returns 502 when read-back verification returns empty rows', async () => {
+      customSqlHandler = (stmt) => {
+        if (stmt.startsWith('SELECT count(*) FROM IDENTIFIER(:tbl)')) {
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: [] } };
+        }
+        return undefined;
+      };
+
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/approve',
+        headers: { 'X-CC-Action': 'approve' },
+        contentType: 'application/json',
+        body: validApproveBody,
+      });
+      expect(res.status).toBe(502);
+      expect((res.body as { error: string }).error).toBe(
+        "the approval of chg doesn't read back from cap_cat.cap_obs.change_approvals_v1"
+      );
+    });
+  });
+
+  describe('7. POST /api/cc/change-sets/:id/apply', () => {
+    const validApplyBody = {
+      plan_run: '4242',
+    };
+
+    it('refuses with 400 when X-CC-Action header is missing or mismatched', async () => {
+      const missingRes = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/apply',
+        contentType: 'application/json',
+        body: validApplyBody,
+      });
+      expect(missingRes.status).toBe(400);
+
+      const mismatchedRes = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/apply',
+        headers: { 'X-CC-Action': 'approve' },
+        contentType: 'application/json',
+        body: validApplyBody,
+      });
+      expect(mismatchedRes.status).toBe(400);
+    });
+
+    it('refuses with 400 when plan_run is missing or malformed', async () => {
+      const badRunRes = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/apply',
+        headers: { 'X-CC-Action': 'apply' },
+        contentType: 'application/json',
+        body: { plan_run: 'not_a_run' },
+      });
+      expect(badRunRes.status).toBe(400);
+      expect((badRunRes.body as { error: string }).error).toBe('apply takes the approved plan run');
+    });
+
+    it('refuses with 409 when change set is not approved yet (startable check)', async () => {
+      mockApprovalRows = []; // no approvals
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/apply',
+        headers: { 'X-CC-Action': 'apply' },
+        contentType: 'application/json',
+        body: validApplyBody,
+      });
+      expect(res.status).toBe(409);
+      expect((res.body as { error: string }).error).toBe('approve the latest plan first');
+    });
+
+    it('refuses with 409 when plan_run does not match latest plan run (bindingProblem check)', async () => {
+      mockApprovalRows = [['chg', GOOD_ENVELOPE_SHA, '1']];
+      mockHistoryRows = [['1', 'admin@example.invalid', String(Date.now() - 3600000)]];
+
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/apply',
+        headers: { 'X-CC-Action': 'apply' },
+        contentType: 'application/json',
+        body: { plan_run: '9999' },
+      });
+      expect(res.status).toBe(409);
+      expect((res.body as { error: string }).error).toContain("plan run 9999 isn't the approved latest plan: reload");
+    });
+
+    it('triggers apply run with expected job parameters and returns run ID', async () => {
+      mockApprovalRows = [['chg', GOOD_ENVELOPE_SHA, '1']];
+      mockHistoryRows = [['1', 'admin@example.invalid', String(Date.now() - 3600000)]];
+
+      const res = await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/apply',
+        headers: { 'X-CC-Action': 'apply' },
+        contentType: 'application/json',
+        body: validApplyBody,
+      });
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ run: 8888 });
+
+      const runNowCall = apiCalls.find((c) => c.path === '/api/2.2/jobs/run-now');
+      expect(runNowCall).toBeDefined();
+      expect(runNowCall?.payload).toEqual({
+        job_id: 77,
+        job_parameters: {
+          mode: 'apply',
+          dry_run: 'false',
+          discard_history: 'false',
+          change: 'chg',
+          plan_run: '4242',
+        },
+      });
+    });
+  });
+
+  describe('8. GET /api/cc/change-sets/:id/runs/:run', () => {
+    it('refuses with 400 when change ID or run ID is invalid', async () => {
+      const badIdRes = await harness.dispatch({
+        method: 'GET',
+        path: '/api/cc/change-sets/bad$id/runs/4242',
+      });
+      expect(badIdRes.status).toBe(400);
+      expect((badIdRes.body as { error: string }).error).toBe('not a change set and run');
+
+      const badRunRes = await harness.dispatch({
+        method: 'GET',
+        path: '/api/cc/change-sets/chg/runs/not-digits',
+      });
+      expect(badRunRes.status).toBe(400);
+      expect((badRunRes.body as { error: string }).error).toBe('not a change set and run');
+    });
+
+    it('refuses with 404 when run belongs to another job ID', async () => {
+      const alienRun = {
+        ...GOOD_CASE.run,
+        job_id: 999, // different job
+      };
+      mockRuns = [alienRun];
+
+      const res = await harness.dispatch({
+        method: 'GET',
+        path: '/api/cc/change-sets/chg/runs/4242',
+      });
+      expect(res.status).toBe(404);
+      expect((res.body as { error: string }).error).toContain("run 4242 isn't cap-deploy-prod's run of chg");
+    });
+
+    it('refuses with 404 when run change parameter does not match requested change ID', async () => {
+      const otherChangeRun = {
+        ...GOOD_CASE.run,
+        job_parameters: [
+          { name: 'mode', value: 'plan' },
+          { name: 'change', value: 'other_change' },
+        ],
+      };
+      mockRuns = [otherChangeRun];
+
+      const res = await harness.dispatch({
+        method: 'GET',
+        path: '/api/cc/change-sets/chg/runs/4242',
+      });
+      expect(res.status).toBe(404);
+      expect((res.body as { error: string }).error).toContain("run 4242 isn't cap-deploy-prod's run of chg");
+    });
+
+    it('does not fetch task output when run is active (RUNNING) and returns empty steps', async () => {
+      const runningRun = {
+        job_id: 77,
+        run_id: 4242,
+        job_parameters: [
+          { name: 'mode', value: 'plan' },
+          { name: 'change', value: 'chg' },
+        ],
+        tasks: [{ run_id: 9001 }],
+        status: { state: 'RUNNING' },
+        run_page_url: 'https://example.com/runs/4242',
+      };
+      mockRuns = [runningRun];
+
+      const res = await harness.dispatch({
+        method: 'GET',
+        path: '/api/cc/change-sets/chg/runs/4242',
+      });
+      expect(res.status).toBe(200);
+      const body = res.body as { run: number; state: string; steps: unknown[] };
+      expect(body.run).toBe(4242);
+      expect(body.state).toBe('RUNNING');
+      expect(body.steps).toEqual([]);
+
+      const outputCall = apiCalls.find((c) => c.path === '/api/2.2/jobs/runs/get-output');
+      expect(outputCall).toBeUndefined();
+    });
+
+    it('fetches task output and parses cap-deploy JSON steps when run is completed (TERMINATED)', async () => {
+      const res = await harness.dispatch({
+        method: 'GET',
+        path: '/api/cc/change-sets/chg/runs/4242',
+      });
+      expect(res.status).toBe(200);
+      const body = res.body as { run: number; state: string; result: string; steps: Array<{ step: string }> };
+      expect(body.run).toBe(4242);
+      expect(body.state).toBe('TERMINATED');
+      expect(body.result).toBe('SUCCESS');
+      expect(body.steps.length).toBeGreaterThan(0);
+      expect(body.steps.some((s) => s.step === 'envelope')).toBe(true);
+      expect(body.steps.some((s) => s.step === 'card')).toBe(true);
+
+      const outputCall = apiCalls.find((c) => c.path === '/api/2.2/jobs/runs/get-output');
+      expect(outputCall).toBeDefined();
+    });
+  });
+
+  describe('9. OBO (asUser) vs Service Principal (SP) isolation', () => {
+    it('executes user-scoped calls inside asUser and Jobs API calls as SP outside asUser', async () => {
+      mockApprovalRows = [['chg', GOOD_ENVELOPE_SHA, '1']];
+      mockHistoryRows = [['1', 'admin@example.invalid', String(Date.now() - 3600000)]];
+
+      await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/chg' });
+
+      const userSql = sqlCalls.find((c) => c.statement === 'SELECT current_user()');
+      expect(userSql).toBeDefined();
+      expect(userSql?.inUserContext).toBe(true);
+
+      const exportCall = apiCalls.find((c) => c.path === '/api/2.0/workspace/export');
+      expect(exportCall).toBeDefined();
+      expect(exportCall?.inUserContext).toBe(true);
+
+      const oneSql = sqlCalls.find(
+        (c) => c.statement.includes('read_files') && c.statement.includes('/chg/change.json')
+      );
+      expect(oneSql).toBeDefined();
+      expect(oneSql?.inUserContext).toBe(true);
+
+      const approvalsSql = sqlCalls.find(
+        (c) => c.statement.includes('IDENTIFIER(:tbl)') && c.statement.includes('change_id = :id')
+      );
+      expect(approvalsSql).toBeDefined();
+      expect(approvalsSql?.inUserContext).toBe(true);
+
+      const jobsListCall = apiCalls.find((c) => c.path === '/api/2.2/jobs/list');
+      expect(jobsListCall).toBeDefined();
+      expect(jobsListCall?.inUserContext).toBe(false);
+
+      const jobsGetCall = apiCalls.find((c) => c.path === '/api/2.2/jobs/get');
+      expect(jobsGetCall).toBeDefined();
+      expect(jobsGetCall?.inUserContext).toBe(false);
+
+      const runsListCall = apiCalls.find((c) => c.path === '/api/2.2/jobs/runs/list');
+      expect(runsListCall).toBeDefined();
+      expect(runsListCall?.inUserContext).toBe(false);
+
+      const runsGetCall = apiCalls.find((c) => c.path === '/api/2.2/jobs/runs/get');
+      expect(runsGetCall).toBeDefined();
+      expect(runsGetCall?.inUserContext).toBe(false);
+
+      const outputCall = apiCalls.find((c) => c.path === '/api/2.2/jobs/runs/get-output');
+      expect(outputCall).toBeDefined();
+      expect(outputCall?.inUserContext).toBe(false);
+    });
+
+    it('executes approve INSERT and read-back count inside asUser, while plan runNow runs as SP', async () => {
+      // 1. Plan runNow runs as SP
+      await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/plan',
+        headers: { 'X-CC-Action': 'plan' },
+        contentType: 'application/json',
+      });
+      const planRunNowCall = apiCalls.find((c) => c.path === '/api/2.2/jobs/run-now');
+      expect(planRunNowCall).toBeDefined();
+      expect(planRunNowCall?.inUserContext).toBe(false);
+
+      apiCalls = [];
+      sqlCalls = [];
+
+      // 2. Approve INSERT and read-back run inside asUser
+      await harness.dispatch({
+        method: 'POST',
+        path: '/api/cc/change-sets/chg/approve',
+        headers: { 'X-CC-Action': 'approve' },
+        contentType: 'application/json',
+        body: { plan_run: '4242', sha256: GOOD_ENVELOPE_SHA },
+      });
+
+      const insertCall = sqlCalls.find((c) => c.statement.startsWith('INSERT INTO IDENTIFIER(:tbl)'));
+      expect(insertCall).toBeDefined();
+      expect(insertCall?.inUserContext).toBe(true);
+
+      const countCall = sqlCalls.find((c) => c.statement.startsWith('SELECT count(*) FROM IDENTIFIER(:tbl)'));
+      expect(countCall).toBeDefined();
+      expect(countCall?.inUserContext).toBe(true);
+    });
+  });
+
+  describe('10. Jobs runs pagination in runs()', () => {
+    it('paginates using next_page_token until all runs or RECENT limit is reached', async () => {
+      let listCallCount = 0;
+      mockRequest.mockImplementation(async (options: ApiRequestOptions) => {
+        await Promise.resolve();
+        if (options.path === '/api/2.2/jobs/runs/list') {
+          listCallCount++;
+          if (listCallCount === 1) {
+            return {
+              runs: [GOOD_CASE.run],
+              next_page_token: 'page_token_2',
+            };
+          }
+          return {
+            runs: [{ ...GOOD_CASE.run, run_id: 4243 }],
+            next_page_token: null,
+          };
+        }
+        if (options.path === '/api/2.2/jobs/list') return { jobs: mockJobs };
+        if (options.path === '/api/2.2/jobs/get') return mockJobs[0];
+        if (options.path === '/api/2.2/jobs/runs/get') return GOOD_CASE.run;
+        if (options.path === '/api/2.2/jobs/runs/get-output') return GOOD_CASE.output;
+        if (options.path === '/api/2.0/workspace/export') {
+          return { content: Buffer.from(JSON.stringify(mockRecord)).toString('base64') };
+        }
+        if (options.path === '/api/2.0/sql/statements') {
+          return { status: { state: 'SUCCEEDED' }, result: { data_array: [['admin@example.invalid']] } };
+        }
+        return { status: { state: 'SUCCEEDED' }, result: { data_array: [] } };
+      });
+
+      const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets' });
+      expect(res.status).toBe(200);
+      expect(listCallCount).toBe(2);
+    });
+  });
+});
