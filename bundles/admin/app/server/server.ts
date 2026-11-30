@@ -17,6 +17,7 @@ import { registerChanges } from './changes';
 import { registerWorkspaceStatus } from './install-record';
 import { registerBenchmarks } from './benchmarks';
 import { registerDraftRoutes } from './draft';
+import { registerAssistantRoutes } from './assistant/routes';
 
 const env = kitEnv();
 
@@ -113,6 +114,7 @@ createApp({
       registerWorkspaceStatus(app, asUser, { ...env, warehouse }); // Clean Room 4a: workspace-mode deploy visibility
       registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
       registerDraftRoutes(app, asUser, { ...env, warehouse }); // Option A: cap-draft-change adopt & promote-baseline
+      registerAssistantRoutes(app, asUser, { ...env, warehouse }); // M17 Phase 2: In-App Kit Assistant
     });
   },
 }).catch(console.error);
