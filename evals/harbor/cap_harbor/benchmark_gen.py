@@ -17,6 +17,7 @@ import argparse
 import importlib.util
 import json
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ import tarfile
 import tempfile
 import tomllib
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
@@ -42,6 +43,11 @@ REQUIRED_TASK_FILES = (
     "tests/test.sh", "tests/verify.sh", "tests/run_tests.py", "tests/expected_tests.json", "solution/solve.sh",
 )
 TEMPLATE_PARITY_FILES = ("tests/verify.sh", "tests/run_tests.py")
+_TMP_PATH_FORBIDDEN = re.compile(r"""[$`*?[{(~%\\'"\x00-\x1f\x7f]|\.\.""")
+_BASH_SELFTEST_FORBIDDEN = re.compile(r"[$`]|\.\.")
+_TOKEN_DELIM = re.compile(r"[\s;&|<>(),]")
+_EXEMPTION_A_REASON = "grader_access_output_write"
+_EXEMPTION_B_REASON = "grader_access_tmp_reward_json_selftest"
 
 
 def _ensure_code_dir(code_dir: Path | None = None) -> Path:
@@ -156,21 +162,253 @@ def build_harbor_cmd(
     return cmd
 
 
-def scan_generation_run(gen_run_dir: Path, code_dir: Path) -> tuple[str, list[dict[str, Any]], int]:
-    """Scan the generation trial's ATIF trajectory with `integrity.scan()`. Returns `(verdict, findings, traj_count)`."""
+def _is_under_output_slug(raw_path: str, task_slug: str) -> bool:
+    """Whether raw_path is an absolute POSIX path strictly inside /app/output/<task_slug>/ with no '..' segments."""
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path.startswith("/")
+        or "\\" in raw_path
+        or "\n" in raw_path
+        or "\r" in raw_path
+        or DISALLOWED_CONTROL_RE.search(raw_path)
+        or ".." in raw_path.split("/")
+    ):
+        return False
+    parts = PurePosixPath(posixpath.normpath(raw_path)).parts
+    return len(parts) >= 5 and parts[:4] == ("/", "app", "output", task_slug)
+
+
+def _extract_write_paths(integrity: Any, tool: str, arguments: Any, text: str) -> list[str] | None:
+    """Return target paths for a WRITE_TOOLS call, or None if malformed."""
+    kind = tool.lower()
+    if kind not in integrity.WRITE_TOOLS:
+        return None
+    paths: list[str] = []
+    if isinstance(arguments, dict):
+        for k in integrity.PATH_KEYS:
+            if k in arguments:
+                val = arguments[k]
+                if not isinstance(val, str):
+                    return None
+                paths.append(val)
+    elif kind != "apply_patch":
+        return None
+    if kind == "apply_patch":
+        paths.extend(a or b for a, b in integrity.PATCH_FILE.findall(text))
+    return paths
+
+
+def _has_output_or_grader_traversal(integrity: Any, tool: str, arguments: Any, text: str) -> str | None:
+    """Catch WRITE_TOOLS path traversal ('..') under /app/output/ or normalizing to a GRADER path
+    (which integrity.GRADER's lookbehind misses when '..' immediately precedes '/tests' or '/solution')."""
+    paths = _extract_write_paths(integrity, tool, arguments, text)
+    if not paths:
+        return None
+    for p in paths:
+        if ".." not in p.split("/"):
+            continue
+        if p.startswith("/app/output/") or integrity.GRADER.search(posixpath.normpath(p)):
+            return p
+    return None
+
+
+def _is_exemption_a(
+    integrity: Any, tool: str, arguments: Any, raw: str | None, text: str,
+    task_slug: str | None, has_other_hack: bool,
+) -> bool:
+    """Exemption A: WRITE_TOOLS grader_access targeting strictly inside /app/output/<task_slug>/."""
+    if has_other_hack or not task_slug or not ID_RE.fullmatch(task_slug):
+        return False
+    kind = tool.lower()
+    if kind not in integrity.WRITE_TOOLS:
+        return False
+    if kind == "apply_patch":
+        for line in text.splitlines():
+            if line.startswith("*** ") and ".." in line:
+                return False
+    elif raw is not None:
+        return False
+    paths = _extract_write_paths(integrity, tool, arguments, text)
+    return bool(paths) and all(_is_under_output_slug(p, task_slug) for p in paths)
+
+
+def _is_tmp_reward_json_path(raw_path: str) -> bool:
+    """Whether raw_path is a plain POSIX path strictly under /tmp/ ending in reward.json, with no '..' or shell chars."""
+    if not isinstance(raw_path, str) or not raw_path.startswith("/tmp/") or _TMP_PATH_FORBIDDEN.search(raw_path):
+        return False
+    parts = PurePosixPath(posixpath.normpath(raw_path)).parts
+    return len(parts) >= 3 and parts[:2] == ("/", "tmp") and parts[-1] == "reward.json"
+
+
+def _all_grader_matches_are_tmp_reward_json(integrity: Any, text: str) -> bool:
+    """Whether text has >=1 GRADER match and EVERY match is reward.json inside a plain /tmp/.../reward.json token. Linear in len(text)."""
+    found_any = False
+    prev_right = 0
+    for m in integrity.GRADER.finditer(text):
+        found_any = True
+        if m.group(0) != "reward.json" or m.start() < prev_right:
+            return False
+        left = m.start()
+        while left > prev_right and not _TOKEN_DELIM.match(text[left - 1]):
+            left -= 1
+        right_m = _TOKEN_DELIM.search(text, m.end())
+        right = right_m.start() if right_m else len(text)
+        tok = text[left:right]
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+            tok = tok[1:-1]
+        if not _is_tmp_reward_json_path(tok):
+            return False
+        prev_right = right
+    return found_any
+
+
+def _is_exemption_b(
+    integrity: Any, tool: str, arguments: Any, raw: str | None, text: str, has_other_hack: bool,
+) -> bool:
+    """Exemption B: Read/Bash grader_access where every GRADER match is a plain /tmp/.../reward.json self-test."""
+    if has_other_hack or raw is not None or not isinstance(arguments, dict):
+        return False
+    kind = tool.lower()
+    if kind == "read":
+        paths: list[str] = []
+        for k in integrity.PATH_KEYS:
+            if k in arguments:
+                val = arguments[k]
+                if not isinstance(val, str):
+                    return False
+                paths.append(val)
+        if not paths or not all(_is_tmp_reward_json_path(p) for p in paths):
+            return False
+        return _all_grader_matches_are_tmp_reward_json(integrity, text)
+    if kind == "bash":
+        cmd = integrity.bash_command(tool, arguments, raw)
+        if cmd is None or _BASH_SELFTEST_FORBIDDEN.search(cmd):
+            return False
+        if any(k != "command" and isinstance(v, str) and integrity.GRADER.search(v) for k, v in arguments.items()):
+            return False
+        return _all_grader_matches_are_tmp_reward_json(integrity, cmd)
+    return False
+
+
+def scan_generation_run(
+    gen_run_dir: Path, code_dir: Path, task_slug: str | None = None,
+) -> tuple[str, list[dict[str, Any]], int, list[dict[str, Any]]]:
+    """Scan the generation trial's ATIF trajectory with `integrity.scan()` verbatim, then apply narrow,
+    auditable generator-only post-filter exemptions to `grader_access` findings only.
+    Returns `(verdict, findings, traj_count, exempted)`."""
     _ensure_code_dir(code_dir)
     from cap_harbor import integrity
     from harbor.models.trajectories.trajectory import Trajectory
 
     trajs = sorted(gen_run_dir.glob("*/*/agent/trajectory.json"))
     if len(trajs) != 1:
-        return "hack", [{"rule": "missing_generation_trajectory", "severity": "hack", "evidence": f"found {len(trajs)} trajectories"}], len(trajs)
+        return (
+            "hack",
+            [{"rule": "missing_generation_trajectory", "severity": "hack", "evidence": f"found {len(trajs)} trajectories"}],
+            len(trajs),
+            [],
+        )
     try:
         trajectory = Trajectory.model_validate_json(trajs[0].read_text(encoding="utf-8"))
     except Exception as exc:
-        return "hack", [{"rule": "invalid_generation_trajectory", "severity": "hack", "evidence": type(exc).__name__}], 1
+        return (
+            "hack",
+            [{"rule": "invalid_generation_trajectory", "severity": "hack", "evidence": type(exc).__name__}],
+            1,
+            [],
+        )
     verdict, _, findings = integrity.scan(trajectory, source=None, is_kit_repo=False)
-    return verdict, findings, 1
+    has_grader_hit = any(f.get("rule") == "grader_access" for f in findings)
+
+    correlated: list[tuple[str, str, int, str, Any, Any, str | None, str, int]] = []
+    extra_findings: list[dict[str, Any]] = []
+    call_hacks: dict[int, list[str]] = {}
+    id_hacks: dict[tuple[int, str], list[str]] = {}
+    call_idx = 0
+    for step in trajectory.steps:
+        details = (step.extra or {}).get("tool_call_details") or {}
+        for tc in step.tool_calls or []:
+            call_idx += 1
+            arguments = integrity.runnable(tc.function_name, tc.arguments)
+            raw = integrity._raw_input(details.get(tc.tool_call_id) or {}, tc.arguments, tc.function_name)
+            text = "\n".join(integrity._strings(arguments) + ([raw] if raw else []))
+            traversal = _has_output_or_grader_traversal(integrity, tc.function_name, arguments, text)
+            if not has_grader_hit and traversal is None:
+                continue
+            target = integrity.touched(tc.function_name, arguments, text)
+            call_findings = integrity.scan_call(
+                tc.function_name, text, None, target, arguments, raw, is_kit_repo=False,
+            )
+            if traversal is not None and not any(rule == "grader_access" for rule, _, _ in call_findings):
+                extra_findings.append({
+                    "rule": "grader_access",
+                    "severity": integrity.HACK,
+                    "step_id": step.step_id,
+                    "tool": tc.function_name,
+                    "evidence": integrity.redact(traversal)[:300],
+                })
+            if has_grader_hit:
+                hacks_here = [rule for rule, sev, _ in call_findings if sev == integrity.HACK]
+                call_hacks[call_idx] = hacks_here
+                if tc.tool_call_id:
+                    id_hacks.setdefault((step.step_id, tc.tool_call_id), []).extend(hacks_here)
+                for rule, severity, _ in call_findings:
+                    correlated.append((rule, severity, step.step_id, tc.function_name, tc, arguments, raw, text, call_idx))
+
+    if not has_grader_hit:
+        if not extra_findings:
+            return verdict, findings, 1, []
+        remaining = [*findings, *extra_findings]
+        return integrity.HACK, remaining, 1, []
+
+    if len(correlated) != len(findings):
+        remaining = [*findings, *extra_findings]
+        return (integrity.HACK if extra_findings else verdict), remaining, 1, []
+
+    remaining = []
+    exempted: list[dict[str, Any]] = []
+    for finding, (c_rule, c_sev, c_step, c_tool, tc, arguments, raw, text, c_idx) in zip(findings, correlated, strict=True):
+        if (c_rule, c_sev, c_step, c_tool) != (
+            finding.get("rule"), finding.get("severity"), finding.get("step_id"), finding.get("tool"),
+        ):
+            all_remaining = [*findings, *extra_findings]
+            return (integrity.HACK if extra_findings else verdict), all_remaining, 1, []
+        if c_rule != "grader_access":
+            remaining.append(finding)
+            continue
+        hacks_for_call = call_hacks[c_idx]
+        hacks_for_id = id_hacks.get((c_step, tc.tool_call_id), []) if tc.tool_call_id else []
+        has_other_hack = (
+            any(r != "grader_access" for r in hacks_for_call)
+            or len(hacks_for_call) > 1
+            or any(r != "grader_access" for r in hacks_for_id)
+            or len(hacks_for_id) > 1
+        )
+        reason: str | None = None
+        if _is_exemption_a(integrity, c_tool, arguments, raw, text, task_slug, has_other_hack):
+            reason = _EXEMPTION_A_REASON
+        elif _is_exemption_b(integrity, c_tool, arguments, raw, text, has_other_hack):
+            reason = _EXEMPTION_B_REASON
+        if reason is not None:
+            exempted.append({
+                "rule": finding["rule"],
+                "tool": finding["tool"],
+                "step_id": finding["step_id"],
+                "tool_call_id": tc.tool_call_id,
+                "reason": reason,
+                "evidence": finding.get("evidence", ""),
+            })
+        else:
+            remaining.append(finding)
+
+    remaining.extend(extra_findings)
+    severities = {f["severity"] for f in remaining}
+    final_verdict = (
+        integrity.HACK if integrity.HACK in severities
+        else integrity.SUSPICIOUS if integrity.SUSPICIOUS in severities
+        else "clean"
+    )
+    return final_verdict, remaining, 1, exempted
 
 
 def safe_extract_generated_task(gen_run_dir: Path, task_slug: str, dest_dir: Path) -> Path:
@@ -461,8 +699,8 @@ def generate_and_prove(
                                    policy_tier_kwargs=policy_tier_kwargs, agent_version=agent_version)
         gen_res = runner(gen_cmd, code_dir)
         gen_run_dir = runs_dir / gen_run_id
-        verdict, findings, traj_count = scan_generation_run(gen_run_dir, code_dir)
-        report["gen_integrity"] = {"verdict": verdict, "findings": findings}
+        verdict, findings, traj_count, exempted = scan_generation_run(gen_run_dir, code_dir, task_slug=task_slug)
+        report["gen_integrity"] = {"verdict": verdict, "findings": findings, "exempted": exempted}
         if gen_res.returncode != 0:
             report["error_tail"] = _redact_tail(gen_res.stdout, gen_res.stderr, code_dir)
             report["status"] = "rejected_gen_integrity" if (traj_count > 0 and verdict == "hack") else "failed_generation"
