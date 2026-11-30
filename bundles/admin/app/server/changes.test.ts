@@ -88,8 +88,10 @@ interface RouteRegistration {
 
 function createTestHarness(envOverrides?: Partial<KitEnv & { warehouse: string }>) {
   const routes: RouteRegistration[] = [];
-  const app = {
-    get: (routePath: string, handler: RouteHandler) => {
+  const appPartial: Partial<Application> = {};
+  const app = appPartial as Application;
+  Object.defineProperty(appPartial, 'get', {
+    value: (routePath: string, handler: RouteHandler) => {
       const paramKeys: string[] = [];
       const regexStr = routePath.replace(/:([a-zA-Z0-9_]+)/g, (_, key: string) => {
         paramKeys.push(key);
@@ -101,8 +103,11 @@ function createTestHarness(envOverrides?: Partial<KitEnv & { warehouse: string }
         paramKeys,
         handler,
       });
+      return app;
     },
-    post: (routePath: string, handler: RouteHandler) => {
+  });
+  Object.defineProperty(appPartial, 'post', {
+    value: (routePath: string, handler: RouteHandler) => {
       const paramKeys: string[] = [];
       const regexStr = routePath.replace(/:([a-zA-Z0-9_]+)/g, (_, key: string) => {
         paramKeys.push(key);
@@ -114,8 +119,9 @@ function createTestHarness(envOverrides?: Partial<KitEnv & { warehouse: string }
         paramKeys,
         handler,
       });
+      return app;
     },
-  } as unknown as Application;
+  });
 
   let inUserContext = false;
   const asUser = async <T>(_req: Request, fn: () => Promise<T>): Promise<T> => {
@@ -205,7 +211,7 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
   let currentUser: string;
   let mockRecord: Record<string, unknown> | null;
   let mockExportError: Error | null;
-  let mockVolumeList: string[][];
+  let mockVolumeList: Array<Array<string | null>>;
   let mockReadFilesAll: string[][];
   let mockReadFilesOne: string[][];
   let mockApprovalRows: string[][];
@@ -257,7 +263,7 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       applied_at: '2026-11-20T00:00:00Z',
     };
     mockExportError = null;
-    mockVolumeList = [[null as unknown as string, 'chg/']];
+    mockVolumeList = [[null, 'chg/']];
     mockReadFilesAll = [['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)]];
     mockReadFilesOne = [[JSON.stringify(defaultChange)]];
     mockApprovalRows = [];
@@ -561,8 +567,8 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         env: 'dev',
       };
       mockVolumeList = [
-        [null as unknown as string, 'chg/'],
-        [null as unknown as string, 'dev_chg/'],
+        [null, 'chg/'],
+        [null, 'dev_chg/'],
       ];
       mockReadFilesAll = [
         ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
@@ -578,8 +584,8 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
 
     it('silently ignores corrupted or non-JSON change files in volume without failing route', async () => {
       mockVolumeList = [
-        [null as unknown as string, 'chg/'],
-        [null as unknown as string, 'corrupt/'],
+        [null, 'chg/'],
+        [null, 'corrupt/'],
       ];
       mockReadFilesAll = [
         ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
@@ -599,8 +605,8 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         id: 'chg_other',
       };
       mockVolumeList = [
-        [null as unknown as string, 'chg/'],
-        [null as unknown as string, 'dir_mismatch/'],
+        [null, 'chg/'],
+        [null, 'dir_mismatch/'],
       ];
       mockReadFilesAll = [
         ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
@@ -621,8 +627,8 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         base: { release: 'not-a-sha', inputs: 'not-a-sha' },
       };
       mockVolumeList = [
-        [null as unknown as string, 'chg/'],
-        [null as unknown as string, 'bad_sha/'],
+        [null, 'chg/'],
+        [null, 'bad_sha/'],
       ];
       mockReadFilesAll = [
         ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
@@ -643,8 +649,8 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
         base: { ...defaultChange.base, release: defaultChange.tree.release },
       };
       mockVolumeList = [
-        [null as unknown as string, 'chg/'],
-        [null as unknown as string, 'config_only/'],
+        [null, 'chg/'],
+        [null, 'config_only/'],
       ];
       mockReadFilesAll = [
         ['/Volumes/cap_cat/cap_ops/changes/chg/change.json', JSON.stringify(defaultChange)],
