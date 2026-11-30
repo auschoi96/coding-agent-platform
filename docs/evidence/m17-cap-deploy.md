@@ -3813,3 +3813,159 @@ tokens: [pr-j1-sandbox-proof.md](pr-j1-sandbox-proof.md).
 - The `cap-draft-change` Job and its access list.
 - Both notebooks in the admin's home.
 - `cap_ops/changes/up-37f3ecb427ad-66ff37063984` was deleted, read back as gone.
+
+## Release K: the kit assistant, its model service, sessions table and row filter, and one manifest replace the prediction missed, on harness-sandbox-test (2026-11-30; the owner's plan, Austin's notebook runs and clicks)
+**Claim, as it runs:** the install moves from J to main after #311 to #315 as an upgrade alone, started from the main notebook with
+`mode = upgrade` and the anchor only, and approved and applied from cap-admin's Change sets page. The upgrade adds the `cap_assistant`
+model service and schema, the sessions table with its owner-only row filter, and the grants that let only the approvers group use them.
+The new Assistant drawer then answers through `cap_gateway.cap_assistant` and keeps its session under the row filter. Script
+`~/.cap-dev/tmp/m17/release-k/rk.sh` (release J's `rj.sh`, adapted; the assistant's live checks are the senior session's plan).
+
+**The result, in one line:**
+- **Passed:** the plan matched the prediction on every entry but one; the apply and the empty re-plan; the grants and the table's
+  attachment; the assistant's first chat, a reload, deleting conversations, and a refusal of a draft with no eligible target; the row
+  filter's logic and a same-principal round trip.
+- **Not shown:** the click-to-confirm Draft card live (no eligible target), and a live second approver.
+
+**A correction to the prediction:** it listed 20 changes and 0 destructive. The plan had 21 and one replace, below.
+
+### Before staging
+1. **The commit:** `099b8f9cc25139c50b6a883de18d9fdee88ccda1`, main after #311 (J's evidence), #312 (PR-7a: the model service, schema,
+   sessions table, row filter and kill switch), #313 (PR-7b: the assistant's runtime, loopback broker and session and confirm stores),
+   #314 (PR-8: read tools, subagents and draft proposals) and #315 (PR-9: the stream routes and the drawer). The owner checked that its
+   tree is exactly the reviewed PR-7a plus the reviewed stack top.
+2. **The combined gate, on a clean checkout of that commit** (no hosted CI):
+   - ruff 0.15.0 clean;
+   - `ops/tests` without the notebook suite: 930 passed;
+   - `test_bootstrap.py` on Python 3.10: 523 passed in six chunks (K changes `KIT_SCHEMAS`);
+   - `evals/harbor/tests`: 1175 passed, 65 skipped;
+   - the admin app: install, typecheck, lint, ast-grep, tests (22 files, 331), prettier and build all pass;
+   - the tree didn't change during the gate.
+3. **The predicted envelope, sent to the owner before staging and agreeing with the senior session's on every count it made:**
+   - core {create 2, skip 21}: `resources.model_services.cap_assistant` (access) and `resources.schemas.cap_assistant_schema`;
+   - admin {skip 2}, telemetry {skip 8};
+   - Terraform {create 8, 110 unchanged}: 5 grants (all access, `gateway_approvers["cap-approvers-…-prod"]` included, since prod's
+     `model_service_users` holds the admin user and not the group), the sessions table, and the two `restful_operation`s (the filter
+     function and the row filter; not access);
+   - evals {update 10, skip 22}: every Job, because the eval wheel hashes `bundles/core/resources`, which K changes;
+   - in all 20 changes, 6 access, 0 destructive.
+4. **`rk.sh validate`** (Austin), before staging: the cached config equals the applied inputs' (`fc9f19d6…`); all four bundles validate
+   with only the scratch folder's own ACL warning, on evals; the scratch folder was deleted and read back as gone.
+
+### Part 1: the upgrade, from the main notebook
+1. **`stage`** (Austin): zip `cap-kit-099b8f9cc251.zip`, 1125 files, anchor
+   `0f5d23060dc4c6ae7044519f160cea7de7595417a82ad2947f4ac97214223c83`; both notebooks imported.
+2. **The reads before the upgrade:** `imported` OK for both notebooks, byte for byte; `state before` OK (finished on J `66ff37063984`,
+   inputs `fc9f19d6…`, last change `up-37f3ecb427ad-66ff37063984`, pinned, the Job on J, `admin_code_at` 18:40:46Z, no
+   `EXTERNAL_USE_SCHEMA` holder); `grants before` saved (J's grants on `cap_ops` and its volumes).
+3. **The upgrade** (Austin; quoted from the exit JSON):
+   - mode `upgrade` and the anchor, two widgets set and one value pasted, no word. The `stored widgets` row took the warehouse and trace
+     table from the applied `kit.yaml`.
+   - `store` DONE twice; all 7 `cap_ops` grants ALREADY (K adds none); `upgrade change` DONE; `deploy job` DONE (reset to this
+     release's spec); plan run `992415234578295` SUCCESS in 62 s; pre-flight's 16 checks OK except INFO for 5 and 9.
+   - The summary: NEEDS YOU, "Plan run 992415234578295 of up-66ff37063984-0f5d23060dc4 is ready: 21 change(s), envelope 4d03e6ce24f4.".
+   - **Not captured:** the printed lines and the row count (the exit JSON was pasted, not the printed output).
+4. **The plan, against the prediction.** Envelope `4d03e6ce24f443e2ffac5a3a1b1f9f31adedd4ca207e52f405543e66ce68bd25`, approvable, no
+   problems:
+   - core {skip 21, create 2}, admin {skip 2}, telemetry {skip 8}, evals {skip 22, update 10}, all as predicted;
+   - Terraform {create 8, **replace 1**, 109 unchanged}: the 8 creates and 5 access entries as predicted, **and
+     `replace databricks_file.change_manifest`, which wasn't predicted**. So 21 changes, 6 access and 1 in the card's "deletes and replaces".
+5. **The miss, and why it's harmless.**
+   - `clients.tf` lists `bundles/core/resources/model_services*.yml` among the change manifest's inputs and names the file by the
+     content's hash. K adds `cap_assistant` to `model_services.yml`, so a new manifest file replaces the old one. It's by design, and the
+     same replace was recorded when `coding_fast`'s fallback changed (`m17-fast-fallback.md`).
+   - A new manifest is what starts the after-change eval (`cap-evals-on-change`), and its trigger is `PAUSED` in prod, read from the
+     deployed Job. So it started no eval and spent no tokens.
+   - **The prediction's lesson, for the next release:** whenever `bundles/core/resources/model_services*.yml` changes, check `clients.tf`'s
+     `trial_inputs`, because the Terraform stage then replaces the manifest.
+6. **`grants after`:** `cap_ops`'s grants exactly as before, nothing added or taken away.
+
+### Part 2: approve and apply from the page, then the checks
+1. **Approve:** version 13, note "plan run 992415234578295, approved in the command center", a WRITE by the admin in the table's
+   history (20:10:52Z).
+2. **Apply,** run `1064412066117610`, SUCCESS in 194 s (20:11:01Z to 20:14:14Z):
+   - `approved_plan` is that plan run, changes 2/0/9/0/10 (core, admin, Terraform, telemetry, evals);
+   - core created the two and re-planned all skip; Terraform applied {create 8, replace 1} and its final plan read "No changes";
+   - evals deployed {update 10} and re-planned skip 32; inputs reused `fc9f19d6…`; `admin_code` SUCCEEDED (`admin_code_at` 20:14:10Z).
+3. **After:**
+   - `state upgraded` OK: on K, `up-66ff37063984-0f5d23060dc4` applied, the inputs kept, still pinned, the Job on K, `admin_code_at`
+     later than 18:40:46Z.
+   - The re-plan, run `432978071124202`: no change anywhere (core 23, admin 2, Terraform 118 unchanged, telemetry 8, evals 32). That's
+     no drift on either `restful_operation`: the "empty second plan".
+   - `state runs` OK: the Job's direct access list is the admin's `IS_OWNER` and cap-admin's `CAN_MANAGE_RUN` only.
+   - `assistant` OK (read-only): the sessions table's row filter is `…cap_assistant.assistant_session_owner_only`, row tracking is on, with
+     no log-retention override; the approvers group holds SELECT and MODIFY on the table and EXECUTE on `cap_gateway.cap_assistant`; no
+     eval, trial, probe or app service principal can call the service or read or write the table. **A correction to my own check:**
+     it first stopped on cap-admin's service principal holding READ_METADATA on the service. That is inherited from the existing grant on
+     `cap_gateway` (`command_center.tf`, so the app can list services and their grants) and isn't access, so the check now forbids
+     EXECUTE, ALL_PRIVILEGES and MANAGE on the service, and SELECT, MODIFY, ALL_PRIVILEGES and MANAGE on the table.
+   - `author`: the approval row above, written by the admin.
+
+### Part 3: the assistant, live (Austin in cap-admin; model tokens: two turns, five gateway requests, cost unknown)
+1. **The first chat:** the drawer opened and one turn ran through `cap_gateway.cap_assistant`. It made one tool call, `get_install_status`,
+   a read, in 1323 ms. The answer was accurate: release `0f5d23060dc4…`, applied change `up-66ff37063984-0f5d23060dc4` applied at
+   20:12:58Z, admin code at 20:14:10Z, inputs `fc9f19d6…`, 13 approvals with the newest five listed, "consistent with the approval record".
+   - **The footer:** "in 4 · cache write 8,787 · cache read 5,888 · out 662", "cost unknown", "Prompts and replies are recorded in your
+     workspace's unified trace table", "9 turns left / min". "cost unknown" is the allowed reading when the gateway echoes the 3-part
+     service name; it didn't read $0 with tokens above 0.
+   - **The saved row agrees with the footer:** the session's row in `assistant_sessions_v1` holds 4 input, 5,888 cache-read and 662 output
+     tokens.
+   - **So does the gateway's own usage table** (`system.ai_gateway.usage`, counts and tokens only, no content), which received the
+     requests by 20:48Z: this turn is two requests to `cap_gateway.cap_assistant` (`claude-sonnet-5-5`, status 200, requester type
+     USER, the admin's), at 20:21:21Z and 20:21:24Z. Their input is 5,890 + 8,789 = 14,679, which is the footer's 4 + 8,787 cache write +
+     5,888 cache read; their output is 38 + 624 = 662, the footer's. The usage table records `claude-sonnet-5-5` as the destination
+     model; the footer's cost still read "cost unknown", and why is the footer's own logic, not checked here.
+2. **A resumed session:** after a reload, the conversation loaded from the dropdown.
+3. **A turn that needed a draft declined, correctly** (a second model turn: three requests, 25,965 input and 1,049 output tokens, at
+   20:25:09Z, 20:25:13Z and 20:25:15Z, so five requests, 40,644 input and 1,711 output in all, every one status 200 and the admin's).
+   No run qualified: `job-788869118081295` is incomplete and `job-337034073299341`
+   has no baseline. So no Draft card was shown, and `cap-draft-change` has had **0 runs in all**, read afterwards: none started during
+   the turn.
+4. **Delete conversation,** the app's own delete, by the admin, on both sessions the step made:
+   - The table's history shows two saves (20:21:32Z, the first chat, and 20:25:23Z), then a DELETE at 20:35:43Z (version 3) that removed
+     the second. The first chat's row (`sess-55ac12d6…`, created 20:21:18Z) was still there.
+   - After Austin checked the dropdown, a second DELETE committed at 20:41:41Z (version 6). The first chat's row now reads 0, and the
+     admin has no saved session left (`assistant_sessions_v1`, as the row filter shows it).
+   - Austin: "it's not there, it does take awhile to load and delete to process but it all works". The delay is **observed, not
+     measured**: the table's history gives when each DELETE committed, not when it was clicked.
+5. **The row filter, in three parts** (no row was ever written under another `owner_user`, since a filtered DELETE couldn't remove it):
+   1. **Attachment:** the table's `row_filter` is the kit's function (`assistant` above).
+   2. **Logic:** one SELECT as the admin, who may execute the function, with no table write: `…assistant_session_owner_only(current_user())`
+      returned `true` and `…('not-a-user@example.invalid')` returned `false`.
+   3. **A same-principal round trip,** on the admin's own scratch row, with the assistant store's own statements: the `MERGE` inserted
+      one row; the read, with `_metadata.row_commit_version` joined to `DESCRIBE HISTORY`, returned it with the admin as the commit's
+      author (version 4); the `DELETE` removed it and a read-back counted 0 (versions 4 and 5 in the table's history).
+
+   **Recorded as:** "logic plus attachment proven; a live second approver not shown". The tests that pin it: `kit.tftest.hcl`'s
+   `assistant_resources_plan_with_mandatory_row_filter_and_isolated_grants`, `assistant_gateway_grant_skips_overlap_with_model_service_users`
+   and `assistant_kill_switch_drops_execute_grant_alone`, and `server/assistant/sessions.test.ts`.
+6. **Not run:** the optional read as cap-ci (no yes was given) and the live kill switch (pinned by tests; a live run costs a change, an
+   apply and a restore).
+
+### Found live, handed to Release L
+- **`get_gate_verdict` fails on real tables.** It reads `rules_triggered`, and its trials query names `task`, `status`, `duration_sec`
+  and `harness_error`, none of which exist. It passed its unit tests against a fake.
+- **The card counts `cap_assistant` as developer-facing.** `plain-card.ts` puts every `resources.model_services.*` in "Developer config,
+  models & gateway", so "This plan lists no developer-facing changes" didn't show, though the service is admin-only and never in
+  `coding-agent-config.json`. Expected for K; a small follow-up for the card's rule.
+- **The click-to-confirm Draft card was not shown live:** no eligible target exists on this install. It's to be proved in L with a real
+  target.
+
+### What the proof shows
+- **The upgrade from the main notebook,** with two widgets set and one value pasted, no word typed; the plan held to the prediction on
+  every entry but one, and that one is explained and harmless; the apply held every stage to it; the re-plan is empty, with no drift on
+  the row filter.
+- **The assistant's data path:** a real chat through the admin-only model service, saved under an owner-only row filter, read back and
+  deleted; only the approvers group can reach either.
+- **Not shown:**
+  - the click-to-confirm Draft card live;
+  - a live second approver (cross-user isolation rests on the filter's logic, its attachment and the unit tests);
+  - the notebook's printed layout and row count.
+
+### What stays
+- Approval row version 13 (append-only).
+- K's stored release in `cap_ops/releases/`, the Job on K, the install's inputs unchanged (`fc9f19d6…`).
+- The `cap_assistant` model service and schema, the sessions table, its row filter function and the five grants.
+- No saved session: both chats were deleted from the drawer. The table, its row filter and its grants stay.
+- The new change manifest on the clients volume (the old one was replaced).
+- `cap_ops/changes/up-66ff37063984-0f5d23060dc4` was deleted, read back as gone.
