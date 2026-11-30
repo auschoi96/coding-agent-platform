@@ -261,7 +261,9 @@ export function formatUsageFooter(usage: AssistantUsageTotals): FormattedUsageFo
     Number.isFinite(usage.estimatedUsd) &&
     usage.estimatedUsd >= 0
   ) {
-    costLabel = usage.estimatedUsd >= 1 ? `$${usage.estimatedUsd.toFixed(2)}` : `$${usage.estimatedUsd.toFixed(4)}`;
+    const formattedUsd =
+      usage.estimatedUsd >= 1 ? `$${usage.estimatedUsd.toFixed(2)}` : `$${usage.estimatedUsd.toFixed(4)}`;
+    costLabel = `est. ${formattedUsd}`;
   }
 
   return {

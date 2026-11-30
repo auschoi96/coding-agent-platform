@@ -357,8 +357,22 @@ export function lookupPrice(
   }
 
   for (const key of expanded) {
+    if (!Object.prototype.hasOwnProperty.call(prices, key)) continue;
     const entry = prices[key];
-    if (entry) return entry;
+    if (
+      entry &&
+      typeof entry.input === 'number' &&
+      Number.isFinite(entry.input) &&
+      entry.input >= 0 &&
+      typeof entry.cache_read === 'number' &&
+      Number.isFinite(entry.cache_read) &&
+      entry.cache_read >= 0 &&
+      typeof entry.output === 'number' &&
+      Number.isFinite(entry.output) &&
+      entry.output >= 0
+    ) {
+      return entry;
+    }
   }
   return null;
 }
@@ -573,6 +587,7 @@ export interface RunAssistantTurnParams {
   host: string;
   model: string;
   destinationModel?: string | null;
+  resolveDestinationModel?: () => Promise<string | null>;
   systemPrompt: string;
   prices: Record<string, PriceEntry>;
   broker: LoopbackBroker;
@@ -785,12 +800,14 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
         }
       }
 
-      const usage = computeUsageTotals(
-        finalResult?.modelUsage,
-        params.prices,
-        params.destinationModel,
-        params.broker.getObservedModel()
-      );
+      const observedModel = params.broker.getObservedModel();
+      let usage = computeUsageTotals(finalResult?.modelUsage, params.prices, params.destinationModel, observedModel);
+      if (usage.priceStatus === 'unknown' && params.destinationModel === undefined && params.resolveDestinationModel) {
+        const resolvedDestination = await params.resolveDestinationModel();
+        if (resolvedDestination) {
+          usage = computeUsageTotals(finalResult?.modelUsage, params.prices, resolvedDestination, observedModel);
+        }
+      }
       params.onEvent?.({ type: 'usage', usage });
 
       const resultText =

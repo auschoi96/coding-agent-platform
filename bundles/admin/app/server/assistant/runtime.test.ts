@@ -694,4 +694,26 @@ describe('runtime: date-suffix normalization and observedModel cost resolution',
     expect(emptyPrices.priceStatus).toBe('unknown');
     expect(emptyPrices.estimatedUsd).toBeNull();
   });
+
+  it('rejects prototype keys (e.g. constructor), non-finite/negative prices, and prefix-only matches', () => {
+    const usage = {
+      'cat.cap_gateway.cap_assistant': makeModelUsage({ inputTokens: 1000, outputTokens: 200 }),
+    };
+
+    const protoResult = computeUsageTotals(usage, APPLIED_PRICES, 'constructor');
+    expect(protoResult.estimatedUsd).toBeNull();
+    expect(protoResult.priceStatus).toBe('unknown');
+
+    expect(lookupPrice(['toString', '__proto__', 'valueOf'], APPLIED_PRICES)).toBeNull();
+
+    // Exact/date-stripped match only — never prefix-match a shorter key like "claude-sonnet-5-5" for "claude-sonnet-5-5-mini"
+    expect(lookupPrice(['claude-sonnet-5-5-mini'], APPLIED_PRICES)).toBeNull();
+
+    // Non-finite or negative price fields are rejected
+    const badPrices = {
+      badNeg: { input: -1, cache_read: 0, output: 1 },
+      badNaN: { input: Number.NaN, cache_read: 0, output: 1 },
+    };
+    expect(lookupPrice(['badNeg', 'badNaN'], badPrices)).toBeNull();
+  });
 });

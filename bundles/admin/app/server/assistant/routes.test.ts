@@ -82,7 +82,7 @@ function parseSsePayload(raw: string): AssistantSseEvent[] {
   return events;
 }
 
-function makeTestApp(deps: AssistantRouteDeps = {}) {
+function makeTestApp(deps: AssistantRouteDeps = {}, envOverride: Partial<typeof ENV> = {}) {
   const routes = new Map<string, RouteHandler>();
   const appStub = {
     get: (path: string, handler: RouteHandler) => {
@@ -114,7 +114,7 @@ function makeTestApp(deps: AssistantRouteDeps = {}) {
     }
   };
 
-  registerAssistantRoutes(appStub as Application, asUser, ENV, deps);
+  registerAssistantRoutes(appStub as Application, asUser, { ...ENV, ...envOverride }, deps);
 
   function invoke(
     method: 'GET' | 'POST' | 'DELETE',
@@ -1650,9 +1650,19 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
     expect(spPaths).toHaveLength(1);
     const usage2 = res2.sseEvents.find((e) => e.type === 'usage');
     expect(usage2?.type === 'usage' ? usage2.usage.priceStatus : null).toBe('fitted');
+
+    // After 5-minute TTL expires, UC destination is re-fetched.
+    nowMs += 5 * 60 * 1000 + 1;
+    await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Turn 3' },
+    });
+    expect(spPaths).toHaveLength(2);
   });
 
-  it('keeps estimatedUsd: null and priceStatus: "unknown" (never $0) when model is unpriced or UC lookup fails', async () => {
+  it('keeps estimatedUsd: null and priceStatus: "unknown" (never $0) when model is unpriced or UC lookup fails, and negatively caches failures for 60s', async () => {
+    let nowMs = 1_700_000_000_000;
+    const spGet = vi.fn(() => Promise.reject(new Error('UC unavailable')));
     const queryFn: QueryRunner = () => {
       async function* stream(): AsyncGenerator<SDKMessage> {
         await Promise.resolve();
@@ -1675,7 +1685,8 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
     const { invoke } = makeTestApp({
       getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
       loadPrices: () => Promise.resolve(FITTED_PRICES),
-      spGet: () => Promise.reject(new Error('UC unavailable')),
+      spGet,
+      now: () => nowMs,
       queryFn,
     });
 
@@ -1685,6 +1696,7 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
     });
 
     expect(res.status).toBe(200);
+    expect(spGet).toHaveBeenCalledTimes(1);
     const usageEv = res.sseEvents.find((e) => e.type === 'usage');
     expect(usageEv?.type === 'usage' ? usageEv.usage : null).toEqual({
       inputTokens: 5000,
@@ -1694,9 +1706,25 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
       estimatedUsd: null,
       priceStatus: 'unknown',
     });
+
+    // Within 60s negative-cache window, spGet is NOT retried.
+    nowMs += 30_000;
+    await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Unpriced turn 2' },
+    });
+    expect(spGet).toHaveBeenCalledTimes(1);
+
+    // After 60s negative-cache window expires, spGet is retried.
+    nowMs += 31_000;
+    await invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'Unpriced turn 3' },
+    });
+    expect(spGet).toHaveBeenCalledTimes(2);
   });
 
-  it('never calls SP metadata (spGet) before the OBO gate passes', async () => {
+  it('never calls SP metadata (spGet) before the OBO gate passes OR when the turn fails with 403/denied', async () => {
     const spGet = vi.fn(() => Promise.resolve({}));
     const { invoke } = makeTestApp({
       getOboToken: () => Promise.resolve(''),
@@ -1710,5 +1738,81 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
 
     expect(res.status).toBe(401);
     expect(spGet).not.toHaveBeenCalled();
+
+    // Even after OBO passes, if the gateway turn fails with 403/denied, SP metadata is NEVER called!
+    const deniedApp = makeTestApp({
+      getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      spGet,
+      queryFn: () => {
+        // eslint-disable-next-line require-yield
+        async function* failStream(): AsyncGenerator<SDKMessage> {
+          await Promise.resolve();
+          throw Object.assign(new Error('403 PERMISSION_DENIED on cap_gateway.cap_assistant'), { status: 403 });
+        }
+        return failStream();
+      },
+    });
+    const deniedRes = await deniedApp.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'dev@example.com' },
+      body: { message: 'Denied user' },
+    });
+    const errEvt = deniedRes.sseEvents.find((e) => e.type === 'error');
+    expect(errEvt).toMatchObject({ type: 'error', status: 403 });
+    expect(spGet).not.toHaveBeenCalled();
+  });
+
+  it('uses CAP_ASSISTANT_DESTINATION_MODEL env override without calling spGet, and rejects invalid catalog names with 500', async () => {
+    const prevEnv = process.env.CAP_ASSISTANT_DESTINATION_MODEL;
+    process.env.CAP_ASSISTANT_DESTINATION_MODEL = 'models/system.ai.databricks-claude-sonnet-5-5';
+    const spGet = vi.fn(() => Promise.resolve({}));
+    try {
+      const queryFn: QueryRunner = () => {
+        async function* stream(): AsyncGenerator<SDKMessage> {
+          await Promise.resolve();
+          yield makeSuccessResult({
+            'cap_cat.cap_gateway.cap_assistant': {
+              inputTokens: 1_000_000,
+              outputTokens: 0,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 200_000,
+              maxOutputTokens: 4096,
+            },
+          });
+        }
+        return stream();
+      };
+      const { invoke } = makeTestApp({
+        getOboToken: () => Promise.resolve('dapi_obo_test_token_123456'),
+        loadPrices: () => Promise.resolve(FITTED_PRICES),
+        spGet,
+        queryFn,
+      });
+      const res = await invoke('POST', '/api/cc/assistant/chat', {
+        headers: { 'x-forwarded-email': 'alice@example.com' },
+        body: { message: 'Env override turn' },
+      });
+      expect(res.status).toBe(200);
+      expect(spGet).not.toHaveBeenCalled();
+      const usageEv = res.sseEvents.find((e) => e.type === 'usage');
+      expect(usageEv?.type === 'usage' ? usageEv.usage.priceStatus : null).toBe('fitted');
+      expect(usageEv?.type === 'usage' ? usageEv.usage.estimatedUsd : null).toBe(4.271);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env.CAP_ASSISTANT_DESTINATION_MODEL;
+      } else {
+        process.env.CAP_ASSISTANT_DESTINATION_MODEL = prevEnv;
+      }
+    }
+
+    const badCatalogApp = makeTestApp({}, { catalog: 'bad-catalog;drop' });
+    const badRes = await badCatalogApp.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'alice@example.com' },
+      body: { message: 'hi' },
+    });
+    expect(badRes.status).toBe(500);
   });
 });

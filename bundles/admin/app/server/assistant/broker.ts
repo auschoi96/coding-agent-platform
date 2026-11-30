@@ -206,6 +206,7 @@ export class LoopbackBroker {
     if (typeof candidate !== 'string') return;
     const trimmed = candidate.trim();
     if (!trimmed || isCapGatewayServiceEcho(trimmed)) return;
+    if (trimmed.length > 200) return;
     this.lastObservedModel = trimmed;
   }
 
@@ -444,9 +445,43 @@ export class LoopbackBroker {
         const reader = upstreamRes.body.getReader();
         const decoder = isSse ? new TextDecoder('utf-8') : null;
         let sseBuffer = '';
+        let sseDiscardingOversizedLine = false;
         const jsonChunks: Buffer[] = [];
         let jsonBytes = 0;
         const MAX_INSPECT_BYTES = 65_536;
+
+        const feedSseText = (text: string) => {
+          let rest = text;
+          while (rest.length > 0) {
+            if (sseDiscardingOversizedLine) {
+              const nlIdx = rest.indexOf('\n');
+              if (nlIdx === -1) {
+                return;
+              }
+              sseDiscardingOversizedLine = false;
+              rest = rest.slice(nlIdx + 1);
+              continue;
+            }
+            const nlIdx = rest.indexOf('\n');
+            if (nlIdx === -1) {
+              if (sseBuffer.length + rest.length <= MAX_INSPECT_BYTES) {
+                sseBuffer += rest;
+              } else {
+                // Model capture is skipped for oversized (> 64 KB) SSE lines; never buffer unboundedly.
+                sseBuffer = '';
+                sseDiscardingOversizedLine = true;
+              }
+              return;
+            }
+            const segment = rest.slice(0, nlIdx);
+            rest = rest.slice(nlIdx + 1);
+            if (sseBuffer.length + segment.length <= MAX_INSPECT_BYTES) {
+              inspectSseLine(sseBuffer + segment);
+            }
+            // Always reset sseBuffer at newline so subsequent lines are never corrupted.
+            sseBuffer = '';
+          }
+        };
 
         try {
           for (;;) {
@@ -459,15 +494,7 @@ export class LoopbackBroker {
                 res.write(buf);
               }
               if (isSse && decoder) {
-                const decoded = decoder.decode(value, { stream: true });
-                if (sseBuffer.length + decoded.length <= MAX_INSPECT_BYTES) {
-                  sseBuffer += decoded;
-                  const lines = sseBuffer.split(/\r?\n/);
-                  sseBuffer = lines.pop() ?? '';
-                  for (const line of lines) {
-                    inspectSseLine(line);
-                  }
-                }
+                feedSseText(decoder.decode(value, { stream: true }));
               } else if (isJson && jsonBytes + buf.byteLength <= MAX_INSPECT_BYTES) {
                 jsonChunks.push(buf);
                 jsonBytes += buf.byteLength;
@@ -475,11 +502,9 @@ export class LoopbackBroker {
             }
           }
           if (isSse && decoder) {
-            const tail = sseBuffer + decoder.decode();
-            if (tail) {
-              for (const line of tail.split(/\r?\n/)) {
-                inspectSseLine(line);
-              }
+            feedSseText(decoder.decode());
+            if (!sseDiscardingOversizedLine && sseBuffer) {
+              inspectSseLine(sseBuffer);
             }
           } else if (isJson && jsonBytes > 0) {
             inspectJsonText(Buffer.concat(jsonChunks).toString('utf8'));

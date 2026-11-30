@@ -129,7 +129,7 @@ describe('addUsageTotals & formatUsageFooter (parent + subagent metering & unkno
     expect(formatted.tokensSummary).toContain('cache write 700');
     expect(formatted.tokensSummary).toContain('cache read 5,000');
     expect(formatted.tokensSummary).toContain('out 1,600');
-    expect(formatted.costLabel).toBe('$0.0675');
+    expect(formatted.costLabel).toBe('est. $0.0675');
   });
 
   it('ALWAYS formats priceStatus === unknown as "cost unknown" and NEVER "$0.00"', () => {

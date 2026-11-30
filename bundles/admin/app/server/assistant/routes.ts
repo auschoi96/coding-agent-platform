@@ -81,6 +81,7 @@ import {
 export const MAX_CHAT_MESSAGE_BYTES = 8 * 1024;
 export const MAX_PAGE_PATHNAME_CHARS = 256;
 export const DESTINATION_MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+export const DESTINATION_MODEL_NEGATIVE_CACHE_TTL_MS = 60 * 1000;
 export const ASSISTANT_ACCESS_DENIED_ERROR = 'Assistant access is restricted to approvers or disabled by kill-switch';
 
 type Json = Record<string, unknown>;
@@ -340,7 +341,7 @@ export function registerAssistantRoutes(
         raw: false,
         query,
       }));
-  let destCache: { model: string; expiresAt: number } | null = null;
+  let destCache: { model: string | null; expiresAt: number } | null = null;
 
   const resolveDestinationModel = async (): Promise<string | null> => {
     if (deps.destinationModel !== undefined) return deps.destinationModel;
@@ -359,6 +360,7 @@ export function registerAssistantRoutes(
     } catch {
       // Fail-open to null so chat never fails if UC metadata lookup is unavailable.
     }
+    destCache = { model: null, expiresAt: now() + DESTINATION_MODEL_NEGATIVE_CACHE_TTL_MS };
     return null;
   };
 
@@ -596,10 +598,7 @@ export function registerAssistantRoutes(
         asUser(req, () => apiCallImpl(method, path, query, payload));
       const oboRunSql: SqlRunner = (statement, params) => asUser(req, () => runSqlImpl(statement, params));
 
-      const [prices, destinationModel] = await Promise.all([
-        loadPrices(oboRunSql, oboApiCall),
-        resolveDestinationModel(),
-      ]);
+      const prices = await loadPrices(oboRunSql, oboApiCall);
 
       await broker.start();
 
@@ -664,7 +663,8 @@ export function registerAssistantRoutes(
         oboToken,
         host: env.workspaceUrl,
         model: pinnedModel,
-        destinationModel,
+        destinationModel: deps.destinationModel,
+        resolveDestinationModel,
         systemPrompt: buildAssistantSystemPrompt(env),
         prices,
         broker,

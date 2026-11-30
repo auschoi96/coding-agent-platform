@@ -282,6 +282,31 @@ describe('plain-card: Release L4 cap_assistant admin-only vs developer-facing mo
     expect(devBucket?.items.map((i) => i.key)).toEqual(['resources.model_services.coding_fast']);
   });
 
+  it('requires exact parts[2] === cap_assistant (never prefix or substring match)', () => {
+    const summary = summarizePlanCard({
+      cardStages: {
+        core: {
+          counts: { create: 2 },
+          deletes_and_replaces: [],
+          access: [
+            'create resources.model_services.cap_assistant_v2',
+            'create resources.model_services.my_cap_assistant_svc',
+          ],
+        },
+      },
+      envelopeStages: {
+        core: [
+          'create resources.model_services.cap_assistant_v2',
+          'create resources.model_services.my_cap_assistant_svc',
+        ],
+      },
+    });
+
+    expect(summary.buckets.find((b) => b.id === 'admin_app')).toBeUndefined();
+    expect(summary.developerFacingCount).toBe(2);
+    expect(summary.noDeveloperChangesLine).toBeNull();
+  });
+
   it('shows red access banner when edit_inputs changes terraform.model_service_users', () => {
     const summary = summarizePlanCard({
       cardStages: {
