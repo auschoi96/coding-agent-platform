@@ -1,16 +1,9 @@
 import { Link } from 'react-router';
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-  useAnalyticsQuery,
-} from '@databricks/appkit-ui/react';
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { Package, ShieldCheck } from 'lucide-react';
 import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
 import { useCatalogParams, useJson } from '@/lib/kit';
+import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type { BundleRow, WorkspaceStatusResponse } from '@/lib/types';
 import { ago, ciEventLabel, conclusionTone, planCounts, sha, utc, type Tone } from '@/lib/format';
 
@@ -206,7 +199,7 @@ function Bundles() {
 
 function CiRuns({ workspaceMode }: { workspaceMode: boolean }) {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('ci_runs', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('ci_runs', params);
   return (
     <Panel
       title="CI runs that plan or deploy, newest first"
@@ -218,11 +211,14 @@ function CiRuns({ workspaceMode }: { workspaceMode: boolean }) {
         </>
       }
       source="cap_obs.ci_runs (the last step of the bundles and terraform-workspace workflows, as cap-ci)"
+      asOf={asOf}
+      refreshing={refreshing}
       flush
     >
       <DataState
         data={data}
         loading={loading}
+        warming={warming}
         error={error}
         empty={
           workspaceMode

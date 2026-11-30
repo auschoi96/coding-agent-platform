@@ -20,13 +20,23 @@ import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
-  useAnalyticsQuery,
 } from '@databricks/appkit-ui/react';
 import { Award, ClipboardCheck, FileCheck2, HelpCircle, Rocket, ShieldCheck, X } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
-import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
+import {
+  DataState,
+  ExternalLink,
+  Failed,
+  Loading,
+  PageHeader,
+  Panel,
+  Stat,
+  StatusBadge,
+  SwrBadge,
+} from '@/components/ui';
 import type { DraftStartResponse } from '../../../shared/draft-types';
-import { NO_PARAMS, useCatalogParams, useKit, useReviewQueue, workspaceLink } from '@/lib/kit';
+import { NO_PARAMS, useCatalogParams, useKit, workspaceLink } from '@/lib/kit';
+import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
 import {
   ago,
@@ -47,17 +57,20 @@ import {
 
 function JobRuns() {
   const kit = useKit();
-  const { data, loading, error } = useAnalyticsQuery('eval_runs', NO_PARAMS);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('eval_runs', NO_PARAMS);
   return (
     <Panel
       title="Kit Job runs, last 7 days"
       description="Eval Jobs, the canary (CRON), the online review and the trial recorder. No result yet means still running."
       source="system.lakeflow.job_run_timeline and system.lakeflow.jobs (minutes behind the Jobs API)"
+      asOf={asOf}
+      refreshing={refreshing}
       flush
     >
       <DataState
         data={data}
         loading={loading}
+        warming={warming}
         error={error}
         empty="No kit Job ran in the last 7 days."
         hint="Reading Job runs needs SELECT on system.lakeflow (docs/prerequisites.md)."
@@ -116,9 +129,9 @@ function JobRuns() {
 
 function Integrity() {
   const params = useCatalogParams();
-  const scans = useAnalyticsQuery('integrity_summary', params);
-  const reviews = useReviewQueue();
-  const quality = useAnalyticsQuery('quality_summary', params);
+  const scans = useSwrAnalyticsQuery('integrity_summary', params);
+  const reviews = useSwrReviewQueue();
+  const quality = useSwrAnalyticsQuery('quality_summary', params);
   const s = scans.data?.[0];
   const q = quality.data?.[0];
   const rv = reviews.row;
@@ -130,11 +143,13 @@ function Integrity() {
         source="cap_evals.harbor_integrity (latest scan per trial), for trials that started in the last 7 days"
         icon={<ShieldCheck />}
         iconTone={s ? (Number(s.hack) > 0 ? 'bad' : Number(s.suspicious) > 0 ? 'warn' : 'good') : 'neutral'}
+        asOf={scans.asOf}
+        refreshing={scans.refreshing}
       >
         {scans.error ? (
           <Failed error={scans.error} />
         ) : scans.loading || !s ? (
-          <Loading />
+          <Loading warming={scans.warming} />
         ) : (
           <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Trials scanned" value={count(s.trials_scanned)} />
@@ -150,11 +165,13 @@ function Integrity() {
         source="cap_evals.integrity_review (the queue's MLflow dataset)"
         icon={<ClipboardCheck />}
         iconTone={rv ? (Number(rv.pending) > 0 ? 'warn' : 'good') : 'neutral'}
+        asOf={reviews.asOf}
+        refreshing={reviews.refreshing}
       >
         {reviews.error ? (
           <Failed error={reviews.error} />
         ) : reviews.loading ? (
-          <Loading />
+          <Loading warming={reviews.warming} />
         ) : !reviews.created || !rv ? (
           <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Pending" value={count(0)} />
@@ -175,11 +192,13 @@ function Integrity() {
         iconTone={
           q ? (Number(q.security_new_high) > 0 ? 'bad' : Number(q.secrets_new) > 0 ? 'warn' : 'good') : 'neutral'
         }
+        asOf={quality.asOf}
+        refreshing={quality.refreshing}
       >
         {quality.error ? (
           <Failed error={quality.error} />
         ) : quality.loading || !q ? (
-          <Loading />
+          <Loading warming={quality.warming} />
         ) : (
           <div className="grid grid-cols-2 gap-2.5">
             <Stat label="Trials scored" value={count(q.trials)} />
@@ -240,7 +259,7 @@ interface PromoteTarget {
 
 export function EvalsPage() {
   const params = useCatalogParams();
-  const gate = useAnalyticsQuery('gate_results', params);
+  const gate = useSwrAnalyticsQuery('gate_results', params);
   const latest = gate.data?.[0];
   const latestVerdict = latest ? gateVerdict(latest) : null;
   const latestReasons = latest ? reasonLines(latest.reasons) : [];
@@ -467,8 +486,9 @@ export function EvalsPage() {
               </div>
             )}
           </CardContent>
-          <CardFooter className="border-t border-border/60 bg-muted/35 px-4 py-1.5 text-[11px] text-muted-foreground">
-            Source: cap_evals.harbor_gate_results (latest gated run; advisory)
+          <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-1.5 text-[11px] text-muted-foreground">
+            <span className="truncate">Source: cap_evals.harbor_gate_results (latest gated run; advisory)</span>
+            <SwrBadge asOf={gate.asOf} refreshing={gate.refreshing} />
           </CardFooter>
         </Card>
       )}
@@ -584,11 +604,14 @@ export function EvalsPage() {
             title="Gate verdicts, latest 25 runs"
             description={`Advisory; each run against its baseline: the runs named for it, else the release's accepted runs, else the last 3 unflagged runs in its slot. Multi-arm comparisons are grouped together. ${VERDICT_LEGEND}`}
             source="cap_evals.harbor_gate_results (latest row per run)"
+            asOf={gate.asOf}
+            refreshing={gate.refreshing}
             flush
           >
             <DataState
               data={gate.data}
               loading={gate.loading}
+              warming={gate.warming}
               error={gate.error}
               empty="No eval run has been gated yet."
             >

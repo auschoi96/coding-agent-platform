@@ -4,6 +4,7 @@ WITH jobs AS (
   SELECT job_id, name
   FROM system.lakeflow.jobs
   WHERE workspace_id = :workspaceId
+    AND name LIKE 'cap-%'
   QUALIFY row_number() OVER (PARTITION BY job_id ORDER BY change_time DESC) = 1
 )
 SELECT j.name AS job_name, t.job_id, t.run_id,
@@ -19,7 +20,6 @@ FROM system.lakeflow.job_run_timeline t
 JOIN jobs j USING (job_id)
 WHERE t.workspace_id = :workspaceId
   AND t.run_type = 'JOB_RUN'
-  AND j.name LIKE 'cap-%'
   AND t.period_start_time > current_timestamp() - INTERVAL 7 DAYS
 GROUP BY j.name, t.job_id, t.run_id
 ORDER BY started_at DESC

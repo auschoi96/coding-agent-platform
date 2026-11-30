@@ -1,17 +1,9 @@
 import { useMemo } from 'react';
 import { Link } from 'react-router';
-import {
-  Badge,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-  useAnalyticsQuery,
-} from '@databricks/appkit-ui/react';
+import { Badge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { DataState, ExternalLink, Failed, PageHeader, Panel, StatusBadge } from '@/components/ui';
 import { useCatalogParams, useJson } from '@/lib/kit';
+import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type { ConfigView, WorkspaceStatusResponse } from '@/lib/types';
 import { ago, count, expiryTone, sha, utc } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -34,7 +26,7 @@ const kindBadgeClass = (kind: string) => {
 
 function Timeline() {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('changes', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('changes', params);
   const config = useJson<ConfigView | null>('/api/cc/config');
   const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
   const rows = useMemo<Change[] | null>(() => {
@@ -85,6 +77,8 @@ function Timeline() {
       title="What changed, newest first"
       description="Deploys, workspace applies, change approvals, secrets recorded at mint, and the last config publish"
       source="cap_obs.ci_runs, cap_obs.change_approvals_v1, install.json, cap_obs.secret_expiry, and the coding-agent config API. Config and grant edits aren't in the audit log (gap 29)."
+      asOf={asOf}
+      refreshing={refreshing}
       flush
     >
       {(ws.error || ws.data?.recordError || ws.data?.approvalsError) && (
@@ -96,7 +90,13 @@ function Timeline() {
           )}
         </div>
       )}
-      <DataState data={rows} loading={loading && ws.loading} error={error} empty="Nothing recorded yet.">
+      <DataState
+        data={rows}
+        loading={loading && ws.loading}
+        warming={warming}
+        error={error}
+        empty="Nothing recorded yet."
+      >
         {(items) => (
           <Table>
             <TableHeader>
@@ -145,15 +145,23 @@ function Timeline() {
 
 function Secrets() {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('secret_expiry', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('secret_expiry', params);
   return (
     <Panel
       title="Every recorded service-principal secret"
       description="The table can't tell whether an older secret was deleted; the newest per principal is the one to watch"
       source="cap_obs.secret_expiry (IDs and expiry only, never a secret value)"
+      asOf={asOf}
+      refreshing={refreshing}
       flush
     >
-      <DataState data={data} loading={loading} error={error} empty="No secret recorded yet (quickstart section 9).">
+      <DataState
+        data={data}
+        loading={loading}
+        warming={warming}
+        error={error}
+        empty="No secret recorded yet (quickstart section 9)."
+      >
         {(rows) => (
           <Table>
             <TableHeader>

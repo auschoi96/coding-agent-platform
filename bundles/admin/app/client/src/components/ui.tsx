@@ -17,7 +17,7 @@ import {
   EmptyTitle,
   Skeleton,
 } from '@databricks/appkit-ui/react';
-import { AlertCircle, Check, Moon, Sun } from 'lucide-react';
+import { AlertCircle, Check, Loader2, Moon, RefreshCw, Sun } from 'lucide-react';
 import { useTheme } from 'next-themes';
 import { cn } from '@/lib/utils';
 import type { Tone } from '@/lib/format';
@@ -77,6 +77,24 @@ const iconToneClass: Record<Tone | 'primary', string> = {
   primary: 'bg-primary/12 text-primary',
 };
 
+export function SwrBadge({ asOf, refreshing = false }: { asOf: string | null | undefined; refreshing?: boolean }) {
+  if (!asOf) return null;
+  return (
+    <span
+      className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border/70 bg-background/70 px-2 py-0.5 text-[10px] font-normal text-muted-foreground whitespace-nowrap"
+      title={
+        refreshing
+          ? 'Showing cached summary while refreshing in the background'
+          : 'Showing cached summary from this tab'
+      }
+      aria-live="polite"
+    >
+      {refreshing && <RefreshCw className="size-2.5 animate-spin" aria-hidden="true" />}
+      <span>{asOf}</span>
+    </span>
+  );
+}
+
 // A card whose title states the point, with the data's source and lag in the footer.
 export function Panel({
   title,
@@ -85,6 +103,8 @@ export function Panel({
   icon,
   iconTone = 'neutral',
   action,
+  asOf,
+  refreshing = false,
   flush = false,
   className,
   children,
@@ -95,6 +115,8 @@ export function Panel({
   icon?: ReactNode;
   iconTone?: Tone | 'primary';
   action?: ReactNode;
+  asOf?: string | null;
+  refreshing?: boolean;
   flush?: boolean;
   className?: string;
   children: ReactNode;
@@ -122,8 +144,9 @@ export function Panel({
         </div>
       </CardHeader>
       <CardContent className={cn('flex-1 min-w-0', flush ? 'p-0' : 'px-4 py-3.5')}>{children}</CardContent>
-      <CardFooter className="border-t border-border/60 bg-muted/35 px-4 py-2 text-[11px] text-muted-foreground">
+      <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-2 text-[11px] text-muted-foreground">
         <span className="truncate">Source: {source}</span>
+        <SwrBadge asOf={asOf} refreshing={refreshing} />
       </CardFooter>
     </Card>
   );
@@ -137,6 +160,8 @@ export function KpiCard({
   icon,
   iconTone = 'neutral',
   source,
+  asOf,
+  refreshing = false,
   className,
 }: {
   label: string;
@@ -146,6 +171,8 @@ export function KpiCard({
   icon?: ReactNode;
   iconTone?: Tone | 'primary';
   source: ReactNode;
+  asOf?: string | null;
+  refreshing?: boolean;
   className?: string;
 }) {
   return (
@@ -171,8 +198,9 @@ export function KpiCard({
         </div>
         {sub && <div className="text-xs text-muted-foreground truncate">{sub}</div>}
       </CardContent>
-      <CardFooter className="border-t border-border/60 bg-muted/35 px-4 py-1.5 text-[11px] text-muted-foreground">
+      <CardFooter className="flex items-center justify-between gap-2 border-t border-border/60 bg-muted/35 px-4 py-1.5 text-[11px] text-muted-foreground">
         <span className="truncate">Source: {source}</span>
+        <SwrBadge asOf={asOf} refreshing={refreshing} />
       </CardFooter>
     </Card>
   );
@@ -266,12 +294,19 @@ export function ThemeToggle() {
   );
 }
 
-export function Loading({ rows = 3 }: { rows?: number }) {
+export function Loading({ rows = 3, warming = false }: { rows?: number; warming?: boolean }) {
+  const label = warming ? 'Warming the SQL warehouse…' : 'Loading…';
   return (
-    <div className="space-y-2" aria-label="Loading">
-      {Array.from({ length: rows }, (_, i) => (
-        <Skeleton key={i} className="h-5 w-full" />
-      ))}
+    <div className="space-y-2.5" role="status" aria-live="polite" aria-label={label}>
+      <div className="flex items-center gap-2 text-xs text-muted-foreground transition-colors duration-300">
+        <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+        <span className="transition-opacity duration-300">{label}</span>
+      </div>
+      <div className="space-y-2">
+        {Array.from({ length: rows }, (_, i) => (
+          <Skeleton key={i} className="h-5 w-full" />
+        ))}
+      </div>
     </div>
   );
 }
@@ -308,6 +343,7 @@ export function Nothing({ title, children }: { title: string; children?: ReactNo
 export function DataState<T>({
   data,
   loading,
+  warming = false,
   error,
   nextAction,
   empty,
@@ -317,6 +353,7 @@ export function DataState<T>({
 }: {
   data: T[] | null | undefined;
   loading: boolean;
+  warming?: boolean;
   error: string | null;
   nextAction?: string | null;
   empty: string;
@@ -325,7 +362,7 @@ export function DataState<T>({
   children: (rows: T[]) => ReactNode;
 }) {
   if (error) return <Failed error={error} nextAction={nextAction} hint={hint} />;
-  if (loading || !data) return <Loading rows={rows} />;
+  if (loading || !data) return <Loading rows={rows} warming={warming} />;
   if (data.length === 0) return <Nothing title={empty} />;
   return <>{children(data)}</>;
 }

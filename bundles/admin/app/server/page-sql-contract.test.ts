@@ -1,0 +1,636 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+const REPO_ROOT = path.resolve(__dirname, '../../../..');
+const TF_DIR = path.join(REPO_ROOT, 'infra/terraform/workspace');
+const QUERIES_DIR = path.join(__dirname, '../config/queries');
+
+const KIT_SCHEMAS = new Set(['cap_obs', 'cap_evals', 'cap_traces', 'cap_assistant']);
+// cap_evals.integrity_review is an MLflow Review Queue dataset table created by evals/harbor/cap_harbor/review.py,
+// not by Terraform. Every other kit table/view under cap_obs/cap_evals/cap_traces/cap_assistant is Terraform-owned.
+const NON_TERRAFORM_KIT_TABLES = new Set(['cap_evals.integrity_review']);
+
+const SQL_KEYWORDS = new Set([
+  'ALL',
+  'AND',
+  'ANY',
+  'ARRAY',
+  'AS',
+  'ASC',
+  'BETWEEN',
+  'BIGINT',
+  'BOOLEAN',
+  'BY',
+  'CASE',
+  'CAST',
+  'CROSS',
+  'CURRENT_DATE',
+  'CURRENT_TIMESTAMP',
+  'DATE',
+  'DAY',
+  'DAYS',
+  'DESC',
+  'DISTINCT',
+  'DOUBLE',
+  'ELSE',
+  'END',
+  'EXISTS',
+  'FALSE',
+  'FILTER',
+  'FLOAT',
+  'FROM',
+  'FULL',
+  'GROUP',
+  'HAVING',
+  'HOUR',
+  'HOURS',
+  'IDENTIFIER',
+  'IN',
+  'INNER',
+  'INT',
+  'INTEGER',
+  'INTERVAL',
+  'IS',
+  'JOIN',
+  'LATERAL',
+  'LEFT',
+  'LIKE',
+  'LIMIT',
+  'MAP',
+  'MINUTE',
+  'MINUTES',
+  'MONTH',
+  'MONTHS',
+  'NOT',
+  'NULL',
+  'ON',
+  'OR',
+  'ORDER',
+  'OUTER',
+  'OVER',
+  'PARTITION',
+  'PRECEDING',
+  'QUALIFY',
+  'RIGHT',
+  'RLIKE',
+  'ROW',
+  'ROWS',
+  'SECOND',
+  'SECONDS',
+  'SELECT',
+  'STRING',
+  'STRUCT',
+  'THEN',
+  'TIMESTAMP',
+  'TRUE',
+  'UNBOUNDED',
+  'UNION',
+  'USING',
+  'VIEW',
+  'WHEN',
+  'WHERE',
+  'WINDOW',
+  'WITH',
+  'YEAR',
+  'YEARS',
+]);
+
+function stripSqlCommentsAndLiterals(sql: string): string {
+  let out = '';
+  let i = 0;
+  while (i < sql.length) {
+    // Line comment -- (preserve exact character count)
+    if (sql[i] === '-' && sql[i + 1] === '-') {
+      while (i < sql.length && sql[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+      continue;
+    }
+    // Block comment /* ... */ (preserve exact character count)
+    if (sql[i] === '/' && sql[i + 1] === '*') {
+      out += '  ';
+      i += 2;
+      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) {
+        out += sql[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < sql.length) {
+        out += '  ';
+        i += 2;
+      }
+      continue;
+    }
+    // Single-quoted string literal (preserve exact character count)
+    if (sql[i] === "'") {
+      out += ' ';
+      i++;
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          out += '  ';
+          i += 2;
+          continue;
+        }
+        if (sql[i] === '\\' && i + 1 < sql.length) {
+          out += '  ';
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          out += ' ';
+          i++;
+          break;
+        }
+        out += sql[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      continue;
+    }
+    out += sql[i];
+    i++;
+  }
+  return out;
+}
+
+function splitTopLevel(input: string, delimiter: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && input.slice(i, i + delimiter.length) === delimiter) {
+      parts.push(input.slice(start, i));
+      start = i + delimiter.length;
+      i += delimiter.length - 1;
+    }
+  }
+  parts.push(input.slice(start));
+  return parts;
+}
+
+function splitTopLevelUnionAll(sql: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  const re = /\bUNION\s+ALL\b/gi;
+  for (let i = 0; i < sql.length; i++) {
+    if (sql[i] === '(') depth++;
+    else if (sql[i] === ')') depth = Math.max(0, depth - 1);
+    else if (depth === 0) {
+      re.lastIndex = i;
+      const m = re.exec(sql);
+      if (m && m.index === i) {
+        parts.push(sql.slice(start, i));
+        i += m[0].length - 1;
+        start = i + 1;
+      }
+    }
+  }
+  parts.push(sql.slice(start));
+  return parts;
+}
+
+function extractBalancedParen(str: string, openIdx: number): { content: string; endIdx: number } {
+  let depth = 0;
+  for (let i = openIdx; i < str.length; i++) {
+    if (str[i] === '(') depth++;
+    else if (str[i] === ')') {
+      depth--;
+      if (depth === 0) {
+        return { content: str.slice(openIdx + 1, i), endIdx: i };
+      }
+    }
+  }
+  throw new Error(`Unbalanced parenthesis starting at ${openIdx}`);
+}
+
+function findTopLevelKeyword(
+  sql: string,
+  keywords: string[],
+  fromIndex = 0
+): { keyword: string; index: number } | null {
+  let depth = 0;
+  const kwPattern = new RegExp(`\\b(${keywords.join('|')})\\b`, 'gi');
+  for (let i = fromIndex; i < sql.length; i++) {
+    if (sql[i] === '(') depth++;
+    else if (sql[i] === ')') depth = Math.max(0, depth - 1);
+    else if (depth === 0) {
+      kwPattern.lastIndex = i;
+      const m = kwPattern.exec(sql);
+      if (m && m.index === i) {
+        return { keyword: m[1].toUpperCase(), index: i };
+      }
+    }
+  }
+  return null;
+}
+
+function extractSelectOutputColumns(
+  selectSql: string,
+  knownSchemas: Map<string, Set<string>>
+): { columns: Set<string>; hasWildcard: boolean } {
+  const { ctes, mainRawSql } = parseTopLevelCtes(selectSql, knownSchemas);
+  const effectiveSchemas = new Map(knownSchemas);
+  for (const [k, v] of ctes) effectiveSchemas.set(k, v.columns);
+
+  // Replace ${...} template placeholders with same-length tokens so offsets match mainRawSql
+  const normalizedRaw = mainRawSql.replace(/\$\{[^}]+\}/g, (m) => '1'.padEnd(m.length, ' '));
+  const cleaned = stripSqlCommentsAndLiterals(normalizedRaw);
+  const selectMatch = /\bSELECT\b/i.exec(cleaned);
+  if (!selectMatch) return { columns: new Set(), hasWildcard: false };
+
+  const afterSelect = selectMatch.index + selectMatch[0].length;
+  const fromKw = findTopLevelKeyword(cleaned, ['FROM'], afterSelect);
+  const selectList = fromKw ? cleaned.slice(afterSelect, fromKw.index) : cleaned.slice(afterSelect);
+
+  const cols = new Set<string>();
+  let hasWildcard = false;
+
+  for (const rawItem of splitTopLevel(selectList, ',')) {
+    const item = rawItem.trim();
+    if (!item) continue;
+    if (item === '*' || /^[A-Za-z_][A-Za-z0-9_]*\.\*$/.test(item)) {
+      hasWildcard = true;
+      continue;
+    }
+    const asMatch = /\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$/i.exec(item);
+    if (asMatch) {
+      cols.add(asMatch[1]);
+      continue;
+    }
+    const bareColMatch = /^(?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)$/.exec(item);
+    if (bareColMatch) {
+      cols.add(bareColMatch[1]);
+    }
+  }
+
+  if (hasWildcard && fromKw) {
+    // Resolve wildcard from referenced table in mainRawSql (keeping IDENTIFIER(:catalog || '...') intact).
+    const afterFromCleaned = cleaned.slice(fromKw.index + 4);
+    const nextClause = findTopLevelKeyword(afterFromCleaned, ['WHERE', 'GROUP', 'HAVING', 'QUALIFY', 'ORDER', 'LIMIT']);
+    const rawFromSlice = mainRawSql.slice(
+      fromKw.index + 4,
+      nextClause ? fromKw.index + 4 + nextClause.index : undefined
+    );
+    for (const ref of extractTableRefs(rawFromSlice)) {
+      const schemaCols = effectiveSchemas.get(ref.table);
+      if (schemaCols) {
+        for (const c of schemaCols) cols.add(c);
+      }
+    }
+  }
+
+  return { columns: cols, hasWildcard };
+}
+
+function parseTerraformSchemas(): Map<string, Set<string>> {
+  const schemas = new Map<string, Set<string>>();
+  const tfFiles = fs
+    .readdirSync(TF_DIR)
+    .filter((f) => f.endsWith('.tf'))
+    .map((f) => path.join(TF_DIR, f));
+
+  const pendingViews: Array<{ fqn: string; sql: string }> = [];
+
+  for (const tfPath of tfFiles) {
+    const content = fs.readFileSync(tfPath, 'utf8');
+    const resourceRe = /resource\s+"databricks_sql_table"\s+"[^"]+"\s*\{/g;
+    let m: RegExpExecArray | null;
+    while ((m = resourceRe.exec(content)) !== null) {
+      const openBrace = content.indexOf('{', m.index);
+      let depth = 0;
+      let endIdx = openBrace;
+      for (let i = openBrace; i < content.length; i++) {
+        if (content[i] === '{') depth++;
+        else if (content[i] === '}') {
+          depth--;
+          if (depth === 0) {
+            endIdx = i;
+            break;
+          }
+        }
+      }
+      const block = content.slice(openBrace + 1, endIdx);
+      const schemaMatch = /\bschema_name\s*=\s*"([^"]+)"/.exec(block);
+      const nameMatch = /\bname\s*=\s*"([^"]+)"/.exec(block);
+      const typeMatch = /\btable_type\s*=\s*"([^"]+)"/.exec(block);
+      if (!schemaMatch || !nameMatch || !typeMatch) continue;
+      const fqn = `${schemaMatch[1]}.${nameMatch[1]}`;
+
+      if (typeMatch[1] === 'MANAGED') {
+        const cols = new Set<string>();
+        const colRe = /\bcolumn\s*\{[^}]*\bname\s*=\s*"([^"]+)"/gs;
+        let cm: RegExpExecArray | null;
+        while ((cm = colRe.exec(block)) !== null) {
+          cols.add(cm[1]);
+        }
+        schemas.set(fqn, cols);
+      } else if (typeMatch[1] === 'VIEW') {
+        const tplMatch = /view_definition\s*=\s*templatefile\(\s*"\$\{path\.module\}\/([^"]+)"/.exec(block);
+        const inlineMatch = /view_definition\s*=\s*"((?:[^"\\]|\\.)*)"/.exec(block);
+        if (tplMatch) {
+          const tplPath = path.join(TF_DIR, tplMatch[1]);
+          pendingViews.push({ fqn, sql: fs.readFileSync(tplPath, 'utf8') });
+        } else if (inlineMatch) {
+          pendingViews.push({ fqn, sql: inlineMatch[1] });
+        }
+      }
+    }
+  }
+
+  // Resolve views in multiple passes so views depending on other views (e.g. agent_requests -> agent_turns,
+  // harbor_trial_usage -> harbor_trials) inherit wildcard columns cleanly.
+  for (let pass = 0; pass < 4; pass++) {
+    for (const view of pendingViews) {
+      const { columns } = extractSelectOutputColumns(view.sql, schemas);
+      schemas.set(view.fqn, columns);
+    }
+  }
+
+  return schemas;
+}
+
+interface TableRef {
+  table: string;
+  alias: string | null;
+}
+
+function extractTableRefs(fromClause: string): TableRef[] {
+  const refs: TableRef[] = [];
+  // Match IDENTIFIER(:catalog || '.schema.table') [AS alias | alias]
+  const idRe =
+    /IDENTIFIER\(\s*:catalog\s*\|\|\s*'\s*'\s*\)|IDENTIFIER\(\s*:catalog\s*\|\|\s*'\.([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)'\s*\)/gi;
+  void idRe;
+  // Note: stripSqlCommentsAndLiterals replaces '...' with '', so extract table refs from raw SQL before stripping literals!
+  const rawIdRe =
+    /IDENTIFIER\(\s*:catalog\s*\|\|\s*'\.([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*)'\s*\)(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?/gi;
+  let m: RegExpExecArray | null;
+  while ((m = rawIdRe.exec(fromClause)) !== null) {
+    const aliasCandidate = m[2] && !SQL_KEYWORDS.has(m[2].toUpperCase()) ? m[2] : null;
+    refs.push({ table: m[1], alias: aliasCandidate });
+  }
+  const directRe =
+    /(?:\$\{catalog\}\.|system\.[A-Za-z_][A-Za-z0-9_]*\.)([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?/gi;
+  while ((m = directRe.exec(fromClause)) !== null) {
+    const aliasCandidate = m[2] && !SQL_KEYWORDS.has(m[2].toUpperCase()) ? m[2] : null;
+    refs.push({ table: m[1], alias: aliasCandidate });
+  }
+  return refs;
+}
+
+interface CteDef {
+  name: string;
+  bodyRaw: string;
+  columns: Set<string>;
+}
+
+function parseTopLevelCtes(
+  rawSql: string,
+  knownSchemas: Map<string, Set<string>>
+): { ctes: Map<string, CteDef>; mainRawSql: string } {
+  const ctes = new Map<string, CteDef>();
+  const cleanedForFind = stripSqlCommentsAndLiterals(rawSql);
+  const withMatch = /^\s*WITH\b/i.exec(cleanedForFind);
+  if (!withMatch) return { ctes, mainRawSql: rawSql };
+
+  // Walk CTEs on rawSql using comment/literal-safe parenthesis matching.
+  let pos = rawSql.search(/\bWITH\b/i) + 4;
+  while (pos < rawSql.length) {
+    while (pos < rawSql.length && /\s/.test(rawSql[pos])) pos++;
+    const nameMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s+AS\s*\(/i.exec(rawSql.slice(pos));
+    if (!nameMatch) break;
+    const cteName = nameMatch[1];
+    const openParen = pos + nameMatch[0].length - 1;
+    const { content: bodyRaw, endIdx } = extractBalancedParen(rawSql, openParen);
+
+    // Combine Terraform schemas with already-defined CTEs so later CTEs can SELECT * from earlier CTEs.
+    const combined = new Map(knownSchemas);
+    for (const [k, v] of ctes) combined.set(k, v.columns);
+    const { columns } = extractSelectOutputColumns(bodyRaw, combined);
+    ctes.set(cteName, { name: cteName, bodyRaw, columns });
+
+    pos = endIdx + 1;
+    while (pos < rawSql.length && /\s/.test(rawSql[pos])) pos++;
+    if (rawSql[pos] === ',') {
+      pos++;
+      continue;
+    }
+    break;
+  }
+
+  return { ctes, mainRawSql: rawSql.slice(pos) };
+}
+
+function extractColumnTokensFromExpr(
+  expr: string,
+  allowedAliases: Set<string>,
+  lambdaVars: Set<string>
+): Array<{ qualifier: string | null; column: string }> {
+  // Remove :param placeholders and function names (identifier followed by `(`).
+  const noParams = expr.replace(/:[A-Za-z_][A-Za-z0-9_]*/g, ' ');
+  // Capture lambda parameters `x ->`
+  const lambdaRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*->/g;
+  const localLambdas = new Set(lambdaVars);
+  let lm: RegExpExecArray | null;
+  while ((lm = lambdaRe.exec(noParams)) !== null) {
+    localLambdas.add(lm[1]);
+  }
+
+  const results: Array<{ qualifier: string | null; column: string }> = [];
+  const tokenRe = /\b([A-Za-z_][A-Za-z0-9_]*)(?:\.([A-Za-z_][A-Za-z0-9_]*))?\b(\s*\()?/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(noParams)) !== null) {
+    const first = m[1];
+    const second = m[2];
+    const isCall = Boolean(m[3]);
+    if (isCall) continue;
+    if (second) {
+      if (localLambdas.has(first)) continue;
+      if (allowedAliases.has(first)) {
+        results.push({ qualifier: first, column: second });
+      }
+      continue;
+    }
+    if (SQL_KEYWORDS.has(first.toUpperCase())) continue;
+    if (localLambdas.has(first)) continue;
+    if (/^\d+$/.test(first)) continue;
+    results.push({ qualifier: null, column: first });
+  }
+  return results;
+}
+
+function validateSelectBlock(
+  rawBlockSql: string,
+  knownSchemas: Map<string, Set<string>>,
+  ctes: Map<string, CteDef>,
+  extraOrderAliases?: Set<string>
+): { errors: string[]; selectAliases: Set<string> } {
+  const errors: string[] = [];
+  const selectAliases = new Set<string>();
+  const cleaned = stripSqlCommentsAndLiterals(rawBlockSql);
+
+  // Extract FROM / JOIN table references from rawBlockSql so IDENTIFIER(:catalog || '.schema.table') is intact.
+  const fromIdx = findTopLevelKeyword(cleaned, ['FROM']);
+  if (!fromIdx) return { errors, selectAliases };
+
+  const postFromEnd = findTopLevelKeyword(
+    cleaned,
+    ['WHERE', 'GROUP', 'HAVING', 'QUALIFY', 'ORDER', 'LIMIT'],
+    fromIdx.index + 4
+  );
+  const rawFromSlice = rawBlockSql.slice(fromIdx.index, postFromEnd ? postFromEnd.index : undefined);
+
+  const kitRefs = extractTableRefs(rawFromSlice).filter((r) => KIT_SCHEMAS.has(r.table.split('.')[0]));
+  const cteRefs: TableRef[] = [];
+  const cteFromRe = /\b(?:FROM|JOIN)\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?/gi;
+  let cm: RegExpExecArray | null;
+  while ((cm = cteFromRe.exec(rawFromSlice)) !== null) {
+    if (ctes.has(cm[1])) {
+      cteRefs.push({ table: cm[1], alias: cm[2] && !SQL_KEYWORDS.has(cm[2].toUpperCase()) ? cm[2] : null });
+    }
+  }
+
+  // Only validate blocks that target at least one Terraform-owned kit table/view or a CTE backed by one.
+  const allRefs = [...kitRefs, ...cteRefs];
+  if (allRefs.length === 0) return { errors, selectAliases };
+
+  for (const ref of kitRefs) {
+    if (NON_TERRAFORM_KIT_TABLES.has(ref.table)) continue;
+    if (!knownSchemas.has(ref.table)) {
+      errors.push(`Unknown kit table/view "${ref.table}" — not found in infra/terraform/workspace/*.tf`);
+    }
+  }
+
+  // If any ref is a non-Terraform table (e.g. cap_evals.integrity_review), skip column checks for that table.
+  const hasNonTfOnly = kitRefs.every((r) => NON_TERRAFORM_KIT_TABLES.has(r.table)) && cteRefs.length === 0;
+  if (hasNonTfOnly) return { errors, selectAliases };
+
+  const aliasMap = new Map<string, Set<string>>();
+  const unionCols = new Set<string>();
+  for (const ref of allRefs) {
+    if (NON_TERRAFORM_KIT_TABLES.has(ref.table)) continue;
+    const cols = knownSchemas.get(ref.table) ?? ctes.get(ref.table)?.columns;
+    if (!cols) continue;
+    for (const c of cols) unionCols.add(c);
+    if (ref.alias) aliasMap.set(ref.alias, cols);
+    aliasMap.set(ref.table, cols);
+  }
+
+  const allowedAliases = new Set(aliasMap.keys());
+
+  // Parse SELECT list
+  const selectKw = findTopLevelKeyword(cleaned, ['SELECT']);
+  if (selectKw) {
+    const selectBody = cleaned.slice(selectKw.index + 6, fromIdx.index);
+    for (const rawItem of splitTopLevel(selectBody, ',')) {
+      const item = rawItem.trim();
+      if (!item || item === '*' || /^[A-Za-z_][A-Za-z0-9_]*\.\*$/.test(item)) continue;
+      const asMatch = /\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\s*$/i.exec(item);
+      const expr = asMatch ? item.slice(0, asMatch.index) : item;
+      if (asMatch) selectAliases.add(asMatch[1]);
+      else {
+        const bare = /^(?:[A-Za-z_][A-Za-z0-9_]*\.)?([A-Za-z_][A-Za-z0-9_]*)$/.exec(item);
+        if (bare) selectAliases.add(bare[1]);
+      }
+
+      for (const tok of extractColumnTokensFromExpr(expr, allowedAliases, new Set())) {
+        const targetCols = tok.qualifier ? aliasMap.get(tok.qualifier) : unionCols;
+        if (targetCols && !targetCols.has(tok.column)) {
+          errors.push(`Unknown column "${tok.qualifier ? `${tok.qualifier}.` : ''}${tok.column}" in SELECT`);
+        }
+      }
+    }
+  }
+
+  // Parse WHERE, GROUP BY, HAVING, QUALIFY, ORDER BY
+  const clauseOrder = ['WHERE', 'GROUP', 'HAVING', 'QUALIFY', 'ORDER', 'LIMIT'] as const;
+  let cursor = postFromEnd ? postFromEnd.index : cleaned.length;
+  while (cursor < cleaned.length) {
+    const kw = findTopLevelKeyword(cleaned, [...clauseOrder], cursor);
+    if (!kw) break;
+    const nextKw = findTopLevelKeyword(cleaned, [...clauseOrder], kw.index + kw.keyword.length);
+    const clauseBody = cleaned.slice(kw.index + kw.keyword.length, nextKw ? nextKw.index : cleaned.length);
+    cursor = nextKw ? nextKw.index : cleaned.length;
+
+    if (kw.keyword === 'LIMIT') continue;
+
+    // Strip leading "BY" for GROUP BY / ORDER BY
+    const expr = kw.keyword === 'GROUP' || kw.keyword === 'ORDER' ? clauseBody.replace(/^\s*BY\b/i, '') : clauseBody;
+    // Strip IN (SELECT ...) subqueries from WHERE so subquery table columns aren't checked against outer table
+    const withoutSubqueries = expr.replace(/\(\s*SELECT\b[\s\S]*?\)/gi, '()');
+    const allowSelectAlias = kw.keyword !== 'WHERE';
+
+    for (const tok of extractColumnTokensFromExpr(withoutSubqueries, allowedAliases, new Set())) {
+      if (
+        allowSelectAlias &&
+        !tok.qualifier &&
+        (selectAliases.has(tok.column) || (kw.keyword === 'ORDER' && extraOrderAliases?.has(tok.column)))
+      ) {
+        continue;
+      }
+      const targetCols = tok.qualifier ? aliasMap.get(tok.qualifier) : unionCols;
+      if (targetCols && !targetCols.has(tok.column)) {
+        errors.push(`Unknown column "${tok.qualifier ? `${tok.qualifier}.` : ''}${tok.column}" in ${kw.keyword}`);
+      }
+    }
+  }
+
+  return { errors, selectAliases };
+}
+
+export function validatePageSqlAgainstTerraform(sql: string, knownSchemas: Map<string, Set<string>>): string[] {
+  const { ctes, mainRawSql } = parseTopLevelCtes(sql, knownSchemas);
+  const errors: string[] = [];
+
+  for (const cte of ctes.values()) {
+    errors.push(...validateSelectBlock(cte.bodyRaw, knownSchemas, ctes).errors);
+  }
+  const unionOrderAliases = new Set<string>();
+  for (const branch of splitTopLevelUnionAll(mainRawSql)) {
+    const res = validateSelectBlock(branch, knownSchemas, ctes, unionOrderAliases);
+    errors.push(...res.errors);
+    for (const alias of res.selectAliases) unionOrderAliases.add(alias);
+  }
+  return errors;
+}
+
+describe('page-sql-contract (Terraform schema twin)', () => {
+  const schemas = parseTerraformSchemas();
+
+  it('parses all Terraform kit tables and views under cap_obs, cap_evals, cap_traces, cap_assistant', () => {
+    expect(schemas.get('cap_obs.gateway_requests')?.has('status_code')).toBe(true);
+    expect(schemas.get('cap_obs.gateway_daily')?.has('p95_latency_ms')).toBe(true);
+    expect(schemas.get('cap_obs.gateway_cost_daily')?.has('list_cost')).toBe(true);
+    expect(schemas.get('cap_obs.agent_sessions')?.has('session_date')).toBe(true);
+    expect(schemas.get('cap_obs.ci_runs')?.has('commit_sha')).toBe(true);
+    expect(schemas.get('cap_obs.secret_expiry')?.has('expire_time')).toBe(true);
+    expect(schemas.get('cap_evals.harbor_gate_results')?.has('labels')).toBe(true);
+    expect(schemas.get('cap_evals.harbor_trials')?.has('trial_id')).toBe(true);
+    expect(schemas.get('cap_evals.harbor_integrity')?.has('verdict')).toBe(true);
+    expect(schemas.get('cap_evals.harbor_quality')?.has('security_new_high')).toBe(true);
+  });
+
+  const queryFiles = fs
+    .readdirSync(QUERIES_DIR)
+    .filter((f) => f.endsWith('.sql'))
+    .sort();
+
+  it.each(queryFiles)('validates every referenced kit column in %s against Terraform', (fileName) => {
+    const sql = fs.readFileSync(path.join(QUERIES_DIR, fileName), 'utf8');
+    const errors = validatePageSqlAgainstTerraform(sql, schemas);
+    expect(errors).toEqual([]);
+  });
+
+  it('rejects a renamed or nonexistent column in a kit page query', () => {
+    const mutatedSql = `
+      SELECT count(*) AS requests, sum(nonexistent_col) AS bad
+      FROM IDENTIFIER(:catalog || '.cap_obs.gateway_requests')
+      WHERE event_date >= current_date() - 1
+    `;
+    const errors = validatePageSqlAgainstTerraform(mutatedSql, schemas);
+    expect(errors).toEqual(['Unknown column "nonexistent_col" in SELECT']);
+  });
+});

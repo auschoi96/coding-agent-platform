@@ -52,6 +52,8 @@ class FetchError extends Error {
   }
 }
 
+export const AUTH_FAILURE_EVENT = 'cap-admin:auth-failure';
+
 // For the app's own read-only routes (/api/cc/*); warehouse queries go through useAnalyticsQuery instead.
 export function useJson<T>(path: string): Fetched<T> {
   const [state, setState] = useState<Fetched<T>>({ data: null, loading: true, error: null, nextAction: null });
@@ -61,6 +63,9 @@ export function useJson<T>(path: string): Fetched<T> {
       .then(async (r) => {
         const body: unknown = await r.json().catch(() => null);
         if (!r.ok) {
+          if ((r.status === 401 || r.status === 403) && typeof window !== 'undefined') {
+            window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+          }
           const obj = body && typeof body === 'object' ? (body as Record<string, unknown>) : null;
           const msg = obj && 'error' in obj ? String(obj.error) : `HTTP ${r.status}`;
           const nextAction = obj && typeof obj.nextAction === 'string' && obj.nextAction ? obj.nextAction : null;

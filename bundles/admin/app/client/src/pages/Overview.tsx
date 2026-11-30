@@ -1,15 +1,6 @@
 import { useMemo, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import {
-  Badge,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-  useAnalyticsQuery,
-} from '@databricks/appkit-ui/react';
+import { Badge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { sql } from '@databricks/appkit-ui/js';
 import {
   Activity,
@@ -23,7 +14,8 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
-import { NO_PARAMS, useCatalogParams, useJson, useKit, useReviewQueue, workspaceLink } from '@/lib/kit';
+import { NO_PARAMS, useCatalogParams, useJson, useKit, workspaceLink } from '@/lib/kit';
+import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import type { BundleRow, ConfigView, WorkspaceStatusResponse } from '@/lib/types';
 import {
   ago,
@@ -48,7 +40,7 @@ import {
 
 function Canary() {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('canary_latest', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('canary_latest', params);
   const worstTone: Tone = data?.some((r) => gateVerdict(r).tone === 'bad')
     ? 'bad'
     : data?.some((r) => gateVerdict(r).tone === 'warn')
@@ -63,9 +55,17 @@ function Canary() {
       source="cap_evals.harbor_gate_results (periodic runs)"
       icon={<ShieldCheck />}
       iconTone={worstTone}
+      asOf={asOf}
+      refreshing={refreshing}
     >
       <div className="space-y-3">
-        <DataState data={data} loading={loading} error={error} empty="No nightly run gated in the last 7 days.">
+        <DataState
+          data={data}
+          loading={loading}
+          warming={warming}
+          error={error}
+          empty="No nightly run gated in the last 7 days."
+        >
           {(rows) => (
             <div className="space-y-2.5">
               {rows.map((r) => {
@@ -123,7 +123,7 @@ function Canary() {
 
 function Gateway() {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('gateway_24h', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('gateway_24h', params);
   const r = data?.[0];
   const judged = r ? Number(r.requests) - Number(r.denied) - Number(r.throttled) : 0;
   const rate = r && judged > 0 ? Number(r.succeeded) / judged : null;
@@ -135,11 +135,13 @@ function Gateway() {
       source="cap_obs.gateway_requests (about 25 minutes behind)"
       icon={<Activity />}
       iconTone={tone}
+      asOf={asOf}
+      refreshing={refreshing}
     >
       {error ? (
         <Failed error={error} />
       ) : loading || !r ? (
-        <Loading />
+        <Loading warming={warming} />
       ) : (
         <div className="grid grid-cols-2 gap-2.5">
           <Stat label="Success" value={rate === null ? 'no traffic' : ratio(r.succeeded, judged)} tone={tone} />
@@ -158,7 +160,7 @@ function Probes() {
     () => ({ catalog: sql.string(catalog), probe: sql.string(probeAppId) }),
     [catalog, probeAppId]
   );
-  const { data, loading, error } = useAnalyticsQuery('probe_freshness', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('probe_freshness', params);
   const r = data?.[0];
   const s = r && probeStatus(r.probe_requests, r.last_probe_ok);
   return (
@@ -168,11 +170,13 @@ function Probes() {
       source="cap_obs.gateway_requests over the last 30 days: cap-probe's requests and its last 2xx (grey only with none in 30 days)"
       icon={<Radio />}
       iconTone={s?.tone ?? 'neutral'}
+      asOf={asOf}
+      refreshing={refreshing}
     >
       {error ? (
         <Failed error={error} />
       ) : loading || !r || !s ? (
-        <Loading />
+        <Loading warming={warming} />
       ) : (
         <div className="grid grid-cols-2 gap-2.5">
           <Stat
@@ -190,7 +194,7 @@ function Probes() {
 
 function Secrets() {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('secret_expiry', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('secret_expiry', params);
   const newest = data?.filter((r) => String(r.newest) === 'true');
   const worstTone: Tone = newest?.some((r) => expiryTone(r.days_left) === 'bad')
     ? 'bad'
@@ -206,8 +210,16 @@ function Secrets() {
       source="cap_obs.secret_expiry (recorded by the admin at mint time)"
       icon={<KeyRound />}
       iconTone={worstTone}
+      asOf={asOf}
+      refreshing={refreshing}
     >
-      <DataState data={newest} loading={loading} error={error} empty="No secret recorded yet (quickstart section 9).">
+      <DataState
+        data={newest}
+        loading={loading}
+        warming={warming}
+        error={error}
+        empty="No secret recorded yet (quickstart section 9)."
+      >
         {(rows) => (
           <div className="space-y-2">
             {rows.map((r) => (
@@ -234,8 +246,8 @@ function Secrets() {
 }
 
 function EvalsNow() {
-  const runs = useAnalyticsQuery('eval_runs', NO_PARAMS);
-  const reviews = useReviewQueue();
+  const runs = useSwrAnalyticsQuery('eval_runs', NO_PARAMS);
+  const reviews = useSwrReviewQueue();
   const running = runs.data?.filter((r) => !r.result_state) ?? [];
   const failed = runs.data?.filter((r) => r.result_state && r.result_state !== 'SUCCEEDED') ?? [];
   const pendingCount = reviews.created ? Number(reviews.row?.pending ?? 0) : 0;
@@ -245,11 +257,13 @@ function EvalsNow() {
       description="Kit Job runs over the last 7 days, and integrity reviews waiting for a person"
       source="system.lakeflow.job_run_timeline (minutes behind), cap_evals.integrity_review"
       action={pendingCount > 0 ? <StatusBadge tone="warn">{count(pendingCount)} pending</StatusBadge> : undefined}
+      asOf={runs.asOf ?? reviews.asOf}
+      refreshing={runs.refreshing || reviews.refreshing}
     >
       {runs.error ? (
         <Failed error={runs.error} hint="Needs SELECT on system.lakeflow (docs/prerequisites.md)." />
       ) : runs.loading ? (
-        <Loading />
+        <Loading warming={runs.warming} />
       ) : (
         <div className="grid grid-cols-3 gap-2.5">
           <Stat
@@ -265,9 +279,11 @@ function EvalsNow() {
             sub={
               reviews.error
                 ? 'review queue not readable'
-                : reviews.created
-                  ? 'integrity-review queue'
-                  : 'nothing queued yet, or not shared with you'
+                : reviews.loading && reviews.warming
+                  ? 'Warming the SQL warehouse…'
+                  : reviews.created
+                    ? 'integrity-review queue'
+                    : 'nothing queued yet, or not shared with you'
             }
           />
         </div>
@@ -278,7 +294,7 @@ function EvalsNow() {
 
 function Deploys() {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('latest_deploys', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('latest_deploys', params);
   const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
   const rec = ws.data?.record ?? null;
   const hasCiRows = (data?.length ?? 0) > 0;
@@ -384,9 +400,17 @@ function Deploys() {
       description="The last deploy per target, from a merge to main or a manual run: what its plan applied"
       source="cap_obs.ci_runs (written by the bundles and terraform-workspace workflows)"
       className="lg:col-span-2"
+      asOf={asOf}
+      refreshing={refreshing}
       flush
     >
-      <DataState data={data} loading={loading || ws.loading} error={error} empty="No deploy recorded yet.">
+      <DataState
+        data={data}
+        loading={loading || (!hasCiRows && ws.loading)}
+        warming={warming}
+        error={error}
+        empty="No deploy recorded yet."
+      >
         {(rows) => (
           <Table>
             <TableHeader>

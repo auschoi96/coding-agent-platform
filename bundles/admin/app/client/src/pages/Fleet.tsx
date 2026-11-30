@@ -7,19 +7,19 @@ import {
   TableHead,
   TableHeader,
   TableRow,
-  useAnalyticsQuery,
 } from '@databricks/appkit-ui/react';
 import { Activity, AlertTriangle, Info, Users } from 'lucide-react';
 import { DataState, KpiCard, PageHeader, Panel } from '@/components/ui';
 import { useCatalogParams } from '@/lib/kit';
+import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import { ago, count, utc } from '@/lib/format';
 
 const who = (requesterType: string) => (requesterType === 'USER' ? 'developers' : 'kit service principals');
 
 export function FleetPage() {
   const params = useCatalogParams();
-  const versions = useAnalyticsQuery('harness_versions', params);
-  const sessions = useAnalyticsQuery('sessions_7d', params);
+  const versions = useSwrAnalyticsQuery('harness_versions', params);
+  const sessions = useSwrAnalyticsQuery('sessions_7d', params);
 
   const devPrincipals = versions.data
     ? versions.data.filter((r) => r.requester_type === 'USER').reduce((sum, r) => sum + Number(r.principals ?? 0), 0)
@@ -48,26 +48,32 @@ export function FleetPage() {
         <KpiCard
           label="Developer principal-versions (7d)"
           value={versions.loading ? '…' : count(devPrincipals)}
-          sub="Summed across observed developer harness versions"
+          sub={versions.warming ? 'Warming the SQL warehouse…' : 'Summed across observed developer harness versions'}
           icon={<Users />}
           iconTone="primary"
           source="cap_obs.gateway_requests"
+          asOf={versions.asOf}
+          refreshing={versions.refreshing}
         />
         <KpiCard
           label="Agent sessions (7d)"
           value={sessions.loading ? '…' : count(totalSessions)}
-          sub="All developers and kit service principals"
+          sub={sessions.warming ? 'Warming the SQL warehouse…' : 'All developers and kit service principals'}
           icon={<Activity />}
           iconTone="good"
           source="cap_obs.agent_sessions"
+          asOf={sessions.asOf}
+          refreshing={sessions.refreshing}
         />
         <KpiCard
           label="Session flags (7d)"
           value={sessions.loading ? '…' : count(flaggedSessions)}
-          sub="Looped, credential-touch, tool or model error flags"
+          sub={sessions.warming ? 'Warming the SQL warehouse…' : 'Looped, credential-touch, tool or model error flags'}
           icon={<AlertTriangle />}
           iconTone={flaggedSessions && flaggedSessions > 0 ? 'warn' : 'good'}
           source="cap_obs.agent_sessions"
+          asOf={sessions.asOf}
+          refreshing={sessions.refreshing}
         />
       </div>
 
@@ -75,11 +81,14 @@ export function FleetPage() {
         title="Harness versions at the gateway, last 7 days"
         description="Developers are user rows; the probes and eval trials are the kit's service principals"
         source="cap_obs.gateway_requests (the harness's own user agent, about 25 minutes behind)"
+        asOf={versions.asOf}
+        refreshing={versions.refreshing}
         flush
       >
         <DataState
           data={versions.data}
           loading={versions.loading}
+          warming={versions.warming}
           error={versions.error}
           empty="No gateway traffic in the last 7 days."
         >
@@ -118,11 +127,14 @@ export function FleetPage() {
         title="Agent sessions per day, last 7 days"
         description="Flags only, never message text: looping, touching credentials, tool and model errors"
         source="cap_obs.agent_sessions (from the unified trace table joined to gateway usage)"
+        asOf={sessions.asOf}
+        refreshing={sessions.refreshing}
         flush
       >
         <DataState
           data={sessions.data}
           loading={sessions.loading}
+          warming={sessions.warming}
           error={sessions.error}
           empty="No agent session in the last 7 days."
         >

@@ -1,16 +1,8 @@
-import {
-  Badge,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-  useAnalyticsQuery,
-} from '@databricks/appkit-ui/react';
+import { Badge, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
 import { Code2, Cpu, Terminal } from 'lucide-react';
 import { DataState, Failed, Loading, Nothing, PageHeader, Panel } from '@/components/ui';
 import { useCatalogParams, useJson } from '@/lib/kit';
+import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type { ConfigView, ServicesResponse, ServiceView } from '@/lib/types';
 import { agentLabel, count, money, ratio, shortModel, utc } from '@/lib/format';
 
@@ -189,15 +181,23 @@ function Services() {
 
 function Usage() {
   const params = useCatalogParams();
-  const { data, loading, error } = useAnalyticsQuery('service_usage_7d', params);
+  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('service_usage_7d', params);
   return (
     <Panel
       title="Model service use and cost, last 7 days"
       description="Every model service called in this workspace, the kit's and any others"
       source="cap_obs.gateway_daily and cap_obs.gateway_cost_daily (list prices; billing rows lag hours)"
+      asOf={asOf}
+      refreshing={refreshing}
       flush
     >
-      <DataState data={data} loading={loading} error={error} empty="No model service was called in the last 7 days.">
+      <DataState
+        data={data}
+        loading={loading}
+        warming={warming}
+        error={error}
+        empty="No model service was called in the last 7 days."
+      >
         {(rows) => (
           <Table>
             <TableHeader>
