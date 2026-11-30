@@ -3320,3 +3320,142 @@ in a volume". The app, its service principal, its volume and its schema were del
 - `prices.yaml` applied: the gate's table and cost previews now show `$` for the three fitted models.
 - E's stored release in `cap_ops/releases/`, and the Job on E.
 - The inputs folders `fc9f19d6…` (`m7-ui`'s, and again `m7-ui-back`'s) and `45983bf2…` (`m7-ui-2`'s). The install's current inputs are `fc9f19d6…`.
+
+## Release G: S6b's permissions, the benchmark wizard and the Codex wiring, on harness-sandbox-test (2026-11-29/30; the owner's plan, Austin's notebook runs and click)
+**Claim, as it runs:** the install moves from E to main after #294 and #292 through the notebook, with the card read against the
+expected 16 changes; S6b's permissions read back as the direct grants they should be; and one real upload from cap-admin's Benchmarks
+page writes a synthetic session into a volume cap-admin's principal holds no grant on, with the signed-in person's own token. No model
+tokens: Step 3's "Start generation" was never clicked. Scripts `~/.cap-dev/tmp/m17/release-g/rg.sh` (release E's, adapted) and
+`~/.cap-dev/tmp/m17/evals-perms/validate.sh`.
+
+**The result, in one line:** the upgrade, the permissions and the upload mechanism passed; **the registry row failed, and with it the
+list, the generate gate and retention are unproven: nothing in the repository inserts a row into `cap_evals.benchmark_examples`.**
+
+### Before staging
+1. **The commit:** `63eed5b6afa762fb8701adcf9f6db4b774e47579`, main after #294 (`343fd28`, S6b's permissions) and #292 (release E's
+   evidence). `git diff --stat 619e980 63eed5b` lists six files and nothing else: #294's `bundles/core/resources/volumes.yml`,
+   `infra/terraform/workspace/eval_results.tf`, `infra/terraform/workspace/tests/kit.tftest.hcl` and
+   `evals/harbor/tests/test_session_intake.py`, and #292's `docs/evidence/m17-cap-deploy.md` and `m17-spikes.md`.
+2. **`bundle validate --strict -t kit`, all four bundles,** in a clean detached worktree at that commit, as the admin, with this
+   install's prod inputs and a scratch `kit_folder`: core, admin and telemetry 0 warnings (rc 0); evals one warning, the scratch
+   folder's own ACL ("workspace folder has permissions not configured in bundle"), which strict mode makes rc 1. The scratch folder was
+   deleted and read back as gone.
+
+### Part 1: the upgrade to G, in the notebook
+1. **stage:** 1084 files, MANIFEST SHA-256 and anchor `06b0b611933dcb5c9943c7553663b1cc8c867ffeb82bc203eb9e21ed9393aa19`. The upload line
+   read "skipped; already exists", and `prepare`'s two `store` rows read ALREADY where the plan said DONE: **G's zip and ops wheel were
+   in the volume before this run's stage**, put there by an earlier stage and prepare this session didn't run. I downloaded the stored
+   zip and compared: byte-identical to the local build (SHA-256 `9c37217525ee…0274a9`, 20,680,097 bytes), and `prepare`'s `release`
+   row checked MANIFEST against the typed anchor. `state before`: OK (finished on E `27af9f225a01`, inputs `fc9f19d69983`, last change
+   `m7-ui-back`, pinned, the Job on E, no `EXTERNAL_USE_SCHEMA` holder).
+2. **`prepare`** in G's own notebook: `notebook` OK ("this notebook is the release's ops/bootstrap.py"), `release` OK, every
+   pre-flight row OK or INFO, the identities, access, inputs and expiry rows ALREADY, and no TODO, FIX or STOP.
+3. **`g-up`,** drafted by G's own `changes.py` as an upgrade alone: files `[]`, base `(27af9f22…, fc9f19d6…)`, tree
+   `(06b0b611…, fc9f19d6…)`, `upgrade_only: true`.
+4. **`approve`, no word:** the Job reset to G's spec; `deploy job access` OK (the owner and cap-admin's `CAN_MANAGE_RUN`, plan and apply
+   only). Plan run `947738227199560`, SUCCESS in 63 s.
+   - **The envelope** `74dae210c88e766a0e75854393a3c0a8e3177a9a3c00861999d244d471dd09e5`: 16 changes over 5 stages, **no replace and
+     no revoke**, matching what the design said before the run:
+
+     | Stage | Changes |
+     |---|---|
+     | core | 2: `update resources.volumes.benchmark_sessions` (its comment) and `delete:state_only resources.volumes.benchmark_sessions.grants` |
+     | admin | 1: `update resources.apps.cap_admin` (the app's settings gain the `files.files` user scope) |
+     | terraform | 4 creates, all `databricks_grant`: `benchmark_sessions_eval`, `benchmark_sessions_approvers`, `approvers_evals[0]`, `benchmark_examples_approvers` (106 resources unchanged) |
+     | telemetry | 0 |
+     | evals | 9 updates: the three benchmark Jobs, `cap_evals_on_change`, `cap_harbor_codex`, `cap_harbor_regression`, `cap_harbor_terminus`, `cap_record_trials`, `cap_session_review` |
+
+   - **How the card was read:** core's one "delete" is state only. A bundle's grants list revokes principals it doesn't list, so the
+     volume's grants moved to Terraform, and the CLI's direct engine has no backend delete for a grants list
+     (`bundle/direct/dresources/grants.go:158-161`, v1.26.0): nothing is revoked in the workspace. core's update is the volume's
+     comment. Terraform's four creates are the only access change, and its "access" row named exactly those four.
+   - **The card:** approvable, upgrade, no problems, the admin as the one approver, 24 h to approve. The add-only `USE_CATALOG` check
+     found both principals already holding it.
+5. **`approve` with the word** `approve g-up 74dae210c88e after plan run 947738227199560`: DONE, approval version 9,
+   2026-11-30T00:41:32Z, counted for 24 h, by the admin.
+6. **`apply`,** run `768679018032221`, SUCCESS in 180 s. Checks: `job_run`, `approved_plan` (core 2, admin 1, terraform 4, telemetry 0,
+   evals 9), `external_use`, `approval` (version 9). Stages: core deployed and re-planned all skip (21); admin deployed and re-planned
+   all skip; Terraform applied its 4 creates and its final plan said "No changes"; telemetry `files_only` ("upgrade, plan all skip");
+   evals deployed 9 updates and re-planned all skip (30). Then `inputs` reused `fc9f19d6…` (`written: false`), the record moved to G
+   (`applied_change: g-up`, 2026-11-30T00:44:48Z), and `admin_code` SUCCEEDED (`admin_code_at` 2026-11-30T00:45:28Z).
+7. **After:** `state upgraded` OK (on G, inputs kept, `g-up` applied, pinned, the Job on G, no `EXTERNAL_USE_SCHEMA`); `state runs` OK
+   (the Job's direct ACL exactly the owner's `IS_OWNER` and cap-admin's `CAN_MANAGE_RUN`); **the re-plan,** run `999519966410066`:
+   core 21 skip, admin 2, Terraform "No changes" (110 unchanged = 106 + the 4), telemetry 8, evals 30, so no change anywhere. cap-admin
+   reads RUNNING with a SUCCEEDED deployment, and `user_api_scopes` now `sql`, `ai-gateway`, `workspace.workspace:read`, `files.files`.
+
+### Part 2: S6b's permissions, read back (`rg.sh grants`: OK)
+The direct grants on each securable, as read through the Unity Catalog permissions API:
+
+| Securable | Direct grants |
+|---|---|
+| volume `benchmark_sessions` | cap-eval `READ_VOLUME`, `WRITE_VOLUME`; the approvers group `WRITE_VOLUME` only; **nothing for cap-admin's service principal** |
+| schema `cap_evals` | the approvers group `USE_SCHEMA` only; cap-eval and cap-ci `CREATE_TABLE`, `USE_SCHEMA`; cap-trial `USE_SCHEMA`; the admin `USE_SCHEMA` |
+| table `benchmark_examples` | cap-eval `MODIFY`, `SELECT`; the approvers group `SELECT` |
+
+**What this read can't show:** the admin's effective privileges on the volume are `ALL_PRIVILEGES` and `MANAGE`, inherited from the
+catalog, so the admin's own writes can't separate the approvers group's `WRITE_VOLUME` from the admin's own rights. That the group's
+grant lets a plain approver write is shown by the read-back only.
+
+### Part 3: one upload from the Benchmarks page (Austin's clicks; agy's synthetic file `s6b_proof_syn_01.jsonl`, 1,199 bytes)
+The file holds synthetic strings and two fake credential-shaped tokens, to show redaction end to end. Example id `s6b_proof_syn_01`,
+label `good`, work type `bug-fix`.
+
+**The first attempt failed with a 403.** The page read: "permission denied writing to
+`/Volumes/<catalog>/cap_evals/benchmark_sessions/_staging/s6b_proof_syn_01/session.jsonl`: your account needs WRITE_VOLUME on
+`<catalog>.cap_evals.benchmark_sessions`". The app's log shows `POST /api/cc/benchmarks/upload` 403 (241 bytes) at 00:53:25Z.
+- **Why that sentence misled:** the route maps every 403 from the Files API to it (`server/benchmarks.ts:252-256`), whatever its cause.
+  The first read therefore went to the grants, which were fine: the effective-permissions API (read only) gave the approvers group
+  `WRITE_VOLUME` directly and the admin `ALL_PRIVILEGES` and `MANAGE` from the catalog.
+- **Nothing was written:** `_staging/` empty, no registry row, and no intake run (the route fails before it starts the Job).
+- **The fix, and the cause as inferred:** Austin cleared the app's cookies, which brought the consent prompt back (which scopes it
+  listed wasn't recorded), signed in again and repeated the upload: `POST` 200 (177 bytes) at 00:56:34Z. The likely cause is a user
+  token issued before G added `files.files`, which a browser session keeps until it signs in again. **That is inferred, not shown by a
+  log line:** the app's log (the 392 lines it kept) holds the HTTP access lines only, with nothing from `putVolumeFileAsUser` about
+  the Files API's status or error class. The page's message should tell a missing scope from a missing grant, and the route should
+  log the upstream status and error code, never a header or a token: both are release H's.
+
+**The second attempt, read back as the admin** (`rg.sh upload s6b_proof_syn_01` and a download of the two files):
+- **The intake run** (`cap-benchmark-intake`) `190553465560417`: SUCCESS in 227 s (task `ingest_example`, 222 s), `example_id`
+  `s6b_proof_syn_01`, `created_by` the admin. A run's creator is the Job's run-as, so who started it can't be read back.
+- **The volume:** `benchmark_sessions/s6b_proof_syn_01/` holds `trajectory.json` (1,691 bytes) and `metadata.json` (728 bytes);
+  `_staging/s6b_proof_syn_01/` is gone.
+- **The content, without printing it:** `trajectory.json`'s SHA-256 `266f8d2930150cb2125aa470d789dbc205ff8f922413ef92326a5ab671f98bb8`
+  equals both agy's expected value (from a local run of `session_intake.py --ingest`) and `metadata.trajectory_sha256`. 3 steps,
+  `ATIF-v1.7`, `source_kind` `claude_code`, `harness` `claude-code`, label `good`, work type `bug-fix`, `created_by` the admin;
+  `retention_expires_at` and `adopted_at` both null. **Neither fake token appears in either file;** `trajectory.json` holds 3
+  `<redacted>` markers. The Job's task logs weren't searched for them.
+- **The mechanism:** cap-admin's service principal holds nothing on the volume (Part 2), and the PUT succeeded, so it ran as the
+  signed-in person's token: the same mechanism the scratch app showed in `m17-spikes.md`, now on the real app and volume.
+
+**FAILED: the registry row.** The check expected "one `benchmark_examples` row, active, `created_by` the admin". **The table has 0
+rows.** `session_intake.py --ingest` (`ingest_example`, `main`) writes only the volume files and prints a summary; the only table
+statement in the intake and generator code is retention's `UPDATE`. No Python, TypeScript, YAML or Terraform file in the repository inserts a row. Read from
+the code, and not exercised in the workspace:
+- the page's "Use existing example" list reads that table, so it would show nothing;
+- `/generate` refuses with a 404 unless every example id is an active row (`assertCanReadActiveExamples`, `server/benchmarks.ts:114-141`);
+  Step 3 shows the id only because the wizard carries it over from Step 2, and **"Start generation" was not clicked**: it starts a
+  generator Sandbox and three proof Sandboxes through the model gateway, and the cost panel read "unknown" (0 valid trials of
+  `coding_default` in this workspace; it needs 3);
+- retention (`purge_table_expired`) selects expired active rows from that table, so **it can never remove an uploaded example**.
+  The 30 days also start at adoption (`adopted_at` is null here). The example therefore stays until someone deletes its folder.
+
+### What the proof shows
+- **The upgrade:** an admin took G through the notebook with a card matching the design: 16 changes, no replace, no revoke, the only
+  access changes four Terraform grants to the approvers group and cap-eval. The re-plan is empty, and the Job's access list was
+  untouched.
+- **S6b's permissions:** the volume's direct grants are cap-eval's and the approvers group's `WRITE_VOLUME`, cap-admin's principal holds
+  none, and the schema and table grants are as designed.
+- **The upload mechanism:** the page's PUT ran as the person, the intake run redacted and stored the session, and staging was cleaned.
+- **Not shown:** the registry row, the examples list, the generate gate and retention (nothing inserts the row); a plain approver's
+  write (the admin holds the catalog's `ALL_PRIVILEGES`); the Job's logs free of the fake tokens; what the consent prompt listed; GET
+  and DELETE as the user (still untested).
+- **Found:** S6a and S6b shipped an intake that never registers its example. Release H's fix is the owner's and agy's, and isn't part of
+  this evidence.
+
+### What stays
+- Approval row version 9 (append-only).
+- Terraform's four grants.
+- G's stored release in `cap_ops/releases/`, and the Job on G. The install's inputs are unchanged (`fc9f19d6…`).
+- `s6b_proof_syn_01` in `benchmark_sessions` (its two files): synthetic, harmless, left on purpose with no hand-written row and no delete.
+  Retention won't remove it (no row), and it's re-uploaded after release H.
+- `cap_ops/changes/g-up` was deleted, read back as gone.
