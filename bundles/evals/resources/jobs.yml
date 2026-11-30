@@ -973,3 +973,86 @@ resources:
               - allowed_tools=Bash,Read,Edit,Write,Glob,Grep,NotebookEdit,TodoWrite,Agent,WebFetch,Skill
               - --work-type={{job.parameters.work_type}}
               - --suite-goal={{job.parameters.suite_goal}}
+
+    cap_draft_change:
+      name: cap-draft-change
+      email_notifications: *on_failure_email
+      description: >-
+        Deterministic change-set drafter for benchmark adoption and baseline promotion (evals/harbor/cap_harbor/draft_change.py).
+        Extracts MANIFEST and ops/cap_kit_ops/changes.py from the verified release zip in /Volumes/<catalog>/cap_ops/releases/<base_release>/,
+        verifies MANIFEST SHA-256 == base_release, and writes a new change set under /Volumes/<catalog>/cap_ops/changes/<change_id>/.
+        No Sandbox, no trial_secret, and zero model tokens.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 2
+      permissions:
+        - level: CAN_MANAGE_RUN
+          group_name: cap-benchmark-runners-${var.environment}
+      parameters:
+        - name: action
+          default: ""
+        - name: change_id
+          default: ""
+        - name: base_release
+          default: ""
+        - name: installed_digest
+          default: ""
+        - name: note
+          default: ""
+        - name: primary_example_id
+          default: ""
+        - name: gen_id
+          default: ""
+        - name: task_repo
+          default: "custom"
+        - name: task_slug
+          default: ""
+        - name: suite_name
+          default: "own-work"
+        - name: work_type
+          default: ""
+        - name: margin
+          default: "0.10"
+        - name: run_id
+          default: ""
+        - name: accepted_on
+          default: ""
+        - name: reason
+          default: ""
+        - name: by
+          default: ""
+      environments:
+        - environment_key: harbor
+          spec: *harbor_env
+      tasks:
+        - task_key: draft_change
+          environment_key: harbor
+          max_retries: 0
+          disable_auto_optimization: true
+          timeout_seconds: 600
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/draft_change.py
+              - --env=${var.environment}
+              - --releases-volume=/Volumes/${var.catalog}/cap_ops/releases
+              - --inputs-volume=/Volumes/${var.catalog}/cap_ops/inputs
+              - --changes-volume=/Volumes/${var.catalog}/cap_ops/changes
+              - --sessions-volume=/Volumes/${var.catalog}/cap_evals/benchmark_sessions
+              - --action={{job.parameters.action}}
+              - --change-id={{job.parameters.change_id}}
+              - --base-release={{job.parameters.base_release}}
+              - --installed-digest={{job.parameters.installed_digest}}
+              - --note={{job.parameters.note}}
+              - --primary-example-id={{job.parameters.primary_example_id}}
+              - --gen-id={{job.parameters.gen_id}}
+              - --task-repo={{job.parameters.task_repo}}
+              - --task-slug={{job.parameters.task_slug}}
+              - --suite-name={{job.parameters.suite_name}}
+              - --work-type={{job.parameters.work_type}}
+              - --margin={{job.parameters.margin}}
+              - --run-id={{job.parameters.run_id}}
+              - --accepted-on={{job.parameters.accepted_on}}
+              - --reason={{job.parameters.reason}}
+              - --by={{job.parameters.by}}

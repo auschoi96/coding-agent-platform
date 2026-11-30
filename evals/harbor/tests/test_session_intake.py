@@ -1102,11 +1102,11 @@ def test_s6a_benchmark_jobs_and_terraform_group_permissions_contract():
     assert {"level": "CAN_MANAGE", "service_principal_name": "${var.ci_application_id}"} in top
     assert {"level": "CAN_VIEW", "service_principal_name": "${var.eval_application_id}"} in top
     principals = lambda entries: {(k, v) for e in entries for k, v in e.items() if k != "level"}  # noqa: E731
-    for key in ("cap_benchmark_intake", "cap_benchmark_generate"):
+    for key in ("cap_benchmark_intake", "cap_benchmark_generate", "cap_draft_change"):
         assert jobs[key].get("permissions") == expected_perms, key
         assert not principals(jobs[key]["permissions"]) & principals(top), f"{key} repeats a top-level permission's principal"
     for key, spec in {**jobs, **on_change}.items():
-        if key not in ("cap_benchmark_intake", "cap_benchmark_generate"):
+        if key not in ("cap_benchmark_intake", "cap_benchmark_generate", "cap_draft_change"):
             assert "permissions" not in spec, f"unexpected per-Job permissions on {key}"
 
     intake = jobs["cap_benchmark_intake"]
