@@ -108,7 +108,7 @@ CLIENTS_INSTALLER = "cap_gateway/clients/clients/install.sh"  # Terraform publis
 EXPIRY_TABLE = "cap_obs.secret_expiry"  # Terraform's (command_center.tf); the admin appends to it as a secret_recorder
 # bundles/core/resources/schemas.yml's schemas, and cap-deploy's install record under the kit folder (ops/cap_kit_ops/deploy.py RECORD),
 # which cap-deploy writes before its first stage: on a re-run, pre-flight check 3 doesn't count the install's own. Tests keep both equal.
-KIT_SCHEMAS = ("cap_gateway", "cap_obs", "cap_traces", "cap_skills_beta", "cap_skills_stable", "cap_evals", "cap_images")
+KIT_SCHEMAS = ("cap_gateway", "cap_obs", "cap_traces", "cap_skills_beta", "cap_skills_stable", "cap_evals", "cap_images", "cap_assistant")
 INSTALL_RECORD = ".cap-deploy/install.json"
 NO_RECORD = "no install record at"  # install_of's reason when there's none: the one case where reopen says to run install
 # The record's fields, as cap-deploy reads it (deploy.py RECORD_FIELDS, REOPENED and REOPEN_ENTRY; a test keeps them equal): reopen

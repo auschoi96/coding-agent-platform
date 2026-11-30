@@ -2251,7 +2251,7 @@ def install_record(release="03401a84ccc74e62954ffe5d2f5d86d5da11566c3ecbbc2b4ca6
 
 
 def reinstalled(ws, kit, extra=(), owner=None):
-    """A prepare run, then core's seven schemas as cap-deploy's first deploy leaves them (cap-ci's, unless owner says otherwise)."""
+    """A prepare run, then core's eight schemas as cap-deploy's first deploy leaves them (cap-ci's, unless owner says otherwise)."""
     prepared(ws, kit)
     ci = app(ws, "cap-ci")
     ws.extra_schemas[CATALOG] = [(s, owner or ci) for s in bootstrap.KIT_SCHEMAS] + list(extra)
@@ -2346,7 +2346,7 @@ def test_without_this_environments_install_record_cores_schemas_still_count(ws, 
     out, _ = prepared(ws, kit)
 
     rows = preflight_rows(out, 3)
-    assert out["preflight"]["3"] == "FIX" and rows[3]["detail"].startswith("cap_* schemas besides the bootstrap's own (0 expected): 7 ")
+    assert out["preflight"]["3"] == "FIX" and rows[3]["detail"].startswith("cap_* schemas besides the bootstrap's own (0 expected): 8 ")
     assert f"(cap-ci's {', '.join(sorted(bootstrap.KIT_SCHEMAS))} counted: " in rows[1]["detail"] and why in rows[1]["detail"]
     assert at in rows[1]["detail"] and "response body" not in json.dumps(out)
 
@@ -2397,7 +2397,7 @@ def test_a_first_run_reads_no_install_record_even_with_cores_schemas_there(ws, k
     ws.workspace = SimpleNamespace(export=lambda path, format=None: calls.append(path))
     ws.extra_schemas[CATALOG] = [(s, "someones-ci") for s in bootstrap.KIT_SCHEMAS]
     out, _ = prepared(ws, kit)
-    assert out["preflight"]["3"] == "FIX" and preflight_rows(out, 3)[3]["detail"] == "cap_* schemas besides the bootstrap's own (0 expected): 7"
+    assert out["preflight"]["3"] == "FIX" and preflight_rows(out, 3)[3]["detail"] == "cap_* schemas besides the bootstrap's own (0 expected): 8"
     assert calls == []
 
 
@@ -2434,7 +2434,7 @@ def test_a_schema_listing_that_fails_reads_no_record_and_the_lines_name_the_erro
 
 def test_the_kits_schemas_and_the_record_are_cores_and_cap_deploys():
     core = re.findall(r"^\s+name: (cap_\w+)$", (REPO / "bundles/core/resources/schemas.yml").read_text(), re.M)
-    assert sorted(core) == sorted(bootstrap.KIT_SCHEMAS) and len(core) == 7
+    assert sorted(core) == sorted(bootstrap.KIT_SCHEMAS) and len(core) == 8
     assert re.search(r'^RECORD = "(.*)"$', (OPS / "cap_kit_ops/deploy.py").read_text(), re.M)[1] == bootstrap.INSTALL_RECORD
 
 
@@ -2909,7 +2909,7 @@ OLD = "a" * 64  # the release an install started with and stopped partway
 
 
 def partway(ws, kit, record=None) -> str:
-    """prepare with nothing left to fix, then what an install of OLD leaves when it stops after core: core's seven schemas, cap-ci's,
+    """prepare with nothing left to fix, then what an install of OLD leaves when it stops after core: core's eight schemas, cap-ci's,
     and its record, started. Returns the record's path."""
     ws.known_tables.add(INSTALL_TRACE)
     prepared(ws, kit, trace_table=INSTALL_TRACE)

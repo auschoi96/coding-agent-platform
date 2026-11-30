@@ -50,8 +50,8 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 
 **What it creates:**
 - In the kit catalog:
-  - seven `cap_*` schemas;
-  - three model services (`coding_default`, `coding_fast`, `coding_codex`), with 120 requests per user per minute each (`user_requests_per_minute` in `bundles/core`);
+  - eight `cap_*` schemas (including `cap_assistant` for the Command Center assistant's row-filtered sessions table);
+  - three developer org model services (`coding_default`, `coding_fast`, `coding_codex`), with 120 requests per user per minute each (`user_requests_per_minute` in `bundles/core`), plus an admin-only service `cap_assistant` at 30 requests per user per minute (`assistant_requests_per_minute`, granted only to `cap-approvers-<workspace_id>-<env>` and excluded from developer coding-agent configs);
   - usage views over the system tables, and session views over the unified trace table (`cap_obs.agent_sessions`; the transcripts
     in `cap_traces.agent_turns`);
   - four append-only eval tables;
@@ -520,7 +520,7 @@ and check that `cap-ci` owns the services (your own profile can't read them unti
 
 ```bash
 (cd bundles/core && . "$KIT_OUT/bundle-vars/core.env" && databricks bundle deploy -t kit) >> "$KIT_OUT/step3-output.txt" 2>&1; echo "deploy exit: $?"
-for s in coding_default coding_fast coding_codex; do echo "$s is owned by cap-ci: $(databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.$s -o json | jq --arg a "$CAP_CI_APP_ID" '.effective_owner == $a')"; done
+for s in coding_default coding_fast coding_codex cap_assistant; do echo "$s is owned by cap-ci: $(databricks ai-gateway get-model-service model-services/$KIT_CATALOG.cap_gateway.$s -o json | jq --arg a "$CAP_CI_APP_ID" '.effective_owner == $a')"; done
 ```
 
 Then the command center: validate and plan, read the plan, deploy and start it:
@@ -544,13 +544,13 @@ again.
 **Done when** (read with your profile in your own terminal, after the deploys):
 ```bash
 source ~/cap-values.sh && cd "$KIT_REPO" && export DATABRICKS_CONFIG_PROFILE=$KIT_PROFILE
-echo "cap_* schemas (seven): $(databricks schemas list $KIT_CATALOG -o json | jq '[.[]?.name | select(startswith("cap_"))] | length')"
+echo "cap_* schemas (eight): $(databricks schemas list $KIT_CATALOG -o json | jq '[.[]?.name | select(startswith("cap_"))] | length')"
 echo "cap-evals warehouse: $(databricks warehouses list -o json | jq 'any(.[]?; .name == "cap-evals")')"
 echo "cap-tfstate project: $(databricks postgres get-project projects/cap-tfstate -o json >/dev/null 2>&1 && echo true || echo false)"
 echo "command center state: $(databricks apps get cap-admin -o json | jq -r '.app_status.state')"
 ```
 
-**Check:** each of the three owner lines in the cap-ci terminal printed `true`: a service's owner can't be changed later (gap 46). The
+**Check:** each of the four owner lines in the cap-ci terminal printed `true`: a service's owner can't be changed later (gap 46). The
 command center prints `RUNNING`, and its URL is
 `databricks apps get cap-admin -o json | jq -r .url`.
 
@@ -970,7 +970,7 @@ Export anything you want to keep first. Without MDM, have each developer remove 
 
 Work backwards through the install, in the `cap-ci` terminal from step 3. For step 2 below, also set `PGPASSWORD`, `PG_CONN_STR`,
 `TF_VAR_ci_client_secret` and `TF_VAR_environment` as in step 4. A plain destroy doesn't remove everything: Terraform protects the
-coding-agent config (it has no delete API, gap 1), the four eval tables, the command center's two feed tables and the approvals table, and `bundles/core` protects the state project.
+coding-agent config (it has no delete API, gap 1), the four eval tables, the command center's two feed tables, the approvals table and the assistant sessions table, and `bundles/core` protects the state project.
 
 1. **Evals and telemetry:**
    ```bash
@@ -982,7 +982,7 @@ coding-agent config (it has no delete API, gap 1), the four eval tables, the com
    terraform -chdir=infra/terraform/workspace state rm restful_resource.coding_agent_config databricks_group_member.ci_admin \
      databricks_grant.catalog_ci databricks_grant.obs_ci databricks_grant.gateway_ci databricks_grant.evals_ci \
      databricks_sql_table.harbor_trials databricks_sql_table.harbor_gate_results databricks_sql_table.harbor_integrity databricks_sql_table.harbor_quality \
-     databricks_sql_table.ci_runs databricks_sql_table.secret_expiry databricks_sql_table.change_approvals
+     databricks_sql_table.ci_runs databricks_sql_table.secret_expiry databricks_sql_table.change_approvals databricks_sql_table.assistant_sessions
    terraform -chdir=infra/terraform/workspace destroy
    ```
    The destroy looks the command center app up by name, so it comes before the app's; if the app is already gone, delete the
@@ -996,7 +996,7 @@ coding-agent config (it has no delete API, gap 1), the four eval tables, the com
    (cd bundles/core && . "$KIT_OUT/bundle-vars/core.env" && databricks bundle deployment unbind cap_tfstate_project -t kit && databricks bundle destroy -t kit --auto-approve)
    databricks postgres delete-project projects/cap-tfstate
    ```
-   If the destroy stops on a schema that isn't empty (step 2 left the eval tables in `cap_evals` and the feed tables in `cap_obs`), delete it with
+   If the destroy stops on a schema that isn't empty (step 2 left the eval tables in `cap_evals`, the feed tables in `cap_obs` and the sessions table in `cap_assistant`), delete it with
    `databricks schemas delete $KIT_CATALOG.<schema> --force`, then run the destroy again.
 4. **Admin,** in your own terminal:
    - remove `cap-ci` from `admins`;
