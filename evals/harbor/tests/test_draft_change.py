@@ -2335,3 +2335,141 @@ def test_edit_inputs_and_set_harness_models_require_non_empty_installed_digest(t
         )
 
     assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_edit_inputs_and_set_harness_models_refuse_digest_mismatch(tmp_path: Path) -> None:
+    """Installed inputs on disk that do not hash to `installed_digest` are refused for both actions."""
+    edit_ops = json.dumps([{"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": 45}])
+    harness_payload = json.dumps({
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": ["test_cat.cap_gateway.coding_default"],
+        "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+    })
+
+    for action, payload_json, cid in (
+        ("edit_inputs", edit_ops, "edit-digest-mismatch"),
+        ("set_harness_models", harness_payload, "harness-digest-mismatch"),
+    ):
+        env_dirs = _setup_inputs_env(tmp_path / action)
+        installed_dir = env_dirs["inputs_volume"] / ENV / env_dirs["installed_digest"]
+        # Tamper with an installed file AND remove INPUTS so the digest check itself fires (not INPUTS manifest mismatch).
+        (installed_dir / "config" / ENV / "kill-switch.json").write_text(
+            '{"killed_model_services": ["coding_fast"]}\n',
+            encoding="utf-8",
+        )
+        (installed_dir / "INPUTS").unlink()
+
+        with pytest.raises(ValueError, match="installed inputs digest mismatch"):
+            draft_change.draft_change(
+                action=action,
+                env=ENV,
+                change_id=cid,
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=payload_json,
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
+        assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_edit_inputs_and_set_harness_models_refuse_inputs_manifest_mismatch(tmp_path: Path) -> None:
+    """Tampering an input file after INPUTS was written is refused with the INPUTS manifest mismatch error."""
+    edit_ops = json.dumps([{"file": "kit.yaml", "op": "set", "path": ["terraform", "trace_view_days"], "value": 45}])
+    harness_payload = json.dumps({
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": ["test_cat.cap_gateway.coding_default"],
+        "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+    })
+
+    for action, payload_json, cid in (
+        ("edit_inputs", edit_ops, "edit-manifest-mismatch"),
+        ("set_harness_models", harness_payload, "harness-manifest-mismatch"),
+    ):
+        env_dirs = _setup_inputs_env(tmp_path / action)
+        installed_dir = env_dirs["inputs_volume"] / ENV / env_dirs["installed_digest"]
+        (installed_dir / "config" / ENV / "kill-switch.json").write_text(
+            '{"killed_model_services": ["coding_fast"]}\n',
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match="installed inputs directory does not match its INPUTS manifest"):
+            draft_change.draft_change(
+                action=action,
+                env=ENV,
+                change_id=cid,
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=payload_json,
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
+        assert list(env_dirs["changes_volume"].iterdir()) == []
+
+
+def test_set_harness_models_kit_yaml_readback_tripwire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fix 6 (kills N2): set_harness_models refuses if sibling kit.yaml is modified in bytes or parsed value."""
+    payload = json.dumps({
+        "agent": "CODING_AGENT_CLAUDE_CODE",
+        "model_services": ["test_cat.cap_gateway.coding_default"],
+        "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+    })
+    orig_write_text = Path.write_text
+
+    # Case 1: raw byte change only (parsed YAML identical, e.g. trailing comment).
+    env_raw = _setup_inputs_env(tmp_path / "raw_bytes")
+
+    def _tamper_kit_raw(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        res = orig_write_text(self, data, *args, **kwargs)
+        if self.name == "coding-agent-config.json":
+            sibling_kit = self.parent / "kit.yaml"
+            orig_write_text(sibling_kit, sibling_kit.read_text(encoding="utf-8") + "# tampered\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(Path, "write_text", _tamper_kit_raw)
+    with pytest.raises(ValueError, match="set_harness_models must not modify kit.yaml"):
+        draft_change.draft_change(
+            action="set_harness_models",
+            env=ENV,
+            change_id="harness-kit-raw-tamper",
+            base_release=env_raw["base_release"],
+            installed_digest=env_raw["installed_digest"],
+            edits_json=payload,
+            releases_volume=env_raw["releases_volume"],
+            inputs_volume=env_raw["inputs_volume"],
+            changes_volume=env_raw["changes_volume"],
+        )
+    assert list(env_raw["changes_volume"].iterdir()) == []
+
+    # Case 2: parsed value change (trace_view_days: 30 -> 45, which check_kit_yaml itself would allow).
+    env_val = _setup_inputs_env(tmp_path / "parsed_val")
+
+    def _tamper_kit_val(self: Path, data: str, *args: Any, **kwargs: Any) -> int:
+        res = orig_write_text(self, data, *args, **kwargs)
+        if self.name == "coding-agent-config.json":
+            sibling_kit = self.parent / "kit.yaml"
+            orig_write_text(
+                sibling_kit,
+                sibling_kit.read_text(encoding="utf-8").replace("trace_view_days: 30", "trace_view_days: 45"),
+                encoding="utf-8",
+            )
+        return res
+
+    monkeypatch.setattr(Path, "write_text", _tamper_kit_val)
+    with pytest.raises(ValueError, match="set_harness_models must not modify kit.yaml"):
+        draft_change.draft_change(
+            action="set_harness_models",
+            env=ENV,
+            change_id="harness-kit-val-tamper",
+            base_release=env_val["base_release"],
+            installed_digest=env_val["installed_digest"],
+            edits_json=payload,
+            releases_volume=env_val["releases_volume"],
+            inputs_volume=env_val["inputs_volume"],
+            changes_volume=env_val["changes_volume"],
+        )
+    assert list(env_val["changes_volume"].iterdir()) == []

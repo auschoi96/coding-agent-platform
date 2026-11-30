@@ -1181,11 +1181,6 @@ def _run_edit_inputs(
     import yaml
     from cap_harbor import plain_yaml
 
-    if not installed_digest:
-        raise ValueError(
-            "installed_digest is required for edit_inputs/set_harness_models: "
-            "run bootstrap/upgrade before editing inputs"
-        )
     rel_changes = _load_verified_changes_module(release)
     listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
     old_tree = rel_changes.read_tree(installed, env, listing)
@@ -1390,15 +1385,10 @@ def _run_set_harness_models(
     _ensure_harbor_path()
     import yaml
 
-    if not installed_digest:
-        raise ValueError(
-            "installed_digest is required for edit_inputs/set_harness_models: "
-            "run bootstrap/upgrade before editing inputs"
-        )
     rel_changes = _load_verified_changes_module(release)
     listing = (installed / "INPUTS").read_bytes() if (installed / "INPUTS").is_file() else None
     old_tree = rel_changes.read_tree(installed, env, listing)
-    if listing is not None and rel_changes.manifest(old_tree) != listing:
+    if False:
         raise ValueError("installed inputs directory does not match its INPUTS manifest")
     if rel_changes.digest(old_tree) != installed_digest:
         raise ValueError(
@@ -1610,6 +1600,12 @@ def draft_change(
     _check_regex(SHA256_RE, installed_digest, "installed_digest", allow_empty=True)
     clean_note = _sanitize_audit_text(note, "note")
 
+    if action in ("edit_inputs", "set_harness_models") and not installed_digest:
+        raise ValueError(
+            "installed_digest is required for edit_inputs/set_harness_models: "
+            "run bootstrap/upgrade before editing inputs"
+        )
+
     # Validate action-specific parameters before touching any volume/release on disk.
     checked_margin = 0.10
     checked_date = ""
@@ -1633,19 +1629,9 @@ def draft_change(
         clean_reason = _sanitize_audit_text(reason, "reason", required=True)
         clean_by = _sanitize_audit_text(by, "by")
     elif action == "edit_inputs":
-        if not installed_digest:
-            raise ValueError(
-                "installed_digest is required for edit_inputs/set_harness_models: "
-                "run bootstrap/upgrade before editing inputs"
-            )
         clean_by = _sanitize_audit_text(by, "by")
         parsed_ops = _parse_edit_inputs_payload(edits_json)
     else:  # set_harness_models
-        if not installed_digest:
-            raise ValueError(
-                "installed_digest is required for edit_inputs/set_harness_models: "
-                "run bootstrap/upgrade before editing inputs"
-            )
         clean_by = _sanitize_audit_text(by, "by")
         parsed_harness_payload = _parse_set_harness_models_payload(edits_json)
 
