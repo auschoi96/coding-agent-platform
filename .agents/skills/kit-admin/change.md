@@ -69,7 +69,7 @@ The live reads recipes name (`sha` is the recorded commit: `sha=$(cat .kit-admin
 On a workspace install (the bootstrap notebook and `cap-deploy-<env>`; its record is `<kit_folder>/.cap-deploy/install.json`), a change
 is a **change set**: the Edit half edits a downloaded copy of the installed inputs, and the Ship half is this loop, in place of a commit,
 bundles and Terraform. The change set is drafted with `changes.py`, uploaded to `/Volumes/<catalog>/cap_ops/changes/<id>`, and then
-planned, approved, and applied using the Command Center `Change sets` buttons (proved for same-release changes; upgrade approve/apply from the page is proof pending) or via the bootstrap notebook. *(Caveat: the skill's literal `databricks fs cp` download/upload draft commands have not been run end-to-end yet; workspace proofs drafted via the helper script.)*
+planned, approved, and applied using the Command Center `Change sets` buttons (proved for same-release changes and upgrades in `docs/evidence/m17-cap-deploy.md`, "Release H", merged in `#298`; for upgrades, run a no-word `approve` in the bootstrap notebook first to reset the deployment Job and plan it before approving and applying in the Command Center) or via the bootstrap notebook. *(Caveat: the skill's literal `databricks fs cp` download/upload draft commands have not been run end-to-end yet; workspace proofs in releases D, E, G, and H ran the equivalent steps via the helper script.)*
 
 **What a change set can change:**
 - `config/<env>/`'s four files, always;
