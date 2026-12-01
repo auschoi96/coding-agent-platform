@@ -696,4 +696,13 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(fastSql).toMatch(/INTERVAL\s+30\s+DAYS/i);
     expect(fastSql).toMatch(/WHERE\s+session_date\s*>=\s*current_date\(\)\s*-\s*7\b/i);
   });
+
+  it('pins V-3 gateway tracing contract: sessions_7d uses cap_obs.agent_sessions and Fleet UI has no stale disabled copy', () => {
+    const sessionsSql = fs.readFileSync(path.join(QUERIES_DIR, 'sessions_7d.obo.sql'), 'utf8');
+    expect(sessionsSql).toMatch(/FROM\s+IDENTIFIER\s*\(\s*:catalog\s*\|\|\s*'\.cap_obs\.agent_sessions'\s*\)/i);
+
+    const fleetTsx = fs.readFileSync(path.resolve(QUERIES_DIR, '../../client/src/pages/Fleet.tsx'), 'utf8');
+    expect(fleetTsx).toContain('cap_obs.agent_sessions (from the unified trace table joined to gateway usage)');
+    expect(fleetTsx).not.toMatch(/not available in dev|tracing is disabled/i);
+  });
 });

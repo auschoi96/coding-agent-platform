@@ -358,6 +358,8 @@ describe('OBO installed inputs reader (readInstalledInputsObo)', () => {
       );
       expect((caught as Error).message.endsWith('ask to be added to the approvers group')).toBe(true);
       expect((caught as InputEditError).nextAction).toMatch(/approvers group/i);
+      expect((caught as InputEditError).nextAction).toMatch(/older install.*bootstrap notebook.*upgrade/i);
+      expect((caught as InputEditError).nextAction).not.toMatch(/Release [A-Z]\b|\bgap\s+\d+/i);
     }
   });
 });

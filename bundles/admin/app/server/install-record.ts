@@ -80,7 +80,7 @@ export function nextActionForPermission(
     return `Ask a workspace admin to grant CAN_READ on ${installRecordPath(env.kitFolder)} and its parent kit folder.`;
   }
   if (/cap_ops\/inputs|cap_ops\.inputs/i.test(hint)) {
-    return `Ask a workspace admin to grant READ_VOLUME on ${env.catalog}.cap_ops.inputs and USE_SCHEMA on ${env.catalog}.cap_ops.`;
+    return `Ask a workspace admin to grant READ_VOLUME on ${env.catalog}.cap_ops.inputs and USE_SCHEMA on ${env.catalog}.cap_ops. If you are already in the approvers group on an older install, run the bootstrap notebook's upgrade mode once to apply the missing read grant.`;
   }
   if (/cap_ops\/changes|cap_ops\.changes|READ_VOLUME/i.test(hint)) {
     return `Ask a workspace admin to grant READ_VOLUME on ${env.catalog}.cap_ops.changes and USE_SCHEMA on ${env.catalog}.cap_ops.`;

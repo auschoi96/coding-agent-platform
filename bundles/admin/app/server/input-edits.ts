@@ -1135,7 +1135,7 @@ export async function readInstalledInputsObo(opts: ReadInstalledInputsOptions): 
         throw new InputEditError(
           `Permission denied reading config/${opts.target}/${file}: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs — ask to be added to the approvers group`,
           403,
-          `Ask a workspace admin to add your account to the approvers group (grants READ_VOLUME on ${opts.catalog}.cap_ops.inputs and USE_SCHEMA on ${opts.catalog}.cap_ops).`
+          `Ask a workspace admin to add your account to the approvers group (grants READ_VOLUME on ${opts.catalog}.cap_ops.inputs and USE_SCHEMA on ${opts.catalog}.cap_ops). If you are already in the approvers group on an older install, run the bootstrap notebook's upgrade mode once to apply the missing read grant.`
         );
       }
       if (kind === 'not_found') {

@@ -24,6 +24,7 @@ vi.mock('@databricks/appkit', () => ({
 
 import {
   classifyDatabricksError,
+  nextActionForPermission,
   readInstallRecord,
   readRecentApprovals,
   registerWorkspaceStatus,
@@ -261,5 +262,15 @@ describe('GET /api/cc/workspace-status', () => {
     expect(res.body.mode).toBe('unknown');
     expect(String(res.body.recordError)).toMatch(/permission denied/i);
     expect(String(res.body.recordNextAction)).toMatch(/CAN_READ/);
+  });
+
+  it('includes bootstrap upgrade-mode hint for cap_ops.inputs 403 on older installs without release letters or gap numbers', () => {
+    const hint = nextActionForPermission(new Error('PERMISSION_DENIED: READ_VOLUME on cap_ops.inputs'), {
+      catalog: 'cap_cat',
+      kitFolder: '/Workspace/Users/sp/kit',
+    });
+    expect(hint).toContain('READ_VOLUME on cap_cat.cap_ops.inputs');
+    expect(hint).toMatch(/already in the approvers group on an older install.*bootstrap notebook.*upgrade/i);
+    expect(hint).not.toMatch(/Release [A-Z]\b|\bgap\s+\d+/i);
   });
 });

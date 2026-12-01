@@ -4,6 +4,7 @@ import {
   ciEventLabel,
   conclusionTone,
   costsMoreReason,
+  escapeInvisibleUnicode,
   expiryTone,
   firstReason,
   gateVerdict,
@@ -339,5 +340,11 @@ describe('format', () => {
         '2026-11-25T07:30:00Z'
       )
     ).toEqual({ duration: '30 min so far', state: 'running', note: null });
+  });
+
+  it('escapes invisible, format, and private-use Unicode code points as <U+XXXX>', () => {
+    expect(escapeInvisibleUnicode(null)).toBe('');
+    expect(escapeInvisibleUnicode('plain-text')).toBe('plain-text');
+    expect(escapeInvisibleUnicode('a\u200Bb\u202Ec\uFFF9d\uE000e')).toBe('a<U+200B>b<U+202E>c<U+FFF9>d<U+E000>e');
   });
 });

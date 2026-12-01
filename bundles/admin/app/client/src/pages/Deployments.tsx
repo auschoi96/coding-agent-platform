@@ -10,7 +10,7 @@ import {
   TableHeader,
   TableRow,
 } from '@databricks/appkit-ui/react';
-import { Package, ShieldCheck, UserCheck } from 'lucide-react';
+import { GitCompareArrows, Package, ShieldCheck, UserCheck } from 'lucide-react';
 import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
 import { useCatalogParams, useJson } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
@@ -20,7 +20,16 @@ import type {
   ViewerReadinessResponse,
   WorkspaceStatusResponse,
 } from '@/lib/types';
-import { ago, ciEventLabel, conclusionTone, planCounts, sha, utc, type Tone } from '@/lib/format';
+import {
+  ago,
+  ciEventLabel,
+  conclusionTone,
+  escapeInvisibleUnicode,
+  planCounts,
+  sha,
+  utc,
+  type Tone,
+} from '@/lib/format';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const commitUrl = (b: BundleRow) =>
@@ -164,8 +173,8 @@ function WorkspaceInstall({ ws }: { ws: ReturnType<typeof useJson<WorkspaceStatu
   );
 }
 
-function Bundles() {
-  const { data, loading, error, nextAction } = useJson<BundleRow[]>('/api/cc/bundles');
+function Bundles({ bundles }: { bundles: ReturnType<typeof useJson<BundleRow[]>> }) {
+  const { data, loading, error, nextAction } = bundles;
   return (
     <Panel
       title="What each bundle has deployed"
@@ -189,7 +198,7 @@ function Bundles() {
                 className="flex flex-col justify-between rounded-lg border border-border/70 bg-muted/25 p-3.5 space-y-2.5"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-sm">{b.bundle}</span>
+                  <span className="font-semibold text-sm">{escapeInvisibleUnicode(b.bundle)}</span>
                   <StatusBadge tone={b.deployed ? 'good' : b.error ? 'bad' : 'neutral'}>
                     {b.deployed ? 'Deployed' : b.error ? 'Error' : 'Not deployed'}
                   </StatusBadge>
@@ -198,16 +207,22 @@ function Bundles() {
                   <div className="space-y-1 text-xs">
                     <div className="font-mono">
                       <ExternalLink href={commitUrl(b)}>{sha(b.commit)}</ExternalLink>
-                      {b.branch && <span className="ml-1.5 font-sans text-muted-foreground">· {b.branch}</span>}
+                      {b.branch && (
+                        <span className="ml-1.5 font-sans text-muted-foreground">
+                          · {escapeInvisibleUnicode(b.branch)}
+                        </span>
+                      )}
                     </div>
                     <div className="text-muted-foreground tabular-nums" title={utc(b.timestamp)}>
                       Deploy #{b.seq ?? '—'} · {ago(b.timestamp)}
                     </div>
-                    <div className="text-[11px] text-muted-foreground font-mono">CLI {b.cliVersion ?? '—'}</div>
+                    <div className="text-[11px] text-muted-foreground font-mono">
+                      CLI {escapeInvisibleUnicode(b.cliVersion) || '—'}
+                    </div>
                   </div>
                 ) : (
                   <div className="text-xs text-muted-foreground break-words">
-                    {b.error ? `Couldn't read its state: ${b.error}` : 'Not deployed yet'}
+                    {b.error ? `Couldn't read its state: ${escapeInvisibleUnicode(b.error)}` : 'Not deployed yet'}
                   </div>
                 )}
               </div>
@@ -219,9 +234,110 @@ function Bundles() {
   );
 }
 
-function CiRuns() {
-  const params = useCatalogParams();
-  const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('ci_runs', params);
+function DriftCheckPanel({
+  ciRuns,
+  bundles,
+}: {
+  ciRuns: ReturnType<typeof useSwrAnalyticsQuery<'ci_runs'>>;
+  bundles: ReturnType<typeof useJson<BundleRow[]>>;
+}) {
+  const rows = ciRuns.data;
+  const latest = rows && rows.length > 0 ? rows[0] : null;
+  const bundleRows = bundles.data ?? [];
+  const deployedBundles = bundleRows.filter((b) => b.deployed).length;
+  const bundleErrors = bundleRows.filter((b) => Boolean(b.error));
+
+  const hasPlanCounts =
+    latest !== null &&
+    (latest.plan_add !== null || latest.plan_change !== null || latest.plan_delete !== null) &&
+    (latest.plan_add !== undefined || latest.plan_change !== undefined || latest.plan_delete !== undefined);
+  const driftCount = hasPlanCounts
+    ? (Number(latest.plan_add ?? 0) || 0) +
+      (Number(latest.plan_change ?? 0) || 0) +
+      (Number(latest.plan_delete ?? 0) || 0)
+    : null;
+
+  const tone: Tone = !latest
+    ? bundleErrors.length > 0
+      ? 'bad'
+      : 'neutral'
+    : conclusionTone(latest.conclusion) === 'bad' || bundleErrors.length > 0
+      ? 'bad'
+      : (driftCount !== null && driftCount > 0) || conclusionTone(latest.conclusion) === 'warn'
+        ? 'warn'
+        : 'good';
+
+  return (
+    <Panel
+      title="Latest drift & plan check"
+      description="Latest CI plan/drift check from cap_obs.ci_runs paired with live bundle deployment state"
+      source="cap_obs.ci_runs and <kit_folder>/.bundle/<bundle>/<target>/state"
+      icon={<GitCompareArrows />}
+      iconTone={tone}
+      asOf={ciRuns.asOf}
+      refreshing={ciRuns.refreshing}
+    >
+      {ciRuns.loading && rows === null ? (
+        <Loading rows={2} />
+      ) : ciRuns.error ? (
+        <Failed error={ciRuns.error} />
+      ) : !latest ? (
+        <div className="space-y-2 text-xs text-muted-foreground">
+          <div className="font-medium text-foreground">No drift checks recorded yet</div>
+          <div>
+            {bundleRows.length > 0
+              ? `Live bundle state: ${deployedBundles}/${bundleRows.length} bundles deployed.`
+              : 'Run a CI plan or deploy workflow to record drift and plan checks here.'}
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <Stat label="Last check" value={ago(latest.recorded_at)} sub={utc(latest.recorded_at)} tone={tone} />
+            <Stat
+              label="Target"
+              value={<span className="font-mono text-base">{escapeInvisibleUnicode(latest.target) || '—'}</span>}
+              sub={escapeInvisibleUnicode(ciEventLabel(latest.event, latest.ref))}
+            />
+            <Stat
+              label="Status"
+              value={
+                <StatusBadge tone={conclusionTone(latest.conclusion)}>
+                  {escapeInvisibleUnicode(latest.conclusion) || 'unknown'}
+                </StatusBadge>
+              }
+              sub={latest.commit_sha ? `Commit ${sha(latest.commit_sha)}` : undefined}
+            />
+            <Stat
+              label="Drift / plan changes"
+              value={
+                driftCount === null
+                  ? 'no plan'
+                  : driftCount === 0
+                    ? '0 pending changes'
+                    : `${driftCount} pending change${driftCount === 1 ? '' : 's'}`
+              }
+              sub={hasPlanCounts ? planCounts(latest.plan_add, latest.plan_change, latest.plan_delete) : undefined}
+              tone={driftCount !== null && driftCount > 0 ? 'warn' : 'neutral'}
+            />
+          </div>
+          {bundleRows.length > 0 && (
+            <div className="text-xs text-muted-foreground">
+              Live bundle state: {deployedBundles}/{bundleRows.length} bundles deployed
+              {bundleErrors.length > 0 &&
+                ` · errors: ${bundleErrors
+                  .map((b) => `${escapeInvisibleUnicode(b.bundle)} (${escapeInvisibleUnicode(b.error)})`)
+                  .join(', ')}`}
+            </div>
+          )}
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+function CiRuns({ ciRuns }: { ciRuns: ReturnType<typeof useSwrAnalyticsQuery<'ci_runs'>> }) {
+  const { data, loading, error, asOf, refreshing, warming } = ciRuns;
   return (
     <Panel
       title="CI runs that plan or deploy, newest first"
@@ -262,8 +378,8 @@ function CiRuns() {
                   <TableCell className="pl-4 text-muted-foreground" title={utc(r.recorded_at)}>
                     {ago(r.recorded_at)}
                   </TableCell>
-                  <TableCell className="font-medium">{r.target}</TableCell>
-                  <TableCell>{ciEventLabel(r.event, r.ref)}</TableCell>
+                  <TableCell className="font-medium">{escapeInvisibleUnicode(r.target)}</TableCell>
+                  <TableCell>{escapeInvisibleUnicode(ciEventLabel(r.event, r.ref))}</TableCell>
                   <TableCell className="font-mono text-xs tabular-nums text-muted-foreground">
                     {planCounts(r.plan_add, r.plan_change, r.plan_delete)}
                   </TableCell>
@@ -271,7 +387,9 @@ function CiRuns() {
                     <ExternalLink href={r.url}>{sha(r.commit_sha)}</ExternalLink>
                   </TableCell>
                   <TableCell className="pr-4">
-                    <StatusBadge tone={conclusionTone(r.conclusion)}>{r.conclusion}</StatusBadge>
+                    <StatusBadge tone={conclusionTone(r.conclusion)}>
+                      {escapeInvisibleUnicode(r.conclusion)}
+                    </StatusBadge>
                   </TableCell>
                 </TableRow>
               ))}
@@ -405,15 +523,19 @@ function ViewerReadinessPanel() {
 
 export function DeploymentsPage() {
   const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
+  const bundles = useJson<BundleRow[]>('/api/cc/bundles');
+  const params = useCatalogParams();
+  const ciRuns = useSwrAnalyticsQuery('ci_runs', params);
   return (
     <div className="space-y-5">
       <div data-tour="deployments">
         <PageHeader title={PAGE_PLAIN_COPY.deployments.title} description={PAGE_PLAIN_COPY.deployments.subtitle} />
       </div>
       <WorkspaceInstall ws={ws} />
+      <DriftCheckPanel ciRuns={ciRuns} bundles={bundles} />
       <ViewerReadinessPanel />
-      <Bundles />
-      <CiRuns />
+      <Bundles bundles={bundles} />
+      <CiRuns ciRuns={ciRuns} />
     </div>
   );
 }

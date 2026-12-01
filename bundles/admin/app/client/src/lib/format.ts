@@ -431,3 +431,13 @@ export function expiryTone(daysLeft: unknown): Tone {
   if (d < 21) return 'warn';
   return 'good';
 }
+
+const INVISIBLE_UNICODE_RE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}]/gu;
+
+export function escapeInvisibleUnicode(value: string | null | undefined): string {
+  if (!value) return '';
+  return value.replace(INVISIBLE_UNICODE_RE, (ch) => {
+    const hex = (ch.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0');
+    return `<U+${hex}>`;
+  });
+}
