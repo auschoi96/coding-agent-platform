@@ -55,7 +55,6 @@ export interface PendingDraftProposal {
   params: Record<string, unknown>;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
-  warnings?: string[];
   installedDigest?: string;
   baseRelease?: string;
   expiresAt: string;

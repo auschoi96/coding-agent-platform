@@ -651,7 +651,8 @@ export async function prepareEditInputsDraft(opts: {
       apiCall: opts.apiCall,
       runSql: opts.runSql,
       includeKillSwitch: true,
-      includeCodingAgentConfig: false,
+      includeCodingAgentConfig: true,
+      optionalCodingAgentConfig: true,
     });
   } catch (e) {
     if (e instanceof InputEditError) {
@@ -1622,7 +1623,8 @@ export async function prepareKillModelServiceDraft(opts: {
       apiCall: opts.apiCall,
       runSql: opts.runSql,
       includeKillSwitch: true,
-      includeCodingAgentConfig: false,
+      includeCodingAgentConfig: true,
+      optionalCodingAgentConfig: true,
     });
   } catch (e) {
     if (e instanceof InputEditError) {
@@ -1719,7 +1721,8 @@ export async function prepareRestoreModelServiceDraft(opts: {
       apiCall: opts.apiCall,
       runSql: opts.runSql,
       includeKillSwitch: true,
-      includeCodingAgentConfig: false,
+      includeCodingAgentConfig: true,
+      optionalCodingAgentConfig: true,
     });
   } catch (e) {
     if (e instanceof InputEditError) {
@@ -1976,6 +1979,7 @@ export async function readQuickEditContextObo(opts: {
       runSql: opts.runSql,
       includeKillSwitch: true,
       includeCodingAgentConfig: true,
+      optionalCodingAgentConfig: true,
     });
   } catch (e) {
     if (e instanceof InputEditError) {

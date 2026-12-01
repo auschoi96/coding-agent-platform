@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
 
 import pytest
 import yaml
@@ -143,9 +144,14 @@ def test_refuses_external_provider_and_permissions_and_var_injection(model_servi
 
 
 def test_release_never_ships_non_dev_model_services_overlay() -> None:
-    """Location pin: repo/release never ships model_services_<env>.yml (only model_services_dev.yml for dev)."""
-    shipped = sorted(p.name for p in (REPO / "bundles" / "core" / "resources").glob("model_services_*.yml"))
-    assert shipped == ["model_services_dev.yml"]
+    """Location pin: repo/release never tracks model_services_<env>.yml (only model_services_dev.yml for dev)."""
+    out = subprocess.check_output(
+        ["git", "ls-files", "bundles/core/resources/model_services_*.yml"],
+        cwd=REPO,
+        text=True,
+    )
+    tracked = sorted(line.strip() for line in out.splitlines() if line.strip())
+    assert tracked == ["bundles/core/resources/model_services_dev.yml"]
 
 
 def test_base_services_pinned_against_model_services_yml(model_services_overlay) -> None:
@@ -229,7 +235,22 @@ def test_explicit_co_owner_items_e7_e8_e10_e11_e13_e15_e16(changes, model_servic
     e13_probs = changes.check_inputs({**_base_inputs(), overlay_path: ("100644", e13_yml.encode("utf-8"))}, ENV, set(), yaml.safe_load)
     assert any("model_service_id" in p for p in e13_probs)
 
-    # E15 / E16: duplicate keys in YAML & duplicate rate_limits refused
+    # E15 (per-env scope): model_services_dev.yml applies only under targets.dev, so a prod overlay may define
+    # a name present in model_services_dev.yml (e.g. if dev has a dev-only service). Duplicate keys within the
+    # same YAML file are refused by check_plain_yaml (E16).
+    dev_doc = yaml.safe_load((REPO / "bundles" / "core" / "resources" / "model_services_dev.yml").read_text())
+    dev_only_names = sorted(
+        set((((dev_doc.get("targets") or {}).get("dev") or {}).get("resources") or {}).get("model_services") or {})
+        - set(model_services_overlay.BASE_SERVICES)
+    )
+    if dev_only_names:
+        per_env_rendered = model_services_overlay.render_model_services_overlay(
+            ENV,
+            {dev_only_names[0]: {"primary_model": "system.ai.databricks-claude-opus-5-5"}},
+        )
+        assert model_services_overlay.check_overlay(yaml.safe_load(per_env_rendered), ENV) == []
+
+    # E16: duplicate keys in YAML & duplicate rate_limits refused
     dup_yml = rendered + "      model_services:\n        other: \"x\"\n"
     dup_probs = changes.check_inputs({**_base_inputs(), overlay_path: ("100644", dup_yml.encode("utf-8"))}, ENV, set(), yaml.safe_load)
     assert any("duplicate key" in p for p in dup_probs)
@@ -239,6 +260,41 @@ def test_explicit_co_owner_items_e7_e8_e10_e11_e13_e15_e16(changes, model_servic
         dict(e16_doc["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][0])
     )
     assert any("duplicate RATE_LIMIT_KEY_USER_DEFAULT" in p for p in model_services_overlay.check_overlay(e16_doc, ENV))
+
+
+def test_rate_limits_type_checks_unhashable_and_unlisted_principal(model_services_overlay) -> None:
+    """Should-fix (b) & M14: list/dict requests or principal never raise TypeError; unlisted principal string is refused."""
+    rendered = model_services_overlay.render_model_services_overlay(
+        ENV,
+        {"coding_opus": {"primary_model": "system.ai.databricks-claude-opus-5-5"}},
+    )
+
+    for bad_val in ([1, 2], {"a": 1}):
+        # User default requests
+        doc_u = yaml.safe_load(rendered)
+        doc_u["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][0]["requests"] = bad_val
+        probs_u = model_services_overlay.check_overlay(doc_u, ENV)
+        assert any("requests" in p for p in probs_u)
+
+        # SP requests
+        doc_sp_req = yaml.safe_load(rendered)
+        doc_sp_req["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][1]["requests"] = bad_val
+        probs_sp_req = model_services_overlay.check_overlay(doc_sp_req, ENV)
+        assert any("requests" in p for p in probs_sp_req)
+
+        # SP principal
+        doc_sp_p = yaml.safe_load(rendered)
+        doc_sp_p["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][1]["principal"] = bad_val
+        probs_sp_p = model_services_overlay.check_overlay(doc_sp_p, ENV)
+        assert any("principal" in p for p in probs_sp_p)
+
+    # M14: unlisted principal string refused
+    doc_m14 = yaml.safe_load(rendered)
+    doc_m14["targets"]["kit"]["resources"]["model_services"]["coding_opus"]["config"]["rate_limits"][1]["principal"] = (
+        "unlisted-sp-id"
+    )
+    probs_m14 = model_services_overlay.check_overlay(doc_m14, ENV)
+    assert any("principal" in p and "allowlisted" in p for p in probs_m14)
 
 
 @pytest.mark.parametrize(

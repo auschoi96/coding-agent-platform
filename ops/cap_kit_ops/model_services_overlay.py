@@ -158,7 +158,10 @@ def _check_rate_limits(rate_limits: Any, where: str) -> list[str]:
             if entry.get("renewal_period") != "RATE_LIMIT_RENEWAL_PERIOD_MINUTE":
                 problems.append(f"{loc}.renewal_period must be 'RATE_LIMIT_RENEWAL_PERIOD_MINUTE'")
             req = entry.get("requests")
-            if not (req in ALLOWED_USER_REQUESTS or (type(req) is int and 1 <= req <= MAX_USER_REQUESTS_PER_MINUTE)):
+            if not (
+                (isinstance(req, str) and req in ALLOWED_USER_REQUESTS)
+                or (type(req) is int and 1 <= req <= MAX_USER_REQUESTS_PER_MINUTE)
+            ):
                 problems.append(
                     f"{loc}.requests {req!r} must be an integer in 1..{MAX_USER_REQUESTS_PER_MINUTE} or '${{var.user_requests_per_minute}}'"
                 )
@@ -169,7 +172,7 @@ def _check_rate_limits(rate_limits: Any, where: str) -> list[str]:
                 problems.append(f"{loc} must have exact keys {sorted(expected_keys)}")
                 continue
             principal = entry.get("principal")
-            if principal not in ALLOWED_SP_PRINCIPALS:
+            if not isinstance(principal, str) or principal not in ALLOWED_SP_PRINCIPALS:
                 problems.append(f"{loc}.principal {principal!r} must be an allowlisted SP variable")
             elif principal in seen_sps:
                 problems.append(f"{loc}: duplicate RATE_LIMIT_KEY_SERVICE_PRINCIPAL entry for {principal!r}")
@@ -178,7 +181,10 @@ def _check_rate_limits(rate_limits: Any, where: str) -> list[str]:
             if entry.get("renewal_period") != "RATE_LIMIT_RENEWAL_PERIOD_MINUTE":
                 problems.append(f"{loc}.renewal_period must be 'RATE_LIMIT_RENEWAL_PERIOD_MINUTE'")
             req = entry.get("requests")
-            if not (req in ALLOWED_SP_REQUESTS or (type(req) is int and 1 <= req <= MAX_SP_REQUESTS_PER_MINUTE)):
+            if not (
+                (isinstance(req, str) and req in ALLOWED_SP_REQUESTS)
+                or (type(req) is int and 1 <= req <= MAX_SP_REQUESTS_PER_MINUTE)
+            ):
                 problems.append(
                     f"{loc}.requests {req!r} must be an integer in 1..{MAX_SP_REQUESTS_PER_MINUTE} or '${{var.probe_requests_per_minute}}'"
                 )
@@ -326,6 +332,9 @@ def extract_services(doc: Any) -> dict[str, dict[str, Any]]:
         comment = svcs.get(svc_key, {}).get("comment")
         if isinstance(comment, str) and comment:
             spec["comment"] = comment
+        lifecycle = svcs.get(svc_key, {}).get("lifecycle")
+        if isinstance(lifecycle, dict) and type(lifecycle.get("prevent_destroy")) is bool and lifecycle["prevent_destroy"] is True:
+            spec["lifecycle"] = {"prevent_destroy": True}
         out[svc_key] = spec
     return out
 
@@ -440,7 +449,7 @@ def render_model_services_overlay(env: str, services: dict[str, dict[str, Any]])
                 ]
             }
 
-        rendered_services[svc_key] = {
+        svc_obj: dict[str, Any] = {
             "parent": EXPECTED_PARENT,
             "model_service_id": svc_key,
             "comment": comment_str,
@@ -461,6 +470,10 @@ def render_model_services_overlay(env: str, services: dict[str, dict[str, Any]])
                 ],
             },
         }
+        lifecycle = spec.get("lifecycle")
+        if isinstance(lifecycle, dict) and lifecycle:
+            svc_obj["lifecycle"] = lifecycle
+        rendered_services[svc_key] = svc_obj
 
     doc = {
         "targets": {

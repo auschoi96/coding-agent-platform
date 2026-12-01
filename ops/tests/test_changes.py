@@ -993,3 +993,28 @@ def test_the_report_names_an_upgrade_alone(changes):
     assert changes.report(tree, tree, ENV, releases=(ANCHOR, ANCHOR)) == [] and changes.report(tree, tree, ENV) == []
     edited = {**tree, f"config/{ENV}/client.json": ("100644", b"{}\n")}
     assert changes.UPGRADE_ONLY not in changes.report(tree, edited, ENV, releases=(ANCHOR, OTHER))
+
+
+def test_check_inputs_does_not_parse_non_plain_model_services_overlay_m16(changes):
+    """M16: check_inputs runs check_plain_yaml before load_yaml on model_services_<env>.yml."""
+    import yaml
+
+    overlay_path = f"bundles/core/resources/model_services_{ENV}.yml"
+    bad_overlay = (
+        "targets:\n"
+        "  kit:\n"
+        "    resources:\n"
+        "      model_services:\n"
+        "        coding_opus: &anchor\n"
+        "          model_service_id: coding_opus\n"
+    )
+    tree = {**inputs(), overlay_path: ("100644", bad_overlay.encode("utf-8"))}
+    called_with: list[str] = []
+
+    def spy_load_yaml(text: str):
+        called_with.append(text)
+        return yaml.safe_load(text)
+
+    problems = changes.check_inputs(tree, ENV, set(), spy_load_yaml)
+    assert any("anchor" in p for p in problems)
+    assert not any("coding_opus" in text for text in called_with)

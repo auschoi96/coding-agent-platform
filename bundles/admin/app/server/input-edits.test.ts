@@ -1308,3 +1308,122 @@ describe('Family B v5: C1 controls and NEW-only system.ai refusal parity', () =>
     ).toThrow(/U\+009B/);
   });
 });
+
+describe('Ext 1 v3: pilot_model_service_users bidirectional check & listed-and-granted', () => {
+  it('Direction 1: applyEditCodingAgentConfigAndDiff & applySetHarnessModelsAndDiff refuse piloted services', () => {
+    const pilotSnap = {
+      kitDoc: {
+        catalog: 'cat',
+        terraform: {
+          extra_model_services: ['coding_opus'],
+          pilot_model_service_users: { coding_opus: ['austin@example.com'] },
+        },
+      },
+      codingAgentConfigDoc: {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cat.cap_gateway.coding_default'] },
+              default_models: { default_model: 'cat.cap_gateway.coding_default' },
+            },
+          },
+        ],
+      },
+    };
+
+    expect(() =>
+      applySetHarnessModelsAndDiff(pilotSnap, {
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model_services: ['cat.cap_gateway.coding_default', 'cat.cap_gateway.coding_opus'],
+      })
+    ).toThrow(/pilot_model_service_users/);
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(pilotSnap, {
+        ops: [
+          {
+            op: 'set_harness_models',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            model_services: ['cat.cap_gateway.coding_default', 'cat.cap_gateway.coding_opus'],
+          },
+        ],
+      })
+    ).toThrow(/pilot_model_service_users/);
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(pilotSnap, {
+        ops: [
+          {
+            op: 'set_smart_defaults',
+            budget_id: 'b-1',
+            tiers: [
+              {
+                spending_percentage: 0.8,
+                recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+                recommended_model: 'cat.cap_gateway.coding_opus',
+              },
+            ],
+          },
+        ],
+      })
+    ).toThrow(/pilot_model_service_users/);
+  });
+
+  it('Direction 2: applyEditInputsAndDiff refuses pilot_model_service_users naming a service in coding-agent-config.json', () => {
+    const snap = {
+      kitDoc: { catalog: 'cat', terraform: { extra_model_services: ['coding_opus'] } },
+      kitYamlHasComments: false,
+      killSwitchDoc: null,
+      codingAgentConfigDoc: {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cat.cap_gateway.coding_default', 'cat.cap_gateway.coding_opus'] },
+            },
+          },
+        ],
+      },
+    };
+
+    expect(() =>
+      applyEditInputsAndDiff(snap, [
+        {
+          file: 'kit.yaml',
+          op: 'set',
+          path: ['terraform', 'pilot_model_service_users'],
+          value: { coding_opus: ['austin@example.com'] },
+        },
+      ])
+    ).toThrow(/coding-agent-config\.json/);
+  });
+
+  it('Should-fix (c): parseAddModelServiceJson refuses add_to_claude_models/codex when add_to_extra_model_services is false', () => {
+    expect(() =>
+      parseAddModelServiceJson(
+        JSON.stringify({
+          service_name: 'coding_opus_new',
+          primary_model: 'system.ai.databricks-claude-opus-5-5',
+          add_to_extra_model_services: false,
+          add_to_claude_models: true,
+        }),
+        'prod'
+      )
+    ).toThrow(/add_to_extra_model_services=true/);
+
+    expect(() =>
+      parseAddModelServiceJson(
+        JSON.stringify({
+          service_name: 'coding_opus_new',
+          primary_model: 'system.ai.databricks-claude-opus-5-5',
+          add_to_extra_model_services: false,
+          add_to_codex_models: true,
+        }),
+        'prod'
+      )
+    ).toThrow(/add_to_extra_model_services=true/);
+  });
+});

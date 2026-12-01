@@ -160,7 +160,6 @@ export const DEFAULT_MODEL_KEYS_BY_AGENT: Record<string, ReadonlySet<string>> = 
   CODING_AGENT_CODEX: CODEX_DEFAULT_MODEL_KEYS,
 };
 
-export const SYSTEM_AI_MODEL_RE = /^system\.ai\.[A-Za-z0-9_.-]+$/;
 export const MCP_SERVER_FQN_RE = /^[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_-]+$/;
 export const SKILL_FQN_RE = /^[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.([a-z0-9][a-z0-9-]*)-v([1-9][0-9]*)$/;
 export const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -1183,6 +1182,7 @@ export interface ReadInstalledInputsOptions {
   runSql: SqlRunner;
   includeKillSwitch?: boolean;
   includeCodingAgentConfig?: boolean;
+  optionalCodingAgentConfig?: boolean;
 }
 
 /**
@@ -1280,7 +1280,14 @@ export async function readInstalledInputsObo(opts: ReadInstalledInputsOptions): 
   const [kitYamlText, killSwitchText, codingAgentConfigText] = await Promise.all([
     readFileText('kit.yaml'),
     wantKs ? readFileText('kill-switch.json') : Promise.resolve(null),
-    wantCfg ? readFileText('coding-agent-config.json') : Promise.resolve(null),
+    wantCfg
+      ? readFileText('coding-agent-config.json').catch((err) => {
+          if (opts.optionalCodingAgentConfig && err instanceof InputEditError && err.status === 404) {
+            return null;
+          }
+          throw err;
+        })
+      : Promise.resolve(null),
   ]);
 
   const kitYamlHasComments = detectYamlComments(kitYamlText);
@@ -1990,8 +1997,47 @@ function checkKillSwitchDoc(ksDoc: Record<string, unknown>, kitDoc: Record<strin
  * `kit.yaml` / `kill-switch.json`, computes the deterministic server-side `InputEditDiffLine[]` and
  * `touchesAccess`, and refuses no-ops ("nothing to draft").
  */
+export function codingAgentConfigGatewayServices(cfg: Record<string, unknown>): Set<string> {
+  const refs: unknown[] = [];
+  if (Array.isArray(cfg.enabled_agents)) {
+    for (const entry of cfg.enabled_agents) {
+      if (!isPlainObject(entry)) continue;
+      const ec = isPlainObject(entry.config) ? entry.config : null;
+      if (!ec) continue;
+      if (isPlainObject(ec.models) && Array.isArray(ec.models.model_services)) {
+        for (const m of ec.models.model_services) refs.push(m);
+      }
+      if (isPlainObject(ec.default_models)) {
+        refs.push(...Object.values(ec.default_models));
+      }
+    }
+  }
+  if (isPlainObject(cfg.smart_defaults) && Array.isArray(cfg.smart_defaults.tiers)) {
+    for (const tier of cfg.smart_defaults.tiers) {
+      if (isPlainObject(tier) && 'recommended_model' in tier) {
+        refs.push(tier.recommended_model);
+      }
+    }
+  }
+  const out = new Set<string>();
+  for (const ref of refs) {
+    if (typeof ref !== 'string') continue;
+    let cleaned = ref.trim();
+    if (cleaned.endsWith('[1m]')) {
+      cleaned = cleaned.slice(0, -4);
+    }
+    const parts = cleaned.split('.cap_gateway.');
+    if (parts.length === 2 && parts[1]) {
+      out.add(parts[1]);
+    }
+  }
+  return out;
+}
+
 export function applyEditInputsAndDiff(
-  snapshot: Pick<InstalledInputsSnapshot, 'kitDoc' | 'kitYamlHasComments' | 'killSwitchDoc'>,
+  snapshot: Pick<InstalledInputsSnapshot, 'kitDoc' | 'kitYamlHasComments' | 'killSwitchDoc'> & {
+    codingAgentConfigDoc?: Record<string, unknown> | null;
+  },
   rawOps: unknown
 ): EvaluatedEditInputs {
   const { ops, editsJson } = validateEditInputsOpsArray(rawOps);
@@ -2082,6 +2128,29 @@ export function applyEditInputsAndDiff(
     }
     if (extras.includes('cap_assistant')) {
       throw new InputEditError('cap_assistant is admin-only and cannot be added to terraform.extra_model_services');
+    }
+  }
+
+  if (
+    !strictEqual(oldTf.pilot_model_service_users, newTf.pilot_model_service_users) &&
+    isPlainObject(newTf.pilot_model_service_users)
+  ) {
+    const pilotKeys = Object.keys(newTf.pilot_model_service_users);
+    if (pilotKeys.includes('cap_assistant')) {
+      throw new InputEditError(
+        'cap_assistant is admin-only and cannot be added to terraform.pilot_model_service_users'
+      );
+    }
+    if (pilotKeys.length > 0 && snapshot.codingAgentConfigDoc) {
+      const cacServices = codingAgentConfigGatewayServices(snapshot.codingAgentConfigDoc);
+      const conflict = pilotKeys.filter((k) => cacServices.has(k)).sort();
+      if (conflict.length > 0) {
+        throw new InputEditError(
+          `terraform.pilot_model_service_users cannot name a model service listed in coding-agent-config.json ` +
+            `(every non-pilot developer would get 403; remove it from coding-agent-config.json and let pilot users ` +
+            `select it by name): ${conflict.join(', ')}`
+        );
+      }
     }
   }
 
@@ -2228,6 +2297,9 @@ export function applySetHarnessModelsAndDiff(
     ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
     : [];
   const grantedServices = new Set([...KIT_DEFAULT_MODEL_SERVICES, ...extraServices]);
+  const pilotServices = isPlainObject(tf.pilot_model_service_users)
+    ? new Set(Object.keys(tf.pilot_model_service_users))
+    : new Set<string>();
 
   const oldCfg = snapshot.codingAgentConfigDoc;
   const badTop = Object.keys(oldCfg)
@@ -2293,6 +2365,12 @@ export function applySetHarnessModelsAndDiff(
     const svcShort = model.slice(expectedPrefix.length);
     if (!svcShort || svcShort.includes('.')) {
       throw new InputEditError(`${whereLabel}: invalid org model service name ${JSON.stringify(model)}`);
+    }
+    if (pilotServices.has(svcShort)) {
+      throw new InputEditError(
+        `${whereLabel}: ${JSON.stringify(model)} is in terraform.pilot_model_service_users and cannot be listed in ` +
+          `coding-agent-config.json (every non-pilot developer would get 403; pilot users select it by name)`
+      );
     }
     if (!grantedServices.has(svcShort)) {
       throw new InputEditError(
@@ -2433,7 +2511,8 @@ function validateCodingAgentModelRef(
   where: string,
   catalog: string,
   grantedServices: ReadonlySet<string>,
-  allowSystemAi: boolean
+  allowSystemAi: boolean,
+  pilotServices: ReadonlySet<string> = new Set()
 ): void {
   if (typeof model !== 'string' || !model.trim()) {
     throw new InputEditError(`${where} must be a non-empty string`);
@@ -2457,6 +2536,12 @@ function validateCodingAgentModelRef(
     }
     if (ADMIN_ONLY_MODEL_SERVICES.has(short)) {
       throw new InputEditError(`${where}: ${JSON.stringify(model)} references admin-only cap_assistant`);
+    }
+    if (pilotServices.has(short)) {
+      throw new InputEditError(
+        `${where}: ${JSON.stringify(model)} is in terraform.pilot_model_service_users and cannot be listed in ` +
+          `coding-agent-config.json (every non-pilot developer would get 403; pilot users select it by name)`
+      );
     }
     if (!grantedServices.has(short)) {
       throw new InputEditError(
@@ -2759,7 +2844,8 @@ function validateResultingCodingAgentConfig(
   catalog: string,
   grantedServices: ReadonlySet<string>,
   oldCfg?: Record<string, unknown>,
-  extraAllowedSystemAiSlots?: ReadonlySet<string>
+  extraAllowedSystemAiSlots?: ReadonlySet<string>,
+  pilotServices: ReadonlySet<string> = new Set()
 ): void {
   const allowedSystemAi = collectDirectSystemAiEntries(oldCfg);
   if (extraAllowedSystemAiSlots) {
@@ -2828,7 +2914,8 @@ function validateResultingCodingAgentConfig(
             `${where}.config.models.model_services[${mIdx}]`,
             catalog,
             grantedServices,
-            allowExistingMs
+            allowExistingMs,
+            pilotServices
           );
           if (typeof m === 'string') {
             if (seenMs.has(m)) {
@@ -2863,7 +2950,8 @@ function validateResultingCodingAgentConfig(
           `${where}.config.default_models.${k}`,
           catalog,
           grantedServices,
-          allowExistingDm
+          allowExistingDm,
+          pilotServices
         );
         if (staticModelsSet !== null && typeof v === 'string' && !staticModelsSet.has(v)) {
           throw new InputEditError(
@@ -3104,7 +3192,14 @@ function validateResultingCodingAgentConfig(
       const allowExistingSd =
         typeof recModel === 'string' &&
         allowedSystemAi.has(`smart_defaults:${recAgent}:recommended_model|${recModel.trim()}`);
-      validateCodingAgentModelRef(recModel, `${twhere}.recommended_model`, catalog, grantedServices, allowExistingSd);
+      validateCodingAgentModelRef(
+        recModel,
+        `${twhere}.recommended_model`,
+        catalog,
+        grantedServices,
+        allowExistingSd,
+        pilotServices
+      );
       const staticModels = agentStaticModels.get(recAgent);
       const baseRecModel = typeof recModel === 'string' && recModel.endsWith('[1m]') ? recModel.slice(0, -4) : recModel;
       if (
@@ -3141,6 +3236,9 @@ export function applyEditCodingAgentConfigAndDiff(
     ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
     : [];
   const grantedServices = new Set([...KIT_DEFAULT_MODEL_SERVICES, ...extraServices]);
+  const pilotServices = isPlainObject(tf.pilot_model_service_users)
+    ? new Set(Object.keys(tf.pilot_model_service_users))
+    : new Set<string>();
 
   const oldCfg = snapshot.codingAgentConfigDoc;
   const newCfg = deepCloneJson(oldCfg);
@@ -3393,7 +3491,7 @@ export function applyEditCodingAgentConfigAndDiff(
     }
   }
 
-  validateResultingCodingAgentConfig(newCfg, catalog, grantedServices, oldCfg);
+  validateResultingCodingAgentConfig(newCfg, catalog, grantedServices, oldCfg, undefined, pilotServices);
 
   if (strictEqual(oldCfg, newCfg) || diffLines.length === 0) {
     throw new InputEditError(
@@ -3531,6 +3629,12 @@ export function validateAddModelServicePayload(
         pilotPrincipals.push(principal);
       }
     }
+  }
+
+  if (!addToExtra && (addToClaude || addToCodex)) {
+    throw new InputEditError(
+      'add_to_claude_models / add_to_codex_models requires add_to_extra_model_services=true so developers receive EXECUTE grants (listed and granted)'
+    );
   }
 
   if (pilotPrincipals.length > 0) {

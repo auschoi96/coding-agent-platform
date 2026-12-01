@@ -161,6 +161,15 @@ CODEX_REQUIREMENTS_MEMBER = "policies/codex/standard/requirements.toml"
 HARNESS_SETTING_KEYS = frozenset({"http_headers", "smart_routing", "tracing", "agent_native_settings"})
 SKILL_MD_PATH_RE = re.compile(r"^skills/([a-z0-9][a-z0-9-]*)/v([1-9][0-9]*)/([a-z0-9][a-z0-9-]*)/SKILL\.md$")
 MAX_MCP_SERVER_FQN_LEN = 255
+KIT_DEFAULT_MODEL_SERVICES = frozenset({"coding_default", "coding_fast", "coding_codex"})
+ADMIN_ONLY_MODEL_SERVICES = frozenset({"cap_assistant"})
+CODING_AGENT_UPDATE_MASK_KEYS = frozenset({
+    "default_agent",
+    "enabled_agents",
+    "mcp_servers",
+    "skills",
+    "smart_defaults",
+})
 
 # Safe unquoted YAML mapping keys (matching kit.tf:88 and excluding YAML_BOOLISH / YAML_NOT_TEXT_KEY / NUMBERISH).
 PLAIN_YAML_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
@@ -1357,6 +1366,41 @@ def _read_plain_kit_yaml(kit_path: Path, rel_changes: types.ModuleType) -> tuple
     return raw, doc
 
 
+def _coding_agent_config_gateway_services(cfg: dict[str, Any]) -> set[str]:
+    """Return short names of `.cap_gateway.<svc>` services referenced in coding-agent-config.json."""
+    refs: list[Any] = []
+    enabled_agents = cfg.get("enabled_agents")
+    if isinstance(enabled_agents, list):
+        for entry in enabled_agents:
+            if not isinstance(entry, dict):
+                continue
+            ec = entry.get("config")
+            if not isinstance(ec, dict):
+                continue
+            models = ec.get("models")
+            if isinstance(models, dict) and isinstance(models.get("model_services"), list):
+                refs.extend(models["model_services"])
+            dm = ec.get("default_models")
+            if isinstance(dm, dict):
+                refs.extend(dm.values())
+    sd = cfg.get("smart_defaults")
+    if isinstance(sd, dict) and isinstance(sd.get("tiers"), list):
+        for tier in sd["tiers"]:
+            if isinstance(tier, dict) and "recommended_model" in tier:
+                refs.append(tier.get("recommended_model"))
+    out: set[str] = set()
+    for ref in refs:
+        if not isinstance(ref, str):
+            continue
+        cleaned = ref.strip()
+        if cleaned.endswith("[1m]"):
+            cleaned = cleaned[:-4]
+        parts = cleaned.split(".cap_gateway.")
+        if len(parts) == 2 and parts[1]:
+            out.add(parts[1])
+    return out
+
+
 def _run_edit_inputs(
     *,
     installed: Path,
@@ -1466,6 +1510,21 @@ def _run_edit_inputs(
                     raise ValueError(
                         f"terraform.pilot_model_service_users lists {svc!r}, which is not defined in bundles/core"
                     )
+            if new_pilot:
+                cfg_path = edited / "config" / env / "coding-agent-config.json"
+                if cfg_path.is_file():
+                    cfg_doc = _json_loads_strict(
+                        cfg_path.read_text(encoding="utf-8"), f"config/{env}/coding-agent-config.json"
+                    )
+                    if isinstance(cfg_doc, dict):
+                        cac_services = _coding_agent_config_gateway_services(cfg_doc)
+                        conflict = sorted(set(new_pilot.keys()) & cac_services)
+                        if conflict:
+                            raise ValueError(
+                                f"terraform.pilot_model_service_users cannot name a model service listed in "
+                                f"coding-agent-config.json (every non-pilot developer would get 403; remove it from "
+                                f"coding-agent-config.json and let pilot users select it by name): {', '.join(conflict)}"
+                            )
 
         if ks_touched:
             assert new_ks is not None
@@ -1714,6 +1773,8 @@ def _run_set_harness_models(
             raise ValueError("installed kit.yaml is missing a valid catalog")
         tf_section = old_kit.get("terraform") if isinstance(old_kit.get("terraform"), dict) else {}
         extra_services = set(tf_section.get("extra_model_services") or [])
+        pilot_raw = tf_section.get("pilot_model_service_users")
+        pilot_services = [str(k) for k in pilot_raw.keys()] if isinstance(pilot_raw, dict) else []
 
         old_cfg_text = cfg_path.read_text(encoding="utf-8")
         old_cfg = _json_loads_strict(old_cfg_text, f"config/{env}/coding-agent-config.json")
@@ -1765,6 +1826,7 @@ def _run_set_harness_models(
             catalog=catalog,
             extra_model_services=extra_services,
             defined_model_services=set(defined_services.keys()),
+            pilot_model_services=pilot_services,
             codex_requirements_text=_read_codex_requirements_text(release),
             available_skills=_collect_available_skills(release_paths, edited),
             warnings=cac_warnings,
@@ -2100,7 +2162,7 @@ def _run_edit_coding_agent_config(
             f"installed inputs digest mismatch: expected {installed_digest[:12]}, got {rel_changes.digest(old_tree)[:12]}"
         )
 
-    defined_services = _load_anchored_model_services(release, env)
+    defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
     release_paths = rel_changes.release_paths_of(release)
 
     with tempfile.TemporaryDirectory(prefix="cap-edit-cac-") as tmp:
@@ -2121,6 +2183,8 @@ def _run_edit_coding_agent_config(
             raise ValueError("installed kit.yaml is missing a valid catalog")
         tf_section = old_kit.get("terraform") if isinstance(old_kit.get("terraform"), dict) else {}
         extra_services = [str(s) for s in (tf_section.get("extra_model_services") or [])]
+        pilot_raw = tf_section.get("pilot_model_service_users")
+        pilot_services = [str(k) for k in pilot_raw.keys()] if isinstance(pilot_raw, dict) else []
 
         ks_services: list[str] | None = None
         if ks_path.is_file():
@@ -2147,6 +2211,7 @@ def _run_edit_coding_agent_config(
             catalog=catalog,
             extra_model_services=extra_services,
             defined_model_services=set(defined_services.keys()),
+            pilot_model_services=pilot_services,
             codex_requirements_text=_read_codex_requirements_text(release),
             available_skills=_collect_available_skills(release_paths, edited),
             kill_switch_services=ks_services,
@@ -2296,6 +2361,12 @@ def _parse_add_model_service_payload(edits_json: str, env: str) -> dict[str, Any
             if item not in pilot_principals:
                 pilot_principals.append(item)
 
+    if not add_to_extra and (add_to_claude or add_to_codex):
+        raise ValueError(
+            "add_to_claude_models / add_to_codex_models requires add_to_extra_model_services=true "
+            "so developers receive EXECUTE grants (listed and granted)"
+        )
+
     if pilot_principals:
         if add_to_claude or add_to_codex:
             raise ValueError(
@@ -2374,13 +2445,20 @@ def _run_add_model_service(
             svc_map = (((existing_doc.get("targets") or {}).get("kit") or {}).get("resources") or {}).get("model_services") or {}
             for existing_key, primary, fallback in rel_overlay.summarize_overlay(existing_doc):
                 existing_comment = ""
-                if isinstance(svc_map.get(existing_key), dict) and isinstance(svc_map[existing_key].get("comment"), str):
-                    existing_comment = svc_map[existing_key]["comment"]
-                existing_services[existing_key] = {
+                existing_lifecycle = None
+                if isinstance(svc_map.get(existing_key), dict):
+                    if isinstance(svc_map[existing_key].get("comment"), str):
+                        existing_comment = svc_map[existing_key]["comment"]
+                    if isinstance(svc_map[existing_key].get("lifecycle"), dict):
+                        existing_lifecycle = svc_map[existing_key]["lifecycle"]
+                spec_entry: dict[str, Any] = {
                     "primary_model": primary,
                     "fallback_model": fallback,
                     "comment": existing_comment,
                 }
+                if existing_lifecycle:
+                    spec_entry["lifecycle"] = existing_lifecycle
+                existing_services[existing_key] = spec_entry
             if svc_name in existing_services:
                 raise ValueError(f"service {svc_name!r} already exists in {overlay_rel}")
 
