@@ -23,6 +23,9 @@ export const UPGRADE_NOT_FINISHED_NOTE = 'Not available until the upgrade finish
 export const RULE_204_FALLBACK_WARNING =
   'The fallback must accept every client parameter the primary gets (e.g. adaptive thinking on system.ai.claude-*).';
 
+export const MODEL_SERVICE_ROLLBACK_ROUTING_NOTE =
+  "Routing (primary/fallback) isn't rolled back; to change it, edit the service.";
+
 export const CONFIG_ACCESS_SOURCE_LABEL = "per the kit's config" as const;
 
 export function formatFallbackCompatibilityAckLabel(fallbackModel: string, primaryModel: string): string {
@@ -109,7 +112,7 @@ export function escapeVisibleUnicode(input: string): { escaped: string; hasInvis
 // ---- Shared Zero-Token "Add model service" Builder (UI Form == Assistant Tool Byte-for-Byte Parity) ----
 
 export const NEW_MODEL_SERVICE_NAME_RE = /^[a-z][a-z0-9_]{1,62}$/;
-export const SYSTEM_AI_MODEL_FQN_RE = /^system\.ai\.[a-zA-Z0-9._-]+$/;
+export const SYSTEM_AI_MODEL_FQN_RE = /^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 export const KIT_BASE_AND_ADMIN_SERVICES: ReadonlySet<string> = new Set([
   'coding_default',
   'coding_fast',

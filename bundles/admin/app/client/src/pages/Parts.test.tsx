@@ -759,6 +759,9 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
     const unicodeBadges = findElements(dom.container, (el) => Boolean(el.getAttribute?.('data-invisible-unicode')));
     expect(unicodeBadges.length).toBeGreaterThanOrEqual(2);
     expect(dom.container.textContent).toContain('Confirm & Draft Rollback');
+    expect(dom.container.textContent).toContain(
+      "Routing (primary/fallback) isn't rolled back; to change it, edit the service."
+    );
 
     mounted.unmount();
   });

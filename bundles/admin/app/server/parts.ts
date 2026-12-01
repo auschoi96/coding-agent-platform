@@ -39,6 +39,7 @@ import {
 import {
   decodeExport,
   errorMessage,
+  isEvalLaunchAllowed,
   kitServiceNames,
   servicePrincipalNames,
   summarizeBundle,
@@ -557,6 +558,7 @@ export interface PartsRoutesDeps {
   apiCall?: ApiCall;
   spApiCall?: ApiCall;
   runSql?: SqlRunner;
+  processEnv?: NodeJS.ProcessEnv;
 }
 
 export function registerPartsRoutes(
@@ -1184,9 +1186,8 @@ export function registerPartsRoutes(
       const policyTiers = Object.keys(grantPoliciesObj).sort();
       const bundlesObj = oboState.kitDoc && isObj(oboState.kitDoc.bundles) ? oboState.kitDoc.bundles : {};
       const evalsBundleVars = isObj(bundlesObj.evals) ? bundlesObj.evals : {};
-      const adminBundleVars = isObj(bundlesObj.admin) ? bundlesObj.admin : {};
       const evalSuite = strOrNull(evalsBundleVars.eval_suite) ?? `envs/${env.target}/suites/own-work.yaml`;
-      const allowEvalLaunch = strOrNull(adminBundleVars.allow_eval_launch) === 'true';
+      const allowEvalLaunch = isEvalLaunchAllowed(deps.processEnv);
 
       const clientPinsObj = oboState.clientDoc ?? {};
       const traceViewDaysRaw = tfSection.trace_view_days;

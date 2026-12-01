@@ -59,6 +59,7 @@ import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confir
 import type { AssistantDraftAction, InputEditDiffLine, PendingDraftProposal } from '../shared/assistant-types';
 import type { DraftRunStatusResponse, DraftStartResponse } from '../shared/draft-types';
 import {
+  MODEL_SERVICE_ROLLBACK_ROUTING_NOTE,
   UPGRADE_NOT_FINISHED_NOTE,
   escapeVisibleUnicode,
   formatFallbackCompatibilityAckLabel,
@@ -1003,7 +1004,6 @@ export async function prepareAddModelServiceDraft(opts: {
   changeId: unknown;
   payload: unknown;
   note?: unknown;
-  baseModelServicesYaml?: string;
 }): Promise<PreparedAddModelServiceDraft> {
   const changeIdErr = validateChangeIdField(opts.changeId);
   if (changeIdErr) {
@@ -1038,15 +1038,6 @@ export async function prepareAddModelServiceDraft(opts: {
 
   // Check collisions against BOTH base bundles/core/resources/model_services.yml AND overlay model_services_<env>.yml!
   const existingOverlayServices = loadBaseModelServiceNamesFromDisk(opts.target);
-  if (opts.baseModelServicesYaml) {
-    try {
-      for (const svc of Object.keys(extractOverlayModelServicesMap(opts.baseModelServicesYaml, opts.target))) {
-        existingOverlayServices.add(svc);
-      }
-    } catch (e) {
-      if (e instanceof DraftRefused) throw e;
-    }
-  }
   try {
     const [baseSnapshotText, overlayText] = await Promise.all([
       readOptionalSnapshotFileObo(
@@ -1126,6 +1117,104 @@ export async function prepareAddModelServiceDraft(opts: {
  * + immutable `/Volumes/<catalog>/cap_ops/inputs/<target>/<targetDigest>/` (NEVER `cap_ops/changes/`).
  * Enforces all 5 refusals and scans diff values for invisible/private-use Unicode (`<U+XXXX>`).
  */
+export function validateRollbackAgentList(opts: {
+  agentsRaw: unknown;
+  whereLabel: string;
+  currentCatalog: string;
+  currentGrantedServices: ReadonlySet<string>;
+  currentKilledServicesSet: ReadonlySet<string>;
+  allowedSystemAiRefs?: ReadonlySet<string>;
+}): void {
+  const {
+    agentsRaw,
+    whereLabel,
+    currentCatalog,
+    currentGrantedServices,
+    currentKilledServicesSet,
+    allowedSystemAiRefs = new Set(),
+  } = opts;
+  if (!Array.isArray(agentsRaw) || agentsRaw.length === 0) {
+    throw new DraftRefused(
+      `invalid rollback config: ${whereLabel} enabled_agents must be a non-empty list`,
+      400,
+      'Choose a snapshot whose coding-agent-config.json defines valid enabled_agents.'
+    );
+  }
+  const prefix = `${currentCatalog}.cap_gateway.`;
+  for (const entry of agentsRaw) {
+    if (!isObj(entry) || typeof entry.agent !== 'string') continue;
+    const cfg = isObj(entry.config) ? entry.config : {};
+    const modelsSec = isObj(cfg.models) ? cfg.models : {};
+    const svcs = Array.isArray(modelsSec.model_services)
+      ? modelsSec.model_services.filter((x): x is string => typeof x === 'string')
+      : [];
+    const dm = isObj(cfg.default_models) ? cfg.default_models : {};
+    const svcSet = new Set(svcs);
+    for (const [k, v] of Object.entries(dm)) {
+      if (typeof v === 'string' && !svcSet.has(v)) {
+        throw new DraftRefused(
+          `invalid rollback config: ${entry.agent} default_models.${k} (${v}) is not in model_services`,
+          400,
+          'Restore or update the harness model list before rolling back default_models.'
+        );
+      }
+    }
+    for (const fqn of [...svcs, ...Object.values(dm).filter((x): x is string => typeof x === 'string')]) {
+      const clean = fqn.endsWith('[1m]') ? fqn.slice(0, -4) : fqn;
+      if (
+        clean === 'cap_assistant' ||
+        clean.endsWith('.cap_gateway.cap_assistant') ||
+        clean === 'system.ai.cap_assistant'
+      ) {
+        throw new DraftRefused(
+          `invalid rollback config: ${entry.agent} references admin-only cap_assistant`,
+          400,
+          'cap_assistant cannot appear in developer harness model lists.'
+        );
+      }
+      if (clean.startsWith('system.ai.')) {
+        if (!DIRECT_SYSTEM_AI_MODEL_RE.test(clean)) {
+          throw new DraftRefused(
+            `invalid rollback config: ${entry.agent} references malformed system.ai model ${JSON.stringify(fqn)}`,
+            400,
+            'Ensure every direct system.ai.<model> FQN matches ^system.ai.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.'
+          );
+        }
+        if (!allowedSystemAiRefs.has(`agent:${entry.agent}|${clean}`)) {
+          throw new DraftRefused(
+            `invalid rollback config: ${entry.agent} introduces unapproved direct system.ai model ${JSON.stringify(fqn)}`,
+            400,
+            'Rolling back can only preserve or restore direct system.ai.* refs already present in the approved snapshot.'
+          );
+        }
+        continue;
+      }
+      if (!clean.startsWith(prefix)) {
+        throw new DraftRefused(
+          `invalid rollback config: ${entry.agent} references ${fqn}, outside current catalog ${currentCatalog}`,
+          400,
+          'Select a snapshot matching the current Unity Catalog.'
+        );
+      }
+      const shortSvc = clean.slice(prefix.length);
+      if (!currentGrantedServices.has(shortSvc)) {
+        throw new DraftRefused(
+          `invalid rollback config: ${entry.agent} references '${shortSvc}', which is removed from current terraform.extra_model_services`,
+          400,
+          `Re-add '${shortSvc}' to terraform.extra_model_services before rolling back this harness config.`
+        );
+      }
+      if (currentKilledServicesSet.has(shortSvc)) {
+        throw new DraftRefused(
+          `invalid rollback config: ${entry.agent} references '${shortSvc}', which is currently killed in kill-switch.json`,
+          400,
+          `Restore '${shortSvc}' in kill-switch.json before rolling back a config that routes traffic to it.`
+        );
+      }
+    }
+  }
+}
+
 export async function prepareRollbackPartDraft(opts: {
   catalog: string;
   target: string;
@@ -1278,86 +1367,14 @@ export async function prepareRollbackPartDraft(opts: {
     whereLabel: string,
     allowedSystemAiRefs: ReadonlySet<string> = new Set()
   ): void => {
-    if (!Array.isArray(agentsRaw) || agentsRaw.length === 0) {
-      throw new DraftRefused(
-        `invalid rollback config: ${whereLabel} enabled_agents must be a non-empty list`,
-        400,
-        'Choose a snapshot whose coding-agent-config.json defines valid enabled_agents.'
-      );
-    }
-    const prefix = `${currentCatalog}.cap_gateway.`;
-    for (const entry of agentsRaw) {
-      if (!isObj(entry) || typeof entry.agent !== 'string') continue;
-      const cfg = isObj(entry.config) ? entry.config : {};
-      const modelsSec = isObj(cfg.models) ? cfg.models : {};
-      const svcs = Array.isArray(modelsSec.model_services)
-        ? modelsSec.model_services.filter((x): x is string => typeof x === 'string')
-        : [];
-      const dm = isObj(cfg.default_models) ? cfg.default_models : {};
-      const svcSet = new Set(svcs);
-      for (const [k, v] of Object.entries(dm)) {
-        if (typeof v === 'string' && !svcSet.has(v)) {
-          throw new DraftRefused(
-            `invalid rollback config: ${entry.agent} default_models.${k} (${v}) is not in model_services`,
-            400,
-            'Restore or update the harness model list before rolling back default_models.'
-          );
-        }
-      }
-      for (const fqn of [...svcs, ...Object.values(dm).filter((x): x is string => typeof x === 'string')]) {
-        const clean = fqn.endsWith('[1m]') ? fqn.slice(0, -4) : fqn;
-        if (
-          clean === 'cap_assistant' ||
-          clean.endsWith('.cap_gateway.cap_assistant') ||
-          clean === 'system.ai.cap_assistant'
-        ) {
-          throw new DraftRefused(
-            `invalid rollback config: ${entry.agent} references admin-only cap_assistant`,
-            400,
-            'cap_assistant cannot appear in developer harness model lists.'
-          );
-        }
-        if (clean.startsWith('system.ai.')) {
-          if (!DIRECT_SYSTEM_AI_MODEL_RE.test(clean)) {
-            throw new DraftRefused(
-              `invalid rollback config: ${entry.agent} references malformed system.ai model ${JSON.stringify(fqn)}`,
-              400,
-              'Ensure every direct system.ai.<model> FQN matches ^system.ai.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.'
-            );
-          }
-          if (!allowedSystemAiRefs.has(`agent:${entry.agent}|${clean}`)) {
-            throw new DraftRefused(
-              `invalid rollback config: ${entry.agent} introduces unapproved direct system.ai model ${JSON.stringify(fqn)}`,
-              400,
-              'Rolling back can only preserve or restore direct system.ai.* refs already present in the approved snapshot.'
-            );
-          }
-          continue;
-        }
-        if (!clean.startsWith(prefix)) {
-          throw new DraftRefused(
-            `invalid rollback config: ${entry.agent} references ${fqn}, outside current catalog ${currentCatalog}`,
-            400,
-            'Select a snapshot matching the current Unity Catalog.'
-          );
-        }
-        const shortSvc = clean.slice(prefix.length);
-        if (!currentGrantedServices.has(shortSvc)) {
-          throw new DraftRefused(
-            `invalid rollback config: ${entry.agent} references '${shortSvc}', which is removed from current terraform.extra_model_services`,
-            400,
-            `Re-add '${shortSvc}' to terraform.extra_model_services before rolling back this harness config.`
-          );
-        }
-        if (currentKilledServicesSet.has(shortSvc)) {
-          throw new DraftRefused(
-            `invalid rollback config: ${entry.agent} references '${shortSvc}', which is currently killed in kill-switch.json`,
-            400,
-            `Restore '${shortSvc}' in kill-switch.json before rolling back a config that routes traffic to it.`
-          );
-        }
-      }
-    }
+    validateRollbackAgentList({
+      agentsRaw,
+      whereLabel,
+      currentCatalog,
+      currentGrantedServices,
+      currentKilledServicesSet,
+      allowedSystemAiRefs,
+    });
   };
 
   // Refusal #4: Per-part extraction, diffing, and live-schema re-validation.
@@ -1378,30 +1395,37 @@ export async function prepareRollbackPartDraft(opts: {
       );
     }
 
-    const overlayRel = `bundles/core/resources/model_services_${opts.target}.yml`;
-    const [curOverlayText, tgtOverlayText, tgtCfgText] = await Promise.all([
-      readOptionalSnapshotFileObo(opts.runSql, opts.catalog, opts.target, currentSnapshot.installedDigest, overlayRel),
-      readOptionalSnapshotFileObo(opts.runSql, opts.catalog, opts.target, payload.target_digest, overlayRel),
-      readOptionalSnapshotFileObo(
-        opts.runSql,
-        opts.catalog,
-        opts.target,
-        payload.target_digest,
-        `config/${opts.target}/coding-agent-config.json`
-      ),
-    ]);
-    const curOverlayMap = extractOverlayModelServicesMap(curOverlayText, opts.target);
-    const tgtOverlayMap = extractOverlayModelServicesMap(tgtOverlayText, opts.target);
-    const oldSvcDef = curOverlayMap[svc] ?? null;
-    const newSvcDef = tgtOverlayMap[svc] ?? null;
-    if (!strictEqual(oldSvcDef, newSvcDef)) {
+    const tgtCfgText = await readOptionalSnapshotFileObo(
+      opts.runSql,
+      opts.catalog,
+      opts.target,
+      payload.target_digest,
+      `config/${opts.target}/coding-agent-config.json`
+    );
+
+    const curTf = isObj(currentSnapshot.kitDoc.terraform) ? currentSnapshot.kitDoc.terraform : {};
+    const tgtTf = isObj(targetKitDoc.terraform) ? targetKitDoc.terraform : {};
+    const curExtra = Array.isArray(curTf.extra_model_services)
+      ? curTf.extra_model_services.filter((x): x is string => typeof x === 'string')
+      : [];
+    const tgtExtra = Array.isArray(tgtTf.extra_model_services)
+      ? tgtTf.extra_model_services.filter((x): x is string => typeof x === 'string')
+      : [];
+    const hadExtra = tgtExtra.includes(svc);
+    const hasExtra = curExtra.includes(svc);
+    let nextExtra = [...curExtra];
+    if (hadExtra && !hasExtra) nextExtra.push(svc);
+    else if (!hadExtra && hasExtra) nextExtra = nextExtra.filter((s) => s !== svc);
+    if (!strictEqual(curExtra, nextExtra)) {
+      kitYamlTouched = true;
+      touchesAccess = true;
       diffLines.push({
-        file: overlayRel,
-        path: `targets.kit.resources.model_services.${svc}`,
-        op: newSvcDef === null ? 'delete' : 'set',
-        oldValue: oldSvcDef,
-        newValue: newSvcDef,
-        accessImpact: false,
+        file: 'kit.yaml',
+        path: 'terraform.extra_model_services',
+        op: 'set',
+        oldValue: curExtra,
+        newValue: nextExtra,
+        accessImpact: true,
       });
     }
 
@@ -1790,6 +1814,9 @@ export async function prepareRollbackPartDraft(opts: {
 
   const unicodeScan = escapeVisibleUnicode(`${JSON.stringify(diffLines)}\n${noteRes.value}`);
   const warnings: string[] = [];
+  if (payload.part_kind === 'model_service') {
+    warnings.push(MODEL_SERVICE_ROLLBACK_ROUTING_NOTE);
+  }
   if (unicodeScan.hasInvisible) {
     warnings.push(
       `Invisible or private-use Unicode characters (${unicodeScan.count}) were detected in the historical snapshot and escaped as <U+XXXX> below.`

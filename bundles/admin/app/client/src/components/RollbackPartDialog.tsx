@@ -20,7 +20,11 @@ import { formatDiffValue, KIT_YAML_COMMENTS_DROP_NOTICE } from '@/lib/assistant'
 import { utc } from '@/lib/format';
 import { buildQuickConfirmPayload, buildRollbackPartQuickPreviewPayload } from '@/lib/quick-edit-payloads';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
-import type { PartsHistoryResponse, RollbackPartKind } from '../../../shared/parts-types';
+import {
+  MODEL_SERVICE_ROLLBACK_ROUTING_NOTE,
+  type PartsHistoryResponse,
+  type RollbackPartKind,
+} from '../../../shared/parts-types';
 
 export interface RollbackTarget {
   partKind: RollbackPartKind;
@@ -234,6 +238,15 @@ export function RollbackPartDialog({
               </Alert>
             )}
 
+            {target?.partKind === 'model_service' &&
+              !(proposal.warnings ?? []).includes(MODEL_SERVICE_ROLLBACK_ROUTING_NOTE) && (
+                <Alert className="border-warning/50 bg-warning/10 py-2">
+                  <AlertTriangle className="size-4 text-warning-foreground" />
+                  <AlertTitle className="text-xs font-semibold">Routing note</AlertTitle>
+                  <AlertDescription className="text-[11px]">{MODEL_SERVICE_ROLLBACK_ROUTING_NOTE}</AlertDescription>
+                </Alert>
+              )}
+
             {proposal.warnings && proposal.warnings.length > 0 && (
               <Alert className="border-warning/50 bg-warning/10 py-2">
                 <AlertTriangle className="size-4 text-warning-foreground" />
@@ -323,6 +336,13 @@ export function RollbackPartDialog({
           </div>
         ) : (
           <div className="space-y-3.5 text-xs">
+            {target?.partKind === 'model_service' && (
+              <Alert className="border-warning/50 bg-warning/10 py-2">
+                <AlertTriangle className="size-4 text-warning-foreground" />
+                <AlertTitle className="text-xs font-semibold">Routing note</AlertTitle>
+                <AlertDescription className="text-[11px]">{MODEL_SERVICE_ROLLBACK_ROUTING_NOTE}</AlertDescription>
+              </Alert>
+            )}
             {historyLoading ? (
               <Loading rows={2} />
             ) : historyError ? (

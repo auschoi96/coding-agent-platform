@@ -10,6 +10,7 @@ import {
   prepareRollbackPartDraft,
   registerDraftRoutes,
   validateAdoptInput,
+  validateRollbackAgentList,
 } from './draft';
 import type { ApiCall, SqlRunner } from './install-record';
 import {
@@ -18,10 +19,13 @@ import {
   parseTaskTomlCoversMetadata,
   registerPartsRoutes,
 } from './parts';
-import { parsePlainKitYaml } from './input-edits';
+import { DIRECT_SYSTEM_AI_MODEL_RE, parsePlainKitYaml } from './input-edits';
+import { isEvalLaunchAllowed } from './kit';
 import {
   CONFIG_ACCESS_SOURCE_LABEL,
+  MODEL_SERVICE_ROLLBACK_ROUTING_NOTE,
   RULE_204_FALLBACK_WARNING,
+  SYSTEM_AI_MODEL_FQN_RE,
   UPGRADE_NOT_FINISHED_NOTE,
   buildAddModelServiceOperations,
   escapeVisibleUnicode,
@@ -1037,21 +1041,22 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
       expect(mcp?.status).toBe('unknown');
     });
 
-    it('T7: ignores CAP_ALLOW_EVAL_LAUNCH env var so kit.yaml bundles.admin.allow_eval_launch is the ONLY source', async () => {
+    it('T7: reads CAP_ALLOW_EVAL_LAUNCH env var as the single source of truth (same helper as Broker), ignoring kit.yaml', async () => {
       const prevEnv = process.env.CAP_ALLOW_EVAL_LAUNCH;
-      process.env.CAP_ALLOW_EVAL_LAUNCH = 'true';
       try {
         const apiCall: ApiCall = vi.fn(() => Promise.resolve(baseInstall));
         const spApiCall: ApiCall = vi.fn(() => Promise.resolve({}));
         const kitFalse = makeSampleKitYaml([], 'false');
-        const kitUnset = kitFalse.replace(/\s*allow_eval_launch:\s*"false"\n/, '\n');
         const kitTrue = makeSampleKitYaml([], 'true');
 
-        for (const [yamlText, expected] of [
-          [kitFalse, false],
-          [kitUnset, false],
-          [kitTrue, true],
+        for (const [envVal, yamlText, expected] of [
+          [undefined, kitTrue, false],
+          ['false', kitTrue, false],
+          ['1', kitTrue, false],
+          ['true', kitFalse, true],
         ] as const) {
+          if (envVal === undefined) delete process.env.CAP_ALLOW_EVAL_LAUNCH;
+          else process.env.CAP_ALLOW_EVAL_LAUNCH = envVal;
           const { invoke } = makeTestRouter({
             apiCall,
             spApiCall,
@@ -1531,6 +1536,589 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         const r = validateNewModelServiceInput({ serviceName: 'coding_valid_svc', primaryModel: badPri }, new Set());
         expect(r.ok, `expected primary ${badPri} to fail T12`).toBe(false);
       }
+    });
+  });
+
+  describe('Parts v3 review fixes (model_service rollback parity, M14, eval flag, regex, and read-failure probes)', () => {
+    const RELEASE_SHA = 'a'.repeat(64);
+    const CURRENT_DIGEST = 'b'.repeat(64);
+    const EARLIER_DIGEST = 'c'.repeat(64);
+    const SKILL = 'cap_cat.cap_skills_stable.release-notes-v1';
+    const BETA_SKILL = 'cap_cat.cap_skills_beta.beta-notes-v1';
+    const MCP = 'cap_cat.cap_gateway.probe_mcp';
+
+    const GENERIC = () => new Error('INTERNAL_ERROR: upstream returned 500');
+    const DENIED = () =>
+      Object.assign(new Error('PERMISSION_DENIED: user lacks USE on catalog cap_cat'), {
+        statusCode: 403,
+        errorCode: 'PERMISSION_DENIED',
+      });
+    const MISSING = () =>
+      Object.assign(new Error('NOT_FOUND: object does not exist'), { statusCode: 404, errorCode: 'NOT_FOUND' });
+
+    function sampleKitYaml(extra?: { allowEvalLaunch?: string; extraServices?: string[] }): string {
+      const extraLine = extra?.extraServices ? `  extra_model_services: ${JSON.stringify(extra.extraServices)}\n` : '';
+      return [
+        'catalog: "cap_cat"',
+        'workspace_host: "https://workspace.example.invalid"',
+        'workspace_id: "1"',
+        'account_id: "0d26daa6-5e44-4c97-a497-ef015f91254a"',
+        'warehouse_id: "wh-1"',
+        'kit_folder: "/Workspace/kit"',
+        'ci_client_id: "ci-1"',
+        'probe_client_id: "probe-1"',
+        'eval_client_id: "eval-1"',
+        'trial_client_id: "trial-1"',
+        'bundles:',
+        '  admin:',
+        `    allow_eval_launch: "${extra?.allowEvalLaunch ?? 'false'}"`,
+        'terraform:',
+        extraLine.trimEnd(),
+        '  model_service_users: ["devs-group"]',
+        '  trace_table: "cap_cat.default.otel_spans"',
+        '  trace_view_days: 30',
+        '',
+      ]
+        .filter((line, idx, arr) => !(line === '' && idx > 0 && arr[idx - 1] === 'terraform:'))
+        .join('\n');
+    }
+
+    const liveSvc = (fqn: string) => ({
+      name: fqn,
+      effective_owner: 'cap-owners',
+      supported_api_types: ['anthropic/v1/messages'],
+      config: {
+        routing: {
+          destinations: [
+            { name: 'm', pay_per_token_config: { model: 'models/system.ai.databricks-claude-sonnet-5-5' } },
+          ],
+        },
+        rate_limits: [],
+      },
+    });
+
+    const cfgWith = (skills: string[], mcps: string[]) => ({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: { models: { model_services: ['cap_cat.cap_gateway.coding_default'] } },
+        },
+      ],
+      skills: { names: skills },
+      mcp_servers: { names: mcps },
+    });
+
+    function healthySp(_method: string, pathStr: string, q?: Record<string, string>): unknown {
+      if (pathStr === '/api/2.1/unity-catalog/model-services') {
+        return {
+          model_services: ['coding_default', 'coding_fast', 'coding_codex'].map((s) => ({
+            name: `cap_cat.cap_gateway.${s}`,
+          })),
+        };
+      }
+      if (pathStr.startsWith('/api/2.1/unity-catalog/model-services/'))
+        return liveSvc(pathStr.split('/').pop() as string);
+      if (pathStr.startsWith('/api/2.1/unity-catalog/effective-permissions')) return { privilege_assignments: [] };
+      if (pathStr === '/api/2.1/unity-catalog/models') return {};
+      if (pathStr === '/api/2.1/unity-catalog/mcp-services')
+        return { mcp_services: [{ full_name: MCP, effective_owner: 'o' }] };
+      if (pathStr === '/api/2.1/unity-catalog/skills') {
+        if (q?.schema_name === 'cap_skills_stable') {
+          return { skills: [{ name: 'release-notes-v1', full_name: SKILL, finalize_time: '2026-11-01T00:00:00Z' }] };
+        }
+        if (q?.schema_name === 'cap_skills_beta') {
+          return { skills: [{ name: 'beta-notes-v1', full_name: BETA_SKILL, finalize_time: '2026-11-01T00:00:00Z' }] };
+        }
+      }
+      return {};
+    }
+
+    function failOn(err: () => Error, match: (method: string, pathStr: string, q?: Record<string, string>) => boolean) {
+      return (m: string, p: string, q?: Record<string, string>) => {
+        if (match(m, p, q)) throw err();
+        return healthySp(m, p, q);
+      };
+    }
+
+    function makeProbeHarness(opts: {
+      sp: (method: string, pathStr: string, query?: Record<string, string>) => unknown;
+      cfg: Record<string, unknown>;
+      kitYaml?: string;
+      processEnv?: NodeJS.ProcessEnv;
+    }) {
+      const baseInstall = {
+        content: Buffer.from(
+          JSON.stringify({
+            environment: 'prod',
+            release: RELEASE_SHA,
+            status: 'finished',
+            inputs_digest: CURRENT_DIGEST,
+          }),
+          'utf8'
+        ).toString('base64'),
+      };
+      const apiCall: ApiCall = vi.fn<ApiCall>((_m, p) => {
+        if (p === '/api/2.0/workspace/export') return Promise.resolve(baseInstall);
+        if (p === '/api/2.2/jobs/list')
+          return Promise.resolve({ jobs: [{ job_id: 99, settings: { name: 'cap-draft-change' } }] });
+        if (p === '/api/2.2/jobs/run-now') return Promise.resolve({ run_id: 501 });
+        return Promise.reject(new Error('not configured'));
+      });
+      const spApiCall: ApiCall = vi.fn<ApiCall>((m, p, q) => {
+        try {
+          return Promise.resolve(opts.sp(m, p, q));
+        } catch (e) {
+          return Promise.reject(e instanceof Error ? e : new Error(String(e)));
+        }
+      });
+      const runSql: SqlRunner = vi.fn<SqlRunner>((stmt) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('coding-agent-config.json')) return Promise.resolve([[JSON.stringify(opts.cfg)]]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[opts.kitYaml ?? sampleKitYaml()]]);
+        if (stmt.includes('/kill-switch.json'))
+          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+        return Promise.resolve([]);
+      });
+
+      type Route = (req: Request, res: Response) => unknown;
+      const routes = new Map<string, Route>();
+      const appStub: Partial<Application> = {
+        get: ((p: string, h: Route) => {
+          routes.set(`GET ${p}`, h);
+        }) as Application['get'],
+        post: ((p: string, h: Route) => {
+          routes.set(`POST ${p}`, h);
+        }) as Application['post'],
+      };
+      const app = appStub as Application;
+      registerPartsRoutes(app, async (_r, fn) => fn(), ENV, {
+        apiCall,
+        spApiCall,
+        runSql,
+        processEnv: opts.processEnv ?? {},
+      });
+      registerDraftRoutes(app, async (_r, fn) => fn(), ENV, {
+        draftConfirmStore: new DraftConfirmStore(),
+        apiCall,
+        spApiCall,
+        runSql,
+      });
+
+      async function invoke<T>(
+        method: 'GET' | 'POST',
+        p: string,
+        reqOpts: { body?: unknown; headers?: Record<string, string>; query?: Record<string, string> } = {}
+      ) {
+        const h = routes.get(`${method} ${p}`);
+        if (!h) throw new Error(`no route ${method} ${p}`);
+        const headers = Object.fromEntries(Object.entries(reqOpts.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
+        const contentType = headers['content-type'];
+        let status = 200;
+        let json: unknown = {};
+        const reqStub: Partial<Request> = {
+          query: reqOpts.query ?? {},
+          params: {},
+          body: reqOpts.body,
+          header: ((n: string) => headers[n.toLowerCase()]) as Request['header'],
+          is: ((t: string) =>
+            contentType ? contentType.toLowerCase().includes(t.toLowerCase()) : null) as Request['is'],
+        };
+        const resStub: Partial<Response> = {
+          status(c: number) {
+            status = c;
+            return this as Response;
+          },
+          json(j: unknown) {
+            json = j;
+            return this as Response;
+          },
+        };
+        await h(reqStub as Request, resStub as Response);
+        return { status, body: json as T };
+      }
+      return { invoke };
+    }
+
+    function rowsOf(res: { body: PartsOverviewResponse }) {
+      return {
+        models: Object.fromEntries(res.body.models.rows.map((r) => [r.shortName, r.healthStatus])),
+        mcp: Object.fromEntries(res.body.mcp.rows.map((r) => [r.fqn, r.status])),
+        skills: Object.fromEntries(res.body.skills.rows.map((r) => [r.fqn, r.driftStatus])),
+      };
+    }
+
+    it('Blocking #1: model_service rollback preview drops overlay routing diff and matches Python _run_rollback_part', async () => {
+      const overlayCur = [
+        'resources:',
+        '  model_services:',
+        '    coding_cand:',
+        '      config:',
+        '        routing:',
+        '          destinations:',
+        '            - name: "cur"',
+        '              pay_per_token_config:',
+        '                model: "models/system.ai.databricks-claude-sonnet-5-5"',
+        '',
+      ].join('\n');
+      const overlayTgt = [
+        'resources:',
+        '  model_services:',
+        '    coding_cand:',
+        '      config:',
+        '        routing:',
+        '          destinations:',
+        '            - name: "new"',
+        '              pay_per_token_config:',
+        '                model: "models/system.ai.databricks-brand-new-model"',
+        '',
+      ].join('\n');
+
+      const curKit = `${sampleKitYaml({ extraServices: ['coding_cand'] })}model_labels:\n  coding_cand: "Current Candidate"\n`;
+      const tgtKit = `${sampleKitYaml({ extraServices: ['coding_cand'] })}model_labels:\n  coding_cand: "Earlier Candidate"\n`;
+      const curCfg = {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: { models: { model_services: ['cap_cat.cap_gateway.coding_default'] } },
+          },
+        ],
+      };
+      const tgtCfg = {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_cand'] },
+            },
+          },
+        ],
+      };
+      const runSql: SqlRunner = vi.fn<SqlRunner>((stmt) => {
+        const isTgt = stmt.includes(EARLIER_DIGEST);
+        if (stmt.includes('SELECT 1 FROM')) return Promise.resolve([['1']]);
+        if (stmt.includes('model_services_prod.yml')) return Promise.resolve([[isTgt ? overlayTgt : overlayCur]]);
+        if (stmt.includes('coding-agent-config.json'))
+          return Promise.resolve([[JSON.stringify(isTgt ? tgtCfg : curCfg)]]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[isTgt ? tgtKit : curKit]]);
+        if (stmt.includes('/kill-switch.json'))
+          return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+        return Promise.resolve([]);
+      });
+      const apiCall: ApiCall = vi.fn<ApiCall>((_m, p) => {
+        if (p === '/api/2.0/workspace/export') {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({
+                environment: 'prod',
+                release: RELEASE_SHA,
+                status: 'finished',
+                inputs_digest: CURRENT_DIGEST,
+              }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        return Promise.reject(new Error('nope'));
+      });
+
+      const prep = await prepareRollbackPartDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql,
+        changeId: 'chg-overlay-no-diff',
+        payload: { target_digest: EARLIER_DIGEST, part_kind: 'model_service', part_name: 'coding_cand' },
+      });
+
+      expect(prep.diffLines.some((d) => d.file.includes('model_services_'))).toBe(false);
+      expect(prep.diffLines.map((d) => `${d.file}:${d.path}`)).toEqual([
+        'kit.yaml:model_labels.coding_cand',
+        'coding-agent-config.json:enabled_agents[CODING_AGENT_CLAUDE_CODE].config.models.model_services',
+      ]);
+      expect(prep.warnings).toContain(MODEL_SERVICE_ROLLBACK_ROUTING_NOTE);
+    });
+
+    it('M14: TS agent-model NEW unapproved system.ai model refusal on rollback contains "introduces unapproved"', () => {
+      expect(() =>
+        validateRollbackAgentList({
+          agentsRaw: [
+            {
+              agent: 'CODING_AGENT_CLAUDE_CODE',
+              config: {
+                models: {
+                  model_services: ['cap_cat.cap_gateway.coding_default', 'system.ai.databricks-unapproved-model'],
+                },
+              },
+            },
+          ],
+          whereLabel: 'merged coding-agent-config.json',
+          currentCatalog: 'cap_cat',
+          currentGrantedServices: new Set(['coding_default']),
+          currentKilledServicesSet: new Set(),
+          allowedSystemAiRefs: new Set(),
+        })
+      ).toThrow(/introduces unapproved/);
+    });
+
+    describe('failed reads must render unknown', () => {
+      const cfgAll = cfgWith([SKILL, BETA_SKILL], [MCP]);
+
+      it('healthy reads render live / live / in_sync', async () => {
+        const h = makeProbeHarness({ sp: healthySp, cfg: cfgAll });
+        const r = rowsOf(await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts'));
+        expect(r.models.coding_default).toBe('live');
+        expect(r.mcp[MCP]).toBe('live');
+        expect(r.skills[SKILL]).toBe('in_sync');
+        expect(r.skills[BETA_SKILL]).toBe('in_sync');
+      });
+
+      for (const [label, err] of [
+        ['models list 403', DENIED],
+        ['models list 404', MISSING],
+        ['models list 500', GENERIC],
+      ] as Array<[string, () => Error]>) {
+        it(`${label}: every base model row is unknown`, async () => {
+          const h = makeProbeHarness({
+            sp: failOn(err, (_m, p) => p === '/api/2.1/unity-catalog/model-services'),
+            cfg: cfgAll,
+          });
+          const r = rowsOf(await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts'));
+          for (const s of ['coding_default', 'coding_fast', 'coding_codex', 'cap_assistant']) {
+            expect(r.models[s], s).toBe('unknown');
+          }
+        });
+      }
+
+      for (const [label, err, target] of [
+        ['per-service GET 500', GENERIC, '/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.coding_fast'],
+        ['per-service GET 403', DENIED, '/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.coding_fast'],
+        ['per-service GET 404', MISSING, '/api/2.1/unity-catalog/model-services/cap_cat.cap_gateway.coding_fast'],
+        [
+          'effective-permissions 403',
+          DENIED,
+          '/api/2.1/unity-catalog/effective-permissions/model_service/cap_cat.cap_gateway.coding_fast',
+        ],
+      ] as Array<[string, () => Error, string]>) {
+        it(`${label} on coding_fast: that row is unknown`, async () => {
+          const h = makeProbeHarness({
+            sp: failOn(err, (_m, p) => p === target),
+            cfg: cfgAll,
+          });
+          const r = rowsOf(await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts'));
+          expect(r.models.coding_fast).toBe('unknown');
+          expect(r.models.coding_default).toBe('live');
+        });
+      }
+
+      for (const [label, err] of [
+        ['mcp list 403', DENIED],
+        ['mcp list 404', MISSING],
+        ['mcp list 500', GENERIC],
+      ] as Array<[string, () => Error]>) {
+        it(`${label}: configured MCP is unknown`, async () => {
+          const h = makeProbeHarness({
+            sp: failOn(err, (_m, p) => p === '/api/2.1/unity-catalog/mcp-services'),
+            cfg: cfgAll,
+          });
+          const r = rowsOf(await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts'));
+          expect(r.mcp[MCP]).toBe('unknown');
+        });
+      }
+
+      it('system.ai MCP listing 403 when a system.ai MCP is configured: that FQN is unknown', async () => {
+        const sysMcp = 'system.ai.genie_one_mcp';
+        const h = makeProbeHarness({
+          sp: failOn(DENIED, (_m, p, q) => p === '/api/2.1/unity-catalog/mcp-services' && q?.catalog_name === 'system'),
+          cfg: cfgWith([], [MCP, sysMcp]),
+        });
+        const r = rowsOf(await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts'));
+        expect(r.mcp[sysMcp]).toBe('unknown');
+        expect(r.mcp[MCP]).toBe('live');
+      });
+
+      it('skills stable schema 403 only: stable skill unknown, beta skill stays in_sync', async () => {
+        const h = makeProbeHarness({
+          sp: failOn(
+            DENIED,
+            (_m, p, q) => p === '/api/2.1/unity-catalog/skills' && q?.schema_name === 'cap_skills_stable'
+          ),
+          cfg: cfgAll,
+        });
+        const r = rowsOf(await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts'));
+        expect(r.skills[SKILL]).toBe('unknown');
+        expect(r.skills[BETA_SKILL]).toBe('in_sync');
+      });
+
+      it('skills beta schema 404 only: beta skill unknown, stable stays in_sync', async () => {
+        const h = makeProbeHarness({
+          sp: failOn(
+            MISSING,
+            (_m, p, q) => p === '/api/2.1/unity-catalog/skills' && q?.schema_name === 'cap_skills_beta'
+          ),
+          cfg: cfgAll,
+        });
+        const r = rowsOf(await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts'));
+        expect(r.skills[BETA_SKILL]).toBe('unknown');
+        expect(r.skills[SKILL]).toBe('in_sync');
+      });
+
+      it('skills generic 500 on both schemas: all configured skills unknown', async () => {
+        const h = makeProbeHarness({
+          sp: failOn(GENERIC, (_m, p) => p === '/api/2.1/unity-catalog/skills'),
+          cfg: cfgAll,
+        });
+        const r = rowsOf(await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts'));
+        expect(r.skills[SKILL]).toBe('unknown');
+        expect(r.skills[BETA_SKILL]).toBe('unknown');
+      });
+
+      it('skills stable page 2 throws after page 1 succeeded: stable skill is unknown', async () => {
+        let calls = 0;
+        const h = makeProbeHarness({
+          sp: (m, p, q) => {
+            if (p === '/api/2.1/unity-catalog/skills' && q?.schema_name === 'cap_skills_stable') {
+              calls += 1;
+              if (calls === 1) {
+                return {
+                  skills: [{ name: 'release-notes-v1', full_name: SKILL, finalize_time: '2026-11-01T00:00:00Z' }],
+                  next_page_token: 'p2',
+                };
+              }
+              throw GENERIC();
+            }
+            return healthySp(m, p, q);
+          },
+          cfg: cfgAll,
+        });
+        const r = rowsOf(await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts'));
+        expect(r.skills[SKILL]).toBe('unknown');
+      });
+
+      it('model-services 403 on list: repo-only services never show config_only or live', async () => {
+        const h = makeProbeHarness({
+          sp: failOn(DENIED, (_m, p) => p === '/api/2.1/unity-catalog/model-services'),
+          cfg: cfgWith([], []),
+        });
+        const r = rowsOf(await h.invoke<PartsOverviewResponse>('GET', '/api/cc/parts'));
+        const vals = Object.values(r.models);
+        expect(vals.includes('config_only')).toBe(false);
+        expect(vals.includes('live')).toBe(false);
+      });
+    });
+
+    describe('Rule 204 fallback ack enforced at the server routes', () => {
+      const hdr = {
+        'content-type': 'application/json',
+        'x-cc-action': 'draft-quick-preview',
+        'x-forwarded-email': 'alice@example.com',
+      };
+      const confirmHdr = { ...hdr, 'x-cc-action': 'draft-quick-confirm' };
+      const body = {
+        kind: 'add_model_service',
+        changeId: 'chg-probe-ack',
+        serviceName: 'coding_candidate_fb',
+        primaryModel: 'system.ai.databricks-claude-sonnet-5-5',
+        fallbackModel: 'system.ai.databricks-claude-sonnet-5',
+      };
+
+      it('preview with fallback and NO ack is refused (400)', async () => {
+        const h = makeProbeHarness({ sp: healthySp, cfg: cfgWith([], []) });
+        const r = await h.invoke<{ error?: string; proposalToken?: string }>('POST', '/api/cc/draft/quick-preview', {
+          headers: hdr,
+          body,
+        });
+        expect(r.status).toBe(400);
+        expect(r.body.proposalToken).toBeUndefined();
+      });
+
+      for (const bad of ['true', 1, false]) {
+        it(`preview with fallback and non-boolean-true ack ${JSON.stringify(bad)} is refused (400)`, async () => {
+          const h = makeProbeHarness({ sp: healthySp, cfg: cfgWith([], []) });
+          const r = await h.invoke<{ error?: string }>('POST', '/api/cc/draft/quick-preview', {
+            headers: hdr,
+            body: { ...body, acknowledgedFallbackCompatibility: bad },
+          });
+          expect(r.status).toBe(400);
+        });
+      }
+
+      it('preview WITHOUT fallback needs no ack (200)', async () => {
+        const h = makeProbeHarness({ sp: healthySp, cfg: cfgWith([], []) });
+        const { fallbackModel: _omit, ...noFb } = body;
+        void _omit;
+        const r = await h.invoke<{ error?: string }>('POST', '/api/cc/draft/quick-preview', {
+          headers: hdr,
+          body: noFb,
+        });
+        expect(r.status).toBe(200);
+      });
+
+      it('confirm of a fallback proposal without strict-true ack is refused and token is preserved', async () => {
+        const h = makeProbeHarness({ sp: healthySp, cfg: cfgWith([], []) });
+        const prev = await h.invoke<{ proposalToken?: string }>('POST', '/api/cc/draft/quick-preview', {
+          headers: hdr,
+          body: { ...body, acknowledgedFallbackCompatibility: true },
+        });
+        expect(prev.status).toBe(200);
+        const token = prev.body.proposalToken as string;
+        for (const bad of [undefined, false, 'true', 1]) {
+          const c = await h.invoke<{ error?: string }>('POST', '/api/cc/draft/quick-confirm', {
+            headers: confirmHdr,
+            body: { proposalToken: token, ...(bad === undefined ? {} : { acknowledgedFallbackCompatibility: bad }) },
+          });
+          expect(c.status).toBe(400);
+        }
+        const ok = await h.invoke<{ error?: string }>('POST', '/api/cc/draft/quick-confirm', {
+          headers: confirmHdr,
+          body: { proposalToken: token, acknowledgedFallbackCompatibility: true },
+        });
+        expect(ok.status).not.toBe(400);
+      });
+    });
+
+    describe('CAP_ALLOW_EVAL_LAUNCH single source of truth', () => {
+      it('isEvalLaunchAllowed is true only when CAP_ALLOW_EVAL_LAUNCH === "true"', () => {
+        expect(isEvalLaunchAllowed({})).toBe(false);
+        expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: 'false' })).toBe(false);
+        expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: '1' })).toBe(false);
+        expect(isEvalLaunchAllowed({ CAP_ALLOW_EVAL_LAUNCH: 'true' })).toBe(true);
+      });
+
+      it('harnesses.allowEvalLaunch follows CAP_ALLOW_EVAL_LAUNCH and ignores kit.yaml when they disagree', async () => {
+        const hFalse = makeProbeHarness({
+          sp: healthySp,
+          cfg: cfgWith([], []),
+          kitYaml: sampleKitYaml({ allowEvalLaunch: 'true' }),
+          processEnv: { CAP_ALLOW_EVAL_LAUNCH: 'false' },
+        });
+        const rFalse = await hFalse.invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+        expect(rFalse.body.harnesses.allowEvalLaunch).toBe(false);
+
+        const hTrue = makeProbeHarness({
+          sp: healthySp,
+          cfg: cfgWith([], []),
+          kitYaml: sampleKitYaml({ allowEvalLaunch: 'false' }),
+          processEnv: { CAP_ALLOW_EVAL_LAUNCH: 'true' },
+        });
+        const rTrue = await hTrue.invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+        expect(rTrue.body.harnesses.allowEvalLaunch).toBe(true);
+      });
+    });
+
+    describe('SYSTEM_AI_MODEL_FQN_RE alignment with DIRECT_SYSTEM_AI_MODEL_RE', () => {
+      it('shares the exact regex and refuses system.ai..bad, leading punctuation, and >128-char names', () => {
+        expect(SYSTEM_AI_MODEL_FQN_RE).toBe(DIRECT_SYSTEM_AI_MODEL_RE);
+        expect(SYSTEM_AI_MODEL_FQN_RE.test('system.ai.databricks-claude-sonnet-5-5')).toBe(true);
+        expect(SYSTEM_AI_MODEL_FQN_RE.test('system.ai..bad')).toBe(false);
+        expect(SYSTEM_AI_MODEL_FQN_RE.test('system.ai.-bad')).toBe(false);
+        expect(SYSTEM_AI_MODEL_FQN_RE.test('system.ai._bad')).toBe(false);
+        expect(SYSTEM_AI_MODEL_FQN_RE.test(`system.ai.${'a'.repeat(128)}`)).toBe(true);
+        expect(SYSTEM_AI_MODEL_FQN_RE.test(`system.ai.${'a'.repeat(129)}`)).toBe(false);
+      });
     });
   });
 });

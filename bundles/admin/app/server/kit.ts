@@ -5,6 +5,10 @@ export type { AgentView, BundleView, ConfigView, KitEnv, ServiceView };
 
 export const KIT_BUNDLES = ['cap-core', 'cap-admin', 'cap-telemetry', 'cap-evals'] as const;
 
+export function isEvalLaunchAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.CAP_ALLOW_EVAL_LAUNCH === 'true';
+}
+
 export function kitEnv(env: NodeJS.ProcessEnv = process.env): KitEnv {
   const host = env.DATABRICKS_HOST ?? '';
   return {

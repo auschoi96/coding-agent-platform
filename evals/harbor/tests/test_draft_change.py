@@ -3170,6 +3170,27 @@ def test_rollback_part_killed_service_direct_noop_and_new_only_system_ai(tmp_pat
             allowed_system_ai_refs=frozenset(),
         )
 
+    # M13: smart_defaults introducing a NEW unapproved system.ai.* model on rollback is refused!
+    unapproved_smart_cfg = json.loads(_default_realistic_coding_agent_config())
+    unapproved_smart_cfg["smart_defaults"] = {
+        "tiers": [{"tier": "default", "recommended_model": "system.ai.databricks-unapproved-tier"}]
+    }
+    with pytest.raises(ValueError, match="introduces unapproved direct system.ai model"):
+        draft_change._validate_merged_rollback_tree(
+            edited=env_dirs["installed_dir"],
+            env=ENV,
+            old_kit=kit_doc,
+            new_kit=kit_doc,
+            new_ks=ks_doc,
+            new_cfg=unapproved_smart_cfg,
+            new_client=client_doc,
+            defined_services=defined_svcs,
+            release_paths=rel_paths,
+            new_tree_paths=set(),
+            rel_changes=rel_changes,
+            allowed_system_ai_refs=frozenset(),
+        )
+
     malformed_sysai_cfg = json.loads(_default_realistic_coding_agent_config())
     malformed_sysai_cfg["enabled_agents"][0]["config"]["models"]["model_services"].append("system.ai..bad")
     with pytest.raises(ValueError, match="not a valid system.ai.<model> FQN"):
@@ -3326,3 +3347,109 @@ def test_rollback_part_spark_approvals_read_path_and_unicode_guard(
             approvals_table=approvals_tbl,
             approved_digests=None,
         )
+
+
+def test_rollback_part_skills_family_c_unicode_scan(tmp_path: Path) -> None:
+    """Blocking #2: rolled-back SKILL.md is scanned with Family C's two-tier Unicode rule (Tag refused, ZWJ allowed)."""
+    env_dirs = _setup_inputs_env(tmp_path)
+    inputs_vol = env_dirs["inputs_volume"]
+
+    cur_cfg = json.loads(_default_realistic_coding_agent_config())
+    cur_cfg["skills"] = {"names": ["test_cat.cap_skills_stable.my-skill-v2"]}
+    _, cur_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(cur_cfg, indent=2) + "\n",
+    )
+
+    hist_cfg = json.loads(_default_realistic_coding_agent_config())
+    hist_cfg["skills"] = {"names": ["test_cat.cap_skills_stable.my-skill-v1"]}
+
+    # 1. Historical SKILL.md with Unicode Tag character (U+E0041) -> REFUSED before writing!
+    tag_skill_md = "---\nname: my-skill\ndescription: Clean description\n---\nBody with tag \U000e0041 char.\n"
+    _, bad_tag_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(hist_cfg, indent=2) + "\n",
+        extra_files={"skills/my-skill/v1/my-skill/SKILL.md": tag_skill_md.encode("utf-8")},
+    )
+    with pytest.raises(ValueError, match="forbidden invisible or control character U\\+E0041"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-skill-tag-refused",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_digest,
+            edits_json=json.dumps({
+                "target_digest": bad_tag_digest,
+                "part_kind": "skills",
+                "part_name": "my-skill",
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approved_digests={cur_digest, bad_tag_digest},
+        )
+    assert not (env_dirs["changes_volume"] / "rb-skill-tag-refused").exists()
+
+    # 2. Historical SKILL.md with ZWJ (U+200D) -> ALLOWED!
+    zwj_skill_md = "---\nname: my-skill\ndescription: Multilingual & emoji \U0001f468\u200d\U0001f4bb\n---\nBody with ZWJ \u200d allowed.\n"
+    _, ok_zwj_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(hist_cfg, indent=2) + "\n",
+        extra_files={"skills/my-skill/v1/my-skill/SKILL.md": zwj_skill_md.encode("utf-8")},
+    )
+    res_zwj = draft_change.draft_change(
+        action="rollback_part",
+        env=ENV,
+        change_id="rb-skill-zwj-allowed",
+        base_release=env_dirs["base_release"],
+        installed_digest=cur_digest,
+        edits_json=json.dumps({
+            "target_digest": ok_zwj_digest,
+            "part_kind": "skills",
+            "part_name": "my-skill",
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=inputs_vol,
+        changes_volume=env_dirs["changes_volume"],
+        approved_digests={cur_digest, ok_zwj_digest},
+    )
+    assert res_zwj["ok"] is True
+    assert "add skills/my-skill/v1/my-skill/SKILL.md" in res_zwj["files"]
+
+
+def test_rollback_part_model_service_ignores_overlay_routing(tmp_path: Path) -> None:
+    """Blocking #1: Python model_service rollback restores kit.yaml/coding-agent-config/kill-switch, NOT overlay routing."""
+    env_dirs = _setup_inputs_env(tmp_path)
+    inputs_vol = env_dirs["inputs_volume"]
+
+    cur_kit = _default_realistic_kit_yaml().replace('coding_default: "Coding default"', 'coding_default: "Cur Label"')
+    _, cur_digest = _write_snapshot_dir(
+        inputs_vol,
+        kit_yaml=cur_kit,
+    )
+
+    hist_kit = _default_realistic_kit_yaml().replace('coding_default: "Coding default"', 'coding_default: "Old Label"')
+    _, hist_digest = _write_snapshot_dir(
+        inputs_vol,
+        kit_yaml=hist_kit,
+    )
+
+    res = draft_change.draft_change(
+        action="rollback_part",
+        env=ENV,
+        change_id="rb-msvc-no-overlay",
+        base_release=env_dirs["base_release"],
+        installed_digest=cur_digest,
+        edits_json=json.dumps({
+            "target_digest": hist_digest,
+            "part_kind": "model_service",
+            "part_name": "coding_default",
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=inputs_vol,
+        changes_volume=env_dirs["changes_volume"],
+        approved_digests={cur_digest, hist_digest},
+    )
+    assert res["ok"] is True
+    assert not any("model_services" in f for f in res["files"])
+    assert f"modify config/{ENV}/kit.yaml" in res["files"]

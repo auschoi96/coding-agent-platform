@@ -63,6 +63,9 @@ SKILL_SHORT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SKILL_FQN_SUFFIX_RE = re.compile(r"^([a-z0-9][a-z0-9._-]*)-(v[0-9]+)$")
 DIRECT_SYSTEM_AI_MODEL_RE = re.compile(r"^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+MAX_SKILL_FILE_BYTES = 262144  # 256 KiB per skill text file
+MAX_SKILL_DESCRIPTION_CHARS = 512
+SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 
 def find_forbidden_config_unicode(value: str) -> str | None:
@@ -82,6 +85,154 @@ def find_forbidden_config_unicode(value: str) -> str | None:
 
 def _has_forbidden_config_chars(value: str) -> bool:
     return find_forbidden_config_unicode(value) is not None
+
+
+def _is_variation_selector(cp: int) -> bool:
+    return (
+        0xFE00 <= cp <= 0xFE0F
+        or 0xE0100 <= cp <= 0xE01EF
+        or 0x180B <= cp <= 0x180D
+        or cp == 0x180F
+    )
+
+
+def _find_forbidden_skill_char(text: str, *, allow_newlines_and_tabs: bool = True) -> tuple[str, int] | None:
+    """Return `(U+XXXX, 1_based_line)` for the first forbidden control/invisible/PUA char, or `None`.
+
+    Two-tier skill-text invisible-character rule:
+    - REFUSE: Unicode Tag characters (U+E0000..U+E007F), bidi embedding/override/isolate controls
+      (U+202A..U+202E, U+2066..U+2069), Private-Use (Co) across all planes (U+E000..U+F8FF,
+      U+F0000..U+FFFFD, U+100000..U+10FFFD), C0 (except tab/LF when allowed), DEL (U+007F),
+      C1 (U+0080..U+009F, incl. NEL U+0085), U+2028, U+2029, BOM (U+FEFF), and variation-selector
+      runs (>= 2 consecutive or > 4 per line across U+FE00..U+FE0F, U+E0100..U+E01EF,
+      U+180B..U+180D, U+180F).
+    - ALLOW: Other Cf/default-ignorable characters (ZWJ U+200D, ZWNJ U+200C, LRM U+200E, RLM U+200F,
+      ZWSP U+200B, word joiner U+2060, soft hyphen U+00AD, single VS16 U+FE0F, CGJ U+034F, Hangul
+      fillers U+3164/U+FFA0) needed for multilingual text & standard emoji.
+    """
+    line = 1
+    consecutive_vs = 0
+    line_vs_count = 0
+    for ch in text:
+        cp = ord(ch)
+        if cp == 0x0A:
+            if not allow_newlines_and_tabs:
+                return f"U+{cp:04X}", line
+            line += 1
+            consecutive_vs = 0
+            line_vs_count = 0
+            continue
+        if cp == 0x09 and allow_newlines_and_tabs:
+            consecutive_vs = 0
+            continue
+        if (
+            cp <= 0x001F
+            or cp == 0x007F
+            or 0x0080 <= cp <= 0x009F
+            or cp in (0x2028, 0x2029, 0xFEFF)
+            or 0x202A <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069
+            or 0xE0000 <= cp <= 0xE007F
+            or 0xE000 <= cp <= 0xF8FF
+            or 0xF0000 <= cp <= 0xFFFFD
+            or 0x100000 <= cp <= 0x10FFFD
+        ):
+            return f"U+{cp:04X}", line
+        if _is_variation_selector(cp):
+            consecutive_vs += 1
+            line_vs_count += 1
+            if consecutive_vs >= 2 or line_vs_count > 4:
+                return f"U+{cp:04X}", line
+        else:
+            consecutive_vs = 0
+    return None
+
+
+def _decode_strict_utf8_skill_bytes(raw_bytes: bytes, label: str) -> str:
+    """Decode `raw_bytes` as strict UTF-8 text, refusing binary NUL, non-UTF-8, controls, tag/bidi/PUA chars."""
+    if len(raw_bytes) == 0:
+        raise ValueError(f"invalid {label}: skill overlay file cannot be empty")
+    if len(raw_bytes) > MAX_SKILL_FILE_BYTES:
+        raise ValueError(
+            f"invalid {label}: file size ({len(raw_bytes)} bytes) exceeds maximum allowed size of {MAX_SKILL_FILE_BYTES} bytes"
+        )
+    if b"\x00" in raw_bytes:
+        raise ValueError(f"invalid {label}: binary NUL bytes are forbidden in skill overlay files")
+    try:
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"invalid {label}: binary or non-UTF-8 content is forbidden in skill overlay files ({exc})"
+        ) from None
+    bad_char = _find_forbidden_skill_char(text, allow_newlines_and_tabs=True)
+    if bad_char is not None:
+        codepoint, line_num = bad_char
+        raise ValueError(
+            f"invalid {label}: forbidden invisible or control character {codepoint} on line {line_num}"
+        )
+    if not text.strip():
+        raise ValueError(f"invalid {label}: skill overlay file cannot be whitespace-only")
+    return text
+
+
+def validate_skill_markdown_bytes(
+    raw_bytes: bytes,
+    *,
+    expected_skill_name: str | None = None,
+) -> dict[str, str]:
+    """Validate an uploaded `SKILL.md` file's UTF-8 bytes, plain-YAML frontmatter (`name`, `description`), and body."""
+    text = _decode_strict_utf8_skill_bytes(raw_bytes, "SKILL.md")
+    if not text.startswith("---\n"):
+        raise ValueError("invalid SKILL.md: must start with '---\\n' YAML frontmatter")
+    close_idx = text.find("\n---\n", 4)
+    if close_idx == -1:
+        raise ValueError("invalid SKILL.md: missing closing '\\n---\\n' frontmatter delimiter before markdown body")
+    frontmatter_text = text[4:close_idx + 1]
+    body_text = text[close_idx + 5:]
+    if not body_text.strip():
+        raise ValueError("invalid SKILL.md: markdown body after frontmatter cannot be empty")
+
+    _ensure_harbor_path()
+    import yaml
+    from cap_harbor import plain_yaml
+
+    if problems := plain_yaml.problems(frontmatter_text):
+        raise ValueError(f"invalid SKILL.md frontmatter (not plain YAML): {'; '.join(problems)}")
+    fm_doc = yaml.safe_load(frontmatter_text)
+    if _type_tag(fm_doc) != "dict":
+        raise ValueError("invalid SKILL.md frontmatter: expected YAML mapping")
+    allowed_fm = {"name", "description"}
+    if missing := sorted(allowed_fm - set(fm_doc)):
+        raise ValueError(f"invalid SKILL.md frontmatter: missing required field(s): {', '.join(missing)}")
+    if extra := sorted(set(fm_doc) - allowed_fm):
+        raise ValueError(f"invalid SKILL.md frontmatter: unknown field(s): {', '.join(extra)}")
+
+    fm_name = fm_doc["name"]
+    if _type_tag(fm_name) != "str":
+        raise ValueError(f"invalid SKILL.md frontmatter name: expected string, got {_type_tag(fm_name)}")
+    _check_regex(SKILL_NAME_RE, fm_name, "SKILL.md frontmatter name")
+    if expected_skill_name is not None and fm_name != expected_skill_name:
+        raise ValueError(
+            f"SKILL.md frontmatter name {fm_name!r} does not match skill_name {expected_skill_name!r}"
+        )
+
+    fm_desc = fm_doc["description"]
+    if _type_tag(fm_desc) != "str":
+        raise ValueError(f"invalid SKILL.md frontmatter description: expected string, got {_type_tag(fm_desc)}")
+    bad_desc_char = _find_forbidden_skill_char(fm_desc, allow_newlines_and_tabs=False)
+    if bad_desc_char is not None:
+        codepoint, line_num = bad_desc_char
+        raise ValueError(
+            f"invalid SKILL.md frontmatter description: forbidden invisible or control character {codepoint} on line {line_num}"
+        )
+    if len(fm_desc) > MAX_SKILL_DESCRIPTION_CHARS:
+        raise ValueError(
+            f"invalid SKILL.md frontmatter description: length {len(fm_desc)} exceeds maximum of "
+            f"{MAX_SKILL_DESCRIPTION_CHARS} characters"
+        )
+    if not fm_desc.strip():
+        raise ValueError("invalid SKILL.md frontmatter description: cannot be empty")
+    return {"name": fm_name, "description": fm_desc}
 
 
 def _reject_forbidden_config_unicode_recursive(obj: Any, where: str) -> None:
@@ -2338,10 +2489,18 @@ def _run_rollback_part(
             # Copy any missing immutable skill version files from target_dir (never deleting newer v<K> folders).
             for rel_path in sorted(target_tree):
                 if rel_path.startswith(skill_prefix):
+                    src_file = target_dir / rel_path
+                    if src_file.is_symlink():
+                        raise ValueError(f"invalid skill rollback file {rel_path!r}: symlinks are forbidden")
+                    raw_bytes = src_file.read_bytes()
+                    if Path(rel_path).name == "SKILL.md":
+                        validate_skill_markdown_bytes(raw_bytes)
+                    else:
+                        _decode_strict_utf8_skill_bytes(raw_bytes, rel_path)
                     dst_file = edited / rel_path
                     if not dst_file.exists():
                         dst_file.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(target_dir / rel_path, dst_file)
+                        shutil.copyfile(src_file, dst_file)
 
         elif part_kind == "coding_agent_config":
             if part_name:

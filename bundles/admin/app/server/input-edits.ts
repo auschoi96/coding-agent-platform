@@ -2353,7 +2353,7 @@ export function buildAddModelServiceOps(
 
 // ---- rollback_part validation & NEW-only system.ai.* parity (matching draft_change.py) ----
 
-export const DIRECT_SYSTEM_AI_MODEL_RE = /^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+export const DIRECT_SYSTEM_AI_MODEL_RE = SYSTEM_AI_MODEL_FQN_RE;
 
 const ROLLBACK_PART_KIND_SET: ReadonlySet<string> = new Set<string>(ROLLBACK_PART_KINDS);
 const SKILL_PART_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
