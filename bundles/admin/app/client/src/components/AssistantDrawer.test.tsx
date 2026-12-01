@@ -1,10 +1,10 @@
-import { escapeInvisibleChars as _escapeInvisibleCharsCf } from '../lib/assistant';
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
 import { KIT_YAML_COMMENTS_DROP_NOTICE } from '../../../shared/assistant-types';
+import { escapeInvisibleChars, formatDiffValue } from '../lib/assistant';
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'textarea' | 'hr') => {
@@ -229,6 +229,43 @@ describe('DraftProposalCard (server-rendered diff table, comment-drop notice, an
 
 describe('escapeInvisibleChars Cf coverage (U+FFF9)', () => {
   it('escapes Cf characters outside Default_Ignorable_Code_Point such as U+FFF9', () => {
-    expect(_escapeInvisibleCharsCf('Ruby\ufff9text')).toBe('Ruby<U+FFF9>text');
+    expect(escapeInvisibleChars('Ruby\ufff9text')).toBe('Ruby<U+FFF9>text');
+  });
+});
+
+describe('Family B v4 card pins (U5, U6, U7, B8)', () => {
+  it('U5 + U6/U7: escapes Hangul filler U+3164 and invisible chars in formatDiffValue and rendered diff rows', () => {
+    expect(escapeInvisibleChars('a\u3164b')).toBe('a<U+3164>b');
+    expect(formatDiffValue('val\u202e\u3164\ufff9', 'new')).toContain('<U+202E><U+3164><U+FFF9>');
+    const html = renderCard({
+      proposalToken: 'tok-v4',
+      action: 'edit_coding_agent_config',
+      displayAction: 'remove_mcp_server',
+      changeId: 'kill-mcp-v4',
+      summary: 'MCP kill test',
+      touchesAccess: false,
+      isSafetyControl: true,
+      warnings: ['Plain warning with zero invisible chars.'],
+      params: { changeId: 'kill-mcp-v4', fqn: 'system.ai.genie_one_mcp' },
+      installedDigest: 'a'.repeat(64),
+      baseRelease: 'b'.repeat(64),
+      diffLines: [
+        {
+          file: 'coding-agent-config.json',
+          path: 'http_headers.X-Test',
+          op: 'set',
+          oldValue: 'old\u202e',
+          newValue: 'new\u3164\ufff9',
+          accessImpact: false,
+        },
+      ],
+      expiresAt: '2026-12-01T09:00:00Z',
+    });
+    // B8: red destructive border for isSafetyControl
+    expect(html).toContain('border-destructive');
+    // U6/U7: invisible chars inside diffLines (NOT warning text) are visibly escaped
+    expect(html).toContain('&lt;U+202E&gt;');
+    expect(html).toContain('&lt;U+3164&gt;');
+    expect(html).toContain('&lt;U+FFF9&gt;');
   });
 });

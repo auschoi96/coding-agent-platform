@@ -2030,3 +2030,119 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
     });
   });
 });
+
+import {
+  MCP_ADD_WARNINGS as _MCP_ADD_WARNINGS_V4,
+  MCP_KILL_MDM_CAVEAT as _MCP_KILL_MDM_CAVEAT_V4,
+} from '../shared/assistant-types';
+import {
+  listMcpServicesObo as _listMcpV4,
+  prepareAddMcpServerDraft as _prepAddMcpV4,
+  prepareSetHarnessesDraft as _prepEnableV4,
+  prepareRemoveMcpServerDraft as _prepRemoveMcpV4,
+} from './draft';
+
+describe('Family B v4 review pins (K1, B15, B16, P2)', () => {
+  const baseInstalledCfg = {
+    default_agent: 'CODING_AGENT_CODEX',
+    enabled_agents: [
+      {
+        agent: 'CODING_AGENT_CODEX',
+        config: {
+          models: { model_services: ['cat.cap_gateway.coding_codex'] },
+          default_models: { default_model: 'cat.cap_gateway.coding_codex' },
+        },
+      },
+    ],
+    mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+  };
+  const makeSql = () => (stmt: string) => {
+    if (stmt.includes('kit.yaml')) return Promise.resolve([['catalog: cat\n']]);
+    if (stmt.includes('coding-agent-config.json')) return Promise.resolve([[JSON.stringify(baseInstalledCfg)]]);
+    if (stmt.includes('kill-switch.json')) return Promise.resolve([['{"disabled_services":[]}\n']]);
+    if (stmt.includes('current_user')) return Promise.resolve([['alice@example.com']]);
+    return Promise.resolve([]);
+  };
+  const makeApi = () => (_m: string, apiPath: string) => {
+    if (apiPath === '/api/2.0/workspace/export') {
+      return Promise.resolve({
+        content: Buffer.from(
+          JSON.stringify({ release: 'b'.repeat(64), status: 'applied', inputs_digest: 'a'.repeat(64) }),
+          'utf8'
+        ).toString('base64'),
+      });
+    }
+    return Promise.resolve({});
+  };
+
+  it('K1: MCP kill draft carries MDM rebuild caveat warning', async () => {
+    const prepared = await _prepRemoveMcpV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      changeId: 'kill-mcp-k1',
+      fqn: 'system.ai.genie_one_mcp',
+    });
+    expect(prepared.isSafetyControl).toBe(true);
+    expect(prepared.warnings).toContain(_MCP_KILL_MDM_CAVEAT_V4);
+  });
+
+  it('B16: MCP add draft warnings equal exact MCP_ADD_WARNINGS (including final period)', async () => {
+    const prepared = await _prepAddMcpV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      changeId: 'add-mcp-b16',
+      fqn: 'cat.cap_mcp.docs_server',
+    });
+    expect(prepared.warnings).toEqual([
+      'MCP server: cat.cap_mcp.docs_server (Codex requirements.toml form: cat-cap_mcp-docs_server).',
+      ..._MCP_ADD_WARNINGS_V4,
+    ]);
+    expect(_MCP_ADD_WARNINGS_V4[_MCP_ADD_WARNINGS_V4.length - 1].endsWith('.')).toBe(true);
+  });
+
+  it('B15: enabling Claude Code harness defaults to cat.cap_gateway.coding_default', async () => {
+    const prepared = await _prepEnableV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      changeId: 'enable-claude-b15',
+      enableAgents: ['CODING_AGENT_CLAUDE_CODE'],
+    });
+    const parsed = JSON.parse(prepared.editsJson) as {
+      ops: Array<{ op: string; agent?: string; models?: string[]; default_models?: Record<string, string> }>;
+    };
+    const op = parsed.ops.find((o) => o.op === 'enable_agent');
+    expect(op?.agent).toBe('CODING_AGENT_CLAUDE_CODE');
+    expect(op?.models).toEqual(['cat.cap_gateway.coding_default']);
+  });
+
+  it('P2: listMcpServicesObo stops at 20 pages on an endless next_page_token and reports truncation', async () => {
+    let spCalls = 0;
+    const out = await _listMcpV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      spApiCall: () => {
+        spCalls += 1;
+        return Promise.resolve({
+          mcp_services: [{ name: `cat.cap_mcp.srv_${spCalls}` }],
+          next_page_token: `tok-${spCalls + 1}`,
+        });
+      },
+    });
+    expect(spCalls).toBe(20);
+    expect(out.services).toHaveLength(20);
+    expect(out.truncated).toBe(true);
+    expect(out.warning).toContain('20 pages');
+  });
+});

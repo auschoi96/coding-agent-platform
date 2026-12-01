@@ -9,6 +9,7 @@ import {
   EDIT_CODING_AGENT_CONFIG_OPS,
   HARNESS_SETTING_KEYS,
   KIT_DEFAULT_MODEL_SERVICES,
+  MAX_MCP_SERVER_FQN_LEN,
 } from './input-edits';
 
 const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..');
@@ -72,6 +73,13 @@ describe('Python-to-TS source parity for coding-agent-config & draft_change.py',
   it('matches HARNESS_SETTING_KEYS from draft_change.py 100%', () => {
     const pySet = extractPythonFrozenset(pyDraftSource, 'HARNESS_SETTING_KEYS');
     expect(new Set(HARNESS_SETTING_KEYS)).toEqual(pySet);
+  });
+
+  it('matches MAX_MCP_SERVER_FQN_LEN (255) in coding_agent_config.py 100%', () => {
+    const m = pyCacSource.match(/^MAX_MCP_SERVER_FQN_LEN\s*=\s*(\d+)/m);
+    expect(m).not.toBeNull();
+    expect(MAX_MCP_SERVER_FQN_LEN).toBe(Number(m![1]));
+    expect(MAX_MCP_SERVER_FQN_LEN).toBe(255);
   });
 
   it('matches all 14 edit_coding_agent_config op names in draft_change.py 100%', () => {

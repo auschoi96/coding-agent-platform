@@ -947,3 +947,66 @@ describe('applyEditCodingAgentConfigAndDiff (Family B)', () => {
     expect(freshRes.diffLines[0].path).toBe('enabled_agents[CODING_AGENT_CLAUDE_CODE].config.tracing');
   });
 });
+
+import { readFileSync as _readFixtureSync } from 'node:fs';
+import { resolve as _resolveFixturePath } from 'node:path';
+import { applyEditCodingAgentConfigAndDiff as _applyCacDiff32 } from './input-edits';
+
+describe('shared 32-case config invisible-Unicode parity fixture (Family A/B v4)', () => {
+  it('matches Python coding_agent_config.py and draft_change.py on all 32 pre-Unicode-13 cases', () => {
+    const fixturePath = _resolveFixturePath(
+      process.cwd(),
+      '../../../evals/harbor/tests/fixtures/config-invisible-unicode-cases.json'
+    );
+    const data = JSON.parse(_readFixtureSync(fixturePath, 'utf8')) as {
+      allowed: Array<{ id: string; value: string }>;
+      refused: Array<{ id: string; value: string; codepoint: string }>;
+    };
+    expect(data.allowed.length + data.refused.length).toBe(32);
+    const snap = {
+      installedDigest: 'a'.repeat(64),
+      baseRelease: 'b'.repeat(64),
+      kitDoc: { catalog: 'cat', terraform: { extra_model_services: [] } },
+      kitYamlRaw: 'catalog: cat\n',
+      killSwitchDoc: { disabled_services: [] },
+      killSwitchRaw: '{"disabled_services":[]}\n',
+      codingAgentConfigDoc: {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cat.cap_gateway.coding_default'] },
+              default_models: { default_model: 'cat.cap_gateway.coding_default' },
+            },
+          },
+        ],
+      },
+      codingAgentConfigRaw: '{}',
+    };
+    for (const c of data.allowed) {
+      expect(() =>
+        _applyCacDiff32(snap, [
+          {
+            op: 'set_harness_setting',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            key: 'http_headers',
+            value: { 'X-Test': c.value },
+          },
+        ])
+      ).not.toThrow();
+    }
+    for (const c of data.refused) {
+      expect(() =>
+        _applyCacDiff32(snap, [
+          {
+            op: 'set_harness_setting',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            key: 'http_headers',
+            value: { 'X-Test': c.value },
+          },
+        ])
+      ).toThrow();
+    }
+  });
+});

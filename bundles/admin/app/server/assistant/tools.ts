@@ -1590,10 +1590,10 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 
   const proposeDraftAddMcpServer = tool(
     'propose_draft_add_mcp_server',
-    'Propose drafting a change set that adds an MCP server (<catalog>.<schema>.<name>) to coding-agent-config.json (requires human click-to-confirm). Confirm card displays the dashed Codex requirements.toml form, all 3 MCP warnings, and Codex allowlist honesty.',
+    'Propose drafting a change set that adds an MCP server (<catalog>.<schema>.<name>) to coding-agent-config.json (requires human click-to-confirm). Confirm card displays the dashed Codex requirements.toml form, all 3 MCP warnings, and the MDM rebuild caveat.',
     {
       changeId: z.string().min(1).max(64),
-      fqn: z.string().min(1).max(256),
+      fqn: z.string().min(1).max(255),
       note: z.string().max(500).optional(),
     },
     async (args) => {
@@ -1641,7 +1641,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     'MCP kill: propose drafting a high-priority safety-control change set that removes an MCP server (<catalog>.<schema>.<name>) from every developer coding agent in coding-agent-config.json (requires human click-to-confirm on RED safety card).',
     {
       changeId: z.string().min(1).max(64),
-      fqn: z.string().min(1).max(256),
+      fqn: z.string().min(1).max(255),
       note: z.string().max(500).optional(),
     },
     async (args) => {

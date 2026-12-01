@@ -55,6 +55,7 @@ import {
   HARNESS_SETTING_UNTESTED_WARNING,
   HARNESS_TRACING_METASTORE_WARNING,
   MCP_ADD_WARNINGS,
+  MCP_KILL_MDM_CAVEAT,
   SMART_DEFAULTS_ACCOUNT_ADMIN_WARNING,
   type AssistantDraftAction,
   type InputEditDiffLine,
@@ -1037,6 +1038,7 @@ export async function prepareRemoveMcpServerDraft(opts: {
     summary: `MCP kill: remove ${fqn} from every developer's agent config in change set '${String(opts.changeId)}'`,
     warnings: [
       `MCP kill: remove ${fqn} from every developer's agent config. Without MDM, the updater runs ug configure within 15 minutes; allowlists wait for each developer's sudo.`,
+      MCP_KILL_MDM_CAVEAT,
     ],
   });
 }
@@ -1171,7 +1173,7 @@ export async function listMcpServicesObo(opts: {
   runSql: SqlRunner;
   spApiCall: ApiCall;
   parent?: string;
-}): Promise<{ services: McpServiceSummary[] }> {
+}): Promise<{ services: McpServiceSummary[]; truncated?: boolean; warning?: string }> {
   const query: Record<string, string> | undefined =
     opts.parent && opts.parent.trim()
       ? (() => {
@@ -1218,6 +1220,7 @@ export async function listMcpServicesObo(opts: {
   const services: McpServiceSummary[] = [];
   const seenNames = new Set<string>();
   let pageToken: string | undefined;
+  let truncated = false;
 
   for (let page = 0; page < MAX_MCP_PAGES; page++) {
     const pageQuery: Record<string, string> | undefined =
@@ -1259,7 +1262,18 @@ export async function listMcpServicesObo(opts: {
         ? raw.next_page_token.trim()
         : '';
     if (!nextToken) break;
+    if (page === MAX_MCP_PAGES - 1) {
+      truncated = true;
+      break;
+    }
     pageToken = nextToken;
+  }
+  if (truncated) {
+    return {
+      services,
+      truncated: true,
+      warning: `MCP service list stopped after ${MAX_MCP_PAGES} pages; additional services may exist.`,
+    };
   }
   return { services };
 }

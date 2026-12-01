@@ -7,6 +7,7 @@ import {
   HARNESS_TRACING_METASTORE_WARNING,
   MCP_ADD_MDM_CAVEAT,
   MCP_ADD_WARNINGS,
+  MCP_KILL_MDM_CAVEAT,
   type PendingDraftProposal,
 } from '../../../shared/assistant-types';
 
@@ -238,5 +239,47 @@ describe('QuickEditDraftDialog', () => {
     ).replace(/&#x27;|&#39;/g, "'");
     expect(settingsHtml).toContain(HARNESS_SETTING_UNTESTED_WARNING);
     expect(settingsHtml).toContain(HARNESS_TRACING_METASTORE_WARNING);
+  });
+});
+
+describe('Family B v4 dialog pins (K1, U9)', () => {
+  it('K1 + U9: renders MCP kill MDM caveat in form alert and escapes invisible chars in dialog warnings', () => {
+    const htmlKill = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{ kind: 'remove_mcp_server', mcpFqn: 'system.ai.genie_one_mcp' }}
+        />
+      </MemoryRouter>
+    )
+      .replace(/&#x27;|&#39;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>');
+    expect(htmlKill).toContain(MCP_KILL_MDM_CAVEAT);
+
+    const warnHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{ kind: 'remove_mcp_server', mcpFqn: 'system.ai.genie_one_mcp' }}
+          initialProposal={{
+            proposalToken: 'tok.kill.u9',
+            action: 'edit_coding_agent_config',
+            displayAction: 'remove_mcp_server',
+            changeId: 'chg-kill-u9',
+            summary: 'MCP kill test',
+            touchesAccess: false,
+            isSafetyControl: true,
+            warnings: ['Hidden\u202e\u3164\ufff9warning'],
+            params: { changeId: 'chg-kill-u9', fqn: 'system.ai.genie_one_mcp' },
+            expiresAt: '2026-12-01T09:00:00Z',
+          }}
+        />
+      </MemoryRouter>
+    );
+    expect(warnHtml).toContain('border-destructive');
+    expect(warnHtml).toContain('Hidden&lt;U+202E&gt;&lt;U+3164&gt;&lt;U+FFF9&gt;warning');
   });
 });

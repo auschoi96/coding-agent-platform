@@ -30,6 +30,7 @@ import {
   HARNESS_SETTING_UNTESTED_WARNING,
   HARNESS_TRACING_METASTORE_WARNING,
   MCP_ADD_WARNINGS,
+  MCP_KILL_MDM_CAVEAT,
   type PendingDraftProposal,
 } from '../../../shared/assistant-types';
 
@@ -831,7 +832,7 @@ export function QuickEditDraftDialog({
                   <ShieldAlert className="size-4" />
                   <AlertTitle className="text-xs font-semibold">MCP kill (high-priority safety control)</AlertTitle>
                   <AlertDescription className="text-[11px]">
-                    Removes this MCP server from every developer&apos;s coding agent config.
+                    Removes this MCP server from every developer&apos;s coding agent config. {MCP_KILL_MDM_CAVEAT}
                   </AlertDescription>
                 </Alert>
                 {context?.mcpServers && context.mcpServers.length > 0 ? (
