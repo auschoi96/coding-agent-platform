@@ -1358,8 +1358,11 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(deniedRes.status).toBe(200);
     expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).toContain('READ_VOLUME');
     expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).toContain('example_cat.cap_ops.inputs');
-    expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).toMatch(
-      /already in the approvers group on an older install.*bootstrap notebook.*upgrade/i
+    expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).toContain(
+      "If your install predates this release, a workspace admin runs the notebook's upgrade once."
+    );
+    expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).not.toMatch(
+      /already in the approvers group/i
     );
     expect((deniedRes.json as { pricesWarning: string | null }).pricesWarning).not.toMatch(
       /Release [A-Z]\b|\bgap\s+\d+/i

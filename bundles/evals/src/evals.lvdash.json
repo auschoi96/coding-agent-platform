@@ -29,7 +29,7 @@
       "name": "runs",
       "displayName": "Runs",
       "queryLines": [
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trial_usage)\n",
+        "WITH t AS (SELECT * EXCEPT (variant), concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trial_usage)\n",
         "SELECT run_id, min(started_at) AS run_started, CAST(min(started_at) AS DATE) AS day, harness, slot, variant,\n",
         "  count(*) AS trials,\n",
         "  count_if(reward_valid AND reward IS NOT NULL) AS valid,\n",
@@ -70,7 +70,7 @@
       "displayName": "Task results per run",
       "queryLines": [
         "-- nop is the null agent: it fails by design.\n",
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trials WHERE harness <> 'nop')\n",
+        "WITH t AS (SELECT * EXCEPT (variant), concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trials WHERE harness <> 'nop')\n",
         "SELECT run_id, min(started_at) OVER (PARTITION BY run_id) AS run_started, CAST(min(started_at) OVER (PARTITION BY run_id) AS DATE) AS day,\n",
         "  slot, variant, task_name, CAST(reward_valid AND reward IS NOT NULL AS INT) AS valid, CAST(coalesce(reward_valid AND reward >= 1, false) AS INT) AS passed,\n",
         "  started_at\n",
@@ -89,7 +89,7 @@
       "name": "task_summary",
       "displayName": "Tasks below 100%",
       "queryLines": [
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trials\n",
+        "WITH t AS (SELECT * EXCEPT (variant), concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trials\n",
         "  WHERE harness <> 'nop' AND reward_valid AND reward IS NOT NULL AND started_at >= current_date() - INTERVAL 30 DAYS)\n",
         "SELECT slot, variant, task_name, count(DISTINCT run_id) AS runs, count(*) AS valid, count_if(reward >= 1) AS passed,\n",
         "  count_if(reward >= 1) / count(*) AS pass_rate, max(CASE WHEN reward < 1 THEN started_at END) AS last_failed\n",
@@ -149,7 +149,7 @@
       "name": "phases",
       "displayName": "Phase times",
       "queryLines": [
-        "WITH t AS (SELECT *, concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trials WHERE started_at >= current_date() - INTERVAL 90 DAYS)\n",
+        "WITH t AS (SELECT * EXCEPT (variant), concat_ws(' · ', harness, element_at(split(model, '[.]'), -1), coalesce(nullif(regexp_extract(suite, '([^/]+)[.]ya?ml$', 1), ''), nullif(suite, ''), '(no suite)'), nullif(reasoning_effort, ''), nullif(variant, '')) AS slot, coalesce(nullif(variant, ''), '(default)') AS variant FROM harbor_trials WHERE started_at >= current_date() - INTERVAL 90 DAYS)\n",
         "SELECT CAST(started_at AS DATE) AS day, slot, variant, phase, seconds\n",
         "FROM t\n",
         "LATERAL VIEW stack(4, '1 environment setup', environment_setup_sec, '2 agent setup', agent_setup_sec, '3 agent', agent_sec,\n",
@@ -2863,7 +2863,8 @@
               "lines": [
                 "## Online: developers' sessions\n",
                 "\n",
-                "Every coding-agent request through the gateway is in the workspace's unified trace table; `cap_obs.agent_sessions` turns it into sessions (developers only here: requester type USER), last 30 days. **Flagged**: a tool call on credentials, a loop (one non-polling call 4+ times in a row), a permission denial, or 30%+ of 5+ tool results failing. The Job `cap-session-review` sends every flagged session not yet reviewed and a daily sample to the review queue `session-review` in the `cap-evals` experiment. Viewers need `SELECT` on `cap_obs` (Terraform `obs_readers`)."
+                "Every coding-agent request through the gateway is in the workspace's unified trace table; `cap_obs.agent_sessions` turns it into sessions (developers only here: requester type USER), last 30 days. **Flagged**: a tool call on credentials, a loop (one non-polling call 4+ times in a row), a permission denial, or 30%+ of 5+ tool results failing. The Job `cap-session-review` sends every flagged session not yet reviewed and a daily sample to the review queue `session-review` in the `cap-evals` experiment. Viewers need `SELECT` on `cap_obs` (Terraform `obs_readers`).",
+                "\n\nNote: 4 datasets (`sessions`, `session_outcomes`, `component_use`, `tool_signals`) are not variant-filtered."
               ]
             }
           },

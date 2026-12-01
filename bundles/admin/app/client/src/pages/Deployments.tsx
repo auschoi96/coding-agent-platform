@@ -25,6 +25,7 @@ import {
   ciEventLabel,
   conclusionTone,
   escapeInvisibleUnicode,
+  hoursSince,
   planCounts,
   sha,
   utc,
@@ -234,7 +235,9 @@ function Bundles({ bundles }: { bundles: ReturnType<typeof useJson<BundleRow[]>>
   );
 }
 
-function DriftCheckPanel({
+const STALE_PLAN_HOURS = 7 * 24;
+
+function LastPlanRecordedPanel({
   ciRuns,
   bundles,
 }: {
@@ -247,15 +250,24 @@ function DriftCheckPanel({
   const deployedBundles = bundleRows.filter((b) => b.deployed).length;
   const bundleErrors = bundleRows.filter((b) => Boolean(b.error));
 
+  const planAdd = latest?.plan_add;
+  const planChange = latest?.plan_change;
+  const planDelete = latest?.plan_delete;
   const hasPlanCounts =
     latest !== null &&
-    (latest.plan_add !== null || latest.plan_change !== null || latest.plan_delete !== null) &&
-    (latest.plan_add !== undefined || latest.plan_change !== undefined || latest.plan_delete !== undefined);
-  const driftCount = hasPlanCounts
-    ? (Number(latest.plan_add ?? 0) || 0) +
-      (Number(latest.plan_change ?? 0) || 0) +
-      (Number(latest.plan_delete ?? 0) || 0)
-    : null;
+    planAdd !== null &&
+    planAdd !== undefined &&
+    planChange !== null &&
+    planChange !== undefined &&
+    planDelete !== null &&
+    planDelete !== undefined &&
+    Number.isFinite(Number(planAdd)) &&
+    Number.isFinite(Number(planChange)) &&
+    Number.isFinite(Number(planDelete));
+  const pendingCount = hasPlanCounts ? Number(planAdd) + Number(planChange) + Number(planDelete) : null;
+
+  const ageHours = latest ? hoursSince(latest.recorded_at) : null;
+  const isStale = latest !== null && (ageHours === null || ageHours > STALE_PLAN_HOURS);
 
   const tone: Tone = !latest
     ? bundleErrors.length > 0
@@ -263,14 +275,16 @@ function DriftCheckPanel({
       : 'neutral'
     : conclusionTone(latest.conclusion) === 'bad' || bundleErrors.length > 0
       ? 'bad'
-      : (driftCount !== null && driftCount > 0) || conclusionTone(latest.conclusion) === 'warn'
+      : (pendingCount !== null && pendingCount > 0) || conclusionTone(latest.conclusion) === 'warn' || isStale
         ? 'warn'
-        : 'good';
+        : pendingCount === null
+          ? 'neutral'
+          : 'good';
 
   return (
     <Panel
-      title="Latest drift & plan check"
-      description="Latest CI plan/drift check from cap_obs.ci_runs paired with live bundle deployment state"
+      title="Last plan recorded"
+      description="Latest CI plan or deploy recorded in cap_obs.ci_runs paired with live bundle deployment state"
       source="cap_obs.ci_runs and <kit_folder>/.bundle/<bundle>/<target>/state"
       icon={<GitCompareArrows />}
       iconTone={tone}
@@ -283,17 +297,22 @@ function DriftCheckPanel({
         <Failed error={ciRuns.error} />
       ) : !latest ? (
         <div className="space-y-2 text-xs text-muted-foreground">
-          <div className="font-medium text-foreground">No drift checks recorded yet</div>
+          <div className="font-medium text-foreground">No plans recorded yet</div>
           <div>
             {bundleRows.length > 0
               ? `Live bundle state: ${deployedBundles}/${bundleRows.length} bundles deployed.`
-              : 'Run a CI plan or deploy workflow to record drift and plan checks here.'}
+              : 'Run a CI plan or deploy workflow to record runs here.'}
           </div>
         </div>
       ) : (
         <div className="space-y-3">
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <Stat label="Last check" value={ago(latest.recorded_at)} sub={utc(latest.recorded_at)} tone={tone} />
+            <Stat
+              label="Last plan recorded"
+              value={ago(latest.recorded_at)}
+              sub={isStale ? `${utc(latest.recorded_at)} · stale (>7d)` : utc(latest.recorded_at)}
+              tone={tone}
+            />
             <Stat
               label="Target"
               value={<span className="font-mono text-base">{escapeInvisibleUnicode(latest.target) || '—'}</span>}
@@ -309,16 +328,16 @@ function DriftCheckPanel({
               sub={latest.commit_sha ? `Commit ${sha(latest.commit_sha)}` : undefined}
             />
             <Stat
-              label="Drift / plan changes"
+              label="Plan changes"
               value={
-                driftCount === null
-                  ? 'no plan'
-                  : driftCount === 0
+                pendingCount === null
+                  ? 'unknown'
+                  : pendingCount === 0
                     ? '0 pending changes'
-                    : `${driftCount} pending change${driftCount === 1 ? '' : 's'}`
+                    : `${pendingCount} pending change${pendingCount === 1 ? '' : 's'}`
               }
               sub={hasPlanCounts ? planCounts(latest.plan_add, latest.plan_change, latest.plan_delete) : undefined}
-              tone={driftCount !== null && driftCount > 0 ? 'warn' : 'neutral'}
+              tone={pendingCount !== null && pendingCount > 0 ? 'warn' : 'neutral'}
             />
           </div>
           {bundleRows.length > 0 && (
@@ -532,7 +551,7 @@ export function DeploymentsPage() {
         <PageHeader title={PAGE_PLAIN_COPY.deployments.title} description={PAGE_PLAIN_COPY.deployments.subtitle} />
       </div>
       <WorkspaceInstall ws={ws} />
-      <DriftCheckPanel ciRuns={ciRuns} bundles={bundles} />
+      <LastPlanRecordedPanel ciRuns={ciRuns} bundles={bundles} />
       <ViewerReadinessPanel />
       <Bundles bundles={bundles} />
       <CiRuns ciRuns={ciRuns} />

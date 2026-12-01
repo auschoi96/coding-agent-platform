@@ -80,8 +80,8 @@ vi.mock('@/lib/swr-query', () => ({
 
 import { DeploymentsPage } from './Deployments';
 
-describe('DeploymentsPage (IV-4 drift & plan check)', () => {
-  it('renders fresh install, no data empty state when ci_runs and bundles are empty', () => {
+describe('DeploymentsPage (IV-4 Last plan recorded)', () => {
+  it('renders fresh install, no data empty state with neutral tone and no drift/nightly copy', () => {
     jsonState.set('/api/cc/workspace-status', { data: null, loading: false, error: null, nextAction: null });
     jsonState.set('/api/cc/bundles', { data: [], loading: false, error: null, nextAction: null });
     queryState.set('ci_runs', {
@@ -94,12 +94,89 @@ describe('DeploymentsPage (IV-4 drift & plan check)', () => {
     });
 
     const html = renderToStaticMarkup(<DeploymentsPage />);
-    expect(html).toContain('Latest drift &amp; plan check');
-    expect(html).toContain('No drift checks recorded yet');
-    expect(html).toContain('Run a CI plan or deploy workflow to record drift and plan checks here.');
+    expect(html).toContain('Last plan recorded');
+    expect(html).toContain('No plans recorded yet');
+    expect(html).toContain('Run a CI plan or deploy workflow to record runs here.');
+    expect(html).not.toMatch(/drift|nightly/i);
+    // F3: no data must never get a good/green tone
+    expect(html).not.toContain('bg-success/12');
+    expect(html).toContain('bg-muted text-muted-foreground');
   });
 
-  it('renders latest ci_runs drift/plan check status and escapes invisible/control unicode', () => {
+  it('renders unknown (never 0 pending changes) and neutral tone when plan counts are null (F2/F3)', () => {
+    const recentIso = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    jsonState.set('/api/cc/workspace-status', { data: null, loading: false, error: null, nextAction: null });
+    jsonState.set('/api/cc/bundles', { data: [], loading: false, error: null, nextAction: null });
+    queryState.set('ci_runs', {
+      data: [
+        {
+          recorded_at: recentIso,
+          workflow: 'bundles',
+          target: 'prod',
+          event: 'workflow_dispatch',
+          conclusion: 'success',
+          plan_add: null,
+          plan_change: null,
+          plan_delete: null,
+          commit_sha: 'abc1234',
+          ref: 'refs/heads/main',
+          url: null,
+          run_attempt: 1,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: recentIso,
+      error: null,
+    });
+
+    const html = renderToStaticMarkup(<DeploymentsPage />);
+    expect(html).toContain('Plan changes');
+    expect(html).toContain('unknown');
+    expect(html).not.toContain('0 pending changes');
+    // F3: unknown counts must never get a good/green tone
+    expect(html).not.toContain('bg-success/12');
+    expect(html).toContain('bg-muted text-muted-foreground');
+  });
+
+  it('warns and dims when the last recorded plan is older than 7 days', () => {
+    const staleIso = new Date(Date.now() - 14 * 24 * 3600 * 1000).toISOString();
+    jsonState.set('/api/cc/workspace-status', { data: null, loading: false, error: null, nextAction: null });
+    jsonState.set('/api/cc/bundles', { data: [], loading: false, error: null, nextAction: null });
+    queryState.set('ci_runs', {
+      data: [
+        {
+          recorded_at: staleIso,
+          workflow: 'terraform-workspace',
+          target: 'prod',
+          event: 'pull_request',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 0,
+          plan_delete: 0,
+          commit_sha: 'abc1234',
+          ref: 'refs/heads/main',
+          url: null,
+          run_attempt: 1,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: staleIso,
+      error: null,
+    });
+
+    const html = renderToStaticMarkup(<DeploymentsPage />);
+    expect(html).toContain('14 days ago');
+    expect(html).toContain('stale (&gt;7d)');
+    expect(html).toContain('bg-warning/15');
+    expect(html).not.toContain('bg-success/12');
+  });
+
+  it('renders latest ci_runs plan status and escapes invisible/control unicode', () => {
+    const recentIso = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
     jsonState.set('/api/cc/workspace-status', { data: null, loading: false, error: null, nextAction: null });
     jsonState.set('/api/cc/bundles', {
       data: [
@@ -108,7 +185,7 @@ describe('DeploymentsPage (IV-4 drift & plan check)', () => {
           deployed: true,
           commit: 'abc1234',
           branch: 'main',
-          timestamp: '2026-11-30T20:00:00Z',
+          timestamp: recentIso,
           seq: 3,
           cliVersion: '0.250.0',
           error: null,
@@ -131,7 +208,7 @@ describe('DeploymentsPage (IV-4 drift & plan check)', () => {
     queryState.set('ci_runs', {
       data: [
         {
-          recorded_at: '2026-11-30T21:00:00Z',
+          recorded_at: recentIso,
           workflow: 'terraform-workspace',
           target: 'workspace\u202E',
           event: 'pull_request',
@@ -148,11 +225,13 @@ describe('DeploymentsPage (IV-4 drift & plan check)', () => {
       loading: false,
       warming: false,
       refreshing: false,
-      asOf: '2026-11-30T21:01:00Z',
+      asOf: recentIso,
       error: null,
     });
 
     const html = renderToStaticMarkup(<DeploymentsPage />);
+    expect(html).toContain('Last plan recorded');
+    expect(html).toContain('2 h ago');
     expect(html).toContain('3 pending changes');
     expect(html).toContain('1 add · 2 change · 0 delete');
     expect(html).toContain('Live bundle state: 1/2 bundles deployed');

@@ -34,6 +34,7 @@ import { runParams, runState } from './change-binding';
 import {
   classifyDatabricksError,
   databricksRequest,
+  inputsPermissionUpgradeHint,
   installRecordPath,
   readInstallRecord,
   type ApiCall,
@@ -193,7 +194,7 @@ export async function loadPricesAsUser(opts: {
         installBaseRelease: record.installBaseRelease,
         installInputsDigest: record.installInputsDigest,
         note: null,
-        warning: `Permission denied reading prices.yaml: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs. If you are already in the approvers group on an older install, run the bootstrap notebook's upgrade mode once to apply the missing read grant.`,
+        warning: `Permission denied reading prices.yaml: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs.${inputsPermissionUpgradeHint(record.installBaseRelease)}`,
       };
     }
     if (kind === 'not_found') {

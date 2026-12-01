@@ -107,6 +107,58 @@ def test_all_eval_datasets_expose_normalized_variant() -> None:
         "trial_sessions",
     }
 
+    unfiltered_datasets = [ds["name"] for ds in data["datasets"] if not _is_target_dataset(ds)]
+    assert set(unfiltered_datasets) == {
+        "sessions",
+        "session_outcomes",
+        "component_use",
+        "tool_signals",
+    }
+    assert len(data["datasets"]) == 13
+
+
+def test_no_ambiguous_variant_column_and_no_where_variant_drop() -> None:
+    """Pin DBSQL non-ambiguity (EXCEPT (variant)) and D5 (no WHERE filtering on variant)."""
+    data = _load_dashboard()
+    select_star_without_except = re.compile(r"\bSELECT\s+\*(?!\s+EXCEPT\s*\(\s*variant\s*\))", re.IGNORECASE)
+    where_clause_re = re.compile(
+        r"\bWHERE\b([\s\S]*?)(?=\b(?:GROUP\s+BY|ORDER\s+BY|HAVING|QUALIFY|LIMIT|LATERAL\s+VIEW|UNION)\b|\)|$)",
+        re.IGNORECASE,
+    )
+
+    for ds in data["datasets"]:
+        if not _is_target_dataset(ds):
+            continue
+        sql = _dataset_sql(ds)
+        # Must not do `SELECT *` without `EXCEPT (variant)` alongside `AS variant`
+        assert not select_star_without_except.search(sql), (
+            f"dataset {ds['name']} has SELECT * without EXCEPT (variant), causing AMBIGUOUS_REFERENCE in DBSQL"
+        )
+        # Strictly one `AS variant` projection (in CTE or top-level SELECT)
+        as_variant_matches = re.findall(r"\bAS\s+variant\b", sql, re.IGNORECASE)
+        assert len(as_variant_matches) == 1, (
+            f"dataset {ds['name']} must define AS variant exactly once, found {len(as_variant_matches)}"
+        )
+        # D5: no WHERE clause filtering on variant (must not drop NULL/empty variant rows)
+        for where_body in where_clause_re.findall(sql):
+            assert not re.search(r"\bvariant\b", where_body, re.IGNORECASE), (
+                f"dataset {ds['name']} must not filter on variant in a WHERE clause (D5): {where_body!r}"
+            )
+
+
+def test_dashboard_notes_unfiltered_datasets() -> None:
+    """Dashboard must explicitly document the 4 datasets not bound to the variant filter."""
+    data = _load_dashboard()
+    textbox_text = "\n".join(
+        "".join(item["widget"]["multilineTextboxSpec"]["lines"])
+        for page in data["pages"]
+        for item in page.get("layout", [])
+        if "multilineTextboxSpec" in item.get("widget", {})
+    )
+    for ds_name in ("sessions", "session_outcomes", "component_use", "tool_signals"):
+        assert ds_name in textbox_text, f"dashboard markdown note must mention unfiltered dataset {ds_name}"
+    assert "not variant-filtered" in textbox_text.lower()
+
 
 def test_filter_variant_widget_binds_all_target_datasets() -> None:
     data = _load_dashboard()

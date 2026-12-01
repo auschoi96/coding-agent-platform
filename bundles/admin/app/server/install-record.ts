@@ -70,9 +70,22 @@ export function classifyDatabricksError(e: unknown): DatabricksErrorKind {
   return 'other';
 }
 
+export const INPUTS_UPGRADE_HINT =
+  "If your install predates this release, a workspace admin runs the notebook's upgrade once.";
+
+export function inputsPermissionUpgradeHint(
+  installRelease?: string | null,
+  currentRelease: string | null = process.env.CAP_RELEASE?.trim() || null
+): string {
+  if (installRelease && currentRelease && installRelease === currentRelease) {
+    return '';
+  }
+  return ` ${INPUTS_UPGRADE_HINT}`;
+}
+
 export function nextActionForPermission(
   e: unknown,
-  env: { catalog: string; kitFolder: string; resource?: string }
+  env: { catalog: string; kitFolder: string; resource?: string; installRelease?: string | null }
 ): string {
   const msg = errorMessage(e);
   const hint = `${env.resource ?? ''} ${msg}`;
@@ -80,7 +93,7 @@ export function nextActionForPermission(
     return `Ask a workspace admin to grant CAN_READ on ${installRecordPath(env.kitFolder)} and its parent kit folder.`;
   }
   if (/cap_ops\/inputs|cap_ops\.inputs/i.test(hint)) {
-    return `Ask a workspace admin to grant READ_VOLUME on ${env.catalog}.cap_ops.inputs and USE_SCHEMA on ${env.catalog}.cap_ops. If you are already in the approvers group on an older install, run the bootstrap notebook's upgrade mode once to apply the missing read grant.`;
+    return `Ask a workspace admin to grant READ_VOLUME on ${env.catalog}.cap_ops.inputs and USE_SCHEMA on ${env.catalog}.cap_ops.${inputsPermissionUpgradeHint(env.installRelease)}`;
   }
   if (/cap_ops\/changes|cap_ops\.changes|READ_VOLUME/i.test(hint)) {
     return `Ask a workspace admin to grant READ_VOLUME on ${env.catalog}.cap_ops.changes and USE_SCHEMA on ${env.catalog}.cap_ops.`;

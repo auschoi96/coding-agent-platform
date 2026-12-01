@@ -264,13 +264,42 @@ describe('GET /api/cc/workspace-status', () => {
     expect(String(res.body.recordNextAction)).toMatch(/CAN_READ/);
   });
 
-  it('includes bootstrap upgrade-mode hint for cap_ops.inputs 403 on older installs without release letters or gap numbers', () => {
+  it('includes honest no-membership-claim upgrade hint for cap_ops.inputs 403 without release letters or gap numbers', () => {
     const hint = nextActionForPermission(new Error('PERMISSION_DENIED: READ_VOLUME on cap_ops.inputs'), {
       catalog: 'cap_cat',
       kitFolder: '/Workspace/Users/sp/kit',
     });
     expect(hint).toContain('READ_VOLUME on cap_cat.cap_ops.inputs');
-    expect(hint).toMatch(/already in the approvers group on an older install.*bootstrap notebook.*upgrade/i);
+    expect(hint).toContain(
+      "If your install predates this release, a workspace admin runs the notebook's upgrade once."
+    );
+    expect(hint).not.toMatch(/already in the approvers group/i);
     expect(hint).not.toMatch(/Release [A-Z]\b|\bgap\s+\d+/i);
+  });
+
+  it('omits upgrade hint on cap_ops.inputs 403 when installRelease matches CAP_RELEASE', () => {
+    const prev = process.env.CAP_RELEASE;
+    process.env.CAP_RELEASE = 'rel-current';
+    try {
+      const hint = nextActionForPermission(new Error('PERMISSION_DENIED: READ_VOLUME on cap_ops.inputs'), {
+        catalog: 'cap_cat',
+        kitFolder: '/Workspace/Users/sp/kit',
+        installRelease: 'rel-current',
+      });
+      expect(hint).toContain('READ_VOLUME on cap_cat.cap_ops.inputs');
+      expect(hint).not.toMatch(/predates this release|upgrade/i);
+    } finally {
+      if (prev === undefined) delete process.env.CAP_RELEASE;
+      else process.env.CAP_RELEASE = prev;
+    }
+  });
+
+  it('omits upgrade hint on cap_ops.changes 403 (I3: only cap_ops.inputs gets the hint)', () => {
+    const hint = nextActionForPermission(new Error('PERMISSION_DENIED: READ_VOLUME on cap_ops.changes'), {
+      catalog: 'cap_cat',
+      kitFolder: '/Workspace/Users/sp/kit',
+    });
+    expect(hint).toContain('READ_VOLUME on cap_cat.cap_ops.changes');
+    expect(hint).not.toMatch(/predates this release|upgrade/i);
   });
 });

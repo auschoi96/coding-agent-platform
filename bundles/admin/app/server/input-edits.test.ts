@@ -358,7 +358,10 @@ describe('OBO installed inputs reader (readInstalledInputsObo)', () => {
       );
       expect((caught as Error).message.endsWith('ask to be added to the approvers group')).toBe(true);
       expect((caught as InputEditError).nextAction).toMatch(/approvers group/i);
-      expect((caught as InputEditError).nextAction).toMatch(/older install.*bootstrap notebook.*upgrade/i);
+      expect((caught as InputEditError).nextAction).toContain(
+        "If your install predates this release, a workspace admin runs the notebook's upgrade once."
+      );
+      expect((caught as InputEditError).nextAction).not.toMatch(/already in the approvers group/i);
       expect((caught as InputEditError).nextAction).not.toMatch(/Release [A-Z]\b|\bgap\s+\d+/i);
     }
   });
