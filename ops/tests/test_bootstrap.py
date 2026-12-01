@@ -5268,6 +5268,31 @@ def test_the_dead_end_scan_finds_one():
         assert "recovery" in fine or not any(p.search(fine) for p in DEAD_ENDS), fine
 
 
+def first_cell_text(path: Path) -> str:
+    """A notebook's first cell as a reader sees it: the markdown prefix gone, and the lines run together."""
+    return re.sub(r"\s+", " ", re.sub(r"# MAGIC ?", "", path.read_text().split("# COMMAND ----------\n")[0]))
+
+
+def test_the_first_cell_says_what_the_kit_is_how_long_it_takes_and_what_it_wont_do_and_the_recovery_header_points_to_start_here():
+    """A newcomer reads the bootstrap notebook's first cell before anything: the pointer to docs/start-here.md, what the kit is, what
+    they'll do (the time is start-here's own, so the two can't disagree) and what the notebook won't do, all above the pinned sentence
+    about the admin steps. "What it won't do" says what the notebook really does first (it makes the release store, then verifies the
+    release and runs its checks, then everything else), and never promises that nothing can go wrong. The recovery notebook's header
+    carries the same pointer."""
+    first = first_cell_text(OPS / "bootstrap.py")
+    order = ["New to the kit? Read `docs/start-here.md`", "What this is.", "What you'll do.", "What it won't do.",
+             "This notebook does only the steps"]
+    where = [first.index(p) for p in order]
+    assert where == sorted(where)
+    assert "about 25 minutes of your time" in first
+    assert "about 25 minutes of your time" in re.sub(r"\s+", " ", (REPO / "docs/start-here.md").read_text())
+    for said in ("before it creates anything beyond the folder that holds the zip", "never shows or asks for a secret",
+                 "only when every check passes", "its last line says what to do next"):
+        assert said in first, said
+    assert "go wrong" not in first and "nothing can" not in first
+    assert "docs/start-here.md" in first_cell_text(OPS / "recovery.py")
+
+
 def test_the_first_cell_says_why_it_needs_an_admin_and_the_docs_say_the_same():
     why = "does only the steps that need a workspace, metastore or account admin"
     assert why in (OPS / "bootstrap.py").read_text().split("# COMMAND ----------\n")[0]

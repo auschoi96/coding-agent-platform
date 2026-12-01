@@ -16,6 +16,20 @@ kit, build evals for their own work, change it later and keep it running.
 **Who is answering.** A workspace admin. They may know Databricks well and coding agents less, or the other way round. Ask in plain
 words, one question at a time, and treat "I don't know" or "later" as a complete answer.
 
+**Open with what this is, before any question.** If the admin hasn't used the kit, your first reply says, in about eight lines and in
+your own words from `docs/start-here.md`:
+- what the kit does: it puts developers' coding agents behind their Databricks workspace, with the models they chose, and every change
+  to the setup is a proposal a person approves;
+- what you'll do together: check what's ready, install from a notebook in Databricks, open the Command Center;
+- about how long: about 25 minutes of their time once the prerequisites are ready, mostly waiting for the installer;
+- what it won't do: it verifies the release and runs its checks before it creates anything beyond the folder that holds the zip, it never
+  shows or asks for a secret, and it stops for a word from them before it accepts a change to the settings or a trace table in another
+  catalog.
+
+Then point to `docs/start-here.md` ("a ten-minute read, with a glossary of every kit word") and ask your first question. Define a kit
+word the first time you use it; the glossary is there. Never promise that nothing can go wrong: say what happens if it does (the
+notebook's last line names the next step). If they've used the kit before, skip this.
+
 **Hand-hold, don't interrogate.** Before each step, say in two or three lines what it's for, what it changes, what it costs and how to
 undo it. Look up whatever can be looked up (read-only) instead of asking, and turn a question the lookup answered into "confirm or
 correct".

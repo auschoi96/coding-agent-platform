@@ -2,6 +2,20 @@
 # MAGIC %md
 # MAGIC # Coding-agent platform kit: the admin steps
 # MAGIC
+# MAGIC **New to the kit? Read `docs/start-here.md` in the release zip first** (10 minutes, with a glossary of every kit word).
+# MAGIC
+# MAGIC **What this is.** The kit puts your company's coding agents behind your Databricks workspace: every request goes through one gateway
+# MAGIC you own, to the models you chose, and every change to the setup is a proposal that a person approves. This notebook is the one-time
+# MAGIC install, and later the upgrades.
+# MAGIC
+# MAGIC **What you'll do.** Upload the release zip, paste its anchor, and run it: about 25 minutes of your time once the prerequisites are
+# MAGIC ready, mostly waiting for the installer.
+# MAGIC
+# MAGIC **What it won't do.** It verifies the release against your anchor and runs its checks before it creates anything beyond the folder
+# MAGIC that holds the zip. It starts the Job that deploys the kit only when every check passes. It never shows or asks for a secret.
+# MAGIC It stops for a word from you before it accepts a change to the kit's settings or a trace table in another catalog. If it stops
+# MAGIC partway, its last line says what to do next.
+# MAGIC
 # MAGIC This notebook does only the steps that need a workspace, metastore or account admin: the kit's service principals and their
 # MAGIC access, its release store, and the Job that deploys it. Everything else is in the **cap-admin** app. Run it as a workspace admin,
 # MAGIC on serverless. Import it from the release you downloaded (`ops/bootstrap.py` in `cap-kit-<sha12>.zip`), each release to its own

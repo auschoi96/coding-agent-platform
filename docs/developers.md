@@ -3,6 +3,21 @@
 This page sets up Claude Code and Codex on your machine through your company's Databricks workspace, at the versions your admin
 chose, and keeps them current. Your admin sends it with three values filled in: the workspace URL, the catalog and the environment.
 
+## In plain words: what you get, and what changes on your machine
+- **What this does.** It connects the coding agent you already use (Claude Code or Codex) to your company's Databricks workspace. You
+  use the agent as you did before. Behind it, your company chooses the models, and every request goes through your company's gateway.
+- **What you get.** An agent that's ready to use, at the versions your admin chose and kept up to date for you, with nothing for you
+  to configure. Your company sets a limit on how many requests each person can make per minute.
+- **What your company can see.** Each request is recorded in your company's Databricks workspace: who made it, which model answered,
+  and how many tokens it used. The workspace's trace table also holds what was asked and what the agent answered. Your admin decides
+  who can read these records; ask them who that is.
+- **What changes on your machine.** The installer adds settings files that apply to every Claude Code and Codex session on the machine,
+  for every user. Without a device-management tool such as MDM, it also adds a background updater that runs every 15 minutes, and
+  asks you to add two lines to your shell profile. It asks for your password once, for the machine-wide files. You can remove all of
+  it later; the last section of this page says how.
+- **Before you start.** On a company laptop, or a machine that already has another coding-agent setup, ask your admin first. The
+  warning below says why. It works on macOS and Linux, not Windows.
+
 > **Don't run this on a machine that already has another coding-agent setup; it switches every running session.** Claude Code and
 > Codex sessions open on the machine pick up the kit's settings, and the installer asks before it takes over a setup for another
 > workspace or a machine-wide file it didn't install. On a company laptop, ask your admin first.
