@@ -1589,7 +1589,10 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     ].join('\n');
 
     const callLog: Array<{ kind: 'api' | 'sql'; target: string; asUser: boolean }> = [];
+    const toolCallLog: Array<{ kind: 'api' | 'sql'; target: string; asUser: boolean }> = [];
     let capturedToolDeps: AssistantToolDeps | null = null;
+    let turnExecuted = false;
+    const toolResult: { value: { isError?: boolean } | null } = { value: null };
 
     const app = makeTestApp({
       loadPrices: () => Promise.resolve({}),
@@ -1627,22 +1630,21 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         return createAssistantMcpServer(toolDeps);
       },
       runTurn: async (params) => {
-        expect(capturedToolDeps).not.toBeNull();
+        turnExecuted = true;
         callLog.length = 0;
-        const tools = createAssistantTools(capturedToolDeps!);
-        const usersTool = tools.find((t) => t.name === 'propose_draft_set_model_service_users')!;
-        const toolRes = (await usersTool.handler({ changeId: 'chg-s5-route', add: ['bob@example.com'] }, {})) as {
-          isError?: boolean;
-        };
-        expect(toolRes.isError).toBeUndefined();
-        const scimCalls = callLog.filter((c) => c.target.startsWith('/api/2.0/preview/scim/v2/'));
-        expect(scimCalls.length).toBeGreaterThan(0);
-        expect(scimCalls.every((c) => c.asUser === false)).toBe(true);
-        const oboCalls = callLog.filter((c) => c.asUser === true);
-        expect(oboCalls.length).toBeGreaterThan(0);
-        const firstScimIdx = callLog.findIndex((c) => c.target.startsWith('/api/2.0/preview/scim/v2/'));
-        const lastOboIdx = callLog.reduce((acc, c, idx) => (c.asUser ? idx : acc), -1);
-        expect(firstScimIdx).toBeGreaterThan(lastOboIdx);
+        if (capturedToolDeps) {
+          const tools = createAssistantTools(capturedToolDeps);
+          const usersTool = tools.find((t) => t.name === 'propose_draft_set_model_service_users');
+          if (usersTool) {
+            toolResult.value = (await usersTool.handler(
+              { changeId: 'chg-s5-route', add: ['bob@example.com'] },
+              {}
+            )) as {
+              isError?: boolean;
+            };
+          }
+        }
+        toolCallLog.push(...callLog);
         const msg = { id: 'm1', role: 'assistant' as const, text: 'Proposed.', createdAt: '2026-11-30T00:00:00Z' };
         const usage = {
           inputTokens: 1,
@@ -1662,6 +1664,18 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
       body: { message: 'Add bob@example.com to model_service_users' },
     });
     expect(chatRes.status).toBe(200);
+    expect(turnExecuted).toBe(true);
+    expect(capturedToolDeps).not.toBeNull();
+    expect(toolResult.value).not.toBeNull();
+    expect(toolResult.value?.isError).toBeUndefined();
+    const scimCalls = toolCallLog.filter((c) => c.target.startsWith('/api/2.0/preview/scim/v2/'));
+    expect(scimCalls.length).toBeGreaterThan(0);
+    expect(scimCalls.every((c) => c.asUser === false)).toBe(true);
+    const oboCalls = toolCallLog.filter((c) => c.asUser === true);
+    expect(oboCalls.length).toBeGreaterThan(0);
+    const firstScimIdx = toolCallLog.findIndex((c) => c.target.startsWith('/api/2.0/preview/scim/v2/'));
+    const lastOboIdx = toolCallLog.reduce((acc, c, idx) => (c.asUser ? idx : acc), -1);
+    expect(firstScimIdx).toBeGreaterThan(lastOboIdx);
   });
 });
 
