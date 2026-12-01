@@ -127,7 +127,7 @@ describe('App warehouse warm-up wiring (A1)', () => {
     vi.restoreAllMocks();
   });
 
-  it('wires useWarehouseWarmup into App.tsx and fires GET /api/cc/warmup once per tab', () => {
+  it('wires useWarehouseWarmup into App.tsx and fires GET /api/cc/warmup once per tab', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal('fetch', fetchMock);
 
@@ -137,6 +137,8 @@ describe('App warehouse warm-up wiring (A1)', () => {
     expect(url).toBe('/api/cc/warmup');
     expect(init?.method).toBe('GET');
     expect(init?.signal).toBeInstanceOf(AbortSignal);
+    await Promise.resolve();
+    await Promise.resolve();
     expect(store.getItem(warmupStorageKey('prod_cat'))).toBe('1');
     m1.unmount();
 

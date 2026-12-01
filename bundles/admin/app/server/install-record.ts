@@ -133,7 +133,7 @@ export async function runSqlStatement(
   statement: string,
   params: Record<string, string> = {},
   apiCall: ApiCall = databricksRequest,
-  options: { waitTimeout?: string } = {}
+  options: { waitTimeout?: string; poll?: boolean } = {}
 ): Promise<string[][]> {
   const parameters = Object.entries(params).map(([name, value]) => ({ name, value, type: 'STRING' }));
   let r = (await apiCall('POST', '/api/2.0/sql/statements', undefined, {
@@ -157,6 +157,9 @@ export async function runSqlStatement(
       );
       if (code) (err as Error & { errorCode?: string }).errorCode = code;
       throw err;
+    }
+    if (options.poll === false) {
+      return [];
     }
     await new Promise((ok) => setTimeout(ok, 2000));
     r = (await apiCall('GET', `/api/2.0/sql/statements/${text(r.statement_id)}`)) as Json;

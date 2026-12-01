@@ -989,4 +989,162 @@ describe('AssistantDrawer optimistic writes (II-2)', () => {
     expect(dom.container.textContent).toContain('Committed reply');
     mounted.unmount();
   });
+
+  it('O9 (active selection rollback): restores active chat selection, title, delete button, and messages when active delete fails', async () => {
+    const s1 = makeSummary('sess-1', 'Alpha chat');
+    const s2 = makeSummary('sess-2', 'Beta active chat');
+    vi.spyOn(assistantLib, 'listAssistantSessions').mockResolvedValue({ sessions: [s1, s2] });
+    vi.spyOn(assistantLib, 'getAssistantSession').mockResolvedValue({
+      ...makeDetail('sess-2', 'Beta active chat'),
+      messages: [
+        { id: 'u1', role: 'user', text: 'Unique active question', createdAt: '2026-11-30T00:00:00Z' },
+        { id: 'a1', role: 'assistant', text: 'Unique active answer', createdAt: '2026-11-30T00:00:05Z' },
+      ],
+    });
+
+    let rejectDelete!: (err: Error) => void;
+    vi.spyOn(assistantLib, 'deleteAssistantSession').mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectDelete = reject;
+        })
+    );
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <AssistantDrawer open onOpenChange={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    // Select sess-2 as the currently active chat
+    const sess2Item = findNodes(
+      dom.container,
+      (el) =>
+        el.tagName === 'DIV' &&
+        (el.textContent?.includes('Beta active chat') ?? false) &&
+        (el.textContent?.includes('2026-11-30') ?? false)
+    ).pop();
+    act(() => {
+      clickNode(sess2Item);
+    });
+    await flushMicrotasks();
+    expect(dom.container.textContent).toContain('Unique active question');
+    expect(dom.container.textContent).toContain('Unique active answer');
+
+    // Trigger delete of the active chat
+    const deleteBtn = findNodes(
+      dom.container,
+      (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Delete conversation'
+    )[0];
+    expect(deleteBtn).toBeDefined();
+    act(() => {
+      clickNode(deleteBtn);
+    });
+
+    // While pending: active selection is cleared (Delete button gone, active messages gone)
+    expect(
+      findNodes(
+        dom.container,
+        (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Delete conversation'
+      )
+    ).toHaveLength(0);
+    expect(dom.container.textContent).not.toContain('Unique active question');
+    expect(dom.container.textContent).not.toContain('Unique active answer');
+
+    // Reject delete -> active chat selection (title, delete button, and messages) is restored
+    await act(async () => {
+      rejectDelete(new assistantLib.AssistantApiError('Delete failed', 500));
+      await Promise.resolve();
+    });
+
+    expect(
+      findNodes(
+        dom.container,
+        (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Delete conversation'
+      )
+    ).toHaveLength(1);
+    const historyTriggerBtn = findNodes(
+      dom.container,
+      (el) => el.tagName === 'BUTTON' && (el.textContent?.includes('Beta active chat') ?? false)
+    )[0];
+    expect(historyTriggerBtn).toBeDefined();
+    expect(dom.container.textContent).toContain('Unique active question');
+    expect(dom.container.textContent).toContain('Unique active answer');
+    mounted.unmount();
+  });
+
+  it('S4: handleDeleteSession preserves concurrent session additions rather than reading a stale sessions closure', async () => {
+    const s1 = makeSummary('sess-1', 'First chat');
+    const s2 = makeSummary('sess-2', 'Concurrent chat');
+    const listSpy = vi.spyOn(assistantLib, 'listAssistantSessions').mockResolvedValue({ sessions: [s1] });
+    vi.spyOn(assistantLib, 'getAssistantSession').mockResolvedValue(makeDetail('sess-1', 'First chat'));
+
+    let rejectDelete!: (err: Error) => void;
+    vi.spyOn(assistantLib, 'deleteAssistantSession').mockImplementation(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectDelete = reject;
+        })
+    );
+
+    const mounted = mountReact(
+      <MemoryRouter>
+        <AssistantDrawer open onOpenChange={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    await flushMicrotasks();
+
+    // Select sess-1 and start deleting it (leave delete pending)
+    const sess1Item = findNodes(
+      dom.container,
+      (el) =>
+        el.tagName === 'DIV' &&
+        (el.textContent?.includes('First chat') ?? false) &&
+        (el.textContent?.includes('2026-11-30') ?? false)
+    ).pop();
+    act(() => {
+      clickNode(sess1Item);
+    });
+    await flushMicrotasks();
+
+    const deleteBtn = findNodes(
+      dom.container,
+      (el) => el.tagName === 'BUTTON' && el.getAttribute?.('aria-label') === 'Delete conversation'
+    )[0];
+    act(() => {
+      clickNode(deleteBtn);
+    });
+    expect(dom.container.textContent).not.toContain('First chat');
+
+    // While sess-1 delete is still pending, a refresh adds sess-2 to live sessions state
+    listSpy.mockResolvedValue({ sessions: [s1, s2] });
+    mounted.rerender(
+      <MemoryRouter>
+        <AssistantDrawer open={false} onOpenChange={vi.fn()} />
+      </MemoryRouter>
+    );
+    mounted.rerender(
+      <MemoryRouter>
+        <AssistantDrawer open={true} onOpenChange={vi.fn()} />
+      </MemoryRouter>
+    );
+    await flushMicrotasks();
+    expect(dom.container.textContent).toContain('Concurrent chat');
+    expect(dom.container.textContent).not.toContain('First chat');
+
+    // Now sess-1 delete fails -> rollback must restore First chat WITHOUT clobbering Concurrent chat
+    await act(async () => {
+      rejectDelete(new assistantLib.AssistantApiError('Delete failed', 500));
+      await Promise.resolve();
+    });
+
+    const text = dom.container.textContent ?? '';
+    const listText = text.slice(text.indexOf('Recent sessions'));
+    expect(listText).toContain('First chat');
+    expect(listText).toContain('Concurrent chat');
+    mounted.unmount();
+  });
 });

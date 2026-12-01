@@ -12,7 +12,7 @@ export async function runWarmupSql(
   statement: string,
   apiCall?: Parameters<typeof runSqlStatement>[3]
 ): Promise<unknown> {
-  return runSqlStatement(warehouse, statement, {}, apiCall, { waitTimeout: WARMUP_WAIT_TIMEOUT });
+  return runSqlStatement(warehouse, statement, {}, apiCall, { waitTimeout: WARMUP_WAIT_TIMEOUT, poll: false });
 }
 
 export interface WarmupResponse {

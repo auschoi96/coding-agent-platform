@@ -113,6 +113,7 @@ describe('GET /api/cc/warmup (II-3)', () => {
     await runWarmupSql('wh-123', WARMUP_SQL, apiCall);
 
     expect(WARMUP_WAIT_TIMEOUT).toBe('5s');
+    expect(apiCall).toHaveBeenCalledTimes(1);
     expect(apiCall).toHaveBeenCalledWith('POST', '/api/2.0/sql/statements', undefined, {
       warehouse_id: 'wh-123',
       statement: 'SELECT 1',
@@ -120,4 +121,25 @@ describe('GET /api/cc/warmup (II-3)', () => {
       wait_timeout: '5s',
     });
   });
+
+  it.each(['PENDING', 'RUNNING'] as const)(
+    'returns immediately with zero follow-up GET poll requests when initial POST returns %s',
+    async (state) => {
+      const apiCall = vi.fn().mockResolvedValue({
+        statement_id: 'stmt-pending-1',
+        status: { state },
+      });
+
+      const result = await runWarmupSql('wh-123', WARMUP_SQL, apiCall);
+
+      expect(result).toEqual([]);
+      expect(apiCall).toHaveBeenCalledTimes(1);
+      expect(apiCall).toHaveBeenCalledWith('POST', '/api/2.0/sql/statements', undefined, {
+        warehouse_id: 'wh-123',
+        statement: 'SELECT 1',
+        parameters: [],
+        wait_timeout: '5s',
+      });
+    }
+  );
 });
