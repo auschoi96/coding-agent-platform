@@ -2378,10 +2378,23 @@ def plan_change(client, me, catalog: str, env: str, change_id: str, change: dict
         raise Stop(f"the plan run {run_id} of {change_id} didn't succeed: the rows above say why")
     step_, steps = plan_envelope(client, job_id, run_id, change, envelope, now)
     flags = [d for s in steps if s.get("step") == "change" for d in s.get("diff") or []]
+    drift = []
+    seen_drift = set()
+    for s in steps:
+        if s.get("step") == "card" or str(s.get("step") or "").endswith("_plan"):
+            for d in s.get("remote_drift") or []:
+                if d not in seen_drift:
+                    seen_drift.add(d)
+                    drift.append(d)
+    for d in drift:
+        if d not in flags:
+            flags.append(d)
     for stage, shown in envelope.card(step_).items():  # the release's own rules (envelope.card), shown as rows
         step(rows, f"envelope {stage}", "INFO", json.dumps({"changes": shown["counts"]}))
         listed_rows(rows, f"envelope {stage} deletes and replaces", "deletes_and_replaces", shown["deletes_and_replaces"])
         listed_rows(rows, f"envelope {stage} access", "access", shown["access"])
+    if drift:
+        listed_rows(rows, "envelope remote drift", "remote_drift", drift)
     return run_id, step_, flags
 
 

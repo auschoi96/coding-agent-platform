@@ -200,13 +200,14 @@ const FILE_OP_TONE: Record<ChangeFileOp, 'good' | 'neutral' | 'bad'> = {
   delete: 'bad',
 };
 
-const INVISIBLE_DISPLAY_CHAR_RE = /^[\p{Cf}\p{Co}\u{E0000}-\u{E007F}]$/u;
+export const MAX_FILE_DISPLAY_LINES = 500;
+const INVISIBLE_DISPLAY_CHAR_RE = /^[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cc}]$/u;
 
 export function detectInvisibleUnicode(raw: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const ch of raw) {
-    if (INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
+    if (ch !== '\t' && ch !== '\n' && ch !== '\r' && INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
       const code = `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
       if (!seen.has(code)) {
         seen.add(code);
@@ -223,7 +224,7 @@ export function renderWithVisibleUnicode(raw: string): ReactNode {
   let idx = 0;
   let hasSpecial = false;
   for (const ch of raw) {
-    if (INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
+    if (ch !== '\t' && ch !== '\n' && ch !== '\r' && INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
       hasSpecial = true;
       if (plain) {
         nodes.push(plain);
@@ -391,7 +392,7 @@ export function ChangeSetPage() {
                 <ul className="list-disc pl-5 space-y-1">
                   {plan.flags.map((f) => (
                     <li key={f} className="break-words">
-                      {renderWithVisibleUnicode(f)}
+                      {f}
                     </li>
                   ))}
                 </ul>
@@ -403,7 +404,7 @@ export function ChangeSetPage() {
 
           <Panel
             title="Files in this change set"
-            description="Every file listed in change.json, read verbatim as you and verified against its SHA-256 before display."
+            description="Every file listed in change.json, read as you and verified against its SHA-256 before display (secret values such as http_headers, tokens, and API keys are redacted; access lists such as secret_recorders are shown verbatim)."
             source="cap_ops/changes, read as you (OBO) and checked against change.json"
             action={
               filesState.data ? (
@@ -504,11 +505,29 @@ export function ChangeSetPage() {
                         </div>
                       )}
 
-                      {!hasMismatch && !file.binary && file.verified && file.content !== null && (
-                        <pre className="max-h-96 overflow-auto rounded border border-border/60 bg-muted/40 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
-                          {renderWithVisibleUnicode(file.content)}
-                        </pre>
-                      )}
+                      {!hasMismatch &&
+                        !file.binary &&
+                        file.verified &&
+                        file.content !== null &&
+                        (() => {
+                          const allLines = file.content.split('\n');
+                          const omittedLines = Math.max(0, allLines.length - MAX_FILE_DISPLAY_LINES);
+                          const visibleContent =
+                            omittedLines > 0 ? allLines.slice(0, MAX_FILE_DISPLAY_LINES).join('\n') : file.content;
+                          return (
+                            <div className="space-y-1">
+                              <pre className="max-h-96 overflow-auto rounded border border-border/60 bg-muted/40 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                                {renderWithVisibleUnicode(visibleContent)}
+                              </pre>
+                              {omittedLines > 0 && (
+                                <div className="text-xs font-mono text-muted-foreground">
+                                  +{omittedLines} more lines (showing first {MAX_FILE_DISPLAY_LINES} of{' '}
+                                  {allLines.length} lines)
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
                     </div>
                   );
                 })}

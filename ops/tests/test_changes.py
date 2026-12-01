@@ -609,7 +609,7 @@ def test_the_diff_flags_what_an_approver_mustnt_miss(changes):
         "agents get]",
         f"modify config/{ENV}/kill-switch.json [kill switch changed]",
         f"delete evals/harbor/envs/{ENV}/accepted.yaml [the baseline returns to the last 3 runs]",
-        f"add evals/harbor/envs/{ENV}/prices.yaml [prices changed]",
+        f"add evals/harbor/envs/{ENV}/prices.yaml [prices changed] [price values: p=added 1]",
         "modify evals/harbor/tasks/acme/fix-1/task.toml [integrity scope changed: kit_repo = true narrows kit_data_access for this "
         "task] [grader changed: the task's [verifier], [environment] or steps]",
         "add evals/harbor/tasks/acme/fix-1/tests/test_x.py [grader changed: the task's tests]",
@@ -634,9 +634,11 @@ def test_the_diff_flags_kit_yaml_suites_profiles_and_graders(changes):
         f"modify config/{ENV}/kit.yaml [access changed: bundles.evals.integrity_reviewers (sees the passed eval trials with a "
         "suspicious integrity finding other than network, and the tool calls around each), bundles.evals.session_reviewers (sees the "
         "transcripts (developers' prompts, tool calls and the agents' replies, redacted and cut) of the sessions the online review "
-        "flags or samples), terraform.obs_readers] [environment values changed: bundles.evals.alert_email, warehouse_id]",
-        f"add {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts]",
-        f"add {SUITE} [eval suite changed: what the eval Jobs run]",
+        "flags or samples), terraform.obs_readers] [environment values changed: bundles.evals.alert_email, warehouse_id] "
+        "[values changed: bundles.evals.alert_email: a@x -> b@x; bundles.evals.integrity_reviewers: a@x -> b@x; "
+        "bundles.evals.session_reviewers: a@x -> a@x,b@x; terraform.obs_readers: (a) -> (a, b); warehouse_id: w1 -> w2]",
+        f"add {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] [profile values: margin=added 0.1]",
+        f"add {SUITE} [eval suite changed: what the eval Jobs run] [suite values: tasks=added ()]",
         "add evals/harbor/tasks/acme/fix-1/environment/Dockerfile [grader changed: the task's environment, where a separate verifier "
         "also runs]",
         f"modify {TASK} [integrity scope changed: source_repo scopes upstream_fetch] [grader changed: the task's [verifier], "
@@ -653,7 +655,9 @@ def test_more_keys_that_grant_access_are_flagged(changes, key):
         return {"terraform": {name: v}} if scope == "terraform" else {"bundles": {"admin": {name.split(".")[-1]: v}}}
     old = inputs()
     new = {**old, f"config/{ENV}/kit.yaml": ("100644", b"changed\n")}
-    assert changes.report(old, new, ENV, (doc("a"), doc("b"))) == [f"modify config/{ENV}/kit.yaml [access changed: {key}]"]
+    assert changes.report(old, new, ENV, (doc("a"), doc("b"))) == [
+        f"modify config/{ENV}/kit.yaml [access changed: {key}] [values changed: {key}: a -> b]"
+    ]
 
 
 @pytest.mark.parametrize("before, after", [
@@ -674,11 +678,13 @@ def test_the_diff_lists_what_harbor_downloads_and_mode_changes(changes):
                                                     "datasets": [{"name": "terminal-bench", "version": "2.0"}, {"name": "x/y"}]}).encode()),
            "evals/harbor/tasks/acme/fix-1/run.sh": ("100755", b"#!/bin/sh\n")}
     assert changes.report(old, new, ENV, load_yaml=yaml.safe_load) == [
-        f"add {SUITE} [eval suite changed: what the eval Jobs run] [downloads from Harbor's registry what the change set doesn't hold, so "
+        f"add {SUITE} [eval suite changed: what the eval Jobs run] "
+        "[suite values: datasets=added ({name=terminal-bench, version=2.0}, {name=x/y}); tasks=added ({path=tasks/acme/fix-1}, {name=hello-world/hello-world})] "
+        "[downloads from Harbor's registry what the change set doesn't hold, so "
         "its task.toml isn't checked here: task hello-world/hello-world (latest), dataset terminal-bench (2.0), dataset x/y (latest)]",
-        "modify evals/harbor/tasks/acme/fix-1/run.sh [mode 100644 to 100755]",
+        "modify evals/harbor/tasks/acme/fix-1/run.sh [mode 100644 to 100755] [+0/-0 lines changed in evals/harbor/tasks/acme/fix-1/run.sh]",
     ]
-    assert changes.report(old, new, ENV)[0] == f"add {SUITE} [eval suite changed: what the eval Jobs run]"  # no parser, no list
+    assert changes.report(old, new, ENV)[0].startswith(f"add {SUITE} [eval suite changed: what the eval Jobs run]")  # no parser, no list
     bad = {**new, SUITE: ("100644", b"tasks: [\n")}
     assert changes.report(old, bad, ENV, load_yaml=yaml.safe_load)[0] == f"add {SUITE} [eval suite changed: what the eval Jobs run]"
 

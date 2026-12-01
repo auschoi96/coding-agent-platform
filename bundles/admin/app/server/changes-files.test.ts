@@ -2,6 +2,8 @@
 // strict OBO-only execution, SHA-256 verification against change.json, binary NUL & invalid-UTF-8 refusal,
 // per-file (64 KiB) + total (256 KiB) + file-count (50) caps, path-traversal & symlink refusal, and delete entries.
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Application, Request, Response } from 'express';
 import type { ChangeSetFilesResponse } from '../shared/change-types';
@@ -32,6 +34,7 @@ import {
   MAX_CHANGE_TOTAL_BYTES,
   isSafeChangeFilePath,
   registerChanges,
+  scanInvisibleUnicode,
 } from './changes';
 
 const ANCHOR = 'a'.repeat(64);
@@ -622,5 +625,86 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
       truncatedFileList: false,
       files: [],
     });
+  });
+
+  it('matches the shared display-escape fixture across Default_Ignorable, Cf, Co, Tags, and Cc', () => {
+    const fixturePath = resolve(__dirname, '../../../../evals/harbor/tests/fixtures/display-escape-cases.json');
+    const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as {
+      multiline_cases: Array<{ name: string; input: string; expected_codes: string[] }>;
+    };
+    for (const c of fixture.multiline_cases) {
+      expect(scanInvisibleUnicode(c.input), c.name).toEqual(c.expected_codes);
+    }
+  });
+
+  it('redacts http_headers/Authorization/api_key in Files panel while keeping secret_recorders principals verbatim', async () => {
+    const cfgBytes = Buffer.from(
+      JSON.stringify({
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE',
+            config: {
+              http_headers: { Authorization: 'Bearer top-secret-bearer', 'X-Api-Key': 'secret-x-key' },
+              agent_native_settings: { api_key: 'sk-secret-api-key', model: 'claude-sonnet' },
+            },
+          },
+        ],
+      }),
+      'utf8'
+    );
+    const kitBytes = Buffer.from(
+      [
+        'terraform:',
+        '  secret_recorders: ["alice@example.com", "bob@example.com"]',
+        '  api_key: should-be-redacted',
+      ].join('\n'),
+      'utf8'
+    );
+
+    setupMockVolume({
+      changeJson: {
+        format: 1,
+        id: 'chg-secrets',
+        env: 'prod',
+        base: { release: ANCHOR, inputs: INPUTS_BASE },
+        tree: { release: ANCHOR, inputs: INPUTS_TREE },
+        files: [
+          {
+            path: 'config/prod/coding-agent-config.json',
+            op: 'modify',
+            mode: '100644',
+            sha256: sha256Hex(cfgBytes),
+          },
+          {
+            path: 'config/prod/kit.yaml',
+            op: 'modify',
+            mode: '100644',
+            sha256: sha256Hex(kitBytes),
+          },
+        ],
+      },
+      files: {
+        'config/prod/coding-agent-config.json': { bytes: cfgBytes },
+        'config/prod/kit.yaml': { bytes: kitBytes },
+      },
+    });
+
+    const { invoke } = makeApp();
+    const res = await invoke('/api/cc/changes/:id/files', 'chg-secrets');
+    expect(res.status).toBe(200);
+    const cfgFile = res.body.files.find((f) => f.path === 'config/prod/coding-agent-config.json');
+    const kitFile = res.body.files.find((f) => f.path === 'config/prod/kit.yaml');
+
+    expect(cfgFile?.content).toBeDefined();
+    expect(cfgFile!.content).not.toContain('top-secret-bearer');
+    expect(cfgFile!.content).not.toContain('secret-x-key');
+    expect(cfgFile!.content).not.toContain('sk-secret-api-key');
+    expect(cfgFile!.content).toContain('<redacted>');
+    expect(cfgFile!.content).toContain('claude-sonnet');
+
+    expect(kitFile?.content).toBeDefined();
+    expect(kitFile!.content).toContain('alice@example.com');
+    expect(kitFile!.content).toContain('bob@example.com');
+    expect(kitFile!.content).not.toContain('should-be-redacted');
   });
 });

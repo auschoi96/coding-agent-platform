@@ -18,6 +18,7 @@ Never `bundles/`, `infra/`, `ops/` or any other release path: code that runs as 
 """
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -106,6 +107,31 @@ def _is_invisible_unicode(ch: str) -> bool:
     """Format (Cf), private-use (Co, BMP + supplementary planes), and Unicode Tag block (U+E0000..U+E007F) characters."""
     cp = ord(ch)
     return unicodedata.category(ch) in ("Cf", "Co") or (0xE0000 <= cp <= 0xE007F)
+
+
+def _is_default_ignorable(cp: int) -> bool:
+    """Unicode Default_Ignorable_Code_Point ranges."""
+    return (
+        cp in (0x00AD, 0x034F, 0x061C, 0x3164, 0xFEFF, 0xFFA0)
+        or 0x115F <= cp <= 0x1160
+        or 0x17B4 <= cp <= 0x17B5
+        or 0x180B <= cp <= 0x180F
+        or 0x200B <= cp <= 0x200F
+        or 0x202A <= cp <= 0x202E
+        or 0x2060 <= cp <= 0x206F
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xFFF0 <= cp <= 0xFFF8
+        or 0x1BCA0 <= cp <= 0x1BCA3
+        or 0x1D173 <= cp <= 0x1D17A
+        or 0xE0000 <= cp <= 0xE0FFF
+    )
+
+
+def _is_display_escaped(ch: str, *, multiline: bool = True) -> bool:
+    """Characters escaped as <U+XXXX> on approval surfaces: Default_Ignorable, Cf, Co, Tags, and Cc (keeping \\t/\\n/\\r in multiline)."""
+    if multiline and ch in ("\t", "\n", "\r"):
+        return False
+    return unicodedata.category(ch) in ("Cc", "Cf", "Co") or _is_default_ignorable(ord(ch))
 
 
 def _escaped_invisible_codepoints(qtext: str) -> list[int]:
@@ -688,19 +714,33 @@ def _remote(doc) -> list[str]:
 UPGRADE_ONLY = "upgrade only: no input changes"
 SKILL_FULL_TEXT_NOTE = "full verbatim text is shown in 'Files in this change set' on the approval page"
 MODEL_SERVICES_FILE = re.compile(r"bundles/core/resources/model_services[^/]*\.yml")
-INLINE_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+INLINE_WHITESPACE = re.compile(r"[\t\n\r\u2028\u2029]+")
 SECRET_KEY_HINT = re.compile(r"(?i)(?:secret|token|password|passwd|api_key|apikey|authorization|cookie|credential|private_key|header)")
+EXEMPT_ACCESS_LIST_KEYS = frozenset({
+    "secret_recorders", "obs_readers", "eval_readers", "transcript_readers",
+    "trace_readers", "trace_writers", "model_service_users", "eval_job_deployers",
+    "approvers", "beta_skill_users", "pilot_model_service_users",
+    "session_reviewers", "integrity_reviewers",
+    "pay_per_token_config", "tokens", "max_tokens", "max_output_tokens",
+})
 
 
-def _escape_invisible(text: str) -> str:
-    """Render every Unicode Cf, Co, and Tag (U+E0000..U+E007F) character visibly as <U+XXXX> on approval surfaces."""
-    if not any(_is_invisible_unicode(ch) for ch in text):
+def _is_secret_key(key: str) -> bool:
+    leaf = key.rsplit(".", 1)[-1].strip().lower()
+    if leaf in EXEMPT_ACCESS_LIST_KEYS or leaf.endswith("_tokens"):
+        return False
+    return bool(SECRET_KEY_HINT.search(key))
+
+
+def _escape_invisible(text: str, *, multiline: bool = True) -> str:
+    """Render every Default_Ignorable, Cf, Co, Tag, and Cc (except \\t/\\n/\\r in multiline) character visibly as <U+XXXX>."""
+    if not any(_is_display_escaped(ch, multiline=multiline) for ch in text):
         return text
-    return "".join(f"<U+{ord(ch):04X}>" if _is_invisible_unicode(ch) else ch for ch in text)
+    return "".join(f"<U+{ord(ch):04X}>" if _is_display_escaped(ch, multiline=multiline) else ch for ch in text)
 
 
 def _invisible_summary(data: bytes) -> tuple[list[str], list[int]]:
-    """Unique U+XXXX codes and 1-based line numbers for any Cf/Co/Tag characters in a UTF-8 file."""
+    """Unique U+XXXX codes and 1-based line numbers for any Default_Ignorable/Cf/Co/Tag/Cc (excluding \\t/\\n/\\r) in a UTF-8 file."""
     if b"\x00" in data:
         return [], []
     try:
@@ -713,7 +753,7 @@ def _invisible_summary(data: bytes) -> tuple[list[str], list[int]]:
     for line_no, raw_line in enumerate(text.split("\n"), 1):
         line_hit = False
         for ch in raw_line:
-            if _is_invisible_unicode(ch):
+            if _is_display_escaped(ch, multiline=True):
                 code = f"U+{ord(ch):04X}"
                 if code not in seen_codes:
                     seen_codes.add(code)
@@ -725,17 +765,18 @@ def _invisible_summary(data: bytes) -> tuple[list[str], list[int]]:
 
 
 def _clean_inline(value: object, limit: int = 160) -> str:
-    """Plain one-line text for report() flags: Cf/Co/Tag escaped as <U+XXXX>, control chars stripped, brackets softened."""
+    """Plain one-line text for report() flags: Default_Ignorable/Cf/Co/Tag/Cc escaped as <U+XXXX>, newlines/tabs collapsed, brackets softened."""
     if value is None:
         raw = "none"
     elif isinstance(value, bool):
         raw = "true" if value else "false"
     else:
         raw = str(value)
-    cleaned = INLINE_CONTROL.sub(" ", _escape_invisible(raw)).replace("[", "(").replace("]", ")").strip()
+    collapsed = INLINE_WHITESPACE.sub(" ", raw)
+    cleaned = _escape_invisible(collapsed, multiline=False).replace("[", "(").replace("]", ")").strip()
     if not cleaned:
         return "empty" if isinstance(value, str) else "none"
-    return cleaned[:limit] + ("..." if len(cleaned) > limit else "")
+    return cleaned[:limit] + ("... (full value in Files)" if len(cleaned) > limit else "")
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -1230,7 +1271,7 @@ def _skill_excerpt(data: bytes) -> str:
         return "<binary file (invalid UTF-8)>"
     excerpt_lines: list[str] = []
     for raw_line in text.splitlines():
-        cleaned = INLINE_CONTROL.sub(" ", _escape_invisible(raw_line)).replace("[", "(").replace("]", ")").strip()
+        cleaned = _escape_invisible(INLINE_WHITESPACE.sub(" ", raw_line), multiline=False).replace("[", "(").replace("]", ")").strip()
         if cleaned:
             excerpt_lines.append(cleaned[:120] + ("..." if len(cleaned) > 120 else ""))
             if len(excerpt_lines) == 3:
@@ -1272,7 +1313,7 @@ def _format_safe_value(value: object, redact_secrets: bool = False) -> str:
         parts = []
         for k in sorted(value, key=str):
             ks = _clean_inline(k, 60)
-            if redact_secrets and SECRET_KEY_HINT.search(str(k)):
+            if redact_secrets and _is_secret_key(str(k)):
                 parts.append(f"{ks}=<redacted>")
             else:
                 parts.append(f"{ks}={_format_safe_value(value[k], redact_secrets=redact_secrets)}")
@@ -1293,7 +1334,7 @@ def _format_mapping_diff(old_val: object, new_val: object, *, redact_secrets: bo
         if o.get(k) == n.get(k) and (k in o) == (k in n):
             continue
         ks = _clean_inline(k, 60)
-        if redact_secrets and SECRET_KEY_HINT.search(str(k)):
+        if redact_secrets and _is_secret_key(str(k)):
             state = "added" if k not in o else "removed" if k not in n else "updated"
             parts.append(f"{ks} ({state}, value redacted)")
         elif k not in o:
@@ -1585,15 +1626,15 @@ def report_bundle_plan_drift(bundle: str, plan_doc: dict | str | None) -> list[s
             is_drift = False
             live_val: object = None
             repo_val: object = desc.get("new")
-            if desc.get("remote") is True or desc.get("reason") == "remote":
-                is_drift = True
-                live_val = desc["remote_value"] if "remote_value" in desc else desc.get("old")
-            elif "remote" in desc and not isinstance(desc["remote"], bool):
+            if "remote" in desc:
                 rem = desc["remote"]
                 has_old = "old" in desc and desc.get("old") is not None
                 if rem != repo_val and (not has_old or rem != desc.get("old")):
                     is_drift = True
                     live_val = rem
+            elif desc.get("reason") == "remote":
+                is_drift = True
+                live_val = desc.get("old")
             if not is_drift:
                 continue
             f_clean = _clean_inline(f_path, 120)
@@ -1605,6 +1646,56 @@ def report_bundle_plan_drift(bundle: str, plan_doc: dict | str | None) -> list[s
                 "If an earlier approved apply stopped with 'beyond the approved envelope', a live change outside the kit added this update."
             )
     return warnings
+
+
+def _format_line_diff_flag(path: str, old: tuple[str, bytes] | None, cur: tuple[str, bytes] | None) -> str:
+    """Line-change summary for files without a specialized structured diff formatter (no silent kinds)."""
+    def _decode_lines(entry: tuple[str, bytes] | None) -> list[str] | None:
+        if entry is None:
+            return []
+        data = entry[1]
+        if b"\x00" in data:
+            return None
+        try:
+            return data.decode("utf-8").splitlines()
+        except UnicodeDecodeError:
+            return None
+
+    if old is None and cur is not None:
+        lines = _decode_lines(cur)
+        return f"added binary file {path} ({len(cur[1])} bytes)" if lines is None else f"added {len(lines)} lines in {path}"
+    if cur is None and old is not None:
+        lines = _decode_lines(old)
+        return f"removed binary file {path} ({len(old[1])} bytes)" if lines is None else f"removed {len(lines)} lines in {path}"
+    if old is not None and cur is not None:
+        old_lines = _decode_lines(old)
+        new_lines = _decode_lines(cur)
+        if old_lines is None or new_lines is None:
+            return f"binary file modified in {path} ({len(old[1])} -> {len(cur[1])} bytes)"
+        opcodes = difflib.SequenceMatcher(None, old_lines, new_lines).get_opcodes()
+        added = sum(j2 - j1 for tag, _i1, _i2, j1, j2 in opcodes if tag in ("insert", "replace"))
+        removed = sum(i2 - i1 for tag, i1, i2, _j1, _j2 in opcodes if tag in ("delete", "replace"))
+        return f"+{added}/-{removed} lines changed in {path}"
+    return f"0 lines changed in {path}"
+
+
+def _yaml_value_diff_flag(label: str, old: tuple[str, bytes] | None, cur: tuple[str, bytes] | None, load_yaml=None) -> str | None:
+    if load_yaml is not None:
+        for entry in (old, cur):
+            if entry is not None:
+                try:
+                    load_yaml(entry[1].decode("utf-8"))
+                except Exception:
+                    return None
+    ok_old, old_doc = _load_plain_yaml_doc(old[1] if old else None, load_yaml)
+    ok_cur, cur_doc = _load_plain_yaml_doc(cur[1] if cur else None, load_yaml)
+    if not (ok_old and ok_cur):
+        return None
+    if old_doc == cur_doc:
+        return None
+    if isinstance(old_doc, dict) or isinstance(cur_doc, dict):
+        return f"{label}: {_format_mapping_diff(old_doc, cur_doc, redact_secrets=True)}"
+    return f"{label}: {_format_safe_value(old_doc, redact_secrets=True)} -> {_format_safe_value(cur_doc, redact_secrets=True)}"
 
 
 def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | None = None, load_yaml=None,
@@ -1626,8 +1717,10 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
             continue
         op = "add" if old is None else "delete" if cur is None else "modify"
         flags = [f"mode {old[0]} to {cur[0]}"] if old and cur and old[0] != cur[0] else []
+        had_specialized = False
         if path == f"config/{env}/kit.yaml" and not kit_yaml:
             flags.append("its keys aren't named: no parsed kit.yaml was given")
+            had_specialized = True
         elif path == f"config/{env}/kit.yaml":
             o, n = _flat(kit_yaml[0]), _flat(kit_yaml[1])
             changed = sorted(k for k in set(o) | set(n) if o.get(k) != n.get(k))
@@ -1637,22 +1730,47 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
                 flags.append(_report_spend_permission(n))
             if rest := [k for k in changed if k not in ACCESS_KEYS]:
                 flags.append(f"environment values changed: {', '.join(rest)}")
+            if changed:
+                o_changed = {k: o[k] for k in changed if k in o}
+                n_changed = {k: n[k] for k in changed if k in n}
+                flags.append(f"values changed: {_format_mapping_diff(o_changed, n_changed, redact_secrets=True)}")
+            had_specialized = True
         elif path == f"config/{env}/coding-agent-config.json":
             flags += _report_coding_agent_config_flags(old, cur)
+            had_specialized = True
         elif path == f"config/{env}/client.json":
             flags.append("developer client pins changed: the versions developer machines install")
+            ok_old, o = _json_dict(old)
+            ok_cur, n = _json_dict(cur)
+            if ok_old and ok_cur and o != n:
+                flags.append(f"client pins: {_format_mapping_diff(o, n, redact_secrets=True)}")
+            had_specialized = True
         elif path == f"config/{env}/kill-switch.json":
             flags += _report_kill_switch_flags(old, cur)
+            had_specialized = True
         elif MODEL_SERVICES_FILE.fullmatch(path):
             flags += _report_model_services_flags(old, cur, load_yaml)
+            had_specialized = True
         elif path == f"evals/harbor/envs/{env}/prices.yaml":
             flags.append("prices changed")
+            if diff_flag := _yaml_value_diff_flag("price values", old, cur, load_yaml):
+                flags.append(diff_flag)
+            had_specialized = True
         elif path == f"evals/harbor/envs/{env}/accepted.yaml":
             flags.append("the baseline returns to the last 3 runs" if op == "delete" else "accepted runs changed")
+            if op != "delete":
+                if diff_flag := _yaml_value_diff_flag("accepted entries", old, cur, load_yaml):
+                    flags.append(diff_flag)
+            had_specialized = True
         elif path.startswith(f"evals/harbor/envs/{env}/") and path.endswith(".profile.yaml"):
             flags.append("verdict profile changed: its margin, kind, anchors and canaries decide verdicts")
+            if diff_flag := _yaml_value_diff_flag("profile values", old, cur, load_yaml):
+                flags.append(diff_flag)
+            had_specialized = True
         elif path.startswith(f"evals/harbor/envs/{env}/") and path.endswith(".yaml"):
             flags.append("eval suite changed: what the eval Jobs run")
+            if diff_flag := _yaml_value_diff_flag("suite values", old, cur, load_yaml):
+                flags.append(diff_flag)
             try:
                 remote = _remote(load_yaml(cur[1].decode("utf-8"))) if load_yaml and cur else []
             except Exception:  # check_inputs names a suite that isn't YAML
@@ -1660,22 +1778,31 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
             if remote:
                 flags.append("downloads from Harbor's registry what the change set doesn't hold, so its task.toml isn't checked here: "
                              + ", ".join(remote))
+            had_specialized = True
         elif path.startswith("skills/"):
             flags += _report_skill_flags(path, old, cur)
+            had_specialized = True
         elif path.startswith("evals/harbor/tasks/"):
             parts = path.split("/")
             if parts[-1] == "task.toml":
                 before, after = _toml(old[1] if old else None), _toml(cur[1] if cur else None)
                 if (after.get("metadata") or {}).get("kit_repo") is True and (before.get("metadata") or {}).get("kit_repo") is not True:
                     flags.append("integrity scope changed: kit_repo = true narrows kit_data_access for this task")
+                    had_specialized = True
                 if (before.get("metadata") or {}).get("source_repo") != (after.get("metadata") or {}).get("source_repo"):
                     flags.append("integrity scope changed: source_repo scopes upstream_fetch")
+                    had_specialized = True
                 if any(before.get(k) != after.get(k) for k in ("verifier", "environment", "steps", "multi_step_reward_strategy")):
                     flags.append("grader changed: the task's [verifier], [environment] or steps")
+                    had_specialized = True
             elif "tests" in parts[4:-1]:
                 flags.append("grader changed: the task's tests")
+                had_specialized = True
             elif "environment" in parts[4:-1]:
                 flags.append("grader changed: the task's environment, where a separate verifier also runs")
+                had_specialized = True
+        if not had_specialized:
+            flags.append(_format_line_diff_flag(path, old, cur))
         if cur is not None:
             inv_codes, inv_lines = _invisible_summary(cur[1])
             if inv_codes:

@@ -64,13 +64,124 @@ const SEGMENT_RE = /^[A-Za-z0-9._@+-]+$/;
 const FILE_MODES = new Set(['100644', '100755']);
 const FILE_OPS = new Set<ChangeFileOp>(['add', 'modify', 'delete']);
 const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true });
-const INVISIBLE_DISPLAY_CHAR_RE = /^[\p{Cf}\p{Co}\u{E0000}-\u{E007F}]$/u;
+const INVISIBLE_DISPLAY_CHAR_RE = /^[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}\p{Cc}]$/u;
+const SECRET_KEY_HINT_RE =
+  /(?:secret|token|password|passwd|api_key|apikey|authorization|cookie|credential|private_key|header)/i;
+const EXEMPT_ACCESS_LIST_KEYS = new Set([
+  'secret_recorders',
+  'obs_readers',
+  'eval_readers',
+  'transcript_readers',
+  'trace_readers',
+  'trace_writers',
+  'model_service_users',
+  'eval_job_deployers',
+  'approvers',
+  'beta_skill_users',
+  'pilot_model_service_users',
+  'session_reviewers',
+  'integrity_reviewers',
+  'pay_per_token_config',
+  'tokens',
+  'max_tokens',
+  'max_output_tokens',
+]);
+
+export function isSecretKeyName(key: string): boolean {
+  const leaf = key.split('.').pop()?.trim().toLowerCase() ?? '';
+  if (EXEMPT_ACCESS_LIST_KEYS.has(leaf) || leaf.endsWith('_tokens')) return false;
+  return SECRET_KEY_HINT_RE.test(key);
+}
+
+function redactJsonValue(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(() => '<redacted>');
+  if (isObj(val)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = redactJsonValue(v);
+    }
+    return out;
+  }
+  return '<redacted>';
+}
+
+function redactJsonNode(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map((item) => redactJsonNode(item));
+  if (!isObj(node)) return node;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(node)) {
+    const lower = k.toLowerCase();
+    if (lower === 'http_headers' || lower === 'headers') {
+      out[k] = redactJsonValue(v);
+    } else if (isSecretKeyName(k)) {
+      out[k] = redactJsonValue(v);
+    } else {
+      out[k] = redactJsonNode(v);
+    }
+  }
+  return out;
+}
+
+export function redactChangeFileContent(path: string, rawText: string): string {
+  if (path.toLowerCase().endsWith('.json')) {
+    try {
+      const parsed: unknown = JSON.parse(rawText);
+      return JSON.stringify(redactJsonNode(parsed), null, 2);
+    } catch {
+      // Fall through to line-based redaction for malformed JSON
+    }
+  }
+  const lines = rawText.split('\n');
+  let headerBlockIndent: number | null = null;
+  let inTomlHeaderSection = false;
+  const out: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const indentMatch = /^(\s*)/.exec(line);
+    const indent = indentMatch ? indentMatch[1].length : 0;
+
+    if (/^\[[^\]]+\]$/.test(trimmed)) {
+      const sec = trimmed.slice(1, -1).trim().toLowerCase();
+      inTomlHeaderSection =
+        sec === 'http_headers' || sec.endsWith('.http_headers') || sec === 'headers' || sec.endsWith('.headers');
+      headerBlockIndent = null;
+      out.push(line);
+      continue;
+    }
+
+    if (headerBlockIndent !== null && trimmed && !trimmed.startsWith('#') && indent <= headerBlockIndent) {
+      headerBlockIndent = null;
+    }
+
+    const kvMatch = /^(\s*(?:-\s+)?["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*)(.*)$/.exec(line);
+    if (kvMatch) {
+      const [, prefix, key, rest] = kvMatch;
+      const lowerKey = key.toLowerCase();
+      const restTrim = rest.trim();
+      if ((lowerKey === 'http_headers' || lowerKey === 'headers') && (restTrim === '' || restTrim.startsWith('#'))) {
+        headerBlockIndent = indent;
+        out.push(line);
+        continue;
+      }
+      if (inTomlHeaderSection || headerBlockIndent !== null || isSecretKeyName(key)) {
+        if (restTrim === '' || restTrim === '{' || restTrim === '[') {
+          out.push(line);
+        } else {
+          out.push(`${prefix}<redacted>`);
+        }
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
 
 export function scanInvisibleUnicode(rawText: string): string[] {
   const seen = new Set<string>();
   const codes: string[] = [];
   for (const ch of rawText) {
-    if (INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
+    if (ch !== '\t' && ch !== '\n' && ch !== '\r' && INVISIBLE_DISPLAY_CHAR_RE.test(ch)) {
       const code = `U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
       if (!seen.has(code)) {
         seen.add(code);
@@ -976,6 +1087,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
 
           totalBytes += sizeBytes;
           const invisibleChars = scanInvisibleUnicode(decodedText);
+          const displayContent = redactChangeFileContent(spec.path, decodedText);
           outFiles.push({
             path: spec.path,
             op: spec.op,
@@ -987,7 +1099,7 @@ export function registerChanges(app: Application, asUser: AsUser, env: KitEnv & 
             binary: false,
             truncated: false,
             refusedReason: null,
-            content: decodedText,
+            content: displayContent,
             ...(invisibleChars.length > 0 ? { invisibleChars } : {}),
           });
         }

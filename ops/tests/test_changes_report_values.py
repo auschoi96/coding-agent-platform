@@ -377,7 +377,8 @@ def test_report_spend_permission_keys_in_access_keys_and_plain_line(changes):
     assert lines == [
         f"modify config/{ENV}/kit.yaml "
         "[access changed: bundles.admin.allow_eval_launch, bundles.admin.eval_daily_usd_cap, bundles.admin.max_launch_usd] "
-        "[spend permission: the app may start paid eval runs up to $25.00 a launch and $30.00 a day (allow_eval_launch enabled)]"
+        "[spend permission: the app may start paid eval runs up to $25.00 a launch and $30.00 a day (allow_eval_launch enabled)] "
+        "[values changed: bundles.admin.allow_eval_launch: false -> true; bundles.admin.eval_daily_usd_cap=added 30.00; bundles.admin.max_launch_usd=added 25.00]"
     ]
 
     # Disabling allow_eval_launch also states disabled clearly
@@ -583,5 +584,118 @@ def test_report_fresh_install_no_data_v0_and_empty_bundle_plans(changes):
         releases=("a" * 64, "b" * 64),
         bundle_plans={"core": {"plan": {}}, "admin": {"plan": {}}},
     ) == [changes.UPGRADE_ONLY]
+
+
+def test_shared_display_escape_fixture(changes):
+    fixture_path = REPO / "evals" / "harbor" / "tests" / "fixtures" / "display-escape-cases.json"
+    fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+    for case in fixture["multiline_cases"]:
+        raw = case["input"]
+        codes, line_nums = changes._invisible_summary(raw.encode("utf-8"))
+        assert codes == case["expected_codes"], f"{case['name']}: {codes}"
+        assert changes._escape_invisible(raw, multiline=True) == case["expected_escaped"], case["name"]
+        if case["expected_codes"]:
+            assert line_nums, case["name"]
+        else:
+            assert line_nums == [], case["name"]
+    for case in fixture["inline_cases"]:
+        assert changes._clean_inline(case["input"]) == case["expected"], case["name"]
+    long_val = "x" * 200
+    cleaned_long = changes._clean_inline(long_val, limit=160)
+    assert cleaned_long.endswith("... (full value in Files)")
+    assert len(cleaned_long) == 160 + len("... (full value in Files)")
+
+
+def test_report_shows_old_to_new_values_for_all_config_kinds(changes):
+    old = base_tree()
+    old[f"config/{ENV}/client.json"] = ("100644", json.dumps({"codex_version": "0.165.0", "claude_version": "2.0.0"}).encode())
+    old[f"evals/harbor/envs/{ENV}/prices.yaml"] = ("100644", b"claude-sonnet:\n  input_per_1m: 3.0\n")
+    old[f"evals/harbor/envs/{ENV}/accepted.yaml"] = ("100644", b"runs:\n  - run-1\n")
+    old[f"evals/harbor/envs/{ENV}/suites/main.profile.yaml"] = ("100644", b"margin: 0.05\nkind: strict\n")
+    old[f"evals/harbor/envs/{ENV}/suites/main.yaml"] = ("100644", b"tasks:\n  - name: old-task\n")
+
+    new = dict(old)
+    new[f"config/{ENV}/kit.yaml"] = ("100644", b"updated: true\n")
+    new[f"config/{ENV}/client.json"] = ("100644", json.dumps({"codex_version": "0.166.0", "claude_version": "2.0.0"}).encode())
+    new[f"evals/harbor/envs/{ENV}/prices.yaml"] = ("100644", b"claude-sonnet:\n  input_per_1m: 3.5\n")
+    new[f"evals/harbor/envs/{ENV}/accepted.yaml"] = ("100644", b"runs:\n  - run-1\n  - run-2\n")
+    new[f"evals/harbor/envs/{ENV}/suites/main.profile.yaml"] = ("100644", b"margin: 0.1\nkind: strict\n")
+    new[f"evals/harbor/envs/{ENV}/suites/main.yaml"] = ("100644", b"tasks:\n  - name: new-task\n")
+
+    kit = (
+        {"warehouse_id": "wh-1", "bundles": {"admin": {"max_launch_usd": 25}}},
+        {"warehouse_id": "wh-2", "bundles": {"admin": {"max_launch_usd": 50}}},
+    )
+    lines = changes.report(old, new, ENV, kit_yaml=kit, load_yaml=yaml.safe_load)
+    joined = "\n".join(lines)
+    assert "bundles.admin.max_launch_usd: 25 -> 50" in joined
+    assert "warehouse_id: wh-1 -> wh-2" in joined
+    assert "codex_version: 0.165.0 -> 0.166.0" in joined
+    assert "input_per_1m=3.5" in joined and "input_per_1m=3.0" in joined
+    assert "run-2" in joined
+    assert "margin: 0.05 -> 0.1" in joined
+    assert "new-task" in joined
+    assert "downloads from Harbor's registry" in joined
+
+
+def test_report_no_silent_kinds_for_instruction_md_and_other_paths(changes):
+    old = base_tree()
+    old["evals/harbor/tasks/acme/fix-1/instruction.md"] = ("100644", b"line 1\nline 2\n")
+    new = dict(old)
+    new["evals/harbor/tasks/acme/fix-1/instruction.md"] = ("100644", b"line 1\nline 2 edited\nline 3\n")
+    lines = changes.report(old, new, ENV)
+    assert len(lines) == 1
+    assert "+2/-1 lines changed in evals/harbor/tasks/acme/fix-1/instruction.md" in lines[0]
+
+
+def test_report_bundle_plan_drift_handles_live_booleans_and_equal_remote(changes):
+    plan = {
+        "plan": {
+            "resources.jobs.j": {
+                "action": "update",
+                "changes": {
+                    "continuous.pause_status": {"action": "update", "old": True, "new": True, "remote": False},
+                    "enabled": {"action": "update", "old": False, "new": False, "remote": True},
+                    "unchanged_bool": {"action": "update", "old": False, "new": True, "remote": True},
+                },
+            }
+        }
+    }
+    warnings = changes.report_bundle_plan_drift("core", plan)
+    assert len(warnings) == 2, warnings
+    assert any("continuous.pause_status (live: false -> repo: true)" in w for w in warnings), warnings
+    assert any("enabled (live: true -> repo: false)" in w for w in warnings), warnings
+    assert not any("unchanged_bool" in w for w in warnings), warnings
+
+
+def test_report_redacts_secrets_but_never_secret_recorders(changes):
+    old = base_tree()
+    new = dict(old)
+    new[f"config/{ENV}/kit.yaml"] = ("100644", b"changed: true\n")
+    new[f"config/{ENV}/coding-agent-config.json"] = (
+        "100644",
+        json.dumps({
+            "enabled_agents": [
+                {
+                    "agent": "CODING_AGENT_CLAUDE",
+                    "config": {
+                        "http_headers": {"Authorization": "Bearer super-secret-token-value"},
+                        "agent_native_settings": {"api_key": "sk-secret-value-123"},
+                    },
+                }
+            ]
+        }).encode(),
+    )
+    kit = (
+        {"terraform": {"secret_recorders": ["alice@example.com"]}},
+        {"terraform": {"secret_recorders": ["alice@example.com", "bob@example.com"]}},
+    )
+    lines = changes.report(old, new, ENV, kit_yaml=kit)
+    joined = "\n".join(lines)
+    assert "super-secret-token-value" not in joined
+    assert "sk-secret-value-123" not in joined
+    assert "bob@example.com" in joined
+    assert "alice@example.com" in joined
+
 
 

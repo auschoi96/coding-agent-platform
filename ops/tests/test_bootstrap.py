@@ -3513,6 +3513,18 @@ def test_approve_plans_the_change_shows_its_envelope_and_gives_a_word(ws, kit):
     assert "developer pins changed" in todo["detail"] and "add-only USE_CATALOG" in todo["detail"] and ws.approval_rows == []
 
 
+def test_approve_shows_remote_drift_from_plan_steps(ws, kit):
+    changed(ws, kit)
+    drift_line = "This undoes a change made outside the kit: core resources.jobs.j field timeout_seconds (live: 100 -> repo: 200)."
+    ws.next_run["logs"] += json.dumps({"step": "card", "t": 9.2, "remote_drift": [drift_line]}) + "\n"
+    out, results = approve_run(ws, kit)
+    assert results["approve"] == "TODO", out["rows"]
+    rows = {r["step"]: r["detail"] for r in out["rows"]}
+    assert json.loads(rows["envelope remote drift"]) == {"remote_drift": [drift_line]}
+    todo = next(r for r in out["rows"] if r["step"] == "approve")
+    assert "This undoes a change made outside the kit" in todo["detail"]
+
+
 def test_the_word_inserts_the_approval_as_you_and_reads_it_back(ws, kit):
     at, step_ = changed(ws, kit)
     out, _ = approve_run(ws, kit)

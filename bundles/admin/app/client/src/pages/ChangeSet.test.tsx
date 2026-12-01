@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter, Route, Routes } from 'react-router';
@@ -50,7 +52,7 @@ vi.mock('@/lib/kit', () => ({
   },
 }));
 
-import { ChangeSetPage } from './ChangeSet';
+import { ChangeSetPage, MAX_FILE_DISPLAY_LINES, detectInvisibleUnicode, renderWithVisibleUnicode } from './ChangeSet';
 
 const SAMPLE_SHA = '11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff';
 const ANCHOR = 'a'.repeat(64);
@@ -406,5 +408,63 @@ describe('ChangeSetPage — Finding 0 verbatim files panel & updated copy', () =
     expect(html).toContain('Plan it to see what it changes.');
     expect(html).toContain('No input files in this change set (release upgrade only).');
     expect(html).toContain('no plan run yet');
+  });
+
+  it('matches the shared display-escape fixture in detectInvisibleUnicode and renderWithVisibleUnicode', () => {
+    const fixturePath = resolve(__dirname, '../../../../../../evals/harbor/tests/fixtures/display-escape-cases.json');
+    const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as {
+      multiline_cases: Array<{ name: string; input: string; expected_codes: string[]; expected_escaped: string }>;
+    };
+    for (const c of fixture.multiline_cases) {
+      expect(detectInvisibleUnicode(c.input), c.name).toEqual(c.expected_codes);
+      const rendered = renderToStaticMarkup(<pre>{renderWithVisibleUnicode(c.input)}</pre>);
+      for (const code of c.expected_codes) {
+        expect(rendered, `${c.name} badge ${code}`).toContain(`data-invisible-unicode="${code}"`);
+      }
+      if (c.expected_codes.length === 0) {
+        expect(rendered).not.toContain('data-invisible-unicode');
+      }
+    }
+  });
+
+  it('caps rendered file lines at MAX_FILE_DISPLAY_LINES and shows +N more lines indicator', () => {
+    const totalLines = MAX_FILE_DISPLAY_LINES + 25;
+    const longContent = Array.from({ length: totalLines }, (_, i) => `line-${i + 1}`).join('\n');
+    jsonState.set('/api/cc/change-sets/chg-skill-1?n=0', {
+      data: BASE_DETAIL,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/changes/chg-skill-1/files', {
+      data: {
+        changeId: 'chg-skill-1',
+        totalBytes: longContent.length,
+        truncatedFileList: false,
+        files: [
+          {
+            path: 'skills/long/v1/long/SKILL.md',
+            op: 'add',
+            mode: '100644',
+            sizeBytes: longContent.length,
+            sha256: SAMPLE_SHA,
+            verified: true,
+            integrityMismatch: false,
+            binary: false,
+            truncated: false,
+            refusedReason: null,
+            content: longContent,
+          },
+        ],
+      } satisfies ChangeSetFilesResponse,
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+
+    const html = renderPage('chg-skill-1');
+    expect(html).toContain(`line-${MAX_FILE_DISPLAY_LINES}`);
+    expect(html).not.toContain(`line-${totalLines}`);
+    expect(html).toContain('+25 more lines');
   });
 });
