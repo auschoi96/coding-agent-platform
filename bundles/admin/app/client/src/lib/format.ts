@@ -1,4 +1,4 @@
-// Display helpers. SQL numbers can arrive as strings, so every numeric helper goes through Number().
+import type { DriftCheckSchedule } from '../../../shared/change-types';
 
 export type Tone = 'good' | 'bad' | 'warn' | 'neutral';
 
@@ -408,15 +408,195 @@ export function conclusionTone(conclusion: string | null | undefined): Tone {
 }
 
 // pull_request rows only planned (on GitHub's test merge commit); pushes to main and manual runs deployed what their plan showed. A
-// manual run deploys whatever branch it ran on.
-export function ciEventLabel(event: string | null | undefined, ref?: string | null): string {
+// manual run deploys whatever branch it ran on. cap-deploy-plan rows are drift-check plans only (never deploys).
+export function ciEventLabel(event: string | null | undefined, ref?: string | null, workflow?: string | null): string {
+  if (event === 'schedule') return 'nightly check (plan only)';
   if (event === 'pull_request') return 'PR plan: would change';
   if (event === 'push') return 'deployed (merge to main)';
   if (event === 'workflow_dispatch') {
+    if (workflow === 'cap-deploy-plan') return 'check run by an admin (plan only)';
     const branch = ref?.replace(/^refs\/heads\//, '');
     return branch && branch !== 'main' ? `deployed (manual run of ${branch})` : 'deployed (manual run)';
   }
   return event ?? '—';
+}
+
+export interface DriftCheckStageRow {
+  stage: string;
+  conclusion: string | null;
+  plan_add: number | string | null;
+  plan_change: number | string | null;
+  plan_delete: number | string | null;
+  event: string | null;
+  ref: string | null;
+  url: string | null;
+  run_id: string | null;
+  recorded_at: string;
+}
+
+export interface DriftCheckSummary {
+  tone: Tone;
+  headline: string;
+  failedStages: Array<{ stage: string; url: string | null }>;
+}
+
+const DRIFT_STALE_HOURS = 26;
+
+function formatScheduleWindow(schedule: DriftCheckSchedule): string {
+  if (
+    (!schedule.cron || schedule.cron === '0 30 3 * * ?') &&
+    (!schedule.timezone || schedule.timezone.toUpperCase() === 'UTC')
+  ) {
+    return 'daily at 03:30 UTC';
+  }
+  return [schedule.cron, schedule.timezone].filter(Boolean).join(' ') || 'daily at 03:30 UTC';
+}
+
+// Summarizes the nightly drift-check Job schedule + latest cap-deploy-plan rows into the 6 design-note states.
+export function summarizeDriftCheck(
+  schedule: DriftCheckSchedule | null | undefined,
+  rows: readonly DriftCheckStageRow[] | null | undefined,
+  now: number = Date.now()
+): DriftCheckSummary | null {
+  if (!schedule || schedule.state === 'no_job') {
+    if (!rows || rows.length === 0) return null;
+  }
+  if (schedule?.state === 'not_set_up') {
+    return {
+      tone: 'neutral',
+      headline: 'Nightly check: not set up (upgrade the install)',
+      failedStages: [],
+    };
+  }
+  if (schedule?.state === 'unknown') {
+    return {
+      tone: 'warn',
+      headline: `Nightly check: schedule unavailable${schedule.error ? ` (${schedule.error})` : ''}`,
+      failedStages: [],
+    };
+  }
+
+  const stageRows = rows ?? [];
+  const failedStages = stageRows
+    .filter((r) => conclusionTone(r.conclusion) === 'bad')
+    .map((r) => ({ stage: escapeInvisibleUnicode(r.stage), url: r.url }));
+
+  let latestIso: string | null = null;
+  let latestMs = -Infinity;
+  let latestRow: DriftCheckStageRow | null = null;
+  for (const r of stageRows) {
+    const t = new Date(r.recorded_at).getTime();
+    if (Number.isFinite(t) && t > latestMs) {
+      latestMs = t;
+      latestIso = r.recorded_at;
+      latestRow = r;
+    } else if (!latestRow) {
+      latestIso = r.recorded_at;
+      latestRow = r;
+    }
+  }
+
+  const age = latestIso ? ago(latestIso, now) : 'never';
+  const triggerLabel = latestRow ? ciEventLabel(latestRow.event, latestRow.ref, 'cap-deploy-plan') : '';
+
+  if (schedule?.state === 'paused') {
+    if (stageRows.length === 0) {
+      return {
+        tone: 'neutral',
+        headline: 'Nightly check: off (paused). No plan recorded yet.',
+        failedStages: [],
+      };
+    }
+    const base = `Nightly check: off (paused); last plan recorded ${age} (${triggerLabel})`;
+    if (failedStages.length > 0) {
+      return {
+        tone: 'bad',
+        headline: `${base}; the check couldn't plan ${failedStages.map((f) => f.stage).join(', ')}; open its run`,
+        failedStages,
+      };
+    }
+    const hasDrift = stageRows.some(
+      (r) => (n(r.plan_add) ?? 0) + (n(r.plan_change) ?? 0) + (n(r.plan_delete) ?? 0) > 0
+    );
+    return {
+      tone: hasDrift ? 'warn' : 'neutral',
+      headline: base,
+      failedStages: [],
+    };
+  }
+
+  // UNPAUSED (or rows present without schedule)
+  const windowLabel = schedule ? formatScheduleWindow(schedule) : 'daily at 03:30 UTC';
+  const prefix = `Nightly check: on, ${windowLabel}`;
+
+  if (stageRows.length === 0) {
+    return {
+      tone: 'warn',
+      headline: `${prefix}; no plan recorded yet`,
+      failedStages: [],
+    };
+  }
+
+  if (failedStages.length > 0) {
+    return {
+      tone: 'bad',
+      headline: `${prefix}; the check couldn't plan ${failedStages.map((f) => f.stage).join(', ')}; open its run`,
+      failedStages,
+    };
+  }
+
+  const ageHours = latestIso ? hoursSince(latestIso, now) : null;
+  if (ageHours === null || ageHours > DRIFT_STALE_HOURS) {
+    return {
+      tone: 'warn',
+      headline: `${prefix}; no plan recorded since ${age}`,
+      failedStages: [],
+    };
+  }
+
+  let totalAdd = 0;
+  let totalChange = 0;
+  let totalDelete = 0;
+  let unknownCounts = false;
+  const driftStages: string[] = [];
+
+  for (const r of stageRows) {
+    const a = n(r.plan_add);
+    const c = n(r.plan_change);
+    const d = n(r.plan_delete);
+    if (a === null || c === null || d === null) {
+      unknownCounts = true;
+      continue;
+    }
+    totalAdd += a;
+    totalChange += c;
+    totalDelete += d;
+    if (a + c + d > 0) {
+      driftStages.push(escapeInvisibleUnicode(r.stage));
+    }
+  }
+
+  if (unknownCounts) {
+    return {
+      tone: 'neutral',
+      headline: `${prefix}; last plan recorded ${age}: plan counts unknown`,
+      failedStages: [],
+    };
+  }
+
+  if (totalAdd + totalChange + totalDelete === 0) {
+    return {
+      tone: 'good',
+      headline: `${prefix}; last plan recorded ${age}: no drift`,
+      failedStages: [],
+    };
+  }
+
+  return {
+    tone: 'warn',
+    headline: `${prefix}; last plan recorded ${age}: drift in ${driftStages.join(', ')} (${totalAdd} add, ${totalChange} change, ${totalDelete} delete)`,
+    failedStages: [],
+  };
 }
 
 export function planCounts(add: unknown, change: unknown, del: unknown): string {

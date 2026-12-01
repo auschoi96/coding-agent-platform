@@ -28,6 +28,7 @@ import {
   hoursSince,
   planCounts,
   sha,
+  summarizeDriftCheck,
   utc,
   type Tone,
 } from '@/lib/format';
@@ -237,18 +238,30 @@ function Bundles({ bundles }: { bundles: ReturnType<typeof useJson<BundleRow[]>>
 
 const STALE_PLAN_HOURS = 7 * 24;
 
+const DRIFT_BANNER_CLASSES: Record<Tone, string> = {
+  good: 'border-success/40 bg-success/12 text-success-foreground',
+  warn: 'border-warning/40 bg-warning/15 text-warning-foreground',
+  bad: 'border-destructive/40 bg-destructive/15 text-destructive-foreground',
+  neutral: 'border-border/70 bg-muted/35 text-muted-foreground',
+};
+
 function LastPlanRecordedPanel({
   ciRuns,
+  driftCheck,
   bundles,
+  ws,
 }: {
   ciRuns: ReturnType<typeof useSwrAnalyticsQuery<'ci_runs'>>;
+  driftCheck: ReturnType<typeof useSwrAnalyticsQuery<'drift_check_latest'>>;
   bundles: ReturnType<typeof useJson<BundleRow[]>>;
+  ws: ReturnType<typeof useJson<WorkspaceStatusResponse>>;
 }) {
   const rows = ciRuns.data;
   const latest = rows && rows.length > 0 ? rows[0] : null;
   const bundleRows = bundles.data ?? [];
   const deployedBundles = bundleRows.filter((b) => b.deployed).length;
   const bundleErrors = bundleRows.filter((b) => Boolean(b.error));
+  const driftSummary = summarizeDriftCheck(ws.data?.driftCheckSchedule, driftCheck.data);
 
   const planAdd = latest?.plan_add;
   const planChange = latest?.plan_change;
@@ -269,88 +282,115 @@ function LastPlanRecordedPanel({
   const ageHours = latest ? hoursSince(latest.recorded_at) : null;
   const isStale = latest !== null && (ageHours === null || ageHours > STALE_PLAN_HOURS);
 
-  const tone: Tone = !latest
-    ? bundleErrors.length > 0
+  const tone: Tone =
+    driftSummary?.tone === 'bad'
       ? 'bad'
-      : 'neutral'
-    : conclusionTone(latest.conclusion) === 'bad' || bundleErrors.length > 0
-      ? 'bad'
-      : (pendingCount !== null && pendingCount > 0) || conclusionTone(latest.conclusion) === 'warn' || isStale
-        ? 'warn'
-        : pendingCount === null
-          ? 'neutral'
-          : 'good';
+      : !latest
+        ? bundleErrors.length > 0
+          ? 'bad'
+          : driftSummary?.tone === 'warn'
+            ? 'warn'
+            : 'neutral'
+        : conclusionTone(latest.conclusion) === 'bad' || bundleErrors.length > 0
+          ? 'bad'
+          : (pendingCount !== null && pendingCount > 0) ||
+              conclusionTone(latest.conclusion) === 'warn' ||
+              isStale ||
+              driftSummary?.tone === 'warn'
+            ? 'warn'
+            : pendingCount === null
+              ? 'neutral'
+              : 'good';
 
   return (
     <Panel
       title="Last plan recorded"
-      description="Latest CI plan or deploy recorded in cap_obs.ci_runs paired with live bundle deployment state"
-      source="cap_obs.ci_runs and <kit_folder>/.bundle/<bundle>/<target>/state"
+      description="Nightly drift check schedule and latest CI plan or deploy recorded in cap_obs.ci_runs paired with live bundle deployment state"
+      source="cap_obs.ci_runs, cap-deploy-<env> schedule, and <kit_folder>/.bundle/<bundle>/<target>/state"
       icon={<GitCompareArrows />}
       iconTone={tone}
       asOf={ciRuns.asOf}
-      refreshing={ciRuns.refreshing}
+      refreshing={ciRuns.refreshing || driftCheck.refreshing}
     >
-      {ciRuns.loading && rows === null ? (
-        <Loading rows={2} />
-      ) : ciRuns.error ? (
-        <Failed error={ciRuns.error} />
-      ) : !latest ? (
-        <div className="space-y-2 text-xs text-muted-foreground">
-          <div className="font-medium text-foreground">No plans recorded yet</div>
-          <div>
-            {bundleRows.length > 0
-              ? `Live bundle state: ${deployedBundles}/${bundleRows.length} bundles deployed.`
-              : 'Run a CI plan or deploy workflow to record runs here.'}
+      <div className="space-y-3">
+        {driftSummary && (
+          <div className={`rounded-md border px-3 py-2 text-xs ${DRIFT_BANNER_CLASSES[driftSummary.tone]}`}>
+            <span>{driftSummary.headline}</span>
+            {driftSummary.failedStages.length > 0 && (
+              <span className="ml-2 inline-flex flex-wrap gap-2">
+                {driftSummary.failedStages.map((f) =>
+                  f.url ? (
+                    <ExternalLink key={f.stage} href={f.url}>
+                      Open {f.stage} run
+                    </ExternalLink>
+                  ) : null
+                )}
+              </span>
+            )}
           </div>
-        </div>
-      ) : (
-        <div className="space-y-3">
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <Stat
-              label="Last plan recorded"
-              value={ago(latest.recorded_at)}
-              sub={isStale ? `${utc(latest.recorded_at)} · stale (>7d)` : utc(latest.recorded_at)}
-              tone={tone}
-            />
-            <Stat
-              label="Target"
-              value={<span className="font-mono text-base">{escapeInvisibleUnicode(latest.target) || '—'}</span>}
-              sub={escapeInvisibleUnicode(ciEventLabel(latest.event, latest.ref))}
-            />
-            <Stat
-              label="Status"
-              value={
-                <StatusBadge tone={conclusionTone(latest.conclusion)}>
-                  {escapeInvisibleUnicode(latest.conclusion) || 'unknown'}
-                </StatusBadge>
-              }
-              sub={latest.commit_sha ? `Commit ${sha(latest.commit_sha)}` : undefined}
-            />
-            <Stat
-              label="Plan changes"
-              value={
-                pendingCount === null
-                  ? 'unknown'
-                  : pendingCount === 0
-                    ? '0 pending changes'
-                    : `${pendingCount} pending change${pendingCount === 1 ? '' : 's'}`
-              }
-              sub={hasPlanCounts ? planCounts(latest.plan_add, latest.plan_change, latest.plan_delete) : undefined}
-              tone={pendingCount !== null && pendingCount > 0 ? 'warn' : 'neutral'}
-            />
-          </div>
-          {bundleRows.length > 0 && (
-            <div className="text-xs text-muted-foreground">
-              Live bundle state: {deployedBundles}/{bundleRows.length} bundles deployed
-              {bundleErrors.length > 0 &&
-                ` · errors: ${bundleErrors
-                  .map((b) => `${escapeInvisibleUnicode(b.bundle)} (${escapeInvisibleUnicode(b.error)})`)
-                  .join(', ')}`}
+        )}
+
+        {ciRuns.loading && rows === null ? (
+          <Loading rows={2} />
+        ) : ciRuns.error ? (
+          <Failed error={ciRuns.error} />
+        ) : !latest ? (
+          <div className="space-y-2 text-xs text-muted-foreground">
+            <div className="font-medium text-foreground">No plans recorded yet</div>
+            <div>
+              {bundleRows.length > 0
+                ? `Live bundle state: ${deployedBundles}/${bundleRows.length} bundles deployed.`
+                : 'Run a CI plan or deploy workflow to record runs here.'}
             </div>
-          )}
-        </div>
-      )}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <Stat
+                label="Last plan recorded"
+                value={ago(latest.recorded_at)}
+                sub={isStale ? `${utc(latest.recorded_at)} · stale (>7d)` : utc(latest.recorded_at)}
+                tone={tone}
+              />
+              <Stat
+                label="Target"
+                value={<span className="font-mono text-base">{escapeInvisibleUnicode(latest.target) || '—'}</span>}
+                sub={escapeInvisibleUnicode(ciEventLabel(latest.event, latest.ref, latest.workflow))}
+              />
+              <Stat
+                label="Status"
+                value={
+                  <StatusBadge tone={conclusionTone(latest.conclusion)}>
+                    {escapeInvisibleUnicode(latest.conclusion) || 'unknown'}
+                  </StatusBadge>
+                }
+                sub={latest.commit_sha ? `Commit ${sha(latest.commit_sha)}` : undefined}
+              />
+              <Stat
+                label="Plan changes"
+                value={
+                  pendingCount === null
+                    ? 'unknown'
+                    : pendingCount === 0
+                      ? '0 changes in the last plan'
+                      : `${pendingCount} pending change${pendingCount === 1 ? '' : 's'}`
+                }
+                sub={hasPlanCounts ? planCounts(latest.plan_add, latest.plan_change, latest.plan_delete) : undefined}
+                tone={pendingCount !== null && pendingCount > 0 ? 'warn' : 'neutral'}
+              />
+            </div>
+            {bundleRows.length > 0 && (
+              <div className="text-xs text-muted-foreground">
+                Live bundle state: {deployedBundles}/{bundleRows.length} bundles deployed
+                {bundleErrors.length > 0 &&
+                  ` · errors: ${bundleErrors
+                    .map((b) => `${escapeInvisibleUnicode(b.bundle)} (${escapeInvisibleUnicode(b.error)})`)
+                    .join(', ')}`}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </Panel>
   );
 }
@@ -398,7 +438,7 @@ function CiRuns({ ciRuns }: { ciRuns: ReturnType<typeof useSwrAnalyticsQuery<'ci
                     {ago(r.recorded_at)}
                   </TableCell>
                   <TableCell className="font-medium">{escapeInvisibleUnicode(r.target)}</TableCell>
-                  <TableCell>{escapeInvisibleUnicode(ciEventLabel(r.event, r.ref))}</TableCell>
+                  <TableCell>{escapeInvisibleUnicode(ciEventLabel(r.event, r.ref, r.workflow))}</TableCell>
                   <TableCell className="font-mono text-xs tabular-nums text-muted-foreground">
                     {planCounts(r.plan_add, r.plan_change, r.plan_delete)}
                   </TableCell>
@@ -545,13 +585,14 @@ export function DeploymentsPage() {
   const bundles = useJson<BundleRow[]>('/api/cc/bundles');
   const params = useCatalogParams();
   const ciRuns = useSwrAnalyticsQuery('ci_runs', params);
+  const driftCheck = useSwrAnalyticsQuery('drift_check_latest', params);
   return (
     <div className="space-y-5">
       <div data-tour="deployments">
         <PageHeader title={PAGE_PLAIN_COPY.deployments.title} description={PAGE_PLAIN_COPY.deployments.subtitle} />
       </div>
       <WorkspaceInstall ws={ws} />
-      <LastPlanRecordedPanel ciRuns={ciRuns} bundles={bundles} />
+      <LastPlanRecordedPanel ciRuns={ciRuns} driftCheck={driftCheck} bundles={bundles} ws={ws} />
       <ViewerReadinessPanel />
       <Bundles bundles={bundles} />
       <CiRuns ciRuns={ciRuns} />

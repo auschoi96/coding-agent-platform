@@ -117,14 +117,132 @@ def test_all_eval_datasets_expose_normalized_variant() -> None:
     assert len(data["datasets"]) == 13
 
 
+_WHERE_END_RE = re.compile(
+    r"\b(?:GROUP\s+BY|ORDER\s+BY|HAVING|QUALIFY|LIMIT|LATERAL\s+VIEW|UNION|WINDOW|VALUES|SET)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_where_clauses(sql: str) -> list[str]:
+    """Return every WHERE clause body at matched paren depth (up to clause end, closing CTE ')', or EOF)."""
+    bodies: list[str] = []
+    n = len(sql)
+    i = 0
+    in_line_comment = False
+    in_block_comment = False
+    in_quote = False
+
+    def _skip_non_code(idx: int) -> int:
+        nonlocal in_line_comment, in_block_comment, in_quote
+        if in_line_comment:
+            if sql[idx] == "\n":
+                in_line_comment = False
+            return idx + 1
+        if in_block_comment:
+            if sql[idx : idx + 2] == "*/":
+                in_block_comment = False
+                return idx + 2
+            return idx + 1
+        if in_quote:
+            if sql[idx : idx + 2] == "''":
+                return idx + 2
+            if sql[idx] == "\\":
+                return min(idx + 2, n)
+            if sql[idx] == "'":
+                in_quote = False
+            return idx + 1
+        if sql[idx : idx + 2] == "--":
+            in_line_comment = True
+            return idx + 2
+        if sql[idx : idx + 2] == "/*":
+            in_block_comment = True
+            return idx + 2
+        if sql[idx] == "'":
+            in_quote = True
+            return idx + 1
+        return -1
+
+    while i < n:
+        nxt = _skip_non_code(i)
+        if nxt != -1:
+            i = nxt
+            continue
+        if (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")) and sql[i : i + 5].upper() == "WHERE":
+            after = i + 5
+            if after == n or not (sql[after].isalnum() or sql[after] == "_"):
+                j = after
+                depth = 0
+                q = False
+                lc = False
+                bc = False
+                while j < n:
+                    if lc:
+                        if sql[j] == "\n":
+                            lc = False
+                        j += 1
+                        continue
+                    if bc:
+                        if sql[j : j + 2] == "*/":
+                            bc = False
+                            j += 2
+                        else:
+                            j += 1
+                        continue
+                    if q:
+                        if sql[j : j + 2] == "''":
+                            j += 2
+                        elif sql[j] == "\\":
+                            j = min(j + 2, n)
+                        elif sql[j] == "'":
+                            q = False
+                            j += 1
+                        else:
+                            j += 1
+                        continue
+                    if sql[j : j + 2] == "--":
+                        lc = True
+                        j += 2
+                        continue
+                    if sql[j : j + 2] == "/*":
+                        bc = True
+                        j += 2
+                        continue
+                    if sql[j] == "'":
+                        q = True
+                        j += 1
+                        continue
+                    ch = sql[j]
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        if depth == 0:
+                            break
+                        depth -= 1
+                    elif depth == 0:
+                        if ch == ";":
+                            break
+                        if j == 0 or not (sql[j - 1].isalnum() or sql[j - 1] == "_"):
+                            if _WHERE_END_RE.match(sql, j):
+                                break
+                    j += 1
+                bodies.append(sql[after:j])
+                i = after
+                continue
+        i += 1
+    return bodies
+
+
+def _assert_no_where_variant(ds_name: str, sql: str) -> None:
+    for where_body in _extract_where_clauses(sql):
+        assert not re.search(r"\bvariant\b", where_body, re.IGNORECASE), (
+            f"dataset {ds_name} must not filter on variant in a WHERE clause (D5): {where_body!r}"
+        )
+
+
 def test_no_ambiguous_variant_column_and_no_where_variant_drop() -> None:
     """Pin DBSQL non-ambiguity (EXCEPT (variant)) and D5 (no WHERE filtering on variant)."""
     data = _load_dashboard()
     select_star_without_except = re.compile(r"\bSELECT\s+\*(?!\s+EXCEPT\s*\(\s*variant\s*\))", re.IGNORECASE)
-    where_clause_re = re.compile(
-        r"\bWHERE\b([\s\S]*?)(?=\b(?:GROUP\s+BY|ORDER\s+BY|HAVING|QUALIFY|LIMIT|LATERAL\s+VIEW|UNION)\b|\)|$)",
-        re.IGNORECASE,
-    )
 
     for ds in data["datasets"]:
         if not _is_target_dataset(ds):
@@ -140,10 +258,28 @@ def test_no_ambiguous_variant_column_and_no_where_variant_drop() -> None:
             f"dataset {ds['name']} must define AS variant exactly once, found {len(as_variant_matches)}"
         )
         # D5: no WHERE clause filtering on variant (must not drop NULL/empty variant rows)
-        for where_body in where_clause_re.findall(sql):
-            assert not re.search(r"\bvariant\b", where_body, re.IGNORECASE), (
-                f"dataset {ds['name']} must not filter on variant in a WHERE clause (D5): {where_body!r}"
-            )
+        _assert_no_where_variant(ds["name"], sql)
+
+
+def test_where_clause_variant_guard_catches_filters_after_parens() -> None:
+    """Regression test: WHERE guard must inspect past function/subquery parens like current_date()."""
+    import pytest
+
+    n2_sql = (
+        "SELECT * FROM t WHERE started_at >= current_date() - INTERVAL 90 DAYS AND variant <> 'x' GROUP BY 1"
+    )
+    with pytest.raises(AssertionError, match="D5"):
+        _assert_no_where_variant("synthetic_n2", n2_sql)
+
+    cte_sql = (
+        "WITH c AS (SELECT * FROM t WHERE started_at >= current_date() - INTERVAL 90 DAYS AND variant IS NOT NULL) "
+        "SELECT * FROM c"
+    )
+    with pytest.raises(AssertionError, match="D5"):
+        _assert_no_where_variant("synthetic_cte", cte_sql)
+
+    clean_sql = "SELECT * FROM t WHERE started_at >= current_date() - INTERVAL 90 DAYS GROUP BY variant"
+    _assert_no_where_variant("synthetic_clean", clean_sql)
 
 
 def test_dashboard_notes_unfiltered_datasets() -> None:

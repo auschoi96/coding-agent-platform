@@ -1388,5 +1388,13 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       expect(res.status).toBe(200);
       expect(listCallCount).toBe(2);
     });
+
+    it('pins that BOTH cap-deploy-<env> callers (plan and apply) pass mode explicitly', () => {
+      const changesTs = readFileSync(new URL('./changes.ts', import.meta.url), 'utf8');
+      const runNowCalls = [...changesTs.matchAll(/runNow\s*\([^,]+,\s*\{([\s\S]*?)\}\s*\)/g)];
+      expect(runNowCalls).toHaveLength(2);
+      expect(runNowCalls[0][1]).toMatch(/mode:\s*['"]plan['"]/);
+      expect(runNowCalls[1][1]).toMatch(/mode:\s*['"]apply['"]/);
+    });
   });
 });

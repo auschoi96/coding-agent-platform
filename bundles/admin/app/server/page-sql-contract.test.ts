@@ -705,4 +705,12 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(fleetTsx).toContain('cap_obs.agent_sessions (from the unified trace table joined to gateway usage)');
     expect(fleetTsx).not.toMatch(/not available in dev|tracing is disabled/i);
   });
+
+  it('pins drift-check query separation: latest_deploys excludes cap-deploy-plan and drift_check_latest selects it', () => {
+    const latestDeploysSql = fs.readFileSync(path.join(QUERIES_DIR, 'latest_deploys.obo.sql'), 'utf8');
+    expect(latestDeploysSql).toMatch(/workflow\s*<>\s*'cap-deploy-plan'/i);
+
+    const driftSql = fs.readFileSync(path.join(QUERIES_DIR, 'drift_check_latest.obo.sql'), 'utf8');
+    expect(driftSql).toMatch(/workflow\s*=\s*'cap-deploy-plan'/i);
+  });
 });

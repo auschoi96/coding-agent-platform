@@ -109,6 +109,14 @@ export interface WorkspaceApprovalRow {
   note: string | null;
 }
 
+export interface DriftCheckSchedule {
+  state: 'paused' | 'unpaused' | 'not_set_up' | 'no_job' | 'unknown';
+  jobId: number | null;
+  cron: string | null;
+  timezone: string | null;
+  error: string | null;
+}
+
 export interface WorkspaceStatusResponse {
   mode: 'workspace' | 'ci' | 'unknown';
   record: RecordView | null;
@@ -117,4 +125,5 @@ export interface WorkspaceStatusResponse {
   approvals: WorkspaceApprovalRow[];
   approvalsError?: string | null;
   approvalsNextAction?: string | null;
+  driftCheckSchedule?: DriftCheckSchedule | null;
 }

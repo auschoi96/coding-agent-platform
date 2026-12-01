@@ -38,11 +38,15 @@ describe('format', () => {
     expect(probeStatus(5, '2026-11-27T11:30:00Z', now).value).toBe('30 min ago');
   });
 
-  it('labels pull-request rows as plans and main rows as deploys', () => {
+  it('labels pull-request rows as plans, main rows as deploys, and cap-deploy-plan rows as checks', () => {
     expect(ciEventLabel('pull_request')).toBe('PR plan: would change');
     expect(ciEventLabel('push')).toBe('deployed (merge to main)');
     expect(ciEventLabel('workflow_dispatch', 'refs/heads/main')).toBe('deployed (manual run)');
     expect(ciEventLabel('workflow_dispatch', 'refs/heads/fix-x')).toBe('deployed (manual run of fix-x)');
+    expect(ciEventLabel('schedule')).toBe('nightly check (plan only)');
+    expect(ciEventLabel('workflow_dispatch', 'refs/heads/main', 'cap-deploy-plan')).toBe(
+      'check run by an admin (plan only)'
+    );
   });
 
   it('formats plan counts, including rows without a plan', () => {

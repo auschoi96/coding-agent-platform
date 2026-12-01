@@ -115,7 +115,7 @@ createApp({
       const warehouse = process.env.DATABRICKS_WAREHOUSE_ID ?? '';
       const draftConfirmStore = new DraftConfirmStore();
       registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
-      registerWorkspaceStatus(app, asUser, { ...env, warehouse }); // Clean Room 4a: workspace-mode deploy visibility
+      registerWorkspaceStatus(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Clean Room 4a: workspace-mode deploy visibility
       registerBenchmarks(app, asUser, { ...env, warehouse }); // S6b: benchmark wizard
       registerDraftRoutes(app, asUser, { ...env, warehouse }, { draftConfirmStore }); // Option A + L1c: cap-draft-change
       registerViewerReadiness(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Ext 3: read-only viewer readiness check

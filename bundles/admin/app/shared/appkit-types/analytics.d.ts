@@ -98,6 +98,35 @@ declare module "@databricks/appkit-ui/react" {
           run_attempt: number;
         }>;
       };
+    drift_check_latest: {
+        name: "drift_check_latest";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** Job id within the workflow. */
+          stage: string;
+          /** success, failure or cancelled, as the job saw it at its last step. */
+          conclusion: string;
+          /** For plan and deploy jobs: resources a plan would add (null otherwise). */
+          plan_add: number | null;
+          /** @sqlType INT */
+          plan_change: number | null;
+          /** @sqlType INT */
+          plan_delete: number | null;
+          /** What started it: push, pull_request, schedule or workflow_dispatch. */
+          event: string;
+          /** @sqlType STRING */
+          ref: string | null;
+          /** @sqlType STRING */
+          url: string | null;
+          /** The CI system's run ID. */
+          run_id: string | null;
+          /** @sqlType TIMESTAMP */
+          recorded_at: string;
+        }>;
+      };
     eval_runs: {
         name: "eval_runs";
         parameters: Record<string, never>;
