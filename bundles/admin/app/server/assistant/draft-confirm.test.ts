@@ -280,4 +280,90 @@ describe('DraftConfirmStore (ephemeral HMAC-SHA256 & replay protection)', () => 
       })
     ).toThrow(/non-empty diffLines are required/i);
   });
+
+  it('requires strict acknowledgedRisks === true on offer_system_ai_model confirmation and preserves nonce on unacknowledged attempts', () => {
+    const secret = Buffer.from('0123456789abcdef0123456789abcdef');
+    const store = new DraftConfirmStore({ secret });
+    const baseRelease = 'a'.repeat(64);
+    const installedDigest = 'b'.repeat(64);
+    const editsJson = JSON.stringify({
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: 'system.ai.databricks-claude-sonnet-4-5',
+      set_as_default: false,
+      acknowledged_risks: true,
+    });
+    const diffLines = [
+      {
+        file: 'coding-agent-config.json',
+        path: 'enabled_agents[CODING_AGENT_CLAUDE_CODE].config.models.model_services',
+        op: 'add_unique' as const,
+        oldValue: ['cat.cap_gateway.coding_default'],
+        newValue: ['cat.cap_gateway.coding_default', 'system.ai.databricks-claude-sonnet-4-5'],
+        accessImpact: false,
+      },
+    ];
+
+    expect(() =>
+      store.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'sess-sysai',
+        action: 'offer_system_ai_model',
+        changeId: 'chg-offer-bad-safety',
+        summary: 'Offer model',
+        touchesAccess: false,
+        isSafetyControl: false,
+        params: {},
+        editsJson,
+        installedDigest,
+        baseRelease,
+        diffLines,
+        kitYamlHasComments: false,
+      })
+    ).toThrow(/isSafetyControl: true/);
+
+    const proposal = store.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-sysai',
+      action: 'offer_system_ai_model',
+      changeId: 'chg-offer-1',
+      summary: 'Offer direct system.ai model',
+      touchesAccess: false,
+      params: { agent: 'CODING_AGENT_CLAUDE_CODE', model: 'system.ai.databricks-claude-sonnet-4-5' },
+      editsJson,
+      installedDigest,
+      baseRelease,
+      diffLines,
+      kitYamlHasComments: false,
+    });
+
+    expect(proposal.isSafetyControl).toBe(true);
+    expect(proposal.requiresRiskAcknowledgement).toBe(true);
+
+    // Omitted, false, "true", 1, null -> ALL refused with 400 and nonce NOT consumed
+    for (const badAck of [undefined, false, 'true', 1, null, {}]) {
+      const denied = store.verifyDraftProposal(proposal.proposalToken, 'alice@example.com', 'sess-sysai', {
+        acknowledgedRisks: badAck,
+      });
+      expect(denied).toEqual({
+        ok: false,
+        status: 400,
+        error: 'Explicit risk acknowledgement (acknowledgedRisks: true) is required to confirm this draft',
+      });
+    }
+
+    // Strict boolean true succeeds once, then replay is 409
+    const confirmed = store.verifyDraftProposal(proposal.proposalToken, 'alice@example.com', 'sess-sysai', {
+      acknowledgedRisks: true,
+    });
+    expect(confirmed.ok).toBe(true);
+    if (confirmed.ok) {
+      expect(confirmed.proposal.isSafetyControl).toBe(true);
+      expect(confirmed.proposal.requiresRiskAcknowledgement).toBe(true);
+    }
+
+    const replay = store.verifyDraftProposal(proposal.proposalToken, 'alice@example.com', 'sess-sysai', {
+      acknowledgedRisks: true,
+    });
+    expect(replay).toEqual({ ok: false, status: 409, error: DRAFT_REPLAY_ERROR });
+  });
 });

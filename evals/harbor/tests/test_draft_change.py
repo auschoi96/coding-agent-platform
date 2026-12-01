@@ -3560,3 +3560,366 @@ def test_sanitize_audit_text_parity_39_cases() -> None:
             assert got == "abc", case["id"]
         else:
             assert got == "ab", case["id"]
+
+
+def test_offer_system_ai_model_happy_path_and_4_verbatim_warnings(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Tier 2 offer_system_ai_model adds direct system.ai.<model>, emits exact 4 warnings, and skips Codex template checks."""
+    expected_warnings = [
+        "The kill switch can't stop it.",
+        "It has no kit rate limit.",
+        "Every account user with system.ai access can call it anyway.",
+        "The kit hasn't tested a direct entry in a client list.",
+    ]
+    assert list(draft_change.OFFER_SYSTEM_AI_WARNINGS) == expected_warnings
+    assert "offer_system_ai_model" in draft_change.VALID_ACTIONS
+
+    env_dirs = _setup_cac_env(tmp_path / "happy")
+    capsys.readouterr()
+
+    # 1. Claude Code with set_as_default omitted (defaults to False)
+    res1 = draft_change.draft_change(
+        action="offer_system_ai_model",
+        env=ENV,
+        change_id="offer-sysai-claude-1",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "agent": "CODING_AGENT_CLAUDE_CODE",
+            "model": "system.ai.databricks-claude-sonnet-4-5",
+            "acknowledged_risks": True,
+        }),
+        by="admin@example.com",
+        note="Offer Sonnet 4.5 directly",
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res1["ok"] is True
+    assert res1["action"] == "offer_system_ai_model"
+    assert res1["warnings"] == expected_warnings
+    err1 = capsys.readouterr().err
+    for w in expected_warnings:
+        assert w in err1
+
+    cfg1 = json.loads(
+        (
+            env_dirs["changes_volume"]
+            / "offer-sysai-claude-1"
+            / "files"
+            / "config"
+            / ENV
+            / "coding-agent-config.json"
+        ).read_text(encoding="utf-8")
+    )
+    claude_cfg1 = next(e["config"] for e in cfg1["enabled_agents"] if e["agent"] == "CODING_AGENT_CLAUDE_CODE")
+    assert claude_cfg1["models"]["model_services"] == [
+        "test_cat.cap_gateway.coding_default",
+        "test_cat.cap_gateway.coding_fast",
+        "test_cat.cap_gateway.coding_opus",
+        "system.ai.databricks-claude-sonnet-4-5",
+    ]
+    assert claude_cfg1["default_models"]["default_model"] == "test_cat.cap_gateway.coding_default"
+
+    # 2. Codex with set_as_default=True (static checks skip direct system.ai.* entries per change.md:251)
+    res2 = draft_change.draft_change(
+        action="offer_system_ai_model",
+        env=ENV,
+        change_id="offer-sysai-codex-default",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "agent": "CODING_AGENT_CODEX",
+            "model": "system.ai.databricks-gpt-5-2",
+            "set_as_default": True,
+            "acknowledged_risks": True,
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res2["ok"] is True
+    assert res2["warnings"][:4] == expected_warnings
+    cfg2 = json.loads(
+        (
+            env_dirs["changes_volume"]
+            / "offer-sysai-codex-default"
+            / "files"
+            / "config"
+            / ENV
+            / "coding-agent-config.json"
+        ).read_text(encoding="utf-8")
+    )
+    codex_cfg2 = next(e["config"] for e in cfg2["enabled_agents"] if e["agent"] == "CODING_AGENT_CODEX")
+    assert codex_cfg2["models"]["model_services"] == [
+        "test_cat.cap_gateway.coding_codex",
+        "system.ai.databricks-gpt-5-2",
+    ]
+    assert codex_cfg2["default_models"]["default_model"] == "system.ai.databricks-gpt-5-2"
+
+
+def test_offer_system_ai_model_fresh_install_no_data_minimal_config(tmp_path: Path) -> None:
+    """fresh install, no data: minimal coding-agent-config.json with no mcp_servers, no skills, and minimal agent config."""
+    minimal_cfg = {
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "config": {},
+            },
+        ],
+    }
+    env_fresh = _setup_cac_env(tmp_path / "fresh-offer", coding_agent_config=json.dumps(minimal_cfg, indent=2) + "\n")
+    res = draft_change.draft_change(
+        action="offer_system_ai_model",
+        env=ENV,
+        change_id="offer-sysai-fresh-install",
+        base_release=env_fresh["base_release"],
+        installed_digest=env_fresh["installed_digest"],
+        edits_json=json.dumps({
+            "agent": "CODING_AGENT_CLAUDE_CODE",
+            "model": "system.ai.databricks-claude-sonnet-4-5",
+            "set_as_default": True,
+            "acknowledged_risks": True,
+        }),
+        releases_volume=env_fresh["releases_volume"],
+        inputs_volume=env_fresh["inputs_volume"],
+        changes_volume=env_fresh["changes_volume"],
+    )
+    assert res["ok"] is True
+    assert res["warnings"] == list(draft_change.OFFER_SYSTEM_AI_WARNINGS)
+    drafted = json.loads(
+        (
+            env_fresh["changes_volume"]
+            / "offer-sysai-fresh-install"
+            / "files"
+            / "config"
+            / ENV
+            / "coding-agent-config.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert drafted["enabled_agents"][0]["config"]["models"]["model_services"] == [
+        "system.ai.databricks-claude-sonnet-4-5"
+    ]
+    assert drafted["enabled_agents"][0]["config"]["default_models"] == {
+        "default_model": "system.ai.databricks-claude-sonnet-4-5"
+    }
+
+
+def test_offer_system_ai_model_strict_acknowledgement_and_validation_refusals(tmp_path: Path) -> None:
+    """Strict boolean acknowledged_risks, regex bounds, invisible Unicode, cap_assistant, disabled agent, and existing refusals."""
+    only_claude_cfg = {
+        "default_agent": "CODING_AGENT_CLAUDE_CODE",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "config": {
+                    "models": {"model_services": ["test_cat.cap_gateway.coding_default"]},
+                    "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+                },
+            },
+        ],
+    }
+    env_dirs = _setup_cac_env(
+        tmp_path / "refusals", coding_agent_config=json.dumps(only_claude_cfg, indent=2) + "\n"
+    )
+
+    # 1. Strict boolean acknowledged_risks: False, missing, "true", "yes", 1, 0, None, {}, [] ALL refused
+    for bad_ack in (False, "true", "True", "yes", 1, 0, None, {}, []):
+        with pytest.raises(ValueError, match="acknowledged_risks"):
+            draft_change.draft_change(
+                action="offer_system_ai_model",
+                env=ENV,
+                change_id="bad-ack",
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=json.dumps({
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "model": "system.ai.databricks-claude-sonnet-4-5",
+                    "acknowledged_risks": bad_ack,
+                }),
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
+
+    with pytest.raises(ValueError, match="acknowledged_risks"):
+        draft_change.draft_change(
+            action="offer_system_ai_model",
+            env=ENV,
+            change_id="missing-ack",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model": "system.ai.databricks-claude-sonnet-4-5",
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # 2. Strict boolean set_as_default
+    for bad_sad in ("true", "false", 1, 0, None):
+        with pytest.raises(ValueError, match="set_as_default"):
+            draft_change._parse_offer_system_ai_model_payload(
+                json.dumps({
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "model": "system.ai.databricks-claude-sonnet-4-5",
+                    "set_as_default": bad_sad,
+                    "acknowledged_risks": True,
+                })
+            )
+
+    # 3. Invalid model names (non-system.ai, empty suffix, leading dash/dot/underscore, >128 suffix, traversal, Unicode, cap_assistant)
+    for cap_model in ("system.ai.cap_assistant", "system.ai.cap_assistant[1m]"):
+        with pytest.raises(ValueError, match="cap_assistant"):
+            draft_change._parse_offer_system_ai_model_payload(
+                json.dumps({
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "model": cap_model,
+                    "acknowledged_risks": True,
+                })
+            )
+
+    ok_128 = "system.ai." + ("a" * 128)
+    parsed_128 = draft_change._parse_offer_system_ai_model_payload(
+        json.dumps({
+            "agent": "CODING_AGENT_CLAUDE_CODE",
+            "model": ok_128,
+            "acknowledged_risks": True,
+        })
+    )
+    assert parsed_128["model"] == ok_128
+
+    bad_models = [
+        "test_cat.cap_gateway.coding_default",
+        "databricks-claude-sonnet-4-5",
+        "system.ai.",
+        "system.ai.-claude",
+        "system.ai._claude",
+        "system.ai..claude",
+        "system.ai.claude..sonnet",
+        "system.ai.claude/sonnet",
+        "system.ai.claude\\sonnet",
+        "system.ai.cap_assistant",
+        "system.ai.claude\n",
+        "system.ai.claude\u200b",
+        "system.ai.claude\u202e",
+        "system.ai.claude\ufff9",
+        "system.ai.claude\ue000",
+        "system.ai.claude\U000e0001",
+        "system.ai." + ("a" * 129),
+    ]
+    for bad_model in bad_models:
+        with pytest.raises(ValueError):
+            draft_change.draft_change(
+                action="offer_system_ai_model",
+                env=ENV,
+                change_id="bad-model",
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=json.dumps({
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "model": bad_model,
+                    "acknowledged_risks": True,
+                }),
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
+
+    # 4. Disabled agent & unknown agent & missing installed_digest
+    with pytest.raises(ValueError, match="not enabled"):
+        draft_change.draft_change(
+            action="offer_system_ai_model",
+            env=ENV,
+            change_id="disabled-codex",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "agent": "CODING_AGENT_CODEX",
+                "model": "system.ai.databricks-gpt-5-2",
+                "acknowledged_risks": True,
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    with pytest.raises(ValueError, match="invalid agent"):
+        draft_change.draft_change(
+            action="offer_system_ai_model",
+            env=ENV,
+            change_id="unknown-agent",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "agent": "CODING_AGENT_GEMINI",
+                "model": "system.ai.databricks-gpt-5-2",
+                "acknowledged_risks": True,
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    with pytest.raises(ValueError, match="installed_digest is required"):
+        draft_change.draft_change(
+            action="offer_system_ai_model",
+            env=ENV,
+            change_id="no-digest",
+            base_release=env_dirs["base_release"],
+            installed_digest="",
+            edits_json=json.dumps({
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model": "system.ai.databricks-claude-sonnet-4-5",
+                "acknowledged_risks": True,
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # 5. set_harness_models and edit_coding_agent_config STILL refuse system.ai.*
+    with pytest.raises(ValueError, match=r"Offer a system\.ai model directly"):
+        draft_change.draft_change(
+            action="set_harness_models",
+            env=ENV,
+            change_id="still-refused-shm",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model_services": [
+                    "test_cat.cap_gateway.coding_default",
+                    "system.ai.databricks-claude-sonnet-4-5",
+                ],
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    with pytest.raises(ValueError, match=r"Offer a system\.ai model directly"):
+        draft_change.draft_change(
+            action="edit_coding_agent_config",
+            env=ENV,
+            change_id="still-refused-cac",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "ops": [{
+                    "op": "set_harness_models",
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "model_services": [
+                        "test_cat.cap_gateway.coding_default",
+                        "system.ai.databricks-claude-sonnet-4-5",
+                    ],
+                }],
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+>>>>>>> cf62351 (feat(admin,evals): add high-risk offer_system_ai_model draft action (rebased on Family B v5 NEW-only system.ai parity))

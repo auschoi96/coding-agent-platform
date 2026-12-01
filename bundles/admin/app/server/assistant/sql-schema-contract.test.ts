@@ -789,6 +789,13 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       defaultModels: { default_model: `${TEST_CATALOG}.cap_gateway.coding_fast` },
       note: 'Schema contract check',
     },
+    propose_draft_offer_system_ai_model: {
+      changeId: 'chg-offer-sysai-1',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledged_risks: true,
+      note: 'Schema contract check',
+    },
     propose_draft_set_harnesses: {
       changeId: 'chg-harnesses-1',
       enableAgents: ['CODING_AGENT_CODEX'],

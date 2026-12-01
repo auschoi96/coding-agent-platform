@@ -56,6 +56,15 @@ function PublishedLists({ onOpenQuickEdit }: { onOpenQuickEdit: (init: QuickEdit
             type="button"
             variant="destructive"
             size="sm"
+            onClick={() => onOpenQuickEdit({ kind: 'offer_system_ai_model' })}
+          >
+            <ShieldAlert className="size-3.5 mr-1.5" />
+            Offer system.ai model
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            size="sm"
             onClick={() => onOpenQuickEdit({ kind: 'remove_mcp_server' })}
           >
             <ShieldAlert className="size-3.5 mr-1.5" />

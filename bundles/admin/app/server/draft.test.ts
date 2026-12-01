@@ -2028,6 +2028,115 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
       expect(confirmRes.status).toBe(202);
       expect((mock.runNowCalls[0].job_parameters as Record<string, unknown>).action).toBe('edit_coding_agent_config');
     });
+
+    it('enforces strict acknowledged_risks / acknowledgedRisks on offer_system_ai_model quick-preview + quick-confirm while set_harness_models still refuses system.ai.*', async () => {
+      const mock = setupQuickMocks();
+      const { invoke } = makeApp();
+
+      // 1. set_harness_models MUST still refuse system.ai.* on quick-preview
+      const harnessSysAi = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_harness_models',
+          changeId: 'chg-refuse-sysai',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          modelServices: ['system.ai.databricks-claude-sonnet-4-5'],
+        },
+      });
+      expect(harnessSysAi.status).toBe(400);
+      expect(String(harnessSysAi.body.error)).toMatch(/system\.ai/i);
+
+      // 2. offer_system_ai_model quick-preview refuses missing/false/"true"/1 acknowledged_risks
+      for (const badAck of [undefined, false, 'true', 1, null]) {
+        const badPreview = await invoke('POST', '/api/cc/draft/quick-preview', {
+          headers: {
+            'content-type': 'application/json',
+            'x-cc-action': 'draft-quick-preview',
+            'x-forwarded-email': 'alice@example.com',
+          },
+          body: {
+            kind: 'offer_system_ai_model',
+            changeId: 'chg-offer-sysai-bad',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            model: 'system.ai.databricks-claude-sonnet-4-5',
+            ...(badAck === undefined ? {} : { acknowledged_risks: badAck }),
+          },
+        });
+        expect(badPreview.status).toBe(400);
+        expect(String(badPreview.body.error)).toMatch(/acknowledged_risks/i);
+      }
+
+      // 3. offer_system_ai_model quick-preview succeeds with strict acknowledged_risks: true
+      const okPreview = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'offer_system_ai_model',
+          changeId: 'chg-offer-sysai-1',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model: 'system.ai.databricks-claude-sonnet-4-5',
+          setAsDefault: true,
+          acknowledged_risks: true,
+        },
+      });
+      expect(okPreview.status).toBe(200);
+      expect(okPreview.body.action).toBe('offer_system_ai_model');
+      expect(okPreview.body.isSafetyControl).toBe(true);
+      expect(okPreview.body.requiresRiskAcknowledgement).toBe(true);
+      expect(okPreview.body.warnings).toEqual([
+        "The kill switch can't stop it.",
+        'It has no kit rate limit.',
+        'Every account user with system.ai access can call it anyway.',
+        "The kit hasn't tested a direct entry in a client list.",
+      ]);
+
+      // 4. quick-confirm refuses missing/false/"true"/1 acknowledgedRisks WITHOUT consuming token or launching job
+      for (const badConfirmAck of [undefined, false, 'true', 1, null]) {
+        const badConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+          headers: {
+            'content-type': 'application/json',
+            'x-cc-action': 'draft-quick-confirm',
+            'x-forwarded-email': 'alice@example.com',
+          },
+          body: {
+            proposalToken: okPreview.body.proposalToken,
+            ...(badConfirmAck === undefined ? {} : { acknowledgedRisks: badConfirmAck }),
+          },
+        });
+        expect(badConfirm.status).toBe(400);
+        expect(mock.runNowCalls).toHaveLength(0);
+      }
+
+      // 5. quick-confirm with strict acknowledgedRisks: true launches action='offer_system_ai_model'
+      const okConfirm = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          proposalToken: okPreview.body.proposalToken,
+          acknowledgedRisks: true,
+        },
+      });
+      expect(okConfirm.status).toBe(202);
+      expect(mock.runNowCalls).toHaveLength(1);
+      const jobParams = mock.runNowCalls[0].job_parameters as Record<string, unknown>;
+      expect(jobParams.action).toBe('offer_system_ai_model');
+      expect(JSON.parse(String(jobParams.edits_json))).toEqual({
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        model: 'system.ai.databricks-claude-sonnet-4-5',
+        set_as_default: true,
+        acknowledged_risks: true,
+      });
+    });
   });
 });
 
@@ -2181,5 +2290,92 @@ describe('Family B v4 review pins (K1, B15, B16, P2)', () => {
     expect(out.services).toHaveLength(20);
     expect(out.truncated).toBe(true);
     expect(out.warning).toContain('20 pages');
+  });
+});
+
+import { OFFER_SYSTEM_AI_WARNINGS } from '../shared/assistant-types';
+import { prepareOfferSystemAiModelDraft, validateOfferSystemAiModelDraftInput } from './draft';
+
+describe('Tier 2 offer_system_ai_model draft preparation & quick-preview/quick-confirm gates', () => {
+  it('fresh install, no data: prepareOfferSystemAiModelDraft validates minimal config, enforces strict acknowledged_risks === true, and attaches exact 4 warnings', async () => {
+    const freshCfg = {
+      enabled_agents: [{ agent: 'CODING_AGENT_CLAUDE_CODE', config: {} }],
+    };
+    let sqlCalls = 0;
+    let apiCalls = 0;
+    const runSql = (stmt: string) => {
+      sqlCalls += 1;
+      if (stmt.includes('kit.yaml')) return Promise.resolve([['catalog: cat\n']]);
+      if (stmt.includes('coding-agent-config.json')) return Promise.resolve([[JSON.stringify(freshCfg)]]);
+      if (stmt.includes('current_user')) return Promise.resolve([['alice@example.com']]);
+      return Promise.resolve([]);
+    };
+    const apiCall = (_m: string, apiPath: string) => {
+      apiCalls += 1;
+      if (apiPath === '/api/2.0/workspace/export') {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({ release: 'b'.repeat(64), status: 'applied', inputs_digest: 'a'.repeat(64) }),
+            'utf8'
+          ).toString('base64'),
+        });
+      }
+      return Promise.resolve({});
+    };
+
+    for (const badAck of [undefined, false, 'true', 1, null]) {
+      await expect(
+        prepareOfferSystemAiModelDraft({
+          catalog: 'cat',
+          target: 'prod',
+          kitFolder: '/Workspace/kit',
+          apiCall,
+          runSql,
+          changeId: 'offer-sysai-denied',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model: 'system.ai.databricks-claude-sonnet-4-5',
+          acknowledged_risks: badAck,
+        })
+      ).rejects.toThrow(/acknowledged_risks/);
+      expect(sqlCalls).toBe(0);
+      expect(apiCalls).toBe(0);
+    }
+
+    const prepared = await prepareOfferSystemAiModelDraft({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall,
+      runSql,
+      changeId: 'offer-sysai-fresh-1',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      model: 'system.ai.databricks-claude-sonnet-4-5',
+      setAsDefault: true,
+      acknowledged_risks: true,
+    });
+    expect(prepared.isSafetyControl).toBe(true);
+    expect(prepared.requiresRiskAcknowledgement).toBe(true);
+    expect(prepared.warnings).toEqual([
+      "The kill switch can't stop it.",
+      'It has no kit rate limit.',
+      'Every account user with system.ai access can call it anyway.',
+      "The kit hasn't tested a direct entry in a client list.",
+    ]);
+    expect(prepared.warnings).toEqual([...OFFER_SYSTEM_AI_WARNINGS]);
+
+    for (const badConfirmAck of [false, 'true', 1, null]) {
+      const checked = validateOfferSystemAiModelDraftInput({
+        changeId: 'offer-sysai-fresh-1',
+        editsJson: prepared.editsJson,
+        acknowledgedRisks: badConfirmAck,
+      });
+      expect(checked.ok).toBe(false);
+    }
+    const okConfirm = validateOfferSystemAiModelDraftInput({
+      changeId: 'offer-sysai-fresh-1',
+      editsJson: prepared.editsJson,
+      acknowledgedRisks: true,
+    });
+    expect(okConfirm.ok).toBe(true);
   });
 });

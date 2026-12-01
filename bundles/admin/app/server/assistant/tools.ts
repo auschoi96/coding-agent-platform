@@ -27,6 +27,7 @@ import {
   prepareAddMcpServerDraft,
   prepareEditInputsDraft,
   prepareKillModelServiceDraft,
+  prepareOfferSystemAiModelDraft,
   prepareRemoveMcpServerDraft,
   prepareRestoreModelServiceDraft,
   prepareSetHarnessModelsDraft,
@@ -82,6 +83,7 @@ export const ASSISTANT_DRAFT_TOOL_NAMES = [
   'mcp__cap-kit__propose_draft_restore_model_service',
   'mcp__cap-kit__propose_draft_set_model_service_users',
   'mcp__cap-kit__propose_draft_set_harness_models',
+  'mcp__cap-kit__propose_draft_offer_system_ai_model',
   'mcp__cap-kit__propose_draft_set_harnesses',
   'mcp__cap-kit__propose_draft_set_harness_settings',
   'mcp__cap-kit__propose_draft_add_mcp_server',
@@ -139,6 +141,7 @@ export interface ProposeDraftInput {
   summary: string;
   touchesAccess: boolean;
   isSafetyControl?: boolean;
+  requiresRiskAcknowledgement?: boolean;
   warnings?: string[];
   params: Record<string, unknown>;
   editsJson?: string;
@@ -1797,6 +1800,72 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: draftOnly }
   );
 
+  const proposeDraftOfferSystemAiModel = tool(
+    'propose_draft_offer_system_ai_model',
+    'High-risk explicit action: propose drafting a change set that offers a system.ai.<model> directly in an enabled harness model_services list without an org service wrapper (default is NO). ' +
+      'Warn the admin about all 4 verbatim risks first ("The kill switch can\'t stop it.", "It has no kit rate limit.", "Every account user with system.ai access can call it anyway.", "The kit hasn\'t tested a direct entry in a client list.") and ask before calling with acknowledged_risks: true. ' +
+      'Renders a RED high-risk confirmation card requiring the human operator to check an explicit acknowledgement checkbox before confirming.',
+    {
+      changeId: z.string().min(1).max(64),
+      agent: z.string().min(1).max(64),
+      model: z.string().min(1).max(160),
+      setAsDefault: z.boolean().optional(),
+      acknowledged_risks: z.boolean(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const rawArgs = args as Record<string, unknown>;
+        const ack = rawArgs.acknowledged_risks !== undefined ? rawArgs.acknowledged_risks : rawArgs.acknowledgedRisks;
+        if (ack !== true) {
+          throw new Error(
+            'offer_system_ai_model requires acknowledged_risks === true (strict boolean true; default is no). Warn the admin about all 4 system.ai risks first and obtain explicit confirmation.'
+          );
+        }
+        const prepared = await prepareOfferSystemAiModelDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          agent: args.agent,
+          model: args.model,
+          setAsDefault: args.setAsDefault,
+          acknowledged_risks: ack,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'offer_system_ai_model',
+          displayAction: 'offer_system_ai_model',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          isSafetyControl: true,
+          requiresRiskAcknowledgement: true,
+          warnings: prepared.warnings,
+          params: {
+            changeId: prepared.changeId,
+            agent: prepared.payload.agent,
+            model: prepared.payload.model,
+            ...(prepared.payload.set_as_default ? { setAsDefault: true } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_offer_system_ai_model', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_offer_system_ai_model', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
   // Unused SHA256_RE check kept referenced if needed for future change validation
   void SHA256_RE;
 
@@ -1820,6 +1889,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     proposeDraftRestoreModelService,
     proposeDraftSetModelServiceUsers,
     proposeDraftSetHarnessModels,
+    proposeDraftOfferSystemAiModel,
     proposeDraftSetHarnesses,
     proposeDraftSetHarnessSettings,
     proposeDraftAddMcpServer,

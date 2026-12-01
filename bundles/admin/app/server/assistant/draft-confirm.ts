@@ -20,6 +20,8 @@ export const DRAFT_PROPOSAL_TTL_MS = 10 * 60 * 1000;
 export const DRAFT_EXPIRED_ERROR = 'Draft confirmation expired — ask the assistant to propose it again';
 export const DRAFT_REPLAY_ERROR = 'Draft confirmation was already used — ask the assistant to propose it again';
 export const DRAFT_USER_MISMATCH_ERROR = 'Draft confirmation belongs to a different signed-in user';
+export const DRAFT_RISK_ACK_REQUIRED_ERROR =
+  'Explicit risk acknowledgement (acknowledgedRisks: true) is required to confirm this draft';
 
 const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
   'adopt',
@@ -27,11 +29,17 @@ const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
   'edit_inputs',
   'set_harness_models',
   'edit_coding_agent_config',
+  'offer_system_ai_model',
 ]);
 const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['set', 'delete', 'add_unique', 'remove']);
 
 function isInputEditAction(action: AssistantDraftAction): boolean {
-  return action === 'edit_inputs' || action === 'set_harness_models' || action === 'edit_coding_agent_config';
+  return (
+    action === 'edit_inputs' ||
+    action === 'set_harness_models' ||
+    action === 'edit_coding_agent_config' ||
+    action === 'offer_system_ai_model'
+  );
 }
 
 export interface SignDraftProposalInput {
@@ -43,6 +51,7 @@ export interface SignDraftProposalInput {
   summary: string;
   touchesAccess: boolean;
   isSafetyControl?: boolean;
+  requiresRiskAcknowledgement?: boolean;
   warnings?: string[];
   params: Record<string, unknown>;
   editsJson?: string;
@@ -61,6 +70,7 @@ export interface VerifiedDraftProposal {
   summary: string;
   touchesAccess: boolean;
   isSafetyControl?: boolean;
+  requiresRiskAcknowledgement?: boolean;
   warnings?: string[];
   params: Record<string, unknown>;
   editsJson?: string;
@@ -69,6 +79,10 @@ export interface VerifiedDraftProposal {
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
   expiresAt: string;
+}
+
+export interface ConfirmDraftOptions {
+  acknowledgedRisks?: unknown;
 }
 
 export type VerifyDraftProposalResult =
@@ -95,6 +109,7 @@ interface SignedPayload {
   summary: string;
   touchesAccess: boolean;
   isSafetyControl?: boolean;
+  requiresRiskAcknowledgement?: boolean;
   warnings?: string[];
   params: Record<string, unknown>;
   editsJson?: string;
@@ -189,6 +204,11 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     if (typeof raw.isSafetyControl !== 'boolean') return null;
     isSafetyControl = raw.isSafetyControl;
   }
+  let requiresRiskAcknowledgement: boolean | undefined;
+  if (raw.requiresRiskAcknowledgement !== undefined) {
+    if (typeof raw.requiresRiskAcknowledgement !== 'boolean') return null;
+    requiresRiskAcknowledgement = raw.requiresRiskAcknowledgement;
+  }
   let warnings: string[] | undefined;
   if (raw.warnings !== undefined) {
     if (!Array.isArray(raw.warnings) || !raw.warnings.every((w) => typeof w === 'string' && w.trim().length > 0)) {
@@ -205,6 +225,11 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
       return null;
     }
   }
+  if (action === 'offer_system_ai_model') {
+    if (isSafetyControl !== true || requiresRiskAcknowledgement !== true) {
+      return null;
+    }
+  }
 
   return {
     v: 1,
@@ -217,6 +242,7 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     summary: raw.summary,
     touchesAccess: raw.touchesAccess,
     ...(isSafetyControl !== undefined ? { isSafetyControl } : {}),
+    ...(requiresRiskAcknowledgement !== undefined ? { requiresRiskAcknowledgement } : {}),
     ...(warnings !== undefined ? { warnings } : {}),
     params: raw.params,
     ...(editsJson !== undefined ? { editsJson } : {}),
@@ -268,6 +294,18 @@ export class DraftConfirmStore {
       }
     }
 
+    if (input.action === 'offer_system_ai_model') {
+      if (input.isSafetyControl === false) {
+        throw new Error('offer_system_ai_model proposals must set isSafetyControl: true');
+      }
+      if (input.requiresRiskAcknowledgement === false) {
+        throw new Error('offer_system_ai_model proposals must set requiresRiskAcknowledgement: true');
+      }
+    }
+    const isSafetyControl = input.action === 'offer_system_ai_model' ? true : input.isSafetyControl;
+    const requiresRiskAcknowledgement =
+      input.action === 'offer_system_ai_model' ? true : input.requiresRiskAcknowledgement;
+
     const expiresAt = new Date(this.now() + this.ttlMs).toISOString();
     const warnings = input.warnings?.filter((w) => typeof w === 'string' && w.trim().length > 0);
     const payload: SignedPayload = {
@@ -280,7 +318,8 @@ export class DraftConfirmStore {
       changeId: input.changeId,
       summary: input.summary,
       touchesAccess: input.touchesAccess,
-      ...(input.isSafetyControl !== undefined ? { isSafetyControl: input.isSafetyControl } : {}),
+      ...(isSafetyControl !== undefined ? { isSafetyControl } : {}),
+      ...(requiresRiskAcknowledgement !== undefined ? { requiresRiskAcknowledgement } : {}),
       ...(warnings && warnings.length > 0 ? { warnings } : {}),
       params: input.params,
       ...(input.editsJson !== undefined ? { editsJson: input.editsJson } : {}),
@@ -299,7 +338,8 @@ export class DraftConfirmStore {
       changeId: input.changeId,
       summary: input.summary,
       touchesAccess: input.touchesAccess,
-      ...(input.isSafetyControl !== undefined ? { isSafetyControl: input.isSafetyControl } : {}),
+      ...(isSafetyControl !== undefined ? { isSafetyControl } : {}),
+      ...(requiresRiskAcknowledgement !== undefined ? { requiresRiskAcknowledgement } : {}),
       ...(warnings && warnings.length > 0 ? { warnings } : {}),
       params: input.params,
       ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
@@ -313,7 +353,8 @@ export class DraftConfirmStore {
   beginDraftConfirm(
     proposalToken: string,
     expectedUserId: string,
-    expectedSessionId?: string
+    expectedSessionId?: string,
+    options?: ConfirmDraftOptions
   ): BeginDraftConfirmResult {
     this.pruneConsumedNonces();
     if (typeof proposalToken !== 'string' || !proposalToken.includes('.')) {
@@ -355,6 +396,12 @@ export class DraftConfirmStore {
       return { ok: false, status: 403, error: 'Draft confirmation belongs to a different session' };
     }
 
+    if (payload.requiresRiskAcknowledgement === true || payload.action === 'offer_system_ai_model') {
+      if (options?.acknowledgedRisks !== true) {
+        return { ok: false, status: 400, error: DRAFT_RISK_ACK_REQUIRED_ERROR };
+      }
+    }
+
     if (this.consumedNonces.has(payload.nonce)) {
       return { ok: false, status: 409, error: DRAFT_REPLAY_ERROR };
     }
@@ -390,6 +437,9 @@ export class DraftConfirmStore {
         summary: payload.summary,
         touchesAccess: payload.touchesAccess,
         ...(payload.isSafetyControl !== undefined ? { isSafetyControl: payload.isSafetyControl } : {}),
+        ...(payload.requiresRiskAcknowledgement !== undefined
+          ? { requiresRiskAcknowledgement: payload.requiresRiskAcknowledgement }
+          : {}),
         ...(payload.warnings !== undefined ? { warnings: payload.warnings } : {}),
         params: payload.params,
         ...(payload.editsJson !== undefined ? { editsJson: payload.editsJson } : {}),
@@ -407,9 +457,10 @@ export class DraftConfirmStore {
   verifyDraftProposal(
     proposalToken: string,
     expectedUserId: string,
-    expectedSessionId?: string
+    expectedSessionId?: string,
+    options?: ConfirmDraftOptions
   ): VerifyDraftProposalResult {
-    const started = this.beginDraftConfirm(proposalToken, expectedUserId, expectedSessionId);
+    const started = this.beginDraftConfirm(proposalToken, expectedUserId, expectedSessionId, options);
     if (!started.ok) {
       return started;
     }
@@ -436,7 +487,8 @@ export function signDraftProposal(input: SignDraftProposalInput): PendingDraftPr
 export function verifyDraftProposal(
   proposalToken: string,
   expectedUserId: string,
-  expectedSessionId?: string
+  expectedSessionId?: string,
+  options?: ConfirmDraftOptions
 ): VerifyDraftProposalResult {
-  return defaultStore.verifyDraftProposal(proposalToken, expectedUserId, expectedSessionId);
+  return defaultStore.verifyDraftProposal(proposalToken, expectedUserId, expectedSessionId, options);
 }

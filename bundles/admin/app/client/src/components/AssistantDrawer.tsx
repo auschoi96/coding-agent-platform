@@ -6,6 +6,7 @@ import {
   AlertTitle,
   Badge,
   Button,
+  Checkbox,
   Collapsible,
   CollapsibleContent,
   CollapsibleTrigger,
@@ -50,6 +51,7 @@ import {
   EMPTY_USAGE_TOTALS,
   KIT_YAML_COMMENTS_DROP_NOTICE,
   MAX_CHAT_MESSAGE_BYTES,
+  OFFER_SYSTEM_AI_ACK_LABEL,
   TRACE_TRANSPARENCY_NOTE,
   addUsageTotals,
   confirmAssistantDraft,
@@ -94,13 +96,13 @@ const STARTER_PROMPTS = [
 ];
 
 function formatParamValue(val: unknown): string {
-  if (typeof val === 'string') return val;
+  if (typeof val === 'string') return escapeInvisibleChars(val);
   if (typeof val === 'number' || typeof val === 'boolean') return String(val);
-  if (Array.isArray(val)) return val.map((v) => String(v)).join(', ');
+  if (Array.isArray(val)) return escapeInvisibleChars(val.map((v) => String(v)).join(', '));
   try {
-    return JSON.stringify(val);
+    return escapeInvisibleChars(JSON.stringify(val));
   } catch {
-    return String(val);
+    return escapeInvisibleChars(String(val));
   }
 }
 
@@ -204,7 +206,7 @@ export function DraftProposalCard({
 }: {
   proposal: PendingDraftProposal;
   state: DraftCardState;
-  onConfirm: (proposal: PendingDraftProposal) => void;
+  onConfirm: (proposal: PendingDraftProposal, options?: { acknowledgedRisks?: boolean }) => void;
   onRequestRepropose: (proposal: PendingDraftProposal) => void;
   onNavigate: () => void;
 }) {
@@ -215,11 +217,19 @@ export function DraftProposalCard({
   const hasDiffLines = diffLines.length > 0;
   const paramEntries = Object.entries(proposal.params).filter(([, v]) => v !== '' && v !== null && v !== undefined);
 
-  const isDanger = Boolean(proposal.isSafetyControl || proposal.touchesAccess);
+  const needsRiskAck = Boolean(proposal.requiresRiskAcknowledgement || proposal.action === 'offer_system_ai_model');
+  const [ackedToken, setAckedToken] = useState<string | null>(null);
+  const riskAcknowledged = ackedToken === proposal.proposalToken;
+
+  const isSafety = Boolean(proposal.isSafetyControl || needsRiskAck);
+  const isDanger = Boolean(isSafety || proposal.touchesAccess);
+  const confirmDisabled =
+    state.status === 'confirming' || state.status === 'expired' || (needsRiskAck && !riskAcknowledged);
+  const safeSummary = escapeInvisibleChars(proposal.summary);
 
   return (
     <div
-      data-safety-control={proposal.isSafetyControl ? 'true' : undefined}
+      data-safety-control={isSafety ? 'true' : undefined}
       className={
         isDanger
           ? 'rounded-lg border-2 border-destructive bg-destructive/10 p-3 space-y-2.5 text-xs'
@@ -228,26 +238,22 @@ export function DraftProposalCard({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <FilePlus2
-            className={
-              proposal.isSafetyControl ? 'size-3.5 text-destructive shrink-0' : 'size-3.5 text-primary shrink-0'
-            }
-          />
+          <FilePlus2 className={isSafety ? 'size-3.5 text-destructive shrink-0' : 'size-3.5 text-primary shrink-0'} />
           <span className="font-semibold text-foreground">Proposed Draft Change Set</span>
-          <Badge variant={proposal.isSafetyControl ? 'destructive' : 'secondary'} className="font-mono text-[10px]">
-            {proposal.displayAction ?? proposal.action}
+          <Badge variant={isSafety ? 'destructive' : 'secondary'} className="font-mono text-[10px]">
+            {escapeInvisibleChars(proposal.displayAction ?? proposal.action)}
           </Badge>
         </div>
         <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-          {proposal.changeId}
+          {escapeInvisibleChars(proposal.changeId)}
         </code>
       </div>
 
-      {proposal.isSafetyControl && (
+      {isSafety && (
         <Alert variant="destructive" className="py-2">
           <ShieldAlert className="size-3.5" />
           <AlertTitle className="text-xs font-semibold">High-priority safety control</AlertTitle>
-          <AlertDescription className="text-[11px]">{proposal.summary}</AlertDescription>
+          <AlertDescription className="text-[11px]">{safeSummary}</AlertDescription>
         </Alert>
       )}
 
@@ -264,10 +270,10 @@ export function DraftProposalCard({
 
       {proposal.warnings && proposal.warnings.length > 0 && (
         <Alert
-          variant={proposal.isSafetyControl ? 'destructive' : undefined}
-          className={proposal.isSafetyControl ? 'py-2' : 'border-warning/50 bg-warning/10 py-2'}
+          variant={isSafety ? 'destructive' : undefined}
+          className={isSafety ? 'py-2' : 'border-warning/50 bg-warning/10 py-2'}
         >
-          <AlertTriangle className={proposal.isSafetyControl ? 'size-3.5' : 'size-3.5 text-warning-foreground'} />
+          <AlertTriangle className={isSafety ? 'size-3.5' : 'size-3.5 text-warning-foreground'} />
           <AlertTitle className="text-xs font-semibold">Important warnings</AlertTitle>
           <AlertDescription className="text-[11px]">
             <ul className="list-disc pl-4 space-y-1">
@@ -287,7 +293,7 @@ export function DraftProposalCard({
         </Alert>
       )}
 
-      <p className="text-foreground leading-relaxed">{proposal.summary}</p>
+      <p className="text-foreground leading-relaxed">{safeSummary}</p>
 
       {hasDiffLines && (
         <div className="rounded border border-border/70 bg-background/90 overflow-hidden">
@@ -313,11 +319,11 @@ export function DraftProposalCard({
                     className={line.accessImpact ? 'bg-destructive/5' : undefined}
                   >
                     <td className="px-2 py-1.5 align-top font-mono text-[10.5px] text-muted-foreground whitespace-nowrap">
-                      {line.file}
+                      {escapeInvisibleChars(line.file)}
                     </td>
                     <td className="px-2 py-1.5 align-top font-mono text-[10.5px] text-foreground break-all">
                       <div className="flex flex-wrap items-center gap-1">
-                        <span>{line.path}</span>
+                        <span>{escapeInvisibleChars(line.path)}</span>
                         {line.accessImpact && (
                           <Badge variant="destructive" className="text-[9px] px-1 py-0 leading-tight">
                             access
@@ -348,11 +354,22 @@ export function DraftProposalCard({
         <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded border border-border/60 bg-background/80 px-2.5 py-2 text-[11px]">
           {paramEntries.map(([k, v]) => (
             <div key={k} className="contents">
-              <dt className="font-mono text-muted-foreground">{k}</dt>
+              <dt className="font-mono text-muted-foreground">{escapeInvisibleChars(k)}</dt>
               <dd className="font-mono text-foreground break-all">{formatParamValue(v)}</dd>
             </div>
           ))}
         </dl>
+      )}
+
+      {needsRiskAck && state.status !== 'confirmed' && (
+        <label className="flex items-start gap-2 rounded-md border border-destructive/50 bg-background/90 px-2.5 py-2 text-[11px] font-medium text-foreground cursor-pointer">
+          <Checkbox
+            checked={riskAcknowledged}
+            onCheckedChange={(checked) => setAckedToken(checked === true ? proposal.proposalToken : null)}
+            aria-label={OFFER_SYSTEM_AI_ACK_LABEL}
+          />
+          <span>{OFFER_SYSTEM_AI_ACK_LABEL}</span>
+        </label>
       )}
 
       {state.status === 'expired' && (
@@ -402,9 +419,12 @@ export function DraftProposalCard({
           <Button
             type="button"
             size="sm"
-            variant={proposal.isSafetyControl ? 'destructive' : 'default'}
-            disabled={state.status === 'confirming' || state.status === 'expired'}
-            onClick={() => onConfirm(proposal)}
+            variant={isSafety ? 'destructive' : 'default'}
+            disabled={confirmDisabled}
+            onClick={() => {
+              if (needsRiskAck && riskAcknowledged !== true) return;
+              onConfirm(proposal, needsRiskAck ? { acknowledgedRisks: true } : undefined);
+            }}
           >
             {state.status === 'confirming' ? (
               <>
@@ -641,33 +661,36 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
     [pageContext, refreshSessions, sessionId, streaming]
   );
 
-  const handleConfirmDraft = useCallback(async (proposal: PendingDraftProposal) => {
-    const key = proposal.proposalToken;
-    setDraftStates((prev) => ({ ...prev, [key]: { status: 'confirming' } }));
-    try {
-      const result = await confirmAssistantDraft(proposal.proposalToken);
-      setDraftStates((prev) => ({
-        ...prev,
-        [key]: { status: 'confirmed', result },
-      }));
-    } catch (e) {
-      if (e instanceof AssistantApiError && e.status === 410) {
+  const handleConfirmDraft = useCallback(
+    async (proposal: PendingDraftProposal, options?: { acknowledgedRisks?: boolean }) => {
+      const key = proposal.proposalToken;
+      setDraftStates((prev) => ({ ...prev, [key]: { status: 'confirming' } }));
+      try {
+        const result = await confirmAssistantDraft(proposal.proposalToken, options);
         setDraftStates((prev) => ({
           ...prev,
-          [key]: { status: 'expired', error: e.message || DRAFT_EXPIRED_MESSAGE },
+          [key]: { status: 'confirmed', result },
         }));
-      } else {
-        setDraftStates((prev) => ({
-          ...prev,
-          [key]: {
-            status: 'error',
-            error: e instanceof Error ? e.message : String(e),
-            nextAction: e instanceof AssistantApiError ? e.nextAction : null,
-          },
-        }));
+      } catch (e) {
+        if (e instanceof AssistantApiError && e.status === 410) {
+          setDraftStates((prev) => ({
+            ...prev,
+            [key]: { status: 'expired', error: e.message || DRAFT_EXPIRED_MESSAGE },
+          }));
+        } else {
+          setDraftStates((prev) => ({
+            ...prev,
+            [key]: {
+              status: 'error',
+              error: e instanceof Error ? e.message : String(e),
+              nextAction: e instanceof AssistantApiError ? e.nextAction : null,
+            },
+          }));
+        }
       }
-    }
-  }, []);
+    },
+    []
+  );
 
   const handleRequestRepropose = useCallback(
     (proposal: PendingDraftProposal) => {
@@ -807,7 +830,7 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
                       key={proposal.proposalToken}
                       proposal={proposal}
                       state={draftStates[proposal.proposalToken] ?? { status: 'idle' }}
-                      onConfirm={(p) => void handleConfirmDraft(p)}
+                      onConfirm={(p, opts) => void handleConfirmDraft(p, opts)}
                       onRequestRepropose={handleRequestRepropose}
                       onNavigate={() => onOpenChange(false)}
                     />
@@ -837,7 +860,7 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
                   key={proposal.proposalToken}
                   proposal={proposal}
                   state={draftStates[proposal.proposalToken] ?? { status: 'idle' }}
-                  onConfirm={(p) => void handleConfirmDraft(p)}
+                  onConfirm={(p, opts) => void handleConfirmDraft(p, opts)}
                   onRequestRepropose={handleRequestRepropose}
                   onNavigate={() => onOpenChange(false)}
                 />
