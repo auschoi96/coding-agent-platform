@@ -26,10 +26,21 @@ const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
   'promote_baseline',
   'edit_inputs',
   'set_harness_models',
+  'edit_prices',
+  'edit_eval_suite',
 ]);
 const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['set', 'delete', 'add_unique', 'remove']);
 
 function isInputEditAction(action: AssistantDraftAction): boolean {
+  return (
+    action === 'edit_inputs' ||
+    action === 'set_harness_models' ||
+    action === 'edit_prices' ||
+    action === 'edit_eval_suite'
+  );
+}
+
+function requiresInstalledDigest(action: AssistantDraftAction): boolean {
   return action === 'edit_inputs' || action === 'set_harness_models';
 }
 
@@ -179,7 +190,10 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
   }
 
   if (isInputEditAction(action)) {
-    if (!editsJson || !installedDigest || !baseRelease || !diffLines || diffLines.length === 0) {
+    if (!editsJson || installedDigest === undefined || !baseRelease || !diffLines || diffLines.length === 0) {
+      return null;
+    }
+    if (requiresInstalledDigest(action) && !installedDigest) {
       return null;
     }
     if (kitYamlHasComments === undefined) {
@@ -236,8 +250,14 @@ export class DraftConfirmStore {
       if (typeof input.baseRelease !== 'string' || !SHA256_RE.test(input.baseRelease)) {
         throw new Error(`baseRelease SHA-256 is required to sign a ${input.action} proposal`);
       }
-      if (typeof input.installedDigest !== 'string' || !SHA256_RE.test(input.installedDigest)) {
+      if (typeof input.installedDigest !== 'string') {
+        throw new Error(`installedDigest is required to sign a ${input.action} proposal`);
+      }
+      if (requiresInstalledDigest(input.action) && !SHA256_RE.test(input.installedDigest)) {
         throw new Error(`installedDigest SHA-256 is required to sign a ${input.action} proposal`);
+      }
+      if (input.installedDigest !== '' && !SHA256_RE.test(input.installedDigest)) {
+        throw new Error(`installedDigest must be a 64-char SHA-256 or empty string for ${input.action}`);
       }
       if (!Array.isArray(input.diffLines) || input.diffLines.length === 0) {
         throw new Error(`non-empty diffLines are required to sign a ${input.action} proposal`);

@@ -15,12 +15,18 @@ import {
   MAX_EDITS_BYTES,
   MAX_EDITS_OPS,
   MAX_PATH_DEPTH,
+  applyEditEvalSuiteAndDiff,
   applyEditInputsAndDiff,
+  applyEditPricesAndDiff,
   applySetHarnessModelsAndDiff,
+  checkPlainYamlProblems,
   detectYamlComments,
+  findForbiddenUnicodeChar,
   installedInputFilePath,
   isAccessImpactingPath,
+  parseEditEvalSuiteJson,
   parseEditInputsJson,
+  parseEditPricesJson,
   parseJsonStrict,
   parsePlainKitYaml,
   parseSetHarnessModelsJson,
@@ -696,5 +702,186 @@ describe('applySetHarnessModelsAndDiff (L1a parity)', () => {
     expect(() => parseSetHarnessModelsJson(oversized)).toThrow(/exceeds maximum allowed size of 8192 bytes/);
 
     expect(new InputEditError('x').status).toBe(400);
+  });
+});
+
+describe('edit_prices (I-6) & edit_eval_suite (I-7) validation and diff', () => {
+  it('fresh install, no data: edit_prices creates prices.yaml from empty state and remove_price reverts to unknown', () => {
+    const parsed = parseEditPricesJson(
+      JSON.stringify([
+        {
+          op: 'set_price',
+          model: 'claude-sonnet-5-5',
+          input_per_1m_usd: 3.0,
+          output_per_1m_usd: 15.0,
+          cache_read_per_1m_usd: 0.3,
+          kind: 'list',
+          source: 'contracted workspace rate',
+        },
+      ])
+    );
+    const diff = applyEditPricesAndDiff({
+      target: 'prod',
+      currentPrices: {},
+      ops: parsed.ops,
+      editsJson: parsed.editsJson,
+    });
+    expect(diff.touchesAccess).toBe(false);
+    expect(diff.diffLines).toHaveLength(1);
+    expect(diff.diffLines[0]).toMatchObject({
+      file: 'evals/harbor/envs/prod/prices.yaml',
+      path: 'claude-sonnet-5-5',
+      op: 'set',
+      oldValue: null,
+      accessImpact: false,
+    });
+    expect(checkPlainYamlProblems(diff.renderedYaml)).toEqual([]);
+
+    // Removing the only entry renders "{}\n" (never $0)
+    const rm = parseEditPricesJson(JSON.stringify([{ op: 'remove_price', model: 'claude-sonnet-5-5' }]));
+    const rmDiff = applyEditPricesAndDiff({
+      target: 'prod',
+      currentPrices: diff.newPrices,
+      ops: rm.ops,
+      editsJson: rm.editsJson,
+    });
+    expect(rmDiff.renderedYaml).toBe('{}\n');
+    expect(rmDiff.diffLines[0].op).toBe('delete');
+    expect(rmDiff.diffLines[0].newValue).toBeNull();
+  });
+
+  it('edit_prices refuses non-positive, non-finite, unknown keys, missing remove, and invisible Unicode', () => {
+    expect(() =>
+      parseEditPricesJson(
+        JSON.stringify([{ op: 'set_price', model: 'm1', input_per_1m_usd: 0, output_per_1m_usd: 1, source: 'x' }])
+      )
+    ).toThrow(/positive/);
+    expect(() =>
+      parseEditPricesJson(
+        JSON.stringify([
+          {
+            op: 'set_price',
+            model: 'm1',
+            input_per_1m_usd: 1,
+            output_per_1m_usd: 1,
+            cache_read_per_1m_usd: -0.1,
+            source: 'x',
+          },
+        ])
+      )
+    ).toThrow(/non-negative/);
+    expect(() =>
+      parseEditPricesJson(
+        JSON.stringify([
+          { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, source: 'x', extra: 1 },
+        ])
+      )
+    ).toThrow(/unknown keys/);
+    expect(() =>
+      parseEditPricesJson(
+        JSON.stringify([{ op: 'set_price', model: 'm\u200b1', input_per_1m_usd: 1, output_per_1m_usd: 2, source: 'x' }])
+      )
+    ).toThrow(/U\+200B/);
+    expect(() =>
+      parseEditPricesJson(
+        JSON.stringify([
+          { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, source: 'x\u{F0001}' },
+        ])
+      )
+    ).toThrow(/U\+F0001/);
+    expect(() =>
+      parseEditPricesJson(
+        JSON.stringify([
+          { op: 'set_price', model: 'm1', input_per_1m_usd: 1, output_per_1m_usd: 2, source: 'x\u{E0001}' },
+        ])
+      )
+    ).toThrow(/U\+E0001/);
+    expect(findForbiddenUnicodeChar('ok\u0085bad')).toEqual({ code: 0x85, index: 2 });
+
+    expect(() =>
+      applyEditPricesAndDiff({
+        target: 'prod',
+        currentPrices: {},
+        ops: [{ op: 'remove_price', model: 'missing-model' }],
+        editsJson: '[]',
+      })
+    ).toThrow(/not in prices\.yaml/);
+  });
+
+  it('fresh install, no data: edit_eval_suite creates suite & profile YAML cleanly and refuses invalid schemas', () => {
+    const parsed = parseEditEvalSuiteJson(
+      JSON.stringify({
+        suite_name: 'own-work-smoke',
+        suite: {
+          tasks: [{ path: 'tasks/cap-fix-median' }],
+          environment: { force_build: true },
+        },
+        profile: {
+          work_types: { general: { weight: 1, tasks: ['cap-fix-median'] } },
+          anchors: ['cap-fix-median'],
+          margin: 0.1,
+          kind: 'capability',
+        },
+      })
+    );
+    const diff = applyEditEvalSuiteAndDiff({
+      target: 'prod',
+      oldSuiteYaml: null,
+      oldProfileYaml: null,
+      payload: parsed.payload,
+      editsJson: parsed.editsJson,
+    });
+    expect(diff.touchesAccess).toBe(false);
+    expect(diff.diffLines).toHaveLength(2);
+    expect(diff.diffLines[0].file).toBe('evals/harbor/envs/prod/suites/own-work-smoke.yaml');
+    expect(diff.diffLines[1].file).toBe('evals/harbor/envs/prod/suites/own-work-smoke.profile.yaml');
+    expect(checkPlainYamlProblems(diff.newSuiteYaml!)).toEqual([]);
+    expect(checkPlainYamlProblems(diff.newProfileYaml!)).toEqual([]);
+
+    expect(() =>
+      parseEditEvalSuiteJson(
+        JSON.stringify({ suite_name: 'bad.name', suite: { tasks: [{ path: 'tasks/cap-fix-median' }] } })
+      )
+    ).toThrow(/suite_name/);
+    expect(() =>
+      parseEditEvalSuiteJson(
+        JSON.stringify({
+          suite_name: 'ok-suite',
+          suite: { tasks: [{ path: './tasks/cap-fix-median' }] },
+        })
+      )
+    ).toThrow(/shortest relative path/);
+    expect(() =>
+      parseEditEvalSuiteJson(
+        JSON.stringify({
+          suite_name: 'ok-suite',
+          suite: { tasks: [{ path: '../other/task' }] },
+        })
+      )
+    ).toThrow(/outside allowed task folders/);
+    expect(() =>
+      parseEditEvalSuiteJson(
+        JSON.stringify({
+          suite_name: 'ok-suite',
+          suite: { tasks: [{ path: 'tasks/cap-fix-median' }], user_agent: {} },
+        })
+      )
+    ).toThrow(/disallowed keys/);
+    expect(() =>
+      parseEditEvalSuiteJson(
+        JSON.stringify({
+          suite_name: 'ok-suite',
+          profile: { work_types: { unassigned: { weight: 1, tasks: ['a'] } } },
+        })
+      )
+    ).toThrow(/reserved/);
+    expect(() =>
+      parseEditEvalSuiteJson(
+        JSON.stringify({
+          suite_name: 'ok-suite',
+          profile: { anchors: ['a\ue000b'] },
+        })
+      )
+    ).toThrow(/U\+E000/);
   });
 });

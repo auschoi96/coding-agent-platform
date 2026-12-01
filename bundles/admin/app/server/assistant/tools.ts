@@ -18,12 +18,15 @@ import {
   type McpSdkServerConfigWithInstance,
 } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
+import { loadPricesAsUser } from '../benchmarks';
 import { isValidChangeId } from '../change-binding';
 import {
   EVAL_RUN_ID_RE,
   SAFE_ID_RE,
   hasPathMeta,
+  prepareEditEvalSuiteDraft,
   prepareEditInputsDraft,
+  prepareEditPricesDraft,
   prepareKillModelServiceDraft,
   prepareRestoreModelServiceDraft,
   prepareSetHarnessModelsDraft,
@@ -31,6 +34,7 @@ import {
   validateAdoptInput,
   validatePromoteBaselineInput,
 } from '../draft';
+import { SUITE_NAME_RE } from '../input-edits';
 import {
   PLAIN_CATALOG_RE,
   classifyDatabricksError,
@@ -75,6 +79,8 @@ export const ASSISTANT_READ_TOOL_NAMES = [
   'mcp__cap-kit__get_gateway_health',
   'mcp__cap-kit__list_sessions_summary',
   'mcp__cap-kit__check_viewer_readiness',
+  'mcp__cap-kit__read_eval_prices',
+  'mcp__cap-kit__list_eval_suites',
 ] as const;
 
 export const ASSISTANT_DRAFT_TOOL_NAMES = [
@@ -85,6 +91,8 @@ export const ASSISTANT_DRAFT_TOOL_NAMES = [
   'mcp__cap-kit__propose_draft_restore_model_service',
   'mcp__cap-kit__propose_draft_set_model_service_users',
   'mcp__cap-kit__propose_draft_set_harness_models',
+  'mcp__cap-kit__propose_draft_edit_prices',
+  'mcp__cap-kit__propose_draft_edit_eval_suite',
 ] as const;
 
 export const ASSISTANT_ALL_TOOL_NAMES = [...ASSISTANT_READ_TOOL_NAMES, ...ASSISTANT_DRAFT_TOOL_NAMES] as const;
@@ -103,6 +111,8 @@ export const ASSISTANT_SUBAGENTS: Record<AllowedSubagentType, AgentDefinition> =
       'mcp__cap-kit__list_benchmarks',
       'mcp__cap-kit__get_benchmark_generation',
       'mcp__cap-kit__get_gateway_health',
+      'mcp__cap-kit__read_eval_prices',
+      'mcp__cap-kit__list_eval_suites',
     ],
     maxTurns: 4,
     prompt:
@@ -119,6 +129,8 @@ export const ASSISTANT_SUBAGENTS: Record<AllowedSubagentType, AgentDefinition> =
       'mcp__cap-kit__get_change_set',
       'mcp__cap-kit__get_install_status',
       'mcp__cap-kit__get_models_and_access',
+      'mcp__cap-kit__read_eval_prices',
+      'mcp__cap-kit__list_eval_suites',
     ],
     maxTurns: 4,
     prompt:
@@ -1542,6 +1554,331 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: draftOnly }
   );
 
+  const readEvalPrices = tool(
+    'read_eval_prices',
+    'Read installed Harbor eval model prices (evals/harbor/envs/<env>/prices.yaml) via OBO. ' +
+      'Returns per-model USD per 1M tokens (input, cache_read, output, kind, source), installed models missing from prices.yaml, ' +
+      'and explicit policy note: unpriced = unknown, never $0.',
+    {},
+    async () => {
+      try {
+        assertCatalog(deps.catalog);
+        const priceResult = await loadPricesAsUser({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          runSql: deps.runSql,
+          exportWorkspace: (path) => deps.apiCall('GET', '/api/2.0/workspace/export', { path, format: 'SOURCE' }),
+        });
+
+        let missingInstalledModels: string[] = [];
+        try {
+          const listRaw = await deps.apiCall('GET', '/api/2.1/unity-catalog/model-services', { max_results: '1000' });
+          const installedServices = kitServiceNames(listRaw, deps.catalog);
+          const pricedKeys = new Set(Object.keys(priceResult.prices));
+          missingInstalledModels = installedServices.filter((svc) => {
+            const shortName = svc.split('.').pop() ?? svc;
+            return !pricedKeys.has(svc) && !pricedKeys.has(shortName);
+          });
+        } catch {
+          // Best-effort enrichment only; fresh install or limited caller still gets prices.yaml cleanly.
+        }
+
+        const entries = Object.entries(priceResult.prices)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([model, p]) => ({
+            model,
+            input_per_1m_usd: p.input,
+            cache_read_per_1m_usd: p.cache_read,
+            output_per_1m_usd: p.output,
+            kind: p.kind ?? null,
+            source: p.source ?? null,
+          }));
+
+        return toolOk(wrap, 'read_eval_prices', {
+          pricesPath: `evals/harbor/envs/${deps.target}/prices.yaml`,
+          installedDigest: priceResult.installInputsDigest,
+          baseRelease: priceResult.installBaseRelease,
+          entries,
+          missingInstalledModels,
+          policyNote: 'unpriced = unknown, never $0',
+          note:
+            priceResult.note ??
+            (entries.length === 0 ? 'No prices configured in prices.yaml yet (unpriced = unknown, never $0).' : null),
+          warning: priceResult.warning,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'read_eval_prices', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
+  const listEvalSuites = tool(
+    'list_eval_suites',
+    'List repo-shipped eval suites (evals/harbor/suites/*.yaml) and environment own-work suites/profiles ' +
+      '(evals/harbor/envs/<env>/suites/<name>.yaml, <name>.profile.yaml) via OBO.',
+    {},
+    async () => {
+      try {
+        assertCatalog(deps.catalog);
+        const recRes = await readInstallRecord(deps.apiCall, deps.kitFolder, deps.catalog);
+        if (!recRes.ok) {
+          return toolErr(wrap, 'list_eval_suites', new Error(recRes.error));
+        }
+        const baseRelease = recRes.record && SHA256_RE.test(recRes.record.release) ? recRes.record.release : null;
+        const rawDigest = recRes.record?.inputsDigest;
+        const installedDigest = rawDigest && SHA256_RE.test(rawDigest) ? rawDigest : null;
+
+        const repoSuites = [
+          {
+            name: 'calibrated',
+            suitePath: 'suites/calibrated.yaml',
+            profilePath: 'suites/calibrated.profile.yaml',
+            description: 'Calibrated 10-task Terminal-Bench 2.0 default suite with work-type weights and 3 anchors.',
+          },
+          {
+            name: 'smoke',
+            suitePath: 'suites/smoke.yaml',
+            profilePath: null,
+            description: 'Single-task health-check suite (tasks/cap-fix-median) run with oracle.',
+          },
+        ];
+
+        const ownWorkSuites: Array<{
+          name: string;
+          suitePath: string | null;
+          profilePath: string | null;
+          suiteYaml: string | null;
+          profileYaml: string | null;
+        }> = [];
+
+        if (installedDigest) {
+          const suitesGlob = `/Volumes/${deps.catalog}/cap_ops/inputs/${deps.target}/${installedDigest}/evals/harbor/envs/${deps.target}/suites/*.yaml`;
+          try {
+            const rows = await deps.runSql(
+              `SELECT _metadata.file_path, value FROM read_files('${suitesGlob}', format => 'text', wholeText => true)`
+            );
+            const byName = new Map<
+              string,
+              {
+                suitePath: string | null;
+                profilePath: string | null;
+                suiteYaml: string | null;
+                profileYaml: string | null;
+              }
+            >();
+            for (const row of rows) {
+              const filePath = row[0] ?? '';
+              const content = row[1] ?? '';
+              const base = filePath.split('/').pop() ?? '';
+              if (base.endsWith('.profile.yaml')) {
+                const name = base.slice(0, -'.profile.yaml'.length);
+                if (!SUITE_NAME_RE.test(name)) continue;
+                const entry = byName.get(name) ?? {
+                  suitePath: null,
+                  profilePath: null,
+                  suiteYaml: null,
+                  profileYaml: null,
+                };
+                entry.profilePath = `envs/${deps.target}/suites/${base}`;
+                entry.profileYaml = content;
+                byName.set(name, entry);
+              } else if (base.endsWith('.yaml')) {
+                const name = base.slice(0, -'.yaml'.length);
+                if (!SUITE_NAME_RE.test(name)) continue;
+                const entry = byName.get(name) ?? {
+                  suitePath: null,
+                  profilePath: null,
+                  suiteYaml: null,
+                  profileYaml: null,
+                };
+                entry.suitePath = `envs/${deps.target}/suites/${base}`;
+                entry.suiteYaml = content;
+                byName.set(name, entry);
+              }
+            }
+            for (const [name, entry] of [...byName.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+              ownWorkSuites.push({ name, ...entry });
+            }
+          } catch (e) {
+            if (classifyDatabricksError(e) !== 'not_found') {
+              throw e;
+            }
+          }
+        }
+
+        return toolOk(wrap, 'list_eval_suites', {
+          baseRelease,
+          installedDigest,
+          repoSuites,
+          ownWorkSuites,
+          note: ownWorkSuites.length === 0 ? 'No own-work eval suites configured yet for this environment.' : null,
+        });
+      } catch (e) {
+        return toolErr(wrap, 'list_eval_suites', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
+  const proposeDraftEditPrices = tool(
+    'propose_draft_edit_prices',
+    'Propose drafting a change set that updates evals/harbor/envs/<env>/prices.yaml via typed set_price / remove_price operations ' +
+      '(requires human click-to-confirm; never runs cap-draft-change directly). Unpriced models remain unknown, never $0.',
+    {
+      changeId: z.string().min(1).max(64),
+      ops: z
+        .array(
+          z.union([
+            z.object({
+              op: z.literal('set_price'),
+              model: z.string().min(1).max(160),
+              input_per_1m_usd: z.number().positive(),
+              output_per_1m_usd: z.number().positive(),
+              cache_read_per_1m_usd: z.number().nonnegative().optional(),
+              kind: z.enum(['list', 'fitted']).optional(),
+              source: z.string().min(1).max(512),
+            }),
+            z.object({
+              op: z.literal('remove_price'),
+              model: z.string().min(1).max(160),
+            }),
+          ])
+        )
+        .min(1)
+        .max(50),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareEditPricesDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          ops: args.ops,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_prices',
+          displayAction: 'edit_prices',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            opsCount: prepared.ops.length,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_edit_prices', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_edit_prices', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftEditEvalSuite = tool(
+    'propose_draft_edit_eval_suite',
+    'Propose drafting a change set that creates or updates an own-work eval suite (evals/harbor/envs/<env>/suites/<name>.yaml) ' +
+      'and/or its gate profile (<name>.profile.yaml). Requires human click-to-confirm; never touches repo suites or accepted.yaml.',
+    {
+      changeId: z.string().min(1).max(64),
+      suiteName: z.string().min(1).max(64),
+      suite: z
+        .object({
+          tasks: z
+            .array(
+              z.union([z.object({ path: z.string().min(1).max(256) }), z.object({ name: z.string().min(1).max(256) })])
+            )
+            .max(200)
+            .optional(),
+          datasets: z
+            .array(
+              z.object({
+                name: z.string().min(1).max(256),
+                version: z.string().min(1).max(64).optional(),
+                task_names: z.array(z.string().min(1).max(256)).min(1).optional(),
+              })
+            )
+            .max(50)
+            .optional(),
+          environment: z.object({ force_build: z.boolean() }).optional(),
+        })
+        .optional(),
+      profile: z
+        .object({
+          work_types: z
+            .record(
+              z.string().min(1).max(128),
+              z.object({
+                weight: z.number().positive().optional(),
+                tasks: z.array(z.string().min(1).max(256)),
+              })
+            )
+            .optional(),
+          anchors: z.array(z.string().min(1).max(256)).optional(),
+          canaries: z.array(z.string().min(1).max(256)).optional(),
+          max_context_increase: z.number().nonnegative().optional(),
+          max_initial_context_increase: z.number().nonnegative().optional(),
+          margin: z.number().positive().lt(1).optional(),
+          kind: z.enum(['capability', 'regression']).optional(),
+        })
+        .optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareEditEvalSuiteDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          payload: {
+            suite_name: args.suiteName,
+            ...(args.suite !== undefined ? { suite: args.suite } : {}),
+            ...(args.profile !== undefined ? { profile: args.profile } : {}),
+          },
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_eval_suite',
+          displayAction: 'edit_eval_suite',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            suiteName: prepared.payload.suite_name,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_edit_eval_suite', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_edit_eval_suite', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
   // Unused SHA256_RE check kept referenced if needed for future change validation
   void SHA256_RE;
 
@@ -1559,6 +1896,8 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     getGatewayHealth,
     listSessionsSummary,
     checkViewerReadinessTool,
+    readEvalPrices,
+    listEvalSuites,
     proposeDraftAdopt,
     proposeDraftPromoteBaseline,
     proposeDraftEditInputs,
@@ -1566,6 +1905,8 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     proposeDraftRestoreModelService,
     proposeDraftSetModelServiceUsers,
     proposeDraftSetHarnessModels,
+    proposeDraftEditPrices,
+    proposeDraftEditEvalSuite,
   ];
 }
 

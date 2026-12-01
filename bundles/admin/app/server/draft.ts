@@ -11,6 +11,7 @@
 //   strictly scoped to the single Job named `cap-draft-change` with zero secret parameters.
 
 import type { Application, Request, Response } from 'express';
+import { loadPricesAsUser } from './benchmarks';
 import { isValidChangeId, runParams, runState, stepsOf, type Step } from './change-binding';
 import {
   ADMIN_ONLY_MODEL_SERVICES,
@@ -18,13 +19,19 @@ import {
   KIT_DEFAULT_MODEL_SERVICES,
   MAX_EDITS_BYTES,
   SERVICE_SHORT_NAME_RE,
+  applyEditEvalSuiteAndDiff,
   applyEditInputsAndDiff,
+  applyEditPricesAndDiff,
   applySetHarnessModelsAndDiff,
+  parseEditEvalSuiteJson,
   parseEditInputsJson,
+  parseEditPricesJson,
   parseSetHarnessModelsJson,
   readInstalledInputsObo,
+  type EditEvalSuitePayload,
   type EditInputsFile,
   type EditInputsOp,
+  type PriceEditOp,
   type SetHarnessModelsPayload,
 } from './input-edits';
 import {
@@ -637,6 +644,368 @@ export async function prepareSetHarnessModelsDraft(opts: {
     kitYamlHasComments: false,
     baseRelease: snapshot.baseRelease,
     installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary,
+  };
+}
+
+export interface ValidatedEditPricesInput {
+  changeId: string;
+  editsJson: string;
+  note: string;
+  expectedInstalledDigest?: string;
+  expectedBaseRelease?: string;
+}
+
+export interface PreparedEditPricesDraft {
+  changeId: string;
+  ops: PriceEditOp[];
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: false;
+  kitYamlHasComments: false;
+  baseRelease: string;
+  installedDigest: string;
+  note: string;
+  summary: string;
+}
+
+export interface ValidatedEditEvalSuiteInput {
+  changeId: string;
+  editsJson: string;
+  note: string;
+  expectedInstalledDigest?: string;
+  expectedBaseRelease?: string;
+}
+
+export interface PreparedEditEvalSuiteDraft {
+  changeId: string;
+  payload: EditEvalSuitePayload;
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: false;
+  kitYamlHasComments: false;
+  baseRelease: string;
+  installedDigest: string;
+  note: string;
+  summary: string;
+}
+
+export function validateEditPricesDraftInput(body: Json): DraftValidationResult<ValidatedEditPricesInput> {
+  const changeIdErr = validateChangeIdField(body.changeId);
+  if (changeIdErr) {
+    return {
+      ok: false,
+      error: changeIdErr,
+      nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
+    };
+  }
+  if (typeof body.editsJson !== 'string' || !body.editsJson.trim()) {
+    return {
+      ok: false,
+      error: 'editsJson is required and must be a JSON array for edit_prices',
+      nextAction: 'Provide at least one set_price or remove_price operation for prices.yaml.',
+    };
+  }
+  let canonicalEditsJson: string;
+  try {
+    canonicalEditsJson = parseEditPricesJson(body.editsJson).editsJson;
+  } catch (e) {
+    return {
+      ok: false,
+      error: errorMessage(e),
+      nextAction:
+        e instanceof InputEditError
+          ? e.nextAction
+          : `Keep edits_json under ${MAX_EDITS_BYTES} UTF-8 bytes and provide valid price operations.`,
+    };
+  }
+  const noteRes = sanitizeAuditText(body.note, 'note', false);
+  if (!noteRes.ok) {
+    return {
+      ok: false,
+      error: noteRes.error,
+      nextAction: `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      changeId: body.changeId as string,
+      editsJson: canonicalEditsJson,
+      note: noteRes.value,
+      expectedInstalledDigest:
+        typeof body.expectedInstalledDigest === 'string' ? body.expectedInstalledDigest : undefined,
+      expectedBaseRelease:
+        typeof body.expectedBaseRelease === 'string' && body.expectedBaseRelease ? body.expectedBaseRelease : undefined,
+    },
+  };
+}
+
+export function validateEditEvalSuiteDraftInput(body: Json): DraftValidationResult<ValidatedEditEvalSuiteInput> {
+  const changeIdErr = validateChangeIdField(body.changeId);
+  if (changeIdErr) {
+    return {
+      ok: false,
+      error: changeIdErr,
+      nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
+    };
+  }
+  if (typeof body.editsJson !== 'string' || !body.editsJson.trim()) {
+    return {
+      ok: false,
+      error: 'editsJson is required and must be a JSON object for edit_eval_suite',
+      nextAction: 'Provide a valid suite_name and suite or profile specification.',
+    };
+  }
+  let canonicalEditsJson: string;
+  try {
+    canonicalEditsJson = parseEditEvalSuiteJson(body.editsJson).editsJson;
+  } catch (e) {
+    return {
+      ok: false,
+      error: errorMessage(e),
+      nextAction:
+        e instanceof InputEditError
+          ? e.nextAction
+          : `Keep edits_json under ${MAX_EDITS_BYTES} UTF-8 bytes and provide valid suite/profile settings.`,
+    };
+  }
+  const noteRes = sanitizeAuditText(body.note, 'note', false);
+  if (!noteRes.ok) {
+    return {
+      ok: false,
+      error: noteRes.error,
+      nextAction: `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      changeId: body.changeId as string,
+      editsJson: canonicalEditsJson,
+      note: noteRes.value,
+      expectedInstalledDigest:
+        typeof body.expectedInstalledDigest === 'string' ? body.expectedInstalledDigest : undefined,
+      expectedBaseRelease:
+        typeof body.expectedBaseRelease === 'string' && body.expectedBaseRelease ? body.expectedBaseRelease : undefined,
+    },
+  };
+}
+
+export async function prepareEditPricesDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  ops: unknown;
+  note?: unknown;
+}): Promise<PreparedEditPricesDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let parsed: { ops: PriceEditOp[]; editsJson: string };
+  try {
+    parsed = parseEditPricesJson(JSON.stringify(opts.ops));
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const priceRes = await loadPricesAsUser({
+    catalog: opts.catalog,
+    target: opts.target,
+    kitFolder: opts.kitFolder,
+    runSql: opts.runSql,
+    exportWorkspace: (path) => opts.apiCall('GET', '/api/2.0/workspace/export', { path, format: 'SOURCE' }),
+  });
+  if (priceRes.warning) {
+    throw new DraftRefused(priceRes.warning, 403, 'Ensure you have READ_VOLUME on cap_ops.inputs and retry.');
+  }
+  if (!priceRes.installBaseRelease || !SHA256_RE.test(priceRes.installBaseRelease)) {
+    throw new DraftRefused(
+      `install record not found at ${installRecordPath(opts.kitFolder)}: install the kit before drafting change sets`,
+      409,
+      'Run the bootstrap notebook install step first so .cap-deploy/install.json exists, then retry.'
+    );
+  }
+
+  let evaluated;
+  try {
+    evaluated = applyEditPricesAndDiff({
+      target: opts.target,
+      currentPrices: priceRes.prices,
+      ops: parsed.ops,
+      editsJson: parsed.editsJson,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  const summary = `Update ${evaluated.diffLines.length} model price${evaluated.diffLines.length === 1 ? '' : 's'} in prices.yaml (change set '${changeId}')`;
+
+  return {
+    changeId,
+    ops: parsed.ops,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: false,
+    kitYamlHasComments: false,
+    baseRelease: priceRes.installBaseRelease,
+    installedDigest: priceRes.installInputsDigest ?? '',
+    note: noteRes.value,
+    summary,
+  };
+}
+
+async function readOptionalInputFileObo(opts: {
+  catalog: string;
+  target: string;
+  installedDigest: string;
+  relPath: string;
+  runSql: SqlRunner;
+}): Promise<string | null> {
+  if (!opts.installedDigest) return null;
+  const volPath = `/Volumes/${opts.catalog}/cap_ops/inputs/${opts.target}/${opts.installedDigest}/${opts.relPath}`;
+  try {
+    const rows = await opts.runSql(
+      `SELECT value FROM read_files('${volPath}', format => 'text', wholeText => true) LIMIT 1`
+    );
+    const val = rows[0]?.[0];
+    return typeof val === 'string' ? val : null;
+  } catch (e) {
+    const kind = classifyDatabricksError(e);
+    if (kind === 'not_found') return null;
+    if (kind === 'permission_denied') {
+      throw new DraftRefused(
+        `permission denied reading ${volPath}: your account needs READ_VOLUME on ${opts.catalog}.cap_ops.inputs`,
+        403,
+        `Ask a workspace admin to grant READ_VOLUME on ${opts.catalog}.cap_ops.inputs.`
+      );
+    }
+    throw e;
+  }
+}
+
+export async function prepareEditEvalSuiteDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  payload: unknown;
+  note?: unknown;
+}): Promise<PreparedEditEvalSuiteDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let parsed: { payload: EditEvalSuitePayload; editsJson: string };
+  try {
+    parsed = parseEditEvalSuiteJson(JSON.stringify(opts.payload));
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const recRes = await readInstallRecord(opts.apiCall, opts.kitFolder, opts.catalog);
+  if (!recRes.ok) {
+    throw new DraftRefused(recRes.error, recRes.status, recRes.nextAction);
+  }
+  if (!recRes.record || !SHA256_RE.test(recRes.record.release)) {
+    throw new DraftRefused(
+      `install record not found at ${installRecordPath(opts.kitFolder)}: install the kit before drafting change sets`,
+      409,
+      'Run the bootstrap notebook install step first so .cap-deploy/install.json exists, then retry.'
+    );
+  }
+  const baseRelease = recRes.record.release;
+  const rawDigest = recRes.record.inputsDigest;
+  const installedDigest = rawDigest && SHA256_RE.test(rawDigest) ? rawDigest : '';
+
+  const suiteName = parsed.payload.suite_name;
+  const [oldSuiteYaml, oldProfileYaml] = await Promise.all([
+    parsed.payload.suite !== null
+      ? readOptionalInputFileObo({
+          catalog: opts.catalog,
+          target: opts.target,
+          installedDigest,
+          relPath: `evals/harbor/envs/${opts.target}/suites/${suiteName}.yaml`,
+          runSql: opts.runSql,
+        })
+      : Promise.resolve(null),
+    parsed.payload.profile !== null
+      ? readOptionalInputFileObo({
+          catalog: opts.catalog,
+          target: opts.target,
+          installedDigest,
+          relPath: `evals/harbor/envs/${opts.target}/suites/${suiteName}.profile.yaml`,
+          runSql: opts.runSql,
+        })
+      : Promise.resolve(null),
+  ]);
+
+  let evaluated;
+  try {
+    evaluated = applyEditEvalSuiteAndDiff({
+      target: opts.target,
+      oldSuiteYaml,
+      oldProfileYaml,
+      payload: parsed.payload,
+      editsJson: parsed.editsJson,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  const parts = [parsed.payload.suite !== null ? 'suite' : null, parsed.payload.profile !== null ? 'profile' : null]
+    .filter(Boolean)
+    .join(' & ');
+  const summary = `Update own-work eval ${parts} '${suiteName}' in change set '${changeId}'`;
+
+  return {
+    changeId,
+    payload: parsed.payload,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: false,
+    kitYamlHasComments: false,
+    baseRelease,
+    installedDigest,
     note: noteRes.value,
     summary,
   };
@@ -1724,6 +2093,90 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     };
   };
 
+  const launchEditPrices = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedEditPricesInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_EDITS_BYTES} bytes`,
+        400,
+        'Keep the prices payload within 8 KB and retry.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'edit_prices',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: v.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'edit_prices',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
+  const launchEditEvalSuite = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedEditEvalSuiteInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_EDITS_BYTES} bytes`,
+        400,
+        'Keep the eval suite payload within 8 KB and retry.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'edit_eval_suite',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: v.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'edit_eval_suite',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
   return {
     ready,
     assertReady,
@@ -1734,6 +2187,8 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     launchPromoteBaseline,
     launchEditInputs,
     launchSetHarnessModels,
+    launchEditPrices,
+    launchEditEvalSuite,
   };
 }
 

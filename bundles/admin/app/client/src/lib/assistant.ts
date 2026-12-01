@@ -3,6 +3,7 @@
 
 import {
   KIT_YAML_COMMENTS_DROP_NOTICE,
+  PRICES_UNKNOWN_NOTE,
   type AssistantDraftAction,
   type AssistantPageContext,
   type AssistantSessionDetail,
@@ -11,7 +12,37 @@ import {
   type AssistantUsageTotals,
 } from '../../../shared/assistant-types';
 
-export { KIT_YAML_COMMENTS_DROP_NOTICE };
+export { KIT_YAML_COMMENTS_DROP_NOTICE, PRICES_UNKNOWN_NOTE };
+
+const INVISIBLE_ESCAPE_RE = /([\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}])/gu;
+
+export interface EscapedTextSegment {
+  offset: number;
+  text: string;
+  invisible: boolean;
+}
+
+export function splitInvisibleChars(text: string): EscapedTextSegment[] {
+  const segments: EscapedTextSegment[] = [];
+  let lastIndex = 0;
+  for (const match of text.matchAll(INVISIBLE_ESCAPE_RE)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      segments.push({ offset: lastIndex, text: text.slice(lastIndex, idx), invisible: false });
+    }
+    const cp = match[0].codePointAt(0) ?? 0;
+    segments.push({
+      offset: idx,
+      text: `<U+${cp.toString(16).toUpperCase().padStart(4, '0')}>`,
+      invisible: true,
+    });
+    lastIndex = idx + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    segments.push({ offset: lastIndex, text: text.slice(lastIndex), invisible: false });
+  }
+  return segments;
+}
 
 export const DRAFT_EXPIRED_MESSAGE = 'Draft confirmation expired — ask the assistant to propose it again';
 export const TRACE_TRANSPARENCY_NOTE = "Prompts and replies are recorded in your workspace's unified trace table";

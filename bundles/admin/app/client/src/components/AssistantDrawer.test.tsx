@@ -247,3 +247,66 @@ describe('AssistantDrawer first-timer starter prompts', () => {
     }
   });
 });
+
+describe('I-6 edit_prices & I-7 edit_eval_suite confirm card escaping', () => {
+  it('renders invisible Unicode as visible red <U+XXXX> and shows unpriced-unknown note on edit_prices', () => {
+    const html = renderCard({
+      proposalToken: 'tok-prices',
+      action: 'edit_prices',
+      changeId: 'prices-1',
+      summary: 'Update 1 model price',
+      touchesAccess: false,
+      params: { changeId: 'prices-1' },
+      diffLines: [
+        {
+          file: 'evals/harbor/envs/prod/prices.yaml',
+          path: 'claude-sonnet-5-5',
+          op: 'set',
+          oldValue: null,
+          newValue: {
+            input: 3,
+            cache_read: 0.3,
+            output: 15,
+            kind: 'list',
+            source: 'rate\u200b\ue000\u{F0001}\u{E0001}',
+          },
+          accessImpact: false,
+        },
+      ],
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+
+    expect(html).toContain('Unpriced models remain unknown (never $0).');
+    expect(html).toContain('&lt;U+200B&gt;');
+    expect(html).toContain('&lt;U+E000&gt;');
+    expect(html).toContain('&lt;U+F0001&gt;');
+    expect(html).toContain('&lt;U+E0001&gt;');
+    expect(html).toContain('text-destructive');
+  });
+
+  it('renders full suite/profile YAML diff with visible red <U+XXXX> escaping on edit_eval_suite', () => {
+    const html = renderCard({
+      proposalToken: 'tok-suite',
+      action: 'edit_eval_suite',
+      changeId: 'suite-1',
+      summary: "Update own-work eval suite 'own-work-1'",
+      touchesAccess: false,
+      params: { changeId: 'suite-1', suiteName: 'own-work-1' },
+      diffLines: [
+        {
+          file: 'evals/harbor/envs/prod/suites/own-work-1.yaml',
+          path: 'own-work-1.yaml',
+          op: 'set',
+          oldValue: null,
+          newValue: 'tasks:\n  - path: "tasks/cap-fix-median\u200b"\n',
+          accessImpact: false,
+        },
+      ],
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+
+    expect(html).toContain('evals/harbor/envs/prod/suites/own-work-1.yaml');
+    expect(html).toContain('&lt;U+200B&gt;');
+    expect(html).toContain('text-destructive');
+  });
+});

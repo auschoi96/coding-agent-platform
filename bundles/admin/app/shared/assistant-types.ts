@@ -7,7 +7,15 @@ export interface AssistantPageContext {
   runId?: string | null;
 }
 
-export type AssistantDraftAction = 'adopt' | 'promote_baseline' | 'edit_inputs' | 'set_harness_models';
+export type AssistantDraftAction =
+  | 'adopt'
+  | 'promote_baseline'
+  | 'edit_inputs'
+  | 'set_harness_models'
+  | 'edit_prices'
+  | 'edit_eval_suite';
+
+export const PRICES_UNKNOWN_NOTE = 'Unpriced models remain unknown (never $0).';
 
 export type InputEditOpName = 'set' | 'delete' | 'add_unique' | 'remove';
 

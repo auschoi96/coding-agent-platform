@@ -31,7 +31,9 @@ import {
   createDraftLauncher,
   hasPathMeta,
   validateAdoptInput,
+  validateEditEvalSuiteDraftInput,
   validateEditInputsDraftInput,
+  validateEditPricesDraftInput,
   validatePromoteBaselineInput,
   validateSetHarnessModelsDraftInput,
   type LaunchedDraftRun,
@@ -271,6 +273,7 @@ export function buildAssistantSystemPrompt(env: KitEnv): string {
     '- Never claim you approved, applied, or modified workspace state directly. To propose a change set, call a propose_draft_* tool, which produces a click-to-confirm card for the human operator.',
     '- Input edits (`propose_draft_edit_inputs`): edits ONLY installed `kit.yaml` and `kill-switch.json` (1..50 ops, <= 8 KB). Never try to edit `coding-agent-config.json`, `client.json`, `terraform.trace_table`, or immutable install keys via `propose_draft_edit_inputs`; the server computes and renders the authoritative old -> new diff card from installed inputs.',
     '- Typed quick paths: prefer `propose_draft_kill_model_service`, `propose_draft_restore_model_service`, `propose_draft_set_model_service_users` (SCIM-checked), and `propose_draft_set_harness_models` (for `coding-agent-config.json` per-harness model lists; `cap_assistant` is admin-only and strictly forbidden).',
+    '- Eval prices & own-work suites: use `read_eval_prices` / `propose_draft_edit_prices` for `evals/harbor/envs/<env>/prices.yaml` (unpriced = unknown, never $0), and `list_eval_suites` / `propose_draft_edit_eval_suite` for `evals/harbor/envs/<env>/suites/<name>.yaml` and `<name>.profile.yaml`.',
     '- Baseline promotion eligibility: check the card verdict (labels card.verdict / card.broken, plus legacy verdict = incomplete) and NEVER offer or call propose_draft_promote_baseline for an eval run with card.verdict broken, not_tested, or incomplete (except clean no_baseline first runs), a non-"no" card.broken reason, legacy verdict incomplete, or any hacked trial or canary pass — only eligible, clean runs may be promoted as baseline (pre-label legacy runs have null card.* labels and cap-draft-change refuses ineligible runs authoritatively).',
     '- Upgrade guide (read-only): when asked about upgrading or checking releases, call `get_release_status` and present its checklist and links. ' +
       `${ADMIN_UPGRADE_RIGHTS_SENTENCE} ` +
@@ -818,7 +821,7 @@ export function registerAssistantRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await draftLauncher.launchEditInputs(req, asUser, checked.value);
-      } else {
+      } else if (proposal.action === 'set_harness_models') {
         const checked = validateSetHarnessModelsDraftInput({
           changeId: proposal.changeId,
           editsJson: proposal.editsJson,
@@ -830,6 +833,30 @@ export function registerAssistantRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await draftLauncher.launchSetHarnessModels(req, asUser, checked.value);
+      } else if (proposal.action === 'edit_prices') {
+        const checked = validateEditPricesDraftInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await draftLauncher.launchEditPrices(req, asUser, checked.value);
+      } else {
+        const checked = validateEditEvalSuiteDraftInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await draftLauncher.launchEditEvalSuite(req, asUser, checked.value);
       }
 
       // Launch succeeded — permanently consume the one-time nonce.

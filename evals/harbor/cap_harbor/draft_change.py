@@ -29,18 +29,20 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import types
+import unicodedata
 import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-ACTIONS = ("adopt", "promote_baseline", "edit_inputs", "set_harness_models")
+ACTIONS = ("adopt", "promote_baseline", "edit_inputs", "set_harness_models", "edit_prices", "edit_eval_suite")
 ENV_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 CHANGE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -139,6 +141,46 @@ CODEX_MODEL_TEMPLATE_SUFFIX = ".json.tftpl"
 # Safe unquoted YAML mapping keys (matching kit.tf:88 and excluding YAML_BOOLISH / YAML_NOT_TEXT_KEY / NUMBERISH).
 PLAIN_YAML_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
 YAML_UNSAFE_KEY_RE = re.compile(r"(?i)^(y|n|yes|no|on|off|true|false|null|~)$")
+
+# edit_prices constants (matching gate.py:load_prices).
+PRICE_MODEL_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$")
+PRICE_SET_ALLOWED_KEYS = frozenset({
+    "op",
+    "model",
+    "input_per_1m_usd",
+    "output_per_1m_usd",
+    "cache_read_per_1m_usd",
+    "kind",
+    "source",
+})
+PRICE_REMOVE_ALLOWED_KEYS = frozenset({"op", "model"})
+PRICE_KINDS = frozenset({"list", "fitted"})
+MAX_PRICE_SOURCE_LEN = 512
+
+# edit_eval_suite constants (matching ops/cap_kit_ops/changes.py and gate.py:load_profile).
+SUITE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+EDIT_EVAL_SUITE_ALLOWED_KEYS = frozenset({"suite_name", "suite", "profile"})
+EVAL_SUITE_KEYS = frozenset({"tasks", "datasets", "environment"})
+EVAL_TASK_KEYS = frozenset({"path", "name"})
+EVAL_HUB_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+EVAL_REGISTRY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+EVAL_DATASET_KEYS = frozenset({"name", "version", "task_names"})
+EVAL_ENVIRONMENT_KEYS = frozenset({"force_build"})
+EVAL_PROFILE_KEYS = frozenset({
+    "work_types",
+    "anchors",
+    "canaries",
+    "max_context_increase",
+    "max_initial_context_increase",
+    "margin",
+    "kind",
+})
+EVAL_WORK_TYPE_KEYS = frozenset({"weight", "tasks"})
+EVAL_PROFILE_KINDS = frozenset({"capability", "regression"})
+EVAL_TASK_ROOTS = ("evals/harbor/tasks/", "evals/kit-tests/tasks/")
+EVAL_CODE_DIR = "evals/harbor"
+MAX_SUITE_TASKS = 200
+MAX_SUITE_DATASETS = 50
 
 # Matches ops/cap_kit_ops/deploy.py:CHANGE_ENTRIES and ops/cap_kit_ops/changes.py:FILE_MAX, CHANGE_MAX
 CHANGE_ENTRIES = 10_000
@@ -1560,6 +1602,399 @@ def _run_set_harness_models(
         )
 
 
+def _check_no_invisible_or_control(value: str, label: str, *, allow_newline: bool = False) -> None:
+    """Refuse C0/C1 control characters, Unicode Cf/Co (all planes), Tag U+E0000..U+E007F, U+2028/U+2029, and BOM."""
+    for ch in value:
+        code = ord(ch)
+        if allow_newline and ch == "\n":
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf", "Co") or (0xE0000 <= code <= 0xE007F) or code in (0x2028, 0x2029, 0xFEFF):
+            raise ValueError(f"{label} contains forbidden control or invisible Unicode character U+{code:04X}")
+
+
+def _check_finite_number(value: Any, label: str, *, positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{label} must be a finite number")
+    num = float(value)
+    if positive and num <= 0:
+        raise ValueError(f"{label} must be a positive number (> 0)")
+    if not positive and num < 0:
+        raise ValueError(f"{label} must be a non-negative number (>= 0)")
+    return num
+
+
+def _check_price_model_key(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{label} must be a non-empty string")
+    _check_no_invisible_or_control(value, label)
+    if ".." in value or not PRICE_MODEL_KEY_RE.fullmatch(value) or YAML_UNSAFE_KEY_RE.fullmatch(value):
+        raise ValueError(f"{label} {value!r} is not a valid model/service key")
+    return value
+
+
+def _parse_edit_prices_payload(edits_json: str) -> list[dict[str, Any]]:
+    _check_edits_json_size(edits_json)
+    raw = _json_loads_strict(edits_json, "edits_json")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("edits_json for edit_prices must be a non-empty JSON array of operations")
+    if len(raw) > MAX_EDITS_OPS:
+        raise ValueError(f"edits_json exceeds {MAX_EDITS_OPS} operations ({len(raw)})")
+
+    ops: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        where = f"edits[{idx}]"
+        if not isinstance(item, dict):
+            raise ValueError(f"{where} must be a JSON object")
+        op = item.get("op")
+        if op == "set_price":
+            unknown = sorted(set(item) - PRICE_SET_ALLOWED_KEYS)
+            if unknown:
+                raise ValueError(f"{where} has unknown keys: {', '.join(unknown)}")
+            model = _check_price_model_key(item.get("model"), f"{where}.model")
+            inp = _check_finite_number(item.get("input_per_1m_usd"), f"{where}.input_per_1m_usd", positive=True)
+            out = _check_finite_number(item.get("output_per_1m_usd"), f"{where}.output_per_1m_usd", positive=True)
+            raw_cache = item.get("cache_read_per_1m_usd", 0.0)
+            cache_read = 0.0 if raw_cache is None else _check_finite_number(raw_cache, f"{where}.cache_read_per_1m_usd", positive=False)
+            raw_kind = item.get("kind", "list")
+            kind = "list" if raw_kind is None else raw_kind
+            if not isinstance(kind, str) or kind not in PRICE_KINDS:
+                raise ValueError(f"{where}.kind must be 'list' or 'fitted'")
+            source = item.get("source")
+            if not isinstance(source, str) or not source.strip():
+                raise ValueError(f"{where}.source must be a non-empty string")
+            _check_no_invisible_or_control(source, f"{where}.source")
+            if len(source) > MAX_PRICE_SOURCE_LEN:
+                raise ValueError(f"{where}.source exceeds {MAX_PRICE_SOURCE_LEN} characters")
+            ops.append({
+                "op": "set_price",
+                "model": model,
+                "input_per_1m_usd": inp,
+                "output_per_1m_usd": out,
+                "cache_read_per_1m_usd": cache_read,
+                "kind": kind,
+                "source": source.strip(),
+            })
+        elif op == "remove_price":
+            unknown = sorted(set(item) - PRICE_REMOVE_ALLOWED_KEYS)
+            if unknown:
+                raise ValueError(f"{where} has unknown keys: {', '.join(unknown)}")
+            model = _check_price_model_key(item.get("model"), f"{where}.model")
+            ops.append({"op": "remove_price", "model": model})
+        else:
+            raise ValueError(f"{where}.op must be 'set_price' or 'remove_price'")
+    return ops
+
+
+def _run_edit_prices(
+    *,
+    installed: Path,
+    release: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str,
+    note: str,
+    ops: list[dict[str, Any]],
+) -> dict[str, Any]:
+    _ensure_harbor_path()
+    import yaml
+    import gate
+    from cap_harbor import plain_yaml
+
+    with tempfile.TemporaryDirectory(prefix="cap-draft-prices-") as tmp:
+        edited = Path(tmp) / "edited"
+        _copy_no_symlinks(installed, edited)
+
+        envs_dir = edited / "evals" / "harbor" / "envs" / env
+        envs_dir.mkdir(parents=True, exist_ok=True)
+        prices_path = _check_contained(envs_dir, envs_dir / "prices.yaml", "prices_path")
+
+        if prices_path.exists():
+            raw_text = prices_path.read_text(encoding="utf-8")
+            if problems := plain_yaml.problems(raw_text):
+                raise ValueError(f"installed prices.yaml is not plain YAML: {'; '.join(problems)}")
+            _check_no_invisible_or_control(raw_text, "installed prices.yaml", allow_newline=True)
+            loaded = yaml.safe_load(raw_text)
+            if loaded is None:
+                doc: dict[str, Any] = {}
+            elif isinstance(loaded, dict):
+                doc = dict(loaded)
+            else:
+                raise ValueError("installed prices.yaml must be a YAML mapping")
+        else:
+            doc = {}
+
+        for op_entry in ops:
+            model = op_entry["model"]
+            if op_entry["op"] == "set_price":
+                doc[model] = {
+                    "input": op_entry["input_per_1m_usd"],
+                    "cache_read": op_entry["cache_read_per_1m_usd"],
+                    "output": op_entry["output_per_1m_usd"],
+                    "kind": op_entry["kind"],
+                    "source": op_entry["source"],
+                }
+            else:
+                if model not in doc:
+                    raise ValueError(f"cannot remove_price: {model!r} is not in prices.yaml")
+                del doc[model]
+
+        sorted_doc = {
+            k: {
+                "input": doc[k]["input"],
+                "cache_read": doc[k]["cache_read"],
+                "output": doc[k]["output"],
+                "kind": doc[k]["kind"],
+                "source": doc[k]["source"],
+            }
+            for k in sorted(doc)
+        }
+        rendered = dump_plain_yaml(sorted_doc) if sorted_doc else "{}\n"
+        if problems := plain_yaml.problems(rendered):
+            raise ValueError(f"rendered prices.yaml is not plain YAML: {'; '.join(problems)}")
+        prices_path.write_text(rendered, encoding="utf-8")
+        gate.load_prices(prices_path)
+
+        return _invoke_changes_draft(
+            release=release,
+            installed=installed,
+            edited=edited,
+            out=out,
+            env=env,
+            change_id=change_id,
+            base_release=base_release,
+            installed_digest=installed_digest or None,
+            note=note,
+        )
+
+
+def _check_safe_text(value: Any, label: str, *, max_len: int = 256) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    _check_no_invisible_or_control(value, label)
+    if len(value) > max_len:
+        raise ValueError(f"{label} exceeds {max_len} characters")
+    return value
+
+
+def _check_suite_task_path(raw: Any, label: str) -> str:
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"{label} must be a non-empty string")
+    _check_no_invisible_or_control(raw, label)
+    if ":" in raw or raw.startswith("/") or "\\" in raw:
+        raise ValueError(f"{label} {raw!r} must be a relative path from {EVAL_CODE_DIR} with no scheme or backslashes")
+    resolved = posixpath.normpath(posixpath.join(EVAL_CODE_DIR, raw))
+    plain = posixpath.relpath(resolved, EVAL_CODE_DIR)
+    if raw != plain:
+        raise ValueError(f"{label} {raw!r} must be written as shortest relative path {plain!r}")
+    if not any(resolved.startswith(r) for r in EVAL_TASK_ROOTS):
+        raise ValueError(f"{label} {raw!r} resolves to {resolved}, outside allowed task folders")
+    return raw
+
+
+def _parse_edit_eval_suite_payload(edits_json: str) -> dict[str, Any]:
+    _check_edits_json_size(edits_json)
+    raw = _json_loads_strict(edits_json, "edits_json")
+    if not isinstance(raw, dict):
+        raise ValueError("edits_json for edit_eval_suite must be a JSON object")
+    unknown = sorted(set(raw) - EDIT_EVAL_SUITE_ALLOWED_KEYS)
+    if unknown:
+        raise ValueError(f"edits_json for edit_eval_suite has unknown keys: {', '.join(unknown)}")
+
+    suite_name = raw.get("suite_name")
+    if not isinstance(suite_name, str):
+        raise ValueError("suite_name is required and must be a string")
+    _check_no_invisible_or_control(suite_name, "suite_name")
+    _check_regex(SUITE_NAME_RE, suite_name, "suite_name")
+
+    suite_raw = raw.get("suite")
+    profile_raw = raw.get("profile")
+    if suite_raw is None and profile_raw is None:
+        raise ValueError("edit_eval_suite requires at least one of 'suite' or 'profile'")
+
+    clean_suite: dict[str, Any] | None = None
+    if suite_raw is not None:
+        if not isinstance(suite_raw, dict):
+            raise ValueError("suite must be a JSON object")
+        bad_suite_keys = sorted(set(suite_raw) - EVAL_SUITE_KEYS)
+        if bad_suite_keys:
+            raise ValueError(f"suite has disallowed keys: {', '.join(bad_suite_keys)}")
+
+        clean_suite = {}
+        tasks_raw = suite_raw.get("tasks")
+        datasets_raw = suite_raw.get("datasets")
+        if tasks_raw is not None:
+            if not isinstance(tasks_raw, list):
+                raise ValueError("suite.tasks must be a list")
+            if len(tasks_raw) > MAX_SUITE_TASKS:
+                raise ValueError(f"suite.tasks exceeds {MAX_SUITE_TASKS} entries")
+            clean_tasks: list[dict[str, str]] = []
+            for i, t in enumerate(tasks_raw):
+                where = f"suite.tasks[{i}]"
+                if not isinstance(t, dict) or set(t) - EVAL_TASK_KEYS or len(set(t) & EVAL_TASK_KEYS) != 1:
+                    raise ValueError(f"{where} must have exactly one of 'path' or 'name' and no other keys")
+                if "name" in t:
+                    name = _check_safe_text(t["name"], f"{where}.name")
+                    if ".." in name or not EVAL_HUB_NAME_RE.fullmatch(name):
+                        raise ValueError(f"{where}.name {name!r} must match <org>/<name>")
+                    clean_tasks.append({"name": name})
+                else:
+                    clean_tasks.append({"path": _check_suite_task_path(t["path"], f"{where}.path")})
+            clean_suite["tasks"] = clean_tasks
+
+        if datasets_raw is not None:
+            if not isinstance(datasets_raw, list):
+                raise ValueError("suite.datasets must be a list")
+            if len(datasets_raw) > MAX_SUITE_DATASETS:
+                raise ValueError(f"suite.datasets exceeds {MAX_SUITE_DATASETS} entries")
+            clean_datasets: list[dict[str, Any]] = []
+            for i, d in enumerate(datasets_raw):
+                where = f"suite.datasets[{i}]"
+                if not isinstance(d, dict) or set(d) - EVAL_DATASET_KEYS:
+                    raise ValueError(f"{where} has unknown keys (allowed: name, version, task_names)")
+                ds_name = _check_safe_text(d.get("name"), f"{where}.name")
+                if ".." in ds_name or not (EVAL_REGISTRY_NAME_RE.fullmatch(ds_name) or EVAL_HUB_NAME_RE.fullmatch(ds_name)):
+                    raise ValueError(f"{where}.name {ds_name!r} is not a valid registry or <org>/<name> dataset")
+                entry: dict[str, Any] = {"name": ds_name}
+                if "version" in d and d["version"] is not None:
+                    entry["version"] = _check_safe_text(d["version"], f"{where}.version", max_len=64)
+                if "task_names" in d and d["task_names"] is not None:
+                    tn = d["task_names"]
+                    if not isinstance(tn, list) or not tn:
+                        raise ValueError(f"{where}.task_names must be a non-empty list of strings")
+                    entry["task_names"] = [_check_safe_text(n, f"{where}.task_names[{j}]") for j, n in enumerate(tn)]
+                clean_datasets.append(entry)
+            clean_suite["datasets"] = clean_datasets
+
+        if not clean_suite.get("tasks") and not clean_suite.get("datasets"):
+            raise ValueError("suite must include at least one task or dataset")
+
+        if "environment" in suite_raw and suite_raw["environment"] is not None:
+            env_cfg = suite_raw["environment"]
+            if not isinstance(env_cfg, dict) or set(env_cfg) - EVAL_ENVIRONMENT_KEYS:
+                raise ValueError("suite.environment may only contain 'force_build'")
+            fb = env_cfg.get("force_build", False)
+            if type(fb) is not bool:
+                raise ValueError("suite.environment.force_build must be a boolean")
+            clean_suite["environment"] = {"force_build": fb}
+
+    clean_profile: dict[str, Any] | None = None
+    if profile_raw is not None:
+        if not isinstance(profile_raw, dict):
+            raise ValueError("profile must be a JSON object")
+        bad_profile_keys = sorted(set(profile_raw) - EVAL_PROFILE_KEYS)
+        if bad_profile_keys:
+            raise ValueError(f"profile has disallowed keys: {', '.join(bad_profile_keys)}")
+
+        clean_profile = {}
+        if "work_types" in profile_raw and profile_raw["work_types"] is not None:
+            wt_raw = profile_raw["work_types"]
+            if not isinstance(wt_raw, dict):
+                raise ValueError("profile.work_types must be a JSON object")
+            clean_wt: dict[str, Any] = {}
+            for wt_name, wt_spec in wt_raw.items():
+                if not isinstance(wt_name, str) or not wt_name.strip():
+                    raise ValueError("profile.work_types keys must be non-empty strings")
+                _check_no_invisible_or_control(wt_name, f"profile.work_types[{wt_name!r}]")
+                if wt_name == "unassigned":
+                    raise ValueError("'unassigned' is reserved by the gate; pick another work_type name")
+                if YAML_UNSAFE_KEY_RE.fullmatch(wt_name):
+                    raise ValueError(f"work_type name {wt_name!r} is a reserved YAML keyword")
+                if not isinstance(wt_spec, dict) or set(wt_spec) - EVAL_WORK_TYPE_KEYS:
+                    raise ValueError(f"profile.work_types.{wt_name} may only contain 'weight' and 'tasks'")
+                raw_w = wt_spec.get("weight", 1)
+                weight = 1.0 if raw_w is None else _check_finite_number(raw_w, f"profile.work_types.{wt_name}.weight", positive=True)
+                raw_tasks = wt_spec.get("tasks", [])
+                if not isinstance(raw_tasks, list):
+                    raise ValueError(f"profile.work_types.{wt_name}.tasks must be a list of strings")
+                wt_tasks = [_check_safe_text(p, f"profile.work_types.{wt_name}.tasks[{j}]") for j, p in enumerate(raw_tasks)]
+                clean_wt[wt_name] = {"weight": weight, "tasks": wt_tasks}
+            clean_profile["work_types"] = clean_wt
+
+        for list_key in ("anchors", "canaries"):
+            if list_key in profile_raw and profile_raw[list_key] is not None:
+                items = profile_raw[list_key]
+                if not isinstance(items, list):
+                    raise ValueError(f"profile.{list_key} must be a list of strings")
+                clean_profile[list_key] = [_check_safe_text(p, f"profile.{list_key}[{j}]") for j, p in enumerate(items)]
+
+        for num_key in ("max_context_increase", "max_initial_context_increase"):
+            if num_key in profile_raw and profile_raw[num_key] is not None:
+                clean_profile[num_key] = _check_finite_number(profile_raw[num_key], f"profile.{num_key}", positive=False)
+
+        if "margin" in profile_raw and profile_raw["margin"] is not None:
+            m = _check_finite_number(profile_raw["margin"], "profile.margin", positive=True)
+            if not (0.0 < m < 1.0):
+                raise ValueError("profile.margin must be between 0 and 1 (exclusive)")
+            clean_profile["margin"] = m
+
+        if "kind" in profile_raw and profile_raw["kind"] is not None:
+            k = profile_raw["kind"]
+            if not isinstance(k, str) or k not in EVAL_PROFILE_KINDS:
+                raise ValueError("profile.kind must be 'capability' or 'regression'")
+            clean_profile["kind"] = k
+
+    return {
+        "suite_name": suite_name,
+        "suite": clean_suite,
+        "profile": clean_profile,
+    }
+
+
+def _run_edit_eval_suite(
+    *,
+    installed: Path,
+    release: Path,
+    out: Path,
+    env: str,
+    change_id: str,
+    base_release: str,
+    installed_digest: str,
+    note: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    _ensure_harbor_path()
+    import gate
+    from cap_harbor import plain_yaml
+
+    suite_name = payload["suite_name"]
+    with tempfile.TemporaryDirectory(prefix="cap-draft-suite-") as tmp:
+        edited = Path(tmp) / "edited"
+        _copy_no_symlinks(installed, edited)
+
+        suites_dir = edited / "evals" / "harbor" / "envs" / env / "suites"
+        suites_dir.mkdir(parents=True, exist_ok=True)
+
+        if payload["suite"] is not None:
+            suite_path = _check_contained(suites_dir, suites_dir / f"{suite_name}.yaml", "suite_path")
+            rendered_suite = dump_plain_yaml(payload["suite"])
+            if problems := plain_yaml.problems(rendered_suite):
+                raise ValueError(f"rendered {suite_path.name} is not plain YAML: {'; '.join(problems)}")
+            suite_path.write_text(rendered_suite, encoding="utf-8")
+
+        if payload["profile"] is not None:
+            profile_path = _check_contained(suites_dir, suites_dir / f"{suite_name}.profile.yaml", "profile_path")
+            rendered_profile = dump_plain_yaml(payload["profile"]) if payload["profile"] else "{}\n"
+            if problems := plain_yaml.problems(rendered_profile):
+                raise ValueError(f"rendered {profile_path.name} is not plain YAML: {'; '.join(problems)}")
+            profile_path.write_text(rendered_profile, encoding="utf-8")
+            gate.load_profile(profile_path)
+
+        return _invoke_changes_draft(
+            release=release,
+            installed=installed,
+            edited=edited,
+            out=out,
+            env=env,
+            change_id=change_id,
+            base_release=base_release,
+            installed_digest=installed_digest or None,
+            note=note,
+        )
+
+
 def draft_change(
     *,
     action: str,
@@ -1613,6 +2048,8 @@ def draft_change(
     clean_by = ""
     parsed_ops: list[dict[str, Any]] = []
     parsed_harness_payload: dict[str, Any] = {}
+    parsed_price_ops: list[dict[str, Any]] = []
+    parsed_suite_payload: dict[str, Any] = {}
     if action == "adopt":
         if sessions_volume is None:
             raise ValueError("sessions_volume is required for action='adopt'")
@@ -1631,9 +2068,15 @@ def draft_change(
     elif action == "edit_inputs":
         clean_by = _sanitize_audit_text(by, "by")
         parsed_ops = _parse_edit_inputs_payload(edits_json)
-    else:  # set_harness_models
+    elif action == "set_harness_models":
         clean_by = _sanitize_audit_text(by, "by")
         parsed_harness_payload = _parse_set_harness_models_payload(edits_json)
+    elif action == "edit_prices":
+        clean_by = _sanitize_audit_text(by, "by")
+        parsed_price_ops = _parse_edit_prices_payload(edits_json)
+    else:  # edit_eval_suite
+        clean_by = _sanitize_audit_text(by, "by")
+        parsed_suite_payload = _parse_edit_eval_suite_payload(edits_json)
 
     # Fail closed if destination or partial folder already exists (never overwrite).
     if changes_volume.is_symlink() or not changes_volume.is_dir():
@@ -1719,7 +2162,7 @@ def draft_change(
                 note=_format_change_note(clean_note, clean_by),
                 ops=parsed_ops,
             )
-        else:
+        elif action == "set_harness_models":
             summary = _run_set_harness_models(
                 installed=installed_dir,
                 release=release_dir,
@@ -1730,6 +2173,30 @@ def draft_change(
                 installed_digest=installed_digest,
                 note=_format_change_note(clean_note, clean_by),
                 payload=parsed_harness_payload,
+            )
+        elif action == "edit_prices":
+            summary = _run_edit_prices(
+                installed=installed_dir,
+                release=release_dir,
+                out=out_dir,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
+                ops=parsed_price_ops,
+            )
+        else:  # edit_eval_suite
+            summary = _run_edit_eval_suite(
+                installed=installed_dir,
+                release=release_dir,
+                out=out_dir,
+                env=env,
+                change_id=change_id,
+                base_release=base_release,
+                installed_digest=installed_digest,
+                note=_format_change_note(clean_note, clean_by),
+                payload=parsed_suite_payload,
             )
 
     return {

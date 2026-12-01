@@ -1108,6 +1108,34 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         defaultModels: { default_model: 'cap_cat.cap_gateway.coding_fast' },
         note: 'Enable fast model',
       },
+      propose_draft_edit_prices: {
+        changeId: 'prices-edit-1',
+        ops: [
+          {
+            op: 'set_price',
+            model: 'claude-sonnet-5-5',
+            input_per_1m_usd: 3.0,
+            output_per_1m_usd: 15.0,
+            cache_read_per_1m_usd: 0.3,
+            kind: 'list',
+            source: 'contracted workspace rate',
+          },
+        ],
+        note: 'Set Sonnet price',
+      },
+      propose_draft_edit_eval_suite: {
+        changeId: 'suite-edit-1',
+        suiteName: 'own-work-smoke',
+        suite: {
+          tasks: [{ path: 'tasks/cap-fix-median' }],
+          environment: { force_build: true },
+        },
+        profile: {
+          work_types: { general: { weight: 1, tasks: ['cap-fix-median'] } },
+          margin: 0.1,
+        },
+        note: 'Add own-work suite',
+      },
     };
 
     for (const prefixedName of ASSISTANT_DRAFT_TOOL_NAMES) {
