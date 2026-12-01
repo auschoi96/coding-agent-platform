@@ -127,6 +127,7 @@ CODEX_MODEL_TEMPLATE_SUFFIX = ".json.tftpl"
 CODEX_REQUIREMENTS_MEMBER = "policies/codex/standard/requirements.toml"
 HARNESS_SETTING_KEYS = frozenset({"http_headers", "smart_routing", "tracing", "agent_native_settings"})
 SKILL_MD_PATH_RE = re.compile(r"^skills/([a-z0-9][a-z0-9-]*)/v([1-9][0-9]*)/([a-z0-9][a-z0-9-]*)/SKILL\.md$")
+MAX_MCP_SERVER_FQN_LEN = 255
 
 # Safe unquoted YAML mapping keys (matching kit.tf:88 and excluding YAML_BOOLISH / YAML_NOT_TEXT_KEY / NUMBERISH).
 PLAIN_YAML_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
@@ -1422,6 +1423,35 @@ def _parse_set_harness_models_payload(edits_json: str) -> dict[str, Any]:
     }
 
 
+def _refuse_direct_system_ai_models(cfg: dict[str, Any]) -> None:
+    """Refuse direct `system.ai.*` models in any agent's `models.model_services` or `default_models`."""
+    for entry in cfg.get("enabled_agents") or []:
+        if not isinstance(entry, dict):
+            continue
+        agent = entry.get("agent") or "<unknown>"
+        ec = entry.get("config")
+        if not isinstance(ec, dict):
+            continue
+        models = (ec.get("models") or {}).get("model_services")
+        if isinstance(models, list):
+            for idx, m in enumerate(models):
+                if isinstance(m, str) and m.strip().startswith("system.ai."):
+                    raise ValueError(
+                        f"{agent} models.model_services[{idx}] ({m!r}) uses a direct system.ai.* model, "
+                        "which is refused by cap-draft-change (see change.md 'Offer a system.ai model directly': "
+                        "no kill switch, no kit rate limit, every account user can call it, untested; default is no)"
+                    )
+        defaults = ec.get("default_models")
+        if isinstance(defaults, dict):
+            for dk, dv in defaults.items():
+                if isinstance(dv, str) and dv.strip().startswith("system.ai."):
+                    raise ValueError(
+                        f"{agent} default_models.{dk} ({dv!r}) uses a direct system.ai.* model, "
+                        "which is refused by cap-draft-change (see change.md 'Offer a system.ai model directly': "
+                        "no kill switch, no kit rate limit, every account user can call it, untested; default is no)"
+                    )
+
+
 def _run_set_harness_models(
     *,
     installed: Path,
@@ -1510,6 +1540,9 @@ def _run_set_harness_models(
         if payload["default_models"] is not None:
             agent_config["default_models"] = new_default_models
 
+        _refuse_direct_system_ai_models(new_cfg)
+
+        cac_warnings: list[str] = []
         cac_errors = rel_cac.validate_coding_agent_config(
             new_cfg,
             env=env,
@@ -1518,9 +1551,12 @@ def _run_set_harness_models(
             defined_model_services=set(defined_services.keys()),
             codex_requirements_text=_read_codex_requirements_text(release),
             available_skills=_collect_available_skills(release_paths, edited),
+            warnings=cac_warnings,
         )
         if cac_errors:
             raise ValueError("; ".join(cac_errors))
+        for w in cac_warnings:
+            print(f"warning: {w}", file=sys.stderr)
 
         if agent == "CODING_AGENT_CODEX":
             expected_prefix = f"{catalog}.cap_gateway."
@@ -1556,7 +1592,7 @@ def _run_set_harness_models(
 
         _check_tree_no_symlinks_and_bounds(edited, "edited_tree")
 
-        return _invoke_changes_draft(
+        summary = _invoke_changes_draft(
             release=release,
             installed=installed,
             edited=edited,
@@ -1567,6 +1603,9 @@ def _run_set_harness_models(
             installed_digest=installed_digest,
             note=note,
         )
+        if cac_warnings:
+            summary["warnings"] = cac_warnings
+        return summary
 
 
 def _parse_edit_coding_agent_config_payload(edits_json: str) -> list[dict[str, Any]]:
@@ -1653,10 +1692,20 @@ def _parse_edit_coding_agent_config_payload(edits_json: str) -> list[dict[str, A
             if keys != {"op", "name"}:
                 raise ValueError(f"{where}: {op!r} requires exact keys op, name")
             _check_non_blank_str(entry["name"], f"{where}.name")
+            if op == "add_mcp_server" and len(entry["name"]) > MAX_MCP_SERVER_FQN_LEN:
+                raise ValueError(
+                    f"{where}.name ({entry['name']!r}) exceeds {MAX_MCP_SERVER_FQN_LEN} characters ({len(entry['name'])})"
+                )
         elif op in ("set_mcp_servers", "set_skills"):
             if keys != {"op", "names"}:
                 raise ValueError(f"{where}: {op!r} requires exact keys op, names")
             _check_str_list(entry["names"], f"{where}.names")
+            if op == "set_mcp_servers":
+                for nidx, nval in enumerate(entry["names"]):
+                    if len(nval) > MAX_MCP_SERVER_FQN_LEN:
+                        raise ValueError(
+                            f"{where}.names[{nidx}] ({nval!r}) exceeds {MAX_MCP_SERVER_FQN_LEN} characters ({len(nval)})"
+                        )
         elif op == "set_smart_defaults":
             if keys != {"op", "budget_id", "tiers"}:
                 raise ValueError(f"{where}: 'set_smart_defaults' requires exact keys op, budget_id, tiers")
@@ -1872,7 +1921,10 @@ def _run_edit_coding_agent_config(
         for op_entry in ops:
             _apply_coding_agent_config_op(new_cfg, op_entry)
 
+        _refuse_direct_system_ai_models(new_cfg)
+
         # Validate the resulting config with the MANIFEST-verified release's coding_agent_config.py.
+        cac_warnings: list[str] = []
         cac_errors = rel_cac.validate_coding_agent_config(
             new_cfg,
             env=env,
@@ -1882,9 +1934,12 @@ def _run_edit_coding_agent_config(
             codex_requirements_text=_read_codex_requirements_text(release),
             available_skills=_collect_available_skills(release_paths, edited),
             kill_switch_services=ks_services,
+            warnings=cac_warnings,
         )
         if cac_errors:
             raise ValueError("; ".join(cac_errors))
+        for w in cac_warnings:
+            print(f"warning: {w}", file=sys.stderr)
 
         # Also check Codex backing templates for any Codex org model services.
         for entry in new_cfg.get("enabled_agents") or []:
@@ -1922,7 +1977,7 @@ def _run_edit_coding_agent_config(
 
         _check_tree_no_symlinks_and_bounds(edited, "edited_tree")
 
-        return _invoke_changes_draft(
+        summary = _invoke_changes_draft(
             release=release,
             installed=installed,
             edited=edited,
@@ -1933,6 +1988,9 @@ def _run_edit_coding_agent_config(
             installed_digest=installed_digest,
             note=note,
         )
+        if cac_warnings:
+            summary["warnings"] = cac_warnings
+        return summary
 
 
 def draft_change(
@@ -2027,11 +2085,14 @@ def draft_change(
 
     with tempfile.TemporaryDirectory(prefix="cap-draft-change-") as tmp:
         tmp_path = Path(tmp)
+        require_cac = action in ("edit_coding_agent_config", "set_harness_models") or (
+            action == "edit_inputs" and any(op.get("file") == "kill-switch.json" for op in parsed_ops)
+        )
         release_dir = _extract_verified_release(
             releases_volume,
             base_release,
             tmp_path / "release",
-            require_coding_agent_config=action in ("edit_coding_agent_config", "set_harness_models"),
+            require_coding_agent_config=require_cac,
         )
         installed_dir = _resolve_installed_dir(
             releases_volume=releases_volume,
@@ -2129,7 +2190,7 @@ def draft_change(
                 ops=parsed_cac_ops,
             )
 
-    return {
+    result = {
         "step": "draft",
         "ok": True,
         "action": action,
@@ -2140,6 +2201,9 @@ def draft_change(
         "files": summary["files"],
         "change_url": f"/change-sets/{summary['id']}",
     }
+    if summary.get("warnings"):
+        result["warnings"] = summary["warnings"]
+    return result
 
 
 def build_parser() -> argparse.ArgumentParser:

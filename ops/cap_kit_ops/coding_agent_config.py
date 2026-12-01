@@ -72,6 +72,7 @@ MAX_HTTP_HEADERS = 32
 MAX_HTTP_HEADER_VALUE_LEN = 1024
 MAX_SETTING_DEPTH = 16
 MAX_AGENT_NATIVE_SETTINGS_BYTES = 16384
+MAX_MCP_SERVER_FQN_LEN = 255
 
 
 def load_json_no_duplicates(text: str, *, label: str = "coding-agent-config.json") -> Any:
@@ -269,6 +270,7 @@ def validate_coding_agent_config(
     codex_requirements_text: str | None = None,
     available_skills: Iterable[tuple[str, int] | str] | None = None,
     kill_switch_services: Iterable[str] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[str]:
     """Validate `coding-agent-config.json` against kit rules and return a list of human-readable errors."""
     errors: list[str] = []
@@ -521,6 +523,11 @@ def validate_coding_agent_config(
                             )
                         else:
                             seen_dashed[dashed] = fqn
+                        if len(fqn) > MAX_MCP_SERVER_FQN_LEN:
+                            errors.append(
+                                f"{env}: mcp_servers.names[{idx}] ({fqn!r}) exceeds {MAX_MCP_SERVER_FQN_LEN} characters ({len(fqn)})"
+                            )
+                            continue
                         if not MCP_SERVER_FQN_RE.fullmatch(fqn):
                             errors.append(
                                 f"{env}: mcp_servers.names[{idx}] ({fqn!r}) must be <catalog>.<schema>.<name>"
@@ -528,9 +535,11 @@ def validate_coding_agent_config(
                             continue
                         if req_lines is not None and "CODING_AGENT_CODEX" in enabled_agent_names:
                             header = f"[mcp_servers.{dashed}.identity]"
-                            if header not in req_lines:
-                                errors.append(
-                                    f"{env}: MCP server {fqn} is missing {header} in policies/codex/standard/requirements.toml"
+                            if header not in req_lines and warnings is not None:
+                                warnings.append(
+                                    f"{env}: MCP server {fqn} differs from static policies/codex/standard/requirements.toml "
+                                    f"(missing {header}); MDM machines will not get this server until the package is rebuilt "
+                                    f"from policies/codex/{env}/requirements.toml"
                                 )
 
     # Validate skills.

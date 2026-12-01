@@ -195,19 +195,60 @@ def test_per_harness_settings_validation() -> None:
 def test_mcp_servers_codex_requirements_and_collisions() -> None:
     cfg = _valid_cfg()
     cfg["mcp_servers"] = {"names": ["system.ai.genie_one_mcp", "system.ai.missing_from_req"]}
-    errs = _validate(cfg)
-    assert any("requirements.toml" in e and "system.ai.missing_from_req" in e for e in errs)
+    warnings: list[str] = []
+    errs = cac.validate_coding_agent_config(
+        cfg,
+        env="dev",
+        catalog="test_cat",
+        extra_model_services=["coding_opus"],
+        defined_model_services={"coding_default", "coding_fast", "coding_codex", "coding_opus", "cap_assistant"},
+        codex_requirements_text='[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        available_skills={("release-notes", 2)},
+        kill_switch_services=[],
+        warnings=warnings,
+    )
+    assert errs == []
+    assert any("requirements.toml" in w and "system.ai.missing_from_req" in w for w in warnings)
 
-    # When Codex is not enabled, requirements.toml check is skipped
+    # When Codex is not enabled, requirements.toml warning is skipped
     cfg_no_codex = _valid_cfg()
     cfg_no_codex["enabled_agents"] = [cfg_no_codex["enabled_agents"][0]]
     cfg_no_codex["mcp_servers"] = {"names": ["system.ai.missing_from_req"]}
-    assert _validate(cfg_no_codex) == []
+    warnings_no_codex: list[str] = []
+    assert cac.validate_coding_agent_config(
+        cfg_no_codex,
+        env="dev",
+        catalog="test_cat",
+        extra_model_services=["coding_opus"],
+        defined_model_services={"coding_default", "coding_fast", "coding_codex", "coding_opus", "cap_assistant"},
+        codex_requirements_text='[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        available_skills={("release-notes", 2)},
+        kill_switch_services=[],
+        warnings=warnings_no_codex,
+    ) == []
+    assert warnings_no_codex == []
 
     # Invalid schema with hyphen rejected by FQN format check
     cfg_bad_fqn = _valid_cfg()
     cfg_bad_fqn["mcp_servers"] = {"names": ["a.b-c.d"]}
     assert any("<catalog>.<schema>.<name>" in e for e in _validate(cfg_bad_fqn, codex_requirements_text=None))
+
+    # 255-char MCP FQN cap: 255 passes, 256 refused
+    prefix = "cat.sch."
+    fqn_255 = prefix + ("a" * (255 - len(prefix)))
+    fqn_256 = prefix + ("a" * (256 - len(prefix)))
+    assert len(fqn_255) == 255 and len(fqn_256) == 256
+    cfg_255 = _valid_cfg()
+    cfg_255["mcp_servers"] = {"names": [fqn_255]}
+    assert _validate(cfg_255, codex_requirements_text=None) == []
+    cfg_256 = _valid_cfg()
+    cfg_256["mcp_servers"] = {"names": [fqn_256]}
+    assert any("255 characters" in e for e in _validate(cfg_256, codex_requirements_text=None))
+
+    # N3: mcp_servers setting both names and unity_catalog_location refused
+    cfg_n3 = _valid_cfg()
+    cfg_n3["mcp_servers"] = {"names": ["system.ai.genie_one_mcp"], "unity_catalog_location": "test_cat.cap_mcp.default"}
+    assert any("cannot set both" in e for e in _validate(cfg_n3))
 
 
 def test_skills_and_smart_defaults_and_kill_switch() -> None:
@@ -366,6 +407,36 @@ def test_relaxed_rules_uc_location_optional_default_agent_and_system_ai_smart_de
     cfg_no_default = _valid_cfg()
     del cfg_no_default["default_agent"]
     assert _validate(cfg_no_default) == []
+
+
+def test_fresh_install_minimal_config() -> None:
+    """Fresh install minimal config: no extra_model_services, no mcp_servers, no skills."""
+    cfg = {
+        "default_agent": "CODING_AGENT_CLAUDE_CODE",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "config": {
+                    "models": {
+                        "model_services": [
+                            "test_cat.cap_gateway.coding_default",
+                            "test_cat.cap_gateway.coding_fast",
+                        ]
+                    },
+                    "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+                },
+            }
+        ],
+    }
+    assert cac.validate_coding_agent_config(
+        cfg,
+        env="dev",
+        catalog="test_cat",
+        extra_model_services=[],
+        defined_model_services={"coding_default", "coding_fast", "coding_codex", "cap_assistant"},
+        available_skills=set(),
+        kill_switch_services=[],
+    ) == []
 
 
 def test_v13_mcp_servers_dashed_name_collision_refused() -> None:
