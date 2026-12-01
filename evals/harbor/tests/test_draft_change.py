@@ -3246,3 +3246,92 @@ def test_mcp_255_cap_and_n3_and_fresh_install_minimal_config(tmp_path: Path) -> 
         changes_volume=env_fresh["changes_volume"],
     )
     assert res_fresh["ok"] is True
+
+
+def test_draft_change_config_invisible_unicode_32_cases() -> None:
+    from cap_harbor import draft_change as dc_mod
+
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "config-invisible-unicode-cases.json"
+    data = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(data["allowed"]) + len(data["refused"]) == 32
+    for case in data["allowed"]:
+        assert dc_mod.find_forbidden_config_unicode(case["value"]) is None, case["id"]
+    for case in data["refused"]:
+        assert dc_mod.find_forbidden_config_unicode(case["value"]) == case["codepoint"], case["id"]
+
+    # Tag block boundary U+E0000 (Cn) is also refused by the explicit 0xE0000-0xE007F range check.
+    assert dc_mod.find_forbidden_config_unicode("a\U000e0000b") == "U+E0000"
+
+
+def test_edit_coding_agent_config_refuses_invisible_unicode_and_warns_mcp_remove_mdm(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Family A v4 end-to-end: anchored coding_agent_config refuses Cf/Co/Tag in http_headers & warns on MCP remove MDM."""
+    env_dirs = _setup_cac_env(tmp_path / "unicode")
+    for label, bad_val in [
+        ("cf-rlo", "Bearer \u202esecret"),
+        ("co-pua", "Bearer \ue000secret"),
+        ("tag-e0000", "Bearer \U000e0000secret"),
+    ]:
+        with pytest.raises(ValueError, match="control characters"):
+            draft_change.draft_change(
+                action="edit_coding_agent_config",
+                env=ENV,
+                change_id=f"bad-unicode-{label}",
+                base_release=env_dirs["base_release"],
+                installed_digest=env_dirs["installed_digest"],
+                edits_json=json.dumps({
+                    "ops": [
+                        {
+                            "op": "set_harness_setting",
+                            "agent": "CODING_AGENT_CLAUDE_CODE",
+                            "key": "http_headers",
+                            "value": {"X-Test": bad_val},
+                        }
+                    ]
+                }),
+                releases_volume=env_dirs["releases_volume"],
+                inputs_volume=env_dirs["inputs_volume"],
+                changes_volume=env_dirs["changes_volume"],
+            )
+
+    # Removing an MCP server that is still listed in static policies/codex/standard/requirements.toml emits MDM warning.
+    cfg_with_mcp = {
+        "default_agent": "CODING_AGENT_CLAUDE_CODE",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "config": {
+                    "models": {"model_services": ["test_cat.cap_gateway.coding_default"]},
+                    "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+                },
+            },
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {"model_services": ["test_cat.cap_gateway.coding_codex"]},
+                    "default_models": {"default_model": "test_cat.cap_gateway.coding_codex"},
+                },
+            },
+        ],
+        "mcp_servers": {"names": ["system.ai.genie_one_mcp"]},
+    }
+    env_rm = _setup_cac_env(
+        tmp_path / "rm-mcp",
+        coding_agent_config=json.dumps(cfg_with_mcp, indent=2) + "\n",
+    )
+    capsys.readouterr()
+    res = draft_change.draft_change(
+        action="edit_coding_agent_config",
+        env=ENV,
+        change_id="rm-mcp-mdm-warn",
+        base_release=env_rm["base_release"],
+        installed_digest=env_rm["installed_digest"],
+        edits_json=json.dumps({"ops": [{"op": "remove_mcp_server", "name": "system.ai.genie_one_mcp"}]}),
+        releases_volume=env_rm["releases_volume"],
+        inputs_volume=env_rm["inputs_volume"],
+        changes_volume=env_rm["changes_volume"],
+    )
+    assert res["ok"] is True
+    err = capsys.readouterr().err
+    assert "MDM machines keep allowing this server until the package is rebuilt" in err

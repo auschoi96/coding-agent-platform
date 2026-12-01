@@ -1,0 +1,193 @@
+{
+  "description": "Shared 32-case config-value invisible/control Unicode parity fixture for Python 3.10+ (coding_agent_config.py, draft_change.py) and TypeScript (input-edits.ts). Every code point is assigned before Unicode 13.0.",
+  "allowed": [
+    {
+      "id": "plain_ascii",
+      "value": "Bearer token-123_abc.xyz",
+      "description": "Ordinary ASCII"
+    },
+    {
+      "id": "plain_space",
+      "value": "hello world",
+      "description": "Ordinary ASCII space"
+    },
+    {
+      "id": "latin_accented",
+      "value": "café naïve résumé",
+      "description": "Accented Latin"
+    },
+    {
+      "id": "cjk_text",
+      "value": "日本語テスト",
+      "description": "CJK characters"
+    },
+    {
+      "id": "persian_plain",
+      "value": "سلام دنیا",
+      "description": "Persian without ZWNJ"
+    },
+    {
+      "id": "emoji_plain",
+      "value": "rocket 🚀 check ✅",
+      "description": "Plain emoji without ZWJ/VS16"
+    }
+  ],
+  "refused": [
+    {
+      "id": "c0_nul",
+      "value": "a\u0000b",
+      "codepoint": "U+0000",
+      "description": "NUL"
+    },
+    {
+      "id": "c0_bel",
+      "value": "a\u0007b",
+      "codepoint": "U+0007",
+      "description": "BEL"
+    },
+    {
+      "id": "c0_tab",
+      "value": "a\tb",
+      "codepoint": "U+0009",
+      "description": "TAB"
+    },
+    {
+      "id": "c0_lf",
+      "value": "a\nb",
+      "codepoint": "U+000A",
+      "description": "LF"
+    },
+    {
+      "id": "c0_cr",
+      "value": "a\rb",
+      "codepoint": "U+000D",
+      "description": "CR"
+    },
+    {
+      "id": "c0_esc",
+      "value": "a\u001bb",
+      "codepoint": "U+001B",
+      "description": "ESC"
+    },
+    {
+      "id": "del_007f",
+      "value": "ab",
+      "codepoint": "U+007F",
+      "description": "DEL"
+    },
+    {
+      "id": "c1_nel",
+      "value": "ab",
+      "codepoint": "U+0085",
+      "description": "NEL"
+    },
+    {
+      "id": "cf_soft_hyphen",
+      "value": "a­b",
+      "codepoint": "U+00AD",
+      "description": "Cf soft hyphen"
+    },
+    {
+      "id": "cf_alm",
+      "value": "a؜b",
+      "codepoint": "U+061C",
+      "description": "Cf Arabic Letter Mark"
+    },
+    {
+      "id": "cf_zwsp",
+      "value": "a​b",
+      "codepoint": "U+200B",
+      "description": "Cf ZWSP"
+    },
+    {
+      "id": "cf_zwnj",
+      "value": "می‌خواهم",
+      "codepoint": "U+200C",
+      "description": "Cf ZWNJ (refused in config)"
+    },
+    {
+      "id": "cf_zwj",
+      "value": "a‍b",
+      "codepoint": "U+200D",
+      "description": "Cf ZWJ (refused in config)"
+    },
+    {
+      "id": "cf_lrm",
+      "value": "a‎b",
+      "codepoint": "U+200E",
+      "description": "Cf LRM"
+    },
+    {
+      "id": "cf_rlm",
+      "value": "a‏b",
+      "codepoint": "U+200F",
+      "description": "Cf RLM"
+    },
+    {
+      "id": "ls_2028",
+      "value": "a b",
+      "codepoint": "U+2028",
+      "description": "Line Separator"
+    },
+    {
+      "id": "ps_2029",
+      "value": "a b",
+      "codepoint": "U+2029",
+      "description": "Paragraph Separator"
+    },
+    {
+      "id": "cf_bidi_lre",
+      "value": "a‪b",
+      "codepoint": "U+202A",
+      "description": "Cf Bidi LRE"
+    },
+    {
+      "id": "cf_bidi_rlo",
+      "value": "a‮b",
+      "codepoint": "U+202E",
+      "description": "Cf Bidi RLO"
+    },
+    {
+      "id": "cf_word_joiner",
+      "value": "a⁠b",
+      "codepoint": "U+2060",
+      "description": "Cf Word Joiner"
+    },
+    {
+      "id": "cf_bidi_lri",
+      "value": "a⁦b",
+      "codepoint": "U+2066",
+      "description": "Cf Bidi LRI"
+    },
+    {
+      "id": "cf_bidi_pdi",
+      "value": "a⁩b",
+      "codepoint": "U+2069",
+      "description": "Cf Bidi PDI"
+    },
+    {
+      "id": "cf_bom",
+      "value": "﻿abc",
+      "codepoint": "U+FEFF",
+      "description": "Cf BOM"
+    },
+    {
+      "id": "cf_interlinear_anchor",
+      "value": "a￹b",
+      "codepoint": "U+FFF9",
+      "description": "Cf Interlinear Anchor"
+    },
+    {
+      "id": "co_pua_bmp",
+      "value": "ab",
+      "codepoint": "U+E000",
+      "description": "Co BMP Private Use"
+    },
+    {
+      "id": "tag_cancel",
+      "value": "a󠁁b",
+      "codepoint": "U+E0041",
+      "description": "Tag Latin Capital Letter A"
+    }
+  ]
+}

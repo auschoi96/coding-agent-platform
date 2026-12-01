@@ -14,6 +14,7 @@ import argparse
 import json
 import math
 import re
+import unicodedata
 import shutil
 import subprocess
 import sys
@@ -102,8 +103,27 @@ def is_cap_assistant_model(model: str) -> bool:
     return base == "cap_assistant" or base.endswith(".cap_gateway.cap_assistant") or short == "cap_assistant"
 
 
+def find_forbidden_unicode_char(value: str) -> str | None:
+    """Return U+XXXX for the first forbidden control, Cf, Co, or Tag character in a config string, else None.
+
+    Uses stdlib `unicodedata.category` (Python 3.10-safe) so every format (Cf, including ZWNJ/ZWJ,
+    bidi overrides, and U+FFF9-FFFB), private-use (Co, all planes), and Tag (U+E0000-E007F) char is
+    refused identically to TypeScript `findForbiddenUnicodeChar`.
+    """
+    for ch in value:
+        cp = ord(ch)
+        if (
+            cp <= 0x1F
+            or cp in (0x7F, 0x85, 0x2028, 0x2029)
+            or 0xE0000 <= cp <= 0xE007F
+            or unicodedata.category(ch) in ("Cf", "Co")
+        ):
+            return f"U+{cp:04X}"
+    return None
+
+
 def _has_control_chars(value: str) -> bool:
-    return bool(CONTROL_CHARS_RE.search(value))
+    return find_forbidden_unicode_char(value) is not None
 
 
 def _check_plain_json_value(
@@ -541,6 +561,25 @@ def validate_coding_agent_config(
                                     f"(missing {header}); MDM machines will not get this server until the package is rebuilt "
                                     f"from policies/codex/{env}/requirements.toml"
                                 )
+
+    if (
+        codex_requirements_text is not None
+        and "CODING_AGENT_CODEX" in enabled_agent_names
+        and warnings is not None
+    ):
+        mcp_obj = cfg.get("mcp_servers")
+        if mcp_obj is None or (isinstance(mcp_obj, dict) and "unity_catalog_location" not in mcp_obj):
+            raw_names = mcp_obj.get("names") if isinstance(mcp_obj, dict) else []
+            if isinstance(raw_names, list):
+                configured_dashed = {n.replace(".", "-") for n in raw_names if isinstance(n, str)}
+                for req_line in sorted({line.strip() for line in codex_requirements_text.splitlines()}):
+                    m_hdr = re.fullmatch(r"\[mcp_servers\.([^].]+)\.identity\]", req_line)
+                    if m_hdr and m_hdr.group(1) not in configured_dashed:
+                        warnings.append(
+                            f"{env}: MCP server {m_hdr.group(1)} is still in static policies/codex/standard/requirements.toml "
+                            f"(removed from config); MDM machines keep allowing this server until the package is rebuilt "
+                            f"from policies/codex/{env}/requirements.toml"
+                        )
 
     # Validate skills.
     if "skills" in cfg:

@@ -30,6 +30,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 import shutil
 import subprocess
 import sys
@@ -49,6 +50,24 @@ WORK_TYPE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9 _.-]{0,63}$")
 RUN_ID_RE = re.compile(r"^job-[A-Za-z0-9._-]{1,64}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+
+
+def find_forbidden_config_unicode(value: str) -> str | None:
+    """Return U+XXXX for the first forbidden control, Cf, Co, or Tag character in a config string, else None."""
+    for ch in value:
+        cp = ord(ch)
+        if (
+            cp <= 0x1F
+            or cp in (0x7F, 0x85, 0x2028, 0x2029)
+            or 0xE0000 <= cp <= 0xE007F
+            or unicodedata.category(ch) in ("Cf", "Co")
+        ):
+            return f"U+{cp:04X}"
+    return None
+
+
+def _has_forbidden_config_chars(value: str) -> bool:
+    return find_forbidden_config_unicode(value) is not None
 
 # Bounds for edit_inputs and set_harness_models (Databricks Jobs API job_parameters cap is ~10 KB).
 MAX_EDITS_BYTES = 8192
@@ -195,7 +214,7 @@ def _sanitize_audit_text(value: str, label: str, *, max_len: int = 512, required
     if not isinstance(value, str):
         raise ValueError(f"invalid {label}: expected string")
     cleaned = value.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    cleaned = CONTROL_CHARS_RE.sub("", cleaned).strip()
+    cleaned = "".join(ch for ch in cleaned if find_forbidden_config_unicode(ch) is None).strip()
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip()
     if required and not cleaned:
@@ -832,7 +851,7 @@ def _parse_edit_inputs_payload(edits_json: str) -> list[dict[str, Any]]:
         if not isinstance(path, list) or not (1 <= len(path) <= MAX_PATH_DEPTH):
             raise ValueError(f"{where}: path must be a non-empty list of 1..{MAX_PATH_DEPTH} string keys")
         for seg_idx, seg in enumerate(path):
-            if not isinstance(seg, str) or not seg or CONTROL_CHARS_RE.search(seg):
+            if not isinstance(seg, str) or not seg or _has_forbidden_config_chars(seg):
                 raise ValueError(f"{where}.path[{seg_idx}] must be a non-empty plain string key")
 
         keys = set(entry.keys())

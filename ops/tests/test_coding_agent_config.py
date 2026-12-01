@@ -484,3 +484,87 @@ def test_stdlib_yaml_fallback_emits_warning_and_matches_pyyaml(
     if pyyaml_defined is not None:
         assert fallback_defined == pyyaml_defined
     assert cac.validate_repo_env(REPO, "dev") == []
+
+
+def test_config_invisible_unicode_32_cases_and_mcp_remove_mdm_warning() -> None:
+    import json
+
+    fixture_path = Path(__file__).resolve().parents[2] / "evals" / "harbor" / "tests" / "fixtures" / "config-invisible-unicode-cases.json"
+    data = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(data["allowed"]) + len(data["refused"]) == 32
+
+    for case in data["allowed"]:
+        assert cac.find_forbidden_unicode_char(case["value"]) is None, case["id"]
+        cfg = {
+            "default_agent": "CODING_AGENT_CLAUDE_CODE",
+            "enabled_agents": [
+                {
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "config": {
+                        "models": {"model_services": ["cat.cap_gateway.coding_default"]},
+                        "default_models": {"default_model": "cat.cap_gateway.coding_default"},
+                        "http_headers": {"X-Test": case["value"]},
+                    },
+                }
+            ],
+        }
+        errs = cac.validate_coding_agent_config(
+            cfg,
+            env="prod",
+            catalog="cat",
+            extra_model_services=[],
+            defined_model_services=["coding_default", "cap_assistant"],
+        )
+        assert errs == [], f"allowed case {case['id']} failed: {errs}"
+
+    for case in data["refused"]:
+        got = cac.find_forbidden_unicode_char(case["value"])
+        assert got == case["codepoint"], f"case {case['id']}: expected {case['codepoint']}, got {got}"
+        cfg = {
+            "default_agent": "CODING_AGENT_CLAUDE_CODE",
+            "enabled_agents": [
+                {
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "config": {
+                        "models": {"model_services": ["cat.cap_gateway.coding_default"]},
+                        "default_models": {"default_model": "cat.cap_gateway.coding_default"},
+                        "http_headers": {"X-Test": case["value"]},
+                    },
+                }
+            ],
+        }
+        errs = cac.validate_coding_agent_config(
+            cfg,
+            env="prod",
+            catalog="cat",
+            extra_model_services=[],
+            defined_model_services=["coding_default", "cap_assistant"],
+        )
+        assert errs, f"refused case {case['id']} unexpectedly passed validate_coding_agent_config"
+
+    # Removing an MCP server still present in static requirements.toml emits MDM rebuild warning
+    warnings: list[str] = []
+    cfg_removed = {
+        "default_agent": "CODING_AGENT_CODEX",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {"model_services": ["cat.cap_gateway.coding_codex"]},
+                    "default_models": {"default_model": "cat.cap_gateway.coding_codex"},
+                },
+            }
+        ],
+        "mcp_servers": {"names": []},
+    }
+    errs = cac.validate_coding_agent_config(
+        cfg_removed,
+        env="prod",
+        catalog="cat",
+        extra_model_services=[],
+        defined_model_services=["coding_codex", "cap_assistant"],
+        codex_requirements_text='[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        warnings=warnings,
+    )
+    assert errs == []
+    assert any("MDM machines keep allowing this server until the package is rebuilt" in w for w in warnings)
