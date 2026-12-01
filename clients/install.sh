@@ -497,7 +497,10 @@ verify_codex_requirements() {
   if ! awk '
     BEGIN { in_top=1; in_fb=0; sb=0; sb_danger=0; ap=0; hk=0; hk_true=0; fb_hdr=0; fb_en=0; fb_en_false=0; bad=0 }
     { sub(/\r$/, "") }
-    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    /"""/ || /\047\047\047/ { bad=1; next }
+    { sub(/^[[:space:]]+/, "") }
+    /^#/ || /^$/ { next }
+    /danger-full-access/ { sb_danger=1 }
     /^\[/ {
       in_top=0
       if ($0 ~ /^\[feedback\][[:space:]]*(#.*)?$/) {
@@ -509,11 +512,10 @@ verify_codex_requirements() {
       }
       next
     }
-    /^feedback\./ || /^[[:space:]]+feedback\./ { bad=1 }
+    /^feedback\./ { bad=1 }
     in_top {
       if ($0 ~ /^allowed_sandbox_modes[[:space:]]*=/) {
         sb++
-        if ($0 ~ /danger-full-access/) { sb_danger=1 }
       } else if ($0 ~ /^allowed_approval_policies[[:space:]]*=/) {
         ap++
       } else if ($0 ~ /^allow_managed_hooks_only[[:space:]]*=/) {

@@ -306,6 +306,50 @@ def _run_install_sh_with_fake_cli(
             '[feedback]\nenabled = false\n',
             encoding="utf-8",
         )
+    elif per_env_behavior == "indented_table_header":
+        per_env_file.write_text(
+            'allowed_approval_policies = ["untrusted", "on-request"]\n'
+            'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
+            '  [x]\nallow_managed_hooks_only = true\n'
+            '[feedback]\nenabled = false\n',
+            encoding="utf-8",
+        )
+    elif per_env_behavior == "indented_dup_hooks":
+        per_env_file.write_text(
+            'allowed_approval_policies = ["untrusted", "on-request"]\n'
+            'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
+            'allow_managed_hooks_only = true\n'
+            '  allow_managed_hooks_only = false\n'
+            '[feedback]\nenabled = false\n',
+            encoding="utf-8",
+        )
+    elif per_env_behavior == "multiline_danger_full_access":
+        per_env_file.write_text(
+            'allowed_approval_policies = ["untrusted", "on-request"]\n'
+            'allowed_sandbox_modes = [\n'
+            '  "read-only",\n'
+            '  "danger-full-access",\n'
+            ']\n'
+            'allow_managed_hooks_only = true\n'
+            '[feedback]\nenabled = false\n',
+            encoding="utf-8",
+        )
+    elif per_env_behavior == "multiline_triple_dquote":
+        per_env_file.write_text(
+            'allowed_approval_policies = ["untrusted", "on-request"]\n'
+            'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
+            'allow_managed_hooks_only = true\n'
+            'note = ' + '"""' + '\n[feedback]\nenabled = false\n' + '"""' + '\n',
+            encoding="utf-8",
+        )
+    elif per_env_behavior == "multiline_triple_squote":
+        per_env_file.write_text(
+            'allowed_approval_policies = ["untrusted", "on-request"]\n'
+            'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
+            'allow_managed_hooks_only = true\n'
+            "note = '''\n[feedback]\nenabled = false\n'''\n",
+            encoding="utf-8",
+        )
 
     fake_db = fake_bin / "databricks"
     fake_db.write_text(
@@ -344,7 +388,7 @@ if [ "$1" = "fs" ] && [ "$2" = "cat" ]; then
       ;;
     */policies/codex/dev/requirements.toml)
       case "{per_env_behavior}" in
-        valid|empty|whitespace|missing_invariants|missing_hooks_only|missing_approval_policies|danger_full_access|hooks_only_false|missing_feedback|feedback_enabled_true|hooks_under_table|dup_hooks_only|dup_sandbox_modes|dup_feedback_header|dup_feedback_enabled|dotted_feedback_key)
+        valid|empty|whitespace|missing_invariants|missing_hooks_only|missing_approval_policies|danger_full_access|hooks_only_false|missing_feedback|feedback_enabled_true|hooks_under_table|dup_hooks_only|dup_sandbox_modes|dup_feedback_header|dup_feedback_enabled|dotted_feedback_key|indented_table_header|indented_dup_hooks|multiline_danger_full_access|multiline_triple_dquote|multiline_triple_squote)
           cat "{per_env_file}"
           exit 0
           ;;
@@ -455,7 +499,7 @@ def test_install_sh_404_not_found_falls_back_cleanly(tmp_path: Path) -> None:
     assert any("policies/codex/standard/requirements.toml" in c for c in calls_upd)
 
 
-@pytest.mark.parametrize("behavior", ["empty", "whitespace", "missing_invariants", "missing_hooks_only", "missing_approval_policies", "danger_full_access", "hooks_only_false", "missing_feedback", "feedback_enabled_true", "hooks_under_table", "dup_hooks_only", "dup_sandbox_modes", "dup_feedback_header", "dup_feedback_enabled", "dotted_feedback_key"])
+@pytest.mark.parametrize("behavior", ["empty", "whitespace", "missing_invariants", "missing_hooks_only", "missing_approval_policies", "danger_full_access", "hooks_only_false", "missing_feedback", "feedback_enabled_true", "hooks_under_table", "dup_hooks_only", "dup_sandbox_modes", "dup_feedback_header", "dup_feedback_enabled", "dotted_feedback_key", "indented_table_header", "indented_dup_hooks", "multiline_danger_full_access", "multiline_triple_dquote", "multiline_triple_squote"])
 def test_install_sh_refuses_empty_or_corrupt_per_env_without_fallback(tmp_path: Path, behavior: str) -> None:
     res, calls = _run_install_sh_with_fake_cli(tmp_path, per_env_behavior=behavior)
     out = res.stdout + res.stderr
