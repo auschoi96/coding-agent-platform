@@ -1809,7 +1809,6 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
       changeId: z.string().min(1).max(64),
       agent: z.string().min(1).max(64),
       model: z.string().min(1).max(160),
-      setAsDefault: z.boolean().optional(),
       acknowledged_risks: z.boolean(),
       note: z.string().max(500).optional(),
     },
@@ -1832,7 +1831,6 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           changeId: args.changeId,
           agent: args.agent,
           model: args.model,
-          setAsDefault: args.setAsDefault,
           acknowledged_risks: ack,
           note: args.note,
         });
@@ -1849,7 +1847,6 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
             changeId: prepared.changeId,
             agent: prepared.payload.agent,
             model: prepared.payload.model,
-            ...(prepared.payload.set_as_default ? { setAsDefault: true } : {}),
             ...(prepared.note ? { note: prepared.note } : {}),
           },
           editsJson: prepared.editsJson,

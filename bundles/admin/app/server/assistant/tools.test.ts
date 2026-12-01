@@ -2219,7 +2219,6 @@ describe('Release L2 get_release_status (read-only upgrade guide)', () => {
       changeId: 'chg-offer-ok-1',
       agent: 'CODING_AGENT_CLAUDE_CODE',
       model: 'system.ai.databricks-claude-sonnet-4-5',
-      setAsDefault: true,
       acknowledged_risks: true,
     });
     expect(okRes.isError).toBeUndefined();

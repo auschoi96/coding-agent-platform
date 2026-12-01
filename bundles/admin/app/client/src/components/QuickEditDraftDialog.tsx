@@ -47,7 +47,6 @@ export interface QuickEditInitialState {
   mcpFqn?: string;
   settingKey?: string;
   systemAiModel?: string;
-  setAsDefault?: boolean;
 }
 
 interface McpServiceOption {
@@ -349,7 +348,6 @@ export function QuickEditDraftDialog({
         settingValueText,
         mcpFqn,
         systemAiModel,
-        setAsDefault: offerSetAsDefault,
         acknowledgedRisks: formRiskAck,
       });
 
@@ -992,15 +990,6 @@ export function QuickEditDraftDialog({
                     />
                   </div>
                 </div>
-                <label className="flex items-center gap-2 text-xs cursor-pointer">
-                  <Checkbox
-                    checked={offerSetAsDefault}
-                    onCheckedChange={(checked) => setOfferSetAsDefault(checked === true)}
-                  />
-                  <span>
-                    Also set as <code>default_model</code> for this harness
-                  </span>
-                </label>
                 <label className="flex items-start gap-2 rounded-md border border-destructive/50 bg-background/90 px-2.5 py-2 text-xs font-medium cursor-pointer">
                   <Checkbox
                     checked={formRiskAck}

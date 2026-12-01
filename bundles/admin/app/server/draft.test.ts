@@ -2082,7 +2082,6 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
           changeId: 'chg-offer-sysai-1',
           agent: 'CODING_AGENT_CLAUDE_CODE',
           model: 'system.ai.databricks-claude-sonnet-4-5',
-          setAsDefault: true,
           acknowledged_risks: true,
         },
       });
@@ -2133,7 +2132,6 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
       expect(JSON.parse(String(jobParams.edits_json))).toEqual({
         agent: 'CODING_AGENT_CLAUDE_CODE',
         model: 'system.ai.databricks-claude-sonnet-4-5',
-        set_as_default: true,
         acknowledged_risks: true,
       });
     });
@@ -2350,7 +2348,6 @@ describe('Tier 2 offer_system_ai_model draft preparation & quick-preview/quick-c
       changeId: 'offer-sysai-fresh-1',
       agent: 'CODING_AGENT_CLAUDE_CODE',
       model: 'system.ai.databricks-claude-sonnet-4-5',
-      setAsDefault: true,
       acknowledged_risks: true,
     });
     expect(prepared.isSafetyControl).toBe(true);
@@ -2363,7 +2360,14 @@ describe('Tier 2 offer_system_ai_model draft preparation & quick-preview/quick-c
     ]);
     expect(prepared.warnings).toEqual([...OFFER_SYSTEM_AI_WARNINGS]);
 
-    for (const badConfirmAck of [false, 'true', 1, null]) {
+    // Missing acknowledgedRisks key MUST fail unconditionally
+    expect(
+      validateOfferSystemAiModelDraftInput({
+        changeId: 'offer-sysai-fresh-1',
+        editsJson: prepared.editsJson,
+      }).ok
+    ).toBe(false);
+    for (const badConfirmAck of [undefined, false, 'true', 1, null]) {
       const checked = validateOfferSystemAiModelDraftInput({
         changeId: 'offer-sysai-fresh-1',
         editsJson: prepared.editsJson,

@@ -53,7 +53,6 @@ export function buildQuickPreviewPayload(opts: {
   settingValueText?: string;
   mcpFqn?: string;
   systemAiModel?: string;
-  setAsDefault?: boolean;
   acknowledgedRisks?: boolean;
 }): Record<string, unknown> {
   const payload: Record<string, unknown> = {
@@ -76,7 +75,6 @@ export function buildQuickPreviewPayload(opts: {
   } else if (opts.kind === 'offer_system_ai_model') {
     payload.agent = opts.agent.trim();
     payload.model = (opts.systemAiModel ?? '').trim();
-    if (opts.setAsDefault === true) payload.setAsDefault = true;
     payload.acknowledged_risks = opts.acknowledgedRisks === true;
   } else if (opts.kind === 'set_harnesses') {
     if (opts.enableAgents && opts.enableAgents.length > 0) payload.enableAgents = opts.enableAgents;

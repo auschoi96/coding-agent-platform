@@ -289,7 +289,6 @@ describe('DraftConfirmStore (ephemeral HMAC-SHA256 & replay protection)', () => 
     const editsJson = JSON.stringify({
       agent: 'CODING_AGENT_CLAUDE_CODE',
       model: 'system.ai.databricks-claude-sonnet-4-5',
-      set_as_default: false,
       acknowledged_risks: true,
     });
     const diffLines = [

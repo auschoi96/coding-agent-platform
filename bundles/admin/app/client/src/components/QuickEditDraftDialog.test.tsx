@@ -413,7 +413,6 @@ describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', ()
       modelServicesText: '',
       defaultModelsText: '',
       systemAiModel: ' system.ai.databricks-claude-sonnet-4-5 ',
-      setAsDefault: true,
       acknowledgedRisks: false,
     });
     expect(unackedPreview).toEqual({
@@ -422,7 +421,6 @@ describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', ()
       note: 'Direct model',
       agent: 'CODING_AGENT_CLAUDE_CODE',
       model: 'system.ai.databricks-claude-sonnet-4-5',
-      setAsDefault: true,
       acknowledged_risks: false,
     });
 
@@ -438,11 +436,11 @@ describe('Tier 2 offer_system_ai_model dialog & high-risk confirmation card', ()
       modelServicesText: '',
       defaultModelsText: '',
       systemAiModel: 'system.ai.databricks-claude-sonnet-4-5',
-      setAsDefault: false,
       acknowledgedRisks: true,
     });
     expect(ackedPreview.acknowledged_risks).toBe(true);
     expect('setAsDefault' in ackedPreview).toBe(false);
+    expect('set_as_default' in ackedPreview).toBe(false);
 
     expect(buildQuickConfirmPayload('tok.1', { acknowledgedRisks: false })).toEqual({ proposalToken: 'tok.1' });
     expect(buildQuickConfirmPayload('tok.1', { acknowledgedRisks: true })).toEqual({

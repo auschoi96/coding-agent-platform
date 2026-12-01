@@ -358,7 +358,6 @@ describe('Tier 2 offer_system_ai_model high-risk confirmation card', () => {
         changeId: 'offer-sysai-fresh-1',
         agent: 'CODING_AGENT_CLAUDE_CODE',
         model: 'system.ai.databricks-claude-sonnet-4-5',
-        setAsDefault: false,
       },
       diffLines: [
         {

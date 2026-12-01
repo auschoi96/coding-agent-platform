@@ -631,17 +631,10 @@ export function validateOfferSystemAiModelDraftInput(
       nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
     };
   }
-  if ('acknowledgedRisks' in body && body.acknowledgedRisks !== true) {
+  if (body.acknowledgedRisks !== true) {
     return {
       ok: false,
       error: 'offer_system_ai_model requires acknowledgedRisks === true (strict boolean true; default is no)',
-      nextAction: 'Review all 4 risks and explicitly check the risk acknowledgement box before confirming.',
-    };
-  }
-  if ('acknowledged_risks' in body && body.acknowledged_risks !== true) {
-    return {
-      ok: false,
-      error: 'offer_system_ai_model requires acknowledged_risks === true (strict boolean true; default is no)',
       nextAction: 'Review all 4 risks and explicitly check the risk acknowledgement box before confirming.',
     };
   }
@@ -704,8 +697,6 @@ export async function prepareOfferSystemAiModelDraft(opts: {
   changeId: unknown;
   agent: unknown;
   model: unknown;
-  setAsDefault?: unknown;
-  set_as_default?: unknown;
   acknowledgedRisks?: unknown;
   acknowledged_risks?: unknown;
   note?: unknown;
@@ -731,8 +722,6 @@ export async function prepareOfferSystemAiModelDraft(opts: {
     throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
   }
 
-  const rawSetAsDefault = opts.set_as_default !== undefined ? opts.set_as_default : opts.setAsDefault;
-
   let snapshot;
   try {
     snapshot = await readInstalledInputsObo({
@@ -756,7 +745,6 @@ export async function prepareOfferSystemAiModelDraft(opts: {
     evaluated = applyOfferSystemAiModelAndDiff(snapshot, {
       agent: opts.agent,
       model: opts.model,
-      ...(rawSetAsDefault !== undefined ? { set_as_default: rawSetAsDefault } : {}),
       acknowledged_risks: ackRaw,
     });
   } catch (e) {
@@ -767,8 +755,7 @@ export async function prepareOfferSystemAiModelDraft(opts: {
   }
 
   const changeId = opts.changeId as string;
-  const defaultSuffix = evaluated.payload.set_as_default ? ' (and set as default_model)' : '';
-  const summary = `Offer direct model '${evaluated.payload.model}' on ${evaluated.payload.agent}${defaultSuffix} in change set '${changeId}'`;
+  const summary = `Offer direct model '${evaluated.payload.model}' on ${evaluated.payload.agent} in change set '${changeId}'`;
 
   return {
     changeId,
@@ -3199,8 +3186,6 @@ export function registerDraftRoutes(
           changeId: body.changeId,
           agent: body.agent,
           model: body.model,
-          setAsDefault: body.setAsDefault,
-          set_as_default: body.set_as_default,
           acknowledgedRisks: body.acknowledgedRisks,
           acknowledged_risks: body.acknowledged_risks,
           note: body.note,
@@ -3220,7 +3205,6 @@ export function registerDraftRoutes(
             changeId: prepared.changeId,
             agent: prepared.payload.agent,
             model: prepared.payload.model,
-            ...(prepared.payload.set_as_default ? { setAsDefault: true } : {}),
             ...(prepared.note ? { note: prepared.note } : {}),
           },
           editsJson: prepared.editsJson,

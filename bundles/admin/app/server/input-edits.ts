@@ -292,7 +292,6 @@ export interface EvaluatedSetHarnessModels {
 export interface OfferSystemAiModelPayload {
   agent: string;
   model: string;
-  set_as_default: boolean;
   acknowledged_risks: true;
 }
 
@@ -2192,13 +2191,25 @@ export function applySetHarnessModelsAndDiff(
           )
         : {};
 
+  const allowedSystemAi = collectDirectSystemAiEntries(snapshot.codingAgentConfigDoc);
   const expectedPrefix = `${catalog}.cap_gateway.`;
-  const modelsToCheck: Array<[string, string]> = [
-    ...newModelServices.map((m, idx): [string, string] => [`model_services[${idx}]`, m]),
-    ...Object.entries(effectiveDefaultModels).map(([k, v]): [string, string] => [`default_models.${k}`, v]),
+  const modelsToCheck: Array<[string, string, boolean]> = [
+    ...newModelServices.map((m, idx): [string, string, boolean] => [
+      `model_services[${idx}]`,
+      m,
+      m.startsWith('system.ai.') && allowedSystemAi.has(`agent:${payload.agent}:model_services|${m.trim()}`),
+    ]),
+    ...Object.entries(effectiveDefaultModels).map(([k, v]): [string, string, boolean] => [
+      `default_models.${k}`,
+      v,
+      v.startsWith('system.ai.') &&
+        (allowedSystemAi.has(`agent:${payload.agent}:default_models:${k}|${v.trim()}`) ||
+          allowedSystemAi.has(`agent:${payload.agent}:model_services|${v.trim()}`)),
+    ]),
   ];
-  for (const [whereLabel, model] of modelsToCheck) {
+  for (const [whereLabel, model, allowExistingSysAi] of modelsToCheck) {
     checkNotCapAssistant(model, whereLabel);
+    if (allowExistingSysAi) continue;
     if (!model.includes('.cap_gateway.')) {
       throw new InputEditError(
         `${whereLabel}: ${JSON.stringify(model)} must be an org model service '${catalog}.cap_gateway.<service>'`
@@ -3345,7 +3356,7 @@ export function validateOfferSystemAiModelPayload(raw: unknown): {
     throw new InputEditError('edits_json for offer_system_ai_model must be a JSON object');
   }
   const presentKeys = Object.keys(raw).filter((k) => raw[k] !== undefined);
-  const allowed = new Set(['agent', 'model', 'set_as_default', 'acknowledged_risks']);
+  const allowed = new Set(['agent', 'model', 'acknowledged_risks']);
   const extra = presentKeys.filter((k) => !allowed.has(k)).sort();
   if (extra.length > 0) {
     throw new InputEditError(`edits_json for offer_system_ai_model has unknown keys: ${extra.join(', ')}`);
@@ -3394,18 +3405,9 @@ export function validateOfferSystemAiModelPayload(raw: unknown): {
     throw new InputEditError(`invalid model ${JSON.stringify(model)}: expected ${OFFER_SYSTEM_AI_MODEL_RE.source}`);
   }
 
-  let setAsDefault = false;
-  if (presentKeys.includes('set_as_default')) {
-    if (typeof raw.set_as_default !== 'boolean') {
-      throw new InputEditError(`invalid set_as_default ${JSON.stringify(raw.set_as_default)}: expected boolean`);
-    }
-    setAsDefault = raw.set_as_default;
-  }
-
   const payload: OfferSystemAiModelPayload = {
     agent,
     model,
-    set_as_default: setAsDefault,
     acknowledged_risks: true,
   };
   const editsJson = JSON.stringify(payload);
@@ -3478,24 +3480,7 @@ export function applyOfferSystemAiModelAndDiff(
   }
   modelsObj.model_services = newModelServices;
 
-  const oldDefaultModels = isPlainObject(agentCfg.default_models) ? deepCloneJson(agentCfg.default_models) : null;
-  let newDefaultModels: Record<string, unknown> | null = oldDefaultModels ? deepCloneJson(oldDefaultModels) : null;
-  if (payload.set_as_default === true) {
-    if (agentCfg.default_models !== undefined && !isPlainObject(agentCfg.default_models)) {
-      throw new InputEditError(`enabled_agents[${payload.agent}].config.default_models must be a JSON object`, 409);
-    }
-    const dm: Record<string, unknown> = isPlainObject(agentCfg.default_models) ? { ...agentCfg.default_models } : {};
-    dm.default_model = payload.model;
-    agentCfg.default_models = dm;
-    newDefaultModels = deepCloneJson(dm);
-  }
-
-  const extraAllowedSystemAiSlots = new Set<string>([
-    `agent:${payload.agent}:model_services|${payload.model}`,
-    ...(payload.set_as_default === true
-      ? [`agent:${payload.agent}:default_models:default_model|${payload.model}`]
-      : []),
-  ]);
+  const extraAllowedSystemAiSlots = new Set<string>([`agent:${payload.agent}:model_services|${payload.model}`]);
   validateResultingCodingAgentConfig(newCfg, catalog, grantedServices, oldCfg, extraAllowedSystemAiSlots);
 
   const diffLines: InputEditDiffLine[] = [];
@@ -3509,22 +3494,12 @@ export function applyOfferSystemAiModelAndDiff(
       accessImpact: false,
     });
   }
-  if (payload.set_as_default === true && !strictEqual(oldDefaultModels, newDefaultModels)) {
-    diffLines.push({
-      file: 'coding-agent-config.json',
-      path: `enabled_agents[${payload.agent}].config.default_models`,
-      op: 'set',
-      oldValue: oldDefaultModels,
-      newValue: deepCloneJson(newDefaultModels),
-      accessImpact: false,
-    });
-  }
 
   if (strictEqual(oldCfg, newCfg) || diffLines.length === 0) {
     throw new InputEditError(
       'nothing to draft: coding-agent-config.json already offers the requested system.ai model',
       400,
-      'Choose a different system.ai model or set_as_default option before drafting.'
+      'Choose a different system.ai model before drafting.'
     );
   }
 

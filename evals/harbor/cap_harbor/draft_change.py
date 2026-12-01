@@ -2110,7 +2110,7 @@ def _parse_offer_system_ai_model_payload(edits_json: str) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError("edits_json for offer_system_ai_model must be a JSON object")
 
-    allowed_keys = {"agent", "model", "set_as_default", "acknowledged_risks"}
+    allowed_keys = {"agent", "model", "acknowledged_risks"}
     if extra := sorted(set(parsed) - allowed_keys):
         raise ValueError(f"edits_json for offer_system_ai_model has unknown keys: {', '.join(extra)}")
     for req in ("agent", "model", "acknowledged_risks"):
@@ -2145,17 +2145,9 @@ def _parse_offer_system_ai_model_payload(edits_json: str) -> dict[str, Any]:
     if not OFFER_SYSTEM_AI_MODEL_RE.fullmatch(model):
         raise ValueError(f"invalid model {model!r}: expected ^system\\.ai\\.[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$")
 
-    set_as_default = False
-    if "set_as_default" in parsed:
-        sad = parsed["set_as_default"]
-        if type(sad) is not bool:
-            raise ValueError(f"invalid set_as_default {sad!r}: expected boolean")
-        set_as_default = sad
-
     return {
         "agent": agent,
         "model": model,
-        "set_as_default": set_as_default,
         "acknowledged_risks": True,
     }
 
@@ -2226,7 +2218,6 @@ def _run_offer_system_ai_model(
         new_cfg = copy.deepcopy(old_cfg)
         agent = payload["agent"]
         model = payload["model"]
-        set_as_default = payload["set_as_default"] is True
 
         idx = _find_enabled_agent_idx(new_cfg, agent)
         if idx is None:
@@ -2252,17 +2243,6 @@ def _run_offer_system_ai_model(
                 f"enabled_agents[{agent}].config.models.model_services has {len(new_model_services)} entries; max is {MAX_EDITS_OPS}"
             )
         models_obj["model_services"] = new_model_services
-
-        if set_as_default:
-            raw_defaults = agent_cfg.get("default_models")
-            if raw_defaults is None:
-                new_defaults: dict[str, Any] = {}
-            elif _type_tag(raw_defaults) == "dict":
-                new_defaults = dict(raw_defaults)
-            else:
-                raise ValueError(f"enabled_agents[{agent}].config.default_models must be a JSON object")
-            new_defaults["default_model"] = model
-            agent_cfg["default_models"] = new_defaults
 
         cac_warnings: list[str] = []
         cac_errors = rel_cac.validate_coding_agent_config(
