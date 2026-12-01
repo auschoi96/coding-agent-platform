@@ -487,7 +487,7 @@ def test_stdlib_yaml_fallback_emits_warning_and_matches_pyyaml(
     assert cac.validate_repo_env(REPO, "dev") == []
 
 
-def test_config_invisible_unicode_32_cases_and_mcp_remove_mdm_warning() -> None:
+def test_config_invisible_unicode_39_cases_and_mcp_remove_mdm_warning() -> None:
     import json
 
     fixture_path = Path(__file__).resolve().parents[2] / "evals" / "harbor" / "tests" / "fixtures" / "config-invisible-unicode-cases.json"

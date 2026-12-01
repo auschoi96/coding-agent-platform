@@ -3299,7 +3299,7 @@ def test_mcp_255_cap_and_n3_and_fresh_install_minimal_config(tmp_path: Path) -> 
     assert res_fresh["ok"] is True
 
 
-def test_draft_change_config_invisible_unicode_32_cases() -> None:
+def test_draft_change_config_invisible_unicode_39_cases() -> None:
     from cap_harbor import draft_change as dc_mod
 
     fixture_path = Path(__file__).resolve().parent / "fixtures" / "config-invisible-unicode-cases.json"
@@ -3583,3 +3583,95 @@ def test_sanitize_audit_text_parity_39_cases() -> None:
             assert got == "abc", case["id"]
         else:
             assert got == "ab", case["id"]
+
+
+def test_family_a_foldin_n2_set_harness_models_action_and_n5_existing_smart_defaults_survives(
+    tmp_path: Path,
+) -> None:
+    """Family A Wave V fold-ins:
+    - N2: the `set_harness_models` ACTION path still drafts when keeping an existing offered `system.ai` entry.
+    - N5: an existing `smart_defaults` tier naming a `system.ai` model survives an unrelated edit.
+    """
+    existing_sysai = "system.ai.databricks-claude-sonnet-5-5"
+    cfg_with_existing = {
+        "default_agent": "CODING_AGENT_CLAUDE_CODE",
+        "enabled_agents": [
+            {
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "config": {
+                    "models": {"model_services": ["test_cat.cap_gateway.coding_default", existing_sysai]},
+                    "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+                },
+            },
+            {
+                "agent": "CODING_AGENT_CODEX",
+                "config": {
+                    "models": {"model_services": ["test_cat.cap_gateway.coding_codex"]},
+                    "default_models": {"default_model": "test_cat.cap_gateway.coding_codex"},
+                },
+            },
+        ],
+        "smart_defaults": {
+            "budget_id": "b-1",
+            "tiers": [
+                {
+                    "spending_percentage": 0.8,
+                    "recommended_agent": "CODING_AGENT_CLAUDE_CODE",
+                    "recommended_model": existing_sysai,
+                }
+            ],
+        },
+    }
+    env_dirs = _setup_cac_env(tmp_path / "n2_n5", coding_agent_config=json.dumps(cfg_with_existing, indent=2) + "\n")
+
+    # N2: action="set_harness_models" with existing offered system.ai entry still drafts.
+    res_n2 = draft_change.draft_change(
+        action="set_harness_models",
+        env=ENV,
+        change_id="n2-set-harness-models-keep-sysai",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "agent": "CODING_AGENT_CLAUDE_CODE",
+            "model_services": ["test_cat.cap_gateway.coding_default", existing_sysai],
+            "default_models": {"default_model": existing_sysai},
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res_n2["ok"] is True
+
+    # N5: existing smart_defaults system.ai tier survives an unrelated edit (e.g. toggling tracing).
+    res_n5 = draft_change.draft_change(
+        action="edit_coding_agent_config",
+        env=ENV,
+        change_id="n5-unrelated-edit-keeps-smart-defaults-sysai",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps({
+            "ops": [
+                {
+                    "op": "set_harness_setting",
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "key": "tracing",
+                    "value": {"enabled": True},
+                }
+            ]
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res_n5["ok"] is True
+    written_cfg = json.loads(
+        (
+            env_dirs["changes_volume"]
+            / "n5-unrelated-edit-keeps-smart-defaults-sysai"
+            / "files"
+            / "config"
+            / ENV
+            / "coding-agent-config.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert written_cfg["smart_defaults"]["tiers"][0]["recommended_model"] == existing_sysai

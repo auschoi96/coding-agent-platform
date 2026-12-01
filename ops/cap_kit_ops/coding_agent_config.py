@@ -6,6 +6,9 @@ Stdlib-only, Python 3.10+ compatible. Used by:
 
 Note: `policies/codex/standard/requirements.toml` MCP identity checks apply only when
 `CODING_AGENT_CODEX` is enabled (a deliberate relaxation vs the old unconditional grep).
+CI's `config-check` does not judge new versus existing direct `system.ai` entries (there is
+no base config to compare against); the NEW-only refusal lives in the drafting Job
+(`evals/harbor/cap_harbor/draft_change.py`), and the approval card shows the entry.
 """
 
 from __future__ import annotations
