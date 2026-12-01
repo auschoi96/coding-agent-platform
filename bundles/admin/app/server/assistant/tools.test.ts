@@ -1546,6 +1546,48 @@ describe('Release L2 get_release_status (read-only upgrade guide)', () => {
     expect(JSON.stringify(body)).not.toContain('<commit12>');
   });
 
+  it('prefers newer uploaded zip 12-hex commit over older stored release zip for bootstrapNotebookName & URL (B9)', async () => {
+    const olderAnchor = 'a'.repeat(64);
+    const { deps } = makeDeps({
+      workspaceHost: 'https://workspace.example.invalid',
+      kitFolder: '/Workspace/Users/alice@example.com/cap-kit',
+      runSql: vi.fn((stmt) => {
+        if (stmt === "LIST '/Volumes/test_cat/cap_ops/releases'") {
+          return Promise.resolve([
+            [
+              '/Volumes/test_cat/cap_ops/releases/cap-kit-111111111111.zip',
+              'cap-kit-111111111111.zip',
+              '100',
+              '2026-11-30T14:00:00Z',
+            ],
+            [`/Volumes/test_cat/cap_ops/releases/${olderAnchor}/`, `${olderAnchor}/`, '0', '2026-11-29T10:00:00Z'],
+          ]);
+        }
+        if (stmt === `LIST '/Volumes/test_cat/cap_ops/releases/${olderAnchor}'`) {
+          return Promise.resolve([
+            [
+              `/Volumes/test_cat/cap_ops/releases/${olderAnchor}/cap-kit-222222222222.zip`,
+              'cap-kit-222222222222.zip',
+              '100',
+              '2026-11-29T10:00:00Z',
+            ],
+          ]);
+        }
+        return Promise.resolve([]);
+      }),
+    });
+    const res = await callTool(createAssistantTools(deps), 'get_release_status', {});
+    expect(res.isError).toBeUndefined();
+    const body = unwrapUntrusted(res, 'get_release_status');
+    expect(body.deepLinks).toEqual({
+      catalogExplorerReleasesUrl: 'https://workspace.example.invalid/explore/data/volumes/test_cat/cap_ops/releases',
+      bootstrapNotebookName: 'cap-bootstrap-111111111111',
+      bootstrapNotebookUrl:
+        'https://workspace.example.invalid/#workspace/Users/alice%40example.com/cap-kit/cap-bootstrap-111111111111',
+      changeSetsPath: '/change-sets',
+    });
+  });
+
   it('omits bootstrapNotebookUrl and uses 12-character commit wording when volume has no 12-hex zip', async () => {
     const { deps } = makeDeps({
       workspaceHost: 'https://workspace.example.invalid',

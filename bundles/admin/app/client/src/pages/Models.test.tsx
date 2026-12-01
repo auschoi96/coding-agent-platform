@@ -59,6 +59,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
 });
 
 vi.mock('@/lib/kit', () => ({
+  useKit: () => ({ catalog: 'cap_cat', user: 'alice@example.com' }),
   useCatalogParams: () => ({ catalog: 'cap_cat' }),
   useJson: (path: string) => {
     if (path === '/api/cc/config') {

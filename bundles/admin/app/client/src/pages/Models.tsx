@@ -1,5 +1,14 @@
 import { useState } from 'react';
-import { Badge, Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
+import {
+  Badge,
+  Button,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@databricks/appkit-ui/react';
 import { Code2, Cpu, Pencil, Power, Terminal, Users } from 'lucide-react';
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { DataState, Failed, Loading, Nothing, PageHeader, Panel } from '@/components/ui';

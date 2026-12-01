@@ -40,12 +40,8 @@ vi.mock('@databricks/appkit-ui/react', () => {
   };
 });
 
-import {
-  QUICK_EDIT_ACCESS_WARNING,
-  QuickEditDraftDialog,
-  buildQuickConfirmPayload,
-  buildQuickPreviewPayload,
-} from './QuickEditDraftDialog';
+import { QUICK_EDIT_ACCESS_WARNING, QuickEditDraftDialog } from './QuickEditDraftDialog';
+import { buildQuickConfirmPayload, buildQuickPreviewPayload } from '@/lib/quick-edit-payloads';
 
 describe('QuickEditDraftDialog', () => {
   it('renders access-impacting warning without mentioning kill-switch rules', () => {
