@@ -118,6 +118,65 @@ export const KIT_DEFAULT_MODEL_SERVICES: ReadonlySet<string> = new Set([
 ]);
 export const ADMIN_ONLY_MODEL_SERVICES: ReadonlySet<string> = new Set(['cap_assistant']);
 
+// Exact match to ops/cap_kit_ops/coding_agent_config.py & evals/harbor/cap_harbor/draft_change.py
+export const ALLOWED_CODING_AGENTS: ReadonlySet<string> = new Set(['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX']);
+export const ALLOWED_HARNESS_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'models',
+  'default_models',
+  'http_headers',
+  'smart_routing',
+  'tracing',
+  'agent_native_settings',
+]);
+export const HARNESS_SETTING_KEYS: ReadonlySet<string> = new Set([
+  'http_headers',
+  'smart_routing',
+  'tracing',
+  'agent_native_settings',
+]);
+export type HarnessSettingKey = 'http_headers' | 'smart_routing' | 'tracing' | 'agent_native_settings';
+
+export const CLAUDE_DEFAULT_MODEL_KEYS: ReadonlySet<string> = new Set([
+  'default_model',
+  'default_opus_model',
+  'default_sonnet_model',
+  'default_haiku_model',
+]);
+export const CODEX_DEFAULT_MODEL_KEYS: ReadonlySet<string> = new Set(['default_model']);
+export const DEFAULT_MODEL_KEYS_BY_AGENT: Record<string, ReadonlySet<string>> = {
+  CODING_AGENT_CLAUDE_CODE: CLAUDE_DEFAULT_MODEL_KEYS,
+  CODING_AGENT_CODEX: CODEX_DEFAULT_MODEL_KEYS,
+};
+
+export const SYSTEM_AI_MODEL_RE = /^system\.ai\.[A-Za-z0-9_.-]+$/;
+export const MCP_SERVER_FQN_RE = /^[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_-]+$/;
+export const SKILL_FQN_RE = /^[A-Za-z0-9_]+\.[A-Za-z0-9_]+\.([a-z0-9][a-z0-9-]*)-v([1-9][0-9]*)$/;
+export const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+export const MAX_HTTP_HEADERS = 32;
+export const MAX_HTTP_HEADER_VALUE_LEN = 1024;
+export const MAX_SETTING_DEPTH = 16;
+export const MAX_AGENT_NATIVE_SETTINGS_BYTES = 16384;
+export const MAX_MCP_SERVER_FQN_LEN = 255;
+
+export const EDIT_CODING_AGENT_CONFIG_OPS = [
+  'set_default_agent',
+  'enable_agent',
+  'disable_agent',
+  'set_harness_models',
+  'set_harness_setting',
+  'clear_harness_setting',
+  'add_mcp_server',
+  'remove_mcp_server',
+  'set_mcp_servers',
+  'add_skill',
+  'remove_skill',
+  'set_skills',
+  'set_smart_defaults',
+  'clear_smart_defaults',
+] as const;
+export type EditCodingAgentConfigOpName = (typeof EDIT_CODING_AGENT_CONFIG_OPS)[number];
+
 // Derived from infra/terraform/workspace/kit.tf:26-41 (matching draft_change.py)
 const KIT_TOP_REQUIRED: ReadonlySet<string> = new Set([
   'catalog',
@@ -252,14 +311,28 @@ export class InputEditError extends Error {
 
 // ---- Character & type helpers ----
 
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f || code === 0x85 || code === 0x2028 || code === 0x2029) {
-      return true;
+const FORBIDDEN_UNICODE_CHAR_RE = /[\p{Cc}\p{Cf}\p{Co}]/u;
+
+export function findForbiddenUnicodeChar(value: string): string | null {
+  for (const ch of value) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    if (
+      cp <= 0x1f ||
+      (cp >= 0x7f && cp <= 0x9f) ||
+      cp === 0x2028 ||
+      cp === 0x2029 ||
+      (cp >= 0xe0000 && cp <= 0xe007f) ||
+      FORBIDDEN_UNICODE_CHAR_RE.test(ch)
+    ) {
+      return `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;
     }
   }
-  return false;
+  return null;
+}
+
+function hasControlChars(value: string): boolean {
+  return findForbiddenUnicodeChar(value) !== null;
 }
 
 function findYamlBadChar(text: string): { line: number; code: number } | null {
@@ -2241,6 +2314,1064 @@ export function applySetHarnessModelsAndDiff(
 
   return {
     payload,
+    editsJson,
+    diffLines,
+    touchesAccess: false,
+    newCodingAgentConfigDoc: newCfg,
+  };
+}
+
+// ---- edit_coding_agent_config validation, application & diff (matching draft_change.py + coding_agent_config.py) ----
+
+export interface SmartDefaultsTier {
+  spending_percentage: number;
+  recommended_agent: string;
+  recommended_model: string;
+}
+
+export type EditCodingAgentConfigOp =
+  | { op: 'set_default_agent'; agent: string }
+  | { op: 'enable_agent'; agent: string; models: string[]; default_models?: Record<string, string> }
+  | { op: 'disable_agent'; agent: string }
+  | { op: 'set_harness_models'; agent: string; model_services: string[]; default_models?: Record<string, string> }
+  | { op: 'set_harness_setting'; agent: string; key: HarnessSettingKey; value: Record<string, unknown> }
+  | { op: 'clear_harness_setting'; agent: string; key: HarnessSettingKey }
+  | { op: 'add_mcp_server'; name: string }
+  | { op: 'remove_mcp_server'; name: string }
+  | { op: 'set_mcp_servers'; names: string[] }
+  | { op: 'add_skill'; name: string }
+  | { op: 'remove_skill'; name: string }
+  | { op: 'set_skills'; names: string[] }
+  | { op: 'set_smart_defaults'; budget_id: string; tiers: SmartDefaultsTier[] }
+  | { op: 'clear_smart_defaults' };
+
+export interface EvaluatedEditCodingAgentConfig {
+  ops: EditCodingAgentConfigOp[];
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: boolean;
+  newCodingAgentConfigDoc: Record<string, unknown>;
+}
+
+function checkPlainJsonValue(value: unknown, where: string, allowNested: boolean, depth = 0): void {
+  if (depth > MAX_SETTING_DEPTH) {
+    throw new InputEditError(`${where} exceeds maximum nesting depth (${MAX_SETTING_DEPTH})`);
+  }
+  if (value === null || typeof value === 'boolean') return;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new InputEditError(`${where} contains non-finite number`);
+    }
+    return;
+  }
+  if (typeof value === 'string') {
+    const badChar = findForbiddenUnicodeChar(value);
+    if (badChar) {
+      throw new InputEditError(`${where} contains forbidden control or invisible character (${badChar})`);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    if (!allowNested) {
+      throw new InputEditError(`${where} must be a scalar value, not list`);
+    }
+    for (let i = 0; i < value.length; i++) {
+      checkPlainJsonValue(value[i], `${where}[${i}]`, allowNested, depth + 1);
+    }
+    return;
+  }
+  if (isPlainObject(value)) {
+    if (!allowNested) {
+      throw new InputEditError(`${where} must be a scalar value, not object`);
+    }
+    for (const [k, v] of Object.entries(value)) {
+      if (!k || hasControlChars(k) || PROTO_FORBIDDEN_KEYS.has(k)) {
+        throw new InputEditError(`${where} contains invalid key ${JSON.stringify(k)}`);
+      }
+      checkPlainJsonValue(v, `${where}.${k}`, allowNested, depth + 1);
+    }
+    return;
+  }
+  throw new InputEditError(`${where} has unsupported type ${typeTag(value)}`);
+}
+
+function validateCodingAgentModelRef(
+  model: unknown,
+  where: string,
+  catalog: string,
+  grantedServices: ReadonlySet<string>,
+  allowSystemAi: boolean
+): void {
+  if (typeof model !== 'string' || !model.trim()) {
+    throw new InputEditError(`${where} must be a non-empty string`);
+  }
+  if (hasControlChars(model)) {
+    throw new InputEditError(`${where} contains control characters`);
+  }
+  checkNotCapAssistant(model, where);
+
+  const base = model.endsWith('[1m]') ? model.slice(0, -4) : model;
+  if (base.includes('.cap_gateway.')) {
+    const prefix = `${catalog}.cap_gateway.`;
+    if (!base.startsWith(prefix)) {
+      throw new InputEditError(
+        `${where}: ${JSON.stringify(model)} is not in installed catalog ${JSON.stringify(catalog)}`
+      );
+    }
+    const short = base.slice(prefix.length);
+    if (!SERVICE_SHORT_NAME_RE.test(short)) {
+      throw new InputEditError(`${where}: invalid org model service name ${JSON.stringify(model)}`);
+    }
+    if (ADMIN_ONLY_MODEL_SERVICES.has(short)) {
+      throw new InputEditError(`${where}: ${JSON.stringify(model)} references admin-only cap_assistant`);
+    }
+    if (!grantedServices.has(short)) {
+      throw new InputEditError(
+        `${where}: ${JSON.stringify(model)} is not in granted org services (${[...grantedServices].sort().join(', ')})`
+      );
+    }
+    return;
+  }
+
+  if (allowSystemAi && base.startsWith('system.ai.')) {
+    if (!SYSTEM_AI_MODEL_RE.test(base)) {
+      throw new InputEditError(`${where}: invalid system.ai model reference ${JSON.stringify(model)}`);
+    }
+    return;
+  }
+
+  throw new InputEditError(
+    allowSystemAi
+      ? `${where}: ${JSON.stringify(model)} must be an org service '${catalog}.cap_gateway.<service>' or 'system.ai.<model>'`
+      : `${where}: ${JSON.stringify(model)} must be an org service '${catalog}.cap_gateway.<service>'`
+  );
+}
+
+export function validateEditCodingAgentConfigOps(rawPayload: unknown): {
+  ops: EditCodingAgentConfigOp[];
+  editsJson: string;
+} {
+  if (!isPlainObject(rawPayload)) {
+    throw new InputEditError('edits_json for edit_coding_agent_config must be a JSON object with only key "ops"');
+  }
+  const topKeys = Object.keys(rawPayload);
+  if (topKeys.length !== 1 || topKeys[0] !== 'ops') {
+    throw new InputEditError('edits_json for edit_coding_agent_config must be a JSON object with only key "ops"');
+  }
+  const rawOps = rawPayload.ops;
+  if (!Array.isArray(rawOps) || rawOps.length === 0) {
+    throw new InputEditError('edits_json.ops must be a non-empty list of operations');
+  }
+  if (rawOps.length > MAX_EDITS_OPS) {
+    throw new InputEditError(
+      `edits_json.ops has ${rawOps.length} operations; at most ${MAX_EDITS_OPS} operations are allowed`
+    );
+  }
+
+  const validated: EditCodingAgentConfigOp[] = [];
+  for (let i = 0; i < rawOps.length; i++) {
+    const entry: unknown = rawOps[i];
+    const where = `edits_json.ops[${i}]`;
+    if (!isPlainObject(entry)) {
+      throw new InputEditError(`${where} must be a JSON object`);
+    }
+    const op = entry.op;
+    if (typeof op !== 'string') {
+      throw new InputEditError(`${where}: missing or non-string 'op'`);
+    }
+    const keys = Object.keys(entry).filter((k) => entry[k] !== undefined);
+    const keySet = new Set(keys);
+
+    if (op === 'set_default_agent' || op === 'disable_agent') {
+      if (keySet.size !== 2 || !keySet.has('op') || !keySet.has('agent')) {
+        throw new InputEditError(`${where}: ${JSON.stringify(op)} requires exact keys op, agent`);
+      }
+      if (typeof entry.agent !== 'string' || !AGENT_NAME_RE.test(entry.agent)) {
+        throw new InputEditError(`${where}: invalid agent ${JSON.stringify(entry.agent)}`);
+      }
+      validated.push({ op, agent: entry.agent });
+    } else if (op === 'enable_agent') {
+      const allowed = new Set(['op', 'agent', 'models', 'default_models']);
+      if (!keySet.has('op') || !keySet.has('agent') || !keySet.has('models') || keys.some((k) => !allowed.has(k))) {
+        throw new InputEditError(
+          `${where}: 'enable_agent' requires keys op, agent, models (and optional default_models)`
+        );
+      }
+      if (typeof entry.agent !== 'string' || !AGENT_NAME_RE.test(entry.agent)) {
+        throw new InputEditError(`${where}: invalid agent ${JSON.stringify(entry.agent)}`);
+      }
+      const models = checkStrList(entry.models, `${where}.models`);
+      if (models.length === 0) {
+        throw new InputEditError(`${where}.models must be a non-empty list`);
+      }
+      let defaultModels: Record<string, string> | undefined;
+      if (keySet.has('default_models')) {
+        if (!isPlainObject(entry.default_models)) {
+          throw new InputEditError(`${where}.default_models must be a JSON object`);
+        }
+        defaultModels = {};
+        for (const [k, v] of Object.entries(entry.default_models)) {
+          if (!DEFAULT_MODEL_KEY_RE.test(k) || PROTO_FORBIDDEN_KEYS.has(k)) {
+            throw new InputEditError(`${where}.default_models: invalid key ${JSON.stringify(k)}`);
+          }
+          defaultModels[k] = checkNonBlankStr(v, `${where}.default_models.${k}`);
+        }
+      }
+      validated.push({
+        op: 'enable_agent',
+        agent: entry.agent,
+        models,
+        ...(defaultModels !== undefined ? { default_models: defaultModels } : {}),
+      });
+    } else if (op === 'set_harness_models') {
+      const allowed = new Set(['op', 'agent', 'model_services', 'default_models']);
+      if (
+        !keySet.has('op') ||
+        !keySet.has('agent') ||
+        !keySet.has('model_services') ||
+        keys.some((k) => !allowed.has(k))
+      ) {
+        throw new InputEditError(
+          `${where}: 'set_harness_models' requires keys op, agent, model_services (and optional default_models)`
+        );
+      }
+      if (typeof entry.agent !== 'string' || !AGENT_NAME_RE.test(entry.agent)) {
+        throw new InputEditError(`${where}: invalid agent ${JSON.stringify(entry.agent)}`);
+      }
+      const modelServices = checkStrList(entry.model_services, `${where}.model_services`);
+      if (modelServices.length === 0) {
+        throw new InputEditError(`${where}.model_services must be a non-empty list`);
+      }
+      let defaultModels: Record<string, string> | undefined;
+      if (keySet.has('default_models')) {
+        if (!isPlainObject(entry.default_models)) {
+          throw new InputEditError(`${where}.default_models must be a JSON object`);
+        }
+        defaultModels = {};
+        for (const [k, v] of Object.entries(entry.default_models)) {
+          if (!DEFAULT_MODEL_KEY_RE.test(k) || PROTO_FORBIDDEN_KEYS.has(k)) {
+            throw new InputEditError(`${where}.default_models: invalid key ${JSON.stringify(k)}`);
+          }
+          defaultModels[k] = checkNonBlankStr(v, `${where}.default_models.${k}`);
+        }
+      }
+      validated.push({
+        op: 'set_harness_models',
+        agent: entry.agent,
+        model_services: modelServices,
+        ...(defaultModels !== undefined ? { default_models: defaultModels } : {}),
+      });
+    } else if (op === 'set_harness_setting') {
+      if (
+        keySet.size !== 4 ||
+        !keySet.has('op') ||
+        !keySet.has('agent') ||
+        !keySet.has('key') ||
+        !keySet.has('value')
+      ) {
+        throw new InputEditError(`${where}: 'set_harness_setting' requires exact keys op, agent, key, value`);
+      }
+      if (typeof entry.agent !== 'string' || !AGENT_NAME_RE.test(entry.agent)) {
+        throw new InputEditError(`${where}: invalid agent ${JSON.stringify(entry.agent)}`);
+      }
+      if (typeof entry.key !== 'string' || !HARNESS_SETTING_KEYS.has(entry.key)) {
+        throw new InputEditError(
+          `${where}: invalid setting key ${JSON.stringify(entry.key)}; expected ${[...HARNESS_SETTING_KEYS].sort().join(', ')}`
+        );
+      }
+      if (!isPlainObject(entry.value)) {
+        throw new InputEditError(`${where}.value must be a JSON object`);
+      }
+      checkFiniteAndSafeKeys(entry.value, `${where}.value`);
+      validated.push({
+        op: 'set_harness_setting',
+        agent: entry.agent,
+        key: entry.key as HarnessSettingKey,
+        value: deepCloneJson(entry.value),
+      });
+    } else if (op === 'clear_harness_setting') {
+      if (keySet.size !== 3 || !keySet.has('op') || !keySet.has('agent') || !keySet.has('key')) {
+        throw new InputEditError(`${where}: 'clear_harness_setting' requires exact keys op, agent, key`);
+      }
+      if (typeof entry.agent !== 'string' || !AGENT_NAME_RE.test(entry.agent)) {
+        throw new InputEditError(`${where}: invalid agent ${JSON.stringify(entry.agent)}`);
+      }
+      if (typeof entry.key !== 'string' || !HARNESS_SETTING_KEYS.has(entry.key)) {
+        throw new InputEditError(
+          `${where}: invalid setting key ${JSON.stringify(entry.key)}; expected ${[...HARNESS_SETTING_KEYS].sort().join(', ')}`
+        );
+      }
+      validated.push({ op: 'clear_harness_setting', agent: entry.agent, key: entry.key as HarnessSettingKey });
+    } else if (op === 'add_mcp_server' || op === 'remove_mcp_server' || op === 'add_skill' || op === 'remove_skill') {
+      if (keySet.size !== 2 || !keySet.has('op') || !keySet.has('name')) {
+        throw new InputEditError(`${where}: ${JSON.stringify(op)} requires exact keys op, name`);
+      }
+      const name = checkNonBlankStr(entry.name, `${where}.name`);
+      if (op === 'add_mcp_server' && name.length > MAX_MCP_SERVER_FQN_LEN) {
+        throw new InputEditError(
+          `${where}.name (${JSON.stringify(name)}) exceeds ${MAX_MCP_SERVER_FQN_LEN} characters (${name.length})`
+        );
+      }
+      validated.push({ op, name });
+    } else if (op === 'set_mcp_servers' || op === 'set_skills') {
+      if (keySet.size !== 2 || !keySet.has('op') || !keySet.has('names')) {
+        throw new InputEditError(`${where}: ${JSON.stringify(op)} requires exact keys op, names`);
+      }
+      const names = checkStrList(entry.names, `${where}.names`);
+      if (op === 'set_mcp_servers') {
+        for (let ni = 0; ni < names.length; ni++) {
+          if (names[ni].length > MAX_MCP_SERVER_FQN_LEN) {
+            throw new InputEditError(
+              `${where}.names[${ni}] (${JSON.stringify(names[ni])}) exceeds ${MAX_MCP_SERVER_FQN_LEN} characters (${names[ni].length})`
+            );
+          }
+        }
+      }
+      validated.push({ op, names });
+    } else if (op === 'set_smart_defaults') {
+      if (keySet.size !== 3 || !keySet.has('op') || !keySet.has('budget_id') || !keySet.has('tiers')) {
+        throw new InputEditError(`${where}: 'set_smart_defaults' requires exact keys op, budget_id, tiers`);
+      }
+      const budgetId = checkNonBlankStr(entry.budget_id, `${where}.budget_id`);
+      if (!Array.isArray(entry.tiers) || entry.tiers.length === 0) {
+        throw new InputEditError(`${where}.tiers must be a non-empty list`);
+      }
+      checkFiniteAndSafeKeys(entry.tiers, `${where}.tiers`);
+      validated.push({
+        op: 'set_smart_defaults',
+        budget_id: budgetId,
+        tiers: deepCloneJson(entry.tiers) as SmartDefaultsTier[],
+      });
+    } else if (op === 'clear_smart_defaults') {
+      if (keySet.size !== 1 || !keySet.has('op')) {
+        throw new InputEditError(`${where}: 'clear_smart_defaults' allows only key op`);
+      }
+      validated.push({ op: 'clear_smart_defaults' });
+    } else {
+      throw new InputEditError(`${where}: unsupported op ${JSON.stringify(op)}`);
+    }
+  }
+
+  const editsJson = JSON.stringify({ ops: validated });
+  checkEditsJsonSize(editsJson);
+  return { ops: validated, editsJson };
+}
+
+export function parseEditCodingAgentConfigJson(editsJson: string): {
+  ops: EditCodingAgentConfigOp[];
+  editsJson: string;
+} {
+  checkEditsJsonSize(editsJson);
+  const parsed = parseJsonStrict(editsJson, 'edits_json');
+  return validateEditCodingAgentConfigOps(parsed);
+}
+
+function findEnabledAgentIdx(cfg: Record<string, unknown>, agent: string): number | null {
+  const enabled = cfg.enabled_agents;
+  if (!Array.isArray(enabled)) {
+    throw new InputEditError('coding-agent-config.json enabled_agents must be a list', 409);
+  }
+  const matches = enabled.map((e, i) => (isPlainObject(e) && e.agent === agent ? i : -1)).filter((i) => i >= 0);
+  if (matches.length > 1) {
+    throw new InputEditError(
+      `coding-agent-config.json has duplicate enabled_agents entries for ${JSON.stringify(agent)}`,
+      409
+    );
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
+function collectDirectSystemAiEntries(cfg: Record<string, unknown> | undefined): Set<string> {
+  const found = new Set<string>();
+  if (!cfg) return found;
+  const enabled = Array.isArray(cfg.enabled_agents) ? cfg.enabled_agents : [];
+  for (const entry of enabled) {
+    if (!isPlainObject(entry)) continue;
+    const agent = typeof entry.agent === 'string' && entry.agent ? entry.agent : '<unknown>';
+    const ec = entry.config;
+    if (!isPlainObject(ec)) continue;
+    const modelsObj = isPlainObject(ec.models) ? ec.models : null;
+    if (modelsObj && Array.isArray(modelsObj.model_services)) {
+      for (const m of modelsObj.model_services) {
+        if (typeof m === 'string' && m.trim().startsWith('system.ai.')) {
+          found.add(`agent:${agent}:model_services|${m.trim()}`);
+        }
+      }
+    }
+    const defaults = isPlainObject(ec.default_models) ? ec.default_models : null;
+    if (defaults) {
+      for (const [dk, dv] of Object.entries(defaults)) {
+        if (typeof dv === 'string' && dv.trim().startsWith('system.ai.')) {
+          found.add(`agent:${agent}:default_models:${dk}|${dv.trim()}`);
+        }
+      }
+    }
+  }
+  if (isPlainObject(cfg.smart_defaults) && Array.isArray(cfg.smart_defaults.tiers)) {
+    for (const tier of cfg.smart_defaults.tiers) {
+      if (!isPlainObject(tier)) continue;
+      const recAgent =
+        typeof tier.recommended_agent === 'string' && tier.recommended_agent ? tier.recommended_agent : '<unknown>';
+      const recModel = tier.recommended_model;
+      if (typeof recModel === 'string' && recModel.trim().startsWith('system.ai.')) {
+        found.add(`smart_defaults:${recAgent}:recommended_model|${recModel.trim()}`);
+      }
+    }
+  }
+  return found;
+}
+
+function validateResultingCodingAgentConfig(
+  cfg: Record<string, unknown>,
+  catalog: string,
+  grantedServices: ReadonlySet<string>,
+  oldCfg?: Record<string, unknown>,
+  extraAllowedSystemAiSlots?: ReadonlySet<string>
+): void {
+  const allowedSystemAi = collectDirectSystemAiEntries(oldCfg);
+  if (extraAllowedSystemAiSlots) {
+    for (const slot of extraAllowedSystemAiSlots) allowedSystemAi.add(slot);
+  }
+  const badTop = Object.keys(cfg)
+    .filter((k) => !CODING_AGENT_UPDATE_MASK_KEYS.has(k))
+    .sort();
+  if (badTop.length > 0) {
+    throw new InputEditError(`coding-agent-config.json contains keys outside update_mask: ${badTop.join(', ')}`);
+  }
+
+  const enabled = cfg.enabled_agents;
+  if (!Array.isArray(enabled) || enabled.length === 0) {
+    throw new InputEditError('enabled_agents must be a non-empty list (cannot disable all harnesses)');
+  }
+
+  const enabledNames = new Set<string>();
+  const agentStaticModels = new Map<string, Set<string> | null>();
+
+  for (let i = 0; i < enabled.length; i++) {
+    const entry: unknown = enabled[i];
+    const where = `enabled_agents[${i}]`;
+    if (!isPlainObject(entry)) {
+      throw new InputEditError(`${where} must be a JSON object`);
+    }
+    const agent = entry.agent;
+    if (typeof agent !== 'string' || !ALLOWED_CODING_AGENTS.has(agent)) {
+      throw new InputEditError(
+        `${where}.agent ${JSON.stringify(agent)} must be one of ${[...ALLOWED_CODING_AGENTS].sort().join(', ')}`
+      );
+    }
+    if (enabledNames.has(agent)) {
+      throw new InputEditError(`duplicate enabled_agents entry for ${JSON.stringify(agent)}`);
+    }
+    enabledNames.add(agent);
+
+    const agentCfg = entry.config;
+    if (!isPlainObject(agentCfg)) {
+      throw new InputEditError(`${where}.config must be a JSON object`);
+    }
+    const extraCfgKeys = Object.keys(agentCfg)
+      .filter((k) => !ALLOWED_HARNESS_CONFIG_KEYS.has(k))
+      .sort();
+    if (extraCfgKeys.length > 0) {
+      throw new InputEditError(`${where}.config has unsupported keys: ${extraCfgKeys.join(', ')}`);
+    }
+
+    let staticModelsSet: Set<string> | null = null;
+    if ('models' in agentCfg && agentCfg.models !== undefined) {
+      if (!isPlainObject(agentCfg.models)) {
+        throw new InputEditError(`${where}.config.models must be a JSON object`);
+      }
+      if ('model_services' in agentCfg.models && agentCfg.models.model_services !== undefined) {
+        const ms = agentCfg.models.model_services;
+        if (!Array.isArray(ms) || ms.length === 0) {
+          throw new InputEditError(`${where}.config.models.model_services must be a non-empty list`);
+        }
+        const seenMs = new Set<string>();
+        for (let mIdx = 0; mIdx < ms.length; mIdx++) {
+          const m: unknown = ms[mIdx];
+          const allowExistingMs =
+            typeof m === 'string' && allowedSystemAi.has(`agent:${agent}:model_services|${m.trim()}`);
+          validateCodingAgentModelRef(
+            m,
+            `${where}.config.models.model_services[${mIdx}]`,
+            catalog,
+            grantedServices,
+            allowExistingMs
+          );
+          if (typeof m === 'string') {
+            if (seenMs.has(m)) {
+              throw new InputEditError(`${where}.config.models.model_services has duplicate ${JSON.stringify(m)}`);
+            }
+            seenMs.add(m);
+          }
+        }
+        staticModelsSet = seenMs;
+      }
+    }
+    agentStaticModels.set(agent, staticModelsSet);
+
+    if ('default_models' in agentCfg && agentCfg.default_models !== undefined) {
+      const dm = agentCfg.default_models;
+      if (!isPlainObject(dm)) {
+        throw new InputEditError(`${where}.config.default_models must be a JSON object`);
+      }
+      const allowedDmKeys = DEFAULT_MODEL_KEYS_BY_AGENT[agent] ?? new Set<string>();
+      for (const [k, v] of Object.entries(dm)) {
+        if (!allowedDmKeys.has(k)) {
+          throw new InputEditError(
+            `${where}.config.default_models has invalid key ${JSON.stringify(k)} for ${agent} (allowed: ${[...allowedDmKeys].sort().join(', ')})`
+          );
+        }
+        const allowExistingDm =
+          typeof v === 'string' &&
+          (allowedSystemAi.has(`agent:${agent}:default_models:${k}|${v.trim()}`) ||
+            allowedSystemAi.has(`agent:${agent}:model_services|${v.trim()}`));
+        validateCodingAgentModelRef(
+          v,
+          `${where}.config.default_models.${k}`,
+          catalog,
+          grantedServices,
+          allowExistingDm
+        );
+        if (staticModelsSet !== null && typeof v === 'string' && !staticModelsSet.has(v)) {
+          throw new InputEditError(
+            `${where}.config.default_models.${k} (${JSON.stringify(v)}) is not in ${agent}'s model_services`
+          );
+        }
+      }
+    }
+
+    if ('http_headers' in agentCfg && agentCfg.http_headers !== undefined) {
+      const headers = agentCfg.http_headers;
+      if (!isPlainObject(headers)) {
+        throw new InputEditError(`${where}.config.http_headers must be a JSON object`);
+      }
+      const entries = Object.entries(headers);
+      if (entries.length > MAX_HTTP_HEADERS) {
+        throw new InputEditError(
+          `${where}.config.http_headers has ${entries.length} headers (max ${MAX_HTTP_HEADERS})`
+        );
+      }
+      for (const [hk, hv] of entries) {
+        if (!hk || hasControlChars(hk) || !HEADER_NAME_RE.test(hk)) {
+          throw new InputEditError(`${where}.config.http_headers has invalid header name ${JSON.stringify(hk)}`);
+        }
+        if (typeof hv !== 'string') {
+          throw new InputEditError(`${where}.config.http_headers[${JSON.stringify(hk)}] value must be a string`);
+        }
+        const badHv = findForbiddenUnicodeChar(hv);
+        if (badHv) {
+          throw new InputEditError(
+            `${where}.config.http_headers[${JSON.stringify(hk)}] value contains forbidden control or invisible character (${badHv})`
+          );
+        }
+        if (hv.length > MAX_HTTP_HEADER_VALUE_LEN) {
+          throw new InputEditError(
+            `${where}.config.http_headers[${JSON.stringify(hk)}] exceeds ${MAX_HTTP_HEADER_VALUE_LEN} chars`
+          );
+        }
+      }
+    }
+
+    if ('smart_routing' in agentCfg && agentCfg.smart_routing !== undefined) {
+      if (!isPlainObject(agentCfg.smart_routing)) {
+        throw new InputEditError(`${where}.config.smart_routing must be a JSON object`);
+      }
+      checkPlainJsonValue(agentCfg.smart_routing, `${where}.config.smart_routing`, true);
+    }
+
+    if ('tracing' in agentCfg && agentCfg.tracing !== undefined) {
+      if (!isPlainObject(agentCfg.tracing)) {
+        throw new InputEditError(`${where}.config.tracing must be a JSON object`);
+      }
+      for (const [tk, tv] of Object.entries(agentCfg.tracing)) {
+        if (!tk || hasControlChars(tk)) {
+          throw new InputEditError(`${where}.config.tracing contains invalid key ${JSON.stringify(tk)}`);
+        }
+        checkPlainJsonValue(tv, `${where}.config.tracing.${tk}`, false);
+      }
+    }
+
+    if ('agent_native_settings' in agentCfg && agentCfg.agent_native_settings !== undefined) {
+      if (!isPlainObject(agentCfg.agent_native_settings)) {
+        throw new InputEditError(`${where}.config.agent_native_settings must be a JSON object`);
+      }
+      checkPlainJsonValue(agentCfg.agent_native_settings, `${where}.config.agent_native_settings`, true);
+      const byteLen = Buffer.byteLength(JSON.stringify(agentCfg.agent_native_settings), 'utf8');
+      if (byteLen > MAX_AGENT_NATIVE_SETTINGS_BYTES) {
+        throw new InputEditError(
+          `${where}.config.agent_native_settings (${byteLen} bytes) exceeds ${MAX_AGENT_NATIVE_SETTINGS_BYTES} bytes`
+        );
+      }
+    }
+  }
+
+  if ('default_agent' in cfg && cfg.default_agent !== undefined) {
+    const defaultAgent = cfg.default_agent;
+    if (typeof defaultAgent !== 'string' || !ALLOWED_CODING_AGENTS.has(defaultAgent)) {
+      throw new InputEditError(
+        `default_agent ${JSON.stringify(defaultAgent)} must be one of ${[...ALLOWED_CODING_AGENTS].sort().join(', ')}`
+      );
+    }
+    if (!enabledNames.has(defaultAgent)) {
+      throw new InputEditError(`default_agent ${JSON.stringify(defaultAgent)} must appear in enabled_agents`);
+    }
+  }
+
+  if ('mcp_servers' in cfg && cfg.mcp_servers !== undefined) {
+    if (!isPlainObject(cfg.mcp_servers)) {
+      throw new InputEditError('mcp_servers must be a JSON object');
+    }
+    const extraMcp = Object.keys(cfg.mcp_servers).filter((k) => k !== 'names' && k !== 'unity_catalog_location');
+    if (extraMcp.length > 0) {
+      throw new InputEditError(`mcp_servers has unknown keys: ${extraMcp.join(', ')}`);
+    }
+    const hasNames = 'names' in cfg.mcp_servers && cfg.mcp_servers.names !== undefined;
+    const hasUcLoc =
+      'unity_catalog_location' in cfg.mcp_servers && cfg.mcp_servers.unity_catalog_location !== undefined;
+    if (!hasNames && !hasUcLoc) {
+      throw new InputEditError("mcp_servers must set 'names' or 'unity_catalog_location'");
+    }
+    if (hasNames && hasUcLoc) {
+      throw new InputEditError("mcp_servers cannot set both 'names' and 'unity_catalog_location'");
+    }
+    if (hasUcLoc) {
+      const ucLoc = cfg.mcp_servers.unity_catalog_location;
+      if (typeof ucLoc !== 'string' || !ucLoc.trim() || hasControlChars(ucLoc)) {
+        throw new InputEditError('mcp_servers.unity_catalog_location must be a non-empty plain string');
+      }
+    } else {
+      const names = cfg.mcp_servers.names;
+      if (!Array.isArray(names)) {
+        throw new InputEditError('mcp_servers.names must be a list');
+      }
+      const seenFqns = new Set<string>();
+      const seenDashed = new Map<string, string>();
+      for (let i = 0; i < names.length; i++) {
+        const fqn: unknown = names[i];
+        if (typeof fqn !== 'string') {
+          throw new InputEditError(
+            `mcp_servers.names[${i}] (${JSON.stringify(fqn)}) must be <catalog>.<schema>.<name>`
+          );
+        }
+        if (seenFqns.has(fqn)) {
+          throw new InputEditError(`mcp_servers.names has duplicate entry ${JSON.stringify(fqn)}`);
+        }
+        seenFqns.add(fqn);
+        const dashed = fqn.replace(/\./g, '-');
+        const existing = seenDashed.get(dashed);
+        if (existing) {
+          throw new InputEditError(
+            `mcp_servers.names ${JSON.stringify(fqn)} collides with ${JSON.stringify(existing)} once dots become dashes (${JSON.stringify(dashed)})`
+          );
+        }
+        seenDashed.set(dashed, fqn);
+        if (fqn.length > MAX_MCP_SERVER_FQN_LEN) {
+          throw new InputEditError(
+            `mcp_servers.names[${i}] (${JSON.stringify(fqn)}) exceeds ${MAX_MCP_SERVER_FQN_LEN} characters (${fqn.length})`
+          );
+        }
+        if (!MCP_SERVER_FQN_RE.test(fqn)) {
+          throw new InputEditError(
+            `mcp_servers.names[${i}] (${JSON.stringify(fqn)}) must be <catalog>.<schema>.<name>`
+          );
+        }
+      }
+    }
+  }
+
+  if ('skills' in cfg && cfg.skills !== undefined) {
+    if (!isPlainObject(cfg.skills)) {
+      throw new InputEditError('skills must be a JSON object');
+    }
+    const extraSkill = Object.keys(cfg.skills).filter((k) => k !== 'names' && k !== 'unity_catalog_location');
+    if (extraSkill.length > 0) {
+      throw new InputEditError(`skills has unknown keys: ${extraSkill.join(', ')}`);
+    }
+    const hasNames = 'names' in cfg.skills && cfg.skills.names !== undefined;
+    const hasUcLoc = 'unity_catalog_location' in cfg.skills && cfg.skills.unity_catalog_location !== undefined;
+    if (!hasNames && !hasUcLoc) {
+      throw new InputEditError("skills must set 'names' or 'unity_catalog_location'");
+    }
+    if (hasNames && hasUcLoc) {
+      throw new InputEditError("skills cannot set both 'names' and 'unity_catalog_location'");
+    }
+    if (hasUcLoc) {
+      const ucLoc = cfg.skills.unity_catalog_location;
+      if (typeof ucLoc !== 'string' || !ucLoc.trim() || hasControlChars(ucLoc)) {
+        throw new InputEditError('skills.unity_catalog_location must be a non-empty plain string');
+      }
+    } else {
+      const snames = cfg.skills.names;
+      if (!Array.isArray(snames)) {
+        throw new InputEditError('skills.names must be a list');
+      }
+      const seenSkills = new Set<string>();
+      for (let i = 0; i < snames.length; i++) {
+        const fqn: unknown = snames[i];
+        if (typeof fqn !== 'string' || !SKILL_FQN_RE.test(fqn)) {
+          throw new InputEditError(`skill ${JSON.stringify(fqn)} isn't named <catalog>.<schema>.<name>-v<N>`);
+        }
+        if (seenSkills.has(fqn)) {
+          throw new InputEditError(`skills.names has duplicate entry ${JSON.stringify(fqn)}`);
+        }
+        seenSkills.add(fqn);
+      }
+    }
+  }
+
+  if ('smart_defaults' in cfg && cfg.smart_defaults !== undefined) {
+    const sd = cfg.smart_defaults;
+    if (!isPlainObject(sd)) {
+      throw new InputEditError('smart_defaults must be a JSON object');
+    }
+    const extraSd = Object.keys(sd).filter((k) => k !== 'budget_id' && k !== 'tiers');
+    if (extraSd.length > 0) {
+      throw new InputEditError(`smart_defaults has unknown keys: ${extraSd.join(', ')}`);
+    }
+    if (typeof sd.budget_id !== 'string' || !sd.budget_id.trim()) {
+      throw new InputEditError('smart_defaults.budget_id must be a non-empty plain string');
+    }
+    const badBudget = findForbiddenUnicodeChar(sd.budget_id);
+    if (badBudget) {
+      throw new InputEditError(
+        `smart_defaults.budget_id contains forbidden control or invisible character (${badBudget})`
+      );
+    }
+    if (!Array.isArray(sd.tiers) || sd.tiers.length === 0) {
+      throw new InputEditError('smart_defaults.tiers must be a non-empty list');
+    }
+    for (let i = 0; i < sd.tiers.length; i++) {
+      const tier: unknown = sd.tiers[i];
+      const twhere = `smart_defaults.tiers[${i}]`;
+      if (!isPlainObject(tier)) {
+        throw new InputEditError(`${twhere} must be a JSON object`);
+      }
+      const extraT = Object.keys(tier).filter(
+        (k) => k !== 'spending_percentage' && k !== 'recommended_agent' && k !== 'recommended_model'
+      );
+      if (extraT.length > 0) {
+        throw new InputEditError(`${twhere} has unknown keys: ${extraT.join(', ')}`);
+      }
+      const pct = tier.spending_percentage;
+      if (typeof pct !== 'number' || !Number.isFinite(pct) || !(pct > 0 && pct <= 1)) {
+        throw new InputEditError(
+          `${twhere}.spending_percentage (${String(pct)}) must be a finite number with 0 < x <= 1`
+        );
+      }
+      const recAgent = tier.recommended_agent;
+      if (typeof recAgent !== 'string' || !ALLOWED_CODING_AGENTS.has(recAgent)) {
+        throw new InputEditError(
+          `${twhere}.recommended_agent ${JSON.stringify(recAgent)} must be one of ${[...ALLOWED_CODING_AGENTS].sort().join(', ')}`
+        );
+      }
+      if (!enabledNames.has(recAgent)) {
+        throw new InputEditError(`${twhere}.recommended_agent ${JSON.stringify(recAgent)} is not in enabled_agents`);
+      }
+      const recModel = tier.recommended_model;
+      const allowExistingSd =
+        typeof recModel === 'string' &&
+        allowedSystemAi.has(`smart_defaults:${recAgent}:recommended_model|${recModel.trim()}`);
+      validateCodingAgentModelRef(recModel, `${twhere}.recommended_model`, catalog, grantedServices, allowExistingSd);
+      const staticModels = agentStaticModels.get(recAgent);
+      const baseRecModel = typeof recModel === 'string' && recModel.endsWith('[1m]') ? recModel.slice(0, -4) : recModel;
+      if (
+        staticModels &&
+        typeof recModel === 'string' &&
+        typeof baseRecModel === 'string' &&
+        !baseRecModel.startsWith('system.ai.') &&
+        !staticModels.has(recModel)
+      ) {
+        throw new InputEditError(
+          `${twhere}.recommended_model (${JSON.stringify(recModel)}) is not in ${recAgent}'s model_services`
+        );
+      }
+    }
+  }
+}
+
+export function applyEditCodingAgentConfigAndDiff(
+  snapshot: Pick<InstalledInputsSnapshot, 'kitDoc' | 'codingAgentConfigDoc'>,
+  rawPayload: unknown
+): EvaluatedEditCodingAgentConfig {
+  const normalized = Array.isArray(rawPayload) ? { ops: rawPayload } : rawPayload;
+  const { ops, editsJson } = validateEditCodingAgentConfigOps(normalized);
+
+  if (!snapshot.codingAgentConfigDoc) {
+    throw new InputEditError('installed inputs missing coding-agent-config.json', 409);
+  }
+  const catalog = snapshot.kitDoc.catalog;
+  if (typeof catalog !== 'string' || !catalog.trim()) {
+    throw new InputEditError('installed kit.yaml is missing a valid catalog', 409);
+  }
+  const tf = isPlainObject(snapshot.kitDoc.terraform) ? snapshot.kitDoc.terraform : {};
+  const extraServices = Array.isArray(tf.extra_model_services)
+    ? tf.extra_model_services.filter((x): x is string => typeof x === 'string')
+    : [];
+  const grantedServices = new Set([...KIT_DEFAULT_MODEL_SERVICES, ...extraServices]);
+
+  const oldCfg = snapshot.codingAgentConfigDoc;
+  const newCfg = deepCloneJson(oldCfg);
+  const diffLines: InputEditDiffLine[] = [];
+
+  for (const opEntry of ops) {
+    if (opEntry.op === 'set_default_agent') {
+      const oldVal = newCfg.default_agent ?? null;
+      newCfg.default_agent = opEntry.agent;
+      if (!strictEqual(oldVal, opEntry.agent)) {
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: 'default_agent',
+          op: 'set',
+          oldValue: oldVal,
+          newValue: opEntry.agent,
+          accessImpact: false,
+        });
+      }
+    } else if (opEntry.op === 'enable_agent') {
+      if (findEnabledAgentIdx(newCfg, opEntry.agent) !== null) {
+        throw new InputEditError(`agent ${JSON.stringify(opEntry.agent)} is already enabled`);
+      }
+      const agentCfg: Record<string, unknown> = { models: { model_services: [...opEntry.models] } };
+      if (opEntry.default_models !== undefined) {
+        agentCfg.default_models = { ...opEntry.default_models };
+      }
+      const newEntry = { agent: opEntry.agent, config: agentCfg };
+      (newCfg.enabled_agents as unknown[]).push(newEntry);
+      diffLines.push({
+        file: 'coding-agent-config.json',
+        path: `enabled_agents[${opEntry.agent}]`,
+        op: 'add_unique',
+        oldValue: null,
+        newValue: deepCloneJson(newEntry),
+        accessImpact: false,
+      });
+    } else if (opEntry.op === 'disable_agent') {
+      const idx = findEnabledAgentIdx(newCfg, opEntry.agent);
+      if (idx === null) {
+        throw new InputEditError(`agent ${JSON.stringify(opEntry.agent)} is not enabled`);
+      }
+      const removed = (newCfg.enabled_agents as unknown[]).splice(idx, 1)[0];
+      diffLines.push({
+        file: 'coding-agent-config.json',
+        path: `enabled_agents[${opEntry.agent}]`,
+        op: 'remove',
+        oldValue: deepCloneJson(removed),
+        newValue: null,
+        accessImpact: false,
+      });
+    } else if (opEntry.op === 'set_harness_models') {
+      const idx = findEnabledAgentIdx(newCfg, opEntry.agent);
+      if (idx === null) {
+        throw new InputEditError(`agent ${JSON.stringify(opEntry.agent)} is not enabled`);
+      }
+      const agentEntry = (newCfg.enabled_agents as Record<string, unknown>[])[idx];
+      if (!isPlainObject(agentEntry.config)) agentEntry.config = {};
+      const agentCfg = agentEntry.config as Record<string, unknown>;
+      if (!isPlainObject(agentCfg.models)) agentCfg.models = {};
+      const modelsObj = agentCfg.models as Record<string, unknown>;
+      const oldModels = deepCloneJson(modelsObj.model_services ?? null);
+      modelsObj.model_services = [...opEntry.model_services];
+      if (!strictEqual(oldModels, opEntry.model_services)) {
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: `enabled_agents[${opEntry.agent}].config.models.model_services`,
+          op: 'set',
+          oldValue: oldModels,
+          newValue: [...opEntry.model_services],
+          accessImpact: false,
+        });
+      }
+      if (opEntry.default_models !== undefined) {
+        const oldDm = deepCloneJson(agentCfg.default_models ?? null);
+        agentCfg.default_models = { ...opEntry.default_models };
+        if (!strictEqual(oldDm, opEntry.default_models)) {
+          diffLines.push({
+            file: 'coding-agent-config.json',
+            path: `enabled_agents[${opEntry.agent}].config.default_models`,
+            op: 'set',
+            oldValue: oldDm,
+            newValue: { ...opEntry.default_models },
+            accessImpact: false,
+          });
+        }
+      }
+    } else if (opEntry.op === 'set_harness_setting') {
+      const idx = findEnabledAgentIdx(newCfg, opEntry.agent);
+      if (idx === null) {
+        throw new InputEditError(`agent ${JSON.stringify(opEntry.agent)} is not enabled`);
+      }
+      const agentEntry = (newCfg.enabled_agents as Record<string, unknown>[])[idx];
+      if (!isPlainObject(agentEntry.config)) agentEntry.config = {};
+      const agentCfg = agentEntry.config as Record<string, unknown>;
+      const oldVal = deepCloneJson(agentCfg[opEntry.key] ?? null);
+      agentCfg[opEntry.key] = deepCloneJson(opEntry.value);
+      if (!strictEqual(oldVal, opEntry.value)) {
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: `enabled_agents[${opEntry.agent}].config.${opEntry.key}`,
+          op: 'set',
+          oldValue: oldVal,
+          newValue: deepCloneJson(opEntry.value),
+          accessImpact: false,
+        });
+      }
+    } else if (opEntry.op === 'clear_harness_setting') {
+      const idx = findEnabledAgentIdx(newCfg, opEntry.agent);
+      if (idx === null) {
+        throw new InputEditError(`agent ${JSON.stringify(opEntry.agent)} is not enabled`);
+      }
+      const agentEntry = (newCfg.enabled_agents as Record<string, unknown>[])[idx];
+      const agentCfg = agentEntry.config;
+      if (!isPlainObject(agentCfg) || !(opEntry.key in agentCfg)) {
+        throw new InputEditError(
+          `setting ${JSON.stringify(opEntry.key)} is not present on ${JSON.stringify(opEntry.agent)}`
+        );
+      }
+      const oldVal = deepCloneJson(agentCfg[opEntry.key]);
+      delete agentCfg[opEntry.key];
+      diffLines.push({
+        file: 'coding-agent-config.json',
+        path: `enabled_agents[${opEntry.agent}].config.${opEntry.key}`,
+        op: 'delete',
+        oldValue: oldVal,
+        newValue: null,
+        accessImpact: false,
+      });
+    } else if (opEntry.op === 'add_mcp_server') {
+      if (!isPlainObject(newCfg.mcp_servers)) newCfg.mcp_servers = { names: [] };
+      const mcp = newCfg.mcp_servers as Record<string, unknown>;
+      if (!Array.isArray(mcp.names)) mcp.names = [];
+      const names = mcp.names as string[];
+      if (!names.includes(opEntry.name)) {
+        const oldVal = [...names];
+        names.push(opEntry.name);
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: 'mcp_servers.names',
+          op: 'add_unique',
+          oldValue: oldVal,
+          newValue: [...names],
+          accessImpact: false,
+        });
+      }
+    } else if (opEntry.op === 'remove_mcp_server') {
+      const mcp = isPlainObject(newCfg.mcp_servers) ? newCfg.mcp_servers : null;
+      const names = mcp && Array.isArray(mcp.names) ? (mcp.names as string[]) : null;
+      if (!names || !names.includes(opEntry.name)) {
+        throw new InputEditError(`MCP server ${JSON.stringify(opEntry.name)} is not present in mcp_servers.names`);
+      }
+      const oldVal = [...names];
+      mcp!.names = names.filter((n) => n !== opEntry.name);
+      diffLines.push({
+        file: 'coding-agent-config.json',
+        path: 'mcp_servers.names',
+        op: 'remove',
+        oldValue: oldVal,
+        newValue: [...(mcp!.names as string[])],
+        accessImpact: false,
+      });
+    } else if (opEntry.op === 'set_mcp_servers') {
+      const oldVal = isPlainObject(newCfg.mcp_servers) ? deepCloneJson(newCfg.mcp_servers.names ?? null) : null;
+      newCfg.mcp_servers = { names: [...opEntry.names] };
+      if (!strictEqual(oldVal, opEntry.names)) {
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: 'mcp_servers.names',
+          op: 'set',
+          oldValue: oldVal,
+          newValue: [...opEntry.names],
+          accessImpact: false,
+        });
+      }
+    } else if (opEntry.op === 'add_skill') {
+      if (!isPlainObject(newCfg.skills)) newCfg.skills = { names: [] };
+      const skills = newCfg.skills as Record<string, unknown>;
+      if (!Array.isArray(skills.names)) skills.names = [];
+      const names = skills.names as string[];
+      if (!names.includes(opEntry.name)) {
+        const oldVal = [...names];
+        names.push(opEntry.name);
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: 'skills.names',
+          op: 'add_unique',
+          oldValue: oldVal,
+          newValue: [...names],
+          accessImpact: false,
+        });
+      }
+    } else if (opEntry.op === 'remove_skill') {
+      const skills = isPlainObject(newCfg.skills) ? newCfg.skills : null;
+      const names = skills && Array.isArray(skills.names) ? (skills.names as string[]) : null;
+      if (!names || !names.includes(opEntry.name)) {
+        throw new InputEditError(`skill ${JSON.stringify(opEntry.name)} is not present in skills.names`);
+      }
+      const oldVal = [...names];
+      skills!.names = names.filter((n) => n !== opEntry.name);
+      diffLines.push({
+        file: 'coding-agent-config.json',
+        path: 'skills.names',
+        op: 'remove',
+        oldValue: oldVal,
+        newValue: [...(skills!.names as string[])],
+        accessImpact: false,
+      });
+    } else if (opEntry.op === 'set_skills') {
+      const oldVal = isPlainObject(newCfg.skills) ? deepCloneJson(newCfg.skills.names ?? null) : null;
+      newCfg.skills = { names: [...opEntry.names] };
+      if (!strictEqual(oldVal, opEntry.names)) {
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: 'skills.names',
+          op: 'set',
+          oldValue: oldVal,
+          newValue: [...opEntry.names],
+          accessImpact: false,
+        });
+      }
+    } else if (opEntry.op === 'set_smart_defaults') {
+      const oldVal = deepCloneJson(newCfg.smart_defaults ?? null);
+      const nextVal = { budget_id: opEntry.budget_id, tiers: deepCloneJson(opEntry.tiers) };
+      newCfg.smart_defaults = nextVal;
+      if (!strictEqual(oldVal, nextVal)) {
+        diffLines.push({
+          file: 'coding-agent-config.json',
+          path: 'smart_defaults',
+          op: 'set',
+          oldValue: oldVal,
+          newValue: deepCloneJson(nextVal),
+          accessImpact: false,
+        });
+      }
+    } else if (opEntry.op === 'clear_smart_defaults') {
+      if (!('smart_defaults' in newCfg)) {
+        throw new InputEditError('smart_defaults is not present in coding-agent-config.json');
+      }
+      const oldVal = deepCloneJson(newCfg.smart_defaults);
+      delete newCfg.smart_defaults;
+      diffLines.push({
+        file: 'coding-agent-config.json',
+        path: 'smart_defaults',
+        op: 'delete',
+        oldValue: oldVal,
+        newValue: null,
+        accessImpact: false,
+      });
+    }
+  }
+
+  validateResultingCodingAgentConfig(newCfg, catalog, grantedServices, oldCfg);
+
+  if (strictEqual(oldCfg, newCfg) || diffLines.length === 0) {
+    throw new InputEditError(
+      'nothing to draft: coding-agent-config.json already matches the requested changes',
+      400,
+      'Adjust the requested configuration so at least one setting changes.'
+    );
+  }
+
+  return {
+    ops,
     editsJson,
     diffLines,
     touchesAccess: false,

@@ -7,7 +7,12 @@ export interface AssistantPageContext {
   runId?: string | null;
 }
 
-export type AssistantDraftAction = 'adopt' | 'promote_baseline' | 'edit_inputs' | 'set_harness_models';
+export type AssistantDraftAction =
+  | 'adopt'
+  | 'promote_baseline'
+  | 'edit_inputs'
+  | 'set_harness_models'
+  | 'edit_coding_agent_config';
 
 export type InputEditOpName = 'set' | 'delete' | 'add_unique' | 'remove';
 
@@ -21,6 +26,21 @@ export interface InputEditDiffLine {
 }
 
 export const KIT_YAML_COMMENTS_DROP_NOTICE = "kit.yaml's comments will be dropped by this edit";
+export const HARNESS_SETTING_UNTESTED_WARNING = 'The kit has not tested this setting.';
+export const HARNESS_TRACING_METASTORE_WARNING =
+  "Tracing requires a metastore admin's workspace tracing configuration.";
+export const SMART_DEFAULTS_ACCOUNT_ADMIN_WARNING = 'Creating the budget itself requires a Databricks Account Admin.';
+export const MCP_ADD_MDM_CAVEAT =
+  'MDM machines will not get this server until the package is rebuilt from policies/codex/<env>/requirements.toml.';
+export const MCP_KILL_MDM_CAVEAT =
+  'MDM machines keep allowing this server until the package is rebuilt from policies/codex/<env>/requirements.toml.';
+
+export const MCP_ADD_WARNINGS: readonly string[] = [
+  "Tools from this MCP server load into every developer's sessions (context window & tool-surface impact).",
+  'Some system.ai servers are third-party connectors each developer signs in to individually.',
+  'A system.ai server is open to every account user unless system.ai is locked down.',
+  MCP_ADD_MDM_CAVEAT,
+];
 
 export interface PendingDraftProposal {
   proposalToken: string;
@@ -29,6 +49,8 @@ export interface PendingDraftProposal {
   changeId: string;
   summary: string;
   touchesAccess: boolean;
+  isSafetyControl?: boolean;
+  warnings?: string[];
   params: Record<string, unknown>;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;

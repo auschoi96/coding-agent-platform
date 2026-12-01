@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
 import { KIT_YAML_COMMENTS_DROP_NOTICE } from '../../../shared/assistant-types';
 import { FIRST_TIMER_STARTER_PROMPTS, OPERATIONAL_STARTER_PROMPTS } from '../../../shared/tour-content';
+import { escapeInvisibleChars, formatDiffValue } from '../lib/assistant';
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'textarea' | 'hr') => {
@@ -186,6 +187,93 @@ describe('DraftProposalCard (server-rendered diff table, comment-drop notice, an
     expect(normalized).not.toContain("kit.yaml's comments will be dropped by this edit");
     expect(normalized).not.toContain('Access-impacting change');
     expect(normalized).not.toContain('<span data-variant="destructive">access</span>');
+    expect(normalized).not.toContain('High-priority safety control');
+    expect(normalized).not.toContain('data-safety-control="true"');
+  });
+
+  it('B8: renders red safety-control banner when isSafetyControl=true and escapes invisible Unicode in diff & warnings', () => {
+    const html = renderCard({
+      proposalToken: 'tok.safety',
+      action: 'edit_coding_agent_config',
+      displayAction: 'remove_mcp_server',
+      changeId: 'kill-mcp-1',
+      summary: "MCP kill: remove system.ai.genie_one_mcp in change set 'kill-mcp-1'",
+      touchesAccess: false,
+      isSafetyControl: true,
+      warnings: ['Warning with invisible\u200B and tag\u{E0001} and PUA\uE000'],
+      params: { changeId: 'kill-mcp-1', fqn: 'system.ai.genie_one_mcp' },
+      diffLines: [
+        {
+          file: 'coding-agent-config.json',
+          path: 'mcp_servers.names',
+          op: 'remove',
+          oldValue: ['system.ai.genie_one_mcp\u200B'],
+          newValue: [],
+          accessImpact: false,
+        },
+      ],
+      kitYamlHasComments: false,
+      installedDigest: 'b'.repeat(64),
+      baseRelease: 'a'.repeat(64),
+      expiresAt: '2026-11-30T01:00:00Z',
+    });
+
+    const normalized = html
+      .replace(/&#x27;/g, "'")
+      .replace(/&#39;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>');
+    expect(normalized).toContain('data-safety-control="true"');
+    expect(normalized).toContain('High-priority safety control');
+    expect(normalized).toContain('<span data-variant="destructive">remove_mcp_server</span>');
+    expect(normalized).toContain('<U+200B>');
+    expect(normalized).toContain('<U+E0001>');
+    expect(normalized).toContain('<U+E000>');
+  });
+});
+
+describe('escapeInvisibleChars Cf coverage (U+FFF9)', () => {
+  it('escapes Cf characters outside Default_Ignorable_Code_Point such as U+FFF9', () => {
+    expect(escapeInvisibleChars('Ruby\ufff9text')).toBe('Ruby<U+FFF9>text');
+  });
+});
+
+describe('Family B v4 card pins (U5, U6, U7, B8)', () => {
+  it('U5 + U6/U7: escapes Hangul filler U+3164, C1 CSI U+009B, and invisible chars in formatDiffValue and rendered diff rows', () => {
+    expect(escapeInvisibleChars('a\u3164b')).toBe('a<U+3164>b');
+    expect(escapeInvisibleChars('a\u009bb')).toBe('a<U+009B>b');
+    expect(formatDiffValue('val\u202e\u3164\ufff9', 'new')).toContain('<U+202E><U+3164><U+FFF9>');
+    expect(formatDiffValue({ note: 'a\u3164b' }, 'new')).toContain('<U+3164>');
+    const html = renderCard({
+      proposalToken: 'tok-v4',
+      action: 'edit_coding_agent_config',
+      displayAction: 'remove_mcp_server',
+      changeId: 'kill-mcp-v4',
+      summary: 'MCP kill test',
+      touchesAccess: false,
+      isSafetyControl: true,
+      warnings: ['Plain warning with zero invisible chars.'],
+      params: { changeId: 'kill-mcp-v4', fqn: 'system.ai.genie_one_mcp' },
+      installedDigest: 'a'.repeat(64),
+      baseRelease: 'b'.repeat(64),
+      diffLines: [
+        {
+          file: 'coding-agent-config.json',
+          path: 'http_headers.X-Test',
+          op: 'set',
+          oldValue: 'old\u202e',
+          newValue: 'new\u3164\ufff9',
+          accessImpact: false,
+        },
+      ],
+      expiresAt: '2026-12-01T09:00:00Z',
+    });
+    // B8: red destructive border for isSafetyControl
+    expect(html).toContain('border-destructive');
+    // U6/U7: invisible chars inside diffLines (NOT warning text) are visibly escaped
+    expect(html).toContain('&lt;U+202E&gt;');
+    expect(html).toContain('&lt;U+3164&gt;');
+    expect(html).toContain('&lt;U+FFF9&gt;');
   });
 });
 

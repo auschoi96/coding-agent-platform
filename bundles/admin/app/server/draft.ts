@@ -14,18 +14,29 @@ import type { Application, Request, Response } from 'express';
 import { isValidChangeId, runParams, runState, stepsOf, type Step } from './change-binding';
 import {
   ADMIN_ONLY_MODEL_SERVICES,
+  ALLOWED_CODING_AGENTS,
+  HARNESS_SETTING_KEYS,
   InputEditError,
   KIT_DEFAULT_MODEL_SERVICES,
   MAX_EDITS_BYTES,
+  MAX_MCP_SERVER_FQN_LEN,
+  MCP_SERVER_FQN_RE,
   SERVICE_SHORT_NAME_RE,
+  SKILL_FQN_RE,
+  applyEditCodingAgentConfigAndDiff,
   applyEditInputsAndDiff,
   applySetHarnessModelsAndDiff,
+  findForbiddenUnicodeChar,
+  parseEditCodingAgentConfigJson,
   parseEditInputsJson,
   parseSetHarnessModelsJson,
   readInstalledInputsObo,
+  type EditCodingAgentConfigOp,
   type EditInputsFile,
   type EditInputsOp,
+  type HarnessSettingKey,
   type SetHarnessModelsPayload,
+  type SmartDefaultsTier,
 } from './input-edits';
 import {
   PLAIN_CATALOG_RE,
@@ -41,7 +52,16 @@ import {
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
-import type { AssistantDraftAction, InputEditDiffLine, PendingDraftProposal } from '../shared/assistant-types';
+import {
+  HARNESS_SETTING_UNTESTED_WARNING,
+  HARNESS_TRACING_METASTORE_WARNING,
+  MCP_ADD_WARNINGS,
+  MCP_KILL_MDM_CAVEAT,
+  SMART_DEFAULTS_ACCOUNT_ADMIN_WARNING,
+  type AssistantDraftAction,
+  type InputEditDiffLine,
+  type PendingDraftProposal,
+} from '../shared/assistant-types';
 import type { DraftRunStatusResponse, DraftStartResponse } from '../shared/draft-types';
 
 type Json = Record<string, unknown>;
@@ -89,14 +109,13 @@ export function sanitizeAuditText(
     return { ok: false, error: `${label} must be a string` };
   }
   let out = '';
-  for (let i = 0; i < raw.length; i++) {
-    const code = raw.charCodeAt(i);
-    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+  for (const ch of raw) {
+    if (ch === '\t' || ch === '\n' || ch === '\r') {
       out += ' ';
-    } else if (code <= 0x1f || code === 0x7f || code === 0x85 || code === 0x2028 || code === 0x2029) {
-      // Strip control and line-separator characters from audit text.
+    } else if (findForbiddenUnicodeChar(ch) !== null) {
+      // Strip all Cc, Cf, Co, U+2028, U+2029, and Tag (U+E0000-U+E007F) characters from audit text.
     } else {
-      out += raw[i];
+      out += ch;
     }
   }
   const cleaned = out.trim();
@@ -218,6 +237,14 @@ export interface ValidatedSetHarnessModelsInput {
   expectedBaseRelease?: string;
 }
 
+export interface ValidatedEditCodingAgentConfigInput {
+  changeId: string;
+  editsJson: string;
+  note: string;
+  expectedInstalledDigest?: string;
+  expectedBaseRelease?: string;
+}
+
 export interface PreparedEditInputsDraft {
   changeId: string;
   ops: EditInputsOp[];
@@ -243,6 +270,22 @@ export interface PreparedSetHarnessModelsDraft {
   installedDigest: string;
   note: string;
   summary: string;
+}
+
+export interface PreparedEditCodingAgentConfigDraft {
+  changeId: string;
+  ops: EditCodingAgentConfigOp[];
+  editsJson: string;
+  diffLines: InputEditDiffLine[];
+  touchesAccess: boolean;
+  kitYamlHasComments: boolean;
+  isSafetyControl?: boolean;
+  warnings?: string[];
+  baseRelease: string;
+  installedDigest: string;
+  note: string;
+  summary: string;
+  newCodingAgentConfigDoc: Record<string, unknown>;
 }
 
 export type DraftValidationResult<T> = { ok: true; value: T } | { ok: false; error: string; nextAction: string };
@@ -495,6 +538,59 @@ export function validateSetHarnessModelsDraftInput(body: Json): DraftValidationR
   };
 }
 
+export function validateEditCodingAgentConfigDraftInput(
+  body: Json
+): DraftValidationResult<ValidatedEditCodingAgentConfigInput> {
+  const changeIdErr = validateChangeIdField(body.changeId);
+  if (changeIdErr) {
+    return {
+      ok: false,
+      error: changeIdErr,
+      nextAction: "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..').",
+    };
+  }
+  if (typeof body.editsJson !== 'string' || !body.editsJson.trim()) {
+    return {
+      ok: false,
+      error: 'editsJson is required and must be a JSON object with {"ops": [...]}',
+      nextAction: 'Provide valid edit_coding_agent_config operations for coding-agent-config.json.',
+    };
+  }
+  let canonicalEditsJson: string;
+  try {
+    canonicalEditsJson = parseEditCodingAgentConfigJson(body.editsJson).editsJson;
+  } catch (e) {
+    return {
+      ok: false,
+      error: errorMessage(e),
+      nextAction:
+        e instanceof InputEditError
+          ? e.nextAction
+          : `Keep edits_json under ${MAX_EDITS_BYTES} UTF-8 bytes and target valid coding-agent-config.json ops.`,
+    };
+  }
+  const noteRes = sanitizeAuditText(body.note, 'note', false);
+  if (!noteRes.ok) {
+    return {
+      ok: false,
+      error: noteRes.error,
+      nextAction: `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      changeId: body.changeId as string,
+      editsJson: canonicalEditsJson,
+      note: noteRes.value,
+      ...(typeof body.expectedInstalledDigest === 'string'
+        ? { expectedInstalledDigest: body.expectedInstalledDigest }
+        : {}),
+      ...(typeof body.expectedBaseRelease === 'string' ? { expectedBaseRelease: body.expectedBaseRelease } : {}),
+    },
+  };
+}
+
 /**
  * Shared server-side preparer for `edit_inputs` (reused by both the assistant's `propose_draft_edit_inputs`
  * tool and L1 quick-path UI buttons). Must be called with OBO `apiCall` and `runSql`.
@@ -640,6 +736,546 @@ export async function prepareSetHarnessModelsDraft(opts: {
     note: noteRes.value,
     summary,
   };
+}
+
+export async function prepareEditCodingAgentConfigDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  ops: unknown;
+  note?: unknown;
+  summary?: string;
+  isSafetyControl?: boolean;
+  warnings?: string[];
+}): Promise<PreparedEditCodingAgentConfigDraft> {
+  const changeIdErr = validateChangeIdField(opts.changeId);
+  if (changeIdErr) {
+    throw new DraftRefused(
+      changeIdErr,
+      400,
+      "Enter a valid Change ID (letters, digits, '.', '_' or '-', starting with a letter/digit, no '..')."
+    );
+  }
+  const noteRes = sanitizeAuditText(opts.note, 'note', false);
+  if (!noteRes.ok) {
+    throw new DraftRefused(noteRes.error, 400, `Keep the note under ${MAX_AUDIT_TEXT} characters and retry.`);
+  }
+
+  let snapshot;
+  try {
+    snapshot = await readInstalledInputsObo({
+      catalog: opts.catalog,
+      target: opts.target,
+      kitFolder: opts.kitFolder,
+      apiCall: opts.apiCall,
+      runSql: opts.runSql,
+      includeKillSwitch: false,
+      includeCodingAgentConfig: true,
+    });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  let evaluated;
+  try {
+    evaluated = applyEditCodingAgentConfigAndDiff(snapshot, { ops: opts.ops });
+  } catch (e) {
+    if (e instanceof InputEditError) {
+      throw new DraftRefused(e.message, e.status, e.nextAction);
+    }
+    throw e;
+  }
+
+  const changeId = opts.changeId as string;
+  const count = evaluated.diffLines.length;
+  const summary =
+    opts.summary ??
+    `Update coding-agent-config.json (${count} change${count === 1 ? '' : 's'}) in change set '${changeId}'`;
+
+  return {
+    changeId,
+    ops: evaluated.ops,
+    editsJson: evaluated.editsJson,
+    diffLines: evaluated.diffLines,
+    touchesAccess: evaluated.touchesAccess,
+    kitYamlHasComments: false,
+    ...(opts.isSafetyControl !== undefined ? { isSafetyControl: opts.isSafetyControl } : {}),
+    ...(opts.warnings && opts.warnings.length > 0 ? { warnings: opts.warnings } : {}),
+    baseRelease: snapshot.baseRelease,
+    installedDigest: snapshot.installedDigest,
+    note: noteRes.value,
+    summary,
+    newCodingAgentConfigDoc: evaluated.newCodingAgentConfigDoc,
+  };
+}
+
+export async function prepareSetHarnessesDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  enableAgents?: unknown;
+  disableAgents?: unknown;
+  defaultAgent?: unknown;
+  enableAgentModels?: unknown;
+  note?: unknown;
+}): Promise<PreparedEditCodingAgentConfigDraft> {
+  const enableList = Array.isArray(opts.enableAgents)
+    ? opts.enableAgents.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+    : [];
+  const disableList = Array.isArray(opts.disableAgents)
+    ? opts.disableAgents.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+    : [];
+  const defaultAgent =
+    typeof opts.defaultAgent === 'string' && opts.defaultAgent.trim() ? opts.defaultAgent.trim() : undefined;
+
+  for (const ag of [...enableList, ...disableList, ...(defaultAgent ? [defaultAgent] : [])]) {
+    if (!ALLOWED_CODING_AGENTS.has(ag)) {
+      throw new DraftRefused(
+        `invalid coding agent ${JSON.stringify(ag)}`,
+        400,
+        'Choose CODING_AGENT_CLAUDE_CODE or CODING_AGENT_CODEX.'
+      );
+    }
+  }
+
+  const overlap = enableList.filter((a) => disableList.includes(a));
+  if (overlap.length > 0) {
+    throw new DraftRefused(
+      `agent(s) cannot appear in both enable and disable: ${overlap.join(', ')}`,
+      400,
+      'Choose either enable or disable for each harness.'
+    );
+  }
+
+  const ops: EditCodingAgentConfigOp[] = [];
+  const modelsByAgent = isObj(opts.enableAgentModels) ? opts.enableAgentModels : {};
+  for (const ag of enableList) {
+    const rawModels = modelsByAgent[ag];
+    const models = Array.isArray(rawModels)
+      ? rawModels.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+      : [
+          ag === 'CODING_AGENT_CODEX'
+            ? `${opts.catalog}.cap_gateway.coding_codex`
+            : `${opts.catalog}.cap_gateway.coding_default`,
+        ];
+    ops.push({ op: 'enable_agent', agent: ag, models });
+  }
+  for (const ag of disableList) {
+    ops.push({ op: 'disable_agent', agent: ag });
+  }
+  if (defaultAgent) {
+    ops.push({ op: 'set_default_agent', agent: defaultAgent });
+  }
+  if (ops.length === 0) {
+    throw new DraftRefused(
+      'at least one harness change (enableAgents, disableAgents, or defaultAgent) is required',
+      400,
+      'Select a harness to enable, disable, or set as default_agent.'
+    );
+  }
+
+  return prepareEditCodingAgentConfigDraft({
+    catalog: opts.catalog,
+    target: opts.target,
+    kitFolder: opts.kitFolder,
+    apiCall: opts.apiCall,
+    runSql: opts.runSql,
+    changeId: opts.changeId,
+    ops,
+    note: opts.note,
+    summary: `Update enabled harnesses / default_agent in change set '${String(opts.changeId)}'`,
+  });
+}
+
+export async function prepareSetHarnessSettingsDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  agent: unknown;
+  key: unknown;
+  value?: unknown;
+  clear?: unknown;
+  note?: unknown;
+}): Promise<PreparedEditCodingAgentConfigDraft> {
+  const agent = typeof opts.agent === 'string' ? opts.agent.trim() : '';
+  if (!ALLOWED_CODING_AGENTS.has(agent)) {
+    throw new DraftRefused(
+      `invalid coding agent ${JSON.stringify(opts.agent)}`,
+      400,
+      'Choose CODING_AGENT_CLAUDE_CODE or CODING_AGENT_CODEX.'
+    );
+  }
+  const key = typeof opts.key === 'string' ? opts.key.trim() : '';
+  if (!HARNESS_SETTING_KEYS.has(key)) {
+    throw new DraftRefused(
+      `invalid harness setting key ${JSON.stringify(opts.key)}`,
+      400,
+      'Choose one of http_headers, smart_routing, tracing, or agent_native_settings.'
+    );
+  }
+  const typedKey = key as HarnessSettingKey;
+  const shouldClear = opts.clear === true;
+
+  let ops: EditCodingAgentConfigOp[];
+  if (shouldClear) {
+    ops = [{ op: 'clear_harness_setting', agent, key: typedKey }];
+  } else {
+    if (!isObj(opts.value)) {
+      throw new DraftRefused(
+        `value for ${typedKey} must be a JSON object`,
+        400,
+        'Provide a valid JSON object for the harness setting.'
+      );
+    }
+    ops = [{ op: 'set_harness_setting', agent, key: typedKey, value: opts.value }];
+  }
+
+  const warnings = [HARNESS_SETTING_UNTESTED_WARNING];
+  if (typedKey === 'tracing') {
+    warnings.push(HARNESS_TRACING_METASTORE_WARNING);
+  }
+
+  return prepareEditCodingAgentConfigDraft({
+    catalog: opts.catalog,
+    target: opts.target,
+    kitFolder: opts.kitFolder,
+    apiCall: opts.apiCall,
+    runSql: opts.runSql,
+    changeId: opts.changeId,
+    ops,
+    note: opts.note,
+    warnings,
+    summary: `${shouldClear ? 'Clear' : 'Set'} ${typedKey} on ${agent} in change set '${String(opts.changeId)}'`,
+  });
+}
+
+export async function prepareAddMcpServerDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  fqn: unknown;
+  note?: unknown;
+}): Promise<PreparedEditCodingAgentConfigDraft> {
+  const fqn = typeof opts.fqn === 'string' ? opts.fqn.trim() : '';
+  if (fqn.length > MAX_MCP_SERVER_FQN_LEN) {
+    throw new DraftRefused(
+      `MCP server name ${JSON.stringify(opts.fqn)} exceeds ${MAX_MCP_SERVER_FQN_LEN} characters (${fqn.length})`,
+      400,
+      `Use an MCP server FQN of at most ${MAX_MCP_SERVER_FQN_LEN} characters.`
+    );
+  }
+  if (!MCP_SERVER_FQN_RE.test(fqn)) {
+    throw new DraftRefused(
+      `MCP server name ${JSON.stringify(opts.fqn)} must be <catalog>.<schema>.<name>`,
+      400,
+      'Enter a 3-part MCP server name like system.ai.genie_one_mcp.'
+    );
+  }
+  const dashed = fqn.replace(/\./g, '-');
+  const prepared = await prepareEditCodingAgentConfigDraft({
+    catalog: opts.catalog,
+    target: opts.target,
+    kitFolder: opts.kitFolder,
+    apiCall: opts.apiCall,
+    runSql: opts.runSql,
+    changeId: opts.changeId,
+    ops: [{ op: 'add_mcp_server', name: fqn }],
+    note: opts.note,
+    summary: `Add MCP server '${fqn}' (Codex requirements.toml: ${dashed}) in change set '${String(opts.changeId)}'`,
+  });
+
+  const warnings = [`MCP server: ${fqn} (Codex requirements.toml form: ${dashed}).`, ...MCP_ADD_WARNINGS];
+
+  return {
+    ...prepared,
+    warnings,
+  };
+}
+
+export async function prepareRemoveMcpServerDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  fqn: unknown;
+  note?: unknown;
+}): Promise<PreparedEditCodingAgentConfigDraft> {
+  const fqn = typeof opts.fqn === 'string' ? opts.fqn.trim() : '';
+  if (fqn.length > MAX_MCP_SERVER_FQN_LEN || !MCP_SERVER_FQN_RE.test(fqn)) {
+    throw new DraftRefused(
+      `MCP server name ${JSON.stringify(opts.fqn)} must be <catalog>.<schema>.<name>`,
+      400,
+      'Select an installed MCP server (<catalog>.<schema>.<name>) to remove.'
+    );
+  }
+  return prepareEditCodingAgentConfigDraft({
+    catalog: opts.catalog,
+    target: opts.target,
+    kitFolder: opts.kitFolder,
+    apiCall: opts.apiCall,
+    runSql: opts.runSql,
+    changeId: opts.changeId,
+    ops: [{ op: 'remove_mcp_server', name: fqn }],
+    note: opts.note,
+    isSafetyControl: true,
+    summary: `MCP kill: remove ${fqn} from every developer's agent config in change set '${String(opts.changeId)}'`,
+    warnings: [
+      `MCP kill: remove ${fqn} from every developer's agent config. Without MDM, the updater runs ug configure within 15 minutes; allowlists wait for each developer's sudo.`,
+      MCP_KILL_MDM_CAVEAT,
+    ],
+  });
+}
+
+export async function prepareSetSkillsConfigDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  names?: unknown;
+  add?: unknown;
+  remove?: unknown;
+  note?: unknown;
+}): Promise<PreparedEditCodingAgentConfigDraft> {
+  const ops: EditCodingAgentConfigOp[] = [];
+  if (opts.names !== undefined) {
+    if (!Array.isArray(opts.names)) {
+      throw new DraftRefused('names must be an array of skill FQNs', 400, 'Provide a list of skill names.');
+    }
+    const cleanNames = opts.names.map((n) => (typeof n === 'string' ? n.trim() : ''));
+    for (const n of cleanNames) {
+      if (!SKILL_FQN_RE.test(n)) {
+        throw new DraftRefused(
+          `skill ${JSON.stringify(n)} must match <catalog>.<schema>.<name>-v<N>`,
+          400,
+          'Use <catalog>.<schema>.<name>-v<N> format (e.g. my_cat.cap_skills_stable.my-skill-v1).'
+        );
+      }
+    }
+    ops.push({ op: 'set_skills', names: cleanNames });
+  } else {
+    const addList = Array.isArray(opts.add)
+      ? opts.add.filter((x): x is string => typeof x === 'string').map((x) => x.trim())
+      : [];
+    const removeList = Array.isArray(opts.remove)
+      ? opts.remove.filter((x): x is string => typeof x === 'string').map((x) => x.trim())
+      : [];
+    for (const n of [...addList, ...removeList]) {
+      if (!SKILL_FQN_RE.test(n)) {
+        throw new DraftRefused(
+          `skill ${JSON.stringify(n)} must match <catalog>.<schema>.<name>-v<N>`,
+          400,
+          'Use <catalog>.<schema>.<name>-v<N> format.'
+        );
+      }
+    }
+    for (const n of addList) ops.push({ op: 'add_skill', name: n });
+    for (const n of removeList) ops.push({ op: 'remove_skill', name: n });
+  }
+
+  if (ops.length === 0) {
+    throw new DraftRefused(
+      'at least one skill change (names, add, or remove) is required',
+      400,
+      'Provide skill names to enable or disable.'
+    );
+  }
+
+  return prepareEditCodingAgentConfigDraft({
+    catalog: opts.catalog,
+    target: opts.target,
+    kitFolder: opts.kitFolder,
+    apiCall: opts.apiCall,
+    runSql: opts.runSql,
+    changeId: opts.changeId,
+    ops,
+    note: opts.note,
+    summary: `Update skills.names in change set '${String(opts.changeId)}'`,
+  });
+}
+
+export async function prepareSetSmartDefaultsDraft(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  changeId: unknown;
+  budgetId?: unknown;
+  tiers?: unknown;
+  clear?: unknown;
+  note?: unknown;
+}): Promise<PreparedEditCodingAgentConfigDraft> {
+  const shouldClear = opts.clear === true;
+  let ops: EditCodingAgentConfigOp[];
+  if (shouldClear) {
+    ops = [{ op: 'clear_smart_defaults' }];
+  } else {
+    const budgetId = typeof opts.budgetId === 'string' ? opts.budgetId.trim() : '';
+    if (!budgetId) {
+      throw new DraftRefused('budgetId is required when setting smart_defaults', 400, 'Enter a valid budget_id.');
+    }
+    if (!Array.isArray(opts.tiers) || opts.tiers.length === 0) {
+      throw new DraftRefused(
+        'tiers must be a non-empty array of { spending_percentage, recommended_agent, recommended_model }',
+        400,
+        'Provide at least one smart_defaults tier.'
+      );
+    }
+    ops = [{ op: 'set_smart_defaults', budget_id: budgetId, tiers: opts.tiers as SmartDefaultsTier[] }];
+  }
+
+  return prepareEditCodingAgentConfigDraft({
+    catalog: opts.catalog,
+    target: opts.target,
+    kitFolder: opts.kitFolder,
+    apiCall: opts.apiCall,
+    runSql: opts.runSql,
+    changeId: opts.changeId,
+    ops,
+    note: opts.note,
+    warnings: shouldClear ? undefined : [SMART_DEFAULTS_ACCOUNT_ADMIN_WARNING],
+    summary: `${shouldClear ? 'Clear' : 'Set'} smart_defaults in change set '${String(opts.changeId)}'`,
+  });
+}
+
+const MCP_PARENT_RE = /^schemas\/[A-Za-z0-9_]+\.[A-Za-z0-9_]+$/;
+
+export interface McpServiceSummary {
+  name: string;
+  dashedName: string;
+  connectionType: string | null;
+}
+
+export async function listMcpServicesObo(opts: {
+  catalog: string;
+  target: string;
+  kitFolder: string;
+  apiCall: ApiCall;
+  runSql: SqlRunner;
+  spApiCall: ApiCall;
+  parent?: string;
+}): Promise<{ services: McpServiceSummary[]; truncated?: boolean; warning?: string }> {
+  const query: Record<string, string> | undefined =
+    opts.parent && opts.parent.trim()
+      ? (() => {
+          const p = opts.parent.trim();
+          if (!MCP_PARENT_RE.test(p)) {
+            throw new DraftRefused(
+              `invalid MCP parent filter ${JSON.stringify(p)}`,
+              400,
+              'Use schemas/<catalog>.<schema> (e.g. schemas/system.ai).'
+            );
+          }
+          return { parent: p };
+        })()
+      : undefined;
+
+  // CRITICAL SECURITY GATE: OBO identity + OBO install record MUST succeed BEFORE SP is ever called!
+  let meRows: string[][];
+  try {
+    meRows = await opts.runSql('SELECT current_user()');
+  } catch (e) {
+    if (classifyDatabricksError(e) === 'permission_denied') {
+      throw new DraftRefused(
+        errorMessage(e),
+        403,
+        nextActionForPermission(e, { catalog: opts.catalog, kitFolder: opts.kitFolder })
+      );
+    }
+    throw e;
+  }
+  if (!text(meRows[0]?.[0]).trim()) {
+    throw new DraftRefused(
+      "your user identity couldn't be read: sign in again",
+      403,
+      'Sign out and sign back into Databricks, then reload the page.'
+    );
+  }
+  const rec = await readInstallRecord(opts.apiCall, opts.kitFolder, opts.catalog);
+  if (!rec.ok) {
+    throw new DraftRefused(rec.error, rec.status, rec.nextAction);
+  }
+
+  // SP read-only UC MCP-service list runs strictly AFTER the OBO gate passes.
+  const MAX_MCP_PAGES = 20;
+  const services: McpServiceSummary[] = [];
+  const seenNames = new Set<string>();
+  let pageToken: string | undefined;
+  let truncated = false;
+
+  for (let page = 0; page < MAX_MCP_PAGES; page++) {
+    const pageQuery: Record<string, string> | undefined =
+      query || pageToken
+        ? {
+            ...(query ?? {}),
+            ...(pageToken ? { page_token: pageToken } : {}),
+          }
+        : undefined;
+    const raw = await opts.spApiCall('GET', '/api/2.1/unity-catalog/mcp-services', pageQuery);
+    const items: unknown[] = Array.isArray(raw)
+      ? raw
+      : isObj(raw) && Array.isArray(raw.mcp_services)
+        ? raw.mcp_services
+        : isObj(raw) && Array.isArray(raw.services)
+          ? raw.services
+          : [];
+
+    for (const item of items) {
+      if (!isObj(item)) continue;
+      const rawName = typeof item.name === 'string' ? item.name.trim() : '';
+      const name = rawName.replace(/^mcp-services\//, '');
+      if (!name || name.length > MAX_MCP_SERVER_FQN_LEN || !MCP_SERVER_FQN_RE.test(name)) continue;
+      if (seenNames.has(name)) continue;
+      seenNames.add(name);
+      const connType =
+        typeof item.connection_type === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(item.connection_type.trim())
+          ? item.connection_type.trim()
+          : null;
+      services.push({
+        name,
+        dashedName: name.replace(/\./g, '-'),
+        connectionType: connType,
+      });
+    }
+
+    const nextToken =
+      isObj(raw) && typeof raw.next_page_token === 'string' && raw.next_page_token.trim()
+        ? raw.next_page_token.trim()
+        : '';
+    if (!nextToken) break;
+    if (page === MAX_MCP_PAGES - 1) {
+      truncated = true;
+      break;
+    }
+    pageToken = nextToken;
+  }
+  if (truncated) {
+    return {
+      services,
+      truncated: true,
+      warning: `MCP service list stopped after ${MAX_MCP_PAGES} pages; additional services may exist.`,
+    };
+  }
+  return { services };
 }
 
 // ---- L1c Typed Quick-Path Preparers & App-SP SCIM Existence Check ----
@@ -1150,6 +1786,7 @@ export interface QuickEditHarnessAgentContext {
   agent: string;
   modelServices: string[];
   defaultModels: Record<string, string>;
+  settingsKeys: string[];
 }
 
 export interface QuickEditContextResponse {
@@ -1159,6 +1796,9 @@ export interface QuickEditContextResponse {
   grantedHarnessServices: string[];
   modelServiceUsers: string[];
   harnessAgents: QuickEditHarnessAgentContext[];
+  defaultAgent: string | null;
+  mcpServers: string[];
+  skills: string[];
   kitYamlHasComments: boolean;
   installedDigest: string;
   baseRelease: string;
@@ -1223,8 +1863,28 @@ export async function readQuickEditContextObo(opts: {
         if (typeof v === 'string') defaultModels[k] = v;
       }
     }
-    harnessAgents.push({ agent: entry.agent, modelServices, defaultModels });
+    const settingsKeys = [...HARNESS_SETTING_KEYS].filter((k) => k in cfg && cfg[k] !== undefined);
+    harnessAgents.push({ agent: entry.agent, modelServices, defaultModels, settingsKeys });
   }
+
+  const defaultAgent =
+    snapshot.codingAgentConfigDoc && typeof snapshot.codingAgentConfigDoc.default_agent === 'string'
+      ? snapshot.codingAgentConfigDoc.default_agent
+      : null;
+  const mcpObj =
+    snapshot.codingAgentConfigDoc && isObj(snapshot.codingAgentConfigDoc.mcp_servers)
+      ? snapshot.codingAgentConfigDoc.mcp_servers
+      : null;
+  const mcpServers =
+    mcpObj && Array.isArray(mcpObj.names) ? mcpObj.names.filter((x): x is string => typeof x === 'string') : [];
+  const skillsObj =
+    snapshot.codingAgentConfigDoc && isObj(snapshot.codingAgentConfigDoc.skills)
+      ? snapshot.codingAgentConfigDoc.skills
+      : null;
+  const skills =
+    skillsObj && Array.isArray(skillsObj.names)
+      ? skillsObj.names.filter((x): x is string => typeof x === 'string')
+      : [];
 
   return {
     catalog,
@@ -1233,6 +1893,9 @@ export async function readQuickEditContextObo(opts: {
     grantedHarnessServices,
     modelServiceUsers,
     harnessAgents,
+    defaultAgent,
+    mcpServers,
+    skills,
     kitYamlHasComments: snapshot.kitYamlHasComments,
     installedDigest: snapshot.installedDigest,
     baseRelease: snapshot.baseRelease,
@@ -1724,6 +2387,48 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     };
   };
 
+  const launchEditCodingAgentConfig = async (
+    req: Request,
+    asUser: AsUser,
+    v: ValidatedEditCodingAgentConfigInput
+  ): Promise<LaunchedDraftRun> => {
+    assertReady();
+    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+      throw new DraftRefused(
+        `edits_json exceeds maximum allowed size of ${MAX_EDITS_BYTES} bytes`,
+        400,
+        'Keep the coding-agent-config payload within 8 KB and retry.'
+      );
+    }
+
+    const { me, install } = await asUser(req, async () => {
+      const who = await readCurrentUserObo();
+      const rec = await readRequiredInstallRecordObo();
+      assertInputsDigestAndNoDrift(rec, v.expectedInstalledDigest, v.expectedBaseRelease);
+      return { me: who, install: rec };
+    });
+
+    const jobId = await findDraftJobId();
+    const started = await launchDraftJob(jobId, {
+      action: 'edit_coding_agent_config',
+      change_id: v.changeId,
+      base_release: install.baseRelease,
+      installed_digest: install.installedDigest,
+      edits_json: v.editsJson,
+      note: v.note,
+      by: me,
+    });
+
+    return {
+      runId: started.run,
+      jobId,
+      url: started.url,
+      changeId: v.changeId,
+      action: 'edit_coding_agent_config',
+      changeUrl: `/change-sets/${encodeURIComponent(v.changeId)}`,
+    };
+  };
+
   return {
     ready,
     assertReady,
@@ -1734,6 +2439,7 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     launchPromoteBaseline,
     launchEditInputs,
     launchSetHarnessModels,
+    launchEditCodingAgentConfig,
   };
 }
 
@@ -1743,7 +2449,13 @@ export type QuickDraftKind =
   | 'kill_model_service'
   | 'restore_model_service'
   | 'set_model_service_users'
-  | 'set_harness_models';
+  | 'set_harness_models'
+  | 'set_harnesses'
+  | 'set_harness_settings'
+  | 'add_mcp_server'
+  | 'remove_mcp_server'
+  | 'set_skills_config'
+  | 'set_smart_defaults';
 
 export interface DraftRoutesDeps {
   draftConfirmStore?: DraftConfirmStore;
@@ -1836,6 +2548,25 @@ export function registerDraftRoutes(
     })
   );
 
+  // ---- Route 2a: GET /api/cc/mcp-services ----
+  app.get('/api/cc/mcp-services', (req, res) =>
+    send(res, 200, async () => {
+      const parent = typeof req.query?.parent === 'string' ? req.query.parent : undefined;
+      const oboApiCall: ApiCall = (method, path, query, payload) =>
+        asUser(req, () => apiCallImpl(method, path, query, payload));
+      const oboRunSql: SqlRunner = (statement, params) => asUser(req, () => runSqlImpl(statement, params));
+      return listMcpServicesObo({
+        catalog: env.catalog,
+        target: env.target,
+        kitFolder: env.kitFolder,
+        apiCall: oboApiCall,
+        runSql: oboRunSql,
+        spApiCall: apiCallImpl,
+        parent,
+      });
+    })
+  );
+
   // ---- Route 2b: GET /api/cc/draft/quick-context ----
   app.get('/api/cc/draft/quick-context', (req, res) =>
     send(res, 200, async (): Promise<QuickEditContextResponse> => {
@@ -1867,16 +2598,23 @@ export function registerDraftRoutes(
 
       const body = isObj(req.body) ? req.body : {};
       const kind = typeof body.kind === 'string' ? body.kind.trim() : '';
-      if (
-        kind !== 'kill_model_service' &&
-        kind !== 'restore_model_service' &&
-        kind !== 'set_model_service_users' &&
-        kind !== 'set_harness_models'
-      ) {
+      const validKinds = new Set<string>([
+        'kill_model_service',
+        'restore_model_service',
+        'set_model_service_users',
+        'set_harness_models',
+        'set_harnesses',
+        'set_harness_settings',
+        'add_mcp_server',
+        'remove_mcp_server',
+        'set_skills_config',
+        'set_smart_defaults',
+      ]);
+      if (!validKinds.has(kind)) {
         throw new DraftRefused(
           `unsupported quick-preview kind ${JSON.stringify(kind || '(empty)')}`,
           400,
-          'Select a valid quick-edit action (kill_model_service, restore_model_service, set_model_service_users, or set_harness_models).'
+          'Select a valid quick-edit action and retry.'
         );
       }
 
@@ -1977,6 +2715,211 @@ export function registerDraftRoutes(
             ...(Array.isArray(body.add) && body.add.length > 0 ? { add: body.add } : {}),
             ...(Array.isArray(body.remove) && body.remove.length > 0 ? { remove: body.remove } : {}),
             ...(Array.isArray(body.users) ? { users: body.users } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      if (kind === 'set_harnesses') {
+        const prepared = await prepareSetHarnessesDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          enableAgents: body.enableAgents,
+          disableAgents: body.disableAgents,
+          defaultAgent: body.defaultAgent,
+          enableAgentModels: body.enableAgentModels,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_harnesses',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      if (kind === 'set_harness_settings') {
+        const prepared = await prepareSetHarnessSettingsDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          agent: body.agent,
+          key: body.key,
+          value: body.value,
+          clear: body.clear,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_harness_settings',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          ...(prepared.warnings ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
+            agent: body.agent,
+            key: body.key,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      if (kind === 'add_mcp_server') {
+        const prepared = await prepareAddMcpServerDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          fqn: body.fqn,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'edit_coding_agent_config',
+          displayAction: 'add_mcp_server',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          ...(prepared.warnings ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
+            fqn: typeof body.fqn === 'string' ? body.fqn.trim() : '',
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      if (kind === 'remove_mcp_server') {
+        const prepared = await prepareRemoveMcpServerDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          fqn: body.fqn,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'edit_coding_agent_config',
+          displayAction: 'remove_mcp_server',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          isSafetyControl: prepared.isSafetyControl,
+          ...(prepared.warnings ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
+            fqn: typeof body.fqn === 'string' ? body.fqn.trim() : '',
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      if (kind === 'set_skills_config') {
+        const prepared = await prepareSetSkillsConfigDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          names: body.names,
+          add: body.add,
+          remove: body.remove,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_skills_config',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+      }
+
+      if (kind === 'set_smart_defaults') {
+        const prepared = await prepareSetSmartDefaultsDraft({
+          catalog: env.catalog,
+          target: env.target,
+          kitFolder: env.kitFolder,
+          apiCall: oboApiCall,
+          runSql: oboRunSql,
+          changeId: body.changeId,
+          budgetId: body.budgetId,
+          tiers: body.tiers,
+          clear: body.clear,
+          note: body.note,
+        });
+        return draftConfirmStore.signDraftProposal({
+          userId,
+          sessionId: QUICK_UI_SESSION_ID,
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_smart_defaults',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          ...(prepared.warnings ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
             ...(prepared.note ? { note: prepared.note } : {}),
           },
           editsJson: prepared.editsJson,
@@ -2091,6 +3034,18 @@ export function registerDraftRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await launcher.launchSetHarnessModels(req, asUser, checked.value);
+      } else if (proposal.action === 'edit_coding_agent_config') {
+        const checked = validateEditCodingAgentConfigDraftInput({
+          changeId: proposal.changeId,
+          editsJson: proposal.editsJson,
+          note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
+          expectedInstalledDigest: proposal.installedDigest,
+          expectedBaseRelease: proposal.baseRelease,
+        });
+        if (!checked.ok) {
+          throw new DraftRefused(checked.error, 400, checked.nextAction);
+        }
+        launched = await launcher.launchEditCodingAgentConfig(req, asUser, checked.value);
       } else {
         throw new DraftRefused(
           `unsupported quick-confirm action ${JSON.stringify(proposal.action)}`,

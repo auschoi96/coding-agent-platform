@@ -1291,6 +1291,7 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
         oboFail?: boolean;
         scimUsers?: string[];
         scimGroups?: string[];
+        codingConfig?: string;
       } = {}
     ) {
       let currentDigest = opts.digest ?? INPUTS_SHA;
@@ -1322,7 +1323,9 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
           }
           if (stmt.includes('/kit.yaml')) return Promise.resolve(sqlOk([[QUICK_KIT_YAML]]));
           if (stmt.includes('/kill-switch.json')) return Promise.resolve(sqlOk([[QUICK_KILL_SWITCH]]));
-          if (stmt.includes('/coding-agent-config.json')) return Promise.resolve(sqlOk([[QUICK_CODING_CONFIG]]));
+          if (stmt.includes('/coding-agent-config.json')) {
+            return Promise.resolve(sqlOk([[opts.codingConfig ?? QUICK_CODING_CONFIG]]));
+          }
           return Promise.resolve(sqlOk([]));
         }
         if (req.path === '/api/2.0/preview/scim/v2/Users') {
@@ -1568,6 +1571,30 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
         'cap_cat.cap_gateway.coding_codex',
       ]);
       expect((res.body.grantedHarnessServices as string[]).some((s) => s.includes('cap_assistant'))).toBe(false);
+    });
+
+    it('B18: POST /api/cc/draft/quick-preview with remove_mcp_server signs isSafetyControl=true', async () => {
+      setupQuickMocks({
+        codingConfig: JSON.stringify({
+          ...JSON.parse(QUICK_CODING_CONFIG),
+          mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+        }),
+      });
+      const { invoke } = makeApp();
+      const res = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'remove_mcp_server',
+          changeId: 'chg-b18-mcp-kill',
+          fqn: 'system.ai.genie_one_mcp',
+        },
+      });
+      expect(res.status).toBe(200);
+      expect(res.body.isSafetyControl).toBe(true);
     });
 
     it('SCIM injection defence: escapeScimFilterValue, refusal of quotes/backslashes/control chars/>256 chars, and exact filter query (S2a-S2f)', async () => {
@@ -1912,5 +1939,247 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
       expect(String(res.body.nextAction)).toMatch(/SCIM directory lookup failed.*nothing was drafted/i);
       expect(String(res.body.nextAction)).not.toMatch(/verify the SQL warehouse/i);
     });
+
+    it('GET /api/cc/mcp-services (OBO-first then SP) and quick-preview/quick-confirm for harnesses, settings, add/kill MCP', async () => {
+      const mock = setupQuickMocks();
+      const origImpl = apiMock.getMockImplementation()!;
+      const callOrder: string[] = [];
+      apiMock.mockImplementation((req, asUserContext) => {
+        if (req.path === '/api/2.1/unity-catalog/mcp-services') {
+          callOrder.push(`mcp:asUser=${String(asUserContext)}`);
+          return Promise.resolve({
+            mcp_services: [
+              {
+                name: 'mcp-services/system.ai.genie_one_mcp',
+                description: 'Free text ignored',
+                connection_type: 'MANAGED',
+              },
+            ],
+          });
+        }
+        if (req.path === '/api/2.0/sql/statements' || req.path === '/api/2.0/workspace/export') {
+          callOrder.push(`obo:asUser=${String(asUserContext)}`);
+        }
+        return origImpl(req, asUserContext);
+      });
+
+      const { invoke } = makeApp();
+      const mcpListRes = await invoke('GET', '/api/cc/mcp-services', {
+        headers: { 'x-forwarded-email': 'alice@example.com' },
+      });
+      expect(mcpListRes.status).toBe(200);
+      expect(mcpListRes.body.services).toEqual([
+        {
+          name: 'system.ai.genie_one_mcp',
+          dashedName: 'system-ai-genie_one_mcp',
+          connectionType: 'MANAGED',
+        },
+      ]);
+      expect(callOrder.filter((c) => c.startsWith('mcp:'))).toEqual(['mcp:asUser=false']);
+      const mcpIdx = callOrder.indexOf('mcp:asUser=false');
+      const lastOboIdx = Math.max(...callOrder.map((c, i) => (c === 'obo:asUser=true' ? i : -1)));
+      expect(mcpIdx).toBeGreaterThan(lastOboIdx);
+
+      // Quick-preview: set_harness_settings (tracing) -> warnings include untested + metastore admin
+      const settingPreview = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_harness_settings',
+          changeId: 'chg-setting-1',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'tracing',
+          value: { enabled: true },
+        },
+      });
+      expect(settingPreview.status).toBe(200);
+      expect(settingPreview.body.warnings).toContain('The kit has not tested this setting.');
+      expect(String((settingPreview.body.warnings as string[]).join('\n'))).toContain('metastore admin');
+
+      // Quick-preview + quick-confirm: add_mcp_server -> launches edit_coding_agent_config
+      const addMcpPreview = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'add_mcp_server',
+          changeId: 'chg-add-mcp-1',
+          fqn: 'system.ai.genie_one_mcp',
+        },
+      });
+      expect(addMcpPreview.status).toBe(200);
+      const addWarnings = (addMcpPreview.body.warnings as string[]).join('\n');
+      expect(addWarnings).toContain('system-ai-genie_one_mcp');
+      expect(addWarnings).toContain("Tools from this MCP server load into every developer's sessions");
+
+      const confirmRes = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: addMcpPreview.body.proposalToken },
+      });
+      expect(confirmRes.status).toBe(202);
+      expect((mock.runNowCalls[0].job_parameters as Record<string, unknown>).action).toBe('edit_coding_agent_config');
+    });
+  });
+});
+
+import { readFileSync as _readFixtureSyncV5 } from 'node:fs';
+import { resolve as _resolvePathV5 } from 'node:path';
+import {
+  MCP_ADD_WARNINGS as _MCP_ADD_WARNINGS_V4,
+  MCP_KILL_MDM_CAVEAT as _MCP_KILL_MDM_CAVEAT_V4,
+} from '../shared/assistant-types';
+import {
+  listMcpServicesObo as _listMcpV4,
+  prepareAddMcpServerDraft as _prepAddMcpV4,
+  prepareSetHarnessesDraft as _prepEnableV4,
+  prepareRemoveMcpServerDraft as _prepRemoveMcpV4,
+  sanitizeAuditText as _sanitizeAuditTextV5,
+} from './draft';
+
+describe('Family B v4 review pins (K1, B15, B16, P2)', () => {
+  const baseInstalledCfg = {
+    default_agent: 'CODING_AGENT_CODEX',
+    enabled_agents: [
+      {
+        agent: 'CODING_AGENT_CODEX',
+        config: {
+          models: { model_services: ['cat.cap_gateway.coding_codex'] },
+          default_models: { default_model: 'cat.cap_gateway.coding_codex' },
+        },
+      },
+    ],
+    mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+  };
+  const makeSql = () => (stmt: string) => {
+    if (stmt.includes('kit.yaml')) return Promise.resolve([['catalog: cat\n']]);
+    if (stmt.includes('coding-agent-config.json')) return Promise.resolve([[JSON.stringify(baseInstalledCfg)]]);
+    if (stmt.includes('kill-switch.json')) return Promise.resolve([['{"disabled_services":[]}\n']]);
+    if (stmt.includes('current_user')) return Promise.resolve([['alice@example.com']]);
+    return Promise.resolve([]);
+  };
+  const makeApi = () => (_m: string, apiPath: string) => {
+    if (apiPath === '/api/2.0/workspace/export') {
+      return Promise.resolve({
+        content: Buffer.from(
+          JSON.stringify({ release: 'b'.repeat(64), status: 'applied', inputs_digest: 'a'.repeat(64) }),
+          'utf8'
+        ).toString('base64'),
+      });
+    }
+    return Promise.resolve({});
+  };
+
+  it('K1: MCP kill draft carries MDM rebuild caveat warning', async () => {
+    const prepared = await _prepRemoveMcpV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      changeId: 'kill-mcp-k1',
+      fqn: 'system.ai.genie_one_mcp',
+    });
+    expect(prepared.isSafetyControl).toBe(true);
+    expect(prepared.warnings).toContain(_MCP_KILL_MDM_CAVEAT_V4);
+    expect(prepared.warnings).toContain(
+      'MDM machines keep allowing this server until the package is rebuilt from policies/codex/<env>/requirements.toml.'
+    );
+  });
+
+  it('B16 + B4c: MCP add draft warnings equal exact MCP_ADD_WARNINGS and literal MDM caveat (including final period)', async () => {
+    const prepared = await _prepAddMcpV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      changeId: 'add-mcp-b16',
+      fqn: 'cat.cap_mcp.docs_server',
+    });
+    expect(prepared.warnings).toEqual([
+      'MCP server: cat.cap_mcp.docs_server (Codex requirements.toml form: cat-cap_mcp-docs_server).',
+      ..._MCP_ADD_WARNINGS_V4,
+    ]);
+    expect(prepared.warnings).toContain(
+      'MDM machines will not get this server until the package is rebuilt from policies/codex/<env>/requirements.toml.'
+    );
+    expect(_MCP_ADD_WARNINGS_V4[_MCP_ADD_WARNINGS_V4.length - 1].endsWith('.')).toBe(true);
+  });
+
+  it('sanitizeAuditText matches Python _sanitize_audit_text across all 39 shared Unicode fixture cases', () => {
+    const fixturePath = _resolvePathV5(
+      process.cwd(),
+      '../../../evals/harbor/tests/fixtures/config-invisible-unicode-cases.json'
+    );
+    const data = JSON.parse(_readFixtureSyncV5(fixturePath, 'utf8')) as {
+      allowed: Array<{ id: string; value: string }>;
+      refused: Array<{ id: string; value: string; codepoint: string }>;
+    };
+    expect(data.allowed.length + data.refused.length).toBe(39);
+    for (const c of data.allowed) {
+      const res = _sanitizeAuditTextV5(c.value, 'note');
+      expect(res.ok).toBe(true);
+      if (res.ok) expect(res.value).toBe(c.value.trim());
+    }
+    const wsCases = new Set(['c0_tab', 'c0_lf', 'c0_cr']);
+    for (const c of data.refused) {
+      const res = _sanitizeAuditTextV5(c.value, 'note');
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        if (wsCases.has(c.id)) expect(res.value).toBe('a b');
+        else if (c.id === 'cf_zwnj') expect(res.value).toBe('میخواهم');
+        else if (c.id === 'cf_bom') expect(res.value).toBe('abc');
+        else expect(res.value).toBe('ab');
+      }
+    }
+  });
+
+  it('B15: enabling Claude Code harness defaults to cat.cap_gateway.coding_default', async () => {
+    const prepared = await _prepEnableV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      changeId: 'enable-claude-b15',
+      enableAgents: ['CODING_AGENT_CLAUDE_CODE'],
+    });
+    const parsed = JSON.parse(prepared.editsJson) as {
+      ops: Array<{ op: string; agent?: string; models?: string[]; default_models?: Record<string, string> }>;
+    };
+    const op = parsed.ops.find((o) => o.op === 'enable_agent');
+    expect(op?.agent).toBe('CODING_AGENT_CLAUDE_CODE');
+    expect(op?.models).toEqual(['cat.cap_gateway.coding_default']);
+  });
+
+  it('P2: listMcpServicesObo stops at 20 pages on an endless next_page_token and reports truncation', async () => {
+    let spCalls = 0;
+    const out = await _listMcpV4({
+      catalog: 'cat',
+      target: 'prod',
+      kitFolder: '/Workspace/kit',
+      apiCall: makeApi(),
+      runSql: makeSql(),
+      spApiCall: () => {
+        spCalls += 1;
+        return Promise.resolve({
+          mcp_services: [{ name: `cat.cap_mcp.srv_${spCalls}` }],
+          next_page_token: `tok-${spCalls + 1}`,
+        });
+      },
+    });
+    expect(spCalls).toBe(20);
+    expect(out.services).toHaveLength(20);
+    expect(out.truncated).toBe(true);
+    expect(out.warning).toContain('20 pages');
   });
 });

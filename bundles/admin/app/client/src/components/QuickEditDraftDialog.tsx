@@ -24,9 +24,15 @@ import {
 import { AlertTriangle, ArrowLeft, CheckCircle2, FilePlus2, ShieldAlert } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { Failed, Loading } from '@/components/ui';
-import { formatDiffValue, KIT_YAML_COMMENTS_DROP_NOTICE } from '@/lib/assistant';
+import { escapeInvisibleChars, formatDiffValue, KIT_YAML_COMMENTS_DROP_NOTICE } from '@/lib/assistant';
 import { buildQuickConfirmPayload, buildQuickPreviewPayload, type QuickEditKind } from '@/lib/quick-edit-payloads';
-import type { PendingDraftProposal } from '../../../shared/assistant-types';
+import {
+  HARNESS_SETTING_UNTESTED_WARNING,
+  HARNESS_TRACING_METASTORE_WARNING,
+  MCP_ADD_WARNINGS,
+  MCP_KILL_MDM_CAVEAT,
+  type PendingDraftProposal,
+} from '../../../shared/assistant-types';
 
 export type { QuickEditKind };
 
@@ -36,6 +42,14 @@ export interface QuickEditInitialState {
   agent?: string;
   modelServices?: string[];
   defaultModels?: Record<string, string>;
+  mcpFqn?: string;
+  settingKey?: string;
+}
+
+interface McpServiceOption {
+  name: string;
+  dashedName: string;
+  connectionType: string | null;
 }
 
 interface QuickEditContext {
@@ -48,7 +62,11 @@ interface QuickEditContext {
     agent: string;
     modelServices: string[];
     defaultModels: Record<string, string>;
+    settingsKeys?: string[];
   }>;
+  defaultAgent?: string | null;
+  mcpServers?: string[];
+  skills?: string[];
   kitYamlHasComments: boolean;
   installedDigest: string;
   baseRelease: string;
@@ -70,7 +88,15 @@ function defaultChangeId(kind: QuickEditKind): string {
         ? 'restore-svc'
         : kind === 'set_model_service_users'
           ? 'model-users'
-          : 'harness-models';
+          : kind === 'set_harnesses'
+            ? 'harnesses'
+            : kind === 'set_harness_settings'
+              ? 'harness-setting'
+              : kind === 'add_mcp_server'
+                ? 'add-mcp'
+                : kind === 'remove_mcp_server'
+                  ? 'kill-mcp'
+                  : 'harness-models';
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   const stamp = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}-${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
@@ -87,6 +113,14 @@ function dialogTitleForKind(kind: QuickEditKind): string {
       return 'Edit model service access';
     case 'set_harness_models':
       return 'Edit harness models';
+    case 'set_harnesses':
+      return 'Edit harnesses';
+    case 'set_harness_settings':
+      return 'Edit harness settings';
+    case 'add_mcp_server':
+      return 'Add MCP server';
+    case 'remove_mcp_server':
+      return 'Kill MCP server';
   }
 }
 
@@ -100,6 +134,15 @@ function extractApiError(raw: unknown, fallback: string): { error: string; nextA
   return { error: fallback, nextAction: null };
 }
 
+export function parseMcpServicesResponse(res: unknown): { services: McpServiceOption[]; warning: string | null } {
+  if (!res || typeof res !== 'object') return { services: [], warning: null };
+  const rec = res as { services?: unknown; truncated?: unknown; warning?: unknown };
+  const services = Array.isArray(rec.services) ? (rec.services as McpServiceOption[]) : [];
+  const warning =
+    rec.truncated === true && typeof rec.warning === 'string' && rec.warning.trim() ? rec.warning.trim() : null;
+  return { services, warning };
+}
+
 export const QUICK_EDIT_ACCESS_WARNING =
   'This edit changes model access grants and will appear as an access change on the approval card.';
 
@@ -108,22 +151,37 @@ export function QuickEditDraftDialog({
   onOpenChange,
   initial,
   initialProposal = null,
+  initialMcpServices = [],
+  initialMcpServicesWarning = null,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initial: QuickEditInitialState | null;
   initialProposal?: PendingDraftProposal | null;
+  initialMcpServices?: McpServiceOption[];
+  initialMcpServicesWarning?: string | null;
 }) {
-  const [kind, setKind] = useState<QuickEditKind>('kill_model_service');
+  const [kind, setKind] = useState<QuickEditKind>(initial?.kind ?? 'kill_model_service');
   const [changeId, setChangeId] = useState('');
   const [note, setNote] = useState('');
-  const [service, setService] = useState('');
+  const [service, setService] = useState(initial?.service ?? '');
   const [addPrincipalsText, setAddPrincipalsText] = useState('');
   const [removePrincipals, setRemovePrincipals] = useState<string[]>([]);
   const [manualRemoveText, setManualRemoveText] = useState('');
-  const [agent, setAgent] = useState('');
-  const [modelServicesText, setModelServicesText] = useState('');
+  const [agent, setAgent] = useState(initial?.agent ?? '');
+  const [modelServicesText, setModelServicesText] = useState((initial?.modelServices ?? []).join('\n'));
   const [defaultModelsText, setDefaultModelsText] = useState('');
+  const [selectedHarnesses, setSelectedHarnesses] = useState<string[]>([
+    'CODING_AGENT_CLAUDE_CODE',
+    'CODING_AGENT_CODEX',
+  ]);
+  const [defaultAgent, setDefaultAgent] = useState('CODING_AGENT_CLAUDE_CODE');
+  const [settingKey, setSettingKey] = useState(initial?.settingKey ?? 'http_headers');
+  const [settingClear, setSettingClear] = useState(false);
+  const [settingValueText, setSettingValueText] = useState('{}');
+  const [mcpFqn, setMcpFqn] = useState(initial?.mcpFqn ?? '');
+  const [mcpServicesMenu, setMcpServicesMenu] = useState<McpServiceOption[]>(initialMcpServices);
+  const [mcpServicesWarning, setMcpServicesWarning] = useState<string | null>(initialMcpServicesWarning);
 
   const [context, setContext] = useState<QuickEditContext | null>(null);
   const [contextLoading, setContextLoading] = useState(false);
@@ -152,12 +210,38 @@ export function QuickEditDraftDialog({
             .join('\n')
         : ''
     );
-    setProposal(null);
+    setSettingKey(initial.settingKey ?? 'http_headers');
+    setSettingClear(false);
+    setSettingValueText('{}');
+    setMcpFqn(initial.mcpFqn ?? '');
+    setMcpServicesMenu([]);
+    setMcpServicesWarning(null);
+    setProposal(initialProposal ?? null);
     setConfirmed(null);
     setError(null);
 
     let cancelled = false;
     setContextLoading(true);
+    if (initial.kind === 'add_mcp_server') {
+      fetch('/api/cc/mcp-services')
+        .then(async (r) =>
+          r.ok
+            ? ((await r.json()) as { services?: McpServiceOption[]; truncated?: boolean; warning?: string | null })
+            : null
+        )
+        .then((res) => {
+          if (!cancelled && res) {
+            const parsed = parseMcpServicesResponse(res);
+            if (Array.isArray(res.services)) {
+              setMcpServicesMenu(parsed.services);
+              setMcpServicesWarning(parsed.warning);
+            }
+          }
+        })
+        .catch(() => {
+          // Manual FQN entry still works if gateway list is unavailable.
+        });
+    }
     fetch('/api/cc/draft/quick-context')
       .then(async (r) => {
         if (!r.ok) return null;
@@ -173,6 +257,18 @@ export function QuickEditDraftDialog({
               ? ctx.killedModelServices[0]
               : (ctx.killableServices.find((s) => !killedSet.has(s)) ?? ctx.killableServices[0]);
           if (candidate) setService(candidate);
+        }
+        if (initial.kind === 'set_harnesses') {
+          const enabled = ctx.harnessAgents.map((a) => a.agent);
+          if (enabled.length > 0) setSelectedHarnesses(enabled);
+          if (ctx.defaultAgent) setDefaultAgent(ctx.defaultAgent);
+        }
+        if (initial.kind === 'set_harness_settings' && !initial.agent) {
+          const first = ctx.harnessAgents[0]?.agent ?? 'CODING_AGENT_CLAUDE_CODE';
+          setAgent(first);
+        }
+        if (initial.kind === 'remove_mcp_server' && !initial.mcpFqn && ctx.mcpServers && ctx.mcpServers.length > 0) {
+          setMcpFqn(ctx.mcpServers[0]);
         }
         if (initial.kind === 'set_harness_models') {
           const targetAgent = initial.agent ?? ctx.harnessAgents[0]?.agent ?? '';
@@ -200,7 +296,7 @@ export function QuickEditDraftDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, initial]);
+  }, [open, initial, initialProposal]);
 
   const serviceOptions = useMemo(() => {
     if (!context) return service ? [service] : [];
@@ -213,6 +309,9 @@ export function QuickEditDraftDialog({
     setError(null);
     setPreviewLoading(true);
     try {
+      const currentlyEnabled = context?.harnessAgents.map((a) => a.agent) ?? [];
+      const enableAgents = selectedHarnesses.filter((a) => !currentlyEnabled.includes(a));
+      const disableAgents = currentlyEnabled.filter((a) => !selectedHarnesses.includes(a));
       const payload = buildQuickPreviewPayload({
         kind,
         changeId,
@@ -224,6 +323,13 @@ export function QuickEditDraftDialog({
         agent,
         modelServicesText,
         defaultModelsText,
+        enableAgents,
+        disableAgents,
+        defaultAgent,
+        settingKey,
+        settingClear,
+        settingValueText,
+        mcpFqn,
       });
 
       const res = await fetch('/api/cc/draft/quick-preview', {
@@ -303,12 +409,44 @@ export function QuickEditDraftDialog({
             </DialogFooter>
           </div>
         ) : proposal ? (
-          <div className="space-y-3 text-xs">
+          <div
+            data-safety-control={proposal.isSafetyControl ? 'true' : undefined}
+            className={
+              proposal.isSafetyControl
+                ? 'space-y-3 text-xs rounded-lg border-2 border-destructive bg-destructive/10 p-3'
+                : 'space-y-3 text-xs'
+            }
+          >
+            {proposal.isSafetyControl && (
+              <Alert variant="destructive" className="py-2">
+                <ShieldAlert className="size-4" />
+                <AlertTitle className="text-xs font-semibold">High-priority safety control</AlertTitle>
+                <AlertDescription className="text-[11px]">{proposal.summary}</AlertDescription>
+              </Alert>
+            )}
+
             {proposal.touchesAccess && (
               <Alert variant="destructive" className="py-2">
                 <ShieldAlert className="size-4" />
                 <AlertTitle className="text-xs font-semibold">Access-impacting change</AlertTitle>
                 <AlertDescription className="text-[11px]">{QUICK_EDIT_ACCESS_WARNING}</AlertDescription>
+              </Alert>
+            )}
+
+            {proposal.warnings && proposal.warnings.length > 0 && (
+              <Alert
+                variant={proposal.isSafetyControl ? 'destructive' : undefined}
+                className={proposal.isSafetyControl ? 'py-2' : 'border-warning/50 bg-warning/10 py-2'}
+              >
+                <AlertTriangle className={proposal.isSafetyControl ? 'size-4' : 'size-4 text-warning-foreground'} />
+                <AlertTitle className="text-xs font-semibold">Important warnings</AlertTitle>
+                <AlertDescription className="text-[11px]">
+                  <ul className="list-disc pl-4 space-y-1">
+                    {proposal.warnings.map((w) => (
+                      <li key={w}>{escapeInvisibleChars(w)}</li>
+                    ))}
+                  </ul>
+                </AlertDescription>
               </Alert>
             )}
 
@@ -394,7 +532,13 @@ export function QuickEditDraftDialog({
                 <ArrowLeft className="size-3.5 mr-1" />
                 Back
               </Button>
-              <Button type="button" size="sm" disabled={confirmLoading} onClick={() => void handleConfirm()}>
+              <Button
+                type="button"
+                size="sm"
+                variant={proposal.isSafetyControl ? 'destructive' : 'default'}
+                disabled={confirmLoading}
+                onClick={() => void handleConfirm()}
+              >
                 <CheckCircle2 className="size-3.5 mr-1.5" />
                 {confirmLoading ? 'Starting cap-draft-change…' : 'Confirm & Draft'}
               </Button>
@@ -548,6 +692,207 @@ export function QuickEditDraftDialog({
                     className="font-mono text-xs"
                   />
                 </div>
+              </div>
+            )}
+
+            {kind === 'set_harnesses' && (
+              <div className="space-y-3">
+                <div className="space-y-1.5">
+                  <Label>Enabled coding-agent harnesses</Label>
+                  <div className="space-y-1.5 rounded-md border border-border/70 bg-muted/20 p-2.5">
+                    {['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX'].map((h) => {
+                      const checked = selectedHarnesses.includes(h);
+                      return (
+                        <label key={h} className="flex items-center gap-2 text-xs font-mono cursor-pointer">
+                          <Checkbox
+                            checked={checked}
+                            onCheckedChange={() => {
+                              setSelectedHarnesses((prev) =>
+                                prev.includes(h) ? prev.filter((x) => x !== h) : [...prev, h]
+                              );
+                            }}
+                          />
+                          <span>{h}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <Label htmlFor="quick-default-agent">Default agent</Label>
+                  <Select value={defaultAgent} onValueChange={setDefaultAgent}>
+                    <SelectTrigger id="quick-default-agent">
+                      <SelectValue placeholder="Select default agent" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX'].map((h) => (
+                        <SelectItem key={h} value={h}>
+                          {h}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            )}
+
+            {kind === 'set_harness_settings' && (
+              <div className="space-y-3">
+                <Alert className="border-warning/50 bg-warning/10 py-2">
+                  <AlertTriangle className="size-4 text-warning-foreground" />
+                  <AlertTitle className="text-xs font-semibold">Experimental / Untested Setting</AlertTitle>
+                  <AlertDescription className="text-[11px] space-y-1">
+                    <p>{HARNESS_SETTING_UNTESTED_WARNING}</p>
+                    {settingKey === 'tracing' && <p>{HARNESS_TRACING_METASTORE_WARNING}</p>}
+                  </AlertDescription>
+                </Alert>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-setting-agent">Harness</Label>
+                    <Select value={agent} onValueChange={setAgent}>
+                      <SelectTrigger id="quick-setting-agent">
+                        <SelectValue placeholder="Select harness" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {(context?.harnessAgents.length
+                          ? context.harnessAgents.map((a) => a.agent)
+                          : ['CODING_AGENT_CLAUDE_CODE', 'CODING_AGENT_CODEX']
+                        ).map((h) => (
+                          <SelectItem key={h} value={h}>
+                            {h}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-setting-key">Setting key</Label>
+                    <Select value={settingKey} onValueChange={setSettingKey}>
+                      <SelectTrigger id="quick-setting-key">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="http_headers">http_headers</SelectItem>
+                        <SelectItem value="smart_routing">smart_routing</SelectItem>
+                        <SelectItem value="tracing">tracing</SelectItem>
+                        <SelectItem value="agent_native_settings">agent_native_settings</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-xs cursor-pointer">
+                  <Checkbox checked={settingClear} onCheckedChange={(c) => setSettingClear(Boolean(c))} />
+                  <span>Clear this setting from the harness config</span>
+                </label>
+                {!settingClear && (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-setting-value">JSON object value</Label>
+                    <Textarea
+                      id="quick-setting-value"
+                      value={settingValueText}
+                      onChange={(e) => setSettingValueText(e.target.value)}
+                      rows={4}
+                      className="font-mono text-xs"
+                      placeholder='{"X-Custom-Header": "value"}'
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {kind === 'add_mcp_server' && (
+              <div className="space-y-3">
+                <Alert className="border-warning/50 bg-warning/10 py-2">
+                  <AlertTriangle className="size-4 text-warning-foreground" />
+                  <AlertTitle className="text-xs font-semibold">Before adding an MCP server</AlertTitle>
+                  <AlertDescription className="text-[11px]">
+                    <ul className="list-disc pl-4 space-y-1">
+                      {MCP_ADD_WARNINGS.map((w) => (
+                        <li key={w}>{w}</li>
+                      ))}
+                    </ul>
+                  </AlertDescription>
+                </Alert>
+                {mcpServicesMenu.length > 0 && (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-mcp-select">Registered MCP services (OBO gateway list)</Label>
+                    <Select value={mcpFqn} onValueChange={setMcpFqn}>
+                      <SelectTrigger id="quick-mcp-select">
+                        <SelectValue placeholder="Choose a registered MCP server" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {mcpServicesMenu.map((s) => (
+                          <SelectItem key={s.name} value={s.name}>
+                            {s.name}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
+                {mcpServicesWarning && (
+                  <p className="text-[11px] text-amber-700 dark:text-amber-400" role="status">
+                    {mcpServicesWarning}
+                  </p>
+                )}
+                <div className="space-y-1.5">
+                  <Label htmlFor="quick-mcp-fqn">MCP server FQN (&lt;catalog&gt;.&lt;schema&gt;.&lt;name&gt;)</Label>
+                  <Input
+                    id="quick-mcp-fqn"
+                    value={mcpFqn}
+                    onChange={(e) => setMcpFqn(e.target.value)}
+                    placeholder="system.ai.genie_one_mcp"
+                    className="font-mono text-xs"
+                  />
+                  {mcpFqn.trim() && (
+                    <p className="text-[11px] text-muted-foreground">
+                      Codex <code>requirements.toml</code> section:{' '}
+                      <code className="font-mono">[mcp_servers.{mcpFqn.trim().replace(/\./g, '-')}.identity]</code>
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {kind === 'remove_mcp_server' && (
+              <div className="space-y-3">
+                <Alert variant="destructive" className="py-2">
+                  <ShieldAlert className="size-4" />
+                  <AlertTitle className="text-xs font-semibold">MCP kill (high-priority safety control)</AlertTitle>
+                  <AlertDescription className="text-[11px]">
+                    Removes this MCP server from every developer&apos;s coding agent config. {MCP_KILL_MDM_CAVEAT}
+                  </AlertDescription>
+                </Alert>
+                {context?.mcpServers && context.mcpServers.length > 0 ? (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-mcp-kill-select">Installed MCP server to kill</Label>
+                    <Select value={mcpFqn} onValueChange={setMcpFqn}>
+                      <SelectTrigger id="quick-mcp-kill-select">
+                        <SelectValue placeholder="Select MCP server" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {context.mcpServers.map((s) => (
+                          <SelectItem key={s} value={s}>
+                            {s}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quick-mcp-kill-fqn">
+                      MCP server FQN to kill (&lt;catalog&gt;.&lt;schema&gt;.&lt;name&gt;)
+                    </Label>
+                    <Input
+                      id="quick-mcp-kill-fqn"
+                      value={mcpFqn}
+                      onChange={(e) => setMcpFqn(e.target.value)}
+                      placeholder="system.ai.genie_one_mcp"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                )}
               </div>
             )}
 

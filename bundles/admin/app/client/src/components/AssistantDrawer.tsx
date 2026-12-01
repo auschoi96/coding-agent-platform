@@ -65,6 +65,7 @@ import {
   addUsageTotals,
   confirmAssistantDraft,
   deleteAssistantSession,
+  escapeInvisibleChars,
   extractPageContext,
   formatDiffValue,
   formatUsageFooter,
@@ -227,19 +228,26 @@ export function DraftProposalCard({
   const hasDiffLines = diffLines.length > 0;
   const paramEntries = Object.entries(proposal.params).filter(([, v]) => v !== '' && v !== null && v !== undefined);
 
+  const isDanger = Boolean(proposal.isSafetyControl || proposal.touchesAccess);
+
   return (
     <div
+      data-safety-control={proposal.isSafetyControl ? 'true' : undefined}
       className={
-        proposal.touchesAccess
-          ? 'rounded-lg border-2 border-destructive/50 bg-destructive/5 p-3 space-y-2.5 text-xs'
+        isDanger
+          ? 'rounded-lg border-2 border-destructive bg-destructive/10 p-3 space-y-2.5 text-xs'
           : 'rounded-lg border border-primary/35 bg-primary/5 p-3 space-y-2.5 text-xs'
       }
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5">
-          <FilePlus2 className="size-3.5 text-primary shrink-0" />
+          <FilePlus2
+            className={
+              proposal.isSafetyControl ? 'size-3.5 text-destructive shrink-0' : 'size-3.5 text-primary shrink-0'
+            }
+          />
           <span className="font-semibold text-foreground">Proposed Draft Change Set</span>
-          <Badge variant="secondary" className="font-mono text-[10px]">
+          <Badge variant={proposal.isSafetyControl ? 'destructive' : 'secondary'} className="font-mono text-[10px]">
             {proposal.displayAction ?? proposal.action}
           </Badge>
         </div>
@@ -248,6 +256,14 @@ export function DraftProposalCard({
         </code>
       </div>
 
+      {proposal.isSafetyControl && (
+        <Alert variant="destructive" className="py-2">
+          <ShieldAlert className="size-3.5" />
+          <AlertTitle className="text-xs font-semibold">High-priority safety control</AlertTitle>
+          <AlertDescription className="text-[11px]">{proposal.summary}</AlertDescription>
+        </Alert>
+      )}
+
       {proposal.touchesAccess && (
         <Alert variant="destructive" className="py-2">
           <ShieldAlert className="size-3.5" />
@@ -255,6 +271,23 @@ export function DraftProposalCard({
           <AlertDescription className="text-[11px]">
             This proposal modifies workspace access settings. Review the red access banner on the plain-language
             approval card before approving.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {proposal.warnings && proposal.warnings.length > 0 && (
+        <Alert
+          variant={proposal.isSafetyControl ? 'destructive' : undefined}
+          className={proposal.isSafetyControl ? 'py-2' : 'border-warning/50 bg-warning/10 py-2'}
+        >
+          <AlertTriangle className={proposal.isSafetyControl ? 'size-3.5' : 'size-3.5 text-warning-foreground'} />
+          <AlertTitle className="text-xs font-semibold">Important warnings</AlertTitle>
+          <AlertDescription className="text-[11px]">
+            <ul className="list-disc pl-4 space-y-1">
+              {proposal.warnings.map((w) => (
+                <li key={w}>{escapeInvisibleChars(w)}</li>
+              ))}
+            </ul>
           </AlertDescription>
         </Alert>
       )}
@@ -382,6 +415,7 @@ export function DraftProposalCard({
           <Button
             type="button"
             size="sm"
+            variant={proposal.isSafetyControl ? 'destructive' : 'default'}
             disabled={state.status === 'confirming' || state.status === 'expired'}
             onClick={() => onConfirm(proposal)}
           >

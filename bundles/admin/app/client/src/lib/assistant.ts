@@ -17,14 +17,23 @@ export const DRAFT_EXPIRED_MESSAGE = 'Draft confirmation expired — ask the ass
 export const TRACE_TRANSPARENCY_NOTE = "Prompts and replies are recorded in your workspace's unified trace table";
 export const MAX_CHAT_MESSAGE_BYTES = 8 * 1024;
 
+const INVISIBLE_ESCAPE_RE = /[\p{Default_Ignorable_Code_Point}\p{Cc}\p{Cf}\p{Co}]/gu;
+
+export function escapeInvisibleChars(text: string): string {
+  return text.replace(INVISIBLE_ESCAPE_RE, (ch) => {
+    const cp = ch.codePointAt(0);
+    return cp === undefined ? ch : `<U+${cp.toString(16).toUpperCase().padStart(4, '0')}>`;
+  });
+}
+
 export function formatDiffValue(value: unknown, side: 'old' | 'new'): string {
   if (value === null || value === undefined) {
     return side === 'old' ? '(unset)' : '(deleted)';
   }
-  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'string') return escapeInvisibleChars(JSON.stringify(value));
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
   try {
-    return JSON.stringify(value);
+    return escapeInvisibleChars(JSON.stringify(value));
   } catch {
     return '(unserializable)';
   }

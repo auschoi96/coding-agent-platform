@@ -1,7 +1,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { ADMIN_RECIPE_TOPICS } from '../../shared/admin-recipes';
-import type { PendingDraftProposal } from '../../shared/assistant-types';
+import {
+  HARNESS_SETTING_UNTESTED_WARNING,
+  HARNESS_TRACING_METASTORE_WARNING,
+  MCP_ADD_MDM_CAVEAT,
+  MCP_ADD_WARNINGS,
+  SMART_DEFAULTS_ACCOUNT_ADMIN_WARNING,
+  type PendingDraftProposal,
+} from '../../shared/assistant-types';
+import { createCanUseToolGate } from './runtime';
 import {
   ASSISTANT_ALL_TOOL_NAMES,
   ASSISTANT_DRAFT_TOOL_NAMES,
@@ -333,17 +341,18 @@ function unwrapUntrusted(res: ToolResult, expectedSource: string): Record<string
 }
 
 describe('PR-8 Assistant Tools Catalog & Subagents', () => {
-  it('registers exact 20 tools (13 read + 7 draft) and zero forbidden or unimplemented tools', () => {
+  it('registers exact 27 tools (14 read + 13 draft) and zero forbidden or unimplemented tools', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
 
     expect(prefixedNames).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);
-    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(13);
+    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(14);
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__check_viewer_readiness');
-    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(7);
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__list_mcp_services');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(13);
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__check_viewer_readiness');
@@ -371,7 +380,11 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       'http_fetch',
     ];
     for (const f of forbidden) {
-      expect(tools.some((t) => t.name.includes(f))).toBe(false);
+      if (f === 'remove') {
+        expect(tools.some((t) => t.name === 'remove' || t.name === 'propose_draft_remove')).toBe(false);
+      } else {
+        expect(tools.some((t) => t.name.includes(f))).toBe(false);
+      }
     }
 
     const server = createAssistantMcpServer(deps);
@@ -1890,5 +1903,385 @@ describe('I-10 get_admin_recipe_guide (read-only admin recipe guide)', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it('Family B: list_mcp_services is read-only OBO, propose_draft_* tools enforce warnings/RED MCP kill, and subagents strip all propose_draft_* tools', async () => {
+    // 1. Subagent stripping: every ASSISTANT_DRAFT_TOOL_NAMES has mcp__cap-kit__propose_draft_ prefix and is denied in subagents
+    for (const toolName of ASSISTANT_DRAFT_TOOL_NAMES) {
+      expect(toolName.startsWith('mcp__cap-kit__propose_draft_')).toBe(true);
+    }
+    const gate = createCanUseToolGate(ASSISTANT_ALL_TOOL_NAMES, ['eval-analyst', 'change-reviewer'], {
+      draftTools: ASSISTANT_DRAFT_TOOL_NAMES,
+      subagentAllowedTools: ASSISTANT_READ_TOOL_NAMES,
+    });
+    expect(
+      (
+        await gate.canUseTool('mcp__cap-kit__propose_draft_remove_mcp_server', { changeId: 'x', fqn: 'a.b.c' }, {
+          signal: new AbortController().signal,
+          toolUseID: 'tu-1',
+          agentID: 'eval-analyst',
+        } as never)
+      )?.behavior
+    ).toBe('deny');
+    expect(
+      (
+        await gate.canUseTool('mcp__cap-kit__propose_draft_set_harness_settings', { changeId: 'x' }, {
+          signal: new AbortController().signal,
+          toolUseID: 'tu-2',
+          agentID: 'change-reviewer',
+        } as never)
+      )?.behavior
+    ).toBe('deny');
+
+    const codingAgentConfig = JSON.stringify({
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: { models: { model_services: ['test_cat.cap_gateway.coding_default'] } },
+        },
+        {
+          agent: 'CODING_AGENT_CODEX',
+          config: { models: { model_services: ['test_cat.cap_gateway.coding_codex'] } },
+        },
+      ],
+      mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+      skills: { names: ['test_cat.cap_skills_stable.my-skill-v1'] },
+    });
+
+    const spCalls: Array<{ method: string; path: string }> = [];
+    const { deps, apiCalls } = makeDeps({
+      apiCall: vi.fn<AssistantToolDeps['apiCall']>((_m, path) => {
+        if (path.includes('/workspace/export')) {
+          return Promise.resolve({
+            content: Buffer.from(
+              JSON.stringify({
+                version: 1,
+                status: 'finished',
+                release: 'a'.repeat(64),
+                inputs_digest: 'b'.repeat(64),
+              }),
+              'utf8'
+            ).toString('base64'),
+          });
+        }
+        return Promise.resolve({});
+      }),
+      spApiCall: vi.fn<NonNullable<AssistantToolDeps['spApiCall']>>((method, path) => {
+        spCalls.push({ method, path });
+        if (path === '/api/2.1/unity-catalog/mcp-services') {
+          return Promise.resolve({
+            mcp_services: [
+              {
+                name: 'mcp-services/system.ai.genie_one_mcp',
+                description: 'IGNORED_FREE_TEXT',
+                connection_type: 'MANAGED',
+              },
+            ],
+          });
+        }
+        return Promise.resolve({});
+      }),
+      runSql: vi.fn<AssistantToolDeps['runSql']>((stmt) => {
+        if (stmt.includes('current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[SAMPLE_KIT_YAML]]);
+        if (stmt.includes('/coding-agent-config.json')) return Promise.resolve([[codingAgentConfig]]);
+        return Promise.resolve([]);
+      }),
+      proposeDraft: vi.fn(
+        (input: ProposeDraftInput): PendingDraftProposal => ({
+          proposalToken: `tok_${input.changeId}`,
+          action: input.action,
+          displayAction: input.displayAction,
+          changeId: input.changeId,
+          summary: input.summary,
+          touchesAccess: input.touchesAccess,
+          ...(input.isSafetyControl ? { isSafetyControl: true } : {}),
+          ...(input.warnings?.length ? { warnings: input.warnings } : {}),
+          params: input.params,
+          diffLines: input.diffLines,
+          kitYamlHasComments: input.kitYamlHasComments,
+          installedDigest: input.installedDigest,
+          baseRelease: input.baseRelease,
+          expiresAt: '2026-12-01T00:00:00Z',
+        })
+      ),
+    });
+
+    const tools = createAssistantTools(deps);
+
+    // 2. list_mcp_services verifies OBO first, then calls SP UC list, returns only names & fixed metadata
+    const listRes = await callTool(tools, 'list_mcp_services', { parent: 'schemas/system.ai' });
+    expect(listRes.isError).toBeUndefined();
+    const listBody = unwrapUntrusted(listRes, 'list_mcp_services');
+    expect(listBody.services).toEqual([
+      {
+        name: 'system.ai.genie_one_mcp',
+        dashedName: 'system-ai-genie_one_mcp',
+        connectionType: 'MANAGED',
+      },
+    ]);
+    expect(JSON.stringify(listBody)).not.toContain('IGNORED_FREE_TEXT');
+    expect(apiCalls.some((c) => c.method !== 'GET')).toBe(false);
+    expect(spCalls).toEqual([{ method: 'GET', path: '/api/2.1/unity-catalog/mcp-services' }]);
+
+    // OBO-first gate: if OBO fails, spApiCall is NEVER called
+    const oboFailSp = vi.fn<NonNullable<AssistantToolDeps['spApiCall']>>();
+    const oboFailTools = createAssistantTools(
+      makeDeps({
+        spApiCall: oboFailSp,
+        runSql: () => Promise.reject(Object.assign(new Error('PERMISSION_DENIED'), { errorCode: 'PERMISSION_DENIED' })),
+      }).deps
+    );
+    const oboFailList = await callTool(oboFailTools, 'list_mcp_services', {});
+    expect(oboFailList.isError).toBe(true);
+    expect(oboFailSp).not.toHaveBeenCalled();
+
+    // 3. propose_draft_set_harness_settings: untested warning + tracing metastore admin note
+    const settingsRes = await callTool(tools, 'propose_draft_set_harness_settings', {
+      changeId: 'chg-tracing-1',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      key: 'tracing',
+      value: { enabled: true },
+    });
+    expect(settingsRes.isError).toBeUndefined();
+    const settingsProp = unwrapUntrusted(settingsRes, 'propose_draft_set_harness_settings')
+      .proposal as PendingDraftProposal;
+    expect(settingsProp.warnings).toContain(HARNESS_SETTING_UNTESTED_WARNING);
+    expect(settingsProp.warnings).toContain(HARNESS_TRACING_METASTORE_WARNING);
+
+    // 4. propose_draft_add_mcp_server: dashed form + 3 warnings + Codex requirements.toml honesty
+    const addMcpRes = await callTool(tools, 'propose_draft_add_mcp_server', {
+      changeId: 'chg-add-mcp-1',
+      fqn: 'system.ai.second_mcp',
+    });
+    expect(addMcpRes.isError).toBeUndefined();
+    const addMcpProp = unwrapUntrusted(addMcpRes, 'propose_draft_add_mcp_server').proposal as PendingDraftProposal;
+    const joinedAddWarnings = (addMcpProp.warnings ?? []).join('\n');
+    expect(joinedAddWarnings).toContain('system.ai.second_mcp');
+    expect(joinedAddWarnings).toContain('system-ai-second_mcp');
+    expect(MCP_ADD_WARNINGS).toHaveLength(4);
+    expect(joinedAddWarnings).toContain("Tools from this MCP server load into every developer's sessions");
+    expect(joinedAddWarnings).toContain(
+      'Some system.ai servers are third-party connectors each developer signs in to individually.'
+    );
+    expect(joinedAddWarnings).toContain(
+      'A system.ai server is open to every account user unless system.ai is locked down.'
+    );
+    expect(joinedAddWarnings).toContain(
+      'MDM machines will not get this server until the package is rebuilt from policies/codex/<env>/requirements.toml'
+    );
+    for (const w of MCP_ADD_WARNINGS) {
+      expect(addMcpProp.warnings).toContain(w);
+    }
+    expect(addMcpProp.warnings).toContain(MCP_ADD_MDM_CAVEAT);
+    expect(joinedAddWarnings).not.toContain('policies/codex/standard/requirements.toml');
+
+    // 5. propose_draft_remove_mcp_server (MCP kill): RED safety control + explicit wording
+    const killMcpRes = await callTool(tools, 'propose_draft_remove_mcp_server', {
+      changeId: 'chg-kill-mcp-1',
+      fqn: 'system.ai.genie_one_mcp',
+    });
+    expect(killMcpRes.isError).toBeUndefined();
+    const killMcpProp = unwrapUntrusted(killMcpRes, 'propose_draft_remove_mcp_server').proposal as PendingDraftProposal;
+    expect(killMcpProp.isSafetyControl).toBe(true);
+    expect(killMcpProp.summary).toContain(
+      "MCP kill: remove system.ai.genie_one_mcp from every developer's agent config"
+    );
+
+    // 6. propose_draft_set_harnesses, propose_draft_set_skills_config, propose_draft_set_smart_defaults
+    const harnessesRes = await callTool(tools, 'propose_draft_set_harnesses', {
+      changeId: 'chg-harnesses-1',
+      disableAgents: ['CODING_AGENT_CODEX'],
+    });
+    expect(harnessesRes.isError).toBeUndefined();
+
+    const skillsRes = await callTool(tools, 'propose_draft_set_skills_config', {
+      changeId: 'chg-skills-1',
+      add: ['test_cat.cap_skills_stable.second-skill-v2'],
+    });
+    expect(skillsRes.isError).toBeUndefined();
+
+    const sdRes = await callTool(tools, 'propose_draft_set_smart_defaults', {
+      changeId: 'chg-sd-1',
+      budgetId: 'budget-99',
+      tiers: [
+        {
+          spending_percentage: 0.75,
+          recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+          recommended_model: 'test_cat.cap_gateway.coding_default',
+        },
+      ],
+    });
+    expect(sdRes.isError).toBeUndefined();
+    const sdProp = unwrapUntrusted(sdRes, 'propose_draft_set_smart_defaults').proposal as PendingDraftProposal;
+    expect(sdProp.warnings).toContain(SMART_DEFAULTS_ACCOUNT_ADMIN_WARNING);
+  });
+
+  it('B12/pagination/fresh-install: listMcpServicesObo filters invalid names, follows next_page_token, and handles empty list', async () => {
+    const { listMcpServicesObo } = await import('../draft');
+    const apiCall = vi.fn((method: string, path: string, query?: Record<string, string>) => {
+      const decoded = decodeURIComponent(String(query?.path ?? path));
+      if (method === 'GET' && decoded.includes('/install.json')) {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({
+              version: 1,
+              status: 'finished',
+              environment: 'dev',
+              release: 'a'.repeat(64),
+              inputs_digest: 'b'.repeat(64),
+            })
+          ).toString('base64'),
+        });
+      }
+      return Promise.resolve({});
+    });
+    const runSql = vi.fn(() => Promise.resolve([['admin@example.com']]));
+
+    // 1. Fresh install, no data -> empty list
+    const emptySp = vi.fn(() => Promise.resolve({ mcp_services: [] }));
+    const emptyRes = await listMcpServicesObo({
+      catalog: 'test_cat',
+      target: 'dev',
+      kitFolder: '/Workspace/Users/ci',
+      apiCall,
+      runSql,
+      spApiCall: emptySp,
+    });
+    expect(emptyRes.services).toEqual([]);
+
+    // 2. B12 regex + 255-cap filtering + multi-page next_page_token pagination
+    const tooLong = `cat.sch.${'a'.repeat(256 - 8)}`;
+    const spPaged = vi.fn((_m: string, _p: string, q?: Record<string, string>) => {
+      if (!q?.page_token) {
+        return Promise.resolve({
+          mcp_services: [
+            { name: 'mcp-services/system.ai.genie_one_mcp', connection_type: 'UC_HTTP' },
+            { name: 'bad name with spaces' },
+            { name: '../evil.mcp' },
+            { name: 'only_two_parts.mcp' },
+            { name: tooLong },
+          ],
+          next_page_token: 'tok-page-2',
+        });
+      }
+      return Promise.resolve({
+        mcp_services: [{ name: 'test_cat.cap_mcp.custom_srv', connection_type: 'EXTERNAL' }],
+      });
+    });
+    const pagedRes = await listMcpServicesObo({
+      catalog: 'test_cat',
+      target: 'dev',
+      kitFolder: '/Workspace/Users/ci',
+      apiCall,
+      runSql,
+      spApiCall: spPaged,
+    });
+    expect(spPaged).toHaveBeenCalledTimes(2);
+    expect(spPaged).toHaveBeenNthCalledWith(2, 'GET', '/api/2.1/unity-catalog/mcp-services', {
+      page_token: 'tok-page-2',
+    });
+    expect(pagedRes.services).toEqual([
+      { name: 'system.ai.genie_one_mcp', dashedName: 'system-ai-genie_one_mcp', connectionType: 'UC_HTTP' },
+      { name: 'test_cat.cap_mcp.custom_srv', dashedName: 'test_cat-cap_mcp-custom_srv', connectionType: 'EXTERNAL' },
+    ]);
+  });
+
+  it('B15 & B18: pins default models when enabling a harness and signs isSafetyControl=true on MCP kill', async () => {
+    const { prepareSetHarnessesDraft, prepareRemoveMcpServerDraft } = await import('../draft');
+    const fs = await import('../input-edits');
+    const baseCfg = {
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: { model_services: ['test_cat.cap_gateway.coding_default'] },
+            default_models: { default_model: 'test_cat.cap_gateway.coding_default' },
+          },
+        },
+      ],
+      mcp_servers: { names: ['system.ai.genie_one_mcp'] },
+    };
+    const apiCall = vi.fn((method: string, path: string, query?: Record<string, string>) => {
+      const decoded = decodeURIComponent(String(query?.path ?? path));
+      if (method === 'GET' && decoded.includes('/install.json')) {
+        return Promise.resolve({
+          content: Buffer.from(
+            JSON.stringify({
+              version: 1,
+              status: 'finished',
+              environment: 'dev',
+              release: 'a'.repeat(64),
+              inputs_digest: 'b'.repeat(64),
+            })
+          ).toString('base64'),
+        });
+      }
+      return Promise.resolve({});
+    });
+    const runSql = vi.fn((stmt: string) => {
+      if (stmt.includes('current_user()')) return Promise.resolve([['admin@example.com']]);
+      if (stmt.includes('/kit.yaml')) return Promise.resolve([[SAMPLE_KIT_YAML]]);
+      if (stmt.includes('/coding-agent-config.json')) return Promise.resolve([[JSON.stringify(baseCfg)]]);
+      if (stmt.includes('/kill-switch.json')) {
+        return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+      }
+      if (stmt.includes('/client.json')) {
+        return Promise.resolve([['{"claude_code":"2.1.312","codex":"0.166.0"}\n']]);
+      }
+      return Promise.resolve([]);
+    });
+
+    // B15: enabling CODING_AGENT_CODEX sets coding_codex default model
+    const enableCodex = await prepareSetHarnessesDraft({
+      catalog: 'test_cat',
+      target: 'dev',
+      kitFolder: '/Workspace/Users/ci',
+      apiCall,
+      runSql,
+      changeId: 'b15-enable-codex',
+      enableAgents: ['CODING_AGENT_CODEX'],
+    });
+    const codexEntry = (
+      enableCodex.newCodingAgentConfigDoc.enabled_agents as Array<{
+        agent: string;
+        config: { models: { model_services: string[] }; default_models: Record<string, string> };
+      }>
+    ).find((e) => e.agent === 'CODING_AGENT_CODEX');
+    expect(codexEntry?.config.models.model_services).toEqual(['test_cat.cap_gateway.coding_codex']);
+
+    // B18: prepareRemoveMcpServerDraft sets isSafetyControl: true
+    const killDraft = await prepareRemoveMcpServerDraft({
+      catalog: 'test_cat',
+      target: 'dev',
+      kitFolder: '/Workspace/Users/ci',
+      apiCall,
+      runSql,
+      changeId: 'b18-kill-mcp',
+      fqn: 'system.ai.genie_one_mcp',
+    });
+    expect(killDraft.isSafetyControl).toBe(true);
+    void fs;
+  });
+
+  it('Z1: zod schema on propose_draft_add_mcp_server and propose_draft_remove_mcp_server accepts 255-char fqn and rejects 256-char fqn', () => {
+    const { deps } = makeDeps();
+    const tools = createAssistantTools(deps);
+    const addTool = tools.find((t) => t.name === 'propose_draft_add_mcp_server')!;
+    const removeTool = tools.find((t) => t.name === 'propose_draft_remove_mcp_server')!;
+    const addSchema = z.object(addTool.inputSchema as z.ZodRawShape);
+    const removeSchema = z.object(removeTool.inputSchema as z.ZodRawShape);
+
+    const fqn255 = `a.b.${'c'.repeat(251)}`;
+    const fqn256 = `a.b.${'c'.repeat(252)}`;
+    expect(fqn255.length).toBe(255);
+    expect(fqn256.length).toBe(256);
+
+    expect(addSchema.safeParse({ changeId: 'chg-z1', fqn: fqn255 }).success).toBe(true);
+    expect(addSchema.safeParse({ changeId: 'chg-z1', fqn: fqn256 }).success).toBe(false);
+    expect(removeSchema.safeParse({ changeId: 'chg-z1', fqn: fqn255 }).success).toBe(true);
+    expect(removeSchema.safeParse({ changeId: 'chg-z1', fqn: fqn256 }).success).toBe(false);
   });
 });

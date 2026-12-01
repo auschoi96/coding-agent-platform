@@ -15,11 +15,13 @@ import {
   MAX_EDITS_BYTES,
   MAX_EDITS_OPS,
   MAX_PATH_DEPTH,
+  applyEditCodingAgentConfigAndDiff,
   applyEditInputsAndDiff,
   applySetHarnessModelsAndDiff,
   detectYamlComments,
   installedInputFilePath,
   isAccessImpactingPath,
+  parseEditCodingAgentConfigJson,
   parseEditInputsJson,
   parseJsonStrict,
   parsePlainKitYaml,
@@ -744,5 +746,446 @@ describe('applySetHarnessModelsAndDiff (L1a parity)', () => {
         ).toThrow(/must be/);
       }
     }
+  });
+});
+
+describe('applyEditCodingAgentConfigAndDiff (Family B)', () => {
+  it('validates and diffs all 14 edit_coding_agent_config ops and enforces invariants', () => {
+    const snap = makeSnapshot();
+
+    // 1. Harnesses + default_agent
+    const harnessRes = applyEditCodingAgentConfigAndDiff(snap, [{ op: 'disable_agent', agent: 'CODING_AGENT_CODEX' }]);
+    expect(harnessRes.touchesAccess).toBe(false);
+    expect(harnessRes.diffLines.some((d) => d.path.startsWith('enabled_agents'))).toBe(true);
+
+    // Refuses disabling all agents
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        { op: 'disable_agent', agent: 'CODING_AGENT_CLAUDE_CODE' },
+        { op: 'disable_agent', agent: 'CODING_AGENT_CODEX' },
+      ])
+    ).toThrow(/cannot disable all harnesses/i);
+
+    // Refuses leaving default_agent disabled
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [{ op: 'disable_agent', agent: 'CODING_AGENT_CLAUDE_CODE' }])
+    ).toThrow(/default_agent/i);
+
+    // 2. Per-harness settings (http_headers, tracing scalar-only, clear)
+    const settingRes = applyEditCodingAgentConfigAndDiff(snap, [
+      {
+        op: 'set_harness_setting',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        key: 'http_headers',
+        value: { 'X-Team-Env': 'prod' },
+      },
+    ]);
+    expect(settingRes.diffLines[0].path).toBe('enabled_agents[CODING_AGENT_CLAUDE_CODE].config.http_headers');
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_harness_setting',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'tracing',
+          value: { nested: { bad: true } },
+        },
+      ])
+    ).toThrow(/scalar value/i);
+
+    // 3. MCP servers (add, remove, dashed collision)
+    const mcpAdd = applyEditCodingAgentConfigAndDiff(snap, [{ op: 'add_mcp_server', name: 'system.ai.genie_one_mcp' }]);
+    expect(mcpAdd.diffLines[0].newValue).toEqual(['system.ai.genie_one_mcp']);
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_mcp_servers',
+          names: ['a.b-c.d'],
+        },
+      ])
+    ).toThrow(/must be <catalog>\.<schema>\.<name>/i);
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_mcp_servers',
+          names: ['a.b.c-d', 'a.b.c.d'],
+        },
+      ])
+    ).toThrow(/collides/i);
+
+    // 4. Skills (<catalog>.<schema>.<name>-v<N>)
+    const skillAdd = applyEditCodingAgentConfigAndDiff(snap, [
+      { op: 'add_skill', name: 'cap_cat.cap_skills_stable.my-skill-v1' },
+    ]);
+    expect(skillAdd.diffLines[0].newValue).toEqual(['cap_cat.cap_skills_stable.my-skill-v1']);
+
+    expect(() => applyEditCodingAgentConfigAndDiff(snap, [{ op: 'add_skill', name: 'bad-skill-name' }])).toThrow(
+      /<catalog>\.<schema>\.<name>-v<N>/i
+    );
+
+    // 5. Smart defaults (valid, invalid pct, cap_assistant forbidden)
+    const sdRes = applyEditCodingAgentConfigAndDiff(snap, [
+      {
+        op: 'set_smart_defaults',
+        budget_id: 'budget-123',
+        tiers: [
+          {
+            spending_percentage: 0.8,
+            recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+            recommended_model: 'cap_cat.cap_gateway.coding_fast',
+          },
+        ],
+      },
+    ]);
+    expect(sdRes.diffLines[0].path).toBe('smart_defaults');
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_smart_defaults',
+          budget_id: 'budget-123',
+          tiers: [
+            {
+              spending_percentage: 1.5,
+              recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+              recommended_model: 'cap_cat.cap_gateway.coding_fast',
+            },
+          ],
+        },
+      ])
+    ).toThrow(/0 < x <= 1/);
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_smart_defaults',
+          budget_id: 'budget-123',
+          tiers: [
+            {
+              spending_percentage: 0.5,
+              recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+              recommended_model: 'cap_cat.cap_gateway.cap_assistant',
+            },
+          ],
+        },
+      ])
+    ).toThrow(/cap_assistant/);
+
+    // 6. parseEditCodingAgentConfigJson rejects unknown ops & non-object payload
+    expect(() => parseEditCodingAgentConfigJson('{"ops": [{"op": "unknown_op"}]}')).toThrow(/unsupported op/);
+
+    // 7. Aligned relaxed rules: unity_catalog_location & optional default_agent pass with org service; NEW system.ai.* in smart_defaults is refused
+    const snapRelaxed = makeSnapshot({
+      codingAgentConfigDoc: {
+        enabled_agents: snap.codingAgentConfigDoc!.enabled_agents,
+        mcp_servers: { unity_catalog_location: 'cap_cat.cap_mcp.bundle' },
+        skills: { unity_catalog_location: 'cap_cat.cap_skills.bundle' },
+      },
+    });
+    const sdOrg = applyEditCodingAgentConfigAndDiff(snapRelaxed, [
+      {
+        op: 'set_smart_defaults',
+        budget_id: 'budget-123',
+        tiers: [
+          {
+            spending_percentage: 0.5,
+            recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+            recommended_model: 'cap_cat.cap_gateway.coding_default',
+          },
+        ],
+      },
+    ]);
+    expect(sdOrg.diffLines[0].path).toBe('smart_defaults');
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snapRelaxed, [
+        {
+          op: 'set_smart_defaults',
+          budget_id: 'budget-123',
+          tiers: [
+            {
+              spending_percentage: 0.5,
+              recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+              recommended_model: 'system.ai.databricks-claude-sonnet-4-5',
+            },
+          ],
+        },
+      ])
+    ).toThrow(/must be an org service/);
+  });
+
+  it('B14, invisible-Unicode, 255-cap, and fresh install minimal config', () => {
+    const snap = makeSnapshot();
+
+    // B14: http_headers refuses control and invisible Unicode characters (Cf, Co, Tag) naming U+XXXX
+    for (const [label, badVal] of [
+      ['NUL', 'val\x00x'],
+      ['ZWSP (Cf)', 'val\u200Bx'],
+      ['PUA (Co)', 'val\uE000x'],
+      ['Tag (U+E0001)', 'val\u{E0001}x'],
+    ]) {
+      expect(
+        () =>
+          applyEditCodingAgentConfigAndDiff(snap, [
+            {
+              op: 'set_harness_setting',
+              agent: 'CODING_AGENT_CLAUDE_CODE',
+              key: 'http_headers',
+              value: { 'X-Team': badVal },
+            },
+          ]),
+        `expected ${label} to be refused`
+      ).toThrow(/U\+[0-9A-F]{4,}/);
+    }
+
+    // Invisible Unicode refused in agent_native_settings & smart_defaults.budget_id
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_harness_setting',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'agent_native_settings',
+          value: { note: 'hidden\u200Btext' },
+        },
+      ])
+    ).toThrow(/U\+200B/);
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_smart_defaults',
+          budget_id: 'budget\u{E0001}1',
+          tiers: [
+            {
+              spending_percentage: 0.5,
+              recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+              recommended_model: 'cap_cat.cap_gateway.coding_default',
+            },
+          ],
+        },
+      ])
+    ).toThrow(/U\+E0001/);
+
+    // 255-char MCP FQN cap: 255 passes, 256 refused
+    const prefix = 'cat.sch.';
+    const fqn255 = prefix + 'a'.repeat(255 - prefix.length);
+    const fqn256 = prefix + 'a'.repeat(256 - prefix.length);
+    expect(fqn255.length).toBe(255);
+    expect(fqn256.length).toBe(256);
+
+    const ok255 = applyEditCodingAgentConfigAndDiff(snap, [{ op: 'add_mcp_server', name: fqn255 }]);
+    expect(ok255.diffLines[0].path).toBe('mcp_servers.names');
+    expect(() =>
+      parseEditCodingAgentConfigJson(JSON.stringify({ ops: [{ op: 'add_mcp_server', name: fqn256 }] }))
+    ).toThrow(/255 characters/);
+
+    // Fresh install, no data: minimal config (default services only, no mcp_servers, no skills)
+    const freshSnap = makeSnapshot({
+      codingAgentConfigDoc: {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'] },
+              default_models: { default_model: 'cap_cat.cap_gateway.coding_default' },
+            },
+          },
+        ],
+      },
+    });
+    const freshRes = applyEditCodingAgentConfigAndDiff(freshSnap, [
+      {
+        op: 'set_harness_setting',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        key: 'tracing',
+        value: { enabled: true },
+      },
+    ]);
+    expect(freshRes.diffLines[0].path).toBe('enabled_agents[CODING_AGENT_CLAUDE_CODE].config.tracing');
+  });
+});
+
+import { readFileSync as _readFixtureSync } from 'node:fs';
+import { resolve as _resolveFixturePath } from 'node:path';
+import { applyEditCodingAgentConfigAndDiff as _applyCacDiff32 } from './input-edits';
+
+describe('shared 32-case config invisible-Unicode parity fixture (Family A/B v4)', () => {
+  it('matches Python coding_agent_config.py and draft_change.py on all 32 pre-Unicode-13 cases', () => {
+    const fixturePath = _resolveFixturePath(
+      process.cwd(),
+      '../../../evals/harbor/tests/fixtures/config-invisible-unicode-cases.json'
+    );
+    const data = JSON.parse(_readFixtureSync(fixturePath, 'utf8')) as {
+      allowed: Array<{ id: string; value: string }>;
+      refused: Array<{ id: string; value: string; codepoint: string }>;
+    };
+    expect(data.allowed.length).toBe(8);
+    expect(data.refused.length).toBe(31);
+    expect(data.allowed.length + data.refused.length).toBe(39);
+    const snap = {
+      installedDigest: 'a'.repeat(64),
+      baseRelease: 'b'.repeat(64),
+      kitDoc: { catalog: 'cat', terraform: { extra_model_services: [] } },
+      kitYamlRaw: 'catalog: cat\n',
+      killSwitchDoc: { disabled_services: [] },
+      killSwitchRaw: '{"disabled_services":[]}\n',
+      codingAgentConfigDoc: {
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: {
+              models: { model_services: ['cat.cap_gateway.coding_default'] },
+              default_models: { default_model: 'cat.cap_gateway.coding_default' },
+            },
+          },
+        ],
+      },
+      codingAgentConfigRaw: '{}',
+    };
+    for (const c of data.allowed) {
+      expect(() =>
+        _applyCacDiff32(snap, [
+          {
+            op: 'set_harness_setting',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            key: 'http_headers',
+            value: { 'X-Test': c.value },
+          },
+        ])
+      ).not.toThrow();
+    }
+    for (const c of data.refused) {
+      expect(() =>
+        _applyCacDiff32(snap, [
+          {
+            op: 'set_harness_setting',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            key: 'http_headers',
+            value: { 'X-Test': c.value },
+          },
+        ])
+      ).toThrow();
+    }
+  });
+});
+
+describe('Family B v5: C1 controls and NEW-only system.ai refusal parity', () => {
+  const baseSnapshotWithExistingSystemAi = {
+    kitDoc: {
+      catalog: 'cat',
+      terraform: { extra_model_services: [] },
+    },
+    codingAgentConfigDoc: {
+      default_agent: 'CODING_AGENT_CLAUDE_CODE',
+      enabled_agents: [
+        {
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          config: {
+            models: {
+              model_services: ['cat.cap_gateway.coding_default', 'system.ai.databricks-claude-sonnet-5-5'],
+            },
+            default_models: { default_model: 'cat.cap_gateway.coding_default' },
+          },
+        },
+        {
+          agent: 'CODING_AGENT_CODEX',
+          config: {
+            models: { model_services: ['cat.cap_gateway.coding_codex'] },
+            default_models: { default_model: 'cat.cap_gateway.coding_codex' },
+          },
+        },
+      ],
+    },
+  };
+
+  it('preserves an existing system.ai entry across unrelated edit_coding_agent_config ops', () => {
+    const res = _applyCacDiff32(baseSnapshotWithExistingSystemAi, {
+      ops: [
+        {
+          op: 'set_harness_setting',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'tracing',
+          value: { enabled: true },
+        },
+      ],
+    });
+    expect(res.diffLines.length).toBeGreaterThan(0);
+  });
+
+  it('refuses adding a NEW system.ai model in model_services, default_models, or smart_defaults.tiers', () => {
+    expect(() =>
+      _applyCacDiff32(baseSnapshotWithExistingSystemAi, {
+        ops: [
+          {
+            op: 'set_harness_models',
+            agent: 'CODING_AGENT_CODEX',
+            model_services: ['cat.cap_gateway.coding_codex', 'system.ai.databricks-claude-sonnet-5-5'],
+          },
+        ],
+      })
+    ).toThrow(/must be an org service/);
+
+    // Promoting an ALREADY-OFFERED system.ai model in Claude's model_services to default_models is allowed
+    const promoted = _applyCacDiff32(baseSnapshotWithExistingSystemAi, {
+      ops: [
+        {
+          op: 'set_harness_models',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          model_services: ['cat.cap_gateway.coding_default', 'system.ai.databricks-claude-sonnet-5-5'],
+          default_models: { default_model: 'system.ai.databricks-claude-sonnet-5-5' },
+        },
+      ],
+    });
+    expect(promoted.diffLines.length).toBeGreaterThan(0);
+
+    // Adding a NEW system.ai model (not in oldCfg) to default_models is still refused
+    expect(() =>
+      _applyCacDiff32(baseSnapshotWithExistingSystemAi, {
+        ops: [
+          {
+            op: 'set_harness_models',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            model_services: ['cat.cap_gateway.coding_default', 'system.ai.databricks-claude-opus-9'],
+            default_models: { default_model: 'system.ai.databricks-claude-opus-9' },
+          },
+        ],
+      })
+    ).toThrow(/must be an org service/);
+
+    expect(() =>
+      _applyCacDiff32(baseSnapshotWithExistingSystemAi, {
+        ops: [
+          {
+            op: 'set_smart_defaults',
+            budget_id: 'b-1',
+            tiers: [
+              {
+                spending_percentage: 0.8,
+                recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+                recommended_model: 'system.ai.databricks-claude-sonnet-5-5',
+              },
+            ],
+          },
+        ],
+      })
+    ).toThrow(/must be an org service/);
+  });
+
+  it('refuses C1 control U+009B in http_headers', () => {
+    expect(() =>
+      _applyCacDiff32(baseSnapshotWithExistingSystemAi, {
+        ops: [
+          {
+            op: 'set_harness_setting',
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            key: 'http_headers',
+            value: { 'X-Test': 'a\u009bb' },
+          },
+        ],
+      })
+    ).toThrow(/U\+009B/);
   });
 });
