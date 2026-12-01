@@ -332,16 +332,18 @@ function unwrapUntrusted(res: ToolResult, expectedSource: string): Record<string
 }
 
 describe('PR-8 Assistant Tools Catalog & Subagents', () => {
-  it('registers exact 18 tools (11 read + 7 draft) and zero forbidden or unimplemented tools', () => {
+  it('registers exact 19 tools (12 read + 7 draft) and zero forbidden or unimplemented tools', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
 
     expect(prefixedNames).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);
-    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(11);
+    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(12);
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_release_status');
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__check_viewer_readiness');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(7);
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_release_status');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__check_viewer_readiness');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_inputs');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_kill_model_service');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_restore_model_service');
@@ -1728,5 +1730,18 @@ describe('Release L2 get_release_status (read-only upgrade guide)', () => {
     expect(missingBody.volumeReadable).toBe(false);
     expect(missingBody.newestUploadedZip).toBeNull();
     expect(missingBody.newestStoredRelease).toBeNull();
+  });
+
+  it('check_viewer_readiness runs read-only via OBO deps and wraps output in <untrusted_data>', async () => {
+    const { deps, apiCalls } = makeDeps();
+    const res = await callTool(createAssistantTools(deps), 'check_viewer_readiness', {
+      principal: 'alice@example.com',
+    });
+    expect(res.isError).toBeUndefined();
+    const body = unwrapUntrusted(res, 'check_viewer_readiness');
+    expect(body.principal).toBe('alice@example.com');
+    expect(Array.isArray(body.checks)).toBe(true);
+    expect((body.checks as unknown[]).length).toBe(4);
+    expect(apiCalls.every((c) => c.method === 'GET')).toBe(true);
   });
 });

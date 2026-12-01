@@ -787,6 +787,9 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       defaultModels: { default_model: `${TEST_CATALOG}.cap_gateway.coding_fast` },
       note: 'Schema contract check',
     },
+    check_viewer_readiness: {
+      principal: 'alice@example.com',
+    },
   };
 
   expect(tools.map((t) => `mcp__cap-kit__${t.name}`)).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);

@@ -4,6 +4,9 @@ export type {
   ContextView,
   ServicesResponse,
   ServiceView,
+  ViewerReadinessCheck,
+  ViewerReadinessCheckStatus,
+  ViewerReadinessResponse,
 } from '../../../shared/cc-types';
 export type {
   ApprovalView,

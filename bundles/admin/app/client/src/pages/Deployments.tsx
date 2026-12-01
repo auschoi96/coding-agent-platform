@@ -1,10 +1,25 @@
+import { useState, type FormEvent } from 'react';
 import { Link } from 'react-router';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@databricks/appkit-ui/react';
-import { Package, ShieldCheck } from 'lucide-react';
+import {
+  Button,
+  Input,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@databricks/appkit-ui/react';
+import { Package, ShieldCheck, UserCheck } from 'lucide-react';
 import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
 import { useCatalogParams, useJson } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
-import type { BundleRow, WorkspaceStatusResponse } from '@/lib/types';
+import type {
+  BundleRow,
+  ViewerReadinessCheckStatus,
+  ViewerReadinessResponse,
+  WorkspaceStatusResponse,
+} from '@/lib/types';
 import { ago, ciEventLabel, conclusionTone, planCounts, sha, utc, type Tone } from '@/lib/format';
 
 const commitUrl = (b: BundleRow) =>
@@ -265,6 +280,120 @@ function CiRuns({ workspaceMode }: { workspaceMode: boolean }) {
   );
 }
 
+function checkTone(status: ViewerReadinessCheckStatus): Tone {
+  if (status === 'granted') return 'good';
+  if (status === 'missing') return 'bad';
+  return 'warn';
+}
+
+function ViewerReadinessPanel() {
+  const [principal, setPrincipal] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [nextAction, setNextAction] = useState<string | null>(null);
+  const [result, setResult] = useState<ViewerReadinessResponse | null>(null);
+
+  const onCheck = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = principal.trim();
+    if (!trimmed) return;
+    setLoading(true);
+    setError(null);
+    setNextAction(null);
+    try {
+      const res = await fetch(`/api/cc/viewer-readiness?principal=${encodeURIComponent(trimmed)}`);
+      const body = (await res.json()) as ViewerReadinessResponse & { error?: string; nextAction?: string };
+      if (!res.ok) {
+        setResult(null);
+        setError(body.error ?? `HTTP ${res.status}`);
+        setNextAction(body.nextAction ?? null);
+        return;
+      }
+      setResult(body);
+    } catch (err) {
+      setResult(null);
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const overallTone: Tone = !result
+    ? 'neutral'
+    : result.ready === true
+      ? 'good'
+      : result.ready === false
+        ? 'bad'
+        : 'warn';
+
+  return (
+    <Panel
+      title="Check viewer access"
+      description="Read-only check for whether a non-workspace-admin user or group can open the Command Center (app, warehouse, kit_folder, and obs_readers)."
+      source="GET /api/cc/viewer-readiness (read-only OBO check; never modifies permissions)"
+      icon={<UserCheck />}
+      iconTone={overallTone}
+    >
+      <div className="space-y-3">
+        <form
+          onSubmit={(e) => {
+            void onCheck(e);
+          }}
+          className="flex flex-wrap items-center gap-2"
+        >
+          <Input
+            type="text"
+            value={principal}
+            onChange={(e) => setPrincipal(e.target.value)}
+            placeholder="User email or group name (e.g. alice@example.com or cap-viewers)"
+            className="max-w-md text-xs"
+            aria-label="Viewer user email or group name"
+          />
+          <Button type="submit" size="sm" variant="outline" disabled={loading || !principal.trim()}>
+            {loading ? 'Checking…' : 'Check viewer access'}
+          </Button>
+        </form>
+
+        {error && <Failed error={error} nextAction={nextAction} />}
+
+        {result && (
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-foreground font-mono">{result.principal}</span>
+              <StatusBadge tone={overallTone}>
+                {result.ready === true ? 'Ready' : result.ready === false ? 'Missing grants' : 'Partially verified'}
+              </StatusBadge>
+            </div>
+
+            {result.homeFolderWarning && result.homeFolderWarningMessage && (
+              <div className="rounded-md border border-warning/40 bg-warning/15 px-3 py-2 text-xs text-warning-foreground">
+                {result.homeFolderWarningMessage}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              {result.checks.map((c) => (
+                <div key={c.id} className="rounded-md border border-border/70 bg-muted/25 px-3 py-2 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-foreground">{c.label}</span>
+                    <StatusBadge tone={checkTone(c.status)}>{c.status}</StatusBadge>
+                  </div>
+                  <div className="text-xs text-muted-foreground break-words">{c.detail}</div>
+                  {c.exactRemediation && (
+                    <div className="text-[11px] font-mono text-muted-foreground break-words pt-0.5">
+                      {c.exactRemediation}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </Panel>
+  );
+}
+
 export function DeploymentsPage() {
   const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
   return (
@@ -274,6 +403,7 @@ export function DeploymentsPage() {
         description="Live workspace install record, bundle deployment state in the kit folder, and recent CI plan and deploy runs."
       />
       <WorkspaceInstall ws={ws} />
+      <ViewerReadinessPanel />
       <Bundles />
       <CiRuns workspaceMode={ws.data?.mode === 'workspace'} />
     </div>

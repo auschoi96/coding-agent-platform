@@ -274,6 +274,7 @@ export function buildAssistantSystemPrompt(env: KitEnv): string {
     '- Upgrade guide (read-only): when asked about upgrading or checking releases, call `get_release_status` and present its checklist and links. ' +
       `${ADMIN_UPGRADE_RIGHTS_SENTENCE} ` +
       "The assistant cannot and will not build, download, upload, or import releases or run anything with admin rights; upgrades require a workspace admin running the bootstrap notebook (`mode = upgrade`), and the admin must always compare and trust only the release page's anchor, never only what is shown here or in the volume.",
+    '- Viewer readiness (read-only): when an admin asks "can `<user/group>` open the Command Center?" or "why can\'t `<user>` view cap-admin?", call `check_viewer_readiness` with the principal and report which of the four checks (app CAN_USE, warehouse CAN_USE, kit_folder CAN_READ, terraform.obs_readers) are granted, missing, or unverified, plus any home-folder recursion warning and exact remediation steps.',
     '- Be concise, accurate, and cite exact change IDs, run IDs, and verdicts.',
   ].join('\n');
 }

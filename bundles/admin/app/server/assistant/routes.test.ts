@@ -1686,6 +1686,13 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     expect(prompt).toContain('mode = upgrade');
     expect(prompt).toMatch(/trust only the release page's anchor/i);
   });
+
+  it('buildAssistantSystemPrompt includes check_viewer_readiness instructions for viewer access questions', () => {
+    const prompt = buildAssistantSystemPrompt(ENV);
+    expect(prompt).toContain('check_viewer_readiness');
+    expect(prompt).toContain('cap-admin');
+    expect(prompt).toContain('home-folder');
+  });
 });
 
 describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC primary destination -> cost unknown)', () => {
@@ -2003,5 +2010,16 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
       body: { message: 'hi' },
     });
     expect(badRes.status).toBe(500);
+  });
+
+  it('includes check_viewer_readiness guidance in buildAssistantSystemPrompt', () => {
+    const prompt = buildAssistantSystemPrompt({
+      catalog: 'test_cat',
+      kitFolder: '/Workspace/Users/admin/kit',
+      target: 'prod',
+      probeAppId: '',
+      workspaceUrl: '',
+    });
+    expect(prompt).toContain('check_viewer_readiness');
   });
 });

@@ -41,6 +41,7 @@ import {
   type SqlRunner,
 } from '../install-record';
 import { errorMessage, kitServiceNames, summarizeService, trimConfig } from '../kit';
+import { checkViewerReadiness } from '../viewer-readiness';
 import type { AssistantDraftAction, InputEditDiffLine, PendingDraftProposal } from '../../shared/assistant-types';
 import type { StageCard } from '../../shared/change-types';
 import { summarizePlanCard } from '../../shared/plain-card';
@@ -64,6 +65,7 @@ export const ASSISTANT_READ_TOOL_NAMES = [
   'mcp__cap-kit__get_models_and_access',
   'mcp__cap-kit__get_gateway_health',
   'mcp__cap-kit__list_sessions_summary',
+  'mcp__cap-kit__check_viewer_readiness',
 ] as const;
 
 export const ASSISTANT_DRAFT_TOOL_NAMES = [
@@ -1003,6 +1005,33 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: readOnly }
   );
 
+  const checkViewerReadinessTool = tool(
+    'check_viewer_readiness',
+    'Read-only check of whether a user or group can open the Command Center (cap-admin app CAN_USE, cap-evals SQL warehouse CAN_USE, kit_folder CAN_READ with home-folder recursion warning, and kit.yaml terraform.obs_readers). Never mutates any ACL or grant.',
+    {
+      principal: z.string().min(1).max(256),
+    },
+    async ({ principal }) => {
+      try {
+        assertCatalog(deps.catalog);
+        const report = await checkViewerReadiness({
+          principal,
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          warehouse: deps.warehouse,
+          apiCall: deps.apiCall,
+          spApiCall: deps.spApiCall,
+          runSql: deps.runSql,
+        });
+        return toolOk(wrap, 'check_viewer_readiness', report);
+      } catch (e) {
+        return toolErr(wrap, 'check_viewer_readiness', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
   const proposeDraftAdopt = tool(
     'propose_draft_adopt',
     'Propose drafting a benchmark adoption change set (requires human click-to-confirm; never runs cap-draft-change directly).',
@@ -1454,6 +1483,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     getModelsAndAccess,
     getGatewayHealth,
     listSessionsSummary,
+    checkViewerReadinessTool,
     proposeDraftAdopt,
     proposeDraftPromoteBaseline,
     proposeDraftEditInputs,
