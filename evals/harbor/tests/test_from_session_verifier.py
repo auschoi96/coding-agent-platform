@@ -38,8 +38,11 @@ def _load_prove_module():
 
 
 def _gnu_coreutils() -> bool:
-    stat_out = subprocess.run(["stat", "--version"], capture_output=True, text=True)
-    sha_out = subprocess.run(["sha256sum", "--version"], capture_output=True, text=True)
+    try:
+        stat_out = subprocess.run(["stat", "--version"], capture_output=True, text=True)
+        sha_out = subprocess.run(["sha256sum", "--version"], capture_output=True, text=True)
+    except OSError:
+        return False
     return stat_out.returncode == 0 and "GNU" in stat_out.stdout and sha_out.returncode == 0
 
 
