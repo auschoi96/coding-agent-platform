@@ -1,6 +1,7 @@
 import {
   Alert,
   AlertDescription,
+  Badge,
   Table,
   TableBody,
   TableCell,
@@ -9,7 +10,7 @@ import {
   TableRow,
 } from '@databricks/appkit-ui/react';
 import { Activity, AlertTriangle, Info, Users } from 'lucide-react';
-import { DataState, KpiCard, PageHeader, Panel } from '@/components/ui';
+import { DataState, KpiCard, Nothing, PageHeader, Panel } from '@/components/ui';
 import { useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import { ago, count, utc } from '@/lib/format';
@@ -20,12 +21,23 @@ const who = (requesterType: string) => (requesterType === 'USER' ? 'developers' 
 export function FleetPage() {
   const params = useCatalogParams();
   const versions = useSwrAnalyticsQuery('harness_versions', params);
+  const fastSessions = useSwrAnalyticsQuery('fleet_sessions_fast', params);
   const sessions = useSwrAnalyticsQuery('sessions_7d', params);
+
+  const traceRows = sessions.data;
+  const fastRows = fastSessions.data;
+  const hasTraceData = traceRows !== null;
+  const hasFastData = fastRows !== null;
+  const traceFailedWithFast = Boolean(sessions.error) && hasFastData;
 
   const devPrincipals = versions.data
     ? versions.data.filter((r) => r.requester_type === 'USER').reduce((sum, r) => sum + Number(r.principals ?? 0), 0)
     : null;
-  const totalSessions = sessions.data ? sessions.data.reduce((sum, r) => sum + Number(r.sessions ?? 0), 0) : null;
+  const totalSessions = traceRows
+    ? traceRows.reduce((sum, r) => sum + Number(r.sessions ?? 0), 0)
+    : fastRows
+      ? fastRows.reduce((sum, r) => sum + Number(r.sessions ?? 0), 0)
+      : null;
   const flaggedSessions = sessions.data
     ? sessions.data.reduce(
         (sum, r) =>
@@ -37,6 +49,33 @@ export function FleetPage() {
         0
       )
     : null;
+
+  const sessionsKpiLoading = !hasTraceData && !hasFastData && (fastSessions.loading || sessions.loading);
+  const sessionsKpiWarming = !hasTraceData && !hasFastData && (fastSessions.warming || sessions.warming);
+  const sessionsKpiSub = sessionsKpiWarming
+    ? 'Warming the SQL warehouse…'
+    : !hasTraceData && hasFastData && sessions.loading
+      ? 'Provisional gateway count; trace session details loading…'
+      : traceFailedWithFast
+        ? 'Provisional gateway count (trace details unavailable)'
+        : 'All developers and kit service principals';
+
+  const flagsKpiSub =
+    !hasTraceData && sessions.warming
+      ? 'Warming the SQL warehouse…'
+      : !hasTraceData && sessions.loading
+        ? 'Loading trace flags…'
+        : sessions.error
+          ? 'Trace flags unavailable'
+          : 'Looped, credential-touch, tool or model error flags';
+
+  const sessionsSource = hasTraceData
+    ? 'cap_obs.agent_sessions (from the unified trace table joined to gateway usage)'
+    : hasFastData
+      ? traceFailedWithFast
+        ? 'cap_obs.gateway_requests (provisional; trace flags unavailable)'
+        : 'cap_obs.gateway_requests (provisional; trace flags loading)'
+      : 'cap_obs.agent_sessions (from the unified trace table joined to gateway usage)';
 
   return (
     <div className="space-y-5">
@@ -57,18 +96,37 @@ export function FleetPage() {
         />
         <KpiCard
           label="Agent sessions (7d)"
-          value={sessions.loading ? '…' : count(totalSessions)}
-          sub={sessions.warming ? 'Warming the SQL warehouse…' : 'All developers and kit service principals'}
+          value={sessionsKpiLoading ? '…' : count(totalSessions)}
+          sub={sessionsKpiSub}
           icon={<Activity />}
           iconTone="good"
-          source="cap_obs.agent_sessions"
-          asOf={sessions.asOf}
-          refreshing={sessions.refreshing}
+          source={
+            hasTraceData
+              ? 'cap_obs.agent_sessions'
+              : hasFastData
+                ? 'cap_obs.gateway_requests'
+                : 'cap_obs.agent_sessions'
+          }
+          asOf={hasTraceData ? sessions.asOf : hasFastData ? fastSessions.asOf : sessions.asOf}
+          refreshing={
+            hasTraceData
+              ? sessions.refreshing
+              : hasFastData
+                ? fastSessions.refreshing || sessions.loading
+                : sessions.refreshing
+          }
         />
         <KpiCard
           label="Session flags (7d)"
-          value={sessions.loading ? '…' : count(flaggedSessions)}
-          sub={sessions.warming ? 'Warming the SQL warehouse…' : 'Looped, credential-touch, tool or model error flags'}
+          value={!hasTraceData && sessions.loading ? '…' : count(flaggedSessions)}
+          badge={
+            !hasTraceData && hasFastData && sessions.loading ? (
+              <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
+                Loading trace flags…
+              </Badge>
+            ) : undefined
+          }
+          sub={flagsKpiSub}
           icon={<AlertTriangle />}
           iconTone={flaggedSessions && flaggedSessions > 0 ? 'warn' : 'good'}
           source="cap_obs.agent_sessions"
@@ -126,48 +184,106 @@ export function FleetPage() {
       <Panel
         title="Agent sessions per day, last 7 days"
         description="Flags only, never message text: looping, touching credentials, tool and model errors"
-        source="cap_obs.agent_sessions (from the unified trace table joined to gateway usage)"
-        asOf={sessions.asOf}
-        refreshing={sessions.refreshing}
+        source={sessionsSource}
+        asOf={hasTraceData ? sessions.asOf : hasFastData ? fastSessions.asOf : sessions.asOf}
+        refreshing={
+          hasTraceData
+            ? sessions.refreshing
+            : hasFastData
+              ? fastSessions.refreshing || sessions.loading
+              : sessions.refreshing
+        }
         flush
       >
-        <DataState
-          data={sessions.data}
-          loading={sessions.loading}
-          warming={sessions.warming}
-          loadingMessage="Reading 7 days of sessions. The first load can take up to 30 seconds."
-          error={sessions.error}
-          empty={PAGE_PLAIN_COPY.fleet.sessionsEmptyState}
-        >
-          {(rows) => (
-            <Table>
-              <TableHeader>
-                <TableRow className="bg-muted/35 hover:bg-muted/35">
-                  <TableHead className="pl-4">Day</TableHead>
-                  <TableHead>Who</TableHead>
-                  <TableHead className="text-right">Sessions</TableHead>
-                  <TableHead className="text-right">Looped</TableHead>
-                  <TableHead className="text-right">Touched credentials</TableHead>
-                  <TableHead className="text-right">Tool errors</TableHead>
-                  <TableHead className="pr-4 text-right">Model errors</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((r) => (
-                  <TableRow key={`${r.session_date}-${r.requester_type}`}>
-                    <TableCell className="pl-4 font-mono text-xs">{r.session_date}</TableCell>
-                    <TableCell className="text-muted-foreground">{who(r.requester_type)}</TableCell>
-                    <TableCell className="text-right font-medium tabular-nums">{count(r.sessions)}</TableCell>
-                    <TableCell className="text-right tabular-nums">{count(r.looped)}</TableCell>
-                    <TableCell className="text-right tabular-nums">{count(r.touched_credentials)}</TableCell>
-                    <TableCell className="text-right tabular-nums">{count(r.tool_errors)}</TableCell>
-                    <TableCell className="pr-4 text-right tabular-nums">{count(r.model_errors)}</TableCell>
+        {!hasTraceData && fastRows ? (
+          <>
+            {traceFailedWithFast && (
+              <Alert className="mx-4 mt-3 bg-muted/35 border-border/70">
+                <AlertTriangle className="size-4 text-warning-foreground" />
+                <AlertDescription className="text-xs text-muted-foreground">
+                  Trace flags couldn&apos;t load ({sessions.error}). Showing gateway session counts.
+                </AlertDescription>
+              </Alert>
+            )}
+            {fastRows.length === 0 ? (
+              <Nothing title={PAGE_PLAIN_COPY.fleet.sessionsEmptyState} />
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow className="bg-muted/35 hover:bg-muted/35">
+                    <TableHead className="pl-4">Day</TableHead>
+                    <TableHead>Who</TableHead>
+                    <TableHead className="text-right">Sessions</TableHead>
+                    <TableHead className="text-right">Looped</TableHead>
+                    <TableHead className="text-right">Touched credentials</TableHead>
+                    <TableHead className="text-right">Tool errors</TableHead>
+                    <TableHead className="pr-4 text-right">Model errors</TableHead>
                   </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          )}
-        </DataState>
+                </TableHeader>
+                <TableBody>
+                  {fastRows.map((r) => {
+                    const flagCell = sessions.error ? (
+                      '—'
+                    ) : (
+                      <Badge variant="outline" className="text-[10px] font-normal text-muted-foreground">
+                        Loading trace flags…
+                      </Badge>
+                    );
+                    return (
+                      <TableRow key={`${r.session_date}-${r.requester_type}`}>
+                        <TableCell className="pl-4 font-mono text-xs">{r.session_date}</TableCell>
+                        <TableCell className="text-muted-foreground">{who(r.requester_type)}</TableCell>
+                        <TableCell className="text-right font-medium tabular-nums">{count(r.sessions)}</TableCell>
+                        <TableCell className="text-right tabular-nums text-muted-foreground">{flagCell}</TableCell>
+                        <TableCell className="text-right tabular-nums text-muted-foreground">{flagCell}</TableCell>
+                        <TableCell className="text-right tabular-nums text-muted-foreground">{flagCell}</TableCell>
+                        <TableCell className="pr-4 text-right tabular-nums">{count(r.model_errors)}</TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            )}
+          </>
+        ) : (
+          <DataState
+            data={sessions.data}
+            loading={sessions.loading || fastSessions.loading}
+            warming={sessions.warming || fastSessions.warming}
+            loadingMessage="Reading 7 days of sessions. The first load can take up to 30 seconds."
+            error={sessions.error && fastSessions.error ? sessions.error : null}
+            empty={PAGE_PLAIN_COPY.fleet.sessionsEmptyState}
+          >
+            {(rows) => (
+              <Table>
+                <TableHeader>
+                  <TableRow className="bg-muted/35 hover:bg-muted/35">
+                    <TableHead className="pl-4">Day</TableHead>
+                    <TableHead>Who</TableHead>
+                    <TableHead className="text-right">Sessions</TableHead>
+                    <TableHead className="text-right">Looped</TableHead>
+                    <TableHead className="text-right">Touched credentials</TableHead>
+                    <TableHead className="text-right">Tool errors</TableHead>
+                    <TableHead className="pr-4 text-right">Model errors</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {rows.map((r) => (
+                    <TableRow key={`${r.session_date}-${r.requester_type}`}>
+                      <TableCell className="pl-4 font-mono text-xs">{r.session_date}</TableCell>
+                      <TableCell className="text-muted-foreground">{who(r.requester_type)}</TableCell>
+                      <TableCell className="text-right font-medium tabular-nums">{count(r.sessions)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{count(r.looped)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{count(r.touched_credentials)}</TableCell>
+                      <TableCell className="text-right tabular-nums">{count(r.tool_errors)}</TableCell>
+                      <TableCell className="pr-4 text-right tabular-nums">{count(r.model_errors)}</TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </DataState>
+        )}
       </Panel>
 
       <Alert className="bg-muted/35 border-border/70">

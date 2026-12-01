@@ -14,6 +14,7 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'changes',
   'ci_runs',
   'eval_runs',
+  'fleet_sessions_fast',
   'gate_results',
   'gateway_24h',
   'harness_versions',

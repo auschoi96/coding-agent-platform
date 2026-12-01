@@ -633,4 +633,28 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     const errors = validatePageSqlAgainstTerraform(mutatedSql, schemas);
     expect(errors).toEqual(['Unknown column "nonexistent_col" in SELECT']);
   });
+
+  it('keeps fleet_sessions_fast.obo.sql scoped strictly to cap_obs.gateway_requests with exact aggregate columns and 7-day window', () => {
+    const sql = fs.readFileSync(path.join(QUERIES_DIR, 'fleet_sessions_fast.obo.sql'), 'utf8');
+    expect(sql).toContain("IDENTIFIER(:catalog || '.cap_obs.gateway_requests')");
+    expect(sql).not.toContain('agent_sessions');
+    expect(sql).not.toContain('agent_requests');
+    expect(sql).not.toContain('agent_turns');
+    // Match sessions_7d.obo.sql window exactly (session_date >= current_date() - 7).
+    expect(sql).toMatch(/WHERE\s+session_date\s*>=\s*current_date\(\)\s*-\s*7\b/i);
+    expect(validatePageSqlAgainstTerraform(sql, schemas)).toEqual([]);
+
+    // Pin exact outer SELECT output columns against analytics.d.ts (aggregate-only guard; blocks free-text columns).
+    const { columns, hasWildcard } = extractSelectOutputColumns(sql, schemas);
+    expect(hasWildcard).toBe(false);
+    const sqlCols = [...columns].sort();
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/fleet_sessions_fast:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch).not.toBeNull();
+    const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
+
+    expect(sqlCols).toEqual(['model_errors', 'requester_type', 'session_date', 'sessions']);
+    expect(sqlCols).toEqual(dtsCols);
+  });
 });
