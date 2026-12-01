@@ -5212,3 +5212,20 @@ def test_skill_segment_regex_and_total_size_parity_b4_p4(tmp_path: Path) -> None
             changes_volume=env_dirs["changes_volume"],
             sessions_volume=env_dirs["sessions_volume"],
         )
+
+
+def test_skill_text_cases_shared_fixture_parity_with_ext5() -> None:
+    """Ext 5 / Family C shared-fixture fold-in (2026-12-01 17:52Z): draft_change._find_forbidden_skill_char
+    agrees with ops/cap_kit_ops/skills_publish.py on every allowed and refused case in skill-text-cases.json."""
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "skill-text-cases.json"
+    data = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(data["allowed"]) > 0 and len(data["refused"]) > 0
+    for case in data["allowed"]:
+        got = draft_change._find_forbidden_skill_char(case["text"], allow_newlines_and_tabs=True)
+        assert got is None, f"allowed case {case['id']} was refused: {got}"
+    for case in data["refused"]:
+        got = draft_change._find_forbidden_skill_char(case["text"], allow_newlines_and_tabs=True)
+        assert got is not None, f"refused case {case['id']} was allowed"
+        codepoint, line_no = got
+        assert codepoint == case["expected_codepoint"], f"{case['id']}: got {codepoint}, expected {case['expected_codepoint']}"
+        assert line_no == case["expected_line"], f"{case['id']}: got line {line_no}, expected {case['expected_line']}"

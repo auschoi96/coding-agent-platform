@@ -369,19 +369,26 @@ Terraform, then run the config check.
     skills within 15 minutes.
 - **Ask:** the skill's name and content (from the admin); whether to measure it first (a component task, `evals-reference.md`).
 - **Edit:** a new version is a copy of the latest, edited, under `skills/`. Done when: `true` once the folder is in the repository.
-- **Publish** (the admin's cap-ci terminal, which owns the skills schemas). The Databricks CLI does all of it: `create-skill` makes the
-  skill, `fs cp` uploads its folder through the Files API (`dbfs:/Skills/…` paths), and `finalize-skill` reads its `SKILL.md`. With
-  `NAME`, `V` and `SCHEMA` filled in:
+- **Publish:** on governed workspace installs (`cap-deploy` `apply` mode), adding `skills/<name>/v<N>/` and naming
+  `$KIT_CATALOG.$SCHEMA.<name>-v<N>` in `config/<env>/coding-agent-config.json` `skills.names` includes `create skills.<fqn>` in the
+  signed plan envelope (showing the bundle's deterministic SHA-256 content digest and escaping any allowed invisible Unicode characters as
+  `<U+XXXX>` in the change report) and publishes + finalizes the skill automatically before Terraform updates `coding-agent-config.json`.
+  In a manual `cap-ci` terminal (which owns the skills schemas), the Databricks CLI runs the same three steps (`create-skill`, `fs cp`
+  through `dbfs:/Skills/…`, and `finalize-skill`). With `NAME`, `V` and `SCHEMA` filled in:
   ```bash
   NAME=release-notes V=2 SCHEMA=cap_skills_stable
   databricks ai-gateway create-skill schemas/$KIT_CATALOG.$SCHEMA $NAME-v$V -o json | jq -r .name
   databricks fs cp -r --overwrite skills/$NAME/v$V/$NAME dbfs:/Skills/$KIT_CATALOG/$SCHEMA/$NAME-v$V; echo "upload exit: $?"
   databricks ai-gateway finalize-skill skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V -o json | jq -c '{name, bundle_name, description}'
   ```
-  Finalize again after every change to the folder. A failed upload leaves an empty skill: `databricks ai-gateway delete-skill
+  A failed manual upload leaves an empty skill: `databricks ai-gateway delete-skill
   skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V`. Done when, in the same terminal (`cap-ci` owns the schema, so it can read the skill at once):
   `databricks ai-gateway get-skill skills/$KIT_CATALOG.$SCHEMA.$NAME-v$V -o json | jq -r .bundle_name` prints the skill's name.
   Untested in the kit as `cap-ci` and in `cap_skills_*` (tried as a catalog owner in a scratch schema, `docs/evidence/m15-skill-readers.md`).
+- **No unpublish & rollback:** published Unity Catalog skill versions cannot be unpublished or modified in place (`cap-deploy` verifies
+  the finalized skill's content digest against `skills/<name>/v<N>/` and refuses mismatches with `publish a new version`). To roll back a
+  skill change, either point `coding-agent-config.json` `skills.names` back to an earlier version (`<name>-v<N-1>`, or remove the entry)
+  or publish a new version (`v<N+1>`).
 - **Ship:** `skills.names` in the config, then Terraform (it publishes the config; the reader grants are already there). Done when:
   `true` once the config check prints `no drift` (`skills`).
 - **Check:** the config check, then a developer's `ug configure` lists the skill. Untested in the kit (a developer's `ug configure`

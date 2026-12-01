@@ -2237,8 +2237,199 @@ def _yaml_value_diff_flag(label: str, old: tuple[str, bytes] | None, cur: tuple[
     return f"{label}: {_format_safe_value(old_doc, redact_secrets=True)} -> {_format_safe_value(cur_doc, redact_secrets=True)}"
 
 
+SKILL_REPORT_SCHEMAS = ("cap_skills_stable", "cap_skills_beta")
+SKILL_REPORT_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+SKILL_REPORT_VER = re.compile(r"v[1-9][0-9]*")
+SKILL_INLINE_WHITESPACE = re.compile(r"[\t\r\n]+")
+# Named examples of allowed Cf characters in skill text (the unified rule allows non-bidi/non-Tag/non-BOM Cf & Default_Ignorable
+# characters while escaping EVERY Default_Ignorable/Cf/Co/Cc character visibly as <U+XXXX> on approval and publish surfaces).
+ALLOWED_SKILL_INVISIBLE_CHARS = {
+    0x00AD: "SHY",   # Soft Hyphen
+    0x061C: "ALM",   # Arabic Letter Mark
+    0x180E: "MVS",   # Mongolian Vowel Separator
+    0x200B: "ZWSP",  # Zero Width Space
+    0x200C: "ZWNJ",  # Zero Width Non-Joiner
+    0x200D: "ZWJ",   # Zero Width Joiner
+    0x200E: "LRM",   # Left-to-Right Mark
+    0x200F: "RLM",   # Right-to-Left Mark
+    0x2060: "WJ",    # Word Joiner
+}
+
+
+def normalize_skill_bundle_entries(name: str, raw_entries: dict[str, bytes]) -> list[tuple[str, bytes]]:
+    """Normalize `skills/<name>/v<N>/<name>/...` or `skills/<name>/v<N>/...` into sorted `(rel_path, raw_bytes)` pairs."""
+    prefix = f"{name}/"
+    if (
+        f"{name}/SKILL.md" in raw_entries
+        and "SKILL.md" not in raw_entries
+        and all(rel.startswith(prefix) for rel in raw_entries)
+    ):
+        return sorted((rel[len(prefix) :], data) for rel, data in raw_entries.items())
+    return sorted(raw_entries.items())
+
+
+def skill_content_sha256(files: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...]) -> str:
+    """Deterministic lowercase hex SHA-256 over a skill bundle's sorted `(rel_path, raw_bytes)` entries.
+
+    Exact platform-independent format:
+    For each `(rel_path, data)` sorted by POSIX `/` `rel_path` in UTF-8 / Unicode codepoint order,
+    feeds `f"{rel_path}\\0{len(data)}\\0".encode("utf-8") + data` into SHA-256.
+    Because `rel_path` contains no NUL bytes and `len(data)` frames exact byte length, changing any
+    single byte, file boundary, or filename produces a distinct digest.
+    """
+    h = hashlib.sha256()
+    for rel_path, data in sorted(files, key=lambda item: item[0]):
+        h.update(f"{rel_path}\0{len(data)}\0".encode("utf-8"))
+        h.update(data)
+    return h.hexdigest()
+
+
+def is_skill_invisible_char(ch: str, *, multiline: bool = True) -> bool:
+    """True for every character in the shared pinned Unicode 15.1 `Default_Ignorable_Code_Point ∪ Cf ∪ Co ∪ Cc` predicate
+    (preserving `\\t`, `\\n`, `\\r` when `multiline=True`)."""
+    return is_invisible_unicode_codepoint(ord(ch), multiline=multiline)
+
+
+def skill_invisible_codes(text: str) -> list[str]:
+    """Unique `U+XXXX` codepoints (in order of first appearance) for all invisible characters in `text` (preserving `\\t`/`\\n`/`\\r`)."""
+    codes: list[str] = []
+    seen: set[str] = set()
+    for ch in text:
+        if is_skill_invisible_char(ch, multiline=True):
+            code = f"U+{ord(ch):04X}"
+            if code not in seen:
+                seen.add(code)
+                codes.append(code)
+    return codes
+
+
+def escape_skill_invisible_text(text: str, *, multiline: bool = True, inline: bool = False) -> str:
+    """Escape every character in the shared pinned Unicode 15.1 `Default_Ignorable ∪ Cf ∪ Co ∪ Cc` predicate as `<U+XXXX>`.
+
+    - `multiline=True` (default): preserves normal multiline `\\n`, `\\r`, `\\t` and escapes all other invisible/control characters.
+    - `inline=True`: collapses `\\t`, `\\r`, `\\n` runs to single spaces, escapes every remaining character via
+      `escape_invisible_unicode(..., multiline=False)`, and softens `[`/`]` to `(`/`)` for single-line report flags.
+    """
+    if inline:
+        collapsed = SKILL_INLINE_WHITESPACE.sub(" ", text)
+        return escape_invisible_unicode(collapsed, multiline=False).replace("[", "(").replace("]", ")").strip()
+    return escape_invisible_unicode(text, multiline=multiline)
+
+
+def skill_invisible_flag(files: list[tuple[str, bytes]] | tuple[tuple[str, bytes], ...], *, include_path: bool) -> str | None:
+    """Flag and escape (`<U+XXXX>`) any invisible Unicode or control characters present in skill text so approvers see them."""
+    codes: list[str] = []
+    seen_codes: set[str] = set()
+    previews: list[str] = []
+    for rel_path, data in files:
+        if b"\x00" in data:
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        for line_no, raw_line in enumerate(text.split("\n"), 1):
+            line_codes = [f"<U+{ord(ch):04X}>" for ch in raw_line if is_skill_invisible_char(ch, multiline=True)]
+            if not line_codes:
+                continue
+            for code in line_codes:
+                if code not in seen_codes:
+                    seen_codes.add(code)
+                    codes.append(code)
+            if len(previews) < 8:
+                cleaned = escape_skill_invisible_text(raw_line, inline=True)
+                if len(cleaned) > 160:
+                    first_idx = cleaned.find("<U+")
+                    start = max(0, first_idx - 40) if first_idx >= 0 else 0
+                    end = start + 160
+                    cleaned = ("..." if start > 0 else "") + cleaned[start:end] + ("..." if end < len(cleaned) else "")
+                loc = f"{rel_path}:{line_no}" if include_path else f"line {line_no}"
+                previews.append(f"{loc}: {cleaned}")
+    if not codes:
+        return None
+    return f"invisible Unicode ({', '.join(codes)}): {'; '.join(previews)}"
+
+
+_skill_invisible_flag = skill_invisible_flag
+
+
+def _configured_skill_names(tree: Tree, env: str) -> list[str]:
+    entry = tree.get(f"config/{env}/coding-agent-config.json")
+    if entry is None:
+        return []
+    try:
+        doc = json.loads(entry[1].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if type(doc) is not dict or type(doc.get("skills")) is not dict:
+        return []
+    names = doc["skills"].get("names")
+    if type(names) is not list:
+        return []
+    return [n for n in names if type(n) is str]
+
+
+def _skill_publish_report_lines(
+    applied: Tree,
+    new: Tree,
+    env: str,
+    expected_catalog: str | None = None,
+    release_root: Path | None = None,
+) -> list[str]:
+    """Human-readable report lines for skills referenced in `coding-agent-config.json` `skills.names`."""
+    old_names = set(_configured_skill_names(applied, env))
+    new_names = sorted(set(_configured_skill_names(new, env)))
+    out: list[str] = []
+    for fqn in new_names:
+        parts = fqn.split(".")
+        if len(parts) != 3 or parts[1] not in SKILL_REPORT_SCHEMAS or "-v" not in parts[2]:
+            continue
+        cat, _schema, skill_id = parts
+        if expected_catalog and cat != expected_catalog:
+            continue
+        name, ver_digits = skill_id.rsplit("-v", 1)
+        version_tag = f"v{ver_digits}"
+        if not SKILL_REPORT_NAME.fullmatch(name) or not SKILL_REPORT_VER.fullmatch(version_tag):
+            continue
+        source_dir = f"skills/{name}/{version_tag}/"
+        folder_changed = any(
+            p.startswith(source_dir) and applied.get(p) != new.get(p) for p in (set(applied) | set(new))
+        )
+        if fqn in old_names and not folder_changed:
+            continue
+        raw_entries = {
+            path[len(source_dir) :]: data
+            for path, (_, data) in sorted(new.items())
+            if path.startswith(source_dir)
+        }
+        if not raw_entries and release_root is not None:
+            rel_dir = release_root / "skills" / name / version_tag
+            if rel_dir.is_dir() and not rel_dir.is_symlink():
+                for top, dirs, files in os.walk(rel_dir, followlinks=False):
+                    dirs[:] = [d for d in sorted(dirs) if not (Path(top) / d).is_symlink()]
+                    for fname in sorted(files):
+                        fp = Path(top) / fname
+                        if not fp.is_symlink() and fp.is_file():
+                            raw_entries[fp.relative_to(rel_dir).as_posix()] = fp.read_bytes()
+        if not raw_entries:
+            continue
+        bundle_files = normalize_skill_bundle_entries(name, raw_entries)
+        file_count = len(bundle_files)
+        byte_total = sum(len(b) for _, b in bundle_files)
+        content_sha = skill_content_sha256(bundle_files)
+        noun = "file" if file_count == 1 else "files"
+        pub_flags = [
+            f"Unity Catalog skill {fqn} from {source_dir} ({file_count} {noun}, {byte_total} bytes, sha256:{content_sha})"
+        ]
+        if inv_flag := _skill_invisible_flag(bundle_files, include_path=True):
+            pub_flags.append(inv_flag)
+        out.append(f"publish skills.{fqn}" + "".join(f" [{f}]" for f in pub_flags))
+    return out
+
+
 def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | None = None, load_yaml=None,
-           releases: tuple[str, str] | None = None, bundle_plans: dict[str, dict | str] | None = None) -> list[str]:
+           releases: tuple[str, str] | None = None, bundle_plans: dict[str, dict | str] | None = None,
+           release_root: Path | None = None) -> list[str]:
     """The diff an approver reads: each changed path with its op, and a flag for each change they mustn't miss. kit_yaml is the old
     and new kit.yaml, parsed (cap-deploy's, through Terraform), so its changed keys are named; load_yaml (yaml.safe_load) lets a
     changed own-work suite list what Harbor would download for it. releases (the base's and the tree's): a change of no input on
@@ -2323,6 +2514,8 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
             had_specialized = True
         elif path.startswith("skills/"):
             flags += _report_skill_flags(path, old, cur)
+            if cur is not None and (inv_flag := _skill_invisible_flag([(path, cur[1])], include_path=False)):
+                flags.append(inv_flag)
             had_specialized = True
         elif path.startswith("evals/harbor/tasks/"):
             parts = path.split("/")
@@ -2372,6 +2565,8 @@ def report(applied: Tree, new: Tree, env: str, kit_yaml: tuple[dict, dict] | Non
                 )
         lines.append(f"{op} {path}" + "".join(f" [{f}]" for f in flags))
     lines.extend(drift_lines)
+    expected_cat = kit_yaml[1].get("catalog") if kit_yaml and isinstance(kit_yaml[1], dict) and isinstance(kit_yaml[1].get("catalog"), str) else None
+    lines += _skill_publish_report_lines(applied, new, env, expected_catalog=expected_cat, release_root=release_root)
     return lines
 
 

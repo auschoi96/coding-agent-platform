@@ -82,6 +82,7 @@ from . import build_wheel  # this package's own copy of evals/harbor/build_wheel
 from . import changes  # PR-10's change-set format
 from . import approvals  # PR-2b-1a's approval checks
 from . import envelope  # PR-2b-2's plan envelope
+from . import skills_publish  # Ext 5: apply-time Unity Catalog skill validation and publish
 
 HERE = Path(__file__).resolve().parent
 BUNDLES = ["core", "admin", "telemetry", "evals"]
@@ -509,7 +510,11 @@ def planned_change(a, kit: Path, record: dict | None, record_at: str | None, cat
     evals = (cur.get("bundles") or {}).get("evals") if isinstance(cur.get("bundles"), dict) else None
     problems += changes.check_kit_yaml(old, cur)
     problems += changes.check_inputs(new, a.env, release_paths, load_yaml, (evals or {}).get("eval_suite") if isinstance(evals, dict) else None)
-    diff = [] if problems else changes.report(applied, new, a.env, kit_yaml=(old, cur), load_yaml=load_yaml, releases=(change.base[0], change.tree[0]))
+    problems += skills_publish.check_tree_skills(new, kit, a.env, catalog)
+    diff = [] if problems else changes.report(
+        applied, new, a.env, kit_yaml=(old, cur), load_yaml=load_yaml,
+        releases=(change.base[0], change.tree[0]), release_root=kit,
+    )
     say("change", id=change.id, base=list(change.base), tree=list(change.tree), files=len(change.files),
         diff=diff, in_wheel=sorted(path for path in new if build_wheel.wanted(path, build_wheel.ROOTS)), problems=problems)
     if problems:
@@ -876,7 +881,8 @@ def plan_numbers(counts: dict[str, int]) -> dict[str, int]:
 def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bindir: Path, home: Path, work: Path, runner,
                     mode: str = "plan", dry_run: bool = False, record_at: str | None = None, release: str | None = None,
                     record: dict | None = None, catalog: str | None = None, planned_pairs: dict | None = None,
-                    approved: dict | None = None, approvers: str | None = None, tally: dict | None = None) -> bool:
+                    approved: dict | None = None, approvers: str | None = None, tally: dict | None = None,
+                    ran: list[dict] | None = None) -> bool:
     """infra/terraform/workspace against the environment's state: init, plan -out, show -json. In bootstrap mode it goes on:
     - **the plan may only create** (or read a data source, or leave a resource alone): the state is a new environment's, so an update,
       delete, replace or forget means it isn't. They're refused before the apply, by address;
@@ -1135,14 +1141,49 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
         if others:
             refuse("terraform: approvals-table creates only the approvals table and its two grants, and this plan holds: "
                    f"{'; '.join(others)}. Nothing was applied")
+    skill_pairs: list[tuple[str, str]] = []
+    track_skills_ci = mode == "apply" and skills_publish.has_configured_skills(kit, environment)
+    skills_tally = {"stage": "skills", "conclusion": "failure"}  # no plan counts (NULL in cap_obs.ci_runs)
+
+    def fail_skills(reason: str):
+        if track_skills_ci and ran is not None:
+            if skills_tally not in ran:
+                idx = ran.index(tally) if tally in ran else len(ran)
+                ran.insert(idx, skills_tally)
+            if tally in ran:
+                ran.remove(tally)
+        refuse(reason)
+
+    if planned_pairs is not None or mode == "apply":
+        plan_skill_digests: dict[str, str] = {}
+        try:
+            planned_skills, already_skills = skills_publish.plan_skills(
+                client, kit, environment, catalog, digests_out=plan_skill_digests
+            )
+        except skills_publish.SkillPublishError as error:
+            if mode == "apply":
+                fail_skills(str(error))
+            refuse(str(error))
+        skill_pairs = skills_publish.envelope_pairs(planned_skills)
+        if planned_skills or already_skills:
+            say(
+                "skills_plan",
+                ok=True,
+                publish=[p.fqn for p in planned_skills],
+                already_published=already_skills,
+                digests=plan_skill_digests,
+            )
     if mode == "apply":
-        beyond = envelope.outside(approved, "terraform", envelope.terraform_pairs(changes))
+        beyond = envelope.outside(approved, "terraform", envelope.terraform_pairs(changes) + skill_pairs)
         if beyond:
-            refuse(f"terraform: the plan goes beyond the approved envelope: {'; '.join(beyond)}. Nothing in this stage was written: plan the "
-                   "change again, and approve that plan")
+            msg = (f"terraform: the plan goes beyond the approved envelope: {'; '.join(beyond)}. Nothing in this stage was written: "
+                   "plan the change again, and approve that plan")
+            if any(item.split(" ", 1)[1].startswith("skills.") for item in beyond if " " in item):
+                fail_skills(msg)
+            refuse(msg)
     if mode == "plan":
-        if planned_pairs is not None:  # --change: the envelope's pairs for this stage (PR-2b-2)
-            planned_pairs["terraform"] = envelope.terraform_pairs(changes)
+        if planned_pairs is not None:  # --change: the envelope's pairs for this stage (PR-2b-2), UC skill publishes included (Ext 5)
+            planned_pairs["terraform"] = sorted(set(envelope.terraform_pairs(changes) + skill_pairs))
         return catalog_access(client, catalog, users, write=False)
     # The config is a singleton the kit replaces (Austin's rule), whichever run imported it: a run that imported it and failed before
     # the apply leaves it in state, and the next must still finish.
@@ -1165,6 +1206,41 @@ def terraform_stage(kit: Path, environment: str, ci: str, client, host: str, bin
     if others:
         refuse(f"terraform: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
                + f". All of them: {'; '.join(others)}. The state isn't a new environment's (cap_workspace_{environment})")
+    if mode == "apply":
+        # Publish approved UC skills AFTER core created cap_skills_{beta,stable} and BEFORE Terraform writes coding-agent-config.json.
+        if track_skills_ci and ran is not None and skills_tally not in ran:
+            idx = ran.index(tally) if tally in ran else len(ran)
+            ran.insert(idx, skills_tally)
+        publish_skill_digests: dict[str, str] = {}
+        publish_skill_lines: list[str] = []
+        try:
+            published_skills, skipped_skills = skills_publish.publish_skills(
+                client,
+                kit,
+                environment,
+                catalog,
+                approved_envelope=approved,
+                digests_out=publish_skill_digests,
+                lines_out=publish_skill_lines,
+            )
+        except skills_publish.SkillPublishError as error:
+            fail_skills(str(error))
+        except BaseException:
+            if track_skills_ci and ran is not None and tally in ran:
+                ran.remove(tally)
+            raise
+        if track_skills_ci:
+            skills_tally["conclusion"] = "success"
+        if published_skills or skipped_skills:
+            say(
+                "skills_publish",
+                ok=True,
+                published=published_skills,
+                already_published=skipped_skills,
+                digests=publish_skill_digests,
+                lines=publish_skill_lines
+                or [skills_publish.format_published_skill(fqn, publish_skill_digests[fqn]) for fqn in published_skills],
+            )
     creates = {address for address, kind in changes.items() if kind == "create"}
     if (creates or replaced or forgets) and record_at and not mark_terraform_apply(client, record_at, release):
         return False
@@ -2083,7 +2159,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             ran.append(stage)
             if bundle == "terraform":
                 if not terraform_stage(kit, a.env, ci, client, host, bindir, home, work, runner, a.mode, record_at=record_at,
-                                       release=a.release, catalog=catalog, planned_pairs=planned, approved=approved, tally=stage):
+                                       release=a.release, catalog=catalog, planned_pairs=planned, approved=approved, tally=stage,
+                                       ran=ran):
                     say("done", ok=False, failed="terraform")
                     return 1
                 if a.mode == "bootstrap" and not pin_table(client, record_at, a.release, catalog):  # PR-2b-3a: the table apply trusts
