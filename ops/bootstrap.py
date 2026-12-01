@@ -2056,6 +2056,8 @@ def remove(client, me, env: str, inbox: Path, typed: str, rows: list, result: di
         raise Stop(f"{name} runs release {(spec_rel or 'none')[:12]}, and the install is release {rel[:12]}: run install with this "
                    "release first, which resets the Job to it")
     for run in active_runs_of(client, job_id):
+        if drift_check_run(client, run):  # it only plans: the removal queues behind it, and cap-deploy's remove doesn't wait on it
+            continue
         given = run_params(client, run)
         if given.get("mode") == "remove" and given.get("dry_run") == "false":  # reattach: a removal of this release, going
             step(rows, "deploy run", "INFO", f"run {run['run_id']} is already removing this install ({run_state(run)[0]}): watching it")
@@ -2333,8 +2335,18 @@ def notebook_job(client, me, env: str) -> int:
     return mine[0]["job_id"]
 
 
+def drift_check_run(client, run: dict) -> bool:
+    """Whether an active run is the nightly drift check (mode drift-check). A run whose parameters can't be read counts as not one, so it
+    still stops whatever waits for the Job to be idle."""
+    try:
+        return run_params(client, run).get("mode") == "drift-check"
+    except Exception:  # unreadable: the safe answer is "something else is going"
+        return False
+
+
 def idle(client, job_id: int, env: str) -> None:
-    going = active_runs_of(client, job_id)
+    """No run of the Job going, except a nightly drift check: it only plans, and this run queues behind it (the Job runs one at a time)."""
+    going = [r for r in active_runs_of(client, job_id) if not drift_check_run(client, r)]
     if going:
         raise Stop(f"run {going[0]['run_id']} of cap-deploy-{env} is {run_state(going[0])[0]}: wait for it to end, then run again")
 

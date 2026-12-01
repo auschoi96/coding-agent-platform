@@ -3245,6 +3245,26 @@ def test_the_removal_pauses_the_nightly_check_before_its_run(ws, kit):
     assert writes.index("job update") < len(writes) - 1 - writes[::-1].index("run now")  # paused before the removal's run
 
 
+def test_repin_and_the_other_writes_dont_wait_on_a_drift_check(ws, kit):
+    """idle() (approve, apply, upgrade, approvals-table, repin) lets a running drift check be: it only plans, and the next run queues behind
+    it; anything else going still stops them."""
+    at, _ = changed(ws, kit)
+    ws.approvals_table_id = "ffffffff-1111-4222-8333-444455556666"
+    job_id = next(iter(ws.deploy_jobs))
+    ws.active_runs = [{"run_id": 77, "job_id": job_id, "status": {"state": "RUNNING"}, "job_parameters": [{"name": "mode", "default": "drift-check"}]}]
+    out, results = repin_run(ws, kit, f"repin prod {PIN[:12]} to ffffffff-111")
+    assert "run 77 of cap-deploy-prod is" not in json.dumps(out["rows"])
+
+
+def test_a_removal_queues_behind_a_drift_check_instead_of_stopping(ws, kit):
+    installed_for_removal(ws, kit)
+    ws.active_runs = [{"run_id": 4000, "job_id": 1000, "start_time": 1, "status": {"state": "RUNNING"},
+                       "job_parameters": [{"name": "mode", "default": "drift-check"}]}]
+    runs = list(ws.run_now_params)
+    out, results = remove_run(ws, kit)
+    assert "stopped" not in results and ws.run_now_params == runs + [bootstrap.REMOVE_DRY]
+
+
 def test_every_run_the_notebook_starts_names_its_mode():
     """The Job's mode defaults to drift-check (the schedule's), so a run started without a mode would only plan: every start_run passes
     one of these, and each names a mode that isn't drift-check."""

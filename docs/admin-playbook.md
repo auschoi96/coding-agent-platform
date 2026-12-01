@@ -85,11 +85,13 @@ matches because it identifies the service by name (`m2-model-service-owner.md`).
 **The nightly drift check (off until you turn it on).** In a workspace-first install, the `cap-deploy-<env>` Job has a schedule, daily at
 03:30 UTC, shipped paused. Each run plans every stage of the installed release with the applied inputs, exactly as a change set's plan does, and
 records one row per stage in `cap_obs.ci_runs` with the plan's counts: any count above zero means something in the workspace changed outside the
-kit. It writes nothing else, never deploys or applies, and waits its turn behind any other run of the Job. To turn it on, open the Job's page,
+kit. It writes nothing else, never deploys or applies, and waits its turn behind any other run of the Job. **Before you turn it on,** run it
+once by hand (the Job's **Run now** with `mode` `drift-check`) and check that the command center's Deployments page shows 0 changes for every
+stage: a difference already there would be reported every night. To turn it on, open the Job's page,
 **Schedules & Triggers**, and **Resume**. Or run `databricks jobs update --json '{"job_id": <id>, "new_settings": {"schedule":
 {"quartz_cron_expression": "0 30 3 * * ?", "timezone_id": "UTC", "pause_status": "UNPAUSED"}}}'`. Change the hour the same way. The
-notebook keeps your choice when it resets the Job, and a removal pauses it. To run it once by hand: run the Job now with `mode` `drift-check`.
-**Cost:** about 1 minute of serverless job compute per night, plus one start of the kit's SQL warehouse (`warehouse_id` in `kit.yaml`), billed until it
+notebook keeps your choice when it resets the Job, and a removal pauses it.
+**Cost:** about 1 minute of serverless job compute per night (measured on the kit's plan runs), plus one start of the kit's SQL warehouse (`warehouse_id` in `kit.yaml`), billed until it
 auto-stops. That's (the run's statement time + the warehouse's auto-stop minutes) × its size's DBU rate per hour ÷ 60, each night. No model tokens.
 
 **When the success-rate alert fires:** open the Gateway health page. Failures by status code show the cause; the version table shows

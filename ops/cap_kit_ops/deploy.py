@@ -838,10 +838,10 @@ def change_counts(changes: dict[str, str | None]) -> tuple[dict[str, int], list[
     return counts, sorted(f"{kind} {address}" for address, kind in changes.items() if kind in DESTRUCTIVE)
 
 
-# A plan's actions as Terraform's summary counts them, which the CI recorder's rows use too: a replace (Terraform) or recreate (a bundle)
-# is one add and one delete, and a forget is neither.
+# A plan's actions as the ci_runs rows count them: a replace (Terraform) or recreate (a bundle) is one add and one delete, and a forget
+# (state only: the object stays, Terraform stops managing it) is a change, so the drift check counts it. A data source's read is none.
 PLAN_ADDS = {"create", "recreate", "replace", "forget_and_create"}
-PLAN_CHANGES = {"update", "update_id", "resize"}
+PLAN_CHANGES = {"update", "update_id", "resize", "forget", "forget_and_create"}
 PLAN_DELETES = {"delete", "recreate", "replace"}
 
 
@@ -1700,19 +1700,17 @@ def active_runs(client, job_id: int) -> list[dict]:
     return (client.api_client.do("GET", "/api/2.2/jobs/runs/list", query={"job_id": job_id, "active_only": "true"}) or {}).get("runs") or []
 
 
+def run_mode(client, r: dict) -> str | None:
+    """An active run's mode: its listed parameters, or runs/get's (each one's value, else its default)."""
+    got = r if r.get("job_parameters") is not None else (client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": r.get("run_id")}) or {})
+    return {q.get("name"): q.get("value", q.get("default")) for q in got.get("job_parameters") or []}.get("mode")
+
+
 def queued_after(client, job_id: int, me: str) -> None:
     """remove mode's last step: a run of the Job queued while it removed will bootstrap afresh, on an empty workspace. Name it. A queued
     drift check (the Job's default mode, which its schedule runs) isn't named: it finds no finished install and stops, writing nothing."""
     try:
-        later = []
-        for r in active_runs(client, job_id):
-            if str(r.get("run_id")) == me:
-                continue
-            got = r if r.get("job_parameters") is not None else (
-                client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": r.get("run_id")}) or {})
-            mode = {q.get("name"): q.get("value", q.get("default")) for q in got.get("job_parameters") or []}.get("mode")
-            if mode != "drift-check":
-                later.append(r.get("run_id"))
+        later = [r.get("run_id") for r in active_runs(client, job_id) if str(r.get("run_id")) != me and run_mode(client, r) != "drift-check"]
     except Exception as error:  # the removal is done: report, by class only, and don't fail it
         say("queued_after", ok=False, reason=f"the Job's runs can't be read ({type(error).__name__}): check for a queued run yourself")
         return
@@ -1752,7 +1750,8 @@ def job_run_check(client, a) -> int:
         job_id = found[0]["job_id"]
         job = client.api_client.do("GET", "/api/2.2/jobs/get", query={"job_id": job_id}) or {}
         run = client.api_client.do("GET", "/api/2.2/jobs/runs/get", query={"run_id": int(a.job_run), "include_history": "true"}) or {}
-        others = [r for r in active_runs(client, job_id) if str(r.get("run_id")) != a.job_run] if a.mode == "remove" else []
+        others = [r for r in active_runs(client, job_id) if str(r.get("run_id")) != a.job_run and run_mode(client, r) != "drift-check"] \
+            if a.mode == "remove" else []  # a drift check only plans: it ends first, or finds no install and stops
         acl = ((client.api_client.do("GET", f"/api/2.0/permissions/jobs/{job_id}") or {}).get("access_control_list") or []
                if a.mode in OWNER_ONLY_MODES else None)
     except DatabricksError as error:  # the class only; cap-ci reads the Job as a member of admins, which the bootstrap adds
@@ -1794,7 +1793,7 @@ def job_run_check(client, a) -> int:
             refuse(f"{name}'s own permissions are {', '.join(f'{who}: {level}' for who, level, _ in direct) or 'none'}, and --mode "
                    f"{a.mode} runs only while one person owns the Job and nobody else may start its runs, the command center included. "
                    "Run it from the notebook, which takes the command center's run rights away first")
-    a.run_trigger = run.get("trigger")  # Jobs sets it (PERIODIC for the schedule): the ci_runs rows' event, which no parameter sets
+    a.run_trigger = run.get("trigger")  # the rows' event: it comes only from the run itself (PERIODIC for the schedule), never a parameter
     say("job_run", ok=True, job=job_id, run=int(a.job_run), state=state, trigger=a.run_trigger, **params)
     return job_id
 
@@ -2128,6 +2127,13 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
         say("done", ok=True, commit=commit, target=target)
         return 0
     finally:
+        if ran and a.mode == "drift-check":  # a stage failed: the ones after it get a failure row (no counts), not last night's rows
+            reached = {s["stage"] for s in ran}
+            missed = [s for s in STAGES if s not in reached]
+            if missed:
+                first = next((s["stage"] for s in ran if s["conclusion"] == "failure"), ran[-1]["stage"])
+                ran.extend({"stage": s, "conclusion": "failure"} for s in missed)
+                say("not_reached", stages=missed, reason=f"not reached: {first} failed")
         if ran and a.mode in CI_RUN_MODES and not a.dry_run:  # a stage started, so the values are read: their catalog and warehouse
             record_ci_runs(client, a.mode, catalog, warehouse, a.release, commit, host, job_id, a.job_run, ran, getattr(a, "run_trigger", None))
         shutil.rmtree(work, ignore_errors=True)
