@@ -42,6 +42,14 @@ import {
 } from '../install-record';
 import { errorMessage, kitServiceNames, summarizeService, trimConfig } from '../kit';
 import type { AssistantDraftAction, InputEditDiffLine, PendingDraftProposal } from '../../shared/assistant-types';
+import {
+  ADMIN_RECIPE_TOPICS,
+  type AdminRecipeTopic,
+  getAdminRecipe,
+  listAdminRecipeSummaries,
+  searchAdminRecipes,
+  type AdminRecipe,
+} from '../../shared/admin-recipes';
 import type { StageCard } from '../../shared/change-types';
 import { summarizePlanCard } from '../../shared/plain-card';
 import { redactSecrets, sanitizeSourceLabel, wrapUntrustedData } from './hooks';
@@ -55,6 +63,7 @@ export const MAX_TOOL_OUTPUT_BYTES = 16 * 1024;
 export const ASSISTANT_READ_TOOL_NAMES = [
   'mcp__cap-kit__get_install_status',
   'mcp__cap-kit__get_release_status',
+  'mcp__cap-kit__get_admin_recipe_guide',
   'mcp__cap-kit__list_change_sets',
   'mcp__cap-kit__get_change_set',
   'mcp__cap-kit__list_eval_runs',
@@ -496,6 +505,71 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
         });
       } catch (e) {
         return toolErr(wrap, 'get_release_status', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
+  const toPublicRecipe = (recipe: AdminRecipe) => ({
+    topic: recipe.topic,
+    title: recipe.title,
+    summary: recipe.summary,
+    why_terminal_or_release: recipe.why_terminal_or_release,
+    who_can_run: recipe.who_can_run,
+    terminal_steps: recipe.terminal_steps,
+    doc_links: recipe.doc_links,
+    in_app_alternatives: recipe.in_app_alternatives,
+  });
+
+  const getAdminRecipeGuide = tool(
+    'get_admin_recipe_guide',
+    'Read-only admin recipe guide: return concrete terminal/release/account-admin/metastore-admin/MDM steps, real doc links, and in-app alternatives for kit operations that cannot be completed solely via in-app draft tools.',
+    {
+      topic: z.string().max(80).optional(),
+      query: z.string().max(200).optional(),
+    },
+    ({ topic, query }) => {
+      try {
+        if (topic && topic !== 'list' && (ADMIN_RECIPE_TOPICS as readonly string[]).includes(topic)) {
+          return Promise.resolve(
+            toolOk(wrap, 'get_admin_recipe_guide', {
+              readOnly: true,
+              mode: 'recipe',
+              recipe: toPublicRecipe(getAdminRecipe(topic as AdminRecipeTopic)),
+            })
+          );
+        }
+        const trimmedQuery = typeof query === 'string' ? query.trim() : '';
+        if (topic !== 'list' && trimmedQuery) {
+          const matches = searchAdminRecipes(trimmedQuery, 3);
+          if (matches.length > 0) {
+            return Promise.resolve(
+              toolOk(wrap, 'get_admin_recipe_guide', {
+                readOnly: true,
+                mode: 'search',
+                matchedCount: matches.length,
+                recipes: matches.map(toPublicRecipe),
+              })
+            );
+          }
+          return Promise.resolve(
+            toolOk(wrap, 'get_admin_recipe_guide', {
+              readOnly: true,
+              mode: 'catalog',
+              matchedCount: 0,
+              recipes: listAdminRecipeSummaries(),
+            })
+          );
+        }
+        return Promise.resolve(
+          toolOk(wrap, 'get_admin_recipe_guide', {
+            readOnly: true,
+            mode: 'catalog',
+            recipes: listAdminRecipeSummaries(),
+          })
+        );
+      } catch (e) {
+        return Promise.resolve(toolErr(wrap, 'get_admin_recipe_guide', e));
       }
     },
     { annotations: readOnly }
@@ -1445,6 +1519,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
   return [
     getInstallStatus,
     getReleaseStatus,
+    getAdminRecipeGuide,
     listChangeSets,
     getChangeSet,
     listEvalRuns,
