@@ -45,6 +45,9 @@ export const DEFAULT_MODEL_KEY_RE = /^[a-z][a-z0-9_]*$/;
 export const SERVICE_SHORT_NAME_RE = /^[a-z0-9][a-z0-9_-]*$/;
 export const BUNDLE_VAR_NAME_RE = /^[a-z][a-z0-9_]*$/;
 export const POLICY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const PLAIN_DECIMAL_RE = /^(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)$/;
+export const MAX_EVAL_SPEND_CAP_USD = 1000;
+const EVAL_SPEND_CAP_KEYS: ReadonlySet<string> = new Set(['eval_daily_usd_cap', 'max_launch_usd']);
 
 // Exact match to ops/cap_kit_ops/changes.py:IMMUTABLE
 export const IMMUTABLE_KIT_KEYS: ReadonlySet<string> = new Set([
@@ -1516,6 +1519,26 @@ function validateKitYamlOp(opEntry: EditInputsOp): { allowCreateLeaf: boolean; a
         throw new InputEditError(`kit.yaml ${dotPath}: op ${JSON.stringify(op)} is only valid on lists`);
       }
       checkNonBlankStr(opEntry.value, `kit.yaml ${dotPath}`);
+      if (bundle === 'admin' && varName === 'allow_eval_launch') {
+        if (opEntry.value !== 'true' && opEntry.value !== 'false') {
+          throw new InputEditError(
+            `kit.yaml bundles.admin.allow_eval_launch must be "true" or "false", got ${JSON.stringify(opEntry.value)}`
+          );
+        }
+      } else if (bundle === 'admin' && EVAL_SPEND_CAP_KEYS.has(varName)) {
+        const rawCap = opEntry.value as string;
+        if (!PLAIN_DECIMAL_RE.test(rawCap)) {
+          throw new InputEditError(
+            `kit.yaml bundles.admin.${varName} must be a positive finite decimal number <= ${MAX_EVAL_SPEND_CAP_USD}, got ${JSON.stringify(rawCap)}`
+          );
+        }
+        const capVal = Number(rawCap);
+        if (!Number.isFinite(capVal) || capVal <= 0 || capVal > MAX_EVAL_SPEND_CAP_USD) {
+          throw new InputEditError(
+            `kit.yaml bundles.admin.${varName} must be > 0 and <= ${MAX_EVAL_SPEND_CAP_USD}, got ${JSON.stringify(rawCap)}`
+          );
+        }
+      }
       return { allowCreateLeaf: true, allowCreateList: false };
     }
     throw new InputEditError(`kit.yaml ${dotPath}: bundle variable values are strings, not nested objects`);
