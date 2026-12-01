@@ -1,0 +1,107 @@
+# Genie discovery space for platform leads and executives: what improved in the coding-agent harness.
+# Reads aggregate/flag views in cap_obs.* and cap_evals.* (zero prompt text, zero LLM judges).
+# permissions: the alert recipient may run it; add your admins' or readers' group (obs_readers / eval_readers).
+resources:
+  genie_spaces:
+    value_what_improved:
+      title: '[cap] Value: what improved'
+      description: 'Discover what improved in your coding-agent harness: change sets vs eval verdicts, own-work suite trends, real-session done share and cost per done session, skill/MCP adoption, failure clusters, and custom business metrics.'
+      warehouse_id: ${var.warehouse_id}
+      parent_path: ${workspace.resource_path}
+      permissions:
+      - level: CAN_RUN
+        user_name: ${var.alert_email}
+      serialized_space:
+        version: 2
+        config:
+          sample_questions:
+          - id: a1000000000000000000000000000001
+            question:
+            - What changed in our last 5 deployments, what eval verdict followed each one, and how did real-session done share change afterward?
+          - id: a1000000000000000000000000000002
+            question:
+            - Which own-work benchmark suites and work types improved or regressed in pass rate and cost per pass over the last 30 days?
+          - id: a1000000000000000000000000000003
+            question:
+            - How many active developers used coding agents each day this week, what was our spend per active developer per day, and which models accounted for the spend?
+          - id: a1000000000000000000000000000004
+            question:
+            - Which shipped skills and MCP servers are developers actually using — and which ones have zero adoption?
+          - id: a1000000000000000000000000000005
+            question:
+            - Where are coding agents struggling most right now (loops, tool errors, denials, credential touches), and which harness versions drive those failures?
+          - id: a1000000000000000000000000000006
+            question:
+            - What do our custom business metrics in cap_evals.custom_metrics show by work type over the last 30 days?
+        data_sources:
+          tables:
+          - identifier: ${var.catalog}.cap_obs.ci_runs
+          - identifier: ${var.catalog}.cap_obs.change_approvals_v1
+          - identifier: ${var.catalog}.cap_obs.gateway_daily
+          - identifier: ${var.catalog}.cap_obs.gateway_cost_daily
+          - identifier: ${var.catalog}.cap_obs.agent_sessions
+          - identifier: ${var.catalog}.cap_obs.agent_session_costs
+          - identifier: ${var.catalog}.cap_evals.harbor_gate_results
+          - identifier: ${var.catalog}.cap_evals.harbor_trials
+          - identifier: ${var.catalog}.cap_evals.benchmark_examples
+          - identifier: ${var.catalog}.cap_evals.session_review
+          - identifier: ${var.catalog}.cap_evals.custom_metrics
+        instructions:
+          example_question_sqls:
+          - id: b1000000000000000000000000000001
+            question:
+            - What changed in our last 5 deployments, what eval verdict followed each one, and how did real-session done share change afterward?
+            sql:
+            - WITH deploys AS (SELECT recorded_at, workflow, job, commit_sha, plan_add, plan_change, plan_delete FROM ${var.catalog}.cap_obs.ci_runs WHERE workflow <> 'cap-deploy-plan' AND conclusion = 'success' ORDER BY recorded_at DESC LIMIT 5), approvals AS (SELECT change_id, verdict_id, note FROM ${var.catalog}.cap_obs.change_approvals_v1 QUALIFY row_number() OVER (PARTITION BY change_id ORDER BY _metadata.row_commit_version DESC) = 1), reviews AS (SELECT get_json_object(inputs, '$.session_id') AS session_id, get_json_object(expectations, '$.session_outcome.value') AS outcome, from_json(get_json_object(inputs, '$.reasons'), 'ARRAY<STRING>') AS reasons FROM ${var.catalog}.cap_evals.session_review QUALIFY row_number() OVER (PARTITION BY get_json_object(inputs, '$.session_id') ORDER BY last_update_time DESC) = 1) SELECT d.recorded_at, d.job AS target, d.commit_sha, a.verdict_id, g.verdict, g.pass_at_1, g.delta, g.est_list_cost_per_success, count_if(c.started_at >= d.recorded_at AND c.started_at < d.recorded_at + INTERVAL 7 DAYS AND array_contains(r.reasons, 'sampled') AND r.outcome = 'done') / NULLIF(count_if(c.started_at >= d.recorded_at AND c.started_at < d.recorded_at + INTERVAL 7 DAYS AND array_contains(r.reasons, 'sampled') AND r.outcome IN ('done', 'partly_done', 'not_done')), 0) AS observed_post_done_share FROM deploys d LEFT JOIN approvals a ON a.change_id = d.job LEFT JOIN ${var.catalog}.cap_evals.harbor_gate_results g ON a.verdict_id = g.run_id LEFT JOIN reviews r ON true LEFT JOIN ${var.catalog}.cap_obs.agent_session_costs c ON c.client_session_id = r.session_id GROUP BY ALL ORDER BY d.recorded_at DESC
+            usage_guidance:
+            - Only treat harbor_gate_results linked via change_approvals_v1.verdict_id = harbor_gate_results.run_id as causal; real-session done share is observed and may be confounded.
+          - id: b1000000000000000000000000000002
+            question:
+            - Which own-work benchmark suites and work types improved or regressed in pass rate and cost per pass over the last 30 days?
+            sql:
+            - SELECT g.suite, collect_set(b.work_type) AS work_types, max_by(g.verdict, g.gated_at) AS latest_verdict, max_by(g.pass_at_1, g.gated_at) AS latest_pass_at_1, max_by(g.delta, g.gated_at) AS latest_delta, max_by(g.est_list_cost_per_success, g.gated_at) AS latest_cost_per_pass FROM ${var.catalog}.cap_evals.harbor_gate_results g LEFT JOIN ${var.catalog}.cap_evals.benchmark_examples b ON b.active = true AND regexp_replace(regexp_replace(b.suite_goal, '^suites/', ''), '\\.ya?ml$', '') = regexp_replace(regexp_replace(g.suite, '^suites/', ''), '\\.ya?ml$', '') WHERE g.gated_at >= current_timestamp() - INTERVAL 30 DAYS GROUP BY g.suite ORDER BY size(work_types) DESC, latest_delta DESC NULLS LAST
+            usage_guidance:
+            - Never treat NULL est_list_cost_per_success as $0; report as unpriced / unknown.
+          - id: b1000000000000000000000000000003
+            question:
+            - How many active developers used coding agents each day this week, what was our spend per active developer per day, and which models accounted for the spend?
+            sql:
+            - WITH daily_devs AS (SELECT event_date, count(DISTINCT requester) AS active_devs FROM ${var.catalog}.cap_obs.gateway_daily WHERE event_date >= current_date() - 7 AND requester_type = 'USER' GROUP BY event_date), daily_cost AS (SELECT usage_date, service_name, sum(CAST(list_cost AS DOUBLE)) AS list_cost FROM ${var.catalog}.cap_obs.gateway_cost_daily WHERE usage_date >= current_date() - 7 GROUP BY usage_date, service_name) SELECT d.event_date, d.active_devs, c.service_name, c.list_cost, c.list_cost / NULLIF(d.active_devs, 0) AS observed_cost_per_active_dev FROM daily_devs d LEFT JOIN daily_cost c ON c.usage_date = d.event_date ORDER BY d.event_date DESC, c.list_cost DESC NULLS LAST
+            usage_guidance:
+            - Label gateway list cost as observed gateway list cost; gateway rows lag ~25-27 minutes.
+          - id: b1000000000000000000000000000004
+            question:
+            - Which shipped skills and MCP servers are developers actually using — and which ones have zero adoption?
+            sql:
+            - |-
+              WITH s AS (SELECT skills, mcp_calls FROM ${var.catalog}.cap_obs.agent_sessions WHERE session_date >= current_date() - 30 AND requester_type = 'USER'), exploded AS (SELECT explode(skills) AS skill FROM s) SELECT concat('skill: ', skill) AS component, count(*) AS sessions FROM exploded WHERE skill IS NOT NULL AND skill <> '' GROUP BY 1 UNION ALL SELECT 'MCP (any server)' AS component, count_if(mcp_calls > 0) AS sessions FROM s ORDER BY sessions DESC
+            usage_guidance:
+            - Counts human developer sessions (requester_type = 'USER') over the last 30 days.
+          - id: b1000000000000000000000000000005
+            question:
+            - Where are coding agents struggling most right now (loops, tool errors, denials, credential touches), and which harness versions drive those failures?
+            sql:
+            - SELECT array_join(array_sort(filter(coalesce(from_json(get_json_object(inputs, '$.reasons'), 'ARRAY<STRING>'), array()), r -> r IS NOT NULL AND r <> '' AND r <> 'sampled')), '+') AS rule, coalesce(nullif(get_json_object(inputs, '$.harness'), ''), 'unknown') AS harness, count(*) AS session_count FROM ${var.catalog}.cap_evals.session_review WHERE exists(coalesce(from_json(get_json_object(inputs, '$.reasons'), 'ARRAY<STRING>'), array()), r -> r IS NOT NULL AND r <> '' AND r <> 'sampled') GROUP BY 1, 2 ORDER BY session_count DESC LIMIT 20
+            usage_guidance:
+            - Deterministic failure clusters from session_review flags (excluding the unbiased 'sampled' tag).
+          - id: b1000000000000000000000000000006
+            question:
+            - What do our custom business metrics in cap_evals.custom_metrics show by work type over the last 30 days?
+            sql:
+            - SELECT metric, work_type, unit, scope, scorer_name, max_by(value, recorded_at) AS latest_value, count(DISTINCT ref_id) AS sample_count, max(recorded_at) AS latest_recorded_at FROM ${var.catalog}.cap_evals.custom_metrics WHERE recorded_at >= current_timestamp() - INTERVAL 30 DAYS GROUP BY metric, work_type, unit, scope, scorer_name ORDER BY latest_recorded_at DESC
+            usage_guidance:
+            - Deterministic custom metrics over the last 30 days grouped by metric and work_type.
+          text_instructions:
+          - id: c1000000000000000000000000000001
+            content:
+            - '## DISAMBIGUATION
+
+              - State the time window in every answer and remind users that gateway rows lag ~25-27 minutes.
+
+              - Always distinguish controlled Sandbox eval verdicts (cap_evals.harbor_gate_results = causal) from observed live-session before/after numbers (cap_evals.session_review / cap_obs.agent_sessions = observed and may be confounded).
+
+              - For Done share and Cost per done session, filter cap_evals.session_review to array_contains(reasons, ''sampled'') so flagged sessions never skew the estimate.
+
+              - Never treat NULL est_list_cost_per_success as $0 (report as unpriced / unknown).
+
+              '

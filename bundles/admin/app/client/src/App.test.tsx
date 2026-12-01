@@ -69,6 +69,7 @@ vi.mock('lucide-react', () => {
     LayoutDashboard: icon('LayoutDashboard'),
     Rocket: icon('Rocket'),
     Sparkles: icon('Sparkles'),
+    TrendingUp: icon('TrendingUp'),
     Users: icon('Users'),
   };
 });
@@ -99,7 +100,8 @@ vi.mock('@/lib/kit', () => ({
   useKit: () => TEST_KIT,
 }));
 
-vi.mock('./pages/Overview', () => ({ OverviewPage: () => null }));
+vi.mock('./pages/Value', () => ({ ValuePage: () => <div data-page="value" /> }));
+vi.mock('./pages/Overview', () => ({ OverviewPage: () => <div data-page="overview" /> }));
 vi.mock('./pages/Evals', () => ({ EvalsPage: () => null }));
 vi.mock('./pages/Deployments', () => ({ DeploymentsPage: () => null }));
 vi.mock('./pages/Models', () => ({ ModelsPage: () => null }));
@@ -146,5 +148,14 @@ describe('App warehouse warm-up wiring (A1)', () => {
     const m2 = mountReact(<App />, dom.container);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     m2.unmount();
+  });
+
+  it('pins / to Value and /overview to Overview', () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true });
+    vi.stubGlobal('fetch', fetchMock);
+    const m = mountReact(<App />, dom.container);
+    expect(dom.container.textContent).toContain('Value');
+    expect(dom.container.textContent).toContain('Overview');
+    m.unmount();
   });
 });

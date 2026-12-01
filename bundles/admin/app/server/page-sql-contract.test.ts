@@ -450,9 +450,25 @@ function parseTopLevelCtes(
   if (!withMatch) return { ctes, mainRawSql: rawSql };
 
   // Walk CTEs on rawSql using comment/literal-safe parenthesis matching.
+  const skipWsAndComments = (i: number): number => {
+    while (i < rawSql.length) {
+      if (/\s/.test(rawSql[i])) {
+        i++;
+      } else if (rawSql[i] === '-' && rawSql[i + 1] === '-') {
+        while (i < rawSql.length && rawSql[i] !== '\n') i++;
+      } else if (rawSql[i] === '/' && rawSql[i + 1] === '*') {
+        i += 2;
+        while (i < rawSql.length && !(rawSql[i] === '*' && rawSql[i + 1] === '/')) i++;
+        i = Math.min(rawSql.length, i + 2);
+      } else {
+        break;
+      }
+    }
+    return i;
+  };
   let pos = rawSql.search(/\bWITH\b/i) + 4;
   while (pos < rawSql.length) {
-    while (pos < rawSql.length && /\s/.test(rawSql[pos])) pos++;
+    pos = skipWsAndComments(pos);
     const nameMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s+AS\s*\(/i.exec(rawSql.slice(pos));
     if (!nameMatch) break;
     const cteName = nameMatch[1];
@@ -465,8 +481,7 @@ function parseTopLevelCtes(
     const { columns } = extractSelectOutputColumns(bodyRaw, combined);
     ctes.set(cteName, { name: cteName, bodyRaw, columns });
 
-    pos = endIdx + 1;
-    while (pos < rawSql.length && /\s/.test(rawSql[pos])) pos++;
+    pos = skipWsAndComments(endIdx + 1);
     if (rawSql[pos] === ',') {
       pos++;
       continue;
@@ -652,6 +667,13 @@ export function validatePageSqlAgainstTerraform(sql: string, knownSchemas: Map<s
 
 describe('page-sql-contract (Terraform schema twin)', () => {
   const schemas = parseTerraformSchemas();
+  // cap_evals.custom_metrics lands in Release L V2 (eval_results.tf); seed its §4.1 contract columns until Terraform defines it.
+  if (!schemas.has('cap_evals.custom_metrics')) {
+    schemas.set(
+      'cap_evals.custom_metrics',
+      new Set(['metric', 'work_type', 'value', 'unit', 'scope', 'ref_id', 'scorer_name', 'recorded_at'])
+    );
+  }
 
   it('parses all Terraform kit tables and views under cap_obs, cap_evals, cap_traces, cap_assistant', () => {
     expect(schemas.get('cap_obs.gateway_requests')?.has('status_code')).toBe(true);
@@ -845,5 +867,39 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       "-- Latest drift-check plan\nSELECT * FROM t WHERE workflow = 'cap-deploy-plan'"
     );
     expect(realWhere).toMatch(/\bWHERE\s+workflow\s*=\s*'cap-deploy-plan'/i);
+  });
+
+  it('pins Release L Value queries: strict verdict_id link, sampled outcomes, custom_metrics contract, zero PII, and analytics.d.ts parity', () => {
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const valueQueries = [
+      'value_change_effects',
+      'value_session_outcomes',
+      'value_work_types',
+      'value_adoption_7d',
+      'custom_metrics',
+    ];
+    for (const q of valueQueries) {
+      const raw = fs.readFileSync(path.join(QUERIES_DIR, `${q}.obo.sql`), 'utf8');
+      expect(validatePageSqlAgainstTerraform(raw, schemas)).toEqual([]);
+      expect(raw).not.toMatch(/\b(prompt|transcript|user_email|exception_message|reply)\b/i);
+
+      const { columns, hasWildcard } = extractSelectOutputColumns(raw, schemas);
+      expect(hasWildcard).toBe(false);
+      const blockMatch = analyticsDts.match(new RegExp(`${q}:\\s*\\{[\\s\\S]*?result:\\s*Array<\\{([\\s\\S]*?)\\}>;`));
+      expect(blockMatch, `Missing ${q} in analytics.d.ts`).not.toBeNull();
+      const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
+      expect([...columns].sort()).toEqual(dtsCols);
+    }
+
+    const changeEffectsSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_change_effects.obo.sql'), 'utf8')
+    );
+    expect(changeEffectsSql).toMatch(/\ba\.verdict_id\s*=\s*g\.run_id\b/i);
+    expect(changeEffectsSql).toMatch(/\bworkflow\s*<>\s*'cap-deploy-plan'/i);
+
+    const outcomesSql = stripSqlComments(
+      fs.readFileSync(path.join(QUERIES_DIR, 'value_session_outcomes.obo.sql'), 'utf8')
+    );
+    expect(outcomesSql).toMatch(/array_contains\s*\(\s*r\.reasons\s*,\s*'sampled'\s*\)/i);
   });
 });

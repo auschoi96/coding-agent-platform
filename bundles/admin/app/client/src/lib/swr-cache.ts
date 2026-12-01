@@ -13,6 +13,7 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'canary_latest',
   'changes',
   'ci_runs',
+  'custom_metrics',
   'drift_check_history',
   'drift_check_latest',
   'eval_arm_latency',
@@ -31,6 +32,10 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'service_usage_7d',
   'session_failure_clusters',
   'sessions_7d',
+  'value_adoption_7d',
+  'value_change_effects',
+  'value_session_outcomes',
+  'value_work_types',
 ]);
 
 export interface SwrCacheEntry<T> {
