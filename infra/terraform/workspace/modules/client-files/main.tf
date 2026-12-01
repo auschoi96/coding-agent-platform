@@ -113,6 +113,10 @@ locals {
         service = e.service
       })]
     })
+    "policies/codex/${var.environment}/requirements.toml" = templatefile("${path.module}/templates/codex-requirements.toml.tftpl", {
+      environment = var.environment
+      servers     = sort(local.mcp_dashed)
+    })
   }
 }
 

@@ -510,7 +510,13 @@ plan_policies() {
     done
     fetch "policies/codex/$ENV_NAME/managed_config.toml" "$STAGE/codex/managed_config.toml"
     fetch "policies/codex/$ENV_NAME/model-catalog.json" "$STAGE/codex/model-catalog.json"
-    fetch policies/codex/standard/requirements.toml "$STAGE/codex/requirements.toml"
+    if "${DB[@]}" fs cat "dbfs:$VOLUME/policies/codex/$ENV_NAME/requirements.toml" > "$STAGE/codex/requirements.toml" 2>"$STAGE/err"; then
+      :
+    elif grep -q -i -E 'not.*exist|no such' "$STAGE/err"; then
+      fetch policies/codex/standard/requirements.toml "$STAGE/codex/requirements.toml"
+    else
+      fetch "policies/codex/$ENV_NAME/requirements.toml" "$STAGE/codex/requirements.toml"
+    fi
     local f
     for f in "$STAGE"/claude/*; do [ -e "$f" ] || continue; add_policy "$f" "$CLAUDE_DIR/$(basename "$f")"; done
     for f in "$STAGE"/codex/*; do [ -e "$f" ] || continue; add_policy "$f" "/etc/codex/$(basename "$f")"; done

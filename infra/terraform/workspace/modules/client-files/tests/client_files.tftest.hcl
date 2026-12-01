@@ -10,7 +10,7 @@ variables {
 run "dev_renders_byte_for_byte" {
   command = plan
   assert {
-    condition = { for p, t in output.files : p => md5(t) } == {
+    condition = { for p, t in output.files : p => md5(t) if p != "policies/codex/dev/requirements.toml" } == {
       "policies/claude/dev/managed-settings.d/50-cap-gateway.json"                    = "f88c947c0916a6767ea640981fbefa0d"
       "policies/claude/dev/managed-settings.d/55-cap-mcp.json"                        = "295783fef09ead3385f7ed8170b80edf"
       "policies/claude/tracing/dev/managed-settings.d/66-cap-mlflow-tracing-dev.json" = "92a03d151d4aed940eaf21c96135d52b"
@@ -18,6 +18,15 @@ run "dev_renders_byte_for_byte" {
       "policies/codex/dev/model-catalog.json"                                         = "fd23f74c5fd29cdadaae45c8817b2336"
     }
     error_message = "Dev's client files must render exactly as published before (md5s in this file's header)."
+  }
+  assert {
+    condition = (
+      contains(keys(output.files), "policies/codex/dev/requirements.toml")
+      && strcontains(output.files["policies/codex/dev/requirements.toml"], "[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = \"ug\"")
+      && strcontains(output.files["policies/codex/dev/requirements.toml"], "allow_remote_control = false")
+      && strcontains(output.files["policies/codex/dev/requirements.toml"], "allowed_sandbox_modes = [\"read-only\", \"workspace-write\"]")
+    )
+    error_message = "Dev's rendered requirements.toml includes system-ai-genie_one_mcp and security invariants."
   }
   assert {
     condition     = length(output.codex_uncovered) == 0
@@ -68,6 +77,14 @@ run "every_mcp_server_is_allowed_and_configured" {
     condition = length(regexall("(?m)^\\[mcp_servers\\.", output.files["policies/codex/dev/managed_config.toml"])) == 2 && strcontains(
     output.files["policies/codex/dev/managed_config.toml"], "\"https://example.cloud.databricks.com/ai-gateway/mcp-services/cat.cap_gateway.my_sql\"")
     error_message = "Codex's managed config has one server block per config MCP server, at the environment's host."
+  }
+  assert {
+    condition = (
+      length(regexall("(?m)^\\[mcp_servers\\.", output.files["policies/codex/dev/requirements.toml"])) == 2
+      && strcontains(output.files["policies/codex/dev/requirements.toml"], "[mcp_servers.cat-cap_gateway-my_sql.identity]\ncommand = \"ug\"")
+      && strcontains(output.files["policies/codex/dev/requirements.toml"], "[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = \"ug\"")
+    )
+    error_message = "Codex's requirements.toml has one identity block per config MCP server."
   }
   assert {
     condition     = jsondecode(output.files["policies/claude/dev/managed-settings.d/50-cap-gateway.json"]).env.ANTHROPIC_DEFAULT_HAIKU_MODEL == "cat.cap_gateway.coding_fast" && !can(jsondecode(output.files["policies/claude/dev/managed-settings.d/50-cap-gateway.json"]).env.ANTHROPIC_DEFAULT_OPUS_MODEL)
@@ -161,5 +178,38 @@ run "a_service_both_harnesses_list" {
   assert {
     condition     = jsondecode(output.files["policies/codex/dev/model-catalog.json"]).models[0].slug == "cat.cap_gateway.coding_codex" && jsondecode(output.files["policies/claude/dev/managed-settings.d/50-cap-gateway.json"]).model == "cat.cap_gateway.coding_codex"
     error_message = "A service listed by both harnesses appears in both files."
+  }
+}
+
+run "no_mcp_servers_renders_empty_requirements_allowlist" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-no-mcp.json"
+  }
+  assert {
+    condition = (
+      contains(keys(output.files), "policies/codex/dev/requirements.toml")
+      && length(regexall("(?m)^\\[mcp_servers\\.", output.files["policies/codex/dev/requirements.toml"])) == 0
+      && strcontains(output.files["policies/codex/dev/requirements.toml"], "allow_remote_control = false")
+      && strcontains(output.files["policies/codex/dev/requirements.toml"], "[feedback]\nenabled = false")
+    )
+    error_message = "Removing all MCP servers emits zero [mcp_servers.*.identity] blocks while keeping all security invariants."
+  }
+}
+
+run "hostile_mcp_injection_is_refused" {
+  command = plan
+  variables {
+    kit_file    = "tests/fixtures/kit-no-labels.yaml"
+    config_file = "tests/fixtures/config-mcp-injection.json"
+  }
+  assert {
+    condition = (
+      length(output.mcp_problems) == 1
+      && !contains(keys(output.files), "policies/codex/dev/requirements.toml")
+      && !contains(keys(output.files), "policies/codex/dev/managed_config.toml")
+    )
+    error_message = "TOML key injection in an MCP server name is refused by mcp_problems and no Codex config/requirements are rendered."
   }
 }
