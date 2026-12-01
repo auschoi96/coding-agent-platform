@@ -65,6 +65,7 @@ vi.mock('@/lib/swr-query', () => ({
     },
 }));
 
+import { SWR_ALLOWED_QUERY_KEYS } from '@/lib/swr-cache';
 import { FleetPage } from './Fleet';
 
 const EXPECTED_SESSIONS_LOADING = 'Reading 7 days of sessions. The first load can take up to 30 seconds.';
@@ -106,7 +107,7 @@ describe('FleetPage', () => {
         {
           session_date: '2026-11-30',
           requester_type: 'USER',
-          sessions: 12,
+          sessions: 123,
           requests: 140,
           model_errors: 2,
           input_tokens: 10000,
@@ -115,7 +116,7 @@ describe('FleetPage', () => {
         {
           session_date: '2026-11-30',
           requester_type: 'SERVICE_PRINCIPAL',
-          sessions: 5,
+          sessions: 45,
           requests: 30,
           model_errors: 1,
           input_tokens: 4000,
@@ -131,14 +132,16 @@ describe('FleetPage', () => {
     queryState.set('sessions_7d', loadingState());
 
     const html = renderToStaticMarkup(<FleetPage />);
+    expect(SWR_ALLOWED_QUERY_KEYS.has('fleet_sessions_fast')).toBe(true);
     expect(html).not.toContain(EXPECTED_SESSIONS_LOADING);
-    expect(html).toContain('17');
+    expect(html).toContain('>168<');
     expect(html).toContain('Gateway count; trace session details loading…');
     expect(html).toContain('cap_obs.gateway_requests');
     expect(html).toContain('2026-11-30');
     expect(html).toContain('developers');
     expect(html).toContain('kit service principals');
-    expect(html).toContain('Loading trace flags…');
+    // 1 KPI subtitle + 1 panel status badge + 3 trace columns across 2 rows = 8 occurrences.
+    expect(html.match(/Loading trace flags…/g)?.length).toBe(8);
   });
 
   it('populates trace-derived flags and switches to sessions_7d once it resolves', () => {
