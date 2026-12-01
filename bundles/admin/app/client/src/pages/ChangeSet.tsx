@@ -388,6 +388,19 @@ export function ChangeSetPage() {
                   </div>
                 )}
 
+                {planSummary.gateWeakeningWarnings.length > 0 && (
+                  <div className="rounded-md border border-destructive/50 bg-destructive/10 px-3.5 py-2.5 space-y-1.5">
+                    <div className="text-xs font-semibold uppercase tracking-wide text-destructive">
+                      Weakens eval quality gate ({planSummary.gateWeakeningWarnings.length})
+                    </div>
+                    <ul className="list-disc pl-5 space-y-0.5 text-xs text-destructive break-words font-mono">
+                      {planSummary.gateWeakeningWarnings.map((warning) => (
+                        <li key={warning}>{warning}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
                 {/* UNCLASSIFIED CATCH-ALL WARNING (BLOCKS BOTH REASSURANCE LINES) */}
                 {planSummary.unclassifiedNote && (
                   <div className="rounded-md border border-warning/40 bg-warning/15 px-3.5 py-2 text-xs text-warning-foreground">

@@ -5,6 +5,7 @@ import {
   KIT_YAML_COMMENTS_DROP_NOTICE,
   OFFER_SYSTEM_AI_ACK_LABEL,
   OFFER_SYSTEM_AI_WARNINGS,
+  PRICES_UNKNOWN_NOTE,
   type AssistantDraftAction,
   type AssistantPageContext,
   type AssistantSessionDetail,
@@ -13,13 +14,41 @@ import {
   type AssistantUsageTotals,
 } from '../../../shared/assistant-types';
 
-export { KIT_YAML_COMMENTS_DROP_NOTICE, OFFER_SYSTEM_AI_ACK_LABEL, OFFER_SYSTEM_AI_WARNINGS };
+export { KIT_YAML_COMMENTS_DROP_NOTICE, OFFER_SYSTEM_AI_ACK_LABEL, OFFER_SYSTEM_AI_WARNINGS, PRICES_UNKNOWN_NOTE };
 
 export const DRAFT_EXPIRED_MESSAGE = 'Draft confirmation expired — ask the assistant to propose it again';
 export const TRACE_TRANSPARENCY_NOTE = "Prompts and replies are recorded in your workspace's unified trace table";
 export const MAX_CHAT_MESSAGE_BYTES = 8 * 1024;
 
 const INVISIBLE_ESCAPE_RE = /[\p{Default_Ignorable_Code_Point}\p{Cc}\p{Cf}\p{Co}]/gu;
+
+export interface EscapedTextSegment {
+  offset: number;
+  text: string;
+  invisible: boolean;
+}
+
+export function splitInvisibleChars(text: string): EscapedTextSegment[] {
+  const segments: EscapedTextSegment[] = [];
+  let lastIndex = 0;
+  for (const match of text.matchAll(INVISIBLE_ESCAPE_RE)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      segments.push({ offset: lastIndex, text: text.slice(lastIndex, idx), invisible: false });
+    }
+    const cp = match[0].codePointAt(0) ?? 0;
+    segments.push({
+      offset: idx,
+      text: `<U+${cp.toString(16).toUpperCase().padStart(4, '0')}>`,
+      invisible: true,
+    });
+    lastIndex = idx + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    segments.push({ offset: lastIndex, text: text.slice(lastIndex), invisible: false });
+  }
+  return segments;
+}
 
 export function escapeInvisibleChars(text: string): string {
   return text.replace(INVISIBLE_ESCAPE_RE, (ch) => {

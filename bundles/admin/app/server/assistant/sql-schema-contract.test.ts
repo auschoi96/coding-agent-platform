@@ -840,6 +840,36 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       ],
       note: 'Schema contract check',
     },
+    read_eval_prices: {},
+    list_eval_suites: {},
+    propose_draft_edit_prices: {
+      changeId: 'chg-prices-1',
+      ops: [
+        {
+          op: 'set_price',
+          model: 'claude-sonnet-5-5',
+          input_per_1m_usd: 3.0,
+          output_per_1m_usd: 15.0,
+          cache_read_per_1m_usd: 0.3,
+          kind: 'list',
+          source: 'contracted workspace rate',
+        },
+      ],
+      note: 'Schema contract check',
+    },
+    propose_draft_edit_eval_suite: {
+      changeId: 'chg-suite-1',
+      suiteName: 'own-work-smoke',
+      suite: {
+        tasks: [{ path: 'tasks/cap-fix-median' }],
+        environment: { force_build: true },
+      },
+      profile: {
+        work_types: { general: { weight: 1, tasks: ['cap-fix-median'] } },
+        margin: 0.1,
+      },
+      note: 'Schema contract check',
+    },
   };
 
   expect(tools.map((t) => `mcp__cap-kit__${t.name}`)).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);

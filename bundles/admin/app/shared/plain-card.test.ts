@@ -328,4 +328,36 @@ describe('plain-card: Release L4 cap_assistant admin-only vs developer-facing mo
     expect(summary.noAccessChangesLine).toBeNull();
     expect(summary.expandRawByDefault).toBe(true);
   });
+
+  it('extracts gateWeakeningWarnings from bracketed changes.report flags and leaves tightening clean', () => {
+    const weakened = summarizePlanCard({
+      cardStages: {
+        evals: {
+          counts: { update: 1 },
+          deletes_and_replaces: [],
+          access: [],
+        },
+      },
+      envelopeStages: {
+        evals: ['update resources.jobs.cap_eval_canary'],
+      },
+      flags: [
+        "modify evals/harbor/envs/prod/suites/own-work.profile.yaml [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] [This weakens the gate: margin 0.05 → 0.1] [This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken]",
+      ],
+    });
+    expect(weakened.gateWeakeningWarnings).toEqual([
+      'This weakens the gate: margin 0.05 → 0.1',
+      "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
+    ]);
+    expect(weakened.expandRawByDefault).toBe(true);
+
+    const tightened = summarizePlanCard({
+      cardStages: {},
+      envelopeStages: {},
+      flags: [
+        'modify evals/harbor/envs/prod/suites/own-work.profile.yaml [verdict profile changed: its margin, kind, anchors and canaries decide verdicts]',
+      ],
+    });
+    expect(tightened.gateWeakeningWarnings).toEqual([]);
+  });
 });

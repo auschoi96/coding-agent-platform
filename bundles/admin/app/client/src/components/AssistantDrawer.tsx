@@ -63,6 +63,7 @@ import {
   KIT_YAML_COMMENTS_DROP_NOTICE,
   MAX_CHAT_MESSAGE_BYTES,
   OFFER_SYSTEM_AI_ACK_LABEL,
+  PRICES_UNKNOWN_NOTE,
   TRACE_TRANSPARENCY_NOTE,
   addUsageTotals,
   confirmAssistantDraft,
@@ -75,6 +76,7 @@ import {
   listAssistantSessions,
   safeRelativeChangeUrl,
   shortToolName,
+  splitInvisibleChars,
   streamAssistantChat,
   type ConfirmDraftResponse,
 } from '@/lib/assistant';
@@ -106,6 +108,23 @@ interface DraftCardState {
   result?: ConfirmDraftResponse;
   error?: string;
   nextAction?: string | null;
+}
+
+function EscapedText({ text }: { text: string }) {
+  const segments = splitInvisibleChars(text);
+  return (
+    <>
+      {segments.map((seg) =>
+        seg.invisible ? (
+          <span key={`${seg.offset}-inv`} className="rounded bg-destructive/15 px-0.5 font-semibold text-destructive">
+            {seg.text}
+          </span>
+        ) : (
+          <span key={`${seg.offset}-txt`}>{seg.text}</span>
+        )
+      )}
+    </>
+  );
 }
 
 function formatParamValue(val: unknown): string {
@@ -236,6 +255,8 @@ export function DraftProposalCard({
     : safeRelativeChangeUrl(null, proposal.changeId);
   const diffLines = proposal.diffLines ?? [];
   const hasDiffLines = diffLines.length > 0;
+  const gateWeakeningWarnings = proposal.gateWeakeningWarnings ?? [];
+  const hasRedWarning = proposal.touchesAccess || gateWeakeningWarnings.length > 0;
   const paramEntries = Object.entries(proposal.params).filter(([, v]) => v !== '' && v !== null && v !== undefined);
 
   const needsRiskAck = Boolean(proposal.requiresRiskAcknowledgement || proposal.action === 'offer_system_ai_model');
@@ -243,10 +264,9 @@ export function DraftProposalCard({
   const riskAcknowledged = ackedToken === proposal.proposalToken;
 
   const isSafety = Boolean(proposal.isSafetyControl || needsRiskAck);
-  const isDanger = Boolean(isSafety || proposal.touchesAccess);
+  const isDanger = Boolean(isSafety || hasRedWarning);
   const confirmDisabled =
     state.status === 'confirming' || state.status === 'expired' || (needsRiskAck && !riskAcknowledged);
-  const safeSummary = escapeInvisibleChars(proposal.summary);
 
   return (
     <div
@@ -306,6 +326,24 @@ export function DraftProposalCard({
         </Alert>
       )}
 
+      {gateWeakeningWarnings.length > 0 && (
+        <Alert variant="destructive" className="border-destructive/50 bg-destructive/10 py-2 text-destructive">
+          <ShieldAlert className="size-3.5 text-destructive" />
+          <AlertTitle className="text-xs font-semibold uppercase tracking-wide text-destructive">
+            Weakens eval quality gate ({gateWeakeningWarnings.length})
+          </AlertTitle>
+          <AlertDescription className="text-[11px]">
+            <ul className="list-disc pl-4 space-y-0.5 font-mono text-destructive break-words">
+              {gateWeakeningWarnings.map((warning) => (
+                <li key={warning}>
+                  <EscapedText text={warning} />
+                </li>
+              ))}
+            </ul>
+          </AlertDescription>
+        </Alert>
+      )}
+
       {proposal.kitYamlHasComments && (
         <Alert className="border-warning/50 bg-warning/10 py-2">
           <AlertTriangle className="size-3.5 text-warning-foreground" />
@@ -314,7 +352,15 @@ export function DraftProposalCard({
         </Alert>
       )}
 
-      <p className="text-foreground leading-relaxed">{safeSummary}</p>
+      <p className="text-foreground leading-relaxed">
+        <EscapedText text={proposal.summary} />
+      </p>
+
+      {proposal.action === 'edit_prices' && (
+        <p className="rounded border border-border/60 bg-muted/40 px-2.5 py-1.5 text-[11px] font-medium text-foreground">
+          {PRICES_UNKNOWN_NOTE}
+        </p>
+      )}
 
       {hasDiffLines && (
         <div className="rounded border border-border/70 bg-background/90 overflow-hidden">
@@ -340,11 +386,13 @@ export function DraftProposalCard({
                     className={line.accessImpact ? 'bg-destructive/5' : undefined}
                   >
                     <td className="px-2 py-1.5 align-top font-mono text-[10.5px] text-muted-foreground whitespace-nowrap">
-                      {escapeInvisibleChars(line.file)}
+                      <EscapedText text={line.file} />
                     </td>
                     <td className="px-2 py-1.5 align-top font-mono text-[10.5px] text-foreground break-all">
                       <div className="flex flex-wrap items-center gap-1">
-                        <span>{escapeInvisibleChars(line.path)}</span>
+                        <span>
+                          <EscapedText text={line.path} />
+                        </span>
                         {line.accessImpact && (
                           <Badge variant="destructive" className="text-[9px] px-1 py-0 leading-tight">
                             access
@@ -353,14 +401,14 @@ export function DraftProposalCard({
                       </div>
                     </td>
                     <td className="px-2 py-1.5 align-top font-mono text-[10.5px] break-all">
-                      <span className="inline-block rounded bg-destructive/10 px-1 py-0.5 text-destructive line-through decoration-destructive/60">
-                        {formatDiffValue(line.oldValue, 'old')}
+                      <span className="inline-block rounded bg-destructive/10 px-1 py-0.5 text-destructive line-through decoration-destructive/60 whitespace-pre-wrap">
+                        <EscapedText text={formatDiffValue(line.oldValue, 'old')} />
                       </span>
                       <span className="mx-1 text-muted-foreground" aria-label="to">
                         →
                       </span>
-                      <span className="inline-block rounded bg-success/15 px-1 py-0.5 text-foreground font-medium">
-                        {formatDiffValue(line.newValue, 'new')}
+                      <span className="inline-block rounded bg-success/15 px-1 py-0.5 text-foreground font-medium whitespace-pre-wrap">
+                        <EscapedText text={formatDiffValue(line.newValue, 'new')} />
                       </span>
                     </td>
                   </tr>

@@ -13,6 +13,8 @@
 //   - Strict JSON type preservation, refusal of missing deletes/removes and no-op edits ("nothing to draft").
 //   - Server-computed `InputEditDiffLine[]` and `touchesAccess` derived strictly from installed docs + ops.
 
+import posixPath from 'node:path/posix';
+import type { PriceEntry } from '../shared/cost-preview';
 import type { InputEditDiffLine, InputEditOpName } from '../shared/assistant-types';
 import {
   PLAIN_CATALOG_RE,
@@ -328,10 +330,11 @@ export class InputEditError extends Error {
 
 const FORBIDDEN_UNICODE_CHAR_RE = /[\p{Cc}\p{Cf}\p{Co}]/u;
 
-export function findForbiddenUnicodeChar(value: string): string | null {
+export function findForbiddenUnicodeChar(value: string, allowNewline = false): string | null {
   for (const ch of value) {
     const cp = ch.codePointAt(0);
     if (cp === undefined) continue;
+    if (allowNewline && cp === 0x0a) continue;
     if (
       cp <= 0x1f ||
       (cp >= 0x7f && cp <= 0x9f) ||
@@ -3573,5 +3576,780 @@ export function applyOfferSystemAiModelAndDiff(
     diffLines,
     touchesAccess: false,
     newCodingAgentConfigDoc: newCfg,
+  };
+}
+
+// ---- Plain-YAML, edit_prices & edit_eval_suite (I-6/I-7) ----
+
+const PLAIN_YAML_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
+const YAML_UNSAFE_KEY_RE = /^(y|n|yes|no|on|off|true|false|null|~)$/i;
+
+function assertNoForbiddenUnicode(value: string, label: string, allowNewline = false): void {
+  const bad = findForbiddenUnicodeChar(value, allowNewline);
+  if (bad) {
+    throw new InputEditError(`${label} contains forbidden control or invisible Unicode character ${bad}`);
+  }
+}
+
+export function checkPlainYamlProblems(text: string): string[] {
+  const problems: string[] = [];
+  const bad = findForbiddenUnicodeChar(text, true);
+  if (bad) {
+    problems.push(`forbidden control or invisible Unicode character ${bad}`);
+  }
+  const lines = text.split('\n');
+  for (let idx = 0; idx < lines.length; idx++) {
+    const trimmed = lines[idx].trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (/^%(?:YAML|TAG)\b/.test(trimmed)) {
+      problems.push(`line ${idx + 1}: YAML directive is disallowed`);
+    }
+    if (trimmed === '---' || trimmed === '...') {
+      problems.push(`line ${idx + 1}: YAML document marker is disallowed`);
+    }
+    if (/(?:^|\s)[&*!][^\s,[\]{}]*/.test(trimmed)) {
+      problems.push(`line ${idx + 1}: YAML anchor, alias, or tag is disallowed`);
+    }
+  }
+  return problems;
+}
+
+function renderYamlScalar(value: string | number | boolean): string {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (!Number.isFinite(value))
+    throw new InputEditError(`non-finite number ${String(value)} cannot be rendered as YAML`);
+  return String(value);
+}
+
+function renderYamlKey(key: string): string {
+  if (PLAIN_YAML_KEY_RE.test(key) && !YAML_UNSAFE_KEY_RE.test(key)) {
+    return key;
+  }
+  return JSON.stringify(key);
+}
+
+function renderYamlValue(value: unknown, indent: number): string[] {
+  const pad = ' '.repeat(indent);
+  if (value === null || value === undefined) {
+    return [`${pad}null`];
+  }
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return [`${pad}${renderYamlScalar(value)}`];
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return [`${pad}[]`];
+    const lines: string[] = [];
+    for (const item of value) {
+      if (isPlainObject(item)) {
+        const entries = Object.entries(item);
+        if (entries.length === 0) {
+          lines.push(`${pad}- {}`);
+        } else {
+          const [firstK, firstV] = entries[0];
+          if (typeof firstV === 'string' || typeof firstV === 'number' || typeof firstV === 'boolean') {
+            lines.push(`${pad}- ${renderYamlKey(firstK)}: ${renderYamlScalar(firstV)}`);
+          } else {
+            lines.push(`${pad}- ${renderYamlKey(firstK)}:`);
+            lines.push(...renderYamlValue(firstV, indent + 4));
+          }
+          for (const [k, v] of entries.slice(1)) {
+            if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+              lines.push(`${pad}  ${renderYamlKey(k)}: ${renderYamlScalar(v)}`);
+            } else {
+              lines.push(`${pad}  ${renderYamlKey(k)}:`);
+              lines.push(...renderYamlValue(v, indent + 4));
+            }
+          }
+        }
+      } else if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+        lines.push(`${pad}- ${renderYamlScalar(item)}`);
+      } else {
+        throw new InputEditError('unsupported nested array item in plain YAML');
+      }
+    }
+    return lines;
+  }
+  if (isPlainObject(value)) {
+    const entries = Object.entries(value);
+    if (entries.length === 0) return [`${pad}{}`];
+    const lines: string[] = [];
+    for (const [k, v] of entries) {
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+        lines.push(`${pad}${renderYamlKey(k)}: ${renderYamlScalar(v)}`);
+      } else if (Array.isArray(v) && v.length === 0) {
+        lines.push(`${pad}${renderYamlKey(k)}: []`);
+      } else if (isPlainObject(v) && Object.keys(v).length === 0) {
+        lines.push(`${pad}${renderYamlKey(k)}: {}`);
+      } else {
+        lines.push(`${pad}${renderYamlKey(k)}:`);
+        lines.push(...renderYamlValue(v, indent + 2));
+      }
+    }
+    return lines;
+  }
+  throw new InputEditError(`unsupported value type in plain YAML: ${typeof value}`);
+}
+
+export function dumpPlainYaml(doc: unknown): string {
+  if (!isPlainObject(doc)) {
+    throw new InputEditError('plain YAML root must be a mapping');
+  }
+  const entries = Object.entries(doc);
+  const rendered = entries.length === 0 ? '{}\n' : `${renderYamlValue(doc, 0).join('\n')}\n`;
+  const problems = checkPlainYamlProblems(rendered);
+  if (problems.length > 0) {
+    throw new InputEditError(`rendered YAML failed plain-YAML check: ${problems.join('; ')}`);
+  }
+  return rendered;
+}
+
+// ---- edit_prices validation & diff (matching draft_change.py _parse_edit_prices_payload) ----
+
+export const PRICE_MODEL_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
+export const MAX_PRICE_SOURCE_LEN = 512;
+
+const PRICE_SET_ALLOWED_KEYS = new Set([
+  'op',
+  'model',
+  'input_per_1m_usd',
+  'output_per_1m_usd',
+  'cache_read_per_1m_usd',
+  'kind',
+  'source',
+]);
+const PRICE_REMOVE_ALLOWED_KEYS = new Set(['op', 'model']);
+const PRICE_KINDS = new Set(['list', 'fitted']);
+
+export type PriceEditOp =
+  | {
+      op: 'set_price';
+      model: string;
+      input_per_1m_usd: number;
+      output_per_1m_usd: number;
+      cache_read_per_1m_usd: number;
+      kind: 'list' | 'fitted';
+      source: string;
+    }
+  | {
+      op: 'remove_price';
+      model: string;
+    };
+
+function assertPriceModelKey(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !value) {
+    throw new InputEditError(`${label} must be a non-empty string`);
+  }
+  assertNoForbiddenUnicode(value, label);
+  if (value.includes('..') || !PRICE_MODEL_KEY_RE.test(value) || YAML_UNSAFE_KEY_RE.test(value)) {
+    throw new InputEditError(`${label} ${JSON.stringify(value)} is not a valid model/service key`);
+  }
+  return value;
+}
+
+function assertFiniteNum(value: unknown, label: string, positive: boolean): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new InputEditError(`${label} must be a finite number`);
+  }
+  if (positive && value <= 0) {
+    throw new InputEditError(`${label} must be a positive number (> 0)`);
+  }
+  if (!positive && value < 0) {
+    throw new InputEditError(`${label} must be a non-negative number (>= 0)`);
+  }
+  return value;
+}
+
+export function parseEditPricesJson(editsJson: string): { ops: PriceEditOp[]; editsJson: string } {
+  const bytes = Buffer.byteLength(editsJson, 'utf8');
+  if (bytes > MAX_EDITS_BYTES) {
+    throw new InputEditError(`edits_json exceeds ${MAX_EDITS_BYTES} UTF-8 bytes (${bytes})`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(editsJson) as unknown;
+  } catch (e) {
+    throw new InputEditError(`edits_json is not valid JSON: ${errorMessage(e)}`);
+  }
+  if (!Array.isArray(raw) || raw.length === 0) {
+    throw new InputEditError('edits_json for edit_prices must be a non-empty JSON array of operations');
+  }
+  if (raw.length > MAX_EDITS_OPS) {
+    throw new InputEditError(`edits_json exceeds ${MAX_EDITS_OPS} operations (${raw.length})`);
+  }
+
+  const ops: PriceEditOp[] = [];
+  for (let idx = 0; idx < raw.length; idx++) {
+    const where = `edits[${idx}]`;
+    const item: unknown = raw[idx];
+    if (!isPlainObject(item)) {
+      throw new InputEditError(`${where} must be a JSON object`);
+    }
+    if (item.op === 'set_price') {
+      const unknown = Object.keys(item).filter((k) => !PRICE_SET_ALLOWED_KEYS.has(k));
+      if (unknown.length > 0) {
+        throw new InputEditError(`${where} has unknown keys: ${unknown.sort().join(', ')}`);
+      }
+      const model = assertPriceModelKey(item.model, `${where}.model`);
+      const inp = assertFiniteNum(item.input_per_1m_usd, `${where}.input_per_1m_usd`, true);
+      const out = assertFiniteNum(item.output_per_1m_usd, `${where}.output_per_1m_usd`, true);
+      const cacheRead =
+        item.cache_read_per_1m_usd === undefined || item.cache_read_per_1m_usd === null
+          ? 0
+          : assertFiniteNum(item.cache_read_per_1m_usd, `${where}.cache_read_per_1m_usd`, false);
+      const rawKind = item.kind;
+      if (typeof rawKind !== 'string' || !PRICE_KINDS.has(rawKind)) {
+        throw new InputEditError(`${where}.kind is required and must be 'list' or 'fitted'`);
+      }
+      const source = item.source;
+      if (typeof source !== 'string' || !source.trim()) {
+        throw new InputEditError(`${where}.source must be a non-empty string`);
+      }
+      assertNoForbiddenUnicode(source, `${where}.source`);
+      if (source.length > MAX_PRICE_SOURCE_LEN) {
+        throw new InputEditError(`${where}.source exceeds ${MAX_PRICE_SOURCE_LEN} characters`);
+      }
+      ops.push({
+        op: 'set_price',
+        model,
+        input_per_1m_usd: inp,
+        output_per_1m_usd: out,
+        cache_read_per_1m_usd: cacheRead,
+        kind: rawKind as 'list' | 'fitted',
+        source: source.trim(),
+      });
+    } else if (item.op === 'remove_price') {
+      const unknown = Object.keys(item).filter((k) => !PRICE_REMOVE_ALLOWED_KEYS.has(k));
+      if (unknown.length > 0) {
+        throw new InputEditError(`${where} has unknown keys: ${unknown.sort().join(', ')}`);
+      }
+      const model = assertPriceModelKey(item.model, `${where}.model`);
+      ops.push({ op: 'remove_price', model });
+    } else {
+      throw new InputEditError(`${where}.op must be 'set_price' or 'remove_price'`);
+    }
+  }
+
+  const canonical = JSON.stringify(ops);
+  if (Buffer.byteLength(canonical, 'utf8') > MAX_EDITS_BYTES) {
+    throw new InputEditError(`canonical edits_json exceeds ${MAX_EDITS_BYTES} UTF-8 bytes`);
+  }
+  return { ops, editsJson: canonical };
+}
+
+export function applyEditPricesAndDiff(opts: {
+  target: string;
+  currentPrices: Record<string, PriceEntry>;
+  ops: PriceEditOp[];
+  editsJson: string;
+}): {
+  diffLines: InputEditDiffLine[];
+  touchesAccess: false;
+  editsJson: string;
+  newPrices: Record<string, PriceEntry>;
+  renderedYaml: string;
+} {
+  const file = `evals/harbor/envs/${opts.target}/prices.yaml`;
+  const nextPrices: Record<string, PriceEntry> = { ...opts.currentPrices };
+  const touchedModels = new Set<string>();
+
+  for (const op of opts.ops) {
+    touchedModels.add(op.model);
+    if (op.op === 'set_price') {
+      nextPrices[op.model] = {
+        input: op.input_per_1m_usd,
+        cache_read: op.cache_read_per_1m_usd,
+        output: op.output_per_1m_usd,
+        kind: op.kind,
+        source: op.source,
+      };
+    } else {
+      if (!Object.prototype.hasOwnProperty.call(nextPrices, op.model)) {
+        throw new InputEditError(
+          `cannot remove_price: ${JSON.stringify(op.model)} is not in prices.yaml`,
+          400,
+          'Check current prices with read_eval_prices before removing a model entry.'
+        );
+      }
+      delete nextPrices[op.model];
+    }
+  }
+
+  const sortedDoc: Record<string, Record<string, unknown>> = {};
+  for (const model of Object.keys(nextPrices).sort()) {
+    const p = nextPrices[model];
+    if (!isPlainObject(p)) {
+      throw new InputEditError(`prices.yaml entry ${JSON.stringify(model)} must be a mapping`);
+    }
+    if (p.kind !== 'list' && p.kind !== 'fitted') {
+      throw new InputEditError(
+        `prices.yaml entry ${JSON.stringify(model)} has missing or invalid kind; expected 'list' or 'fitted'`
+      );
+    }
+    if (typeof p.source !== 'string' || !p.source.trim()) {
+      throw new InputEditError(`prices.yaml entry ${JSON.stringify(model)} has missing or empty source`);
+    }
+    sortedDoc[model] = {
+      input: assertFiniteNum(p.input, `prices.yaml[${JSON.stringify(model)}].input`, true),
+      cache_read: assertFiniteNum(p.cache_read, `prices.yaml[${JSON.stringify(model)}].cache_read`, false),
+      output: assertFiniteNum(p.output, `prices.yaml[${JSON.stringify(model)}].output`, true),
+      kind: p.kind,
+      source: p.source,
+    };
+  }
+  const renderedYaml = dumpPlainYaml(sortedDoc);
+
+  const diffLines: InputEditDiffLine[] = [];
+  for (const model of [...touchedModels].sort()) {
+    const oldVal = opts.currentPrices[model] ?? null;
+    const newVal = nextPrices[model] ?? null;
+    if (!strictEqual(oldVal, newVal)) {
+      diffLines.push({
+        file,
+        path: model,
+        op: newVal === null ? 'delete' : 'set',
+        oldValue: oldVal,
+        newValue: newVal,
+        accessImpact: false,
+      });
+    }
+  }
+  if (diffLines.length === 0) {
+    throw new InputEditError(
+      'nothing to draft: prices.yaml already matches the requested prices',
+      400,
+      'Provide a different price or model before drafting.'
+    );
+  }
+
+  return {
+    diffLines,
+    touchesAccess: false,
+    editsJson: opts.editsJson,
+    newPrices: nextPrices,
+    renderedYaml,
+  };
+}
+
+// ---- edit_eval_suite validation & diff (matching draft_change.py _parse_edit_eval_suite_payload) ----
+
+export const SUITE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const EVAL_HUB_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._-]*$/;
+export const EVAL_REGISTRY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+export const EVAL_TASK_ROOTS = ['evals/harbor/tasks/', 'evals/kit-tests/tasks/'] as const;
+export const EVAL_CODE_DIR = 'evals/harbor';
+export const MAX_SUITE_TASKS = 200;
+export const MAX_SUITE_DATASETS = 50;
+export const MIN_PROFILE_MARGIN = 0.001;
+
+const EDIT_EVAL_SUITE_ALLOWED_KEYS = new Set(['suite_name', 'suite', 'profile']);
+const EVAL_SUITE_KEYS = new Set(['tasks', 'datasets', 'environment']);
+const EVAL_TASK_KEYS = new Set(['path', 'name']);
+const EVAL_DATASET_KEYS = new Set(['name', 'version', 'task_names']);
+const EVAL_ENVIRONMENT_KEYS = new Set(['force_build']);
+const EVAL_PROFILE_KEYS = new Set([
+  'work_types',
+  'anchors',
+  'canaries',
+  'max_context_increase',
+  'max_initial_context_increase',
+  'margin',
+  'kind',
+]);
+const EVAL_WORK_TYPE_KEYS = new Set(['weight', 'tasks']);
+const EVAL_PROFILE_KINDS = new Set(['capability', 'regression']);
+
+export interface EditEvalSuiteTask {
+  path?: string;
+  name?: string;
+}
+
+export interface EditEvalSuiteDataset {
+  name: string;
+  version?: string;
+  task_names?: string[];
+}
+
+export interface EditEvalSuiteSpec {
+  tasks?: EditEvalSuiteTask[];
+  datasets?: EditEvalSuiteDataset[];
+  environment?: { force_build: boolean };
+}
+
+export interface EditEvalProfileSpec {
+  work_types?: Record<string, { weight: number; tasks: string[] }>;
+  anchors?: string[];
+  canaries?: string[];
+  max_context_increase?: number;
+  max_initial_context_increase?: number;
+  margin?: number;
+  kind?: 'capability' | 'regression';
+}
+
+export interface EditEvalSuitePayload {
+  suite_name: string;
+  suite: EditEvalSuiteSpec | null;
+  profile: EditEvalProfileSpec | null;
+}
+
+function assertSafeText(value: unknown, label: string, maxLen = 256): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new InputEditError(`${label} must be a non-empty string`);
+  }
+  assertNoForbiddenUnicode(value, label);
+  if (value.length > maxLen) {
+    throw new InputEditError(`${label} exceeds ${maxLen} characters`);
+  }
+  return value;
+}
+
+export function checkSuiteTaskPath(raw: unknown, label: string): string {
+  if (typeof raw !== 'string' || !raw) {
+    throw new InputEditError(`${label} must be a non-empty string`);
+  }
+  assertNoForbiddenUnicode(raw, label);
+  if (raw.includes(':') || raw.startsWith('/') || raw.includes('\\')) {
+    throw new InputEditError(`${label} ${JSON.stringify(raw)} must be a relative path from ${EVAL_CODE_DIR}`);
+  }
+  const resolved = posixPath.normalize(posixPath.join(EVAL_CODE_DIR, raw));
+  const plain = posixPath.relative(EVAL_CODE_DIR, resolved);
+  if (raw !== plain) {
+    throw new InputEditError(
+      `${label} ${JSON.stringify(raw)} must be written as shortest relative path ${JSON.stringify(plain)}`
+    );
+  }
+  if (!EVAL_TASK_ROOTS.some((root) => resolved.startsWith(root))) {
+    throw new InputEditError(`${label} ${JSON.stringify(raw)} resolves outside allowed task folders`);
+  }
+  return raw;
+}
+
+export function parseEditEvalSuiteJson(editsJson: string): { payload: EditEvalSuitePayload; editsJson: string } {
+  const bytes = Buffer.byteLength(editsJson, 'utf8');
+  if (bytes > MAX_EDITS_BYTES) {
+    throw new InputEditError(`edits_json exceeds ${MAX_EDITS_BYTES} UTF-8 bytes (${bytes})`);
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(editsJson) as unknown;
+  } catch (e) {
+    throw new InputEditError(`edits_json is not valid JSON: ${errorMessage(e)}`);
+  }
+  if (!isPlainObject(raw)) {
+    throw new InputEditError('edits_json for edit_eval_suite must be a JSON object');
+  }
+  const unknown = Object.keys(raw).filter((k) => !EDIT_EVAL_SUITE_ALLOWED_KEYS.has(k));
+  if (unknown.length > 0) {
+    throw new InputEditError(`edits_json for edit_eval_suite has unknown keys: ${unknown.sort().join(', ')}`);
+  }
+
+  const suiteName = raw.suite_name;
+  if (typeof suiteName !== 'string' || !SUITE_NAME_RE.test(suiteName)) {
+    throw new InputEditError('suite_name must match ^[a-z0-9][a-z0-9_-]{0,63}$');
+  }
+  assertNoForbiddenUnicode(suiteName, 'suite_name');
+
+  const suiteRaw = raw.suite ?? null;
+  const profileRaw = raw.profile ?? null;
+  if (suiteRaw === null && profileRaw === null) {
+    throw new InputEditError("edit_eval_suite requires at least one of 'suite' or 'profile'");
+  }
+
+  let cleanSuite: EditEvalSuiteSpec | null = null;
+  if (suiteRaw !== null) {
+    if (!isPlainObject(suiteRaw)) {
+      throw new InputEditError('suite must be a JSON object');
+    }
+    const badSuiteKeys = Object.keys(suiteRaw).filter((k) => !EVAL_SUITE_KEYS.has(k));
+    if (badSuiteKeys.length > 0) {
+      throw new InputEditError(`suite has disallowed keys: ${badSuiteKeys.sort().join(', ')}`);
+    }
+    cleanSuite = {};
+    if (suiteRaw.tasks !== undefined && suiteRaw.tasks !== null) {
+      if (!Array.isArray(suiteRaw.tasks)) {
+        throw new InputEditError('suite.tasks must be a list');
+      }
+      if (suiteRaw.tasks.length > MAX_SUITE_TASKS) {
+        throw new InputEditError(`suite.tasks exceeds ${MAX_SUITE_TASKS} entries`);
+      }
+      const cleanTasks: EditEvalSuiteTask[] = [];
+      for (let i = 0; i < suiteRaw.tasks.length; i++) {
+        const where = `suite.tasks[${i}]`;
+        const t: unknown = suiteRaw.tasks[i];
+        if (!isPlainObject(t)) {
+          throw new InputEditError(`${where} must be an object`);
+        }
+        const keys = Object.keys(t);
+        if (keys.some((k) => !EVAL_TASK_KEYS.has(k)) || keys.length !== 1) {
+          throw new InputEditError(`${where} must have exactly one of 'path' or 'name' and no other keys`);
+        }
+        if (Object.prototype.hasOwnProperty.call(t, 'name')) {
+          const name = assertSafeText(t.name, `${where}.name`);
+          if (name.includes('..') || !EVAL_HUB_NAME_RE.test(name)) {
+            throw new InputEditError(`${where}.name ${JSON.stringify(name)} must match <org>/<name>`);
+          }
+          cleanTasks.push({ name });
+        } else {
+          cleanTasks.push({ path: checkSuiteTaskPath(t.path, `${where}.path`) });
+        }
+      }
+      cleanSuite.tasks = cleanTasks;
+    }
+
+    if (suiteRaw.datasets !== undefined && suiteRaw.datasets !== null) {
+      if (!Array.isArray(suiteRaw.datasets)) {
+        throw new InputEditError('suite.datasets must be a list');
+      }
+      if (suiteRaw.datasets.length > MAX_SUITE_DATASETS) {
+        throw new InputEditError(`suite.datasets exceeds ${MAX_SUITE_DATASETS} entries`);
+      }
+      const cleanDatasets: EditEvalSuiteDataset[] = [];
+      for (let i = 0; i < suiteRaw.datasets.length; i++) {
+        const where = `suite.datasets[${i}]`;
+        const d: unknown = suiteRaw.datasets[i];
+        if (!isPlainObject(d) || Object.keys(d).some((k) => !EVAL_DATASET_KEYS.has(k))) {
+          throw new InputEditError(`${where} has unknown keys (allowed: name, version, task_names)`);
+        }
+        const dsName = assertSafeText(d.name, `${where}.name`);
+        if (dsName.includes('..') || (!EVAL_REGISTRY_NAME_RE.test(dsName) && !EVAL_HUB_NAME_RE.test(dsName))) {
+          throw new InputEditError(`${where}.name ${JSON.stringify(dsName)} is not a valid dataset name`);
+        }
+        const entry: EditEvalSuiteDataset = { name: dsName };
+        if (d.version !== undefined && d.version !== null) {
+          entry.version = assertSafeText(d.version, `${where}.version`, 64);
+        }
+        if (d.task_names !== undefined && d.task_names !== null) {
+          if (!Array.isArray(d.task_names) || d.task_names.length === 0) {
+            throw new InputEditError(`${where}.task_names must be a non-empty list of strings`);
+          }
+          entry.task_names = d.task_names.map((n, j) => assertSafeText(n, `${where}.task_names[${j}]`));
+        }
+        cleanDatasets.push(entry);
+      }
+      cleanSuite.datasets = cleanDatasets;
+    }
+
+    if (
+      (!cleanSuite.tasks || cleanSuite.tasks.length === 0) &&
+      (!cleanSuite.datasets || cleanSuite.datasets.length === 0)
+    ) {
+      throw new InputEditError('suite must include at least one task or dataset');
+    }
+
+    if (suiteRaw.environment !== undefined && suiteRaw.environment !== null) {
+      const envCfg = suiteRaw.environment;
+      if (!isPlainObject(envCfg) || Object.keys(envCfg).some((k) => !EVAL_ENVIRONMENT_KEYS.has(k))) {
+        throw new InputEditError("suite.environment may only contain 'force_build'");
+      }
+      const fb = envCfg.force_build ?? false;
+      if (typeof fb !== 'boolean') {
+        throw new InputEditError('suite.environment.force_build must be a boolean');
+      }
+      cleanSuite.environment = { force_build: fb };
+    }
+  }
+
+  let cleanProfile: EditEvalProfileSpec | null = null;
+  if (profileRaw !== null) {
+    if (!isPlainObject(profileRaw)) {
+      throw new InputEditError('profile must be a JSON object');
+    }
+    const badProfileKeys = Object.keys(profileRaw).filter((k) => !EVAL_PROFILE_KEYS.has(k));
+    if (badProfileKeys.length > 0) {
+      throw new InputEditError(`profile has disallowed keys: ${badProfileKeys.sort().join(', ')}`);
+    }
+    cleanProfile = {};
+    if (profileRaw.work_types !== undefined && profileRaw.work_types !== null) {
+      if (!isPlainObject(profileRaw.work_types)) {
+        throw new InputEditError('profile.work_types must be a JSON object');
+      }
+      const cleanWt: Record<string, { weight: number; tasks: string[] }> = {};
+      for (const [wtName, wtSpec] of Object.entries(profileRaw.work_types)) {
+        if (!wtName.trim()) {
+          throw new InputEditError('profile.work_types keys must be non-empty strings');
+        }
+        assertNoForbiddenUnicode(wtName, `profile.work_types[${JSON.stringify(wtName)}]`);
+        if (wtName === 'unassigned') {
+          throw new InputEditError("'unassigned' is reserved by the gate; pick another work_type name");
+        }
+        if (YAML_UNSAFE_KEY_RE.test(wtName)) {
+          throw new InputEditError(`work_type name ${JSON.stringify(wtName)} is a reserved YAML keyword`);
+        }
+        if (!isPlainObject(wtSpec) || Object.keys(wtSpec).some((k) => !EVAL_WORK_TYPE_KEYS.has(k))) {
+          throw new InputEditError(`profile.work_types.${wtName} may only contain 'weight' and 'tasks'`);
+        }
+        const weight =
+          wtSpec.weight === undefined || wtSpec.weight === null
+            ? 1
+            : assertFiniteNum(wtSpec.weight, `profile.work_types.${wtName}.weight`, true);
+        const rawTasks = wtSpec.tasks ?? [];
+        if (!Array.isArray(rawTasks)) {
+          throw new InputEditError(`profile.work_types.${wtName}.tasks must be a list of strings`);
+        }
+        cleanWt[wtName] = {
+          weight,
+          tasks: rawTasks.map((p, j) => assertSafeText(p, `profile.work_types.${wtName}.tasks[${j}]`)),
+        };
+      }
+      cleanProfile.work_types = cleanWt;
+    }
+
+    for (const listKey of ['anchors', 'canaries'] as const) {
+      const items = profileRaw[listKey];
+      if (items !== undefined && items !== null) {
+        if (!Array.isArray(items)) {
+          throw new InputEditError(`profile.${listKey} must be a list of strings`);
+        }
+        cleanProfile[listKey] = items.map((p, j) => assertSafeText(p, `profile.${listKey}[${j}]`));
+      }
+    }
+
+    for (const numKey of ['max_context_increase', 'max_initial_context_increase'] as const) {
+      const val = profileRaw[numKey];
+      if (val !== undefined && val !== null) {
+        cleanProfile[numKey] = assertFiniteNum(val, `profile.${numKey}`, false);
+      }
+    }
+
+    if (profileRaw.margin !== undefined && profileRaw.margin !== null) {
+      const m = assertFiniteNum(profileRaw.margin, 'profile.margin', true);
+      if (!(m >= MIN_PROFILE_MARGIN && m < 1)) {
+        throw new InputEditError('profile.margin must be between 0.001 (inclusive) and 1 (exclusive)');
+      }
+      cleanProfile.margin = m;
+    }
+
+    if ('kind' in profileRaw && profileRaw.kind !== undefined) {
+      const k = profileRaw.kind;
+      if (typeof k !== 'string' || !EVAL_PROFILE_KINDS.has(k)) {
+        throw new InputEditError("profile.kind must be 'capability' or 'regression'");
+      }
+      cleanProfile.kind = k as 'capability' | 'regression';
+    }
+  }
+
+  const payload: EditEvalSuitePayload = {
+    suite_name: suiteName,
+    suite: cleanSuite,
+    profile: cleanProfile,
+  };
+  const canonical = JSON.stringify(payload);
+  if (Buffer.byteLength(canonical, 'utf8') > MAX_EDITS_BYTES) {
+    throw new InputEditError(`canonical edits_json exceeds ${MAX_EDITS_BYTES} UTF-8 bytes`);
+  }
+  return { payload, editsJson: canonical };
+}
+
+export const GATE_WEAKENING_PREFIX = 'This weakens the gate:';
+export const GATE_WEAKENING_REGRESSION_NOTE =
+  "Safe and Better can't be shown; regression suites only catch Worse and Broken";
+
+function formatGateNumber(val: number): string {
+  const formatted = val.toFixed(12).replace(/\.?0+$/, '');
+  return formatted || '0';
+}
+
+function parseOptionalProfileYaml(raw: string | null): Record<string, unknown> | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '{}') return {};
+  return parsePlainKitYaml(raw);
+}
+
+export function detectGateWeakeningWarnings(
+  oldProfile: Record<string, unknown> | null,
+  newProfile: EditEvalProfileSpec | null
+): string[] {
+  const oldDoc = oldProfile && isPlainObject(oldProfile) ? oldProfile : {};
+  const oldMargin = typeof oldDoc.margin === 'number' && Number.isFinite(oldDoc.margin) ? oldDoc.margin : null;
+  const newMargin =
+    newProfile !== null && typeof newProfile.margin === 'number' && Number.isFinite(newProfile.margin)
+      ? newProfile.margin
+      : null;
+
+  const oldKind = typeof oldDoc.kind === 'string' && oldDoc.kind.trim().length > 0 ? oldDoc.kind.trim() : 'capability';
+  const newKind =
+    newProfile !== null && typeof newProfile.kind === 'string' && newProfile.kind.trim().length > 0
+      ? newProfile.kind.trim()
+      : 'capability';
+
+  const warnings: string[] = [];
+  if (oldMargin !== null && newMargin === null) {
+    warnings.push(`${GATE_WEAKENING_PREFIX} margin ${formatGateNumber(oldMargin)} → none`);
+  } else if (oldMargin !== null && newMargin !== null && newMargin > oldMargin) {
+    warnings.push(`${GATE_WEAKENING_PREFIX} margin ${formatGateNumber(oldMargin)} → ${formatGateNumber(newMargin)}`);
+  }
+  if (newKind === 'regression' && oldKind !== 'regression') {
+    warnings.push(`${GATE_WEAKENING_PREFIX} kind ${oldKind} → regression — ${GATE_WEAKENING_REGRESSION_NOTE}`);
+  }
+  return warnings;
+}
+
+export function applyEditEvalSuiteAndDiff(opts: {
+  target: string;
+  oldSuiteYaml: string | null;
+  oldProfileYaml: string | null;
+  payload: EditEvalSuitePayload;
+  editsJson: string;
+}): {
+  diffLines: InputEditDiffLine[];
+  touchesAccess: false;
+  editsJson: string;
+  newSuiteYaml: string | null;
+  newProfileYaml: string | null;
+  gateWeakeningWarnings: string[];
+} {
+  const diffLines: InputEditDiffLine[] = [];
+  let newSuiteYaml: string | null = null;
+  let newProfileYaml: string | null = null;
+  let gateWeakeningWarnings: string[] = [];
+
+  if (opts.payload.suite !== null) {
+    const suiteFile = `evals/harbor/envs/${opts.target}/suites/${opts.payload.suite_name}.yaml`;
+    newSuiteYaml = dumpPlainYaml(opts.payload.suite);
+    if (opts.oldSuiteYaml !== newSuiteYaml) {
+      diffLines.push({
+        file: suiteFile,
+        path: `${opts.payload.suite_name}.yaml`,
+        op: 'set',
+        oldValue: opts.oldSuiteYaml,
+        newValue: newSuiteYaml,
+        accessImpact: false,
+      });
+    }
+  }
+
+  if (opts.payload.profile !== null) {
+    const profileFile = `evals/harbor/envs/${opts.target}/suites/${opts.payload.suite_name}.profile.yaml`;
+    const oldProfileDoc = parseOptionalProfileYaml(opts.oldProfileYaml);
+    gateWeakeningWarnings = detectGateWeakeningWarnings(oldProfileDoc, opts.payload.profile);
+    newProfileYaml = dumpPlainYaml(opts.payload.profile);
+    if (opts.oldProfileYaml !== newProfileYaml) {
+      diffLines.push({
+        file: profileFile,
+        path: `${opts.payload.suite_name}.profile.yaml`,
+        op: 'set',
+        oldValue: opts.oldProfileYaml,
+        newValue: newProfileYaml,
+        accessImpact: false,
+      });
+    }
+  }
+
+  if (diffLines.length === 0) {
+    throw new InputEditError(
+      'nothing to draft: suite/profile already matches the requested YAML',
+      400,
+      'Modify tasks, datasets, or profile settings before drafting.'
+    );
+  }
+
+  return {
+    diffLines,
+    touchesAccess: false,
+    editsJson: opts.editsJson,
+    newSuiteYaml,
+    newProfileYaml,
+    gateWeakeningWarnings,
   };
 }

@@ -4291,3 +4291,36 @@ def test_offer_system_ai_model_foldin_second_offer_allowed_and_already_listed_re
     expected_cfg["enabled_agents"][0]["config"]["models"]["model_services"].append(second_sysai)
     assert written_cfg == expected_cfg
     assert len(written_cfg["enabled_agents"][0]["config"]["models"]["model_services"]) == 3
+
+
+def test_edit_prices_and_eval_suite_kind_required_gate_weakening_and_bounds() -> None:
+    """Verify required price kind (P5), source (P6), op cap (P9), margin bounds (P12/P13/T1/T7), and gate-weakening warnings."""
+    with pytest.raises(ValueError, match=r"kind"):
+        draft_change._parse_edit_prices_payload(
+            json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": 1, "output_per_1m_usd": 2, "source": "s"}])
+        )
+    with pytest.raises(ValueError, match=r"source"):
+        draft_change._parse_edit_prices_payload(
+            json.dumps([{"op": "set_price", "model": "m1", "input_per_1m_usd": 1, "output_per_1m_usd": 2, "kind": "fitted", "source": " "}])
+        )
+    with pytest.raises(ValueError, match=r"exceeds 50 operations"):
+        draft_change._parse_edit_prices_payload(
+            json.dumps([{"op": "remove_price", "model": f"m{i}"} for i in range(51)])
+        )
+    with pytest.raises(ValueError, match=r"profile\.margin must be a positive number \(> 0\)"):
+        draft_change._parse_edit_eval_suite_payload(json.dumps({"suite_name": "s1", "profile": {"margin": 0}}))
+    with pytest.raises(ValueError, match=r"between 0\.001 \(inclusive\) and 1 \(exclusive\)"):
+        draft_change._parse_edit_eval_suite_payload(json.dumps({"suite_name": "s1", "profile": {"margin": 0.0005}}))
+    with pytest.raises(ValueError, match=r"between 0\.001 \(inclusive\) and 1 \(exclusive\)"):
+        draft_change._parse_edit_eval_suite_payload(json.dumps({"suite_name": "s1", "profile": {"margin": 1.0}}))
+
+    assert draft_change.detect_gate_weakening_warnings({"margin": 0.05}, {"margin": 0.1}) == [
+        "This weakens the gate: margin 0.05 → 0.1"
+    ]
+    assert draft_change.detect_gate_weakening_warnings({"margin": 0.05}, {}) == [
+        "This weakens the gate: margin 0.05 → none"
+    ]
+    assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.1, "kind": "regression"}) == [
+        "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken"
+    ]
+    assert draft_change.detect_gate_weakening_warnings({"margin": 0.1}, {"margin": 0.05}) == []

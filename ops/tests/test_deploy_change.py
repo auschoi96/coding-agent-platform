@@ -784,3 +784,112 @@ def test_a_failed_stage_prints_no_envelope(kit_changes, tools, tmp_path, capsys)
     rc, _, _ = plan(kit, tools, tmp_path, {f"config/{ENV}/client.json": b'{"x": 1}\n'}, runner=runner)
     out = capsys.readouterr().out
     assert rc == 1 and steps(out, "envelope") == [] and steps(out, "card") == []
+
+
+def test_profile_gate_weakening_flags_work_through_deploys_real_yaml_loader(kit_changes, tools, tmp_path, capsys):
+    """Plan mode feeds BOTH old (applied) and new profile YAML through parse_yaml -> load_yaml -> changes.report so raising margin,
+    removing margin, deleting a profile, renaming a profile, and setting kind=regression all surface on the approver's diff and card."""
+    kit = kit_changes
+    config = applied(tmp_path)
+    suite = f"evals/harbor/envs/{ENV}/suites/own.yaml"
+    profile = f"evals/harbor/envs/{ENV}/suites/own.profile.yaml"
+    renamed_suite = f"evals/harbor/envs/{ENV}/suites/renamed.yaml"
+    renamed_profile = f"evals/harbor/envs/{ENV}/suites/renamed.profile.yaml"
+    digest_val, base_tree = applied_folder(
+        kit,
+        config,
+        {
+            suite: b"tasks: []\n",
+            profile: b'margin: 0.05\nkind: "capability"\n',
+        },
+    )
+    workspace = Workspace(files={RECORD_AT: record(kit, environment=ENV, status="finished", inputs_digest=digest_val)})
+
+    def run_case(cid: str, tree_edits: dict) -> list[str]:
+        folder = draft(kit, cid)
+        new_tree = dict(base_tree)
+        files = []
+        for path, data in sorted(tree_edits.items()):
+            if data is None:
+                files.append({"path": path, "op": "delete"})
+                new_tree.pop(path, None)
+            else:
+                op = "modify" if path in base_tree else "add"
+                files.append({"path": path, "op": op, "mode": "100644", "sha256": hashlib.sha256(data).hexdigest()})
+                (folder / "files" / path).parent.mkdir(parents=True, exist_ok=True)
+                (folder / "files" / path).write_bytes(data)
+                new_tree[path] = ("100644", data)
+        body = {
+            "format": 1,
+            "id": cid,
+            "env": ENV,
+            "base": {"release": kit["anchor"], "inputs": digest_val},
+            "tree": {"release": kit["anchor"], "inputs": kit["changes"].digest(new_tree)},
+            "files": files,
+        }
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "change.json").write_text(json.dumps(body))
+        case_work = tmp_path / f"work-{cid}"
+        case_work.mkdir()
+        rc, _, _ = deploy_run(
+            kit,
+            tools,
+            "--env",
+            ENV,
+            "--config",
+            str(config),
+            "--change",
+            str(folder),
+            "--stages",
+            "core",
+            runner=Changing(prod_values(kit["commit"])),
+            client=Client(workspace=workspace),
+            work_root=case_work,
+        )
+        assert rc == 0
+        out = capsys.readouterr().out
+        [chg_step] = steps(out, "change")
+        assert chg_step["problems"] == []
+        return chg_step["diff"]
+
+    # 1. Raising margin (0.05 -> 0.1) weakens the gate
+    diff_raise = run_case("weaken-raise", {profile: b'margin: 0.1\nkind: "capability"\n'})
+    assert any("[This weakens the gate: margin 0.05 → 0.1]" in line for line in diff_raise), diff_raise
+
+    # 2. Removing margin (0.05 -> none) weakens the gate
+    diff_remove = run_case("weaken-remove", {profile: b'kind: "capability"\n'})
+    assert any("[This weakens the gate: margin 0.05 → none]" in line for line in diff_remove), diff_remove
+
+    # 3. Deleting the profile weakens the gate (0.05 -> none)
+    diff_delete = run_case("weaken-delete", {profile: None})
+    assert any(
+        line.startswith(f"delete {profile} ") and "[This weakens the gate: margin 0.05 → none]" in line
+        for line in diff_delete
+    ), diff_delete
+
+    # 4. Renaming the profile (deleting old + adding new) flags the old profile's removed margin
+    diff_rename = run_case(
+        "weaken-rename",
+        {
+            suite: None,
+            profile: None,
+            renamed_suite: b"tasks: []\n",
+            renamed_profile: b'margin: 0.05\nkind: "capability"\n',
+        },
+    )
+    assert any(
+        line.startswith(f"delete {profile} ") and "[This weakens the gate: margin 0.05 → none]" in line
+        for line in diff_rename
+    ), diff_rename
+
+    # 5. Setting kind to regression weakens the gate with explicit explanation
+    diff_reg = run_case("weaken-reg", {profile: b'margin: 0.05\nkind: "regression"\n'})
+    assert any(
+        "[This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken]"
+        in line
+        for line in diff_reg
+    ), diff_reg
+
+    # 6. Lowering margin (0.05 -> 0.02) tightens the gate -> NO red gate-weakening flag
+    diff_tighten = run_case("tighten-lower", {profile: b'margin: 0.02\nkind: "capability"\n'})
+    assert all("This weakens the gate" not in line for line in diff_tighten), diff_tighten

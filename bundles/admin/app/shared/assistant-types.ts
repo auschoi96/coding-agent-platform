@@ -13,7 +13,13 @@ export type AssistantDraftAction =
   | 'edit_inputs'
   | 'set_harness_models'
   | 'edit_coding_agent_config'
-  | 'offer_system_ai_model';
+  | 'offer_system_ai_model'
+  | 'edit_prices'
+  | 'edit_eval_suite';
+
+export const PRICES_UNKNOWN_NOTE = 'Unpriced models remain unknown (never $0).';
+
+export const GATE_WEAKENING_PREFIX = 'This weakens the gate:';
 
 export type InputEditOpName = 'set' | 'delete' | 'add_unique' | 'remove';
 
@@ -65,6 +71,7 @@ export interface PendingDraftProposal {
   params: Record<string, unknown>;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
+  gateWeakeningWarnings?: string[];
   installedDigest?: string;
   baseRelease?: string;
   expiresAt: string;

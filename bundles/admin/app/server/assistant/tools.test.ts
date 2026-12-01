@@ -303,6 +303,7 @@ function makeDeps(overrides: Partial<AssistantToolDeps> = {}): {
       touchesAccess: input.touchesAccess,
       ...(input.diffLines ? { diffLines: input.diffLines } : {}),
       ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
+      ...(input.gateWeakeningWarnings !== undefined ? { gateWeakeningWarnings: input.gateWeakeningWarnings } : {}),
       params: input.params,
       expiresAt: '2026-11-30T01:00:00Z',
     };
@@ -341,18 +342,20 @@ function unwrapUntrusted(res: ToolResult, expectedSource: string): Record<string
 }
 
 describe('PR-8 Assistant Tools Catalog & Subagents', () => {
-  it('registers exact 28 tools (14 read + 14 draft) and zero forbidden or unimplemented tools', () => {
+  it('registers exact 32 tools (16 read + 16 draft) and zero forbidden or unimplemented tools', () => {
     const { deps } = makeDeps();
     const tools = createAssistantTools(deps);
     const prefixedNames = tools.map((t) => `mcp__${ASSISTANT_SERVER_NAME}__${t.name}`);
 
     expect(prefixedNames).toEqual([...ASSISTANT_ALL_TOOL_NAMES]);
-    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(14);
+    expect(ASSISTANT_READ_TOOL_NAMES).toHaveLength(16);
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__check_viewer_readiness');
     expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__list_mcp_services');
-    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(14);
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__read_eval_prices');
+    expect(ASSISTANT_READ_TOOL_NAMES).toContain('mcp__cap-kit__list_eval_suites');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toHaveLength(16);
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_release_status');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__get_admin_recipe_guide');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).not.toContain('mcp__cap-kit__check_viewer_readiness');
@@ -362,6 +365,8 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_model_service_users');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_set_harness_models');
     expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_offer_system_ai_model');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_prices');
+    expect(ASSISTANT_DRAFT_TOOL_NAMES).toContain('mcp__cap-kit__propose_draft_edit_eval_suite');
     expect(ASSISTANT_READ_TOOL_NAMES).not.toContain('mcp__cap-kit__propose_draft_edit_inputs');
     expect(prefixedNames).not.toContain('mcp__cap-kit__propose_draft_model_service_users');
 
@@ -2395,5 +2400,253 @@ describe('I-10 get_admin_recipe_guide (read-only admin recipe guide)', () => {
       "The kit hasn't tested a direct entry in a client list.",
     ]);
     expect(proposals[0].warnings).toEqual([...OFFER_SYSTEM_AI_WARNINGS]);
+  });
+});
+
+describe('I-6 read_eval_prices & propose_draft_edit_prices + I-7 list_eval_suites & propose_draft_edit_eval_suite', () => {
+  it('fresh install, no data: read_eval_prices and list_eval_suites handle v0 / empty inputs cleanly', async () => {
+    const v0Record = Buffer.from(
+      JSON.stringify({
+        release: 'a'.repeat(64),
+        status: 'finished',
+        inputs_digest: null,
+      })
+    ).toString('base64');
+
+    const { deps } = makeDeps({
+      apiCall: vi.fn((_method: string, path: string) => {
+        if (path === '/api/2.0/workspace/export') {
+          return Promise.resolve({ content: v0Record });
+        }
+        if (path === '/api/2.1/unity-catalog/model-services') {
+          return Promise.resolve({
+            model_services: [{ name: 'model-services/test_cat.cap_gateway.coding_default' }],
+          });
+        }
+        return Promise.resolve({});
+      }),
+      runSql: vi.fn(() => Promise.resolve([])),
+    });
+    const tools = createAssistantTools(deps);
+
+    const pricesRes = await callTool(tools, 'read_eval_prices', {});
+    expect(pricesRes.isError).toBeUndefined();
+    const pricesBody = unwrapUntrusted(pricesRes, 'read_eval_prices');
+    expect(pricesBody.entries).toEqual([]);
+    expect(pricesBody.policyNote).toBe('unpriced = unknown, never $0');
+    expect(pricesBody.missingInstalledModels).toEqual(['test_cat.cap_gateway.coding_default']);
+    expect(String(pricesBody.note)).toContain('version 0');
+
+    const suitesRes = await callTool(tools, 'list_eval_suites', {});
+    expect(suitesRes.isError).toBeUndefined();
+    const suitesBody = unwrapUntrusted(suitesRes, 'list_eval_suites');
+    expect(suitesBody.ownWorkSuites).toEqual([]);
+    expect((suitesBody.repoSuites as Array<{ name: string }>).map((s) => s.name)).toEqual(['calibrated', 'smoke']);
+    expect(String(suitesBody.note)).toContain('No own-work eval suites');
+  });
+
+  it('read_eval_prices & list_eval_suites return populated entries and own-work suites/profiles via OBO', async () => {
+    const digest = 'b'.repeat(64);
+    const rec = Buffer.from(
+      JSON.stringify({
+        release: 'a'.repeat(64),
+        status: 'finished',
+        inputs_digest: digest,
+      })
+    ).toString('base64');
+
+    const { deps } = makeDeps({
+      apiCall: vi.fn((_method: string, path: string) => {
+        if (path === '/api/2.0/workspace/export') return Promise.resolve({ content: rec });
+        if (path === '/api/2.1/unity-catalog/model-services') {
+          return Promise.resolve({
+            model_services: [
+              { name: 'model-services/test_cat.cap_gateway.coding_default' },
+              { name: 'model-services/test_cat.cap_gateway.coding_fast' },
+            ],
+          });
+        }
+        return Promise.resolve({});
+      }),
+      runSql: vi.fn((stmt: string) => {
+        if (stmt.includes('prices.yaml')) {
+          return Promise.resolve([
+            ['coding_default:\n  input: 3\n  cache_read: 0.3\n  output: 15\n  kind: list\n  source: "contract"\n'],
+          ]);
+        }
+        if (stmt.includes('/suites/*.yaml')) {
+          return Promise.resolve([
+            [
+              `/Volumes/test_cat/cap_ops/inputs/dev/${digest}/evals/harbor/envs/dev/suites/custom-smoke.yaml`,
+              'tasks:\n  - path: tasks/cap-fix-median\n',
+            ],
+            [
+              `/Volumes/test_cat/cap_ops/inputs/dev/${digest}/evals/harbor/envs/dev/suites/custom-smoke.profile.yaml`,
+              'margin: 0.1\n',
+            ],
+          ]);
+        }
+        return Promise.resolve([]);
+      }),
+    });
+    const tools = createAssistantTools(deps);
+
+    const pricesBody = unwrapUntrusted(await callTool(tools, 'read_eval_prices', {}), 'read_eval_prices');
+    expect(pricesBody.entries).toEqual([
+      {
+        model: 'coding_default',
+        input_per_1m_usd: 3,
+        cache_read_per_1m_usd: 0.3,
+        output_per_1m_usd: 15,
+        kind: 'list',
+        source: 'contract',
+      },
+    ]);
+    expect(pricesBody.missingInstalledModels).toEqual(['test_cat.cap_gateway.coding_fast']);
+
+    const suitesBody = unwrapUntrusted(await callTool(tools, 'list_eval_suites', {}), 'list_eval_suites');
+    expect(suitesBody.ownWorkSuites).toHaveLength(1);
+    expect((suitesBody.ownWorkSuites as Array<{ name: string; profilePath: string }>)[0]).toMatchObject({
+      name: 'custom-smoke',
+      suitePath: 'envs/prod/suites/custom-smoke.yaml',
+      profilePath: 'envs/prod/suites/custom-smoke.profile.yaml',
+    });
+  });
+
+  it('propose_draft_edit_prices & propose_draft_edit_eval_suite emit signed touchesAccess=false proposals and stay stripped from subagents', async () => {
+    const v0Record = Buffer.from(
+      JSON.stringify({
+        release: 'a'.repeat(64),
+        status: 'finished',
+        inputs_digest: null,
+      })
+    ).toString('base64');
+
+    const { deps } = makeDeps({
+      apiCall: vi.fn((_method: string, path: string) => {
+        if (path === '/api/2.0/workspace/export') return Promise.resolve({ content: v0Record });
+        return Promise.resolve({});
+      }),
+      runSql: vi.fn(() => Promise.resolve([])),
+    });
+    const tools = createAssistantTools(deps);
+
+    const priceDraftRes = await callTool(tools, 'propose_draft_edit_prices', {
+      changeId: 'prices-v0-1',
+      ops: [
+        {
+          op: 'set_price',
+          model: 'claude-sonnet-5-5',
+          input_per_1m_usd: 3,
+          output_per_1m_usd: 15,
+          kind: 'list',
+          source: 'contract',
+        },
+      ],
+    });
+    expect(priceDraftRes.isError).toBeUndefined();
+    const priceProp = unwrapUntrusted(priceDraftRes, 'propose_draft_edit_prices').proposal as PendingDraftProposal;
+    expect(priceProp.action).toBe('edit_prices');
+    expect(priceProp.touchesAccess).toBe(false);
+    expect(priceProp.diffLines).toHaveLength(1);
+
+    // P5: propose_draft_edit_prices schema and handler refuse missing or invalid kind, and accept 'fitted'.
+    const editPricesTool = tools.find((t) => t.name === 'propose_draft_edit_prices')!;
+    const editPricesSchema = z.object(editPricesTool.inputSchema as z.ZodRawShape);
+    expect(
+      editPricesSchema.safeParse({
+        changeId: 'prices-missing-kind',
+        ops: [{ op: 'set_price', model: 'm1', input_per_1m_usd: 3, output_per_1m_usd: 15, source: 'contract' }],
+      }).success
+    ).toBe(false);
+    const missingKindRes = await callTool(tools, 'propose_draft_edit_prices', {
+      changeId: 'prices-missing-kind',
+      ops: [{ op: 'set_price', model: 'm1', input_per_1m_usd: 3, output_per_1m_usd: 15, source: 'contract' }],
+    });
+    expect(missingKindRes.isError).toBe(true);
+
+    const fittedRes = await callTool(tools, 'propose_draft_edit_prices', {
+      changeId: 'prices-fitted-1',
+      ops: [
+        {
+          op: 'set_price',
+          model: 'claude-sonnet-5-5',
+          input_per_1m_usd: 2.5,
+          output_per_1m_usd: 12.5,
+          kind: 'fitted',
+          source: 'billing fit',
+        },
+      ],
+    });
+    expect(fittedRes.isError).toBeUndefined();
+
+    const suiteDraftRes = await callTool(tools, 'propose_draft_edit_eval_suite', {
+      changeId: 'suite-v0-1',
+      suiteName: 'own-work-1',
+      suite: { tasks: [{ path: 'tasks/cap-fix-median' }] },
+      profile: { margin: 0.1 },
+    });
+    expect(suiteDraftRes.isError).toBeUndefined();
+    const suiteProp = unwrapUntrusted(suiteDraftRes, 'propose_draft_edit_eval_suite').proposal as PendingDraftProposal;
+    expect(suiteProp.action).toBe('edit_eval_suite');
+    expect(suiteProp.touchesAccess).toBe(false);
+    expect(suiteProp.gateWeakeningWarnings).toBeUndefined();
+    expect(suiteProp.diffLines).toHaveLength(2);
+
+    // Gate weakening on propose_draft_edit_eval_suite attaches gateWeakeningWarnings; lowering margin (tighter) does not.
+    const digest = 'c'.repeat(64);
+    const appliedRec = Buffer.from(
+      JSON.stringify({ release: 'a'.repeat(64), status: 'finished', inputs_digest: digest })
+    ).toString('base64');
+    const weakenDeps = makeDeps({
+      apiCall: vi.fn((_m: string, p: string) =>
+        p === '/api/2.0/workspace/export' ? Promise.resolve({ content: appliedRec }) : Promise.resolve({})
+      ),
+      runSql: vi.fn((stmt: string) =>
+        stmt.includes('own-work-1.profile.yaml')
+          ? Promise.resolve([['margin: 0.05\nkind: "capability"\n']])
+          : Promise.resolve([])
+      ),
+    });
+    const weakenTools = createAssistantTools(weakenDeps.deps);
+
+    const weakenRes = await callTool(weakenTools, 'propose_draft_edit_eval_suite', {
+      changeId: 'suite-weaken-prop',
+      suiteName: 'own-work-1',
+      profile: { margin: 0.1, kind: 'regression' },
+    });
+    expect(weakenRes.isError).toBeUndefined();
+    const weakenProp = unwrapUntrusted(weakenRes, 'propose_draft_edit_eval_suite').proposal as PendingDraftProposal;
+    expect(weakenProp.gateWeakeningWarnings).toEqual([
+      'This weakens the gate: margin 0.05 → 0.1',
+      "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
+    ]);
+
+    const removeMarginRes = await callTool(weakenTools, 'propose_draft_edit_eval_suite', {
+      changeId: 'suite-remove-margin',
+      suiteName: 'own-work-1',
+      profile: { anchors: ['cap-fix-median'], kind: 'capability' },
+    });
+    expect(removeMarginRes.isError).toBeUndefined();
+    const removeMarginProp = unwrapUntrusted(removeMarginRes, 'propose_draft_edit_eval_suite')
+      .proposal as PendingDraftProposal;
+    expect(removeMarginProp.gateWeakeningWarnings).toEqual(['This weakens the gate: margin 0.05 → none']);
+
+    const tightenRes = await callTool(weakenTools, 'propose_draft_edit_eval_suite', {
+      changeId: 'suite-tighten-margin',
+      suiteName: 'own-work-1',
+      profile: { margin: 0.02, kind: 'capability' },
+    });
+    expect(tightenRes.isError).toBeUndefined();
+    const tightenProp = unwrapUntrusted(tightenRes, 'propose_draft_edit_eval_suite').proposal as PendingDraftProposal;
+    expect(tightenProp.gateWeakeningWarnings).toBeUndefined();
+
+    // V-7: Subagents can read prices & suites, but NEVER propose drafts
+    for (const sa of Object.values(ASSISTANT_SUBAGENTS)) {
+      expect(sa.tools).toContain('mcp__cap-kit__read_eval_prices');
+      expect(sa.tools).toContain('mcp__cap-kit__list_eval_suites');
+      expect(sa.tools).not.toContain('mcp__cap-kit__propose_draft_edit_prices');
+      expect(sa.tools).not.toContain('mcp__cap-kit__propose_draft_edit_eval_suite');
+    }
   });
 });

@@ -482,6 +482,22 @@ export function QuickEditDraftDialog({
               </Alert>
             )}
 
+            {proposal.gateWeakeningWarnings && proposal.gateWeakeningWarnings.length > 0 && (
+              <Alert variant="destructive" className="border-destructive/50 bg-destructive/10 py-2 text-destructive">
+                <ShieldAlert className="size-4 text-destructive" />
+                <AlertTitle className="text-xs font-semibold uppercase tracking-wide text-destructive">
+                  Weakens eval quality gate ({proposal.gateWeakeningWarnings.length})
+                </AlertTitle>
+                <AlertDescription className="text-[11px]">
+                  <ul className="list-disc pl-4 space-y-0.5 font-mono text-destructive break-words">
+                    {proposal.gateWeakeningWarnings.map((warning) => (
+                      <li key={warning}>{warning}</li>
+                    ))}
+                  </ul>
+                </AlertDescription>
+              </Alert>
+            )}
+
             {proposal.kitYamlHasComments && (
               <Alert className="border-warning/50 bg-warning/10 py-2">
                 <AlertTriangle className="size-4 text-warning-foreground" />

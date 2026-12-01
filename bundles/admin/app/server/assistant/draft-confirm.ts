@@ -30,10 +30,23 @@ const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
   'set_harness_models',
   'edit_coding_agent_config',
   'offer_system_ai_model',
+  'edit_prices',
+  'edit_eval_suite',
 ]);
 const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['set', 'delete', 'add_unique', 'remove']);
 
 function isInputEditAction(action: AssistantDraftAction): boolean {
+  return (
+    action === 'edit_inputs' ||
+    action === 'set_harness_models' ||
+    action === 'edit_coding_agent_config' ||
+    action === 'offer_system_ai_model' ||
+    action === 'edit_prices' ||
+    action === 'edit_eval_suite'
+  );
+}
+
+function requiresInstalledDigest(action: AssistantDraftAction): boolean {
   return (
     action === 'edit_inputs' ||
     action === 'set_harness_models' ||
@@ -59,6 +72,7 @@ export interface SignDraftProposalInput {
   baseRelease?: string;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
+  gateWeakeningWarnings?: string[];
 }
 
 export interface VerifiedDraftProposal {
@@ -78,6 +92,7 @@ export interface VerifiedDraftProposal {
   baseRelease?: string;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
+  gateWeakeningWarnings?: string[];
   expiresAt: string;
 }
 
@@ -117,6 +132,7 @@ interface SignedPayload {
   baseRelease?: string;
   diffLines?: InputEditDiffLine[];
   kitYamlHasComments?: boolean;
+  gateWeakeningWarnings?: string[];
   expiresAt: string;
 }
 
@@ -175,6 +191,7 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
   let baseRelease: string | undefined;
   let diffLines: InputEditDiffLine[] | undefined;
   let kitYamlHasComments: boolean | undefined;
+  let gateWeakeningWarnings: string[] | undefined;
 
   if (raw.editsJson !== undefined) {
     if (typeof raw.editsJson !== 'string' || !raw.editsJson.trim()) return null;
@@ -216,9 +233,21 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     }
     warnings = raw.warnings;
   }
+  if (raw.gateWeakeningWarnings !== undefined) {
+    if (
+      !Array.isArray(raw.gateWeakeningWarnings) ||
+      !raw.gateWeakeningWarnings.every((w) => typeof w === 'string' && w.trim().length > 0)
+    ) {
+      return null;
+    }
+    gateWeakeningWarnings = raw.gateWeakeningWarnings;
+  }
 
   if (isInputEditAction(action)) {
-    if (!editsJson || !installedDigest || !baseRelease || !diffLines || diffLines.length === 0) {
+    if (!editsJson || installedDigest === undefined || !baseRelease || !diffLines || diffLines.length === 0) {
+      return null;
+    }
+    if (requiresInstalledDigest(action) && !installedDigest) {
       return null;
     }
     if (kitYamlHasComments === undefined) {
@@ -250,6 +279,7 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     ...(baseRelease !== undefined ? { baseRelease } : {}),
     ...(diffLines !== undefined ? { diffLines } : {}),
     ...(kitYamlHasComments !== undefined ? { kitYamlHasComments } : {}),
+    ...(gateWeakeningWarnings !== undefined ? { gateWeakeningWarnings } : {}),
     expiresAt: raw.expiresAt,
   };
 }
@@ -283,8 +313,14 @@ export class DraftConfirmStore {
       if (typeof input.baseRelease !== 'string' || !SHA256_RE.test(input.baseRelease)) {
         throw new Error(`baseRelease SHA-256 is required to sign a ${input.action} proposal`);
       }
-      if (typeof input.installedDigest !== 'string' || !SHA256_RE.test(input.installedDigest)) {
+      if (typeof input.installedDigest !== 'string') {
+        throw new Error(`installedDigest is required to sign a ${input.action} proposal`);
+      }
+      if (requiresInstalledDigest(input.action) && !SHA256_RE.test(input.installedDigest)) {
         throw new Error(`installedDigest SHA-256 is required to sign a ${input.action} proposal`);
+      }
+      if (input.installedDigest !== '' && !SHA256_RE.test(input.installedDigest)) {
+        throw new Error(`installedDigest must be a 64-char SHA-256 or empty string for ${input.action}`);
       }
       if (!Array.isArray(input.diffLines) || input.diffLines.length === 0) {
         throw new Error(`non-empty diffLines are required to sign a ${input.action} proposal`);
@@ -327,6 +363,9 @@ export class DraftConfirmStore {
       ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
       ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
       ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
+      ...(input.gateWeakeningWarnings && input.gateWeakeningWarnings.length > 0
+        ? { gateWeakeningWarnings: input.gateWeakeningWarnings }
+        : {}),
       expiresAt,
     };
     const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -344,6 +383,9 @@ export class DraftConfirmStore {
       params: input.params,
       ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
       ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
+      ...(input.gateWeakeningWarnings && input.gateWeakeningWarnings.length > 0
+        ? { gateWeakeningWarnings: input.gateWeakeningWarnings }
+        : {}),
       ...(input.installedDigest !== undefined ? { installedDigest: input.installedDigest } : {}),
       ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
       expiresAt,
@@ -447,6 +489,9 @@ export class DraftConfirmStore {
         ...(payload.baseRelease !== undefined ? { baseRelease: payload.baseRelease } : {}),
         ...(payload.diffLines !== undefined ? { diffLines: payload.diffLines } : {}),
         ...(payload.kitYamlHasComments !== undefined ? { kitYamlHasComments: payload.kitYamlHasComments } : {}),
+        ...(payload.gateWeakeningWarnings !== undefined
+          ? { gateWeakeningWarnings: payload.gateWeakeningWarnings }
+          : {}),
         expiresAt: payload.expiresAt,
       },
       commit,

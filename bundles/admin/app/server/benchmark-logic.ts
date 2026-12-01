@@ -246,7 +246,10 @@ export function parsePricesYaml(yamlText: string): Record<string, PriceEntry> {
       typeof current.cache_read === 'number' &&
       Number.isFinite(current.cache_read) &&
       typeof current.output === 'number' &&
-      Number.isFinite(current.output)
+      Number.isFinite(current.output) &&
+      (current.kind === 'fitted' || current.kind === 'list') &&
+      typeof current.source === 'string' &&
+      current.source.trim().length > 0
     ) {
       out[currentModel] = {
         input: current.input,

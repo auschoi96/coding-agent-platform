@@ -30,11 +30,15 @@ import {
   MAX_SCIM_PRINCIPALS,
   escapeScimFilterValue,
   parseDraftSteps,
+  prepareEditEvalSuiteDraft,
+  prepareEditPricesDraft,
   prepareKillModelServiceDraft,
   prepareRestoreModelServiceDraft,
   prepareSetHarnessModelsDraft,
   prepareSetModelServiceUsersDraft,
   registerDraftRoutes,
+  validateEditEvalSuiteDraftInput,
+  validateEditPricesDraftInput,
   verifyPrincipalsExistScim,
 } from './draft';
 
@@ -2421,5 +2425,150 @@ describe('Tier 2 offer_system_ai_model draft preparation & quick-preview/quick-c
       acknowledgedRisks: true,
     });
     expect(okConfirm.ok).toBe(true);
+  });
+
+  describe('I-6 edit_prices & I-7 edit_eval_suite draft validators and gate-weakening preparer', () => {
+    it('requires explicit kind (fitted or list) and source in validateEditPricesDraftInput and prepareEditPricesDraft (P5, P6, P7, P9)', async () => {
+      // P5: missing kind refused
+      const missingKind = validateEditPricesDraftInput({
+        changeId: 'prices-bad-kind',
+        editsJson: JSON.stringify([
+          { op: 'set_price', model: 'claude-sonnet-5-5', input_per_1m_usd: 3, output_per_1m_usd: 15, source: 's' },
+        ]),
+      });
+      expect(missingKind.ok).toBe(false);
+      if (!missingKind.ok) expect(missingKind.error).toMatch(/kind/);
+
+      // P5: 'fitted' and 'list' both accepted
+      for (const kindVal of ['fitted', 'list'] as const) {
+        const okRes = validateEditPricesDraftInput({
+          changeId: `prices-ok-${kindVal}`,
+          editsJson: JSON.stringify([
+            {
+              op: 'set_price',
+              model: 'claude-sonnet-5-5',
+              input_per_1m_usd: 3,
+              output_per_1m_usd: 15,
+              kind: kindVal,
+              source: 'contracted',
+            },
+          ]),
+        });
+        expect(okRes.ok).toBe(true);
+      }
+
+      // P6: blank source refused
+      const blankSource = validateEditPricesDraftInput({
+        changeId: 'prices-bad-src',
+        editsJson: JSON.stringify([
+          {
+            op: 'set_price',
+            model: 'claude-sonnet-5-5',
+            input_per_1m_usd: 3,
+            output_per_1m_usd: 15,
+            kind: 'list',
+            source: '   ',
+          },
+        ]),
+      });
+      expect(blankSource.ok).toBe(false);
+      if (!blankSource.ok) expect(blankSource.error).toMatch(/source/);
+
+      // $0 output_per_1m_usd refused
+      const zeroOutput = validateEditPricesDraftInput({
+        changeId: 'prices-zero-out',
+        editsJson: JSON.stringify([
+          {
+            op: 'set_price',
+            model: 'claude-sonnet-5-5',
+            input_per_1m_usd: 3,
+            output_per_1m_usd: 0,
+            kind: 'list',
+            source: 'contracted',
+          },
+        ]),
+      });
+      expect(zeroOutput.ok).toBe(false);
+      if (!zeroOutput.ok) expect(zeroOutput.error).toMatch(/output_per_1m_usd must be a positive number/);
+
+      // P7: prepareEditPricesDraft refuses remove_price on absent model
+      const encodedRecord = Buffer.from(
+        JSON.stringify({ release: RELEASE_SHA, status: 'finished', inputs_digest: INPUTS_SHA }),
+        'utf8'
+      ).toString('base64');
+      await expect(
+        prepareEditPricesDraft({
+          catalog: 'cap_cat',
+          target: 'prod',
+          kitFolder: '/Workspace/kit',
+          apiCall: () => Promise.resolve({ content: encodedRecord }),
+          runSql: () => Promise.resolve([['{}\n']]),
+          changeId: 'prices-absent-rm',
+          ops: [{ op: 'remove_price', model: 'absent-model' }],
+        })
+      ).rejects.toThrow(/not in prices\.yaml/);
+    });
+
+    it('enforces margin bounds (T1, P13, T7) and computes gateWeakeningWarnings on prepareEditEvalSuiteDraft', async () => {
+      const marginOne = validateEditEvalSuiteDraftInput({
+        changeId: 'suite-bad-m1',
+        editsJson: JSON.stringify({ suite_name: 'own-work', profile: { margin: 1 } }),
+      });
+      expect(marginOne.ok).toBe(false);
+      if (!marginOne.ok) expect(marginOne.error).toMatch(/between 0\.001 \(inclusive\) and 1 \(exclusive\)/);
+
+      const marginTiny = validateEditEvalSuiteDraftInput({
+        changeId: 'suite-bad-mtiny',
+        editsJson: JSON.stringify({ suite_name: 'own-work', profile: { margin: 0.0005 } }),
+      });
+      expect(marginTiny.ok).toBe(false);
+      if (!marginTiny.ok) expect(marginTiny.error).toMatch(/between 0\.001 \(inclusive\) and 1 \(exclusive\)/);
+
+      const badKind = validateEditEvalSuiteDraftInput({
+        changeId: 'suite-bad-kind',
+        editsJson: JSON.stringify({ suite_name: 'own-work', profile: { kind: 'smoke' } }),
+      });
+      expect(badKind.ok).toBe(false);
+      if (!badKind.ok) expect(badKind.error).toMatch(/profile\.kind must be 'capability' or 'regression'/);
+
+      const marginZero = validateEditEvalSuiteDraftInput({
+        changeId: 'suite-bad-m0',
+        editsJson: JSON.stringify({ suite_name: 'own-work', profile: { margin: 0 } }),
+      });
+      expect(marginZero.ok).toBe(false);
+      if (!marginZero.ok) expect(marginZero.error).toMatch(/positive number/);
+
+      const encodedRecord = Buffer.from(
+        JSON.stringify({ release: RELEASE_SHA, status: 'finished', inputs_digest: INPUTS_SHA }),
+        'utf8'
+      ).toString('base64');
+      const oldProfile = 'margin: 0.05\nkind: "capability"\n';
+
+      const raised = await prepareEditEvalSuiteDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: () => Promise.resolve({ content: encodedRecord }),
+        runSql: () => Promise.resolve([[oldProfile]]),
+        changeId: 'suite-weaken-1',
+        payload: { suite_name: 'own-work', profile: { margin: 0.1, kind: 'regression' } },
+      });
+      expect(raised.gateWeakeningWarnings).toEqual([
+        'This weakens the gate: margin 0.05 → 0.1',
+        "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
+      ]);
+
+      const tightened = await prepareEditEvalSuiteDraft({
+        catalog: 'cap_cat',
+        target: 'prod',
+        kitFolder: '/Workspace/kit',
+        apiCall: () => Promise.resolve({ content: encodedRecord }),
+        runSql: () => Promise.resolve([[oldProfile]]),
+        changeId: 'suite-tighten-1',
+        payload: { suite_name: 'own-work', profile: { margin: 0.02, kind: 'capability' } },
+      });
+      expect(tightened.gateWeakeningWarnings).toEqual([]);
+      expect(tightened.payload.profile?.margin).toBe(0.02);
+    });
   });
 });

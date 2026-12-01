@@ -976,3 +976,53 @@ def test_the_report_names_an_upgrade_alone(changes):
     assert changes.report(tree, tree, ENV, releases=(ANCHOR, ANCHOR)) == [] and changes.report(tree, tree, ENV) == []
     edited = {**tree, f"config/{ENV}/client.json": ("100644", b"{}\n")}
     assert changes.UPGRADE_ONLY not in changes.report(tree, edited, ENV, releases=(ANCHOR, OTHER))
+
+
+def test_the_report_flags_profile_edits_that_weaken_the_gate(changes):
+    base = inputs(**{PROFILE: b'margin: 0.05\nkind: "capability"\n'})
+    reg_flag = (
+        "[This weakens the gate: kind capability → regression — "
+        "Safe and Better can't be shown; regression suites only catch Worse and Broken]"
+    )
+    for loader in (None, yaml.safe_load):
+        raised = {**base, PROFILE: ("100644", b'margin: 0.1\nkind: "capability"\n')}
+        assert changes.report(base, raised, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            "[This weakens the gate: margin 0.05 → 0.1]"
+        ]
+        removed = {**base, PROFILE: ("100644", b'kind: "capability"\n')}
+        assert changes.report(base, removed, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            "[This weakens the gate: margin 0.05 → none]"
+        ]
+        deleted = {k: v for k, v in base.items() if k != PROFILE}
+        assert changes.report(base, deleted, ENV, load_yaml=loader) == [
+            f"delete {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            "[This weakens the gate: margin 0.05 → none]"
+        ]
+        regression = {**base, PROFILE: ("100644", b'margin: 0.05\nkind: "regression"\n')}
+        assert changes.report(base, regression, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts] "
+            f"{reg_flag}"
+        ]
+        tightened = {**base, PROFILE: ("100644", b'margin: 0.02\nkind: "capability"\n')}
+        assert changes.report(base, tightened, ENV, load_yaml=loader) == [
+            f"modify {PROFILE} [verdict profile changed: its margin, kind, anchors and canaries decide verdicts]"
+        ]
+
+
+def test_stdlib_profile_gate_fallback_unquotes_quoted_yaml_keys_and_refuses_bad_quotes(changes):
+    quoted_old = inputs(**{PROFILE: b'"margin": 0.05\n\'kind\': \'capability\'\n'})
+    quoted_new = {**quoted_old, PROFILE: ("100644", b'"margin": 0.1\n\'kind\': \'regression\'\n')}
+    assert changes.report(quoted_old, quoted_new, ENV, load_yaml=None) == changes.report(
+        quoted_old, quoted_new, ENV, load_yaml=yaml.safe_load
+    )
+    assert changes.profile_gate_weakening_flags(
+        b'"margin": 0.05\n', b"'margin': 0.1\n'kind': 'regression'\n", load_yaml=None
+    ) == [
+        "This weakens the gate: margin 0.05 → 0.1",
+        "This weakens the gate: kind capability → regression — Safe and Better can't be shown; regression suites only catch Worse and Broken",
+    ]
+    # Escaped JSON double-quoted key works; mismatched or unclosed quotes are refused cleanly.
+    assert changes._parse_profile_gate_fields(b'"m\\u0061rgin": 0.1\n', load_yaml=None) == {"margin": 0.1}
+    assert changes._parse_profile_gate_fields(b'"margin: 0.1\n\'kind": "regression"\n', load_yaml=None) == {}
