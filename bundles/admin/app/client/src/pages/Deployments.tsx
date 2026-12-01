@@ -12,7 +12,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { GitCompareArrows, Package, ShieldCheck, UserCheck } from 'lucide-react';
 import { DataState, ExternalLink, Failed, Loading, PageHeader, Panel, Stat, StatusBadge } from '@/components/ui';
-import { useCatalogParams, useJson } from '@/lib/kit';
+import { useCatalogParams, useJson, useKit } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type {
   BundleRow,
@@ -250,18 +250,20 @@ function LastPlanRecordedPanel({
   driftCheck,
   bundles,
   ws,
+  target,
 }: {
   ciRuns: ReturnType<typeof useSwrAnalyticsQuery<'ci_runs'>>;
   driftCheck: ReturnType<typeof useSwrAnalyticsQuery<'drift_check_latest'>>;
   bundles: ReturnType<typeof useJson<BundleRow[]>>;
   ws: ReturnType<typeof useJson<WorkspaceStatusResponse>>;
+  target: string;
 }) {
-  const rows = ciRuns.data;
+  const rows = ciRuns.data ? ciRuns.data.filter((r) => r.workflow !== 'cap-deploy-plan') : null;
   const latest = rows && rows.length > 0 ? rows[0] : null;
   const bundleRows = bundles.data ?? [];
   const deployedBundles = bundleRows.filter((b) => b.deployed).length;
   const bundleErrors = bundleRows.filter((b) => Boolean(b.error));
-  const driftSummary = summarizeDriftCheck(ws.data?.driftCheckSchedule, driftCheck.data);
+  const driftSummary = summarizeDriftCheck(ws.data?.driftCheckSchedule, driftCheck.data, undefined, target);
 
   const planAdd = latest?.plan_add;
   const planChange = latest?.plan_change;
@@ -395,31 +397,89 @@ function LastPlanRecordedPanel({
   );
 }
 
-function CiRuns({ ciRuns }: { ciRuns: ReturnType<typeof useSwrAnalyticsQuery<'ci_runs'>> }) {
-  const { data, loading, error, asOf, refreshing, warming } = ciRuns;
+interface HistoryRow {
+  recorded_at: string;
+  workflow: string;
+  target: string;
+  event: string;
+  conclusion: string;
+  plan_add: number | null;
+  plan_change: number | null;
+  plan_delete: number | null;
+  commit_sha: string | null;
+  ref: string | null;
+  url: string | null;
+  run_id?: string | null;
+  run_attempt: number | null;
+}
+
+function CiRuns({
+  ciRuns,
+  nightlyChecks,
+  showNightlyChecks,
+  onToggleNightlyChecks,
+}: {
+  ciRuns: ReturnType<typeof useSwrAnalyticsQuery<'ci_runs'>>;
+  nightlyChecks: ReturnType<typeof useSwrAnalyticsQuery<'drift_check_history'>>;
+  showNightlyChecks: boolean;
+  onToggleNightlyChecks: () => void;
+}) {
+  const activeQuery = showNightlyChecks ? nightlyChecks : ciRuns;
+  const rows: HistoryRow[] | null = showNightlyChecks
+    ? nightlyChecks.data
+    : ciRuns.data
+      ? ciRuns.data.filter((r) => r.workflow !== 'cap-deploy-plan')
+      : null;
+
   return (
     <Panel
-      title="CI runs that plan or deploy, newest first"
+      title={showNightlyChecks ? 'Nightly checks, newest first' : 'CI runs that plan or deploy, newest first'}
       description={
-        <>
-          A pull-request row is a plan on GitHub&apos;s test merge commit: what that PR would change. A merge to main or
-          a manual run is what was deployed (a manual run deploys the branch it ran on). bundles/evals always plans 3
-          changes: its Jobs carry the commit as a parameter.
-        </>
+        showNightlyChecks ? (
+          <>
+            Plan-only drift checks from <code className="font-mono">cap-deploy</code> (
+            <code className="font-mono">workflow = &apos;cap-deploy-plan&apos;</code>), kept separate so nightly checks
+            do not push deployments out of the 60-row history.
+          </>
+        ) : (
+          <>
+            A pull-request row is a plan on GitHub&apos;s test merge commit: what that PR would change. A merge to main
+            or a manual run is what was deployed (a manual run deploys the branch it ran on). bundles/evals always plans
+            3 changes: its Jobs carry the commit as a parameter.
+          </>
+        )
       }
-      source="cap_obs.ci_runs (the last step of the bundles and terraform-workspace workflows, as cap-ci)"
-      asOf={asOf}
-      refreshing={refreshing}
+      source={
+        showNightlyChecks
+          ? "cap_obs.ci_runs (workflow = 'cap-deploy-plan', written by cap-deploy)"
+          : 'cap_obs.ci_runs (the last step of the bundles and terraform-workspace workflows, as cap-ci)'
+      }
+      action={
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="h-7 px-2.5 text-xs"
+          aria-pressed={showNightlyChecks}
+          onClick={onToggleNightlyChecks}
+        >
+          {showNightlyChecks ? 'Show deploys & PR plans' : 'Show nightly checks'}
+        </Button>
+      }
+      asOf={activeQuery.asOf}
+      refreshing={activeQuery.refreshing}
       flush
     >
       <DataState
-        data={data}
-        loading={loading}
-        warming={warming}
-        error={error}
-        empty={PAGE_PLAIN_COPY.deployments.emptyState}
+        data={rows}
+        loading={activeQuery.loading}
+        warming={activeQuery.warming}
+        error={activeQuery.error}
+        empty={
+          showNightlyChecks ? 'No nightly drift-check plans recorded yet.' : PAGE_PLAIN_COPY.deployments.emptyState
+        }
       >
-        {(rows) => (
+        {(items) => (
           <Table>
             <TableHeader>
               <TableRow className="bg-muted/35 hover:bg-muted/35">
@@ -432,8 +492,8 @@ function CiRuns({ ciRuns }: { ciRuns: ReturnType<typeof useSwrAnalyticsQuery<'ci
               </TableRow>
             </TableHeader>
             <TableBody>
-              {rows.map((r) => (
-                <TableRow key={`${r.url}-${r.target}-${r.run_attempt}`}>
+              {items.map((r) => (
+                <TableRow key={`${r.url ?? ''}-${r.target}-${r.recorded_at}-${r.run_id ?? ''}-${r.run_attempt ?? ''}`}>
                   <TableCell className="pl-4 text-muted-foreground" title={utc(r.recorded_at)}>
                     {ago(r.recorded_at)}
                   </TableCell>
@@ -443,7 +503,9 @@ function CiRuns({ ciRuns }: { ciRuns: ReturnType<typeof useSwrAnalyticsQuery<'ci
                     {planCounts(r.plan_add, r.plan_change, r.plan_delete)}
                   </TableCell>
                   <TableCell className="font-mono text-xs">
-                    <ExternalLink href={r.url}>{sha(r.commit_sha)}</ExternalLink>
+                    <ExternalLink href={r.url}>
+                      {r.commit_sha ? sha(r.commit_sha) : r.url ? 'Open run' : '—'}
+                    </ExternalLink>
                   </TableCell>
                   <TableCell className="pr-4">
                     <StatusBadge tone={conclusionTone(r.conclusion)}>
@@ -581,21 +643,29 @@ function ViewerReadinessPanel() {
 }
 
 export function DeploymentsPage() {
+  const { target } = useKit();
+  const [showNightlyChecks, setShowNightlyChecks] = useState(false);
   const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
   const bundles = useJson<BundleRow[]>('/api/cc/bundles');
   const params = useCatalogParams();
   const ciRuns = useSwrAnalyticsQuery('ci_runs', params);
   const driftCheck = useSwrAnalyticsQuery('drift_check_latest', params);
+  const nightlyChecks = useSwrAnalyticsQuery('drift_check_history', params, { autoStart: showNightlyChecks });
   return (
     <div className="space-y-5">
       <div data-tour="deployments">
         <PageHeader title={PAGE_PLAIN_COPY.deployments.title} description={PAGE_PLAIN_COPY.deployments.subtitle} />
       </div>
       <WorkspaceInstall ws={ws} />
-      <LastPlanRecordedPanel ciRuns={ciRuns} driftCheck={driftCheck} bundles={bundles} ws={ws} />
+      <LastPlanRecordedPanel ciRuns={ciRuns} driftCheck={driftCheck} bundles={bundles} ws={ws} target={target} />
       <ViewerReadinessPanel />
       <Bundles bundles={bundles} />
-      <CiRuns ciRuns={ciRuns} />
+      <CiRuns
+        ciRuns={ciRuns}
+        nightlyChecks={nightlyChecks}
+        showNightlyChecks={showNightlyChecks}
+        onToggleNightlyChecks={() => setShowNightlyChecks((prev) => !prev)}
+      />
     </div>
   );
 }

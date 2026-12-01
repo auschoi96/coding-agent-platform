@@ -98,6 +98,41 @@ declare module "@databricks/appkit-ui/react" {
           run_attempt: number;
         }>;
       };
+    drift_check_history: {
+        name: "drift_check_history";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType TIMESTAMP */
+          recorded_at: string;
+          /** Workflow name, e.g. bundles, terraform-workspace, policy-accept. */
+          workflow: string;
+          /** Job id within the workflow. */
+          target: string;
+          /** What started it: push, pull_request, schedule or workflow_dispatch. */
+          event: string;
+          /** success, failure or cancelled, as the job saw it at its last step. */
+          conclusion: string;
+          /** For plan and deploy jobs: resources a plan would add (null otherwise). */
+          plan_add: number | null;
+          /** @sqlType INT */
+          plan_change: number | null;
+          /** @sqlType INT */
+          plan_delete: number | null;
+          /** @sqlType STRING */
+          commit_sha: string | null;
+          /** @sqlType STRING */
+          ref: string | null;
+          /** @sqlType STRING */
+          url: string | null;
+          /** The CI system's run ID. */
+          run_id: string | null;
+          /** @sqlType INT */
+          run_attempt: number | null;
+        }>;
+      };
     drift_check_latest: {
         name: "drift_check_latest";
         parameters: {

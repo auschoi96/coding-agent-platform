@@ -1,4 +1,7 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Application, Request, Response } from 'express';
 import { registerChanges } from './changes';
@@ -1389,12 +1392,299 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
       expect(listCallCount).toBe(2);
     });
 
-    it('pins that BOTH cap-deploy-<env> callers (plan and apply) pass mode explicitly', () => {
-      const changesTs = readFileSync(new URL('./changes.ts', import.meta.url), 'utf8');
-      const runNowCalls = [...changesTs.matchAll(/runNow\s*\([^,]+,\s*\{([\s\S]*?)\}\s*\)/g)];
-      expect(runNowCalls).toHaveLength(2);
-      expect(runNowCalls[0][1]).toMatch(/mode:\s*['"]plan['"]/);
-      expect(runNowCalls[1][1]).toMatch(/mode:\s*['"]apply['"]/);
+    interface ServerSourceFile {
+      relPath: string;
+      source: string;
+    }
+
+    interface CheckedRunNowCall {
+      relPath: string;
+      line: number;
+      mode: string;
+    }
+
+    function collectServerSourceFiles(rootDir: string, currentDir = rootDir): ServerSourceFile[] {
+      const out: ServerSourceFile[] = [];
+      for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+        const fullPath = path.join(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          out.push(...collectServerSourceFiles(rootDir, fullPath));
+        } else if (
+          entry.isFile() &&
+          entry.name.endsWith('.ts') &&
+          !entry.name.endsWith('.test.ts') &&
+          !entry.name.endsWith('.d.ts')
+        ) {
+          const relPath = path.relative(rootDir, fullPath).split(path.sep).join('/');
+          out.push({ relPath, source: readFileSync(fullPath, 'utf8') });
+        }
+      }
+      return out.sort((a, b) => a.relPath.localeCompare(b.relPath));
+    }
+
+    // Explicitly excluded non-cap-deploy job launchers:
+    // - draft.ts's launchDraftJob targets cap-draft-change-<env>
+    // - benchmarks.ts's runNow targets cap-benchmark-intake / cap-benchmark-generate
+    // Both files are AST-checked to confirm they never reference cap-deploy-.
+    function scanServerCapDeployRunNowCalls(files: readonly ServerSourceFile[]): {
+      checkedCalls: CheckedRunNowCall[];
+      violations: string[];
+    } {
+      const checkedCalls: CheckedRunNowCall[] = [];
+      const violations: string[] = [];
+
+      const propNameText = (name: ts.PropertyName): string | null => {
+        if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
+          return name.text;
+        }
+        return null;
+      };
+
+      const stringValue = (expr: ts.Expression): string | null => {
+        if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+          return expr.text;
+        }
+        return null;
+      };
+
+      const containsCapDeployLiteral = (sf: ts.SourceFile): boolean => {
+        let found = false;
+        const visitLit = (n: ts.Node) => {
+          if (found) return;
+          if ((ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) && n.text.includes('cap-deploy-')) {
+            found = true;
+            return;
+          }
+          if (ts.isTemplateExpression(n)) {
+            if (
+              n.head.text.includes('cap-deploy-') ||
+              n.templateSpans.some((s) => s.literal.text.includes('cap-deploy-'))
+            ) {
+              found = true;
+              return;
+            }
+          }
+          ts.forEachChild(n, visitLit);
+        };
+        visitLit(sf);
+        return found;
+      };
+
+      const hasEnclosingDeclaration = (node: ts.Node, names: readonly string[]): boolean => {
+        const wanted = new Set(names);
+        let cur: ts.Node | undefined = node.parent;
+        while (cur) {
+          if (ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name) && wanted.has(cur.name.text)) return true;
+          if (ts.isFunctionDeclaration(cur) && cur.name && wanted.has(cur.name.text)) return true;
+          if (ts.isMethodDeclaration(cur) && ts.isIdentifier(cur.name) && wanted.has(cur.name.text)) return true;
+          cur = cur.parent;
+        }
+        return false;
+      };
+
+      const validateModeObject = (expr: ts.Expression | undefined, relPath: string, line: number, label: string) => {
+        if (!expr || !ts.isObjectLiteralExpression(expr)) {
+          violations.push(
+            `${relPath}:${line} (${label}): job_parameters must be an inline object literal with explicit mode`
+          );
+          return;
+        }
+        if (expr.properties.some((p) => ts.isSpreadAssignment(p))) {
+          violations.push(
+            `${relPath}:${line} (${label}): spread assignment not allowed in cap-deploy runNow params (mode could be overridden)`
+          );
+          return;
+        }
+        const modeProps = expr.properties.filter(
+          (p): p is ts.PropertyAssignment => ts.isPropertyAssignment(p) && propNameText(p.name) === 'mode'
+        );
+        if (modeProps.length === 0) {
+          violations.push(`${relPath}:${line} (${label}): missing explicit 'mode' parameter`);
+          return;
+        }
+        for (const mp of modeProps) {
+          const val = stringValue(mp.initializer);
+          if (val === null) {
+            violations.push(`${relPath}:${line} (${label}): 'mode' must be a string literal`);
+            return;
+          }
+          const trimmed = val.trim();
+          if (!trimmed) {
+            violations.push(`${relPath}:${line} (${label}): 'mode' parameter must not be empty`);
+            return;
+          }
+          if (trimmed === 'drift-check') {
+            violations.push(`${relPath}:${line} (${label}): 'mode' must never be 'drift-check' from server callers`);
+            return;
+          }
+          checkedCalls.push({ relPath, line, mode: trimmed });
+        }
+      };
+
+      for (const { relPath, source } of files) {
+        const sf = ts.createSourceFile(relPath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+
+        if (relPath === 'benchmarks.ts') {
+          if (containsCapDeployLiteral(sf)) {
+            violations.push(`${relPath}: excluded benchmark launcher file unexpectedly references cap-deploy-`);
+          }
+          continue;
+        }
+        if (relPath === 'draft.ts' && containsCapDeployLiteral(sf)) {
+          violations.push(`${relPath}: excluded draft launcher file unexpectedly references cap-deploy-`);
+        }
+
+        // Pre-count wrapper call sites named runNow / run_now in this file so wrapper definitions are only exempted when called.
+        let wrapperCallSites = 0;
+        const countWrappers = (n: ts.Node) => {
+          if (ts.isCallExpression(n)) {
+            const callee = n.expression;
+            const name = ts.isIdentifier(callee)
+              ? callee.text
+              : ts.isPropertyAccessExpression(callee)
+                ? callee.name.text
+                : null;
+            if (name === 'runNow' || name === 'run_now') wrapperCallSites++;
+          }
+          ts.forEachChild(n, countWrappers);
+        };
+        countWrappers(sf);
+
+        const visit = (node: ts.Node) => {
+          if (ts.isCallExpression(node)) {
+            const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+            const callee = node.expression;
+            const calleeName = ts.isIdentifier(callee)
+              ? callee.text
+              : ts.isPropertyAccessExpression(callee)
+                ? callee.name.text
+                : null;
+
+            if (calleeName === 'runNow' || calleeName === 'run_now') {
+              let paramsExpr: ts.Expression | undefined;
+              if (node.arguments.length >= 2) {
+                paramsExpr = node.arguments[1];
+              } else if (node.arguments.length === 1 && ts.isObjectLiteralExpression(node.arguments[0])) {
+                const jp = node.arguments[0].properties.find(
+                  (p): p is ts.PropertyAssignment =>
+                    ts.isPropertyAssignment(p) && propNameText(p.name) === 'job_parameters'
+                );
+                paramsExpr = jp ? jp.initializer : node.arguments[0];
+              }
+              validateModeObject(paramsExpr, relPath, line, `${calleeName}(...)`);
+            } else {
+              const hasJobsRunNowPath = node.arguments.some((arg) => {
+                const s = stringValue(arg);
+                return s !== null && s.includes('jobs/run-now');
+              });
+              if (hasJobsRunNowPath) {
+                // Exclude draft.ts's launchDraftJob (targets cap-draft-change-<env>)
+                if (relPath === 'draft.ts' && hasEnclosingDeclaration(node, ['launchDraftJob'])) {
+                  ts.forEachChild(node, visit);
+                  return;
+                }
+                // Exclude a runNow/run_now wrapper's internal POST when its job_parameters forwards an identifier and call sites exist
+                const payloadArg = node.arguments[3] ?? node.arguments[node.arguments.length - 1];
+                if (
+                  hasEnclosingDeclaration(node, ['runNow', 'run_now']) &&
+                  wrapperCallSites > 0 &&
+                  payloadArg &&
+                  ts.isObjectLiteralExpression(payloadArg)
+                ) {
+                  const jp = payloadArg.properties.find(
+                    (p): p is ts.PropertyAssignment =>
+                      ts.isPropertyAssignment(p) && propNameText(p.name) === 'job_parameters'
+                  );
+                  if (jp && ts.isIdentifier(jp.initializer)) {
+                    ts.forEachChild(node, visit);
+                    return;
+                  }
+                }
+                let jpExpr: ts.Expression | undefined;
+                if (payloadArg && ts.isObjectLiteralExpression(payloadArg)) {
+                  const jp = payloadArg.properties.find(
+                    (p): p is ts.PropertyAssignment =>
+                      ts.isPropertyAssignment(p) && propNameText(p.name) === 'job_parameters'
+                  );
+                  jpExpr = jp?.initializer;
+                }
+                validateModeObject(jpExpr, relPath, line, 'jobs/run-now');
+              }
+            }
+          }
+          ts.forEachChild(node, visit);
+        };
+        visit(sf);
+      }
+
+      return { checkedCalls, violations };
+    }
+
+    it('scans all non-test server .ts files and pins that every cap-deploy-<env> runNow caller passes an explicit non-drift-check mode', () => {
+      const serverDir = path.dirname(fileURLToPath(import.meta.url));
+      const files = collectServerSourceFiles(serverDir);
+      expect(files.map((f) => f.relPath)).toEqual(expect.arrayContaining(['changes.ts', 'draft.ts', 'benchmarks.ts']));
+
+      const { checkedCalls, violations } = scanServerCapDeployRunNowCalls(files);
+      expect(violations).toEqual([]);
+      expect(checkedCalls.map((c) => ({ relPath: c.relPath, mode: c.mode }))).toEqual([
+        { relPath: 'changes.ts', mode: 'plan' },
+        { relPath: 'changes.ts', mode: 'apply' },
+      ]);
+    });
+
+    it('catches hypothetical server callers calling runNow without mode, with empty/dynamic mode, or with mode: drift-check', () => {
+      // 1. Hypothetical new caller omitting mode (would fall back to Job default 'drift-check')
+      const missingMode = scanServerCapDeployRunNowCalls([
+        {
+          relPath: 'reconcile.ts',
+          source: `export async function trigger(runNow: any, jobId: number) { return runNow(jobId, { change: 'chg-1' }); }`,
+        },
+      ]);
+      expect(missingMode.violations).toEqual(["reconcile.ts:1 (runNow(...)): missing explicit 'mode' parameter"]);
+
+      // 2. Hypothetical caller passing mode: 'drift-check'
+      const driftMode = scanServerCapDeployRunNowCalls([
+        {
+          relPath: 'manual-drift.ts',
+          source: `export async function trigger(runNow: any, jobId: number) { return runNow(jobId, { mode: 'drift-check' }); }`,
+        },
+      ]);
+      expect(driftMode.violations).toEqual([
+        "manual-drift.ts:1 (runNow(...)): 'mode' must never be 'drift-check' from server callers",
+      ]);
+
+      // 3. Hypothetical caller passing empty or dynamic mode, or bypassing runNow via direct /api/2.2/jobs/run-now
+      const directAndEmpty = scanServerCapDeployRunNowCalls([
+        {
+          relPath: 'direct.ts',
+          source: [
+            `export async function badEmpty(runNow: any, id: number) { return runNow(id, { mode: '' }); }`,
+            `export async function badDirect(call: any, id: number) {`,
+            `  return call('POST', '/api/2.2/jobs/run-now', undefined, { job_id: id, job_parameters: { change: 'c1' } });`,
+            `}`,
+          ].join('\n'),
+        },
+      ]);
+      expect(directAndEmpty.violations).toEqual([
+        "direct.ts:1 (runNow(...)): 'mode' parameter must not be empty",
+        "direct.ts:3 (jobs/run-now): missing explicit 'mode' parameter",
+      ]);
+
+      // 4. draft.ts's launchDraftJob (cap-draft-change) is excluded, while an unguarded runNow in draft.ts is still caught
+      const draftCheck = scanServerCapDeployRunNowCalls([
+        {
+          relPath: 'draft.ts',
+          source: [
+            `const DRAFT_JOB_NAME = 'cap-draft-change-prod';`,
+            `const launchDraftJob = async (apiCall: any, jobId: number, params: Record<string, string>) =>`,
+            `  apiCall('POST', '/api/2.2/jobs/run-now', undefined, { job_id: jobId, job_parameters: params });`,
+            `export const okDraft = (apiCall: any) => launchDraftJob(apiCall, 1, { action: 'adopt' });`,
+            `export const badDeploy = (runNow: any) => runNow(2, { change: 'c2' });`,
+          ].join('\n'),
+        },
+      ]);
+      expect(draftCheck.violations).toEqual(["draft.ts:5 (runNow(...)): missing explicit 'mode' parameter"]);
     });
   });
 });

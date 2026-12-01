@@ -452,14 +452,16 @@ function formatScheduleWindow(schedule: DriftCheckSchedule): string {
   return [schedule.cron, schedule.timezone].filter(Boolean).join(' ') || 'daily at 03:30 UTC';
 }
 
-// Summarizes the nightly drift-check Job schedule + latest cap-deploy-plan rows into the 6 design-note states.
+// Summarizes the nightly drift-check Job schedule + latest cap-deploy-plan rows into the design-note states.
 export function summarizeDriftCheck(
   schedule: DriftCheckSchedule | null | undefined,
   rows: readonly DriftCheckStageRow[] | null | undefined,
-  now: number = Date.now()
+  now: number = Date.now(),
+  target?: string | null
 ): DriftCheckSummary | null {
-  if (!schedule || schedule.state === 'no_job') {
-    if (!rows || rows.length === 0) return null;
+  const stageRows = rows ?? [];
+  if (!schedule && stageRows.length === 0) {
+    return null;
   }
   if (schedule?.state === 'not_set_up') {
     return {
@@ -476,7 +478,6 @@ export function summarizeDriftCheck(
     };
   }
 
-  const stageRows = rows ?? [];
   const failedStages = stageRows
     .filter((r) => conclusionTone(r.conclusion) === 'bad')
     .map((r) => ({ stage: escapeInvisibleUnicode(r.stage), url: r.url }));
@@ -525,8 +526,70 @@ export function summarizeDriftCheck(
     };
   }
 
-  // UNPAUSED (or rows present without schedule)
-  const windowLabel = schedule ? formatScheduleWindow(schedule) : 'daily at 03:30 UTC';
+  let totalAdd = 0;
+  let totalChange = 0;
+  let totalDelete = 0;
+  let unknownCounts = false;
+  const driftStages: string[] = [];
+
+  for (const r of stageRows) {
+    const a = n(r.plan_add);
+    const c = n(r.plan_change);
+    const d = n(r.plan_delete);
+    if (a === null || c === null || d === null) {
+      unknownCounts = true;
+      continue;
+    }
+    totalAdd += a;
+    totalChange += c;
+    totalDelete += d;
+    if (a + c + d > 0) {
+      driftStages.push(escapeInvisibleUnicode(r.stage));
+    }
+  }
+
+  if (!schedule || schedule.state === 'no_job') {
+    const cleanTarget = target?.trim();
+    const jobName = cleanTarget ? `cap-deploy-${escapeInvisibleUnicode(cleanTarget)}` : 'cap-deploy-<env>';
+    const prefix =
+      schedule?.state === 'no_job' ? `Nightly check: unknown (${jobName} not found)` : 'Nightly check: unknown';
+    if (stageRows.length === 0) {
+      return {
+        tone: 'warn',
+        headline: prefix,
+        failedStages: [],
+      };
+    }
+    if (failedStages.length > 0) {
+      return {
+        tone: 'bad',
+        headline: `${prefix}; last plan recorded ${age}; the check couldn't plan ${failedStages.map((f) => f.stage).join(', ')}; open its run`,
+        failedStages,
+      };
+    }
+    if (unknownCounts) {
+      return {
+        tone: 'warn',
+        headline: `${prefix}; last plan recorded ${age}: plan counts unknown`,
+        failedStages: [],
+      };
+    }
+    if (totalAdd + totalChange + totalDelete === 0) {
+      return {
+        tone: 'warn',
+        headline: `${prefix}; last plan recorded ${age}: no drift`,
+        failedStages: [],
+      };
+    }
+    return {
+      tone: 'warn',
+      headline: `${prefix}; last plan recorded ${age}: drift in ${driftStages.join(', ')} (${totalAdd} add, ${totalChange} change, ${totalDelete} delete)`,
+      failedStages: [],
+    };
+  }
+
+  // Strictly schedule.state === 'unpaused'
+  const windowLabel = formatScheduleWindow(schedule);
   const prefix = `Nightly check: on, ${windowLabel}`;
 
   if (stageRows.length === 0) {
@@ -552,28 +615,6 @@ export function summarizeDriftCheck(
       headline: `${prefix}; no plan recorded since ${age}`,
       failedStages: [],
     };
-  }
-
-  let totalAdd = 0;
-  let totalChange = 0;
-  let totalDelete = 0;
-  let unknownCounts = false;
-  const driftStages: string[] = [];
-
-  for (const r of stageRows) {
-    const a = n(r.plan_add);
-    const c = n(r.plan_change);
-    const d = n(r.plan_delete);
-    if (a === null || c === null || d === null) {
-      unknownCounts = true;
-      continue;
-    }
-    totalAdd += a;
-    totalChange += c;
-    totalDelete += d;
-    if (a + c + d > 0) {
-      driftStages.push(escapeInvisibleUnicode(r.stage));
-    }
   }
 
   if (unknownCounts) {

@@ -1,9 +1,11 @@
-import type { ReactNode } from 'react';
+import { act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const queryState = new Map<string, Record<string, unknown>>();
+const queryCalls: Array<{ queryKey: string; options?: Record<string, unknown> }> = [];
 const jsonState = new Map<string, Record<string, unknown>>();
+let kitTarget = 'prod';
 
 vi.mock('react-router', () => ({
   Link: ({ children, to }: { children?: ReactNode; to: string }) => <a href={to}>{children}</a>,
@@ -11,8 +13,18 @@ vi.mock('react-router', () => ({
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'table' | 'thead' | 'tbody' | 'tr' | 'th' | 'td') => {
-    function MockUi({ children }: { children?: ReactNode; [k: string]: unknown }) {
-      if (tag === 'button') return <button type="button">{children}</button>;
+    function MockUi({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) {
+      if (tag === 'button') {
+        return (
+          <button
+            type="button"
+            aria-pressed={typeof rest['aria-pressed'] === 'boolean' ? rest['aria-pressed'] : undefined}
+            onClick={typeof rest.onClick === 'function' ? (rest.onClick as () => void) : undefined}
+          >
+            {children}
+          </button>
+        );
+      }
       if (tag === 'span') return <span>{children}</span>;
       if (tag === 'table') return <table>{children}</table>;
       if (tag === 'thead') return <thead>{children}</thead>;
@@ -56,6 +68,14 @@ vi.mock('next-themes', () => ({
 }));
 
 vi.mock('@/lib/kit', () => ({
+  useKit: () => ({
+    catalog: 'test_cat',
+    kitFolder: '/Workspace/kit',
+    target: kitTarget,
+    probeAppId: '',
+    workspaceUrl: 'https://ws.example.invalid',
+    user: 'admin@example.invalid',
+  }),
   useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: 'test_cat' } }),
   useJson: (path: string) =>
     jsonState.get(path) ?? {
@@ -67,20 +87,32 @@ vi.mock('@/lib/kit', () => ({
 }));
 
 vi.mock('@/lib/swr-query', () => ({
-  useSwrAnalyticsQuery: (queryKey: string) =>
-    queryState.get(queryKey) ?? {
-      data: null,
-      loading: false,
-      warming: false,
-      refreshing: false,
-      asOf: null,
-      error: null,
-    },
+  useSwrAnalyticsQuery: (queryKey: string, _params?: unknown, options?: Record<string, unknown>) => {
+    queryCalls.push({ queryKey, options });
+    return (
+      queryState.get(queryKey) ?? {
+        data: null,
+        loading: false,
+        warming: false,
+        refreshing: false,
+        asOf: null,
+        error: null,
+      }
+    );
+  },
 }));
 
+import { installTestDom, mountReact } from '@/lib/test-dom';
 import { DeploymentsPage } from './Deployments';
 
 describe('DeploymentsPage (IV-4 Last plan recorded & nightly drift check)', () => {
+  beforeEach(() => {
+    queryState.clear();
+    queryCalls.length = 0;
+    jsonState.clear();
+    kitTarget = 'prod';
+  });
+
   it('renders fresh install, no data empty state with neutral tone', () => {
     jsonState.set('/api/cc/workspace-status', { data: null, loading: false, error: null, nextAction: null });
     jsonState.set('/api/cc/bundles', { data: [], loading: false, error: null, nextAction: null });
@@ -437,5 +469,268 @@ describe('DeploymentsPage (IV-4 Last plan recorded & nightly drift check)', () =
     expect(html).not.toContain('\u202E');
     expect(html).not.toContain('\u200B');
     expect(html).not.toContain('\uE000');
+  });
+
+  it('never renders "Nightly check: on" or good tone when schedule is undefined, null, or no_job with plan rows present', () => {
+    const recentIso = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    const driftRows = [
+      {
+        stage: 'core',
+        conclusion: 'success',
+        plan_add: 0,
+        plan_change: 0,
+        plan_delete: 0,
+        event: 'schedule',
+        ref: 'refs/heads/main',
+        url: 'https://ws.example.invalid/run/10',
+        run_id: '10',
+        recorded_at: recentIso,
+      },
+    ];
+
+    const renderWithWs = (wsData: Record<string, unknown> | null) => {
+      jsonState.set('/api/cc/workspace-status', { data: wsData, loading: false, error: null, nextAction: null });
+      jsonState.set('/api/cc/bundles', { data: [], loading: false, error: null, nextAction: null });
+      queryState.set('ci_runs', {
+        data: [],
+        loading: false,
+        warming: false,
+        refreshing: false,
+        asOf: recentIso,
+        error: null,
+      });
+      queryState.set('drift_check_latest', {
+        data: driftRows,
+        loading: false,
+        warming: false,
+        refreshing: false,
+        asOf: recentIso,
+        error: null,
+      });
+      return renderToStaticMarkup(<DeploymentsPage />);
+    };
+
+    // schedule = undefined
+    const undefHtml = renderWithWs({ mode: 'workspace', record: null, approvals: [] });
+    expect(undefHtml).toContain('Nightly check: unknown; last plan recorded 2 h ago: no drift');
+    expect(undefHtml).not.toContain('Nightly check: on');
+    expect(undefHtml).not.toContain('bg-success/12');
+
+    // schedule = null
+    const nullHtml = renderWithWs({ mode: 'workspace', record: null, approvals: [], driftCheckSchedule: null });
+    expect(nullHtml).toContain('Nightly check: unknown; last plan recorded 2 h ago: no drift');
+    expect(nullHtml).not.toContain('Nightly check: on');
+    expect(nullHtml).not.toContain('bg-success/12');
+
+    // schedule.state = 'no_job'
+    const noJobHtml = renderWithWs({
+      mode: 'workspace',
+      record: null,
+      approvals: [],
+      driftCheckSchedule: { state: 'no_job', jobId: null, cron: null, timezone: null, error: null },
+    });
+    expect(noJobHtml).toContain(
+      'Nightly check: unknown (cap-deploy-prod not found); last plan recorded 2 h ago: no drift'
+    );
+    expect(noJobHtml).not.toContain('Nightly check: on');
+    expect(noJobHtml).not.toContain('bg-success/12');
+    expect(noJobHtml).toContain('bg-warning/15');
+  });
+
+  it('shows "Nightly check: unknown (cap-deploy-<env> not found)" when schedule.state is no_job and there are no plan rows', () => {
+    kitTarget = 'staging';
+    jsonState.set('/api/cc/workspace-status', {
+      data: {
+        mode: 'workspace',
+        record: null,
+        approvals: [],
+        driftCheckSchedule: { state: 'no_job', jobId: null, cron: null, timezone: null, error: null },
+      },
+      loading: false,
+      error: null,
+      nextAction: null,
+    });
+    jsonState.set('/api/cc/bundles', { data: [], loading: false, error: null, nextAction: null });
+    queryState.set('ci_runs', {
+      data: [],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+    queryState.set('drift_check_latest', {
+      data: [],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: null,
+      error: null,
+    });
+
+    const html = renderToStaticMarkup(<DeploymentsPage />);
+    expect(html).toContain('Nightly check: unknown (cap-deploy-staging not found)');
+    expect(html).toContain('bg-warning/15');
+    expect(html).not.toContain('bg-success/12');
+  });
+
+  it('excludes cap-deploy-plan rows from default history and toggles Nightly checks with ciEventLabel workflow propagation (V10)', () => {
+    const recentIso = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    const olderIso = new Date(Date.now() - 4 * 3600 * 1000).toISOString();
+    const schedIso = new Date(Date.now() - 6 * 3600 * 1000).toISOString();
+    jsonState.set('/api/cc/workspace-status', { data: null, loading: false, error: null, nextAction: null });
+    jsonState.set('/api/cc/bundles', { data: [], loading: false, error: null, nextAction: null });
+    queryState.set('drift_check_latest', {
+      data: [],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: recentIso,
+      error: null,
+    });
+    queryState.set('ci_runs', {
+      data: [
+        {
+          recorded_at: recentIso,
+          workflow: 'bundles',
+          target: 'prod',
+          event: 'push',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 0,
+          plan_delete: 0,
+          commit_sha: '1111111',
+          ref: 'refs/heads/main',
+          url: 'https://github.com/org/repo/actions/runs/10',
+          run_attempt: 1,
+        },
+        // Even if a stale cached ci_runs snapshot contained a cap-deploy-plan row, default history excludes it.
+        {
+          recorded_at: olderIso,
+          workflow: 'cap-deploy-plan',
+          target: 'leaked-plan-target',
+          event: 'workflow_dispatch',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 0,
+          plan_delete: 0,
+          commit_sha: '9999999',
+          ref: 'refs/heads/main',
+          url: 'https://ws.example.invalid/jobs/1/runs/19',
+          run_attempt: 1,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: recentIso,
+      error: null,
+    });
+    queryState.set('drift_check_history', {
+      data: [
+        {
+          recorded_at: olderIso,
+          workflow: 'cap-deploy-plan',
+          target: 'core',
+          event: 'workflow_dispatch',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 0,
+          plan_delete: 0,
+          commit_sha: '2222222',
+          ref: 'refs/heads/main',
+          url: 'https://ws.example.invalid/jobs/1/runs/20',
+          run_id: '20',
+          run_attempt: 1,
+        },
+        {
+          recorded_at: schedIso,
+          workflow: 'cap-deploy-plan',
+          target: 'admin',
+          event: 'schedule',
+          conclusion: 'success',
+          plan_add: 0,
+          plan_change: 1,
+          plan_delete: 0,
+          commit_sha: null,
+          ref: 'refs/heads/main',
+          url: 'https://ws.example.invalid/jobs/1/runs/21',
+          run_id: '21',
+          run_attempt: 1,
+        },
+      ],
+      loading: false,
+      warming: false,
+      refreshing: false,
+      asOf: recentIso,
+      error: null,
+    });
+
+    interface DomNode {
+      nodeType: number;
+      tagName?: string;
+      textContent?: string;
+      childNodes?: DomNode[];
+    }
+    const findButton = (root: DomNode, label: string): DomNode => {
+      const stack: DomNode[] = [root];
+      while (stack.length > 0) {
+        const node = stack.shift()!;
+        if (node.nodeType === 1 && node.tagName === 'BUTTON' && (node.textContent ?? '').includes(label)) {
+          return node;
+        }
+        for (const child of node.childNodes ?? []) stack.push(child);
+      }
+      throw new Error(`Missing button "${label}" in "${root.textContent}"`);
+    };
+    const click = (el: DomNode) => {
+      const entry = Object.entries(el).find(([k]) => k.startsWith('__reactProps$'));
+      const props = entry?.[1] as { onClick?: () => void } | undefined;
+      expect(typeof props?.onClick).toBe('function');
+      act(() => {
+        props!.onClick!();
+      });
+    };
+
+    const dom = installTestDom();
+    try {
+      const mounted = mountReact(<DeploymentsPage />, dom.container);
+      try {
+        // 1. Default history view excludes cap-deploy-plan rows and does not auto-start drift_check_history
+        const defaultText = dom.container.textContent;
+        expect(defaultText).toContain('CI runs that plan or deploy, newest first');
+        expect(defaultText).toContain('Show nightly checks');
+        expect(defaultText).toContain('deployed (merge to main)');
+        expect(defaultText).not.toContain('leaked-plan-target');
+        expect(defaultText).not.toContain('check run by an admin (plan only)');
+        expect(defaultText).not.toContain('nightly check (plan only)');
+        expect(defaultText).not.toMatch(/\bDBU\b/i);
+        const initialHistoryCall = queryCalls.find((c) => c.queryKey === 'drift_check_history');
+        expect(initialHistoryCall?.options).toEqual({ autoStart: false });
+
+        // 2. Toggling "Show nightly checks" switches to drift_check_history and formats rows with ciEventLabel(..., r.workflow) (V10)
+        queryCalls.length = 0;
+        click(findButton(dom.container, 'Show nightly checks'));
+
+        const nightlyText = dom.container.textContent;
+        expect(nightlyText).toContain('Nightly checks, newest first');
+        expect(nightlyText).toContain('Show deploys & PR plans');
+        expect(nightlyText).toContain('check run by an admin (plan only)');
+        expect(nightlyText).toContain('nightly check (plan only)');
+        expect(nightlyText).not.toContain('deployed (manual run)');
+        expect(nightlyText).not.toMatch(/\bDBU\b/i);
+        const toggledHistoryCall = queryCalls.find((c) => c.queryKey === 'drift_check_history');
+        expect(toggledHistoryCall?.options).toEqual({ autoStart: true });
+
+        // 3. Toggling back restores default deploy & PR plan history
+        click(findButton(dom.container, 'Show deploys & PR plans'));
+        expect(dom.container.textContent).toContain('CI runs that plan or deploy, newest first');
+        expect(dom.container.textContent).not.toContain('check run by an admin (plan only)');
+      } finally {
+        mounted.unmount();
+      }
+    } finally {
+      dom.cleanup();
+    }
   });
 });

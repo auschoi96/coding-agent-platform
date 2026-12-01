@@ -13,6 +13,7 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'canary_latest',
   'changes',
   'ci_runs',
+  'drift_check_history',
   'drift_check_latest',
   'eval_runs',
   'fleet_sessions_fast',

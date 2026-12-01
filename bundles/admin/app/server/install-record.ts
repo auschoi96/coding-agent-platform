@@ -290,7 +290,12 @@ export async function readDeployJobSchedule(spApiCall: ApiCall, target: string):
   try {
     const listed = (await spApiCall('GET', '/api/2.2/jobs/list', { name })) as Json;
     const jobs = (Array.isArray(listed.jobs) ? listed.jobs : []).filter(
-      (j) => isObj(j) && isObj(j.settings) && isObj(j.settings.tags) && j.settings.tags.cap_kit === 'bootstrap'
+      (j) =>
+        isObj(j) &&
+        isObj(j.settings) &&
+        j.settings.name === name &&
+        isObj(j.settings.tags) &&
+        j.settings.tags.cap_kit === 'bootstrap'
     ) as Json[];
     if (jobs.length === 0) {
       return { state: 'no_job', jobId: null, cron: null, timezone: null, error: null };

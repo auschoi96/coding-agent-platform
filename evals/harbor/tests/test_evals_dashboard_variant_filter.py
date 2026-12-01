@@ -117,15 +117,16 @@ def test_all_eval_datasets_expose_normalized_variant() -> None:
     assert len(data["datasets"]) == 13
 
 
-_WHERE_END_RE = re.compile(
-    r"\b(?:GROUP\s+BY|ORDER\s+BY|HAVING|QUALIFY|LIMIT|LATERAL\s+VIEW|UNION|WINDOW|VALUES|SET)\b",
+_FILTER_CLAUSE_START_RE = re.compile(r"\b(WHERE|HAVING|QUALIFY)\b", re.IGNORECASE)
+_FILTER_CLAUSE_END_RE = re.compile(
+    r"\b(?:WHERE|GROUP\s+BY|ORDER\s+BY|HAVING|QUALIFY|LIMIT|LATERAL\s+VIEW|UNION|INTERSECT|EXCEPT|WINDOW|VALUES|SET)\b",
     re.IGNORECASE,
 )
 
 
-def _extract_where_clauses(sql: str) -> list[str]:
-    """Return every WHERE clause body at matched paren depth (up to clause end, closing CTE ')', or EOF)."""
-    bodies: list[str] = []
+def _extract_filter_clauses(sql: str) -> list[tuple[str, str]]:
+    """Return every (clause_kind, body) for WHERE, HAVING, and QUALIFY at matched paren depth."""
+    clauses: list[tuple[str, str]] = []
     n = len(sql)
     i = 0
     in_line_comment = False
@@ -167,9 +168,11 @@ def _extract_where_clauses(sql: str) -> list[str]:
         if nxt != -1:
             i = nxt
             continue
-        if (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_")) and sql[i : i + 5].upper() == "WHERE":
-            after = i + 5
-            if after == n or not (sql[after].isalnum() or sql[after] == "_"):
+        if i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_"):
+            start_m = _FILTER_CLAUSE_START_RE.match(sql, i)
+            if start_m:
+                kind = start_m.group(1).upper()
+                after = start_m.end()
                 j = after
                 depth = 0
                 q = False
@@ -222,20 +225,20 @@ def _extract_where_clauses(sql: str) -> list[str]:
                         if ch == ";":
                             break
                         if j == 0 or not (sql[j - 1].isalnum() or sql[j - 1] == "_"):
-                            if _WHERE_END_RE.match(sql, j):
+                            if _FILTER_CLAUSE_END_RE.match(sql, j):
                                 break
                     j += 1
-                bodies.append(sql[after:j])
+                clauses.append((kind, sql[after:j]))
                 i = after
                 continue
         i += 1
-    return bodies
+    return clauses
 
 
 def _assert_no_where_variant(ds_name: str, sql: str) -> None:
-    for where_body in _extract_where_clauses(sql):
-        assert not re.search(r"\bvariant\b", where_body, re.IGNORECASE), (
-            f"dataset {ds_name} must not filter on variant in a WHERE clause (D5): {where_body!r}"
+    for kind, body in _extract_filter_clauses(sql):
+        assert not re.search(r"\bvariant\b", body, re.IGNORECASE), (
+            f"dataset {ds_name} must not filter on variant in a {kind} clause (D5): {body!r}"
         )
 
 
@@ -278,8 +281,32 @@ def test_where_clause_variant_guard_catches_filters_after_parens() -> None:
     with pytest.raises(AssertionError, match="D5"):
         _assert_no_where_variant("synthetic_cte", cte_sql)
 
-    clean_sql = "SELECT * FROM t WHERE started_at >= current_date() - INTERVAL 90 DAYS GROUP BY variant"
+    clean_sql = (
+        "SELECT * FROM t WHERE started_at >= current_date() - INTERVAL 90 DAYS "
+        "GROUP BY variant HAVING count(*) > 0 "
+        "QUALIFY row_number() OVER (PARTITION BY slot ORDER BY started_at DESC) = 1"
+    )
     _assert_no_where_variant("synthetic_clean", clean_sql)
+
+    having_sql = "SELECT variant, count(*) FROM t GROUP BY variant HAVING variant = 'x'"
+    with pytest.raises(AssertionError, match=r"HAVING clause \(D5\)"):
+        _assert_no_where_variant("synthetic_having", having_sql)
+
+    having_after_parens_sql = (
+        "SELECT variant, count(*) FROM t GROUP BY variant HAVING count(*) > 0 AND variant = 'x' ORDER BY 1"
+    )
+    with pytest.raises(AssertionError, match=r"HAVING clause \(D5\)"):
+        _assert_no_where_variant("synthetic_having_parens", having_after_parens_sql)
+
+    qualify_sql = "SELECT * FROM t QUALIFY variant <> 'y'"
+    with pytest.raises(AssertionError, match=r"QUALIFY clause \(D5\)"):
+        _assert_no_where_variant("synthetic_qualify", qualify_sql)
+
+    qualify_after_parens_sql = (
+        "SELECT * FROM t QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1 AND variant <> 'y'"
+    )
+    with pytest.raises(AssertionError, match=r"QUALIFY clause \(D5\)"):
+        _assert_no_where_variant("synthetic_qualify_parens", qualify_after_parens_sql)
 
 
 def test_dashboard_notes_unfiltered_datasets() -> None:

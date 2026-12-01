@@ -205,7 +205,7 @@ describe('GET /api/cc/workspace-status', () => {
       }
       if (req.path === '/api/2.2/jobs/list') {
         return Promise.resolve({
-          jobs: [{ job_id: 77, settings: { tags: { cap_kit: 'bootstrap' } } }],
+          jobs: [{ job_id: 77, settings: { name: 'cap-deploy-prod', tags: { cap_kit: 'bootstrap' } } }],
         });
       }
       if (req.path === '/api/2.2/jobs/get') {
@@ -337,10 +337,12 @@ describe('GET /api/cc/workspace-status', () => {
     expect(installHint).not.toMatch(/predates this release|upgrade/i);
   });
 
-  it('readDeployJobSchedule reads PAUSED, UNPAUSED, no schedule (not_set_up), no job, and fails closed to unknown', async () => {
+  it('readDeployJobSchedule reads PAUSED, UNPAUSED, no schedule (not_set_up), no job, strict exact job name, and fails closed to unknown', async () => {
     const paused = await readDeployJobSchedule((_m, p) => {
       if (p === '/api/2.2/jobs/list') {
-        return Promise.resolve({ jobs: [{ job_id: 11, settings: { tags: { cap_kit: 'bootstrap' } } }] });
+        return Promise.resolve({
+          jobs: [{ job_id: 11, settings: { name: 'cap-deploy-prod', tags: { cap_kit: 'bootstrap' } } }],
+        });
       }
       return Promise.resolve({
         settings: { schedule: { quartz_cron_expression: '0 30 3 * * ?', timezone_id: 'UTC', pause_status: 'PAUSED' } },
@@ -350,7 +352,9 @@ describe('GET /api/cc/workspace-status', () => {
 
     const unpaused = await readDeployJobSchedule((_m, p) => {
       if (p === '/api/2.2/jobs/list') {
-        return Promise.resolve({ jobs: [{ job_id: 11, settings: { tags: { cap_kit: 'bootstrap' } } }] });
+        return Promise.resolve({
+          jobs: [{ job_id: 11, settings: { name: 'cap-deploy-prod', tags: { cap_kit: 'bootstrap' } } }],
+        });
       }
       return Promise.resolve({
         settings: {
@@ -362,7 +366,9 @@ describe('GET /api/cc/workspace-status', () => {
 
     const notSetUp = await readDeployJobSchedule((_m, p) => {
       if (p === '/api/2.2/jobs/list') {
-        return Promise.resolve({ jobs: [{ job_id: 11, settings: { tags: { cap_kit: 'bootstrap' } } }] });
+        return Promise.resolve({
+          jobs: [{ job_id: 11, settings: { name: 'cap-deploy-prod', tags: { cap_kit: 'bootstrap' } } }],
+        });
       }
       return Promise.resolve({ settings: { name: 'cap-deploy-prod' } });
     }, 'prod');
@@ -370,6 +376,20 @@ describe('GET /api/cc/workspace-status', () => {
 
     const noJob = await readDeployJobSchedule(() => Promise.resolve({ jobs: [] }), 'prod');
     expect(noJob).toEqual({ state: 'no_job', jobId: null, cron: null, timezone: null, error: null });
+
+    // Substring match returned by jobs/list?name=cap-deploy-prod (e.g. cap-deploy-prod-copy) is strictly ignored without calling jobs/get
+    const decoyCalls: string[] = [];
+    const decoyIgnored = await readDeployJobSchedule((_m, p) => {
+      decoyCalls.push(p);
+      if (p === '/api/2.2/jobs/list') {
+        return Promise.resolve({
+          jobs: [{ job_id: 99, settings: { name: 'cap-deploy-prod-copy', tags: { cap_kit: 'bootstrap' } } }],
+        });
+      }
+      return Promise.reject(new Error('jobs/get must not be called for non-exact job names'));
+    }, 'prod');
+    expect(decoyIgnored).toEqual({ state: 'no_job', jobId: null, cron: null, timezone: null, error: null });
+    expect(decoyCalls).toEqual(['/api/2.2/jobs/list']);
 
     const denied = await readDeployJobSchedule(() => Promise.reject(new Error('PERMISSION_DENIED')), 'prod');
     expect(denied.state).toBe('unknown');
