@@ -41,7 +41,7 @@ Trial MCP calls see `cap-trial`'s data, not a developer's: a server such as Geni
 Claude Code silently uses its built-in default instead, through the opus alias (the service your opus alias points at, in its
 1M-context mode). That held in a trial and on a developer client, given as `--model` or as `ANTHROPIC_MODEL`, even with the developer
 drop-in's `model` set. So an unlisted model never runs as the session's model, but the fallback is the costliest service, and nothing
-reports it. Whether subagents are held to the list is untested.
+reports it. Whether subagents are held to the list is untested (V-7 live half: unproven (needs a token-spending trial; Austin's call)).
 
 **Subagents in a trial** run the trial's model: Harbor sets `CLAUDE_CODE_SUBAGENT_MODEL` to it. A developer's subagents follow Claude
 Code's own choice and the developer alias mapping.
