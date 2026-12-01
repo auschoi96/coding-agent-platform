@@ -4,7 +4,9 @@ import type { ApiCall, AsUser, SqlRunner } from './install-record';
 import {
   ViewerReadinessError,
   checkViewerReadiness,
+  homeFolderWarningText,
   isHomeFolderPath,
+  isSharedFolderPath,
   registerViewerReadiness,
   validatePrincipal,
 } from './viewer-readiness';
@@ -308,6 +310,27 @@ describe('viewer-readiness (Ext 3 read-only checker)', () => {
     expect(homeRes.homeFolderWarning).toBe(true);
     expect(homeRes.homeFolderWarningMessage).toContain('personal home folder');
     expect(homeRes.homeFolderWarningMessage).toContain('dedicated');
+    expect(homeRes.homeFolderWarningMessage).not.toContain('/Workspace/Shared');
+    expect(homeFolderWarningText('/Workspace/Users/admin@example.com')).not.toContain('/Workspace/Shared');
+  });
+
+  it('flags /Workspace/Shared/... with its own unsafe kit_folder warning', async () => {
+    expect(isSharedFolderPath('/Workspace/Shared')).toBe(true);
+    expect(isSharedFolderPath('/Workspace/Shared/cap-kit')).toBe(true);
+    expect(isSharedFolderPath('/Workspace/Users/admin@example.com/cap-kit')).toBe(false);
+
+    const { apiCall, runSql } = makeMocks();
+    const sharedRes = await checkViewerReadiness({
+      principal: 'alice@example.com',
+      catalog: 'test_cat',
+      kitFolder: '/Workspace/Shared/cap-kit',
+      target: 'prod',
+      warehouse: 'wh-123',
+      apiCall,
+      runSql,
+    });
+    expect(sharedRes.homeFolderWarning).toBe(true);
+    expect(sharedRes.homeFolderWarningMessage).toContain('everyone can manage files here; not a safe kit folder');
   });
 
   it('returns status: "unverified" (never 500) with exact CLI commands when permissions endpoints return 403', async () => {

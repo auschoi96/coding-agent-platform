@@ -356,6 +356,12 @@ function ViewerReadinessPanel() {
 
         {error && <Failed error={error} nextAction={nextAction} />}
 
+        <p className="text-[11px] text-muted-foreground">
+          If <code className="font-mono">kit_folder</code> is a dedicated subfolder under a user&apos;s home (for
+          example <code className="font-mono">/Workspace/Users/&lt;user&gt;/cap-kit</code>), other users can open it
+          only by direct path (they cannot browse the owner&apos;s home folder).
+        </p>
+
         {result && (
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center gap-2">

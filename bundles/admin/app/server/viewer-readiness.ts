@@ -25,6 +25,7 @@ import { redactSecrets } from './assistant/hooks';
 
 export const MAX_PRINCIPAL_CHARS = 256;
 const HOME_FOLDER_RE = /^\/Workspace\/Users\/[^/]+\/?$/;
+const SHARED_FOLDER_RE = /^\/Workspace\/Shared(?:\/|$)/i;
 const QUOTE_OR_BACKSLASH_RE = /["'\\]/;
 
 function hasInvalidPrincipalChars(value: string): boolean {
@@ -79,12 +80,30 @@ export function isHomeFolderPath(kitFolder: string): boolean {
   return HOME_FOLDER_RE.test(kitFolder.trim());
 }
 
+export function isSharedFolderPath(kitFolder: string): boolean {
+  return SHARED_FOLDER_RE.test(kitFolder.trim());
+}
+
 export function homeFolderWarningText(kitFolder: string): string {
   return (
     `kit_folder (${kitFolder}) is a user's personal home folder. Granting CAN_READ on a home folder recurses into ` +
     'everything in that home folder and exposes personal notebooks and files. Move kit_folder to a dedicated ' +
-    'subfolder (for example /Workspace/Users/<user>/cap-kit or /Workspace/Shared/cap-kit) first.'
+    "subfolder under the owner's home (for example /Workspace/Users/<user>/cap-kit) or an admin-created folder outside Shared with explicit ACLs first."
   );
+}
+
+export function sharedFolderWarningText(kitFolder: string): string {
+  return (
+    `kit_folder (${kitFolder}) is under /Workspace/Shared: everyone can manage files here; not a safe kit folder ` +
+    "(including cap-trial). Move kit_folder to a dedicated subfolder under the owner's home " +
+    '(for example /Workspace/Users/<user>/cap-kit) or an admin-created folder outside Shared with explicit ACLs.'
+  );
+}
+
+export function kitFolderSafetyWarning(kitFolder: string): string | null {
+  if (isSharedFolderPath(kitFolder)) return sharedFolderWarningText(kitFolder);
+  if (isHomeFolderPath(kitFolder)) return homeFolderWarningText(kitFolder);
+  return null;
 }
 
 function makeGetOnlyApiCall(fn: ApiCall): ApiCall {
@@ -217,8 +236,8 @@ export async function checkViewerReadiness(opts: CheckViewerReadinessOptions): P
   const appName = (tfDoc && str(tfDoc.admin_app_name)) || 'cap-admin';
   const warehouseId = opts.warehouse || (kitDoc ? str(kitDoc.warehouse_id) : '');
   const effectiveKitFolder = opts.kitFolder || (kitDoc ? str(kitDoc.kit_folder) : '');
-  const homeFolderWarning = isHomeFolderPath(effectiveKitFolder);
-  const homeFolderWarningMessage = homeFolderWarning ? homeFolderWarningText(effectiveKitFolder) : null;
+  const homeFolderWarningMessage = kitFolderSafetyWarning(effectiveKitFolder);
+  const homeFolderWarning = homeFolderWarningMessage !== null;
 
   // Check 1 — Command Center App (cap-admin) CAN_USE / CAN_MANAGE
   const appCliCmd = `databricks apps get-permissions ${appName} -p <profile> -o json`;
