@@ -1,5 +1,7 @@
 import { useRef, useState, type ChangeEvent, type DragEvent } from 'react';
 import {
+  Alert,
+  AlertDescription,
   Badge,
   Button,
   Checkbox,
@@ -294,7 +296,7 @@ export function SkillsUploadCard({ onOpenManageSkills }: { onOpenManageSkills?: 
   return (
     <Panel
       title="Skills overlay staging & versioned drafts"
-      description="Drop a skill folder, SKILL.md + companion files, or .zip (<= 6 KB UTF-8 text) to stage as you via OBO and draft skills/<name>/v<N>/<name>/..."
+      description="Drop a skill folder, SKILL.md + companion files, or .zip (<= 256 KiB/file, <= 2 MiB total UTF-8 text) to stage as you via OBO and draft skills/<name>/v<N>/<name>/..."
       source="Unity Catalog Files API (OBO WRITE_VOLUME to cap_evals.benchmark_sessions/_skills_staging) + cap-draft-change"
       icon={<PackagePlus />}
       iconTone="primary"
@@ -446,7 +448,7 @@ export function SkillsUploadCard({ onOpenManageSkills }: { onOpenManageSkills?: 
                 </div>
                 <p className="text-xs text-muted-foreground">
                   Requires plain-YAML <code>SKILL.md</code> frontmatter (<code>name</code>, <code>description</code>),
-                  strict UTF-8 text only (no binary or NUL bytes), and &le; 6,144 bytes total.
+                  strict UTF-8 text only (no binary or NUL bytes), &le; 256 KiB per file, and &le; 2 MiB total.
                 </p>
                 <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
                   <Button
@@ -593,6 +595,19 @@ export function SkillsUploadCard({ onOpenManageSkills }: { onOpenManageSkills?: 
                     </Select>
                   </div>
                 </div>
+
+                {registerInConfig && (
+                  <Alert
+                    className="border-warning/50 bg-warning/10 py-2"
+                    data-testid="upload-register-in-config-warning"
+                  >
+                    <AlertDescription className="text-[11px] text-muted-foreground">
+                      <code>coding-agent-config.json</code> will reference the new skill version (published to Unity
+                      Catalog at <code>apply</code> by <code>cap-deploy</code> / Ext 5). If publishing has not happened
+                      yet, developers&apos; next <code>ug configure</code> will name an unpublished skill.
+                    </AlertDescription>
+                  </Alert>
+                )}
 
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] text-muted-foreground">

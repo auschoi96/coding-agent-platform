@@ -1869,8 +1869,9 @@ describe('Family C Skills Overlay Assistant Tools (read_staged_skill, propose_dr
     expect(out.publishCommands[0]).toContain(
       'databricks ai-gateway create-skill schemas/test_cat.cap_skills_beta team-changelog-v2'
     );
+    expect(out.publishCommands[1]).toContain('/Volumes/test_cat/cap_ops/inputs/');
     expect(out.publishCommands[1]).toContain(
-      'databricks fs cp -r --overwrite skills/team-changelog/v2/team-changelog dbfs:/Skills/test_cat/cap_skills_beta/team-changelog-v2'
+      'skills/team-changelog/v2/team-changelog dbfs:/Skills/test_cat/cap_skills_beta/team-changelog-v2'
     );
     expect(out.publishCommands[2]).toContain(
       'databricks ai-gateway finalize-skill skills/test_cat.cap_skills_beta.team-changelog-v2'

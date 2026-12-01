@@ -17,7 +17,7 @@ import {
   type PreviousSkillVersionDiff,
   type SkillOverlayFilePreview,
 } from '../../shared/assistant-types';
-import { MAX_EDITS_BYTES, MAX_SKILL_MD_BYTES, SHA256_RE, sha256Hex } from '../input-edits';
+import { MAX_EDITS_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_TOTAL_BYTES, SHA256_RE, sha256Hex } from '../input-edits';
 
 export const DRAFT_PROPOSAL_TTL_MS = 10 * 60 * 1000;
 export const DRAFT_EXPIRED_ERROR = 'Draft confirmation expired — ask the assistant to propose it again';
@@ -156,10 +156,10 @@ function parseOverlayFiles(raw: unknown): SkillOverlayFilePreview[] | null {
     if (typeof item.bytes !== 'number' || !Number.isInteger(item.bytes) || item.bytes <= 0) return null;
     const actualBuf = Buffer.from(item.content, 'utf8');
     const actualBytes = actualBuf.byteLength;
-    if (actualBytes !== item.bytes) return null;
+    if (actualBytes !== item.bytes || actualBytes > MAX_SKILL_FILE_BYTES) return null;
     if (sha256Hex(actualBuf) !== item.sha256) return null;
     totalBytes += actualBytes;
-    if (totalBytes > MAX_SKILL_MD_BYTES) return null;
+    if (totalBytes > MAX_SKILL_TOTAL_BYTES) return null;
     out.push({ path: item.path, bytes: item.bytes, sha256: item.sha256, content: item.content });
   }
   return out;
@@ -312,7 +312,9 @@ export class DraftConfirmStore {
         }
         const checkedOverlay = parseOverlayFiles(input.overlayFiles);
         if (!checkedOverlay) {
-          throw new Error(`invalid overlayFiles or size exceeds ${MAX_SKILL_MD_BYTES} bytes`);
+          throw new Error(
+            `invalid overlayFiles or size exceeds ${MAX_SKILL_FILE_BYTES} bytes/file or ${MAX_SKILL_TOTAL_BYTES} bytes total`
+          );
         }
         if (input.publishNotice !== SKILL_UC_PUBLISH_NOTICE) {
           throw new Error('publishNotice is required to sign a draft_skill_version proposal');

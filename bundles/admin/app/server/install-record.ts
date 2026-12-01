@@ -10,7 +10,7 @@ import { decodeExport, errorMessage, type KitEnv } from './kit';
 import type { RecordView, WorkspaceApprovalRow, WorkspaceStatusResponse } from '../shared/change-types';
 
 type Json = Record<string, unknown>;
-type Method = 'GET' | 'POST';
+type Method = 'GET' | 'POST' | 'DELETE';
 export type AsUser = <T>(req: Request, fn: () => Promise<T>) => Promise<T>;
 export type ApiCall = (
   method: Method,

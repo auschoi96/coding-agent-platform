@@ -40,17 +40,20 @@ export interface PreviousSkillVersionDiff {
 export const KIT_YAML_COMMENTS_DROP_NOTICE = "kit.yaml's comments will be dropped by this edit";
 
 export const SKILL_UC_PUBLISH_NOTICE =
-  'This does not publish the skill to Unity Catalog; publishing is a separate terminal step.';
+  'Drafting stages the skill in the change set; on Release L (Ext 5), cap-deploy --mode apply publishes it to Unity Catalog automatically when applied (manual fallback below).';
 
 export function buildSkillPublishCommands(
   catalog: string,
   schema: string,
   skillName: string,
-  version: number
+  version: number,
+  env = '<env>',
+  digest = '<digest>'
 ): string[] {
+  const volumeDir = `/Volumes/${catalog}/cap_ops/inputs/${env}/${digest}/skills/${skillName}/v${version}/${skillName}`;
   return [
     `databricks ai-gateway create-skill schemas/${catalog}.${schema} ${skillName}-v${version} -o json | jq -r .name`,
-    `databricks fs cp -r --overwrite skills/${skillName}/v${version}/${skillName} dbfs:/Skills/${catalog}/${schema}/${skillName}-v${version}; echo "upload exit: $?"`,
+    `databricks fs cp -r --overwrite ${volumeDir} dbfs:/Skills/${catalog}/${schema}/${skillName}-v${version}; echo "upload exit: $?"`,
     `databricks ai-gateway finalize-skill skills/${catalog}.${schema}.${skillName}-v${version} -o json | jq -c '{name, bundle_name, description}'`,
   ];
 }

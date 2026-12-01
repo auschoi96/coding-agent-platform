@@ -93,7 +93,8 @@ describe('SkillsUploadCard & SkillProposalDetails', () => {
     const compBytes = new TextEncoder().encode(companionMd).byteLength;
     expect(mdBytes).toBeGreaterThan(4500);
 
-    const publishCommands = buildSkillPublishCommands('cap_cat', 'cap_skills_stable', 'team-linter', 2);
+    const digest = 'a'.repeat(64);
+    const publishCommands = buildSkillPublishCommands('cap_cat', 'cap_skills_stable', 'team-linter', 2, 'dev', digest);
 
     const proposal: PendingDraftProposal = {
       proposalToken: 'tok_skill.sig_skill',
@@ -161,13 +162,13 @@ describe('SkillsUploadCard & SkillProposalDetails', () => {
       .replace(/&#39;/g, "'")
       .replace(/&quot;/g, '"');
 
-    // Exact required sentence & 3 CLI lines
-    expect(drawerHtml).toContain(
-      'This does not publish the skill to Unity Catalog; publishing is a separate terminal step.'
-    );
+    // Exact required sentence & 3 CLI lines (Ext 5 + workspace volume path)
+    expect(drawerHtml).toContain(SKILL_UC_PUBLISH_NOTICE);
+    expect(drawerHtml).toContain('cap-deploy --mode apply');
+    expect(drawerHtml).not.toContain('run as cap-ci');
     expect(drawerHtml).toContain('databricks ai-gateway create-skill schemas/cap_cat.cap_skills_stable team-linter-v2');
     expect(drawerHtml).toContain(
-      'databricks fs cp -r --overwrite skills/team-linter/v2/team-linter dbfs:/Skills/cap_cat/cap_skills_stable/team-linter-v2'
+      `databricks fs cp -r --overwrite /Volumes/cap_cat/cap_ops/inputs/dev/${digest}/skills/team-linter/v2/team-linter dbfs:/Skills/cap_cat/cap_skills_stable/team-linter-v2`
     );
     expect(drawerHtml).toContain(
       'databricks ai-gateway finalize-skill skills/cap_cat.cap_skills_stable.team-linter-v2'
@@ -207,7 +208,41 @@ describe('SkillsUploadCard & SkillProposalDetails', () => {
       </MemoryRouter>
     );
     expect(uploadCardHtml).toContain('Drop a skill folder, SKILL.md + files, or .zip archive here');
-    expect(uploadCardHtml).toContain('6,144 bytes');
+    expect(uploadCardHtml).toContain('256 KiB per file');
+    expect(uploadCardHtml).toContain('2 MiB total');
+
+    // Visible red <U+XXXX> escapes for allowed Cf chars (Persian ZWNJ + compound emoji ZWJ) + registerInConfig warning
+    const cfMd =
+      '---\nname: persian-skill\ndescription: "Persian ZWNJ"\n---\n\nمی\u200cخواهم \ud83d\udc69\u200d\ud83d\udcbb\n';
+    const cfHtml = renderToStaticMarkup(
+      <SkillProposalDetails
+        proposal={{
+          ...proposal,
+          params: {
+            ...proposal.params,
+            registerInConfig: true,
+            skillFqn: 'cap_cat.cap_skills_stable.persian-skill-v1',
+          },
+          overlayFiles: [
+            {
+              path: 'skills/persian-skill/v1/persian-skill/SKILL.md',
+              bytes: Buffer.byteLength(cfMd, 'utf8'),
+              sha256: 'c'.repeat(64),
+              content: cfMd,
+            },
+          ],
+          previousVersionDiff: null,
+        }}
+      />
+    );
+    expect(cfHtml).toContain('data-testid="invisible-chars-warning"');
+    expect(cfHtml).toContain('data-testid="invisible-char-escape"');
+    expect(cfHtml).toContain('text-destructive');
+    expect(cfHtml).toContain('&lt;U+200C&gt;');
+    expect(cfHtml).toContain('&lt;U+200D&gt;');
+    expect(cfHtml).toContain('will reference');
+    expect(cfHtml).toContain('unpublished skill');
+    expect(cfHtml).toContain('ug configure');
 
     const detailsNullHtml = renderToStaticMarkup(
       <SkillProposalDetails proposal={{ ...proposal, action: 'edit_inputs' }} />

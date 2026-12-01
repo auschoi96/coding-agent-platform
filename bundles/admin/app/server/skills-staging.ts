@@ -20,7 +20,8 @@ import {
   ENV_NAME_RE,
   InputEditError,
   MAX_SKILL_EXTRA_FILES,
-  MAX_SKILL_MD_BYTES,
+  MAX_SKILL_FILE_BYTES,
+  MAX_SKILL_TOTAL_BYTES,
   SHA256_RE,
   SKILL_ID_RE,
   SKILL_VERSION_MAX,
@@ -49,8 +50,8 @@ import { errorMessage, type KitEnv } from './kit';
 
 export const STAGED_SKILL_TTL_MS = 30 * 60 * 1000;
 export const MAX_STAGED_SKILLS_PER_USER = 8;
-export const MAX_ZIP_ARCHIVE_BYTES = 128 * 1024;
-export const MAX_STAGE_JSON_BODY = '512kb';
+export const MAX_ZIP_ARCHIVE_BYTES = 3 * 1024 * 1024;
+export const MAX_STAGE_JSON_BODY = '4mb';
 
 type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -143,11 +144,21 @@ export interface StagedSkillStoreOptions {
   now?: () => number;
 }
 
+export interface PendingSkillRunCleanup {
+  runId: string;
+  stagingId: string;
+  userId: string;
+  stagingUserHash: string;
+  catalog: string;
+  files: StagedSkillFileEntry[];
+}
+
 export class StagedSkillStore {
   private readonly ttlMs: number;
   private readonly maxPerUser: number;
   private readonly now: () => number;
   private readonly records = new Map<string, StagedSkillRecord>();
+  private readonly runCleanups = new Map<string, PendingSkillRunCleanup>();
 
   constructor(options: StagedSkillStoreOptions = {}) {
     this.ttlMs = options.ttlMs ?? STAGED_SKILL_TTL_MS;
@@ -218,6 +229,45 @@ export class StagedSkillStore {
       .filter((r) => r.userId === normCaller)
       .sort((a, b) => Date.parse(b.stagedAt) - Date.parse(a.stagedAt))
       .map(toStagedSkillSummary);
+  }
+
+  deleteForUser(stagingId: string, callerUserId: string): boolean {
+    const normCaller = normalizeStagingUserId(callerUserId);
+    if (!normCaller) return false;
+    const rec = this.records.get(stagingId.trim());
+    if (!rec || rec.userId !== normCaller) return false;
+    return this.records.delete(rec.stagingId);
+  }
+
+  drainExpiredForUser(callerUserId: string): StagedSkillRecord[] {
+    const normCaller = normalizeStagingUserId(callerUserId);
+    const nowMs = this.now();
+    const expiredForUser: StagedSkillRecord[] = [];
+    for (const [id, rec] of this.records.entries()) {
+      if (nowMs > Date.parse(rec.expiresAt)) {
+        if (normCaller && rec.userId === normCaller) {
+          expiredForUser.push(rec);
+        }
+        this.records.delete(id);
+      }
+    }
+    return expiredForUser;
+  }
+
+  registerRunCleanup(entry: PendingSkillRunCleanup): void {
+    this.runCleanups.set(entry.runId, {
+      ...entry,
+      userId: normalizeStagingUserId(entry.userId),
+    });
+  }
+
+  takeRunCleanup(runId: string, callerUserId: string): PendingSkillRunCleanup | null {
+    const entry = this.runCleanups.get(runId);
+    if (!entry) return null;
+    const normCaller = normalizeStagingUserId(callerUserId);
+    if (!normCaller || entry.userId !== normCaller) return null;
+    this.runCleanups.delete(runId);
+    return entry;
   }
 
   private pruneExpired(): void {
@@ -296,6 +346,7 @@ export function extractZipEntries(zipBytes: Buffer): Array<{ path: string; bytes
   const out: Array<{ path: string; bytes: Buffer }> = [];
   let cursor = cdOffset;
   let totalUncompressed = 0;
+  let totalInflated = 0;
 
   for (let i = 0; i < totalEntries; i++) {
     if (cursor + 46 > eocdOffset || zipBytes.readUInt32LE(cursor) !== ZIP_CEN_SIG) {
@@ -340,16 +391,16 @@ export function extractZipEntries(zipBytes: Buffer): Array<{ path: string; bytes
       continue;
     }
 
-    if (uncompSize > MAX_SKILL_MD_BYTES) {
+    if (uncompSize > MAX_SKILL_FILE_BYTES) {
       throw new SkillStagingRefused(
-        `invalid ${entryName}: file size (${uncompSize} bytes) exceeds maximum allowed size of ${MAX_SKILL_MD_BYTES} bytes`,
+        `invalid ${entryName}: file size (${uncompSize} bytes) exceeds maximum allowed size of ${MAX_SKILL_FILE_BYTES} bytes`,
         400
       );
     }
     totalUncompressed += uncompSize;
-    if (totalUncompressed > MAX_SKILL_MD_BYTES) {
+    if (totalUncompressed > MAX_SKILL_TOTAL_BYTES) {
       throw new SkillStagingRefused(
-        `skill overlay total size (${totalUncompressed} bytes) exceeds maximum allowed size of ${MAX_SKILL_MD_BYTES} bytes`,
+        `skill overlay total size (${totalUncompressed} bytes) exceeds maximum allowed size of ${MAX_SKILL_TOTAL_BYTES} bytes`,
         400
       );
     }
@@ -371,10 +422,16 @@ export function extractZipEntries(zipBytes: Buffer): Array<{ path: string; bytes
       fileBytes = Buffer.from(compData);
     } else if (method === 8) {
       try {
-        fileBytes = inflateRawSync(compData, { maxOutputLength: MAX_SKILL_MD_BYTES + 1 });
+        fileBytes = inflateRawSync(compData, { maxOutputLength: MAX_SKILL_FILE_BYTES + 1 });
       } catch (e) {
         throw new SkillStagingRefused(
-          `invalid ${entryName}: deflate decompression failed or exceeded ${MAX_SKILL_MD_BYTES} bytes (${errorMessage(e)})`,
+          `invalid ${entryName}: deflate decompression failed or exceeded ${MAX_SKILL_FILE_BYTES} bytes (${errorMessage(e)})`,
+          400
+        );
+      }
+      if (fileBytes.byteLength > MAX_SKILL_FILE_BYTES) {
+        throw new SkillStagingRefused(
+          `invalid ${entryName}: inflated size (${fileBytes.byteLength} bytes) exceeds maximum allowed size of ${MAX_SKILL_FILE_BYTES} bytes`,
           400
         );
       }
@@ -385,6 +442,13 @@ export function extractZipEntries(zipBytes: Buffer): Array<{ path: string; bytes
       );
     }
 
+    totalInflated += fileBytes.byteLength;
+    if (totalInflated > MAX_SKILL_TOTAL_BYTES) {
+      throw new SkillStagingRefused(
+        `skill overlay total inflated size (${totalInflated} bytes) exceeds maximum allowed size of ${MAX_SKILL_TOTAL_BYTES} bytes`,
+        400
+      );
+    }
     if (fileBytes.byteLength !== uncompSize) {
       throw new SkillStagingRefused(
         `invalid .zip archive: uncompressed size mismatch for ${JSON.stringify(entryName)}`,
@@ -524,9 +588,9 @@ export function normalizeSkillUploadFiles(
       }
     }
     totalBytes += rawBuf.byteLength;
-    if (totalBytes > MAX_SKILL_MD_BYTES) {
+    if (totalBytes > MAX_SKILL_TOTAL_BYTES) {
       throw new SkillStagingRefused(
-        `skill overlay total size (${totalBytes} bytes) exceeds maximum allowed size of ${MAX_SKILL_MD_BYTES} bytes`,
+        `skill overlay total size (${totalBytes} bytes) exceeds maximum allowed size of ${MAX_SKILL_TOTAL_BYTES} bytes`,
         400
       );
     }
@@ -736,6 +800,102 @@ async function readAppliedPreviousSkillFilesObo(opts: {
   return out;
 }
 
+// ---- OBO Staged File Cleanup & TTL Orphan Sweep ----
+
+export async function cleanupStagedSkillFilesObo(opts: {
+  catalog: string;
+  stagingUserHash: string;
+  stagingId: string;
+  files: ReadonlyArray<{ relPath: string }>;
+  apiCall: ApiCall;
+  log?: (msg: string) => void;
+}): Promise<{ deleted: number; failed: number }> {
+  let deleted = 0;
+  let failed = 0;
+  for (const file of opts.files) {
+    try {
+      const volPath = skillStagingVolumePath(opts.catalog, opts.stagingUserHash, opts.stagingId, file.relPath);
+      await opts.apiCall('DELETE', `/api/2.0/fs/files${volPath}`);
+      deleted += 1;
+    } catch (e) {
+      failed += 1;
+      const msg = `[skills-staging] best-effort cleanup failed for ${opts.stagingId}/${file.relPath}: ${errorMessage(e)}`;
+      (opts.log ?? console.warn)(msg);
+    }
+  }
+  return { deleted, failed };
+}
+
+export async function sweepOrphanedStagedSkillsObo(opts: {
+  catalog: string;
+  userId: string;
+  stagingUserHash: string;
+  stagedSkillStore: StagedSkillStore;
+  apiCall: ApiCall;
+  ttlMs?: number;
+  nowMs?: number;
+  log?: (msg: string) => void;
+}): Promise<{ expiredRecordsCleaned: number; orphanPrefixesCleaned: number }> {
+  const ttlMs = opts.ttlMs ?? STAGED_SKILL_TTL_MS;
+  const nowMs = opts.nowMs ?? Date.now();
+  let expiredRecordsCleaned = 0;
+  let orphanPrefixesCleaned = 0;
+
+  // 1. Clean up expired in-memory staged records for this user (works even with WRITE_VOLUME-only).
+  const expired = opts.stagedSkillStore.drainExpiredForUser(opts.userId);
+  for (const rec of expired) {
+    await cleanupStagedSkillFilesObo({
+      catalog: rec.catalog,
+      stagingUserHash: rec.stagingUserHash,
+      stagingId: rec.stagingId,
+      files: rec.files,
+      apiCall: opts.apiCall,
+      log: opts.log,
+    });
+    expiredRecordsCleaned += 1;
+  }
+
+  // 2. Best-effort directory listing sweep for stale _skills_staging/<hash>/<oldId>/ prefixes older than TTL
+  //    (succeeds when caller has READ_VOLUME; silently skipped on 403/404 for WRITE_VOLUME-only approvers).
+  const userPrefix = `/Volumes/${opts.catalog}/cap_evals/benchmark_sessions/_skills_staging/${opts.stagingUserHash}`;
+  try {
+    const listed = (await opts.apiCall('GET', `/api/2.0/fs/directories${userPrefix}`)) as {
+      contents?: Array<{ path?: string; name?: string; is_directory?: boolean; last_modified?: number }>;
+    };
+    const entries = Array.isArray(listed?.contents) ? listed.contents : [];
+    for (const entry of entries) {
+      const dirName = typeof entry.name === 'string' ? entry.name : '';
+      if (!entry.is_directory || !STAGING_ID_RE.test(dirName)) continue;
+      const dirPath = typeof entry.path === 'string' && entry.path ? entry.path : `${userPrefix}/${dirName}`;
+      try {
+        const sub = (await opts.apiCall('GET', `/api/2.0/fs/directories${dirPath}`)) as {
+          contents?: Array<{ path?: string; name?: string; is_directory?: boolean; last_modified?: number }>;
+        };
+        const subFiles = Array.isArray(sub?.contents) ? sub.contents : [];
+        const staleFiles = subFiles.filter(
+          (f) => !f.is_directory && typeof f.last_modified === 'number' && nowMs - f.last_modified > ttlMs
+        );
+        if (staleFiles.length === 0) continue;
+        for (const f of staleFiles) {
+          const fPath = typeof f.path === 'string' && f.path ? f.path : `${dirPath}/${f.name ?? ''}`;
+          try {
+            await opts.apiCall('DELETE', `/api/2.0/fs/files${fPath}`);
+          } catch (e) {
+            (opts.log ?? console.warn)(`[skills-staging] orphan file delete failed for ${fPath}: ${errorMessage(e)}`);
+          }
+        }
+        orphanPrefixesCleaned += 1;
+      } catch (e) {
+        (opts.log ?? console.warn)(`[skills-staging] orphan subdir sweep skipped for ${dirPath}: ${errorMessage(e)}`);
+      }
+    }
+  } catch {
+    // Expected for WRITE_VOLUME-only approvers or when _skills_staging/<hash> does not exist yet.
+  }
+
+  return { expiredRecordsCleaned, orphanPrefixesCleaned };
+}
+
 // ---- Express Routes (`POST /api/cc/skills/stage` & `GET /api/cc/skills/staged`) ----
 
 export interface SkillStagingRouteDeps {
@@ -787,7 +947,7 @@ export function parseStageRequestPayload(body: Json): Array<{ path: string; byte
       if (!isObj(entry) || typeof entry.path !== 'string') {
         throw new SkillStagingRefused(`files[${i}] must be an object with string 'path' and 'contentBase64'`, 400);
       }
-      const bytes = decodeBase64Strict(entry.contentBase64, `files[${i}].contentBase64`, MAX_SKILL_MD_BYTES + 1024);
+      const bytes = decodeBase64Strict(entry.contentBase64, `files[${i}].contentBase64`, MAX_SKILL_FILE_BYTES + 1024);
       out.push({ path: entry.path, bytes });
     }
     return out;
@@ -937,6 +1097,13 @@ export function registerSkillStagingRoutes(
         }
 
         const authenticate = getAuth();
+        await sweepOrphanedStagedSkillsObo({
+          catalog: env.catalog,
+          userId: me,
+          stagingUserHash: userHash,
+          stagedSkillStore: deps.stagedSkillStore,
+          apiCall: apiCallImpl,
+        });
         for (const file of normalized.files) {
           const volumePath = skillStagingVolumePath(env.catalog, userHash, stagingId, file.relPath);
           await putFileImpl({

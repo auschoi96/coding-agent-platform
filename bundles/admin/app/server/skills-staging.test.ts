@@ -13,7 +13,8 @@ import { DraftConfirmStore } from './assistant/draft-confirm';
 import { registerDraftRoutes } from './draft';
 import {
   MAX_SKILL_EDITS_BYTES,
-  MAX_SKILL_MD_BYTES,
+  MAX_SKILL_FILE_BYTES,
+  MAX_SKILL_TOTAL_BYTES,
   SKILL_MODES,
   SKILL_SCHEMAS,
   applyDraftSkillVersionAndDiff,
@@ -21,14 +22,17 @@ import {
   validateSkillMarkdownBytes,
 } from './input-edits';
 import {
+  STAGED_SKILL_TTL_MS,
   SkillStagingRefused,
   StagedSkillStore,
+  cleanupStagedSkillFilesObo,
   computeSkillVersionUnifiedDiff,
   extractZipEntries,
   normalizeSkillUploadFiles,
   registerSkillStagingRoutes,
   skillStagingVolumePath,
   stagingUserHashOf,
+  sweepOrphanedStagedSkillsObo,
 } from './skills-staging';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -131,7 +135,10 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
   it('stays in exact constant parity with evals/harbor/cap_harbor/draft_change.py and real repo SKILL.md files', () => {
     const pySrc = fs.readFileSync(path.join(REPO_ROOT, 'evals/harbor/cap_harbor/draft_change.py'), 'utf8');
     expect(pySrc).toContain(`MAX_SKILL_EDITS_BYTES = ${MAX_SKILL_EDITS_BYTES}`);
-    expect(pySrc).toContain(`MAX_SKILL_MD_BYTES = ${MAX_SKILL_MD_BYTES}`);
+    expect(pySrc).toContain(`MAX_SKILL_FILE_BYTES = ${MAX_SKILL_FILE_BYTES}`);
+    expect(pySrc).toContain(`MAX_SKILL_TOTAL_BYTES = ${MAX_SKILL_TOTAL_BYTES}`);
+    expect(MAX_SKILL_FILE_BYTES).toBe(262144);
+    expect(MAX_SKILL_TOTAL_BYTES).toBe(2097152);
     for (const schema of SKILL_SCHEMAS) {
       expect(pySrc).toContain(`"${schema}"`);
     }
@@ -180,12 +187,12 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
       ])
     ).toThrow(/binary or non-UTF-8 content is forbidden/i);
 
-    // CRLF and UTF-8 BOM rejected
+    // CRLF and UTF-8 BOM rejected with exact U+XXXX and 1-based line number
     expect(() =>
       normalizeSkillUploadFiles([
         { path: 'SKILL.md', bytes: Buffer.from('---\r\nname: bad\r\ndescription: "x"\r\n---\r\n\r\n# Hi\r\n') },
       ])
-    ).toThrow(/CR, BOM, and control characters/i);
+    ).toThrow(/U\+000D on line 1/i);
 
     // Symlink in .zip rejected
     const symlinkZip = buildTestZip([
@@ -213,12 +220,12 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
       ])
     ).toThrow(/not plain YAML/i);
 
-    // Oversize > MAX_SKILL_MD_BYTES (6144 bytes) rejected
+    // Z2: Oversize > MAX_SKILL_FILE_BYTES (262144 bytes) rejected
     const hugeBody = Buffer.from(
-      `---\nname: team-linter\ndescription: "oversize"\n---\n\n${'x'.repeat(MAX_SKILL_MD_BYTES)}`,
+      `---\nname: team-linter\ndescription: "oversize"\n---\n\n${'x'.repeat(MAX_SKILL_FILE_BYTES)}`,
       'utf8'
     );
-    expect(() => normalizeSkillUploadFiles([{ path: 'SKILL.md', bytes: hugeBody }])).toThrow(/6144 bytes/);
+    expect(() => normalizeSkillUploadFiles([{ path: 'SKILL.md', bytes: hugeBody }])).toThrow(/262144 bytes/);
   });
 
   it('enforces release-version shadowing refusal, applied-version immutability, SHA-256 tamper detection, and UC publishNotice signing guard', () => {
@@ -576,7 +583,9 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
     }
     const proposal = previewRes.json;
     expect(proposal.publishNotice).toBe(SKILL_UC_PUBLISH_NOTICE);
-    expect(proposal.publishCommands).toEqual(buildSkillPublishCommands('cap_cat', 'cap_skills_beta', 'team-linter', 2));
+    expect(proposal.publishCommands).toEqual(
+      buildSkillPublishCommands('cap_cat', 'cap_skills_beta', 'team-linter', 2, 'prod', 'b'.repeat(64))
+    );
     expect(proposal.overlayFiles).toHaveLength(1);
     expect(proposal.overlayFiles![0].content).toBe(newV2SkillMd);
 
@@ -615,5 +624,391 @@ describe('Family C Skills Overlay — Python parity, byte/ZIP validation, OBO st
     expect(() => skillStagingVolumePath('bad;cat', '0'.repeat(16), stagedSummary.stagingId, 'SKILL.md')).toThrow(
       SkillStagingRefused
     );
+  });
+
+  it('matches shared Python/TS invisible-character parity fixture (allows Persian ZWNJ/ZWJ, refuses tag/bidi/PUA with U+XXXX & line)', () => {
+    const fixturePath = path.join(REPO_ROOT, 'evals/harbor/tests/fixtures/skill-text-invisible-cases.json');
+    const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as {
+      allowed: Array<{ id: string; text: string }>;
+      refused: Array<{ id: string; text: string; expected_codepoint: string; expected_line: number }>;
+    };
+
+    for (const c of fixture.allowed) {
+      const fm = validateSkillMarkdownBytes(Buffer.from(c.text, 'utf8'));
+      expect(fm.name).toBeTruthy();
+    }
+
+    for (const c of fixture.refused) {
+      let caught = '';
+      try {
+        validateSkillMarkdownBytes(Buffer.from(c.text, 'utf8'));
+      } catch (e) {
+        caught = e instanceof Error ? e.message : String(e);
+      }
+      expect(caught).toContain(c.expected_codepoint);
+      expect(caught).toContain(`line ${c.expected_line}`);
+    }
+  });
+
+  it('pins all 12 app-side test survivors: Z2-Z6, P1-P4, B3-B4, S2, U3, T1-T2', async () => {
+    const validMd = Buffer.from('---\nname: zip-guard\ndescription: "Zip guard"\n---\n\n# Body\n', 'utf8');
+
+    // Z3: Zip inflate bomb where central-directory uncompSize lies (declares 10 bytes, inflates > MAX_SKILL_FILE_BYTES)
+    const bombPayload = Buffer.alloc(MAX_SKILL_FILE_BYTES + 2048, 0x61);
+    const bombZip = buildTestZip([{ name: 'SKILL.md', data: bombPayload, method: 8 }]);
+    // Overwrite uncompSize in central directory header (offset 24 from CEN_SIG) to lie as 10 bytes
+    const cenIdx = bombZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    expect(cenIdx).toBeGreaterThan(-1);
+    bombZip.writeUInt32LE(10, cenIdx + 24);
+    expect(() => extractZipEntries(bombZip)).toThrow(/deflate decompression failed or exceeded/i);
+
+    // Z4: Declared vs actual inflated size mismatch rejected (declares 100 bytes, actual is validMd.byteLength)
+    const mismatchZip = buildTestZip([{ name: 'SKILL.md', data: validMd, method: 8 }]);
+    const cenIdx4 = mismatchZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    mismatchZip.writeUInt32LE(100, cenIdx4 + 24);
+    expect(() => extractZipEntries(mismatchZip)).toThrow(/uncompressed size mismatch/i);
+
+    // Z5: >64 entries in zip rejected
+    const tooManyEntries = Array.from({ length: 65 }, (_, i) => ({
+      name: `refs/f${i}.md`,
+      data: Buffer.from(`# File ${i}\n`, 'utf8'),
+    }));
+    const zip65 = buildTestZip(tooManyEntries);
+    expect(() => extractZipEntries(zip65)).toThrow(/65 entries; maximum allowed is 64/i);
+
+    // Z6: Encrypted zip entry (bit 0 of general purpose flag) rejected
+    const encZip = buildTestZip([{ name: 'SKILL.md', data: validMd, method: 0 }]);
+    const cenIdx6 = encZip.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    encZip.writeUInt16LE(0x01, cenIdx6 + 8);
+    expect(() => extractZipEntries(encZip)).toThrow(/encrypted \.zip entries are forbidden/i);
+
+    // P1-P4 & B4: absolute paths, .. traversal, backslashes, duplicate normalized paths, missing SKILL.md, bad segments
+    expect(() => normalizeSkillUploadFiles([{ path: '/etc/passwd', bytes: validMd }])).toThrow(
+      /invalid uploaded file path/i
+    );
+    expect(() =>
+      normalizeSkillUploadFiles([
+        { path: 'SKILL.md', bytes: validMd },
+        { path: '../secret.md', bytes: Buffer.from('hi\n') },
+      ])
+    ).toThrow(/path traversal or empty segment/i);
+    expect(() =>
+      normalizeSkillUploadFiles([
+        { path: 'SKILL.md', bytes: validMd },
+        { path: 'refs\\win.md', bytes: Buffer.from('hi\n') },
+      ])
+    ).toThrow(/invalid uploaded file path/i);
+    expect(() =>
+      normalizeSkillUploadFiles([
+        { path: 'SKILL.md', bytes: validMd },
+        { path: 'refs/dup.md', bytes: Buffer.from('a\n') },
+        { path: 'refs/DUP.md', bytes: Buffer.from('b\n') },
+      ])
+    ).toThrow(/case-colliding path/i);
+    expect(() => normalizeSkillUploadFiles([{ path: 'README.md', bytes: validMd }])).toThrow(
+      /missing required 'SKILL\.md'/i
+    );
+    expect(() =>
+      normalizeSkillUploadFiles([
+        { path: 'SKILL.md', bytes: validMd },
+        { path: '.git/config', bytes: Buffer.from('x\n') },
+      ])
+    ).toThrow(/forbidden path segment/i);
+
+    // B3: unknown YAML frontmatter fields in SKILL.md rejected on app side
+    expect(() =>
+      normalizeSkillUploadFiles([
+        {
+          path: 'SKILL.md',
+          bytes: Buffer.from('---\nname: zip-guard\ndescription: "ok"\nextra: true\n---\n\n# Body\n'),
+        },
+      ])
+    ).toThrow(/unknown field\(s\): extra/i);
+
+    // S2: POST /api/cc/skills/stage CSRF header check
+    const s2Routes = new Map<string, (req: Request, res: Response) => unknown>();
+    const s2AppStub = {
+      get: (p: string, h: (req: Request, res: Response) => unknown) => {
+        s2Routes.set(`GET ${p}`, h);
+        return s2AppStub;
+      },
+      post: (p: string, h: (req: Request, res: Response) => unknown) => {
+        s2Routes.set(`POST ${p}`, h);
+        return s2AppStub;
+      },
+    };
+    const store = new StagedSkillStore();
+    registerSkillStagingRoutes(
+      s2AppStub as Application,
+      async (_req, fn) => fn(),
+      {
+        target: 'dev',
+        catalog: 'cap_cat',
+        kitFolder: '/Workspace/Users/alice@example.com/kit',
+        workspaceUrl: 'https://adb-123.azuredatabricks.net',
+        warehouse: 'wh-1',
+        probeAppId: 'probe-1',
+      },
+      { stagedSkillStore: store }
+    );
+    let s2Status = 0;
+    let s2Json: unknown = null;
+    const s2Req: Partial<Request> = {
+      header: (() => undefined) as Request['header'],
+      is: () => 'application/json',
+      body: { format: 'files', files: [] },
+    };
+    const s2Res: Partial<Response> = {
+      status: ((code: number) => {
+        s2Status = code;
+        return {
+          json: (body: unknown) => {
+            s2Json = body;
+          },
+        };
+      }) as Response['status'],
+    };
+    await s2Routes.get('POST /api/cc/skills/stage')!(s2Req as Request, s2Res as Response);
+    expect(s2Status).toBe(400);
+    expect(String((s2Json as { error: string }).error)).toContain('X-CC-Action: stage-skill');
+
+    // U3: StagedSkillStore TTL pruning expires old entries
+    let nowMs = 1_000_000;
+    const ttlStore = new StagedSkillStore({ ttlMs: 5_000, now: () => nowMs });
+    ttlStore.save({
+      stagingId: 'stg-000000000000000000000099',
+      userId: 'alice@example.com',
+      stagingUserHash: stagingUserHashOf('alice@example.com'),
+      catalog: 'cap_cat',
+      target: 'dev',
+      skillName: 'zip-guard',
+      description: 'Zip guard',
+      latestExistingVersion: null,
+      suggestedVersion: 1,
+      previousVersionDiff: null,
+      files: [
+        {
+          relPath: 'SKILL.md',
+          bytes: validMd.byteLength,
+          sha256: sha256Hex(validMd),
+          content: validMd.toString('utf8'),
+        },
+      ],
+      filesManifest: { 'SKILL.md': sha256Hex(validMd) },
+      totalBytes: validMd.byteLength,
+      volumePrefix: '/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/h/s',
+    });
+    expect(ttlStore.getForUser('stg-000000000000000000000099', 'alice@example.com').ok).toBe(true);
+    nowMs += 6_000;
+    expect(ttlStore.getForUser('stg-000000000000000000000099', 'alice@example.com')).toMatchObject({
+      ok: false,
+      status: 404,
+    });
+    expect(ttlStore.listForUser('alice@example.com')).toEqual([]);
+
+    // T1 & T2: confirm token hash verification + rule that draft_skill_version proposal carries overlayFiles
+    const confirmStore = new DraftConfirmStore({ secret: Buffer.from('test-secret-key') });
+    expect(() =>
+      confirmStore.signDraftProposal({
+        userId: 'alice@example.com',
+        sessionId: 'sess-1',
+        action: 'draft_skill_version',
+        displayAction: 'draft_skill_version',
+        changeId: 'chg-no-overlay',
+        summary: 'Missing overlay',
+        touchesAccess: false,
+        params: {},
+        editsJson: JSON.stringify({ mode: 'stage_version' }),
+        installedDigest: 'a'.repeat(64),
+        baseRelease: 'b'.repeat(64),
+        diffLines: [
+          {
+            file: 'skills/x/v1/x/SKILL.md',
+            path: 'SKILL.md',
+            op: 'add',
+            oldValue: null,
+            newValue: 'x',
+            accessImpact: false,
+          },
+        ],
+        kitYamlHasComments: false,
+      })
+    ).toThrow(/non-empty verbatim overlayFiles are required/i);
+
+    const signed = confirmStore.signDraftProposal({
+      userId: 'alice@example.com',
+      sessionId: 'sess-1',
+      action: 'draft_skill_version',
+      displayAction: 'draft_skill_version',
+      changeId: 'chg-with-overlay',
+      summary: 'With overlay',
+      touchesAccess: false,
+      params: {},
+      editsJson: JSON.stringify({ mode: 'stage_version' }),
+      installedDigest: 'a'.repeat(64),
+      baseRelease: 'b'.repeat(64),
+      diffLines: [
+        {
+          file: 'skills/x/v1/x/SKILL.md',
+          path: 'SKILL.md',
+          op: 'add',
+          oldValue: null,
+          newValue: 'x',
+          accessImpact: false,
+        },
+      ],
+      overlayFiles: [
+        {
+          path: 'skills/zip-guard/v1/zip-guard/SKILL.md',
+          bytes: validMd.byteLength,
+          sha256: sha256Hex(validMd),
+          content: validMd.toString('utf8'),
+        },
+      ],
+      publishNotice: SKILL_UC_PUBLISH_NOTICE,
+      publishCommands: buildSkillPublishCommands('cap_cat', 'cap_skills_stable', 'zip-guard', 1, 'dev', 'a'.repeat(64)),
+      kitYamlHasComments: false,
+    });
+    const tamperedToken = `${signed.proposalToken.slice(0, -4)}AAAA`;
+    expect(confirmStore.verifyDraftProposal(tamperedToken, 'alice@example.com').ok).toBe(false);
+    const verifiedSigned = confirmStore.verifyDraftProposal(signed.proposalToken, 'alice@example.com');
+    expect(verifiedSigned.ok).toBe(true);
+    if (verifiedSigned.ok) {
+      expect(verifiedSigned.proposal.overlayFiles).toHaveLength(1);
+    }
+  });
+
+  it('cleans up staged files via OBO after drafting succeeds (best-effort) and sweeps expired/orphaned staging prefixes', async () => {
+    const deletedPaths: string[] = [];
+    const apiCall = vi.fn((method: string, reqPath: string) => {
+      if (method === 'DELETE') {
+        if (reqPath.includes('fail-me')) {
+          return Promise.reject(new Error('transient delete 503'));
+        }
+        deletedPaths.push(reqPath);
+        return Promise.resolve({});
+      }
+      if (method === 'GET' && reqPath.endsWith('/_skills_staging/0123456789abcdef')) {
+        return Promise.resolve({
+          contents: [
+            { name: 'stg-111111111111111111111111', is_directory: true },
+            { name: 'stg-222222222222222222222222', is_directory: true },
+          ],
+        });
+      }
+      if (method === 'GET' && reqPath.endsWith('/stg-111111111111111111111111')) {
+        return Promise.resolve({
+          contents: [
+            {
+              name: 'SKILL.md',
+              is_directory: false,
+              last_modified: 1_000, // older than TTL
+            },
+          ],
+        });
+      }
+      if (method === 'GET' && reqPath.endsWith('/stg-222222222222222222222222')) {
+        return Promise.resolve({
+          contents: [
+            {
+              name: 'SKILL.md',
+              is_directory: false,
+              last_modified: 99_999_000, // fresh
+            },
+          ],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    // 1. Best-effort cleanup tolerates a single delete failure without throwing
+    const warnings: string[] = [];
+    const cleanupRes = await cleanupStagedSkillFilesObo({
+      catalog: 'cap_cat',
+      stagingUserHash: '0123456789abcdef',
+      stagingId: 'stg-aaaaaaaaaaaaaaaaaaaaaaaa',
+      files: [{ relPath: 'SKILL.md' }, { relPath: 'refs/fail-me.md' }],
+      apiCall,
+      log: (m) => warnings.push(m),
+    });
+    expect(cleanupRes).toEqual({ deleted: 1, failed: 1 });
+    expect(deletedPaths).toContain(
+      '/api/2.0/fs/files/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/0123456789abcdef/stg-aaaaaaaaaaaaaaaaaaaaaaaa/SKILL.md'
+    );
+    expect(warnings).toHaveLength(1);
+
+    // 2. TTL orphan sweep cleans expired in-memory records AND stale directory entries > TTL while keeping fresh ones
+    let nowMs = 1_000_000;
+    const sweepStore = new StagedSkillStore({ ttlMs: STAGED_SKILL_TTL_MS, now: () => nowMs });
+    sweepStore.save({
+      stagingId: 'stg-bbbbbbbbbbbbbbbbbbbbbbbb',
+      userId: 'alice@example.com',
+      stagingUserHash: '0123456789abcdef',
+      catalog: 'cap_cat',
+      target: 'dev',
+      skillName: 'old-skill',
+      description: 'Old',
+      latestExistingVersion: null,
+      suggestedVersion: 1,
+      previousVersionDiff: null,
+      files: [{ relPath: 'SKILL.md', bytes: 10, sha256: 'a'.repeat(64), content: 'x' }],
+      filesManifest: { 'SKILL.md': 'a'.repeat(64) },
+      totalBytes: 10,
+      volumePrefix:
+        '/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/0123456789abcdef/stg-bbbbbbbbbbbbbbbbbbbbbbbb',
+    });
+    nowMs = 100_000_000;
+    const sweepRes = await sweepOrphanedStagedSkillsObo({
+      catalog: 'cap_cat',
+      userId: 'alice@example.com',
+      stagingUserHash: '0123456789abcdef',
+      stagedSkillStore: sweepStore,
+      apiCall,
+      nowMs,
+      log: (m) => warnings.push(m),
+    });
+    expect(sweepRes).toEqual({ expiredRecordsCleaned: 1, orphanPrefixesCleaned: 1 });
+    expect(deletedPaths).toContain(
+      '/api/2.0/fs/files/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/0123456789abcdef/stg-bbbbbbbbbbbbbbbbbbbbbbbb/SKILL.md'
+    );
+    expect(deletedPaths).toContain(
+      '/api/2.0/fs/files/Volumes/cap_cat/cap_evals/benchmark_sessions/_skills_staging/0123456789abcdef/stg-111111111111111111111111/SKILL.md'
+    );
+    expect(deletedPaths.some((p) => p.includes('stg-222222222222222222222222'))).toBe(false);
+  });
+
+  it('fresh install, no data: stages and previews the very first v1 skill when zero skills exist in applied inputs or UC', () => {
+    const firstMd =
+      '---\nname: first-skill\ndescription: "First skill on a fresh install"\n---\n\n# First Skill\n\nBody.\n';
+    const normalized = normalizeSkillUploadFiles([{ path: 'SKILL.md', bytes: Buffer.from(firstMd, 'utf8') }]);
+    const freshSnapshot = {
+      kitDoc: { catalog: 'cap_cat' },
+      codingAgentConfigDoc: { default_agent: 'CODING_AGENT_CLAUDE_CODE', enabled_agents: [] },
+      installedPaths: ['config/dev/kit.yaml', 'config/dev/coding-agent-config.json'],
+      releasePaths: ['config/dev/kit.yaml'],
+      installedDigest: 'c'.repeat(64),
+      baseRelease: 'd'.repeat(64),
+      kitYamlRaw: 'catalog: cap_cat\n',
+      codingAgentConfigRaw: '{"default_agent":"CODING_AGENT_CLAUDE_CODE","enabled_agents":[]}\n',
+      killSwitchDoc: null,
+      killSwitchRaw: null,
+    };
+    const evaluated = applyDraftSkillVersionAndDiff(
+      freshSnapshot,
+      {
+        mode: 'stage_version',
+        staging_user_hash: stagingUserHashOf('alice@example.com'),
+        staging_id: 'stg-000000000000000000000001',
+        skill_name: 'first-skill',
+        version: 1,
+        files_manifest: normalized.filesManifest,
+        register_in_config: true,
+        skills_schema: 'cap_skills_stable',
+      },
+      normalized.files
+    );
+    expect(evaluated.skillsConfigChanged).toBe(true);
+    expect(evaluated.skillFqn).toBe('cap_cat.cap_skills_stable.first-skill-v1');
+    expect(evaluated.overlayFiles.map((f) => f.path)).toEqual(['skills/first-skill/v1/first-skill/SKILL.md']);
   });
 });

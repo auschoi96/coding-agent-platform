@@ -837,6 +837,38 @@ export function registerAssistantRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await draftLauncher.launchDraftSkillVersion(req, asUser, checked.value);
+        if (deps.stagedSkillStore) {
+          try {
+            const parsedEdits = JSON.parse(checked.value.editsJson) as Record<string, unknown>;
+            if (
+              parsedEdits &&
+              typeof parsedEdits === 'object' &&
+              parsedEdits.mode === 'stage_version' &&
+              typeof parsedEdits.staging_user_hash === 'string' &&
+              typeof parsedEdits.staging_id === 'string' &&
+              parsedEdits.files_manifest &&
+              typeof parsedEdits.files_manifest === 'object' &&
+              !Array.isArray(parsedEdits.files_manifest)
+            ) {
+              const relFiles = Object.keys(parsedEdits.files_manifest as Record<string, unknown>).map((relPath) => ({
+                relPath,
+                bytes: 0,
+                sha256: '',
+                content: '',
+              }));
+              deps.stagedSkillStore.registerRunCleanup({
+                runId: String(launched.runId),
+                stagingId: parsedEdits.staging_id,
+                userId,
+                stagingUserHash: parsedEdits.staging_user_hash,
+                catalog: env.catalog,
+                files: relFiles,
+              });
+            }
+          } catch {
+            // Best-effort cleanup registration only.
+          }
+        }
       } else {
         const checked = validateSetHarnessModelsDraftInput({
           changeId: proposal.changeId,

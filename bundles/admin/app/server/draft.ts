@@ -45,7 +45,7 @@ import {
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
-import { StagedSkillStore, type StagedSkillRecord } from './skills-staging';
+import { StagedSkillStore, cleanupStagedSkillFilesObo, type StagedSkillRecord } from './skills-staging';
 import {
   SKILL_ROLLOUT_CAVEATS,
   SKILL_UC_PUBLISH_NOTICE,
@@ -818,7 +818,9 @@ export async function prepareDraftSkillVersion(opts: {
       opts.catalog,
       evaluated.payload.skills_schema,
       evaluated.payload.skill_name,
-      evaluated.payload.version
+      evaluated.payload.version,
+      opts.target,
+      snapshot.installedDigest
     );
     if (opts.stagedRecord?.previousVersionDiff) {
       const baseDiff = opts.stagedRecord.previousVersionDiff;
@@ -1566,7 +1568,7 @@ function nextActionForDraftRefusal(reason: string): string {
     return 'Skill versions are immutable and cannot shadow release skills — bump the version number (e.g. v+1) and retry.';
   }
   if (/rendered SKILL\.md|binary NUL|non-UTF-8|skill overlay/i.test(reason)) {
-    return 'Keep SKILL.md and any companion files strictly plain UTF-8 text (no binary/NUL bytes) within the 6,144-byte overlay cap.';
+    return 'Keep SKILL.md and any companion files strictly plain UTF-8 text (no binary/NUL bytes) within 256 KiB per file and 2 MiB total.';
   }
   if (/not editable via edit_inputs|coding-agent-config\.json|client\.json/i.test(reason)) {
     return 'edit_inputs only modifies kit.yaml and kill-switch.json; use set_harness_models for harness models and release upgrades for client.json.';
@@ -2047,7 +2049,7 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
       throw new DraftRefused(
         `edits_json exceeds maximum allowed size of ${MAX_SKILL_EDITS_BYTES} bytes`,
         400,
-        'Keep the skill draft payload within 8 KB (and rendered overlay within 6 KB) and retry.'
+        'Keep the skill draft payload within 8 KB (and skill files within 256 KiB/file, 2 MiB total) and retry.'
       );
     }
 
@@ -2552,6 +2554,33 @@ export function registerDraftRoutes(
           throw new DraftRefused(checked.error, 400, checked.nextAction);
         }
         launched = await launcher.launchDraftSkillVersion(req, asUser, checked.value);
+        try {
+          const parsedEdits = JSON.parse(checked.value.editsJson) as Json;
+          if (
+            isObj(parsedEdits) &&
+            parsedEdits.mode === 'stage_version' &&
+            typeof parsedEdits.staging_user_hash === 'string' &&
+            typeof parsedEdits.staging_id === 'string' &&
+            isObj(parsedEdits.files_manifest)
+          ) {
+            const relFiles = Object.keys(parsedEdits.files_manifest).map((relPath) => ({
+              relPath,
+              bytes: 0,
+              sha256: '',
+              content: '',
+            }));
+            stagedSkillStore.registerRunCleanup({
+              runId: String(launched.runId),
+              stagingId: parsedEdits.staging_id,
+              userId,
+              stagingUserHash: parsedEdits.staging_user_hash,
+              catalog: env.catalog,
+              files: relFiles,
+            });
+          }
+        } catch {
+          // Best-effort cleanup registration only.
+        }
       } else {
         throw new DraftRefused(
           `unsupported quick-confirm action ${JSON.stringify(proposal.action)}`,
@@ -2601,8 +2630,9 @@ export function registerDraftRoutes(
       }
 
       // Strict OBO gate FIRST — never falls back to SP.
+      let oboUserId = '';
       await asUser(req, async () => {
-        await launcher.readCurrentUserObo();
+        oboUserId = await launcher.readCurrentUserObo();
         await launcher.readRequiredInstallRecordObo();
       });
 
@@ -2632,6 +2662,26 @@ export function registerDraftRoutes(
         const logs = typeof output.logs === 'string' ? output.logs : '';
         steps = stepsOf(logs);
         outputError = typeof output.error === 'string' ? output.error : null;
+      }
+
+      if (done && result === 'SUCCESS') {
+        const pendingCleanup = stagedSkillStore.takeRunCleanup(runId, oboUserId);
+        if (pendingCleanup) {
+          try {
+            await asUser(req, async () => {
+              await cleanupStagedSkillFilesObo({
+                catalog: pendingCleanup.catalog,
+                stagingUserHash: pendingCleanup.stagingUserHash,
+                stagingId: pendingCleanup.stagingId,
+                files: pendingCleanup.files,
+                apiCall: apiCallImpl,
+              });
+            });
+            stagedSkillStore.deleteForUser(pendingCleanup.stagingId, oboUserId);
+          } catch (e) {
+            console.warn(`[draft] best-effort staged skill cleanup failed for ${runId}: ${errorMessage(e)}`);
+          }
+        }
       }
 
       const parsed = parseDraftSteps({

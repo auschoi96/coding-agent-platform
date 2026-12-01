@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { Alert, AlertDescription, AlertTitle, Badge } from '@databricks/appkit-ui/react';
 import { AlertTriangle, FileText, GitCompare, Terminal } from 'lucide-react';
 import {
@@ -5,6 +6,39 @@ import {
   SKILL_UC_PUBLISH_NOTICE,
   type PendingDraftProposal,
 } from '../../../shared/assistant-types';
+
+const CF_CHAR_SPLIT_RE = /(\p{Cf})/gu;
+const CF_CHAR_TEST_RE = /\p{Cf}/u;
+
+function formatCodePointEscape(ch: string): string {
+  const cp = ch.codePointAt(0);
+  if (cp === undefined) return ch;
+  return `<U+${cp.toString(16).toUpperCase().padStart(4, '0')}>`;
+}
+
+function renderVisibleCfText(text: string): ReactNode {
+  if (!CF_CHAR_TEST_RE.test(text)) {
+    return text;
+  }
+  const parts = text.split(CF_CHAR_SPLIT_RE);
+  let offset = 0;
+  return parts.map((part) => {
+    const startOffset = offset;
+    offset += part.length;
+    if (part.length > 0 && CF_CHAR_TEST_RE.test(part)) {
+      return (
+        <span
+          key={`cf-${startOffset}`}
+          data-testid="invisible-char-escape"
+          className="rounded bg-destructive/15 px-0.5 font-semibold text-destructive"
+        >
+          {formatCodePointEscape(part)}
+        </span>
+      );
+    }
+    return part;
+  });
+}
 
 export function SkillProposalDetails({ proposal }: { proposal: PendingDraftProposal }) {
   if (proposal.action !== 'draft_skill_version') {
@@ -15,6 +49,9 @@ export function SkillProposalDetails({ proposal }: { proposal: PendingDraftPropo
   const publishNotice = proposal.publishNotice ?? SKILL_UC_PUBLISH_NOTICE;
   const publishCommands = proposal.publishCommands ?? [];
   const extraCaveats = (proposal.caveats ?? SKILL_ROLLOUT_CAVEATS).filter((c) => c !== publishNotice);
+  const hasInvisibleCfChars = overlayFiles.some((f) => CF_CHAR_TEST_RE.test(f.content));
+  const registerInConfig = proposal.params.registerInConfig === true;
+  const skillFqn = typeof proposal.params.skillFqn === 'string' ? proposal.params.skillFqn : null;
 
   return (
     <div className="space-y-2.5 text-xs" data-testid="skill-proposal-details">
@@ -26,7 +63,11 @@ export function SkillProposalDetails({ proposal }: { proposal: PendingDraftPropo
             <div className="space-y-1">
               <div className="inline-flex items-center gap-1 font-medium text-foreground">
                 <Terminal className="size-3" />
-                <span>Separate Unity Catalog terminal publish step (run as cap-ci after apply):</span>
+                <span>
+                  Release L (Ext 5): <code>cap-deploy --mode apply</code> publishes this skill to Unity Catalog
+                  automatically inside the signed envelope. Manual fallback (run as a workspace admin who holds{' '}
+                  <code>MANAGE</code> on <code>cap_skills_beta</code> / <code>cap_skills_stable</code>):
+                </span>
               </div>
               <pre
                 data-testid="skill-publish-commands"
@@ -46,6 +87,29 @@ export function SkillProposalDetails({ proposal }: { proposal: PendingDraftPropo
         </AlertDescription>
       </Alert>
 
+      {registerInConfig && (
+        <Alert className="border-warning/50 bg-warning/10 py-2" data-testid="register-in-config-warning">
+          <AlertTriangle className="size-3.5 text-warning-foreground" />
+          <AlertTitle className="text-xs font-semibold">
+            <code>coding-agent-config.json</code> will reference{' '}
+            {skillFqn ? <code>{skillFqn}</code> : 'this new skill version'}
+          </AlertTitle>
+          <AlertDescription className="text-[11px] mt-1 text-muted-foreground">
+            The skill is published to Unity Catalog at <code>apply</code> by <code>cap-deploy</code> (Ext 5). If
+            publishing has not happened yet when a developer runs <code>ug configure</code>, their client config will
+            name an unpublished skill.
+          </AlertDescription>
+        </Alert>
+      )}
+
+      {hasInvisibleCfChars && (
+        <div className="flex items-center gap-2" data-testid="invisible-chars-warning">
+          <Badge variant="destructive" className="text-[10.5px]">
+            Contains invisible Unicode format characters (rendered below as {'<U+XXXX>'} in red)
+          </Badge>
+        </div>
+      )}
+
       {proposal.previousVersionDiff && (
         <div className="rounded border border-border/70 bg-background/95 overflow-hidden">
           <div className="flex items-center justify-between gap-2 border-b border-border/60 bg-muted/40 px-2.5 py-1.5 text-[10.5px] font-medium text-muted-foreground">
@@ -58,7 +122,7 @@ export function SkillProposalDetails({ proposal }: { proposal: PendingDraftPropo
             data-testid="skill-previous-version-diff"
             className="max-h-56 overflow-auto p-2.5 font-mono text-[10.5px] leading-relaxed text-foreground whitespace-pre"
           >
-            {proposal.previousVersionDiff.unifiedDiff}
+            {renderVisibleCfText(proposal.previousVersionDiff.unifiedDiff)}
           </pre>
         </div>
       )}
@@ -106,7 +170,7 @@ export function SkillProposalDetails({ proposal }: { proposal: PendingDraftPropo
                 data-testid={`skill-verbatim-file-${file.path}`}
                 className="max-h-72 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed text-foreground whitespace-pre-wrap break-words"
               >
-                {file.content}
+                {renderVisibleCfText(file.content)}
               </pre>
             </div>
           ))}

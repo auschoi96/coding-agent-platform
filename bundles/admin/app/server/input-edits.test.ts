@@ -44,7 +44,7 @@ function parsePythonIntConstant(pySource: string, name: string): number {
 }
 
 function parsePythonStringCollection(pySource: string, name: string): string[] {
-  const assignRe = new RegExp(`^${name}\\s*=\\s*(?:frozenset\\(\\s*\\{|\\(|\\{)`, 'm');
+  const assignRe = new RegExp(`^${name}(?:\\s*:[^=]+)?\\s*=\\s*(?:frozenset\\(\\s*\\{|\\(|\\{)`, 'm');
   const match = assignRe.exec(pySource);
   if (!match) {
     throw new Error(`Python collection constant ${name} not found`);
@@ -375,14 +375,15 @@ describe('Contract parity against ops/cap_kit_ops/changes.py and evals/harbor/ca
     expect([...BUNDLE_IMMUTABLE_KEYS].sort()).toEqual([...pyBundleImmutable].sort());
     expect([...ACCESS_KEYS].sort()).toEqual([...pyAccessKeys].sort());
 
+    const cacPy = fs.readFileSync(path.join(REPO_ROOT, 'ops/cap_kit_ops/coding_agent_config.py'), 'utf8');
     const pyMaxBytes = parsePythonIntConstant(draftChangePy, 'MAX_EDITS_BYTES');
     const pyMaxOps = parsePythonIntConstant(draftChangePy, 'MAX_EDITS_OPS');
     const pyMaxDepth = parsePythonIntConstant(draftChangePy, 'MAX_PATH_DEPTH');
     const pyAllowedFiles = parsePythonStringCollection(draftChangePy, 'EDIT_INPUTS_FILES');
     const pyAllowedOps = parsePythonStringCollection(draftChangePy, 'EDIT_INPUTS_OPS');
-    const pyUpdateMaskKeys = parsePythonStringCollection(draftChangePy, 'CODING_AGENT_UPDATE_MASK_KEYS');
-    const pyDefaultModelServices = parsePythonStringCollection(draftChangePy, 'KIT_DEFAULT_MODEL_SERVICES');
-    const pyAdminOnlyServices = parsePythonStringCollection(draftChangePy, 'ADMIN_ONLY_MODEL_SERVICES');
+    const pyUpdateMaskKeys = parsePythonStringCollection(cacPy, 'CODING_AGENT_UPDATE_MASK_KEYS');
+    const pyDefaultModelServices = parsePythonStringCollection(cacPy, 'KIT_DEFAULT_MODEL_SERVICES');
+    const pyAdminOnlyServices = parsePythonStringCollection(cacPy, 'ADMIN_ONLY_MODEL_SERVICES');
 
     expect(MAX_EDITS_BYTES).toBe(8192);
     expect(MAX_EDITS_BYTES).toBe(pyMaxBytes);

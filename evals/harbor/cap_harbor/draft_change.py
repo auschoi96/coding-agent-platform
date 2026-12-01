@@ -63,7 +63,8 @@ CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 # (Databricks Jobs API job_parameters cap is ~10 KB, so edits_json is capped at 8 KB across all actions).
 MAX_EDITS_BYTES = 8192
 MAX_SKILL_EDITS_BYTES = 8192
-MAX_SKILL_MD_BYTES = 6144
+MAX_SKILL_FILE_BYTES = 262144  # 256 KiB per skill text file
+MAX_SKILL_TOTAL_BYTES = 2097152  # 2 MiB total per skill overlay (text only)
 MAX_SKILL_DESCRIPTION_CHARS = 512
 MAX_SKILL_EXTRA_FILES = 16
 SKILL_VERSION_MIN = 1
@@ -78,8 +79,14 @@ STAGING_USER_HASH_RE = re.compile(r"^[0-9a-f]{16}$")
 STAGING_ID_RE = re.compile(r"^stg-[0-9a-f]{24}$")
 SKILL_SCHEMAS = frozenset({"cap_skills_stable", "cap_skills_beta"})
 SKILL_MODES = ("stage_version", "set_enabled_skills")
-SKILL_DESCRIPTION_BAD_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029\ufeff]")
-SKILL_BODY_BAD_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029\ufeff]")
+# Two-tier skill-text invisible-character rule (must stay in sync with bundles/admin/app/server/input-edits.ts):
+# - REFUSE: Unicode Tag characters (U+E0000..U+E007F), bidi embedding/override/isolate controls
+#   (U+202A..U+202E, U+2066..U+2069), Private-Use (Co) across all planes (BMP U+E000..U+F8FF,
+#   Plane 15 U+F0000..U+FFFFD, Plane 16 U+100000..U+10FFFD), plus C0 (except tab/LF when allowed),
+#   DEL (U+007F), C1 (U+0080..U+009F, incl. NEL U+0085), U+2028, U+2029, and BOM (U+FEFF).
+# - ALLOW: Other Cf characters in skill text (ZWJ U+200D, ZWNJ U+200C, LRM U+200E, RLM U+200F,
+#   ZWSP U+200B, word joiner U+2060, soft hyphen U+00AD) needed for Persian/Hindi/Malayalam words
+#   and compound emoji (rendered visibly as <U+XXXX> on the UI confirm card).
 
 EDIT_INPUTS_FILES = ("kit.yaml", "kill-switch.json")
 EDIT_INPUTS_OPS = ("set", "delete", "add_unique", "remove")
@@ -1980,13 +1987,50 @@ def _validate_skill_extra_rel_path(rel_path: str, where: str) -> str:
     return rel_path
 
 
+def _find_forbidden_skill_char(text: str, *, allow_newlines_and_tabs: bool = True) -> tuple[str, int] | None:
+    """Return `(U+XXXX, 1_based_line)` for the first forbidden control/invisible/PUA char, or `None`.
+
+    Two-tier skill-text invisible-character rule:
+    - REFUSE: Unicode Tag characters (U+E0000..U+E007F), bidi embedding/override/isolate controls
+      (U+202A..U+202E, U+2066..U+2069), Private-Use (Co) across all planes (U+E000..U+F8FF,
+      U+F0000..U+FFFFD, U+100000..U+10FFFD), C0 (except tab/LF when allowed), DEL (U+007F),
+      C1 (U+0080..U+009F, incl. NEL U+0085), U+2028, U+2029, and BOM (U+FEFF).
+    - ALLOW: Other Cf characters (ZWJ U+200D, ZWNJ U+200C, LRM U+200E, RLM U+200F, ZWSP U+200B,
+      word joiner U+2060, soft hyphen U+00AD) needed for Persian/Hindi/Malayalam words & compound emoji.
+    """
+    line = 1
+    for ch in text:
+        cp = ord(ch)
+        if cp == 0x0A:
+            if not allow_newlines_and_tabs:
+                return f"U+{cp:04X}", line
+            line += 1
+            continue
+        if cp == 0x09 and allow_newlines_and_tabs:
+            continue
+        if (
+            cp <= 0x001F
+            or cp == 0x007F
+            or 0x0080 <= cp <= 0x009F
+            or cp in (0x2028, 0x2029, 0xFEFF)
+            or 0x202A <= cp <= 0x202E
+            or 0x2066 <= cp <= 0x2069
+            or 0xE0000 <= cp <= 0xE007F
+            or 0xE000 <= cp <= 0xF8FF
+            or 0xF0000 <= cp <= 0xFFFFD
+            or 0x100000 <= cp <= 0x10FFFD
+        ):
+            return f"U+{cp:04X}", line
+    return None
+
+
 def _decode_strict_utf8_skill_bytes(raw_bytes: bytes, label: str) -> str:
-    """Decode `raw_bytes` as strict UTF-8 text, refusing binary NUL bytes, non-UTF-8 sequences, CR, BOM, and controls."""
+    """Decode `raw_bytes` as strict UTF-8 text, refusing binary NUL, non-UTF-8, controls, tag/bidi/PUA chars."""
     if len(raw_bytes) == 0:
         raise ValueError(f"invalid {label}: skill overlay file cannot be empty")
-    if len(raw_bytes) > MAX_SKILL_MD_BYTES:
+    if len(raw_bytes) > MAX_SKILL_FILE_BYTES:
         raise ValueError(
-            f"invalid {label}: file size ({len(raw_bytes)} bytes) exceeds maximum allowed size of {MAX_SKILL_MD_BYTES} bytes"
+            f"invalid {label}: file size ({len(raw_bytes)} bytes) exceeds maximum allowed size of {MAX_SKILL_FILE_BYTES} bytes"
         )
     if b"\x00" in raw_bytes:
         raise ValueError(f"invalid {label}: binary NUL bytes are forbidden in skill overlay files")
@@ -1996,9 +2040,11 @@ def _decode_strict_utf8_skill_bytes(raw_bytes: bytes, label: str) -> str:
         raise ValueError(
             f"invalid {label}: binary or non-UTF-8 content is forbidden in skill overlay files ({exc})"
         ) from None
-    if SKILL_BODY_BAD_CHARS_RE.search(text):
+    bad_char = _find_forbidden_skill_char(text, allow_newlines_and_tabs=True)
+    if bad_char is not None:
+        codepoint, line_num = bad_char
         raise ValueError(
-            f"invalid {label}: NUL, CR, BOM, and control characters other than \\n and \\t are forbidden"
+            f"invalid {label}: forbidden invisible or control character {codepoint} on line {line_num}"
         )
     if not text.strip():
         raise ValueError(f"invalid {label}: skill overlay file cannot be whitespace-only")
@@ -2049,9 +2095,11 @@ def validate_skill_markdown_bytes(
     fm_desc = fm_doc["description"]
     if _type_tag(fm_desc) != "str":
         raise ValueError(f"invalid SKILL.md frontmatter description: expected string, got {_type_tag(fm_desc)}")
-    if SKILL_DESCRIPTION_BAD_CHARS_RE.search(fm_desc):
+    bad_desc_char = _find_forbidden_skill_char(fm_desc, allow_newlines_and_tabs=False)
+    if bad_desc_char is not None:
+        codepoint, line_num = bad_desc_char
         raise ValueError(
-            "invalid SKILL.md frontmatter description: must be single-line plain text without control characters"
+            f"invalid SKILL.md frontmatter description: forbidden invisible or control character {codepoint} on line {line_num}"
         )
     if len(fm_desc) > MAX_SKILL_DESCRIPTION_CHARS:
         raise ValueError(
@@ -2071,7 +2119,7 @@ def _validate_skill_fqn(
     expected_catalog: str | None = None,
 ) -> tuple[str, str, str, int]:
     """Validate `<catalog>.<skills_schema>.<skill_name>-v<version>` and return `(catalog, schema, name, version)`."""
-    if _type_tag(fqn) != "str" or not fqn.strip() or SKILL_DESCRIPTION_BAD_CHARS_RE.search(fqn):
+    if _type_tag(fqn) != "str" or not fqn.strip() or _find_forbidden_skill_char(fqn, allow_newlines_and_tabs=False) is not None:
         raise ValueError(f"{where} must be a non-empty plain string")
     parts = fqn.split(".")
     if len(parts) != 3 or any(not p for p in parts):
@@ -2347,10 +2395,10 @@ def _run_draft_skill_version(
                 else:
                     _decode_strict_utf8_skill_bytes(raw_bytes, rel_key)
                 total_overlay_bytes += len(raw_bytes)
-                if total_overlay_bytes > MAX_SKILL_MD_BYTES:
+                if total_overlay_bytes > MAX_SKILL_TOTAL_BYTES:
                     raise ValueError(
                         f"skill overlay total size ({total_overlay_bytes} bytes) exceeds maximum allowed size "
-                        f"of {MAX_SKILL_MD_BYTES} bytes"
+                        f"of {MAX_SKILL_TOTAL_BYTES} bytes"
                     )
                 staged_contents[rel_key] = raw_bytes
 

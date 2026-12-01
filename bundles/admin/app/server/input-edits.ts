@@ -29,7 +29,8 @@ import { errorMessage } from './kit';
 
 export const MAX_EDITS_BYTES = 8192;
 export const MAX_SKILL_EDITS_BYTES = 8192;
-export const MAX_SKILL_MD_BYTES = 6144;
+export const MAX_SKILL_FILE_BYTES = 262144; // 256 KiB per skill text file
+export const MAX_SKILL_TOTAL_BYTES = 2097152; // 2 MiB total per skill overlay (text only)
 export const MAX_SKILL_DESCRIPTION_CHARS = 512;
 export const MAX_SKILL_EXTRA_FILES = 16;
 export const SKILL_VERSION_MIN = 1;
@@ -2283,9 +2284,59 @@ export interface EvaluatedDraftSkillVersion {
 const FATAL_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /**
- * Validates `text` as strict UTF-8 text without lone UTF-16 surrogates, binary NUL bytes,
- * CR, BOM, or disallowed control characters (matching Python `_decode_strict_utf8_skill_bytes`).
+ * Validates `text` as strict UTF-8 text without lone UTF-16 surrogates and enforces the
+ * two-tier skill-text invisible-character rule (must stay in sync with `evals/harbor/cap_harbor/draft_change.py`):
+ * - REFUSE (naming exact `U+XXXX` and 1-based line number):
+ *   - Unicode Tag characters (`U+E0000`–`U+E007F`)
+ *   - Bidi embedding, override, and isolate controls (`U+202A`–`U+202E`, `U+2066`–`U+2069`)
+ *   - Private-Use (`Co`) across ALL planes (BMP `U+E000`–`U+F8FF`, Plane 15 `U+F0000`–`U+FFFFD`, Plane 16 `U+100000`–`U+10FFFD`)
+ *   - C0 (`U+0000`–`U+001F`, except `\t`/`\n` when `!singleLine`), DEL (`U+007F`), C1 (`U+0080`–`U+009F`, incl. NEL `U+0085`),
+ *     `U+2028`, `U+2029`, and BOM (`U+FEFF`).
+ * - ALLOW: Other `Cf` characters (`ZWJ U+200D`, `ZWNJ U+200C`, `LRM U+200E`, `RLM U+200F`, `ZWSP U+200B`,
+ *   word joiner `U+2060`, soft hyphen `U+00AD`) needed for Persian/Hindi/Malayalam words & compound emoji.
  */
+export function findForbiddenSkillChar(text: string, singleLine = false): { codePoint: string; line: number } | null {
+  let line = 1;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    let cp = code;
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+        i += 1;
+      }
+    }
+    if (cp === 0x0a) {
+      if (singleLine) {
+        return { codePoint: 'U+000A', line };
+      }
+      line += 1;
+      continue;
+    }
+    if (cp === 0x09 && !singleLine) {
+      continue;
+    }
+    if (
+      cp <= 0x001f ||
+      cp === 0x007f ||
+      (cp >= 0x0080 && cp <= 0x009f) ||
+      cp === 0x2028 ||
+      cp === 0x2029 ||
+      cp === 0xfeff ||
+      (cp >= 0x202a && cp <= 0x202e) ||
+      (cp >= 0x2066 && cp <= 0x2069) ||
+      (cp >= 0xe0000 && cp <= 0xe007f) ||
+      (cp >= 0xe000 && cp <= 0xf8ff) ||
+      (cp >= 0xf0000 && cp <= 0xffffd) ||
+      (cp >= 0x100000 && cp <= 0x10fffd)
+    ) {
+      return { codePoint: `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`, line };
+    }
+  }
+  return null;
+}
+
 export function encodeStrictUtf8SkillText(text: string, label: string, singleLine = false): number {
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
@@ -2299,41 +2350,27 @@ export function encodeStrictUtf8SkillText(text: string, label: string, singleLin
       }
       throw new InputEditError(`invalid ${label}: non-UTF-8 or lone surrogate content is forbidden`);
     }
-    if (code === 0x00) {
-      throw new InputEditError(`invalid ${label}: binary NUL bytes are forbidden in skill overlay files`);
-    }
-    if (singleLine) {
-      if (code <= 0x1f || code === 0x7f || code === 0x85 || code === 0x2028 || code === 0x2029 || code === 0xfeff) {
-        throw new InputEditError(`invalid ${label}: must be single-line plain text without control characters`);
-      }
-    } else if (
-      (code >= 0x01 && code <= 0x08) ||
-      (code >= 0x0b && code <= 0x1f) ||
-      code === 0x7f ||
-      code === 0x85 ||
-      code === 0x2028 ||
-      code === 0x2029 ||
-      code === 0xfeff
-    ) {
-      throw new InputEditError(
-        `invalid ${label}: NUL, CR, BOM, and control characters other than \\n and \\t are forbidden`
-      );
-    }
+  }
+  const bad = findForbiddenSkillChar(text, singleLine);
+  if (bad) {
+    throw new InputEditError(
+      `invalid ${label}: forbidden invisible or control character ${bad.codePoint} on line ${bad.line}`
+    );
   }
   return Buffer.byteLength(text, 'utf8');
 }
 
 /**
- * Decodes `rawBytes` as strict UTF-8 text, refusing empty/whitespace files, files > `MAX_SKILL_MD_BYTES`,
- * binary NUL bytes, non-UTF-8 byte sequences, CR, BOM, and disallowed control characters.
+ * Decodes `rawBytes` as strict UTF-8 text, refusing empty/whitespace files, files > `MAX_SKILL_FILE_BYTES`,
+ * binary NUL bytes, non-UTF-8 byte sequences, and forbidden invisible/control characters.
  */
 export function decodeStrictUtf8SkillBytes(rawBytes: Uint8Array, label: string): string {
   if (rawBytes.byteLength === 0) {
     throw new InputEditError(`invalid ${label}: skill overlay file cannot be empty`);
   }
-  if (rawBytes.byteLength > MAX_SKILL_MD_BYTES) {
+  if (rawBytes.byteLength > MAX_SKILL_FILE_BYTES) {
     throw new InputEditError(
-      `invalid ${label}: file size (${rawBytes.byteLength} bytes) exceeds maximum allowed size of ${MAX_SKILL_MD_BYTES} bytes`
+      `invalid ${label}: file size (${rawBytes.byteLength} bytes) exceeds maximum allowed size of ${MAX_SKILL_FILE_BYTES} bytes`
     );
   }
   for (let i = 0; i < rawBytes.byteLength; i++) {
@@ -2869,9 +2906,9 @@ export function applyDraftSkillVersionAndDiff(
       decodeStrictUtf8SkillBytes(rawBuf, relKey);
     }
     totalOverlayBytes += rawBuf.byteLength;
-    if (totalOverlayBytes > MAX_SKILL_MD_BYTES) {
+    if (totalOverlayBytes > MAX_SKILL_TOTAL_BYTES) {
       throw new InputEditError(
-        `skill overlay total size (${totalOverlayBytes} bytes) exceeds maximum allowed size of ${MAX_SKILL_MD_BYTES} bytes`
+        `skill overlay total size (${totalOverlayBytes} bytes) exceeds maximum allowed size of ${MAX_SKILL_TOTAL_BYTES} bytes`
       );
     }
     const fullPath = `${versionPrefix}${payload.skill_name}/${relKey}`;
