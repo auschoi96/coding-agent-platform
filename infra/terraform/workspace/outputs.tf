@@ -115,7 +115,11 @@ output "killed_model_services" {
     error_message = "${local.kit_path}: terraform.pilot_model_service_users cannot name a developer-owned model service (Terraform cannot grant on it): ${join(", ", setintersection(keys(local.kit.pilot_model_service_users), local.kit.developer_owned_model_services))}."
   }
   precondition {
-    condition     = local.admin_app_sp == null || !contains(setunion(local.beta_skill_readers, local.kit.model_service_users), local.admin_app_sp)
-    error_message = "${local.kit_path}: the command center app service principal (${coalesce(local.admin_app_sp, "<unset>")}) cannot also be listed in model_service_users or beta_skill_users (it holds metadata-only grants on cap_skills_* and duplicate databricks_grant resources conflict)."
+    condition     = length(local.piloted_in_coding_agent_config) == 0
+    error_message = "${local.kit_path}: terraform.pilot_model_service_users cannot name a model service listed in ${local.coding_agent_config_file} (every non-pilot developer would get 403; remove it from coding-agent-config.json and let pilot users select it by name): ${join(", ", local.piloted_in_coding_agent_config)}."
+  }
+  precondition {
+    condition     = local.admin_app_sp == null || !contains(setunion(local.beta_skill_readers, local.kit.model_service_users, local.pilot_principals), local.admin_app_sp)
+    error_message = "${local.kit_path}: the command center app service principal (${coalesce(local.admin_app_sp, "<unset>")}) cannot also be listed in model_service_users, pilot_model_service_users or beta_skill_users (it holds metadata-only grants on cap_gateway and cap_skills_*, and duplicate databricks_grant resources conflict)."
   }
 }

@@ -659,7 +659,8 @@ run "admin_app_skills_grants_stay_read_only_and_never_touch_cap_obs" {
 run "pilot_model_service_users_and_beta_skill_users_grant_cleanly" {
   command = plan
   variables {
-    kit_file = "tests/fixtures/good-pilot-and-beta.yaml"
+    kit_file                 = "tests/fixtures/good-pilot-and-beta.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
   }
   assert {
     condition = (
@@ -687,8 +688,9 @@ run "pilot_model_service_users_and_beta_skill_users_grant_cleanly" {
 run "pilot_model_service_users_respects_kill_switch" {
   command = plan
   variables {
-    kit_file         = "tests/fixtures/good-pilot-and-beta.yaml"
-    kill_switch_file = "tests/fixtures/kill-switch-codex.json"
+    kit_file                 = "tests/fixtures/good-pilot-and-beta.yaml"
+    kill_switch_file         = "tests/fixtures/kill-switch-codex.json"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
   }
   assert {
     condition     = !contains(keys(databricks_grant.model_service_users), "pilot-codex@example.com|coding_codex")
@@ -707,7 +709,8 @@ run "pilot_unknown_service_is_refused" {
 run "pilot_not_list_is_refused" {
   command = plan
   variables {
-    kit_file = "tests/fixtures/bad-pilot-not-list.yaml"
+    kit_file                 = "tests/fixtures/bad-pilot-not-list.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
   }
   expect_failures = [output.killed_model_services]
 }
@@ -723,7 +726,8 @@ run "beta_skills_not_list_is_refused" {
 run "pilot_model_service_users_restricts_service_to_pilot_principals_only" {
   command = plan
   variables {
-    kit_file = "tests/fixtures/good-pilot-exclusive.yaml"
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
   }
   assert {
     condition = (
@@ -741,7 +745,8 @@ run "pilot_model_service_users_restricts_service_to_pilot_principals_only" {
 run "pilot_developer_owned_service_is_refused" {
   command = plan
   variables {
-    kit_file = "tests/fixtures/bad-pilot-developer-owned.yaml"
+    kit_file                 = "tests/fixtures/bad-pilot-developer-owned.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
   }
   expect_failures = [output.killed_model_services]
 }
@@ -758,6 +763,105 @@ run "admin_app_sp_in_skill_readers_is_refused" {
         service_principal_client_id = "admin-app-sp-id"
       }
     }
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "admin_app_sp_in_pilot_model_service_users_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/bad-admin-app-sp-pilot-user.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
+  }
+  override_data {
+    target = data.databricks_app.admin[0]
+    values = {
+      app = {
+        service_principal_client_id = "admin-app-sp-id"
+      }
+    }
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "admin_app_sp_in_model_service_users_with_beta_skill_users_set_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-admin-app-sp-model-user-with-beta.yaml"
+  }
+  override_data {
+    target = data.databricks_app.admin[0]
+    values = {
+      app = {
+        service_principal_client_id = "admin-app-sp-id"
+      }
+    }
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "coding_agent_config_file_is_for_tests_only" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-minimal.yaml"
+    coding_agent_config_file = "../../../config/dev/coding-agent-config.json"
+  }
+  expect_failures = [var.coding_agent_config_file]
+}
+
+run "coding_agent_config_file_cannot_climb_out_of_fixtures" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-minimal.yaml"
+    coding_agent_config_file = "tests/fixtures/../../../../config/dev/coding-agent-config.json"
+  }
+  expect_failures = [var.coding_agent_config_file]
+}
+
+run "piloted_service_omitted_from_coding_agent_config_plans" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/coding-agent-config-no-pilot.json"
+  }
+  assert {
+    condition     = length(local.piloted_in_coding_agent_config) == 0 && restful_resource.coding_agent_config.body.default_agent == "CODING_AGENT_CLAUDE_CODE"
+    error_message = "A piloted model service omitted from coding-agent-config.json must plan cleanly using the shared local.coding_agent_config."
+  }
+}
+
+run "piloted_service_in_coding_agent_config_model_services_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/bad-coding-agent-config-pilot-model-services.json"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "piloted_service_in_coding_agent_config_default_models_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/bad-coding-agent-config-pilot-default-models.json"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "piloted_service_in_coding_agent_config_smart_defaults_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/bad-coding-agent-config-pilot-smart-defaults.json"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "piloted_service_with_1m_suffix_in_coding_agent_config_is_refused" {
+  command = plan
+  variables {
+    kit_file                 = "tests/fixtures/good-pilot-exclusive.yaml"
+    coding_agent_config_file = "tests/fixtures/bad-coding-agent-config-pilot-1m.json"
   }
   expect_failures = [output.killed_model_services]
 }

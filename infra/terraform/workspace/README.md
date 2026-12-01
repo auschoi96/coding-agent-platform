@@ -29,7 +29,7 @@ one: YAML 1.1 reads an unquoted `yes`, `0x1f` or `1e5` as a boolean or a number,
 Below, `terraform.<key>` is a key under `terraform:` in that file.
 
 The plan fails, naming the file and the key, when a required key is missing, a key is unknown (a typo), a value is unquoted or has the
-wrong type, or one of the rules on `trace_writers`, `trace_table`, `sensitive_tool_pattern`, `grant_policies` and `secret_recorders` breaks
+wrong type, or one of the rules on `trace_writers`, `trace_table`, `sensitive_tool_pattern`, `grant_policies`, `secret_recorders` and `pilot_model_service_users` breaks
 (the preconditions in `outputs.tf`). The values the views' SQL names must be plain: the catalog letters, digits and underscores, the
 workspace ID digits, `trace_table` three such parts (or a backticked part, such as `` `my-cat` ``), and `trace_view_days` 1 to 365.
 `modules/bundle-vars` applies the same to the catalog and to the alert thresholds a bundle's SQL uses. `terraform test -filter=tests/kit.tftest.hcl` checks each case against the files in `tests/fixtures/`
@@ -78,6 +78,7 @@ gets its grants inside the catalog but not `USE_CATALOG`, so it can't reach them
 | `terraform.obs_readers` (dev: the developer) | Read the T0 views and the session views (`agent_requests`, `agent_sessions`: no prompts): dashboard viewers and alert owners | `USE_SCHEMA`, `SELECT` on `cap_obs` (`databricks_grant.obs_readers`). In production, use a platform-admin account group. |
 | `terraform.transcript_readers` (default none) | Read `cap_traces.agent_turns`: every coding-agent request's prompt, tool calls, tool results and reply | `USE_SCHEMA` on `cap_traces`, `SELECT` on the view (`trace_views.tf`). |
 | `terraform.eval_readers` (dev: the developer) | Read the eval results: the eval dashboard's viewers | `USE_SCHEMA` on `cap_evals`; `SELECT` on `harbor_trials`, `harbor_trial_usage`, `harbor_trial_sessions`, `harbor_gate_results`, `harbor_integrity` and `harbor_quality` only, not the `harbor_runs` volume (trajectories hold prompts and code; `harbor_integrity` holds only the text a rule matched, at most 300 characters per finding). |
+| `terraform.pilot_model_service_users` (default none) | Per-service pilot groups or users for an org model service before org-wide rollout | `USE_SCHEMA` on `cap_gateway` and `EXECUTE` on only the named service (restricted to its listed pilot principals rather than `model_service_users`; dropped by the kill switch). Keep piloted services out of `coding-agent-config.json` (the plan refuses them there so non-pilot developers never get 403; pilot users select them by name). |
 
 ## Trace views (`trace_views.tf`)
 
@@ -146,7 +147,7 @@ here, not in `bundles/core`, so the volume, its files and its grants are created
 
 ## Skills (`main.tf`, `skill_readers`)
 
-`model_service_users` and `cap-probe` get `USE_SCHEMA` and `READ_VOLUME` on `cap_skills_beta` and `cap_skills_stable`, enough for the
+`model_service_users` and `cap-probe` get `USE_SCHEMA` and `READ_VOLUME` on `cap_skills_beta` and `cap_skills_stable` (when `terraform.beta_skill_users` is set, `cap_skills_beta` goes to `beta_skill_users` and `cap-probe` instead of `model_service_users`), enough for the
 calls `ug configure` makes to download a skill: `USE_SCHEMA` reads a skill's metadata, and `READ_VOLUME` on the schema reaches every
 skill version's files, so a new version needs no new grant. Without `READ_VOLUME` listing and downloading fail with "no such directory" and
 "file does not exist", not a permission error. `cap-ci` owns the schemas and publishes (`.agents/skills/kit-admin/change.md`). Tested on
