@@ -7,9 +7,10 @@ const TF_DIR = path.join(REPO_ROOT, 'infra/terraform/workspace');
 const QUERIES_DIR = path.join(__dirname, '../config/queries');
 
 const KIT_SCHEMAS = new Set(['cap_obs', 'cap_evals', 'cap_traces', 'cap_assistant']);
-// cap_evals.integrity_review is an MLflow Review Queue dataset table created by evals/harbor/cap_harbor/review.py,
-// not by Terraform. Every other kit table/view under cap_obs/cap_evals/cap_traces/cap_assistant is Terraform-owned.
-const NON_TERRAFORM_KIT_TABLES = new Set(['cap_evals.integrity_review']);
+// cap_evals.integrity_review and cap_evals.session_review are MLflow Review Queue dataset tables created by
+// evals/harbor/cap_harbor/{review,session_review}.py, not by Terraform. Every other kit table/view under
+// cap_obs/cap_evals/cap_traces/cap_assistant is Terraform-owned.
+const NON_TERRAFORM_KIT_TABLES = new Set(['cap_evals.integrity_review', 'cap_evals.session_review']);
 
 const SQL_KEYWORDS = new Set([
   'ALL',
@@ -695,5 +696,43 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     // S7: inner lookback window covers multi-day sessions (>= 30 days) before filtering outer session_date >= current_date() - 7
     expect(fastSql).toMatch(/INTERVAL\s+30\s+DAYS/i);
     expect(fastSql).toMatch(/WHERE\s+session_date\s*>=\s*current_date\(\)\s*-\s*7\b/i);
+  });
+
+  it('pins eval_arm_latency.obo.sql to aggregate-only duration percentiles from cap_evals.harbor_trials', () => {
+    const sql = fs.readFileSync(path.join(QUERIES_DIR, 'eval_arm_latency.obo.sql'), 'utf8');
+    expect(sql).toContain("IDENTIFIER(:catalog || '.cap_evals.harbor_trials')");
+    expect(validatePageSqlAgainstTerraform(sql, schemas)).toEqual([]);
+
+    const { columns, hasWildcard } = extractSelectOutputColumns(sql, schemas);
+    expect(hasWildcard).toBe(false);
+    const sqlCols = [...columns].sort();
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/eval_arm_latency:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch).not.toBeNull();
+    const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
+
+    expect(sqlCols).toEqual(['p50_sec', 'p95_sec', 'run_id', 'trial_count']);
+    expect(sqlCols).toEqual(dtsCols);
+    expect(sql).not.toMatch(/\b(prompt|transcript|requester|user_email|exception_message)\b/i);
+  });
+
+  it('pins session_failure_clusters.obo.sql to aggregate-only flag clusters with zero PII or transcripts', () => {
+    const sql = fs.readFileSync(path.join(QUERIES_DIR, 'session_failure_clusters.obo.sql'), 'utf8');
+    expect(sql).toContain("IDENTIFIER(:catalog || '.cap_evals.session_review')");
+    expect(validatePageSqlAgainstTerraform(sql, schemas)).toEqual([]);
+
+    const { columns, hasWildcard } = extractSelectOutputColumns(sql, schemas);
+    expect(hasWildcard).toBe(false);
+    const sqlCols = [...columns].sort();
+
+    const analyticsDts = fs.readFileSync(path.resolve(QUERIES_DIR, '../../shared/appkit-types/analytics.d.ts'), 'utf8');
+    const blockMatch = analyticsDts.match(/session_failure_clusters:\s*\{[\s\S]*?result:\s*Array<\{([\s\S]*?)\}>;/);
+    expect(blockMatch).not.toBeNull();
+    const dtsCols = [...blockMatch![1].matchAll(/^\s*([a-zA-Z_][a-zA-Z0-9_]*):/gm)].map((m) => m[1]).sort();
+
+    expect(sqlCols).toEqual(['harness', 'latest_at', 'rule', 'session_count', 'tool_signature']);
+    expect(sqlCols).toEqual(dtsCols);
+    expect(sql).not.toMatch(/\b(requester|user_email|transcript|prompt|reply|arguments|response)\b/i);
   });
 });

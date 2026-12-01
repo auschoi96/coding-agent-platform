@@ -52,7 +52,7 @@ import {
   type ResumePlan,
   type WizardStep,
 } from '@/lib/benchmark-resume';
-import { ago, count, type Tone, utc } from '@/lib/format';
+import { ago, count, parseClusterFilterParams, type Tone, utc } from '@/lib/format';
 import { useJson, useKit } from '@/lib/kit';
 import type {
   BenchmarkExample,
@@ -170,16 +170,26 @@ function BenchmarkRunWatch({ run, onDone }: { run: number; onDone: (status: Benc
 export function BenchmarksPage() {
   const kit = useKit();
   const [initialPlan] = useState<ResumePlan>(() => getInitialResumePlan());
+  const [clusterFilter, setClusterFilter] = useState<{ rule: string | null; harness: string | null }>(() =>
+    typeof window === 'undefined' ? { rule: null, harness: null } : parseClusterFilterParams(window.location.search)
+  );
+  const hasClusterFilter = Boolean(clusterFilter.rule || clusterFilter.harness);
   const [step, setStep] = useState<WizardStep>(initialPlan.step);
   const [resumeBanner, setResumeBanner] = useState<string | null>(initialPlan.banner);
   const [refreshTick, setRefreshTick] = useState(0);
   const reload = useCallback(() => setRefreshTick((n) => n + 1), []);
 
   const examplesRes = useJson<BenchmarkExamplesResponse>(`/api/cc/benchmarks/examples?n=${refreshTick}`);
-  const sessionsRes = useJson<WorkspaceSessionsResponse>(`/api/cc/benchmarks/sessions?n=${refreshTick}`);
+  const sessionsUrl = useMemo(() => {
+    const qs = new URLSearchParams({ n: String(refreshTick) });
+    if (clusterFilter.rule) qs.set('rule', clusterFilter.rule);
+    if (clusterFilter.harness) qs.set('harness', clusterFilter.harness);
+    return `/api/cc/benchmarks/sessions?${qs.toString()}`;
+  }, [refreshTick, clusterFilter.rule, clusterFilter.harness]);
+  const sessionsRes = useJson<WorkspaceSessionsResponse>(sessionsUrl);
 
   // Step 1 & 2 state: source + label
-  const [sourceMode, setSourceMode] = useState<SourceMode>('upload');
+  const [sourceMode, setSourceMode] = useState<SourceMode>(() => (hasClusterFilter ? 'workspace' : 'upload'));
   const [uploadKind, setUploadKind] = useState<UploadSourceKind>('claude_code');
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -249,6 +259,12 @@ export function BenchmarksPage() {
   const hydratedExamplesRef = useRef(false);
 
   const examples = examplesRes.data?.examples ?? [];
+  const filteredSessions = useMemo(() => {
+    const all = sessionsRes.data?.sessions ?? [];
+    if (!clusterFilter.harness) return all;
+    const targetHarness = clusterFilter.harness.toLowerCase();
+    return all.filter((s) => (s.codingAgent ?? '').toLowerCase() === targetHarness);
+  }, [sessionsRes.data?.sessions, clusterFilter.harness]);
   const installBaseRelease = examplesRes.data?.installBaseRelease ?? null;
   const installInputsDigest = examplesRes.data?.installInputsDigest ?? null;
 
@@ -888,6 +904,26 @@ export function BenchmarksPage() {
             </TabsContent>
 
             <TabsContent value="workspace" className="space-y-4">
+              {hasClusterFilter && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-muted-foreground">Cluster filter:</span>
+                    {clusterFilter.rule && (
+                      <Badge variant="outline" className="font-mono text-[11px]">
+                        rule={clusterFilter.rule}
+                      </Badge>
+                    )}
+                    {clusterFilter.harness && (
+                      <Badge variant="outline" className="font-mono text-[11px]">
+                        harness={clusterFilter.harness}
+                      </Badge>
+                    )}
+                  </div>
+                  <Button size="sm" variant="ghost" onClick={() => setClusterFilter({ rule: null, harness: null })}>
+                    Clear filter
+                  </Button>
+                </div>
+              )}
               {sessionsRes.data?.notes.map((note) => (
                 <div
                   key={note}
@@ -901,7 +937,7 @@ export function BenchmarksPage() {
                 <Loading rows={3} />
               ) : sessionsRes.error ? (
                 <Failed error={sessionsRes.error} />
-              ) : (sessionsRes.data?.sessions.length ?? 0) > 0 ? (
+              ) : filteredSessions.length > 0 ? (
                 <div className="rounded-md border border-border overflow-x-auto">
                   <Table>
                     <TableHeader>
@@ -916,7 +952,7 @@ export function BenchmarksPage() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {sessionsRes.data?.sessions.map((s) => {
+                      {filteredSessions.map((s) => {
                         const isPicked =
                           selectedSession?.sessionId === s.sessionId && selectedSession?.sourceKind === s.sourceKind;
                         return (

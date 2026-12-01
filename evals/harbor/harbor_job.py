@@ -666,9 +666,28 @@ def run_arm(plan: ArmPlan, a, env: dict, secrets: tuple[str, ...], model_mismatc
     say(f"harbor exit {returncode} after {time.time() - started:.0f}s")
     resumed = 0
     job_dir = next((d for d in sorted(plan.local_out.glob("*")) if (d / "config.json").exists()), None)
+    if job_dir is not None:
+        if getattr(a, "code_dir", None) and a.code_dir not in sys.path:
+            sys.path.insert(0, a.code_dir)
+        from cap_harbor import resume_guard
+
+        fp_payload = resume_guard.build_fingerprint_payload(
+            suite=getattr(a, "suite", None) or getattr(a, "dataset", None) or getattr(a, "task_path", None) or getattr(a, "task", None),
+            task_checksums=resume_guard.task_checksums_from_job_dir(job_dir),
+            agent=getattr(a, "agent", ""),
+            model=plan.arm.model,
+            variant=plan.arm.variant,
+            skills=[d.name for d in plan.skill_dirs],
+            mcp_servers=plan.mcp,
+            arms=[{"name": plan.arm.name, "run_id": plan.arm.run_id, "model": plan.arm.model, "variant": plan.arm.variant}],
+            attempts=getattr(a, "attempts", 1),
+        )
+        if not (job_dir / resume_guard.FINGERPRINT_FILENAME).exists():
+            resume_guard.write_fingerprint(job_dir, fp_payload)
     if a.rerun_excluded and job_dir and (rerun := to_rerun(job_dir)):
         # Resume deletes the trial directories it re-runs (like --max-retries), so keep the excluded attempts: results.py records them
         # too, and the infrastructure-error rate stays measurable. Resume also needs config.json as written, so the scrub comes after it.
+        resume_guard.verify_resume_fingerprint(job_dir, fp_payload)
         for trial_dir, _ in rerun:
             shutil.copytree(trial_dir, plan.local_out / "excluded" / trial_dir.name)
         types = sorted({t for _, t in rerun})

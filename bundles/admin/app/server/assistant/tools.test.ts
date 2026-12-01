@@ -399,6 +399,45 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     }
   });
 
+  it('enforces strict exclusion of all propose_draft_* tools (including hypothetical newly registered ones) from subagent allowlists (V-7)', async () => {
+    const allDraftByPrefix = ASSISTANT_ALL_TOOL_NAMES.filter((t) => t.includes('propose_draft_'));
+    expect(allDraftByPrefix).toEqual([...ASSISTANT_DRAFT_TOOL_NAMES]);
+    expect(allDraftByPrefix.length).toBeGreaterThanOrEqual(7);
+
+    for (const [name, agent] of Object.entries(ASSISTANT_SUBAGENTS)) {
+      for (const t of agent.tools ?? []) {
+        expect(t.includes('propose_draft_'), `${name} must never allow ${t}`).toBe(false);
+      }
+    }
+
+    const { createCanUseToolGate } = await import('./runtime');
+    const hypotheticalDraftTool = 'mcp__cap-kit__propose_draft_hypothetical_new_tool';
+    const gate = createCanUseToolGate(
+      [...ASSISTANT_ALL_TOOL_NAMES, hypotheticalDraftTool],
+      Object.keys(ASSISTANT_SUBAGENTS),
+      {
+        // Even if a hypothetical propose_draft_* tool were passed in subagentAllowedTools, the gate must strip & deny it.
+        subagentAllowedTools: [...ASSISTANT_READ_TOOL_NAMES, hypotheticalDraftTool],
+        draftTools: ASSISTANT_DRAFT_TOOL_NAMES,
+      }
+    );
+
+    const subagentOpts = {
+      signal: new AbortController().signal,
+      toolUseID: 'tu-sub-1',
+      agentID: 'subagent-eval-analyst-1',
+      requestId: 'req-sub-1',
+    };
+
+    for (const draftTool of [...ASSISTANT_DRAFT_TOOL_NAMES, hypotheticalDraftTool]) {
+      const res = await gate.canUseTool(draftTool, {}, subagentOpts);
+      expect(res?.behavior, `subagent must be denied ${draftTool}`).toBe('deny');
+    }
+
+    const readRes = await gate.canUseTool(ASSISTANT_READ_TOOL_NAMES[0], {}, subagentOpts);
+    expect(readRes?.behavior).toBe('allow');
+  });
+
   it('wraps output in <untrusted_data>, redacts secrets, escapes closing tags, and caps <= 16 KB', () => {
     const huge = 'x'.repeat(25_000);
     const wrapped = defaultWrapOutput('test_tool', {

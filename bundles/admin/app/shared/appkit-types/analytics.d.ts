@@ -98,6 +98,23 @@ declare module "@databricks/appkit-ui/react" {
           run_attempt: number;
         }>;
       };
+    eval_arm_latency: {
+        name: "eval_arm_latency";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** job-<Job run ID>, as in harbor_trials. */
+          run_id: string;
+          /** @sqlType DOUBLE */
+          p50_sec: number | null;
+          /** @sqlType DOUBLE */
+          p95_sec: number | null;
+          /** @sqlType BIGINT */
+          trial_count: number;
+        }>;
+      };
     eval_runs: {
         name: "eval_runs";
         parameters: Record<string, never>;
@@ -400,6 +417,25 @@ declare module "@databricks/appkit-ui/react" {
           list_cost: number;
           /** @sqlType STRING */
           currency_code: string;
+        }>;
+      };
+    session_failure_clusters: {
+        name: "session_failure_clusters";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          rule: string;
+          /** @sqlType STRING */
+          harness: string;
+          /** @sqlType STRING */
+          tool_signature: string;
+          /** @sqlType BIGINT */
+          session_count: number;
+          /** @sqlType TIMESTAMP */
+          latest_at: string | null;
         }>;
       };
     sessions_7d: {
