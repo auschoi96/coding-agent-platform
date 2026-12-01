@@ -32,7 +32,7 @@ export const GETTING_STARTED_BENCHMARK_COUNT_SQL =
   'SELECT CAST(count(*) AS STRING) FROM IDENTIFIER(:tbl) WHERE active = true';
 
 export const GETTING_STARTED_GATE_BASELINE_SQL =
-  "SELECT 1 FROM IDENTIFIER(:tbl) WHERE size(baseline_run_ids) > 0 OR try_element_at(labels, 'card.baseline') LIKE 'release:%' LIMIT 1";
+  "SELECT 1 FROM IDENTIFIER(:tbl) WHERE try_element_at(labels, 'card.baseline') LIKE 'release:%' LIMIT 1";
 
 export const GETTING_STARTED_DEVELOPER_CONNECTED_SQL =
   'SELECT 1 FROM IDENTIFIER(:tbl) ' +

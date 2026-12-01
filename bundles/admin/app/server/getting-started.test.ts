@@ -2,7 +2,12 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import type { Application, Request, Response } from 'express';
 import type { GettingStartedResponse } from '../shared/tour-content';
-import { GETTING_STARTED_SECRET_EXPIRY_SQL, registerGettingStarted, type GettingStartedDeps } from './getting-started';
+import {
+  GETTING_STARTED_GATE_BASELINE_SQL,
+  GETTING_STARTED_SECRET_EXPIRY_SQL,
+  registerGettingStarted,
+  type GettingStartedDeps,
+} from './getting-started';
 import type { ApiCall, SqlRunner } from './install-record';
 
 const ENV = {
@@ -453,6 +458,58 @@ describe('GET /api/cc/getting-started', () => {
     const res = await app.invokeGet();
     expect(res.status).toBe(200);
     expect(res.body.items.find((i) => i.id === 'model_access_set')).toMatchObject({
+      done: false,
+      checked: true,
+    });
+  });
+
+  it('checks only accepted release:% baselines in harbor_gate_results and ignores rolling baselines (B1)', async () => {
+    expect(GETTING_STARTED_GATE_BASELINE_SQL).toContain("try_element_at(labels, 'card.baseline') LIKE 'release:%'");
+    expect(GETTING_STARTED_GATE_BASELINE_SQL).not.toContain('baseline_run_ids');
+
+    const gateRows = [
+      {
+        baseline_run_ids: ['job-1', 'job-2'],
+        card_baseline: "rolling: the last 3 earlier runs in the slot, which can't show a slow decline",
+      },
+      {
+        baseline_run_ids: ['job-3'],
+        card_baseline: 'named: job-3',
+      },
+    ];
+    let seenGateSql = '';
+    const apiCall: ApiCall = () =>
+      Promise.resolve(
+        encodeExportPayload({
+          release: VALID_RELEASE,
+          status: 'finished',
+          inputs_digest: VALID_DIGEST,
+          admin_code_at: '2026-11-30T01:02:00Z',
+        })
+      );
+    const runSql: SqlRunner = (statement, params) => {
+      if (statement.includes('/config/prod/kit.yaml')) {
+        return Promise.resolve([[makeKitYaml(['devs'])]]);
+      }
+      if (params?.tbl === 'cap_cat.cap_evals.harbor_gate_results') {
+        seenGateSql = statement;
+        const hasSizeClause = /size\s*\(\s*baseline_run_ids\s*\)/i.test(statement);
+        const hasReleaseLike = /LIKE\s+'release:%'/i.test(statement);
+        const matched = gateRows.some(
+          (r) =>
+            (hasSizeClause && r.baseline_run_ids.length > 0) ||
+            (hasReleaseLike && r.card_baseline.startsWith('release:'))
+        );
+        return Promise.resolve(matched ? [['1']] : []);
+      }
+      return Promise.resolve([['0']]);
+    };
+
+    const app = makeTestApp({ apiCall, runSql });
+    const res = await app.invokeGet();
+    expect(res.status).toBe(200);
+    expect(seenGateSql).toBe(GETTING_STARTED_GATE_BASELINE_SQL);
+    expect(res.body.items.find((i) => i.id === 'baseline_accepted')).toMatchObject({
       done: false,
       checked: true,
     });

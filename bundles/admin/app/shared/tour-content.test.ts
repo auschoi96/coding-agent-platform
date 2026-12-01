@@ -267,4 +267,13 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
       }
     }
   });
+
+  it('matches the real "Promote to Baseline" button label on the Evals page (L1)', () => {
+    const evalsStop = TOUR_STOPS.find((s) => s.id === 'evals');
+    expect(evalsStop).toBeDefined();
+    expect(evalsStop?.oneThingToDo).toContain('Promote to Baseline');
+
+    const evalsSrc = fs.readFileSync(path.resolve(import.meta.dirname, '../client/src/pages/Evals.tsx'), 'utf8');
+    expect(evalsSrc).toContain('Promote to Baseline');
+  });
 });

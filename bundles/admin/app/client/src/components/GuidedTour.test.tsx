@@ -470,4 +470,20 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
 
     mounted.unmount();
   });
+
+  it('closes the tour and marks it seen when clicking Finish on the last stop (K2)', () => {
+    const mounted = renderShell({ catalog: 'prod_cat', user: 'alice@example.com' });
+    clickElement(findButtonByText(dom.container, TOUR_UI_COPY.startTourButton));
+
+    for (let i = 0; i < TOUR_STOPS.length - 1; i++) {
+      clickElement(findButtonByText(dom.container, TOUR_UI_COPY.nextButton));
+    }
+    expect(dom.container.textContent).toContain(`${TOUR_STOPS.length} / ${TOUR_STOPS.length}`);
+    expect(dom.container.textContent).toContain(TOUR_UI_COPY.finishButton);
+
+    clickElement(findButtonByText(dom.container, TOUR_UI_COPY.finishButton));
+    expect(dom.container.textContent).not.toContain(`${TOUR_STOPS.length} / ${TOUR_STOPS.length}`);
+    expect(hasSeenTour('prod_cat', 'alice@example.com', store)).toBe(true);
+    mounted.unmount();
+  });
 });
