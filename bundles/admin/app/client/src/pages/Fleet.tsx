@@ -13,6 +13,7 @@ import { DataState, KpiCard, PageHeader, Panel } from '@/components/ui';
 import { useCatalogParams } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import { ago, count, utc } from '@/lib/format';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const who = (requesterType: string) => (requesterType === 'USER' ? 'developers' : 'kit service principals');
 
@@ -39,10 +40,9 @@ export function FleetPage() {
 
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Fleet"
-        description="Harness versions observed at the gateway and daily agent session telemetry across developers and kit service principals."
-      />
+      <div data-tour="fleet">
+        <PageHeader title={PAGE_PLAIN_COPY.fleet.title} description={PAGE_PLAIN_COPY.fleet.subtitle} />
+      </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <KpiCard
@@ -90,7 +90,7 @@ export function FleetPage() {
           loading={versions.loading}
           warming={versions.warming}
           error={versions.error}
-          empty="No gateway traffic in the last 7 days."
+          empty={PAGE_PLAIN_COPY.fleet.versionsEmptyState}
         >
           {(rows) => (
             <Table>
@@ -137,7 +137,7 @@ export function FleetPage() {
           warming={sessions.warming}
           loadingMessage="Reading 7 days of sessions. The first load can take up to 30 seconds."
           error={sessions.error}
-          empty="No agent session in the last 7 days."
+          empty={PAGE_PLAIN_COPY.fleet.sessionsEmptyState}
         >
           {(rows) => (
             <Table>
@@ -173,8 +173,7 @@ export function FleetPage() {
       <Alert className="bg-muted/35 border-border/70">
         <Info className="size-4 text-muted-foreground" />
         <AlertDescription className="text-xs text-muted-foreground">
-          Not visible from Databricks: which config revision or policy tier each machine has. A published config reaches
-          a machine only at its next ug configure (gap 65).
+          {PAGE_PLAIN_COPY.fleet.configRefreshNote}
         </AlertDescription>
       </Alert>
     </div>

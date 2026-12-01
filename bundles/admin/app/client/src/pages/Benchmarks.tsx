@@ -67,6 +67,7 @@ import type {
   WorkspaceSessionsResponse,
 } from '../../../shared/benchmark-types';
 import type { DraftStartResponse } from '../../../shared/draft-types';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING'];
@@ -744,31 +745,33 @@ export function BenchmarksPage() {
 
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Benchmarks"
-        badge={
-          <Badge variant="outline" className="text-xs gap-1">
-            <Sparkles className="size-3" />
-            Session-to-eval wizard
-          </Badge>
-        }
-        description="Turn real coding-agent sessions into proven Harbor benchmark tasks, then adopt them through a governed change set."
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            {([1, 2, 3, 4, 5] as WizardStep[]).map((n) => (
-              <Button key={n} size="sm" variant={step === n ? 'default' : 'outline'} onClick={() => setStep(n)}>
-                Step {n}
-              </Button>
-            ))}
-            {(step > 1 || resumeBanner) && (
-              <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
-                <RotateCcw className="size-3.5 mr-1" />
-                Start over
-              </Button>
-            )}
-          </div>
-        }
-      />
+      <div data-tour="benchmarks">
+        <PageHeader
+          title={PAGE_PLAIN_COPY.benchmarks.title}
+          badge={
+            <Badge variant="outline" className="text-xs gap-1">
+              <Sparkles className="size-3" />
+              Session-to-eval wizard
+            </Badge>
+          }
+          description={PAGE_PLAIN_COPY.benchmarks.subtitle}
+          actions={
+            <div className="flex flex-wrap items-center gap-2">
+              {([1, 2, 3, 4, 5] as WizardStep[]).map((n) => (
+                <Button key={n} size="sm" variant={step === n ? 'default' : 'outline'} onClick={() => setStep(n)}>
+                  Step {n}
+                </Button>
+              ))}
+              {(step > 1 || resumeBanner) && (
+                <Button size="sm" variant="ghost" onClick={resetWizard} title="Clear resumed state and start over">
+                  <RotateCcw className="size-3.5 mr-1" />
+                  Start over
+                </Button>
+              )}
+            </div>
+          }
+        />
+      </div>
 
       <Stepper steps={stepperSteps} />
 
@@ -954,9 +957,7 @@ export function BenchmarksPage() {
                   </Table>
                 </div>
               ) : (
-                <Nothing title="No traced workspace sessions visible to your account">
-                  Enter a known session ID below if you want cap-benchmark-intake to ingest it directly.
-                </Nothing>
+                <Nothing title={PAGE_PLAIN_COPY.benchmarks.sessionsEmptyState} />
               )}
 
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end pt-2 border-t border-border/60">
@@ -997,9 +998,7 @@ export function BenchmarksPage() {
               ) : examplesRes.error ? (
                 <Failed error={examplesRes.error} />
               ) : examples.length === 0 ? (
-                <Nothing title="No registered examples yet">
-                  Upload a local session or ingest a workspace session to register your first example.
-                </Nothing>
+                <Nothing title={PAGE_PLAIN_COPY.benchmarks.emptyState} />
               ) : (
                 <div className="rounded-md border border-border overflow-x-auto">
                   <Table>
@@ -1445,9 +1444,7 @@ export function BenchmarksPage() {
                 </div>
               </div>
             ) : (
-              <Nothing title="No generation run selected yet">
-                Start a generation in Step 3 or inspect a recent cap-benchmark-generate run from the table below.
-              </Nothing>
+              <Nothing title={PAGE_PLAIN_COPY.benchmarks.generationEmptyState} />
             )}
           </div>
         </Panel>
@@ -1629,7 +1626,7 @@ export function BenchmarksPage() {
             <Loading rows={2} />
           </div>
         ) : (examplesRes.data?.runs.length ?? 0) === 0 ? (
-          <Nothing title="No benchmark runs yet" />
+          <Nothing title={PAGE_PLAIN_COPY.benchmarks.runsEmptyState} />
         ) : (
           <Table>
             <TableHeader>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router';
 import {
   Alert,
@@ -45,6 +45,17 @@ import {
 } from 'lucide-react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import {
+  CAP_RECHECK_SETUP_EVENT,
+  CAP_SETUP_STATE_CHANGED_EVENT,
+  isSetupCompletedOrDismissed,
+} from '@/components/GettingStartedCard';
+import { KitContext } from '@/lib/kit';
+import {
+  ASSISTANT_EMPTY_STATE_LEAD,
+  FIRST_TIMER_STARTER_PROMPTS,
+  OPERATIONAL_STARTER_PROMPTS,
+} from '../../../shared/tour-content';
+import {
   AssistantApiError,
   DRAFT_EXPIRED_MESSAGE,
   EMPTY_USAGE_TOTALS,
@@ -85,12 +96,6 @@ interface DraftCardState {
   error?: string;
   nextAction?: string | null;
 }
-
-const STARTER_PROMPTS = [
-  'Check kit install status and recent approvals',
-  'Summarize recent Harbor eval runs and any gate regressions',
-  'Check gateway health and upcoming secret expiries',
-];
 
 function formatParamValue(val: unknown): string {
   if (typeof val === 'string') return val;
@@ -387,9 +392,39 @@ export function DraftProposalCard({
   );
 }
 
-export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+export function AssistantDrawer({
+  open,
+  onOpenChange,
+  nonModal = false,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  nonModal?: boolean;
+}) {
+  const kit = useContext(KitContext);
   const { pathname, search } = useLocation();
   const pageContext = useMemo(() => extractPageContext(pathname, search), [pathname, search]);
+  const [setupRevision, setSetupRevision] = useState(0);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const bump = () => setSetupRevision((n) => n + 1);
+    window.addEventListener(CAP_SETUP_STATE_CHANGED_EVENT, bump);
+    window.addEventListener(CAP_RECHECK_SETUP_EVENT, bump);
+    return () => {
+      window.removeEventListener(CAP_SETUP_STATE_CHANGED_EVENT, bump);
+      window.removeEventListener(CAP_RECHECK_SETUP_EVENT, bump);
+    };
+  }, []);
+
+  const starterPrompts = useMemo(() => {
+    void setupRevision;
+    void open;
+    const setupDone = kit ? isSetupCompletedOrDismissed(kit.catalog, kit.user) : false;
+    return setupDone
+      ? [...OPERATIONAL_STARTER_PROMPTS]
+      : [...FIRST_TIMER_STARTER_PROMPTS, ...OPERATIONAL_STARTER_PROMPTS];
+  }, [kit, open, setupRevision]);
 
   const [sessions, setSessions] = useState<AssistantSessionSummary[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
@@ -652,11 +687,11 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
       : pageContext.pathname;
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
+    <Sheet open={open} onOpenChange={onOpenChange} modal={!nonModal}>
       <SheetContent side="right" className="w-full sm:max-w-[540px] p-0 flex flex-col gap-0">
         <SheetHeader className="border-b border-border px-4 py-3 space-y-2">
           <div className="flex items-center justify-between gap-2 pr-6">
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0" data-tour="assistant">
               <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/12 text-primary">
                 <Sparkles className="size-4" />
               </span>
@@ -730,12 +765,9 @@ export function AssistantDrawer({ open, onOpenChange }: { open: boolean; onOpenC
         <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
           {messages.length === 0 && !streaming && (
             <div className="space-y-3 pt-4">
-              <div className="text-xs text-muted-foreground leading-relaxed">
-                Ask about kit install status, Harbor eval verdicts, change sets, gateway health, or ask to draft a
-                validated change set for human review.
-              </div>
+              <div className="text-xs text-muted-foreground leading-relaxed">{ASSISTANT_EMPTY_STATE_LEAD}</div>
               <div className="space-y-1.5">
-                {STARTER_PROMPTS.map((prompt) => (
+                {starterPrompts.map((prompt) => (
                   <button
                     key={prompt}
                     type="button"

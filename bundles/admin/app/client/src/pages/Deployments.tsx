@@ -6,6 +6,7 @@ import { useCatalogParams, useJson } from '@/lib/kit';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type { BundleRow, WorkspaceStatusResponse } from '@/lib/types';
 import { ago, ciEventLabel, conclusionTone, planCounts, sha, utc, type Tone } from '@/lib/format';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const commitUrl = (b: BundleRow) =>
   b.originUrl && b.commit && /^https:\/\/github\.com\//.test(b.originUrl)
@@ -158,7 +159,13 @@ function Bundles() {
       icon={<Package />}
       iconTone="primary"
     >
-      <DataState data={data} loading={loading} error={error} nextAction={nextAction} empty="No bundle state found.">
+      <DataState
+        data={data}
+        loading={loading}
+        error={error}
+        nextAction={nextAction}
+        empty={PAGE_PLAIN_COPY.deployments.bundlesEmptyState}
+      >
         {(rows) => (
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
             {rows.map((b) => (
@@ -197,7 +204,7 @@ function Bundles() {
   );
 }
 
-function CiRuns({ workspaceMode }: { workspaceMode: boolean }) {
+function CiRuns() {
   const params = useCatalogParams();
   const { data, loading, error, asOf, refreshing, warming } = useSwrAnalyticsQuery('ci_runs', params);
   return (
@@ -220,11 +227,7 @@ function CiRuns({ workspaceMode }: { workspaceMode: boolean }) {
         loading={loading}
         warming={warming}
         error={error}
-        empty={
-          workspaceMode
-            ? 'No GitHub Actions CI runs recorded — this environment deploys in workspace mode via cap-deploy (shown above).'
-            : 'No CI run recorded yet.'
-        }
+        empty={PAGE_PLAIN_COPY.deployments.emptyState}
       >
         {(rows) => (
           <Table>
@@ -269,13 +272,12 @@ export function DeploymentsPage() {
   const ws = useJson<WorkspaceStatusResponse>('/api/cc/workspace-status');
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Deployments"
-        description="Live workspace install record, bundle deployment state in the kit folder, and recent CI plan and deploy runs."
-      />
+      <div data-tour="deployments">
+        <PageHeader title={PAGE_PLAIN_COPY.deployments.title} description={PAGE_PLAIN_COPY.deployments.subtitle} />
+      </div>
       <WorkspaceInstall ws={ws} />
       <Bundles />
-      <CiRuns workspaceMode={ws.data?.mode === 'workspace'} />
+      <CiRuns />
     </div>
   );
 }

@@ -225,6 +225,7 @@ export interface FleetPagePlainCopy extends PagePlainCopyEntry {
 export interface ModelsPagePlainCopy extends PagePlainCopyEntry {
   servicesSubtitle: string;
   servicesEmptyState: string;
+  servicesErrorHint: string;
   usageEmptyState: string;
 }
 
@@ -240,6 +241,8 @@ export interface BenchmarksPagePlainCopy extends PagePlainCopyEntry {
 }
 
 export interface ChangesPagePlainCopy extends PagePlainCopyEntry {
+  timelineSubtitle: string;
+  timelineNote: string;
   secretsSubtitle: string;
   secretsEmptyState: string;
 }
@@ -350,6 +353,8 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       'Routing, per-user rate limits, fallback models, and which users or groups hold permission to call each gateway model service.',
     servicesEmptyState:
       'No gateway model services are visible yet. Check Deployments to confirm the workspace install completed and granted read access to this app.',
+    servicesErrorHint:
+      'Check Deployments to confirm the workspace install completed and granted read access to this app.',
     usageEmptyState:
       'No model service was called in the last 7 days. Token and request counts appear after developers start using `ug`.',
   },
@@ -383,6 +388,10 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
       'Chronological history of installs, applied change sets, human approvals, published settings, and recorded service-principal secret expiration dates.',
     emptyState:
       'Nothing recorded yet. Approvals, applied change sets, and recorded credential expiration dates appear here as you manage the kit.',
+    timelineSubtitle:
+      'Installs, applied change sets, human approvals, recorded credential expiration dates, and the latest published developer settings.',
+    timelineNote:
+      'Direct workspace permission or settings edits made outside change sets do not appear in this timeline.',
     secretsSubtitle:
       'Every recorded expiration date for the kit software identities (service principals). Watch the newest entry per identity and rotate credentials before they expire.',
     secretsEmptyState:
@@ -544,6 +553,72 @@ export const FIRST_TIMER_STARTER_PROMPTS = [
   'What can I do here?',
   'What should I do first?',
 ] as const;
+
+export const OPERATIONAL_STARTER_PROMPTS = [
+  'Check kit install status and recent approvals',
+  'Summarize recent Harbor eval runs and any gate regressions',
+  'Check gateway health and upcoming secret expiries',
+] as const;
+
+export const ASSISTANT_EMPTY_STATE_LEAD =
+  'Ask what any page or verdict means in plain words, check setup and gateway health, or ask to draft a proposed change set for human review.';
+
+export const TOUR_UI_COPY = {
+  welcomeBadge: 'Welcome to the Command Center',
+  welcomeTitle: 'Govern coding agents in one place',
+  welcomeSubtitle:
+    'Review what the kit gives your workspace, or take a short 8-stop guided tour of each Command Center surface.',
+  startTourButton: 'Start the tour',
+  skipWelcomeButton: 'Skip for now',
+  skipButton: 'Skip',
+  backButton: 'Back',
+  nextButton: 'Next',
+  finishButton: 'Done',
+  closeAriaLabel: 'Close tour',
+  whatItShowsLabel: 'What it shows',
+  whyItMattersLabel: 'Why it matters',
+  oneThingToDoLabel: 'One thing to try',
+  emptyMeansLabel: 'On a new install',
+} as const;
+
+export const GETTING_STARTED_UI_COPY = {
+  title: 'Getting Started',
+  subtitle:
+    'Work through initial setup in order. Completed steps collapse automatically, and you can re-check setup anytime from the Help (?) menu.',
+  source: 'Workspace install record and kit tables, read as you',
+  dismissButton: 'Dismiss checklist',
+  recheckButton: 'Re-check',
+  allDoneNote: 'All 7 initial setup steps are complete.',
+  uncheckedBadge: 'Not verified yet',
+} as const;
+
+export function formatChecklistProgress(completedCount: number, totalCount: number): string {
+  return `${completedCount} of ${totalCount} complete`;
+}
+
+export function formatCompletedToggle(completedCount: number): string {
+  return `Completed (${completedCount})`;
+}
+
+export function formatTourStepIndicator(stepNumber: number, totalSteps: number): string {
+  return `${stepNumber} / ${totalSteps}`;
+}
+
+export const HELP_MENU_UI_COPY = {
+  buttonAriaLabel: 'Help and tour menu',
+  buttonTitle: 'Help, tour, and glossary',
+  menuLabel: 'Help & onboarding',
+  replayTourLabel: 'Replay tour',
+  replayTourSub: 'Re-open the welcome cards and 8-stop walkthrough',
+  recheckSetupLabel: 'Re-check setup',
+  recheckSetupSub: 'Refresh the 7-step Getting Started checklist',
+  glossaryLabel: 'Glossary',
+  glossarySub: 'Plain-language definitions of kit terms',
+  glossaryDialogTitle: 'Plain-language glossary',
+  glossaryDialogSubtitle: 'Quick definitions of terms used across the Command Center and setup guides.',
+  glossaryWherePrefix: 'Where you meet it:',
+  glossaryCloseButton: 'Close glossary',
+} as const;
 
 export type GettingStartedItemId =
   | 'install_healthy'

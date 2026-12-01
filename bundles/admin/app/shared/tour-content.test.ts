@@ -1,12 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ASSISTANT_EMPTY_STATE_LEAD,
   FIRST_TIMER_STARTER_PROMPTS,
   GETTING_STARTED_ITEMS_META,
+  GETTING_STARTED_UI_COPY,
   GLOSSARY_TERMS,
+  HELP_MENU_UI_COPY,
+  OPERATIONAL_STARTER_PROMPTS,
   PAGE_PLAIN_COPY,
   TOUR_STOPS,
+  TOUR_UI_COPY,
   WELCOME_CARDS,
   buildTourGuidePromptSection,
+  formatChecklistProgress,
+  formatCompletedToggle,
+  formatTourStepIndicator,
 } from './tour-content';
 
 export function stripInlineCodeSpans(input: string): string {
@@ -171,6 +179,18 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
     FIRST_TIMER_STARTER_PROMPTS.forEach((prompt, idx) => {
       entries.push({ path: `FIRST_TIMER_STARTER_PROMPTS[${idx}]`, value: prompt });
     });
+
+    OPERATIONAL_STARTER_PROMPTS.forEach((prompt, idx) => {
+      entries.push({ path: `OPERATIONAL_STARTER_PROMPTS[${idx}]`, value: prompt });
+    });
+
+    entries.push({ path: 'ASSISTANT_EMPTY_STATE_LEAD', value: ASSISTANT_EMPTY_STATE_LEAD });
+    collectStringLeaves(TOUR_UI_COPY, 'TOUR_UI_COPY', entries);
+    collectStringLeaves(GETTING_STARTED_UI_COPY, 'GETTING_STARTED_UI_COPY', entries);
+    collectStringLeaves(HELP_MENU_UI_COPY, 'HELP_MENU_UI_COPY', entries);
+    entries.push({ path: 'formatChecklistProgress(3, 7)', value: formatChecklistProgress(3, 7) });
+    entries.push({ path: 'formatCompletedToggle(3)', value: formatCompletedToggle(3) });
+    entries.push({ path: 'formatTourStepIndicator(1, 8)', value: formatTourStepIndicator(1, 8) });
 
     entries.push({ path: 'buildTourGuidePromptSection()', value: buildTourGuidePromptSection() });
 

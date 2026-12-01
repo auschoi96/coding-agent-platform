@@ -7,6 +7,7 @@ import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type { ConfigView, WorkspaceStatusResponse } from '@/lib/types';
 import { ago, count, expiryTone, sha, utc } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 interface Change {
   at: string;
@@ -75,8 +76,8 @@ function Timeline() {
   return (
     <Panel
       title="What changed, newest first"
-      description="Deploys, workspace applies, change approvals, secrets recorded at mint, and the last config publish"
-      source="cap_obs.ci_runs, cap_obs.change_approvals_v1, install.json, cap_obs.secret_expiry, and the coding-agent config API. Config and grant edits aren't in the audit log (gap 29)."
+      description={`${PAGE_PLAIN_COPY.changes.timelineSubtitle} ${PAGE_PLAIN_COPY.changes.timelineNote}`}
+      source="cap_obs.ci_runs, cap_obs.change_approvals_v1, install.json, cap_obs.secret_expiry, and the coding-agent config API"
       asOf={asOf}
       refreshing={refreshing}
       flush
@@ -95,7 +96,7 @@ function Timeline() {
         loading={loading && ws.loading}
         warming={warming}
         error={error}
-        empty="Nothing recorded yet."
+        empty={PAGE_PLAIN_COPY.changes.emptyState}
       >
         {(items) => (
           <Table>
@@ -149,7 +150,7 @@ function Secrets() {
   return (
     <Panel
       title="Every recorded service-principal secret"
-      description="The table can't tell whether an older secret was deleted; the newest per principal is the one to watch"
+      description={PAGE_PLAIN_COPY.changes.secretsSubtitle}
       source="cap_obs.secret_expiry (IDs and expiry only, never a secret value)"
       asOf={asOf}
       refreshing={refreshing}
@@ -160,7 +161,7 @@ function Secrets() {
         loading={loading}
         warming={warming}
         error={error}
-        empty="No secret recorded yet (quickstart section 9)."
+        empty={PAGE_PLAIN_COPY.changes.secretsEmptyState}
       >
         {(rows) => (
           <Table>
@@ -208,10 +209,7 @@ function Secrets() {
 export function ChangesPage() {
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Changes"
-        description="Audit timeline of deploys, workspace applies, approvals, config publishes, and every recorded service-principal secret."
-      />
+      <PageHeader title={PAGE_PLAIN_COPY.changes.title} description={PAGE_PLAIN_COPY.changes.subtitle} />
       <Timeline />
       <Secrets />
     </div>

@@ -35,6 +35,7 @@ import {
   SwrBadge,
 } from '@/components/ui';
 import type { DraftStartResponse } from '../../../shared/draft-types';
+import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 import { NO_PARAMS, useCatalogParams, useKit, workspaceLink } from '@/lib/kit';
 import { useSwrAnalyticsQuery, useSwrReviewQueue } from '@/lib/swr-query';
 import { cn } from '@/lib/utils';
@@ -72,7 +73,7 @@ function JobRuns() {
         loading={loading}
         warming={warming}
         error={error}
-        empty="No kit Job ran in the last 7 days."
+        empty={PAGE_PLAIN_COPY.evals.jobsEmptyState}
         hint="Reading Job runs needs SELECT on system.lakeflow (docs/prerequisites.md)."
       >
         {(rows) => (
@@ -415,23 +416,25 @@ export function EvalsPage() {
 
   return (
     <div className="space-y-5">
-      <PageHeader
-        title="Evaluations"
-        description="Gate verdicts, integrity scans, review queue, change quality, and kit Job runs."
-        actions={
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Badge variant="outline" className="cursor-help gap-1.5 py-1 px-2.5 text-xs">
-                <HelpCircle className="size-3.5" />
-                Verdict legend
-              </Badge>
-            </TooltipTrigger>
-            <TooltipContent side="bottom" align="end" className="max-w-sm text-xs">
-              {VERDICT_LEGEND}
-            </TooltipContent>
-          </Tooltip>
-        }
-      />
+      <div data-tour="evals">
+        <PageHeader
+          title={PAGE_PLAIN_COPY.evals.title}
+          description={PAGE_PLAIN_COPY.evals.subtitle}
+          actions={
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Badge variant="outline" className="cursor-help gap-1.5 py-1 px-2.5 text-xs">
+                  <HelpCircle className="size-3.5" />
+                  Verdict legend
+                </Badge>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" align="end" className="max-w-sm text-xs">
+                {VERDICT_LEGEND}
+              </TooltipContent>
+            </Tooltip>
+          }
+        />
+      </div>
 
       <Integrity />
 
@@ -602,7 +605,7 @@ export function EvalsPage() {
         <TabsContent value="gate" className="mt-0">
           <Panel
             title="Gate verdicts, latest 25 runs"
-            description={`Advisory; each run against its baseline: the runs named for it, else the release's accepted runs, else the last 3 unflagged runs in its slot. Multi-arm comparisons are grouped together. ${VERDICT_LEGEND}`}
+            description={`${PAGE_PLAIN_COPY.evals.baselineExplainer} ${VERDICT_LEGEND}`}
             source="cap_evals.harbor_gate_results (latest row per run)"
             asOf={gate.asOf}
             refreshing={gate.refreshing}
@@ -613,7 +616,7 @@ export function EvalsPage() {
               loading={gate.loading}
               warming={gate.warming}
               error={gate.error}
-              empty="No eval run has been gated yet."
+              empty={PAGE_PLAIN_COPY.evals.emptyState}
             >
               {(rows) => (
                 <Table>
