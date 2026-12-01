@@ -489,6 +489,56 @@ add_policy() {  # add_policy <staged file> <installed path>
     else P_FOREIGN="$P_FOREIGN|$2"; P_CHANGED="$P_CHANGED|$2"; fi
   else P_CHANGED="$P_CHANGED|$2"; fi
 }
+verify_codex_requirements() {
+  local f="$1" label="$2"
+  if [ ! -s "$f" ] || ! grep -q '[^[:space:]]' "$f"; then
+    die "refusing empty Codex requirements.toml from $label"
+  fi
+  if ! awk '
+    BEGIN { in_top=1; in_fb=0; sb=0; sb_danger=0; ap=0; hk=0; hk_true=0; fb_hdr=0; fb_en=0; fb_en_false=0; bad=0 }
+    { sub(/\r$/, "") }
+    /"""/ || /\047\047\047/ { bad=1; next }
+    { sub(/^[[:space:]]+/, "") }
+    /^#/ || /^$/ { next }
+    /danger-full-access/ { sb_danger=1 }
+    /^\[/ {
+      in_top=0
+      if ($0 ~ /^\[feedback\][[:space:]]*(#.*)?$/) {
+        fb_hdr++
+        in_fb=1
+      } else {
+        if ($0 ~ /^\[feedback\./) { bad=1 }
+        in_fb=0
+      }
+      next
+    }
+    /^feedback\./ { bad=1 }
+    in_top {
+      if ($0 ~ /^allowed_sandbox_modes[[:space:]]*=/) {
+        sb++
+      } else if ($0 ~ /^allowed_approval_policies[[:space:]]*=/) {
+        ap++
+      } else if ($0 ~ /^allow_managed_hooks_only[[:space:]]*=/) {
+        hk++
+        if ($0 ~ /^allow_managed_hooks_only[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$/) { hk_true++ }
+      }
+      next
+    }
+    in_fb {
+      if ($0 ~ /^enabled[[:space:]]*=/) {
+        fb_en++
+        if ($0 ~ /^enabled[[:space:]]*=[[:space:]]*false([[:space:]]*(#.*)?)?$/) { fb_en_false++ }
+      }
+    }
+    END {
+      if (bad || sb != 1 || sb_danger || ap != 1 || hk != 1 || hk_true != 1 || fb_hdr != 1 || fb_en != 1 || fb_en_false != 1) {
+        exit 1
+      }
+    }
+  ' "$f"; then
+    die "refusing Codex requirements.toml from $label: invalid or missing required top-level invariants (allowed_sandbox_modes without danger-full-access, allowed_approval_policies, allow_managed_hooks_only = true) or [feedback] enabled = false"
+  fi
+}
 plan_policies() {
   P_WANTED="" P_CHANGED="" P_ADOPT="" P_STALE="" P_FOREIGN="" P_NEED="" P_DIGEST="" P_UGFILE="" UGFILE_OTHER="" UG_NOTE="" ROOT_ONLY=0
   rec_load
@@ -510,7 +560,16 @@ plan_policies() {
     done
     fetch "policies/codex/$ENV_NAME/managed_config.toml" "$STAGE/codex/managed_config.toml"
     fetch "policies/codex/$ENV_NAME/model-catalog.json" "$STAGE/codex/model-catalog.json"
-    fetch policies/codex/standard/requirements.toml "$STAGE/codex/requirements.toml"
+    local req_src="policies/codex/$ENV_NAME/requirements.toml"
+    if "${DB[@]}" fs cat "dbfs:$VOLUME/$req_src" > "$STAGE/codex/requirements.toml" 2>"$STAGE/err"; then
+      :
+    elif grep -q -E 'RESOURCE_DOES_NOT_EXIST|[Nn]o such file or directory|(^|[^0-9A-Za-z])404([^0-9A-Za-z]|$)|NOT_FOUND' "$STAGE/err"; then
+      req_src="policies/codex/standard/requirements.toml"
+      fetch "$req_src" "$STAGE/codex/requirements.toml"
+    else
+      fetch "$req_src" "$STAGE/codex/requirements.toml"
+    fi
+    verify_codex_requirements "$STAGE/codex/requirements.toml" "$req_src"
     local f
     for f in "$STAGE"/claude/*; do [ -e "$f" ] || continue; add_policy "$f" "$CLAUDE_DIR/$(basename "$f")"; done
     for f in "$STAGE"/codex/*; do [ -e "$f" ] || continue; add_policy "$f" "/etc/codex/$(basename "$f")"; done

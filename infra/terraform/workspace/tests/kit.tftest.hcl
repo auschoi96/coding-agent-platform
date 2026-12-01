@@ -57,6 +57,10 @@ run "minimal_file_plans_with_the_old_defaults" {
     condition     = databricks_grant.benchmark_sessions_approvers.principal == local.approvers_group && databricks_grant.benchmark_sessions_approvers.privileges == toset(["WRITE_VOLUME"]) && databricks_grant.benchmark_examples_approvers.principal == local.approvers_group && databricks_grant.benchmark_examples_approvers.privileges == toset(["SELECT"]) && length(databricks_grant.approvers_evals) == 1
     error_message = "local.approvers_group gets WRITE_VOLUME only on benchmark_sessions (never READ_VOLUME), plus USE_SCHEMA on cap_evals and SELECT on benchmark_examples."
   }
+  assert {
+    condition     = contains(keys(databricks_file.clients), "policies/codex/dev/requirements.toml") && !contains(keys(local.trial_published), "policies/codex/dev/requirements.toml")
+    error_message = "Per-environment Codex requirements.toml is published in databricks_file.clients without entering trial_published / change_manifest."
+  }
 }
 
 run "full_file_plans_with_its_values" {

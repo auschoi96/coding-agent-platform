@@ -1,0 +1,36 @@
+{
+  "default_agent": "CODING_AGENT_CLAUDE_CODE",
+  "enabled_agents": [
+    {
+      "agent": "CODING_AGENT_CLAUDE_CODE",
+      "config": {
+        "models": {
+          "model_services": [
+            "cat.cap_gateway.coding_default",
+            "cat.cap_gateway.coding_fast"
+          ]
+        },
+        "default_models": {
+          "default_model": "cat.cap_gateway.coding_default",
+          "default_haiku_model": "cat.cap_gateway.coding_fast"
+        }
+      }
+    },
+    {
+      "agent": "CODING_AGENT_CODEX",
+      "config": {
+        "models": {
+          "model_services": [
+            "cat.cap_gateway.coding_codex"
+          ]
+        },
+        "default_models": {
+          "default_model": "cat.cap_gateway.coding_codex"
+        }
+      }
+    }
+  ],
+  "mcp_servers": {
+    "names": []
+  }
+}
