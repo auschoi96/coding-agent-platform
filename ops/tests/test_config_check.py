@@ -29,6 +29,10 @@ def _run_model_step(tmp_path: Path, *, kill_switch: list[str] | None = None, add
         pytest.skip("yq and jq are required to execute config-check's model step")
     shutil.copytree(REPO / "bundles/core", tmp_path / "bundles/core")
     shutil.copytree(REPO / "config/dev", tmp_path / "config/dev")
+    (tmp_path / "ops/cap_kit_ops").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO / "ops/cap_kit_ops/coding_agent_config.py", tmp_path / "ops/cap_kit_ops/coding_agent_config.py")
+    (tmp_path / "policies/codex/standard").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(REPO / "policies/codex/standard/requirements.toml", tmp_path / "policies/codex/standard/requirements.toml")
     if kill_switch is not None:
         (tmp_path / "config/dev/kill-switch.json").write_text(json.dumps({"killed_model_services": kill_switch}) + "\n")
     if add_dev_model is not None:

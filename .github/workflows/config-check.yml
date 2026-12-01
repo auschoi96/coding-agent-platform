@@ -98,50 +98,21 @@ jobs:
       # for that target, and gets Terraform's EXECUTE grants (the kit's three, or terraform.extra_model_services in config/<env>/kit.yaml); every
       # extra service exists; the kill switch names only org services Terraform grants on (including admin-only cap_assistant), so a typo can't
       # kill nothing; and the Codex catalog lists exactly Codex's models. Direct system.ai entries are skipped: the kit neither creates nor grants
-      # them. Uses jq, yq (v4) and perl, which GitHub's ubuntu-latest image has.
+      # them. Structural, org-service, kill-switch, skills/, requirements.toml, and default_models rules live in ops/cap_kit_ops/coding_agent_config.py.
       - name: Model services exist, get grants, and match the Codex catalog
         shell: bash
         run: |
+          python3 ops/cap_kit_ops/coding_agent_config.py --repo . || exit 1
           status=0
           fail() { echo "::error file=$1::$2"; status=1; }
-          kit="coding_default coding_fast coding_codex"
-          admin_only="cap_assistant"
           for cfg in config/*/coding-agent-config.json; do
             env=$(basename "$(dirname "$cfg")")
-            kitfile="config/$env/kit.yaml"
-            if [ ! -f "$kitfile" ]; then fail "$cfg" "$env: no $kitfile, so nothing grants EXECUTE on its services"; continue; fi
-            # kit.yaml quotes every string (kit.tf refuses an unquoted one), so yq and Terraform read the same values.
-            catalog=$(yq -r '.catalog' "$kitfile")
-            extra=$(yq -r '.terraform.extra_model_services[]?' "$kitfile")
-            granted=" $kit $(echo $extra) "
-            killable=" $kit $admin_only $(echo $extra) "
-            defined=$(for f in bundles/core/databricks.yml bundles/core/resources/*.yml; do
-              E="$env" yq -r '((.resources.model_services // {}), (.targets[env(E)].resources.model_services // {})) | to_entries | .[] | (.value.model_service_id // .key)' "$f"
-            done | sort -u)
-            for svc in $(jq -r '[(.enabled_agents[].config | (.models.model_services[]?, (.default_models // {} | .[]))), (.smart_defaults.tiers[]?.recommended_model // empty)] | unique | .[]' "$cfg"); do
-              case "$svc" in *.cap_gateway.*) ;; *) continue ;; esac
-              [ "${svc%%.cap_gateway.*}" = "$catalog" ] || fail "$cfg" "$env: $svc isn't in this environment's catalog $catalog ($kitfile)"
-              short=${svc##*.}
-              grep -qxF "$short" <<< "$defined" || fail "$cfg" "$env: $svc isn't a model service bundles/core creates for target $env"
-              case "$granted" in *" $short "*) ;; *) fail "$cfg" "$env: $svc gets no EXECUTE grants: add \"$short\" to terraform.extra_model_services in $kitfile" ;; esac
-            done
-            for short in $extra; do
-              grep -qxF "$short" <<< "$defined" || fail "$kitfile" "$env: terraform.extra_model_services lists $short, which bundles/core doesn't create for target $env"
-            done
-            for short in $admin_only; do
-              grep -qxF "$short" <<< "$defined" || fail "$kitfile" "$env: $short isn't a model service bundles/core creates for target $env"
-            done
-            ks="config/$env/kill-switch.json"
-            for short in $(jq -r '.killed_model_services[]?' "$ks" 2>/dev/null); do
-              case "$killable" in *" $short "*) ;; *) fail "$ks" "$env: the kill switch lists $short, which isn't one of this environment's org services, so it kills nothing" ;; esac
-            done
             cat_file="$RENDERED/policies/codex/$env/model-catalog.json"
             if [ -f "$cat_file" ] && jq -e 'any(.enabled_agents[]; .agent == "CODING_AGENT_CODEX" and (.config.models.model_services | type) == "array")' "$cfg" > /dev/null; then
               want=$(jq -c '[.enabled_agents[] | select(.agent == "CODING_AGENT_CODEX") | .config.models.model_services[]] | sort' "$cfg")
               have=$(jq -c '[.models[]?.slug] | sort' "$cat_file")
               [ "$have" = "$want" ] || fail "$cat_file" "$env: the Codex catalog's models $have differ from Codex's model_services in $cfg $want"
             fi
-            echo "$env: checked $(wc -w <<< "$granted" | tr -d ' ') org services against bundles/core, $kitfile and the kill switch"
           done
           exit $status
       # Admin skills live in .agents/skills (Codex and others); Claude Code reads .claude/skills, where each has a short entry point that
@@ -191,16 +162,7 @@ jobs:
             for name in $(sed -n 's/^\[mcp_servers\.\([^].]*\)\.identity\]$/\1/p' policies/codex/standard/requirements.toml); do
               case " $wanted " in *" $name "*) ;; *) echo "::warning file=policies/codex/standard/requirements.toml::$env: $name is still allowed in policies/codex/standard/requirements.toml but not in $cfg — MDM machines still allow this removed server until the package is rebuilt from policies/codex/$env/requirements.toml" ;; esac
             done
-            for fqn in $(jq -r '.skills.names[]?' "$cfg"); do
-              id=${fqn##*.}
-              if [[ $id =~ ^(.+)-v([0-9]+)$ ]]; then
-                dir="skills/${BASH_REMATCH[1]}/v${BASH_REMATCH[2]}/${BASH_REMATCH[1]}/SKILL.md"
-                [ -f "$dir" ] || fail "$cfg" "$env: skill $fqn has no $dir"
-              else
-                fail "$cfg" "$env: skill $fqn isn't named <name>-v<N> (skills/README.md)"
-              fi
-            done
-            echo "$env: checked $(jq -r '[.mcp_servers.names[]?] | length' "$cfg") MCP servers and $(jq -r '[.skills.names[]?] | length' "$cfg") skills"
+            echo "$env: checked $(jq -r '[.mcp_servers.names[]?] | length' "$cfg") MCP servers against rendered allowlists"
           done
           exit $status
       - name: Model lists and defaults agree with the routing drop-in
@@ -211,9 +173,6 @@ jobs:
           fail() { echo "::error file=$1::$2"; status=1; }
           for cfg in config/*/coding-agent-config.json; do
             env=$(basename "$(dirname "$cfg")")
-            bad=$(jq -r '.enabled_agents[] | select(.config.models.model_services) | .agent as $a | .config.models.model_services as $l
-              | (.config.default_models // {}) | to_entries[] | select(.value as $v | ($l | index($v)) == null) | "\($a) \(.key)=\(.value)"' "$cfg")
-            [ -z "$bad" ] || fail "$cfg" "$env: defaults not in the agent's model_services: $bad"
             drop="$RENDERED/policies/claude/$env/managed-settings.d/50-cap-gateway.json"
             [ -f "$drop" ] || continue
             # Only a static list can be compared; a unity_catalog_location or model_provider_service is resolved per developer.
