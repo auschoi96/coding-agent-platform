@@ -26,11 +26,12 @@ const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
   'promote_baseline',
   'edit_inputs',
   'set_harness_models',
+  'edit_coding_agent_config',
 ]);
 const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['set', 'delete', 'add_unique', 'remove']);
 
 function isInputEditAction(action: AssistantDraftAction): boolean {
-  return action === 'edit_inputs' || action === 'set_harness_models';
+  return action === 'edit_inputs' || action === 'set_harness_models' || action === 'edit_coding_agent_config';
 }
 
 export interface SignDraftProposalInput {
@@ -41,6 +42,8 @@ export interface SignDraftProposalInput {
   changeId: string;
   summary: string;
   touchesAccess: boolean;
+  isSafetyControl?: boolean;
+  warnings?: string[];
   params: Record<string, unknown>;
   editsJson?: string;
   installedDigest?: string;
@@ -57,6 +60,8 @@ export interface VerifiedDraftProposal {
   changeId: string;
   summary: string;
   touchesAccess: boolean;
+  isSafetyControl?: boolean;
+  warnings?: string[];
   params: Record<string, unknown>;
   editsJson?: string;
   installedDigest?: string;
@@ -89,6 +94,8 @@ interface SignedPayload {
   changeId: string;
   summary: string;
   touchesAccess: boolean;
+  isSafetyControl?: boolean;
+  warnings?: string[];
   params: Record<string, unknown>;
   editsJson?: string;
   installedDigest?: string;
@@ -177,6 +184,18 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     if (typeof raw.kitYamlHasComments !== 'boolean') return null;
     kitYamlHasComments = raw.kitYamlHasComments;
   }
+  let isSafetyControl: boolean | undefined;
+  if (raw.isSafetyControl !== undefined) {
+    if (typeof raw.isSafetyControl !== 'boolean') return null;
+    isSafetyControl = raw.isSafetyControl;
+  }
+  let warnings: string[] | undefined;
+  if (raw.warnings !== undefined) {
+    if (!Array.isArray(raw.warnings) || !raw.warnings.every((w) => typeof w === 'string' && w.trim().length > 0)) {
+      return null;
+    }
+    warnings = raw.warnings;
+  }
 
   if (isInputEditAction(action)) {
     if (!editsJson || !installedDigest || !baseRelease || !diffLines || diffLines.length === 0) {
@@ -197,6 +216,8 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     changeId: raw.changeId,
     summary: raw.summary,
     touchesAccess: raw.touchesAccess,
+    ...(isSafetyControl !== undefined ? { isSafetyControl } : {}),
+    ...(warnings !== undefined ? { warnings } : {}),
     params: raw.params,
     ...(editsJson !== undefined ? { editsJson } : {}),
     ...(installedDigest !== undefined ? { installedDigest } : {}),
@@ -248,6 +269,7 @@ export class DraftConfirmStore {
     }
 
     const expiresAt = new Date(this.now() + this.ttlMs).toISOString();
+    const warnings = input.warnings?.filter((w) => typeof w === 'string' && w.trim().length > 0);
     const payload: SignedPayload = {
       v: 1,
       nonce: randomBytes(16).toString('hex'),
@@ -258,6 +280,8 @@ export class DraftConfirmStore {
       changeId: input.changeId,
       summary: input.summary,
       touchesAccess: input.touchesAccess,
+      ...(input.isSafetyControl !== undefined ? { isSafetyControl: input.isSafetyControl } : {}),
+      ...(warnings && warnings.length > 0 ? { warnings } : {}),
       params: input.params,
       ...(input.editsJson !== undefined ? { editsJson: input.editsJson } : {}),
       ...(input.installedDigest !== undefined ? { installedDigest: input.installedDigest } : {}),
@@ -275,6 +299,8 @@ export class DraftConfirmStore {
       changeId: input.changeId,
       summary: input.summary,
       touchesAccess: input.touchesAccess,
+      ...(input.isSafetyControl !== undefined ? { isSafetyControl: input.isSafetyControl } : {}),
+      ...(warnings && warnings.length > 0 ? { warnings } : {}),
       params: input.params,
       ...(input.diffLines !== undefined ? { diffLines: input.diffLines } : {}),
       ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
@@ -363,6 +389,8 @@ export class DraftConfirmStore {
         changeId: payload.changeId,
         summary: payload.summary,
         touchesAccess: payload.touchesAccess,
+        ...(payload.isSafetyControl !== undefined ? { isSafetyControl: payload.isSafetyControl } : {}),
+        ...(payload.warnings !== undefined ? { warnings: payload.warnings } : {}),
         params: payload.params,
         ...(payload.editsJson !== undefined ? { editsJson: payload.editsJson } : {}),
         ...(payload.installedDigest !== undefined ? { installedDigest: payload.installedDigest } : {}),

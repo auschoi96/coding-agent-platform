@@ -9,7 +9,7 @@ import {
   TableHeader,
   TableRow,
 } from '@databricks/appkit-ui/react';
-import { Code2, Cpu, Pencil, Power, Terminal, Users } from 'lucide-react';
+import { Code2, Cpu, Pencil, Plus, Power, Settings2, ShieldAlert, Terminal, Users } from 'lucide-react';
 import { QuickEditDraftDialog, type QuickEditInitialState } from '@/components/QuickEditDraftDialog';
 import { DataState, Failed, Loading, Nothing, PageHeader, Panel } from '@/components/ui';
 import { useCatalogParams, useJson } from '@/lib/kit';
@@ -33,6 +33,36 @@ function PublishedLists({ onOpenQuickEdit }: { onOpenQuickEdit: (init: QuickEdit
       source={`coding-agent config API, as you${data?.updateTime ? ` (published ${utc(data.updateTime)})` : ''}`}
       icon={<Cpu />}
       iconTone="primary"
+      action={
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button type="button" variant="outline" size="sm" onClick={() => onOpenQuickEdit({ kind: 'set_harnesses' })}>
+            <Cpu className="size-3.5 mr-1.5" />
+            Edit harnesses
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => onOpenQuickEdit({ kind: 'set_harness_settings' })}
+          >
+            <Settings2 className="size-3.5 mr-1.5" />
+            Edit harness settings
+          </Button>
+          <Button type="button" variant="outline" size="sm" onClick={() => onOpenQuickEdit({ kind: 'add_mcp_server' })}>
+            <Plus className="size-3.5 mr-1.5" />
+            Add MCP server
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            size="sm"
+            onClick={() => onOpenQuickEdit({ kind: 'remove_mcp_server' })}
+          >
+            <ShieldAlert className="size-3.5 mr-1.5" />
+            Kill MCP server
+          </Button>
+        </div>
+      }
     >
       {error ? (
         <Failed error={error} />

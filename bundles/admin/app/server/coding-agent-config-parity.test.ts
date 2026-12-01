@@ -1,0 +1,82 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import {
+  ADMIN_ONLY_MODEL_SERVICES,
+  ALLOWED_CODING_AGENTS,
+  ALLOWED_HARNESS_CONFIG_KEYS,
+  CODING_AGENT_UPDATE_MASK_KEYS,
+  EDIT_CODING_AGENT_CONFIG_OPS,
+  HARNESS_SETTING_KEYS,
+  KIT_DEFAULT_MODEL_SERVICES,
+} from './input-edits';
+
+const REPO_ROOT = resolve(__dirname, '..', '..', '..', '..');
+const PY_CAC_PATH = resolve(REPO_ROOT, 'ops', 'cap_kit_ops', 'coding_agent_config.py');
+const PY_DRAFT_CHANGE_PATH = resolve(REPO_ROOT, 'evals', 'harbor', 'cap_harbor', 'draft_change.py');
+
+function extractPythonFrozenset(source: string, name: string): Set<string> {
+  const re = new RegExp(`${name}[^=]*=\\s*frozenset\\(\\{([\\s\\S]*?)\\}\\)`, 'm');
+  const m = re.exec(source);
+  if (!m) {
+    throw new Error(`Could not find frozenset ${name} in Python source`);
+  }
+  const items = [...m[1].matchAll(/["']([^"']+)["']/g)].map((x) => x[1]);
+  if (items.length === 0) {
+    throw new Error(`Extracted 0 items for ${name}`);
+  }
+  return new Set(items);
+}
+
+function extractEditCodingAgentConfigOpsFromDraftChange(source: string): Set<string> {
+  const fnMatch = /def _apply_coding_agent_config_op\([\s\S]*?\n\ndef _run_edit_coding_agent_config/m.exec(source);
+  if (!fnMatch) {
+    throw new Error('Could not find _apply_coding_agent_config_op in draft_change.py');
+  }
+  const ops = [...fnMatch[0].matchAll(/if op == "([a-z0-9_]+)"/g)].map((m) => m[1]);
+  if (ops.length === 0) {
+    throw new Error('Extracted 0 ops from _apply_coding_agent_config_op');
+  }
+  return new Set(ops);
+}
+
+describe('Python-to-TS source parity for coding-agent-config & draft_change.py', () => {
+  const pyCacSource = readFileSync(PY_CAC_PATH, 'utf8');
+  const pyDraftSource = readFileSync(PY_DRAFT_CHANGE_PATH, 'utf8');
+
+  it('matches CODING_AGENT_UPDATE_MASK_KEYS 100%', () => {
+    const pySet = extractPythonFrozenset(pyCacSource, 'CODING_AGENT_UPDATE_MASK_KEYS');
+    expect(new Set(CODING_AGENT_UPDATE_MASK_KEYS)).toEqual(pySet);
+  });
+
+  it('matches ALLOWED_CODING_AGENTS 100%', () => {
+    const pySet = extractPythonFrozenset(pyCacSource, 'ALLOWED_CODING_AGENTS');
+    expect(new Set(ALLOWED_CODING_AGENTS)).toEqual(pySet);
+  });
+
+  it('matches ALLOWED_HARNESS_CONFIG_KEYS 100%', () => {
+    const pySet = extractPythonFrozenset(pyCacSource, 'ALLOWED_HARNESS_CONFIG_KEYS');
+    expect(new Set(ALLOWED_HARNESS_CONFIG_KEYS)).toEqual(pySet);
+  });
+
+  it('matches KIT_DEFAULT_MODEL_SERVICES 100%', () => {
+    const pySet = extractPythonFrozenset(pyCacSource, 'KIT_DEFAULT_MODEL_SERVICES');
+    expect(new Set(KIT_DEFAULT_MODEL_SERVICES)).toEqual(pySet);
+  });
+
+  it('matches ADMIN_ONLY_MODEL_SERVICES 100%', () => {
+    const pySet = extractPythonFrozenset(pyCacSource, 'ADMIN_ONLY_MODEL_SERVICES');
+    expect(new Set(ADMIN_ONLY_MODEL_SERVICES)).toEqual(pySet);
+  });
+
+  it('matches HARNESS_SETTING_KEYS from draft_change.py 100%', () => {
+    const pySet = extractPythonFrozenset(pyDraftSource, 'HARNESS_SETTING_KEYS');
+    expect(new Set(HARNESS_SETTING_KEYS)).toEqual(pySet);
+  });
+
+  it('matches all 14 edit_coding_agent_config op names in draft_change.py 100%', () => {
+    const pyOps = extractEditCodingAgentConfigOpsFromDraftChange(pyDraftSource);
+    expect(pyOps.size).toBe(14);
+    expect(new Set(EDIT_CODING_AGENT_CONFIG_OPS)).toEqual(pyOps);
+  });
+});

@@ -1049,6 +1049,7 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
                     },
                   },
                 ],
+                mcp_servers: { names: ['system.ai.genie_one_mcp'] },
               }),
             ],
           ]);
@@ -1106,6 +1107,45 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         modelServices: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
         defaultModels: { default_model: 'cap_cat.cap_gateway.coding_fast' },
         note: 'Enable fast model',
+      },
+      propose_draft_set_harnesses: {
+        changeId: 'harnesses-1',
+        enableAgents: ['CODING_AGENT_CODEX'],
+        note: 'Enable codex',
+      },
+      propose_draft_set_harness_settings: {
+        changeId: 'harness-setting-1',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        key: 'tracing',
+        value: { enabled: true },
+        note: 'Enable tracing',
+      },
+      propose_draft_add_mcp_server: {
+        changeId: 'add-mcp-1',
+        fqn: 'system.ai.second_mcp',
+        note: 'Add second MCP',
+      },
+      propose_draft_remove_mcp_server: {
+        changeId: 'kill-mcp-1',
+        fqn: 'system.ai.genie_one_mcp',
+        note: 'Kill genie MCP',
+      },
+      propose_draft_set_skills_config: {
+        changeId: 'skills-1',
+        add: ['cap_cat.cap_skills_stable.my-skill-v1'],
+        note: 'Add skill',
+      },
+      propose_draft_set_smart_defaults: {
+        changeId: 'smart-defaults-1',
+        budgetId: 'budget-1',
+        tiers: [
+          {
+            spending_percentage: 0.8,
+            recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+            recommended_model: 'cap_cat.cap_gateway.coding_default',
+          },
+        ],
+        note: 'Set smart defaults',
       },
     };
 

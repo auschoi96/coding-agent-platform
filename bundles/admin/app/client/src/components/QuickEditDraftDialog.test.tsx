@@ -2,7 +2,13 @@ import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
-import type { PendingDraftProposal } from '../../../shared/assistant-types';
+import {
+  HARNESS_SETTING_UNTESTED_WARNING,
+  HARNESS_TRACING_METASTORE_WARNING,
+  MCP_ADD_MDM_CAVEAT,
+  MCP_ADD_WARNINGS,
+  type PendingDraftProposal,
+} from '../../../shared/assistant-types';
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const passthrough = (tag: 'div' | 'span' | 'button' | 'textarea' | 'input' | 'label') => {
@@ -152,5 +158,83 @@ describe('QuickEditDraftDialog', () => {
     const confirmPayload = buildQuickConfirmPayload('tok.sig');
     expect(confirmPayload).toEqual({ proposalToken: 'tok.sig' });
     expect('editsJson' in confirmPayload).toBe(false);
+
+    const mcpPayload = buildQuickPreviewPayload({
+      kind: 'add_mcp_server',
+      changeId: 'chg-mcp-1',
+      note: '',
+      service: '',
+      addPrincipalsText: '',
+      removePrincipals: [],
+      manualRemoveText: '',
+      agent: '',
+      modelServicesText: '',
+      defaultModelsText: '',
+      mcpFqn: 'system.ai.genie_one_mcp',
+    });
+    expect(mcpPayload).toEqual({
+      kind: 'add_mcp_server',
+      changeId: 'chg-mcp-1',
+      fqn: 'system.ai.genie_one_mcp',
+    });
+    expect('editsJson' in mcpPayload).toBe(false);
+  });
+
+  it('renders RED safety-control card for MCP kill, 3 warnings + dashed form for MCP add, and untested + tracing metastore note', () => {
+    const killProposal: PendingDraftProposal = {
+      proposalToken: 'tok.kill',
+      action: 'edit_coding_agent_config',
+      displayAction: 'remove_mcp_server',
+      changeId: 'chg-kill-mcp-1',
+      summary:
+        "MCP kill: remove system.ai.genie_one_mcp from every developer's agent config in change set 'chg-kill-mcp-1'",
+      touchesAccess: false,
+      isSafetyControl: true,
+      warnings: ["MCP kill: remove system.ai.genie_one_mcp from every developer's agent config."],
+      params: { changeId: 'chg-kill-mcp-1', fqn: 'system.ai.genie_one_mcp' },
+      expiresAt: '2026-12-01T00:00:00Z',
+    };
+    const killHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{ kind: 'remove_mcp_server' }}
+          initialProposal={killProposal}
+        />
+      </MemoryRouter>
+    ).replace(/&#x27;|&#39;/g, "'");
+    expect(killHtml).toContain('data-safety-control="true"');
+    expect(killHtml).toContain('High-priority safety control');
+    expect(killHtml).toContain("MCP kill: remove system.ai.genie_one_mcp from every developer's agent config");
+
+    const addHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{ kind: 'add_mcp_server', mcpFqn: 'system.ai.genie_one_mcp' }}
+        />
+      </MemoryRouter>
+    )
+      .replace(/&#x27;|&#39;/g, "'")
+      .replace(/&amp;/g, '&');
+    for (const w of MCP_ADD_WARNINGS) {
+      expect(addHtml).toContain(w);
+    }
+    expect(addHtml).toContain(MCP_ADD_MDM_CAVEAT);
+    expect(addHtml).toContain('[mcp_servers.system-ai-genie_one_mcp.identity]');
+
+    const settingsHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QuickEditDraftDialog
+          open
+          onOpenChange={vi.fn()}
+          initial={{ kind: 'set_harness_settings', agent: 'CODING_AGENT_CLAUDE_CODE', settingKey: 'tracing' }}
+        />
+      </MemoryRouter>
+    ).replace(/&#x27;|&#39;/g, "'");
+    expect(settingsHtml).toContain(HARNESS_SETTING_UNTESTED_WARNING);
+    expect(settingsHtml).toContain(HARNESS_TRACING_METASTORE_WARNING);
   });
 });

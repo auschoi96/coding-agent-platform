@@ -2,7 +2,11 @@ export type QuickEditKind =
   | 'kill_model_service'
   | 'restore_model_service'
   | 'set_model_service_users'
-  | 'set_harness_models';
+  | 'set_harness_models'
+  | 'set_harnesses'
+  | 'set_harness_settings'
+  | 'add_mcp_server'
+  | 'remove_mcp_server';
 
 function parseListInput(raw: string): string[] {
   return raw
@@ -40,6 +44,13 @@ export function buildQuickPreviewPayload(opts: {
   agent: string;
   modelServicesText: string;
   defaultModelsText: string;
+  enableAgents?: string[];
+  disableAgents?: string[];
+  defaultAgent?: string;
+  settingKey?: string;
+  settingClear?: boolean;
+  settingValueText?: string;
+  mcpFqn?: string;
 }): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     kind: opts.kind,
@@ -58,6 +69,20 @@ export function buildQuickPreviewPayload(opts: {
     payload.modelServices = parseListInput(opts.modelServicesText);
     const dm = parseDefaultModelsInput(opts.defaultModelsText);
     if (dm) payload.defaultModels = dm;
+  } else if (opts.kind === 'set_harnesses') {
+    if (opts.enableAgents && opts.enableAgents.length > 0) payload.enableAgents = opts.enableAgents;
+    if (opts.disableAgents && opts.disableAgents.length > 0) payload.disableAgents = opts.disableAgents;
+    if (opts.defaultAgent?.trim()) payload.defaultAgent = opts.defaultAgent.trim();
+  } else if (opts.kind === 'set_harness_settings') {
+    payload.agent = opts.agent.trim();
+    payload.key = (opts.settingKey ?? '').trim();
+    payload.clear = Boolean(opts.settingClear);
+    if (!opts.settingClear) {
+      const raw = (opts.settingValueText ?? '').trim();
+      payload.value = raw ? (JSON.parse(raw) as unknown) : {};
+    }
+  } else if (opts.kind === 'add_mcp_server' || opts.kind === 'remove_mcp_server') {
+    payload.fqn = (opts.mcpFqn ?? '').trim();
   }
   return payload;
 }

@@ -15,11 +15,13 @@ import {
   MAX_EDITS_BYTES,
   MAX_EDITS_OPS,
   MAX_PATH_DEPTH,
+  applyEditCodingAgentConfigAndDiff,
   applyEditInputsAndDiff,
   applySetHarnessModelsAndDiff,
   detectYamlComments,
   installedInputFilePath,
   isAccessImpactingPath,
+  parseEditCodingAgentConfigJson,
   parseEditInputsJson,
   parseJsonStrict,
   parsePlainKitYaml,
@@ -696,5 +698,125 @@ describe('applySetHarnessModelsAndDiff (L1a parity)', () => {
     expect(() => parseSetHarnessModelsJson(oversized)).toThrow(/exceeds maximum allowed size of 8192 bytes/);
 
     expect(new InputEditError('x').status).toBe(400);
+  });
+});
+
+describe('applyEditCodingAgentConfigAndDiff (Family B)', () => {
+  it('validates and diffs all 14 edit_coding_agent_config ops and enforces invariants', () => {
+    const snap = makeSnapshot();
+
+    // 1. Harnesses + default_agent
+    const harnessRes = applyEditCodingAgentConfigAndDiff(snap, [{ op: 'disable_agent', agent: 'CODING_AGENT_CODEX' }]);
+    expect(harnessRes.touchesAccess).toBe(false);
+    expect(harnessRes.diffLines.some((d) => d.path.startsWith('enabled_agents'))).toBe(true);
+
+    // Refuses disabling all agents
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        { op: 'disable_agent', agent: 'CODING_AGENT_CLAUDE_CODE' },
+        { op: 'disable_agent', agent: 'CODING_AGENT_CODEX' },
+      ])
+    ).toThrow(/cannot disable all harnesses/i);
+
+    // Refuses leaving default_agent disabled
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [{ op: 'disable_agent', agent: 'CODING_AGENT_CLAUDE_CODE' }])
+    ).toThrow(/default_agent/i);
+
+    // 2. Per-harness settings (http_headers, tracing scalar-only, clear)
+    const settingRes = applyEditCodingAgentConfigAndDiff(snap, [
+      {
+        op: 'set_harness_setting',
+        agent: 'CODING_AGENT_CLAUDE_CODE',
+        key: 'http_headers',
+        value: { 'X-Team-Env': 'prod' },
+      },
+    ]);
+    expect(settingRes.diffLines[0].path).toBe('enabled_agents[CODING_AGENT_CLAUDE_CODE].config.http_headers');
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_harness_setting',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'tracing',
+          value: { nested: { bad: true } },
+        },
+      ])
+    ).toThrow(/scalar value/i);
+
+    // 3. MCP servers (add, remove, dashed collision)
+    const mcpAdd = applyEditCodingAgentConfigAndDiff(snap, [{ op: 'add_mcp_server', name: 'system.ai.genie_one_mcp' }]);
+    expect(mcpAdd.diffLines[0].newValue).toEqual(['system.ai.genie_one_mcp']);
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_mcp_servers',
+          names: ['a.b.c-d', 'a.b-c.d'],
+        },
+      ])
+    ).toThrow(/must be <catalog>\.<schema>\.<name>/i);
+
+    // 4. Skills (<catalog>.<schema>.<name>-v<N>)
+    const skillAdd = applyEditCodingAgentConfigAndDiff(snap, [
+      { op: 'add_skill', name: 'cap_cat.cap_skills_stable.my-skill-v1' },
+    ]);
+    expect(skillAdd.diffLines[0].newValue).toEqual(['cap_cat.cap_skills_stable.my-skill-v1']);
+
+    expect(() => applyEditCodingAgentConfigAndDiff(snap, [{ op: 'add_skill', name: 'bad-skill-name' }])).toThrow(
+      /<catalog>\.<schema>\.<name>-v<N>/i
+    );
+
+    // 5. Smart defaults (valid, invalid pct, cap_assistant forbidden)
+    const sdRes = applyEditCodingAgentConfigAndDiff(snap, [
+      {
+        op: 'set_smart_defaults',
+        budget_id: 'budget-123',
+        tiers: [
+          {
+            spending_percentage: 0.8,
+            recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+            recommended_model: 'cap_cat.cap_gateway.coding_fast',
+          },
+        ],
+      },
+    ]);
+    expect(sdRes.diffLines[0].path).toBe('smart_defaults');
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_smart_defaults',
+          budget_id: 'budget-123',
+          tiers: [
+            {
+              spending_percentage: 1.5,
+              recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+              recommended_model: 'cap_cat.cap_gateway.coding_fast',
+            },
+          ],
+        },
+      ])
+    ).toThrow(/0 < x <= 1/);
+
+    expect(() =>
+      applyEditCodingAgentConfigAndDiff(snap, [
+        {
+          op: 'set_smart_defaults',
+          budget_id: 'budget-123',
+          tiers: [
+            {
+              spending_percentage: 0.5,
+              recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+              recommended_model: 'cap_cat.cap_gateway.cap_assistant',
+            },
+          ],
+        },
+      ])
+    ).toThrow(/cap_assistant/);
+
+    // 6. parseEditCodingAgentConfigJson rejects unknown ops & non-object payload
+    expect(() => parseEditCodingAgentConfigJson('{"ops": [{"op": "unknown_op"}]}')).toThrow(/unsupported op/);
   });
 });

@@ -23,11 +23,18 @@ import {
   EVAL_RUN_ID_RE,
   SAFE_ID_RE,
   hasPathMeta,
+  listMcpServicesObo,
+  prepareAddMcpServerDraft,
   prepareEditInputsDraft,
   prepareKillModelServiceDraft,
+  prepareRemoveMcpServerDraft,
   prepareRestoreModelServiceDraft,
   prepareSetHarnessModelsDraft,
+  prepareSetHarnessSettingsDraft,
+  prepareSetHarnessesDraft,
   prepareSetModelServiceUsersDraft,
+  prepareSetSkillsConfigDraft,
+  prepareSetSmartDefaultsDraft,
   validateAdoptInput,
   validatePromoteBaselineInput,
 } from '../draft';
@@ -64,6 +71,7 @@ export const ASSISTANT_READ_TOOL_NAMES = [
   'mcp__cap-kit__get_models_and_access',
   'mcp__cap-kit__get_gateway_health',
   'mcp__cap-kit__list_sessions_summary',
+  'mcp__cap-kit__list_mcp_services',
 ] as const;
 
 export const ASSISTANT_DRAFT_TOOL_NAMES = [
@@ -74,6 +82,12 @@ export const ASSISTANT_DRAFT_TOOL_NAMES = [
   'mcp__cap-kit__propose_draft_restore_model_service',
   'mcp__cap-kit__propose_draft_set_model_service_users',
   'mcp__cap-kit__propose_draft_set_harness_models',
+  'mcp__cap-kit__propose_draft_set_harnesses',
+  'mcp__cap-kit__propose_draft_set_harness_settings',
+  'mcp__cap-kit__propose_draft_add_mcp_server',
+  'mcp__cap-kit__propose_draft_remove_mcp_server',
+  'mcp__cap-kit__propose_draft_set_skills_config',
+  'mcp__cap-kit__propose_draft_set_smart_defaults',
 ] as const;
 
 export const ASSISTANT_ALL_TOOL_NAMES = [...ASSISTANT_READ_TOOL_NAMES, ...ASSISTANT_DRAFT_TOOL_NAMES] as const;
@@ -124,6 +138,8 @@ export interface ProposeDraftInput {
   changeId: string;
   summary: string;
   touchesAccess: boolean;
+  isSafetyControl?: boolean;
+  warnings?: string[];
   params: Record<string, unknown>;
   editsJson?: string;
   installedDigest?: string;
@@ -1003,6 +1019,32 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: readOnly }
   );
 
+  const listMcpServices = tool(
+    'list_mcp_services',
+    'List registered Unity Catalog MCP services after verifying the signed-in user OBO session (read-only UC list via SP; returns only service names and fixed metadata; never writes). Optional parent filter: schemas/<catalog>.<schema> (e.g. schemas/system.ai).',
+    {
+      parent: z.string().min(1).max(128).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const result = await listMcpServicesObo({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          spApiCall: deps.spApiCall ?? databricksRequest,
+          parent: args.parent,
+        });
+        return toolOk(wrap, 'list_mcp_services', result);
+      } catch (e) {
+        return toolErr(wrap, 'list_mcp_services', e);
+      }
+    },
+    { annotations: readOnly }
+  );
+
   const proposeDraftAdopt = tool(
     'propose_draft_adopt',
     'Propose drafting a benchmark adoption change set (requires human click-to-confirm; never runs cap-draft-change directly).',
@@ -1439,6 +1481,322 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     { annotations: draftOnly }
   );
 
+  const proposeDraftSetHarnesses = tool(
+    'propose_draft_set_harnesses',
+    'Propose drafting a change set that enables/disables coding-agent harnesses (CODING_AGENT_CLAUDE_CODE, CODING_AGENT_CODEX) and/or sets default_agent in coding-agent-config.json (requires human click-to-confirm; never runs cap-draft-change directly). Refuses disabling all agents or leaving default_agent disabled.',
+    {
+      changeId: z.string().min(1).max(64),
+      enableAgents: z.array(z.string().min(1).max(64)).max(10).optional(),
+      disableAgents: z.array(z.string().min(1).max(64)).max(10).optional(),
+      defaultAgent: z.string().min(1).max(64).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetHarnessesDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          enableAgents: args.enableAgents,
+          disableAgents: args.disableAgents,
+          defaultAgent: args.defaultAgent,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_harnesses',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            ...(args.enableAgents?.length ? { enableAgents: args.enableAgents } : {}),
+            ...(args.disableAgents?.length ? { disableAgents: args.disableAgents } : {}),
+            ...(args.defaultAgent ? { defaultAgent: args.defaultAgent } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_harnesses', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_harnesses', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetHarnessSettings = tool(
+    'propose_draft_set_harness_settings',
+    'Propose drafting a change set that sets or clears a per-harness setting (http_headers, smart_routing, tracing, or agent_native_settings) on an enabled harness in coding-agent-config.json (requires human click-to-confirm). Confirm card warns that the kit has not tested this setting (and for tracing, that a metastore admin workspace tracing configuration is required).',
+    {
+      changeId: z.string().min(1).max(64),
+      agent: z.string().min(1).max(64),
+      key: z.enum(['http_headers', 'smart_routing', 'tracing', 'agent_native_settings']),
+      clear: z.boolean().optional(),
+      value: z.record(z.string(), z.unknown()).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetHarnessSettingsDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          agent: args.agent,
+          key: args.key,
+          clear: args.clear,
+          value: args.value,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_harness_settings',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          ...(prepared.warnings?.length ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
+            agent: args.agent,
+            key: args.key,
+            clear: Boolean(args.clear),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_harness_settings', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_harness_settings', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftAddMcpServer = tool(
+    'propose_draft_add_mcp_server',
+    'Propose drafting a change set that adds an MCP server (<catalog>.<schema>.<name>) to coding-agent-config.json (requires human click-to-confirm). Confirm card displays the dashed Codex requirements.toml form, all 3 MCP warnings, and Codex allowlist honesty.',
+    {
+      changeId: z.string().min(1).max(64),
+      fqn: z.string().min(1).max(256),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareAddMcpServerDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          fqn: args.fqn,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'add_mcp_server',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          ...(prepared.warnings?.length ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
+            fqn: args.fqn.trim(),
+            dashedName: args.fqn.trim().replace(/\./g, '-'),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_add_mcp_server', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_add_mcp_server', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftRemoveMcpServer = tool(
+    'propose_draft_remove_mcp_server',
+    'MCP kill: propose drafting a high-priority safety-control change set that removes an MCP server (<catalog>.<schema>.<name>) from every developer coding agent in coding-agent-config.json (requires human click-to-confirm on RED safety card).',
+    {
+      changeId: z.string().min(1).max(64),
+      fqn: z.string().min(1).max(256),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareRemoveMcpServerDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          fqn: args.fqn,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'remove_mcp_server',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          isSafetyControl: prepared.isSafetyControl ?? true,
+          ...(prepared.warnings?.length ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
+            fqn: args.fqn.trim(),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_remove_mcp_server', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_remove_mcp_server', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetSkillsConfig = tool(
+    'propose_draft_set_skills_config',
+    'Propose drafting a change set that enables or disables skills (<catalog>.<schema>.<name>-v<N>) in coding-agent-config.json skills.names (requires human click-to-confirm).',
+    {
+      changeId: z.string().min(1).max(64),
+      add: z.array(z.string().min(1).max(256)).max(50).optional(),
+      remove: z.array(z.string().min(1).max(256)).max(50).optional(),
+      names: z.array(z.string().min(1).max(256)).max(50).optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetSkillsConfigDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          add: args.add,
+          remove: args.remove,
+          names: args.names,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_skills_config',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          params: {
+            changeId: prepared.changeId,
+            ...(args.add?.length ? { add: args.add } : {}),
+            ...(args.remove?.length ? { remove: args.remove } : {}),
+            ...(args.names ? { names: args.names } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_skills_config', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_skills_config', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
+  const proposeDraftSetSmartDefaults = tool(
+    'propose_draft_set_smart_defaults',
+    'Propose drafting a change set that sets or clears smart_defaults (budget_id + spending_percentage tiers) in coding-agent-config.json (requires human click-to-confirm). Notes that creating the budget itself requires a Databricks Account Admin.',
+    {
+      changeId: z.string().min(1).max(64),
+      clear: z.boolean().optional(),
+      budgetId: z.string().min(1).max(256).optional(),
+      tiers: z
+        .array(
+          z.object({
+            spending_percentage: z.number(),
+            recommended_agent: z.string().min(1).max(64),
+            recommended_model: z.string().min(1).max(256),
+          })
+        )
+        .max(20)
+        .optional(),
+      note: z.string().max(500).optional(),
+    },
+    async (args) => {
+      try {
+        assertCatalog(deps.catalog);
+        const prepared = await prepareSetSmartDefaultsDraft({
+          catalog: deps.catalog,
+          target: deps.target,
+          kitFolder: deps.kitFolder,
+          apiCall: deps.apiCall,
+          runSql: deps.runSql,
+          changeId: args.changeId,
+          clear: args.clear,
+          budgetId: args.budgetId,
+          tiers: args.tiers,
+          note: args.note,
+        });
+        const proposal = await deps.proposeDraft({
+          action: 'edit_coding_agent_config',
+          displayAction: 'set_smart_defaults',
+          changeId: prepared.changeId,
+          summary: prepared.summary,
+          touchesAccess: prepared.touchesAccess,
+          ...(prepared.warnings?.length ? { warnings: prepared.warnings } : {}),
+          params: {
+            changeId: prepared.changeId,
+            clear: Boolean(args.clear),
+            ...(args.budgetId ? { budgetId: args.budgetId } : {}),
+            ...(prepared.note ? { note: prepared.note } : {}),
+          },
+          editsJson: prepared.editsJson,
+          installedDigest: prepared.installedDigest,
+          baseRelease: prepared.baseRelease,
+          diffLines: prepared.diffLines,
+          kitYamlHasComments: prepared.kitYamlHasComments,
+        });
+        return toolOk(wrap, 'propose_draft_set_smart_defaults', { proposal });
+      } catch (e) {
+        return toolErr(wrap, 'propose_draft_set_smart_defaults', e);
+      }
+    },
+    { annotations: draftOnly }
+  );
+
   // Unused SHA256_RE check kept referenced if needed for future change validation
   void SHA256_RE;
 
@@ -1454,6 +1812,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     getModelsAndAccess,
     getGatewayHealth,
     listSessionsSummary,
+    listMcpServices,
     proposeDraftAdopt,
     proposeDraftPromoteBaseline,
     proposeDraftEditInputs,
@@ -1461,6 +1820,12 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     proposeDraftRestoreModelService,
     proposeDraftSetModelServiceUsers,
     proposeDraftSetHarnessModels,
+    proposeDraftSetHarnesses,
+    proposeDraftSetHarnessSettings,
+    proposeDraftAddMcpServer,
+    proposeDraftRemoveMcpServer,
+    proposeDraftSetSkillsConfig,
+    proposeDraftSetSmartDefaults,
   ];
 }
 

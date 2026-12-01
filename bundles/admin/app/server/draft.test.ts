@@ -1912,5 +1912,94 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
       expect(String(res.body.nextAction)).toMatch(/SCIM directory lookup failed.*nothing was drafted/i);
       expect(String(res.body.nextAction)).not.toMatch(/verify the SQL warehouse/i);
     });
+
+    it('GET /api/cc/mcp-services (OBO-first then SP) and quick-preview/quick-confirm for harnesses, settings, add/kill MCP', async () => {
+      const mock = setupQuickMocks();
+      const origImpl = apiMock.getMockImplementation()!;
+      const callOrder: string[] = [];
+      apiMock.mockImplementation((req, asUserContext) => {
+        if (req.path === '/api/2.1/unity-catalog/mcp-services') {
+          callOrder.push(`mcp:asUser=${String(asUserContext)}`);
+          return Promise.resolve({
+            mcp_services: [
+              {
+                name: 'mcp-services/system.ai.genie_one_mcp',
+                description: 'Free text ignored',
+                connection_type: 'MANAGED',
+              },
+            ],
+          });
+        }
+        if (req.path === '/api/2.0/sql/statements' || req.path === '/api/2.0/workspace/export') {
+          callOrder.push(`obo:asUser=${String(asUserContext)}`);
+        }
+        return origImpl(req, asUserContext);
+      });
+
+      const { invoke } = makeApp();
+      const mcpListRes = await invoke('GET', '/api/cc/mcp-services', {
+        headers: { 'x-forwarded-email': 'alice@example.com' },
+      });
+      expect(mcpListRes.status).toBe(200);
+      expect(mcpListRes.body.services).toEqual([
+        {
+          name: 'system.ai.genie_one_mcp',
+          dashedName: 'system-ai-genie_one_mcp',
+          connectionType: 'MANAGED',
+        },
+      ]);
+      expect(callOrder.filter((c) => c.startsWith('mcp:'))).toEqual(['mcp:asUser=false']);
+      const mcpIdx = callOrder.indexOf('mcp:asUser=false');
+      const lastOboIdx = Math.max(...callOrder.map((c, i) => (c === 'obo:asUser=true' ? i : -1)));
+      expect(mcpIdx).toBeGreaterThan(lastOboIdx);
+
+      // Quick-preview: set_harness_settings (tracing) -> warnings include untested + metastore admin
+      const settingPreview = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'set_harness_settings',
+          changeId: 'chg-setting-1',
+          agent: 'CODING_AGENT_CLAUDE_CODE',
+          key: 'tracing',
+          value: { enabled: true },
+        },
+      });
+      expect(settingPreview.status).toBe(200);
+      expect(settingPreview.body.warnings).toContain('The kit has not tested this setting.');
+      expect(String((settingPreview.body.warnings as string[]).join('\n'))).toContain('metastore admin');
+
+      // Quick-preview + quick-confirm: add_mcp_server -> launches edit_coding_agent_config
+      const addMcpPreview = await invoke('POST', '/api/cc/draft/quick-preview', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-preview',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          kind: 'add_mcp_server',
+          changeId: 'chg-add-mcp-1',
+          fqn: 'system.ai.genie_one_mcp',
+        },
+      });
+      expect(addMcpPreview.status).toBe(200);
+      const addWarnings = (addMcpPreview.body.warnings as string[]).join('\n');
+      expect(addWarnings).toContain('system-ai-genie_one_mcp');
+      expect(addWarnings).toContain("Tools from this MCP server load into every developer's sessions");
+
+      const confirmRes = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: { proposalToken: addMcpPreview.body.proposalToken },
+      });
+      expect(confirmRes.status).toBe(202);
+      expect((mock.runNowCalls[0].job_parameters as Record<string, unknown>).action).toBe('edit_coding_agent_config');
+    });
   });
 });

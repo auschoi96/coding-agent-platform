@@ -697,6 +697,7 @@ function makeCapturingToolDeps(captured: CapturedSql[], currentSource: () => str
                 },
               },
             ],
+            mcp_servers: { names: ['system.ai.genie_one_mcp'] },
           }),
         ],
       ]);
@@ -747,6 +748,7 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
     get_models_and_access: {},
     get_gateway_health: { windowDays: 7 },
     list_sessions_summary: { windowDays: 7, limit: 10 },
+    list_mcp_services: { parent: 'schemas/system.ai' },
     propose_draft_adopt: {
       changeId: 'chg-adopt-1',
       primaryExampleId: 'ex_1',
@@ -785,6 +787,45 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       agent: 'CODING_AGENT_CLAUDE_CODE',
       modelServices: [`${TEST_CATALOG}.cap_gateway.coding_default`, `${TEST_CATALOG}.cap_gateway.coding_fast`],
       defaultModels: { default_model: `${TEST_CATALOG}.cap_gateway.coding_fast` },
+      note: 'Schema contract check',
+    },
+    propose_draft_set_harnesses: {
+      changeId: 'chg-harnesses-1',
+      enableAgents: ['CODING_AGENT_CODEX'],
+      note: 'Schema contract check',
+    },
+    propose_draft_set_harness_settings: {
+      changeId: 'chg-setting-1',
+      agent: 'CODING_AGENT_CLAUDE_CODE',
+      key: 'tracing',
+      value: { enabled: true },
+      note: 'Schema contract check',
+    },
+    propose_draft_add_mcp_server: {
+      changeId: 'chg-add-mcp-1',
+      fqn: 'system.ai.second_mcp',
+      note: 'Schema contract check',
+    },
+    propose_draft_remove_mcp_server: {
+      changeId: 'chg-kill-mcp-1',
+      fqn: 'system.ai.genie_one_mcp',
+      note: 'Schema contract check',
+    },
+    propose_draft_set_skills_config: {
+      changeId: 'chg-skills-1',
+      add: [`${TEST_CATALOG}.cap_skills_stable.my-skill-v1`],
+      note: 'Schema contract check',
+    },
+    propose_draft_set_smart_defaults: {
+      changeId: 'chg-sd-1',
+      budgetId: 'budget-1',
+      tiers: [
+        {
+          spending_percentage: 0.8,
+          recommended_agent: 'CODING_AGENT_CLAUDE_CODE',
+          recommended_model: `${TEST_CATALOG}.cap_gateway.coding_default`,
+        },
+      ],
       note: 'Schema contract check',
     },
   };
