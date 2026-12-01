@@ -719,3 +719,77 @@ run "beta_skills_not_list_is_refused" {
   }
   expect_failures = [output.killed_model_services]
 }
+
+run "pilot_model_service_users_restricts_service_to_pilot_principals_only" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-pilot-exclusive.yaml"
+  }
+  assert {
+    condition = (
+      contains(keys(databricks_grant.model_service_users), "pilot-opus@example.com|coding_opus") &&
+      !contains(keys(databricks_grant.model_service_users), "developers|coding_opus") &&
+      contains(keys(databricks_grant.model_service_users), "developers|coding_default") &&
+      contains(keys(databricks_grant.model_service_users), "developers|coding_fast") &&
+      contains(keys(databricks_grant.model_service_users), "developers|coding_codex") &&
+      !contains(keys(databricks_grant.model_service_users), "pilot-opus@example.com|coding_default")
+    )
+    error_message = "A pilot-keyed service must grant EXECUTE ONLY to its pilot_model_service_users principals (never to model_service_users unless explicitly listed)."
+  }
+}
+
+run "pilot_developer_owned_service_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-pilot-developer-owned.yaml"
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "admin_app_sp_in_skill_readers_is_refused" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/bad-admin-app-sp-skill-reader.yaml"
+  }
+  override_data {
+    target = data.databricks_app.admin[0]
+    values = {
+      app = {
+        service_principal_client_id = "admin-app-sp-id"
+      }
+    }
+  }
+  expect_failures = [output.killed_model_services]
+}
+
+run "benchmark_runners_group_holds_only_admin_app_sp" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-full.yaml"
+  }
+  assert {
+    condition = (
+      length(databricks_group_member.admin_app_benchmark_runner) == 1 &&
+      databricks_group_member.admin_app_benchmark_runner[0].member_id == data.databricks_service_principal.admin_app[0].id &&
+      toset(flatten([
+        for f in fileset(".", "*.tf") : [
+          for m in regexall("(?m)^resource\\s+\"databricks_group_member\"\\s+\"([^\"]+)\"\\s*\\{([\\s\\S]*?)^\\}", file(f)) :
+          m[0]
+          if strcontains(m[1], "benchmark_runners")
+        ]
+      ])) == toset(["admin_app_benchmark_runner"])
+    )
+    error_message = "cap-benchmark-runners-<env> must hold ONLY admin_app_sp (admin_app_benchmark_runner) because eval Jobs trust callers in that group."
+  }
+}
+
+run "benchmark_runners_group_is_empty_without_admin_app" {
+  command = plan
+  variables {
+    kit_file = "tests/fixtures/good-minimal.yaml"
+  }
+  assert {
+    condition     = length(databricks_group_member.admin_app_benchmark_runner) == 0
+    error_message = "When admin_app_name is unset, cap-benchmark-runners-<env> must have zero members."
+  }
+}

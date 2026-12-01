@@ -128,10 +128,10 @@ from the mint response. `cap-ci` can't list secrets: that needs the SP manager r
 Leave it null until the app exists, or every plan would fail looking it up.
 
 Adding a column alters the table in place, and the provider refuses a column type change at plan time. The provider creates managed Delta
-tables with `CREATE OR REPLACE`, so all seven tables have `prevent_destroy`: a plan that would replace one fails. **If Terraform state is lost,
+tables with `CREATE OR REPLACE`, so all eight tables have `prevent_destroy`: a plan that would replace one fails. **If Terraform state is lost,
 import the tables before any apply** (`terraform import databricks_sql_table.harbor_trials <catalog>.cap_evals.harbor_trials`, and the same for
-`harbor_gate_results`, `harbor_integrity`, `harbor_quality`, and `cap_obs`'s `ci_runs`, `secret_expiry` and `change_approvals_v1`
-(`databricks_sql_table.change_approvals`)). An apply without the import would replace the history with an empty table.
+`harbor_gate_results`, `harbor_integrity`, `harbor_quality`, and `cap_obs`'s `ci_runs`, `secret_expiry`, `change_approvals_v1`
+(`databricks_sql_table.change_approvals`) and `app_actions_v1` (`databricks_sql_table.app_actions`)). An apply without the import would replace the history with an empty table.
 
 `cap_obs.change_approvals_v1` (`change_approvals.tf`, M17 PR-2b) is also create-only (`ignore_changes = all`): an update would alter it,
 which cap-deploy's approval check refuses for good. `terraform-workspace.yml` fails any PR plan with an action on it other than create,

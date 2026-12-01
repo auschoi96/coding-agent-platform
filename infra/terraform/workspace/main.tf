@@ -21,9 +21,15 @@ locals {
     for pair in setproduct(local.kit.trace_writers, local.agent_trace_tables) : "${pair[0]}|${pair[1]}" => { principal = pair[0], table = pair[1] }
   }
   pilot_principals = distinct(flatten(values(local.kit.pilot_model_service_users)))
+  # Services listed in pilot_model_service_users are restricted to their named principals only (never granted to model_service_users
+  # unless explicitly listed there). Killed services drop out via local.live_model_services so a 1-file kill-switch.json edit always
+  # revokes EXECUTE on pilot services too; unknown or developer-owned pilot entries are refused in outputs.tf.
   model_service_user_grants = merge(
     {
-      for pair in setproduct(local.kit.model_service_users, setsubtract(local.live_model_services, local.kit.developer_owned_model_services)) :
+      for pair in setproduct(
+        local.kit.model_service_users,
+        setsubtract(setsubtract(local.live_model_services, local.kit.developer_owned_model_services), keys(local.kit.pilot_model_service_users)),
+      ) :
       "${pair[0]}|${pair[1]}" => { principal = pair[0], service = pair[1] }
     },
     {

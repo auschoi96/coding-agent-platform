@@ -445,9 +445,10 @@ run "admin_spend_control_vars_work_with_defaults_and_overrides" {
       length(output.problems) == 0 &&
       !contains(keys(output.vars.admin), "allow_eval_launch") &&
       !contains(keys(output.vars.admin), "eval_daily_usd_cap") &&
-      !contains(keys(output.vars.admin), "max_launch_usd")
+      !contains(keys(output.vars.admin), "max_launch_usd") &&
+      yamldecode(file("../../../../../bundles/admin/databricks.yml")).variables.allow_eval_launch.default == "false"
     )
-    error_message = "bundles/admin spend-control vars with defaults should produce zero problems and omit defaults when unset in kit.yaml."
+    error_message = "bundles/admin spend-control vars with defaults should produce zero problems, omit defaults when unset in kit.yaml, and default allow_eval_launch to \"false\"."
   }
 }
 

@@ -192,9 +192,9 @@ resource "databricks_grant" "secret_expiry_recorders" {
   depends_on = [databricks_sql_table.secret_expiry]
 }
 
-# Append-only audit log of one-click App Actions (Release L). Inserted by the signed-in human approver (OBO, who already holds
-# CAN_USE on cap-evals and USE_SCHEMA on cap_obs via approvers_obs); cap-admin's SP stays 100% read-only on Unity Catalog.
-# obs_readers automatically see who clicked what through their schema-level SELECT on cap_obs.
+# Append-only audit log of one-click App Actions. Inserted by the signed-in human approver (OBO, who holds USE_SCHEMA on
+# cap_obs via approvers_obs and SELECT/MODIFY below; warehouse access comes from workspace SQL access); cap-admin's SP stays
+# 100% read-only on Unity Catalog. obs_readers automatically see who clicked what through their schema-level SELECT on cap_obs.
 resource "databricks_sql_table" "app_actions" {
   catalog_name       = local.kit.catalog
   schema_name        = "cap_obs"

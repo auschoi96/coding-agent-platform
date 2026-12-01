@@ -640,8 +640,8 @@ developer-volume line matters only if you're in `KIT_DEVELOPERS`: that's who can
 alter it, and cap-deploy would then refuse every approval for good. Two rules follow:
 - **If a plan shows any action on `databricks_sql_table.change_approvals` other than a create, don't apply it.** The kit's CI fails
   such a plan.
-- **If Terraform state is lost, import the table before any apply,** as with the eval tables (`infra/terraform/workspace/README.md`):
-  `terraform import databricks_sql_table.change_approvals $KIT_CATALOG.cap_obs.change_approvals_v1`. A lost-state plan shows a create,
+- **If Terraform state is lost, import the table before any apply,** as with the eval tables and `cap_obs.app_actions_v1` (`infra/terraform/workspace/README.md`):
+  `terraform import databricks_sql_table.change_approvals $KIT_CATALOG.cap_obs.change_approvals_v1` and `terraform import databricks_sql_table.app_actions $KIT_CATALOG.cap_obs.app_actions_v1`. A lost-state plan shows a create,
   which empties the table with `CREATE OR REPLACE`. The table keeps its ID, so the pin still matches, but its history then shows that
   commit after version 0, and cap-deploy refuses every approval. That fails closed, and the approvals in it are gone. Re-pinning can't
   clear it: the recovery is dropping the table and letting Terraform create it again (a new ID and history), then the bootstrap
@@ -972,7 +972,7 @@ Export anything you want to keep first. Without MDM, have each developer remove 
 
 Work backwards through the install, in the `cap-ci` terminal from step 3. For step 2 below, also set `PGPASSWORD`, `PG_CONN_STR`,
 `TF_VAR_ci_client_secret` and `TF_VAR_environment` as in step 4. A plain destroy doesn't remove everything: Terraform protects the
-coding-agent config (it has no delete API, gap 1), the four eval tables, the command center's two feed tables, the approvals table and the assistant sessions table, and `bundles/core` protects the state project.
+coding-agent config (it has no delete API, gap 1), the four eval tables, the command center's two feed tables, the approvals table, the app actions audit table and the assistant sessions table, and `bundles/core` protects the state project.
 
 1. **Evals and telemetry:**
    ```bash
@@ -984,7 +984,7 @@ coding-agent config (it has no delete API, gap 1), the four eval tables, the com
    terraform -chdir=infra/terraform/workspace state rm restful_resource.coding_agent_config databricks_group_member.ci_admin \
      databricks_grant.catalog_ci databricks_grant.obs_ci databricks_grant.gateway_ci databricks_grant.evals_ci \
      databricks_sql_table.harbor_trials databricks_sql_table.harbor_gate_results databricks_sql_table.harbor_integrity databricks_sql_table.harbor_quality \
-     databricks_sql_table.ci_runs databricks_sql_table.secret_expiry databricks_sql_table.change_approvals databricks_sql_table.assistant_sessions
+     databricks_sql_table.ci_runs databricks_sql_table.secret_expiry databricks_sql_table.change_approvals databricks_sql_table.app_actions databricks_sql_table.assistant_sessions
    terraform -chdir=infra/terraform/workspace destroy
    ```
    The destroy looks the command center app up by name, so it comes before the app's; if the app is already gone, delete the
