@@ -428,6 +428,44 @@ def test_bundle_immutables_are_bundle_vars_reserved_keys(changes):
     assert set(changes.BUNDLE_IMMUTABLE) == reserved & declared
 
 
+def test_kit_yaml_schema_keys_match_kit_tf_and_refuse_unknown_keys(changes):
+    """Decision 1(b): changes.KIT_TOP_KEYS, KIT_TF_KEYS, KIT_POLICY_KEYS and KIT_BUNDLE_NAMES match kit.tf / bundle-vars,
+    and check_kit_yaml refuses unknown top-level, terraform.*, grant_policies.* and bundles.* keys."""
+    kit_tf = (REPO / "infra/terraform/workspace/kit.tf").read_text()
+
+    def tf_list(name: str) -> set[str]:
+        m = re.search(rf"\b{name}\s*=\s*\[(.*?)\]", kit_tf, re.S)
+        assert m, name
+        return set(re.findall(r'"([a-z0-9_]+)"', m.group(1)))
+
+    expected_top = tf_list("kit_top_required") | tf_list("kit_top_optional") | {"terraform", "model_labels", "bundles"}
+    expected_tf = tf_list("kit_tf_required") | tf_list("kit_tf_optional")
+    expected_policy = tf_list("kit_policy_required") | tf_list("kit_policy_strings")
+    assert changes.KIT_TOP_KEYS == expected_top
+    assert changes.KIT_TF_KEYS == expected_tf
+    assert changes.KIT_POLICY_KEYS == expected_policy
+
+    bvars = (REPO / "infra/terraform/workspace/modules/bundle-vars/main.tf").read_text()
+    bundle_names = set(re.findall(r'"([a-z0-9_]+)"', re.search(r"bundle_names\s*=\s*\[(.*?)\]", bvars)[1]))
+    assert changes.KIT_BUNDLE_NAMES == bundle_names
+
+    base = {"catalog": "c", "terraform": {"obs_readers": ["a@x"]}}
+    assert changes.check_kit_yaml(base, {**base, "pw": "supersecret"}) == ["kit.yaml key 'pw' isn't a kit.yaml key"]
+    assert changes.check_kit_yaml(base, {**base, "custom_unknown": "supersecret"}) == [
+        "kit.yaml key 'custom_unknown' isn't a kit.yaml key"
+    ]
+    assert changes.check_kit_yaml(base, {**base, "terraform": {"obs_readers": ["a@x"], "pw": "supersecret"}}) == [
+        "kit.yaml terraform.pw isn't a kit.yaml key"
+    ]
+    assert changes.check_kit_yaml(
+        base,
+        {**base, "terraform": {"grant_policies": {"pol1": {"schema": "s", "for_securable_type": "TABLE", "to_principals": ["u"], "when_condition": "1=1", "secret_extra": "x"}}}},
+    ) == ["kit.yaml terraform.grant_policies.pol1.secret_extra isn't a kit.yaml key"]
+    assert changes.check_kit_yaml(base, {**base, "bundles": {"unknown_bundle": {"pw": "supersecret"}}}) == [
+        "kit.yaml bundles.unknown_bundle: no such bundle (admin, core, evals, telemetry)"
+    ]
+
+
 # ---- overlaid Harbor YAML (the owner's allowlist) ----
 
 RELEASE = {"evals/harbor/tasks/cap-fix-median/task.toml", "evals/kit-tests/tasks/more-itertools/pr-1/task.toml",

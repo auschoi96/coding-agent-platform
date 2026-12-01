@@ -18,6 +18,7 @@ Never `bundles/`, `infra/`, `ops/` or any other release path: code that runs as 
 """
 from __future__ import annotations
 
+import bisect
 import difflib
 import hashlib
 import json
@@ -50,6 +51,22 @@ IMMUTABLE = ("catalog", "workspace_host", "workspace_id", "account_id", "kit_fol
 # derived, never kit.yaml's.
 BUNDLE_IMMUTABLE = ("catalog", "kit_folder", "ci_application_id", "probe_application_id", "eval_application_id",
                     "trial_application_id", "trial_secret", "environment", "kit_commit")
+# Allowed schema keys in kit.yaml (infra/terraform/workspace/kit.tf and modules/bundle-vars/main.tf, kept equal by ops/tests):
+# unknown top-level, terraform.*, grant_policies.* or bundles.* keys are refused before report() runs.
+KIT_TOP_KEYS = frozenset({
+    "catalog", "workspace_host", "workspace_id", "account_id", "warehouse_id", "kit_folder",
+    "ci_client_id", "probe_client_id", "eval_client_id", "trial_client_id",
+    "image_publisher_client_id", "provisioning_client_id",
+    "terraform", "model_labels", "bundles",
+})
+KIT_TF_KEYS = frozenset({
+    "eval_job_deployers", "obs_readers", "model_service_users", "eval_readers", "trace_table",
+    "extra_model_services", "developer_owned_model_services", "trace_writers", "trace_row_filter_function",
+    "trace_readers", "trace_view_days", "sensitive_tool_pattern", "transcript_readers", "grant_policies",
+    "admin_app_name", "secret_recorders",
+})
+KIT_POLICY_KEYS = frozenset({"schema", "for_securable_type", "to_principals", "when_condition", "comment"})
+KIT_BUNDLE_NAMES = frozenset({"core", "admin", "telemetry", "evals"})
 # kit.yaml keys that decide who can read or call what: the approver's diff calls them out. admin_app_name gives that app's SP the
 # catalog and cap_gateway (command_center.tf); the model-service lists decide who gets EXECUTE (main.tf); admin_user gets CAN_USE on the
 # command center (bundles/admin).
@@ -102,40 +119,77 @@ NUMBERISH = re.compile(r"[-+]?[.]?[0-9]")
 YAML_BAD_CHARS = re.compile("[\x00-\x08\x0b-\x1f\x7f\x85\u2028\u2029\ufeff]")
 HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
+# Pinned Unicode 15.1.0 (Cf ∪ Default_Ignorable_Code_Point) inclusive code-point ranges (4,206 code points across 25 disjoint ranges,
+# generated with unicodedata.unidata_version == '15.1.0' + DerivedCoreProperties Default_Ignorable_Code_Point). Keeps Python 3.10
+# (unidata_version 13.0.0) and Python 3.12 (15.0.0) identical to Unicode 15.1+ for U+0890..U+0891, U+13430..U+1343F, and U+E0000..U+E0FFF.
+UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+_PINNED_UNICODE_15_1_STARTS: tuple[int, ...] = tuple(lo for lo, _ in UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES)
 
-def _is_invisible_unicode(ch: str) -> bool:
-    """Format (Cf), private-use (Co, BMP + supplementary planes), and Unicode Tag block (U+E0000..U+E007F) characters."""
-    cp = ord(ch)
-    return unicodedata.category(ch) in ("Cf", "Co") or (0xE0000 <= cp <= 0xE007F)
+
+def is_pinned_unicode_15_1_cf_or_default_ignorable(cp: int) -> bool:
+    """True when `cp` belongs to the pinned Unicode 15.1.0 (Cf ∪ Default_Ignorable_Code_Point) table."""
+    idx = bisect.bisect_right(_PINNED_UNICODE_15_1_STARTS, cp) - 1
+    if idx < 0:
+        return False
+    lo, hi = UNICODE_15_1_CF_OR_DEFAULT_IGNORABLE_RANGES[idx]
+    return lo <= cp <= hi
 
 
 def _is_default_ignorable(cp: int) -> bool:
-    """Unicode Default_Ignorable_Code_Point ranges."""
-    return (
-        cp in (0x00AD, 0x034F, 0x061C, 0x3164, 0xFEFF, 0xFFA0)
-        or 0x115F <= cp <= 0x1160
-        or 0x17B4 <= cp <= 0x17B5
-        or 0x180B <= cp <= 0x180F
-        or 0x200B <= cp <= 0x200F
-        or 0x202A <= cp <= 0x202E
-        or 0x2060 <= cp <= 0x206F
-        or 0xFE00 <= cp <= 0xFE0F
-        or 0xFFF0 <= cp <= 0xFFF8
-        or 0x1BCA0 <= cp <= 0x1BCA3
-        or 0x1D173 <= cp <= 0x1D17A
-        or 0xE0000 <= cp <= 0xE0FFF
-    )
+    """Backwards-compatible alias for the pinned Unicode 15.1.0 (Cf ∪ Default_Ignorable_Code_Point) check."""
+    return is_pinned_unicode_15_1_cf_or_default_ignorable(cp)
+
+
+def _is_invisible_unicode(ch: str) -> bool:
+    """Format (Cf), Default_Ignorable_Code_Point (incl. Tags U+E0000..U+E0FFF), and Private-Use (Co, all planes) under Unicode 15.1+."""
+    return unicodedata.category(ch) in {"Cf", "Co"} or is_pinned_unicode_15_1_cf_or_default_ignorable(ord(ch))
+
+
+def is_invisible_unicode_codepoint(cp: int, *, multiline: bool = True) -> bool:
+    """Shared escape predicate across approval and skill surfaces: Cc, Cf, Co, or pinned Unicode 15.1 (Cf ∪ Default_Ignorable)."""
+    if not (0 <= cp <= 0x10FFFF) or (0xD800 <= cp <= 0xDFFF):
+        return False
+    ch = chr(cp)
+    if multiline and ch in ("\t", "\n", "\r"):
+        return False
+    return unicodedata.category(ch) in {"Cc", "Cf", "Co"} or is_pinned_unicode_15_1_cf_or_default_ignorable(cp)
 
 
 def _is_display_escaped(ch: str, *, multiline: bool = True) -> bool:
     """Characters escaped as <U+XXXX> on approval surfaces: Default_Ignorable, Cf, Co, Tags, and Cc (keeping \\t/\\n/\\r in multiline)."""
     if multiline and ch in ("\t", "\n", "\r"):
         return False
-    return unicodedata.category(ch) in ("Cc", "Cf", "Co") or _is_default_ignorable(ord(ch))
+    return unicodedata.category(ch) in {"Cc", "Cf", "Co"} or is_pinned_unicode_15_1_cf_or_default_ignorable(ord(ch))
 
 
 def _escaped_invisible_codepoints(qtext: str) -> list[int]:
-    """Code points from \\xXX, \\uXXXX (including UTF-16 surrogate pairs) and \\UXXXXXXXX escapes that decode to Cf/Co/Tag."""
+    """Code points from \\xXX, \\uXXXX (including UTF-16 surrogate pairs) and \\UXXXXXXXX escapes that decode to Cf/Default_Ignorable/Co."""
     found: list[int] = []
     idx = 0
     while idx < len(qtext):
@@ -162,7 +216,7 @@ def _escaped_invisible_codepoints(qtext: str) -> list[int]:
 
 
 def check_config_invisible_unicode(text: str) -> list[str]:
-    """Refuse every Cf, Co (all planes) and Tag (U+E0000..U+E007F) character (raw or backslash-escaped) in JSON config files."""
+    """Refuse every Cf, Default_Ignorable (incl. Tags U+E0000..U+E0FFF) and Co (all planes) character (raw or escaped) in JSON configs."""
     for pos, ch in enumerate(text):
         if _is_invisible_unicode(ch):
             return [f"line {text.count(chr(10), 0, pos) + 1}: character U+{ord(ch):04X} (an invisible format, tag or private-use "
@@ -408,10 +462,36 @@ def overlay_clashes(paths: set[str], release_paths: set[str], env: str) -> list[
 
 
 def check_kit_yaml(old: dict, new: dict) -> list[str]:
-    """kit.yaml keys a change can't move (parsed, as Terraform's yamldecode gives them), at the top level and as a bundle's override:
-    each a refusal naming the key."""
+    """kit.yaml keys a change can't move or invent (parsed, as Terraform's yamldecode gives them), at the top level, under terraform:,
+    and as a bundle's override: each a refusal naming the key before report() runs."""
     problems = [f"kit.yaml {key} can't change after install ({old.get(key)!r} to {new.get(key)!r}): remove the install and reinstall"
                 for key in IMMUTABLE if old.get(key) != new.get(key)]
+    if isinstance(new, dict):
+        for key in sorted(set(new) - KIT_TOP_KEYS, key=repr):
+            problems.append(f"kit.yaml key {key!r} isn't a kit.yaml key")
+        tf = new.get("terraform")
+        if tf is not None and not isinstance(tf, dict):
+            problems.append("kit.yaml terraform isn't a mapping")
+        elif isinstance(tf, dict):
+            for key in sorted(set(tf) - KIT_TF_KEYS, key=repr):
+                problems.append(f"kit.yaml terraform.{key} isn't a kit.yaml key")
+            gp = tf.get("grant_policies")
+            if gp is not None and not isinstance(gp, dict):
+                problems.append("kit.yaml terraform.grant_policies isn't a mapping")
+            elif isinstance(gp, dict):
+                for pname, pbody in sorted(gp.items(), key=lambda kv: str(kv[0])):
+                    if not isinstance(pbody, dict):
+                        problems.append(f"kit.yaml terraform.grant_policies.{pname} isn't a mapping")
+                    else:
+                        for attr in sorted(set(pbody) - KIT_POLICY_KEYS, key=repr):
+                            problems.append(f"kit.yaml terraform.grant_policies.{pname}.{attr} isn't a kit.yaml key")
+        b_top = new.get("bundles")
+        if b_top is not None and not isinstance(b_top, dict):
+            problems.append("kit.yaml bundles isn't a mapping")
+        elif isinstance(b_top, dict):
+            for b_name in sorted(set(b_top) - KIT_BUNDLE_NAMES, key=repr):
+                problems.append(f"kit.yaml bundles.{b_name}: no such bundle ({', '.join(sorted(KIT_BUNDLE_NAMES))})")
+
     def bundles(doc):
         b = doc.get("bundles") if isinstance(doc, dict) else None
         return b if isinstance(b, dict) else {}
@@ -717,9 +797,11 @@ MODEL_SERVICES_FILE = re.compile(r"bundles/core/resources/model_services[^/]*\.y
 INLINE_WHITESPACE = re.compile(r"[\t\n\r\u2028\u2029]+")
 _ESCAPE_TOKEN_RE = re.compile(r"<U\+[0-9A-F]{4,6}>")
 SECRET_KEY_HINT = re.compile(
-    r"(?:secret|token|password|passwd|api_key|apikey|access_key|private_key|auth_key|"
-    r"authorization|authentication|cookie|credential|bearer|header|(?:^|_)auth(?:$|_))"
+    r"(?:secret|token|password|passwd|passphrase|api_key|apikey|access_key|private_key|signing_key|session_token|auth_key|"
+    r"authorization|authentication|cookie|credential|bearer|header|"
+    r"(?:^|_)(?:auth|pw|pwd|jwt)(?:$|_))"
 )
+FREEFORM_SECRET_MAP_KEYS = frozenset({"http_headers", "agent_native_settings", "env", "headers"})
 SECRET_VALUE_RE = re.compile(
     r"\bdapi[A-Za-z0-9_-]{6,}"
     r"|\bsk-[A-Za-z0-9_-]{4,}"
@@ -736,13 +818,19 @@ EXEMPT_ACCESS_LIST_KEYS = frozenset({
     "session_reviewers", "integrity_reviewers",
 })
 NUMERIC_TOKEN_KEYS = frozenset({"tokens", "max_tokens", "max_output_tokens", "max_input_tokens"})
+_COMMENT_KV_RE = re.compile(r"^(\s*#+\s*(?:-\s+)?[\"']?([A-Za-z0-9_.-]+)[\"']?\s*[:=]\s*)(.+)$")
+_PLAIN_KV_RE = re.compile(r"^(\s*(?:-\s+|export\s+)?[\"']?([A-Za-z0-9_.-]+)[\"']?\s*[:=]\s*)(.*)$")
 
 
 def _normalize_secret_key(key: str) -> str:
     leaf = key.rsplit(".", 1)[-1].strip()
     snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", leaf)
     snake = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", snake)
-    return snake.replace("-", "_").lower()
+    return re.sub(r"[-\s]+", "_", snake).lower()
+
+
+def _is_freeform_secret_map_key(key: str) -> bool:
+    return _normalize_secret_key(key) in FREEFORM_SECRET_MAP_KEYS
 
 
 def _is_access_list_key(key: str) -> bool:
@@ -750,7 +838,11 @@ def _is_access_list_key(key: str) -> bool:
 
 
 def _is_numeric_scalar(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return True
+    if isinstance(value, str):
+        return bool(PLAIN_NUMBER.fullmatch(value.strip()))
+    return False
 
 
 def _is_secret_key(key: str, value: object = None) -> bool:
@@ -762,8 +854,114 @@ def _is_secret_key(key: str, value: object = None) -> bool:
     return bool(SECRET_KEY_HINT.search(norm))
 
 
+def _mask_pem_blocks(text: str) -> str:
+    """Linear O(N) redaction of PEM blocks (`-----BEGIN ...-----` through `-----END ...-----`, or to EOL if unclosed)."""
+    if "-----BEGIN" not in text:
+        return text
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        idx = text.find("-----BEGIN", pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:idx])
+        out.append("<redacted>")
+        end_idx = text.find("-----END", idx + 10)
+        if end_idx != -1:
+            nl = text.find("\n", end_idx)
+            close_dashes = text.find("-----", end_idx + 8)
+            if close_dashes != -1 and (nl == -1 or close_dashes < nl):
+                pos = close_dashes + 5
+                continue
+        nl = text.find("\n", idx)
+        pos = n if nl == -1 else nl
+    return "".join(out)
+
+
+def _has_secret_value_pattern(text: str) -> bool:
+    return "-----BEGIN" in text or bool(SECRET_VALUE_RE.search(text))
+
+
 def _mask_secret_values(text: str) -> str:
-    return SECRET_VALUE_RE.sub("<redacted>", text)
+    return SECRET_VALUE_RE.sub("<redacted>", _mask_pem_blocks(text))
+
+
+def _unquote_simple_scalar(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1]
+    return s
+
+
+def _redact_inline_flow_map(raw: str) -> str:
+    s = raw.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return "<redacted>"
+    inner = s[1:-1].strip()
+    if not inner:
+        return "{}"
+    parts: list[str] = []
+    for item in _split_flow_items(inner):
+        sep = ":" if ":" in item else ("=" if "=" in item else None)
+        if sep is None:
+            parts.append("<redacted>")
+            continue
+        k_raw, v_raw = item.split(sep, 1)
+        k_clean = k_raw.strip()
+        v_trim = v_raw.strip()
+        joiner = ": " if sep == ":" else " = "
+        if v_trim.startswith("{") and v_trim.endswith("}"):
+            parts.append(f"{k_clean}{joiner}{_redact_inline_flow_map(v_trim)}")
+        else:
+            parts.append(f"{k_clean}{joiner}<redacted>")
+    return "{" + ", ".join(parts) + "}"
+
+
+def _redact_comment_key_only(line: str) -> str:
+    m = _COMMENT_KV_RE.match(line)
+    if m:
+        prefix, key, val_raw = m.group(1), m.group(2), m.group(3)
+        val_trim = val_raw.strip()
+        if _is_freeform_secret_map_key(key) or _is_secret_key(key, _unquote_simple_scalar(val_trim)):
+            if val_trim.startswith("{") and val_trim.endswith("}"):
+                return f"{prefix}{_redact_inline_flow_map(val_trim)}"
+            return f"{prefix}<redacted>"
+    return line
+
+
+def redact_yaml_comment_line(line: str) -> str:
+    """Mask `# key: value` YAML/skill comment lines when key matches (d) or free-form map keys, plus value patterns (c)."""
+    return _mask_secret_values(_redact_comment_key_only(line))
+
+
+def _redact_skill_or_comment_line(line: str) -> str:
+    stripped = line.lstrip()
+    if stripped.startswith("#"):
+        return _redact_comment_key_only(line)
+    m = _PLAIN_KV_RE.match(line)
+    if m:
+        prefix, key, rest = m.group(1), m.group(2), m.group(3)
+        rest_trim = rest.strip()
+        if rest_trim:
+            uncommented = _strip_yaml_comment(rest).strip()
+            comment_suffix = rest[len(_strip_yaml_comment(rest)):]
+            if _is_freeform_secret_map_key(key):
+                if uncommented.startswith("{") and uncommented.endswith("}"):
+                    body = _redact_inline_flow_map(uncommented)
+                elif uncommented in ("", "{", "["):
+                    body = uncommented
+                else:
+                    body = "<redacted>"
+                tail = _redact_comment_key_only(comment_suffix) if comment_suffix.strip() else comment_suffix
+                return f"{prefix}{body}{tail}"
+            if uncommented and uncommented not in ("{", "[") and _is_secret_key(key, _unquote_simple_scalar(uncommented)):
+                tail = _redact_comment_key_only(comment_suffix) if comment_suffix.strip() else ""
+                return f"{prefix}<redacted>{tail}"
+            if comment_suffix.strip():
+                return f"{prefix}{_strip_yaml_comment(rest)}{_redact_comment_key_only(comment_suffix)}"
+    return line
 
 
 def _truncate_without_splitting_escape(text: str, limit: int) -> str:
@@ -777,11 +975,14 @@ def _truncate_without_splitting_escape(text: str, limit: int) -> str:
     return text[:cut]
 
 
-def _escape_invisible(text: str, *, multiline: bool = True) -> str:
+def escape_invisible_unicode(text: str, *, multiline: bool = True) -> str:
     """Render every Default_Ignorable, Cf, Co, Tag, and Cc (except \\t/\\n/\\r in multiline) character visibly as <U+XXXX>."""
     if not any(_is_display_escaped(ch, multiline=multiline) for ch in text):
         return text
     return "".join(f"<U+{ord(ch):04X}>" if _is_display_escaped(ch, multiline=multiline) else ch for ch in text)
+
+
+_escape_invisible = escape_invisible_unicode
 
 
 def _invisible_summary(data: bytes) -> tuple[list[str], list[int]]:
@@ -1316,8 +1517,41 @@ def _skill_excerpt(data: bytes) -> str:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return "<binary file (invalid UTF-8)>"
+    raw_lines = _mask_pem_blocks(text).splitlines()
+    fm_end: int | None = None
+    if len(raw_lines) >= 2 and raw_lines[0].strip() == "---":
+        fm_end = next((idx for idx in range(1, len(raw_lines)) if raw_lines[idx].strip() in ("---", "...")), None)
+    fm_scalar_indent: int | None = None
     excerpt_lines: list[str] = []
-    for raw_line in text.splitlines():
+    for idx, orig_line in enumerate(raw_lines):
+        if fm_end is not None and 0 < idx < fm_end:
+            stripped = orig_line.strip()
+            if not stripped:
+                continue
+            indent = len(orig_line) - len(orig_line.lstrip(" \t"))
+            if stripped.startswith("#"):
+                raw_line = redact_yaml_comment_line(orig_line)
+            elif fm_scalar_indent is not None and indent > fm_scalar_indent:
+                continue
+            else:
+                fm_scalar_indent = None
+                m = _PLAIN_KV_RE.match(orig_line)
+                if m and ":" in m.group(1):
+                    prefix, rest = m.group(1), m.group(3)
+                    uncommented = _strip_yaml_comment(rest).strip()
+                    if not uncommented:
+                        raw_line = prefix.rstrip()
+                    elif uncommented.startswith("{") and uncommented.endswith("}"):
+                        raw_line = f"{prefix}{_redact_inline_flow_map(uncommented)}"
+                    else:
+                        fm_scalar_indent = indent
+                        raw_line = f"{prefix}<redacted>"
+                elif stripped.startswith("-"):
+                    raw_line = "- <redacted>"
+                else:
+                    raw_line = "<redacted>"
+        else:
+            raw_line = _redact_skill_or_comment_line(orig_line)
         cleaned = _mask_secret_values(_escape_invisible(INLINE_WHITESPACE.sub(" ", raw_line), multiline=False)).replace("[", "(").replace("]", ")").strip()
         if cleaned:
             line_trunc = _truncate_without_splitting_escape(cleaned, 120) + ("..." if len(cleaned) > 120 else "")
@@ -1356,12 +1590,22 @@ def _json_dict(entry: tuple[str, bytes] | None) -> tuple[bool, dict]:
     return (True, parsed) if isinstance(parsed, dict) else (False, {})
 
 
-def _format_safe_value(value: object, redact_secrets: bool = True, *, full_list: bool = False) -> str:
+def _format_safe_value(
+    value: object, redact_secrets: bool = True, *, full_list: bool = False, redact_all_values: bool = False
+) -> str:
     if isinstance(value, dict):
         parts = []
         for k in sorted(value, key=str):
             ks = _clean_inline(k, 60)
-            if redact_secrets and _is_secret_key(str(k), value[k]):
+            v = value[k]
+            if redact_all_values or (redact_secrets and _is_freeform_secret_map_key(str(k))):
+                if isinstance(v, (dict, list)):
+                    parts.append(
+                        f"{ks}={_format_safe_value(v, redact_secrets=redact_secrets, redact_all_values=True)}"
+                    )
+                else:
+                    parts.append(f"{ks}=<redacted>")
+            elif redact_secrets and _is_secret_key(str(k), value[k]):
                 parts.append(f"{ks}=<redacted>")
             else:
                 parts.append(
@@ -1371,20 +1615,46 @@ def _format_safe_value(value: object, redact_secrets: bool = True, *, full_list:
     if isinstance(value, list):
         items = value if full_list or len(value) <= 10 else value[:10]
         suffix = f", +{len(value) - 10} more (full list in Files)" if (not full_list and len(value) > 10) else ""
-        return "(" + ", ".join(_format_safe_value(x, redact_secrets=redact_secrets) for x in items) + suffix + ")"
+        return (
+            "("
+            + ", ".join(
+                _format_safe_value(x, redact_secrets=redact_secrets, redact_all_values=redact_all_values) for x in items
+            )
+            + suffix
+            + ")"
+        )
+    if redact_all_values:
+        return "<redacted>"
     return _clean_inline(value, 80)
 
 
-def _format_mapping_diff(old_val: object, new_val: object, *, redact_secrets: bool = True) -> str:
+def _format_mapping_diff(
+    old_val: object, new_val: object, *, redact_secrets: bool = True, redact_all_values: bool = False
+) -> str:
     o = old_val if isinstance(old_val, dict) else {}
     n = new_val if isinstance(new_val, dict) else {}
     if not isinstance(old_val, dict) and not isinstance(new_val, dict):
-        return f"{_format_safe_value(old_val, redact_secrets)} -> {_format_safe_value(new_val, redact_secrets)}"
+        return (
+            f"{_format_safe_value(old_val, redact_secrets, redact_all_values=redact_all_values)} -> "
+            f"{_format_safe_value(new_val, redact_secrets, redact_all_values=redact_all_values)}"
+        )
     parts: list[str] = []
     for k in sorted(set(o) | set(n), key=str):
         if o.get(k) == n.get(k) and (k in o) == (k in n):
             continue
         ks = _clean_inline(k, 60)
+        is_freeform = redact_secrets and (redact_all_values or _is_freeform_secret_map_key(str(k)))
+        if is_freeform:
+            if k not in o:
+                parts.append(f"{ks}=added {_format_safe_value(n[k], redact_secrets, redact_all_values=True)}")
+            elif k not in n:
+                parts.append(f"{ks}=removed (was {_format_safe_value(o[k], redact_secrets, redact_all_values=True)})")
+            else:
+                parts.append(
+                    f"{ks}: {_format_safe_value(o[k], redact_secrets, redact_all_values=True)} -> "
+                    f"{_format_safe_value(n[k], redact_secrets, redact_all_values=True)}"
+                )
+            continue
         is_secret = redact_secrets and (
             (k in o and _is_secret_key(str(k), o[k])) or (k in n and _is_secret_key(str(k), n[k]))
         )
@@ -1470,7 +1740,7 @@ def _report_coding_agent_config_flags(
         if oc_d.get("agent_native_settings") != nc_d.get("agent_native_settings"):
             flags.append(
                 f"{a_label} agent_native_settings: "
-                f"{_format_mapping_diff(oc_d.get('agent_native_settings'), nc_d.get('agent_native_settings'))}"
+                f"{_format_mapping_diff(oc_d.get('agent_native_settings'), nc_d.get('agent_native_settings'), redact_all_values=True)}"
             )
         if oc_d.get("http_headers") != nc_d.get("http_headers"):
             oh = oc_d.get("http_headers") if isinstance(oc_d.get("http_headers"), dict) else {}
@@ -1602,7 +1872,7 @@ def _report_spend_permission(flat_new: dict) -> str:
 REMOTE_DRIFT_TEXT = "This undoes a change made outside the kit"
 DRIFT_EXACT_SENSITIVE_SEGMENTS = frozenset({
     "comment", "description", "env", "spark_env_vars", "environment",
-    "headers", "http_headers", "provider_secret", "plaintext", "oauth",
+    "headers", "http_headers", "agent_native_settings", "provider_secret", "plaintext", "oauth",
 })
 
 
@@ -1620,7 +1890,7 @@ def _is_sensitive_drift_field(field_path: str, val: object = None) -> bool:
 
 def _extract_drift_dest(item: object) -> str:
     if isinstance(item, str):
-        return "<redacted>" if SECRET_VALUE_RE.search(item.strip()) else _clean_inline(item, 100)
+        return "<redacted>" if _has_secret_value_pattern(item.strip()) else _clean_inline(item, 100)
     if not isinstance(item, dict):
         return "<structured>"
     ppt = item.get("pay_per_token_config")
@@ -1657,7 +1927,7 @@ def _format_drift_value(resource_key: str, field_path: str, val: object) -> str:
         s = val.strip()
         if not s:
             return "empty"
-        if SECRET_VALUE_RE.fullmatch(s):
+        if _has_secret_value_pattern(s):
             return "<redacted>"
         return _clean_inline(s, 100)
     is_model_routing = resource_key.startswith("resources.model_services.") and (

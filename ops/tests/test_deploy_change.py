@@ -786,3 +786,120 @@ def test_a_failed_stage_prints_no_envelope(kit_changes, tools, tmp_path, capsys)
     rc, _, _ = plan(kit, tools, tmp_path, {f"config/{ENV}/client.json": b'{"x": 1}\n'}, runner=runner)
     out = capsys.readouterr().out
     assert rc == 1 and steps(out, "envelope") == [] and steps(out, "card") == []
+
+
+@pytest.mark.parametrize("extra_yaml, expected_problem", [
+    ('pw: "supersecret-top-val"\n', "kit.yaml key 'pw' isn't a kit.yaml key"),
+    ('custom_unknown: "supersecret-custom-val"\n', "kit.yaml key 'custom_unknown' isn't a kit.yaml key"),
+    ('  pw: "supersecret-tf-val"\n', "kit.yaml terraform.pw isn't a kit.yaml key"),
+])
+def test_unknown_kit_yaml_keys_refused_before_report_runs(kit_changes, tools, tmp_path, capsys, monkeypatch, extra_yaml, expected_problem):
+    """Decision 1(b): unknown top-level or terraform.* keys in kit.yaml are refused before changes.report() runs."""
+    kit = kit_changes
+    called = []
+    real_report = kit["deploy"].changes.report
+
+    def spy_report(*args, **kwargs):
+        called.append(True)
+        return real_report(*args, **kwargs)
+
+    monkeypatch.setattr(kit["deploy"].changes, "report", spy_report)
+    edited = KIT_YAML + extra_yaml
+    msg = refused(kit, tools, tmp_path, {f"config/{ENV}/kit.yaml": edited.encode("utf-8")})
+    out = capsys.readouterr().out
+    assert expected_problem in msg
+    assert called == [], "changes.report() must not run when kit.yaml has schema problems"
+    assert "supersecret" not in msg and "supersecret" not in out
+    [chg_step] = steps(out, "change")
+    assert chg_step["diff"] == [] and any(expected_problem in p for p in chg_step["problems"])
+
+
+def test_m38_plan_collects_drift_out_and_prints_remote_drift_on_card(kit_changes, tools, tmp_path, capsys):
+    """M38: deploy.py collects bundle_stage drift_out and emits remote_drift on the plan card."""
+    kit = kit_changes
+    drift_plan_doc = json.dumps({
+        "plan": {
+            "resources.jobs.j": {
+                "action": "update",
+                "changes": {
+                    "timeout_seconds": {"action": "update", "old": 100, "new": 100, "remote": 999},
+                },
+            }
+        }
+    })
+    runner = Changing(prod_values(kit["commit"]), plans={"core": [drift_plan_doc]})
+    rc, _, _ = plan(kit, tools, tmp_path, {f"config/{ENV}/client.json": b'{"x": 1}\n'}, runner=runner)
+    assert rc == 0
+    out = capsys.readouterr().out
+    [core_step] = steps(out, "core_plan")
+    [card] = steps(out, "card")
+    expected_drift = (
+        "This undoes a change made outside the kit: core resources.jobs.j field timeout_seconds (live: 999 -> repo: 100)."
+    )
+    assert any(expected_drift in d for d in core_step["remote_drift"])
+    assert any(expected_drift in d for d in card["remote_drift"])
+
+
+def test_m39_apply_refuses_naming_remote_drift_when_live_drift_exceeds_approved_envelope(kit_changes, tools, tmp_path, monkeypatch):
+    """M39: deploy.py apply mode refuses naming remote drift when live outside-the-kit drift pushes plan beyond envelope."""
+    from test_deploy import JOB, RUN, Jobs
+
+    kit = kit_changes
+    config = applied(tmp_path)
+    body = change_set(kit, draft(kit, "chg-drift"), config, {f"config/{ENV}/client.json": b'{"x": 1}\n'})
+    base = (body["base"]["release"], body["base"]["inputs"])
+    tree = (body["tree"]["release"], body["tree"]["inputs"])
+    pairs = {"core": [], "admin": [], "terraform": [], "telemetry": [], "evals": []}
+    env_step = kit["deploy"].envelope.envelope(kit["anchor"], base, tree, pairs)
+
+    v = prod_values(kit["commit"])
+    v["vars"]["admin"].update(kit_folder=KIT_FOLDER, environment=ENV)
+    v.update(warehouse="wh1", workspace_id="1")
+
+    drift_plan_doc = json.dumps({
+        "plan": {
+            "resources.jobs.j": {
+                "action": "update",
+                "changes": {
+                    "timeout_seconds": {"action": "update", "old": 100, "new": 100, "remote": 999},
+                },
+            }
+        }
+    })
+    runner = Changing(v, plans={"core": [drift_plan_doc]})
+
+    argv = ["--env", ENV, "--config", str(config), "--mode", "apply", "--change-id", "chg-drift", "--plan-run", "9001",
+            "--approvers-group", "555", "--job-run", str(RUN)]
+    a = kit["deploy"].parse(["--release-zip", str(kit["zip"]), "--release", kit["anchor"], "--env", "dev", *argv])
+    jobs = Jobs(a)
+    jobs.runs[9001] = {
+        "run_id": 9001,
+        "job_id": JOB,
+        "status": {"state": "TERMINATED", "termination_details": {"code": "SUCCESS"}},
+        "job_parameters": [{"name": "mode", "value": "plan"}, {"name": "change", "value": "chg-drift"}],
+        "tasks": [{"run_id": 9002}],
+    }
+    jobs.outputs[9002] = {
+        "logs": "\n".join([
+            json.dumps({"step": "start", "t": 0.1, "release": kit["anchor"], "env": ENV, "mode": "plan"}),
+            json.dumps({"step": "envelope", "t": 9, **env_step}),
+        ])
+    }
+    ws = Workspace({RECORD_AT: record(kit, environment=ENV, status="finished", finished_at="2026-11-27T00:00:00Z")})
+    client = Client(workspace=ws)
+    client.api_client.jobs = jobs
+    monkeypatch.setattr(
+        kit["deploy"].approvals,
+        "check",
+        lambda *_args, **_kw: (
+            {"change_id": "chg-drift", "version": 1, "approver": "admin@example.invalid",
+             "approved_at": "2026-11-28T09:00:00+00:00", "expires_at": "2026-11-29T09:00:00+00:00"},
+            [],
+        ),
+    )
+    (tmp_path / "w").mkdir(exist_ok=True)
+    with pytest.raises(SystemExit) as stop:
+        deploy_run(kit, tools, *argv, runner=runner, client=client, work_root=tmp_path / "w")
+    msg = str(stop.value)
+    assert "core: the plan goes beyond the approved envelope: update resources.jobs.j" in msg
+    assert "Remote drift outside the kit: This undoes a change made outside the kit: core resources.jobs.j field timeout_seconds (live: 999 -> repo: 100)." in msg

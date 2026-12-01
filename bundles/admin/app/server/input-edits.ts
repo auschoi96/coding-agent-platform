@@ -251,7 +251,7 @@ export class InputEditError extends Error {
 //    both raw and backslash-escaped, naming the 1-based line and U+XXXX code point.
 // 2. Skill text (checked in cap-deploy) refuses Tag, bidi, and Co while allowing other Cf (e.g. ZWNJ/ZWJ), and approval
 //    surfaces (changes.report() and ChangeSet.tsx) visibly escape EVERY Cf/Co/Tag character as <U+XXXX>.
-export const YAML_INVISIBLE_CHAR_RE = /^[\p{Cf}\p{Co}\u{E0000}-\u{E007F}]$/u;
+export const YAML_INVISIBLE_CHAR_RE = /^[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Co}]$/u;
 
 function formatUnicodePoint(cp: number): string {
   return `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;

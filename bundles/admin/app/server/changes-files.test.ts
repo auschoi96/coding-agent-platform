@@ -700,8 +700,10 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
     expect(cfgFile!.content).not.toContain('top-secret-bearer');
     expect(cfgFile!.content).not.toContain('secret-x-key');
     expect(cfgFile!.content).not.toContain('sk-secret-api-key');
+    expect(cfgFile!.content).not.toContain('claude-sonnet');
     expect(cfgFile!.content).toContain('<redacted>');
-    expect(cfgFile!.content).toContain('claude-sonnet');
+    expect(cfgFile!.content).toContain('CODING_AGENT_CLAUDE');
+    expect(cfgFile!.content).toContain('"model"');
 
     expect(kitFile?.content).toBeDefined();
     expect(kitFile!.content).toContain('alice@example.com');
@@ -709,12 +711,28 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
     expect(kitFile!.content).not.toContain('should-be-redacted');
   });
 
-  it('matches the shared secret-redaction fixture across JSON, YAML, and skill excerpts', () => {
+  it('matches the shared secret-redaction fixture across JSON, YAML, free-form maps, skill excerpts, and YAML comments', () => {
     const fixturePath = resolve(__dirname, '../../../../evals/harbor/tests/fixtures/secret-redaction-cases.json');
     const fixture = JSON.parse(readFileSync(fixturePath, 'utf8')) as {
       key_cases: Array<{ key: string; value: unknown; expect_redacted: boolean }>;
       value_pattern_cases: Array<{ name: string; key: string; value: string; secret_substring: string }>;
       section_keys: string[];
+      freeform_map_keys: string[];
+      freeform_probe_entries: Record<string, unknown>;
+      skill_excerpt_case: {
+        path: string;
+        lines: string[];
+        frontmatter_lines: string[];
+        must_hide: string[];
+        frontmatter_must_hide: string[];
+        must_keep: string[];
+      };
+      yaml_comment_case: {
+        path: string;
+        lines: string[];
+        must_hide: string[];
+        must_keep: string[];
+      };
     };
 
     const payload: Record<string, unknown> = {};
@@ -727,6 +745,9 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
     const cfgObj: Record<string, unknown> = {};
     for (const sec of fixture.section_keys) {
       cfgObj[sec] = { ...payload };
+    }
+    for (const fm of fixture.freeform_map_keys) {
+      cfgObj[fm] = structuredClone(fixture.freeform_probe_entries);
     }
     const jsonOut = redactChangeFileContent('config/prod/coding-agent-config.json', JSON.stringify(cfgObj, null, 2));
     for (const kc of fixture.key_cases) {
@@ -743,11 +764,123 @@ describe('GET /api/cc/changes/:id/files (Finding 0 verbatim approval content)', 
     for (const vc of fixture.value_pattern_cases) {
       expect(jsonOut, `pattern ${vc.name}`).not.toContain(vc.secret_substring);
     }
+    for (const probeVal of [
+      'plain-header-val-111',
+      'plain-env-val-222',
+      'plain-key-val-333',
+      'plain-session-val-444',
+      'plain-sig-val-555',
+      'plain-pw-val-666',
+      'plain-jwt-val-777',
+      'plain-nested-val-888',
+    ]) {
+      expect(jsonOut, `free-form value ${probeVal}`).not.toContain(probeVal);
+    }
+    expect(jsonOut).toContain('"INNER_PLAIN": "<redacted>"');
 
     const mdLines = fixture.value_pattern_cases.map((vc) => `skill ${vc.name}: ${vc.value}`).join('\n');
     const mdOut = redactChangeFileContent('skills/demo/v1/SKILL.md', mdLines);
     for (const vc of fixture.value_pattern_cases) {
       expect(mdOut, `skill pattern ${vc.name}`).not.toContain(vc.secret_substring);
+    }
+
+    // Skill excerpt + frontmatter fixture case (Decision 1a & Decision 2)
+    const se = fixture.skill_excerpt_case;
+    const fullSkill = [...se.frontmatter_lines, ...se.lines].join('\n');
+    const redactedSkill = redactChangeFileContent(se.path, fullSkill);
+    for (const h of [...se.must_hide, ...se.frontmatter_must_hide]) {
+      expect(redactedSkill, `skill hide ${h}`).not.toContain(h);
+    }
+    for (const k of se.must_keep) {
+      expect(redactedSkill, `skill keep ${k}`).toContain(k);
+    }
+    expect(redactedSkill).toContain('name: <redacted>');
+    expect(redactedSkill).toContain('custom_meta: <redacted>');
+    expect(redactedSkill).toContain('# Deploy helper');
+
+    // YAML comment fixture case (Decision 2)
+    const yc = fixture.yaml_comment_case;
+    const redactedYaml = redactChangeFileContent(yc.path, yc.lines.join('\n'));
+    for (const h of yc.must_hide) {
+      expect(redactedYaml, `yaml comment hide ${h}`).not.toContain(h);
+    }
+    for (const k of yc.must_keep) {
+      expect(redactedYaml, `yaml comment keep ${k}`).toContain(k);
+    }
+
+    // Runtime PEM private-key header (assembled to avoid static secret-scanner false positive)
+    const runtimePem = `-----BEGIN ${'PRIVATE KEY'}-----\nfake-runtime-pem-body-123\n-----END ${'PRIVATE KEY'}-----`;
+    const redactedPemMd = redactChangeFileContent('skills/demo/v1/SKILL.md', `Before\n${runtimePem}\nAfter`);
+    expect(redactedPemMd).not.toContain('fake-runtime-pem-body-123');
+    expect(redactedPemMd).toContain('<redacted>');
+  });
+
+  it('redacts non-secret leaf keys inside JSON and YAML http_headers, agent_native_settings, env, and headers blocks (T02 + M26)', () => {
+    const rawJson = JSON.stringify(
+      {
+        Authorization: 'Basic dXNlcjpwYXNz',
+        authorization: 'custom-val',
+        http_headers: { 'X-Trace-Id': 'plain-123' },
+        agent_native_settings: { sandbox_mode: 'workspace-write', nested: { FOO: 'plain-native-456', retries: 3 } },
+        mcp_servers: {
+          srv1: {
+            env: { FOO: 'plain-env-789', SUB: { INNER: 'plain-sub-000' } },
+            headers: { 'X-Custom': 'plain-hdr-111' },
+          },
+        },
+      },
+      null,
+      2
+    );
+    const outJson = redactChangeFileContent('config/prod/coding-agent-config.json', rawJson);
+    expect(outJson).toContain('"Authorization": "<redacted>"');
+    expect(outJson).toContain('"authorization": "<redacted>"');
+    expect(outJson).toContain('"X-Trace-Id": "<redacted>"');
+    expect(outJson).toContain('"sandbox_mode": "<redacted>"');
+    expect(outJson).toContain('"FOO": "<redacted>"');
+    expect(outJson).toContain('"retries": "<redacted>"');
+    expect(outJson).toContain('"INNER": "<redacted>"');
+    expect(outJson).toContain('"X-Custom": "<redacted>"');
+    for (const leaked of [
+      'dXNlcjpwYXNz',
+      'custom-val',
+      'plain-123',
+      'workspace-write',
+      'plain-native-456',
+      'plain-env-789',
+      'plain-sub-000',
+      'plain-hdr-111',
+    ]) {
+      expect(outJson).not.toContain(leaked);
+    }
+
+    const rawYaml = [
+      'http_headers:',
+      '  X-Trace-Id: plain-yaml-hdr-123',
+      'agent_native_settings:',
+      '  sandbox_mode: plain-yaml-native-456',
+      '  nested:',
+      '    FOO: plain-yaml-nested-789',
+      'mcp:',
+      '  env:',
+      '    FOO: plain-yaml-env-000',
+      '  headers: {X-Custom: plain-yaml-flow-111}',
+      'safe_top: visible-yaml-value',
+    ].join('\n');
+    const outYaml = redactChangeFileContent('config/prod/extra.yaml', rawYaml);
+    expect(outYaml).toContain('X-Trace-Id: <redacted>');
+    expect(outYaml).toContain('sandbox_mode: <redacted>');
+    expect(outYaml).toContain('FOO: <redacted>');
+    expect(outYaml).toContain('headers: {X-Custom: <redacted>}');
+    expect(outYaml).toContain('safe_top: visible-yaml-value');
+    for (const leaked of [
+      'plain-yaml-hdr-123',
+      'plain-yaml-native-456',
+      'plain-yaml-nested-789',
+      'plain-yaml-env-000',
+      'plain-yaml-flow-111',
+    ]) {
+      expect(outYaml).not.toContain(leaked);
     }
   });
 

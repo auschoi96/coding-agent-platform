@@ -67,7 +67,8 @@ const FILE_MODES = new Set(['100644', '100755']);
 const FILE_OPS = new Set<ChangeFileOp>(['add', 'modify', 'delete']);
 const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true });
 const SECRET_KEY_HINT_RE =
-  /(?:secret|token|password|passwd|api_key|apikey|access_key|private_key|auth_key|authorization|authentication|cookie|credential|bearer|header|(?:^|_)auth(?:$|_))/;
+  /(?:secret|token|password|passwd|passphrase|api_key|apikey|access_key|private_key|signing_key|session_token|auth_key|authorization|authentication|cookie|credential|bearer|header|(?:^|_)(?:auth|pw|pwd|jwt)(?:$|_))/;
+const FREEFORM_SECRET_MAP_KEYS = new Set(['http_headers', 'agent_native_settings', 'env', 'headers']);
 // Note: keep case sensitivity for dapi/sk-/AKIA/ghp_/xox/eyJ, case-insensitive only for Bearer
 const SECRET_VALUE_PARTS = [
   /\bdapi[A-Za-z0-9_-]{6,}/g,
@@ -100,9 +101,13 @@ function normalizeSecretKey(key: string): string {
   const snake = leaf
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
-    .replace(/-/g, '_')
+    .replace(/[-\s]+/g, '_')
     .toLowerCase();
   return snake;
+}
+
+function isFreeformSecretMapKey(key: string): boolean {
+  return FREEFORM_SECRET_MAP_KEYS.has(normalizeSecretKey(key));
 }
 
 function isNumericJsonOrYamlScalar(value: unknown): boolean {
@@ -121,8 +126,35 @@ export function isSecretKeyName(key: string, value?: unknown): boolean {
   return SECRET_KEY_HINT_RE.test(norm);
 }
 
+function maskPemBlocks(rawText: string): string {
+  if (!rawText.includes('-----BEGIN')) return rawText;
+  let out = '';
+  let pos = 0;
+  const n = rawText.length;
+  while (pos < n) {
+    const idx = rawText.indexOf('-----BEGIN', pos);
+    if (idx === -1) {
+      out += rawText.slice(pos);
+      break;
+    }
+    out += rawText.slice(pos, idx) + '<redacted>';
+    const endIdx = rawText.indexOf('-----END', idx + 10);
+    if (endIdx !== -1) {
+      const nl = rawText.indexOf('\n', endIdx);
+      const closeDashes = rawText.indexOf('-----', endIdx + 8);
+      if (closeDashes !== -1 && (nl === -1 || closeDashes < nl)) {
+        pos = closeDashes + 5;
+        continue;
+      }
+    }
+    const nl = rawText.indexOf('\n', idx);
+    pos = nl === -1 ? n : nl;
+  }
+  return out;
+}
+
 export function maskSecretValues(rawText: string): string {
-  let out = rawText;
+  let out = maskPemBlocks(rawText);
   for (const re of SECRET_VALUE_PARTS) {
     out = out.replace(re, '<redacted>');
   }
@@ -130,10 +162,111 @@ export function maskSecretValues(rawText: string): string {
 }
 
 function hasSecretValuePattern(rawText: string): boolean {
+  if (rawText.includes('-----BEGIN')) return true;
   return SECRET_VALUE_PARTS.some((re) => {
     re.lastIndex = 0;
     return re.test(rawText);
   });
+}
+
+function splitInlineComment(rest: string): { valuePart: string; commentPart: string } {
+  let quote: string | null = null;
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest[i];
+    if (quote === "'") {
+      if (c === "'" && rest[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      if (c === "'") quote = null;
+    } else if (quote === '"') {
+      if (c === '\\') {
+        i += 1;
+        continue;
+      }
+      if (c === '"') quote = null;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === '#' && (i === 0 || rest[i - 1] === ' ' || rest[i - 1] === '\t')) {
+      let wsStart = i;
+      while (wsStart > 0 && (rest[wsStart - 1] === ' ' || rest[wsStart - 1] === '\t')) {
+        wsStart -= 1;
+      }
+      return { valuePart: rest.slice(0, wsStart), commentPart: rest.slice(wsStart) };
+    }
+  }
+  return { valuePart: rest, commentPart: '' };
+}
+
+function splitTopLevelFlowItems(inner: string): string[] {
+  const items: string[] = [];
+  let quote: string | null = null;
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (quote === "'") {
+      if (c === "'" && inner[i + 1] === "'") {
+        i += 1;
+        continue;
+      }
+      if (c === "'") quote = null;
+    } else if (quote === '"') {
+      if (c === '\\') {
+        i += 1;
+        continue;
+      }
+      if (c === '"') quote = null;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+    } else if (c === '[' || c === '{') {
+      depth += 1;
+    } else if (c === ']' || c === '}') {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && c === ',') {
+      const part = inner.slice(start, i).trim();
+      if (part) items.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = inner.slice(start).trim();
+  if (tail) items.push(tail);
+  return items;
+}
+
+function redactInlineFlowMap(raw: string): string {
+  const s = raw.trim();
+  if (!(s.startsWith('{') && s.endsWith('}'))) return '<redacted>';
+  const inner = s.slice(1, -1).trim();
+  if (!inner) return '{}';
+  const parts = splitTopLevelFlowItems(inner).map((item) => {
+    const sep = item.includes(':') ? ':' : item.includes('=') ? '=' : null;
+    if (!sep) return '<redacted>';
+    const idx = item.indexOf(sep);
+    const kClean = item.slice(0, idx).trim();
+    const vTrim = item.slice(idx + 1).trim();
+    const joiner = sep === ':' ? ': ' : ' = ';
+    if (vTrim.startsWith('{') && vTrim.endsWith('}')) {
+      return `${kClean}${joiner}${redactInlineFlowMap(vTrim)}`;
+    }
+    return `${kClean}${joiner}<redacted>`;
+  });
+  return `{${parts.join(', ')}}`;
+}
+
+export function redactCommentLine(line: string): string {
+  const m = /^(\s*#+\s*(?:-\s+)?["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*)(.+)$/.exec(line);
+  if (m) {
+    const [, prefix, key, valRaw] = m;
+    const valTrim = valRaw.trim();
+    if (isFreeformSecretMapKey(key) || isSecretKeyName(key, valTrim)) {
+      if (valTrim.startsWith('{') && valTrim.endsWith('}')) {
+        return `${prefix}${redactInlineFlowMap(valTrim)}`;
+      }
+      return `${prefix}<redacted>`;
+    }
+  }
+  return maskSecretValues(line);
 }
 
 function redactRawJsonText(rawText: string): string | null {
@@ -218,8 +351,9 @@ function redactRawJsonText(rawText: string): string | null {
         if (rawText[i] !== ':') return false;
         i += 1;
         skipWs();
-        const kNorm = keyTok.decoded.toLowerCase();
-        const isHeaderObj = kNorm === 'http_headers' || kNorm === 'headers';
+        const kNorm = normalizeSecretKey(keyTok.decoded);
+        const isHeaderObj =
+          kNorm === 'http_headers' || kNorm === 'headers' || kNorm === 'agent_native_settings' || kNorm === 'env';
         let childRedact = redactSubtree || isHeaderObj;
         if (!childRedact) {
           if (rawText[i] === '"') {
@@ -308,24 +442,76 @@ function redactRawJsonText(rawText: string): string | null {
 }
 
 export function redactChangeFileContent(path: string, rawText: string): string {
-  if (path.toLowerCase().endsWith('.json')) {
+  const lowerPath = path.toLowerCase();
+  if (lowerPath.endsWith('.json')) {
     const redacted = redactRawJsonText(rawText);
     if (redacted !== null) return redacted;
     // Fall through to line-based redaction for malformed JSON
   }
-  const lines = rawText.split('\n');
+  const lines = maskPemBlocks(rawText).split('\n');
+  const isSkillFile = lowerPath.startsWith('skills/') || /(?:^|\/)skill\.md$/.test(lowerPath);
+  let fmEnd: number | null = null;
+  if (isSkillFile && lines.length >= 2 && lines[0].trim() === '---') {
+    for (let k = 1; k < lines.length; k++) {
+      const tk = lines[k].trim();
+      if (tk === '---' || tk === '...') {
+        fmEnd = k;
+        break;
+      }
+    }
+  }
+  let fmScalarIndent: number | null = null;
   let headerBlockIndent: number | null = null;
   let inTomlHeaderSection = false;
   const out: string[] = [];
-  for (const line of lines) {
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
     const trimmed = line.trim();
     const indentMatch = /^(\s*)/.exec(line);
     const indent = indentMatch ? indentMatch[1].length : 0;
 
+    if (fmEnd !== null && idx > 0 && idx < fmEnd) {
+      if (trimmed === '') {
+        out.push(line);
+        continue;
+      }
+      if (trimmed.startsWith('#')) {
+        out.push(redactCommentLine(line));
+        continue;
+      }
+      if (fmScalarIndent !== null && indent > fmScalarIndent) {
+        out.push(`${' '.repeat(indent)}<redacted>`);
+        continue;
+      }
+      fmScalarIndent = null;
+      const fmKv = /^(\s*(?:-\s+)?["']?([A-Za-z0-9_.-]+)["']?\s*:\s*)(.*)$/.exec(line);
+      if (fmKv) {
+        const [, fmPrefix, , fmRest] = fmKv;
+        const { valuePart, commentPart } = splitInlineComment(fmRest);
+        const valTrim = valuePart.trim();
+        const redactedTail = commentPart.trim() ? redactCommentLine(commentPart) : commentPart;
+        if (valTrim === '') {
+          out.push(`${fmPrefix.replace(/\s+$/, '')}${redactedTail}`);
+        } else if (valTrim.startsWith('{') && valTrim.endsWith('}')) {
+          out.push(`${fmPrefix}${redactInlineFlowMap(valTrim)}${redactedTail}`);
+        } else {
+          fmScalarIndent = indent;
+          out.push(`${fmPrefix}<redacted>${redactedTail}`);
+        }
+        continue;
+      }
+      const fmList = /^(\s*-\s+)/.exec(line);
+      if (fmList) {
+        out.push(`${fmList[1]}<redacted>`);
+      } else {
+        out.push(`${' '.repeat(indent)}<redacted>`);
+      }
+      continue;
+    }
+
     if (/^\[[^\]]+\]$/.test(trimmed)) {
-      const sec = trimmed.slice(1, -1).trim().toLowerCase();
-      inTomlHeaderSection =
-        sec === 'http_headers' || sec.endsWith('.http_headers') || sec === 'headers' || sec.endsWith('.headers');
+      const sec = trimmed.slice(1, -1).trim();
+      inTomlHeaderSection = isFreeformSecretMapKey(sec);
       headerBlockIndent = null;
       out.push(maskSecretValues(line));
       continue;
@@ -335,25 +521,54 @@ export function redactChangeFileContent(path: string, rawText: string): string {
       headerBlockIndent = null;
     }
 
-    const kvMatch = /^(\s*(?:-\s+)?["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*)(.*)$/.exec(line);
+    if (trimmed.startsWith('#')) {
+      out.push(redactCommentLine(line));
+      continue;
+    }
+
+    const kvMatch = /^(\s*(?:-\s+|export\s+)?["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*)(.*)$/.exec(line);
     if (kvMatch) {
       const [, prefix, key, rest] = kvMatch;
-      const lowerKey = key.toLowerCase();
+      const { valuePart, commentPart } = splitInlineComment(rest);
       const restTrim = rest.trim();
-      const restUncommented = restTrim.replace(/\s+#.*$/, '').trim();
-      if ((lowerKey === 'http_headers' || lowerKey === 'headers') && (restTrim === '' || restTrim.startsWith('#'))) {
-        headerBlockIndent = indent;
-        out.push(line);
-        continue;
-      }
-      if (inTomlHeaderSection || headerBlockIndent !== null || isSecretKeyName(key, restUncommented)) {
-        if (restTrim === '' || restTrim === '{' || restTrim === '[') {
-          out.push(line);
+      const restUncommented = valuePart.trim();
+      const redactedTail = commentPart.trim() ? redactCommentLine(commentPart) : commentPart;
+      if (isFreeformSecretMapKey(key)) {
+        if (restUncommented === '') {
+          headerBlockIndent = headerBlockIndent === null ? indent : Math.min(headerBlockIndent, indent);
+          out.push(`${prefix.replace(/\s+$/, '')}${redactedTail}`);
+        } else if (restUncommented.startsWith('{') && restUncommented.endsWith('}')) {
+          out.push(`${prefix}${redactInlineFlowMap(restUncommented)}${redactedTail}`);
+        } else if (restUncommented === '{' || restUncommented === '[') {
+          headerBlockIndent = headerBlockIndent === null ? indent : Math.min(headerBlockIndent, indent);
+          out.push(`${prefix}${restUncommented}${redactedTail}`);
         } else {
-          out.push(`${prefix}<redacted>`);
+          out.push(`${prefix}<redacted>${redactedTail}`);
         }
         continue;
       }
+      if (inTomlHeaderSection || headerBlockIndent !== null || isSecretKeyName(key, restUncommented)) {
+        if (restUncommented === '' || restTrim === '{' || restTrim === '[') {
+          out.push(`${prefix.replace(/\s+$/, '')}${restUncommented ? ` ${restUncommented}` : ''}${redactedTail}`);
+        } else if (restUncommented.startsWith('{') && restUncommented.endsWith('}')) {
+          out.push(`${prefix}${redactInlineFlowMap(restUncommented)}${redactedTail}`);
+        } else {
+          out.push(`${prefix}<redacted>${redactedTail}`);
+        }
+        continue;
+      }
+      if (commentPart.trim()) {
+        out.push(`${prefix}${maskSecretValues(valuePart)}${redactedTail}`);
+        continue;
+      }
+    } else if ((inTomlHeaderSection || headerBlockIndent !== null) && trimmed !== '') {
+      const listDash = /^(\s*-\s+)/.exec(line);
+      if (listDash) {
+        out.push(`${listDash[1]}<redacted>`);
+      } else {
+        out.push(`${' '.repeat(indent)}<redacted>`);
+      }
+      continue;
     }
     out.push(maskSecretValues(line));
   }

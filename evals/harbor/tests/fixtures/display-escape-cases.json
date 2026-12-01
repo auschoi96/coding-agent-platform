@@ -27,9 +27,15 @@
     },
     {
       "name": "unicode_tags",
-      "input": "t\udb40\udc01\udb40\udc41u",
-      "expected_codes": ["U+E0001", "U+E0041"],
-      "expected_escaped": "t<U+E0001><U+E0041>u"
+      "input": "t\udb40\udc01\udb40\udc41\udb40\udc80\udb43\udfffu",
+      "expected_codes": ["U+E0001", "U+E0041", "U+E0080", "U+E0FFF"],
+      "expected_escaped": "t<U+E0001><U+E0041><U+E0080><U+E0FFF>u"
+    },
+    {
+      "name": "unicode_14_and_15_cf_arabic_pound_and_egyptian_hieroglyph",
+      "input": "m\u0890\u0891n\ud80d\udc39p",
+      "expected_codes": ["U+0890", "U+0891", "U+13439"],
+      "expected_escaped": "m<U+0890><U+0891>n<U+13439>p"
     },
     {
       "name": "cc_esc_del_and_c1_csi",

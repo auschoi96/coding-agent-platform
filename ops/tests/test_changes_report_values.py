@@ -201,7 +201,8 @@ def test_report_skills_names_every_file_size_sha256_sanitized_excerpt_and_full_t
     sha2 = hashlib.sha256(helper_txt).hexdigest()
 
     assert f"file {p1}: {len(skill_md)} bytes, sha256={sha1}" in lines[0]
-    assert "excerpt: --- | name: incident-triage | ---" in lines[0]
+    assert "excerpt: --- | name: <redacted> | ---" in lines[0]
+    assert "incident-triage" not in lines[0].split("sha256=")[1]
     assert "Line four" not in lines[0]
     assert "full verbatim text is shown in 'Files in this change set' on the approval page" in lines[0]
 
@@ -299,8 +300,9 @@ def test_report_coding_agent_config_names_changed_fields_and_redacts_http_header
     assert "CODING_AGENT_CLAUDE_CODE smart_routing: enabled=added true" in line
     assert "CODING_AGENT_CLAUDE_CODE tracing: enabled=added true" in line
     assert "CODING_AGENT_CLAUDE_CODE agent_native_settings:" in line
-    assert "sandbox_mode=added workspace-write" in line
-    assert "api_token_override (added, value redacted)" in line
+    assert "workspace-write" not in line
+    assert "sandbox_mode=added <redacted>" in line
+    assert "api_token_override=added <redacted>" in line
     assert (
         "mcp_servers.names: added=(system.ai.dbsql, cap_cat.cap_gateway.jira_mcp), "
         "removed=(system.ai.genie_one_mcp)"
@@ -733,12 +735,31 @@ def test_shared_secret_redaction_fixture_across_all_mappings_and_skill_excerpts(
         section_payload[f"{vc['key']}_{vc['name']}"] = vc["value"]
 
     agent_cfg = {sec: dict(section_payload) for sec in fixture["section_keys"]}
+    for fm_key in fixture["freeform_map_keys"]:
+        agent_cfg[fm_key] = dict(fixture["freeform_probe_entries"])
+
     new[f"config/{ENV}/coding-agent-config.json"] = (
         "100644",
-        json.dumps({"enabled_agents": [{"agent": "CODING_AGENT_CLAUDE", "config": agent_cfg}]}).encode(),
+        json.dumps(
+            {
+                "enabled_agents": [{"agent": "CODING_AGENT_CLAUDE", "config": agent_cfg}],
+                "mcp_servers": {
+                    "names": ["srv1"],
+                    "srv1": {
+                        "env": dict(fixture["freeform_probe_entries"]),
+                        "headers": dict(fixture["freeform_probe_entries"]),
+                    },
+                },
+            }
+        ).encode(),
     )
-    skill_lines = ["---", "name: demo", "---"] + [f"line {vc['name']}: {vc['value']}" for vc in fixture["value_pattern_cases"]]
-    new["skills/demo/v1/SKILL.md"] = ("100644", "\n".join(skill_lines).encode())
+
+    se_case = fixture["skill_excerpt_case"]
+    new[se_case["path"]] = ("100644", "\n".join(se_case["lines"]).encode("utf-8"))
+    new["skills/frontmatter-demo/v1/SKILL.md"] = (
+        "100644",
+        "\n".join(se_case["frontmatter_lines"]).encode("utf-8"),
+    )
 
     joined = "\n".join(changes.report(old, new, ENV))
     for kc in fixture["key_cases"]:
@@ -752,6 +773,45 @@ def test_shared_secret_redaction_fixture_across_all_mappings_and_skill_excerpts(
                 assert str(kc["value"]) in joined, f"benign key {kc['key']} was over-redacted"
     for vc in fixture["value_pattern_cases"]:
         assert vc["secret_substring"] not in joined, f"secret pattern {vc['name']} leaked"
+
+    # Free-form maps (http_headers, agent_native_settings, env, headers) hide EVERY leaf value while showing key names
+    for probe_val in (
+        "plain-header-val-111",
+        "plain-env-val-222",
+        "plain-key-val-333",
+        "plain-session-val-444",
+        "plain-sig-val-555",
+        "plain-pw-val-666",
+        "plain-jwt-val-777",
+        "plain-nested-val-888",
+    ):
+        assert probe_val not in joined, f"free-form map leaked value {probe_val}"
+    assert "INNER_PLAIN=<redacted>" in joined
+
+    # Skill excerpt case (Decision 2) + frontmatter case (Decision 1a)
+    for hidden in se_case["must_hide"]:
+        assert hidden not in joined, f"skill excerpt leaked {hidden}"
+    for hidden_fm in se_case["frontmatter_must_hide"]:
+        assert hidden_fm not in joined, f"skill frontmatter leaked {hidden_fm}"
+    for kept in se_case["must_keep"]:
+        assert kept in joined, f"skill excerpt dropped key {kept}"
+
+    # Also verify every value_pattern_case directly on a 1-line skill excerpt (no frontmatter consuming the 3-line budget)
+    for vc in fixture["value_pattern_cases"]:
+        excerpt_out = changes._skill_excerpt(f"note: {vc['value']}\n".encode("utf-8"))
+        assert vc["secret_substring"] not in excerpt_out, f"_skill_excerpt leaked {vc['name']}"
+        assert "<redacted>" in excerpt_out
+
+    # YAML comment case (Decision 2)
+    yc_case = fixture["yaml_comment_case"]
+    redacted_comments = "\n".join(changes.redact_yaml_comment_line(ln) for ln in yc_case["lines"])
+    for hidden in yc_case["must_hide"]:
+        assert hidden not in redacted_comments, f"YAML comment leaked {hidden}"
+    for kept in yc_case["must_keep"]:
+        assert kept in redacted_comments, f"YAML comment dropped {kept}"
+    comment_excerpt = changes._skill_excerpt("\n".join(yc_case["lines"][1:]).encode("utf-8"))
+    for hidden in yc_case["must_hide"]:
+        assert hidden not in comment_excerpt, f"_skill_excerpt comment leaked {hidden}"
 
 
 def test_silent_subkeys_diffed_in_all_five_locations(changes):
@@ -839,6 +899,113 @@ def test_clean_inline_never_splits_unicode_escape_at_160_boundary(changes):
     out = changes._clean_inline(raw, limit=160)
     assert "<U+200B" not in out.replace("<U+200B>", "")
     assert out.startswith("a" * 158 + "... (full value in Files)")
+
+
+def test_m15_unassigned_default_ignorable_and_tags_escaped_and_pinned_unicode_15_1(changes):
+    """M15 + Decision 3: unassigned Default_Ignorable U+E0080..U+E0FFF, Tags U+E0001/U+E0041, and Unicode 14/15 Cf U+0890/U+13439."""
+    for cp in (0x0890, 0x0891, 0x13439, 0x1343F, 0xE0000, 0xE0001, 0xE0041, 0xE0080, 0xE0FFF):
+        assert changes.is_pinned_unicode_15_1_cf_or_default_ignorable(cp) is True, hex(cp)
+        assert changes.is_invisible_unicode_codepoint(cp) is True, hex(cp)
+    assert changes.is_pinned_unicode_15_1_cf_or_default_ignorable(0xE1000) is False
+    assert changes.is_invisible_unicode_codepoint(ord("A")) is False
+    assert changes.is_invisible_unicode_codepoint(ord("\n"), multiline=True) is False
+    assert changes.is_invisible_unicode_codepoint(ord("\n"), multiline=False) is True
+
+    sample = "x\U000e0080y\U000e0fffz\U000e0001w\U000e0041q\u0890r\U00013439s"
+    assert changes.escape_invisible_unicode(sample) == (
+        "x<U+E0080>y<U+E0FFF>z<U+E0001>w<U+E0041>q<U+0890>r<U+13439>s"
+    )
+    for bad_json in (
+        f'{{"default_agent": "a{chr(0xE0080)}b"}}',
+        '{"default_agent": "a\\u0890b"}',
+        '{"default_agent": "a\\U00013439b"}',
+    ):
+        assert changes.check_config_invisible_unicode(bad_json), bad_json
+
+
+def test_m16_skill_excerpt_escapes_invisible_unicode_and_masks_secrets_in_report(changes):
+    """M16: skill excerpt in report() both escapes invisible Unicode (<U+XXXX>) and masks secrets (<redacted>)."""
+    old = base_tree()
+    skill_path = "skills/sneaky-excerpt/v1/sneaky-excerpt/SKILL.md"
+    raw_skill = (
+        "# Heading\u200b with\u202e hidden\u0890 and\U00013439 chars\n"
+        "token line sk-excerpt-secret-987654\n"
+        "signing_key: excerpt-key-secret-321\n"
+    ).encode("utf-8")
+    lines = changes.report(old, {**old, skill_path: ("100644", raw_skill)}, ENV)
+    assert len(lines) == 1
+    excerpt_part = lines[0].split("[excerpt: ", 1)[1].split("]", 1)[0]
+    for code_tok in ("<U+200B>", "<U+202E>", "<U+0890>", "<U+13439>"):
+        assert code_tok in excerpt_part, (code_tok, excerpt_part)
+    for raw_ch in ("\u200b", "\u202e", "\u0890", "\U00013439"):
+        assert raw_ch not in excerpt_part
+    assert "sk-excerpt-secret-987654" not in excerpt_part
+    assert "excerpt-key-secret-321" not in excerpt_part
+    assert "signing_key: <redacted>" in excerpt_part
+
+
+def test_m20_and_m21_drift_field_skip_filter_and_live_value_pattern_redaction(changes):
+    """M20: CLI-skipped fields are never reported as remote drift. M21: live value-pattern secrets are <redacted>, plain values shown."""
+    plan = {
+        "plan": {
+            "resources.jobs.eval_runner": {
+                "action": "update",
+                "changes": {
+                    "skipped_field": {"action": "skip", "old": "v1", "new": "v1", "remote": "drifted-but-skipped"},
+                    "empty_action_field": {"action": "", "old": "v1", "new": "v1", "remote": "drifted-empty-action"},
+                    "null_action_field": {"action": None, "old": "v1", "new": "v1", "remote": "drifted-null-action"},
+                    "pat_field": {
+                        "action": "update",
+                        "old": "clean-repo-val",
+                        "new": "clean-repo-val",
+                        "remote": "dapi1234567890abcdef",
+                    },
+                    "prefixed_sk_field": {
+                        "action": "update",
+                        "old": "clean-dsn",
+                        "new": "clean-dsn",
+                        "remote": "dsn=sk-live-secret-12345678",
+                    },
+                    "pem_field": {
+                        "action": "update",
+                        "old": "clean-cert",
+                        "new": "clean-cert",
+                        "remote": "-----BEGIN " + "PRIVATE KEY-----\nfake-pem-drift-body-777\n-----END " + "PRIVATE KEY-----",
+                    },
+                    "plain_field": {
+                        "action": "update",
+                        "old": "repo-plain-name",
+                        "new": "repo-plain-name",
+                        "remote": "live-plain-name",
+                    },
+                },
+            }
+        }
+    }
+    warnings = changes.report_bundle_plan_drift("evals", plan)
+    joined = "\n".join(warnings)
+    assert "skipped_field" not in joined
+    assert "empty_action_field" not in joined
+    assert "null_action_field" not in joined
+    assert "dapi1234567890abcdef" not in joined
+    assert "sk-live-secret-12345678" not in joined
+    assert "fake-pem-drift-body-777" not in joined
+    assert "field pat_field (live: <redacted> -> repo: clean-repo-val)" in joined
+    assert "field prefixed_sk_field (live: <redacted> -> repo: clean-dsn)" in joined
+    assert "field pem_field (live: <redacted> -> repo: clean-cert)" in joined
+    assert "field plain_field (live: live-plain-name -> repo: repo-plain-name)" in joined
+
+
+def test_m23_and_m26_format_safe_value_and_non_bearer_authorization_key(changes):
+    """M23: _format_safe_value redacts value-pattern secrets and nested secret keys directly. M26: Authorization with non-Bearer value."""
+    assert changes._format_safe_value("sk-testsecret1234") == "<redacted>"
+    assert changes._format_safe_value("plain-safe-text") == "plain-safe-text"
+    assert changes._format_safe_value(
+        {"Authorization": "Basic dXNlcjpwYXNz", "authorization": "custom-val", "label": "visible-label"}
+    ) == "{Authorization=<redacted>, authorization=<redacted>, label=visible-label}"
+    assert "dXNlcjpwYXNz" not in changes._format_mapping_diff(
+        {}, {"Authorization": "Basic dXNlcjpwYXNz", "authorization": "custom-val"}
+    )
 
 
 
