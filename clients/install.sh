@@ -496,11 +496,19 @@ verify_codex_requirements() {
   fi
   if ! grep -q -E '^allowed_sandbox_modes[[:space:]]*=' "$f" \
      || ! grep -q -E '^allowed_approval_policies[[:space:]]*=' "$f" \
-     || ! grep -q -E '^allow_managed_hooks_only[[:space:]]*=' "$f"; then
-    die "refusing Codex requirements.toml from $label: missing required security invariants (allowed_sandbox_modes, allowed_approval_policies, allow_managed_hooks_only)"
+     || ! grep -q -E '^allow_managed_hooks_only[[:space:]]*=[[:space:]]*true([[:space:]]*(#.*)?)?$' "$f"; then
+    die "refusing Codex requirements.toml from $label: missing required security invariants (allowed_sandbox_modes, allowed_approval_policies, allow_managed_hooks_only = true)"
   fi
   if grep -E '^allowed_sandbox_modes[[:space:]]*=' "$f" | grep -q 'danger-full-access'; then
     die "refusing Codex requirements.toml from $label: allowed_sandbox_modes must not allow danger-full-access"
+  fi
+  if ! awk '
+    /^\[feedback\][[:space:]]*(#.*)?$/ { in_fb=1; next }
+    /^\[/ { in_fb=0; next }
+    in_fb && /^enabled[[:space:]]*=[[:space:]]*false([[:space:]]*(#.*)?)?$/ { ok=1 }
+    END { exit (ok ? 0 : 1) }
+  ' "$f"; then
+    die "refusing Codex requirements.toml from $label: missing required [feedback] enabled = false"
   fi
 }
 plan_policies() {
