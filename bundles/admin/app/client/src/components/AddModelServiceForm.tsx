@@ -6,6 +6,7 @@ import {
   DEFAULT_MODEL_RATE_LIMITS_NOTE,
   RULE_204_FALLBACK_WARNING,
   buildAddModelServiceQuickPreviewPayload,
+  formatFallbackCompatibilityAckLabel,
   validateNewModelServiceInput,
 } from '@/lib/quick-edit-payloads';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
@@ -41,6 +42,7 @@ export function AddModelServiceForm({
   const [useTypedFqn, setUseTypedFqn] = useState(foundationModels.length === 0);
   const [primaryModel, setPrimaryModel] = useState(foundationModels[0]?.fqn ?? '');
   const [fallbackModel, setFallbackModel] = useState('');
+  const [acknowledgedFallbackCompatibility, setAcknowledgedFallbackCompatibility] = useState(false);
   const [modelLabel, setModelLabel] = useState('');
   const [comment, setComment] = useState('');
   const [addToExtraModelServices, setAddToExtraModelServices] = useState(true);
@@ -83,11 +85,17 @@ export function AddModelServiceForm({
   );
 
   const resolvedChangeId = changeId.trim() || makeDefaultChangeId(serviceName);
+  const hasFallback = fallbackModel.trim().length > 0;
+  const fallbackAckLabel = formatFallbackCompatibilityAckLabel(fallbackModel, primaryModel);
 
   const handlePreview = async () => {
     setError(null);
     if (!validation.ok) {
       setError({ message: validation.error, nextAction: null });
+      return;
+    }
+    if (hasFallback && acknowledgedFallbackCompatibility !== true) {
+      setError({ message: fallbackAckLabel, nextAction: null });
       return;
     }
     setBusy(true);
@@ -99,6 +107,7 @@ export function AddModelServiceForm({
           serviceName,
           primaryModel,
           fallbackModel: fallbackModel || undefined,
+          ...(hasFallback ? { acknowledgedFallbackCompatibility: acknowledgedFallbackCompatibility === true } : {}),
           comment: comment || undefined,
           modelLabel: modelLabel || undefined,
           addToExtraModelServices,
@@ -223,7 +232,10 @@ export function AddModelServiceForm({
                   aria-label="Primary model FQN"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={primaryModel}
-                  onChange={(e) => setPrimaryModel(e.target.value)}
+                  onChange={(e) => {
+                    setPrimaryModel(e.target.value);
+                    setAcknowledgedFallbackCompatibility(false);
+                  }}
                   placeholder="system.ai.databricks-claude-sonnet-5-5"
                 />
               ) : (
@@ -231,7 +243,10 @@ export function AddModelServiceForm({
                   aria-label="Primary model picker"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={primaryModel}
-                  onChange={(e) => setPrimaryModel(e.target.value)}
+                  onChange={(e) => {
+                    setPrimaryModel(e.target.value);
+                    setAcknowledgedFallbackCompatibility(false);
+                  }}
                 >
                   <option value="">Select primary system.ai model…</option>
                   {foundationModels.map((m) => (
@@ -251,7 +266,10 @@ export function AddModelServiceForm({
                   aria-label="Fallback model FQN"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={fallbackModel}
-                  onChange={(e) => setFallbackModel(e.target.value)}
+                  onChange={(e) => {
+                    setFallbackModel(e.target.value);
+                    setAcknowledgedFallbackCompatibility(false);
+                  }}
                   placeholder="system.ai.databricks-claude-sonnet-5 (optional)"
                 />
               ) : (
@@ -259,7 +277,10 @@ export function AddModelServiceForm({
                   aria-label="Fallback model picker"
                   className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs"
                   value={fallbackModel}
-                  onChange={(e) => setFallbackModel(e.target.value)}
+                  onChange={(e) => {
+                    setFallbackModel(e.target.value);
+                    setAcknowledgedFallbackCompatibility(false);
+                  }}
                 >
                   <option value="">No fallback</option>
                   {foundationModels.map((m) => (
@@ -275,7 +296,21 @@ export function AddModelServiceForm({
           <Alert className="border-warning/50 bg-warning/10 py-2">
             <AlertTriangle className="size-4 text-warning-foreground" />
             <AlertTitle className="text-xs font-semibold">Fallback parameter compatibility</AlertTitle>
-            <AlertDescription className="text-[11px]">{RULE_204_FALLBACK_WARNING}</AlertDescription>
+            <AlertDescription className="space-y-2 text-[11px]">
+              <div>{RULE_204_FALLBACK_WARNING}</div>
+              {hasFallback && (
+                <label className="flex items-start gap-2 pt-1 font-medium text-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    aria-label="Fallback compatibility acknowledgement"
+                    data-testid="fallback-compatibility-ack"
+                    checked={acknowledgedFallbackCompatibility === true}
+                    onChange={(e) => setAcknowledgedFallbackCompatibility(e.target.checked === true)}
+                  />
+                  <span>{fallbackAckLabel}</span>
+                </label>
+              )}
+            </AlertDescription>
           </Alert>
 
           <div className="rounded-md border border-border/70 bg-muted/25 px-3 py-2 text-[11px] text-muted-foreground flex items-start gap-2">
@@ -366,7 +401,12 @@ export function AddModelServiceForm({
             <Button type="button" variant="outline" size="sm" onClick={() => setExpanded(false)}>
               Cancel
             </Button>
-            <Button type="button" size="sm" disabled={busy || !validation.ok} onClick={() => void handlePreview()}>
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy || !validation.ok || (hasFallback && acknowledgedFallbackCompatibility !== true)}
+              onClick={() => void handlePreview()}
+            >
               {busy ? 'Preparing signed preview…' : 'Preview & open confirm card'}
             </Button>
           </div>

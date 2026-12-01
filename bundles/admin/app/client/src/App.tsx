@@ -270,7 +270,7 @@ const router = createBrowserRouter([
     element: <Layout />,
     children: [
       ...PAGES.map(({ path, element }) => ({ path, element })),
-      { path: '/models', element: <Navigate to="/parts" replace /> },
+      { path: '/models', element: <Navigate to="/parts?tab=models" replace /> },
       { path: '/change-sets/:id', element: <ChangeSetPage /> }, // one change set: its plan, Approve and Apply (M7)
     ],
   },

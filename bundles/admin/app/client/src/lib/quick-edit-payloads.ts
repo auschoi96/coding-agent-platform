@@ -2,6 +2,7 @@ import {
   DEFAULT_MODEL_RATE_LIMITS_NOTE,
   RULE_204_FALLBACK_WARNING,
   buildAddModelServiceOperations,
+  formatFallbackCompatibilityAckLabel,
   validateNewModelServiceInput,
   type AddModelServiceFormInput,
   type CanonicalAddModelServicePayload,
@@ -12,6 +13,7 @@ export {
   DEFAULT_MODEL_RATE_LIMITS_NOTE,
   RULE_204_FALLBACK_WARNING,
   buildAddModelServiceOperations,
+  formatFallbackCompatibilityAckLabel,
   validateNewModelServiceInput,
   type AddModelServiceFormInput,
   type CanonicalAddModelServicePayload,
@@ -55,13 +57,17 @@ export function buildAddModelServiceQuickPreviewPayload(opts: {
   note?: string;
   input: AddModelServiceFormInput;
 }): Record<string, unknown> {
+  const hasFallback = Boolean(opts.input.fallbackModel?.trim());
   return {
     kind: 'add_model_service',
     changeId: opts.changeId.trim(),
     ...(opts.note?.trim() ? { note: opts.note.trim() } : {}),
     serviceName: opts.input.serviceName.trim(),
     primaryModel: opts.input.primaryModel.trim(),
-    ...(opts.input.fallbackModel?.trim() ? { fallbackModel: opts.input.fallbackModel.trim() } : {}),
+    ...(hasFallback ? { fallbackModel: opts.input.fallbackModel!.trim() } : {}),
+    ...(hasFallback && opts.input.acknowledgedFallbackCompatibility === true
+      ? { acknowledgedFallbackCompatibility: true }
+      : {}),
     ...(opts.input.comment?.trim() ? { comment: opts.input.comment.trim() } : {}),
     ...(opts.input.modelLabel?.trim() ? { modelLabel: opts.input.modelLabel.trim() } : {}),
     addToExtraModelServices: opts.input.addToExtraModelServices ?? true,
@@ -157,6 +163,15 @@ export function buildQuickPreviewPayload(opts: {
   return payload;
 }
 
-export function buildQuickConfirmPayload(proposalToken: string): { proposalToken: string } {
-  return { proposalToken };
+export function buildQuickConfirmPayload(
+  proposalToken: string,
+  options?: { acknowledgedFallbackCompatibility?: boolean }
+): {
+  proposalToken: string;
+  acknowledgedFallbackCompatibility?: true;
+} {
+  return {
+    proposalToken,
+    ...(options?.acknowledgedFallbackCompatibility === true ? { acknowledgedFallbackCompatibility: true } : {}),
+  };
 }

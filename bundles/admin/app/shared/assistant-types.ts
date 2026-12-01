@@ -40,6 +40,7 @@ export interface PendingDraftProposal {
   kitYamlHasComments?: boolean;
   warnings?: string[];
   hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
   installedDigest?: string;
   baseRelease?: string;
   expiresAt: string;

@@ -45,7 +45,9 @@ import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type { ConfigView, ServicesResponse, ServiceView } from '@/lib/types';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
 import {
+  CONFIG_ACCESS_SOURCE_LABEL,
   DRIFT_BADGE_LABEL,
+  UPGRADE_NOT_FINISHED_NOTE,
   type PartCoverageItem,
   type PartModelServiceRow,
   type PartTabId,
@@ -366,7 +368,9 @@ export function PartsPage() {
               <AlertTriangle className="size-4" />
               <AlertTitle className="text-xs font-semibold">{parts.models.upgradeNote}</AlertTitle>
               <AlertDescription className="text-xs">
-                Live Unity Catalog model service routing will populate once the upgrade finishes.
+                {parts.models.upgradeNote === UPGRADE_NOT_FINISHED_NOTE
+                  ? 'Live Unity Catalog model service routing will populate once the upgrade finishes.'
+                  : 'Live Unity Catalog model service status is Unknown until Unity Catalog responds.'}
               </AlertDescription>
             </Alert>
           )}
@@ -513,6 +517,8 @@ export function PartsPage() {
                                 <Badge variant="secondary">Live</Badge>
                               ) : row.healthStatus === 'uc_only' ? (
                                 <Badge variant="outline">UC-only</Badge>
+                              ) : row.healthStatus === 'unknown' ? (
+                                <Badge variant="outline">Unknown</Badge>
                               ) : (
                                 <Badge variant="outline">Config-only</Badge>
                               )}
@@ -676,7 +682,9 @@ export function PartsPage() {
               <AlertTriangle className="size-4" />
               <AlertTitle className="text-xs font-semibold">{parts.mcp.upgradeNote}</AlertTitle>
               <AlertDescription className="text-xs">
-                Unity Catalog MCP discovery becomes available once the upgrade finishes.
+                {parts.mcp.upgradeNote === UPGRADE_NOT_FINISHED_NOTE
+                  ? 'Unity Catalog MCP discovery becomes available once the upgrade finishes.'
+                  : 'Live Unity Catalog MCP service status is Unknown until Unity Catalog responds.'}
               </AlertDescription>
             </Alert>
           )}
@@ -685,6 +693,40 @@ export function PartsPage() {
               <AlertTitle className="text-xs font-semibold">Typed FQN fallback for system.ai MCP services</AlertTitle>
               <AlertDescription className="text-xs">{parts.mcp.systemAiFallbackReason}</AlertDescription>
             </Alert>
+          )}
+          {parts?.mcp.whoCanUse && (
+            <div
+              data-testid="mcp-who-can-use"
+              className="rounded-lg border border-border/70 bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
+            >
+              <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                <Users className="size-3.5 text-primary" />
+                <span>Who can use Tools (MCP)</span>
+                <Badge variant="outline" className="text-[10px]">
+                  {CONFIG_ACCESS_SOURCE_LABEL}
+                </Badge>
+              </div>
+              <div className="text-muted-foreground">
+                Configured client users (<code>terraform.model_service_users</code>):{' '}
+                {parts.mcp.whoCanUse.modelServiceUsers.length > 0 ? (
+                  <code className="font-mono text-foreground">
+                    {parts.mcp.whoCanUse.modelServiceUsers.map(who).join(', ')}
+                  </code>
+                ) : (
+                  <span>none configured in kit.yaml</span>
+                )}
+                {parts.mcp.whoCanUse.mcpGrantPolicies.length > 0 && (
+                  <>
+                    {' · '}MCP grant policies:{' '}
+                    <code className="font-mono text-foreground">
+                      {parts.mcp.whoCanUse.mcpGrantPolicies
+                        .map((p) => `${p.name} (${p.schema}: ${p.principals.map(who).join(', ') || 'none'})`)
+                        .join('; ')}
+                    </code>
+                  </>
+                )}
+              </div>
+            </div>
           )}
 
           <Panel
@@ -733,6 +775,7 @@ export function PartsPage() {
                   <TableRow className="bg-muted/35 hover:bg-muted/35">
                     <TableHead className="pl-4">MCP service</TableHead>
                     <TableHead>Status</TableHead>
+                    <TableHead>Who can use ({CONFIG_ACCESS_SOURCE_LABEL})</TableHead>
                     <TableHead>Connection &amp; tool selectors</TableHead>
                     <TableHead>30d benchmark coverage</TableHead>
                     <TableHead className="pr-4 text-right">Actions</TableHead>
@@ -743,6 +786,11 @@ export function PartsPage() {
                     const cov = coverage?.mcpServers[mcp.fqn] ?? coverage?.mcpServers[mcp.shortName];
                     const declaredCount = cov?.declaredTasks.length ?? 0;
                     const deepLink = `/benchmarks?part=${encodeURIComponent(`mcp:${mcp.shortName}`)}`;
+                    const mcpSchema = mcp.fqn.split('.').slice(0, 2).join('.');
+                    const matchingPolicies = (parts!.mcp.whoCanUse?.mcpGrantPolicies ?? []).filter(
+                      (p) => p.schema === mcpSchema
+                    );
+                    const cfgUsers = parts!.mcp.whoCanUse?.modelServiceUsers ?? [];
                     return (
                       <TableRow key={mcp.fqn} className="align-top">
                         <TableCell className="pl-4 space-y-1">
@@ -760,8 +808,23 @@ export function PartsPage() {
                                   : 'outline'
                             }
                           >
-                            {mcp.status === 'live' ? 'Live' : mcp.status === 'config_only' ? 'Config-only' : 'UC-only'}
+                            {mcp.status === 'live'
+                              ? 'Live'
+                              : mcp.status === 'config_only'
+                                ? 'Config-only'
+                                : mcp.status === 'unknown'
+                                  ? 'Unknown'
+                                  : 'UC-only'}
                           </Badge>
+                        </TableCell>
+                        <TableCell className="text-xs space-y-0.5">
+                          <div className="font-mono">{cfgUsers.length > 0 ? cfgUsers.map(who).join(', ') : '—'}</div>
+                          {matchingPolicies.map((pol) => (
+                            <div key={pol.name} className="text-[11px] text-muted-foreground">
+                              policy <code>{pol.name}</code>: {pol.principals.map(who).join(', ')}
+                            </div>
+                          ))}
+                          <div className="text-[10.5px] text-muted-foreground">{CONFIG_ACCESS_SOURCE_LABEL}</div>
                         </TableCell>
                         <TableCell className="text-xs space-y-0.5">
                           <div>{mcp.sourceConnection ? `connection: ${mcp.sourceConnection}` : 'managed service'}</div>
@@ -838,10 +901,39 @@ export function PartsPage() {
               <AlertTriangle className="size-4" />
               <AlertTitle className="text-xs font-semibold">{parts.skills.upgradeNote}</AlertTitle>
               <AlertDescription className="text-xs">
-                Live Unity Catalog skill inspection requires read grants on the beta and stable skill schemas added in
-                this upgrade.
+                {parts.skills.upgradeNote === UPGRADE_NOT_FINISHED_NOTE
+                  ? 'Live Unity Catalog skill inspection requires read grants on the beta and stable skill schemas added in this upgrade.'
+                  : 'Live Unity Catalog skill status is Unknown until Unity Catalog responds.'}
               </AlertDescription>
             </Alert>
+          )}
+          {parts?.skills.whoCanUse && (
+            <div
+              data-testid="skills-who-can-use"
+              className="rounded-lg border border-border/70 bg-muted/25 px-3.5 py-2.5 text-xs space-y-1"
+            >
+              <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                <Users className="size-3.5 text-primary" />
+                <span>Who can use Skills</span>
+                <Badge variant="outline" className="text-[10px]">
+                  {CONFIG_ACCESS_SOURCE_LABEL}
+                </Badge>
+              </div>
+              <div className="text-muted-foreground">
+                Stable readers:{' '}
+                <code className="font-mono text-foreground">
+                  {parts.skills.whoCanUse.stableReaders.length > 0
+                    ? parts.skills.whoCanUse.stableReaders.map(who).join(', ')
+                    : 'none'}
+                </code>
+                {' · '}Beta readers:{' '}
+                <code className="font-mono text-foreground">
+                  {parts.skills.whoCanUse.betaReaders.length > 0
+                    ? parts.skills.whoCanUse.betaReaders.map(who).join(', ')
+                    : 'none'}
+                </code>
+              </div>
+            </div>
           )}
 
           <Panel
@@ -878,6 +970,7 @@ export function PartsPage() {
                   <TableRow className="bg-muted/35 hover:bg-muted/35">
                     <TableHead className="pl-4">Skill &amp; version</TableHead>
                     <TableHead>Channel &amp; UC state</TableHead>
+                    <TableHead>Who can use ({CONFIG_ACCESS_SOURCE_LABEL})</TableHead>
                     <TableHead>Finalized</TableHead>
                     <TableHead>30d benchmark coverage</TableHead>
                     <TableHead className="pr-4 text-right">Actions</TableHead>
@@ -888,6 +981,10 @@ export function PartsPage() {
                     const cov = coverage?.skills[sk.skillName];
                     const declaredCount = cov?.declaredTasks.length ?? 0;
                     const deepLink = `/benchmarks?part=${encodeURIComponent(`skill:${sk.skillName}`)}`;
+                    const readersForChannel =
+                      sk.channel === 'beta'
+                        ? (parts!.skills.whoCanUse?.betaReaders ?? [])
+                        : (parts!.skills.whoCanUse?.stableReaders ?? []);
                     return (
                       <TableRow key={sk.fqn} className="align-top">
                         <TableCell className="pl-4 space-y-0.5">
@@ -909,10 +1006,18 @@ export function PartsPage() {
                               <Badge variant="destructive">Unfinalized in UC</Badge>
                             ) : sk.driftStatus === 'uc_only' ? (
                               <Badge variant="outline">UC-only</Badge>
+                            ) : sk.driftStatus === 'unknown' ? (
+                              <Badge variant="outline">Unknown</Badge>
                             ) : (
                               <Badge variant="outline">Upgrade pending</Badge>
                             )}
                           </div>
+                        </TableCell>
+                        <TableCell className="text-xs space-y-0.5">
+                          <div className="font-mono">
+                            {readersForChannel.length > 0 ? readersForChannel.map(who).join(', ') : '—'}
+                          </div>
+                          <div className="text-[10.5px] text-muted-foreground">{CONFIG_ACCESS_SOURCE_LABEL}</div>
                         </TableCell>
                         <TableCell className="text-xs text-muted-foreground">
                           {sk.finalizeTime ? utc(sk.finalizeTime) : '—'}

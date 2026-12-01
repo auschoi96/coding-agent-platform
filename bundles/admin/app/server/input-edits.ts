@@ -2240,6 +2240,7 @@ export function validateAddModelServicePayload(
     'service_name',
     'primary_model',
     'fallback_model',
+    'acknowledged_fallback_compatibility',
     'comment',
     'add_to_extra_model_services',
     'add_to_claude_models',
@@ -2249,6 +2250,7 @@ export function validateAddModelServicePayload(
     'serviceName',
     'primaryModel',
     'fallbackModel',
+    'acknowledgedFallbackCompatibility',
     'addToExtraModelServices',
     'addToClaudeModels',
     'addToCodexModels',
@@ -2349,10 +2351,92 @@ export function buildAddModelServiceOps(
   }
 }
 
-// ---- rollback_part validation (matching draft_change.py:_parse_rollback_part_payload) ----
+// ---- rollback_part validation & NEW-only system.ai.* parity (matching draft_change.py) ----
+
+export const DIRECT_SYSTEM_AI_MODEL_RE = /^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 const ROLLBACK_PART_KIND_SET: ReadonlySet<string> = new Set<string>(ROLLBACK_PART_KINDS);
 const SKILL_PART_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const MCP_SERVER_PART_FQN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
+const ROLLBACK_AGENT_NAME_RE = /^CODING_AGENT_[A-Z0-9_]+$/;
+const FORBIDDEN_UNICODE_CF_CO_CC_RE = /[\p{Cc}\p{Cf}\p{Co}]/u;
+
+export function findForbiddenConfigUnicode(value: string): string | null {
+  for (const ch of value) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined) continue;
+    if (
+      cp <= 0x1f ||
+      (cp >= 0x7f && cp <= 0x9f) ||
+      cp === 0x2028 ||
+      cp === 0x2029 ||
+      (cp >= 0xe0000 && cp <= 0xe007f) ||
+      FORBIDDEN_UNICODE_CF_CO_CC_RE.test(ch)
+    ) {
+      return `U+${cp.toString(16).toUpperCase().padStart(4, '0')}`;
+    }
+  }
+  return null;
+}
+
+function extractCfgSystemAiRefKeys(
+  cfgDoc: Record<string, unknown> | null | undefined,
+  onlyAgent?: string,
+  includeSmartDefaults = true
+): Set<string> {
+  const out = new Set<string>();
+  if (!cfgDoc || !isPlainObject(cfgDoc)) return out;
+  const agents = Array.isArray(cfgDoc.enabled_agents) ? cfgDoc.enabled_agents : [];
+  for (const entry of agents) {
+    if (!isPlainObject(entry) || typeof entry.agent !== 'string') continue;
+    const ag = entry.agent;
+    if (onlyAgent && ag !== onlyAgent) continue;
+    const cfg = isPlainObject(entry.config) ? entry.config : {};
+    const modelsSec = isPlainObject(cfg.models) ? cfg.models : {};
+    const msList = Array.isArray(modelsSec.model_services) ? modelsSec.model_services : [];
+    for (const m of msList) {
+      if (typeof m === 'string' && m.startsWith('system.ai.')) {
+        out.add(`agent:${ag}|${m}`);
+      }
+    }
+    const dmMap = isPlainObject(cfg.default_models) ? cfg.default_models : {};
+    for (const v of Object.values(dmMap)) {
+      if (typeof v === 'string' && v.startsWith('system.ai.')) {
+        out.add(`agent:${ag}|${v}`);
+      }
+    }
+  }
+  if (includeSmartDefaults && isPlainObject(cfgDoc.smart_defaults)) {
+    const tiers = Array.isArray(cfgDoc.smart_defaults.tiers) ? cfgDoc.smart_defaults.tiers : [];
+    for (const tier of tiers) {
+      if (isPlainObject(tier) && typeof tier.recommended_model === 'string') {
+        const rm = tier.recommended_model;
+        if (rm.startsWith('system.ai.')) {
+          out.add(`smart_defaults|${rm}`);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function collectApprovedRollbackSystemAiRefs(opts: {
+  currentCfg: Record<string, unknown> | null | undefined;
+  targetCfg: Record<string, unknown> | null | undefined;
+  partKind: RollbackPartKind;
+  partName?: string;
+}): ReadonlySet<string> {
+  const allowed = extractCfgSystemAiRefKeys(opts.currentCfg, undefined, true);
+  if (opts.partKind === 'coding_agent_config') {
+    const targetRefs = opts.partName
+      ? extractCfgSystemAiRefKeys(opts.targetCfg, opts.partName, false)
+      : extractCfgSystemAiRefKeys(opts.targetCfg, undefined, true);
+    for (const k of targetRefs) {
+      allowed.add(k);
+    }
+  }
+  return allowed;
+}
 
 function hasRollbackPathMeta(value: string): boolean {
   return value === '.' || value === '..' || value.includes('..') || value.includes('/') || value.includes('\\');
@@ -2401,9 +2485,17 @@ export function validateRollbackPartPayload(raw: unknown): {
     if (typeof rawName !== 'string') {
       throw new InputEditError('part_name must be a string when provided');
     }
+    if (findForbiddenConfigUnicode(rawName) !== null) {
+      throw new InputEditError(
+        `part_name ${JSON.stringify(rawName)} contains forbidden path traversal or control characters`
+      );
+    }
     partName = rawName.trim();
   }
-  if (partName && (hasRollbackPathMeta(partName) || hasControlChars(partName))) {
+  if (
+    partName &&
+    (hasRollbackPathMeta(partName) || hasControlChars(partName) || findForbiddenConfigUnicode(partName) !== null)
+  ) {
     throw new InputEditError(
       `part_name ${JSON.stringify(partName)} contains forbidden path traversal or control characters`
     );
@@ -2416,12 +2508,26 @@ export function validateRollbackPartPayload(raw: unknown): {
     if (!SERVICE_SHORT_NAME_RE.test(partName)) {
       throw new InputEditError(`invalid model_service part_name ${JSON.stringify(partName)}`);
     }
+  } else if (partKind === 'mcp_servers') {
+    if (partName && (!MCP_SERVER_PART_FQN_RE.test(partName) || partName.split('.').length !== 3)) {
+      throw new InputEditError(`invalid mcp_servers part_name ${JSON.stringify(partName)}`);
+    }
   } else if (partKind === 'skills') {
     if (partName && !SKILL_PART_NAME_RE.test(partName)) {
       throw new InputEditError(`invalid skill part_name ${JSON.stringify(partName)}`);
     }
-  } else if (partName) {
-    throw new InputEditError(`part_name must be empty for part_kind=${JSON.stringify(partKind)}`);
+  } else if (partKind === 'coding_agent_config') {
+    if (partName && !ROLLBACK_AGENT_NAME_RE.test(partName)) {
+      throw new InputEditError(`invalid coding_agent_config part_name ${JSON.stringify(partName)}`);
+    }
+  } else if (partKind === 'client_pins') {
+    if (partName && partName !== 'all' && partName !== 'policy_tiers') {
+      throw new InputEditError(`invalid client_pins part_name ${JSON.stringify(partName)}`);
+    }
+  } else if (partKind === 'kill_switch') {
+    if (partName && !SERVICE_SHORT_NAME_RE.test(partName)) {
+      throw new InputEditError(`invalid kill_switch part_name ${JSON.stringify(partName)}`);
+    }
   }
 
   const payload: RollbackPartPayload = {

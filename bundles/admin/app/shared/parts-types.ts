@@ -23,6 +23,14 @@ export const UPGRADE_NOT_FINISHED_NOTE = 'Not available until the upgrade finish
 export const RULE_204_FALLBACK_WARNING =
   'The fallback must accept every client parameter the primary gets (e.g. adaptive thinking on system.ai.claude-*).';
 
+export const CONFIG_ACCESS_SOURCE_LABEL = "per the kit's config" as const;
+
+export function formatFallbackCompatibilityAckLabel(fallbackModel: string, primaryModel: string): string {
+  const fb = fallbackModel.trim() || '<fallback>';
+  const pri = primaryModel.trim() || '<primary>';
+  return `I checked that ${fb} accepts every parameter ${pri} takes (adaptive thinking included)`;
+}
+
 export const DEFAULT_MODEL_RATE_LIMITS_NOTE =
   'Applies the kit default per-user RPM (${var.user_requests_per_minute}) and probe SP RPM (${var.probe_requests_per_minute}) rate limits.';
 
@@ -46,6 +54,12 @@ const PRIVATE_USE_CO_RE = /^\p{Co}$/u;
 
 export function isInvisibleOrPrivateCodePoint(codePoint: number): boolean {
   if (codePoint >= 0xe0000 && codePoint <= 0xe007f) return true;
+  if (
+    (codePoint <= 0x1f && codePoint !== 0x09 && codePoint !== 0x0a && codePoint !== 0x0d) ||
+    (codePoint >= 0x7f && codePoint <= 0x9f)
+  ) {
+    return true;
+  }
   const ch = String.fromCodePoint(codePoint);
   return DEFAULT_IGNORABLE_RE.test(ch) || FORMAT_CF_RE.test(ch) || PRIVATE_USE_CO_RE.test(ch);
 }
@@ -107,6 +121,7 @@ export interface AddModelServiceFormInput {
   serviceName: string;
   primaryModel: string;
   fallbackModel?: string;
+  acknowledgedFallbackCompatibility?: boolean;
   comment?: string;
   modelLabel?: string;
   addToExtraModelServices?: boolean;
@@ -150,10 +165,15 @@ export function normalizeAddModelServiceInput(raw: RawAddModelServiceInput): Add
     const v = r[camel] !== undefined ? r[camel] : r[snake];
     return typeof v === 'boolean' ? v : fallback;
   };
+  const rawAck =
+    r.acknowledgedFallbackCompatibility !== undefined
+      ? r.acknowledgedFallbackCompatibility
+      : r.acknowledged_fallback_compatibility;
   return {
     serviceName: pickStr('serviceName', 'service_name'),
     primaryModel: pickStr('primaryModel', 'primary_model'),
     fallbackModel: pickStr('fallbackModel', 'fallback_model') || undefined,
+    ...(typeof rawAck === 'boolean' ? { acknowledgedFallbackCompatibility: rawAck } : {}),
     comment: pickStr('comment', 'comment') || undefined,
     modelLabel: pickStr('modelLabel', 'model_label') || undefined,
     addToExtraModelServices: pickBool('addToExtraModelServices', 'add_to_extra_model_services', true),
@@ -272,7 +292,11 @@ export function buildAddModelServiceOperations(opts: {
   if (opts.env === 'dev') {
     throw new Error("add_model_service is not allowed for env='dev' (use model_services_dev.yml in repo)");
   }
-  const allExisting = new Set<string>([...KIT_BASE_AND_ADMIN_SERVICES, ...(opts.existingServices ?? [])]);
+  const allExisting = new Set<string>([
+    ...KIT_BASE_AND_ADMIN_SERVICES,
+    ...opts.existingExtraServices,
+    ...(opts.existingServices ?? []),
+  ]);
   const validated = validateNewModelServiceInput(opts.input, allExisting);
   if (!validated.ok) {
     throw new Error(validated.error);
@@ -385,13 +409,34 @@ export interface PartModelServiceRow {
   repo: RepoServiceRouting;
   hasDrift: boolean;
   driftSummary: string | null;
-  healthStatus: 'live' | 'killed' | 'config_only' | 'uc_only';
+  healthStatus: 'live' | 'killed' | 'config_only' | 'uc_only' | 'unknown';
+}
+
+export interface PartMcpGrantPolicySummary {
+  name: string;
+  schema: string;
+  principals: string[];
+  whenCondition: string | null;
+}
+
+export interface PartMcpConfigAccess {
+  sourceLabel: typeof CONFIG_ACCESS_SOURCE_LABEL;
+  modelServiceUsers: string[];
+  probeClientId: string | null;
+  mcpGrantPolicies: PartMcpGrantPolicySummary[];
+}
+
+export interface PartSkillsConfigAccess {
+  sourceLabel: typeof CONFIG_ACCESS_SOURCE_LABEL;
+  stableReaders: string[];
+  betaReaders: string[];
+  probeClientId: string | null;
 }
 
 export interface PartMcpRow {
   fqn: string;
   shortName: string;
-  status: 'live' | 'config_only' | 'uc_only';
+  status: 'live' | 'config_only' | 'uc_only' | 'unknown';
   owner: string | null;
   updateTime: string | null;
   sourceConnection: string | null;
@@ -412,7 +457,7 @@ export interface PartSkillRow {
   finalizeTime: string | null;
   owner: string | null;
   description: string | null;
-  driftStatus: 'in_sync' | 'unpublished_in_uc' | 'unfinalized_in_uc' | 'uc_only' | 'upgrade_pending';
+  driftStatus: 'in_sync' | 'unpublished_in_uc' | 'unfinalized_in_uc' | 'uc_only' | 'upgrade_pending' | 'unknown';
 }
 
 export interface PartHarnessAgentSummary {
@@ -468,11 +513,13 @@ export interface PartsOverviewResponse {
     rows: PartMcpRow[];
     systemAiFallbackReason: string | null;
     upgradeNote: string | null;
+    whoCanUse?: PartMcpConfigAccess;
   };
   skills: {
     rows: PartSkillRow[];
     skillsGrantMissing: boolean;
     upgradeNote: string | null;
+    whoCanUse?: PartSkillsConfigAccess;
   };
   harnesses: PartHarnessesView;
 }

@@ -47,6 +47,7 @@ import {
   type ServiceView,
 } from './kit';
 import {
+  CONFIG_ACCESS_SOURCE_LABEL,
   ROLLBACK_PART_KINDS,
   UPGRADE_NOT_FINISHED_NOTE,
   escapeVisibleUnicode,
@@ -55,9 +56,12 @@ import {
   type PartHarnessAgentSummary,
   type PartHarnessesView,
   type PartHistoryEntry,
+  type PartMcpConfigAccess,
+  type PartMcpGrantPolicySummary,
   type PartMcpRow,
   type PartModelServiceRow,
   type PartSkillRow,
+  type PartSkillsConfigAccess,
   type PartsCoverageResponse,
   type PartsHistoryResponse,
   type PartsOverviewResponse,
@@ -157,11 +161,23 @@ function unconfiguredOverview(env: KitEnv): PartsOverviewResponse {
       rows: [],
       systemAiFallbackReason: null,
       upgradeNote: UPGRADE_NOT_FINISHED_NOTE,
+      whoCanUse: {
+        sourceLabel: CONFIG_ACCESS_SOURCE_LABEL,
+        modelServiceUsers: [],
+        probeClientId: null,
+        mcpGrantPolicies: [],
+      },
     },
     skills: {
       rows: [],
       skillsGrantMissing: false,
       upgradeNote: UPGRADE_NOT_FINISHED_NOTE,
+      whoCanUse: {
+        sourceLabel: CONFIG_ACCESS_SOURCE_LABEL,
+        stableReaders: [],
+        betaReaders: [],
+        probeClientId: null,
+      },
     },
     harnesses: emptyHarnessesView(env.target || 'prod'),
   };
@@ -240,12 +256,14 @@ export function buildModelServiceRow(opts: {
   listedInHarnesses: string[];
   live: ServiceView | null;
   repo: RepoServiceRouting;
+  liveReadFailed?: boolean;
 }): PartModelServiceRow {
   const fqn = `${opts.catalog}.cap_gateway.${opts.shortName}`;
   const isBaseService = KIT_DEFAULT_MODEL_SERVICES.has(opts.shortName);
   const isAdminOnly = ADMIN_ONLY_MODEL_SERVICES.has(opts.shortName);
   const killed = opts.killedSet.has(opts.shortName);
   const livePresent = opts.live !== null && opts.live.error === null;
+  const serviceReadFailed = Boolean(opts.liveReadFailed) || (opts.live !== null && opts.live.error !== null);
 
   let hasDrift = false;
   let driftSummary: string | null = null;
@@ -281,7 +299,9 @@ export function buildModelServiceRow(opts: {
       ? 'live'
       : livePresent
         ? 'uc_only'
-        : 'config_only';
+        : serviceReadFailed
+          ? 'unknown'
+          : 'config_only';
 
   return {
     shortName: opts.shortName,
@@ -780,6 +800,7 @@ export function registerPartsRoutes(
       let liveServicesMap = new Map<string, ServiceView>();
       let principals: Record<string, string> = {};
       let modelsUpgradeNote: string | null = null;
+      let modelsReadFailed = false;
 
       try {
         const listRaw = await spApiCallImpl('GET', '/api/2.1/unity-catalog/model-services', { max_results: '1000' });
@@ -810,6 +831,7 @@ export function registerPartsRoutes(
         }).catch(() => null);
         principals = servicePrincipalNames(scimRaw);
       } catch (e) {
+        modelsReadFailed = true;
         if (classifyDatabricksError(e) === 'permission_denied' || isMissingOrUpgradePendingError(e)) {
           modelsUpgradeNote = UPGRADE_NOT_FINISHED_NOTE;
         } else {
@@ -919,6 +941,7 @@ export function registerPartsRoutes(
             fallbacks: [],
             sourceFile: null,
           },
+          liveReadFailed: modelsReadFailed,
         })
       );
 
@@ -932,6 +955,8 @@ export function registerPartsRoutes(
       const liveMcpMap = new Map<string, Json>();
       let mcpUpgradeNote: string | null = null;
       let mcpSystemAiFallbackReason: string | null = null;
+      let mcpReadFailed = false;
+      let mcpSystemAiReadFailed = false;
 
       try {
         const ucMcps = await listPaginatedUcItems(
@@ -953,6 +978,7 @@ export function registerPartsRoutes(
           }
         }
       } catch (e) {
+        mcpReadFailed = true;
         if (classifyDatabricksError(e) === 'permission_denied' || isMissingOrUpgradePendingError(e)) {
           mcpUpgradeNote = UPGRADE_NOT_FINISHED_NOTE;
         } else {
@@ -979,6 +1005,7 @@ export function registerPartsRoutes(
               'system.ai MCP listing returned 0 entries; configured system.ai.* MCP services are shown by typed FQN.';
           }
         } catch {
+          mcpSystemAiReadFailed = true;
           mcpSystemAiFallbackReason =
             'system.ai MCP listing is unavailable (403); configured system.ai.* MCP services are shown by typed FQN.';
         }
@@ -989,9 +1016,11 @@ export function registerPartsRoutes(
         const liveObj = liveMcpMap.get(fqn) ?? null;
         const inCfg = configuredMcpSet.has(fqn);
         const inUc = liveObj !== null;
-        const status: PartMcpRow['status'] = inCfg && inUc ? 'live' : inCfg ? 'config_only' : 'uc_only';
-        const shortName = fqn.split('.').pop() ?? fqn;
         const isSystemAi = fqn.startsWith('system.ai.');
+        const fqnReadFailed = mcpReadFailed || (isSystemAi && mcpSystemAiReadFailed);
+        const status: PartMcpRow['status'] =
+          inCfg && inUc ? 'live' : inUc ? 'uc_only' : fqnReadFailed ? 'unknown' : 'config_only';
+        const shortName = fqn.split('.').pop() ?? fqn;
         const isExternalConnector = /^https?:\/\//i.test(fqn) || !fqn.includes('.');
         const cfgNode = liveObj && isObj(liveObj.config) ? liveObj.config : {};
         const sourceConnection = strOrNull(liveObj?.connection_name) ?? strOrNull(cfgNode.connection_name) ?? null;
@@ -1022,6 +1051,7 @@ export function registerPartsRoutes(
 
       let skillsGrantMissing = false;
       let skillsUpgradeNote: string | null = null;
+      const failedSkillSchemas = new Set<string>();
       const liveSkillMap = new Map<string, { channel: 'stable' | 'beta'; obj: Json }>();
 
       for (const [schemaName, channel] of [
@@ -1044,6 +1074,7 @@ export function registerPartsRoutes(
             }
           }
         } catch (e) {
+          failedSkillSchemas.add(schemaName);
           if (classifyDatabricksError(e) === 'permission_denied' || isMissingOrUpgradePendingError(e)) {
             skillsGrantMissing = true;
             skillsUpgradeNote = UPGRADE_NOT_FINISHED_NOTE;
@@ -1083,15 +1114,20 @@ export function registerPartsRoutes(
                 ? 'repo_only'
                 : 'stable';
 
-          let driftStatus: PartSkillRow['driftStatus'] = 'in_sync';
-          if (skillsGrantMissing && !livePresent) {
-            driftStatus = 'upgrade_pending';
-          } else if (inRepoOverlay && !livePresent) {
-            driftStatus = 'unpublished_in_uc';
-          } else if (livePresent && !finalizeTime) {
+          const schemaReadFailed = schemaPart ? failedSkillSchemas.has(schemaPart) : failedSkillSchemas.size > 0;
+          let driftStatus: PartSkillRow['driftStatus'];
+          if (!livePresent) {
+            if (schemaReadFailed) {
+              driftStatus = 'unknown';
+            } else {
+              driftStatus = 'unpublished_in_uc';
+            }
+          } else if (!finalizeTime) {
             driftStatus = 'unfinalized_in_uc';
-          } else if (livePresent && !inRepoOverlay && !inConfig) {
+          } else if (!inRepoOverlay && !inConfig) {
             driftStatus = 'uc_only';
+          } else {
+            driftStatus = 'in_sync';
           }
 
           return {
@@ -1109,15 +1145,48 @@ export function registerPartsRoutes(
           };
         });
 
-      // Tab 4: Harnesses & policy
+      // Config-derived who-can-use for Tools (MCP) and Skills (strictly from kit.yaml; ZERO new SP API calls!)
       const grantPoliciesObj = isObj(tfSection.grant_policies) ? tfSection.grant_policies : {};
+      const modelServiceUsers = strArray(tfSection.model_service_users);
+      const probeClientId = oboState.kitDoc ? strOrNull(oboState.kitDoc.probe_client_id) : null;
+      const betaSkillUsersOverride = Array.isArray(tfSection.beta_skill_users)
+        ? strArray(tfSection.beta_skill_users)
+        : null;
+      const dedupPrincipals = (items: Array<string | null | undefined>) =>
+        Array.from(new Set(items.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)));
+
+      const mcpGrantPolicies: PartMcpGrantPolicySummary[] = [];
+      for (const [policyName, rawPolicy] of Object.entries(grantPoliciesObj).sort(([a], [b]) => a.localeCompare(b))) {
+        if (!isObj(rawPolicy)) continue;
+        if (strOrNull(rawPolicy.for_securable_type) !== 'MCP_SERVICE') continue;
+        mcpGrantPolicies.push({
+          name: policyName,
+          schema: strOrNull(rawPolicy.schema) ?? '',
+          principals: strArray(rawPolicy.to_principals),
+          whenCondition: strOrNull(rawPolicy.when_condition),
+        });
+      }
+
+      const mcpWhoCanUse: PartMcpConfigAccess = {
+        sourceLabel: CONFIG_ACCESS_SOURCE_LABEL,
+        modelServiceUsers: dedupPrincipals(modelServiceUsers),
+        probeClientId,
+        mcpGrantPolicies,
+      };
+      const skillsWhoCanUse: PartSkillsConfigAccess = {
+        sourceLabel: CONFIG_ACCESS_SOURCE_LABEL,
+        stableReaders: dedupPrincipals([...modelServiceUsers, probeClientId]),
+        betaReaders: dedupPrincipals([...(betaSkillUsersOverride ?? modelServiceUsers), probeClientId]),
+        probeClientId,
+      };
+
+      // Tab 4: Harnesses & policy
       const policyTiers = Object.keys(grantPoliciesObj).sort();
       const bundlesObj = oboState.kitDoc && isObj(oboState.kitDoc.bundles) ? oboState.kitDoc.bundles : {};
       const evalsBundleVars = isObj(bundlesObj.evals) ? bundlesObj.evals : {};
       const adminBundleVars = isObj(bundlesObj.admin) ? bundlesObj.admin : {};
       const evalSuite = strOrNull(evalsBundleVars.eval_suite) ?? `envs/${env.target}/suites/own-work.yaml`;
-      const allowEvalLaunch =
-        strOrNull(adminBundleVars.allow_eval_launch) === 'true' || process.env.CAP_ALLOW_EVAL_LAUNCH?.trim() === 'true';
+      const allowEvalLaunch = strOrNull(adminBundleVars.allow_eval_launch) === 'true';
 
       const clientPinsObj = oboState.clientDoc ?? {};
       const traceViewDaysRaw = tfSection.trace_view_days;
@@ -1166,11 +1235,13 @@ export function registerPartsRoutes(
           rows: mcpRows,
           systemAiFallbackReason: mcpSystemAiFallbackReason,
           upgradeNote: mcpUpgradeNote,
+          whoCanUse: mcpWhoCanUse,
         },
         skills: {
           rows: skillRows,
           skillsGrantMissing,
           upgradeNote: skillsUpgradeNote,
+          whoCanUse: skillsWhoCanUse,
         },
         harnesses: harnessesView,
       };
@@ -1330,7 +1401,7 @@ export function registerPartsRoutes(
 
         const currentDocs = currentDigest ? await loadSnapshotDocs(currentDigest) : null;
 
-        // Deduplicate by tree_inputs (keeping most recent approval commit first, capped at 12 snapshots)
+        // Deduplicate by tree_inputs and also include approved base_inputs snapshots (matching draft_change.py), capped at 12 snapshots
         const uniqueRows: Array<{
           changeId: string;
           baseInputs: string;
@@ -1353,6 +1424,23 @@ export function registerPartsRoutes(
             commitVer: text(r[5]).trim(),
           });
           if (uniqueRows.length >= 12) break;
+        }
+        if (uniqueRows.length < 12) {
+          for (const r of approvalRows) {
+            const baseInputs = text(r[1]).trim();
+            if (!SHA256_RE.test(baseInputs) || seenDigests.has(baseInputs)) continue;
+            seenDigests.add(baseInputs);
+            const cid = text(r[0]).trim();
+            uniqueRows.push({
+              changeId: cid ? `${cid} (base)` : 'base',
+              baseInputs: '',
+              treeRelease: text(r[2]).trim(),
+              treeInputs: baseInputs,
+              note: cid ? `Base inputs before ${cid}` : 'Base inputs',
+              commitVer: text(r[5]).trim(),
+            });
+            if (uniqueRows.length >= 12) break;
+          }
         }
 
         const entries: PartHistoryEntry[] = await Promise.all(

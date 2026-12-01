@@ -147,6 +147,7 @@ export interface ProposeDraftInput {
   kitYamlHasComments?: boolean;
   warnings?: string[];
   hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
 }
 
 export interface AssistantToolDeps {
@@ -1553,12 +1554,14 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 
   const proposeDraftAddModelService = tool(
     'propose_draft_add_model_service',
-    'Propose drafting a change set that adds a new pay-per-token system.ai.* org model service via bundles/core/resources/model_services_<env>.yml (never dev, never overrides base services or cap_assistant) and optionally adds it to terraform.extra_model_services, model_labels, and Claude/Codex model_services.',
+    'Propose drafting a change set that adds a new pay-per-token system.ai.* org model service via bundles/core/resources/model_services_<env>.yml (never dev, never overrides base services or cap_assistant) and optionally adds it to terraform.extra_model_services, model_labels, and Claude/Codex model_services. ' +
+      'When fallbackModel is specified, you must verify parameter compatibility (adaptive thinking included) and pass acknowledgedFallbackCompatibility: true; the human operator must also check the acknowledgement checkbox on the confirmation card.',
     {
       changeId: z.string().min(1).max(64),
       serviceName: z.string().min(2).max(63),
       primaryModel: z.string().min(1).max(128),
       fallbackModel: z.string().max(128).optional(),
+      acknowledgedFallbackCompatibility: z.boolean().optional(),
       comment: z.string().max(500).optional(),
       addToExtraModelServices: z.boolean().optional(),
       addToClaudeModels: z.boolean().optional(),
@@ -1580,6 +1583,9 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
             service_name: args.serviceName,
             primary_model: args.primaryModel,
             ...(args.fallbackModel !== undefined ? { fallback_model: args.fallbackModel } : {}),
+            ...(args.acknowledgedFallbackCompatibility !== undefined
+              ? { acknowledgedFallbackCompatibility: args.acknowledgedFallbackCompatibility }
+              : {}),
             ...(args.comment !== undefined ? { comment: args.comment } : {}),
             ...(args.addToExtraModelServices !== undefined
               ? { add_to_extra_model_services: args.addToExtraModelServices }
@@ -1590,6 +1596,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           },
           note: args.note,
         });
+        const requiresFallbackCompatibilityAck = Boolean(prepared.payload.fallback_model);
         const proposal = await deps.proposeDraft({
           action: 'add_model_service',
           displayAction: 'add_model_service',
@@ -1609,9 +1616,14 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           diffLines: prepared.diffLines,
           kitYamlHasComments: prepared.kitYamlHasComments,
           warnings: prepared.warnings,
+          ...(requiresFallbackCompatibilityAck ? { requiresFallbackCompatibilityAck: true } : {}),
         });
         return toolOk(wrap, 'propose_draft_add_model_service', {
-          proposal: { ...proposal, warnings: prepared.warnings },
+          proposal: {
+            ...proposal,
+            warnings: prepared.warnings,
+            ...(requiresFallbackCompatibilityAck ? { requiresFallbackCompatibilityAck: true } : {}),
+          },
           warnings: prepared.warnings,
         });
       } catch (e) {

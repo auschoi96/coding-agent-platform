@@ -660,6 +660,9 @@ export function registerAssistantRoutes(
             ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
             ...(input.warnings !== undefined ? { warnings: input.warnings } : {}),
             ...(input.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: input.hasInvisibleUnicode } : {}),
+            ...(input.requiresFallbackCompatibilityAck !== undefined
+              ? { requiresFallbackCompatibilityAck: input.requiresFallbackCompatibilityAck }
+              : {}),
           });
           pendingDrafts.push(proposal);
           return proposal;
@@ -782,7 +785,10 @@ export function registerAssistantRoutes(
       return;
     }
 
-    const started = draftConfirmStore.beginDraftConfirm(proposalToken, userId);
+    const acknowledgedFallbackCompatibility = body.acknowledgedFallbackCompatibility;
+    const started = draftConfirmStore.beginDraftConfirm(proposalToken, userId, undefined, {
+      acknowledgedFallbackCompatibility,
+    });
     if (!started.ok) {
       res.status(started.status).json({
         error: started.status === 410 ? DRAFT_EXPIRED_ERROR : started.error,
@@ -793,6 +799,18 @@ export function registerAssistantRoutes(
     const proposal = started.proposal;
 
     try {
+      if (
+        proposal.requiresFallbackCompatibilityAck === true ||
+        (proposal.action === 'add_model_service' && Boolean(proposal.params.fallbackModel))
+      ) {
+        if (acknowledgedFallbackCompatibility !== true) {
+          throw new DraftRefused(
+            'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set',
+            400,
+            'Verify that the fallback model accepts every parameter the primary model takes (adaptive thinking included) and check the acknowledgement box before confirming.'
+          );
+        }
+      }
       let launched: LaunchedDraftRun;
       if (deps.launchDraft) {
         launched = await deps.launchDraft(req, asUser, proposal);
@@ -827,6 +845,7 @@ export function registerAssistantRoutes(
           {
             changeId: proposal.changeId,
             editsJson: proposal.editsJson,
+            acknowledgedFallbackCompatibility,
             note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
             expectedInstalledDigest: proposal.installedDigest,
             expectedBaseRelease: proposal.baseRelease,

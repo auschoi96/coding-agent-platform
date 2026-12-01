@@ -20,6 +20,8 @@ export const DRAFT_PROPOSAL_TTL_MS = 10 * 60 * 1000;
 export const DRAFT_EXPIRED_ERROR = 'Draft confirmation expired — ask the assistant to propose it again';
 export const DRAFT_REPLAY_ERROR = 'Draft confirmation was already used — ask the assistant to propose it again';
 export const DRAFT_USER_MISMATCH_ERROR = 'Draft confirmation belongs to a different signed-in user';
+export const DRAFT_FALLBACK_ACK_REQUIRED_ERROR =
+  'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set';
 
 const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>([
   'adopt',
@@ -56,6 +58,7 @@ export interface SignDraftProposalInput {
   kitYamlHasComments?: boolean;
   warnings?: string[];
   hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
 }
 
 export interface VerifiedDraftProposal {
@@ -74,7 +77,12 @@ export interface VerifiedDraftProposal {
   kitYamlHasComments?: boolean;
   warnings?: string[];
   hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
   expiresAt: string;
+}
+
+export interface ConfirmDraftOptions {
+  acknowledgedFallbackCompatibility?: unknown;
 }
 
 export type VerifyDraftProposalResult =
@@ -108,7 +116,27 @@ interface SignedPayload {
   kitYamlHasComments?: boolean;
   warnings?: string[];
   hasInvisibleUnicode?: boolean;
+  requiresFallbackCompatibilityAck?: boolean;
   expiresAt: string;
+}
+
+function hasFallbackModelInAddService(editsJson: string | undefined, params: Record<string, unknown>): boolean {
+  const fromParams = params.fallbackModel ?? params.fallback_model;
+  if (typeof fromParams === 'string' && fromParams.trim().length > 0) {
+    return true;
+  }
+  if (typeof editsJson === 'string' && editsJson.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(editsJson);
+      if (isPlainObject(parsed)) {
+        const fb = parsed.fallback_model ?? parsed.fallbackModel;
+        if (typeof fb === 'string' && fb.trim().length > 0) return true;
+      }
+    } catch {
+      // Handled by JSON validation elsewhere.
+    }
+  }
+  return false;
 }
 
 export interface DraftConfirmStoreOptions {
@@ -168,6 +196,7 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
   let kitYamlHasComments: boolean | undefined;
   let warnings: string[] | undefined;
   let hasInvisibleUnicode: boolean | undefined;
+  let requiresFallbackCompatibilityAck: boolean | undefined;
 
   if (raw.editsJson !== undefined) {
     if (typeof raw.editsJson !== 'string' || !raw.editsJson.trim()) return null;
@@ -200,12 +229,21 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     if (typeof raw.hasInvisibleUnicode !== 'boolean') return null;
     hasInvisibleUnicode = raw.hasInvisibleUnicode;
   }
+  if (raw.requiresFallbackCompatibilityAck !== undefined) {
+    if (typeof raw.requiresFallbackCompatibilityAck !== 'boolean') return null;
+    requiresFallbackCompatibilityAck = raw.requiresFallbackCompatibilityAck;
+  }
 
   if (isInputEditAction(action)) {
     if (!editsJson || !installedDigest || !baseRelease || !diffLines || diffLines.length === 0) {
       return null;
     }
     if (kitYamlHasComments === undefined) {
+      return null;
+    }
+  }
+  if (action === 'add_model_service' && hasFallbackModelInAddService(editsJson, raw.params)) {
+    if (requiresFallbackCompatibilityAck !== true) {
       return null;
     }
   }
@@ -228,6 +266,7 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     ...(kitYamlHasComments !== undefined ? { kitYamlHasComments } : {}),
     ...(warnings !== undefined ? { warnings } : {}),
     ...(hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode } : {}),
+    ...(requiresFallbackCompatibilityAck !== undefined ? { requiresFallbackCompatibilityAck } : {}),
     expiresAt: raw.expiresAt,
   };
 }
@@ -272,6 +311,15 @@ export class DraftConfirmStore {
       }
     }
 
+    const hasFallback =
+      input.action === 'add_model_service' && hasFallbackModelInAddService(input.editsJson, input.params);
+    if (hasFallback && input.requiresFallbackCompatibilityAck === false) {
+      throw new Error(
+        'add_model_service proposals with fallback_model must set requiresFallbackCompatibilityAck: true'
+      );
+    }
+    const requiresFallbackCompatibilityAck = hasFallback ? true : input.requiresFallbackCompatibilityAck;
+
     const expiresAt = new Date(this.now() + this.ttlMs).toISOString();
     const payload: SignedPayload = {
       v: 1,
@@ -291,6 +339,7 @@ export class DraftConfirmStore {
       ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
       ...(input.warnings !== undefined ? { warnings: input.warnings } : {}),
       ...(input.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: input.hasInvisibleUnicode } : {}),
+      ...(requiresFallbackCompatibilityAck !== undefined ? { requiresFallbackCompatibilityAck } : {}),
       expiresAt,
     };
     const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -307,6 +356,7 @@ export class DraftConfirmStore {
       ...(input.kitYamlHasComments !== undefined ? { kitYamlHasComments: input.kitYamlHasComments } : {}),
       ...(input.warnings !== undefined ? { warnings: input.warnings } : {}),
       ...(input.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: input.hasInvisibleUnicode } : {}),
+      ...(requiresFallbackCompatibilityAck !== undefined ? { requiresFallbackCompatibilityAck } : {}),
       ...(input.installedDigest !== undefined ? { installedDigest: input.installedDigest } : {}),
       ...(input.baseRelease !== undefined ? { baseRelease: input.baseRelease } : {}),
       expiresAt,
@@ -316,7 +366,8 @@ export class DraftConfirmStore {
   beginDraftConfirm(
     proposalToken: string,
     expectedUserId: string,
-    expectedSessionId?: string
+    expectedSessionId?: string,
+    options?: ConfirmDraftOptions
   ): BeginDraftConfirmResult {
     this.pruneConsumedNonces();
     if (typeof proposalToken !== 'string' || !proposalToken.includes('.')) {
@@ -356,6 +407,9 @@ export class DraftConfirmStore {
     }
     if (expectedSessionId !== undefined && payload.sessionId !== expectedSessionId) {
       return { ok: false, status: 403, error: 'Draft confirmation belongs to a different session' };
+    }
+    if (payload.requiresFallbackCompatibilityAck === true && options?.acknowledgedFallbackCompatibility !== true) {
+      return { ok: false, status: 400, error: DRAFT_FALLBACK_ACK_REQUIRED_ERROR };
     }
 
     if (this.consumedNonces.has(payload.nonce)) {
@@ -400,6 +454,9 @@ export class DraftConfirmStore {
         ...(payload.kitYamlHasComments !== undefined ? { kitYamlHasComments: payload.kitYamlHasComments } : {}),
         ...(payload.warnings !== undefined ? { warnings: payload.warnings } : {}),
         ...(payload.hasInvisibleUnicode !== undefined ? { hasInvisibleUnicode: payload.hasInvisibleUnicode } : {}),
+        ...(payload.requiresFallbackCompatibilityAck !== undefined
+          ? { requiresFallbackCompatibilityAck: payload.requiresFallbackCompatibilityAck }
+          : {}),
         expiresAt: payload.expiresAt,
       },
       commit,
@@ -410,9 +467,10 @@ export class DraftConfirmStore {
   verifyDraftProposal(
     proposalToken: string,
     expectedUserId: string,
-    expectedSessionId?: string
+    expectedSessionId?: string,
+    options?: ConfirmDraftOptions
   ): VerifyDraftProposalResult {
-    const started = this.beginDraftConfirm(proposalToken, expectedUserId, expectedSessionId);
+    const started = this.beginDraftConfirm(proposalToken, expectedUserId, expectedSessionId, options);
     if (!started.ok) {
       return started;
     }
@@ -439,7 +497,8 @@ export function signDraftProposal(input: SignDraftProposalInput): PendingDraftPr
 export function verifyDraftProposal(
   proposalToken: string,
   expectedUserId: string,
-  expectedSessionId?: string
+  expectedSessionId?: string,
+  options?: ConfirmDraftOptions
 ): VerifyDraftProposalResult {
-  return defaultStore.verifyDraftProposal(proposalToken, expectedUserId, expectedSessionId);
+  return defaultStore.verifyDraftProposal(proposalToken, expectedUserId, expectedSessionId, options);
 }

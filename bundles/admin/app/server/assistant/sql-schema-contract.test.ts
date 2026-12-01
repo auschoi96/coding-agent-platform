@@ -799,6 +799,7 @@ async function invokeAllAssistantTools(tools: AssistantToolsList, setSource: (s:
       serviceName: 'coding_sonnet_next',
       primaryModel: 'system.ai.databricks-claude-sonnet-4-6',
       fallbackModel: 'system.ai.databricks-claude-sonnet-4-5',
+      acknowledgedFallbackCompatibility: true,
       addToExtraModelServices: true,
       addToClaudeModels: true,
       addToCodexModels: false,

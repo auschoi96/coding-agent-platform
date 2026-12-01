@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import unicodedata
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -60,7 +61,42 @@ DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 MCP_SERVER_FQN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
 SKILL_SHORT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SKILL_FQN_SUFFIX_RE = re.compile(r"^([a-z0-9][a-z0-9._-]*)-(v[0-9]+)$")
+DIRECT_SYSTEM_AI_MODEL_RE = re.compile(r"^system\.ai\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+
+
+def find_forbidden_config_unicode(value: str) -> str | None:
+    """Return U+XXXX for the first forbidden control (Cc: C0/DEL/C1), Cf, Co, U+2028/2029, or Tag character, else None."""
+    for ch in value:
+        cp = ord(ch)
+        if (
+            cp <= 0x1F
+            or 0x7F <= cp <= 0x9F
+            or cp in (0x2028, 0x2029)
+            or 0xE0000 <= cp <= 0xE007F
+            or unicodedata.category(ch) in ("Cc", "Cf", "Co")
+        ):
+            return f"U+{cp:04X}"
+    return None
+
+
+def _has_forbidden_config_chars(value: str) -> bool:
+    return find_forbidden_config_unicode(value) is not None
+
+
+def _reject_forbidden_config_unicode_recursive(obj: Any, where: str) -> None:
+    if isinstance(obj, str):
+        if bad := find_forbidden_config_unicode(obj):
+            raise ValueError(f"invalid rollback config: {where} contains forbidden Unicode character {bad}")
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _reject_forbidden_config_unicode_recursive(item, f"{where}[{idx}]")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                if bad_k := find_forbidden_config_unicode(k):
+                    raise ValueError(f"invalid rollback config: {where} key {k!r} contains forbidden Unicode character {bad_k}")
+            _reject_forbidden_config_unicode_recursive(v, f"{where}.{k}")
 
 # Bounds for edit_inputs and set_harness_models (Databricks Jobs API job_parameters cap is ~10 KB).
 MAX_EDITS_BYTES = 8192
@@ -214,7 +250,7 @@ def _sanitize_audit_text(value: str, label: str, *, max_len: int = 512, required
     if not isinstance(value, str):
         raise ValueError(f"invalid {label}: expected string")
     cleaned = value.replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    cleaned = CONTROL_CHARS_RE.sub("", cleaned).strip()
+    cleaned = "".join(ch for ch in cleaned if find_forbidden_config_unicode(ch) is None).strip()
     if len(cleaned) > max_len:
         cleaned = cleaned[:max_len].rstrip()
     if required and not cleaned:
@@ -1651,8 +1687,8 @@ def _parse_rollback_part_payload(
         raw_name = ""
     if not isinstance(raw_name, str):
         raise ValueError("part_name must be a string")
-    if CONTROL_CHARS_RE.search(raw_name):
-        raise ValueError("part_name must not contain control characters")
+    if bad_cp := find_forbidden_config_unicode(raw_name):
+        raise ValueError(f"part_name must not contain forbidden Unicode character {bad_cp}")
     if raw_name:
         _reject_path_meta(raw_name, "part_name")
 
@@ -1797,6 +1833,63 @@ def _load_effective_defined_services(release_dir: Path, edited_dir: Path, env: s
     return services
 
 
+def _extract_cfg_system_ai_pairs(
+    cfg_doc: dict[str, Any] | None,
+    *,
+    only_agent: str | None = None,
+    include_smart_defaults: bool = True,
+) -> set[tuple[str, str]]:
+    out: set[tuple[str, str]] = set()
+    if not isinstance(cfg_doc, dict):
+        return out
+    for entry in cfg_doc.get("enabled_agents") or []:
+        if not isinstance(entry, dict) or not isinstance(entry.get("agent"), str):
+            continue
+        ag = entry["agent"]
+        if only_agent is not None and ag != only_agent:
+            continue
+        ec = entry.get("config") or {}
+        if not isinstance(ec, dict):
+            continue
+        ms_list = ((ec.get("models") or {}).get("model_services")) if isinstance(ec.get("models"), dict) else None
+        for m in ms_list or []:
+            if isinstance(m, str) and m.startswith("system.ai."):
+                out.add((f"agent:{ag}", m))
+        dm_map = ec.get("default_models") if isinstance(ec.get("default_models"), dict) else {}
+        for v in dm_map.values():
+            if isinstance(v, str) and v.startswith("system.ai."):
+                out.add((f"agent:{ag}", v))
+    if include_smart_defaults:
+        smart = cfg_doc.get("smart_defaults")
+        if isinstance(smart, dict):
+            for tier in smart.get("tiers") or []:
+                if isinstance(tier, dict) and isinstance(tier.get("recommended_model"), str):
+                    rm = tier["recommended_model"]
+                    if rm.startswith("system.ai."):
+                        out.add(("smart_defaults", rm))
+    return out
+
+
+def _collect_rollback_allowed_system_ai_refs(
+    *,
+    old_cfg: dict[str, Any] | None,
+    hist_cfg: dict[str, Any] | None,
+    part_kind: str,
+    part_name: str,
+) -> frozenset[tuple[str, str]]:
+    allowed = _extract_cfg_system_ai_pairs(old_cfg)
+    if part_kind == "coding_agent_config":
+        if part_name:
+            allowed |= _extract_cfg_system_ai_pairs(
+                hist_cfg, only_agent=part_name, include_smart_defaults=False
+            )
+        else:
+            allowed |= _extract_cfg_system_ai_pairs(
+                hist_cfg, only_agent=None, include_smart_defaults=True
+            )
+    return frozenset(allowed)
+
+
 def _validate_merged_rollback_tree(
     *,
     edited: Path,
@@ -1810,9 +1903,18 @@ def _validate_merged_rollback_tree(
     release_paths: set[str],
     new_tree_paths: set[str],
     rel_changes: types.ModuleType,
+    allowed_system_ai_refs: set[tuple[str, str]] | frozenset[tuple[str, str]] | None = None,
 ) -> None:
     """Enforce Refusal #4: re-validate the merged rollback tree against all current live config & schema rules."""
     import yaml
+
+    allowed_sys_ai = frozenset(allowed_system_ai_refs or ())
+
+    # 0. Full Family A v5 Unicode guard across all rolled-back config trees (Cc, Cf, Co, U+2028/2029, Tag).
+    _reject_forbidden_config_unicode_recursive(new_kit, "kit.yaml")
+    _reject_forbidden_config_unicode_recursive(new_ks, "kill-switch.json")
+    _reject_forbidden_config_unicode_recursive(new_cfg, "coding-agent-config.json")
+    _reject_forbidden_config_unicode_recursive(new_client, "client.json")
 
     catalog = new_kit.get("catalog")
     if not isinstance(catalog, str) or not catalog.strip():
@@ -1874,6 +1976,14 @@ def _validate_merged_rollback_tree(
                             raise ValueError(f"invalid rollback config: {where_lbl} must be a string")
                         _check_not_cap_assistant(model_ref, where_lbl)
                         if model_ref.startswith("system.ai."):
+                            if not DIRECT_SYSTEM_AI_MODEL_RE.fullmatch(model_ref):
+                                raise ValueError(
+                                    f"invalid rollback config: {where_lbl} ({model_ref!r}) is not a valid system.ai.<model> FQN"
+                                )
+                            if (f"agent:{ag}", model_ref) not in allowed_sys_ai:
+                                raise ValueError(
+                                    f"invalid rollback config: {where_lbl} introduces unapproved direct system.ai model {model_ref!r}"
+                                )
                             continue
                         if not model_ref.startswith(expected_prefix):
                             raise ValueError(
@@ -1910,6 +2020,23 @@ def _validate_merged_rollback_tree(
                 raise ValueError(
                     f"invalid rollback config: default_agent {default_agent!r} is not in enabled_agents"
                 )
+
+        smart_obj = new_cfg.get("smart_defaults")
+        if isinstance(smart_obj, dict):
+            for idx, tier in enumerate(smart_obj.get("tiers") or []):
+                if isinstance(tier, dict) and isinstance(tier.get("recommended_model"), str):
+                    rm = tier["recommended_model"]
+                    where_rm = f"smart_defaults.tiers[{idx}].recommended_model"
+                    _check_not_cap_assistant(rm, where_rm)
+                    if rm.startswith("system.ai."):
+                        if not DIRECT_SYSTEM_AI_MODEL_RE.fullmatch(rm):
+                            raise ValueError(
+                                f"invalid rollback config: {where_rm} ({rm!r}) is not a valid system.ai.<model> FQN"
+                            )
+                        if ("smart_defaults", rm) not in allowed_sys_ai:
+                            raise ValueError(
+                                f"invalid rollback config: {where_rm} introduces unapproved direct system.ai model {rm!r}"
+                            )
 
         mcp_obj = new_cfg.get("mcp_servers")
         if mcp_obj is not None:
@@ -2280,6 +2407,12 @@ def _run_rollback_part(
 
         defined_services = _load_effective_defined_services(release, edited, env)
         release_paths = rel_changes.release_paths_of(release)
+        allowed_system_ai_refs = _collect_rollback_allowed_system_ai_refs(
+            old_cfg=old_cfg,
+            hist_cfg=hist_cfg,
+            part_kind=part_kind,
+            part_name=part_name,
+        )
         _validate_merged_rollback_tree(
             edited=edited,
             env=env,
@@ -2292,6 +2425,7 @@ def _run_rollback_part(
             release_paths=release_paths,
             new_tree_paths=set(new_tree),
             rel_changes=rel_changes,
+            allowed_system_ai_refs=allowed_system_ai_refs,
         )
 
         _check_tree_no_symlinks_and_bounds(edited, "edited_tree")

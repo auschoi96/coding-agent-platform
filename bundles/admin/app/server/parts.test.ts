@@ -20,10 +20,13 @@ import {
 } from './parts';
 import { parsePlainKitYaml } from './input-edits';
 import {
+  CONFIG_ACCESS_SOURCE_LABEL,
   RULE_204_FALLBACK_WARNING,
   UPGRADE_NOT_FINISHED_NOTE,
   buildAddModelServiceOperations,
   escapeVisibleUnicode,
+  formatFallbackCompatibilityAckLabel,
+  validateNewModelServiceInput,
   type PartsCoverageResponse,
   type PartsHistoryResponse,
   type PartsOverviewResponse,
@@ -372,6 +375,7 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
       serviceName: 'coding_sonnet_next',
       primaryModel: 'system.ai.databricks-claude-sonnet-5-5',
       fallbackModel: 'system.ai.databricks-claude-sonnet-5',
+      acknowledgedFallbackCompatibility: true,
       comment: 'Candidate Sonnet service',
       modelLabel: 'Claude Sonnet Next',
       addToExtraModelServices: true,
@@ -458,6 +462,7 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         serviceName: formInput.serviceName,
         primaryModel: formInput.primaryModel,
         fallbackModel: formInput.fallbackModel,
+        acknowledgedFallbackCompatibility: true,
         comment: formInput.comment,
         modelLabel: formInput.modelLabel,
         addToExtraModelServices: formInput.addToExtraModelServices,
@@ -971,5 +976,561 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
     if (!injected.ok) {
       expect(injected.error).toContain('forbidden template');
     }
+  });
+
+  describe('Parts v2 follow-ups: failed reads -> unknown (Probes A & B), single allow_eval_launch source, Rule #204 strict ack, rollback parity, who-can-use, and validators', () => {
+    const baseInstall = b64Json({
+      environment: 'prod',
+      release: RELEASE_SHA,
+      status: 'finished',
+      inputs_digest: CURRENT_DIGEST,
+    });
+    const cfgWithSkill = JSON.stringify({
+      enabled_agents: [],
+      skills: { names: ['cap_cat.cap_skills_stable.release-notes-v1'] },
+      mcp_servers: { names: ['cap_cat.cap_gateway.probe_mcp'] },
+    });
+
+    it('PROBE A: generic UC skills read failure renders configured skill as unknown (NEVER in_sync)', async () => {
+      const apiCall: ApiCall = vi.fn(() => Promise.resolve(baseInstall));
+      const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+        if (reqPath === '/api/2.1/unity-catalog/skills') throw new Error('INTERNAL_ERROR: upstream returned 500');
+        return Promise.resolve({});
+      });
+      const runSql: SqlRunner = vi.fn((stmt: string) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('coding-agent-config.json')) return Promise.resolve([[cfgWithSkill]]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml()]]);
+        throw new Error('PATH_NOT_FOUND');
+      });
+      const { invoke } = makeTestRouter({ apiCall, spApiCall, runSql });
+      const res = await invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+      const row = res.body.skills.rows.find((r) => r.fqn.endsWith('release-notes-v1'));
+      expect(row?.driftStatus).not.toBe('in_sync');
+      expect(row?.driftStatus).toBe('unknown');
+    });
+
+    it('PROBE B: generic MCP/model-services read failure renders unknown state (NEVER config_only)', async () => {
+      const apiCall: ApiCall = vi.fn(() => Promise.resolve(baseInstall));
+      const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+        if (
+          reqPath.startsWith('/api/2.1/unity-catalog/model-services') ||
+          reqPath === '/api/2.1/unity-catalog/mcp-services'
+        ) {
+          throw new Error('INTERNAL_ERROR: upstream returned 500');
+        }
+        return Promise.resolve({});
+      });
+      const runSql: SqlRunner = vi.fn((stmt: string) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('coding-agent-config.json')) return Promise.resolve([[cfgWithSkill]]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml()]]);
+        throw new Error('PATH_NOT_FOUND');
+      });
+      const { invoke } = makeTestRouter({ apiCall, spApiCall, runSql });
+      const res = await invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+      const base = res.body.models.rows.find((r) => r.shortName === 'coding_default');
+      const mcp = res.body.mcp.rows.find((r) => r.fqn.endsWith('probe_mcp'));
+      expect(base?.healthStatus).not.toBe('config_only');
+      expect(base?.healthStatus).toBe('unknown');
+      expect(mcp?.status).not.toBe('config_only');
+      expect(mcp?.status).toBe('unknown');
+    });
+
+    it('T7: ignores CAP_ALLOW_EVAL_LAUNCH env var so kit.yaml bundles.admin.allow_eval_launch is the ONLY source', async () => {
+      const prevEnv = process.env.CAP_ALLOW_EVAL_LAUNCH;
+      process.env.CAP_ALLOW_EVAL_LAUNCH = 'true';
+      try {
+        const apiCall: ApiCall = vi.fn(() => Promise.resolve(baseInstall));
+        const spApiCall: ApiCall = vi.fn(() => Promise.resolve({}));
+        const kitFalse = makeSampleKitYaml([], 'false');
+        const kitUnset = kitFalse.replace(/\s*allow_eval_launch:\s*"false"\n/, '\n');
+        const kitTrue = makeSampleKitYaml([], 'true');
+
+        for (const [yamlText, expected] of [
+          [kitFalse, false],
+          [kitUnset, false],
+          [kitTrue, true],
+        ] as const) {
+          const { invoke } = makeTestRouter({
+            apiCall,
+            spApiCall,
+            runSql: vi.fn((stmt: string) => {
+              if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+              if (stmt.includes('/kit.yaml')) return Promise.resolve([[yamlText]]);
+              throw new Error('PATH_NOT_FOUND');
+            }),
+          });
+          const res = await invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+          expect(res.status).toBe(200);
+          expect(res.body.harnesses.allowEvalLaunch).toBe(expected);
+        }
+      } finally {
+        if (prevEnv === undefined) delete process.env.CAP_ALLOW_EVAL_LAUNCH;
+        else process.env.CAP_ALLOW_EVAL_LAUNCH = prevEnv;
+      }
+    });
+
+    it('derives whoCanUse for Tools (MCP) and Skills strictly from kit.yaml labelled "per the kit\'s config" with ZERO new SP calls', async () => {
+      const spPaths: string[] = [];
+      const spApiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+        spPaths.push(reqPath);
+        return Promise.resolve({});
+      });
+      const kitWithPoliciesAndBeta = [
+        makeSampleKitYaml().trimEnd(),
+        '  beta_skill_users: ["beta-testers-group"]',
+        '  grant_policies:',
+        '    grant_approved_mcp_services:',
+        '      schema: "system.ai"',
+        '      for_securable_type: "MCP_SERVICE"',
+        '      to_principals: ["account users"]',
+        "      when_condition: \"has_tag_value('access_status', 'approved')\"",
+        '',
+      ].join('\n');
+      const { invoke } = makeTestRouter({
+        apiCall: vi.fn(() => Promise.resolve(baseInstall)),
+        spApiCall,
+        runSql: vi.fn((stmt: string) => {
+          if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+          if (stmt.includes('/kit.yaml')) return Promise.resolve([[kitWithPoliciesAndBeta]]);
+          throw new Error('PATH_NOT_FOUND');
+        }),
+      });
+      const res = await invoke<PartsOverviewResponse>('GET', '/api/cc/parts');
+      expect(res.status).toBe(200);
+      expect(res.body.mcp.whoCanUse).toEqual({
+        sourceLabel: CONFIG_ACCESS_SOURCE_LABEL,
+        modelServiceUsers: ['devs-group'],
+        probeClientId: 'probe-1',
+        mcpGrantPolicies: [
+          {
+            name: 'grant_approved_mcp_services',
+            schema: 'system.ai',
+            principals: ['account users'],
+            whenCondition: "has_tag_value('access_status', 'approved')",
+          },
+        ],
+      });
+      expect(res.body.skills.whoCanUse).toEqual({
+        sourceLabel: CONFIG_ACCESS_SOURCE_LABEL,
+        stableReaders: ['devs-group', 'probe-1'],
+        betaReaders: ['beta-testers-group', 'probe-1'],
+        probeClientId: 'probe-1',
+      });
+      expect(
+        spPaths.some((p) => p.includes('effective-permissions/mcp') || p.includes('effective-permissions/skill'))
+      ).toBe(false);
+    });
+
+    it('Rule #204 & Nit #9b: enforces strict boolean acknowledgedFallbackCompatibility === true across preview, confirm, and tool, plus base model_services.yml collision check', async () => {
+      const cfgJson = JSON.stringify({
+        default_agent: 'CODING_AGENT_CLAUDE_CODE',
+        enabled_agents: [
+          {
+            agent: 'CODING_AGENT_CLAUDE_CODE',
+            config: { models: { model_services: ['cap_cat.cap_gateway.coding_default'] } },
+          },
+        ],
+      });
+      const apiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
+        if (reqPath === '/api/2.0/workspace/export') return Promise.resolve(baseInstall);
+        if (reqPath === '/api/2.2/jobs/list') {
+          return Promise.resolve({ jobs: [{ job_id: 99, settings: { name: 'cap-draft-change' } }] });
+        }
+        if (reqPath === '/api/2.2/jobs/run-now') {
+          return Promise.resolve({ run_id: 501 });
+        }
+        return Promise.resolve({});
+      });
+      const baseYamlWithCustom = [
+        'resources:',
+        '  model_services:',
+        '    coding_base_custom:',
+        '      config:',
+        '        routing:',
+        '          destinations:',
+        '            - name: sonnet',
+        '              pay_per_token_config:',
+        '                model: models/system.ai.databricks-claude-sonnet-5-5',
+      ].join('\n');
+      const runSql: SqlRunner = vi.fn((stmt: string) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml()]]);
+        if (stmt.includes('/coding-agent-config.json')) return Promise.resolve([[cfgJson]]);
+        if (stmt.includes('/bundles/core/resources/model_services.yml')) return Promise.resolve([[baseYamlWithCustom]]);
+        return Promise.resolve([]);
+      });
+
+      // Nit #9b: Collisions against base bundles/core/resources/model_services.yml are refused!
+      await expect(
+        prepareAddModelServiceDraft({
+          catalog: ENV.catalog,
+          target: ENV.target,
+          kitFolder: ENV.kitFolder,
+          apiCall,
+          runSql,
+          changeId: 'chg-collide-base',
+          payload: {
+            service_name: 'coding_base_custom',
+            primary_model: 'system.ai.databricks-claude-sonnet-5-5',
+          },
+        })
+      ).rejects.toThrow(/already exists/);
+
+      // Rule #204: Every non-`true` value (undefined, false, "true", 1) is rejected when fallback_model is set!
+      for (const badAck of [undefined, false, 'true', 1]) {
+        await expect(
+          prepareAddModelServiceDraft({
+            catalog: ENV.catalog,
+            target: ENV.target,
+            kitFolder: ENV.kitFolder,
+            apiCall,
+            runSql,
+            changeId: 'chg-bad-ack',
+            payload: {
+              service_name: 'coding_candidate_fb',
+              primary_model: 'system.ai.databricks-claude-sonnet-5-5',
+              fallback_model: 'system.ai.databricks-claude-sonnet-5',
+              ...(badAck !== undefined ? { acknowledgedFallbackCompatibility: badAck } : {}),
+            },
+          })
+        ).rejects.toThrow(/acknowledgedFallbackCompatibility: true/);
+      }
+
+      const { invoke } = makeTestRouter({ apiCall, spApiCall: vi.fn(() => Promise.resolve({})), runSql });
+      const previewRes = await invoke<{ proposalToken: string; requiresFallbackCompatibilityAck?: boolean }>(
+        'POST',
+        '/api/cc/draft/quick-preview',
+        {
+          headers: {
+            'content-type': 'application/json',
+            'x-cc-action': 'draft-quick-preview',
+            'x-forwarded-email': 'alice@example.com',
+          },
+          body: {
+            kind: 'add_model_service',
+            changeId: 'chg-ok-ack',
+            serviceName: 'coding_candidate_fb',
+            primaryModel: 'system.ai.databricks-claude-sonnet-5-5',
+            fallbackModel: 'system.ai.databricks-claude-sonnet-5',
+            acknowledgedFallbackCompatibility: true,
+          },
+        }
+      );
+      expect(previewRes.status).toBe(200);
+      expect(previewRes.body.requiresFallbackCompatibilityAck).toBe(true);
+
+      // Quick-confirm rejects non-boolean or false acknowledgement WITHOUT consuming the one-time token:
+      for (const badAck of [undefined, false, 'true', 1]) {
+        const denied = await invoke('POST', '/api/cc/draft/quick-confirm', {
+          headers: {
+            'content-type': 'application/json',
+            'x-cc-action': 'draft-quick-confirm',
+            'x-forwarded-email': 'alice@example.com',
+          },
+          body: {
+            proposalToken: previewRes.body.proposalToken,
+            ...(badAck !== undefined ? { acknowledgedFallbackCompatibility: badAck } : {}),
+          },
+        });
+        expect(denied.status).toBe(400);
+      }
+
+      // Strict boolean true succeeds with 202:
+      const confirmed = await invoke('POST', '/api/cc/draft/quick-confirm', {
+        headers: {
+          'content-type': 'application/json',
+          'x-cc-action': 'draft-quick-confirm',
+          'x-forwarded-email': 'alice@example.com',
+        },
+        body: {
+          proposalToken: previewRes.body.proposalToken,
+          acknowledgedFallbackCompatibility: true,
+        },
+      });
+      expect(confirmed.status).toBe(202);
+
+      // Without fallbackModel, acknowledgedFallbackCompatibility is NOT required:
+      const noFb = await prepareAddModelServiceDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql,
+        changeId: 'chg-no-fb',
+        payload: {
+          service_name: 'coding_no_fallback',
+          primary_model: 'system.ai.databricks-claude-sonnet-5-5',
+        },
+      });
+      expect(noFb.payload.fallback_model).toBeUndefined();
+      expect(
+        formatFallbackCompatibilityAckLabel(
+          'system.ai.databricks-claude-sonnet-5',
+          'system.ai.databricks-claude-sonnet-5-5'
+        )
+      ).toBe(
+        'I checked that system.ai.databricks-claude-sonnet-5 accepts every parameter system.ai.databricks-claude-sonnet-5-5 takes (adaptive thinking included)'
+      );
+    });
+
+    it('T3, P4 (TS), & base_inputs rollback parity: kills killed-service config rollback, allows approved system.ai.* on rollback while refusing NEW system.ai.*, and accepts base_inputs', async () => {
+      const apiCall: ApiCall = vi.fn(() => Promise.resolve(baseInstall));
+      const baseOnlyDigest = 'e'.repeat(64);
+
+      const makeSql = (opts: {
+        curModels: string[];
+        tgtModels: string[];
+        killed?: string[];
+        tgtSmartTierModel?: string;
+        approveViaBaseInputs?: boolean;
+      }): SqlRunner =>
+        vi.fn((stmt: string, params?: Record<string, string>) => {
+          if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+          if (params?.tbl?.includes('change_approvals_v1')) {
+            if (params.digest) {
+              if (opts.approveViaBaseInputs) {
+                expect(stmt).toContain('base_inputs = :digest');
+                return Promise.resolve(params.digest === baseOnlyDigest ? [['1']] : []);
+              }
+              return Promise.resolve(params.digest === EARLIER_DIGEST ? [['1']] : []);
+            }
+            // GET /api/cc/parts/history query: single row whose base_inputs is baseOnlyDigest!
+            return Promise.resolve([['chg-1', baseOnlyDigest, RELEASE_SHA, CURRENT_DIGEST, 'First change', '1']]);
+          }
+          if (stmt.includes(CURRENT_DIGEST)) {
+            if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml()]]);
+            if (stmt.includes('/kill-switch.json')) {
+              return Promise.resolve([[JSON.stringify({ killed_model_services: opts.killed ?? [] })]]);
+            }
+            if (stmt.includes('/coding-agent-config.json')) {
+              return Promise.resolve([
+                [
+                  JSON.stringify({
+                    default_agent: 'CODING_AGENT_CLAUDE_CODE',
+                    enabled_agents: [
+                      {
+                        agent: 'CODING_AGENT_CLAUDE_CODE',
+                        config: { models: { model_services: opts.curModels } },
+                      },
+                    ],
+                  }),
+                ],
+              ]);
+            }
+          }
+          if (stmt.includes(EARLIER_DIGEST) || stmt.includes(baseOnlyDigest)) {
+            if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml()]]);
+            if (stmt.includes('/kill-switch.json')) {
+              return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+            }
+            if (stmt.includes('/coding-agent-config.json')) {
+              return Promise.resolve([
+                [
+                  JSON.stringify({
+                    default_agent: 'CODING_AGENT_CLAUDE_CODE',
+                    enabled_agents: [
+                      {
+                        agent: 'CODING_AGENT_CLAUDE_CODE',
+                        config: { models: { model_services: opts.tgtModels } },
+                      },
+                    ],
+                    ...(opts.tgtSmartTierModel
+                      ? { smart_defaults: { tiers: [{ tier: 'fast', recommended_model: opts.tgtSmartTierModel }] } }
+                      : {}),
+                  }),
+                ],
+              ]);
+            }
+          }
+          return Promise.resolve([]);
+        });
+
+      // T3: Rolling coding_agent_config back to snapshot referencing currently killed coding_fast -> refused!
+      await expect(
+        prepareRollbackPartDraft({
+          catalog: ENV.catalog,
+          target: ENV.target,
+          kitFolder: ENV.kitFolder,
+          apiCall,
+          runSql: makeSql({
+            curModels: ['cap_cat.cap_gateway.coding_default'],
+            tgtModels: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
+            killed: ['coding_fast'],
+          }),
+          changeId: 'chg-t3-killed-cfg',
+          payload: { target_digest: EARLIER_DIGEST, part_kind: 'coding_agent_config' },
+        })
+      ).rejects.toThrow(/currently killed in kill-switch\.json/);
+
+      // P4 (Allowed): Rolling coding_agent_config back to approved snapshot that ALREADY had system.ai.* -> allowed!
+      const p4Allowed = await prepareRollbackPartDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql: makeSql({
+          curModels: ['cap_cat.cap_gateway.coding_default'],
+          tgtModels: ['cap_cat.cap_gateway.coding_default', 'system.ai.databricks-claude-opus-4-6'],
+        }),
+        changeId: 'chg-p4-ts-ok',
+        payload: { target_digest: EARLIER_DIGEST, part_kind: 'coding_agent_config' },
+      });
+      expect(p4Allowed.diffLines.length).toBeGreaterThan(0);
+
+      // P4 (Refused): Introducing a NEW direct system.ai.* ref NOT in approved target/current (e.g. rolling model_service when current config lacks it, or unapproved smart_defaults) -> refused!
+      const badMergedSql: SqlRunner = vi.fn((stmt: string, params?: Record<string, string>) => {
+        if (stmt.includes('SELECT current_user()')) return Promise.resolve([['alice@example.com']]);
+        if (params?.tbl?.includes('change_approvals_v1')) return Promise.resolve([['1']]);
+        if (stmt.includes(CURRENT_DIGEST)) {
+          if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml(['coding_cand'])]]);
+          if (stmt.includes('/kill-switch.json'))
+            return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
+          if (stmt.includes('/coding-agent-config.json')) {
+            return Promise.resolve([
+              [
+                JSON.stringify({
+                  default_agent: 'CODING_AGENT_CLAUDE_CODE',
+                  enabled_agents: [
+                    {
+                      agent: 'CODING_AGENT_CLAUDE_CODE',
+                      config: {
+                        models: { model_services: ['cap_cat.cap_gateway.coding_default'] },
+                        default_models: { default_model: 'system.ai.databricks-claude-opus-4-6' },
+                      },
+                    },
+                  ],
+                }),
+              ],
+            ]);
+          }
+        }
+        if (stmt.includes(EARLIER_DIGEST)) {
+          if (stmt.includes('/kit.yaml')) return Promise.resolve([[makeSampleKitYaml(['coding_cand'])]]);
+          if (stmt.includes('/coding-agent-config.json')) {
+            return Promise.resolve([
+              [
+                JSON.stringify({
+                  default_agent: 'CODING_AGENT_CLAUDE_CODE',
+                  enabled_agents: [
+                    {
+                      agent: 'CODING_AGENT_CLAUDE_CODE',
+                      config: {
+                        models: {
+                          model_services: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_cand'],
+                        },
+                      },
+                    },
+                  ],
+                }),
+              ],
+            ]);
+          }
+        }
+        return Promise.resolve([]);
+      });
+      await expect(
+        prepareRollbackPartDraft({
+          catalog: ENV.catalog,
+          target: ENV.target,
+          kitFolder: ENV.kitFolder,
+          apiCall,
+          runSql: badMergedSql,
+          changeId: 'chg-p4-ts-dm-mismatch',
+          payload: { target_digest: EARLIER_DIGEST, part_kind: 'model_service', part_name: 'coding_cand' },
+        })
+      ).rejects.toThrow(/is not in model_services/);
+
+      // P4 (Refused): Malformed system.ai.* FQN in rollback target -> refused!
+      await expect(
+        prepareRollbackPartDraft({
+          catalog: ENV.catalog,
+          target: ENV.target,
+          kitFolder: ENV.kitFolder,
+          apiCall,
+          runSql: makeSql({
+            curModels: ['cap_cat.cap_gateway.coding_default'],
+            tgtModels: ['cap_cat.cap_gateway.coding_default', 'system.ai..bad'],
+          }),
+          changeId: 'chg-p4-ts-bad',
+          payload: { target_digest: EARLIER_DIGEST, part_kind: 'coding_agent_config' },
+        })
+      ).rejects.toThrow(/malformed system\.ai model/);
+
+      // base_inputs parity (#229): GET /api/cc/parts/history lists baseOnlyDigest AND prepareRollbackPartDraft accepts it!
+      const baseSql = makeSql({
+        curModels: ['cap_cat.cap_gateway.coding_default'],
+        tgtModels: ['cap_cat.cap_gateway.coding_default', 'cap_cat.cap_gateway.coding_fast'],
+        approveViaBaseInputs: true,
+      });
+      const { invoke } = makeTestRouter({ apiCall, spApiCall: vi.fn(() => Promise.resolve({})), runSql: baseSql });
+      const histRes = await invoke<PartsHistoryResponse>('GET', '/api/cc/parts/history', {
+        query: { partKind: 'coding_agent_config' },
+      });
+      expect(histRes.status).toBe(200);
+      expect(histRes.body.entries.map((e) => e.treeInputs)).toContain(baseOnlyDigest);
+
+      const rbBase = await prepareRollbackPartDraft({
+        catalog: ENV.catalog,
+        target: ENV.target,
+        kitFolder: ENV.kitFolder,
+        apiCall,
+        runSql: baseSql,
+        changeId: 'chg-rb-base-inputs',
+        payload: { target_digest: baseOnlyDigest, part_kind: 'coding_agent_config' },
+      });
+      expect(rbBase.payload.target_digest).toBe(baseOnlyDigest);
+    });
+
+    it('T6, T8, T9, T11, T12: pins Default_Ignorable-only Unicode escape (U+FE0F, U+034F, U+3164) and name/FQN validators', () => {
+      // T6: U+FE0F (Variation Selector-16, Mn) & U+034F (Combining Grapheme Joiner, Mn) & U+3164 (Hangul Filler, Lo)
+      const esc = escapeVisibleUnicode('icon\uFE0Fjoin\u034Ffill\u3164done');
+      expect(esc.hasInvisible).toBe(true);
+      expect(esc.count).toBe(3);
+      expect(esc.escaped).toBe('icon<U+FE0F>join<U+034F>fill<U+3164>done');
+
+      // T8: Invalid serviceName patterns
+      for (const badName of ['UpperCase', '1digit_start', 'a', 'has-hyphen', 'a'.repeat(64)]) {
+        const r = validateNewModelServiceInput(
+          { serviceName: badName, primaryModel: 'system.ai.databricks-claude-sonnet-5-5' },
+          new Set()
+        );
+        expect(r.ok, `expected ${badName} to fail T8`).toBe(false);
+      }
+
+      // T9: Base services rejected even when existingServices passed to validateNewModelServiceInput is empty!
+      for (const baseSvc of ['coding_default', 'coding_fast', 'coding_codex']) {
+        const r = validateNewModelServiceInput(
+          { serviceName: baseSvc, primaryModel: 'system.ai.databricks-claude-sonnet-5-5' },
+          new Set()
+        );
+        expect(r.ok, `expected base service ${baseSvc} to fail T9`).toBe(false);
+      }
+
+      // T11: Invalid fallbackModel FQNs
+      for (const badFb of ['cap_cat.cap_gateway.coding_fast', 'claude-sonnet-5', 'system.ai.', 'system.ai.bad/slash']) {
+        const r = validateNewModelServiceInput(
+          {
+            serviceName: 'coding_valid_svc',
+            primaryModel: 'system.ai.databricks-claude-sonnet-5-5',
+            fallbackModel: badFb,
+          },
+          new Set()
+        );
+        expect(r.ok, `expected fallback ${badFb} to fail T11`).toBe(false);
+      }
+
+      // T12: Non-empty invalid primaryModel FQNs
+      for (const badPri of [
+        'cap_cat.cap_gateway.coding_default',
+        'claude-sonnet-5-5',
+        'system.ai.',
+        'system.ai.bad space',
+      ]) {
+        const r = validateNewModelServiceInput({ serviceName: 'coding_valid_svc', primaryModel: badPri }, new Set());
+        expect(r.ok, `expected primary ${badPri} to fail T12`).toBe(false);
+      }
+    });
   });
 });

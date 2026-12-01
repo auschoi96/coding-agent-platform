@@ -10,10 +10,14 @@
 // - Launching and reading cap-draft-change runs uses cap-admin's SP (CAN_MANAGE_RUN via cap-benchmark-runners-<env>),
 //   strictly scoped to the single Job named `cap-draft-change` with zero secret parameters.
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Application, Request, Response } from 'express';
 import { isValidChangeId, runParams, runState, stepsOf, type Step } from './change-binding';
 import {
   ADMIN_ONLY_MODEL_SERVICES,
+  DIRECT_SYSTEM_AI_MODEL_RE,
   ENV_NAME_RE,
   InputEditError,
   KIT_DEFAULT_MODEL_SERVICES,
@@ -22,6 +26,7 @@ import {
   applyEditInputsAndDiff,
   applySetHarnessModelsAndDiff,
   buildAddModelServiceOps,
+  collectApprovedRollbackSystemAiRefs,
   parseAddModelServiceJson,
   parseEditInputsJson,
   parseJsonStrict,
@@ -53,7 +58,11 @@ import { errorMessage, type KitEnv } from './kit';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
 import type { AssistantDraftAction, InputEditDiffLine, PendingDraftProposal } from '../shared/assistant-types';
 import type { DraftRunStatusResponse, DraftStartResponse } from '../shared/draft-types';
-import { UPGRADE_NOT_FINISHED_NOTE, escapeVisibleUnicode } from '../shared/parts-types';
+import {
+  UPGRADE_NOT_FINISHED_NOTE,
+  escapeVisibleUnicode,
+  formatFallbackCompatibilityAckLabel,
+} from '../shared/parts-types';
 
 type Json = Record<string, unknown>;
 
@@ -809,7 +818,7 @@ export function validateAddModelServiceDraftInput(
       nextAction: 'Specify service_name and primary_model before drafting.',
     };
   }
-  let parsed: { editsJson: string };
+  let parsed: { payload: AddModelServicePayload; editsJson: string };
   try {
     parsed = parseAddModelServiceJson(body.editsJson, env);
   } catch (e) {
@@ -817,6 +826,14 @@ export function validateAddModelServiceDraftInput(
       ok: false,
       error: errorMessage(e),
       nextAction: 'Provide a valid service_name and system.ai.* model(s) and retry.',
+    };
+  }
+  if (parsed.payload.fallback_model && body.acknowledgedFallbackCompatibility !== true) {
+    return {
+      ok: false,
+      error:
+        'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set',
+      nextAction: formatFallbackCompatibilityAckLabel(parsed.payload.fallback_model, parsed.payload.primary_model),
     };
   }
   const noteRes = sanitizeAuditText(body.note, 'note', false);
@@ -940,6 +957,12 @@ async function readOptionalSnapshotFileObo(
   }
 }
 
+const THIS_SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const REPO_BASE_MODEL_SERVICES_CANDIDATES = [
+  path.resolve(THIS_SERVER_DIR, '../../../../bundles/core/resources/model_services.yml'),
+  path.resolve(THIS_SERVER_DIR, '../../../bundles/core/resources/model_services.yml'),
+];
+
 function extractOverlayModelServicesMap(overlayText: string | null, env: string): Record<string, unknown> {
   if (!overlayText || !overlayText.trim()) return {};
   const doc = parsePlainKitYaml(overlayText);
@@ -953,6 +976,24 @@ function extractOverlayModelServicesMap(overlayText: string | null, env: string)
   return isObj(topRes.model_services) ? topRes.model_services : {};
 }
 
+export function loadBaseModelServiceNamesFromDisk(env: string): Set<string> {
+  const names = new Set<string>([...KIT_DEFAULT_MODEL_SERVICES, ...ADMIN_ONLY_MODEL_SERVICES]);
+  for (const candidatePath of REPO_BASE_MODEL_SERVICES_CANDIDATES) {
+    try {
+      if (fs.existsSync(candidatePath)) {
+        const raw = fs.readFileSync(candidatePath, 'utf8');
+        for (const k of Object.keys(extractOverlayModelServicesMap(raw, env))) {
+          names.add(k);
+        }
+        break;
+      }
+    } catch {
+      // Non-fatal in packaged environments where repo root is absent.
+    }
+  }
+  return names;
+}
+
 export async function prepareAddModelServiceDraft(opts: {
   catalog: string;
   target: string;
@@ -962,6 +1003,7 @@ export async function prepareAddModelServiceDraft(opts: {
   changeId: unknown;
   payload: unknown;
   note?: unknown;
+  baseModelServicesYaml?: string;
 }): Promise<PreparedAddModelServiceDraft> {
   const changeIdErr = validateChangeIdField(opts.changeId);
   if (changeIdErr) {
@@ -994,16 +1036,40 @@ export async function prepareAddModelServiceDraft(opts: {
     throw e;
   }
 
-  let existingOverlayServices = new Set<string>();
+  // Check collisions against BOTH base bundles/core/resources/model_services.yml AND overlay model_services_<env>.yml!
+  const existingOverlayServices = loadBaseModelServiceNamesFromDisk(opts.target);
+  if (opts.baseModelServicesYaml) {
+    try {
+      for (const svc of Object.keys(extractOverlayModelServicesMap(opts.baseModelServicesYaml, opts.target))) {
+        existingOverlayServices.add(svc);
+      }
+    } catch (e) {
+      if (e instanceof DraftRefused) throw e;
+    }
+  }
   try {
-    const overlayText = await readOptionalSnapshotFileObo(
-      opts.runSql,
-      opts.catalog,
-      opts.target,
-      snapshot.installedDigest,
-      `bundles/core/resources/model_services_${opts.target}.yml`
-    );
-    existingOverlayServices = new Set(Object.keys(extractOverlayModelServicesMap(overlayText, opts.target)));
+    const [baseSnapshotText, overlayText] = await Promise.all([
+      readOptionalSnapshotFileObo(
+        opts.runSql,
+        opts.catalog,
+        opts.target,
+        snapshot.installedDigest,
+        'bundles/core/resources/model_services.yml'
+      ),
+      readOptionalSnapshotFileObo(
+        opts.runSql,
+        opts.catalog,
+        opts.target,
+        snapshot.installedDigest,
+        `bundles/core/resources/model_services_${opts.target}.yml`
+      ),
+    ]);
+    for (const svc of Object.keys(extractOverlayModelServicesMap(baseSnapshotText, opts.target))) {
+      existingOverlayServices.add(svc);
+    }
+    for (const svc of Object.keys(extractOverlayModelServicesMap(overlayText, opts.target))) {
+      existingOverlayServices.add(svc);
+    }
   } catch (e) {
     if (e instanceof DraftRefused) throw e;
   }
@@ -1016,6 +1082,22 @@ export async function prepareAddModelServiceDraft(opts: {
       throw new DraftRefused(e.message, e.status, e.nextAction);
     }
     throw e;
+  }
+
+  // Rule #204: Whenever a fallback model is specified, require strict boolean acknowledgedFallbackCompatibility === true!
+  if (evaluated.payload.fallback_model) {
+    const rawAck = isObj(opts.payload)
+      ? opts.payload.acknowledgedFallbackCompatibility !== undefined
+        ? opts.payload.acknowledgedFallbackCompatibility
+        : opts.payload.acknowledged_fallback_compatibility
+      : undefined;
+    if (rawAck !== true) {
+      throw new DraftRefused(
+        'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set',
+        400,
+        formatFallbackCompatibilityAckLabel(evaluated.payload.fallback_model, evaluated.payload.primary_model)
+      );
+    }
   }
 
   const changeId = opts.changeId as string;
@@ -1107,12 +1189,12 @@ export async function prepareRollbackPartDraft(opts: {
     );
   }
 
-  // Refusal #1: Target digest not found in cap_obs.change_approvals_v1 for this env (or table missing -> upgrade pending).
+  // Refusal #1: Target digest not found in cap_obs.change_approvals_v1 for this env (accepting tree_inputs OR base_inputs, matching draft_change.py).
   const approvalsTable = `${opts.catalog}.cap_obs.change_approvals_v1`;
   let approvalRows: string[][];
   try {
     approvalRows = await opts.runSql(
-      'SELECT 1 FROM IDENTIFIER(:tbl) WHERE env = :env AND tree_inputs = :digest LIMIT 1',
+      'SELECT 1 FROM IDENTIFIER(:tbl) WHERE env = :env AND (tree_inputs = :digest OR base_inputs = :digest) LIMIT 1',
       {
         tbl: approvalsTable,
         env: opts.target,
@@ -1139,7 +1221,7 @@ export async function prepareRollbackPartDraft(opts: {
   }
   if (approvalRows.length === 0) {
     throw new DraftRefused(
-      `target_digest ${JSON.stringify(payload.target_digest)} was not found as an approved tree_inputs in ${approvalsTable} for env=${JSON.stringify(opts.target)}`,
+      `target_digest ${JSON.stringify(payload.target_digest)} was not found as an approved tree_inputs (or base_inputs) in ${approvalsTable} for env=${JSON.stringify(opts.target)}`,
       400,
       'Choose a historical inputs digest that has an approval row in cap_obs.change_approvals_v1 for this environment.'
     );
@@ -1191,7 +1273,11 @@ export async function prepareRollbackPartDraft(opts: {
   let touchesAccess = false;
   let kitYamlTouched = false;
 
-  const validateAgentListAgainstCurrent = (agentsRaw: unknown, whereLabel: string): void => {
+  const validateAgentListAgainstCurrent = (
+    agentsRaw: unknown,
+    whereLabel: string,
+    allowedSystemAiRefs: ReadonlySet<string> = new Set()
+  ): void => {
     if (!Array.isArray(agentsRaw) || agentsRaw.length === 0) {
       throw new DraftRefused(
         `invalid rollback config: ${whereLabel} enabled_agents must be a non-empty list`,
@@ -1218,14 +1304,35 @@ export async function prepareRollbackPartDraft(opts: {
           );
         }
       }
-      for (const fqn of svcs) {
+      for (const fqn of [...svcs, ...Object.values(dm).filter((x): x is string => typeof x === 'string')]) {
         const clean = fqn.endsWith('[1m]') ? fqn.slice(0, -4) : fqn;
-        if (clean === 'cap_assistant' || clean.endsWith('.cap_gateway.cap_assistant')) {
+        if (
+          clean === 'cap_assistant' ||
+          clean.endsWith('.cap_gateway.cap_assistant') ||
+          clean === 'system.ai.cap_assistant'
+        ) {
           throw new DraftRefused(
             `invalid rollback config: ${entry.agent} references admin-only cap_assistant`,
             400,
             'cap_assistant cannot appear in developer harness model lists.'
           );
+        }
+        if (clean.startsWith('system.ai.')) {
+          if (!DIRECT_SYSTEM_AI_MODEL_RE.test(clean)) {
+            throw new DraftRefused(
+              `invalid rollback config: ${entry.agent} references malformed system.ai model ${JSON.stringify(fqn)}`,
+              400,
+              'Ensure every direct system.ai.<model> FQN matches ^system.ai.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.'
+            );
+          }
+          if (!allowedSystemAiRefs.has(`agent:${entry.agent}|${clean}`)) {
+            throw new DraftRefused(
+              `invalid rollback config: ${entry.agent} introduces unapproved direct system.ai model ${JSON.stringify(fqn)}`,
+              400,
+              'Rolling back can only preserve or restore direct system.ai.* refs already present in the approved snapshot.'
+            );
+          }
+          continue;
         }
         if (!clean.startsWith(prefix)) {
           throw new DraftRefused(
@@ -1355,7 +1462,13 @@ export async function prepareRollbackPartDraft(opts: {
             });
           }
         }
-        validateAgentListAgainstCurrent(mergedAgents, 'merged coding-agent-config.json');
+        const allowedSystemAiRefs = collectApprovedRollbackSystemAiRefs({
+          currentCfg: currentSnapshot.codingAgentConfigDoc,
+          targetCfg: tgtCfg,
+          partKind: 'model_service',
+          partName: svc,
+        });
+        validateAgentListAgainstCurrent(mergedAgents, 'merged coding-agent-config.json', allowedSystemAiRefs);
       }
     }
   } else if (payload.part_kind === 'mcp_servers') {
@@ -1495,10 +1608,79 @@ export async function prepareRollbackPartDraft(opts: {
         'Choose another snapshot.'
       );
     }
-    validateAgentListAgainstCurrent(tgtCfg.enabled_agents, 'historical coding-agent-config.json');
+    const allowedSystemAiRefs = collectApprovedRollbackSystemAiRefs({
+      currentCfg: currentSnapshot.codingAgentConfigDoc,
+      targetCfg: tgtCfg,
+      partKind: 'coding_agent_config',
+      partName: payload.part_name,
+    });
+    const curAgents = Array.isArray(currentSnapshot.codingAgentConfigDoc.enabled_agents)
+      ? currentSnapshot.codingAgentConfigDoc.enabled_agents
+      : [];
+    const tgtAgents = Array.isArray(tgtCfg.enabled_agents) ? tgtCfg.enabled_agents : [];
+    const targetAgentFilter = payload.part_name ?? '';
+    let nextCfgDoc: Record<string, unknown>;
+    if (targetAgentFilter) {
+      const mergedAgents = structuredClone(curAgents) as Array<Record<string, unknown>>;
+      const tgtMatch = tgtAgents.find((a) => isObj(a) && a.agent === targetAgentFilter) as
+        | Record<string, unknown>
+        | undefined;
+      const curIdx = mergedAgents.findIndex((a) => isObj(a) && a.agent === targetAgentFilter);
+      if (tgtMatch) {
+        if (curIdx >= 0) mergedAgents[curIdx] = structuredClone(tgtMatch);
+        else mergedAgents.push(structuredClone(tgtMatch));
+      } else if (curIdx >= 0) {
+        mergedAgents.splice(curIdx, 1);
+      }
+      nextCfgDoc = {
+        ...currentSnapshot.codingAgentConfigDoc,
+        enabled_agents: mergedAgents,
+        ...(tgtCfg.default_agent === targetAgentFilter ? { default_agent: targetAgentFilter } : {}),
+      };
+    } else {
+      nextCfgDoc = tgtCfg;
+    }
+
+    validateAgentListAgainstCurrent(
+      nextCfgDoc.enabled_agents,
+      'historical coding-agent-config.json',
+      allowedSystemAiRefs
+    );
+    if (isObj(nextCfgDoc.smart_defaults)) {
+      const tiers: unknown[] = Array.isArray(nextCfgDoc.smart_defaults.tiers) ? nextCfgDoc.smart_defaults.tiers : [];
+      for (let i = 0; i < tiers.length; i++) {
+        const tier = tiers[i];
+        if (!isObj(tier) || typeof tier.recommended_model !== 'string') continue;
+        const rm = tier.recommended_model;
+        if (rm === 'cap_assistant' || rm.endsWith('.cap_gateway.cap_assistant') || rm === 'system.ai.cap_assistant') {
+          throw new DraftRefused(
+            `invalid rollback config: smart_defaults.tiers[${i}].recommended_model references admin-only cap_assistant`,
+            400,
+            'cap_assistant cannot appear in developer smart_defaults.'
+          );
+        }
+        if (rm.startsWith('system.ai.')) {
+          if (!DIRECT_SYSTEM_AI_MODEL_RE.test(rm)) {
+            throw new DraftRefused(
+              `invalid rollback config: smart_defaults.tiers[${i}].recommended_model (${JSON.stringify(rm)}) is not a valid system.ai.<model> FQN`,
+              400,
+              'Ensure every direct system.ai.<model> FQN matches ^system.ai.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$.'
+            );
+          }
+          if (!allowedSystemAiRefs.has(`smart_defaults|${rm}`)) {
+            throw new DraftRefused(
+              `invalid rollback config: smart_defaults.tiers[${i}].recommended_model introduces unapproved direct system.ai model ${JSON.stringify(rm)}`,
+              400,
+              'Rolling back can only preserve or restore direct system.ai.* refs already present in the approved snapshot.'
+            );
+          }
+        }
+      }
+    }
+
     for (const key of ['default_agent', 'enabled_agents', 'smart_defaults'] as const) {
       const oldVal = currentSnapshot.codingAgentConfigDoc[key] ?? null;
-      const newVal = tgtCfg[key] ?? null;
+      const newVal = nextCfgDoc[key] ?? null;
       if (!strictEqual(oldVal, newVal)) {
         diffLines.push({
           file: 'coding-agent-config.json',
@@ -3094,6 +3276,13 @@ export function registerDraftRoutes(
             ...(body.fallbackModel !== undefined || body.fallback_model !== undefined
               ? { fallback_model: body.fallbackModel ?? body.fallback_model }
               : {}),
+            ...(body.acknowledgedFallbackCompatibility !== undefined ||
+            body.acknowledged_fallback_compatibility !== undefined
+              ? {
+                  acknowledgedFallbackCompatibility:
+                    body.acknowledgedFallbackCompatibility ?? body.acknowledged_fallback_compatibility,
+                }
+              : {}),
             ...(body.comment !== undefined ? { comment: body.comment } : {}),
             ...(body.addToExtraModelServices !== undefined || body.add_to_extra_model_services !== undefined
               ? { add_to_extra_model_services: body.addToExtraModelServices ?? body.add_to_extra_model_services }
@@ -3131,6 +3320,7 @@ export function registerDraftRoutes(
           diffLines: prepared.diffLines,
           kitYamlHasComments: prepared.kitYamlHasComments,
           warnings: prepared.warnings,
+          ...(prepared.payload.fallback_model ? { requiresFallbackCompatibilityAck: true } : {}),
         });
       }
 
@@ -3244,7 +3434,10 @@ export function registerDraftRoutes(
       return;
     }
 
-    const started = draftConfirmStore.beginDraftConfirm(proposalToken, userId, QUICK_UI_SESSION_ID);
+    const acknowledgedFallbackCompatibility = body.acknowledgedFallbackCompatibility;
+    const started = draftConfirmStore.beginDraftConfirm(proposalToken, userId, QUICK_UI_SESSION_ID, {
+      acknowledgedFallbackCompatibility,
+    });
     if (!started.ok) {
       res.status(started.status).json({
         error: started.status === 410 ? DRAFT_EXPIRED_ERROR : started.error,
@@ -3255,6 +3448,18 @@ export function registerDraftRoutes(
     const proposal = started.proposal;
 
     try {
+      if (
+        proposal.requiresFallbackCompatibilityAck === true ||
+        (proposal.action === 'add_model_service' && Boolean(proposal.params.fallbackModel))
+      ) {
+        if (acknowledgedFallbackCompatibility !== true) {
+          throw new DraftRefused(
+            'Explicit fallback compatibility acknowledgement (acknowledgedFallbackCompatibility: true) is required when fallback_model is set',
+            400,
+            'Verify that the fallback model accepts every parameter the primary model takes (adaptive thinking included) and check the acknowledgement box before confirming.'
+          );
+        }
+      }
       let launched: LaunchedDraftRun;
       if (proposal.action === 'edit_inputs') {
         const checked = validateEditInputsDraftInput({
@@ -3285,6 +3490,7 @@ export function registerDraftRoutes(
           {
             changeId: proposal.changeId,
             editsJson: proposal.editsJson,
+            acknowledgedFallbackCompatibility,
             note: typeof proposal.params.note === 'string' ? proposal.params.note : '',
             expectedInstalledDigest: proposal.installedDigest,
             expectedBaseRelease: proposal.baseRelease,

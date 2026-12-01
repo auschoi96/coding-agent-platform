@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -3016,3 +3017,312 @@ def test_fresh_install_no_data_rollback_part_refuses_empty_approvals_and_adopt_d
     )
     assert toml_doc["task"]["name"] == "sample-task"
     assert "covers_skills" not in toml_doc.get("metadata", {})
+
+
+def test_rollback_part_killed_service_direct_noop_and_new_only_system_ai(tmp_path: Path) -> None:
+    """Pin P2 (_run_rollback_part direct same-digest refusal), P3 (killed-service refusal when granted), and P4 (NEW-only system.ai.* parity)."""
+    env_dirs = _setup_inputs_env(tmp_path)
+    inputs_vol = env_dirs["inputs_volume"]
+    cur_digest = env_dirs["installed_digest"]
+
+    # P2: _run_rollback_part directly refuses target_digest == installed_digest before touching volume files.
+    with pytest.raises(ValueError, match="no-op rollback refused"):
+        draft_change._run_rollback_part(
+            installed=env_dirs["installed_dir"],
+            inputs_volume=inputs_vol,
+            release=tmp_path / "unused-release",
+            out=env_dirs["changes_volume"] / "rb-direct-noop",
+            env=ENV,
+            change_id="rb-direct-noop",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_digest,
+            note="",
+            payload={"target_digest": cur_digest, "part_kind": "mcp_servers", "part_name": ""},
+            approved_digests={cur_digest},
+        )
+
+    # P3: All services remain in extra_model_services (so granted_services passes!), while coding_fast is killed in current kill-switch.json.
+    hist_with_fast_cfg = json.loads(_default_realistic_coding_agent_config())
+    _, hist_with_fast_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(hist_with_fast_cfg, indent=2) + "\n",
+    )
+    cur_killed_fast_cfg = json.loads(_default_realistic_coding_agent_config())
+    cur_killed_fast_cfg["enabled_agents"][0]["config"]["models"]["model_services"] = [
+        "test_cat.cap_gateway.coding_default",
+        "test_cat.cap_gateway.coding_opus",
+    ]
+    cur_killed_fast_cfg["enabled_agents"][0]["config"]["default_models"] = {
+        "default_model": "test_cat.cap_gateway.coding_default",
+    }
+    _, cur_killed_fast_digest = _write_snapshot_dir(
+        inputs_vol,
+        kit_yaml=_default_realistic_kit_yaml(),  # extra_model_services: ["coding_opus"] intact!
+        coding_agent_config=json.dumps(cur_killed_fast_cfg, indent=2) + "\n",
+        kill_switch=_default_realistic_kill_switch(killed=["coding_fast"]),
+    )
+    with pytest.raises(ValueError, match="currently killed in kill-switch.json"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-p3-killed-only",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_killed_fast_digest,
+            edits_json=json.dumps({
+                "target_digest": hist_with_fast_digest,
+                "part_kind": "coding_agent_config",
+                "part_name": "CODING_AGENT_CLAUDE_CODE",
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approved_digests={cur_killed_fast_digest, hist_with_fast_digest},
+        )
+
+    # P4a (Allowed): Rolling coding_agent_config back to an approved target_digest that ALREADY offered a direct system.ai.* model!
+    hist_sysai_cfg = json.loads(_default_realistic_coding_agent_config())
+    hist_sysai_cfg["enabled_agents"][0]["config"]["models"]["model_services"].append(
+        "system.ai.databricks-claude-sonnet-4-5"
+    )
+    _, hist_sysai_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(hist_sysai_cfg, indent=2) + "\n",
+    )
+    res_p4_restore = draft_change.draft_change(
+        action="rollback_part",
+        env=ENV,
+        change_id="rb-p4-restore-approved-sysai",
+        base_release=env_dirs["base_release"],
+        installed_digest=cur_digest,
+        edits_json=json.dumps({
+            "target_digest": hist_sysai_digest,
+            "part_kind": "coding_agent_config",
+            "part_name": "CODING_AGENT_CLAUDE_CODE",
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=inputs_vol,
+        changes_volume=env_dirs["changes_volume"],
+        approved_digests={cur_digest, hist_sysai_digest},
+    )
+    assert res_p4_restore["ok"] is True
+    restored_cfg = json.loads(
+        (
+            env_dirs["changes_volume"]
+            / "rb-p4-restore-approved-sysai"
+            / "files"
+            / "config"
+            / ENV
+            / "coding-agent-config.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert "system.ai.databricks-claude-sonnet-4-5" in (
+        restored_cfg["enabled_agents"][0]["config"]["models"]["model_services"]
+    )
+
+    # P4b (Allowed): Rolling mcp_servers back when current applied config ALREADY has a direct system.ai.* model preserves it!
+    cur_with_sysai_cfg = copy.deepcopy(hist_sysai_cfg)
+    cur_with_sysai_cfg["mcp_servers"] = {"names": ["system.ai.genie_one_mcp", "system.ai.dbsql"]}
+    _, cur_with_sysai_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(cur_with_sysai_cfg, indent=2) + "\n",
+    )
+    res_p4_preserve = draft_change.draft_change(
+        action="rollback_part",
+        env=ENV,
+        change_id="rb-p4-preserve-cur-sysai",
+        base_release=env_dirs["base_release"],
+        installed_digest=cur_with_sysai_digest,
+        edits_json=json.dumps({
+            "target_digest": cur_digest,
+            "part_kind": "mcp_servers",
+        }),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=inputs_vol,
+        changes_volume=env_dirs["changes_volume"],
+        approved_digests={cur_with_sysai_digest, cur_digest},
+    )
+    assert res_p4_preserve["ok"] is True
+
+    # P4c (Refused): Introducing a NEW direct system.ai.* ref NOT present in approved target/current config is refused!
+    rel_dir = tmp_path / "extracted_rel"
+    draft_change._extract_verified_release(env_dirs["releases_volume"], env_dirs["base_release"], rel_dir)
+    rel_changes = draft_change._load_verified_changes_module(rel_dir)
+    defined_svcs = draft_change._load_effective_defined_services(rel_dir, env_dirs["installed_dir"], ENV)
+    rel_paths = rel_changes.release_paths_of(rel_dir)
+    _, kit_doc = draft_change._read_plain_kit_yaml(env_dirs["installed_dir"] / "config" / ENV / "kit.yaml", rel_changes)
+    ks_doc = json.loads((env_dirs["installed_dir"] / "config" / ENV / "kill-switch.json").read_text(encoding="utf-8"))
+    client_doc = json.loads((env_dirs["installed_dir"] / "config" / ENV / "client.json").read_text(encoding="utf-8"))
+    unapproved_sysai_cfg = copy.deepcopy(hist_sysai_cfg)
+
+    with pytest.raises(ValueError, match="introduces unapproved direct system.ai model"):
+        draft_change._validate_merged_rollback_tree(
+            edited=env_dirs["installed_dir"],
+            env=ENV,
+            old_kit=kit_doc,
+            new_kit=kit_doc,
+            new_ks=ks_doc,
+            new_cfg=unapproved_sysai_cfg,
+            new_client=client_doc,
+            defined_services=defined_svcs,
+            release_paths=rel_paths,
+            new_tree_paths=set(),
+            rel_changes=rel_changes,
+            allowed_system_ai_refs=frozenset(),
+        )
+
+    malformed_sysai_cfg = json.loads(_default_realistic_coding_agent_config())
+    malformed_sysai_cfg["enabled_agents"][0]["config"]["models"]["model_services"].append("system.ai..bad")
+    with pytest.raises(ValueError, match="not a valid system.ai.<model> FQN"):
+        draft_change._validate_merged_rollback_tree(
+            edited=env_dirs["installed_dir"],
+            env=ENV,
+            old_kit=kit_doc,
+            new_kit=kit_doc,
+            new_ks=ks_doc,
+            new_cfg=malformed_sysai_cfg,
+            new_client=client_doc,
+            defined_services=defined_svcs,
+            release_paths=rel_paths,
+            new_tree_paths=set(),
+            rel_changes=rel_changes,
+            allowed_system_ai_refs={("agent:CODING_AGENT_CLAUDE_CODE", "system.ai..bad")},
+        )
+
+
+def test_rollback_part_spark_approvals_read_path_and_unicode_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pin P5 (Spark approvals table read path with tree_inputs & base_inputs) and Item #7 (full Cc/Cf/Co/Tag Unicode guard)."""
+    import sys
+    import types
+
+    env_dirs = _setup_inputs_env(tmp_path)
+    inputs_vol = env_dirs["inputs_volume"]
+    cur_digest = env_dirs["installed_digest"]
+
+    hist_cfg = json.loads(_default_realistic_coding_agent_config())
+    hist_cfg["mcp_servers"] = {"names": ["system.ai.genie_one_mcp", "system.ai.dbsql"]}
+    _, hist_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(hist_cfg, indent=2) + "\n",
+    )
+
+    class _Expr:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def __eq__(self, other):  # type: ignore[override]
+            other_fn = other._fn if isinstance(other, _Expr) else (lambda _r: other)
+            return _Expr(lambda r: self._fn(r) == other_fn(r))
+
+        def __and__(self, other):
+            return _Expr(lambda r: bool(self._fn(r)) and bool(other._fn(r)))
+
+        def __or__(self, other):
+            return _Expr(lambda r: bool(self._fn(r)) or bool(other._fn(r)))
+
+    class _FakeDF:
+        def __init__(self, rows: list[dict[str, str]]):
+            self._rows = list(rows)
+
+        def filter(self, expr: _Expr) -> _FakeDF:
+            return _FakeDF([r for r in self._rows if expr._fn(r)])
+
+        def limit(self, n: int) -> _FakeDF:
+            return _FakeDF(self._rows[:n])
+
+        def collect(self) -> list[dict[str, str]]:
+            return list(self._rows)
+
+    stored_rows: list[dict[str, str]] = []
+    queried_tables: list[str] = []
+
+    fake_spark = types.SimpleNamespace(
+        table=lambda tbl: (queried_tables.append(tbl) or _FakeDF(stored_rows)),
+    )
+    fake_session_cls = types.SimpleNamespace(
+        builder=types.SimpleNamespace(getOrCreate=lambda: fake_spark),
+    )
+    fake_functions = types.SimpleNamespace(
+        col=lambda name: _Expr(lambda r: r.get(name)),
+        lit=lambda val: _Expr(lambda _r: val),
+    )
+    fake_sql_mod = types.ModuleType("pyspark.sql")
+    fake_sql_mod.SparkSession = fake_session_cls  # type: ignore[attr-defined]
+    fake_sql_mod.functions = fake_functions  # type: ignore[attr-defined]
+    fake_pyspark_mod = types.ModuleType("pyspark")
+    fake_pyspark_mod.sql = fake_sql_mod  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "pyspark", fake_pyspark_mod)
+    monkeypatch.setitem(sys.modules, "pyspark.sql", fake_sql_mod)
+    monkeypatch.setitem(sys.modules, "pyspark.sql.functions", fake_functions)
+
+    approvals_tbl = "test_cat.cap_obs.change_approvals_v1"
+
+    # P5a: Empty Spark table (df.collect() == []) -> MUST raise ValueError!
+    with pytest.raises(ValueError, match="not found in test_cat.cap_obs.change_approvals_v1"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-spark-empty",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_digest,
+            edits_json=json.dumps({"target_digest": hist_digest, "part_kind": "mcp_servers"}),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approvals_table=approvals_tbl,
+            approved_digests=None,
+        )
+    assert queried_tables == [approvals_tbl]
+
+    # P5b: Approved via base_inputs in Spark table -> succeeds!
+    stored_rows.append({"env": ENV, "tree_inputs": cur_digest, "base_inputs": hist_digest})
+    res_spark_base = draft_change.draft_change(
+        action="rollback_part",
+        env=ENV,
+        change_id="rb-spark-base-ok",
+        base_release=env_dirs["base_release"],
+        installed_digest=cur_digest,
+        edits_json=json.dumps({"target_digest": hist_digest, "part_kind": "mcp_servers"}),
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=inputs_vol,
+        changes_volume=env_dirs["changes_volume"],
+        approvals_table=approvals_tbl,
+        approved_digests=None,
+    )
+    assert res_spark_base["ok"] is True
+
+    # Item #7: Full Family A v5 Unicode guard (Cc, Cf, Co, U+2028/2029, Tag) on rollback part_name & config!
+    for bad_char in ("\x00", "\x9f", "\u200b", "\u202e", "\u2028", "\uf8ff", "\U000f0000", "\U000e0041"):
+        with pytest.raises(ValueError, match="forbidden Unicode character"):
+            draft_change._parse_rollback_part_payload(
+                edits_json=json.dumps({
+                    "target_digest": hist_digest,
+                    "part_kind": "skills",
+                    "part_name": f"rel{bad_char}notes",
+                })
+            )
+
+    # Snapshot containing bidi Cf / Private Use Co / Tag in config -> refused by _run_rollback_part!
+    bad_unicode_cfg = copy.deepcopy(hist_cfg)
+    bad_unicode_cfg["enabled_agents"][0]["config"]["http_headers"] = {"X-Tag": "val\u202e"}
+    _, bad_unicode_digest = _write_snapshot_dir(
+        inputs_vol,
+        coding_agent_config=json.dumps(bad_unicode_cfg, indent=2) + "\n",
+    )
+    stored_rows.append({"env": ENV, "tree_inputs": bad_unicode_digest, "base_inputs": cur_digest})
+    with pytest.raises(ValueError, match="forbidden Unicode character U\\+202E"):
+        draft_change.draft_change(
+            action="rollback_part",
+            env=ENV,
+            change_id="rb-unicode-bidi-refused",
+            base_release=env_dirs["base_release"],
+            installed_digest=cur_digest,
+            edits_json=json.dumps({"target_digest": bad_unicode_digest, "part_kind": "coding_agent_config"}),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=inputs_vol,
+            changes_volume=env_dirs["changes_volume"],
+            approvals_table=approvals_tbl,
+            approved_digests=None,
+        )

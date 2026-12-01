@@ -27,7 +27,7 @@ import { Failed, Loading } from '@/components/ui';
 import { formatDiffValue, KIT_YAML_COMMENTS_DROP_NOTICE } from '@/lib/assistant';
 import { buildQuickConfirmPayload, buildQuickPreviewPayload, type QuickEditKind } from '@/lib/quick-edit-payloads';
 import type { PendingDraftProposal } from '../../../shared/assistant-types';
-import { segmentVisibleUnicode } from '../../../shared/parts-types';
+import { formatFallbackCompatibilityAckLabel, segmentVisibleUnicode } from '../../../shared/parts-types';
 
 export type { QuickEditKind };
 
@@ -158,7 +158,12 @@ export function QuickEditDraftDialog({
   const [confirmLoading, setConfirmLoading] = useState(false);
   const [error, setError] = useState<{ message: string; nextAction: string | null } | null>(null);
   const [proposal, setProposal] = useState<PendingDraftProposal | null>(initialProposal);
+  const [ackFallbackCompatibility, setAckFallbackCompatibility] = useState(false);
   const [confirmed, setConfirmed] = useState<QuickConfirmResponse | null>(null);
+
+  useEffect(() => {
+    setAckFallbackCompatibility(false);
+  }, [proposal?.proposalToken]);
 
   useEffect(() => {
     if (!open) return;
@@ -282,8 +287,23 @@ export function QuickEditDraftDialog({
     }
   };
 
+  const fallbackModelForAck =
+    proposal?.action === 'add_model_service' && typeof proposal.params.fallbackModel === 'string'
+      ? proposal.params.fallbackModel.trim()
+      : '';
+  const primaryModelForAck =
+    proposal?.action === 'add_model_service' && typeof proposal.params.primaryModel === 'string'
+      ? proposal.params.primaryModel.trim()
+      : '';
+  const requiresFallbackAck = Boolean(proposal?.requiresFallbackCompatibilityAck) || fallbackModelForAck.length > 0;
+  const fallbackAckLabel = formatFallbackCompatibilityAckLabel(fallbackModelForAck, primaryModelForAck);
+
   const handleConfirm = async () => {
     if (!proposal) return;
+    if (requiresFallbackAck && ackFallbackCompatibility !== true) {
+      setError({ message: fallbackAckLabel, nextAction: null });
+      return;
+    }
     setError(null);
     setConfirmLoading(true);
     try {
@@ -293,7 +313,12 @@ export function QuickEditDraftDialog({
           'Content-Type': 'application/json',
           'X-CC-Action': 'draft-quick-confirm',
         },
-        body: JSON.stringify(buildQuickConfirmPayload(proposal.proposalToken)),
+        body: JSON.stringify(
+          buildQuickConfirmPayload(
+            proposal.proposalToken,
+            requiresFallbackAck ? { acknowledgedFallbackCompatibility: ackFallbackCompatibility === true } : undefined
+          )
+        ),
       });
       const raw: unknown = await res.json().catch(() => null);
       if (!res.ok) {
@@ -437,6 +462,19 @@ export function QuickEditDraftDialog({
               </div>
             )}
 
+            {requiresFallbackAck && (
+              <label className="flex items-start gap-2 rounded-md border border-warning/60 bg-warning/10 p-2.5 text-[11px] font-medium text-foreground cursor-pointer">
+                <input
+                  type="checkbox"
+                  aria-label="Confirm fallback compatibility acknowledgement"
+                  data-testid="confirm-fallback-compatibility-ack"
+                  checked={ackFallbackCompatibility === true}
+                  onChange={(e) => setAckFallbackCompatibility(e.target.checked === true)}
+                />
+                <span>{fallbackAckLabel}</span>
+              </label>
+            )}
+
             {error && <Failed error={error.message} nextAction={error.nextAction} />}
 
             <DialogFooter className="gap-2 sm:justify-between">
@@ -447,13 +485,19 @@ export function QuickEditDraftDialog({
                 disabled={confirmLoading}
                 onClick={() => {
                   setProposal(null);
+                  setAckFallbackCompatibility(false);
                   setError(null);
                 }}
               >
                 <ArrowLeft className="size-3.5 mr-1" />
                 Back
               </Button>
-              <Button type="button" size="sm" disabled={confirmLoading} onClick={() => void handleConfirm()}>
+              <Button
+                type="button"
+                size="sm"
+                disabled={confirmLoading || (requiresFallbackAck && ackFallbackCompatibility !== true)}
+                onClick={() => void handleConfirm()}
+              >
                 <CheckCircle2 className="size-3.5 mr-1.5" />
                 {confirmLoading ? 'Starting cap-draft-change…' : 'Confirm & Draft'}
               </Button>

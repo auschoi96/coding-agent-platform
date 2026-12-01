@@ -1118,6 +1118,7 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
         serviceName: 'coding_sonnet_next',
         primaryModel: 'system.ai.databricks-claude-sonnet-4-6',
         fallbackModel: 'system.ai.databricks-claude-sonnet-4-5',
+        acknowledgedFallbackCompatibility: true,
         addToExtraModelServices: true,
         addToClaudeModels: true,
         addToCodexModels: false,
@@ -1144,10 +1145,28 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
       expect(raw.isError).toBeUndefined();
       const text = raw.content[0].text;
       const inner = text.slice(text.indexOf('\n') + 1, text.lastIndexOf('\n</untrusted_data>'));
-      const parsed = JSON.parse(inner) as { proposal: { proposalToken: string; action: string } };
+      const parsed = JSON.parse(inner) as {
+        proposal: { proposalToken: string; action: string; requiresFallbackCompatibilityAck?: boolean };
+      };
+      if (shortName === 'propose_draft_add_model_service') {
+        expect(parsed.proposal.requiresFallbackCompatibilityAck).toBe(true);
+        for (const badAck of [undefined, false, 'true', 1]) {
+          const deniedRes = await invoke('POST', '/api/cc/assistant/confirm-draft', {
+            headers: { 'x-forwarded-email': 'alice@example.com' },
+            body: {
+              proposalToken: parsed.proposal.proposalToken,
+              ...(badAck !== undefined ? { acknowledgedFallbackCompatibility: badAck } : {}),
+            },
+          });
+          expect(deniedRes.status).toBe(400);
+        }
+      }
       const confirmRes = await invoke('POST', '/api/cc/assistant/confirm-draft', {
         headers: { 'x-forwarded-email': 'alice@example.com' },
-        body: { proposalToken: parsed.proposal.proposalToken },
+        body: {
+          proposalToken: parsed.proposal.proposalToken,
+          ...(parsed.proposal.requiresFallbackCompatibilityAck ? { acknowledgedFallbackCompatibility: true } : {}),
+        },
       });
       expect(confirmRes.status, `confirm-draft failed for ${shortName}`).toBe(202);
       expect(confirmRes.body.action).toBe(parsed.proposal.action);

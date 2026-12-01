@@ -331,11 +331,17 @@ export async function deleteAssistantSession(sessionId: string): Promise<void> {
   }
 }
 
-export async function confirmAssistantDraft(proposalToken: string): Promise<ConfirmDraftResponse> {
+export async function confirmAssistantDraft(
+  proposalToken: string,
+  options?: { acknowledgedFallbackCompatibility?: boolean }
+): Promise<ConfirmDraftResponse> {
   const res = await fetch('/api/cc/assistant/confirm-draft', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ proposalToken }),
+    body: JSON.stringify({
+      proposalToken,
+      ...(options?.acknowledgedFallbackCompatibility === true ? { acknowledgedFallbackCompatibility: true } : {}),
+    }),
   });
   const raw: unknown = await res.json().catch(() => null);
   if (!res.ok) {
