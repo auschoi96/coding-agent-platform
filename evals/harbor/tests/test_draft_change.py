@@ -22,6 +22,7 @@ import gate  # noqa: E402
 from cap_harbor import draft_change, plain_yaml  # noqa: E402
 
 CHANGES_PY_SRC = REPO_ROOT / "ops" / "cap_kit_ops" / "changes.py"
+CODING_AGENT_CONFIG_PY_SRC = REPO_ROOT / "ops" / "cap_kit_ops" / "coding_agent_config.py"
 JOBS_YML = REPO_ROOT / "bundles" / "evals" / "resources" / "jobs.yml"
 ENV = "dev"
 COMMIT_SHA = "a" * 40
@@ -34,10 +35,12 @@ def _sha256(data: bytes) -> str:
 def _make_release_zip(releases_vol: Path, *, extra_paths: list[str] | None = None, tamper_manifest: bool = False) -> str:
     """Create a valid release zip under `<releases_vol>/<base_release>/cap-kit-test.zip` and return `base_release`."""
     changes_bytes = CHANGES_PY_SRC.read_bytes()
+    cac_bytes = CODING_AGENT_CONFIG_PY_SRC.read_bytes()
     commit_bytes = f"{COMMIT_SHA}\n".encode("utf-8")
     entries: list[tuple[str, str, bytes]] = [
         ("COMMIT", "100644", commit_bytes),
         ("ops/cap_kit_ops/changes.py", "100644", changes_bytes),
+        ("ops/cap_kit_ops/coding_agent_config.py", "100644", cac_bytes),
     ]
     for rel in extra_paths or []:
         entries.append((rel, "100644", b"# placeholder\n"))
@@ -608,10 +611,12 @@ def test_tampered_changes_py_with_valid_manifest_refused_and_nothing_extracted(t
     with zipfile.ZipFile(zip_path, "r") as zin:
         manifest_bytes = zin.read("MANIFEST")
         commit_bytes = zin.read("COMMIT")
+        cac_bytes = zin.read("ops/cap_kit_ops/coding_agent_config.py")
     with zipfile.ZipFile(zip_path, "w") as zout:
         zout.writestr("MANIFEST", manifest_bytes)
         zout.writestr("COMMIT", commit_bytes)
         zout.writestr("ops/cap_kit_ops/changes.py", b"import sys; sys.exit(0)  # tampered\n")
+        zout.writestr("ops/cap_kit_ops/coding_agent_config.py", cac_bytes)
 
     extract_dest = tmp_path / "should_not_exist"
     with pytest.raises(ValueError, match="SHA-256 does not match MANIFEST"):
@@ -983,11 +988,14 @@ def test_anchored_refuses_duplicate_manifest_lines_and_suffix_only_path(tmp_path
     """Kill _anchored mutants A2 (2+ digest lines) and A3 (endswith path match)."""
     changes_bytes = CHANGES_PY_SRC.read_bytes()
     changes_sha = hashlib.sha256(changes_bytes).hexdigest()
+    cac_bytes = CODING_AGENT_CONFIG_PY_SRC.read_bytes()
+    cac_sha = hashlib.sha256(cac_bytes).hexdigest()
 
     # Case A2: two digest lines for ops/cap_kit_ops/changes.py in a valid MANIFEST (sha256 == base_release)
     dup_manifest = (
         f"100644 {changes_sha} ops/cap_kit_ops/changes.py\n"
         f"100644 {changes_sha} ops/cap_kit_ops/changes.py\n"
+        f"100644 {cac_sha} ops/cap_kit_ops/coding_agent_config.py\n"
     ).encode("utf-8")
     dup_release = hashlib.sha256(dup_manifest).hexdigest()
     dup_vol = tmp_path / "releases_dup"
@@ -995,6 +1003,7 @@ def test_anchored_refuses_duplicate_manifest_lines_and_suffix_only_path(tmp_path
     with zipfile.ZipFile(dup_vol / dup_release / "cap-kit-dup.zip", "w") as zf:
         zf.writestr("MANIFEST", dup_manifest)
         zf.writestr("ops/cap_kit_ops/changes.py", changes_bytes)
+        zf.writestr("ops/cap_kit_ops/coding_agent_config.py", cac_bytes)
 
     dup_dest = tmp_path / "dest_dup"
     with pytest.raises(ValueError, match="SHA-256 does not match MANIFEST"):
@@ -1002,13 +1011,17 @@ def test_anchored_refuses_duplicate_manifest_lines_and_suffix_only_path(tmp_path
     assert not dup_dest.exists()
 
     # Case A3: MANIFEST only lists a suffix-matching path (extra/ops/cap_kit_ops/changes.py), no exact path
-    suffix_manifest = f"100644 {changes_sha} extra/ops/cap_kit_ops/changes.py\n".encode("utf-8")
+    suffix_manifest = (
+        f"100644 {changes_sha} extra/ops/cap_kit_ops/changes.py\n"
+        f"100644 {cac_sha} ops/cap_kit_ops/coding_agent_config.py\n"
+    ).encode("utf-8")
     suffix_release = hashlib.sha256(suffix_manifest).hexdigest()
     suffix_vol = tmp_path / "releases_suffix"
     (suffix_vol / suffix_release).mkdir(parents=True)
     with zipfile.ZipFile(suffix_vol / suffix_release / "cap-kit-suffix.zip", "w") as zf:
         zf.writestr("MANIFEST", suffix_manifest)
         zf.writestr("ops/cap_kit_ops/changes.py", changes_bytes)
+        zf.writestr("ops/cap_kit_ops/coding_agent_config.py", cac_bytes)
 
     suffix_dest = tmp_path / "dest_suffix"
     with pytest.raises(ValueError, match="SHA-256 does not match MANIFEST"):
@@ -1139,6 +1152,7 @@ def _make_full_release_zip(
     entries: dict[str, bytes] = {
         "COMMIT": f"{COMMIT_SHA}\n".encode("utf-8"),
         "ops/cap_kit_ops/changes.py": CHANGES_PY_SRC.read_bytes(),
+        "ops/cap_kit_ops/coding_agent_config.py": CODING_AGENT_CONFIG_PY_SRC.read_bytes(),
         "bundles/core/resources/model_services.yml": MODEL_SERVICES_YML_SRC.read_bytes(),
         "bundles/core/resources/model_services_dev.yml": MODEL_SERVICES_DEV_YML_SRC.read_bytes(),
         "evals/harbor/suites/calibrated.yaml": b"tasks: []\n",
@@ -2200,14 +2214,8 @@ def test_dump_json_preserving_format_non_ascii_and_unicode_escapes(tmp_path: Pat
 
     # End-to-end set_harness_models with an em-dash in an untouched field of coding-agent-config.json.
     cfg_doc = json.loads(_default_realistic_coding_agent_config())
-    cfg_doc["smart_defaults"] = {
-        "tiers": [
-            {
-                "name": "standard",
-                "description": "Default — everyday coding",
-                "recommended_model": "test_cat.cap_gateway.coding_default",
-            }
-        ],
+    cfg_doc["enabled_agents"][0]["config"]["agent_native_settings"] = {
+        "description": "Default — everyday coding",
     }
     raw_cfg = json.dumps(cfg_doc, indent=2, sort_keys=False, ensure_ascii=False) + "\n"
     assert "Default — everyday coding" in raw_cfg
@@ -2473,3 +2481,295 @@ def test_set_harness_models_kit_yaml_readback_tripwire(
             changes_volume=env_val["changes_volume"],
         )
     assert list(env_val["changes_volume"].iterdir()) == []
+
+
+# ==============================================================================
+# Release L: edit_coding_agent_config + shared validator tests
+# ==============================================================================
+
+
+def _setup_cac_env(
+    tmp_path: Path,
+    *,
+    requirements_toml: str | None = '[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+    release_skills: list[str] | None = None,
+    input_skills: list[str] | None = None,
+    coding_agent_config: str | None = None,
+) -> dict[str, Any]:
+    extra_entries: dict[str, bytes] = {}
+    if requirements_toml is not None:
+        extra_entries[draft_change.CODEX_REQUIREMENTS_MEMBER] = requirements_toml.encode("utf-8")
+    for rel_skill in (release_skills or []) + (input_skills or []):
+        extra_entries[rel_skill] = b"---\nname: sample\ndescription: sample\n---\n"
+    return _setup_inputs_env(
+        tmp_path,
+        coding_agent_config=coding_agent_config,
+        extra_release_entries=extra_entries,
+    )
+
+
+def test_edit_coding_agent_config_all_14_ops_happy_paths(tmp_path: Path) -> None:
+    req_toml = (
+        '[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n'
+        '[mcp_servers.system-ai-extra_mcp.identity]\ncommand = "ug"\n'
+        '[mcp_servers.test_cat-cap_mcp-custom_mcp.identity]\ncommand = "ug"\n'
+    )
+    env_dirs = _setup_cac_env(
+        tmp_path,
+        requirements_toml=req_toml,
+        release_skills=["skills/release-notes/v1/release-notes/SKILL.md"],
+        input_skills=["skills/custom-skill/v2/custom-skill/SKILL.md"],
+    )
+
+    # 1. set_default_agent, set_harness_models, set_harness_setting, add_mcp_server, add_skill, set_smart_defaults
+    ops_1 = {
+        "ops": [
+            {"op": "set_default_agent", "agent": "CODING_AGENT_CODEX"},
+            {
+                "op": "set_harness_models",
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "model_services": ["test_cat.cap_gateway.coding_default", "test_cat.cap_gateway.coding_fast"],
+                "default_models": {
+                    "default_model": "test_cat.cap_gateway.coding_default",
+                    "default_sonnet_model": "test_cat.cap_gateway.coding_default",
+                    "default_haiku_model": "test_cat.cap_gateway.coding_fast",
+                },
+            },
+            {
+                "op": "set_harness_setting",
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "key": "http_headers",
+                "value": {"X-Team": "platform"},
+            },
+            {
+                "op": "set_harness_setting",
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "key": "smart_routing",
+                "value": {"enabled": True},
+            },
+            {
+                "op": "set_harness_setting",
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "key": "tracing",
+                "value": {"enabled": True},
+            },
+            {
+                "op": "set_harness_setting",
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "key": "agent_native_settings",
+                "value": {"theme": "dark"},
+            },
+            {"op": "add_mcp_server", "name": "system.ai.extra_mcp"},
+            {"op": "add_skill", "name": "test_cat.cap_skills.release-notes-v1"},
+            {"op": "add_skill", "name": "test_cat.cap_skills.custom-skill-v2"},
+            {
+                "op": "set_smart_defaults",
+                "budget_id": "budget-1",
+                "tiers": [
+                    {
+                        "spending_percentage": 0.75,
+                        "recommended_agent": "CODING_AGENT_CLAUDE_CODE",
+                        "recommended_model": "test_cat.cap_gateway.coding_fast",
+                    }
+                ],
+            },
+        ]
+    }
+    res1 = draft_change.draft_change(
+        action="edit_coding_agent_config",
+        env=ENV,
+        change_id="cac-ops-1",
+        base_release=env_dirs["base_release"],
+        installed_digest=env_dirs["installed_digest"],
+        edits_json=json.dumps(ops_1),
+        by="admin@example.com",
+        note="First batch",
+        releases_volume=env_dirs["releases_volume"],
+        inputs_volume=env_dirs["inputs_volume"],
+        changes_volume=env_dirs["changes_volume"],
+    )
+    assert res1["ok"] is True
+    assert res1["action"] == "edit_coding_agent_config"
+    cfg_1 = json.loads(
+        (env_dirs["changes_volume"] / "cac-ops-1" / "files" / "config" / ENV / "coding-agent-config.json").read_text()
+    )
+    assert cfg_1["default_agent"] == "CODING_AGENT_CODEX"
+    assert cfg_1["mcp_servers"]["names"] == ["system.ai.genie_one_mcp", "system.ai.extra_mcp"]
+    assert cfg_1["skills"]["names"] == [
+        "test_cat.cap_skills.release-notes-v1",
+        "test_cat.cap_skills.custom-skill-v2",
+    ]
+    assert cfg_1["smart_defaults"]["budget_id"] == "budget-1"
+    claude_cfg = cfg_1["enabled_agents"][0]["config"]
+    assert claude_cfg["http_headers"] == {"X-Team": "platform"}
+    assert claude_cfg["smart_routing"] == {"enabled": True}
+    assert claude_cfg["tracing"] == {"enabled": True}
+    assert claude_cfg["agent_native_settings"] == {"theme": "dark"}
+
+    # 2. clear_harness_setting, remove_mcp_server (MCP kill), set_mcp_servers, remove_skill, set_skills,
+    #    clear_smart_defaults, disable_agent, enable_agent
+    ops_2 = {
+        "ops": [
+            {"op": "clear_harness_setting", "agent": "CODING_AGENT_CLAUDE_CODE", "key": "http_headers"},
+            {"op": "remove_mcp_server", "name": "system.ai.genie_one_mcp"},
+            {"op": "set_mcp_servers", "names": ["test_cat.cap_mcp.custom_mcp"]},
+            {"op": "remove_skill", "name": "test_cat.cap_skills.release-notes-v1"},
+            {"op": "set_skills", "names": ["test_cat.cap_skills.custom-skill-v2"]},
+            {"op": "clear_smart_defaults"},
+            {"op": "disable_agent", "agent": "CODING_AGENT_CLAUDE_CODE"},
+            {
+                "op": "enable_agent",
+                "agent": "CODING_AGENT_CLAUDE_CODE",
+                "models": ["test_cat.cap_gateway.coding_default"],
+                "default_models": {"default_model": "test_cat.cap_gateway.coding_default"},
+            },
+        ]
+    }
+    # Stage cfg_1 as installed inputs for ops_2
+    env_dirs_2 = _setup_cac_env(
+        tmp_path / "round2",
+        requirements_toml=req_toml,
+        release_skills=["skills/release-notes/v1/release-notes/SKILL.md"],
+        input_skills=["skills/custom-skill/v2/custom-skill/SKILL.md"],
+        coding_agent_config=json.dumps(cfg_1, indent=2) + "\n",
+    )
+    res2 = draft_change.draft_change(
+        action="edit_coding_agent_config",
+        env=ENV,
+        change_id="cac-ops-2",
+        base_release=env_dirs_2["base_release"],
+        installed_digest=env_dirs_2["installed_digest"],
+        edits_json=json.dumps(ops_2),
+        releases_volume=env_dirs_2["releases_volume"],
+        inputs_volume=env_dirs_2["inputs_volume"],
+        changes_volume=env_dirs_2["changes_volume"],
+    )
+    assert res2["ok"] is True
+    cfg_2 = json.loads(
+        (env_dirs_2["changes_volume"] / "cac-ops-2" / "files" / "config" / ENV / "coding-agent-config.json").read_text()
+    )
+    assert cfg_2["mcp_servers"]["names"] == ["test_cat.cap_mcp.custom_mcp"]
+    assert cfg_2["skills"]["names"] == ["test_cat.cap_skills.custom-skill-v2"]
+    assert "smart_defaults" not in cfg_2
+    assert [a["agent"] for a in cfg_2["enabled_agents"]] == ["CODING_AGENT_CODEX", "CODING_AGENT_CLAUDE_CODE"]
+
+
+def test_edit_coding_agent_config_refusals_and_manifest_tampering(tmp_path: Path) -> None:
+    env_dirs = _setup_cac_env(
+        tmp_path,
+        requirements_toml='[mcp_servers.system-ai-genie_one_mcp.identity]\ncommand = "ug"\n',
+        release_skills=["skills/release-notes/v1/release-notes/SKILL.md"],
+    )
+
+    # 1. Disabling default_agent without changing default_agent -> refused
+    with pytest.raises(ValueError, match="must appear in enabled_agents"):
+        draft_change.draft_change(
+            action="edit_coding_agent_config",
+            env=ENV,
+            change_id="cac-disable-default",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({"ops": [{"op": "disable_agent", "agent": "CODING_AGENT_CLAUDE_CODE"}]}),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # 2. add_mcp_server blocked when Codex enabled & missing from requirements.toml
+    with pytest.raises(ValueError, match="requirements.toml"):
+        draft_change.draft_change(
+            action="edit_coding_agent_config",
+            env=ENV,
+            change_id="cac-mcp-missing-req",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({"ops": [{"op": "add_mcp_server", "name": "system.ai.uncovered_mcp"}]}),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # 3. add_skill blocked when skill does not exist in release MANIFEST or inputs skills/
+    with pytest.raises(ValueError, match="SKILL.md"):
+        draft_change.draft_change(
+            action="edit_coding_agent_config",
+            env=ENV,
+            change_id="cac-skill-missing",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({"ops": [{"op": "add_skill", "name": "test_cat.cap_skills.nonexistent-v1"}]}),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # 4. smart_defaults bounds & cap_assistant refused
+    with pytest.raises(ValueError, match="spending_percentage"):
+        draft_change.draft_change(
+            action="edit_coding_agent_config",
+            env=ENV,
+            change_id="cac-sd-bounds",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "ops": [{
+                    "op": "set_smart_defaults",
+                    "budget_id": "b1",
+                    "tiers": [{
+                        "spending_percentage": 1.5,
+                        "recommended_agent": "CODING_AGENT_CLAUDE_CODE",
+                        "recommended_model": "test_cat.cap_gateway.coding_default",
+                    }],
+                }]
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    with pytest.raises(ValueError, match="cap_assistant"):
+        draft_change.draft_change(
+            action="edit_coding_agent_config",
+            env=ENV,
+            change_id="cac-cap-assistant",
+            base_release=env_dirs["base_release"],
+            installed_digest=env_dirs["installed_digest"],
+            edits_json=json.dumps({
+                "ops": [{
+                    "op": "set_harness_models",
+                    "agent": "CODING_AGENT_CLAUDE_CODE",
+                    "model_services": [
+                        "test_cat.cap_gateway.coding_default",
+                        "test_cat.cap_gateway.cap_assistant",
+                    ],
+                }]
+            }),
+            releases_volume=env_dirs["releases_volume"],
+            inputs_volume=env_dirs["inputs_volume"],
+            changes_volume=env_dirs["changes_volume"],
+        )
+
+    # 5. Tampered coding_agent_config.py or requirements.toml in release zip with valid MANIFEST -> refused before extraction
+    for tamper_member in ("ops/cap_kit_ops/coding_agent_config.py", draft_change.CODEX_REQUIREMENTS_MEMBER):
+        t_dir = tmp_path / f"tamper_{tamper_member.replace('/', '_')}"
+        t_env = _setup_cac_env(t_dir)
+        zip_path = t_env["releases_volume"] / t_env["base_release"] / "cap-kit-test.zip"
+        with zipfile.ZipFile(zip_path, "r") as zin:
+            items = {name: zin.read(name) for name in zin.namelist()}
+        items[tamper_member] = b"# tampered\n"
+        with zipfile.ZipFile(zip_path, "w") as zout:
+            for name, data in items.items():
+                zout.writestr(name, data)
+        with pytest.raises(ValueError, match="SHA-256 does not match MANIFEST"):
+            draft_change.draft_change(
+                action="edit_coding_agent_config",
+                env=ENV,
+                change_id="cac-tampered",
+                base_release=t_env["base_release"],
+                installed_digest=t_env["installed_digest"],
+                edits_json=json.dumps({"ops": [{"op": "set_default_agent", "agent": "CODING_AGENT_CODEX"}]}),
+                releases_volume=t_env["releases_volume"],
+                inputs_volume=t_env["inputs_volume"],
+                changes_volume=t_env["changes_volume"],
+            )
+        assert not (t_env["changes_volume"] / "cac-tampered").exists()
