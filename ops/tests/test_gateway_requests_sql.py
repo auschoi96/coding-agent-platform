@@ -1,4 +1,16 @@
-"""Tests for the agent_version User-Agent fallback in gateway_requests.sql.tftpl."""
+"""Tests for the agent_version User-Agent fallback in gateway_requests.sql.tftpl.
+
+Verified coding_agent labels & UA tokens (unity-gateway 0.1.0+7220bac + repo evidence):
+- 'claude-code' (live system.ai_gateway.usage):
+  - claude: ucode/agents/claude.py:740
+  - claude-code: ucode/mcp_proxy.py:75-91 + live MCP rows on harness-sandbox-test
+  - claude-cli: docs/evidence/m1-exit.md:29, docs/gaps.md (gap 36, 2026-11-01)
+- 'codex' (docs/evidence/m16-codex-restore.md):
+  - codex: ucode/agents/codex.py:287
+  - codex_exec: docs/evidence/m16-codex-restore.md:39
+- 'antigravity' (live system.ai_gateway.usage):
+  - antigravity: ucode/agents/antigravity.py:380 + live rows (1.5.20, 1.5.21)
+"""
 
 from __future__ import annotations
 
@@ -86,11 +98,6 @@ def test_coalesce_structure_and_branches_present() -> None:
         "claude-code",
         "codex",
         "antigravity",
-        "copilot",
-        "gemini",
-        "opencode",
-        "kilo",
-        "pi",
     }
 
 
@@ -135,47 +142,12 @@ def test_coalesce_structure_and_branches_present() -> None:
             "codex_exec/0.166.0 (Ubuntu 24.4.0; x86_64)",
             "0.166.0",
         ),
-        # Antigravity
+        # Antigravity verified token: antigravity
         (
             None,
             "antigravity",
             "ucode/0.1.0+0be12e9 antigravity/1.5.21 (macos 26.7; arm64)",
             "1.5.21",
-        ),
-        # Copilot
-        (
-            None,
-            "copilot",
-            "ucode/0.1.0+7220bac copilot/0.0.412",
-            "0.0.412",
-        ),
-        # Gemini
-        (
-            None,
-            "gemini",
-            "ucode/0.1.0+7220bac gemini/0.30.0-nightly.1",
-            "0.30.0-nightly.1",
-        ),
-        # OpenCode
-        (
-            None,
-            "opencode",
-            "ucode/0.1.0+7220bac opencode/0.15.2",
-            "0.15.2",
-        ),
-        # Kilo
-        (
-            None,
-            "kilo",
-            "ucode/0.1.0+7220bac kilo/1.4.0",
-            "1.4.0",
-        ),
-        # Pi
-        (
-            None,
-            "pi",
-            "ucode/0.1.0+7220bac pi/2.0.1+build7",
-            "2.0.1+build7",
         ),
         # Native precedence and whitespace-only fallback
         (
@@ -261,7 +233,18 @@ def test_positive_cases(
             "claude-code",
             "ucode/0.1.0+0be12e9 (macos 26.7; arm64)",
         ),
-        # Trailing invalid chars
+        # 2-part semver rejected
+        (
+            None,
+            "claude-code",
+            "claude/2.1",
+        ),
+        # Token boundary checks (left & right)
+        (
+            None,
+            "claude-code",
+            "myclaude/2.1.325",
+        ),
         (
             None,
             "claude-code",
@@ -271,12 +254,6 @@ def test_positive_cases(
             None,
             "claude-code",
             "claude/2.1.325.",
-        ),
-        # Token boundary check for pi
-        (
-            None,
-            "pi",
-            "api/1.2.3",
         ),
         # Missing user_agent
         (
@@ -289,16 +266,36 @@ def test_positive_cases(
             "claude-code",
             "",
         ),
-        # Unverified / omitted harnesses and aliases must return None
+        # Uncited / omitted coding_agent labels and unverified aliases must return None
+        (
+            None,
+            "copilot",
+            "ucode/0.1.0+7220bac copilot/0.0.412",
+        ),
+        (
+            None,
+            "gemini",
+            "ucode/0.1.0+7220bac gemini/0.30.0",
+        ),
+        (
+            None,
+            "opencode",
+            "ucode/0.1.0+7220bac opencode/0.15.2",
+        ),
+        (
+            None,
+            "kilo",
+            "ucode/0.1.0+7220bac kilo/1.4.0",
+        ),
+        (
+            None,
+            "pi",
+            "ucode/0.1.0+7220bac pi/2.0.1",
+        ),
         (
             None,
             "cursor",
             "ucode/0.1.0 cursor/0.50.1",
-        ),
-        (
-            None,
-            "cursor-agent",
-            "ucode/0.1.0 cursor-agent/0.50.1",
         ),
         (
             None,
@@ -309,21 +306,6 @@ def test_positive_cases(
             None,
             "codex",
             "codex_cli_rs/0.166.0",
-        ),
-        (
-            None,
-            "copilot-cli",
-            "copilot-cli/0.0.412",
-        ),
-        (
-            None,
-            "gemini-cli",
-            "gemini-cli/0.30.0",
-        ),
-        (
-            None,
-            "kilo-code",
-            "kilocode/1.4.1",
         ),
     ],
 )
