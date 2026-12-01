@@ -1,5 +1,5 @@
 /* eslint-disable react-refresh/only-export-components */
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import {
@@ -154,6 +154,7 @@ function GuidedTourInner({
   );
   const [stepIndex, setStepIndex] = useState(0);
   const [spotlightRect, setSpotlightRect] = useState<SpotlightRect | null>(null);
+  const tourDialogRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     onTourActiveChange?.(phase === 'touring');
@@ -181,11 +182,44 @@ function GuidedTourInner({
   useEffect(() => {
     if (phase === 'closed' || typeof window === 'undefined') return;
     const onKeyDown = (e: Event) => {
-      const key = (e as KeyboardEvent).key;
-      if (key === 'Escape') {
-        e.preventDefault();
-        dismissTour();
+      const kb = e as KeyboardEvent;
+      if (kb.key !== 'Escape' || kb.defaultPrevented) return;
+
+      const tourDialog = tourDialogRef.current;
+      const targetNode = (kb.target as Node | null | undefined) ?? null;
+      const activeNode = typeof document !== 'undefined' ? (document.activeElement as Node | null | undefined) : null;
+      const sourceNode = targetNode ?? activeNode ?? null;
+
+      // Walk ancestors so this works in both real browsers and lightweight test DOMs.
+      let cur: Node | null = sourceNode;
+      let closestDialog: Node | null = null;
+      let insideTourDialog = false;
+      while (cur) {
+        if (cur === tourDialog) {
+          insideTourDialog = true;
+        }
+        if (!closestDialog && cur.nodeType === 1) {
+          const role = (cur as Element).getAttribute?.('role');
+          if (role === 'dialog') {
+            closestDialog = cur;
+          }
+        }
+        cur = cur.parentNode ?? null;
       }
+
+      if (closestDialog && closestDialog !== tourDialog) {
+        return;
+      }
+      if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"]'));
+        const hasOtherDialog = dialogs.some((d) => d !== tourDialog);
+        if (hasOtherDialog && !insideTourDialog) {
+          return;
+        }
+      }
+
+      kb.preventDefault();
+      dismissTour();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -229,8 +263,22 @@ function GuidedTourInner({
       });
     };
 
+    const settle = () => {
+      const el = findTargetElement(activeStop.targetSelector);
+      if (!el) {
+        setSpotlightRect(null);
+        if (stepIndex < TOUR_STOPS.length - 1) {
+          setStepIndex((idx) => Math.min(TOUR_STOPS.length - 1, idx + 1));
+        } else {
+          dismissTour();
+        }
+        return;
+      }
+      measure();
+    };
+
     const immediateTimer = setTimeout(measure, 0);
-    const settleTimer = setTimeout(measure, 120);
+    const settleTimer = setTimeout(settle, 120);
     window.addEventListener('resize', measure);
     window.addEventListener('scroll', measure, true);
     return () => {
@@ -239,13 +287,14 @@ function GuidedTourInner({
       window.removeEventListener('resize', measure);
       window.removeEventListener('scroll', measure, true);
     };
-  }, [phase, activeStop, location.pathname]);
+  }, [phase, activeStop, stepIndex, location.pathname, dismissTour]);
 
   if (phase === 'closed') return null;
 
   if (phase === 'welcome') {
     return (
       <div
+        ref={tourDialogRef}
         role="dialog"
         aria-modal="false"
         aria-label={TOUR_UI_COPY.welcomeTitle}
@@ -330,6 +379,7 @@ function GuidedTourInner({
       )}
 
       <div
+        ref={tourDialogRef}
         role="dialog"
         aria-modal="false"
         aria-label={activeStop.title}

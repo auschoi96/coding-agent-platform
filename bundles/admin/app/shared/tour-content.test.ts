@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   ASSISTANT_EMPTY_STATE_LEAD,
@@ -220,5 +222,49 @@ describe('shared/tour-content — plain-language prose lint (zero internal jargo
 
     // Inline code spans (`cap-admin`, `ug`) are permitted when referring to literal app/command names.
     expect(findBannedProseViolations('Open the app named `cap-admin` or run `ug configure`.')).toEqual([]);
+  });
+
+  it('has non-empty title, subtitle, and empty-state copy for every page in PAGE_PLAIN_COPY (C2)', () => {
+    const pageLeaves: Array<{ path: string; value: string }> = [];
+    collectStringLeaves(PAGE_PLAIN_COPY, 'PAGE_PLAIN_COPY', pageLeaves);
+    expect(pageLeaves.length).toBeGreaterThan(20);
+
+    for (const [pageKey, rawCopy] of Object.entries(PAGE_PLAIN_COPY)) {
+      const pageCopy = rawCopy as { title: string; subtitle: string; emptyState: string };
+      expect(pageCopy.title.trim().length, `PAGE_PLAIN_COPY.${pageKey}.title`).toBeGreaterThan(0);
+      expect(pageCopy.subtitle.trim().length, `PAGE_PLAIN_COPY.${pageKey}.subtitle`).toBeGreaterThan(0);
+      expect(pageCopy.emptyState.trim().length, `PAGE_PLAIN_COPY.${pageKey}.emptyState`).toBeGreaterThan(0);
+    }
+
+    for (const leaf of pageLeaves) {
+      expect(leaf.value.trim().length, `${leaf.path} must be non-empty`).toBeGreaterThan(0);
+    }
+  });
+
+  it('verifies every docs/*.md file and section heading referenced in shared/tour-content.ts exists in the repo', () => {
+    const repoRoot = path.resolve(__dirname, '../../../..');
+    const tourContentPath = path.resolve(__dirname, './tour-content.ts');
+    const source = fs.readFileSync(tourContentPath, 'utf8');
+
+    // Match every `docs/<file>.md` reference, optionally followed by `section "<heading>"`
+    const docRefPattern = /`?(docs\/[a-zA-Z0-9_/-]+\.md)`?(?:\s+section\s+"([^"]+)")?/g;
+    const matches = Array.from(source.matchAll(docRefPattern));
+    expect(matches.length).toBeGreaterThan(0);
+
+    for (const match of matches) {
+      const relDocPath = match[1];
+      const sectionHeading = match[2];
+      const absDocPath = path.resolve(repoRoot, relDocPath);
+      expect(fs.existsSync(absDocPath), `Referenced doc file does not exist: ${relDocPath}`).toBe(true);
+
+      if (sectionHeading) {
+        const docContent = fs.readFileSync(absDocPath, 'utf8');
+        const escaped = sectionHeading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const headingRegex = new RegExp(`^#{1,6}\\s+${escaped}\\s*$`, 'im');
+        expect(headingRegex.test(docContent), `Referenced heading "${sectionHeading}" not found in ${relDocPath}`).toBe(
+          true
+        );
+      }
+    }
   });
 });

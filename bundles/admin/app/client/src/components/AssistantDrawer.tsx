@@ -160,9 +160,17 @@ function ToolActivityCollapsible({
             </Badge>
           </div>
         ))}
-        {toolEvents.map((ev, idx) => (
+        {(() => {
+          const counts = new Map<string, number>();
+          return toolEvents.map((ev) => {
+            const base = `${ev.toolName}-${ev.kind}-${ev.durationMs ?? 'na'}`;
+            const seq = (counts.get(base) ?? 0) + 1;
+            counts.set(base, seq);
+            return { ev, rowKey: `${base}-${seq}` };
+          });
+        })().map(({ ev, rowKey }) => (
           <div
-            key={`${ev.toolName}-${ev.kind}-${ev.durationMs ?? idx}-${idx}`}
+            key={rowKey}
             className="flex flex-wrap items-center justify-between gap-1.5 rounded border border-border/50 bg-background/70 px-2 py-1 text-[11px]"
           >
             <div className="flex flex-wrap items-center gap-1.5 min-w-0">
@@ -691,7 +699,7 @@ export function AssistantDrawer({
       <SheetContent side="right" className="w-full sm:max-w-[540px] p-0 flex flex-col gap-0">
         <SheetHeader className="border-b border-border px-4 py-3 space-y-2">
           <div className="flex items-center justify-between gap-2 pr-6">
-            <div className="flex items-center gap-2 min-w-0" data-tour="assistant">
+            <div className="flex items-center gap-2 min-w-0">
               <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-primary/12 text-primary">
                 <Sparkles className="size-4" />
               </span>

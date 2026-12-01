@@ -59,7 +59,7 @@ const EXPECTED_STOP_SOURCE_FILES: Readonly<Record<TourStopId, readonly string[]>
   benchmarks: ['pages/Benchmarks.tsx'],
   changes: ['pages/ChangeSets.tsx'],
   deployments: ['pages/Deployments.tsx'],
-  assistant: ['App.tsx', 'components/AssistantDrawer.tsx'],
+  assistant: ['App.tsx'],
 };
 
 function hasDataTourAttrInSource(source: string, stopId: string): boolean {
@@ -156,6 +156,14 @@ describe('GuidedTour contract tests — every TOUR_STOPS target exists on its pa
     const overviewSrc = fs.readFileSync(path.join(CLIENT_SRC_DIR, 'pages/Overview.tsx'), 'utf8');
     const brokenSrc = overviewSrc.replace(/data-tour=["']overview["']/g, 'data-tour="renamed-overview"');
     expect(hasDataTourAttrInSource(brokenSrc, 'overview')).toBe(false);
+
+    // Uniqueness check: data-tour="assistant" must appear ONLY in App.tsx (not duplicated in AssistantDrawer.tsx).
+    const appSrc = fs.readFileSync(path.join(CLIENT_SRC_DIR, 'App.tsx'), 'utf8');
+    const drawerSrc = fs.readFileSync(path.join(CLIENT_SRC_DIR, 'components/AssistantDrawer.tsx'), 'utf8');
+    const appMatches = appSrc.match(/\bdata-tour\s*=\s*["']assistant["']/g) ?? [];
+    const drawerMatches = drawerSrc.match(/\bdata-tour\s*=\s*["']assistant["']/g) ?? [];
+    expect(appMatches).toHaveLength(1);
+    expect(drawerMatches).toHaveLength(0);
   });
 
   it('keeps 100% of tour, checklist, and help-menu user copy imported from shared/tour-content.ts with zero banned prose in UI components', () => {
@@ -400,6 +408,66 @@ describe('GuidedTour & HelpMenu behavioural tests (createRoot + act)', () => {
 
     clearTourSeen('prod_cat', 'alice@example.com', store);
     expect(hasSeenTour('prod_cat', 'alice@example.com', store)).toBe(false);
+    mounted.unmount();
+  });
+
+  it('skips a tour stop cleanly when its [data-tour] target element is missing from the DOM', () => {
+    vi.useFakeTimers();
+    const doc = dom.container.ownerDocument;
+    const fleetTarget = doc.createElement('div');
+    fleetTarget.setAttribute('data-tour', 'fleet');
+    Object.assign(fleetTarget, {
+      getBoundingClientRect: () => ({ top: 10, left: 10, width: 100, height: 40 }),
+    });
+    Object.assign(doc, {
+      querySelectorAll: (selector: string) => (selector === '[data-tour="fleet"]' ? [fleetTarget] : []),
+    });
+
+    const mounted = renderShell();
+    clickElement(findButtonByText(dom.container, TOUR_UI_COPY.startTourButton));
+    expect(dom.container.textContent).toContain(`1 / ${TOUR_STOPS.length}`);
+    expect(dom.container.textContent).toContain(TOUR_STOPS[0].title);
+
+    // After settle timer fires, missing [data-tour="overview"] skips stop 1 and advances to stop 2 (Fleet).
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    expect(dom.container.textContent).toContain(`2 / ${TOUR_STOPS.length}`);
+    expect(dom.container.textContent).toContain(TOUR_STOPS[1].title);
+
+    vi.useRealTimers();
+    mounted.unmount();
+  });
+
+  it('does not dismiss the tour on Escape when focus/target is inside another [role="dialog"] or defaultPrevented', () => {
+    const mounted = renderShell({ catalog: 'prod_cat', user: 'alice@example.com' });
+    expect(dom.container.textContent).toContain(TOUR_UI_COPY.welcomeTitle);
+
+    const doc = dom.container.ownerDocument;
+    const otherDialog = doc.createElement('div');
+    otherDialog.setAttribute('role', 'dialog');
+    const innerInput = doc.createElement('input');
+    otherDialog.appendChild(innerInput);
+    dom.container.appendChild(otherDialog);
+
+    // 1. Escape originating inside another [role="dialog"] must NOT dismiss or mark the tour seen.
+    act(() => {
+      const esc = Object.assign(new Event('keydown'), { key: 'Escape' });
+      Object.defineProperty(esc, 'target', { value: innerInput });
+      window.dispatchEvent(esc);
+    });
+    expect(dom.container.textContent).toContain(TOUR_UI_COPY.welcomeTitle);
+    expect(hasSeenTour('prod_cat', 'alice@example.com', store)).toBe(false);
+
+    // 2. Already-handled Escape (defaultPrevented: true) must NOT dismiss or mark the tour seen.
+    act(() => {
+      const escPrevented = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Escape' });
+      escPrevented.preventDefault();
+      window.dispatchEvent(escPrevented);
+    });
+    expect(dom.container.textContent).toContain(TOUR_UI_COPY.welcomeTitle);
+    expect(hasSeenTour('prod_cat', 'alice@example.com', store)).toBe(false);
+
     mounted.unmount();
   });
 });

@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import type { Application, Request, Response } from 'express';
 import type { GettingStartedResponse } from '../shared/tour-content';
-import { parseAcceptedRunsCount, registerGettingStarted, type GettingStartedDeps } from './getting-started';
+import { GETTING_STARTED_SECRET_EXPIRY_SQL, registerGettingStarted, type GettingStartedDeps } from './getting-started';
 import type { ApiCall, SqlRunner } from './install-record';
 
 const ENV = {
@@ -204,18 +204,8 @@ describe('GET /api/cc/getting-started', () => {
       if (statement.includes('/config/prod/kit.yaml')) {
         return Promise.resolve([[makeKitYaml([sensitiveEmail, 'developers-group'])]]);
       }
-      if (statement.includes('/evals/harbor/envs/prod/accepted.yaml')) {
-        return Promise.resolve([
-          [
-            [
-              '- run_id: "job-777888"',
-              '  accepted_on: "2026-11-30"',
-              `  by: "${sensitiveEmail}"`,
-              `  reason: "${sensitiveReason}"`,
-              '',
-            ].join('\n'),
-          ],
-        ]);
+      if (params?.tbl === 'cap_cat.cap_evals.harbor_gate_results') {
+        return Promise.resolve([['1']]);
       }
       if (params?.tbl === 'cap_cat.cap_evals.benchmark_examples') {
         return Promise.resolve([['3']]);
@@ -256,16 +246,14 @@ describe('GET /api/cc/getting-started', () => {
     expect(serialized).not.toContain('job-777888');
     expect(serialized).not.toContain('chg-sensitive-name');
 
-    // Never queries agent_sessions, and skips harbor_gate_results when accepted.yaml already resolved baseline_accepted!
+    // Never queries agent_sessions.
     for (const q of sqlStatements) {
       expect(q.statement).not.toMatch(/agent_sessions/i);
       expect(q.params?.tbl ?? '').not.toMatch(/agent_sessions/i);
-      expect(q.params?.tbl ?? '').not.toContain('harbor_gate_results');
     }
   });
 
-  it('supports envs/<target>/accepted.yaml and harbor_gate_results fallbacks for baseline_accepted, and flags pending admin_code_at', async () => {
-    // Case A: primary accepted.yaml not found, fallback envs/prod/accepted.yaml found; admin_code_at is null -> install_healthy false
+  it('uses harbor_gate_results for baseline_accepted and flags pending admin_code_at', async () => {
     const apiCallPendingCode: ApiCall = () =>
       Promise.resolve(
         encodeExportPayload({
@@ -276,44 +264,7 @@ describe('GET /api/cc/getting-started', () => {
         })
       );
 
-    const runSqlFallbackEnvPath: SqlRunner = (statement, params) => {
-      if (statement.includes('/config/prod/kit.yaml')) {
-        return Promise.resolve([[makeKitYaml([])]]);
-      }
-      if (statement.includes('/evals/harbor/envs/prod/accepted.yaml')) {
-        return Promise.reject(Object.assign(new Error('FILE_NOT_FOUND'), { errorCode: 'FILE_NOT_FOUND' }));
-      }
-      if (statement.includes('/envs/prod/accepted.yaml')) {
-        return Promise.resolve([['- run_id: "job-101"\n  accepted_on: "2026-11-30"\n  reason: "Initial"\n']]);
-      }
-      if (params?.tbl?.endsWith('.benchmark_examples')) return Promise.resolve([['0']]);
-      if (params?.tbl?.endsWith('.gateway_requests')) return Promise.resolve([]);
-      if (params?.tbl?.endsWith('.assistant_sessions_v1')) return Promise.resolve([['0']]);
-      if (params?.tbl?.endsWith('.secret_expiry')) return Promise.resolve([['0']]);
-      return Promise.resolve([]);
-    };
-
-    const appA = makeTestApp({ apiCall: apiCallPendingCode, runSql: runSqlFallbackEnvPath });
-    const resA = await appA.invokeGet();
-    expect(resA.status).toBe(200);
-    expect(resA.body.items.find((i) => i.id === 'install_healthy')).toMatchObject({
-      done: false,
-      checked: true,
-    });
-    expect(resA.body.items.find((i) => i.id === 'model_access_set')).toMatchObject({
-      done: false,
-      checked: true,
-    });
-    expect(resA.body.items.find((i) => i.id === 'baseline_accepted')).toMatchObject({
-      done: true,
-      checked: true,
-    });
-
-    // Case B: both accepted.yaml files absent, falls back to harbor_gate_results baseline
-    const runSqlGateFallback: SqlRunner = (statement, params) => {
-      if (statement.includes('accepted.yaml')) {
-        return Promise.reject(Object.assign(new Error('PATH_NOT_FOUND'), { errorCode: 'PATH_NOT_FOUND' }));
-      }
+    const runSqlGateBaseline: SqlRunner = (statement, params) => {
       if (statement.includes('/config/prod/kit.yaml')) {
         return Promise.resolve([[makeKitYaml(['devs'])]]);
       }
@@ -323,9 +274,13 @@ describe('GET /api/cc/getting-started', () => {
       return Promise.resolve([['0']]);
     };
 
-    const appB = makeTestApp({ apiCall: apiCallPendingCode, runSql: runSqlGateFallback });
+    const appB = makeTestApp({ apiCall: apiCallPendingCode, runSql: runSqlGateBaseline });
     const resB = await appB.invokeGet();
     expect(resB.status).toBe(200);
+    expect(resB.body.items.find((i) => i.id === 'install_healthy')).toMatchObject({
+      done: false,
+      checked: true,
+    });
     expect(resB.body.items.find((i) => i.id === 'baseline_accepted')).toMatchObject({
       done: true,
       checked: true,
@@ -379,39 +334,127 @@ describe('GET /api/cc/getting-started', () => {
     expect(unconfiguredRes.body.completedCount).toBe(0);
     expect(unconfiguredRes.body.items.every((i) => !i.done && !i.checked)).toBe(true);
   });
-});
 
-describe('parseAcceptedRunsCount (accepted.yaml plain-YAML validation)', () => {
-  it('counts valid unique job-* entries and returns 0 for empty or []', () => {
-    expect(parseAcceptedRunsCount('')).toBe(0);
-    expect(parseAcceptedRunsCount('# comment only\n\n')).toBe(0);
-    expect(parseAcceptedRunsCount('[]\n')).toBe(0);
+  it('never leaks @ or email strings when model_service_users and other principal lists contain emails (G3)', async () => {
+    for (const usersList of [['alice@example.com'], ['alice@example.com', 'bob@company.org']]) {
+      const apiCall: ApiCall = () =>
+        Promise.resolve(
+          encodeExportPayload({
+            release: VALID_RELEASE,
+            status: 'finished',
+            inputs_digest: VALID_DIGEST,
+            admin_code_at: '2026-11-30T01:02:00Z',
+          })
+        );
+      const runSql: SqlRunner = (statement) => {
+        if (statement.includes('/config/prod/kit.yaml')) {
+          return Promise.resolve([[makeKitYaml(usersList)]]);
+        }
+        return Promise.resolve([['0']]);
+      };
 
-    const twoRuns = [
-      '- run_id: "job-111"',
-      '  accepted_on: "2026-11-29"',
-      '  reason: "First clean pass"',
-      '- run_id: "job-222"',
-      '  accepted_on: "2026-11-30"',
-      '  by: "alice@example.com"',
-      '  reason: "Upgraded suite"',
-      '',
-    ].join('\n');
-    expect(parseAcceptedRunsCount(twoRuns)).toBe(2);
+      const app = makeTestApp({ apiCall, runSql });
+      const res = await app.invokeGet();
+      expect(res.status).toBe(200);
+      const serialized = JSON.stringify(res.body);
+      expect(serialized).not.toContain('@');
+      expect(serialized).not.toContain('alice@example.com');
+      expect(serialized).not.toContain('bob@company.org');
+    }
   });
 
-  it('rejects malformed entries, non-job run_ids, duplicate run_ids, or non-plain YAML', () => {
-    expect(() =>
-      parseAcceptedRunsCount('- run_id: "local-123"\n  accepted_on: "2026-11-30"\n  reason: "bad prefix"\n')
-    ).toThrow();
-    expect(() =>
-      parseAcceptedRunsCount(
-        '- run_id: "job-1"\n  accepted_on: "2026-11-30"\n  reason: "a"\n- run_id: "job-1"\n  accepted_on: "2026-11-30"\n  reason: "dup"\n'
-      )
-    ).toThrow();
-    expect(() => parseAcceptedRunsCount('- run_id: "job-1"\n  accepted_on: "2026-11-30"\n')).toThrow();
-    expect(() =>
-      parseAcceptedRunsCount('---\n- run_id: "job-1"\n  accepted_on: "2026-11-30"\n  reason: "ok"\n')
-    ).toThrow();
+  it('never 500s when an unexpected exception escapes inside the handler (G5)', async () => {
+    const routes = new Map<string, RouteHandler>();
+    const appStub: Pick<Application, 'get'> = {
+      get: ((path: string, handler: RouteHandler) => {
+        routes.set(`GET ${path}`, handler);
+      }) as Application['get'],
+    };
+    const throwingAsUser = () => Promise.reject(new Error('Unexpected OBO transport failure'));
+    registerGettingStarted(appStub, throwingAsUser, ENV);
+
+    const handler = routes.get('GET /api/cc/getting-started');
+    if (!handler) throw new Error('missing handler');
+    let statusCode = 200;
+    let body: GettingStartedResponse | null = null;
+    const norm: Record<string, string> = {};
+    const reqStub = Object.assign(new EventEmitter(), { header: (name: string) => norm[name.toLowerCase()] });
+    const resStub = Object.assign(new EventEmitter(), {
+      status(c: number) {
+        statusCode = c;
+        return this;
+      },
+      json(p: unknown) {
+        body = p as GettingStartedResponse;
+        return this;
+      },
+    });
+    await handler(reqStub as Request, resStub as Response);
+
+    expect(statusCode).toBe(200);
+    expect(body).not.toBeNull();
+    expect(body!.items).toHaveLength(7);
+    expect(body!.items.every((i) => !i.done && !i.checked)).toBe(true);
+  });
+
+  it('does not count secret_expiry rows with null/missing expire_time (G9)', async () => {
+    expect(GETTING_STARTED_SECRET_EXPIRY_SQL).toMatch(/WHERE\s+expire_time\s+IS\s+NOT\s+NULL/i);
+
+    const secretRows = [{ principal_name: 'cap-trial', expire_time: null as string | null }];
+    const apiCall: ApiCall = () =>
+      Promise.resolve(
+        encodeExportPayload({
+          release: VALID_RELEASE,
+          status: 'finished',
+          inputs_digest: VALID_DIGEST,
+          admin_code_at: '2026-11-30T01:02:00Z',
+        })
+      );
+    const runSql: SqlRunner = (statement, params) => {
+      if (statement.includes('/config/prod/kit.yaml')) {
+        return Promise.resolve([[makeKitYaml(['devs'])]]);
+      }
+      if (params?.tbl === 'cap_cat.cap_obs.secret_expiry') {
+        const filtered = /expire_time\s+IS\s+NOT\s+NULL/i.test(statement)
+          ? secretRows.filter((r) => r.expire_time !== null)
+          : secretRows;
+        return Promise.resolve([[String(new Set(filtered.map((r) => r.principal_name)).size)]]);
+      }
+      return Promise.resolve([['0']]);
+    };
+
+    const app = makeTestApp({ apiCall, runSql });
+    const res = await app.invokeGet();
+    expect(res.status).toBe(200);
+    expect(res.body.items.find((i) => i.id === 'secret_expiry_recorded')).toMatchObject({
+      done: false,
+      checked: true,
+    });
+  });
+
+  it('does not count blank or whitespace-only strings in model_service_users (G10)', async () => {
+    const apiCall: ApiCall = () =>
+      Promise.resolve(
+        encodeExportPayload({
+          release: VALID_RELEASE,
+          status: 'finished',
+          inputs_digest: VALID_DIGEST,
+          admin_code_at: '2026-11-30T01:02:00Z',
+        })
+      );
+    const runSql: SqlRunner = (statement) => {
+      if (statement.includes('/config/prod/kit.yaml')) {
+        return Promise.resolve([[makeKitYaml(['  ', '', '\t'])]]);
+      }
+      return Promise.resolve([['0']]);
+    };
+
+    const app = makeTestApp({ apiCall, runSql });
+    const res = await app.invokeGet();
+    expect(res.status).toBe(200);
+    expect(res.body.items.find((i) => i.id === 'model_access_set')).toMatchObject({
+      done: false,
+      checked: true,
+    });
   });
 });

@@ -125,7 +125,7 @@ export const TOUR_STOPS: readonly TourStop[] = [
     whyItMatters:
       'Instead of guessing whether a model upgrade or prompt setting helped, you get reproducible pass rates, cost comparisons, and reward-hack checks before rolling changes out.',
     oneThingToDo:
-      'Once your first clean evaluation finishes, click Promote Baseline to propose accepting it as the baseline for future comparisons.',
+      'Once your first clean evaluation finishes, click Promote to Baseline to propose accepting it as the baseline for future comparisons.',
     emptyMeans:
       'This is empty on a new install because no evaluation jobs have run or been compared yet; it fills in after you run a test suite and accept a clean run as your baseline.',
   },
@@ -300,7 +300,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
         subtitle:
           'Expiration dates for the software identities (service principals) that deploy the kit and run tests — rotate each before it expires. Only IDs and dates are stored here, never secret values.',
         emptyState:
-          'No service-principal secret expiration date recorded yet. Record each credential expiration date when you create or rotate it (see `docs/admin-playbook.md` section "Expiring secrets") so this card warns you before anything expires.',
+          'No service-principal secret expiration date recorded yet. Record each credential expiration date when you create or rotate it (see `docs/admin-playbook.md` section "Rotating secrets") so this card warns you before anything expires.',
       },
       evalsNow: {
         title: 'Evaluations right now',
@@ -395,7 +395,7 @@ export const PAGE_PLAIN_COPY: PagePlainCopyMap = {
     secretsSubtitle:
       'Every recorded expiration date for the kit software identities (service principals). Watch the newest entry per identity and rotate credentials before they expire.',
     secretsEmptyState:
-      'No service-principal secret expiration date recorded yet. Record each credential expiration date at creation or rotation time (see `docs/admin-playbook.md` section "Expiring secrets") so the kit alerts you ahead of expiry.',
+      'No service-principal secret expiration date recorded yet. Record each credential expiration date at creation or rotation time (see `docs/admin-playbook.md` section "Rotating secrets") so the kit alerts you ahead of expiry.',
   },
   changeSets: {
     title: 'Change sets',
