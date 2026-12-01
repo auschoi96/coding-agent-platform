@@ -460,9 +460,6 @@ export function summarizeDriftCheck(
   target?: string | null
 ): DriftCheckSummary | null {
   const stageRows = rows ?? [];
-  if (!schedule && stageRows.length === 0) {
-    return null;
-  }
   if (schedule?.state === 'not_set_up') {
     return {
       tone: 'neutral',
@@ -548,11 +545,15 @@ export function summarizeDriftCheck(
     }
   }
 
-  if (!schedule || schedule.state === 'no_job') {
+  if (!schedule || schedule.state === 'no_job' || schedule.state === 'not_kit_job') {
     const cleanTarget = target?.trim();
     const jobName = cleanTarget ? `cap-deploy-${escapeInvisibleUnicode(cleanTarget)}` : 'cap-deploy-<env>';
     const prefix =
-      schedule?.state === 'no_job' ? `Nightly check: unknown (${jobName} not found)` : 'Nightly check: unknown';
+      schedule?.state === 'no_job'
+        ? `Nightly check: unknown (${jobName} not found)`
+        : schedule?.state === 'not_kit_job'
+          ? `Nightly check: unknown (a Job named ${jobName} exists but isn't the kit's (no cap_kit tag))`
+          : 'Nightly check: unknown';
     if (stageRows.length === 0) {
       return {
         tone: 'warn',
@@ -577,7 +578,7 @@ export function summarizeDriftCheck(
     if (totalAdd + totalChange + totalDelete === 0) {
       return {
         tone: 'warn',
-        headline: `${prefix}; last plan recorded ${age}: no drift`,
+        headline: `${prefix}; last plan recorded ${age} (last plan: no changes)`,
         failedStages: [],
       };
     }

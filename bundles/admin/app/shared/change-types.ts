@@ -110,7 +110,7 @@ export interface WorkspaceApprovalRow {
 }
 
 export interface DriftCheckSchedule {
-  state: 'paused' | 'unpaused' | 'not_set_up' | 'no_job' | 'unknown';
+  state: 'paused' | 'unpaused' | 'not_set_up' | 'no_job' | 'not_kit_job' | 'unknown';
   jobId: number | null;
   cron: string | null;
   timezone: string | null;

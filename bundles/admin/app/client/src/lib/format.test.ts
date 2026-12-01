@@ -370,9 +370,17 @@ describe('format', () => {
       },
     ];
 
-    // No rows + undefined/null schedule -> null (suppresses banner before workspace-status loads)
-    expect(summarizeDriftCheck(undefined, [], now, 'prod')).toBeNull();
-    expect(summarizeDriftCheck(null, [], now, 'prod')).toBeNull();
+    // No rows + undefined/null schedule -> visible Nightly check: unknown banner (no silent state)
+    expect(summarizeDriftCheck(undefined, [], now, 'prod')).toEqual({
+      tone: 'warn',
+      headline: 'Nightly check: unknown',
+      failedStages: [],
+    });
+    expect(summarizeDriftCheck(null, [], now, 'prod')).toEqual({
+      tone: 'warn',
+      headline: 'Nightly check: unknown',
+      failedStages: [],
+    });
 
     // Missing job + no rows -> explicit cap-deploy-<env> not found warning
     const noJobEmpty = summarizeDriftCheck(
@@ -387,27 +395,42 @@ describe('format', () => {
       failedStages: [],
     });
 
+    // Untagged job with matching name -> explicit not-the-kit's label
+    const notKitJobEmpty = summarizeDriftCheck(
+      { state: 'not_kit_job', jobId: null, cron: null, timezone: null, error: null },
+      [],
+      now,
+      'prod'
+    );
+    expect(notKitJobEmpty).toEqual({
+      tone: 'warn',
+      headline: "Nightly check: unknown (a Job named cap-deploy-prod exists but isn't the kit's (no cap_kit tag))",
+      failedStages: [],
+    });
+
     // Rows present + schedule = undefined
     const undefWithRows = summarizeDriftCheck(undefined, cleanRows, now, 'prod');
     expect(undefWithRows).toEqual({
       tone: 'warn',
-      headline: 'Nightly check: unknown; last plan recorded 2 h ago: no drift',
+      headline: 'Nightly check: unknown; last plan recorded 2 h ago (last plan: no changes)',
       failedStages: [],
     });
     expect(undefWithRows?.tone).not.toBe('good');
     expect(undefWithRows?.headline).not.toMatch(/\bon\b/i);
     expect(undefWithRows?.headline).not.toContain('Nightly check: on');
+    expect(undefWithRows?.headline).not.toContain('no drift');
 
     // Rows present + schedule = null
     const nullWithRows = summarizeDriftCheck(null, cleanRows, now, 'prod');
     expect(nullWithRows).toEqual({
       tone: 'warn',
-      headline: 'Nightly check: unknown; last plan recorded 2 h ago: no drift',
+      headline: 'Nightly check: unknown; last plan recorded 2 h ago (last plan: no changes)',
       failedStages: [],
     });
     expect(nullWithRows?.tone).not.toBe('good');
     expect(nullWithRows?.headline).not.toMatch(/\bon\b/i);
     expect(nullWithRows?.headline).not.toContain('Nightly check: on');
+    expect(nullWithRows?.headline).not.toContain('no drift');
 
     // Rows present + schedule.state = 'no_job'
     const noJobWithRows = summarizeDriftCheck(
@@ -418,9 +441,11 @@ describe('format', () => {
     );
     expect(noJobWithRows).toEqual({
       tone: 'warn',
-      headline: 'Nightly check: unknown (cap-deploy-prod not found); last plan recorded 2 h ago: no drift',
+      headline:
+        'Nightly check: unknown (cap-deploy-prod not found); last plan recorded 2 h ago (last plan: no changes)',
       failedStages: [],
     });
+    expect(noJobWithRows?.headline).not.toContain('no drift');
     expect(noJobWithRows?.tone).toBe('warn');
     expect(noJobWithRows?.tone).not.toBe('good');
     expect(noJobWithRows?.headline).not.toMatch(/\bon\b/i);

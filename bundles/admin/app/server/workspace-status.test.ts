@@ -395,4 +395,24 @@ describe('GET /api/cc/workspace-status', () => {
     expect(denied.state).toBe('unknown');
     expect(denied.error).toContain('PERMISSION_DENIED');
   });
+
+  it('returns not_kit_job when a Job named cap-deploy-<env> exists without the cap_kit bootstrap tag', async () => {
+    const spApiCall = vi.fn((_m: string, apiPath: string) => {
+      if (apiPath === '/api/2.2/jobs/list') {
+        return Promise.resolve({
+          jobs: [{ job_id: 99, settings: { name: 'cap-deploy-prod', tags: { owner: 'manual' } } }],
+        });
+      }
+      return Promise.reject(new Error(`unexpected call ${apiPath}`));
+    });
+    const out = await readDeployJobSchedule(spApiCall, 'prod');
+    expect(out).toEqual({
+      state: 'not_kit_job',
+      jobId: null,
+      cron: null,
+      timezone: null,
+      error: null,
+    });
+    expect(spApiCall).toHaveBeenCalledTimes(1);
+  });
 });

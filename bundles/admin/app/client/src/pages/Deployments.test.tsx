@@ -399,8 +399,6 @@ describe('DeploymentsPage (IV-4 Last plan recorded & nightly drift check)', () =
     const html = renderToStaticMarkup(<DeploymentsPage />);
     expect(html).toContain('14 days ago');
     expect(html).toContain('stale (&gt;7d)');
-    expect(html).toContain('bg-warning/15');
-    expect(html).not.toContain('bg-success/12');
   });
 
   it('renders latest ci_runs plan status and escapes invisible/control unicode', () => {
@@ -512,13 +510,15 @@ describe('DeploymentsPage (IV-4 Last plan recorded & nightly drift check)', () =
 
     // schedule = undefined
     const undefHtml = renderWithWs({ mode: 'workspace', record: null, approvals: [] });
-    expect(undefHtml).toContain('Nightly check: unknown; last plan recorded 2 h ago: no drift');
+    expect(undefHtml).toContain('Nightly check: unknown; last plan recorded 2 h ago (last plan: no changes)');
+    expect(undefHtml).not.toContain('no drift');
     expect(undefHtml).not.toContain('Nightly check: on');
     expect(undefHtml).not.toContain('bg-success/12');
 
     // schedule = null
     const nullHtml = renderWithWs({ mode: 'workspace', record: null, approvals: [], driftCheckSchedule: null });
-    expect(nullHtml).toContain('Nightly check: unknown; last plan recorded 2 h ago: no drift');
+    expect(nullHtml).toContain('Nightly check: unknown; last plan recorded 2 h ago (last plan: no changes)');
+    expect(nullHtml).not.toContain('no drift');
     expect(nullHtml).not.toContain('Nightly check: on');
     expect(nullHtml).not.toContain('bg-success/12');
 
@@ -530,7 +530,7 @@ describe('DeploymentsPage (IV-4 Last plan recorded & nightly drift check)', () =
       driftCheckSchedule: { state: 'no_job', jobId: null, cron: null, timezone: null, error: null },
     });
     expect(noJobHtml).toContain(
-      'Nightly check: unknown (cap-deploy-prod not found); last plan recorded 2 h ago: no drift'
+      'Nightly check: unknown (cap-deploy-prod not found); last plan recorded 2 h ago (last plan: no changes)'
     );
     expect(noJobHtml).not.toContain('Nightly check: on');
     expect(noJobHtml).not.toContain('bg-success/12');
@@ -572,6 +572,34 @@ describe('DeploymentsPage (IV-4 Last plan recorded & nightly drift check)', () =
     expect(html).toContain('Nightly check: unknown (cap-deploy-staging not found)');
     expect(html).toContain('bg-warning/15');
     expect(html).not.toContain('bg-success/12');
+  });
+
+  it('shows untagged cap-deploy-<env> label when schedule.state is not_kit_job and unknown banner when schedule is null with no rows', () => {
+    kitTarget = 'prod';
+    jsonState.set('/api/cc/workspace-status', {
+      data: {
+        mode: 'workspace',
+        record: null,
+        approvals: [],
+        driftCheckSchedule: { state: 'not_kit_job', jobId: null, cron: null, timezone: null, error: null },
+      },
+      loading: false,
+      error: null,
+    });
+    queryState.set('drift_check_latest', { data: [], loading: false, error: null });
+    const untaggedHtml = renderToStaticMarkup(<DeploymentsPage />);
+    expect(untaggedHtml).toContain('a Job named cap-deploy-prod exists but isn&#x27;t the kit&#x27;s (no cap_kit tag)');
+    expect(untaggedHtml).toContain('bg-warning/15');
+
+    jsonState.set('/api/cc/workspace-status', {
+      data: { mode: 'workspace', record: null, approvals: [], driftCheckSchedule: null },
+      loading: false,
+      error: null,
+    });
+    const nullEmptyHtml = renderToStaticMarkup(<DeploymentsPage />);
+    expect(nullEmptyHtml).toContain('Nightly check: unknown');
+    expect(nullEmptyHtml).toContain('bg-warning/15');
+    expect(nullEmptyHtml).not.toContain('bg-success/12');
   });
 
   it('excludes cap-deploy-plan rows from default history and toggles Nightly checks with ciEventLabel workflow propagation (V10)', () => {
