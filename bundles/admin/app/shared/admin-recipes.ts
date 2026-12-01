@@ -53,7 +53,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       'Confirm the repository supports environment services: grep -q \'"extra_model_services"\' infra/terraform/workspace/kit.tf',
       'List available backing models: databricks api get /api/2.1/unity-catalog/model-services -p <profile> -o json (Claude Code requires anthropic/v1/messages; Codex requires codex/v1/responses).',
       'Add the service under targets.<env>.resources.model_services in bundles/core/resources/model_services_<env>.yml (matching parent, rate_limits, routing, and optional same-generation fallback) and ensure <env> target exists in all four bundles/*/databricks.yml.',
-      'Deploy bundles/core via the release/upgrade flow (cap-ci), then verify live: databricks ai-gateway get-model-service model-services/<catalog>.cap_gateway.<name> -p <profile> -o json.',
+      'Note before creating: the new service is owned by cap-ci for good (gap 46). Deploy bundles/core via the release/upgrade flow (cap-ci), then verify live: databricks ai-gateway get-model-service model-services/<catalog>.cap_gateway.<name> -p <profile> -o json.',
       'Add <name> to terraform.extra_model_services and model_labels in config/<env>/kit.yaml, add <catalog>.cap_gateway.<name> to coding-agent-config.json (and for Codex, add <model>.json.tftpl under infra/terraform/workspace/modules/client-files/templates/codex-models/), then apply Terraform / change set and push a new MDM package if using MDM.',
     ],
     doc_links: [
@@ -86,7 +86,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
     terminal_steps: [
       'Check the current service definition: databricks ai-gateway get-model-service model-services/<catalog>.cap_gateway.<name> -p <profile> -o json.',
       'Verify any fallback model is the same API generation (for Claude Code, prove adaptive thinking works against system.ai first).',
-      'Update destinations and comment in bundles/core/resources/model_services.yml (shared across environments) or model_services_<env>.yml, and update model_labels in config/<env>/kit.yaml if the label names the model.',
+      'Warning: bundles/core/resources/model_services.yml is shared, so changing a service there reaches every environment on the next core deploy (to stage first, add a new service in model_services_<env>.yml instead). Update destinations and comment in the chosen file, and update model_labels in config/<env>/kit.yaml if the label names the model.',
       'If changing a Codex service backing model, ensure infra/terraform/workspace/modules/client-files/templates/codex-models/<model>.json.tftpl exists.',
       'Ship bundles/core through the release/upgrade flow (confirm the bundle plan updates in place with zero recreate lines, which would drop grants), then verify .config.routing via get-model-service.',
     ],
@@ -126,7 +126,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       { path: 'docs/admin-playbook.md', heading: '6. Rolling out a change: staging, evals, production' },
     ],
     in_app_alternatives: [
-      'You can draft the `bundles.core.user_requests_per_minute` edit in `kit.yaml` using `propose_draft_edit_inputs`, then approve and apply it on `/change-sets` (if `cap-deploy` runs `bundles/core` on apply) or ship `bundles/core` in your release flow.',
+      'Only if `bundles.core.user_requests_per_minute` is already in your `kit.yaml`, you can draft the edit with `propose_draft_edit_inputs` and approve and apply it on `/change-sets` (`cap-deploy` runs `bundles/core` on apply); otherwise use the terminal recipe.',
     ],
     keywords: [
       'rate limit',
@@ -147,10 +147,10 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       'Revoking or restricting grants on the shared system.ai catalog/schema is a metastore-level privilege outside the kit catalog and cannot be performed by workspace-scoped kit tools or cap-ci.',
     who_can_run: 'Metastore Admin',
     terminal_steps: [
-      'Have a Metastore Admin follow Admin Playbook section 3 ("Governing models") steps 1-5 to review and restrict direct EXECUTE privileges on system.ai.',
+      'Caveat: this has not been done or tested on system.ai; treat it as a plan to rehearse before applying broadly.',
+      'Have a Metastore Admin follow Admin Playbook section 3 ("Governing models") to review and restrict direct EXECUTE privileges on system.ai.',
       'Warn before revoking: revoking broad system.ai EXECUTE also removes access to the Genie One MCP server unless it is explicitly re-granted.',
       'Optionally configure terraform.grant_policies in config/<env>/kit.yaml (ABAC GRANT policies, off by default) for kit-managed fine-grained policies.',
-      'Test with a non-admin developer account to confirm direct system.ai calls are denied while <catalog>.cap_gateway.* calls still succeed.',
     ],
     doc_links: [
       { path: 'docs/admin-playbook.md', heading: '3. Governing models' },
@@ -210,7 +210,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
     terminal_steps: [
       'Review infra/terraform/account/README.md and prepare the monthly USD budget variables for an Account Admin to plan and apply.',
       'Have the Databricks Account Admin run Terraform in infra/terraform/account to create the Unity Gateway budget and note the resulting budget_id.',
-      'Add smart_defaults (budget_id and tiers with spending_percentage as a 0..1 fraction, recommended_agent, and recommended_model) to config/<env>/coding-agent-config.json.',
+      'Caveat: smart_defaults is untested in the kit. Add smart_defaults (budget_id and tiers with spending_percentage as a 0..1 fraction, recommended_agent, and recommended_model) to config/<env>/coding-agent-config.json.',
       'Ship the config change (via change set / Terraform), then verify with: databricks api get /api/ai-gateway/v2/coding-agent-configs -p <profile> -o json.',
     ],
     doc_links: [
@@ -242,7 +242,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       'Inspect the strict tier drop-in at policies/claude/strict/managed-settings.d/70-cap-strict.json.',
       'In config/<env>/client.json, set "policy_tiers": ["standard", "strict"] (note: without MDM, every machine in the environment receives all listed tiers).',
       'Ship the change via Terraform / change set so Terraform publishes client.json and the strict drop-in to dbfs:/Volumes/<catalog>/cap_gateway/clients/.',
-      'Verify on the volume: databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/policies/claude/<env>/managed-settings.d/70-cap-strict.json -p <profile>.',
+      'Verify on the volume: databricks fs cat dbfs:/Volumes/<catalog>/cap_gateway/clients/policies/claude/strict/managed-settings.d/70-cap-strict.json -p <profile>.',
       'If using MDM, build and scope a new MDM package containing 70-cap-strict.json to the target machines.',
     ],
     doc_links: [
@@ -261,7 +261,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       'Requires a one-time admin SQL CREATE FUNCTION + GRANT EXECUTE to cap-ci (outside Terraform/app write scope) plus distributing policies/claude/tracing/ drop-ins and plugin fetch to developer machines.',
     who_can_run: 'workspace admin (SQL function + grant) + MDM admin / developer sudo',
     terminal_steps: [
-      'Confirm privacy and retention expectations first (Admin Playbook section 5): trace writers cannot read their own traces, and old traces are not auto-deleted.',
+      'Caveat: MLflow tracing captures prompts and responses in full. Confirm privacy and retention expectations first (Admin Playbook section 5): trace writers cannot read their own traces, and old traces are not auto-deleted.',
       'As workspace admin via SQL statements API, create the row-filter function once: CREATE FUNCTION <catalog>.cap_traces.cap_trace_hide_rows() RETURNS BOOLEAN RETURN FALSE; then run GRANT EXECUTE ON FUNCTION <catalog>.cap_traces.cap_trace_hide_rows TO `<cap-ci-application-id>`.',
       'In config/<env>/kit.yaml under terraform:, set trace_row_filter_function, trace_readers, and trace_writers (non-empty trace_writers fails Terraform plan if the function is missing).',
       'Apply Terraform / change set, then distribute policies/claude/tracing/ drop-ins (and fetch the tracing plugin per policies/claude/tracing/ README; without MDM, adding "tracing" to client.json policy_tiers deploys to all machines).',
@@ -334,7 +334,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       { path: 'docs/toolchain.md', heading: 'Toolchain (pinned for development and CI)' },
     ],
     in_app_alternatives: [
-      'Use `propose_draft_edit_inputs` to update `bundles.evals.claude_code_version` or `bundles.evals.codex_version` in `kit.yaml` after `client.json` is updated.',
+      'Only if `bundles.evals.claude_code_version` or `bundles.evals.codex_version` is already in your `kit.yaml`, you can use `propose_draft_edit_inputs` to update it after `client.json` is updated; otherwise use the terminal recipe.',
     ],
     keywords: [
       'version pin',
@@ -356,7 +356,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       'Deleting an org model service is irreversible and requires removing the resource from bundles/core/resources/model_services_<env>.yml and shipping bundles/core via cap-ci.',
     who_can_run: 'workspace admin + cap-ci release',
     terminal_steps: [
-      'If you only want to stop traffic immediately without deleting grants or the service, use the kill switch instead (reversible).',
+      "Proceed only after the admin's explicit yes. If you only want to stop traffic without deleting the service, use the kill switch instead (reversible after the change set is applied).",
       'Remove <catalog>.cap_gateway.<name> from coding-agent-config.json (every harness) and remove <name> from terraform.extra_model_services (and model_labels) in config/<env>/kit.yaml.',
       'Ship Terraform / change set first so clients and grants are cleaned up, and confirm config check prints no drift and volume drop-in/catalog diffs are clean.',
       'Delete the service block from bundles/core/resources/model_services_<env>.yml and ship bundles/core via the release/upgrade flow.',
@@ -367,7 +367,7 @@ export const ADMIN_RECIPES: readonly AdminRecipe[] = [
       { path: 'docs/admin-playbook.md', heading: '6. Rolling out a change: staging, evals, production' },
     ],
     in_app_alternatives: [
-      'Use `propose_draft_kill_model_service` to cut grants immediately without deleting the service.',
+      'Use `propose_draft_kill_model_service` to cut grants after the change set is applied without deleting the service.',
       'Use `propose_draft_set_harness_models` to remove the service from a harness model list, and `propose_draft_edit_inputs` to remove it from `terraform.extra_model_services` in `kit.yaml`.',
     ],
     keywords: ['remove model', 'delete model', 'remove service', 'delete service', 'decommission', 'model_services'],

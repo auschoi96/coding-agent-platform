@@ -44,6 +44,7 @@ import { errorMessage, kitServiceNames, summarizeService, trimConfig } from '../
 import type { AssistantDraftAction, InputEditDiffLine, PendingDraftProposal } from '../../shared/assistant-types';
 import {
   ADMIN_RECIPE_TOPICS,
+  type AdminRecipeTopic,
   getAdminRecipe,
   listAdminRecipeSummaries,
   searchAdminRecipes,
@@ -524,17 +525,17 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     'get_admin_recipe_guide',
     'Read-only admin recipe guide: return concrete terminal/release/account-admin/metastore-admin/MDM steps, real doc links, and in-app alternatives for kit operations that cannot be completed solely via in-app draft tools.',
     {
-      topic: z.enum(['list', ...ADMIN_RECIPE_TOPICS]).optional(),
+      topic: z.string().max(80).optional(),
       query: z.string().max(200).optional(),
     },
     ({ topic, query }) => {
       try {
-        if (topic && topic !== 'list') {
+        if (topic && topic !== 'list' && (ADMIN_RECIPE_TOPICS as readonly string[]).includes(topic)) {
           return Promise.resolve(
             toolOk(wrap, 'get_admin_recipe_guide', {
               readOnly: true,
               mode: 'recipe',
-              recipe: toPublicRecipe(getAdminRecipe(topic)),
+              recipe: toPublicRecipe(getAdminRecipe(topic as AdminRecipeTopic)),
             })
           );
         }

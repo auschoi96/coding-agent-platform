@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
@@ -100,5 +100,89 @@ describe('shared/admin-recipes catalog & doc-link contract', () => {
     expect(searchAdminRecipes('')).toEqual([]);
     expect(searchAdminRecipes('   !!!   ')).toEqual([]);
     expect(() => getAdminRecipe('nonexistent_topic' as AdminRecipeTopic)).toThrow(/Unknown admin recipe topic/);
+  });
+
+  it('references only real repository paths in terminal_steps', () => {
+    const pathPattern = /\b((?:bundles|config|docs|evals|infra|ops|policies|skills)\/[A-Za-z0-9_.*<>/-]+)/g;
+
+    const checked: string[] = [];
+    for (const recipe of ADMIN_RECIPES) {
+      for (const step of recipe.terminal_steps) {
+        for (const match of step.matchAll(pathPattern)) {
+          const raw = match[1].replace(/[.,:;)`'"]+$/, '');
+          // Skip glob wildcards or placeholder template filenames like model_services_<env>.yml or <model>.json.tftpl
+          if (raw.includes('*') || /<[a-z_-]+>\.[^/]+$/.test(raw)) continue;
+          const concrete = raw.replace(/<env>/g, 'dev');
+          if (concrete.includes('<')) continue;
+          const full = resolve(REPO_ROOT, concrete);
+          expect(existsSync(full), `Missing repo path "${raw}" (checked "${concrete}") in ${recipe.topic}`).toBe(true);
+          checked.push(concrete);
+        }
+      }
+    }
+    expect(checked.length).toBeGreaterThanOrEqual(8);
+  });
+
+  it('pins who_can_run roles across all 11 recipes (A1)', () => {
+    const roles = Object.fromEntries(ADMIN_RECIPES.map((r) => [r.topic, r.who_can_run]));
+    expect(roles.add_governed_model).toBe('workspace admin + cap-ci release');
+    expect(roles.change_backing_model).toBe('workspace admin + cap-ci release');
+    expect(roles.change_rate_limits).toBe('workspace admin + cap-ci release');
+    expect(roles.restrict_system_ai).toBe('Metastore Admin');
+    expect(roles.external_provider).toBe('workspace admin + cap-ci release');
+    expect(roles.smart_defaults_and_spend_limits).toBe(
+      'Databricks Account Admin (for budget) + workspace admin (for config)'
+    );
+    expect(roles.policy_tiers).toBe('workspace admin + MDM admin (for per-machine scoping)');
+    expect(roles.mlflow_tracing).toBe('workspace admin (SQL function + grant) + MDM admin / developer sudo');
+    expect(roles.command_center_code_or_viewers).toBe('workspace admin + cap-ci release');
+    expect(roles.client_version_pins).toBe('workspace admin + cap-ci release (+ MDM admin if using MDM)');
+    expect(roles.remove_model_service).toBe('workspace admin + cap-ci release');
+  });
+
+  it('pins every required change.md accuracy caveat (A2-A9)', () => {
+    // A2: key-must-already-exist guard for bundles.core.user_requests_per_minute & client_version_pins
+    const rateLimits = getAdminRecipe('change_rate_limits');
+    expect(rateLimits.in_app_alternatives.join(' ')).toContain(
+      'Only if `bundles.core.user_requests_per_minute` is already in your `kit.yaml`'
+    );
+    expect(rateLimits.in_app_alternatives.join(' ')).toContain('otherwise use the terminal recipe');
+    expect(rateLimits.in_app_alternatives.join(' ')).not.toContain('if `cap-deploy` runs `bundles/core` on apply');
+
+    const pins = getAdminRecipe('client_version_pins');
+    expect(pins.in_app_alternatives.join(' ')).toContain(
+      'Only if `bundles.evals.claude_code_version` or `bundles.evals.codex_version` is already in your `kit.yaml`'
+    );
+    expect(pins.in_app_alternatives.join(' ')).toContain('otherwise use the terminal recipe');
+
+    // A3: change_backing_model shared file reaches every environment; stage via new service
+    const backing = getAdminRecipe('change_backing_model');
+    expect(backing.terminal_steps.join(' ')).toContain('shared, so changing a service there reaches every environment');
+    expect(backing.terminal_steps.join(' ')).toContain('to stage first, add a new service');
+
+    // A4: restrict_system_ai not done or tested; plan to rehearse; no invented step 4
+    const sysAi = getAdminRecipe('restrict_system_ai');
+    expect(sysAi.terminal_steps.join(' ')).toContain(
+      'not been done or tested on system.ai; treat it as a plan to rehearse'
+    );
+    expect(sysAi.terminal_steps.join(' ')).not.toContain('Test with a non-admin developer account');
+
+    // A6: add_governed_model cap-ci ownership for good (gap 46)
+    const addModel = getAdminRecipe('add_governed_model');
+    expect(addModel.terminal_steps.join(' ')).toContain('owned by cap-ci for good (gap 46)');
+
+    // A7: smart_defaults untested in the kit
+    const smart = getAdminRecipe('smart_defaults_and_spend_limits');
+    expect(smart.terminal_steps.join(' ')).toContain('untested in the kit');
+
+    // A8: mlflow_tracing prompts and responses in full
+    const tracing = getAdminRecipe('mlflow_tracing');
+    expect(tracing.terminal_steps.join(' ')).toContain('prompts and responses in full');
+
+    // A9: remove_model_service explicit yes & kill switch after apply (not immediately)
+    const remove = getAdminRecipe('remove_model_service');
+    expect(remove.terminal_steps.join(' ')).toContain("only after the admin's explicit yes");
+    expect(remove.in_app_alternatives.join(' ')).toContain('after the change set is applied');
+    expect(remove.in_app_alternatives.join(' ')).not.toContain('immediately');
   });
 });

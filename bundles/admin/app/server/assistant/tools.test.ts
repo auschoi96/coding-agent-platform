@@ -1802,6 +1802,13 @@ describe('I-10 get_admin_recipe_guide (read-only admin recipe guide)', () => {
       const matchedRecipes = searchBody.recipes as Array<{ topic: string }>;
       expect(matchedRecipes[0]?.topic).toBe('add_governed_model');
 
+      // Unknown topic string falls back gracefully to list (never refuses or throws zod error)
+      const unknownTopicRes = await callTool(tools, 'get_admin_recipe_guide', { topic: 'totally_unknown_topic' });
+      expect(unknownTopicRes.isError).toBeUndefined();
+      const unknownTopicBody = unwrapUntrusted(unknownTopicRes, 'get_admin_recipe_guide');
+      expect(unknownTopicBody.mode).toBe('catalog');
+      expect(unknownTopicBody.recipes).toHaveLength(11);
+
       // Unknown query falls back gracefully to catalog (never refuses)
       const fallbackRes = await callTool(tools, 'get_admin_recipe_guide', { query: 'zzzz_unknown_xyz' });
       expect(fallbackRes.isError).toBeUndefined();
