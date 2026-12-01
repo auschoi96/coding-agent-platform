@@ -145,6 +145,30 @@ describe('ActionConfirmCard', () => {
     expect(html.split('refusals before the &#x27;started&#x27; row are free').length - 1).toBe(1);
   });
 
+  it('pins exact unshipped-suite unknown-cost card text at $25 / $30 with free refusals note rendered strictly once', () => {
+    const warning = formatUnknownCostWarning(25, 30, { unshippedSuite: true });
+    expect(warning).toBe(
+      "Cost unknown (this suite isn't one the release ships): counted as $25. With the daily cap that allows 1 launch per 24 hours; a launch that fails to start still counts (refusals before the 'started' row are free); the real cost can be higher."
+    );
+    const html = renderToStaticMarkup(
+      <ActionConfirmCard
+        prepared={makePrepared({
+          suite: 'envs/prod/suites/custom.yaml',
+          estimated_cost_usd: null,
+          requires_unknown_cost_ack: true,
+          max_launch_usd: 25,
+          daily_cap_usd: 30,
+          unknown_cost_warning: warning,
+        })}
+      />
+    );
+    expect(html).toContain(
+      'Cost unknown (this suite isn&#x27;t one the release ships): counted as $25. With the daily cap that allows 1 launch per 24 hours; a launch that fails to start still counts (refusals before the &#x27;started&#x27; row are free); the real cost can be higher.'
+    );
+    expect(html.split('refusals before the &#x27;started&#x27; row are free').length - 1).toBe(1);
+    expect(html).toContain('disabled=""');
+  });
+
   it('escapes Cf/Co/Tag invisible Unicode characters (including U+FFF9) visibly as red <U+XXXX> with warning badge', () => {
     const sneaky = `ok\u200Bmid\uE000\u{E0061}\uFFF9end`;
     const html = renderToStaticMarkup(

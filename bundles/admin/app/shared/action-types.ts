@@ -36,10 +36,15 @@ export function formatUsdCompact(usd: number): string {
   return Number.isInteger(usd) ? `$${usd}` : `$${usd.toFixed(2)}`;
 }
 
-export function formatUnknownCostWarning(maxLaunchUsd: number, dailyUsdCap: number): string {
+export function formatUnknownCostWarning(
+  maxLaunchUsd: number,
+  dailyUsdCap: number,
+  opts?: { unshippedSuite?: boolean }
+): string {
   const launches = Math.floor(dailyUsdCap / maxLaunchUsd);
   const unit = launches === 1 ? 'launch' : 'launches';
-  return `Cost unknown: counted as ${formatUsdCompact(maxLaunchUsd)}. With the daily cap that allows ${launches} ${unit} per 24 hours; a launch that fails to start still counts (refusals before the 'started' row are free); the real cost can be higher.`;
+  const prefix = opts?.unshippedSuite ? "Cost unknown (this suite isn't one the release ships)" : 'Cost unknown';
+  return `${prefix}: counted as ${formatUsdCompact(maxLaunchUsd)}. With the daily cap that allows ${launches} ${unit} per 24 hours; a launch that fails to start still counts (refusals before the 'started' row are free); the real cost can be higher.`;
 }
 
 export interface EvalArmSpec {

@@ -14,7 +14,9 @@
 // 9. Audit rows store structured fields ONLY in `params_summary` (never free-text `reason`/`target_part`) and fixed enum `error_code`.
 
 import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   ALLOWED_APP_ACTIONS,
   ALLOWED_EVAL_JOB_KEYS,
@@ -47,6 +49,14 @@ import { loadPricesAsUser } from '../benchmarks';
 import { PLAIN_CATALOG_RE, classifyDatabricksError, type ApiCall, type SqlRunner } from '../install-record';
 import { errorMessage, summarizeService, type AppActionsEnv, type KitEnv } from '../kit';
 import { ActionConfirmStore } from './confirm';
+import {
+  SHIPPED_SUITE_COUNTS,
+  lookupShippedSuiteTaskCount,
+  resolveShippedSuiteRepoPath,
+  type ShippedSuiteEntry,
+} from './shipped-suites';
+
+export { SHIPPED_SUITE_COUNTS, lookupShippedSuiteTaskCount, type ShippedSuiteEntry };
 
 export const APP_ACTIONS_TABLE = 'cap_obs.app_actions_v1';
 
@@ -84,10 +94,11 @@ export const CALIBRATED_TOKENS_PER_TRIAL: Record<
   cap_harbor_codex: { inputAndCacheWrite: 40_000, cacheRead: 106_500, output: 4_500 },
 };
 
-const KNOWN_SUITE_TASK_COUNTS: Record<string, number> = {
-  'suites/calibrated.yaml': 10,
-  'suites/smoke.yaml': 1,
-};
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const CANDIDATE_REPO_ROOT = path.resolve(MODULE_DIR, '../../../../..');
+const DEFAULT_CHECKOUT_ROOT: string | null = fs.existsSync(path.join(CANDIDATE_REPO_ROOT, 'evals/harbor/suites'))
+  ? CANDIDATE_REPO_ROOT
+  : null;
 
 const FORBIDDEN_REQUEST_KEYS = new Set([
   'url',
@@ -657,324 +668,14 @@ export function buildParamsSummary(
   };
 }
 
-const GLOB_CHAR_RE = /[*?[\]]/;
-const YAML_NON_PLAIN_RE = /(?:^|\s)(?:![^\s]*|&[^\s]*|\*[^\s]*)|^<<\s*:/;
-const PLAIN_KEY_LINE_RE = /^([a-z][a-z0-9_]*)\s*:(.*)$/;
-const PLAIN_INLINE_ITEM_RE = /^[A-Za-z0-9._/@+-]+$/;
-
-const ALLOWED_TOP_CONFIG_KEYS = new Set([
-  'jobs_dir',
-  'n_attempts',
-  'timeout_multiplier',
-  'orchestrator',
-  'environment',
-  'verifier',
-  'agents',
-  'user_agent',
-]);
-
-const ALLOWED_DATASET_KEYS = new Set([
-  'name',
-  'version',
-  'path',
-  'registry',
-  'override_cpus',
-  'override_memory_mb',
-  'override_storage_mb',
-  'override_gpus',
-  'override_setup_timeout_sec',
-  'n_concurrent_trials',
-]);
-
-const ALLOWED_TASK_KEYS = new Set([
-  'path',
-  'name',
-  'git_url',
-  'git_commit_id',
-  'source',
-  'overwrite',
-  'override_cpus',
-  'override_memory_mb',
-  'override_storage_mb',
-  'override_gpus',
-  'override_setup_timeout_sec',
-]);
-
-function isPlainScalarValue(val: string): boolean {
-  if (!val) return false;
-  if (/^[|>][+-]?$/.test(val)) return false;
-  if (val.startsWith('[') || val.startsWith('{') || val.startsWith('&') || val.startsWith('*') || val.startsWith('!')) {
-    return false;
-  }
-  if (GLOB_CHAR_RE.test(val) || val.includes('{') || val.includes('}')) return false;
-  if (YAML_NON_PLAIN_RE.test(val)) return false;
-  return true;
-}
-
-function parseInlinePlainStringList(val: string): string[] | null {
-  if (!val.startsWith('[') || !val.endsWith(']')) return null;
-  const inner = val.slice(1, -1).trim();
-  if (!inner) return null;
-  const items: string[] = [];
-  for (const part of inner.split(',')) {
-    const item = part.trim();
-    if (!PLAIN_INLINE_ITEM_RE.test(item)) return null;
-    items.push(item);
-  }
-  return items;
-}
-
-function stripYamlInlineComment(rawLine: string): string {
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = 0; i < rawLine.length; i++) {
-    const ch = rawLine[i];
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
-    } else if (ch === '"' && !inSingle && rawLine[i - 1] !== '\\') {
-      inDouble = !inDouble;
-    } else if (ch === '#' && !inSingle && !inDouble) {
-      if (i === 0 || rawLine[i - 1] === ' ' || rawLine[i - 1] === '\t') {
-        return rawLine.slice(0, i).trimEnd();
-      }
-    }
-  }
-  return rawLine.trimEnd();
-}
-
-export function countSuiteTasksFromYaml(yamlText: string): number | null {
-  const lines = yamlText.split(/\r?\n/);
-  let inDatasets = false;
-  let datasetsIndent = -1;
-  let datasetsItemIndent: number | null = null;
-  let datasetItemCount = 0;
-  let datasetItemHasTaskNames = false;
-
-  let inTaskNames = false;
-  let taskNamesIndent = -1;
-  let taskNamesItemIndent: number | null = null;
-  let taskNamesCount = 0;
-
-  let inTasks = false;
-  let tasksIndent = -1;
-  let tasksItemIndent: number | null = null;
-  let tasksCount = 0;
-  let pendingEmptyTaskItem = false;
-
-  let inTopConfigBlock = false;
-
-  for (const rawLine of lines) {
-    const cleaned = stripYamlInlineComment(rawLine);
-    if (cleaned.includes('\t')) return null;
-    const trimmed = cleaned.trim();
-    if (!trimmed) continue;
-    if (trimmed === '---' || trimmed === '...' || YAML_NON_PLAIN_RE.test(trimmed)) {
-      return null;
-    }
-    const indent = cleaned.length - cleaned.trimStart().length;
-    const isListItem = trimmed === '-' || trimmed.startsWith('- ');
-
-    if (inTaskNames && (indent < taskNamesIndent || (indent === taskNamesIndent && !isListItem))) {
-      inTaskNames = false;
-      taskNamesItemIndent = null;
-    }
-    if (inTasks && (indent < tasksIndent || (indent === tasksIndent && !isListItem))) {
-      if (pendingEmptyTaskItem) return null;
-      inTasks = false;
-      tasksItemIndent = null;
-    }
-    if (inDatasets && (indent < datasetsIndent || (indent === datasetsIndent && !isListItem))) {
-      if (datasetItemCount > 0 && !datasetItemHasTaskNames) return null;
-      inDatasets = false;
-      datasetsItemIndent = null;
-    }
-    if (inTopConfigBlock && indent === 0) {
-      inTopConfigBlock = false;
-    }
-
-    if (indent === 0 && !(isListItem && (inTasks || inDatasets))) {
-      if (isListItem) return null;
-      const topMatch = PLAIN_KEY_LINE_RE.exec(trimmed);
-      if (!topMatch) return null;
-      const key = topMatch[1];
-      const val = topMatch[2].trim();
-
-      if (key === 'datasets') {
-        if (val !== '') return null;
-        inDatasets = true;
-        datasetsIndent = 0;
-        datasetsItemIndent = null;
-        datasetItemCount = 0;
-        datasetItemHasTaskNames = false;
-        continue;
-      }
-      if (key === 'tasks') {
-        if (val === '') {
-          inTasks = true;
-          tasksIndent = 0;
-          tasksItemIndent = null;
-          pendingEmptyTaskItem = false;
-          continue;
-        }
-        const inlineTasks = parseInlinePlainStringList(val);
-        if (!inlineTasks) return null;
-        tasksCount += inlineTasks.length;
-        continue;
-      }
-      if (ALLOWED_TOP_CONFIG_KEYS.has(key)) {
-        if (val === '') {
-          inTopConfigBlock = true;
-        } else if (!isPlainScalarValue(val)) {
-          return null;
-        }
-        continue;
-      }
-      return null;
-    }
-
-    if (inTaskNames && indent >= taskNamesIndent) {
-      if (!isListItem) return null;
-      if (taskNamesItemIndent === null) {
-        taskNamesItemIndent = indent;
-      } else if (indent !== taskNamesItemIndent) {
-        return null;
-      }
-      const itemVal = trimmed === '-' ? '' : trimmed.slice(2).trim();
-      if (!PLAIN_INLINE_ITEM_RE.test(itemVal)) return null;
-      datasetItemHasTaskNames = true;
-      taskNamesCount += 1;
-      continue;
-    }
-
-    if (inDatasets && indent >= datasetsIndent) {
-      if (isListItem) {
-        if (datasetsItemIndent === null) {
-          datasetsItemIndent = indent;
-        } else if (indent !== datasetsItemIndent) {
-          return null;
-        }
-        if (datasetItemCount > 0 && !datasetItemHasTaskNames) return null;
-        datasetItemCount += 1;
-        datasetItemHasTaskNames = false;
-        const afterDash = trimmed === '-' ? '' : trimmed.slice(2).trim();
-        if (!afterDash) continue;
-        const itemKv = PLAIN_KEY_LINE_RE.exec(afterDash);
-        if (!itemKv) return null;
-        const k = itemKv[1];
-        const v = itemKv[2].trim();
-        if (k === 'task_names') {
-          if (v === '') {
-            inTaskNames = true;
-            taskNamesIndent = indent;
-            taskNamesItemIndent = null;
-            continue;
-          }
-          const inlineNames = parseInlinePlainStringList(v);
-          if (!inlineNames) return null;
-          datasetItemHasTaskNames = true;
-          taskNamesCount += inlineNames.length;
-          continue;
-        }
-        if (!ALLOWED_DATASET_KEYS.has(k) || !isPlainScalarValue(v)) return null;
-        continue;
-      }
-
-      if (datasetsItemIndent === null || indent <= datasetsItemIndent) return null;
-      const kv = PLAIN_KEY_LINE_RE.exec(trimmed);
-      if (!kv) return null;
-      const k = kv[1];
-      const v = kv[2].trim();
-      if (k === 'task_names') {
-        if (datasetItemHasTaskNames) return null;
-        if (v === '') {
-          inTaskNames = true;
-          taskNamesIndent = indent;
-          taskNamesItemIndent = null;
-          continue;
-        }
-        const inlineNames = parseInlinePlainStringList(v);
-        if (!inlineNames) return null;
-        datasetItemHasTaskNames = true;
-        taskNamesCount += inlineNames.length;
-        continue;
-      }
-      if (!ALLOWED_DATASET_KEYS.has(k) || !isPlainScalarValue(v)) return null;
-      continue;
-    }
-
-    if (inTasks && indent >= tasksIndent) {
-      if (isListItem) {
-        if (tasksItemIndent === null) {
-          tasksItemIndent = indent;
-        } else if (indent !== tasksItemIndent) {
-          return null;
-        }
-        if (pendingEmptyTaskItem) return null;
-        const afterDash = trimmed === '-' ? '' : trimmed.slice(2).trim();
-        if (!afterDash) {
-          pendingEmptyTaskItem = true;
-          tasksCount += 1;
-          continue;
-        }
-        const itemKv = PLAIN_KEY_LINE_RE.exec(afterDash);
-        if (!itemKv) return null;
-        const k = itemKv[1];
-        const v = itemKv[2].trim();
-        if (!ALLOWED_TASK_KEYS.has(k) || !isPlainScalarValue(v)) return null;
-        pendingEmptyTaskItem = false;
-        tasksCount += 1;
-        continue;
-      }
-
-      if (tasksItemIndent === null || indent <= tasksItemIndent) return null;
-      const kv = PLAIN_KEY_LINE_RE.exec(trimmed);
-      if (!kv) return null;
-      const k = kv[1];
-      const v = kv[2].trim();
-      if (!ALLOWED_TASK_KEYS.has(k) || !isPlainScalarValue(v)) return null;
-      pendingEmptyTaskItem = false;
-      continue;
-    }
-
-    if (inTopConfigBlock && indent > 0) {
-      if (isListItem) {
-        const afterDash = trimmed === '-' ? '' : trimmed.slice(2).trim();
-        if (!afterDash) continue;
-        const itemKv = PLAIN_KEY_LINE_RE.exec(afterDash);
-        if (itemKv) {
-          if (itemKv[2].trim() !== '' && !isPlainScalarValue(itemKv[2].trim())) return null;
-        } else if (!isPlainScalarValue(afterDash)) {
-          return null;
-        }
-        continue;
-      }
-      const kv = PLAIN_KEY_LINE_RE.exec(trimmed);
-      if (!kv) return null;
-      const v = kv[2].trim();
-      if (v !== '' && !isPlainScalarValue(v)) return null;
-      continue;
-    }
-
-    return null;
-  }
-
-  if (pendingEmptyTaskItem) {
-    return null;
-  }
-  if (inDatasets && datasetItemCount > 0 && !datasetItemHasTaskNames) {
-    return null;
-  }
-
-  const total = taskNamesCount + tasksCount;
-  return total > 0 ? total : null;
-}
-
 export interface ActionBrokerDeps {
   env: KitEnv & { warehouse: string; workspaceId?: string };
   actionsEnv: () => AppActionsEnv;
   confirmStore: ActionConfirmStore;
   spApiCall: ApiCall;
   now?: () => number;
+  repoRoot?: string | null;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
 }
 
 function tableName(catalog: string): string {
@@ -1236,29 +937,32 @@ async function resolveModelDestinationSp(
   }
 }
 
-async function resolveSuiteTaskCountObo(
-  oboRunSql: SqlRunner,
-  catalog: string,
-  target: string,
-  inputsDigest: string | null,
-  suite: string
+async function resolveSuiteTaskCount(
+  suite: string,
+  opts: {
+    repoRoot: string | null;
+    readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+  }
 ): Promise<number | null> {
-  if (inputsDigest && PLAIN_CATALOG_RE.test(catalog)) {
-    const suitePath = `/Volumes/${catalog}/cap_ops/inputs/${target}/${inputsDigest}/evals/harbor/${suite}`;
+  const resolved = resolveShippedSuiteRepoPath(suite);
+  if (!resolved) return null;
+  if (opts.readSuiteBytes) {
     try {
-      const rows = await oboRunSql(
-        `SELECT value FROM read_files('${suitePath}', format => 'text', wholeText => true) LIMIT 1`
-      );
-      const raw = rows[0]?.[0];
-      if (typeof raw === 'string' && raw.trim()) {
-        const parsed = countSuiteTasksFromYaml(raw);
-        if (parsed !== null) return parsed;
-      }
+      const raw = await opts.readSuiteBytes(resolved);
+      return lookupShippedSuiteTaskCount(suite, raw);
     } catch {
-      // Fall back to safe known suite table when suite file isn't in applied inputs yet.
+      return null;
     }
   }
-  return KNOWN_SUITE_TASK_COUNTS[suite] ?? null;
+  if (opts.repoRoot !== null) {
+    try {
+      const raw = await fs.promises.readFile(path.join(opts.repoRoot, resolved));
+      return lookupShippedSuiteTaskCount(suite, raw);
+    } catch {
+      return null;
+    }
+  }
+  return SHIPPED_SUITE_COUNTS[resolved].taskCount;
 }
 
 async function estimateEvalCostServerSide(opts: {
@@ -1266,8 +970,10 @@ async function estimateEvalCostServerSide(opts: {
   oboRunSql: SqlRunner;
   spApiCall: ApiCall;
   params: LaunchEvalRunInput;
-}): Promise<{ estimatedCostUsd: number | null; costBasisNote: string }> {
-  const { env, oboRunSql, spApiCall, params } = opts;
+  repoRoot: string | null;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
+}): Promise<{ estimatedCostUsd: number | null; costBasisNote: string; unshippedSuite: boolean }> {
+  const { env, oboRunSql, spApiCall, params, repoRoot, readSuiteBytes } = opts;
   const defaultSvc = DEFAULT_GATEWAY_SERVICE[params.job_key];
 
   // Verify explicitly requested models are installed and resolve destinations for pricing.
@@ -1293,24 +999,25 @@ async function estimateEvalCostServerSide(opts: {
     target: env.target,
     kitFolder: env.kitFolder,
     runSql: oboRunSql,
-    exportWorkspace: (path) => spApiCall('GET', '/api/2.0/workspace/export', { path, format: 'SOURCE' }),
+    exportWorkspace: (p) => spApiCall('GET', '/api/2.0/workspace/export', { path: p, format: 'SOURCE' }),
   });
 
-  const taskCount = await resolveSuiteTaskCountObo(
-    oboRunSql,
-    env.catalog,
-    env.target,
-    priceResult.installInputsDigest,
-    params.suite
-  );
+  const taskCount = await resolveSuiteTaskCount(params.suite, { repoRoot, readSuiteBytes });
   const armCount = 1 + params.arms.length;
   const tok = CALIBRATED_TOKENS_PER_TRIAL[params.job_key];
 
-  if (taskCount === null || !currentDest) {
+  if (taskCount === null) {
     return {
       estimatedCostUsd: null,
-      costBasisNote:
-        'Cost unknown (suite task count or model destination unavailable; docs/evidence/m15-calibration.md)',
+      costBasisNote: "Cost unknown (this suite isn't one the release ships; docs/evidence/m15-calibration.md)",
+      unshippedSuite: true,
+    };
+  }
+  if (!currentDest) {
+    return {
+      estimatedCostUsd: null,
+      costBasisNote: 'Cost unknown (model destination unavailable; docs/evidence/m15-calibration.md)',
+      unshippedSuite: false,
     };
   }
   const currentPrice = lookupPrice([currentDest], priceResult.prices);
@@ -1318,6 +1025,7 @@ async function estimateEvalCostServerSide(opts: {
     return {
       estimatedCostUsd: null,
       costBasisNote: `Cost unknown (${currentDest} missing from prices.yaml; docs/evidence/m15-calibration.md)`,
+      unshippedSuite: false,
     };
   }
 
@@ -1331,6 +1039,7 @@ async function estimateEvalCostServerSide(opts: {
       return {
         estimatedCostUsd: null,
         costBasisNote: `Cost unknown (candidate ${candidateDest ?? 'model'} missing from prices.yaml; docs/evidence/m15-calibration.md)`,
+        unshippedSuite: false,
       };
     }
     totalUsd += costForEntry(candidatePrice) * taskCount * params.attempts;
@@ -1340,6 +1049,7 @@ async function estimateEvalCostServerSide(opts: {
   return {
     estimatedCostUsd: rounded,
     costBasisNote: `Estimated from prices.yaml × calibrated per-trial tokens (docs/evidence/m15-calibration.md): ${taskCount} tasks × ${params.attempts} attempts × ${armCount} arm(s)`,
+    unshippedSuite: false,
   };
 }
 
@@ -1480,6 +1190,7 @@ function checkSpendCeilings(
 
 export function createActionBroker(deps: ActionBrokerDeps) {
   const { env, actionsEnv, confirmStore, spApiCall } = deps;
+  const effectiveRepoRoot = deps.repoRoot !== undefined ? deps.repoRoot : DEFAULT_CHECKOUT_ROOT;
   const evalAppId = env.evalAppId ?? '';
   let confirmInFlight = false;
 
@@ -1537,11 +1248,13 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const clickedBy = await resolveCurrentUserObo(oboRunSql);
     await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
 
-    const { estimatedCostUsd, costBasisNote } = await estimateEvalCostServerSide({
+    const { estimatedCostUsd, costBasisNote, unshippedSuite } = await estimateEvalCostServerSide({
       env,
       oboRunSql,
       spApiCall,
       params,
+      repoRoot: effectiveRepoRoot,
+      readSuiteBytes: deps.readSuiteBytes,
     });
 
     const table = tableName(env.catalog);
@@ -1580,7 +1293,9 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       spend_counting_note: SPEND_COUNTING_NOTE,
       requires_unknown_cost_ack: estimatedCostUsd === null,
       unknown_cost_warning:
-        estimatedCostUsd === null ? formatUnknownCostWarning(guardrails.maxLaunchUsd, guardrails.dailyUsdCap) : null,
+        estimatedCostUsd === null
+          ? formatUnknownCostWarning(guardrails.maxLaunchUsd, guardrails.dailyUsdCap, { unshippedSuite })
+          : null,
       reason: params.reason ?? null,
       target_part: params.target_part ?? null,
       params_sha256: paramsSha256,

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Application, Request, Response } from 'express';
@@ -7,9 +8,10 @@ import type { ApiCall, AsUser, SqlRunner } from '../install-record';
 import type { AppActionsEnv, KitEnv } from '../kit';
 import { ALLOWED_APP_ACTIONS } from '../../shared/action-types';
 import {
+  SHIPPED_SUITE_COUNTS,
   buildJobParameters,
   buildParamsSummary,
-  countSuiteTasksFromYaml,
+  lookupShippedSuiteTaskCount,
   queryDailySpendUsdObo,
   validateSuitePath,
 } from './broker';
@@ -98,6 +100,8 @@ interface HarnessOptions {
   isAccountGroupMemberError?: Error;
   confirmStore?: ActionConfirmStore;
   now?: () => number;
+  repoRoot?: string | null;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
   onRunNow?: () => Promise<void> | void;
 }
 
@@ -297,6 +301,8 @@ function startHarness(opts: HarnessOptions = {}) {
     spApiCall,
     confirmStore: opts.confirmStore ?? new ActionConfirmStore({ now: opts.now }),
     now: opts.now,
+    repoRoot: opts.repoRoot,
+    readSuiteBytes: opts.readSuiteBytes,
   });
 
   const request = (
@@ -904,7 +910,7 @@ describe('App Actions Broker (launch_eval_run)', () => {
     expect(cardCodex.estimated_cost_usd).toBe(8.8);
   });
 
-  it('FIX 5: validateSuitePath matches broker-suite-cases.json, pins real calibrated/smoke counts, and returns null for globs/whole-datasets', () => {
+  it('FIX 5: validateSuitePath matches broker-suite-cases.json and lookupShippedSuiteTaskCount pins real calibrated/smoke counts', () => {
     const suiteCases = JSON.parse(fs.readFileSync(BROKER_SUITE_FIXTURE, 'utf8')) as {
       cases: Array<{ id: string; suite: string; valid: boolean }>;
     };
@@ -916,34 +922,10 @@ describe('App Actions Broker (launch_eval_run)', () => {
       }
     }
 
-    // Real suite files pin KNOWN_SUITE_TASK_COUNTS
-    expect(countSuiteTasksFromYaml(fs.readFileSync(REAL_CALIBRATED_YAML, 'utf8'))).toBe(10);
-    expect(countSuiteTasksFromYaml(fs.readFileSync(REAL_SMOKE_YAML, 'utf8'))).toBe(1);
-
-    // Whole registry dataset (no task_names) -> null (including when mixed with a named-task dataset)
-    expect(
-      countSuiteTasksFromYaml(['datasets:', '  - name: terminal-bench', '    version: "2.0"'].join('\n'))
-    ).toBeNull();
-    expect(
-      countSuiteTasksFromYaml(
-        [
-          'datasets:',
-          '  - name: terminal-bench',
-          '    task_names:',
-          '      - regex-log',
-          '  - name: full-bench',
-          '    version: "1.0"',
-        ].join('\n')
-      )
-    ).toBeNull();
-
-    // Glob in task_names or tasks[].path -> null
-    expect(
-      countSuiteTasksFromYaml(
-        ['datasets:', '  - name: terminal-bench', '    task_names:', '      - regex-*'].join('\n')
-      )
-    ).toBeNull();
-    expect(countSuiteTasksFromYaml(['tasks:', '  - path: tasks/cap-*'].join('\n'))).toBeNull();
+    expect(lookupShippedSuiteTaskCount('suites/calibrated.yaml', fs.readFileSync(REAL_CALIBRATED_YAML))).toBe(10);
+    expect(lookupShippedSuiteTaskCount('suites/smoke.yaml', fs.readFileSync(REAL_SMOKE_YAML))).toBe(1);
+    expect(lookupShippedSuiteTaskCount('suites/calibrated.yaml', null)).toBeNull();
+    expect(lookupShippedSuiteTaskCount('suites/calibrated.yaml', undefined)).toBeNull();
   });
 
   it('FIX 6 + J1 + J5: enforces exact evalAppId pin, rejects duplicate jobs/list (409), and catches confirm-time jobs/get mutation', async () => {
@@ -1023,40 +1005,8 @@ describe('App Actions Broker (launch_eval_run)', () => {
     expect(cToggle.status).toBe(403);
   });
 
-  it('v4: fixes countSuiteTasksFromYaml (flush tasks, non-path-first items, all repo suites, fail-closed) and kills all 8 Co-Owner survivors', async () => {
-    // 1. Flush tasks: list (indent === keyIndent) after indented datasets: block (10 + 2 = 12) + Y4 sum
-    const flushAfterIndentedDatasets = [
-      'datasets:',
-      '  - name: terminal-bench',
-      '    task_names:',
-      '      - t1',
-      '      - t2',
-      '      - t3',
-      '      - t4',
-      '      - t5',
-      '      - t6',
-      '      - t7',
-      '      - t8',
-      '      - t9',
-      '      - t10',
-      'tasks:',
-      '- path: tasks/custom-1',
-      '- path: tasks/custom-2',
-    ].join('\n');
-    expect(countSuiteTasksFromYaml(flushAfterIndentedDatasets)).toBe(12);
-
-    // 2. Task entry whose first key is NOT path (e.g. - name: foo\n  path: bar) -> counts 3 of 3
-    const nonPathFirstTasks = [
-      'tasks:',
-      '  - path: tasks/one',
-      '  - name: two',
-      '    path: tasks/two',
-      '  - git_url: https://example.invalid/repo.git',
-      '    path: tasks/three',
-    ].join('\n');
-    expect(countSuiteTasksFromYaml(nonPathFirstTasks)).toBe(3);
-
-    // 3. Every real suite YAML file in evals/harbor/suites, evals/harbor/envs, evals/kit-tests/suites, and envs/
+  it('v4 + v6: pins all 12 shipped repo suites end-to-end and kills P4, G1b, L1b, N2, and G7 survivors', async () => {
+    // 1. Every real shipped suite YAML file under evals/harbor/suites and evals/kit-tests/suites resolves to exact count
     const expectedRealCounts: Record<string, number> = {
       'evals/harbor/suites/calibrated.yaml': 10,
       'evals/harbor/suites/smoke.yaml': 1,
@@ -1090,67 +1040,30 @@ describe('App Actions Broker (launch_eval_run)', () => {
     };
     const discoveredSuites = [
       ...walkSuiteYamls(path.join(REPO_ROOT, 'evals/harbor/suites'), 'evals/harbor/suites'),
-      ...walkSuiteYamls(path.join(REPO_ROOT, 'evals/harbor/envs'), 'evals/harbor/envs'),
       ...walkSuiteYamls(path.join(REPO_ROOT, 'evals/kit-tests/suites'), 'evals/kit-tests/suites'),
     ];
-    const envsDir = path.join(REPO_ROOT, 'envs');
-    if (fs.existsSync(envsDir)) {
-      for (const envName of fs.readdirSync(envsDir)) {
-        const envSuites = path.join(envsDir, envName, 'suites');
-        discoveredSuites.push(...walkSuiteYamls(envSuites, `envs/${envName}/suites`));
-      }
-    }
     expect(discoveredSuites.sort()).toEqual(Object.keys(expectedRealCounts).sort());
+    expect(Object.keys(SHIPPED_SUITE_COUNTS).sort()).toEqual(Object.keys(expectedRealCounts).sort());
+
+    const hSuites = startHarness({
+      actionsEnv: () => ({ allowEvalLaunchRaw: 'true', maxLaunchUsdRaw: '50', dailyUsdCapRaw: '100' }),
+    });
+    const perTrialSonnet = (7_500 * 4.2965 + 118_700 * 0.119 + 3_800 * 10.8822) / 1_000_000;
     for (const rel of discoveredSuites) {
-      expect(countSuiteTasksFromYaml(fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8'))).toBe(expectedRealCounts[rel]);
-    }
+      const suiteParam = path.posix.relative('evals/harbor', rel);
+      const rawBytes = fs.readFileSync(path.join(REPO_ROOT, rel));
+      expect(lookupShippedSuiteTaskCount(suiteParam, rawBytes)).toBe(expectedRealCounts[rel]);
 
-    // 4. Y2: whole-dataset entry in the MIDDLE of a multi-dataset list -> null
-    expect(
-      countSuiteTasksFromYaml(
-        [
-          'datasets:',
-          '  - name: tb1',
-          '    task_names:',
-          '      - regex-log',
-          '  - name: full-bench',
-          '    version: "1.0"',
-          '  - name: tb2',
-          '    task_names:',
-          '      - prove-plus-comm',
-        ].join('\n')
-      )
-    ).toBeNull();
-
-    // 5. Y4: suite with BOTH tasks: AND datasets: with task_names: sums them
-    expect(
-      countSuiteTasksFromYaml(
-        [
-          'datasets:',
-          '  - name: tb1',
-          '    task_names:',
-          '      - regex-log',
-          '      - prove-plus-comm',
-          'tasks:',
-          '  - name: extra',
-          '    path: tasks/extra',
-          '  - path: tasks/extra2',
-        ].join('\n')
-      )
-    ).toBe(4);
-
-    // Fail-closed on non-plain YAML, complex flow collections, empty task items, and globs on 2nd line
-    for (const badYaml of [
-      'tasks: []',
-      'tasks: [{path: tasks/a}]',
-      'tasks: [[tasks/a]]',
-      'tasks: [tasks/*]',
-      'tasks:\n  - ',
-      'tasks:\n  - name: x\n    path: tasks/x-*',
-      'tasks:\n  - &anchor\n    path: tasks/a',
-      '---\ntasks:\n  - path: tasks/a',
-    ]) {
-      expect(countSuiteTasksFromYaml(badYaml)).toBeNull();
+      const prepSuite = await hSuites.request(
+        'POST',
+        '/api/cc/actions/prepare',
+        validLaunchBody({ suite: suiteParam, attempts: 1 })
+      );
+      expect(prepSuite.status).toBe(200);
+      const cardSuite = prepSuite.body.card as Record<string, unknown>;
+      const expectedUsd = Math.round(perTrialSonnet * expectedRealCounts[rel] * 100) / 100;
+      expect(cardSuite.estimated_cost_usd).toBe(expectedUsd);
+      expect(cardSuite.requires_unknown_cost_ack).toBe(false);
     }
 
     // 6. P4: ALLOWED_APP_ACTIONS exact enum
@@ -1309,86 +1222,145 @@ describe('App Actions Broker (launch_eval_run)', () => {
     }
   });
 
-  it('v5: strict allowlist countSuiteTasksFromYaml rejects quoted keys, tabs, non-plain YAML, Y7/Y10/Y11, and sums Y9 inline lists', () => {
-    // 1. Quoted keys anywhere -> null (even when next to a valid tasks: section)
-    for (const quotedYaml of [
-      ['"datasets":', '  - name: terminal-bench', '    version: "2.0"', 'tasks:', '  - path: tasks/a'].join('\n'),
-      ["'tasks':", '  - path: tasks/a'].join('\n'),
-      ['datasets:', '  - name: tb', '    "task_names":', '      - regex-log'].join('\n'),
-      ['tasks:', '  - "path": tasks/a'].join('\n'),
-      ['tasks:', '  - name: x', "    'path': tasks/a"].join('\n'),
-    ]) {
-      expect(countSuiteTasksFromYaml(quotedYaml)).toBeNull();
+  it('v6: content-hash lookup returns null ($25 + unshipped-suite card copy) for 1-byte edits, own-work suites, missing files, and v5-probe block.yaml/quote.yaml', async () => {
+    const caps25 = () => ({
+      allowEvalLaunchRaw: 'true',
+      maxLaunchUsdRaw: '25',
+      dailyUsdCapRaw: '30',
+    });
+    const expectedUnshippedWarning =
+      "Cost unknown (this suite isn't one the release ships): counted as $25. With the daily cap that allows 1 launch per 24 hours; a launch that fails to start still counts (refusals before the 'started' row are free); the real cost can be higher.";
+
+    // 1. 1-byte edit to EVERY shipped suite returns null
+    for (const rel of Object.keys(SHIPPED_SUITE_COUNTS)) {
+      const suiteParam = path.posix.relative('evals/harbor', rel);
+      const orig = fs.readFileSync(path.join(REPO_ROOT, rel));
+      expect(lookupShippedSuiteTaskCount(suiteParam, orig)).toBe(SHIPPED_SUITE_COUNTS[rel].taskCount);
+
+      const appended = Buffer.concat([orig, Buffer.from('\n', 'utf8')]);
+      expect(lookupShippedSuiteTaskCount(suiteParam, appended)).toBeNull();
+
+      const flipped = Buffer.from(orig);
+      flipped[0] ^= 0x01;
+      expect(lookupShippedSuiteTaskCount(suiteParam, flipped)).toBeNull();
+
+      const truncated = orig.subarray(0, orig.length - 1);
+      expect(lookupShippedSuiteTaskCount(suiteParam, truncated)).toBeNull();
     }
 
-    // 2. Tab indentation anywhere -> null
-    for (const tabYaml of [
-      'tasks:\n\t- path: tasks/a',
-      'datasets:\n  - name: tb\n\ttask_names:\n\t  - a',
-      'tasks:\n  - path:\ttasks/a',
-    ]) {
-      expect(countSuiteTasksFromYaml(tabYaml)).toBeNull();
+    // 2. Cross-path swap & non-shortest path return null even when bytes match another shipped suite
+    const calibratedBytes = fs.readFileSync(REAL_CALIBRATED_YAML);
+    expect(lookupShippedSuiteTaskCount('suites/smoke.yaml', calibratedBytes)).toBeNull();
+    expect(lookupShippedSuiteTaskCount('./suites/calibrated.yaml', calibratedBytes)).toBeNull();
+    expect(lookupShippedSuiteTaskCount('envs/dev/suites/copied.yaml', calibratedBytes)).toBeNull();
+
+    // 3. Own-work suite -> null, counted as $25, exact unshipped-suite card copy
+    const hOwn = startHarness({ actionsEnv: caps25, dailySpentUsd: 0 });
+    const prepOwn = await hOwn.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({ suite: 'envs/dev/suites/own-work.yaml' })
+    );
+    expect(prepOwn.status).toBe(200);
+    const cardOwn = prepOwn.body.card as Record<string, unknown>;
+    expect(cardOwn.estimated_cost_usd).toBeNull();
+    expect(cardOwn.requires_unknown_cost_ack).toBe(true);
+    expect(cardOwn.unknown_cost_warning).toBe(expectedUnshippedWarning);
+
+    // Own-work suite counts as $25 against $30 daily cap (10 + 25 = 35 > 30 -> 403)
+    const hOwnCap = startHarness({ actionsEnv: caps25, dailySpentUsd: 10 });
+    const overOwn = await hOwnCap.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({ suite: 'envs/dev/suites/own-work.yaml' })
+    );
+    expect(overOwn.status).toBe(403);
+    expect(String(overOwn.body.error)).toContain('counted as $25.00');
+
+    // 4. Reviewer's v5-probe attack files (block.yaml with |2 block scalar, quote.yaml with multiline "..." scalar) -> null
+    const blockYaml = [
+      'datasets:',
+      '  - name: terminal-bench',
+      '    version: "2.0"',
+      '    override_cpus: |2',
+      '      task_names:',
+      '        - regex-log',
+      '',
+    ].join('\n');
+    const quoteYaml = [
+      'datasets:',
+      '  - name: terminal-bench',
+      '    version: "2.0"',
+      '    override_cpus: "1',
+      '    task_names:',
+      '      - regex-log',
+      '    n_concurrent_trials: 2"',
+      '',
+    ].join('\n');
+
+    expect(lookupShippedSuiteTaskCount('suites/calibrated.yaml', blockYaml)).toBeNull();
+    expect(lookupShippedSuiteTaskCount('suites/calibrated.yaml', quoteYaml)).toBeNull();
+    expect(lookupShippedSuiteTaskCount('envs/dev/suites/block.yaml', blockYaml)).toBeNull();
+    expect(lookupShippedSuiteTaskCount('envs/dev/suites/quote.yaml', quoteYaml)).toBeNull();
+
+    // 5. End-to-end prepare against a temporary repoRoot: 1-byte edit, missing file, unreadable file, block.yaml, quote.yaml -> null + $25 copy
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'broker-v6-'));
+    try {
+      // 5a. Missing file in repoRoot -> null
+      const hMissing = startHarness({ actionsEnv: caps25, repoRoot: tmpRoot });
+      const prepMissing = await hMissing.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+      expect(prepMissing.status).toBe(200);
+      expect((prepMissing.body.card as Record<string, unknown>).estimated_cost_usd).toBeNull();
+      expect((prepMissing.body.card as Record<string, unknown>).unknown_cost_warning).toBe(expectedUnshippedWarning);
+
+      // 5b. 1-byte edit to suites/calibrated.yaml on disk -> null
+      const tmpCalibrated = path.join(tmpRoot, 'evals/harbor/suites/calibrated.yaml');
+      fs.mkdirSync(path.dirname(tmpCalibrated), { recursive: true });
+      fs.writeFileSync(tmpCalibrated, Buffer.concat([calibratedBytes, Buffer.from(' ', 'utf8')]));
+      const hEdited = startHarness({ actionsEnv: caps25, repoRoot: tmpRoot });
+      const prepEdited = await hEdited.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+      expect(prepEdited.status).toBe(200);
+      expect((prepEdited.body.card as Record<string, unknown>).estimated_cost_usd).toBeNull();
+      expect((prepEdited.body.card as Record<string, unknown>).unknown_cost_warning).toBe(expectedUnshippedWarning);
+
+      // 5c. block.yaml & quote.yaml on disk at suites/calibrated.yaml -> null
+      for (const attackContent of [blockYaml, quoteYaml]) {
+        fs.writeFileSync(tmpCalibrated, attackContent, 'utf8');
+        const hAttack = startHarness({ actionsEnv: caps25, repoRoot: tmpRoot });
+        const prepAttack = await hAttack.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+        expect(prepAttack.status).toBe(200);
+        expect((prepAttack.body.card as Record<string, unknown>).estimated_cost_usd).toBeNull();
+        expect((prepAttack.body.card as Record<string, unknown>).unknown_cost_warning).toBe(expectedUnshippedWarning);
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 
-    // 3. Anchors, aliases, tags, merge keys, block scalars, multi-doc markers, complex flow-style -> null
-    for (const nonPlainYaml of [
-      'tasks:\n  - name: &a foo\n    path: tasks/a',
-      'tasks:\n  - name: *a\n    path: tasks/a',
-      'tasks:\n  - path: !!str tasks/a',
-      'tasks:\n  - <<: *base\n    path: tasks/a',
-      'tasks:\n  - path: |\n      tasks/a',
-      'tasks:\n  - path: >\n      tasks/a',
-      '...\ntasks:\n  - path: tasks/a',
-      'tasks:\n  - {path: tasks/a}',
-      'datasets:\n  - name: tb\n    task_names: [{name: a}]',
-      'datasets:\n  - name: tb\n    task_names: [[a]]',
-      'datasets:\n  - name: tb\n    task_names: []',
-    ]) {
-      expect(countSuiteTasksFromYaml(nonPlainYaml)).toBeNull();
-    }
+    // 5d. Unreadable file (readSuiteBytes throws) -> null
+    const hUnreadable = startHarness({
+      actionsEnv: caps25,
+      readSuiteBytes: () => {
+        throw new Error('EACCES: permission denied');
+      },
+    });
+    const prepUnreadable = await hUnreadable.request('POST', '/api/cc/actions/prepare', validLaunchBody());
+    expect(prepUnreadable.status).toBe(200);
+    expect((prepUnreadable.body.card as Record<string, unknown>).estimated_cost_usd).toBeNull();
+    expect((prepUnreadable.body.card as Record<string, unknown>).unknown_cost_warning).toBe(expectedUnshippedWarning);
 
-    // 4. Y7: unrecognized line inside tasks:, datasets:, or task_names: -> null
-    for (const y7Yaml of [
-      'tasks:\n  - path: tasks/a\n    unrecognized_field: 123',
-      'tasks:\n  - unrecognized_field: tasks/a',
-      'tasks:\n  - path: tasks/a\n    just_some_text',
-      'datasets:\n  - name: tb\n    unrecognized_ds_field: foo\n    task_names:\n      - a',
-      'datasets:\n  - name: tb\n    task_names:\n      - a\n      unexpected_kv: 1',
-    ]) {
-      expect(countSuiteTasksFromYaml(y7Yaml)).toBeNull();
-    }
+    // 6. Packaged release container (repoRoot: null) resolves shipped suite to exact count and own-work suite to null
+    const hPackaged = startHarness({ actionsEnv: caps25, repoRoot: null });
+    const prepPkgShipped = await hPackaged.request('POST', '/api/cc/actions/prepare', validLaunchBody({ attempts: 5 }));
+    expect(prepPkgShipped.status).toBe(200);
+    expect((prepPkgShipped.body.card as Record<string, unknown>).estimated_cost_usd).toBe(4.39);
 
-    // 5. Y9: inline tasks: [foo, bar] next to datasets: with task_names: -> summed cleanly
-    expect(
-      countSuiteTasksFromYaml(['datasets:', '  - name: tb', '    task_names: [a, b]', 'tasks: [foo, bar]'].join('\n'))
-    ).toBe(4);
-    // Inline list with non-plain or glob items -> null
-    for (const badInline of [
-      'tasks: [foo, bar*]',
-      'tasks: [foo, "bar"]',
-      'tasks: [foo, {a: 1}]',
-      'datasets:\n  - name: tb\n    task_names: [a, b?]',
-    ]) {
-      expect(countSuiteTasksFromYaml(badInline)).toBeNull();
-    }
-
-    // 6. Y10: top-level unknown key or exclude_task_names -> null
-    for (const y10Yaml of [
-      'unknown_top_key: foo\ntasks:\n  - path: tasks/a',
-      'exclude_task_names:\n  - a\ntasks:\n  - path: tasks/a',
-      'datasets:\n  - name: tb\n    task_names:\n      - a\n      - b\n    exclude_task_names:\n      - a',
-    ]) {
-      expect(countSuiteTasksFromYaml(y10Yaml)).toBeNull();
-    }
-
-    // 7. Y11: malformed indented entry inside datasets: / task_names: -> null
-    for (const y11Yaml of [
-      'datasets:\n  name: tb\n  task_names:\n    - a',
-      'datasets:\n  - name: tb\n    task_names:\n      - a\n        - b',
-      'datasets:\n  - name: tb\n    task_names:\n      - a\n    - b',
-      'datasets:\n  - name: tb\n    - stray_list_item',
-    ]) {
-      expect(countSuiteTasksFromYaml(y11Yaml)).toBeNull();
-    }
+    const prepPkgOwn = await hPackaged.request(
+      'POST',
+      '/api/cc/actions/prepare',
+      validLaunchBody({ suite: 'envs/dev/suites/own.yaml' })
+    );
+    expect(prepPkgOwn.status).toBe(200);
+    expect((prepPkgOwn.body.card as Record<string, unknown>).estimated_cost_usd).toBeNull();
+    expect((prepPkgOwn.body.card as Record<string, unknown>).unknown_cost_warning).toBe(expectedUnshippedWarning);
   });
 });

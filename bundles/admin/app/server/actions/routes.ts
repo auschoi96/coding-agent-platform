@@ -27,6 +27,8 @@ export interface ActionRoutesDeps {
   oboRunSql?: SqlRunner;
   actionsEnv?: () => AppActionsEnv;
   now?: () => number;
+  repoRoot?: string | null;
+  readSuiteBytes?: (repoRelPath: string) => Promise<Uint8Array | string | null> | Uint8Array | string | null;
 }
 
 function checkCsrfAndJson(req: Request): void {
@@ -60,6 +62,8 @@ export function registerActionRoutes(
     confirmStore,
     spApiCall,
     now: deps.now,
+    repoRoot: deps.repoRoot,
+    readSuiteBytes: deps.readSuiteBytes,
   });
 
   const oboSqlFor =
